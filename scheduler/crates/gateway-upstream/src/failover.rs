@@ -1740,40 +1740,30 @@ impl FailoverRunner {
         attempt_no: u32,
         exclude_nodes: Vec<NodeKey>,
     ) -> AcquireRequest {
-        let has_pool_bindings = !ctx.api_key.allowed_pool_ids.is_empty();
-        let pool_binding_mode = if has_pool_bindings {
-            PoolBindingMode::StrictPool
-        } else {
-            PoolBindingMode::LegacyScope
-        };
-        let default_pool_id = ctx.api_key.allowed_pool_ids.first().cloned();
-        let allowed_pool_ids = ctx.api_key.allowed_pool_ids.clone();
-        let allowed_node_keys: Vec<NodeKey> = ctx
+        let (pool_binding_mode, default_pool_id, allowed_pool_ids) = ctx
             .api_key
-            .allowed_vms
-            .iter()
-            .map(|vm| {
-                if vm.contains(':') {
-                    vm.clone()
-                } else {
-                    CompactString::from(format!("claude_vm:{vm}"))
-                }
-            })
-            .collect();
-        let strict_tenant_only = ctx
+            .resolve_scheduler_pool_scope(&ctx.origin_pool_id);
+        let allowed_node_keys: Vec<NodeKey> =
+            if pool_binding_mode == PoolBindingMode::StrictPool || !allowed_pool_ids.is_empty() {
+                Vec::new()
+            } else {
+                ctx.api_key
+                    .allowed_vms
+                    .iter()
+                    .map(|vm| {
+                        if vm.contains(':') {
+                            vm.clone()
+                        } else {
+                            CompactString::from(format!("claude_vm:{vm}"))
+                        }
+                    })
+                    .collect()
+            };
+        let (sched_owner_id, strict_tenant_only) = ctx.api_key.resolve_scheduler_owner_scope(false);
+        let allowed_models = ctx
             .api_key
-            .tier_policy
-            .as_ref()
-            .and_then(|v| v.as_object())
-            .is_some_and(|obj| {
-                obj.get("strict_tenant_only")
-                    .and_then(|b| b.as_bool())
-                    .unwrap_or(false)
-                    || obj
-                        .get("permission_tier")
-                        .and_then(|s| s.as_str())
-                        .is_some_and(|t| t.eq_ignore_ascii_case("own"))
-            });
+            .effective_scheduler_allowed_models(req.model.as_str());
+        let lower_model = req.model.to_ascii_lowercase();
 
         let resolved_session = gateway_proto::resolve_scheduler_session_identity(
             &gateway_proto::SessionIdentityInput {
@@ -1804,8 +1794,8 @@ impl FailoverRunner {
                 pool_binding_mode,
                 default_pool_id,
                 allowed_pool_ids,
-                allowed_models: ctx.api_key.allowed_models.clone(),
-                owner_id: ctx.api_key.owner_id.clone(),
+                allowed_models,
+                owner_id: sched_owner_id,
                 strict_tenant_only,
                 allowed_node_keys,
             },
@@ -1829,7 +1819,7 @@ impl FailoverRunner {
             quota_group: None,
             is_large_cold: req.is_large_cold,
             estimated_uncached_tokens: req.estimated_uncached_tokens,
-            is_fable_model: req.is_fable,
+            is_fable_model: lower_model.contains("fable") || lower_model.contains("mythos"),
             model_group: None,
             bypass_model_group_quota: false,
         }

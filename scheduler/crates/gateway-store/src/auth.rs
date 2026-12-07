@@ -646,11 +646,13 @@ impl GatewayAuthStore {
         if user.is_empty() {
             return None;
         }
-        let role = if entry.role.trim().eq_ignore_ascii_case("admin") {
-            CompactString::const_new("master")
-        } else {
-            CompactString::const_new("panel_user")
-        };
+        let raw_role = entry.role.trim();
+        let role =
+            if raw_role.eq_ignore_ascii_case("admin") || raw_role.eq_ignore_ascii_case("super") {
+                CompactString::const_new("master")
+            } else {
+                CompactString::const_new("panel_user")
+            };
         Some(ApiKeyAuthRecord {
             id: CompactString::from(format!("{PANEL_SESSION_KEY_PREFIX}{user}__")),
             key_hash: CompactString::from(token_hash),
@@ -1842,9 +1844,26 @@ fn load_api_key_sqlite(
         )
         .unwrap_or(1.0);
 
-    // Load pool bindings from `api_key_pool_bindings` (optional table in older test schemas).
+    // Load pool bindings from `api_key_pool_bindings` (optional table in older test schemas),
+    // ordered by `is_default DESC, pool_id` matching `scheduler-pools-repo.mjs:306`.
     let mut allowed_pool_ids: Vec<PoolId> = Vec::new();
-    if let Ok(mut p_stmt) =
+    let mut default_binding_pool_id: Option<String> = None;
+    if let Ok(mut p_stmt) = conn.prepare(
+        "SELECT pool_id, COALESCE(is_default, 0) FROM api_key_pool_bindings WHERE api_key_id = ?1 ORDER BY is_default DESC, pool_id",
+    ) {
+        if let Ok(p_rows) = p_stmt.query_map(rusqlite::params![&id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0)))
+        }) {
+            for (pid, is_def) in p_rows.flatten() {
+                if !pid.is_empty() {
+                    if is_def != 0 && default_binding_pool_id.is_none() {
+                        default_binding_pool_id = Some(pid.clone());
+                    }
+                    allowed_pool_ids.push(CompactString::from(pid));
+                }
+            }
+        }
+    } else if let Ok(mut p_stmt) =
         conn.prepare("SELECT pool_id FROM api_key_pool_bindings WHERE api_key_id = ?1")
     {
         if let Ok(p_rows) = p_stmt.query_map(rusqlite::params![&id], |r| r.get::<_, String>(0)) {
@@ -1861,6 +1880,34 @@ fn load_api_key_sqlite(
         }
     }
 
+    // Best-effort read of multi-tier (`005`) & scheduler-center (`008`) columns when present
+    // in SQLite schema (gracefully absent in minimal unit-test fixtures).
+    let query_opt_text = |col: &str| -> Option<String> {
+        let q = format!("SELECT {col} FROM api_keys WHERE id = ?1");
+        conn.query_row(&q, rusqlite::params![&id], |r| {
+            r.get::<_, Option<String>>(0)
+        })
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    };
+    let key_owner_id = query_opt_text("owner_id");
+    let permission_tier = query_opt_text("permission_tier").unwrap_or_else(|| {
+        if key_owner_id.is_some() {
+            "tenant".to_owned()
+        } else {
+            "platform".to_owned()
+        }
+    });
+    let pool_binding_mode =
+        query_opt_text("pool_binding_mode").unwrap_or_else(|| "legacy_scope".to_owned());
+    let default_pool_id = query_opt_text("default_pool_id")
+        .or(default_binding_pool_id)
+        .or_else(|| vm_pool_id.clone().filter(|s| !s.is_empty()));
+    let allowed_endpoints = parse_string_list(query_opt_text("allowed_endpoints").as_deref());
+    let allowed_gemini_envs = parse_string_list(query_opt_text("allowed_gemini_envs").as_deref());
+
     let tier_policy = serde_json::json!({
         "category": category,
         "group_type": group_type,
@@ -1869,6 +1916,12 @@ fn load_api_key_sqlite(
         "quota_requests": quota_requests,
         "quota_requests_used": quota_requests_used,
         "rpm": rpm,
+        "owner_id": key_owner_id,
+        "permission_tier": permission_tier,
+        "pool_binding_mode": pool_binding_mode,
+        "default_pool_id": default_pool_id,
+        "allowed_endpoints": allowed_endpoints,
+        "allowed_gemini_envs": allowed_gemini_envs,
     });
 
     Ok(Some(ApiKeyAuthRecord {
@@ -1936,7 +1989,13 @@ const LOAD_API_KEY_PG_BY_HASH_SQL: &str = r#"SELECT
     COALESCE(k.rpm, 0)::integer,
     u.status AS owner_status,
     u.role AS owner_role,
-    COALESCE(g.rate_multiplier, 1.0)::double precision AS group_rate_multiplier
+    COALESCE(g.rate_multiplier, 1.0)::double precision AS group_rate_multiplier,
+    k.owner_id,
+    COALESCE(k.permission_tier, 'platform'),
+    k.default_pool_id,
+    COALESCE(k.pool_binding_mode, 'legacy_scope'),
+    COALESCE(k.allowed_endpoints, '[]'),
+    COALESCE(k.allowed_gemini_envs, '[]')
  FROM api_keys k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
@@ -1972,15 +2031,20 @@ const LOAD_API_KEY_PG_BY_ID_SQL: &str = r#"SELECT
     COALESCE(k.rpm, 0)::integer,
     u.status AS owner_status,
     u.role AS owner_role,
-    COALESCE(g.rate_multiplier, 1.0)::double precision AS group_rate_multiplier
+    COALESCE(g.rate_multiplier, 1.0)::double precision AS group_rate_multiplier,
+    k.owner_id,
+    COALESCE(k.permission_tier, 'platform'),
+    k.default_pool_id,
+    COALESCE(k.pool_binding_mode, 'legacy_scope'),
+    COALESCE(k.allowed_endpoints, '[]'),
+    COALESCE(k.allowed_gemini_envs, '[]')
  FROM api_keys k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
  WHERE k.id = $1 AND k.deleted_at IS NULL
  LIMIT 1"#;
 
-const LOAD_API_KEY_POOLS_PG_SQL: &str =
-    "SELECT pool_id FROM api_key_pool_bindings WHERE api_key_id = $1";
+const LOAD_API_KEY_POOLS_PG_SQL: &str = "SELECT pool_id, COALESCE(is_default, 0)::integer FROM api_key_pool_bindings WHERE api_key_id = $1 ORDER BY is_default DESC, pool_id";
 
 async fn load_api_key_pg(
     pool: &deadpool_postgres::Pool,
@@ -2050,13 +2114,35 @@ async fn load_api_key_pg_with_client(
     let rpm: i32 = row.get(25);
     let owner_role: Option<String> = row.get(27);
     let rate_multiplier: f64 = row.get(28);
+    let key_owner_id: Option<String> = row
+        .get::<_, Option<String>>(29)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let raw_permission_tier: String = row.get(30);
+    let permission_tier = if key_owner_id.is_some() && raw_permission_tier == "platform" {
+        "tenant".to_owned()
+    } else {
+        raw_permission_tier
+    };
+    let db_default_pool_id: Option<String> = row
+        .get::<_, Option<String>>(31)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let pool_binding_mode: String = row.get(32);
+    let allowed_endpoints_raw: String = row.get(33);
+    let allowed_gemini_envs_raw: String = row.get(34);
 
     let mut allowed_pool_ids: Vec<PoolId> = Vec::new();
+    let mut default_binding_pool_id: Option<String> = None;
     if let Ok(pool_stmt) = client.prepare_cached(LOAD_API_KEY_POOLS_PG_SQL).await {
         if let Ok(pool_rows) = client.query(&pool_stmt, &[&id]).await {
             for pr in pool_rows {
                 let pid: String = pr.get(0);
+                let is_def: i32 = pr.get(1);
                 if !pid.is_empty() {
+                    if is_def != 0 && default_binding_pool_id.is_none() {
+                        default_binding_pool_id = Some(pid.clone());
+                    }
                     allowed_pool_ids.push(CompactString::from(pid));
                 }
             }
@@ -2067,6 +2153,9 @@ async fn load_api_key_pg_with_client(
             allowed_pool_ids.push(CompactString::from(pid));
         }
     }
+    let default_pool_id = db_default_pool_id
+        .or(default_binding_pool_id)
+        .or_else(|| vm_pool_id.clone().filter(|s| !s.is_empty()));
 
     let tier_policy = serde_json::json!({
         "category": category,
@@ -2076,6 +2165,12 @@ async fn load_api_key_pg_with_client(
         "quota_requests": quota_requests,
         "quota_requests_used": quota_requests_used,
         "rpm": rpm,
+        "owner_id": key_owner_id,
+        "permission_tier": permission_tier,
+        "pool_binding_mode": pool_binding_mode,
+        "default_pool_id": default_pool_id,
+        "allowed_endpoints": parse_string_list(Some(&allowed_endpoints_raw)),
+        "allowed_gemini_envs": parse_string_list(Some(&allowed_gemini_envs_raw)),
     });
 
     Ok(Some(ApiKeyAuthRecord {
