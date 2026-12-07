@@ -37,8 +37,8 @@ import {
   type CragOrderActivationRecovery,
 } from '@/features/vm/crag-subscription-errors'
 import {
-  cragHostOrdersQueryOptions,
   cragHostStatusQueryOptions,
+  geminiCragOrdersQueryOptions,
   geminiCragSubscriptionQueryOptions,
   type CragHostStatus,
   type GeminiHostStatus,
@@ -1192,6 +1192,9 @@ function GeminiHostOverview({
       await qc.invalidateQueries({
         queryKey: geminiInventoryOptions().queryKey,
       })
+      await qc.invalidateQueries({
+        queryKey: geminiCragOrdersQueryOptions().queryKey,
+      })
       onUpdated()
       setNotice({ text: 'CRAGGemini 宿主机订阅状态已同步。' })
     } catch (error) {
@@ -1223,6 +1226,9 @@ function GeminiHostOverview({
       qc.setQueryData(geminiCragSubscriptionQueryOptions().queryKey, next)
       await qc.invalidateQueries({
         queryKey: geminiInventoryOptions().queryKey,
+      })
+      await qc.invalidateQueries({
+        queryKey: geminiCragOrdersQueryOptions().queryKey,
       })
       onUpdated()
       setNotice({
@@ -1278,6 +1284,9 @@ function GeminiHostOverview({
       await qc.invalidateQueries({
         queryKey: geminiInventoryOptions().queryKey,
       })
+      await qc.invalidateQueries({
+        queryKey: geminiCragOrdersQueryOptions().queryKey,
+      })
       onUpdated()
     } catch (error) {
       const details = isApiError(error)
@@ -1324,6 +1333,9 @@ function GeminiHostOverview({
       qc.setQueryData(geminiCragSubscriptionQueryOptions().queryKey, next)
       await qc.invalidateQueries({
         queryKey: geminiInventoryOptions().queryKey,
+      })
+      await qc.invalidateQueries({
+        queryKey: geminiCragOrdersQueryOptions().queryKey,
       })
       setClaimOrderId('')
       onUpdated()
@@ -1519,6 +1531,16 @@ function GeminiSubscriptionView({
               }
               return (
                 <div className='space-y-6'>
+                  <CragCloudOrdersPanel
+                    product='craggemini'
+                    hostIdOverride={
+                      geminiHost.isError ? undefined : geminiHost.data?.host_id
+                    }
+                    channels={ctx.channels}
+                    busy={ctx.busy}
+                    onRenewOrder={ctx.onRenewOrder}
+                    onHostChanged={handleUpdated}
+                  />
                   <ArtifactDownload
                     product='craggemini'
                     variant='card'
@@ -1529,16 +1551,6 @@ function GeminiSubscriptionView({
                         ? null
                         : `${geminiHost.data?.active ? '1' : '0'}:${geminiHost.data?.revision ?? ''}`
                     }
-                  />
-                  <CragCloudOrdersPanel
-                    product='craggemini'
-                    hostIdOverride={
-                      geminiHost.isError ? undefined : geminiHost.data?.host_id
-                    }
-                    channels={ctx.channels}
-                    busy={ctx.busy}
-                    onRenewOrder={ctx.onRenewOrder}
-                    onHostChanged={handleUpdated}
                   />
                   <GeminiHostOverview
                     host={geminiHost}
@@ -1618,6 +1630,13 @@ export function CragSubscriptionPage() {
         isAdmin
           ? (onUpdated, ctx) => (
               <div className='space-y-6'>
+                <CragCloudOrdersPanel
+                  host={host.isError ? undefined : host.data}
+                  channels={ctx.channels}
+                  busy={ctx.busy}
+                  onRenewOrder={ctx.onRenewOrder}
+                  onHostChanged={onUpdated}
+                />
                 <ArtifactDownload
                   product='crag'
                   variant='card'
@@ -1628,13 +1647,6 @@ export function CragSubscriptionPage() {
                       ? null
                       : `${host.data?.state ?? ''}:${host.data?.revision ?? ''}`
                   }
-                />
-                <CragCloudOrdersPanel
-                  host={host.isError ? undefined : host.data}
-                  channels={ctx.channels}
-                  busy={ctx.busy}
-                  onRenewOrder={ctx.onRenewOrder}
-                  onHostChanged={onUpdated}
                 />
                 <HostOverview host={host} onUpdated={onUpdated} />
               </div>
@@ -1931,6 +1943,12 @@ function ShopOrders({
               void qc.invalidateQueries({
                 queryKey: geminiInventoryOptions().queryKey,
               })
+              void qc.invalidateQueries({
+                queryKey: geminiCragSubscriptionQueryOptions().queryKey,
+              })
+              void qc.invalidateQueries({
+                queryKey: geminiCragOrdersQueryOptions().queryKey,
+              })
               void qc.invalidateQueries({ queryKey: ARTIFACT_ACCESS_QUERY_KEY })
               void qc.invalidateQueries({
                 queryKey: artifactCatalogQueryKey('craggemini'),
@@ -1938,9 +1956,6 @@ function ShopOrders({
             } else {
               void qc.invalidateQueries({
                 queryKey: cragHostStatusQueryOptions().queryKey,
-              })
-              void qc.invalidateQueries({
-                queryKey: cragHostOrdersQueryOptions().queryKey,
               })
             }
           }
@@ -2457,6 +2472,15 @@ function ShopOrders({
           >
             查看订单
           </Button>
+          {isAdmin && !device ? (
+            <Button
+              size='sm'
+              variant='outline'
+              onClick={() => showSection('crag-atomic-orders')}
+            >
+              原子订单与续费
+            </Button>
+          ) : null}
           {!isGemini ? (
             <Button size='sm' variant='outline' asChild>
               {device ? (
@@ -2717,6 +2741,15 @@ function ShopOrders({
                   {presentation?.orders_title ?? '历史订单'}
                 </h2>
                 <div className='flex items-center gap-1'>
+                  {isAdmin && !device ? (
+                    <Button
+                      size='sm'
+                      variant='ghost'
+                      onClick={() => showSection('crag-atomic-orders')}
+                    >
+                      查看 30 天原子订单与续费
+                    </Button>
+                  ) : null}
                   {device ? (
                     <Button
                       size='sm'
@@ -3123,6 +3156,11 @@ function ShopOrders({
                                         await qc.invalidateQueries({
                                           queryKey:
                                             geminiInventoryOptions().queryKey,
+                                        })
+                                        await qc.invalidateQueries({
+                                          queryKey:
+                                            geminiCragOrdersQueryOptions()
+                                              .queryKey,
                                         })
                                       } else {
                                         const status =

@@ -156,10 +156,97 @@ describe('CragCloudOrdersPanel', () => {
       />
     )
 
-    expect(html).toContain('CRAGGemini 宿主机身份与云端历史订单')
+    expect(html).toContain('CRAGGemini 原子订单与宿主机身份')
     expect(html).toContain('10 席位')
     expect(html).toContain('ord-gem-001')
     expect(html).toContain('一键原价续费 (¥99)')
+  })
+
+  it('renders voucher orders with voucher-price renewal, hides renewal for expired orders, and lists extra bonus vouchers', () => {
+    mockResponse.isError = false
+    mockResponse.data = {
+      host_id: HOST_ID,
+      product: 'craggemini',
+      total: 2,
+      limit: 50,
+      offset: 0,
+      vouchers: [
+        {
+          code_id: 'bonus-code-1',
+          label: 'access_pass_bonus',
+          sku: 'access_pass',
+          slot_limit: 2,
+          months: 1,
+          duration_days: 30,
+          expires_at: 1999999999,
+          active: true,
+        },
+      ],
+      orders: [
+        {
+          order_id: 'v_code-paid-1',
+          code_id: 'code-paid-1',
+          product: 'craggemini',
+          sku: 'custom',
+          order_kind: 'purchase',
+          slot_limit: 2,
+          months: 1,
+          amount_minor: 3800,
+          subtotal_minor: 3800,
+          discount_minor: 0,
+          renewable: true,
+          renewal_amount_minor: 3800,
+          payment_method: 'voucher',
+          original_host_id: HOST_ID,
+          current_host_id: HOST_ID,
+          status: 'active',
+          paid_at: 1700000000,
+          granted_at: 1700000000,
+          expires_at: 1999999999,
+          created_at: 1700000000,
+        },
+        {
+          order_id: 'ord-expired-2',
+          product: 'craggemini',
+          sku: 'custom',
+          order_kind: 'purchase',
+          slot_limit: 1,
+          months: 1,
+          amount_minor: 2000,
+          subtotal_minor: 2000,
+          discount_minor: 0,
+          active: false,
+          renewable: false,
+          renewal_amount_minor: 2000,
+          payment_method: 'alipay',
+          original_host_id: HOST_ID,
+          current_host_id: HOST_ID,
+          status: 'active',
+          paid_at: 1700000000,
+          granted_at: 1700000000,
+          expires_at: 1702592000,
+          created_at: 1700000000,
+        },
+      ],
+    }
+
+    const html = renderToStaticMarkup(
+      <CragCloudOrdersPanel
+        product='craggemini'
+        hostIdOverride={HOST_ID}
+        channels={['alipay']}
+        busy={false}
+        onRenewOrder={() => {}}
+        onHostChanged={() => {}}
+      />
+    )
+
+    expect(html).toContain('兑换券')
+    expect(html).toContain('按券价续费 (¥38)')
+    expect(html).toContain('已过期（不可续费）')
+    expect(html).not.toContain('一键原价续费 (¥20)')
+    expect(html).toContain('赠席额度')
+    expect(html).toContain('赠送额度不计续费')
   })
 
   it('marks pure access_pass orders non-renewable and uses renewal_amount_minor for combined orders', () => {
