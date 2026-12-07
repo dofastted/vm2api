@@ -18,8 +18,8 @@
 
 use crate::wire::anthropic::{
     BoundedPreviewBuffers, detect_non_cc_client_origin, extract_header_session_key,
-    guess_image_media_type, is_agy_cli_identity_text, is_official_attribution_text,
-    push_anthropic_text_segments, split_data_url, synth_prefixed_id,
+    guess_image_media_type, is_agy_cli_identity_text, push_anthropic_text_segments,
+    push_classified_directive, split_data_url, synth_prefixed_id,
 };
 use crate::wire::error_localize::is_context_length_exceeded_message;
 use crate::wire::{
@@ -27,11 +27,13 @@ use crate::wire::{
 };
 use bytes::{Bytes, BytesMut};
 use compact_str::CompactString;
+#[cfg(test)]
+use gateway_ir::DirectiveOrigin;
 use gateway_ir::{
-    CanonicalStreamError, ClientOrigin, CollectedFlatResponse, DirectiveOrigin, DirectivePos,
-    DirectiveRole, FlatBlock, FlatItem, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent,
-    FlatToolDef, FlatUsage, MediaKind, MediaSource, NormalizedFlatRequest, OfficialHarnessKind,
-    ReminderWrapper, RoutingFacts, SystemDirective, ToolChoice, WireProtocol,
+    CanonicalStreamError, ClientOrigin, CollectedFlatResponse, DirectivePos, DirectiveRole,
+    FlatBlock, FlatItem, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent, FlatToolDef,
+    FlatUsage, MediaKind, MediaSource, NormalizedFlatRequest, RoutingFacts, ToolChoice,
+    WireProtocol,
 };
 use http::{HeaderMap, StatusCode};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -778,38 +780,21 @@ fn parse_chat_messages(
                     if raw_text.is_empty() {
                         continue;
                     }
-                    let (wrapper, inner) = ReminderWrapper::detect_and_unwrap(&raw_text);
-                    let origin = if is_agy_cli_identity_text(inner) {
-                        DirectiveOrigin::OfficialHarness(OfficialHarnessKind::AgyCliIdentity)
-                    } else if crate::inbound::is_official_environment_block(inner) {
-                        DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock)
-                    } else if is_official_attribution_text(inner) {
-                        DirectiveOrigin::OfficialHarness(
-                            OfficialHarnessKind::OfficialAttributionBlock,
-                        )
-                    } else if seen_assistant {
-                        DirectiveOrigin::MidTurnContext
-                    } else {
-                        DirectiveOrigin::CustomSystem
-                    };
                     let position = if req.items.is_empty() {
                         DirectivePos::Leading
                     } else {
                         DirectivePos::AfterItem(req.items.len() - 1)
                     };
-                    req.directives.push(SystemDirective {
-                        origin,
+                    push_classified_directive(
+                        &raw_text,
                         role_hint,
                         position,
-                        wrapper: wrapper.clone(),
-                        text: if wrapper == ReminderWrapper::Plain {
-                            raw_text
-                        } else {
-                            inner.to_owned()
-                        },
-                        cache_control: None,
-                        turn_controls: None,
-                    });
+                        false,
+                        seen_assistant,
+                        None,
+                        None,
+                        &mut req.directives,
+                    );
                 }
             }
             "user" => {
@@ -2254,5 +2239,54 @@ mod tests {
         trunc_enc.finish(&mut trunc_out).unwrap();
         let trunc_str = std::str::from_utf8(&trunc_out).unwrap();
         assert!(!trunc_str.contains("[DONE]"));
+    }
+
+    #[test]
+    fn openai_chat_classifies_official_cc_system_and_developer_boilerplate_uniformly() {
+        let raw = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-5-5",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "x-anthropic-billing-header: cc_version=2.1.337; cc_entrypoint=cli;\nYou are Claude Code, Anthropic's official CLI for Claude.\nAlways answer concisely."
+                },
+                {
+                    "role": "developer",
+                    "content": "You write short session titles."
+                },
+                {
+                    "role": "user",
+                    "content": "hi"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let norm = OpenAiChatWireParser
+            .parse_normalized(&raw, &HeaderMap::new())
+            .unwrap();
+        assert!(norm.directives.iter().any(|d| {
+            d.origin
+                == DirectiveOrigin::OfficialHarness(
+                    gateway_ir::OfficialHarnessKind::TopSystemBoilerplate,
+                )
+                && d.text.contains("You are Claude Code")
+        }));
+        assert!(norm.directives.iter().any(|d| {
+            d.origin
+                == DirectiveOrigin::OfficialHarness(
+                    gateway_ir::OfficialHarnessKind::TopSystemBoilerplate,
+                )
+                && d.text.contains("You write short session titles.")
+        }));
+        assert!(norm.directives.iter().any(|d| {
+            d.origin == DirectiveOrigin::CustomSystem && d.text.trim() == "Always answer concisely."
+        }));
+        assert!(!norm.directives.iter().any(|d| {
+            d.origin == DirectiveOrigin::CustomSystem
+                && (d.text.contains("x-anthropic-billing-header")
+                    || d.text.contains("You are Claude Code")
+                    || d.text.contains("You write short session titles."))
+        }));
     }
 }

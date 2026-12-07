@@ -108,8 +108,8 @@ use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{HeaderMap, StatusCode};
 use scheduler_proto::{
     AcquireRequest, ApiKeyScope, ClientSystemPolicy, ErrorClass, FailureReport, ModelFamily,
-    NodeKey, NodeType, PoolBindingMode, PoolId, ReleaseOutcome, ResolvedPromptPolicy,
-    SystemPromptMode,
+    NodeKey, NodeType, PoolBindingMode, PoolId, PromptPolicySource, ReleaseOutcome,
+    ResolvedPromptPolicy, SystemPromptMode,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -1493,6 +1493,38 @@ fn with_no_retry_header(mut rendered: RenderedClientResponse) -> RenderedClientR
     rendered
 }
 
+fn pool_prompt_mode_str(mode: SystemPromptMode) -> &'static str {
+    match mode {
+        SystemPromptMode::Official => "official",
+        SystemPromptMode::ZeroInject => "zero_inject",
+        SystemPromptMode::Override => "override",
+        SystemPromptMode::Append => "append",
+        SystemPromptMode::Passthrough => "passthrough",
+        SystemPromptMode::InheritGlobal => "inherit_global",
+        SystemPromptMode::Custom => "custom",
+    }
+}
+
+fn insert_leading_directive_tail(directives: &mut Vec<SystemDirective>, dir: SystemDirective) {
+    let idx = directives
+        .iter()
+        .rposition(|d| d.position == DirectivePos::Leading)
+        .map_or(0, |pos| pos + 1);
+    directives.insert(idx, dir);
+}
+
+fn make_pool_custom_directive(text: &str) -> SystemDirective {
+    SystemDirective {
+        origin: DirectiveOrigin::CustomSystem,
+        role_hint: DirectiveRole::System,
+        position: DirectivePos::Leading,
+        wrapper: ReminderWrapper::Plain,
+        text: text.to_owned(),
+        cache_control: None,
+        turn_controls: None,
+    }
+}
+
 fn apply_pool_prompt_policy_to_draft(
     draft: &mut AttemptDraft,
     policy: &ResolvedPromptPolicy,
@@ -1502,57 +1534,243 @@ fn apply_pool_prompt_policy_to_draft(
     if is_official_auxiliary || is_api_non_anthropic {
         return;
     }
+    if policy.mode != SystemPromptMode::InheritGlobal
+        && (policy.source != PromptPolicySource::ProviderExempt
+            || matches!(
+                policy.mode,
+                SystemPromptMode::ZeroInject
+                    | SystemPromptMode::Override
+                    | SystemPromptMode::Append
+            ))
+    {
+        draft.passthrough_mut().extra_fields.insert(
+            "pool_prompt_mode".to_owned(),
+            Value::String(pool_prompt_mode_str(policy.mode).to_owned()),
+        );
+    }
     match policy.mode {
         SystemPromptMode::Override => {
-            draft.directives_mut().retain(|d| {
-                !(d.position == DirectivePos::Leading
-                    && matches!(d.origin, DirectiveOrigin::CustomSystem))
-            });
-            let txt = policy.text.as_deref().unwrap_or("").trim();
-            if !txt.is_empty() {
-                draft.directives_mut().insert(
-                    0,
-                    SystemDirective {
-                        origin: DirectiveOrigin::CustomSystem,
-                        role_hint: DirectiveRole::System,
-                        position: DirectivePos::Leading,
-                        wrapper: ReminderWrapper::Plain,
-                        text: txt.to_owned(),
-                        cache_control: None,
-                        turn_controls: None,
-                    },
-                );
+            let merge_policy = policy
+                .client_system_policy
+                .unwrap_or(ClientSystemPolicy::PrependPool);
+            if merge_policy == ClientSystemPolicy::ReplaceClient {
+                draft.directives_mut().retain(|d| {
+                    !(d.position == DirectivePos::Leading
+                        && matches!(d.origin, DirectiveOrigin::CustomSystem))
+                });
             }
-        }
-        SystemPromptMode::Append => {
             let txt = policy.text.as_deref().unwrap_or("").trim();
             if !txt.is_empty() {
-                let dir = SystemDirective {
-                    origin: DirectiveOrigin::CustomSystem,
-                    role_hint: DirectiveRole::System,
-                    position: DirectivePos::Leading,
-                    wrapper: ReminderWrapper::Plain,
-                    text: txt.to_owned(),
-                    cache_control: None,
-                    turn_controls: None,
-                };
-                match policy
-                    .client_system_policy
-                    .unwrap_or(ClientSystemPolicy::PrependPool)
-                {
-                    ClientSystemPolicy::PrependPool => draft.directives_mut().insert(0, dir),
-                    ClientSystemPolicy::AppendPool => draft.directives_mut().push(dir),
-                    ClientSystemPolicy::ReplaceClient => {
-                        draft.directives_mut().retain(|d| {
-                            !(d.position == DirectivePos::Leading
-                                && matches!(d.origin, DirectiveOrigin::CustomSystem))
-                        });
+                let dir = make_pool_custom_directive(txt);
+                match merge_policy {
+                    ClientSystemPolicy::AppendPool => {
+                        insert_leading_directive_tail(draft.directives_mut(), dir);
+                    }
+                    ClientSystemPolicy::PrependPool | ClientSystemPolicy::ReplaceClient => {
                         draft.directives_mut().insert(0, dir);
                     }
                 }
             }
         }
+        SystemPromptMode::Append => {
+            let txt = policy.text.as_deref().unwrap_or("").trim();
+            if !txt.is_empty() {
+                draft
+                    .passthrough_mut()
+                    .extra_fields
+                    .insert("pool_prompt_text".to_owned(), Value::String(txt.to_owned()));
+                insert_leading_directive_tail(
+                    draft.directives_mut(),
+                    make_pool_custom_directive(txt),
+                );
+            }
+        }
         _ => {}
+    }
+}
+
+/// Resolve `persona_preset`, `official_passthrough`, and `fixed_official` for `SlotContext`
+/// across Anthropic (`CcNativeCrag`/`CcNativeShm`/`ApiDirect`) and Google (`GeminiCrag`).
+fn resolve_slot_prompt_flags(
+    target_channel: TargetChannel,
+    is_official_cc: bool,
+    is_official_aux: bool,
+    official_cc_passthrough_disabled: bool,
+    gemini_persona_preset: Option<&str>,
+    prompt_policy: &ResolvedPromptPolicy,
+) -> (Option<CompactString>, bool, bool) {
+    let pool_mode = prompt_policy.mode;
+    let is_override_or_zero_or_custom = matches!(
+        pool_mode,
+        SystemPromptMode::Override | SystemPromptMode::ZeroInject | SystemPromptMode::Custom
+    );
+
+    // OfficialAuxiliary 0-tool calls are ALWAYS passthrough-exempt (#3057);
+    // Verified OfficialDirect/OfficialProxied preserve official CC inbound structure unless
+    // `routing.compatibility.official_cc_passthrough == false` or pool explicitly overrides/zeros/customizes.
+    // Non-official clients NEVER get `official_passthrough = true` (even on `Passthrough` pools) so
+    // inbound official prompt boilerplate is always stripped.
+    let effective_official_passthrough = if is_official_aux {
+        true
+    } else if is_official_cc {
+        !official_cc_passthrough_disabled && !is_override_or_zero_or_custom
+    } else {
+        false
+    };
+
+    let resolved_persona_preset: Option<CompactString> =
+        if target_channel == TargetChannel::GeminiCrag {
+            match pool_mode {
+                SystemPromptMode::ZeroInject | SystemPromptMode::Override => {
+                    Some(CompactString::const_new("zero"))
+                }
+                _ if prompt_policy.source != PromptPolicySource::ProviderExempt => {
+                    prompt_policy.preset.clone().or_else(|| {
+                        gemini_persona_preset
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(CompactString::from)
+                    })
+                }
+                _ => gemini_persona_preset
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(CompactString::from)
+                    .or_else(|| prompt_policy.preset.clone()),
+            }
+        } else if is_official_aux {
+            Some(CompactString::const_new("passthrough"))
+        } else {
+            match pool_mode {
+                SystemPromptMode::Override | SystemPromptMode::ZeroInject => {
+                    Some(CompactString::const_new("zero"))
+                }
+                SystemPromptMode::Passthrough if effective_official_passthrough => {
+                    Some(CompactString::const_new("passthrough"))
+                }
+                SystemPromptMode::Custom => prompt_policy
+                    .preset
+                    .clone()
+                    .or_else(|| Some(CompactString::const_new("custom"))),
+                _ => prompt_policy.preset.clone(),
+            }
+        };
+
+    let preset_allows_fixed_official = !matches!(
+        resolved_persona_preset
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("zero" | "0" | "replace" | "zero-inject" | "custom" | "passthrough")
+    );
+
+    let is_cc_native = matches!(
+        target_channel,
+        TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+    );
+    let effective_fixed_official = is_cc_native
+        && !is_official_aux
+        && !effective_official_passthrough
+        && preset_allows_fixed_official
+        && !is_override_or_zero_or_custom;
+
+    (
+        resolved_persona_preset,
+        effective_official_passthrough,
+        effective_fixed_official,
+    )
+}
+
+/// Propagate `acp_policy` and `acp_admission_v1` / `target_protocol_capabilities` from
+/// `routing.json` into `AttemptDraft.passthrough().extra_fields` for `GeminiCrag` / WAF.
+fn populate_acp_extra_fields(
+    routing_raw: &Value,
+    target_channel: TargetChannel,
+    extra: &mut BTreeMap<String, Value>,
+) {
+    let gemini_obj = routing_raw.get("gemini");
+    if let Some(acp_cfg) = routing_raw
+        .get("acp_policy")
+        .or_else(|| gemini_obj.and_then(|g| g.get("acp_policy").or_else(|| g.get("acp_spec"))))
+        .filter(|v| v.is_object())
+    {
+        extra.insert("acp_policy".to_owned(), acp_cfg.clone());
+    }
+
+    if target_channel != TargetChannel::GeminiCrag {
+        return;
+    }
+
+    let caps_obj = routing_raw
+        .get("target_protocol_capabilities")
+        .or_else(|| {
+            gemini_obj.and_then(|g| {
+                g.get("target_protocol_capabilities")
+                    .or_else(|| g.get("protocol_capabilities"))
+            })
+        })
+        .or_else(|| routing_raw.get("protocol_capabilities"))
+        .and_then(Value::as_object)
+        .cloned();
+
+    let cap_list_has_acp = routing_raw
+        .get("capabilities")
+        .or_else(|| gemini_obj.and_then(|g| g.get("capabilities")))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|s| s.trim() == "acp_admission_v1")
+        });
+
+    let acp_admission = caps_obj
+        .as_ref()
+        .and_then(|c| c.get("acp_admission_v1"))
+        .and_then(Value::as_bool)
+        .or_else(|| routing_raw.get("acp_admission_v1").and_then(Value::as_bool))
+        .or_else(|| {
+            routing_raw
+                .get("acp_policy")
+                .and_then(|p| p.get("acp_admission_v1"))
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| {
+            gemini_obj.and_then(|g| {
+                g.get("acp_admission_v1")
+                    .or_else(|| g.get("acp_policy").and_then(|p| p.get("acp_admission_v1")))
+                    .or_else(|| g.get("acp_spec").and_then(|p| p.get("acp_admission_v1")))
+                    .or_else(|| {
+                        g.get("acp_overrides")
+                            .and_then(|p| p.get("acp_admission_v1"))
+                    })
+                    .and_then(Value::as_bool)
+            })
+        })
+        .or_else(|| {
+            routing_raw
+                .get("compatibility")
+                .and_then(|c| {
+                    c.get("craggemini_acp_admission_v1")
+                        .or_else(|| c.get("acp_admission_v1"))
+                })
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| cap_list_has_acp.then_some(true));
+
+    if let Some(supported) = acp_admission {
+        extra.insert("acp_admission_v1".to_owned(), Value::Bool(supported));
+        let mut merged_caps = caps_obj.unwrap_or_default();
+        merged_caps.insert("acp_admission_v1".to_owned(), Value::Bool(supported));
+        extra.insert(
+            "target_protocol_capabilities".to_owned(),
+            Value::Object(merged_caps),
+        );
+    } else if let Some(caps) = caps_obj {
+        extra.insert(
+            "target_protocol_capabilities".to_owned(),
+            Value::Object(caps),
+        );
     }
 }
 
@@ -2735,56 +2953,15 @@ impl FailoverRunner {
                     ..
                 }
             );
-            let pool_mode = acquired.prompt_policy.mode;
-            let resolved_persona_preset: Option<CompactString> = if target_channel
-                == TargetChannel::GeminiCrag
-            {
-                gemini_waf_cfg
-                    .persona_preset
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(CompactString::from)
-                    .or_else(|| acquired.prompt_policy.preset.clone())
-            } else {
-                match pool_mode {
-                    SystemPromptMode::ZeroInject => Some(CompactString::const_new("zero")),
-                    SystemPromptMode::Passthrough => Some(CompactString::const_new("passthrough")),
-                    _ => acquired.prompt_policy.preset.clone(),
-                }
-            };
-
-            // OfficialAuxiliary 0-tool calls are ALWAYS passthrough-exempt (#3057);
-            // Verified OfficialDirect/OfficialProxied preserve official CC inbound structure unless
-            // `routing.compatibility.official_cc_passthrough == false` or pool explicitly overrides/zeros.
-            let (effective_official_passthrough, effective_fixed_official) = if is_official_aux {
-                (true, false)
-            } else if is_official_cc {
-                if official_cc_passthrough_disabled
-                    || matches!(
-                        pool_mode,
-                        SystemPromptMode::Override | SystemPromptMode::ZeroInject
-                    )
-                {
-                    (
-                        false,
-                        official_cc_passthrough_disabled
-                            && !matches!(
-                                pool_mode,
-                                SystemPromptMode::Passthrough
-                                    | SystemPromptMode::Append
-                                    | SystemPromptMode::Override
-                                    | SystemPromptMode::ZeroInject
-                            ),
-                    )
-                } else {
-                    (true, false)
-                }
-            } else {
-                (
-                    pool_mode == SystemPromptMode::Passthrough,
-                    pool_mode == SystemPromptMode::Official,
-                )
-            };
+            let (resolved_persona_preset, effective_official_passthrough, effective_fixed_official) =
+                resolve_slot_prompt_flags(
+                    target_channel,
+                    is_official_cc,
+                    is_official_aux,
+                    official_cc_passthrough_disabled,
+                    gemini_waf_cfg.persona_preset.as_deref(),
+                    &acquired.prompt_policy,
+                );
 
             let virtual_cwd = vm_rec.as_ref().and_then(|v| v.virtual_cwd.clone());
             let mut slot_ctx = SlotContext {
@@ -2877,19 +3054,7 @@ impl FailoverRunner {
                     if let Some(ref oscope) = gemini_owner_scope_str {
                         extra.insert("owner_scope".to_owned(), Value::String(oscope.clone()));
                     }
-                    if let Some(acp_cfg) = routing_snap
-                        .raw
-                        .get("acp_policy")
-                        .or_else(|| {
-                            routing_snap
-                                .raw
-                                .get("gemini")
-                                .and_then(|g| g.get("acp_policy").or_else(|| g.get("acp_spec")))
-                        })
-                        .filter(|v| v.is_object())
-                    {
-                        extra.insert("acp_policy".to_owned(), acp_cfg.clone());
-                    }
+                    populate_acp_extra_fields(&routing_snap.raw, target_channel, extra);
                 }
 
                 let is_api_non_anthropic = matches!(
@@ -2904,6 +3069,7 @@ impl FailoverRunner {
                     target_channel,
                     TargetChannel::CcNativeCrag
                         | TargetChannel::CcNativeShm
+                        | TargetChannel::GeminiCrag
                         | TargetChannel::ApiDirect(WireProtocol::Anthropic)
                 ) {
                     apply_pool_prompt_policy_to_draft(
@@ -3522,8 +3688,11 @@ impl FailoverRunner {
                     // Fast Path: 9-gate `evaluate_raw_sse_fast_path_parity` zero-JSON-parse SSE bridge
                     // (`SseStreamProcessor` + `SseTransformPlan::RawFastPath` + `native_handoff_v1`)
                     // for eligible same-protocol Anthropic streaming requests.
-                    let effective_strict_passthrough =
-                        slot_ctx.official_passthrough && !slot_ctx.fixed_official;
+                    let is_api_direct_passthrough = target_channel
+                        == TargetChannel::ApiDirect(WireProtocol::Anthropic)
+                        && acquired.prompt_policy.mode == SystemPromptMode::Passthrough;
+                    let effective_strict_passthrough = !slot_ctx.fixed_official
+                        && (slot_ctx.official_passthrough || is_api_direct_passthrough);
                     let raw_sse_eligible = inbound_proto == WireProtocol::Anthropic
                         && upstream_is_sse
                         && matches!(
@@ -5364,6 +5533,7 @@ async fn record_usage_and_billing_standalone(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gateway_ir::RoutingFacts;
 
     struct TailOutput {
         restorer: SseRedactionRestorer,
@@ -5567,5 +5737,449 @@ mod tests {
 
             assert!(rx.recv().await.is_none());
         }
+    }
+
+    #[test]
+    fn resolve_slot_prompt_flags_covers_anthropic_and_gemini_matrix() {
+        let pol = |mode: SystemPromptMode,
+                   preset: Option<&str>,
+                   source: PromptPolicySource|
+         -> ResolvedPromptPolicy {
+            ResolvedPromptPolicy {
+                mode,
+                preset: preset.map(CompactString::from),
+                text: None,
+                client_system_policy: None,
+                source,
+            }
+        };
+
+        // 1) OfficialAuxiliary ALWAYS stays passthrough-exempt regardless of pool ZeroInject/Override.
+        assert_eq!(
+            resolve_slot_prompt_flags(
+                TargetChannel::CcNativeCrag,
+                true,
+                true,
+                true,
+                None,
+                &pol(SystemPromptMode::ZeroInject, None, PromptPolicySource::Pool),
+            ),
+            (Some(CompactString::const_new("passthrough")), true, false)
+        );
+
+        // 2) Verified Official CC preserves passthrough on Official/Append, but Override/ZeroInject/Custom
+        //    force `official_passthrough = false` and Override maps to `persona_preset = "zero"`.
+        assert_eq!(
+            resolve_slot_prompt_flags(
+                TargetChannel::CcNativeCrag,
+                true,
+                false,
+                false,
+                None,
+                &pol(
+                    SystemPromptMode::Official,
+                    Some("official_full"),
+                    PromptPolicySource::Pool,
+                ),
+            ),
+            (Some(CompactString::const_new("official_full")), true, false)
+        );
+        assert_eq!(
+            resolve_slot_prompt_flags(
+                TargetChannel::CcNativeCrag,
+                true,
+                false,
+                false,
+                None,
+                &pol(SystemPromptMode::Override, None, PromptPolicySource::Pool),
+            ),
+            (Some(CompactString::const_new("zero")), false, false)
+        );
+        assert_eq!(
+            resolve_slot_prompt_flags(
+                TargetChannel::CcNativeCrag,
+                true,
+                false,
+                false,
+                None,
+                &pol(SystemPromptMode::ZeroInject, None, PromptPolicySource::Pool),
+            ),
+            (Some(CompactString::const_new("zero")), false, false)
+        );
+        assert_eq!(
+            resolve_slot_prompt_flags(
+                TargetChannel::CcNativeCrag,
+                true,
+                false,
+                false,
+                None,
+                &pol(SystemPromptMode::Custom, None, PromptPolicySource::Global),
+            ),
+            (Some(CompactString::const_new("custom")), false, false)
+        );
+
+        // 3) `official_cc_passthrough_disabled`: `fixed_official` ONLY when non-zero/non-custom
+        //    and NOT Passthrough-preset, even if pool mode is `Passthrough` (RC-1).
+        assert_eq!(
+            resolve_slot_prompt_flags(
+                TargetChannel::CcNativeCrag,
+                true,
+                false,
+                true,
+                None,
+                &pol(
+                    SystemPromptMode::Official,
+                    Some("official_full"),
+                    PromptPolicySource::Pool,
+                ),
+            ),
+            (Some(CompactString::const_new("official_full")), false, true)
+        );
+        assert_eq!(
+            resolve_slot_prompt_flags(
+                TargetChannel::CcNativeCrag,
+                true,
+                false,
+                true,
+                None,
+                &pol(
+                    SystemPromptMode::Passthrough,
+                    None,
+                    PromptPolicySource::Pool
+                ),
+            ),
+            (None, false, true)
+        );
+        assert_eq!(
+            resolve_slot_prompt_flags(
+                TargetChannel::CcNativeCrag,
+                true,
+                false,
+                true,
+                None,
+                &pol(
+                    SystemPromptMode::Official,
+                    Some("zero"),
+                    PromptPolicySource::Pool,
+                ),
+            ),
+            (Some(CompactString::const_new("zero")), false, false)
+        );
+        assert_eq!(
+            resolve_slot_prompt_flags(
+                TargetChannel::CcNativeCrag,
+                false,
+                false,
+                false,
+                None,
+                &pol(
+                    SystemPromptMode::Official,
+                    Some("custom"),
+                    PromptPolicySource::Global,
+                ),
+            ),
+            (Some(CompactString::const_new("custom")), false, false)
+        );
+        // Non-official client on `Passthrough` pool MUST keep `official_passthrough = false` and
+        // `persona_preset = None` (default `official_full`, `fixed_official = true`) so inbound
+        // official prompt boilerplate is always stripped (RC-2).
+        assert_eq!(
+            resolve_slot_prompt_flags(
+                TargetChannel::CcNativeCrag,
+                false,
+                false,
+                false,
+                None,
+                &pol(
+                    SystemPromptMode::Passthrough,
+                    None,
+                    PromptPolicySource::Pool
+                ),
+            ),
+            (None, false, true)
+        );
+        // API-Direct Anthropic endpoints NEVER enable CRAG `fixed_official` stripping.
+        assert_eq!(
+            resolve_slot_prompt_flags(
+                TargetChannel::ApiDirect(WireProtocol::Anthropic),
+                false,
+                false,
+                false,
+                None,
+                &pol(
+                    SystemPromptMode::Passthrough,
+                    None,
+                    PromptPolicySource::Pool
+                ),
+            ),
+            (None, false, false)
+        );
+
+        // 4) GeminiCrag: ZeroInject & Override resolve `persona_preset = "zero"` over global preset;
+        //    ProviderExempt falls back to `gemini_persona_preset`.
+        assert_eq!(
+            resolve_slot_prompt_flags(
+                TargetChannel::GeminiCrag,
+                false,
+                false,
+                false,
+                Some("official_full"),
+                &pol(SystemPromptMode::ZeroInject, None, PromptPolicySource::Pool),
+            )
+            .0
+            .as_deref(),
+            Some("zero")
+        );
+        assert_eq!(
+            resolve_slot_prompt_flags(
+                TargetChannel::GeminiCrag,
+                false,
+                false,
+                false,
+                Some("official_full"),
+                &pol(SystemPromptMode::Override, None, PromptPolicySource::Pool),
+            )
+            .0
+            .as_deref(),
+            Some("zero")
+        );
+        assert_eq!(
+            resolve_slot_prompt_flags(
+                TargetChannel::GeminiCrag,
+                false,
+                false,
+                false,
+                Some("zero"),
+                &pol(
+                    SystemPromptMode::Passthrough,
+                    None,
+                    PromptPolicySource::ProviderExempt,
+                ),
+            )
+            .0
+            .as_deref(),
+            Some("zero")
+        );
+    }
+
+    #[test]
+    fn apply_pool_prompt_policy_to_draft_honors_override_merge_and_append_tail() {
+        let make_draft = || {
+            let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+                WireProtocol::Anthropic,
+                "claude-sonnet-4-6",
+                false,
+            ));
+            req.directives.push(SystemDirective {
+                origin: DirectiveOrigin::CustomSystem,
+                role_hint: DirectiveRole::System,
+                position: DirectivePos::Leading,
+                wrapper: ReminderWrapper::Plain,
+                text: "Caller Sys".to_owned(),
+                cache_control: None,
+                turn_controls: None,
+            });
+            req.directives.push(SystemDirective {
+                origin: DirectiveOrigin::MidTurnContext,
+                role_hint: DirectiveRole::System,
+                position: DirectivePos::AfterItem(1),
+                wrapper: ReminderWrapper::IdSystemReminder("0123456789abcdef".to_owned()),
+                text: "Mid Turn".to_owned(),
+                cache_control: None,
+                turn_controls: None,
+            });
+            req.items.push(FlatItem::user_text(0, "hi"));
+            req.items.push(FlatItem::assistant_text(1, "ok"));
+            req.items.push(FlatItem::user_text(2, "turn2"));
+            req.after_parse();
+            AttemptDraft::from_shared(Arc::new(req))
+        };
+
+        // Override + PrependPool preserves caller Leading CustomSystem after pool prompt.
+        let mut d1 = make_draft();
+        apply_pool_prompt_policy_to_draft(
+            &mut d1,
+            &ResolvedPromptPolicy {
+                mode: SystemPromptMode::Override,
+                preset: None,
+                text: Some("Pool Sys".to_owned()),
+                client_system_policy: Some(ClientSystemPolicy::PrependPool),
+                source: PromptPolicySource::Pool,
+            },
+            false,
+            false,
+        );
+        let texts1: Vec<&str> = d1.directives().iter().map(|d| d.text.as_str()).collect();
+        assert_eq!(texts1, vec!["Pool Sys", "Caller Sys", "Mid Turn"]);
+        assert_eq!(
+            d1.passthrough().extra_fields.get("pool_prompt_mode"),
+            Some(&json!("override"))
+        );
+
+        // Override + AppendPool puts pool prompt at end of Leading directives (before AfterItem).
+        let mut d2 = make_draft();
+        apply_pool_prompt_policy_to_draft(
+            &mut d2,
+            &ResolvedPromptPolicy {
+                mode: SystemPromptMode::Override,
+                preset: None,
+                text: Some("Pool Sys".to_owned()),
+                client_system_policy: Some(ClientSystemPolicy::AppendPool),
+                source: PromptPolicySource::Pool,
+            },
+            false,
+            false,
+        );
+        let texts2: Vec<&str> = d2.directives().iter().map(|d| d.text.as_str()).collect();
+        assert_eq!(texts2, vec!["Caller Sys", "Pool Sys", "Mid Turn"]);
+
+        // Override + ReplaceClient drops caller Leading CustomSystem and keeps AfterItem.
+        let mut d3 = make_draft();
+        apply_pool_prompt_policy_to_draft(
+            &mut d3,
+            &ResolvedPromptPolicy {
+                mode: SystemPromptMode::Override,
+                preset: None,
+                text: Some("Pool Only".to_owned()),
+                client_system_policy: Some(ClientSystemPolicy::ReplaceClient),
+                source: PromptPolicySource::Pool,
+            },
+            false,
+            false,
+        );
+        let texts3: Vec<&str> = d3.directives().iter().map(|d| d.text.as_str()).collect();
+        assert_eq!(texts3, vec!["Pool Only", "Mid Turn"]);
+
+        // Append with client_system_policy = None MUST append at tail of Leading directives.
+        let mut d4 = make_draft();
+        apply_pool_prompt_policy_to_draft(
+            &mut d4,
+            &ResolvedPromptPolicy {
+                mode: SystemPromptMode::Append,
+                preset: None,
+                text: Some("Tail Append".to_owned()),
+                client_system_policy: None,
+                source: PromptPolicySource::Pool,
+            },
+            false,
+            false,
+        );
+        let texts4: Vec<&str> = d4.directives().iter().map(|d| d.text.as_str()).collect();
+        assert_eq!(texts4, vec!["Caller Sys", "Tail Append", "Mid Turn"]);
+        assert_eq!(
+            d4.passthrough().extra_fields.get("pool_prompt_mode"),
+            Some(&json!("append"))
+        );
+        assert_eq!(
+            d4.passthrough().extra_fields.get("pool_prompt_text"),
+            Some(&json!("Tail Append"))
+        );
+
+        // OfficialAuxiliary must be completely untouched.
+        let mut d5 = make_draft();
+        apply_pool_prompt_policy_to_draft(
+            &mut d5,
+            &ResolvedPromptPolicy {
+                mode: SystemPromptMode::Override,
+                preset: None,
+                text: Some("Pool Only".to_owned()),
+                client_system_policy: Some(ClientSystemPolicy::ReplaceClient),
+                source: PromptPolicySource::Pool,
+            },
+            true,
+            false,
+        );
+        let texts5: Vec<&str> = d5.directives().iter().map(|d| d.text.as_str()).collect();
+        assert_eq!(texts5, vec!["Caller Sys", "Mid Turn"]);
+        assert!(
+            !d5.passthrough()
+                .extra_fields
+                .contains_key("pool_prompt_mode")
+        );
+    }
+
+    #[test]
+    fn populate_acp_extra_fields_and_gemini_zero_inject_builder_parity() {
+        let routing_with_acp = json!({
+            "gemini": {
+                "acp_spec": { "max_acp_prompt_text_bytes": 190000 },
+                "target_protocol_capabilities": { "acp_admission_v1": true, "provider_result_v2": true }
+            }
+        });
+
+        let mut extra_gem = BTreeMap::new();
+        populate_acp_extra_fields(&routing_with_acp, TargetChannel::GeminiCrag, &mut extra_gem);
+        assert_eq!(extra_gem.get("acp_admission_v1"), Some(&json!(true)));
+        assert_eq!(
+            extra_gem
+                .get("target_protocol_capabilities")
+                .and_then(|v| v.get("acp_admission_v1")),
+            Some(&json!(true))
+        );
+        assert!(extra_gem.contains_key("acp_policy"));
+
+        // Non-GeminiCrag does not receive `acp_admission_v1` / `target_protocol_capabilities`.
+        let mut extra_cc = BTreeMap::new();
+        populate_acp_extra_fields(
+            &routing_with_acp,
+            TargetChannel::CcNativeCrag,
+            &mut extra_cc,
+        );
+        assert!(!extra_cc.contains_key("acp_admission_v1"));
+        assert!(!extra_cc.contains_key("target_protocol_capabilities"));
+
+        // Verify GeminiCrag ZeroInject + acp_admission_v1=true omits `system_prompt_mode`,
+        // while acp_admission_v1=false emits `system_prompt_mode = "zero"`.
+        let (preset, _, _) = resolve_slot_prompt_flags(
+            TargetChannel::GeminiCrag,
+            false,
+            false,
+            false,
+            None,
+            &ResolvedPromptPolicy {
+                mode: SystemPromptMode::ZeroInject,
+                preset: None,
+                text: None,
+                client_system_policy: None,
+                source: PromptPolicySource::Pool,
+            },
+        );
+        assert_eq!(preset.as_deref(), Some("zero"));
+
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-2.5-pro",
+            true,
+        ));
+        req.items.push(FlatItem::user_text(0, "hello"));
+        req.after_parse();
+        let mut draft_with_acp = AttemptDraft::from_shared(Arc::new(req.clone()));
+        populate_acp_extra_fields(
+            &routing_with_acp,
+            TargetChannel::GeminiCrag,
+            &mut draft_with_acp.passthrough_mut().extra_fields,
+        );
+        let slot_ctx = SlotContext {
+            channel: TargetChannel::GeminiCrag,
+            slot_id: CompactString::const_new("genv-1"),
+            account_id: CompactString::const_new("acct-gem-1"),
+            persona_preset: preset.clone(),
+            ..SlotContext::default()
+        };
+        let out_acp = GeminiNativeBuilder::default()
+            .fill(&draft_with_acp, &slot_ctx)
+            .unwrap();
+        let env_acp = out_acp.transport_envelope.unwrap();
+        assert!(
+            env_acp.get("system_prompt_mode").is_none(),
+            "acp_admission_v1=true must omit deprecated system_prompt_mode"
+        );
+
+        let draft_no_acp = AttemptDraft::from_shared(Arc::new(req));
+        let out_legacy = GeminiNativeBuilder::default()
+            .fill(&draft_no_acp, &slot_ctx)
+            .unwrap();
+        let env_legacy = out_legacy.transport_envelope.unwrap();
+        assert_eq!(env_legacy["system_prompt_mode"], "zero");
     }
 }

@@ -34,9 +34,12 @@
 use crate::{PlatformPreSanitizer, SanitizeError};
 use gateway_ir::{
     AttemptDraft, ClientOrigin, DirectiveOrigin, DirectivePos, FenceProtectionMode, FlatBlock,
-    FlatItem, FlatRole, FlatTextVisitor, InlineToolOp, OfficialCcOriginTier, SealedBlob,
-    SlotContext, TextSlotKind, TextVisitorScope, ThinkingMode, ToolChoice, VendorProto,
-    transform_with_protection,
+    FlatItem, FlatRole, FlatTextVisitor, InlineToolOp, OfficialCcOriginTier, OfficialHarnessKind,
+    ReminderWrapper, SealedBlob, SlotContext, SystemDirective, TextSlotKind, TextVisitorScope,
+    ThinkingMode, ToolChoice, TurnControls, VendorProto, transform_with_protection,
+};
+use gateway_proto::wire::anthropic::{
+    strip_official_boilerplate_from_reminder_text, strip_official_boilerplate_from_text,
 };
 use gateway_proto::{
     ClaudeCodeSpec, current_spec, map_tool_use_id_for_account, resolve_slot_tool_id_seed,
@@ -1779,19 +1782,42 @@ impl AnthropicPreSanitizer {
 
         // Step 2: Session-switch purification (`c09a05fc2` / C1).
         // Even verified official CC passthrough MUST run this when `slot_switched` or `attempt > 1`!
+        let is_official_aux = matches!(
+            draft.facts().client_origin,
+            ClientOrigin::OfficialClaudeCode {
+                tier: OfficialCcOriginTier::OfficialAuxiliary,
+                ..
+            }
+        );
+        let effective_passthrough = ctx.is_exempt_official_cc_passthrough()
+            && (is_official_aux
+                || !matches!(
+                    ctx.persona_preset
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .as_deref(),
+                    Some("zero" | "0" | "replace" | "zero-inject" | "custom")
+                ));
         let run_session_purify = ctx.slot_switched
             || ctx.attempt > 1
             || ctx.slot_rewrite_required
             || ctx.tool_id_seed.is_some()
             || ctx.virtual_cwd.is_some()
-            || !ctx.is_exempt_official_cc_passthrough();
+            || !effective_passthrough;
         if run_session_purify {
             self.purify_session_for_slot(draft, ctx);
         }
 
+        // Step 2.5: Strip inbound official CC / Anthropic boilerplate across directives and
+        // user `<system-reminder>` context blocks whenever not in effective passthrough mode
+        // (`zero`, `custom`, `official`, `official_full`, `Override`, `ZeroInject`, `Append`).
+        if !effective_passthrough {
+            self.strip_inbound_official_cc_prompts(draft);
+        }
+
         // Step 3: Three-track competitor brand & open-source model scrubbing
         // (Hard exemption 2: skipped 100% for verified official CC passthrough).
-        if cfg.enabled && !ctx.is_exempt_official_cc_passthrough() {
+        if cfg.enabled && !effective_passthrough {
             self.scrub_third_party_brands(draft, cfg);
         }
 
@@ -2148,6 +2174,136 @@ impl AnthropicPreSanitizer {
                     kept_items.push(it);
                     old_to_new_last[old_idx] = Some(new_idx);
                 }
+            }
+            *draft.items_mut() = kept_items;
+            remap_draft_after_item_removal(draft, &old_to_new_last);
+        }
+    }
+
+    /// Strips inbound official Claude Code / Antigravity boilerplate from directives
+    /// (`TopSystemBoilerplate`, `AgyCliIdentity`, and any unflagged CC boilerplate in
+    /// `CustomSystem`/`MidTurnContext`) and from user `<system-reminder>` context items,
+    /// preserving `# Environment Variables/Setup`, third-party clone harnesses, pure output
+    /// controls (`TurnControls`), and non-system user/assistant prose.
+    pub fn strip_inbound_official_cc_prompts(&self, draft: &mut AttemptDraft) {
+        let dir_needs_change = draft.directives().iter().any(|dir| {
+            if matches!(
+                dir.origin,
+                DirectiveOrigin::OfficialHarness(
+                    OfficialHarnessKind::TopSystemBoilerplate | OfficialHarnessKind::AgyCliIdentity
+                )
+            ) {
+                return true;
+            }
+            if matches!(
+                dir.origin,
+                DirectiveOrigin::CustomSystem | DirectiveOrigin::MidTurnContext
+            ) {
+                return strip_official_boilerplate_from_text(&dir.text).is_some();
+            }
+            false
+        });
+
+        if dir_needs_change {
+            let old_dirs = std::mem::take(draft.directives_mut());
+            let mut kept_dirs = Vec::with_capacity(old_dirs.len());
+            for mut dir in old_dirs {
+                let should_strip = if matches!(
+                    dir.origin,
+                    DirectiveOrigin::OfficialHarness(
+                        OfficialHarnessKind::TopSystemBoilerplate
+                            | OfficialHarnessKind::AgyCliIdentity
+                    )
+                ) {
+                    true
+                } else if matches!(
+                    dir.origin,
+                    DirectiveOrigin::CustomSystem | DirectiveOrigin::MidTurnContext
+                ) {
+                    if let Some(cleaned) = strip_official_boilerplate_from_text(&dir.text) {
+                        if cleaned.trim().is_empty() {
+                            true
+                        } else {
+                            dir.text = cleaned;
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                if should_strip {
+                    if let Some(tc) = dir.turn_controls.as_ref().filter(|tc| {
+                        tc.output_config.as_ref().is_some_and(|v| !v.is_null())
+                            || tc.clear_at.as_ref().is_some_and(|v| !v.is_null())
+                    }) {
+                        kept_dirs.push(SystemDirective {
+                            origin: DirectiveOrigin::MidTurnContext,
+                            role_hint: dir.role_hint,
+                            position: dir.position,
+                            wrapper: ReminderWrapper::Plain,
+                            text: String::new(),
+                            cache_control: None,
+                            turn_controls: Some(TurnControls {
+                                output_config: tc.output_config.clone(),
+                                clear_at: tc.clear_at.clone(),
+                                cache_control: None,
+                            }),
+                        });
+                    }
+                    continue;
+                }
+                kept_dirs.push(dir);
+            }
+            *draft.directives_mut() = kept_dirs;
+        }
+
+        let item_updates: Vec<(usize, Option<String>)> = draft
+            .items()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, it)| {
+                if it.role != FlatRole::User || !it.is_system_context || it.readonly_protected {
+                    return None;
+                }
+                let FlatBlock::Text {
+                    text,
+                    signature: None,
+                } = &it.block
+                else {
+                    return None;
+                };
+                let stripped = strip_official_boilerplate_from_reminder_text(text)?;
+                if stripped.trim().is_empty() || RE_EMPTY_REMINDER_SHELL.is_match(stripped.trim()) {
+                    Some((idx, None))
+                } else {
+                    Some((idx, Some(stripped)))
+                }
+            })
+            .collect();
+
+        if !item_updates.is_empty() {
+            let mut update_map: HashMap<usize, Option<String>> = item_updates.into_iter().collect();
+            let old_items = std::mem::take(draft.items_mut());
+            let old_len = old_items.len();
+            let mut old_to_new_last = vec![None; old_len];
+            let mut kept_items = Vec::with_capacity(old_len);
+            for (old_idx, mut it) in old_items.into_iter().enumerate() {
+                if let Some(upd) = update_map.remove(&old_idx) {
+                    match upd {
+                        None => continue,
+                        Some(new_text) => {
+                            if let FlatBlock::Text { text, .. } = &mut it.block {
+                                *text = new_text;
+                            }
+                        }
+                    }
+                }
+                let new_idx = kept_items.len();
+                kept_items.push(it);
+                old_to_new_last[old_idx] = Some(new_idx);
             }
             *draft.items_mut() = kept_items;
             remap_draft_after_item_removal(draft, &old_to_new_last);
@@ -3637,5 +3793,149 @@ mod tests {
                 .contains("You are Cursor powered by OpenAI GPT-5.")
         );
         assert!(draft_off.directives()[0].text.contains("ACME_SUPER_BRAND"));
+    }
+
+    #[test]
+    fn strip_inbound_official_cc_prompts_cleans_directives_and_user_reminders_respecting_exemptions()
+     {
+        let mut facts = RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-5-5", true);
+        facts.client_origin = ClientOrigin::OfficialClaudeCode {
+            tier: OfficialCcOriginTier::OfficialDirect,
+            version: Some(CompactString::const_new("2.1.337")),
+        };
+
+        let mut req = NormalizedFlatRequest::new(facts);
+        req.directives.push(SystemDirective {
+            origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate),
+            role_hint: DirectiveRole::System,
+            position: DirectivePos::Leading,
+            wrapper: ReminderWrapper::Plain,
+            text: "You are Claude Code, Anthropic's official CLI for Claude.".to_owned(),
+            cache_control: None,
+            turn_controls: None,
+        });
+        req.directives.push(SystemDirective {
+            origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::AgyCliIdentity),
+            role_hint: DirectiveRole::System,
+            position: DirectivePos::Leading,
+            wrapper: ReminderWrapper::Plain,
+            text: "Antigravity CLI identity".to_owned(),
+            cache_control: None,
+            turn_controls: None,
+        });
+        req.directives.push(SystemDirective::custom_leading(
+            "x-anthropic-billing-header: cc_version=2.1.337; cc_entrypoint=cli;\nKeep answers brief.",
+        ));
+        req.directives.push(SystemDirective::custom_leading(
+            "# Environment Variables\nPATH=/usr/bin",
+        ));
+
+        let mut leaked_reminder = FlatItem::user_text(
+            0,
+            "<system-reminder id=\"0123456789abcdef\">You are Claude Code, Anthropic's official CLI for Claude.</system-reminder id=\"0123456789abcdef\">",
+        );
+        leaked_reminder.is_system_context = true;
+        req.items.push(leaked_reminder);
+        let mut mixed_reminder = FlatItem::user_text(
+            0,
+            "<system-reminder>You are Claude Code, Anthropic's official CLI for Claude.\nCustom reminder note.</system-reminder>",
+        );
+        mixed_reminder.is_system_context = true;
+        req.items.push(mixed_reminder);
+        req.items.push(FlatItem::user_text(
+            0,
+            "User note mentioning # Environment Variables\nKEEP_ME=1",
+        ));
+        req.directives.push(SystemDirective {
+            origin: DirectiveOrigin::MidTurnContext,
+            role_hint: DirectiveRole::System,
+            position: DirectivePos::AfterItem(0),
+            wrapper: ReminderWrapper::Plain,
+            text: String::new(),
+            cache_control: None,
+            turn_controls: Some(TurnControls {
+                output_config: Some(json!({"effort": "high"})),
+                clear_at: None,
+                cache_control: None,
+            }),
+        });
+        req.after_parse();
+        let shared = Arc::new(req);
+
+        // 1. OfficialDirect + `persona_preset = "zero"` MUST override passthrough and strip CC boilerplate & billing lines.
+        let mut draft_zero = AttemptDraft::from_shared(Arc::clone(&shared));
+        let mut ctx_zero = SlotContext::new(TargetChannel::CcNativeCrag, "slot-zero");
+        ctx_zero.official_passthrough = true;
+        ctx_zero.persona_preset = Some("zero".into());
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_zero, &ctx_zero)
+            .unwrap();
+        assert_eq!(draft_zero.directives().len(), 3);
+        assert_eq!(draft_zero.directives()[0].text, "Keep answers brief.");
+        assert_eq!(
+            draft_zero.directives()[1].text,
+            "# Environment Variables\nPATH=/usr/bin"
+        );
+        assert_eq!(draft_zero.items().len(), 2);
+        assert!(match &draft_zero.items()[0].block {
+            FlatBlock::Text { text, .. } => {
+                text.contains("Custom reminder note.") && !text.contains("You are Claude Code")
+            }
+            _ => false,
+        });
+        assert!(match &draft_zero.items()[1].block {
+            FlatBlock::Text { text, .. } =>
+                text.contains("User note mentioning # Environment Variables"),
+            _ => false,
+        });
+        // Pure TurnControls `AfterItem` directive preserved & remapped safely.
+        assert!(
+            draft_zero.directives()[2]
+                .turn_controls
+                .as_ref()
+                .is_some_and(|tc| tc.output_config == Some(json!({"effort": "high"})))
+        );
+
+        // 2. OfficialDirect + `OfficialAuxiliary` passthrough keeps official directives untouched.
+        let mut aux_facts = RoutingFacts::new(WireProtocol::Anthropic, "claude-haiku-5-5", false);
+        aux_facts.client_origin = ClientOrigin::OfficialClaudeCode {
+            tier: OfficialCcOriginTier::OfficialAuxiliary,
+            version: None,
+        };
+        let mut aux_req = NormalizedFlatRequest::new(aux_facts);
+        aux_req.directives.push(SystemDirective {
+            origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate),
+            role_hint: DirectiveRole::System,
+            position: DirectivePos::Leading,
+            wrapper: ReminderWrapper::Plain,
+            text: "Please write a 5-10 word title for the following conversation:".to_owned(),
+            cache_control: None,
+            turn_controls: None,
+        });
+        aux_req.items.push(FlatItem::user_text(0, "Hello"));
+        aux_req.after_parse();
+        let mut draft_aux = AttemptDraft::from_shared(Arc::new(aux_req));
+        let mut ctx_aux = SlotContext::new(TargetChannel::CcNativeCrag, "slot-aux");
+        ctx_aux.official_passthrough = true;
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_aux, &ctx_aux)
+            .unwrap();
+        assert_eq!(draft_aux.directives().len(), 1);
+
+        // 3. ApiDirect never strips official directives or billing headers.
+        let mut draft_api = AttemptDraft::from_shared(shared);
+        let ctx_api = SlotContext::new(
+            TargetChannel::ApiDirect(WireProtocol::Anthropic),
+            "slot-api",
+        );
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_api, &ctx_api)
+            .unwrap();
+        assert_eq!(draft_api.directives().len(), 5);
+        assert!(
+            draft_api.directives()[2]
+                .text
+                .contains("x-anthropic-billing-header")
+        );
     }
 }

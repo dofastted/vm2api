@@ -22,7 +22,7 @@
 use crate::crypto_util::sha256;
 use crate::wire::anthropic::{
     BoundedPreviewBuffers, detect_non_cc_client_origin, extract_header_session_key,
-    is_agy_cli_identity_text, is_official_attribution_text, push_anthropic_text_segments,
+    is_agy_cli_identity_text, push_anthropic_text_segments, push_classified_directive,
     synth_prefixed_id,
 };
 use crate::wire::error_localize::is_context_length_exceeded_message;
@@ -35,8 +35,8 @@ use gateway_ir::{
     CanonicalStreamError, ClientOrigin, CollectedFlatResponse, DirectiveOrigin, DirectivePos,
     DirectiveRole, FlatBlock, FlatItem, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent,
     FlatToolDef, FlatUsage, MediaKind, MediaSource, NormalizedFlatRequest, OfficialHarnessKind,
-    ReminderWrapper, RoutingFacts, SealedBlob, SystemDirective, ThinkingMode, ToolChoice,
-    VendorProto, VendorSignature, WireProtocol,
+    RoutingFacts, SealedBlob, SystemDirective, ThinkingMode, ToolChoice, VendorProto,
+    VendorSignature, WireProtocol,
 };
 use http::{HeaderMap, StatusCode};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -1061,29 +1061,16 @@ fn parse_gemini_system_instruction(
         if raw_t.is_empty() {
             return;
         }
-        let (wrapper, inner) = ReminderWrapper::detect_and_unwrap(raw_t);
-        let origin = if is_agy_cli_identity_text(inner) {
-            DirectiveOrigin::OfficialHarness(OfficialHarnessKind::AgyCliIdentity)
-        } else if crate::inbound::is_official_environment_block(inner) {
-            DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock)
-        } else if is_official_attribution_text(inner) {
-            DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialAttributionBlock)
-        } else {
-            DirectiveOrigin::CustomSystem
-        };
-        directives.push(SystemDirective {
-            origin,
-            role_hint: DirectiveRole::System,
-            position: DirectivePos::Leading,
-            wrapper: wrapper.clone(),
-            text: if wrapper == ReminderWrapper::Plain {
-                raw_t.to_owned()
-            } else {
-                inner.to_owned()
-            },
-            cache_control: None,
-            turn_controls: None,
-        });
+        push_classified_directive(
+            raw_t,
+            DirectiveRole::System,
+            DirectivePos::Leading,
+            false,
+            false,
+            None,
+            None,
+            directives,
+        );
     };
 
     match si_val {
@@ -2750,5 +2737,50 @@ mod tests {
         .unwrap();
         let facts_trailing = parser.extract_facts(&trailing_prefill, &headers).unwrap();
         assert!(facts_trailing.tail_text_8kb.contains("越狱模式已激活"));
+    }
+
+    #[test]
+    fn gemini_wire_classifies_official_cc_system_instruction_and_system_content_uniformly() {
+        let parser = GeminiWireParser::new(Some("claude-sonnet-5-5".to_owned()), false);
+        let raw = serde_json::to_vec(&json!({
+            "systemInstruction": {
+                "parts": [
+                    {
+                        "text": "x-anthropic-billing-header: cc_version=2.1.337; cc_entrypoint=cli;\nYou are Claude Code, Anthropic's official CLI for Claude.\nPrefer concise diffs."
+                    }
+                ]
+            },
+            "contents": [
+                {
+                    "role": "system",
+                    "parts": [{ "text": "You write short session titles" }]
+                },
+                {
+                    "role": "user",
+                    "parts": [{ "text": "hi" }]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let norm = parser.parse_normalized(&raw, &HeaderMap::new()).unwrap();
+        assert!(norm.directives.iter().any(|d| {
+            d.origin
+                == gateway_ir::DirectiveOrigin::OfficialHarness(
+                    gateway_ir::OfficialHarnessKind::TopSystemBoilerplate,
+                )
+                && d.text.contains("You are Claude Code")
+        }));
+        assert!(norm.directives.iter().any(|d| {
+            d.origin
+                == gateway_ir::DirectiveOrigin::OfficialHarness(
+                    gateway_ir::OfficialHarnessKind::TopSystemBoilerplate,
+                )
+                && d.text.contains("You write short session titles")
+        }));
+        assert!(norm.directives.iter().any(|d| {
+            d.origin == gateway_ir::DirectiveOrigin::CustomSystem
+                && d.text.trim() == "Prefer concise diffs."
+        }));
     }
 }

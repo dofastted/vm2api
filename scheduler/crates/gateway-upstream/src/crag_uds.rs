@@ -6,6 +6,7 @@ use bytes::Bytes;
 use compact_str::CompactString;
 use dashmap::DashMap;
 use gateway_proto::SseMode;
+use gateway_proto::wire::anthropic::strip_official_boilerplate_from_text;
 use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier};
 use gateway_store::{FleetSnapshotStore, VmRuntimeRecord};
 use http::header::{AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, TE};
@@ -359,6 +360,30 @@ impl CragPromptSpec {
         }
     }
 
+    pub fn custom(identity_text: Option<String>) -> Self {
+        Self {
+            version: CRAG_PROMPT_SPEC_VERSION,
+            mode: CragPromptSpecMode::Custom,
+            identity: CragPromptIdentitySpec {
+                text: identity_text
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| CRAG_CLI_IDENTITY.to_owned()),
+                in_system: false,
+                in_billing: false,
+                billing_key: None,
+                billing_format: None,
+            },
+            sections: CragPromptSectionsSpec::default(),
+            caller_system: CragCallerSystemSpec {
+                policy: CragCallerSystemPolicy::Preserve,
+                strip_official_identity: true,
+            },
+            custom_blocks: None,
+            passthrough: false,
+            native_tools_mode: default_native_tools_mode(),
+        }
+    }
+
     pub fn with_native_tools_mode(mut self, mode: impl Into<String>) -> Self {
         self.native_tools_mode = sanitize_native_tools_mode(&mode.into());
         self
@@ -514,14 +539,18 @@ impl CragDispatchRequest {
                         serde_json::json!({})
                     };
                 if let Some(obj) = body_val.as_object_mut() {
-                    if !spec.passthrough
-                        && spec.caller_system.policy == CragCallerSystemPolicy::Replace
-                        && matches!(
-                            spec.mode,
-                            CragPromptSpecMode::Official | CragPromptSpecMode::OfficialFull
-                        )
-                    {
-                        obj.remove("system");
+                    let is_count_tokens_req = self.request_path.contains("/count_tokens");
+                    if !spec.passthrough && !is_count_tokens_req {
+                        if spec.caller_system.policy == CragCallerSystemPolicy::Replace {
+                            obj.remove("system");
+                        } else if spec.caller_system.strip_official_identity
+                            || matches!(
+                                spec.mode,
+                                CragPromptSpecMode::Zero | CragPromptSpecMode::Custom
+                            )
+                        {
+                            strip_official_boilerplate_from_json_system(obj);
+                        }
                     }
                     if !spec.passthrough {
                         obj.insert(
@@ -563,6 +592,67 @@ impl CragDispatchRequest {
         }
         buf.push(b'}');
         Ok(Bytes::from(buf))
+    }
+}
+
+fn strip_official_boilerplate_from_json_system(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    let Some(sys_val) = obj.get_mut("system") else {
+        return;
+    };
+    match sys_val {
+        serde_json::Value::String(s) => {
+            if let Some(cleaned) = strip_official_boilerplate_from_text(s) {
+                if cleaned.is_empty() {
+                    obj.remove("system");
+                } else {
+                    *s = cleaned;
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            let mut kept = Vec::with_capacity(arr.len());
+            for mut blk in std::mem::take(arr) {
+                if let Some(s) = blk.as_str() {
+                    match strip_official_boilerplate_from_text(s) {
+                        Some(cleaned) if cleaned.is_empty() => {}
+                        Some(cleaned) => kept.push(serde_json::Value::String(cleaned)),
+                        None => kept.push(serde_json::Value::String(s.to_owned())),
+                    }
+                    continue;
+                }
+                if let Some(bobj) = blk.as_object_mut() {
+                    if bobj.get("type").and_then(serde_json::Value::as_str) == Some("text") {
+                        let txt = bobj
+                            .get("text")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        match strip_official_boilerplate_from_text(&txt) {
+                            Some(cleaned) if cleaned.is_empty() => continue,
+                            Some(cleaned) => {
+                                bobj.insert("text".to_owned(), serde_json::Value::String(cleaned));
+                            }
+                            None => {}
+                        }
+                    }
+                    if let Some(cc) = bobj
+                        .get_mut("cache_control")
+                        .and_then(serde_json::Value::as_object_mut)
+                    {
+                        cc.remove("scope");
+                    }
+                    kept.push(blk);
+                }
+            }
+            if kept.is_empty() {
+                obj.remove("system");
+            } else {
+                *arr = kept;
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1505,6 +1595,74 @@ mod tests {
             zero_env["body"]["crag_prompt_spec"]["caller_system"]["policy"],
             "preserve"
         );
+    }
+
+    #[test]
+    fn crag_uds_zero_custom_strip_official_boilerplate_and_count_tokens_preserves_system() {
+        let mixed_req = sample_req(
+            br#"{
+                "model": "claude-sonnet-5-5",
+                "system": [
+                    { "type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.337; cc_entrypoint=cli;" },
+                    { "type": "text", "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK." },
+                    { "type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude.\nCaller combined rule." },
+                    { "type": "text", "text": "Caller custom business rule." }
+                ],
+                "messages": [{ "role": "user", "content": "hi" }]
+            }"#,
+        );
+
+        // 1. Zero mode strips all official blocks & leading official lines from `body.system` while keeping caller rules.
+        let zero_spec = CragPromptSpec::zero(None);
+        let zero_bytes = mixed_req
+            .build_envelope_bytes_with_prompt_spec(Some(&zero_spec), true)
+            .unwrap();
+        let zero_env: serde_json::Value = serde_json::from_slice(&zero_bytes).unwrap();
+        let zero_sys = zero_env["body"]["system"].as_array().unwrap();
+        assert_eq!(zero_sys.len(), 2);
+        assert_eq!(zero_sys[0]["text"], "Caller combined rule.");
+        assert_eq!(zero_sys[1]["text"], "Caller custom business rule.");
+
+        // 2. Custom mode with `Preserve` behaves identically.
+        let custom_preserve = CragPromptSpec::custom(None);
+        let cp_bytes = mixed_req
+            .build_envelope_bytes_with_prompt_spec(Some(&custom_preserve), true)
+            .unwrap();
+        let cp_env: serde_json::Value = serde_json::from_slice(&cp_bytes).unwrap();
+        let cp_sys = cp_env["body"]["system"].as_array().unwrap();
+        assert_eq!(cp_sys.len(), 2);
+        assert_eq!(cp_sys[0]["text"], "Caller combined rule.");
+        assert_eq!(cp_sys[1]["text"], "Caller custom business rule.");
+
+        // 3. Zero & Custom modes with `Replace` remove `body.system`.
+        let mut zero_replace = CragPromptSpec::zero(None);
+        zero_replace.caller_system.policy = CragCallerSystemPolicy::Replace;
+        let zr_bytes = mixed_req
+            .build_envelope_bytes_with_prompt_spec(Some(&zero_replace), true)
+            .unwrap();
+        let zr_env: serde_json::Value = serde_json::from_slice(&zr_bytes).unwrap();
+        assert!(zr_env["body"].get("system").is_none());
+
+        let mut custom_replace = CragPromptSpec::custom(None);
+        custom_replace.caller_system.policy = CragCallerSystemPolicy::Replace;
+        let cr_bytes = mixed_req
+            .build_envelope_bytes_with_prompt_spec(Some(&custom_replace), true)
+            .unwrap();
+        let cr_env: serde_json::Value = serde_json::from_slice(&cr_bytes).unwrap();
+        assert!(cr_env["body"].get("system").is_none());
+
+        // 4. `/count_tokens` preserves `body.system` even under `OfficialFull` (`Replace`).
+        let mut ct_req = mixed_req;
+        ct_req.request_path = "/v1/messages/count_tokens".to_owned();
+        let off_spec = CragPromptSpec::fixed_official(
+            CragPromptSpecMode::OfficialFull,
+            CragPromptSectionsSpec::default(),
+        );
+        let ct_bytes = ct_req
+            .build_envelope_bytes_with_prompt_spec(Some(&off_spec), true)
+            .unwrap();
+        let ct_env: serde_json::Value = serde_json::from_slice(&ct_bytes).unwrap();
+        assert_eq!(ct_env["body"]["system"].as_array().unwrap().len(), 4);
     }
 
     #[tokio::test]
