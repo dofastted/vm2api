@@ -2736,22 +2736,24 @@ impl FailoverRunner {
                 }
             );
             let pool_mode = acquired.prompt_policy.mode;
-            let resolved_persona_preset: Option<CompactString> = if target_channel
-                == TargetChannel::GeminiCrag
-            {
-                gemini_waf_cfg
-                    .persona_preset
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(CompactString::from)
-                    .or_else(|| acquired.prompt_policy.preset.clone())
-            } else {
-                match pool_mode {
-                    SystemPromptMode::ZeroInject => Some(CompactString::const_new("zero")),
-                    SystemPromptMode::Passthrough => Some(CompactString::const_new("passthrough")),
-                    _ => acquired.prompt_policy.preset.clone(),
-                }
-            };
+            let resolved_persona_preset: Option<CompactString> =
+                if target_channel == TargetChannel::GeminiCrag {
+                    gemini_waf_cfg
+                        .persona_preset
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(CompactString::from)
+                        .or_else(|| acquired.prompt_policy.preset.clone())
+                } else {
+                    match pool_mode {
+                        SystemPromptMode::ZeroInject => Some(CompactString::const_new("zero")),
+                        // Pool `Passthrough` is represented via `official_passthrough = true` +
+                        // `fixed_official = false` (and `crag_prompt_spec.passthrough = true`), NOT
+                        // by writing an invalid `"passthrough"` string into `CragPromptSpecMode`.
+                        SystemPromptMode::Passthrough => acquired.prompt_policy.preset.clone(),
+                        _ => acquired.prompt_policy.preset.clone(),
+                    }
+                };
 
             // OfficialAuxiliary 0-tool calls are ALWAYS passthrough-exempt (#3057);
             // Verified OfficialDirect/OfficialProxied preserve official CC inbound structure unless

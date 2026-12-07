@@ -29,6 +29,9 @@ use gateway_ir::{
     FlatMedia, FlatRole, FlatTextVisitor, MediaKind, MediaSource, OfficialHarnessKind, SlotContext,
     SystemDirective, TextVisitorScope, transform_with_protection,
 };
+use gateway_proto::inbound::text_matches_clone_signature;
+use gateway_proto::is_official_cc_boilerplate_system_block;
+use gateway_proto::wire::anthropic::is_agy_cli_system_text;
 use regex::{Captures, Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -838,7 +841,6 @@ impl GeminiWafPreSanitizer {
         let first_asst = draft.first_assistant_index().unwrap_or(draft.items().len());
         let item_has_agy = draft.items()[..first_asst].iter().any(|it| {
             it.role == FlatRole::User
-                && it.is_system_context
                 && matches!(&it.block, FlatBlock::Text { text, .. } if is_agy_cli_system_text(text))
         });
 
@@ -861,7 +863,6 @@ impl GeminiWafPreSanitizer {
             retain_items_with_remap(draft, |idx, it| {
                 if idx < first_asst
                     && it.role == FlatRole::User
-                    && it.is_system_context
                     && matches!(&it.block, FlatBlock::Text { text, .. } if is_agy_cli_system_text(text))
                 {
                     return false;
@@ -871,6 +872,67 @@ impl GeminiWafPreSanitizer {
         }
 
         true
+    }
+
+    /// Step A.2: Under `GeminiCrag` (ACP always runs `agy`'s built-in official prompt), strip
+    /// inbound Claude Code and Gemini CLI official fixed template boilerplate so dual agent
+    /// templates do not stack in `_meta.antigravity.systemPrompt`, while preserving user rules
+    /// (`CLAUDE.md` / `GEMINI.md` / custom instructions).
+    fn apply_foreign_cli_boilerplate_strip(
+        &self,
+        draft: &mut AttemptDraft,
+        ctx: &SlotContext,
+        cfg: &GeminiWafConfig,
+    ) {
+        if !cfg.waf_enabled {
+            return;
+        }
+        let effective_preset = ctx
+            .persona_preset
+            .as_deref()
+            .or(cfg.persona_preset.as_deref());
+        if matches!(
+            effective_preset,
+            Some("zero" | "0" | "replace" | "zero-inject")
+        ) {
+            return;
+        }
+
+        let mut changed = false;
+        let mut updated: Vec<SystemDirective> = Vec::with_capacity(draft.directives().len());
+        for dir in draft.directives() {
+            if dir.position != DirectivePos::Leading {
+                updated.push(dir.clone());
+                continue;
+            }
+            if matches!(
+                dir.origin,
+                DirectiveOrigin::OfficialHarness(
+                    OfficialHarnessKind::TopSystemBoilerplate
+                        | OfficialHarnessKind::OfficialEnvBlock
+                        | OfficialHarnessKind::OfficialAttributionBlock
+                )
+            ) || is_official_cc_boilerplate_system_block(&dir.text)
+            {
+                changed = true;
+                continue;
+            }
+            match strip_gemini_cli_boilerplate_text(&dir.text) {
+                ForeignBoilerplateOutcome::Keep => updated.push(dir.clone()),
+                ForeignBoilerplateOutcome::Drop => {
+                    changed = true;
+                }
+                ForeignBoilerplateOutcome::Replace(preserved) => {
+                    changed = true;
+                    let mut next = dir.clone();
+                    next.text = preserved;
+                    updated.push(next);
+                }
+            }
+        }
+        if changed {
+            *draft.directives_mut() = updated;
+        }
     }
 
     /// Step B.1 (C5): Apply `system`-scoped and `all`-scoped `replacement-rules` + inbound system
@@ -1608,6 +1670,11 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
         // Step A (C5): `agy_cli` detection & strip
         let skip_contents_system_waf = self.apply_agy_cli_strip(draft);
 
+        // Step A.2: Foreign CLI (Claude Code / Gemini CLI) fixed boilerplate dedup under `GeminiCrag`
+        if !skip_contents_system_waf {
+            self.apply_foreign_cli_boilerplate_strip(draft, ctx, &cfg);
+        }
+
         // Step B (C5): Inbound system placement (`<attached_system_prompt>`) + `replacement-rules`
         //              + `global_prompt` — MUST execute before WAF v2!
         if !skip_contents_system_waf {
@@ -1648,22 +1715,98 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
 }
 
 // ============================================================================
-// Step A Helpers: `agy_cli` Detection & Item Remapping
+// Step A Helpers: Foreign CLI Boilerplate Dedup & Item Remapping
 // ============================================================================
 
-static RE_AGY_CLI_IDENTITY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?is)<identity>\s*You\s+are\s+Antigravity\b",
-        r"|You\s+are\s+Antigravity\b[\s\S]{0,160}?\bGoogle\s+Deepmind\b",
-        r"|<user_information>[\s\S]{0,600}?\.gemini[/\\]antigravity-cli\b",
-        r"|\bantigravity-cli[/\\]builtin[/\\]skills\b"
-    ))
-    .unwrap()
-});
+#[derive(Debug, Eq, PartialEq)]
+enum ForeignBoilerplateOutcome {
+    Keep,
+    Drop,
+    Replace(String),
+}
 
-fn is_agy_cli_system_text(text: &str) -> bool {
-    let lower_fast = text.contains("Antigravity") || text.contains("antigravity");
-    lower_fast && RE_AGY_CLI_IDENTITY.is_match(text)
+fn is_gemini_cli_official_boilerplate(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || text_matches_clone_signature(t).is_some() {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    let has_cli_agent_head = lower
+        .starts_with("you are an interactive cli agent specializing in software engineering tasks")
+        && (lower.contains("your primary goal is to help users safely and efficiently")
+            || lower.contains("# core mandates")
+            || lower.contains("# primary workflows")
+            || lower.contains("# operational guidelines")
+            || lower.contains("rigorously adhere to existing project conventions"));
+    let has_gemini_cli_head = lower.starts_with("you are gemini cli")
+        && (lower.contains("# core mandates")
+            || lower.contains("# primary workflows")
+            || lower.contains("software engineering tasks"));
+    let has_standalone_mandates = lower.starts_with("# core mandates")
+        && lower.contains("rigorously adhere to existing project conventions")
+        && lower.contains("libraries/frameworks");
+    has_cli_agent_head || has_gemini_cli_head || has_standalone_mandates
+}
+
+fn find_gemini_cli_user_memory_offset(text: &str) -> Option<usize> {
+    const EXPLICIT_MARKERS: &[&str] = &[
+        "\n--- Context from:",
+        "\n# GEMINI.md",
+        "\n## GEMINI.md",
+        "\n# Project Memory",
+        "\n## Project Memory",
+        "\n<user_rules>",
+        "\n<user_memory>",
+    ];
+    let lower = text.to_ascii_lowercase();
+    let mut best: Option<usize> = None;
+    for marker in EXPLICIT_MARKERS {
+        if let Some(pos) = lower.find(&marker.to_ascii_lowercase()) {
+            let start = pos + 1;
+            best = Some(best.map_or(start, |cur| cur.min(start)));
+        }
+    }
+    if best.is_some() {
+        return best;
+    }
+    // Fallback: horizontal rule `\n---\n` separating Gemini CLI fixed boilerplate from appended
+    // custom workspace memory/rules (exclude built-in Gemini CLI headings).
+    const BUILTIN_HEADINGS: &[&str] = &[
+        "# core mandates",
+        "# primary workflows",
+        "# operational guidelines",
+        "# examples",
+        "# final reminder",
+        "# tone and style",
+        "# security and safety rules",
+        "# tool usage",
+        "# sandbox",
+        "# git repository",
+    ];
+    let mut search_from = 0usize;
+    while let Some(rel) = text[search_from..].find("\n---\n") {
+        let after = search_from + rel + 5;
+        let tail = text[after..].trim_start();
+        let tail_lower = tail.to_ascii_lowercase();
+        if !tail.is_empty() && !BUILTIN_HEADINGS.iter().any(|h| tail_lower.starts_with(h)) {
+            return Some(after);
+        }
+        search_from = after;
+    }
+    None
+}
+
+fn strip_gemini_cli_boilerplate_text(text: &str) -> ForeignBoilerplateOutcome {
+    if !is_gemini_cli_official_boilerplate(text) {
+        return ForeignBoilerplateOutcome::Keep;
+    }
+    if let Some(offset) = find_gemini_cli_user_memory_offset(text) {
+        let preserved = text[offset..].trim();
+        if !preserved.is_empty() {
+            return ForeignBoilerplateOutcome::Replace(preserved.to_owned());
+        }
+    }
+    ForeignBoilerplateOutcome::Drop
 }
 
 fn retain_items_with_remap<F>(draft: &mut AttemptDraft, mut keep: F)
@@ -5444,6 +5587,131 @@ mod tests {
         assert_eq!(
             cleaned_diff,
             "- const billing = 'x-anthropic-billing-header: cc_version=2.1.317'\n+ ok\n"
+        );
+    }
+
+    #[test]
+    fn gemini_crag_strips_foreign_cc_and_gemini_cli_boilerplate_and_agy_cli_narrow_seams() {
+        let sanitizer = GeminiWafPreSanitizer::default();
+        let crag_ctx = make_gemini_ctx();
+
+        // 1. S4e: Claude Code 2.1.337 fixed boilerplate stripped under `GeminiCrag`, preserving user rules.
+        let mut req_cc = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gemini-4-neon",
+            true,
+        ));
+        req_cc.directives.push(SystemDirective {
+            origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate),
+            role_hint: gateway_ir::DirectiveRole::System,
+            position: DirectivePos::Leading,
+            wrapper: gateway_ir::ReminderWrapper::Plain,
+            text: "You are Claude Code, Anthropic's official CLI for Claude.".to_owned(),
+            cache_control: None,
+            turn_controls: None,
+        });
+        req_cc.directives.push(SystemDirective::custom_leading(
+            "You are an agent working with the user toward their goals.\n\n# Harness\n - Tools run behind a user-selected permission mode.",
+        ));
+        req_cc.directives.push(SystemDirective::custom_leading(
+            "Workspace rule: always keep commits atomic.",
+        ));
+        req_cc.items.push(FlatItem::user_text(0, "Summarize repo."));
+        req_cc.after_parse();
+        let mut draft_cc = AttemptDraft::from_shared(Arc::new(req_cc));
+        sanitizer.sanitize(&mut draft_cc, &crag_ctx).unwrap();
+        assert_eq!(draft_cc.directives().len(), 1);
+        assert_eq!(
+            draft_cc.directives()[0].text,
+            "Workspace rule: always keep commits atomic."
+        );
+
+        // 2. S4f: Gemini CLI official fixed template stripped under `GeminiCrag`; trailing `GEMINI.md` preserved.
+        let mut req_gcli = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-4-neon",
+            true,
+        ));
+        req_gcli.directives.push(SystemDirective::custom_leading(
+            "You are an interactive CLI agent specializing in software engineering tasks. Your primary goal is to help users safely and efficiently, adhering strictly to the following instructions and utilizing your available tools.\n\n# Core Mandates\n- Conventions: Rigorously adhere to existing project conventions.",
+        ));
+        req_gcli
+            .items
+            .push(FlatItem::user_text(0, "Summarize repo."));
+        req_gcli.after_parse();
+        let mut draft_gcli = AttemptDraft::from_shared(Arc::new(req_gcli));
+        sanitizer.sanitize(&mut draft_gcli, &crag_ctx).unwrap();
+        assert!(draft_gcli.directives().is_empty());
+
+        let mut req_gcli_mem = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-4-neon",
+            true,
+        ));
+        req_gcli_mem.directives.push(SystemDirective::custom_leading(
+            "You are an interactive CLI agent specializing in software engineering tasks. Your primary goal is to help users safely and efficiently.\n\n# Core Mandates\n- Conventions: follow project style.\n\n--- Context from: GEMINI.md ---\nAlways run pytest before finishing.",
+        ));
+        req_gcli_mem
+            .items
+            .push(FlatItem::user_text(0, "Fix tests."));
+        req_gcli_mem.after_parse();
+        let mut draft_gcli_mem = AttemptDraft::from_shared(Arc::new(req_gcli_mem));
+        sanitizer.sanitize(&mut draft_gcli_mem, &crag_ctx).unwrap();
+        assert_eq!(draft_gcli_mem.directives().len(), 1);
+        assert!(
+            draft_gcli_mem.directives()[0]
+                .text
+                .contains("Always run pytest before finishing.")
+        );
+        assert!(
+            !draft_gcli_mem.directives()[0]
+                .text
+                .contains("interactive CLI agent specializing")
+        );
+
+        // 2b. GeminiApiDirect MUST remain 100% exempt for Gemini CLI & Claude Code templates!
+        let mut req_direct = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-2.5-pro",
+            true,
+        ));
+        req_direct.directives.push(SystemDirective::custom_leading(
+            "You are an interactive CLI agent specializing in software engineering tasks. Your primary goal is to help users safely and efficiently.\n\n# Core Mandates\n- Conventions: follow project style.",
+        ));
+        req_direct
+            .items
+            .push(FlatItem::user_text(0, "Summarize repo."));
+        req_direct.after_parse();
+        let mut draft_direct = AttemptDraft::from_shared(Arc::new(req_direct));
+        let direct_ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Gemini), "direct");
+        sanitizer.sanitize(&mut draft_direct, &direct_ctx).unwrap();
+        assert!(draft_direct.is_unmodified());
+
+        // 3. S4k / S4l: `agentic AI` variant without `<identity>`/`Google Deepmind` AND
+        //    non-`is_system_context` first-turn `User` `agy` block are stripped cleanly.
+        let mut req_agy = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gemini-4-neon",
+            true,
+        ));
+        req_agy.directives.push(SystemDirective::custom_leading(
+            "You are Antigravity, an agentic AI coding assistant. Follow all workspace rules.",
+        ));
+        req_agy.items.push(FlatItem::user_text(
+            0,
+            "You are Antigravity, an agentic AI coding assistant.",
+        ));
+        req_agy
+            .items
+            .push(FlatItem::user_text(0, "Summarize the active directory."));
+        req_agy.after_parse();
+        let mut draft_agy = AttemptDraft::from_shared(Arc::new(req_agy));
+        sanitizer.sanitize(&mut draft_agy, &crag_ctx).unwrap();
+        assert!(draft_agy.directives().is_empty());
+        assert_eq!(draft_agy.items().len(), 1);
+        assert_eq!(
+            draft_agy.items()[0].block,
+            FlatBlock::text("Summarize the active directory.")
         );
     }
 

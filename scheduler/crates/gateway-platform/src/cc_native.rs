@@ -258,10 +258,14 @@ impl CcNativeBuilder {
         let is_legacy_haiku =
             model_lower.contains("3-5-haiku") || model_lower.contains("haiku-3-5");
 
-        // 2. Determine official CC inbound vs third-party inbound mode.
-        let is_official_cc_inbound = (draft.facts().client_origin.is_verified_official_cc()
-            || ctx.official_passthrough)
-            && !ctx.fixed_official;
+        // 2. Determine passthrough vs fixed/replaced mode strictly from resolved `SlotContext`
+        //    (`unified.rs` already accounts for official CC verification, `OfficialAuxiliary`,
+        //    `official_cc_passthrough`, and pool policies `override`/`zero_inject`/`append`).
+        let (normalized_preset, preset_forces_passthrough) =
+            normalize_cc_persona_preset(ctx.persona_preset.as_deref());
+        let preset_is_zero = normalized_preset == "zero";
+        let is_official_cc_inbound =
+            (ctx.official_passthrough || preset_forces_passthrough) && !ctx.fixed_official;
         let is_shm_channel = ctx.channel == TargetChannel::CcNativeShm;
         let emit_fixed_opt = opts.emit_fixed_system_on_crag
             || draft
@@ -270,6 +274,7 @@ impl CcNativeBuilder {
                 .get("emit_fixed_system")
                 .and_then(Value::as_bool)
                 == Some(true);
+        let preserve_top_system_in_payload = is_official_cc_inbound && !emit_fixed_opt;
 
         // 3. Collect sticky-rejected betas (case-insensitive) for atomic header+field pairing.
         let rejected_betas: HashSet<String> = ctx
@@ -395,6 +400,7 @@ impl CcNativeBuilder {
         let (mut messages, used_synthetic_continue_for_fp3) = assemble_cc_messages(
             draft,
             is_official_cc_inbound,
+            preserve_top_system_in_payload,
             is_shm_channel,
             is_count_tokens,
             &wire_model,
@@ -439,12 +445,17 @@ impl CcNativeBuilder {
         }
 
         // 10. Build `system` (`Option<Vec<Value>>`):
-        // - Third-party inbound (or `fixed_official`): ALWAYS populates the 4 fixed `2.1.337`
-        //   official blocks `system[0..3]` (and NEVER puts third-party prompts in `system[]`!).
-        // - Official CC inbound on `CcNativeCrag`: `None` by default (`crag_prompt_spec` v1
-        //   governs `kin-kernel`), or 4 fixed blocks when `emit_fixed_opt` is true.
-        // - Official CC inbound on `CcNativeShm`: `None` unless `emit_fixed_opt` is true.
-        let should_emit_fixed_system = !is_official_cc_inbound || emit_fixed_opt;
+        // - `emit_fixed_opt` (e.g. HTTP mock bridge): emits fixed 4-block `2.1.337` `system[0..3]`.
+        // - True passthrough (`is_official_cc_inbound && !emit_fixed_opt`): preserves inbound
+        //   non-billing top-level `system[]` blocks so `crag-v2` (`passthrough: true`,
+        //   `caller_system.policy: "preserve"`) never zeroes out official CC / `OfficialAuxiliary`
+        //   / pool-passthrough system prompts.
+        // - `ZeroInject` (`preset == "zero"`): emits `None` so `crag-v2` injects zero template.
+        // - Otherwise (third-party / `fixed_official` / pool `override`/`append`): populates fixed
+        //   4-block `2.1.337` `system[0..3]` (stripped by `crag_uds.rs` before sending to `crag-v2`
+        //   when `crag_prompt_spec` replaces `system`).
+        let should_emit_fixed_system =
+            emit_fixed_opt || (!is_official_cc_inbound && !preset_is_zero);
         let mut system_blocks = if should_emit_fixed_system {
             Some(build_cc_2_1_337_fixed_system_blocks(
                 &fp3,
@@ -453,6 +464,8 @@ impl CcNativeBuilder {
                 allow_caching_scope,
                 default_ttl,
             ))
+        } else if preserve_top_system_in_payload {
+            build_preserved_passthrough_system_blocks(draft, allow_caching_scope, default_ttl)
         } else {
             None
         };
@@ -585,8 +598,8 @@ impl CcNativeBuilder {
         let transport_envelope = Some(build_cc_transport_envelope(
             ctx,
             draft,
-            is_official_cc_inbound,
-            should_emit_fixed_system,
+            normalized_preset,
+            preserve_top_system_in_payload,
             default_ttl,
             slot_cwd,
             &ordered_wire_headers,
@@ -1030,10 +1043,104 @@ fn stripped_directive_as_pure_control(dir: &SystemDirective) -> Option<SystemDir
     })
 }
 
+fn normalize_cc_persona_preset(raw: Option<&str>) -> (&'static str, bool) {
+    match raw.map(str::trim).unwrap_or("") {
+        "official" => ("official", false),
+        "official_full" => ("official_full", false),
+        "zero" => ("zero", false),
+        "custom" => ("custom", false),
+        // Defensive normalization: `"passthrough"` is not a valid `CragPromptSpecMode`;
+        // normalize to `"official_full"` with `passthrough = true` so UDS deserialization succeeds.
+        "passthrough" => ("official_full", true),
+        _ => ("official_full", false),
+    }
+}
+
+fn make_system_text_block(
+    text: String,
+    cache_control: Option<&CacheControlMark>,
+    allow_caching_scope: bool,
+    default_ttl: CacheTtl,
+) -> Value {
+    let mut obj = Map::new();
+    obj.insert("type".to_owned(), Value::String("text".to_owned()));
+    obj.insert("text".to_owned(), Value::String(text));
+    if let Some(cc) = cache_control {
+        let ttl = cc.ttl.unwrap_or(default_ttl);
+        let mut cc_obj = Map::new();
+        cc_obj.insert("type".to_owned(), Value::String("ephemeral".to_owned()));
+        cc_obj.insert("ttl".to_owned(), Value::String(ttl.as_str().to_owned()));
+        if allow_caching_scope
+            && ttl == CacheTtl::OneHour
+            && cc
+                .scope
+                .as_deref()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("global"))
+        {
+            cc_obj.insert("scope".to_owned(), Value::String("global".to_owned()));
+        }
+        obj.insert("cache_control".to_owned(), Value::Object(cc_obj));
+    }
+    Value::Object(obj)
+}
+
+fn build_preserved_passthrough_system_blocks(
+    draft: &AttemptDraft,
+    allow_caching_scope: bool,
+    default_ttl: CacheTtl,
+) -> Option<Vec<Value>> {
+    let mut blocks: Vec<Value> = Vec::new();
+    for dir in draft.directives() {
+        if dir.position != DirectivePos::Leading || dir.turn_controls.is_some() {
+            continue;
+        }
+        match dir.origin {
+            DirectiveOrigin::OfficialHarness(
+                OfficialHarnessKind::OfficialEnvBlock
+                | OfficialHarnessKind::OfficialAttributionBlock
+                | OfficialHarnessKind::AgyCliIdentity,
+            ) => continue,
+            DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate)
+            | DirectiveOrigin::CustomSystem
+            | DirectiveOrigin::MidTurnContext => {
+                let stripped = strip_billing_lines_from_text(&dir.text);
+                let trimmed = stripped.trim();
+                if trimmed.is_empty() || trimmed == "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__" {
+                    continue;
+                }
+                let effective = if stripped != dir.text {
+                    trimmed
+                } else {
+                    dir.text.as_str()
+                };
+                let text = if dir.wrapper == ReminderWrapper::Plain {
+                    effective.to_owned()
+                } else {
+                    dir.wrapper.wrap_idempotent(effective, false)
+                };
+                if !text.trim().is_empty() {
+                    blocks.push(make_system_text_block(
+                        text,
+                        dir.cache_control.as_ref(),
+                        allow_caching_scope,
+                        default_ttl,
+                    ));
+                }
+            }
+        }
+    }
+    if blocks.is_empty() {
+        None
+    } else {
+        Some(blocks)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn assemble_cc_messages(
     draft: &AttemptDraft,
     is_official_cc_inbound: bool,
+    preserve_top_system_in_payload: bool,
     is_shm_channel: bool,
     is_count_tokens: bool,
     wire_model: &str,
@@ -1091,6 +1198,11 @@ fn assemble_cc_messages(
                 continue;
             }
             DirectiveOrigin::CustomSystem | DirectiveOrigin::MidTurnContext => {
+                // In passthrough mode, non-control leading directives are already preserved in
+                // top-level `payload.system`; do not duplicate them into `messages[0]`.
+                if preserve_top_system_in_payload && dir.turn_controls.is_none() {
+                    continue;
+                }
                 let stripped = strip_billing_lines_from_text(&dir.text);
                 if stripped.trim().is_empty() {
                     if dir
@@ -1102,7 +1214,9 @@ fn assemble_cc_messages(
                     }
                     continue;
                 }
-                if is_official_cc_inbound && is_official_cc_boilerplate_system_block(&stripped) {
+                // Strip CC official boilerplate unconditionally when relocating to `<system-reminder>`
+                // (covers `fixed_official`, `SpoofedCc`, and OpenAI->Claude carrying CC 2.1.337 blocks).
+                if is_official_cc_boilerplate_system_block(&stripped) {
                     if let Some(pure_dir) = stripped_directive_as_pure_control(dir) {
                         leading_mid_directives.push(pure_dir);
                     }
@@ -2795,18 +2909,14 @@ fn build_cc_metadata(draft: &AttemptDraft, ctx: &SlotContext, session_uuid: &str
 fn build_cc_transport_envelope(
     ctx: &SlotContext,
     draft: &AttemptDraft,
-    is_official_cc_inbound: bool,
-    emitted_fixed_system: bool,
+    normalized_preset: &str,
+    passthrough: bool,
     default_ttl: CacheTtl,
     slot_cwd: &str,
     ordered_wire_headers: &[(String, String)],
 ) -> Value {
-    let preset = ctx
-        .persona_preset
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("official_full");
-    let passthrough = is_official_cc_inbound && !emitted_fixed_system;
+    let preset = normalized_preset;
+    let inject_official = !passthrough && preset != "zero";
 
     let mut env_obj = Map::new();
     env_obj.insert(
@@ -2837,7 +2947,10 @@ fn build_cc_transport_envelope(
         ),
     );
 
-    if ctx.channel == TargetChannel::CcNativeCrag {
+    if matches!(
+        ctx.channel,
+        TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+    ) {
         env_obj.insert(
             "crag_persona_preset".to_owned(),
             Value::String(preset.to_owned()),
@@ -2850,7 +2963,7 @@ fn build_cc_transport_envelope(
                 "passthrough": passthrough,
                 "identity": {
                     "text": "You are Claude Code, Anthropic's official CLI for Claude.",
-                    "in_system": !passthrough,
+                    "in_system": inject_official,
                     "in_billing": false,
                 },
                 "caller_system": {
@@ -2858,8 +2971,8 @@ fn build_cc_transport_envelope(
                     "strip_official_identity": !passthrough,
                 },
                 "sections": {
-                    "core_prompt": !passthrough,
-                    "behavior_guidance": !passthrough,
+                    "core_prompt": inject_official,
+                    "behavior_guidance": inject_official,
                     "environment": {
                         "enabled": false,
                         "instructions": false,
@@ -3794,7 +3907,8 @@ mod tests {
 
         let draft = AttemptDraft::from_shared(Arc::new(req));
 
-        // 1. `CcNativeCrag` retains `# Environment` & Attribution, omits `payload.system` (delegated to `crag_prompt_spec` v1),
+        // 1. `CcNativeCrag` retains `# Environment` & Attribution, preserves non-billing top-level
+        //    `system[]` under `passthrough: true` (`caller_system.policy: "preserve"`),
         //    positions `claude-code-20250219` at index 4 for `haiku`, and atomically strips sticky-rejected betas + fields!
         let mut crag_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-crag");
         crag_ctx.official_passthrough = true;
@@ -3804,7 +3918,13 @@ mod tests {
         ];
         let crag_out = CcNativeBuilder.fill(&draft, &crag_ctx).unwrap();
 
-        assert!(crag_out.payload.system.is_none());
+        let crag_sys = crag_out.payload.system.as_ref().unwrap();
+        assert_eq!(crag_sys.len(), 1);
+        assert_eq!(crag_sys[0]["text"], CC_2_1_337_SYSTEM_2_HARNESS);
+        assert_eq!(
+            crag_out.transport_envelope.as_ref().unwrap()["crag_prompt_spec"]["passthrough"],
+            json!(true)
+        );
         assert!(crag_out.payload.diagnostics.is_none());
         assert!(
             crag_out.payload.tools.as_ref().unwrap()[0]
@@ -4143,6 +4263,196 @@ mod tests {
             gateway_proto::wire::anthropic::lookup_anthropic_signature_owner(real_sig).as_deref(),
             Some("acct-stream-owner")
         );
+    }
+
+    #[test]
+    fn dual_prompt_dedup_covers_s1_shm_s2_passthrough_aux_s2d_s3a_s3b_and_s3cd() {
+        // 1. S1: `CcNativeShm` third-party MUST emit `crag_prompt_spec` with `policy: "replace"`
+        //    so `crag_uds.rs` strips prefilled `body.system` and avoids double fixed templates.
+        let mut req_s1 = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req_s1
+            .directives
+            .push(SystemDirective::custom_leading("You are a helpful helper."));
+        req_s1.items.push(FlatItem::user_text(0, "hello"));
+        req_s1.after_parse();
+        let shm_ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-shm");
+        let shm_out = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_s1)), &shm_ctx)
+            .unwrap();
+        let shm_spec = &shm_out.transport_envelope.as_ref().unwrap()["crag_prompt_spec"];
+        assert_eq!(shm_spec["mode"], "official_full");
+        assert_eq!(shm_spec["passthrough"], false);
+        assert_eq!(shm_spec["caller_system"]["policy"], "replace");
+
+        // 2. S2b & S2c: OfficialDirect & OfficialAuxiliary passthrough MUST preserve non-billing
+        //    top-level `system[]` blocks in `payload.system` and NOT duplicate them in `messages[0]`.
+        let mut facts_aux = RoutingFacts::new(WireProtocol::Anthropic, "claude-haiku-5-5", true);
+        facts_aux.client_origin = ClientOrigin::OfficialClaudeCode {
+            tier: OfficialCcOriginTier::OfficialAuxiliary,
+            version: Some(CompactString::const_new("2.1.337")),
+        };
+        let mut req_aux = NormalizedFlatRequest::new(facts_aux);
+        req_aux.directives.push(SystemDirective {
+            origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate),
+            role_hint: DirectiveRole::System,
+            position: DirectivePos::Leading,
+            wrapper: ReminderWrapper::Plain,
+            text:
+                "x-anthropic-billing-header: cc_version=2.1.337.abc; cc_entrypoint=cli; cch=00000;"
+                    .to_owned(),
+            cache_control: None,
+            turn_controls: None,
+        });
+        req_aux.directives.push(SystemDirective::custom_leading(
+            "You write short session titles. Reply with only the tagged fields the prompt asks for.",
+        ));
+        req_aux.items.push(FlatItem::user_text(0, "hello world"));
+        req_aux.after_parse();
+        let mut aux_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-crag");
+        aux_ctx.official_passthrough = true;
+        let aux_out = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_aux)), &aux_ctx)
+            .unwrap();
+        let aux_sys = aux_out
+            .payload
+            .system
+            .as_ref()
+            .expect("S2c system preserved");
+        assert_eq!(aux_sys.len(), 1);
+        assert!(
+            aux_sys[0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("You write short session titles")
+        );
+        assert!(
+            !serde_json::to_string(&aux_out.payload.messages)
+                .unwrap()
+                .contains("You write short session titles")
+        );
+        assert_eq!(
+            aux_out.transport_envelope.as_ref().unwrap()["crag_prompt_spec"]["passthrough"],
+            json!(true)
+        );
+
+        // 3. S3a: Pool `Passthrough` (including defensive `persona_preset: Some("passthrough")`)
+        //    normalizes `crag_prompt_spec.mode` to `"official_full"` + `passthrough: true` +
+        //    `policy: "preserve"`, preserving caller `system[]` without duplicating into `messages[0]`.
+        let mut req_s3a = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req_s3a.directives.push(SystemDirective::custom_leading(
+            "You are a concise assistant.",
+        ));
+        req_s3a.items.push(FlatItem::user_text(0, "hi"));
+        req_s3a.after_parse();
+        let mut ctx_s3a = SlotContext::new(TargetChannel::CcNativeCrag, "slot-crag");
+        ctx_s3a.official_passthrough = true;
+        ctx_s3a.persona_preset = Some(CompactString::const_new("passthrough"));
+        let out_s3a = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_s3a)), &ctx_s3a)
+            .unwrap();
+        let s3a_spec = &out_s3a.transport_envelope.as_ref().unwrap()["crag_prompt_spec"];
+        assert_eq!(s3a_spec["mode"], "official_full");
+        assert_eq!(s3a_spec["passthrough"], true);
+        assert_eq!(s3a_spec["caller_system"]["policy"], "preserve");
+        let s3a_sys = out_s3a.payload.system.as_ref().unwrap();
+        assert_eq!(s3a_sys.len(), 1);
+        assert_eq!(s3a_sys[0]["text"], "You are a concise assistant.");
+        assert!(
+            !serde_json::to_string(&out_s3a.payload.messages)
+                .unwrap()
+                .contains("You are a concise assistant.")
+        );
+
+        // 4. S3b1 / S3b2 / S3b3: OfficialDirect with `official_passthrough: false` (pool
+        //    Override / ZeroInject / Append) MUST NOT short-circuit to `passthrough: true`!
+        let mut facts_off = RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-5-5", true);
+        facts_off.client_origin = ClientOrigin::OfficialClaudeCode {
+            tier: OfficialCcOriginTier::OfficialDirect,
+            version: Some(CompactString::const_new("2.1.337")),
+        };
+        let mut req_s3b = NormalizedFlatRequest::new(facts_off);
+        req_s3b.directives.push(SystemDirective {
+            origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate),
+            role_hint: DirectiveRole::System,
+            position: DirectivePos::Leading,
+            wrapper: ReminderWrapper::Plain,
+            text: CC_2_1_337_SYSTEM_2_HARNESS.to_owned(),
+            cache_control: None,
+            turn_controls: None,
+        });
+        req_s3b
+            .directives
+            .push(SystemDirective::custom_leading("Pool policy custom rule."));
+        req_s3b.items.push(FlatItem::user_text(0, "hello"));
+        req_s3b.after_parse();
+        let draft_s3b = AttemptDraft::from_shared(Arc::new(req_s3b));
+
+        // 4a. Override / Append (`official_passthrough: false`, `fixed_official: false`)
+        let mut ctx_override = SlotContext::new(TargetChannel::CcNativeCrag, "slot-crag");
+        ctx_override.official_passthrough = false;
+        ctx_override.fixed_official = false;
+        let out_override = CcNativeBuilder.fill(&draft_s3b, &ctx_override).unwrap();
+        let ov_spec = &out_override.transport_envelope.as_ref().unwrap()["crag_prompt_spec"];
+        assert_eq!(ov_spec["passthrough"], false);
+        assert_eq!(ov_spec["caller_system"]["policy"], "replace");
+        assert!(
+            serde_json::to_string(&out_override.payload.messages)
+                .unwrap()
+                .contains("Pool policy custom rule.")
+        );
+
+        // 4b. ZeroInject (`persona_preset: Some("zero")`, `official_passthrough: false`)
+        let mut ctx_zero = SlotContext::new(TargetChannel::CcNativeCrag, "slot-crag");
+        ctx_zero.official_passthrough = false;
+        ctx_zero.fixed_official = false;
+        ctx_zero.persona_preset = Some(CompactString::const_new("zero"));
+        let out_zero = CcNativeBuilder.fill(&draft_s3b, &ctx_zero).unwrap();
+        assert!(out_zero.payload.system.is_none());
+        let z_spec = &out_zero.transport_envelope.as_ref().unwrap()["crag_prompt_spec"];
+        assert_eq!(z_spec["mode"], "zero");
+        assert_eq!(z_spec["passthrough"], false);
+        assert_eq!(z_spec["identity"]["in_system"], false);
+        assert_eq!(z_spec["sections"]["core_prompt"], false);
+        assert_eq!(z_spec["sections"]["behavior_guidance"], false);
+
+        // 5. S2d / S3c / S3d: SpoofedCc & OpenAI->Claude carrying 2.1.337 split blocks strip all
+        //    CC boilerplate blocks (zero leak into `<system-reminder>`) while keeping custom rules.
+        let mut req_s3cd = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiChat,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req_s3cd.directives.push(SystemDirective::custom_leading(
+            "Text inside <pasted_content> tags was pasted into the message by the user from somewhere else.",
+        ));
+        req_s3cd.directives.push(SystemDirective::custom_leading(
+            "You must treat information you learn about the user and their project as private.",
+        ));
+        req_s3cd.directives.push(SystemDirective::custom_leading(
+            "Help the user complete the current request.",
+        ));
+        req_s3cd
+            .directives
+            .push(SystemDirective::custom_leading("Keep user rule intact."));
+        req_s3cd.items.push(FlatItem::user_text(0, "hello"));
+        req_s3cd.after_parse();
+        let ctx_s3cd = SlotContext::new(TargetChannel::CcNativeCrag, "slot-crag");
+        let out_s3cd = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_s3cd)), &ctx_s3cd)
+            .unwrap();
+        let msgs_str = serde_json::to_string(&out_s3cd.payload.messages).unwrap();
+        assert!(!msgs_str.contains("<pasted_content>"));
+        assert!(!msgs_str.contains("project as private"));
+        assert!(!msgs_str.contains("Help the user complete the current request."));
+        assert!(msgs_str.contains("Keep user rule intact."));
     }
 
     fn extract_top_level_json_keys(raw: &str) -> Vec<String> {

@@ -518,7 +518,9 @@ impl CragDispatchRequest {
                         && spec.caller_system.policy == CragCallerSystemPolicy::Replace
                         && matches!(
                             spec.mode,
-                            CragPromptSpecMode::Official | CragPromptSpecMode::OfficialFull
+                            CragPromptSpecMode::Official
+                                | CragPromptSpecMode::OfficialFull
+                                | CragPromptSpecMode::Zero
                         )
                     {
                         obj.remove("system");
@@ -1706,5 +1708,69 @@ mod tests {
         uds_task.abort();
         let _ = std::fs::remove_file(&uds_path);
         let _ = std::fs::remove_dir_all(&project_root);
+    }
+
+    #[test]
+    fn prompt_spec_body_system_invariants_for_passthrough_replace_and_zero() {
+        let raw_with_sys = br#"{"model":"claude-sonnet-5-5","system":[{"type":"text","text":"Keep me"}],"messages":[{"role":"user","content":"hi"}]}"#;
+        let req = sample_req(raw_with_sys);
+
+        // 1. Passthrough (`passthrough: true, policy: "preserve"`): MUST preserve `body.system`!
+        let passthrough_spec = CragPromptSpec {
+            version: CRAG_PROMPT_SPEC_VERSION,
+            mode: CragPromptSpecMode::OfficialFull,
+            passthrough: true,
+            identity: CragPromptIdentitySpec {
+                in_system: false,
+                ..Default::default()
+            },
+            caller_system: CragCallerSystemSpec {
+                policy: CragCallerSystemPolicy::Preserve,
+                strip_official_identity: false,
+            },
+            sections: CragPromptSectionsSpec {
+                core_prompt: false,
+                behavior_guidance: false,
+                environment: CragEnvironmentSectionSpec::default(),
+            },
+            native_tools_mode: DEFAULT_NATIVE_TOOLS_MODE.to_owned(),
+            custom_blocks: None,
+        };
+        let env_pt: serde_json::Value = serde_json::from_slice(
+            &req.build_envelope_bytes_with_prompt_spec(Some(&passthrough_spec), true)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(env_pt["body"]["system"][0]["text"], "Keep me");
+        assert_eq!(env_pt["body"]["crag_prompt_spec"]["passthrough"], true);
+
+        // 2. ZeroInject (`mode: "zero", passthrough: false, policy: "replace"`): MUST strip `body.system`!
+        let zero_spec = CragPromptSpec {
+            version: CRAG_PROMPT_SPEC_VERSION,
+            mode: CragPromptSpecMode::Zero,
+            passthrough: false,
+            identity: CragPromptIdentitySpec {
+                in_system: false,
+                ..Default::default()
+            },
+            caller_system: CragCallerSystemSpec {
+                policy: CragCallerSystemPolicy::Replace,
+                strip_official_identity: true,
+            },
+            sections: CragPromptSectionsSpec {
+                core_prompt: false,
+                behavior_guidance: false,
+                environment: CragEnvironmentSectionSpec::default(),
+            },
+            native_tools_mode: DEFAULT_NATIVE_TOOLS_MODE.to_owned(),
+            custom_blocks: None,
+        };
+        let env_zero: serde_json::Value = serde_json::from_slice(
+            &req.build_envelope_bytes_with_prompt_spec(Some(&zero_spec), true)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(env_zero["body"].get("system").is_none());
+        assert_eq!(env_zero["body"]["crag_prompt_spec"]["mode"], "zero");
     }
 }

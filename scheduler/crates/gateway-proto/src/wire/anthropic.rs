@@ -130,8 +130,23 @@ static CLAUDE_CLI_UA_VER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^claude-cli/(\d+\.\d+\.\d+)\b").unwrap());
 static CODEX_UA_VER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bcodex_cli(?:_rs)?/([0-9A-Za-z._-]+)").unwrap());
-static AGY_UA_VER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(?:antigravity|agy-cli)/([0-9A-Za-z._-]+)").unwrap());
+static AGY_CLI_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[\s(])(?:antigravity(?:[-_]?cli)?|agy(?:[-_]?cli)?)(?:/[\d.]|\b)")
+        .unwrap()
+});
+static AGY_UA_VER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:antigravity(?:[-_]?cli)?|agy(?:[-_]?cli)?)/([0-9A-Za-z._-]+)").unwrap()
+});
+static AGY_CLI_SYSTEM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)<identity>\s*You\s+are\s+Antigravity\b",
+        r"|\bYou\s+are\s+Antigravity\b[^.\n]{0,160}\b(?:Google\s+Deep[Mm]ind|agentic\s+AI)\b",
+        r"|\bYou\s+are\s+Antigravity\b[\s\S]{0,4000}?</identity>",
+        r"|<user_information>[\s\S]{0,2000}?\.gemini[/\\]antigravity-cli\b",
+        r"|\bantigravity-cli[/\\]builtin[/\\]skills\b",
+    ))
+    .unwrap()
+});
 static LEADING_CAVEAT_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)^\s*<local-command-caveat>.*?</local-command-caveat>").unwrap()
 });
@@ -198,10 +213,23 @@ impl BoundedPreviewBuffers {
     }
 }
 
-/// Detects Antigravity CLI `<identity>\nYou are Antigravity...` prompt blocks.
+/// Detects Antigravity CLI (`agy`) system prompt signatures (1:1 aligned with Node
+/// `AGY_CLI_SYSTEM_SIGNATURES` in `inbound-system-policy.mjs`).
+pub fn is_agy_cli_system_text(text: &str) -> bool {
+    let has_keyword = text
+        .as_bytes()
+        .windows(11)
+        .any(|w| w.eq_ignore_ascii_case(b"antigravity"));
+    if !has_keyword {
+        return false;
+    }
+    let sample = truncate_utf8_head(text, 16_384);
+    AGY_CLI_SYSTEM_RE.is_match(sample)
+}
+
+/// Detects Antigravity CLI prompt blocks (SSOT wrapper around [`is_agy_cli_system_text`]).
 pub(crate) fn is_agy_cli_identity_text(text: &str) -> bool {
-    let t = text.trim_start();
-    t.starts_with("<identity>") && t.contains("You are Antigravity")
+    is_agy_cli_system_text(text)
 }
 
 /// Detects official Claude Code git commit / PR attribution reminder blocks.
@@ -264,14 +292,19 @@ pub(crate) fn detect_non_cc_client_origin(
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .unwrap_or("");
+    let x_client_name = headers
+        .get("x-client-name")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
     let ua_lower = ua.to_ascii_lowercase();
+    let agy_header_match = (!ua.is_empty() && AGY_CLI_HEADER_RE.is_match(ua))
+        || (!x_client_name.is_empty() && AGY_CLI_HEADER_RE.is_match(x_client_name));
 
-    if is_agy_cli_identity_text(system_preview)
-        || ua_lower.contains("antigravity")
-        || ua_lower.contains("agy-cli")
-    {
+    if is_agy_cli_identity_text(system_preview) || agy_header_match {
         let version = AGY_UA_VER_RE
             .captures(ua)
+            .or_else(|| AGY_UA_VER_RE.captures(x_client_name))
             .and_then(|c| c.get(1))
             .map(|m| CompactString::from(m.as_str()));
         return ClientOrigin::AgyCli { version };
@@ -1495,46 +1528,12 @@ pub(crate) fn parse_cache_control_mark(val: Option<&Value>) -> Option<CacheContr
     Some(CacheControlMark { ttl, scope })
 }
 
-fn is_top_system_boilerplate_text(text: &str, verified_official: bool) -> bool {
+fn is_top_system_boilerplate_text(text: &str, _verified_official: bool) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return false;
     }
-    let non_empty_lines: Vec<&str> = trimmed.lines().filter(|l| !l.trim().is_empty()).collect();
-    if !non_empty_lines.is_empty()
-        && non_empty_lines.iter().all(|l| {
-            l.trim_start()
-                .to_ascii_lowercase()
-                .starts_with("x-anthropic-billing-header:")
-        })
-    {
-        return true;
-    }
-    if matches!(
-        trimmed,
-        "You are Claude Code, Anthropic's official CLI for Claude."
-            | "You are a Claude agent, built on Anthropic's Claude Agent SDK."
-            | "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."
-            | "You are Claude Code, built on Anthropic's Claude Agent SDK."
-            | "You are Anthropic Claude Agent SDK."
-            | "You are Claude Agent SDK."
-            | "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__"
-    ) {
-        return true;
-    }
-    if text.contains("You are an agent working with the user toward their goals")
-        && text.contains("# Harness")
-    {
-        return true;
-    }
-    if text.contains("When you use a pronoun for someone")
-        || text.contains("Write code that reads like the surrounding code")
-        || (text.contains("# Doing tasks") && text.contains("# Tone and style"))
-        || text.to_ascii_lowercase().contains(
-            "you are an interactive agent that helps users with software engineering tasks",
-        )
-        || trimmed.starts_with("# Reporting outcomes")
-    {
+    if crate::body_prep::is_official_cc_boilerplate_system_block(text) {
         return true;
     }
     if trimmed.starts_with("<application_details>")
@@ -1547,20 +1546,6 @@ fn is_top_system_boilerplate_text(text: &str, verified_official: bool) -> bool {
         && CLAUDE_CODE_SECURITY_MONITOR_MARKERS
             .iter()
             .all(|m| text.contains(m))
-    {
-        return true;
-    }
-    if verified_official
-        && [
-            "You are a file search specialist for Claude Code",
-            "You are a helpful AI assistant tasked with summarizing conversations",
-            "You are an interactive CLI tool that helps users",
-            "You are an assistant for performing a web search tool use",
-            "You write short session titles",
-            "You are naming a coding session so the user can pick it out of a long list of sessions.",
-        ]
-        .iter()
-        .any(|p| trimmed.starts_with(p))
     {
         return true;
     }
