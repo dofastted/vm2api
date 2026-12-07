@@ -925,7 +925,10 @@ pub fn infer_error_class(f: &FailureReport) -> ErrorClass {
         && [f.error_signature.as_deref(), f.error_message.as_deref()]
             .into_iter()
             .flatten()
-            .any(|detail| detail.to_ascii_lowercase().contains("runtime_queue_full"))
+            .any(|detail| {
+                let lower = detail.to_ascii_lowercase();
+                lower.contains("runtime_queue_full") || lower.contains("runtime queue is full")
+            })
     {
         return ErrorClass::KernelBusy;
     }
@@ -1283,6 +1286,12 @@ mod tests {
             (
                 None,
                 Some("kernel: RUNTIME_QUEUE_FULL"),
+                503,
+                ErrorClass::KernelBusy,
+            ),
+            (
+                Some("slot_busy"),
+                Some("runtime queue is full"),
                 503,
                 ErrorClass::KernelBusy,
             ),
