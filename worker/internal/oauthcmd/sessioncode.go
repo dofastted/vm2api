@@ -129,7 +129,10 @@ func decodeSessionCode(reader io.Reader) (sessionCodeInput, error) {
 	if input.SessionKey == "" || input.Scope == "" || input.State == "" || input.CodeChallenge == "" {
 		return input, errors.New("session-code input is incomplete")
 	}
-	if input.OrgUUID != "" && !resetOrgPattern.MatchString(input.OrgUUID) {
+	if strings.ContainsAny(input.SessionKey, " \t\r\n;=") {
+		return input, errors.New("session-code session_key is invalid")
+	}
+	if input.OrgUUID != "" && (!resetOrgPattern.MatchString(input.OrgUUID) || strings.EqualFold(input.OrgUUID, "00000000-0000-0000-0000-000000000000")) {
 		return input, errors.New("session-code organization is invalid")
 	}
 	return input, nil
@@ -233,6 +236,9 @@ func authorizeCode(ctx context.Context, client *http.Client, base, org string, i
 	state = query.Get("state")
 	if code == "" {
 		return "", "", "", &oauthStageError{Code: "authorize_no_code", Status: status, Message: "authorize_no_code: redirect_uri missing code"}
+	}
+	if state != input.State {
+		return "", "", "", &oauthStageError{Code: "authorize_state_mismatch", Status: status, Message: "authorize_state_mismatch: redirect_uri state mismatch"}
 	}
 	return code, state, reply.RedirectURI, nil
 }
