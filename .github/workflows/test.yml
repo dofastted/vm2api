@@ -253,7 +253,7 @@ jobs:
           cargo fmt --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace --locked
-          cargo build --release --locked --bin kin-scheduler --bin kin-gateway
+          cargo build --release --locked --bin kin-scheduler --bin kin-gateway --bin kin-proxy
 
   go:
     needs: changes

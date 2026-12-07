@@ -43,6 +43,15 @@ async fn main() {
     let drain_timeout = Duration::from_millis(args.drain_timeout_ms);
     let sighup_args = Arc::new(args.clone());
 
+    // Register SIGHUP synchronously BEFORE `start_daemon` (TLS root init / socket bind)
+    // so a reload signal arriving immediately after spawn never kills the process via SIG_DFL.
+    #[cfg(unix)]
+    let sighup_sig = if sighup_args.config_path.is_some() {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok()
+    } else {
+        None
+    };
+
     let running = match start_daemon(args).await {
         Ok(r) => r,
         Err(err) => {
@@ -52,16 +61,11 @@ async fn main() {
     };
 
     #[cfg(unix)]
-    let sighup_handle = if sighup_args.config_path.is_some() {
+    let sighup_handle = sighup_sig.map(|mut sig| {
         let engine = Arc::clone(&running.engine);
         let reload_args = Arc::clone(&sighup_args);
         let mut shutdown = running.data_plane.shutdown_signal();
-        Some(tokio::spawn(async move {
-            let Ok(mut sig) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-            else {
-                return;
-            };
+        tokio::spawn(async move {
             loop {
                 tokio::select! {
                     maybe = sig.recv() => {
@@ -93,10 +97,8 @@ async fn main() {
                     }
                 }
             }
-        }))
-    } else {
-        None
-    };
+        })
+    });
 
     wait_for_shutdown_signal().await;
     info!(

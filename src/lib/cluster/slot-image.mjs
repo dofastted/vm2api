@@ -16,7 +16,7 @@ import path from 'node:path'
 import zlib from 'node:zlib'
 import { OS_CATALOG, imageForKernel, kvmImageForKernel } from '../vm/os-catalog.mjs'
 import { isCustomOsSlot, resolveHostSharedStoreDir } from '../vm/custom-os-runtime.mjs'
-import { EGRESS_BIN } from '../vm/egress.mjs'
+import { resolveEgressBin } from '../vm/egress.mjs'
 import {
   cliPayloadPath,
   cragV2KernelWrapperScript,
@@ -146,11 +146,12 @@ export function slotPayload(
   const oauth = binOr('KIN_OAUTH_AUTH_BIN', path.join(projectRoot, 'bin', 'kin-oauth-auth'))
   requireElf(oauth, 'kin-oauth-auth')
   files.push({ name: 'usr/local/bin/kin-oauth-auth', src: oauth, mode: 0o755 })
-  const egress = binOr(
-    'KIN_CLUSTER_EGRESS_BIN',
-    fs.existsSync(EGRESS_BIN) ? EGRESS_BIN : path.join(projectRoot, 'bin', 'kin-egress'),
-  )
-  requireElf(egress, 'kin-egress')
+  const resolvedEgress = resolveEgressBin({ projectRoot, cluster: true, env })
+  if (!resolvedEgress.ok) {
+    throw Object.assign(new Error(resolvedEgress.error), { code: resolvedEgress.code })
+  }
+  const egress = resolvedEgress.bin
+  requireElf(egress, path.basename(egress) || 'kin-proxy')
   files.push({ name: 'usr/local/bin/kin-egress', src: egress, mode: 0o755 })
   const crag = cragSlotPayload(projectRoot, {
     required: runtime === 'kvm',

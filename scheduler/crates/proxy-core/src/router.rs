@@ -94,6 +94,8 @@ pub struct RouteEntry {
     pub pin_mode: PinMode,
     pub lease_epoch: u64,
     pub policy_blocked: bool,
+    pub domain_forward: Option<bool>,
+    pub dns_empty_types: Option<Arc<Vec<u16>>>,
     pub explicit_password: Option<String>,
     pub exit: Arc<ExitState>,
     pub entity_sem: Arc<Semaphore>,
@@ -142,13 +144,17 @@ impl RoutingSnapshot {
                 exit: Arc::clone(&entry.exit),
                 entity_sem: Some(Arc::clone(&entry.entity_sem)),
                 route_policy_blocked: entry.policy_blocked,
+                domain_forward: entry.domain_forward.unwrap_or(self.domain_forward),
+                dns_empty_types: entry.dns_empty_types.clone(),
             });
         }
         if let Some(def) = &self.default_exit {
             return Ok(ResolvedTarget {
                 exit: Arc::clone(def),
                 entity_sem: None,
-                route_policy_blocked: false,
+                route_policy_blocked: self.cfg.policy_blocked,
+                domain_forward: self.domain_forward,
+                dns_empty_types: None,
             });
         }
         Err(ProxyError::NoRoute {
@@ -207,6 +213,8 @@ impl RoutingSnapshot {
                 exit: Arc::clone(&entry.exit),
                 entity_sem: Some(Arc::clone(&entry.entity_sem)),
                 route_policy_blocked: entry.policy_blocked,
+                domain_forward: entry.domain_forward.unwrap_or(self.domain_forward),
+                dns_empty_types: entry.dns_empty_types.clone(),
             });
         }
 
@@ -229,7 +237,9 @@ impl RoutingSnapshot {
             return Ok(ResolvedTarget {
                 exit: Arc::clone(def),
                 entity_sem: None,
-                route_policy_blocked: false,
+                route_policy_blocked: self.cfg.policy_blocked,
+                domain_forward: self.domain_forward,
+                dns_empty_types: None,
             });
         }
         Err(ProxyError::NoRoute {
@@ -258,13 +268,17 @@ impl RoutingSnapshot {
                 exit: Arc::clone(&entry.exit),
                 entity_sem: Some(Arc::clone(&entry.entity_sem)),
                 route_policy_blocked: entry.policy_blocked,
+                domain_forward: entry.domain_forward.unwrap_or(self.domain_forward),
+                dns_empty_types: entry.dns_empty_types.clone(),
             });
         }
         if let Some(def) = &self.default_exit {
             return Ok(ResolvedTarget {
                 exit: Arc::clone(def),
                 entity_sem: None,
-                route_policy_blocked: false,
+                route_policy_blocked: self.cfg.policy_blocked,
+                domain_forward: self.domain_forward,
+                dns_empty_types: None,
             });
         }
         Err(ProxyError::NoRoute {
@@ -313,6 +327,18 @@ pub struct ResolvedTarget {
     pub exit: Arc<ExitState>,
     pub entity_sem: Option<Arc<Semaphore>>,
     pub route_policy_blocked: bool,
+    pub domain_forward: bool,
+    pub dns_empty_types: Option<Arc<Vec<u16>>>,
+}
+
+impl ResolvedTarget {
+    /// Effective `dns_empty_types` for this route (`Some(&[])` overrides non-empty top-level list).
+    pub fn effective_dns_empty_types<'a>(&'a self, fallback: &'a [u16]) -> &'a [u16] {
+        self.dns_empty_types
+            .as_deref()
+            .map(Vec::as_slice)
+            .unwrap_or(fallback)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1070,7 +1096,9 @@ impl ProxyEngine {
                     Some(def) => ResolvedTarget {
                         exit: Arc::clone(def),
                         entity_sem: None,
-                        route_policy_blocked: false,
+                        route_policy_blocked: snap.cfg.policy_blocked,
+                        domain_forward: snap.domain_forward,
+                        dns_empty_types: None,
                     },
                     None => {
                         return Err(ProxyError::NoRoute {
@@ -1100,7 +1128,10 @@ impl ProxyEngine {
         };
         let mut half_open_guard = HalfOpenGuard::new(&target.exit, admission.acquired_half_open);
 
-        if let Some(reply) = maybe_empty_type_override(query, &snap.dns_empty_types)? {
+        // Evaluated BEFORE `dns_cache.lookup` so routes sharing the same `exit_id`
+        // never contaminate each other's per-route `dns_empty_types` policy.
+        let empty_types = target.effective_dns_empty_types(&snap.dns_empty_types);
+        if let Some(reply) = maybe_empty_type_override(query, empty_types)? {
             self.metrics
                 .dns_empty_overrides
                 .fetch_add(1, Ordering::Relaxed);
@@ -1126,12 +1157,12 @@ impl ProxyEngine {
                             parsed.header.id,
                             query.to_vec(),
                             attempt_timeout,
-                            snap.domain_forward,
+                            target.domain_forward,
                         );
                     } else {
                         self.metrics.dns_cache_hits.fetch_add(1, Ordering::Relaxed);
                     }
-                    if snap.domain_forward {
+                    if target.domain_forward {
                         target.exit.domain_table.observe(&reply, now_ms);
                     }
                     return Ok(reply);
@@ -1147,7 +1178,7 @@ impl ProxyEngine {
             let q_vec = query.to_vec();
             let q_id = parsed.header.id;
             let store_key = key.clone();
-            let domain_fwd = snap.domain_forward;
+            let domain_fwd = target.domain_forward;
             let (res, coalesced) = target
                 .exit
                 .dns_singleflight
@@ -1220,6 +1251,12 @@ impl ProxyEngine {
                 half_open_guard.disarm();
             }
             let reply = res?;
+            if coalesced && target.domain_forward {
+                target
+                    .exit
+                    .domain_table
+                    .observe(&reply, self.clock.now_ms());
+            }
             return Ok(if coalesced {
                 restamp_reply_for_query(&reply, query, parsed)
             } else {
@@ -1261,7 +1298,7 @@ impl ProxyEngine {
                 half_open_guard.disarm();
             }
         })?;
-        if snap.domain_forward {
+        if target.domain_forward {
             target
                 .exit
                 .domain_table
@@ -1658,6 +1695,8 @@ fn build_snapshot(
             pin_mode: r.pin_mode,
             lease_epoch: r.lease_epoch,
             policy_blocked: r.policy_blocked,
+            domain_forward: r.domain_forward,
+            dns_empty_types: r.dns_empty_types.clone().map(Arc::new),
             explicit_password: r
                 .explicit_password
                 .as_deref()
@@ -1692,7 +1731,7 @@ fn build_snapshot(
             &cfg.proxy_url,
             default_bind_ip,
             cfg.tls_probe_required,
-            false,
+            cfg.manually_disabled,
         )?)
     } else {
         // Still validate proxy_url if supplied alongside routes so malformed configs never slip through.

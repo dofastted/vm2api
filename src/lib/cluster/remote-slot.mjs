@@ -21,8 +21,11 @@ import {
   BRIDGE_NF_CALL_IPTABLES,
   claimSharedIp,
   configuredDnsUpstream,
+  configuredProxyPoolConfig,
   configuredSharedDnsEmptyTypes,
+  enrichSharedRoutesForEngine,
   proxyDnsEmptyTypes,
+  resolveEgressBin,
   egressConfigBody,
   egressConfigFor,
   EGRESS_NOFILE,
@@ -848,7 +851,36 @@ export async function ensureRemoteSharedEgress(session, vm, projectRoot, { image
     const ports = await resolveRemoteEgressPorts(session, sharedEgressId(nodeId), names.dir)
     const existing = await remoteSharedRoutes(session, names.dir)
     const pruned = pruneSharedRoutes(existing, live.items, { keep: [ip, ...others] })
-    const routes = mergeSharedRoute(pruned, { vmId, ip, proxyUrl })
+    const baseRoutes = mergeSharedRoute(pruned, { vmId, ip, proxyUrl })
+    const resolvedBin = resolveEgressBin({ projectRoot, cluster: true, warn: () => {} })
+    if (!resolvedBin.ok) return { ok: false, code: resolvedBin.code, error: resolvedBin.error }
+    const effEngine = resolvedBin.engine
+    const poolConfig = configuredProxyPoolConfig()
+    const prevEntityByIp = new Map(
+      pruned.filter((r) => r?.entity_id).map((r) => [String(r.vm_ip || '').trim(), String(r.entity_id).trim()]),
+    )
+    const prevProxyIdByIp = new Map(
+      pruned.filter((r) => r?.proxy_id).map((r) => [String(r.vm_ip || '').trim(), String(r.proxy_id).trim()]),
+    )
+    const members = baseRoutes.map((r) => {
+      const rip = String(r.vm_ip || '').trim()
+      if (rip === ip) return { ip: rip, proxyUrl: r.proxy_url, vmId, entityKind: 'vm', proxy }
+      const prevProxyId = prevProxyIdByIp.get(rip) || ''
+      return {
+        ip: rip,
+        proxyUrl: r.proxy_url,
+        vmId: prevEntityByIp.get(rip) || '',
+        entityKind: prevEntityByIp.has(rip) ? 'vm' : '',
+        ...(prevProxyId ? { proxyId: prevProxyId } : {}),
+      }
+    })
+    const effDnsEmptyTypes = effEngine === 'go' ? configuredSharedDnsEmptyTypes(baseRoutes) : []
+    const routes = enrichSharedRoutesForEngine(baseRoutes, {
+      engine: effEngine,
+      poolConfig,
+      members,
+      topDnsEmptyTypes: effDnsEmptyTypes,
+    })
     const cfg = egressConfigFor({
       proxyId: sharedEgressId(nodeId),
       // No default exit: every VM leaves through the upstream its route names.
@@ -856,8 +888,9 @@ export async function ensureRemoteSharedEgress(session, vm, projectRoot, { image
       listenTcp: `${net.gateway}:${ports.tcp}`,
       listenDns: `${net.gateway}:${ports.dns}`,
       dnsUpstream: configuredDnsUpstream(),
-      // Intersection over this node's membership — one helper, many outlets.
-      dnsEmptyTypes: configuredSharedDnsEmptyTypes(routes),
+      dnsEmptyTypes: effDnsEmptyTypes,
+      poolConfig,
+      engine: effEngine,
       routes,
     })
     const body = egressConfigBody(cfg)
@@ -986,6 +1019,8 @@ export async function ensureRemoteEgress(session, vm, { imageRef, binaryDigest =
   // present in one config writer and missing from the other. This was the
   // fourth construction site, in a second file, and the node side is where
   // thousands of VMs actually run.
+  const resolvedBin = resolveEgressBin({ projectRoot: projectRoot || '', cluster: true, warn: () => {} })
+  if (!resolvedBin.ok) return { ok: false, code: resolvedBin.code, error: resolvedBin.error }
   const cfg = egressConfigFor({
     proxyId,
     proxyUrl,
@@ -995,6 +1030,9 @@ export async function ensureRemoteEgress(session, vm, { imageRef, binaryDigest =
     // Per outlet: this helper serves exactly this proxy.
     dnsEmptyTypes: proxyDnsEmptyTypes(proxy),
     domainForward: proxy?.domain_forward === true,
+    poolConfig: configuredProxyPoolConfig(),
+    proxy,
+    engine: resolvedBin.engine,
   })
   const body = egressConfigBody(cfg)
   const { digest, spec } = remoteEgressContainer({
