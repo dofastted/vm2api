@@ -70,6 +70,18 @@ assert pol["sticky_ttl_secs"] == 1800
 assert pol["shm_request_mb"] == 8
 assert pol["shm_response_mb"] == 32
 
+# IMG-6: sharded daemon work_dir (/accounts/<env_id>/work/.craggemini-media) is allowlisted alongside /work.
+allow_rules = set(impl.NATIVE_CLI_SETTINGS["permissions"]["allow"])
+for expected_rule in (
+    "read_file(/work/.craggemini-media)",
+    "read_file(/work/.craggemini-media/*)",
+    "read_file(/work/.craggemini-media/**)",
+    "read_file(/accounts/*/work/.craggemini-media)",
+    "read_file(/accounts/*/work/.craggemini-media/*)",
+    "read_file(/accounts/*/work/.craggemini-media/**)",
+):
+    assert expected_rule in allow_rules, f"missing NATIVE_CLI_SETTINGS allow rule: {expected_rule}"
+
 with tempfile.TemporaryDirectory(prefix="gemini-shards-") as temporary:
     directory = Path(temporary)
     # Create 55 OAuth accounts -> expects 2 shards at default accounts_per_daemon=50.

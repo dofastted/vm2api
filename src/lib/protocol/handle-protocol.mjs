@@ -71,6 +71,7 @@ import {
 import { fingerprintRequest } from './client-fingerprint.mjs'
 import { validateOfficialModel } from './models.mjs'
 import { handleCodexImages, handleCodexProtocol, handleCodexSearch } from './handle-codex.mjs'
+import { DEFAULT_GEMINI_IMAGE_MODEL, handleGeminiImages } from '../gemini/handle-images.mjs'
 import { isAntigravityRoutedModel } from '../gemini/model-catalog.mjs'
 import { getGeminiPolicyAliasMap } from './gemini-model-policy.mjs'
 import { parseGeminiGeneratePath } from '../gemini/routes.mjs'
@@ -6009,11 +6010,14 @@ export function createHandleProtocol(deps) {
       return
     }
     let body
+    let parsedFromMultipart = false
     try {
       let raw = await readRawBody(req, inboundBodyLimit(getRouting(), cfg.limits.max_body_bytes))
       const contentType = req.headers?.['content-type']
       if (kind === 'edits' && isMultipartFormData(contentType)) {
-        const converted = await normalizeImageEditBody(raw, contentType)
+        // Parse with GIF enabled so Gemini 4-MIME edits succeed regardless of multipart field ordering;
+        // non-Gemini (Codex) routes still reject GIF below to preserve codex-proxy-rs parity.
+        const converted = await normalizeImageEditBody(raw, contentType, { allowGif: true })
         raw = null
         if (!converted.ok) {
           stats.errors++
@@ -6031,6 +6035,7 @@ export function createHandleProtocol(deps) {
           )
         }
         body = converted.body
+        parsedFromMultipart = true
       } else {
         const text = raw.toString('utf8')
         raw = null
@@ -6052,11 +6057,162 @@ export function createHandleProtocol(deps) {
         }).body,
       )
     }
-    logBag.model = typeof body?.model === 'string' ? body.model : null
+    const rawImageModel = typeof body?.model === 'string' ? body.model.trim() : ''
+    logBag.model = rawImageModel || null
     logBag.inbound_summary = summarizeImagesBody(body)
     // No model means the upstream default, which a limited key cannot name.
     if (rejectKeyModel(req, res, protocol, body?.model, logBag)) return
+    const imagesGroupType = keyScopeFromRequest(req).group_type
+    const isGeminiImageKey = req.apiKeyKind === 'managed' && imagesGroupType === 'gemini'
+    const isGeminiImageModel = Boolean(
+      rawImageModel && isAntigravityRoutedModel(rawImageModel, { aliasMap: getGeminiPolicyAliasMap() }),
+    )
+    if (isGeminiImageKey && rawImageModel && !isGeminiImageModel) {
+      stats.errors++
+      logBag.via = 'gemini-images'
+      logBag.error_code = 'model_not_allowed'
+      logBag.error_message = `Gemini API key cannot access non-Gemini image model '${rawImageModel}'.`
+      return json(
+        res,
+        403,
+        makeError({
+          type: ErrorType.PERMISSION,
+          code: 'model_not_allowed',
+          message: logBag.error_message,
+          status: 403,
+        }).body,
+      )
+    }
+    const wantsGeminiImages = isGeminiImageKey || isGeminiImageModel
     const imagesOwnerScope = ownerScopeFromRequest(req, apiKeyStore?.users)
+    if (wantsGeminiImages) {
+      logBag.via = 'gemini-images'
+      const hasExplicitGeminiPool =
+        req.apiKeyKind === 'managed' &&
+        hasExplicitPoolIntent(req, { requestedPoolId: requestedPoolIdFromHeaders(req?.headers || {}) })
+      const canUseGeminiImages =
+        isGeminiImageKey ||
+        req.apiKeyKind === 'master' ||
+        (req.apiKeyKind === 'managed' && (imagesGroupType === 'all' || hasExplicitGeminiPool))
+      if (!canUseGeminiImages) {
+        stats.errors++
+        logBag.error_code = 'gemini_key_required'
+        logBag.error_message = `API key group '${imagesGroupType || 'unknown'}' cannot access Gemini image model '${rawImageModel}'.`
+        return json(
+          res,
+          403,
+          makeError({
+            type: ErrorType.PERMISSION,
+            code: 'gemini_key_required',
+            message: logBag.error_message,
+            status: 403,
+          }).body,
+        )
+      }
+      // Check static ownership inventory (`includeUnschedulable: true`) so temporarily paused
+      // Gemini accounts never trigger a false HTTP 403 pool rejection.
+      let authGeminiEnvs = Array.isArray(deps.geminiEnvs) ? deps.geminiEnvs : null
+      if (!authGeminiEnvs && typeof deps.geminiScheduler?.catalog === 'function') {
+        try {
+          const authCat = await deps.geminiScheduler.catalog({
+            ownerScope: imagesOwnerScope,
+            includeUnschedulable: true,
+          })
+          if (Array.isArray(authCat?.accounts)) authGeminiEnvs = authCat.accounts
+        } catch {}
+      }
+      const effectiveGeminiImageModel = rawImageModel || DEFAULT_GEMINI_IMAGE_MODEL
+      const geminiPoolAccess = resolveRequestPoolAccess(req, {
+        model: effectiveGeminiImageModel,
+        ownerScope: imagesOwnerScope,
+        geminiEnvs: authGeminiEnvs,
+      })
+      if (!geminiPoolAccess.ok) {
+        return rejectPoolAccess(res, geminiPoolAccess, logBag, protocol)
+      }
+      req._poolAccess = geminiPoolAccess
+      if (geminiPoolAccess.effectivePool?.id) logBag.resolved_pool_id = geminiPoolAccess.effectivePool.id
+      if (geminiPoolAccess.effectivePool?.jev_profile) req.poolJevProfile = geminiPoolAccess.effectivePool.jev_profile
+      const imagesIdentity = refusalAuditIdentity({
+        inbound: body,
+        body,
+        headers: req.headers,
+        principal: riskPrincipal(req),
+      })
+      const imagesRiskState = await resolveHandleRiskState()
+      if (
+        await applyProtocolIntercept({
+          req,
+          inbound: body,
+          body,
+          fp: fingerprintRequest(req, body),
+          logBag,
+          requestId: logCtx.request_id,
+          res,
+          identity: imagesIdentity,
+          riskState: imagesRiskState,
+          candidateAccounts: resolveBypassGeminiCandidates(authGeminiEnvs, geminiPoolAccess, imagesOwnerScope),
+          poolJevProfile: geminiPoolAccess.effectivePool?.jev_profile || req.poolJevProfile || null,
+          zeroInject: resolveCragGeminiPromptPolicy(getRouting() || {}).preset === 'zero',
+          channel: 'gemini',
+          enforceHardAndJev: true,
+          skipDistill: true,
+          backend: 'oauth',
+          apiPlatform: false,
+        })
+      ) {
+        return
+      }
+      const keyPolicy = req.apiKeyKind === 'managed' ? keyTierPolicyFromRecord(req.apiKeyRecord) : null
+      const allowedGeminiEnvIds =
+        keyPolicy?.permission_tier === 'resource'
+          ? keyPolicy.allowed_gemini_envs
+          : keyPolicy?.allowed_gemini_envs?.length
+            ? keyPolicy.allowed_gemini_envs
+            : null
+      const dispatchGeminiImages =
+        typeof deps.handleGeminiImages === 'function' ? deps.handleGeminiImages : handleGeminiImages
+      return dispatchGeminiImages({
+        req,
+        res,
+        kind,
+        body,
+        logBag,
+        stats,
+        json,
+        routing: getRouting() || {},
+        geminiScheduler: deps.geminiScheduler || null,
+        ownerScope: imagesOwnerScope,
+        allowedEnvIds: allowedGeminiEnvIds,
+        poolAccess: geminiPoolAccess,
+        originPoolId: geminiPoolAccess.originPool?.id || geminiPoolAccess.effectivePool?.id || null,
+        schedulerRuntime: getSchedulerRuntime(req),
+        inboundIdentity: imagesIdentity,
+      })
+    }
+    if (parsedFromMultipart) {
+      const hasGif =
+        (Array.isArray(body?.images) &&
+          body.images.some(
+            (img) => typeof img?.image_url === 'string' && img.image_url.startsWith('data:image/gif;'),
+          )) ||
+        (typeof body?.mask?.image_url === 'string' && body.mask.image_url.startsWith('data:image/gif;'))
+      if (hasGif) {
+        stats.errors++
+        logBag.error_code = 'invalid_image_edit'
+        logBag.error_message = 'Image edit uploads must be PNG, JPEG or WebP'
+        return json(
+          res,
+          400,
+          makeError({
+            type: ErrorType.INVALID_REQUEST,
+            code: 'invalid_image_edit',
+            message: logBag.error_message,
+            status: 400,
+          }).body,
+        )
+      }
+    }
     const imagesPoolAccess = resolveRequestPoolAccess(req, {
       model: body?.model || null,
       ownerScope: imagesOwnerScope,

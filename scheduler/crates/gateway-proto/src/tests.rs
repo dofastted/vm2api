@@ -3948,3 +3948,71 @@ fn issue_3203_powershell_satisfies_shell_core_tool_alongside_bash() {
     assert_eq!(v_spoofed.tier, OfficialCcTier::SpoofedCc);
     assert!(!v_spoofed.official);
 }
+
+#[test]
+fn gemini_inbound_preserves_function_response_nested_media_parts() {
+    use crate::wire::InboundParser;
+    use crate::wire::gemini::parse_gemini_endpoint_path;
+    use gateway_ir::{FlatBlock, MediaKind, MediaSource};
+
+    let body = json!({
+        "contents": [
+            { "role": "user", "parts": [{ "text": "take screenshot" }] },
+            {
+                "role": "model",
+                "parts": [{ "functionCall": { "id": "fc_img_1", "name": "screenshot", "args": {} } }]
+            },
+            {
+                "role": "user",
+                "parts": [{
+                    "functionResponse": {
+                        "id": "fc_img_1",
+                        "name": "screenshot",
+                        "response": { "output": "ok" },
+                        "parts": [
+                            { "inlineData": { "mimeType": "image/png", "data": "iVBORw0KGgo=" } },
+                            { "fileData": { "mimeType": "image/webp", "fileUri": "https://cdn.example.com/a.webp" } }
+                        ]
+                    }
+                }]
+            }
+        ]
+    });
+    let raw = serde_json::to_vec(&body).unwrap();
+    let headers = HeaderMap::new();
+    let (parser, _, _) = parse_gemini_endpoint_path("/v1beta/models/gemini-4-neon:generateContent");
+    let parsed = parser.parse(&raw, &headers).expect("parse gemini inbound");
+    assert!(parsed.facts.has_media);
+    assert!(parsed.facts.has_remote_images);
+
+    let tr = parsed
+        .items
+        .iter()
+        .find_map(|item| match &item.block {
+            FlatBlock::ToolResult {
+                call_id,
+                attachments,
+                ..
+            } if call_id == "fc_img_1" => Some(attachments),
+            _ => None,
+        })
+        .expect("ToolResult fc_img_1 must exist");
+
+    assert_eq!(tr.len(), 2);
+    assert_eq!(tr[0].kind, MediaKind::Image);
+    assert_eq!(tr[0].media_type, "image/png");
+    assert_eq!(
+        tr[0].source,
+        MediaSource::Base64 {
+            data: "iVBORw0KGgo=".into()
+        }
+    );
+    assert_eq!(tr[1].kind, MediaKind::Image);
+    assert_eq!(tr[1].media_type, "image/webp");
+    assert_eq!(
+        tr[1].source,
+        MediaSource::Url {
+            url: "https://cdn.example.com/a.webp".into()
+        }
+    );
+}

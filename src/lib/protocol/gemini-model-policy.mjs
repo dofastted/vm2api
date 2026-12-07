@@ -43,13 +43,7 @@ export const DEFAULT_GEMINI_EFFORT = 'medium'
 export const GEMINI_EFFORT_VALUES = Object.freeze(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 const GEMINI_EFFORT_SET = new Set(GEMINI_EFFORT_VALUES)
 
-export const ANTIGRAVITY_INLINE_IMAGE_MIMES = Object.freeze([
-  'image/png',
-  'image/jpeg',
-  'image/jpg',
-  'image/webp',
-  'image/gif',
-])
+export const ANTIGRAVITY_INLINE_IMAGE_MIMES = Object.freeze(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 const ANTIGRAVITY_IMAGE_MIME_SET = new Set(ANTIGRAVITY_INLINE_IMAGE_MIMES)
 export const DIRECT_GEMINI_INLINE_EXACT_MIMES = Object.freeze(['application/pdf'])
 export const DIRECT_GEMINI_INLINE_MEDIA_PREFIXES = Object.freeze(['image/', 'audio/', 'video/'])
@@ -127,11 +121,75 @@ export const DIRECT_GEMINI_ALLOWED_SERVER_TOOLS = Object.freeze([
 ])
 
 export function normalizeGeminiMediaMime(mimeType) {
-  return String(mimeType || '')
+  const normalized = String(mimeType || '')
     .trim()
     .toLowerCase()
     .split(';')[0]
     .trim()
+  return normalized === 'image/jpg' ? 'image/jpeg' : normalized
+}
+
+/**
+ * Canonicalize RFC 4648 base64 (standard or URL-safe, optional whitespace, optional `=` padding)
+ * into strict padded standard base64 accepted by `agy` (`base64.StdEncoding`).
+ * Returns `null` when invalid or mixing standard (`+`/`/`) and URL-safe (`-`/`_`) alphabets.
+ */
+export function canonicalizeInlineBase64(raw) {
+  if (typeof raw !== 'string') return null
+  const compact = /\s/.test(raw) ? raw.replace(/\s+/g, '') : raw
+  if (!compact) return null
+  const noPad = compact.replace(/=+$/, '')
+  const padLen = compact.length - noPad.length
+  if (padLen > 2 || !noPad || noPad.length % 4 === 1) return null
+  if (padLen > 0 && compact.length % 4 !== 0) return null
+  const hasStd = /[+/]/.test(noPad)
+  const hasUrl = /[-_]/.test(noPad)
+  if (hasStd && hasUrl) return null
+  if (!/^[A-Za-z0-9+/_-]+$/.test(noPad)) return null
+  const std = hasUrl ? noPad.replaceAll('-', '+').replaceAll('_', '/') : noPad
+  const rem = std.length % 4
+  return rem === 0 ? std : std + '='.repeat(4 - rem)
+}
+
+/**
+ * Parse a `data:` URL (leading/trailing whitespace and case-insensitive `DATA:` / `;BASE64` allowed),
+ * stripping MIME `;param` attributes, aliasing `image/jpg` -> `image/jpeg`, and canonicalizing base64.
+ */
+export function parseInlineDataUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return null
+  const trimmed = rawUrl.trim()
+  if (!/^data:/i.test(trimmed)) return null
+  const commaIdx = trimmed.indexOf(',')
+  if (commaIdx < 0) return null
+  const meta = trimmed.slice(5, commaIdx)
+  const payload = trimmed.slice(commaIdx + 1)
+  const tokens = meta
+    .split(';')
+    .map((t) => t.trim())
+    .filter(Boolean)
+  const isBase64 = tokens.length > 0 && tokens[tokens.length - 1].toLowerCase() === 'base64'
+  const firstToken = isBase64 ? (tokens.length > 1 ? tokens[0] : '') : tokens[0] || ''
+  const rawMime = firstToken.includes('/') ? firstToken : ''
+  const mimeType = rawMime ? normalizeGeminiMediaMime(rawMime) : 'application/octet-stream'
+  if (isBase64) {
+    const canonical = canonicalizeInlineBase64(payload)
+    return {
+      mimeType,
+      data: canonical ?? payload,
+      validBase64: canonical !== null,
+      isBase64: true,
+    }
+  }
+  try {
+    return {
+      mimeType,
+      data: Buffer.from(decodeURIComponent(payload), 'utf8').toString('base64'),
+      validBase64: true,
+      isBase64: false,
+    }
+  } catch {
+    return null
+  }
 }
 
 export function isDecodableInlineTextMime(mimeType) {

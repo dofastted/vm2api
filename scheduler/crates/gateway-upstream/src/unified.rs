@@ -2154,7 +2154,7 @@ impl FailoverRunner {
             .get("compatibility")
             .and_then(|c| c.get("materialize_remote_images"))
             .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(true);
 
         let mut shared_flat_opt: Option<Arc<NormalizedFlatRequest>> = None;
         let session_id = facts

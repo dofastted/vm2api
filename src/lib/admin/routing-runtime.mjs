@@ -765,6 +765,12 @@ export function createRoutingRuntime(ctx) {
       if (Object.prototype.hasOwnProperty.call(body.compatibility, 'preserve_pruned_tool_results')) {
         draft.compatibility.preserve_pruned_tool_results = draft.compatibility.preserve_pruned_tool_results === true
       }
+      if (
+        Object.prototype.hasOwnProperty.call(body.compatibility, 'materialize_remote_images') ||
+        draft.compatibility.materialize_remote_images == null
+      ) {
+        draft.compatibility.materialize_remote_images = draft.compatibility.materialize_remote_images !== false
+      }
       if (Object.prototype.hasOwnProperty.call(body.compatibility, 'tool_result_prune_cache_mib')) {
         draft.compatibility.tool_result_prune_cache_mib = normalizeToolResultPruneCacheMib(
           draft.compatibility.tool_result_prune_cache_mib,

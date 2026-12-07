@@ -9,7 +9,7 @@ use base64::Engine;
 use compact_str::CompactString;
 use futures_util::StreamExt;
 use gateway_ir::{FlatBlock, FlatMedia, MediaKind, MediaSource, NormalizedFlatRequest};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 pub const DEFAULT_MAX_REMOTE_IMAGE_BYTES: usize = 20 * 1024 * 1024;
@@ -28,8 +28,12 @@ pub struct RemoteImageMaterializeOptions {
     pub max_bytes: usize,
     pub max_dimension_px: u32,
     pub fetch_timeout: Duration,
-    /// SSRF guard: rejects `localhost`, `.local`/`.internal` hostnames, loopback, RFC1918 private,
-    /// link-local (`169.254.0.0/16` / `fe80::/10`), CGNAT (`100.64.0.0/10`), and ULA (`fc00::/7`) IPs.
+    /// SSRF guard: rejects embedded credentials, zone IDs, `localhost`/`.local`/`.internal`/
+    /// `metadata.goog`/`.home.arpa` hostnames, loopback, RFC1918 private, link-local
+    /// (`169.254.0.0/16` / `fe80::/10`), site-local (`fec0::/10`), CGNAT (`100.64.0.0/10`),
+    /// `192.0.0.0/24`, `240.0.0.0/4`, ULA (`fc00::/7`), IPv4-mapped/compatible (`::ffff:0:0/96`,
+    /// `::/96`), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), and 6to4 (`2002::/16`) IPs, and pins
+    /// the validated resolved `SocketAddr` on an isolated `no_proxy` + `Policy::none()` client.
     pub block_private_ips: bool,
 }
 
@@ -64,8 +68,16 @@ fn is_disallowed_ipv4(v4: Ipv4Addr) -> bool {
         || oct[0] == 0
         // 100.64.0.0/10 (Shared Address Space / CGNAT)
         || (oct[0] == 100 && (oct[1] & 0xC0) == 64)
+        // 192.0.0.0/24 (IETF protocol assignments)
+        || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
         // 198.18.0.0/15 (Benchmarking)
         || (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
+        // 240.0.0.0/4 (Reserved for future use)
+        || oct[0] >= 240
+}
+
+fn embedded_ipv4(hi: u16, lo: u16) -> Ipv4Addr {
+    Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
 }
 
 fn is_disallowed_ipv6(v6: Ipv6Addr) -> bool {
@@ -73,6 +85,32 @@ fn is_disallowed_ipv6(v6: Ipv6Addr) -> bool {
         return is_disallowed_ipv4(mapped_v4);
     }
     let segs = v6.segments();
+    let lead_zero5 = segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0;
+    // ::/96 (unspecified ::, loopback ::1, and deprecated IPv4-compatible addresses)
+    if lead_zero5 && segs[5] == 0 {
+        if segs[6] == 0 && (segs[7] == 0 || segs[7] == 1) {
+            return true;
+        }
+        return is_disallowed_ipv4(embedded_ipv4(segs[6], segs[7]));
+    }
+    // 64:ff9b::/96 (NAT64 well-known prefix)
+    if segs[0] == 0x0064
+        && segs[1] == 0xFF9B
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0
+    {
+        return is_disallowed_ipv4(embedded_ipv4(segs[6], segs[7]));
+    }
+    // 64:ff9b:1::/48 (NAT64 local-use prefix)
+    if segs[0] == 0x0064 && segs[1] == 0xFF9B && segs[2] == 0x0001 {
+        return true;
+    }
+    // 2002::/16 (6to4 embedding IPv4 in segments 1..=2)
+    if segs[0] == 0x2002 {
+        return is_disallowed_ipv4(embedded_ipv4(segs[1], segs[2]));
+    }
     v6.is_loopback()
         || v6.is_unspecified()
         || v6.is_multicast()
@@ -80,14 +118,67 @@ fn is_disallowed_ipv6(v6: Ipv6Addr) -> bool {
         || (segs[0] & 0xFE00) == 0xFC00
         // fe80::/10 (Link-Local Unicast)
         || (segs[0] & 0xFFC0) == 0xFE80
+        // fec0::/10 (Deprecated Site-Local)
+        || (segs[0] & 0xFFC0) == 0xFEC0
         // 2001:db8::/32 (Documentation)
         || (segs[0] == 0x2001 && segs[1] == 0x0DB8)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PinnedHost {
+    raw_host: String,
+    clean_host: String,
+    addr: SocketAddr,
+}
+
+fn validate_resolved_addrs(
+    host_str: &str,
+    addrs: impl IntoIterator<Item = SocketAddr>,
+) -> Result<SocketAddr, GatewayError> {
+    let mut first_valid: Option<SocketAddr> = None;
+    for sa in addrs {
+        if is_disallowed_remote_ip(sa.ip()) {
+            return Err(GatewayError::Proto(
+                gateway_proto::ProtoError::InvalidRequest(format!(
+                    "SSRF guard blocked host `{host_str}` resolving to non-public IP `{}`",
+                    sa.ip()
+                )),
+            ));
+        }
+        if first_valid.is_none() {
+            first_valid = Some(sa);
+        }
+    }
+    first_valid.ok_or_else(|| {
+        GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(format!(
+            "remote image host `{host_str}` resolved to zero addresses"
+        )))
+    })
+}
+
+fn build_pinned_ssrf_client(
+    pinned: Option<&PinnedHost>,
+    timeout: Duration,
+) -> Result<reqwest::Client, GatewayError> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(timeout);
+    if let Some(p) = pinned {
+        builder = builder.resolve(&p.raw_host, p.addr);
+        if p.clean_host != p.raw_host {
+            builder = builder.resolve(&p.clean_host, p.addr);
+        }
+    }
+    builder.build().map_err(|e| {
+        GatewayError::Upstream(format!("failed building SSRF-pinned HTTP client: {e}"))
+    })
 }
 
 async fn validate_remote_image_url_ssrf(
     url_str: &str,
     block_private_ips: bool,
-) -> Result<(), GatewayError> {
+) -> Result<Option<PinnedHost>, GatewayError> {
     let parsed = reqwest::Url::parse(url_str).map_err(|e| {
         GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(format!(
             "invalid remote image URL `{url_str}`: {e}"
@@ -101,6 +192,13 @@ async fn validate_remote_image_url_ssrf(
             )),
         ));
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(GatewayError::Proto(
+            gateway_proto::ProtoError::InvalidRequest(
+                "SSRF guard blocked embedded credentials in remote image URL".to_owned(),
+            ),
+        ));
+    }
     let Some(host_str) = parsed.host_str() else {
         return Err(GatewayError::Proto(
             gateway_proto::ProtoError::InvalidRequest(format!(
@@ -108,22 +206,31 @@ async fn validate_remote_image_url_ssrf(
             )),
         ));
     };
-
-    if !block_private_ips {
-        return Ok(());
+    if host_str.contains('%') {
+        return Err(GatewayError::Proto(
+            gateway_proto::ProtoError::InvalidRequest(format!(
+                "SSRF guard blocked zone identifier in remote image host `{host_str}`"
+            )),
+        ));
     }
 
-    let clean_host = host_str
+    if !block_private_ips {
+        return Ok(None);
+    }
+
+    let raw_host = host_str
         .trim_start_matches('[')
         .trim_end_matches(']')
-        .trim_end_matches('.')
         .to_ascii_lowercase();
+    let clean_host = raw_host.trim_end_matches('.').to_owned();
     if clean_host.is_empty()
         || clean_host == "localhost"
         || clean_host.ends_with(".localhost")
         || clean_host.ends_with(".local")
         || clean_host.ends_with(".internal")
         || clean_host == "metadata.google.internal"
+        || clean_host == "metadata.goog"
+        || clean_host.ends_with(".home.arpa")
     {
         return Err(GatewayError::Proto(
             gateway_proto::ProtoError::InvalidRequest(format!(
@@ -140,7 +247,7 @@ async fn validate_remote_image_url_ssrf(
                 )),
             ));
         }
-        return Ok(());
+        return Ok(None);
     }
 
     let port = parsed.port_or_known_default().unwrap_or(443);
@@ -152,26 +259,12 @@ async fn validate_remote_image_url_ssrf(
             )))
         })?;
 
-    let mut resolved_any = false;
-    for sa in addrs {
-        resolved_any = true;
-        if is_disallowed_remote_ip(sa.ip()) {
-            return Err(GatewayError::Proto(
-                gateway_proto::ProtoError::InvalidRequest(format!(
-                    "SSRF guard blocked host `{host_str}` resolving to non-public IP `{}`",
-                    sa.ip()
-                )),
-            ));
-        }
-    }
-    if !resolved_any {
-        return Err(GatewayError::Proto(
-            gateway_proto::ProtoError::InvalidRequest(format!(
-                "remote image host `{host_str}` resolved to zero addresses"
-            )),
-        ));
-    }
-    Ok(())
+    let addr = validate_resolved_addrs(host_str, addrs)?;
+    Ok(Some(PinnedHost {
+        raw_host,
+        clean_host,
+        addr,
+    }))
 }
 
 /// Validates PNG, JPEG, GIF, and WebP headers & dimensions without external C image libraries.
@@ -352,9 +445,18 @@ async fn materialize_one_media(
         _ => return Ok(false),
     };
 
-    validate_remote_image_url_ssrf(&url, opts.block_private_ips).await?;
+    let pinned = validate_remote_image_url_ssrf(&url, opts.block_private_ips).await?;
+    let owned_client = if opts.block_private_ips {
+        Some(build_pinned_ssrf_client(
+            pinned.as_ref(),
+            opts.fetch_timeout,
+        )?)
+    } else {
+        None
+    };
+    let effective_client = owned_client.as_ref().unwrap_or(client);
 
-    let resp = client
+    let resp = effective_client
         .get(&url)
         .timeout(opts.fetch_timeout)
         .send()
@@ -403,4 +505,293 @@ async fn materialize_one_media(
     media.media_type = CompactString::const_new(meta.media_type);
     media.source = MediaSource::Base64 { data: b64 };
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gateway_ir::{FlatItem, FlatRole, RoutingFacts, WireProtocol};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn rust_ssrf_single_violation_parity_and_dns_pinning() {
+        // Public baseline (including public embedded IPv4 forms) must remain allowed.
+        for pub_ip in [
+            "93.184.216.34",
+            "8.8.8.8",
+            "2606:2800:220:1:248:1893:25c8:1946",
+            "::ffff:93.184.216.34",
+            "::93.184.216.34",
+            "64:ff9b::93.184.216.34",
+            "2002:5db8:d822::1",
+        ] {
+            let ip: IpAddr = pub_ip.parse().unwrap();
+            assert!(!is_disallowed_remote_ip(ip), "expected public IP {pub_ip}");
+        }
+
+        // Single-violation disallowed IPv4 & IPv6 classes (parity with Node remote-image-materialize.mjs).
+        for blocked_ip in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::127.0.0.1",
+            "::169.254.169.254",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b:1::93.184.216.34",
+            "2002:7f00:1::1",
+            "2002:a9fe:a9fe::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "fec0::1",
+            "ff02::1",
+            "2001:db8::1",
+        ] {
+            let ip: IpAddr = blocked_ip.parse().unwrap();
+            assert!(
+                is_disallowed_remote_ip(ip),
+                "expected blocked IP {blocked_ip}"
+            );
+        }
+
+        // Non-http(s) schemes.
+        for bad_scheme in [
+            "file:///etc/passwd",
+            "ftp://93.184.216.34/a.png",
+            "gopher://93.184.216.34/a.png",
+        ] {
+            let err = validate_remote_image_url_ssrf(bad_scheme, true)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("unsupported remote image URL scheme")
+            );
+        }
+
+        // Embedded credentials rejected regardless of block_private_ips.
+        for cred_url in [
+            "https://user:pass@93.184.216.34/a.png",
+            "https://user@93.184.216.34/a.png",
+            "https://:pass@93.184.216.34/a.png",
+        ] {
+            for block in [true, false] {
+                let err = validate_remote_image_url_ssrf(cred_url, block)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains("embedded credentials"),
+                    "expected embedded credentials block for {cred_url} (block={block}), got: {err}"
+                );
+            }
+        }
+
+        // Disallowed hostnames (including metadata.goog, .home.arpa, trailing dot).
+        for host in [
+            "localhost",
+            "sub.localhost",
+            "printer.local",
+            "metadata.google.internal",
+            "service.internal",
+            "metadata.goog",
+            "metadata.goog.",
+            "router.home.arpa",
+        ] {
+            let err = validate_remote_image_url_ssrf(&format!("https://{host}/a.png"), true)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("SSRF guard blocked private/local image host"),
+                "expected hostname block for {host}, got: {err}"
+            );
+        }
+
+        // Literal public IP passes (returns None); newly-covered literal private/reserved IPs fail.
+        assert_eq!(
+            validate_remote_image_url_ssrf("https://93.184.216.34/a.png", true)
+                .await
+                .unwrap(),
+            None
+        );
+        for lit in [
+            "192.0.0.1",
+            "240.0.0.1",
+            "[::127.0.0.1]",
+            "[64:ff9b::169.254.169.254]",
+            "[64:ff9b:1::1]",
+            "[2002:7f00:1::1]",
+            "[fec0::1]",
+        ] {
+            let err = validate_remote_image_url_ssrf(&format!("https://{lit}/a.png"), true)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("SSRF guard blocked non-public IP"),
+                "expected literal IP block for {lit}, got: {err}"
+            );
+        }
+
+        // Multi-record DNS validation checks EVERY returned address and returns first public addr.
+        assert!(validate_resolved_addrs("empty.example", []).is_err());
+        assert!(
+            validate_resolved_addrs(
+                "mixed.example",
+                [
+                    "93.184.216.34:443".parse().unwrap(),
+                    "10.0.0.5:443".parse().unwrap(),
+                ]
+            )
+            .is_err()
+        );
+        assert!(
+            validate_resolved_addrs(
+                "mixed-nat64.example",
+                [
+                    "93.184.216.34:443".parse().unwrap(),
+                    "[64:ff9b::169.254.169.254]:443".parse().unwrap(),
+                ]
+            )
+            .is_err()
+        );
+        let first: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let second: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        assert_eq!(
+            validate_resolved_addrs("ok.example", [first, second]).unwrap(),
+            first
+        );
+
+        // End-to-end DNS pinning & Policy::none() redirect isolation against real loopback socket.
+        // Uses RFC 6761 unresolvable `.invalid` hostname so success proves reqwest used the pinned
+        // SocketAddr instead of performing a second DNS resolution.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_text.lines().next().unwrap_or("");
+                let host_hdr = req_text
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("host:"))
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                if first_line.starts_with("GET /redir ") {
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        host_hdr.len(),
+                        host_hdr
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let pinned = PinnedHost {
+            raw_host: "rebind.invalid".to_owned(),
+            clean_host: "rebind.invalid".to_owned(),
+            addr: local_addr,
+        };
+        let pinned_client =
+            build_pinned_ssrf_client(Some(&pinned), Duration::from_secs(5)).unwrap();
+        let ok_resp = pinned_client
+            .get(format!(
+                "http://rebind.invalid:{}/ok.png",
+                local_addr.port()
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status().as_u16(), 200);
+        let echoed_host = ok_resp.text().await.unwrap();
+        assert_eq!(
+            echoed_host.to_ascii_lowercase(),
+            format!("host: rebind.invalid:{}", local_addr.port())
+        );
+
+        // Trailing-dot hostname must also stay pinned to local_addr.
+        let pinned_dot = PinnedHost {
+            raw_host: "rebind.invalid.".to_owned(),
+            clean_host: "rebind.invalid".to_owned(),
+            addr: local_addr,
+        };
+        let pinned_dot_client =
+            build_pinned_ssrf_client(Some(&pinned_dot), Duration::from_secs(5)).unwrap();
+        let dot_resp = pinned_dot_client
+            .get(format!(
+                "http://rebind.invalid.:{}/ok.png",
+                local_addr.port()
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dot_resp.status().as_u16(), 200);
+
+        // Redirects are NEVER followed (Policy::none() stays on 302 without touching 169.254.169.254).
+        let redir_resp = pinned_client
+            .get(format!("http://rebind.invalid:{}/redir", local_addr.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(redir_resp.status().as_u16(), 302);
+        srv.abort();
+
+        // Public entrypoint rejects credentialed URL even with default reqwest::Client::new().
+        let mut facts = RoutingFacts::new(WireProtocol::Gemini, "gemini-3.1-flash-image", false);
+        facts.has_remote_images = true;
+        let mut req = NormalizedFlatRequest::new(facts);
+        req.items.push(FlatItem {
+            turn_index: 0,
+            role: FlatRole::User,
+            block: FlatBlock::Media(FlatMedia {
+                kind: MediaKind::Image,
+                media_type: CompactString::const_new("image/png"),
+                source: MediaSource::Url {
+                    url: "https://user:pass@93.184.216.34/pic.png".to_owned(),
+                },
+                detail: None,
+                filename: None,
+            }),
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        let err = materialize_remote_image_sources(
+            &mut req,
+            &reqwest::Client::new(),
+            &RemoteImageMaterializeOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("embedded credentials"));
+    }
 }

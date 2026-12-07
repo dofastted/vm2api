@@ -47,11 +47,12 @@ function typedError(message, code) {
 }
 
 export function normalizeAcpMime(mimeType) {
-  return String(mimeType || '')
+  const normalized = String(mimeType || '')
     .trim()
     .toLowerCase()
     .split(';')[0]
     .trim()
+  return normalized === 'image/jpg' ? 'image/jpeg' : normalized
 }
 
 export function parseSemver(raw) {

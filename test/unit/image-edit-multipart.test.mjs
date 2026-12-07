@@ -94,3 +94,24 @@ test('a broken multipart body is a request error', async () => {
   const out = await normalizeImageEditBody(Buffer.from('not multipart'), 'multipart/form-data; boundary=zzz')
   assert.deepEqual(out, { ok: false, message: 'Image edit multipart body is invalid' })
 })
+
+test('allowGif enables GIF87a/GIF89a for Gemini 4-MIME parity while still rejecting BMP', async () => {
+  const gif89 = Buffer.from('GIF89a\x01\x00\x01\x00')
+  const gif87 = Buffer.from('GIF87a\x01\x00\x01\x00')
+  const { buffer, contentType } = await encode([
+    ['model', 'gemini-3.1-flash-image'],
+    ['image', gif89, 'a.gif'],
+    ['mask', gif87, 'm.gif'],
+    ['prompt', 'animate'],
+  ])
+  const okOut = await normalizeImageEditBody(buffer, contentType, { allowGif: true })
+  assert.equal(okOut.ok, true)
+  assert.deepEqual(okOut.body.images, [{ image_url: dataUrl('image/gif', gif89) }])
+  assert.deepEqual(okOut.body.mask, { image_url: dataUrl('image/gif', gif87) })
+
+  const bmp = Buffer.concat([Buffer.from('BM'), Buffer.alloc(24)])
+  const bmpEnc = await encode([['image', bmp, 'bad.bmp']])
+  const badOut = await normalizeImageEditBody(bmpEnc.buffer, bmpEnc.contentType, { allowGif: true })
+  assert.equal(badOut.ok, false)
+  assert.match(badOut.message, /PNG, JPEG, WebP or GIF/)
+})

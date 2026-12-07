@@ -1606,9 +1606,13 @@ test('Gemini-compatible routes convert requests and results across supported pro
 })
 
 test('Gemini keys allow supported protocol adapters and deny other inference surfaces', () => {
-  for (const route of ['/v1/completions', '/v1/images/edits', '/admin/models/refresh']) {
+  for (const route of ['/v1/completions', '/v1/images/variations', '/admin/models/refresh']) {
     assert.equal(geminiKeyAllowsPath(route, 'POST'), false)
     assert.equal(geminiKeyAllowsPath(route, 'GET'), false)
+  }
+  for (const imgRoute of ['/v1/images/generations', '/v1/images/edits', '/images/generations', '/images/edits']) {
+    assert.equal(geminiKeyAllowsPath(imgRoute, 'POST'), true)
+    assert.equal(geminiKeyAllowsPath(imgRoute, 'GET'), false)
   }
   assert.equal(geminiKeyAllowsPath('/v1/responses/compact', 'POST'), true)
   assert.equal(geminiKeyAllowsPath('/responses/compact', 'POST'), true)

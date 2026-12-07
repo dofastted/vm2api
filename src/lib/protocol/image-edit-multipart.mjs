@@ -14,14 +14,22 @@ export function isMultipartFormData(contentType) {
   )
 }
 
-function imageReference(bytes) {
-  // Same as the official Original path: keep PNG / JPEG / WebP bytes; ignore file name and upload MIME.
+function imageReference(bytes, { allowGif = false } = {}) {
+  // Keep PNG / JPEG / WebP bytes (plus GIF when allowed for Gemini 4-MIME parity); ignore file name and upload MIME.
   let mime = null
   if (bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) mime = 'image/png'
   else if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) mime = 'image/jpeg'
   else if (bytes.subarray(0, 4).toString('latin1') === 'RIFF' && bytes.subarray(8, 12).toString('latin1') === 'WEBP')
     mime = 'image/webp'
-  if (!mime) throw new TypeError('Image edit uploads must be PNG, JPEG or WebP')
+  else if (allowGif && bytes.length >= 6) {
+    const hdr = bytes.subarray(0, 6).toString('latin1')
+    if (hdr === 'GIF87a' || hdr === 'GIF89a') mime = 'image/gif'
+  }
+  if (!mime) {
+    throw new TypeError(
+      allowGif ? 'Image edit uploads must be PNG, JPEG, WebP or GIF' : 'Image edit uploads must be PNG, JPEG or WebP',
+    )
+  }
   return { image_url: `data:${mime};base64,${bytes.toString('base64')}` }
 }
 
@@ -49,7 +57,7 @@ function scalarField(name, text) {
 /**
  * @returns {Promise<{ ok: true, body: object } | { ok: false, message: string }>}
  */
-export async function normalizeImageEditBody(buffer, contentType) {
+export async function normalizeImageEditBody(buffer, contentType, { allowGif = false } = {}) {
   let form
   try {
     form = await new Request('http://local/', {
@@ -68,11 +76,11 @@ export async function normalizeImageEditBody(buffer, contentType) {
       const bytes = isFile ? Buffer.from(await value.arrayBuffer()) : Buffer.from(value, 'utf8')
       if (name === 'image' || name === 'image[]') {
         // Upload order is part of the edit semantics.
-        images.push(imageReference(bytes))
+        images.push(imageReference(bytes, { allowGif }))
         continue
       }
       if (name === 'mask') {
-        body.mask = imageReference(bytes)
+        body.mask = imageReference(bytes, { allowGif })
         continue
       }
       if (isFile) throw new TypeError('Only image, image[] and mask may contain image files')
