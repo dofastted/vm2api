@@ -90,11 +90,14 @@ import {
   DEFAULT_GEMINI_WEIGHT,
   createGeminiSlotPrefs,
   mergeGeminiSlotPrefsIntoEnvs,
+  normalizeGoogleUpstreamReason,
   parseGeminiDisplayName,
   parseGeminiScheduleLevel,
   parseGeminiTelemetryEnabled,
   parseGeminiWeight,
   resolveEffectiveTelemetryEnabled,
+  safeGoogleAppealUrl,
+  safeGoogleValidationUrl,
   syncGeminiSlotPrefsFromRegistry,
 } from './slot-prefs.mjs'
 import { computerBin } from '../identity/slot-computer.mjs'
@@ -721,15 +724,8 @@ function probeView(result) {
   }
 }
 
-const SAFE_UPSTREAM_REASON = /^[A-Z][A-Z0-9_]{1,63}$/
 const UPSTREAM_SECRET_RE = /(?:Bearer\s+\S+|ya29\.[A-Za-z0-9._-]+|AIza[0-9A-Za-z_-]{20,}|1\/\/[A-Za-z0-9._-]{20,})/gi
-const SAFE_FORMS_PATH = /^\/[A-Za-z0-9_-]{6,64}$/
-
-function normalizeUpstreamReason(value) {
-  if (typeof value !== 'string') return null
-  const token = value.trim().toUpperCase()
-  return SAFE_UPSTREAM_REASON.test(token) ? token : null
-}
+const normalizeUpstreamReason = normalizeGoogleUpstreamReason
 
 function sanitizeUpstreamDetail(value, maxLen = 300) {
   if (typeof value !== 'string') return null
@@ -739,23 +735,6 @@ function sanitizeUpstreamDetail(value, maxLen = 300) {
     .replace(/\s+/g, ' ')
     .trim()
   return cleaned ? cleaned.slice(0, maxLen) : null
-}
-
-function safeGoogleAppealUrl(value) {
-  if (typeof value !== 'string' || value.length === 0 || value.length > 2048) return null
-  try {
-    const url = new URL(value.trim())
-    if (url.username || url.password || url.hash) return null
-    if (url.origin === 'https://forms.gle' && SAFE_FORMS_PATH.test(url.pathname) && !url.search) {
-      return url.href
-    }
-    if (url.origin === 'https://support.google.com') {
-      return url.href
-    }
-    return null
-  } catch {
-    return null
-  }
 }
 
 function runView(result) {
@@ -801,17 +780,6 @@ function normalizeResetAt(value) {
   if (!cleaned) return null
   const ms = Date.parse(cleaned)
   return Number.isFinite(ms) && ms <= 0 ? null : cleaned
-}
-
-function safeGoogleValidationUrl(value) {
-  if (typeof value !== 'string' || value.length === 0 || value.length > 2048) return null
-  try {
-    const url = new URL(value.trim())
-    if (url.origin !== 'https://accounts.google.com' || url.username || url.password || url.hash) return null
-    return url.href
-  } catch {
-    return null
-  }
 }
 
 function accountView(account) {
@@ -1276,6 +1244,50 @@ function environmentView(
         },
       }
     : null
+  const rawAccountView = accountView(value.account)
+  const rawLastInferenceView =
+    Object.hasOwn(value, 'last_inference') && matchesProxy ? lastInferenceView(value.last_inference) : null
+  const hostEligibilitySupersededBySuccess = (() => {
+    if (rawLastInferenceView?.state !== 'completed' || !rawLastInferenceView.finished_at) return false
+    const checkedMs = rawAccountView?.checked_at ? Date.parse(rawAccountView.checked_at) : NaN
+    const finishedMs = Date.parse(rawLastInferenceView.finished_at)
+    return Number.isFinite(checkedMs) && Number.isFinite(finishedMs) && finishedMs >= checkedMs
+  })()
+  const hostBlockingUnschedulable = (() => {
+    if (slotPref?.unschedulable || liveUnschedulable || value.auth_state !== 'authorized' || !rawAccountView) {
+      return null
+    }
+    if (hostEligibilitySupersededBySuccess) return null
+    if (rawAccountView.eligibility === 'verification_required') {
+      return {
+        reason: 'verification_required',
+        ...(rawAccountView.error_message ? { detail: rawAccountView.error_message } : {}),
+        error_code: rawAccountView.error_code || 'gemini_account_verification_required',
+        upstream_reason: rawAccountView.upstream_reason || 'VALIDATION_REQUIRED',
+        upstream_status: rawAccountView.http_status ?? 403,
+        ...(rawAccountView.validation_url ? { validation_url: rawAccountView.validation_url } : {}),
+      }
+    }
+    if (rawAccountView.eligibility === 'ineligible') {
+      const banReason = confirmedGeminiCheckBanReason(value.account)
+      if (banReason) {
+        return {
+          reason: banReason,
+          ...(rawAccountView.error_message ? { detail: rawAccountView.error_message } : {}),
+          error_code:
+            rawAccountView.error_code ||
+            (banReason === 'account_suspended' ? 'gemini_account_suspended' : 'gemini_account_ineligible'),
+          upstream_reason:
+            rawAccountView.upstream_reason ||
+            (banReason === 'account_tos_disabled' ? 'TOS_VIOLATION' : 'ACCOUNT_SUSPENDED'),
+          upstream_status: rawAccountView.http_status ?? 403,
+          ...(rawAccountView.appeal_url ? { appeal_url: rawAccountView.appeal_url } : {}),
+          permanent: true,
+        }
+      }
+    }
+    return null
+  })()
   const effectiveUnschedulable =
     slotPref?.unschedulable ||
     (liveUnschedulable
@@ -1283,7 +1295,61 @@ function environmentView(
           reason: liveUnschedulable.reason || 'permanent_unschedulable',
           permanent: true,
         }
-      : null)
+      : null) ||
+    hostBlockingUnschedulable
+  const unschedReason = String(slotPref?.unschedulable_reason ?? effectiveUnschedulable?.reason ?? '')
+    .trim()
+    .toLowerCase()
+  const isVerificationRequired =
+    unschedReason === 'verification_required' || unschedReason === 'account_verification_required'
+  const isConfirmedBanned = Boolean(
+    effectiveUnschedulable?.permanent ||
+      CONFIRMED_BAN_UNSCHEDULABLE_REASONS.has(unschedReason) ||
+      unschedReason === 'tos_violation' ||
+      unschedReason === 'suspended',
+  )
+  const effectiveValidationUrl = safeGoogleValidationUrl(
+    effectiveUnschedulable?.validation_url || rawAccountView?.validation_url || rawLastInferenceView?.validation_url,
+  )
+  const effectiveAppealUrl = safeGoogleAppealUrl(
+    effectiveUnschedulable?.appeal_url ||
+      rawAccountView?.appeal_url ||
+      rawLastInferenceView?.appeal_url ||
+      effectiveUnschedulable?.validation_url ||
+      rawAccountView?.validation_url,
+  )
+  const mergedAccountView = (() => {
+    if (!rawAccountView) return null
+    if (isVerificationRequired) {
+      return {
+        ...rawAccountView,
+        eligibility: rawAccountView.eligibility || 'verification_required',
+        upstream_reason: rawAccountView.upstream_reason || 'VALIDATION_REQUIRED',
+        ...(effectiveValidationUrl && !rawAccountView.validation_url ? { validation_url: effectiveValidationUrl } : {}),
+        ...(effectiveUnschedulable?.detail && !rawAccountView.error_message
+          ? { error_message: effectiveUnschedulable.detail }
+          : {}),
+      }
+    }
+    if (isConfirmedBanned) {
+      const inferredReason =
+        rawAccountView.upstream_reason ||
+        effectiveUnschedulable?.upstream_reason ||
+        (unschedReason === 'account_tos_disabled' || unschedReason === 'tos_violation'
+          ? 'TOS_VIOLATION'
+          : 'ACCOUNT_SUSPENDED')
+      return {
+        ...rawAccountView,
+        eligibility: rawAccountView.eligibility || 'ineligible',
+        upstream_reason: inferredReason,
+        ...(effectiveAppealUrl && !rawAccountView.appeal_url ? { appeal_url: effectiveAppealUrl } : {}),
+        ...(effectiveUnschedulable?.detail && !rawAccountView.error_message
+          ? { error_message: effectiveUnschedulable.detail }
+          : {}),
+      }
+    }
+    return rawAccountView
+  })()
   const resolvedEmail = geminiEmailOf(value) || slotIdentity?.email || null
   const resolvedSlotCode = slotIdentity?.slot_code || slotPref?.slot_code || null
   const resolvedSlotSeq = Number.isInteger(slotIdentity?.slot_seq)
@@ -1310,7 +1376,7 @@ function environmentView(
     oauthAt: null,
   })
   const quotaStatus = summarizeGeminiQuota(value.account, rawEnabledModels, nowMs)
-  const effectiveSchedulable = (slotPref ? slotPref.schedulable !== false : true) && !liveUnschedulable
+  const effectiveSchedulable = (slotPref ? slotPref.schedulable !== false : true) && !effectiveUnschedulable
   const resolvedMaxConc = parseConcurrency(value.max_concurrency)
   const unavailableReasons = new Set()
   if (Array.isArray(liveNode?.unavailable_reasons)) {
@@ -1338,6 +1404,40 @@ function environmentView(
   }
   const availabilityState =
     liveNode?.availability_state === 'unavailable' || unavailableReasons.size > 0 ? 'unavailable' : 'available'
+  const googleAccountStatus = isVerificationRequired
+    ? 'verification_required'
+    : isConfirmedBanned
+      ? 'banned'
+      : availabilityState === 'available'
+        ? 'online'
+        : 'unavailable'
+  const envStatus = isVerificationRequired
+    ? 'verification_required'
+    : isConfirmedBanned
+      ? 'banned'
+      : googleAccountStatus === 'online'
+        ? 'ready'
+        : operatorOff
+          ? 'disabled'
+          : value.auth_state === 'reauth_required' ||
+              value.auth_state === 'authorizing' ||
+              value.auth_state === 'unverified'
+            ? value.auth_state
+            : 'unavailable'
+  const disabledReasonText = isVerificationRequired
+    ? '需验证（403 VALIDATION_REQUIRED）'
+    : unschedReason === 'account_tos_disabled' || unschedReason === 'tos_violation'
+      ? 'Google 因违反服务条款已停用该账号的 Antigravity 服务（403 TOS_VIOLATION），请通过申诉链接提交复核或更换其他健康账号 (gemini_account_ineligible)'
+      : isConfirmedBanned
+        ? 'Google 已停用或封禁该账号的 Antigravity 服务（403）'
+        : effectiveUnschedulable
+          ? slotPref?.unschedulable_detail || effectiveUnschedulable.detail || effectiveUnschedulable.reason || null
+          : null
+  const lastErrorText =
+    (effectiveUnschedulable && (slotPref?.unschedulable_detail || effectiveUnschedulable.detail)) ||
+    mergedAccountView?.error_message ||
+    rawLastInferenceView?.error_detail ||
+    null
   const restrictReasons = new Set()
   if (availabilityState === 'available') {
     if (Array.isArray(liveNode?.restrict_reasons)) {
@@ -1374,6 +1474,8 @@ function environmentView(
     ...(effectiveSubscription.subscription_expires_at ? effectiveSubscription : {}),
     ...(withProxyReady && proxyPool && { proxy_ready: Boolean(proxyUrl) }),
     name: (slotPref?.display_name && text(slotPref.display_name, 80)) || text(value.name, 80) || '',
+    status: envStatus,
+    google_account_status: googleAccountStatus,
     auth_state: value.auth_state,
     auth_method: value.auth_method === 'api_key' ? 'api_key' : 'oauth',
     schedulable: effectiveSchedulable,
@@ -1382,6 +1484,8 @@ function environmentView(
     restrict_reasons: [...restrictReasons],
     unavailable_reasons: availabilityState === 'unavailable' ? [...unavailableReasons] : [],
     schedule_state: scheduleState,
+    ...(effectiveValidationUrl ? { validation_url: effectiveValidationUrl } : {}),
+    ...(effectiveAppealUrl ? { appeal_url: effectiveAppealUrl } : {}),
     ...(restricted
       ? {
           restriction_reason: restriction?.reason || [...restrictReasons][0] || null,
@@ -1399,6 +1503,9 @@ function environmentView(
       ? {
           unschedulable: effectiveUnschedulable,
           unschedulable_reason: slotPref?.unschedulable_reason ?? effectiveUnschedulable.reason ?? null,
+          schedule_disabled_reason: slotPref?.unschedulable_reason ?? effectiveUnschedulable.reason ?? null,
+          ...(disabledReasonText ? { disabled_reason: disabledReasonText } : {}),
+          ...(lastErrorText ? { last_error: lastErrorText } : {}),
           ...(slotPref?.unschedulable_detail || effectiveUnschedulable.detail
             ? { unschedulable_detail: slotPref?.unschedulable_detail ?? effectiveUnschedulable.detail }
             : {}),
@@ -1433,11 +1540,11 @@ function environmentView(
           ),
         }
       : {}),
-    account: accountView(value.account),
+    account: mergedAccountView,
     quota_status: quotaStatus,
     last_business_success: completionEvidence?.({ ...value, owner_user_id: normalizedOwner }, proxyUrl) || null,
     ...(Object.hasOwn(value, 'last_inference') && {
-      last_inference: matchesProxy ? lastInferenceView(value.last_inference) : null,
+      last_inference: rawLastInferenceView,
     }),
     ...(value.crag_license ? { crag_license: cragLicenseView(value.crag_license) } : {}),
     ...(usage ? { usage } : {}),
@@ -2001,12 +2108,21 @@ export function reconcileGeminiAccountCheck(
     const confirmedBan = eligibility === 'ineligible' ? confirmedGeminiCheckBanReason(account) : null
     if (confirmedBan) {
       const endDetail = account?.error_message || account?.error_code || confirmedBan
+      const appealUrl = safeGoogleAppealUrl(account?.appeal_url || account?.validation_url)
+      const upstreamReason =
+        normalizeUpstreamReason(account?.upstream_reason || account?.reason) ||
+        (confirmedBan === 'account_tos_disabled' ? 'TOS_VIOLATION' : 'ACCOUNT_SUSPENDED')
       if (slotPrefs?.markUnschedulable) {
         slotPrefs.markUnschedulable(envId, confirmedBan, endDetail, {
           error_code: account?.error_code || confirmedBan,
+          upstream_reason: upstreamReason,
+          ...(appealUrl ? { appeal_url: appealUrl } : {}),
           ...(Number.isSafeInteger(account?.http_status) ? { upstream_status: account.http_status } : {}),
         })
         changed = true
+      }
+      if (geminiScheduler?.syncAccountQuotaState && account) {
+        geminiScheduler.syncAccountQuotaState(envId, account)
       }
       try {
         lifecycleTracker?.onCredentialEnded?.({
@@ -2020,12 +2136,21 @@ export function reconcileGeminiAccountCheck(
       } catch {}
       armAutoStop(confirmedBan, endDetail)
     } else {
+      const validationUrl = safeGoogleValidationUrl(account?.validation_url)
+      const upstreamReason =
+        normalizeUpstreamReason(account?.upstream_reason || account?.reason) ||
+        (eligibility === 'verification_required' ? 'VALIDATION_REQUIRED' : null)
       if (slotPrefs?.markUnschedulable) {
         slotPrefs.markUnschedulable(envId, eligibility, account?.error_message || '', {
           ...(account?.error_code ? { error_code: account.error_code } : {}),
+          ...(upstreamReason ? { upstream_reason: upstreamReason } : {}),
+          ...(validationUrl ? { validation_url: validationUrl } : {}),
           ...(Number.isSafeInteger(account?.http_status) ? { upstream_status: account.http_status } : {}),
         })
         changed = true
+      }
+      if (geminiScheduler?.syncAccountQuotaState && account) {
+        geminiScheduler.syncAccountQuotaState(envId, account)
       }
       try {
         lifecycleTracker?.onCredentialStateChange?.({

@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
+import { ExternalLink } from 'lucide-react'
 import {
   expiresAtToMs,
   fmtResetClock,
@@ -11,6 +12,7 @@ import { fmtNum, fmtUsd } from '@/lib/format'
 import {
   geminiAccountStatus,
   geminiEligibilityNotice,
+  geminiGoogleAccountBadge,
   geminiInferenceErrorAction,
   geminiInferenceErrorLabel,
   geminiQuotaLabel,
@@ -793,6 +795,7 @@ function RowDetailAccountStatus({ vm }: { vm: Vm }) {
   if (vm.gemini) {
     const env = vm.gemini
     const status = geminiAccountStatus(env, vm.unschedulable_text)
+    const googleBadge = geminiGoogleAccountBadge(env)
     const notice = geminiEligibilityNotice(env.account, status.lastInference)
     const quotaLabel = geminiQuotaLabel(env)
     const failedLabel =
@@ -828,6 +831,31 @@ function RowDetailAccountStatus({ vm }: { vm: Vm }) {
         <span>{email || '未提供邮箱'}</span>
         <span>{geminiPlanLabel(env.account) || 'Gemini'}</span>
         <StatusMark tone={statusTone} />
+        {googleBadge ? (
+          <span
+            data-google-account-badge={googleBadge.kind}
+            className={cn(
+              'inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-px text-[11px] font-semibold',
+              googleBadge.kind === 'verification_required'
+                ? 'border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                : 'border-red-500/40 bg-red-500/12 text-red-700 dark:text-red-300'
+            )}
+            title={googleBadge.title}
+          >
+            <span>{googleBadge.label}</span>
+            {googleBadge.url && googleBadge.urlLabel ? (
+              <a
+                href={googleBadge.url}
+                target='_blank'
+                rel='noopener noreferrer'
+                className='inline-flex items-center gap-0.5 underline underline-offset-2 hover:opacity-80'
+              >
+                {googleBadge.urlLabel}
+                <ExternalLink className='size-3 shrink-0' aria-hidden />
+              </a>
+            ) : null}
+          </span>
+        ) : null}
         {showCred ? <span>{credTone.text}</span> : null}
         <span>
           {env.models_discovered

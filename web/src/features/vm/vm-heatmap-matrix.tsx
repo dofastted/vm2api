@@ -25,7 +25,10 @@ import {
 } from 'lucide-react'
 import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
 import { fmtNum, fmtUsd } from '@/lib/format'
-import { geminiAccountStatus } from '@/lib/gemini-account-status'
+import {
+  geminiAccountStatus,
+  geminiGoogleAccountBadge,
+} from '@/lib/gemini-account-status'
 import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { tierVisual } from '@/lib/tier-visual'
 import { cn } from '@/lib/utils'
@@ -413,6 +416,7 @@ function HeatCard({
   const geminiStatus = vm.gemini
     ? geminiAccountStatus(vm.gemini, vm.unschedulable_text)
     : null
+  const googleBadge = vm.gemini ? geminiGoogleAccountBadge(vm.gemini) : null
   const reason = vm.gemini
     ? restricted && restrictLabel
       ? `受限 · ${restrictLabel}`
@@ -711,6 +715,32 @@ function HeatCard({
             isDim && 'opacity-50'
           )}
         >
+          {googleBadge ? (
+            <span
+              data-google-account-badge={googleBadge.kind}
+              className={cn(
+                'inline-flex shrink-0 items-center gap-1 rounded-[4px] border px-1.5 py-px text-[10px] leading-[1.4] font-semibold',
+                googleBadge.kind === 'verification_required'
+                  ? 'border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                  : 'border-red-500/40 bg-red-500/12 text-red-700 dark:text-red-300'
+              )}
+              title={googleBadge.title}
+            >
+              <span>{googleBadge.label}</span>
+              {googleBadge.url && googleBadge.urlLabel ? (
+                <a
+                  href={googleBadge.url}
+                  target='_blank'
+                  rel='noopener noreferrer'
+                  onClick={(e) => e.stopPropagation()}
+                  className='inline-flex items-center gap-0.5 underline underline-offset-2 hover:opacity-80'
+                >
+                  {googleBadge.urlLabel}
+                  <ExternalLink className='size-2.5 shrink-0' aria-hidden />
+                </a>
+              ) : null}
+            </span>
+          ) : null}
           {reason ? (
             <span
               className={cn(

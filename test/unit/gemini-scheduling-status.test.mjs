@@ -3530,6 +3530,15 @@ test('Gemini permanent_ban inference arms slotPrefs + lifecycle banned + auto_st
       false,
       `${nonTerm} must not end credential lifecycle`,
     )
+    if (nonTerm === 'validation') {
+      assert.equal(
+        slotPrefs.resolved('env-safe').unschedulable?.reason,
+        'verification_required',
+        'VALIDATION_REQUIRED must mark env unschedulable without arming auto_stop',
+      )
+      slotPrefs.clearUnschedulable('env-safe')
+      await scheduler.clearRestriction('env-safe')
+    }
   }
 
   // 3. reconcileGeminiAccountCheck: reauth_required & confirmed TOS ineligible arm auto_stop; unconfirmed ineligible does not; manual refresh recovery cancels
@@ -5306,4 +5315,225 @@ test('Gemini public handler never bans sessions on local switchNode quota exhaus
     .digest('hex')
     .slice(0, 24)}`
   assert.equal(shortSid, expectedShort)
+})
+
+test('Google account states: online 200, 403 VALIDATION_REQUIRED with link & auto-recovery, and 403 TOS_VIOLATION ban with appeal link', async () => {
+  const slotPrefs = createGeminiSlotPrefs()
+  const telemetryPushes = []
+  const envOk = makeEnv('gem-ok-200', {
+    account: {
+      state: 'ok',
+      email: 'ok200@gmail.com',
+      checked_at: '2026-12-07T00:00:00Z',
+      quotas: [],
+      quota_groups: [],
+    },
+  })
+  const envVerify = makeEnv('gem-verify-403', {
+    account: {
+      state: 'ok',
+      email: 'verify@gmail.com',
+      checked_at: '2026-12-07T00:00:00Z',
+      quotas: [],
+      quota_groups: [],
+    },
+  })
+  const envTos = makeEnv('gem-tos-403', {
+    account: { state: 'ok', email: 'tos@gmail.com', checked_at: '2026-12-07T00:00:00Z', quotas: [], quota_groups: [] },
+  })
+  const envs = [envVerify, envTos, envOk]
+  const attemptedIds = []
+
+  const runtime = makeMockGeminiRuntime()
+  const origAcquire = runtime.acquireNode.bind(runtime)
+  runtime.acquireNode = async (params) => {
+    if (params?.preferredNodeKey && (params.allowedNodeKeys || []).includes(params.preferredNodeKey)) {
+      return origAcquire({ ...params, allowedNodeKeys: [params.preferredNodeKey] })
+    }
+    return origAcquire(params)
+  }
+  const origPush = typeof runtime.pushTelemetryNow === 'function' ? runtime.pushTelemetryNow.bind(runtime) : null
+  runtime.pushTelemetryNow = async (...args) => {
+    telemetryPushes.push(args)
+    return origPush ? origPush(...args) : undefined
+  }
+  const origEnqueue = typeof runtime.enqueueTelemetry === 'function' ? runtime.enqueueTelemetry.bind(runtime) : null
+  runtime.enqueueTelemetry = (...args) => {
+    if (origEnqueue) return origEnqueue(...args)
+  }
+
+  let verifyRecovered = false
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: runtime,
+    sameAccountRetryDelayMs: 0,
+    rateLimitRetryDelayMs: 0,
+    slotPrefs,
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async (_op, payload) => {
+      attemptedIds.push(payload.id)
+      if (payload.id === 'gem-verify-403' && !verifyRecovered) {
+        return sseResponse(
+          [
+            JSON.stringify({
+              code: 'gemini_account_verification_required',
+              upstream_status: 403,
+              upstream_reason: 'VALIDATION_REQUIRED',
+              validation_url: 'https://accounts.google.com/v3/signin/challenge?id=abc123',
+              message: 'Verify your account in browser',
+            }),
+          ],
+          { statusCode: 403, contentType: 'application/json' },
+        )
+      }
+      if (payload.id === 'gem-tos-403') {
+        return sseResponse(
+          [
+            JSON.stringify({
+              code: 'gemini_account_ineligible',
+              upstream_status: 403,
+              upstream_reason: 'TOS_VIOLATION',
+              appeal_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+              message:
+                'Google 因违反服务条款已停用该账号的 Antigravity 服务（403 TOS_VIOLATION），请通过申诉链接提交复核或更换其他健康账号 (gemini_account_ineligible)',
+            }),
+          ],
+          { statusCode: 403, contentType: 'application/json' },
+        )
+      }
+      return okSse('ok-200')
+    },
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+  })
+
+  const handler = createGeminiPanelHandler({
+    json: (res, status, data) => {
+      res.statusCode = status
+      res.body = data
+    },
+    readBody: async (req) => req.body || {},
+    proxyPool: () => ({
+      snapshot: () => ({
+        proxies: [
+          { id: 'px-gem-ok-200', enabled: true, status: 'ok' },
+          { id: 'px-gem-verify-403', enabled: true, status: 'ok' },
+          { id: 'px-gem-tos-403', enabled: true, status: 'ok' },
+        ],
+      }),
+      getProxyByIdWithAuth: () => ({ id: 'px-1', url: 'socks5h://u:p@192.0.2.10:1080' }),
+    }),
+    geminiSlotPrefs: slotPrefs,
+    geminiScheduler: scheduler,
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      return {}
+    },
+  })
+
+  const fetchEnvs = async () => {
+    const res = { statusCode: 0, body: null, setHeader() {} }
+    await handler(
+      { method: 'GET', url: '/api/panel/gemini', panelRole: 'admin', auth: { role: 'admin' } },
+      res,
+      '/api/panel/gemini',
+    )
+    assert.equal(res.statusCode, 200)
+    return Object.fromEntries(res.body.data.environments.map((e) => [e.id, e]))
+  }
+
+  // 1 & 2. Normal request hits gem-verify-403 (403 VALIDATION_REQUIRED) -> fails over to gem-tos-403 (403 TOS_VIOLATION) -> succeeds on gem-ok-200
+  const firstRes = await scheduler.complete({
+    model: 'gemini-4-neon-high',
+    text: 'trigger verify and tos failover',
+  })
+  assert.equal(firstRes.text, 'ok-200')
+  assert.deepEqual(attemptedIds, ['gem-verify-403', 'gem-tos-403', 'gem-ok-200'])
+
+  const verifyPref = slotPrefs.resolved('gem-verify-403')
+  assert.equal(verifyPref.unschedulable?.reason, 'verification_required')
+  assert.equal(verifyPref.unschedulable?.upstream_reason, 'VALIDATION_REQUIRED')
+  assert.equal(verifyPref.unschedulable?.validation_url, 'https://accounts.google.com/v3/signin/challenge?id=abc123')
+
+  const tosPref = slotPrefs.resolved('gem-tos-403')
+  assert.equal(tosPref.unschedulable?.reason, 'account_tos_disabled')
+  assert.equal(tosPref.unschedulable?.upstream_reason, 'TOS_VIOLATION')
+  assert.equal(tosPref.unschedulable?.appeal_url, 'https://forms.gle/hGzM9MEUv2azZsrb9')
+  assert.ok(telemetryPushes.length >= 2, 'both verification_required and TOS ban must push immediate telemetry')
+
+  // Next normal request MUST NOT call gem-verify-403 or gem-tos-403 (不可调用)
+  attemptedIds.length = 0
+  const secondRes = await scheduler.complete({
+    model: 'gemini-4-neon-high',
+    text: 'subsequent call must skip blocked accounts',
+  })
+  assert.equal(secondRes.text, 'ok-200')
+  assert.deepEqual(attemptedIds, ['gem-ok-200'])
+
+  // 3. Panel / AFO environmentView emits exact statuses, schedulable flags, and sanitized links
+  const byId = await fetchEnvs()
+  assert.equal(byId['gem-ok-200'].status, 'ready')
+  assert.equal(byId['gem-ok-200'].google_account_status, 'online')
+  assert.equal(byId['gem-ok-200'].schedulable, true)
+  assert.equal(byId['gem-ok-200'].availability_state, 'available')
+  assert.equal(byId['gem-ok-200'].validation_url ?? null, null)
+  assert.equal(byId['gem-ok-200'].appeal_url ?? null, null)
+
+  assert.equal(byId['gem-verify-403'].status, 'verification_required')
+  assert.equal(byId['gem-verify-403'].google_account_status, 'verification_required')
+  assert.equal(byId['gem-verify-403'].schedulable, false)
+  assert.equal(byId['gem-verify-403'].availability_state, 'unavailable')
+  assert.equal(byId['gem-verify-403'].validation_url, 'https://accounts.google.com/v3/signin/challenge?id=abc123')
+  assert.equal(
+    byId['gem-verify-403'].account?.validation_url,
+    'https://accounts.google.com/v3/signin/challenge?id=abc123',
+  )
+  assert.equal(byId['gem-verify-403'].account?.eligibility, 'verification_required')
+  assert.ok(byId['gem-verify-403'].disabled_reason)
+
+  assert.equal(byId['gem-tos-403'].status, 'banned')
+  assert.equal(byId['gem-tos-403'].google_account_status, 'banned')
+  assert.equal(byId['gem-tos-403'].schedulable, false)
+  assert.equal(byId['gem-tos-403'].availability_state, 'unavailable')
+  assert.equal(byId['gem-tos-403'].appeal_url, 'https://forms.gle/hGzM9MEUv2azZsrb9')
+  assert.equal(byId['gem-tos-403'].account?.appeal_url, 'https://forms.gle/hGzM9MEUv2azZsrb9')
+  assert.match(byId['gem-tos-403'].disabled_reason || '', /TOS_VIOLATION|违反服务条款/)
+
+  // 4. Untrusted validation/appeal URLs are stripped at persistence boundary
+  slotPrefs.markUnschedulable('gem-evil-url', 'verification_required', 'bad link', {
+    validation_url: 'https://evil.example/phish',
+    appeal_url: 'https://evil.example/appeal',
+  })
+  assert.equal(slotPrefs.resolved('gem-evil-url').unschedulable?.validation_url ?? null, null)
+  assert.equal(slotPrefs.resolved('gem-evil-url').unschedulable?.appeal_url ?? null, null)
+
+  // 5. After verification succeeds (200 OK check/inference), verification_required auto-recovers; confirmed TOS ban NEVER auto-recovers
+  verifyRecovered = true
+  const recOk = await scheduler.complete({
+    model: 'gemini-4-neon-high',
+    text: 'post verify ok',
+    isAdminDiagnostic: true,
+    pinNodeKey: 'gemini_env:gem-verify-403',
+    strictPin: true,
+  })
+  assert.equal(recOk.text, 'ok-200')
+  assert.equal(slotPrefs.resolved('gem-verify-403').unschedulable, null)
+
+  reconcileGeminiAccountCheck(
+    'gem-tos-403',
+    { id: 'gem-tos-403', auth_state: 'authorized', account: { state: 'ok', email: 'tos@gmail.com' } },
+    { slotPrefs, manual: false },
+  )
+  assert.equal(slotPrefs.resolved('gem-tos-403').unschedulable?.reason, 'account_tos_disabled')
+
+  const afterRec = await fetchEnvs()
+  assert.equal(afterRec['gem-verify-403'].status, 'ready')
+  assert.equal(afterRec['gem-verify-403'].google_account_status, 'online')
+  assert.equal(afterRec['gem-verify-403'].schedulable, true)
+  assert.equal(afterRec['gem-tos-403'].status, 'banned')
+  assert.equal(afterRec['gem-tos-403'].schedulable, false)
 })

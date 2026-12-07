@@ -181,6 +181,10 @@ export type GeminiEnvironmentUnschedulable = {
   at?: string
   upstream_status?: number
   error_code?: string
+  upstream_reason?: string | null
+  validation_url?: string | null
+  appeal_url?: string | null
+  permanent?: boolean
 }
 
 export type GeminiComputerGeo = {
@@ -254,6 +258,14 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   subscription_expires_source?: 'manual' | 'oauth' | null
   mock?: boolean
   experimental?: boolean
+  status?: string | null
+  google_account_status?:
+    'online' | 'verification_required' | 'banned' | 'unavailable' | null
+  validation_url?: string | null
+  appeal_url?: string | null
+  disabled_reason?: string | null
+  schedule_disabled_reason?: string | null
+  last_error?: string | null
   schedulable?: boolean
   availability_state?: 'available' | 'unavailable'
   restricted?: boolean

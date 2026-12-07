@@ -7,6 +7,7 @@ import {
   geminiAccountStatus,
   geminiAuthorizationLabel,
   geminiEligibilityNotice,
+  geminiGoogleAccountBadge,
   geminiHostBlocker,
   geminiInferenceErrorAction,
   geminiInferenceErrorLabel,
@@ -1019,7 +1020,81 @@ it('does not mark account unavailable on retryable proxy/timeout inference error
   expect(geminiUnschedulableLabel('account_suspended')).toContain('封禁')
   expect(geminiUnschedulableLabel('account_tos_disabled')).toContain('服务条款')
   expect(geminiUnschedulableLabel('permanent_ban')).toContain('永久封禁')
+  expect(geminiUnschedulableLabel('verification_required')).toBe('需验证')
   expect(geminiUnschedulableLabel('quota_exhausted_paused')).toContain(
     '配额耗尽'
   )
+})
+
+describe('geminiGoogleAccountBadge and verification/ban blocking', () => {
+  it('returns 需验证 badge with sanitized Google validation link and marks unavailable', () => {
+    const env: Environment = {
+      ...candidate,
+      schedulable: false,
+      google_account_status: 'verification_required',
+      validation_url: 'https://accounts.google.com/v3/signin/challenge?id=xyz',
+      unschedulable: {
+        reason: 'verification_required',
+        detail: '需要浏览器验证',
+        upstream_reason: 'VALIDATION_REQUIRED',
+        validation_url:
+          'https://accounts.google.com/v3/signin/challenge?id=xyz',
+      },
+    }
+    const badge = geminiGoogleAccountBadge(env)
+    expect(badge?.kind).toBe('verification_required')
+    expect(badge?.label).toBe('需验证')
+    expect(badge?.url).toBe(
+      'https://accounts.google.com/v3/signin/challenge?id=xyz'
+    )
+    expect(badge?.urlLabel).toBe('去验证')
+
+    const status = geminiAccountStatus(env)
+    expect(status.group).toBe('unavailable')
+    expect(status.tone.text).toBe('需验证')
+
+    const slot = geminiSlot(env)
+    expect(slot.schedule_state).toBe('unschedulable')
+
+    // Reject untrusted phishing URLs
+    const evilBadge = geminiGoogleAccountBadge({
+      ...env,
+      validation_url: 'https://evil.example/phish',
+      unschedulable: {
+        reason: 'verification_required',
+        validation_url: 'https://evil.example/phish',
+      },
+    })
+    expect(evilBadge?.kind).toBe('verification_required')
+    expect(evilBadge?.url).toBeNull()
+  })
+
+  it('returns 已封禁 badge with sanitized appeal link and TOS detail and marks unavailable', () => {
+    const tosDetail =
+      'Google 因违反服务条款已停用该账号的 Antigravity 服务（403 TOS_VIOLATION），请通过申诉链接提交复核或更换其他健康账号 (gemini_account_ineligible)'
+    const env: Environment = {
+      ...candidate,
+      schedulable: false,
+      google_account_status: 'banned',
+      appeal_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+      unschedulable: {
+        reason: 'account_tos_disabled',
+        detail: tosDetail,
+        upstream_reason: 'TOS_VIOLATION',
+        appeal_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+      },
+    }
+    const badge = geminiGoogleAccountBadge(env)
+    expect(badge?.kind).toBe('banned')
+    expect(badge?.label).toBe('已封禁')
+    expect(badge?.url).toBe('https://forms.gle/hGzM9MEUv2azZsrb9')
+    expect(badge?.urlLabel).toBe('申诉')
+    expect(badge?.title).toContain('403 TOS_VIOLATION')
+
+    const status = geminiAccountStatus(env)
+    expect(status.group).toBe('unavailable')
+
+    const okEnv: Environment = { ...candidate, schedulable: true }
+    expect(geminiGoogleAccountBadge(okEnv)).toBeNull()
+  })
 })

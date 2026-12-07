@@ -86,7 +86,13 @@ import {
 import { projectGeminiQuotaAccount } from './quota-admission.mjs'
 import { callGeminiHost, callGeminiHostStream } from './routes.mjs'
 import { DEFAULT_GEMINI_ROUTING, normalizeGeminiRouting, resolveMaterializeRemoteImages } from './routing-config.mjs'
-import { DEFAULT_GEMINI_WEIGHT, isTransientUnschedulableReason } from './slot-prefs.mjs'
+import {
+  DEFAULT_GEMINI_WEIGHT,
+  isTransientUnschedulableReason,
+  normalizeGoogleUpstreamReason,
+  safeGoogleAppealUrl,
+  safeGoogleValidationUrl,
+} from './slot-prefs.mjs'
 import {
   GEMINI_HOST_RESOURCE_MESSAGES,
   GEMINI_LICENSE_MESSAGES,
@@ -3793,6 +3799,34 @@ export function createGeminiScheduler({
     return !isTransientUnschedulableReason(pref.unschedulable_reason || pref.unschedulable?.reason)
   }
 
+  function pushImmediateUnschedulableTelemetry(envId, { schedulable, reason }) {
+    if (!envId) return
+    const idx = lastEnvironments.findIndex((env) => env?.id === envId)
+    if (idx >= 0) {
+      lastEnvironments[idx] = {
+        ...lastEnvironments[idx],
+        schedulable: Boolean(schedulable),
+        unschedulable_reason: schedulable ? null : reason || null,
+      }
+    }
+    const rt = resolveSchedulerRuntime()
+    rt?.invalidateGeminiEnvsCache?.()
+    const update = {
+      node_key: formatNodeKey('gemini_env', envId),
+      schedulable: Boolean(schedulable),
+      unschedulable_reason: schedulable ? null : reason || null,
+    }
+    if (rt?.enqueueTelemetry) {
+      try {
+        rt.enqueueTelemetry([update])
+      } catch {}
+    }
+    if (typeof rt?.pushTelemetryNow === 'function') {
+      void rt.pushTelemetryNow([update]).catch(() => {})
+    }
+    invalidateCatalogCache()
+  }
+
   function pushChangedGeminiQuotaTelemetry(envs, ts = now()) {
     const rt = resolveSchedulerRuntime()
     if (!rt) return null
@@ -6412,6 +6446,21 @@ export function createGeminiScheduler({
               ? Math.max(0, Math.round(collected.timing.ttftMs))
               : undefined
             lastAccountSuccessAt.set(id, now())
+            if (slotPrefs?.resolved?.(id)?.unschedulable?.reason === 'verification_required') {
+              try {
+                const clearedPref = slotPrefs.clearUnschedulable(id)
+                pushImmediateUnschedulableTelemetry(id, {
+                  schedulable: clearedPref?.schedulable !== false,
+                  reason: null,
+                })
+                boundLifecycleTracker?.onCredentialStateChange?.({
+                  slotId: `gemini:${id}`,
+                  provider: 'gemini',
+                  isHealthy: true,
+                  state: 'active',
+                })
+              } catch {}
+            }
             await releaseActiveLeaseNow({
               outcome: 'ok',
               http_status: lastUpstreamStatus ?? 200,
@@ -6603,6 +6652,12 @@ export function createGeminiScheduler({
               quotaCooldownMs: policy?.failover?.quota_cooldown_ms ?? null,
               now: failedAt,
             })
+            const isVerificationRequired403 =
+              failureCode === 'gemini_account_verification_required' ||
+              classifiedPolicy?.reason === 'account_verification_required' ||
+              String(failure?.upstreamReason || '')
+                .trim()
+                .toUpperCase() === 'VALIDATION_REQUIRED'
             if (classifiedPolicy?.schedulerErrorClass === 'permanent_ban') {
               const rawBanReason = classifiedPolicy.reason || 'permanent_ban'
               const normalizedReason = isTerminalAccountDeathReason('gemini', rawBanReason)
@@ -6612,6 +6667,19 @@ export function createGeminiScheduler({
                 String(failure?.message || failure?.upstreamReason || failureCode || normalizedReason)
                   .trim()
                   .slice(0, 300) || null
+              const upstreamReason =
+                normalizeGoogleUpstreamReason(failure?.upstreamReason || failure?.details?.upstream_reason) ||
+                (normalizedReason === 'account_tos_disabled'
+                  ? 'TOS_VIOLATION'
+                  : normalizedReason === 'account_suspended'
+                    ? 'ACCOUNT_SUSPENDED'
+                    : null)
+              const appealUrl = safeGoogleAppealUrl(
+                failure?.appealUrl ||
+                  failure?.details?.appeal_url ||
+                  failure?.validationUrl ||
+                  failure?.details?.validation_url,
+              )
               const envMeta = lastEnvironments.find((e) => e?.id === id) || null
               const envEmail = envMeta?.account?.email || envMeta?.email || slotIdentityOf(id)?.email || null
               const envOwner = envOwnerOf(id)
@@ -6619,9 +6687,12 @@ export function createGeminiScheduler({
               try {
                 slotPrefs?.markUnschedulable?.(id, normalizedReason, endDetail || '', {
                   error_code: failureCode || normalizedReason,
+                  ...(upstreamReason ? { upstream_reason: upstreamReason } : {}),
+                  ...(appealUrl ? { appeal_url: appealUrl } : {}),
                   ...(Number.isSafeInteger(attemptUpstreamStatus) ? { upstream_status: attemptUpstreamStatus } : {}),
                 })
               } catch {}
+              pushImmediateUnschedulableTelemetry(id, { schedulable: false, reason: normalizedReason })
               try {
                 boundLifecycleTracker?.onCredentialEnded?.({
                   slotId: `gemini:${id}`,
@@ -6686,6 +6757,29 @@ export function createGeminiScheduler({
                     }
                   }
                 }
+              } catch {}
+            } else if (isVerificationRequired403) {
+              const validationUrl = safeGoogleValidationUrl(failure?.validationUrl || failure?.details?.validation_url)
+              const verifyDetail =
+                String(failure?.message || 'Google 要求完成账号身份验证 (403 VALIDATION_REQUIRED)')
+                  .trim()
+                  .slice(0, 240) || 'Google 要求完成账号身份验证 (403 VALIDATION_REQUIRED)'
+              try {
+                slotPrefs?.markUnschedulable?.(id, 'verification_required', verifyDetail, {
+                  error_code: 'gemini_account_verification_required',
+                  upstream_reason: 'VALIDATION_REQUIRED',
+                  upstream_status: Number.isSafeInteger(attemptUpstreamStatus) ? attemptUpstreamStatus : 403,
+                  ...(validationUrl ? { validation_url: validationUrl } : {}),
+                })
+              } catch {}
+              pushImmediateUnschedulableTelemetry(id, { schedulable: false, reason: 'verification_required' })
+              try {
+                boundLifecycleTracker?.onCredentialStateChange?.({
+                  slotId: `gemini:${id}`,
+                  provider: 'gemini',
+                  isHealthy: false,
+                  state: 'verification_required',
+                })
               } catch {}
             }
             budget.noteHop(accountKey, vmId, 1)
