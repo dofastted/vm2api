@@ -178,7 +178,6 @@ export const GEMINI_DEFAULTS = {
   failover: {
     max_account_switches: 3,
     quota_cooldown_ms: 60_000,
-    account_cooldown_ms: 300_000,
     unschedulable_on_502: false,
   },
   shm: {
@@ -649,11 +648,6 @@ export function GeminiConfigPane({
     failover,
     'quota_cooldown_ms',
     GEMINI_DEFAULTS.failover.quota_cooldown_ms
-  )
-  const accountCooldownMs = numOf(
-    failover,
-    'account_cooldown_ms',
-    GEMINI_DEFAULTS.failover.account_cooldown_ms
   )
   const unschedulableOn502 = failover.unschedulable_on_502 === true
   const shmRequire = shm.require_shm !== false
@@ -1196,7 +1190,7 @@ export function GeminiConfigPane({
             />
           </div>
 
-          <div className='grid gap-4 border-t pt-4 sm:grid-cols-3'>
+          <div className='grid gap-4 border-t pt-4 sm:grid-cols-2'>
             <SliderSetting
               id='gemini-circuit-open'
               label='熔断冷却时长'
@@ -1223,21 +1217,6 @@ export function GeminiConfigPane({
               presets={[30000, 60000, 180000, 600000, 1800000]}
               onChange={(quota_cooldown_ms) =>
                 updateFailover({ quota_cooldown_ms })
-              }
-            />
-            <SliderSetting
-              id='gemini-account-cooldown'
-              label='账号故障冷却'
-              desc='遇到 403/认证或账号级异常时的保护性冷却时长，防止短时间重复触发风控。'
-              value={accountCooldownMs}
-              min={10000}
-              max={3600000}
-              step={10000}
-              format={fmtDuration}
-              fallback={GEMINI_DEFAULTS.failover.account_cooldown_ms}
-              presets={[60000, 300000, 600000, 1800000, 3600000]}
-              onChange={(account_cooldown_ms) =>
-                updateFailover({ account_cooldown_ms })
               }
             />
           </div>

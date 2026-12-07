@@ -321,7 +321,6 @@ describe('settings Gemini entry & scheduling config pane', () => {
           sticky: { enabled: true, ttl_seconds: 604_800 },
           failover: {
             quota_cooldown_ms: 1_800_000,
-            account_cooldown_ms: 3_600_000,
           },
         }}
         onChange={vi.fn()}
@@ -331,6 +330,10 @@ describe('settings Gemini entry & scheduling config pane', () => {
     expect(customRoutingHtml).toContain('>reject<')
     expect(customRoutingHtml).toContain('aria-valuemax="600000"')
     expect(customRoutingHtml).toContain('aria-valuemax="604800"')
+    expect(customRoutingHtml).not.toContain('id="gemini-account-cooldown"')
+    expect(customRoutingHtml).toMatch(
+      /data-slot="slider"[^>]*id="gemini-quota-cooldown"/
+    )
     expect(customRoutingHtml).toContain('aria-valuemax="3600000"')
     const customIdleSlice = customRoutingHtml.slice(
       customRoutingHtml.indexOf('for="gemini-stream-idle-timeout"'),

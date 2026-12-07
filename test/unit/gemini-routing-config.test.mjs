@@ -161,6 +161,28 @@ test('routing-config defaults, validation, merge, and protocol gating', () => {
   assert.equal(disabledUsage.pool.usage_probe_interval_secs, 0)
 })
 
+test('Gemini routing drops legacy account cooldown on load and merge', () => {
+  const saved = { failover: { account_cooldown_ms: 300_000, quota_cooldown_ms: 120_000 } }
+  const normalized = normalizeGeminiRouting(saved)
+  assert.equal(Object.hasOwn(normalized.failover, 'account_cooldown_ms'), false)
+  assert.equal(normalized.failover.quota_cooldown_ms, 120_000)
+
+  const merged = mergeGeminiRouting(saved, { failover: { account_cooldown_ms: 600_000 } })
+  assert.deepEqual(merged.failover, normalized.failover)
+})
+
+test('Gemini routing validation ignores legacy account cooldown even outside its old range', () => {
+  assert.doesNotThrow(() => validateGeminiRoutingPatch({ gemini: { failover: { account_cooldown_ms: 0 } } }))
+})
+
+test('Gemini routing validation still enforces the quota cooldown range', () => {
+  assert.throws(() => validateGeminiRoutingPatch({ gemini: { failover: { quota_cooldown_ms: 4_999 } } }), {
+    code: 'invalid_gemini_failover',
+    message: /gemini\.failover\.quota_cooldown_ms/,
+  })
+  assert.doesNotThrow(() => validateGeminiRoutingPatch({ gemini: { failover: { quota_cooldown_ms: 60_000 } } }))
+})
+
 test('Gemini scheduler honors balanced, fill, round_robin, sticky TTL, and gateway_policy', async () => {
   const envs = [
     {
