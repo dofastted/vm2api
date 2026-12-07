@@ -64,6 +64,10 @@ import {
   timingSafeEqualStr,
   createRateLimiter,
   verifyPanelSession,
+  verifyPanelSessionAsync,
+  resolveActivePanelSessionSubject,
+  configurePanelSessionStore,
+  flushPanelSessionsAsync,
   extractPanelToken,
   attachPanelAuth,
   getPanelAdmin,
@@ -850,6 +854,10 @@ attachPanelAuth({
   authenticate: (username, password) => panelUsers.authenticate(username, password),
   lookupRole: (username) => panelUsers.getByUsername(username)?.role || null,
 })
+configurePanelSessionStore({
+  getCacheRuntime,
+  getPgPool,
+})
 requestLog = new RequestLogStore({
   dataDir: cfg.paths.data,
   mode: process.env.KIN_REQUEST_LOG_MODE || routingConfig?.logging?.mode || 'normal',
@@ -1462,12 +1470,8 @@ function requireAuth(req, res, { keyGate = true, buyer = false, optionalBuyer = 
     }
     const rec = panelUsers.getByUsername(session.user)
     const configuredAdmin = getPanelAdmin()
-    const isEnvBootstrapAdmin =
-      !rec &&
-      session.role === 'admin' &&
-      Boolean(configuredAdmin?.username) &&
-      session.user === configuredAdmin.username
-    if ((!rec && !isEnvBootstrapAdmin) || rec?.disabled) {
+    const subject = resolveActivePanelSessionSubject(session, rec, configuredAdmin)
+    if (!subject) {
       if (buyer && optionalBuyer) return false
       return rejectAuth(
         req,
@@ -1475,16 +1479,16 @@ function requireAuth(req, res, { keyGate = true, buyer = false, optionalBuyer = 
         makeError({
           type: ErrorType.AUTH,
           code: ErrorCode.INVALID_API_KEY,
-          message: 'Panel session is no longer valid. Please sign in again.',
+          message: 'Invalid credentials',
           status: 401,
         }),
       )
     }
-    req.panelUser = session.user
-    req.panelRole = rec?.role || (isEnvBootstrapAdmin ? 'admin' : 'user')
-    req.panelUserId = rec?.id || null
-    req.panelVmCreateQuota = rec?.vm_create_quota ?? 0
-    if (buyer) req.panelBuyerOwner = sessionBuyerOwner(session, rec, getPanelAdmin())
+    req.panelUser = subject.user
+    req.panelRole = subject.role
+    req.panelUserId = subject.userId
+    req.panelVmCreateQuota = subject.vmCreateQuota
+    if (buyer) req.panelBuyerOwner = sessionBuyerOwner(session, rec, configuredAdmin)
     if (!buyer) {
       req._authVerified = true
       req._authVerifiedWithGate = Boolean(req._authVerifiedWithGate || keyGate)
@@ -1586,7 +1590,7 @@ async function requireAuthAsync(req, res, { keyGate = true, buyer = false, optio
       }),
     )
   }
-  const session = verifyPanelSession(token)
+  const session = await verifyPanelSessionAsync(token)
   if (session) {
     if (!allowRate('panel:' + session.user)) {
       return rejectAuth(
@@ -1605,12 +1609,8 @@ async function requireAuthAsync(req, res, { keyGate = true, buyer = false, optio
         ? await panelUsers.getByUsernameAsync(session.user)
         : panelUsers.getByUsername(session.user)
     const configuredAdmin = getPanelAdmin()
-    const isEnvBootstrapAdmin =
-      !rec &&
-      session.role === 'admin' &&
-      Boolean(configuredAdmin?.username) &&
-      session.user === configuredAdmin.username
-    if ((!rec && !isEnvBootstrapAdmin) || rec?.disabled) {
+    const subject = resolveActivePanelSessionSubject(session, rec, configuredAdmin)
+    if (!subject) {
       if (buyer && optionalBuyer) return false
       return rejectAuth(
         req,
@@ -1618,16 +1618,16 @@ async function requireAuthAsync(req, res, { keyGate = true, buyer = false, optio
         makeError({
           type: ErrorType.AUTH,
           code: ErrorCode.INVALID_API_KEY,
-          message: 'Panel session is no longer valid. Please sign in again.',
+          message: 'Invalid credentials',
           status: 401,
         }),
       )
     }
-    req.panelUser = session.user
-    req.panelRole = rec?.role || (isEnvBootstrapAdmin ? 'admin' : 'user')
-    req.panelUserId = rec?.id || null
-    req.panelVmCreateQuota = rec?.vm_create_quota ?? 0
-    if (buyer) req.panelBuyerOwner = sessionBuyerOwner(session, rec, getPanelAdmin())
+    req.panelUser = subject.user
+    req.panelRole = subject.role
+    req.panelUserId = subject.userId
+    req.panelVmCreateQuota = subject.vmCreateQuota
+    if (buyer) req.panelBuyerOwner = sessionBuyerOwner(session, rec, configuredAdmin)
     if (!buyer) {
       req._authVerified = true
       req._authVerifiedWithGate = Boolean(req._authVerifiedWithGate || keyGate)
@@ -2601,6 +2601,7 @@ const gracefulShutdown = createGracefulShutdown({
       { name: 'pg-log-writer', fn: () => stopPgLogWriter() },
       { name: 'write-behind', fn: () => flushWrites() },
       { name: 'issued-tool-replay', fn: () => issuedToolReplayStore?.flush?.() },
+      { name: 'panel-sessions', fn: () => flushPanelSessionsAsync() },
       {
         name: 'request-log',
         fn: async () => {

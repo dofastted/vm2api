@@ -3,7 +3,7 @@
 //! Aligned 1:1 with `src/lib/scheduler/scheduler-runtime.mjs` (`persistDrainBatchToPg` /
 //! `#persistDrainBatch` / `saveResetWatermarks*`), `src/lib/db/repos/scheduler-pools-repo.mjs`,
 //! `src/lib/db/repos/settings-repo.mjs`, and `src/lib/db/repos/cluster-nodes-repo.mjs`:
-//! - Dual-engine PostgreSQL 18 (`UNNEST` inside a transaction) and SQLite (`BEGIN IMMEDIATE`).
+//! - PostgreSQL 18 (`UNNEST` inside a transaction).
 //! - Persists `scheduler_sticky_bindings` (13 cols), `scheduler_node_penalties` (7 cols), and
 //!   `settings['scheduler_sticky_reset_watermarks']` (7d TTL, max 4096 entries).
 //! - Reads `settings['model_price_overrides']` & `settings['price_catalog_modelsdev']` for
@@ -60,86 +60,6 @@ impl SchedulerPersistenceStore {
     ) -> Result<Vec<StickyBindingDto>, StoreError> {
         let now_i64 = now_ms as i64;
         match &self.db {
-            StoreDatabase::Sqlite(sqlite) => {
-                sqlite
-                    .read(move |conn| {
-                        let exists: i64 = conn
-                            .query_row(
-                                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'scheduler_sticky_bindings'",
-                                [],
-                                |r| r.get(0),
-                            )
-                            .unwrap_or(0);
-                        if exists == 0 {
-                            return Ok(Vec::new());
-                        }
-                        let mut stmt = conn
-                            .prepare(
-                                "SELECT scope_kind, pool_id, model_family, identity_id, node_type, node_id,
-                                        machine_id, stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation
-                                 FROM scheduler_sticky_bindings
-                                 WHERE expires_at_ms > ?1
-                                 ORDER BY scope_kind, pool_id, model_family, identity_id",
-                            )
-                            .map_err(|e| StoreError::Database(e.to_string()))?;
-                        let rows = stmt
-                            .query_map([now_i64], |r| {
-                                Ok((
-                                    r.get::<_, String>(0)?,
-                                    r.get::<_, String>(1)?,
-                                    r.get::<_, String>(2)?,
-                                    r.get::<_, String>(3)?,
-                                    r.get::<_, String>(4)?,
-                                    r.get::<_, String>(5)?,
-                                    r.get::<_, Option<String>>(6)?,
-                                    r.get::<_, i64>(7).unwrap_or(0),
-                                    r.get::<_, i64>(8).unwrap_or(0),
-                                    r.get::<_, i64>(9).unwrap_or(0),
-                                    r.get::<_, i64>(10).unwrap_or(0),
-                                    r.get::<_, i64>(11).unwrap_or(0),
-                                    r.get::<_, i64>(12).unwrap_or(1),
-                                ))
-                            })
-                            .map_err(|e| StoreError::Database(e.to_string()))?;
-                        let mut out = Vec::new();
-                        for row in rows {
-                            let (
-                                scope_kind,
-                                pool_id,
-                                model_family,
-                                identity_id,
-                                node_type,
-                                node_id,
-                                machine_id,
-                                stood_in,
-                                bound_at_ms,
-                                last_seen_ms,
-                                expires_at_ms,
-                                hits,
-                                generation,
-                            ) = row.map_err(|e| StoreError::Database(e.to_string()))?;
-                            if let Some(dto) = decode_sticky_row(
-                                &scope_kind,
-                                &pool_id,
-                                &model_family,
-                                &identity_id,
-                                &node_type,
-                                &node_id,
-                                machine_id,
-                                stood_in != 0,
-                                bound_at_ms,
-                                last_seen_ms,
-                                expires_at_ms,
-                                hits,
-                                generation,
-                            ) {
-                                out.push(dto);
-                            }
-                        }
-                        Ok(out)
-                    })
-                    .await
-            }
             StoreDatabase::Postgres(pool) => {
                 let client = pool
                     .get()
@@ -205,52 +125,6 @@ impl SchedulerPersistenceStore {
     ) -> Result<Vec<NodePenaltyDto>, StoreError> {
         let now_i64 = now_ms as i64;
         match &self.db {
-            StoreDatabase::Sqlite(sqlite) => {
-                sqlite
-                    .read(move |conn| {
-                        let exists: i64 = conn
-                            .query_row(
-                                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'scheduler_node_penalties'",
-                                [],
-                                |r| r.get(0),
-                            )
-                            .unwrap_or(0);
-                        if exists == 0 {
-                            return Ok(Vec::new());
-                        }
-                        let mut stmt = conn
-                            .prepare(
-                                "SELECT node_type, node_id, model_scope, reason, cooldown_until_ms, ladder_step
-                                 FROM scheduler_node_penalties
-                                 WHERE cooldown_until_ms > ?1",
-                            )
-                            .map_err(|e| StoreError::Database(e.to_string()))?;
-                        let rows = stmt
-                            .query_map([now_i64], |r| {
-                                Ok((
-                                    r.get::<_, String>(0)?,
-                                    r.get::<_, String>(1)?,
-                                    r.get::<_, String>(2)?,
-                                    r.get::<_, String>(3)?,
-                                    r.get::<_, i64>(4)?,
-                                    r.get::<_, i64>(5).unwrap_or(0),
-                                ))
-                            })
-                            .map_err(|e| StoreError::Database(e.to_string()))?;
-                        let mut out = Vec::new();
-                        for row in rows {
-                            let (nt, nid, scope, reason, until, step) =
-                                row.map_err(|e| StoreError::Database(e.to_string()))?;
-                            if let Some(dto) =
-                                decode_penalty_row(&nt, &nid, &scope, &reason, until, step, now_ms)
-                            {
-                                out.push(dto);
-                            }
-                        }
-                        Ok(out)
-                    })
-                    .await
-            }
             StoreDatabase::Postgres(pool) => {
                 let client = pool
                     .get()
@@ -298,7 +172,7 @@ impl SchedulerPersistenceStore {
     }
 
     /// Persist a `DrainResponse` batch (`sticky_upserts`, `sticky_deletes`, `penalty_upserts`,
-    /// `penalty_deletes`, `sticky_reset_watermarks`) atomically to SQLite or PostgreSQL 18.
+    /// `penalty_deletes`, `sticky_reset_watermarks`) atomically to PostgreSQL 18.
     pub async fn persist_drain_batch(&self, batch: &DrainResponse) -> Result<usize, StoreError> {
         let total = batch.sticky_upserts.len()
             + batch.sticky_deletes.len()
@@ -361,181 +235,6 @@ impl SchedulerPersistenceStore {
         let now_iso = ms_to_iso(now_ms);
 
         match &self.db {
-            StoreDatabase::Sqlite(sqlite) => {
-                sqlite
-                    .write(move |conn| {
-                        let tx = conn
-                            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                            .map_err(|e| StoreError::Database(e.to_string()))?;
-
-                        if !sticky_upserts.is_empty() || !sticky_deletes.is_empty() {
-                            let exists: i64 = tx
-                                .query_row(
-                                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'scheduler_sticky_bindings'",
-                                    [],
-                                    |r| r.get(0),
-                                )
-                                .unwrap_or(0);
-                            if exists > 0 {
-                                if !sticky_upserts.is_empty() {
-                                    let mut stmt = tx
-                                        .prepare(
-                                            "INSERT INTO scheduler_sticky_bindings (
-                                                scope_kind, pool_id, model_family, identity_id, node_type, node_id, machine_id,
-                                                stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation
-                                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-                                             ON CONFLICT (scope_kind, pool_id, model_family, identity_id) DO UPDATE SET
-                                                node_type = excluded.node_type,
-                                                node_id = excluded.node_id,
-                                                machine_id = COALESCE(excluded.machine_id, scheduler_sticky_bindings.machine_id),
-                                                stood_in = excluded.stood_in,
-                                                bound_at_ms = excluded.bound_at_ms,
-                                                last_seen_ms = excluded.last_seen_ms,
-                                                expires_at_ms = excluded.expires_at_ms,
-                                                hits = excluded.hits,
-                                                generation = excluded.generation",
-                                        )
-                                        .map_err(|e| StoreError::Database(e.to_string()))?;
-                                    for s in &sticky_upserts {
-                                        stmt.execute(rusqlite::params![
-                                            sticky_scope_str(s.scope_kind),
-                                            s.pool_id.as_str(),
-                                            s.model_family.as_str(),
-                                            s.identity_id.as_str(),
-                                            s.node_type.as_str(),
-                                            s.node_id.as_str(),
-                                            s.machine_id.as_deref(),
-                                            i32::from(s.stood_in),
-                                            s.bound_at_ms as i64,
-                                            s.last_seen_ms as i64,
-                                            s.expires_at_ms as i64,
-                                            s.hits as i64,
-                                            s.generation.max(1) as i64,
-                                        ])
-                                        .map_err(|e| StoreError::Database(e.to_string()))?;
-                                    }
-                                }
-                                if !sticky_deletes.is_empty() {
-                                    let mut stmt = tx
-                                        .prepare(
-                                            "DELETE FROM scheduler_sticky_bindings
-                                             WHERE scope_kind = ?1 AND pool_id = ?2 AND model_family = ?3 AND identity_id = ?4",
-                                        )
-                                        .map_err(|e| StoreError::Database(e.to_string()))?;
-                                    for d in &sticky_deletes {
-                                        stmt.execute(rusqlite::params![
-                                            sticky_scope_str(d.scope_kind),
-                                            d.pool_id.as_str(),
-                                            d.model_family.as_str(),
-                                            d.identity_id.as_str(),
-                                        ])
-                                        .map_err(|e| StoreError::Database(e.to_string()))?;
-                                    }
-                                }
-                            }
-                        }
-
-                        if !penalty_upserts.is_empty() || !penalty_deletes.is_empty() {
-                            let exists: i64 = tx
-                                .query_row(
-                                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'scheduler_node_penalties'",
-                                    [],
-                                    |r| r.get(0),
-                                )
-                                .unwrap_or(0);
-                            if exists > 0 {
-                                if !penalty_upserts.is_empty() {
-                                    let mut stmt = tx
-                                        .prepare(
-                                            "INSERT INTO scheduler_node_penalties (
-                                                node_type, node_id, model_scope, reason, cooldown_until_ms, ladder_step, updated_at
-                                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                                             ON CONFLICT (node_type, node_id, model_scope) DO UPDATE SET
-                                                reason = excluded.reason,
-                                                cooldown_until_ms = excluded.cooldown_until_ms,
-                                                ladder_step = excluded.ladder_step,
-                                                updated_at = excluded.updated_at",
-                                        )
-                                        .map_err(|e| StoreError::Database(e.to_string()))?;
-                                    for p in &penalty_upserts {
-                                        let until = if p.permanent {
-                                            PERMANENT_PENALTY_THRESHOLD_MS
-                                        } else {
-                                            p.cooldown_until_ms.max(now_ms)
-                                        };
-                                        let upd_iso = if p.updated_at_ms > 0 {
-                                            ms_to_iso(p.updated_at_ms)
-                                        } else {
-                                            now_iso.clone()
-                                        };
-                                        let reason = if p.reason.trim().is_empty() {
-                                            "cooldown"
-                                        } else {
-                                            p.reason.as_str()
-                                        };
-                                        stmt.execute(rusqlite::params![
-                                            p.node_type.as_str(),
-                                            p.node_id.as_str(),
-                                            p.model_scope.as_str(),
-                                            reason,
-                                            until as i64,
-                                            p.ladder_step as i64,
-                                            upd_iso,
-                                        ])
-                                        .map_err(|e| StoreError::Database(e.to_string()))?;
-                                    }
-                                }
-                                if !penalty_deletes.is_empty() {
-                                    let mut stmt = tx
-                                        .prepare(
-                                            "DELETE FROM scheduler_node_penalties
-                                             WHERE node_type = ?1 AND node_id = ?2 AND model_scope = ?3",
-                                        )
-                                        .map_err(|e| StoreError::Database(e.to_string()))?;
-                                    for (nt, nid, scope) in &penalty_deletes {
-                                        stmt.execute(rusqlite::params![nt, nid, scope])
-                                            .map_err(|e| StoreError::Database(e.to_string()))?;
-                                    }
-                                }
-                            }
-                        }
-
-                        if !watermarks.is_empty() {
-                            let exists: i64 = tx
-                                .query_row(
-                                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'settings'",
-                                    [],
-                                    |r| r.get(0),
-                                )
-                                .unwrap_or(0);
-                            if exists > 0 {
-                                let existing_raw: Option<String> = tx
-                                    .query_row(
-                                        "SELECT value FROM settings WHERE key = ?1",
-                                        [RESET_WATERMARKS_SETTING_KEY],
-                                        |r| r.get(0),
-                                    )
-                                    .ok();
-                                let existing_val = existing_raw
-                                    .as_deref()
-                                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
-                                let existing = parse_and_filter_watermarks(existing_val.as_ref(), now_ms);
-                                let merged = merge_reset_watermarks(&existing, &watermarks, now_ms);
-                                let encoded = serde_json::to_string(&merged)?;
-                                tx.execute(
-                                    "INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)
-                                     ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                                    rusqlite::params![RESET_WATERMARKS_SETTING_KEY, encoded, now_iso],
-                                )
-                                .map_err(|e| StoreError::Database(e.to_string()))?;
-                            }
-                        }
-
-                        tx.commit().map_err(|e| StoreError::Database(e.to_string()))?;
-                        Ok(total)
-                    })
-                    .await
-            }
             StoreDatabase::Postgres(pool) => {
                 let mut client = pool
                     .get()
@@ -745,8 +444,7 @@ impl SchedulerPersistenceStore {
                         penalty_deletes.iter().map(|d| d.0.clone()).collect();
                     let node_ids: Vec<String> =
                         penalty_deletes.iter().map(|d| d.1.clone()).collect();
-                    let scopes: Vec<String> =
-                        penalty_deletes.iter().map(|d| d.2.clone()).collect();
+                    let scopes: Vec<String> = penalty_deletes.iter().map(|d| d.2.clone()).collect();
                     tx.execute(
                         "DELETE FROM scheduler_node_penalties AS t
                          USING UNNEST($1::text[], $2::text[], $3::text[])
@@ -804,45 +502,6 @@ impl SchedulerPersistenceStore {
         &self,
     ) -> Result<Vec<ClusterDirectLinkDbRow>, StoreError> {
         match &self.db {
-            StoreDatabase::Sqlite(sqlite) => {
-                sqlite
-                    .read(|conn| {
-                        let exists: i64 = conn
-                            .query_row(
-                                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'cluster_node_direct_links'",
-                                [],
-                                |r| r.get(0),
-                            )
-                            .unwrap_or(0);
-                        if exists == 0 {
-                            return Ok(Vec::new());
-                        }
-                        let mut stmt = conn
-                            .prepare(
-                                "SELECT node_id, address, port, token, cert_sha256
-                                 FROM cluster_node_direct_links",
-                            )
-                            .map_err(|e| StoreError::Database(e.to_string()))?;
-                        let rows = stmt
-                            .query_map([], |r| {
-                                Ok(ClusterDirectLinkDbRow {
-                                    node_id: r.get::<_, String>(0)?,
-                                    address: r.get::<_, String>(1)?,
-                                    port: r.get::<_, i64>(2).unwrap_or(7790).clamp(0, u16::MAX as i64)
-                                        as u16,
-                                    raw_token: r.get::<_, String>(3)?,
-                                    cert_sha256: r.get::<_, Option<String>>(4)?,
-                                })
-                            })
-                            .map_err(|e| StoreError::Database(e.to_string()))?;
-                        let mut out = Vec::new();
-                        for row in rows {
-                            out.push(row.map_err(|e| StoreError::Database(e.to_string()))?);
-                        }
-                        Ok(out)
-                    })
-                    .await
-            }
             StoreDatabase::Postgres(pool) => {
                 let client = pool
                     .get()
@@ -879,32 +538,6 @@ impl SchedulerPersistenceStore {
     async fn load_setting_json(&self, key: &str) -> Result<Option<Value>, StoreError> {
         let key_owned = key.to_owned();
         match &self.db {
-            StoreDatabase::Sqlite(sqlite) => {
-                sqlite
-                    .read(move |conn| {
-                        let exists: i64 = conn
-                            .query_row(
-                                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'settings'",
-                                [],
-                                |r| r.get(0),
-                            )
-                            .unwrap_or(0);
-                        if exists == 0 {
-                            return Ok(None);
-                        }
-                        let raw: Option<String> = conn
-                            .query_row(
-                                "SELECT value FROM settings WHERE key = ?1",
-                                [&key_owned],
-                                |r| r.get(0),
-                            )
-                            .ok();
-                        Ok(raw
-                            .as_deref()
-                            .and_then(|s| serde_json::from_str::<Value>(s).ok()))
-                    })
-                    .await
-            }
             StoreDatabase::Postgres(pool) => {
                 let client = pool
                     .get()

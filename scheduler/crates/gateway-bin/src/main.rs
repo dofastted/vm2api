@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_target(false)
         .init();
 
-    let cfg = GatewayConfig::from_env();
+    let cfg = GatewayConfig::from_env()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(cfg.worker_threads)
@@ -166,6 +166,9 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
         db_driver = ?cfg.db_driver,
         pg_pool_max = cfg.pg_pool_max,
         redis_configured = cfg.redis_url.is_some(),
+        redis_state_separate = wired
+            .as_ref()
+            .is_some_and(|w| w.store.cache.has_separate_state_redis()),
         background_tasks = ?bg_tasks,
         "kin-gateway listening"
     );
