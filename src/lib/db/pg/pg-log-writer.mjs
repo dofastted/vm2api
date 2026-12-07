@@ -174,7 +174,7 @@ const DEFAULT_FLUSH_INTERVAL_MS = 200
 const DEFAULT_MAX_PENDING = 20_000
 const DEFAULT_CONCURRENCY = 2
 const MAX_CONCURRENCY = 4
-const DEFAULT_MAX_DEBUG_BYTES = 512 * 1024
+const DEFAULT_MAX_DEBUG_BYTES = 4 * 1024 * 1024
 const DEFAULT_MAX_PARAMS_PER_QUERY = 60_000
 const DEFAULT_CLEANUP_BATCH_SIZE = 5000
 const DEFAULT_CLEANUP_MAX_BATCHES = 200
@@ -634,7 +634,7 @@ export class PgLogWriter {
     this.synchronousCommit = resolveSynchronousCommit(opts.synchronousCommit)
     this.useUnnest = opts.useUnnest !== false
     this.maxDebugBytes = clampPositiveInt(
-      opts.maxDebugBytes ?? opts.maxDebugRecordBytes,
+      opts.maxDebugBytes ?? opts.maxDebugRecordBytes ?? process.env.VM2API_PG_LOG_MAX_DEBUG_BYTES,
       DEFAULT_MAX_DEBUG_BYTES,
       0,
       50 * 1024 * 1024,

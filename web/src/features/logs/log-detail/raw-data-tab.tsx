@@ -95,6 +95,25 @@ function sections(item: RequestLogItem): Section[] {
     { id: 'cache_prefix', label: '缓存前缀', value: item.cache_prefix },
     { id: 'classifier', label: '分类器', value: item.classifier },
   ]
+  if (item._truncated && present(item.preview)) {
+    const sizeParts = [
+      typeof item._original_bytes === 'number'
+        ? `原始 ${item._original_bytes.toLocaleString()} 字节`
+        : null,
+      typeof item._max_bytes === 'number'
+        ? `上限 ${item._max_bytes.toLocaleString()} 字节`
+        : null,
+    ].filter(Boolean)
+    all.push({
+      id: 'truncated_preview',
+      label: '原始记录预览（已截断）',
+      value: item.preview,
+      note:
+        sizeParts.length > 0
+          ? `${sizeParts.join(' / ')}，仅保留前段原始 JSON 预览`
+          : '超出单条 debug 记录体积上限，仅保留前段原始 JSON 预览',
+    })
+  }
   return all.filter((s) => present(s.value))
 }
 
@@ -194,6 +213,14 @@ export function RawDataTab({
           // 入站 Key 是攻击者可控的明文：只渲染掩码，不设 title、不提供复制。
           <Badge variant='outline' className='font-mono'>
             入站 Key {maskPresentedKey(item.api_key_presented)}
+          </Badge>
+        ) : null}
+        {item?._truncated ? (
+          <Badge variant='secondary' className='font-mono'>
+            原始记录已截断
+            {typeof item._original_bytes === 'number'
+              ? ` (${(item._original_bytes / 1024 / 1024).toFixed(2)} MiB)`
+              : ''}
           </Badge>
         ) : null}
       </div>
