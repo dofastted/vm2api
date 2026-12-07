@@ -95,6 +95,7 @@ import {
   buildGeminiFailureReport,
   classifyGeminiFailure,
   isGeminiContextOverflowFailure,
+  isIndividualQuotaReachedFailure,
   isLocalBridgeDisconnectFailure,
   isLocalGeminiFailure,
   isLocalToolContractFailure,
@@ -4335,7 +4336,7 @@ export function createGeminiScheduler({
     const cooldownLeftMs = Number(node.cooldown_left_ms) || 0
     const cooldownUntilMs = Number(node.node_cooldown_until_ms || node.cooldown_until_ms) || 0
     const nodeCooldownActive = cooldownLeftMs > 0 || (cooldownUntilMs > 0 && cooldownUntilMs > tsNow)
-    if (cooldownReason === 'quota_exhausted' && nodeCooldownActive) {
+    if ((cooldownReason === 'quota_exhausted' || cooldownReason === 'rate_limit_429') && nodeCooldownActive) {
       return
     }
     const activeModelCooldowns = Array.isArray(node.model_cooldowns)
@@ -6734,9 +6735,13 @@ export function createGeminiScheduler({
             ) {
               failureReport = toRequestScopedFailureReport(failureReport)
             }
+            const isIndividualQuota429 = isIndividualQuotaReachedFailure(failure)
             const isUpstream429FailoverBlocked =
-              !failure?.localError && (attemptUpstreamStatus === 429 || failureCode === 'gemini_quota_exhausted')
-            const explicitFailoverAllowed = !isUpstream429FailoverBlocked && failure?.failoverable === true
+              !failure?.localError &&
+              !isIndividualQuota429 &&
+              (attemptUpstreamStatus === 429 || failureCode === 'gemini_quota_exhausted')
+            const explicitFailoverAllowed =
+              !isUpstream429FailoverBlocked && (failure?.failoverable === true || isIndividualQuota429)
             const explicitFailoverBlocked =
               isUpstream429FailoverBlocked ||
               failure?.failoverable === false ||
@@ -6828,7 +6833,7 @@ export function createGeminiScheduler({
             try {
               attemptsRepoRef?.complete?.(requestId, attempts, attemptResult)
             } catch {}
-            if (willRetryOrFailover) {
+            if (willRetryOrFailover && classifiedPolicy?.exemptAttemptError !== true && !isIndividualQuota429) {
               try {
                 boundLifecycleTracker?.recordAttemptError?.({
                   slotId: vmId,

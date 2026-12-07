@@ -4259,3 +4259,120 @@ test('Gemini credential-json export (admin-only, no-store, RT round-trip) and in
   assert.ok(!JSON.stringify(loadedRecords).includes('1//06RawExportSecretRefreshTokenABC'))
   assert.ok(!JSON.stringify(lifecycleEvents).includes('1//06RawExportSecretRefreshTokenABC'))
 })
+
+test('Individual quota reached parses Resets in duration, switches Gemini account, and does not record attempt error', async () => {
+  const { mapCragWorkerError, parseRetryDurationMs } = await import('../../src/lib/gemini/direct-client.mjs')
+  const msg =
+    'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 159h48m18s.'
+  const expectedMs = (159 * 3600 + 48 * 60 + 18) * 1000
+  assert.equal(parseRetryDurationMs(msg), expectedMs)
+
+  const mapped = mapCragWorkerError(429, {
+    code: 'gemini_quota_exhausted',
+    upstream_status: 429,
+    error: msg,
+  })
+  assert.equal(mapped.code, 'gemini_quota_exhausted')
+  assert.equal(mapped.failoverable, true)
+  assert.equal(mapped.retryAfterMs, expectedMs)
+
+  const now = 1_700_000_000_000
+  const policy = classifyGeminiFailure(mapped, { attemptUpstreamStatus: 429, model: 'gemini-3.1-pro', now })
+  assert.equal(policy.action, 'continue')
+  assert.equal(policy.failoverable, true)
+  assert.equal(policy.exemptAttemptError, true)
+  assert.equal(policy.cooldownScope, '*')
+  assert.equal(policy.schedulerErrorClass, 'quota_exhausted')
+  assert.equal(policy.circuit, false)
+
+  const report = buildGeminiFailureReport(mapped, 429, policy, { model: 'gemini-3.1-pro' })
+  assert.equal(report.error_class, 'quota_exhausted')
+  assert.equal(report.cooldown_scope, '*')
+  assert.equal(report.retry_after_sec, 575_298)
+
+  const envs = [
+    makeEnv('env-iq-1', { capabilities: ['streaming', 'multi_turn', 'generation_config'] }),
+    makeEnv('env-iq-2', { capabilities: ['streaming', 'multi_turn', 'generation_config'] }),
+  ]
+  const attemptErrors = []
+  const switchFailures = []
+  let activeIdx = 0
+  const runtime = {
+    async acquireNode() {
+      const env = envs[activeIdx]
+      return {
+        lease_id: `lease-${env.id}`,
+        selected_node: {
+          node_key: `gemini_env:${env.id}`,
+          node_id: env.id,
+          node_type: 'gemini_env',
+        },
+        selection_reason: 'tier_rank',
+        attempt_no: 1,
+      }
+    },
+    async switchNode(payload) {
+      switchFailures.push(payload.failure)
+      activeIdx = 1
+      const env = envs[activeIdx]
+      return {
+        lease_id: `lease-${env.id}`,
+        selected_node: {
+          node_key: `gemini_env:${env.id}`,
+          node_id: env.id,
+          node_type: 'gemini_env',
+        },
+        selection_reason: 'failover',
+        attempt_no: 2,
+      }
+    },
+    async commitLease() {
+      return { ok: true }
+    },
+    async releaseLease() {
+      return { ok: true }
+    },
+    async deleteSticky() {
+      return { ok: true }
+    },
+    async unrestNode() {
+      return { ok: true }
+    },
+    enqueueTelemetry() {},
+    invalidateGeminiEnvsCache() {},
+  }
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: runtime,
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async (_op, payload) => {
+      if (payload.id === 'env-iq-1') {
+        return sseResponse([JSON.stringify({ code: 'gemini_quota_exhausted', upstream_status: 429, error: msg })], {
+          statusCode: 429,
+          contentType: 'application/json',
+        })
+      }
+      return okSse(`ok-${payload.id}`)
+    },
+  })
+  scheduler.setLifecycleTracker({
+    recordAttemptError(ev) {
+      attemptErrors.push(ev)
+    },
+  })
+  const res = await scheduler.complete({
+    model: 'gemini-4-neon-high',
+    text: 'hi',
+    stickyKey: 'k:iq',
+  })
+  assert.equal(res.account_id, 'env-iq-2')
+  assert.equal(switchFailures.length, 1)
+  assert.equal(switchFailures[0].error_class, 'quota_exhausted')
+  assert.equal(switchFailures[0].cooldown_scope, '*')
+  assert.equal(switchFailures[0].retry_after_sec, 575_298)
+  assert.equal(attemptErrors.length, 0, 'Individual quota reached must not increment attempt errors')
+})

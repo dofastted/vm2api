@@ -493,9 +493,12 @@ pub fn apply_failure(
                 }
             }
             ErrorClass::QuotaExhausted => {
+                let explicit_account_wide =
+                    failure.cooldown_scope.as_deref().map(str::trim) == Some("*");
                 let scope = resolve_cooldown_scope(lease, failure, false);
                 let reason = CompactString::const_new("quota_exhausted");
-                if scope.as_str() == "*"
+                if !explicit_account_wide
+                    && scope.as_str() == "*"
                     && lease.node_type == NodeType::GeminiEnv
                     && lease
                         .model_group

@@ -4511,3 +4511,79 @@ async fn aborted_release_with_error_message_never_cools_or_sinks_node() {
     );
     assert!(n.schedulable);
 }
+
+#[tokio::test]
+async fn gemini_explicit_star_quota_exhausted_cools_entire_node_across_all_models_without_probe_or_failure_count()
+ {
+    let mut g1 = node_cfg("gemini_env:g1", "g1", 1, 10, 2, 4);
+    g1.node_type = NodeType::GeminiEnv;
+    let m1 = member("gemini_env:g1", "g1", MemberRole::Active, 1);
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_gem_star"),
+        provider_scope: ProviderScope::Google,
+        members: vec![m1],
+        ..Default::default()
+    };
+
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![g1],
+            pools: vec![pool],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+
+    let mut r1 = req("iq_1", "p_gem_star", "gemini-3.1-pro", "sess_iq_1");
+    r1.model_family = ModelFamily::Gemini;
+    r1.quota_group = Some(CompactString::const_new("gemini"));
+    r1.model_group = Some("gemini-3.1-pro".to_owned());
+    r1.protocol = CompactString::const_new("google");
+    let l1 = eng.acquire(r1).await.unwrap();
+
+    eng.release(ReleaseRequest {
+        lease_id: l1.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::QuotaExhausted),
+        error_signature: Some("gemini_quota_exhausted".to_owned()),
+        error_message: Some("Individual quota reached. Resets in 159h48m18s.".to_owned()),
+        retry_after_sec: Some(575_298),
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: Some(CompactString::const_new("*")),
+    });
+
+    let snap = eng.live_snapshot();
+    let n = snap
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "gemini_env:g1")
+        .unwrap();
+    assert!(
+        n.node_cooldown_until_ms > 0,
+        "explicit cooldown_scope='*' must apply node-wide cooldown"
+    );
+    assert_eq!(n.node_cooldown_reason.as_deref(), Some("quota_exhausted"));
+    assert_eq!(n.consecutive_failures, 0);
+
+    // Subsequent requests for ANY model/group (e.g. 3p on same Google account) must be blocked (no probeOne).
+    let mut r2 = req("iq_2", "p_gem_star", "claude-sonnet-4-6", "sess_iq_2");
+    r2.model_family = ModelFamily::Claude;
+    r2.quota_group = Some(CompactString::const_new("3p"));
+    r2.model_group = Some("3p".to_owned());
+    r2.protocol = CompactString::const_new("google");
+    assert!(
+        eng.acquire(r2).await.is_err(),
+        "cooled GeminiEnv must not be routed even on a different model_group"
+    );
+}
