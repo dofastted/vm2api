@@ -715,6 +715,135 @@ async fn api_key_auth_quota_cap_hit_flushes_immediately_and_invalidates_cache() 
 }
 
 #[tokio::test]
+async fn api_key_expiry_and_request_quota_overlay_and_cap_hit_enforcement() {
+    let dir = TempDir::new("auth-expiry-req-quota");
+    let sqlite = SqliteStore::open(dir.path.join("auth_req.db")).unwrap();
+    init_test_sqlite_schema(&sqlite).await;
+
+    let secret = "test-hmac-secret-expiry-req";
+    let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+    let auth = GatewayAuthStore::new(
+        StoreDatabase::Sqlite(Arc::clone(&sqlite)),
+        Arc::clone(&cache),
+        AuthStoreConfig {
+            hash_secret: Some(secret.to_string()),
+            write_behind_enabled: true,
+            ..Default::default()
+        },
+    );
+
+    let exp_raw = "kin-test-expired-key-123456";
+    let exp_hash = auth.hash_api_key(exp_raw);
+    let req_raw = "kin-test-request-quota-key-123456";
+    let req_hash = auth.hash_api_key(req_raw);
+
+    sqlite
+        .write(move |conn| {
+            conn.execute(
+                "INSERT INTO api_keys (id, name, key, key_hash, status, expires_at, quota_requests, quota_requests_used)
+                 VALUES ('key_exp', 'exp-key', ?1, ?2, 'active', '2023-11-14T22:13:20.000Z', 0, 0)",
+                rusqlite::params![format!("hmac:{exp_hash}"), &exp_hash],
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO api_keys (id, name, key, key_hash, status, quota_requests, quota_requests_used, quota)
+                 VALUES ('key_req', 'req-key', ?1, ?2, 'active', 2, 0, 0.0)",
+                rusqlite::params![format!("hmac:{req_hash}"), &req_hash],
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // 2023-11-14T22:13:20.000Z == 1_700_000_000_000 ms
+    let before_exp_ms = 1_699_999_999_999u64;
+    let at_exp_ms = 1_700_000_000_000u64;
+
+    // 1. Key is allowed 1ms before `expires_at` and rejected at/after `expires_at`.
+    let exp_rec = auth.authenticate_api_key(exp_raw).await.unwrap().unwrap();
+    assert_eq!(
+        check_api_key_quota(&exp_rec, before_exp_ms),
+        QuotaCheckVerdict::Allowed
+    );
+    assert_eq!(
+        check_api_key_quota(&exp_rec, at_exp_ms),
+        QuotaCheckVerdict::StatusDisabled {
+            status: "expired".to_string()
+        }
+    );
+
+    // 2. Request-count quota (`quota_requests = 2`) with $0 USD quota:
+    //    Request 1 stays in write-behind overlay and immediately increments `quota_requests_used` to 1.
+    let req_rec0 = auth.authenticate_api_key(req_raw).await.unwrap().unwrap();
+    assert_eq!(
+        check_api_key_quota(&req_rec0, before_exp_ms),
+        QuotaCheckVerdict::Allowed
+    );
+
+    auth.record_billing_delta(BillingDelta {
+        api_key_id: CompactString::const_new("key_req"),
+        requests: 1,
+        cost_usd: 0.0,
+        now_ms: before_exp_ms,
+        force_sync_flush: false,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(auth.pending_local_dirty_count(), 1);
+
+    let req_rec1 = auth.authenticate_api_key(req_raw).await.unwrap().unwrap();
+    assert_eq!(extract_request_quota(&req_rec1), (2, 1));
+    assert_eq!(
+        check_api_key_quota(&req_rec1, before_exp_ms),
+        QuotaCheckVerdict::Allowed
+    );
+
+    // 3. Request 2 hits `quota_requests == 2`: MUST synchronously flush combined count to DB,
+    //    invalidate L1 cache, and reject subsequent `check_api_key_quota` calls immediately.
+    auth.record_billing_delta(BillingDelta {
+        api_key_id: CompactString::const_new("key_req"),
+        requests: 1,
+        cost_usd: 0.0,
+        now_ms: before_exp_ms + 500,
+        force_sync_flush: false,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(auth.pending_local_dirty_count(), 0);
+    assert!(
+        cache
+            .get_l1_raw(&format!("apikey:auth:{}", auth.hash_api_key(req_raw)))
+            .is_none()
+    );
+
+    let db_req_used: i64 = sqlite
+        .read(|conn| {
+            conn.query_row(
+                "SELECT quota_requests_used FROM api_keys WHERE id = 'key_req'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(db_req_used, 2);
+
+    let req_rec2 = auth.authenticate_api_key(req_raw).await.unwrap().unwrap();
+    assert_eq!(extract_request_quota(&req_rec2), (2, 2));
+    assert_eq!(
+        check_api_key_quota(&req_rec2, before_exp_ms + 1_000),
+        QuotaCheckVerdict::UsdQuotaExhausted {
+            limit: 2.0,
+            used: 2.0,
+        }
+    );
+}
+
+#[tokio::test]
 async fn billing_delta_sort_by_key_id_and_batch_flush_reclaim_semantics() {
     // 1. Verify deterministic ascending key_id ordering (prevents PG 40P01 deadlocks).
     let mut entries = vec![

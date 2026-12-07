@@ -629,9 +629,14 @@ fn active_window_used(win: &WindowQuotaState, duration_ms: u64, now_ms: u64) -> 
 }
 
 /// Determine whether `BillingDelta::force_sync_flush` must be set to prevent quota oversell:
+/// - Request-count quota `quota_requests > 0 && quota_requests_used + 1 >= quota_requests`; OR
 /// - Total `quota_limit > 0 && quota_used + cost_usd >= quota_limit`; OR
 /// - Any active rolling spend window (`5h`, `1d`, `7d`) with `limit > 0` reaches >= 95% of `limit`.
 pub fn should_force_sync_flush(api_key: &ApiKeyAuthRecord, cost_usd: f64, now_ms: u64) -> bool {
+    let (req_limit, req_used) = gateway_store::extract_request_quota(api_key);
+    if req_limit > 0 && req_used.saturating_add(1) >= req_limit {
+        return true;
+    }
     if !cost_usd.is_finite() || cost_usd <= 0.0 {
         return false;
     }
@@ -2838,12 +2843,14 @@ pub fn normalize_openai_service_tier(raw: Option<&str>) -> Option<&'static str> 
 }
 
 /// Channel-specific billing multiplier (`pricing.mjs:channelBillingMultiplier`).
-/// Gemini OAuth (`via == "craggemini" || auth_method == "oauth"`) bills `gemini-4-carbon` at `3×`.
+/// Gemini OAuth (`via == "craggemini" || via == "gemini-images" || auth_method == "oauth"`)
+/// bills `gemini-4-carbon` at `3×`.
 pub fn channel_billing_multiplier(pricing_key: &str, channel: &PricingChannelContext) -> f64 {
     let via = channel.via.as_deref().unwrap_or("").trim();
     let auth = channel.auth_method.as_deref().unwrap_or("").trim();
-    let is_gemini_oauth =
-        via.eq_ignore_ascii_case("craggemini") || auth.eq_ignore_ascii_case("oauth");
+    let is_gemini_oauth = via.eq_ignore_ascii_case("craggemini")
+        || via.eq_ignore_ascii_case("gemini-images")
+        || auth.eq_ignore_ascii_case("oauth");
     if is_gemini_oauth && pricing_key == "gemini-4-carbon" {
         3.0
     } else {
@@ -4222,5 +4229,58 @@ mod tests {
         );
         assert!(legacy.known);
         close(legacy.total_cost, 0.425);
+    }
+
+    #[test]
+    fn force_sync_flush_on_request_quota_cap_and_gemini_images_channel_multiplier() {
+        assert_eq!(
+            channel_billing_multiplier(
+                "gemini-4-carbon",
+                &PricingChannelContext {
+                    via: Some("gemini-images".to_owned()),
+                    auth_method: None,
+                },
+            ),
+            3.0
+        );
+        assert_eq!(
+            channel_billing_multiplier(
+                "gemini-4-carbon",
+                &PricingChannelContext {
+                    via: Some("gemini_api_key".to_owned()),
+                    auth_method: None,
+                },
+            ),
+            1.0
+        );
+
+        let mut rec = ApiKeyAuthRecord {
+            id: "key_req_cap".into(),
+            key_hash: "h".into(),
+            owner_id: None,
+            role: "user".into(),
+            status: "active".into(),
+            allowed_vms: Vec::new(),
+            allowed_pool_ids: Vec::new(),
+            allowed_models: Vec::new(),
+            tier_policy: Some(json!({
+                "quota_requests": 3,
+                "quota_requests_used": 1,
+            })),
+            rate_multiplier: 1.0,
+            quota_limit: None,
+            quota_used: 0.0,
+            window_5h: WindowQuotaState::default(),
+            window_1d: WindowQuotaState::default(),
+            window_7d: WindowQuotaState::default(),
+            max_concurrency: None,
+        };
+        assert!(!should_force_sync_flush(&rec, 0.0, 1_700_000_000_000));
+        rec.tier_policy = Some(json!({
+            "quota_requests": 3,
+            "quota_requests_used": 2,
+        }));
+        // Even on $0.00 / unpriced requests, hitting `quota_requests` must force a synchronous flush.
+        assert!(should_force_sync_flush(&rec, 0.0, 1_700_000_000_000));
     }
 }
