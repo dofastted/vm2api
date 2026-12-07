@@ -38,6 +38,7 @@ import {
   geminiBusinessEvidenceValid,
   geminiEligibilityNotice,
   geminiEvidenceDetail,
+  geminiGoogleAccountBadge,
   geminiInferenceErrorAction,
   geminiInferenceErrorLabel,
   geminiModelAvailability,
@@ -572,6 +573,7 @@ function SchedCell({ vm }: { vm: Vm }) {
           ? TriangleAlert
           : style.icon
   const geminiSummary = geminiSchedSummary(vm)
+  const googleBadge = vm.gemini ? geminiGoogleAccountBadge(vm.gemini) : null
   const reason = geminiSummary
     ? restricted && restrictLabel
       ? `受限 · ${restrictLabel}`
@@ -609,6 +611,33 @@ function SchedCell({ vm }: { vm: Vm }) {
         />
         {label}
       </span>
+      {googleBadge ? (
+        <span
+          data-google-account-badge={googleBadge.kind}
+          className={cn(
+            'inline-flex shrink-0 items-center gap-1 rounded-[4px] border px-1.5 py-px text-[10.5px] leading-[1.4] font-semibold',
+            googleBadge.kind === 'verification_required'
+              ? 'border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300'
+              : 'border-red-500/40 bg-red-500/12 text-red-700 dark:text-red-300'
+          )}
+          title={googleBadge.title}
+        >
+          <span>{googleBadge.label}</span>
+          {googleBadge.url && googleBadge.urlLabel ? (
+            <a
+              href={googleBadge.url}
+              target='_blank'
+              rel='noopener noreferrer'
+              data-row-stop=''
+              onClick={(e) => e.stopPropagation()}
+              className='inline-flex items-center gap-0.5 underline underline-offset-2 hover:opacity-80'
+            >
+              {googleBadge.urlLabel}
+              <ExternalLink className='size-2.5 shrink-0' aria-hidden />
+            </a>
+          ) : null}
+        </span>
+      ) : null}
       <span
         className={cn(
           'w-[42px] shrink-0 rounded-[3px] px-1 text-center text-[11px] leading-[1.5] font-bold tabular-nums',

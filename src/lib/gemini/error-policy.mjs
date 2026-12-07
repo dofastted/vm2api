@@ -147,7 +147,8 @@ const TRANSIENT_SAME_ACCOUNT_CODES = new Set([
 const PROXY_EDGE_403_RE = /<html|<!doctype|cloudflare|cf-ray|just a moment|\bproxy\b/i
 const ACCOUNT_WIDE_QUOTA_RE =
   /account_quota_exhausted|insufficient_g1_credits_balance|individual\s+quota\s+reached|plan limit|hit your limit|daily limit|weekly limit|subscription quota/i
-const TOS_DISABLED_TEXT_RE = /terms of service|service has been disabled in this account/i
+const TOS_DISABLED_TEXT_RE =
+  /terms of service|service has been disabled in this account|违反服务条款|因违反服务条款已停用/i
 const ACCOUNT_SUSPENDED_TEXT_RE = /\baccount\s+(?:has been\s+|is\s+)?(?:suspended|disabled|banned)\b/i
 const ORG_DISABLED_TEXT_RE = /organization has been disabled/i
 
