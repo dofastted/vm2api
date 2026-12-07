@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { readWorkerCredentialFile } from '../../src/lib/oauth/oauth-credentials.mjs'
 import { readCodexAccounts } from '../../src/lib/vm/codex-slot.mjs'
 import { isLocalEgressProxy } from '../../src/lib/vm/egress.mjs'
@@ -85,12 +85,12 @@ function makeHandler(project, body, { pool, role = 'admin', panelUsers = null, c
   return { handlePanel, response }
 }
 
-function makePool(t) {
-  const db = createDatabase({ dbPath: ':memory:' })
+async function makePool(t) {
+  const { db, close } = await openTestDatabase({ prefix: 'vm_pkg_pool' })
   const pool = new ProxyPool({ db })
-  t.after(() => {
+  t.after(async () => {
     pool.stopScheduler()
-    db.close()
+    await close()
   })
   return pool
 }
@@ -136,7 +136,7 @@ test('package export keeps a window whose stored fields are partly invalid', () 
 test('import creates the slot and rolls a colliding id forward', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const pool = makePool(t)
+  const pool = await makePool(t)
   const doc = claudePackage('vm-pkg')
   const first = makeHandler(root, doc, { pool })
   await first.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
@@ -176,7 +176,7 @@ test('import creates the slot and rolls a colliding id forward', async (t) => {
 test('write-back updates the current slot and leaves runtime counters', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-put-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const pool = makePool(t)
+  const pool = await makePool(t)
   const created = makeHandler(root, claudePackage('vm-pkg'), { pool })
   await created.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
   assert.equal(created.response.status, 201, created.response.body?.error?.message)
@@ -209,7 +209,7 @@ test('local egress imports as px-local and codex tokens stay out of vm.json', as
     await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
     fs.rmSync(root, { recursive: true, force: true })
   })
-  const pool = makePool(t)
+  const pool = await makePool(t)
   const local = claudePackage('vm-local')
   local.proxy = { kind: 'local' }
   const localRes = makeHandler(root, local, { pool })
@@ -258,7 +258,7 @@ test('local egress imports as px-local and codex tokens stay out of vm.json', as
 test('user cannot download a package and cannot import past the create quota', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-user-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const pool = makePool(t)
+  const pool = await makePool(t)
   const admin = makeHandler(root, claudePackage('vm-pkg'), { pool })
   await admin.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
   assert.equal(admin.response.status, 201, admin.response.body?.error?.message)
@@ -284,7 +284,7 @@ test('user cannot download a package and cannot import past the create quota', a
 test('admin export returns the SOCKS password', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-get-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const pool = makePool(t)
+  const pool = await makePool(t)
   const created = makeHandler(root, claudePackage('vm-pkg'), { pool })
   await created.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
   const got = makeHandler(root, null, { pool })
@@ -298,7 +298,7 @@ test('admin export returns the SOCKS password', async (t) => {
 test('Claude family session limits round-trip through package export, import, and unpinned write-back', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-family-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const pool = makePool(t)
+  const pool = await makePool(t)
   const unpinnedDoc = claudePackage('vm-family')
   assert.equal(unpinnedDoc.vm.policy.maxPrimarySessions, null)
   assert.equal(unpinnedDoc.vm.policy.maxPrimarySessionsOverride, false)
@@ -366,7 +366,7 @@ test('Claude family session limits round-trip through package export, import, an
 test('crag-debian13 & debian-13 package import auto-closes to dataplane=crag, rejects openai, and honors deferredCrag on bring-up', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-cd13-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const pool = makePool(t)
+  const pool = await makePool(t)
 
   // 1. Both canonical crag-debian13 and alias debian-13 auto-close to dataplane='crag' + crag_kernel_version='v2' even when dataplane='wrap'
   for (const [id, kernel] of [
@@ -438,12 +438,11 @@ test('crag-debian13 & debian-13 package import auto-closes to dataplane=crag, re
 test('commitVmPackage persists slot_code/slot_seq and migrates legacy default names while keeping custom names', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-slotcode-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const pool = makePool(t)
-  const { createDatabase } = await import('../../src/lib/db/database.mjs')
+  const pool = await makePool(t)
   const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
   const { commitVmPackage } = await import('../../src/lib/vm/vm-package.mjs')
-  const db = createDatabase({ dbPath: path.join(root, 'pkg.sqlite') })
-  t.after(() => db.close())
+  const { db, close } = await openTestDatabase({ prefix: 'vm_pkg_slot_reg' })
+  t.after(async () => await close())
   const slotRegistry = createSlotIdentityRegistry({ db })
 
   const legacyDoc = claudePackage('vm-01')
@@ -477,6 +476,37 @@ test('commitVmPackage persists slot_code/slot_seq and migrates legacy default na
   assert.equal(disk2.slot_code, 'vm-a-02')
   assert.equal(disk2.slot_seq, 2)
   assert.equal(disk2.name, '包内主号')
+
+  // #2987: custom non-auto slot ID (`gpt-demo`) keeps explicit `name === id` across create and credential re-import
+  const sameIdDoc = claudePackage('gpt-demo')
+  sameIdDoc.vm.name = 'gpt-demo'
+  sameIdDoc.proxy = { kind: 'local' }
+  const r3 = await commitVmPackage({
+    projectRoot: root,
+    parsed: parseVmPackage(sameIdDoc),
+    mode: 'create',
+    proxyPool: pool,
+    slotRegistry,
+  })
+  assert.equal(r3.ok, true, JSON.stringify(r3))
+  const disk3 = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'gpt-demo.json'), 'utf8'))
+  assert.equal(disk3.slot_code, 'vm-a-03')
+  assert.equal(disk3.name, 'gpt-demo')
+
+  const reimportDoc = claudePackage('gpt-demo')
+  delete reimportDoc.vm.name
+  reimportDoc.proxy = { kind: 'local' }
+  const r4 = await commitVmPackage({
+    projectRoot: root,
+    parsed: parseVmPackage(reimportDoc),
+    mode: 'update',
+    targetId: 'gpt-demo',
+    proxyPool: pool,
+    slotRegistry,
+  })
+  assert.equal(r4.ok, true, JSON.stringify(r4))
+  const disk4 = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'gpt-demo.json'), 'utf8'))
+  assert.equal(disk4.name, 'gpt-demo')
 })
 
 test('codex package supports host service mode by default, allows explicit docker/kvm override, exports runtime_type, and rejects host for anthropic', async (t) => {
@@ -485,7 +515,7 @@ test('codex package supports host service mode by default, allows explicit docke
     await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
     fs.rmSync(root, { recursive: true, force: true })
   })
-  const pool = makePool(t)
+  const pool = await makePool(t)
 
   // 1. Exported host codex slot keeps runtime_type=host and kernel=null
   const exportedHost = buildVmPackage({
@@ -584,7 +614,7 @@ test('codex package create and online PUT write-back use ABI 2 shared credential
     await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
     fs.rmSync(root, { recursive: true, force: true })
   })
-  const pool = makePool(t)
+  const pool = await makePool(t)
   const upserts = []
   const imports = []
   const codexKernelOps = {
