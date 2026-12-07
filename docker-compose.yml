@@ -67,7 +67,7 @@ services:
       - --maxmemory
       - "${REDIS_MAXMEMORY:-256mb}"
       - --maxmemory-policy
-      - allkeys-lru
+      - "${REDIS_MAXMEMORY_POLICY:-volatile-lru}"
       - --requirepass
       - "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}"
     volumes:
@@ -84,6 +84,9 @@ services:
     container_name: ${VM2API_CONTAINER_NAME:-vm2api}
     restart: unless-stopped
     init: true
+    # Standalone graceful shutdown budget: up to 25s in-flight drain + 9s two-phase
+    # afterDrain flush/close + 5s busy-backup exit grace (~39s worst case, #3228).
+    stop_grace_period: ${VM2API_STOP_GRACE_PERIOD:-45s}
     network_mode: host
     depends_on:
       postgres:

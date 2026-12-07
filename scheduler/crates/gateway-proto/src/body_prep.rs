@@ -2255,6 +2255,153 @@ fn merge_consecutive_messages(messages: Vec<Value>) -> Vec<Value> {
     out
 }
 
+fn is_directive_only_system_wire_msg(msg: &Value) -> bool {
+    msg.get("role").and_then(Value::as_str) == Some("system")
+        && msg.get("clear_at").is_none_or(Value::is_null)
+        && msg
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        && msg
+            .get("output_config")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+}
+
+fn is_assistant_ending_in_server_tool_result(msg: &Value) -> bool {
+    msg.get("role").and_then(Value::as_str) == Some("assistant")
+        && msg
+            .get("content")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.last())
+            .and_then(|b| b.get("type"))
+            .and_then(Value::as_str)
+            .is_some_and(|ty| ty != "tool_result" && ty.ends_with("_tool_result"))
+}
+
+fn push_or_merge_non_directive_system_msg(target: &mut Vec<Value>, sys_msg: Value) {
+    let mut trailing_directives = Vec::new();
+    while target.last().is_some_and(is_directive_only_system_wire_msg) {
+        trailing_directives.push(target.pop().unwrap());
+    }
+    if let Some(prev) = target.last_mut() {
+        if prev.get("role").and_then(Value::as_str) == Some("system")
+            && !is_directive_only_system_wire_msg(prev)
+        {
+            let mut merged_blocks = normalize_content_to_vec(prev.get("content"));
+            merged_blocks.extend(normalize_content_to_vec(sys_msg.get("content")));
+            if let Some(pobj) = prev.as_object_mut() {
+                pobj.insert("content".to_owned(), Value::Array(merged_blocks));
+                if let Some(right_cfg) = sys_msg.get("output_config").and_then(Value::as_object) {
+                    let mut combined = pobj
+                        .get("output_config")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    for (k, v) in right_cfg {
+                        combined.insert(k.clone(), v.clone());
+                    }
+                    if !combined.is_empty() {
+                        pobj.insert("output_config".to_owned(), Value::Object(combined));
+                    }
+                }
+                if let Some(right_clear) = sys_msg.get("clear_at").filter(|v| !v.is_null()) {
+                    let next_clear = match (
+                        pobj.get("clear_at").and_then(Value::as_i64),
+                        right_clear.as_i64(),
+                    ) {
+                        (Some(l), Some(r)) => Value::from(l.max(r)),
+                        _ => right_clear.clone(),
+                    };
+                    pobj.insert("clear_at".to_owned(), next_clear);
+                }
+            }
+            for d in trailing_directives.into_iter().rev() {
+                target.push(d);
+            }
+            return;
+        }
+    }
+    target.push(sys_msg);
+    for d in trailing_directives.into_iter().rev() {
+        target.push(d);
+    }
+}
+
+fn reanchor_stranded_system_turns(messages: Vec<Value>) -> Vec<Value> {
+    if !messages
+        .iter()
+        .any(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+    {
+        return merge_consecutive_messages(messages);
+    }
+    fn next_conv_role(slice: &[Value]) -> Option<&str> {
+        for m in slice {
+            if let Some(r @ ("user" | "assistant")) = m.get("role").and_then(Value::as_str) {
+                return Some(r);
+            }
+        }
+        None
+    }
+    fn has_later_user(slice: &[Value]) -> bool {
+        slice
+            .iter()
+            .any(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+    }
+
+    let mut reanchored: Vec<Value> = Vec::with_capacity(messages.len());
+    let mut deferred: std::collections::VecDeque<Value> = std::collections::VecDeque::new();
+
+    let len = messages.len();
+    for i in 0..len {
+        let rest = &messages[i + 1..];
+        let is_dir_only = is_directive_only_system_wire_msg(&messages[i]);
+        let role = messages[i].get("role").and_then(Value::as_str);
+        if is_dir_only {
+            reanchored.push(messages[i].clone());
+            continue;
+        }
+        if role == Some("system") {
+            let anchor = reanchored
+                .iter()
+                .rev()
+                .find(|m| !is_directive_only_system_wire_msg(m));
+            let valid_prev = anchor.is_some_and(|a| {
+                matches!(
+                    a.get("role").and_then(Value::as_str),
+                    Some("user" | "system")
+                ) || is_assistant_ending_in_server_tool_result(a)
+            });
+            let next_role = next_conv_role(rest);
+            let valid_next = matches!(next_role, None | Some("assistant"));
+            if (!valid_prev || !valid_next) && has_later_user(rest) {
+                deferred.push_back(messages[i].clone());
+            } else {
+                while let Some(d) = deferred.pop_front() {
+                    push_or_merge_non_directive_system_msg(&mut reanchored, d);
+                }
+                push_or_merge_non_directive_system_msg(&mut reanchored, messages[i].clone());
+            }
+            continue;
+        }
+        if role == Some("user") {
+            reanchored.push(messages[i].clone());
+            let next_role = next_conv_role(rest);
+            if !deferred.is_empty() && matches!(next_role, None | Some("assistant")) {
+                while let Some(d) = deferred.pop_front() {
+                    push_or_merge_non_directive_system_msg(&mut reanchored, d);
+                }
+            }
+            continue;
+        }
+        reanchored.push(messages[i].clone());
+    }
+    while let Some(d) = deferred.pop_front() {
+        push_or_merge_non_directive_system_msg(&mut reanchored, d);
+    }
+    merge_consecutive_messages(reanchored)
+}
+
 fn normalize_content_to_vec(content: Option<&Value>) -> Vec<Value> {
     match content {
         Some(Value::Array(arr)) => arr.clone(),
@@ -2382,7 +2529,7 @@ pub fn filter_foreign_thinking_in_place(
     }
 
     let final_messages = if stats.dropped_turns > 0 {
-        merge_consecutive_messages(next_messages)
+        reanchor_stranded_system_turns(next_messages)
     } else {
         next_messages
     };

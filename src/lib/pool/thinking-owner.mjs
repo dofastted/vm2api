@@ -18,7 +18,7 @@ import { enqueueWrite, writeBehindArmed } from '../db/write-behind.mjs'
 import { getCacheRuntime, registerLocalCacheClearer } from '../cache/index.mjs'
 import { BoundedLruCache } from '../cache/cache-client.mjs'
 import { mapThinkingBlocks } from '../protocol/anthropic-policy.mjs'
-import { mergeConsecutiveAnthropicMessages, messageHasTurnControls } from '../protocol/sanitize.mjs'
+import { messageHasTurnControls, reanchorStrandedSystemTurns } from '../protocol/sanitize.mjs'
 
 const EDGE = 100
 const MIN_SIGNATURE = 24
@@ -794,7 +794,7 @@ export function dropForeignThinkingForCrag(
     out.push({ ...message, content })
   })
   // Dropping a whole turn can leave same-role neighbours; merge them (never across turn controls).
-  const next = { ...body, messages: counts.droppedTurns ? mergeConsecutiveAnthropicMessages(out) : out }
+  const next = { ...body, messages: counts.droppedTurns ? reanchorStrandedSystemTurns(out) : out }
   if (counts.openLoop) {
     if (next.thinking) {
       delete next.thinking

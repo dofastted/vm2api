@@ -187,7 +187,7 @@ export function ProtocolPane({
             label='开放 count_tokens 入口'
             desc={
               countTokens
-                ? '开：POST /v1/messages/count_tokens 与面板按槽位的计数探测可用。只算 token，不绑定 sticky、不计费。'
+                ? '开：POST /v1/messages/count_tokens 与面板按实例的计数探测可用。只算 token，不绑定 sticky、不计费。'
                 : '已关：上述两个入口返回 404。实现一直在，这个开关只决定是否放行。'
             }
           >
@@ -257,7 +257,7 @@ export function ProtocolPane({
       <PaneSection
         icon={History}
         title='工具调用历史'
-        desc='槽位推理下在控制面进程内缓存已验证的工具结果原文，避免 DSH 裁剪旧工具输出导致上游缓存失效。API 直连不启用，重启后从自然成功请求重新建立基线。'
+        desc='在控制面内存中缓存历史工具输出原文，避免客户端自动裁剪旧工具结果导致上游 Prompt Cache 失效。仅托管账号池生效，API 直连不启用，服务重启后将随新请求重新建立缓存。'
         aside={
           <Badge variant={preservePrunedTools ? 'default' : 'secondary'}>
             {preservePrunedTools ? `已开 · ${toolPruneCacheMib} MiB` : '已关'}
@@ -269,8 +269,8 @@ export function ProtocolPane({
             label='保护被裁剪的工具调用历史'
             desc={
               preservePrunedTools
-                ? '开：在同认证密钥、同 DSH 会话、同模型与完整历史前缀内，精确还原被 middle-pruned 裁剪的旧工具结果原文。'
-                : '已关：原样转发调用方裁剪后的工具结果历史，不写入进程内原文缓存。'
+                ? '开：在同一 API Key、同一会话与完整历史前缀内，精确还原被客户端自动裁剪的旧工具结果原文以保持缓存命中。'
+                : '已关：原样转发客户端裁剪后的工具结果历史，不写入进程内原文缓存。'
             }
           >
             <Switch
@@ -305,11 +305,11 @@ export function ProtocolPane({
       <PaneSection
         icon={Database}
         title='出站入口'
-        desc='billing 的 cc_entrypoint 和出站 UA 用同一个值。调用方自带的 billing 不改。'
+        desc='统一设置计费头中的 cc_entrypoint 与出站 User-Agent；调用方自带的计费标识保持原样。'
       >
         <SettingRow
           label='cc_entrypoint'
-          desc='仅作用于 cli-node / cli-hop 请求头改写（完整 CRAG v2 原生 CLI 槽不使用该覆盖）。保存后写入各 Claude 槽 kernel.json，cli-node 下次请求读取。'
+          desc='仅作用于 cli-node / cli-hop 模式的请求头改写（完整 CRAG v2 原生 CLI 实例不使用该覆盖）。保存后写入各 Claude 实例并在下次请求生效。'
         >
           <ChipGroup
             label='cc_entrypoint'
@@ -354,7 +354,7 @@ export function ProtocolPane({
             cragDropForeignThinkingFromCompat(compat) === 'all'
               ? '全部：不是本账号签发的块都丢（含签名无记录的）。签名记录不完整时（清库、记录开始前的老会话）会误丢本账号 thinking 并让提示缓存失效。'
               : cragDropForeignThinkingFromCompat(compat) === 'foreign_only'
-                ? '仅他账号：只丢明确记在别账号名下的块；签名无记录的保留，换槽后不必先撞一次签名 400。'
+                ? '仅他账号：只丢明确记在别账号名下的块；签名无记录的保留，切换实例后不必先撞一次签名 400。'
                 : '关：原样重放调用方历史，等上游回 thinking 签名 400 再修。'
           }
         >
@@ -407,14 +407,14 @@ export function ProtocolPane({
       <PaneSection
         icon={Clock3}
         title='CCH 统一附加'
-        desc='仅作用于 cli-node / cli-hop 出站 billing 的 cch 改写（完整 CRAG v2 槽由原生 CLI 自行生成）。开启后缺失也补，不区分试用或订阅。'
+        desc='仅作用于 cli-node / cli-hop 模式出站计费头的 cch 校验字段（完整 CRAG v2 实例由原生 CLI 自行生成）。开启后缺失时自动补全，不区分试用或订阅账号。'
       >
         <SettingRow
           label='强制附加 CCH'
           desc={
             cch
-              ? '开：cli-node / cli-hop 出站补齐 cch；试用号缺失也写。保存后热写入各槽 kernel.json，不重启 CLI。'
-              : '关：cli-node / cli-hop 固定发送 cch=00000;（5 个 0），不计算摘要。'
+              ? '开：在 cli-node / cli-hop 出站时补齐 cch 字段；保存后热写入各实例配置，无需重启客户端。'
+              : '关：在 cli-node / cli-hop 出站时固定发送 cch=00000;（5 个 0），不计算摘要。'
           }
         >
           <Switch
@@ -428,13 +428,13 @@ export function ProtocolPane({
       </PaneSection>
       <PaneSection
         icon={Clock3}
-        title='原生 sticky 槽'
-        desc='仅控制 cli-node / cli-hop 原生 CLI 槽的空闲进程回收（完整 CRAG v2 槽不按此项回收空闲会话）。不是流空闲超时，也不是粘性页的账号绑定 TTL。'
+        title='原生 CLI 空闲回收'
+        desc='仅控制 cli-node / cli-hop 原生 CLI 实例的空闲进程回收（完整 CRAG v2 实例不按此项回收空闲会话）。此项独立于「流空闲超时」及粘性绑定 TTL。'
       >
         <StepperSetting
           id='inference-session-idle-ttl'
-          label='槽空闲超时'
-          desc='从最后一次任务完成开始计时，活动请求不回收；完整 CRAG v2 槽不按此项回收。保存后热生效，不重启内核。'
+          label='实例空闲超时'
+          desc='从最后一次请求完成后开始计时，进行中的会话不会被回收；完整 CRAG v2 实例不按此项回收空闲会话。保存后热生效，无需重启内核。'
           value={sessionIdleTtlFromInference(inference)}
           min={SESSION_IDLE_TTL_SECONDS_MIN}
           max={SESSION_IDLE_TTL_SECONDS_MAX}
@@ -448,7 +448,7 @@ export function ProtocolPane({
       <PaneSection
         icon={KeyRound}
         title='Setup Token hCaptcha'
-        desc='可选 YesCaptcha 兼容服务。仅换票遇到 missing_client_attestation 时解码，并用同一 PKCE/state 重试一次；普通 OAuth 和其他错误不调用。'
+        desc='可选 YesCaptcha 兼容服务。仅授权登录遇到 missing_client_attestation 时解码，并用同一 PKCE/state 重试一次；普通 OAuth 和其他错误不调用。'
         aside={
           <Badge variant={captchaKeySet ? 'default' : 'secondary'}>
             {captchaKeySet ? '已配置' : '未配置'}

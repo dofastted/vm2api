@@ -32,6 +32,8 @@ import {
 } from './virtualized-logs-table'
 
 const mockState = vi.hoisted(() => ({
+  isMobile: false,
+  capturedRowHeight: null as number | null,
   infiniteResult: null as null | Record<string, unknown>,
   activeSessionsResult: {
     data: undefined as ActiveSessionsData | undefined,
@@ -113,21 +115,28 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
   }
 })
 
+vi.mock('@/hooks/use-mobile', () => ({
+  useIsMobile: () => mockState.isMobile,
+}))
+
 vi.mock('@/hooks/use-virtualized-infinite-list', () => ({
   useVirtualizedInfiniteList: (opts: {
     itemCount: number
+    estimateSize: (index: number) => number
     getItemKey?: (index: number) => string | number
   }) => {
+    const size = opts.estimateSize(0)
+    mockState.capturedRowHeight = size
     const keys: Array<string | number> = []
     const virtualItems = Array.from({ length: opts.itemCount }, (_, index) => {
       const key = opts.getItemKey ? opts.getItemKey(index) : index
       keys.push(key)
-      return { index, key, start: index * 52, size: 52 }
+      return { index, key, start: index * size, size }
     })
     mockState.capturedItemKeys = keys
     return {
       parentRef: { current: null },
-      rowVirtualizer: { getTotalSize: () => opts.itemCount * 52 },
+      rowVirtualizer: { getTotalSize: () => opts.itemCount * size },
       virtualItems,
       showScrollToTop: false,
       handleScroll: () => {},
@@ -229,6 +238,8 @@ function makeSession(overrides: Partial<ActiveSession> = {}): ActiveSession {
 }
 
 beforeEach(() => {
+  mockState.isMobile = false
+  mockState.capturedRowHeight = null
   mockState.infiniteResult = null
   mockState.activeSessionsResult = { data: undefined, isLoading: false }
   mockState.lastUseQueryOptions = null
@@ -1072,5 +1083,62 @@ describe('request log detail parallel fetch, log stats key, and batch-only reset
     )
     expect(html).toContain('↑</span>12.41K</span>')
     expect(html).toContain('注入提示词(不计费): 12.4K')
+  })
+
+  it('renders compact mobile card rows without min-w-[900px] table header when useIsMobile is true', () => {
+    mockState.isMobile = true
+    const errRow = makeLogRow({
+      id: 'log_mobile_1',
+      requestId: 'req_mobile_1',
+      statusCode: 429,
+      errorLabel: '限流',
+      model: 'claude-opus-4-6',
+      originalModel: 'claude-opus-4-6',
+      vmName: 'slot-m1',
+      durationMs: 1850,
+      ttftMs: 320,
+      inputTokens: 2000,
+      outputTokens: 500,
+      costUsd: 0.025,
+      actualCostUsd: 0.025,
+    })
+    mockState.infiniteResult = {
+      data: { pages: [{ logs: [errRow], nextCursor: null, hasMore: false }] },
+      error: null,
+      isLoading: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+
+    const html = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled={false}
+        onOpenDetail={() => {}}
+      />
+    )
+    expect(mockState.capturedRowHeight).toBe(88)
+    expect(html).toContain('data-layout="mobile-cards"')
+    expect(html).toContain('data-slot="mobile-log-row"')
+    expect(html).not.toContain('min-w-[900px]')
+    expect(html).toContain('429')
+    expect(html).toContain('限流')
+    expect(html).toContain('claude-opus-4-6')
+    expect(html).toContain('slot-m1')
+    expect(html).toContain('1.85s')
+    expect(html).toContain('TTFT 320ms')
+    expect(html).toContain('↑2K ↓500')
+    expect(html).toContain('$0.025')
+
+    const hiddenVmHtml = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled={false}
+        hiddenColumns={['provider']}
+        onOpenDetail={() => {}}
+      />
+    )
+    expect(hiddenVmHtml).not.toContain('slot-m1')
   })
 })

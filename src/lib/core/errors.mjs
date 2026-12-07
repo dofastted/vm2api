@@ -274,7 +274,7 @@ export function isThirdPartyClientMessage(message = '') {
 export const THIRD_PARTY_CLIENT_CLIENT_MESSAGE =
   '上游将此请求识别为第三方客户端调用，不按订阅额度计费，已拒绝。这不是内容拒答；原样重试会得到同样结果。'
 
-export const IMAGE_TOO_LARGE_MESSAGE = '图片过大,调整上传图片'
+export const IMAGE_TOO_LARGE_MESSAGE = '请求包含的图片体积或尺寸超出上限，请压缩或裁剪后重试'
 
 const IMAGE_DIMENSIONS_TOO_LARGE_MESSAGE = /image dimensions? exceed max allowed size/i
 

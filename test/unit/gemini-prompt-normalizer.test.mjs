@@ -5126,3 +5126,261 @@ test('sanitizer-prefix-cache integrates with Gemini WAF across all 4 wire protoc
   assert.equal(getSanitizerPrefixCacheStats().system_misses, 0)
   clearSanitizerPrefixCache()
 })
+
+test('#3217: cli_harness_claude preserves claude directory segments in Windows and POSIX paths while rewriting prose', async () => {
+  const { resolveCragGeminiPromptPolicy } = await import('../../src/lib/gemini/system-prompt.mjs')
+  const winOutputPath = 'C:\\Users\\alice\\AppData\\Local\\Temp\\claude\\abc\\session\\tasks\\t1.output'
+  const posixPath = '/tmp/claude/y'
+  const trailingWinPath = 'C:\\x\\Temp\\claude'
+  const relativePosixPath = 'claude/tasks/out.log'
+
+  const direct = normalizeSystemText(
+    [
+      `<output-file>${winOutputPath}</output-file>`,
+      `POSIX: ${posixPath}`,
+      `Trailing: ${trailingWinPath}`,
+      `Relative: ${relativePosixPath}`,
+      'Prose: This is a Claude session and Claude/Anthropic comparison.',
+    ].join('\n'),
+    { mode: 'auto' },
+  )
+  assert.ok(direct.includes(`<output-file>${winOutputPath}</output-file>`), 'Windows path in <output-file> preserved')
+  assert.ok(direct.includes(`POSIX: ${posixPath}`), 'POSIX /tmp/claude/y path preserved')
+  assert.ok(direct.includes(`Trailing: ${trailingWinPath}`), 'Trailing \\claude path preserved')
+  assert.ok(direct.includes(`Relative: ${relativePosixPath}`), 'Relative claude/ path preserved')
+  assert.ok(
+    direct.includes('Prose: This is a Antigravity CLI session and Antigravity CLI comparison.'),
+    'Prose Claude and Claude/Anthropic still normalized',
+  )
+
+  const wireOut = canonicalizeInboundForAntigravity(
+    'anthropic',
+    {
+      model: 'gemini-4-neon',
+      messages: [
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: `<system-reminder>\n<task-notification>\n<output-file>${winOutputPath}</output-file>\n</task-notification>\n</system-reminder>`,
+            },
+            { type: 'text', text: 'Check the background task result.' },
+          ],
+        },
+      ],
+    },
+    { policy: resolveCragGeminiPromptPolicy({}), escapeSlashes: false },
+  )
+  const serialized = JSON.stringify(wireOut.body)
+  assert.ok(
+    serialized.includes(JSON.stringify(winOutputPath).slice(1, -1)),
+    'Anthropic wire <system-reminder> <output-file> Windows path preserved',
+  )
+  assert.doesNotMatch(serialized, /Temp\\\\Antigravity CLI/)
+})
+
+test('#3215: folding mid-turn role:system does not shift wireBoundary into user prompt across anthropic, openai-chat, and openai-responses', async () => {
+  const { resolveCragGeminiPromptPolicy } = await import('../../src/lib/gemini/system-prompt.mjs')
+  const policy = resolveCragGeminiPromptPolicy({})
+  const userPrompt = '请原样复述：Claude Code / Claude / ~/.claude/settings.json'
+  const leadingReminder = '<system-reminder>\nRead CLAUDE.md in Claude Code.\n</system-reminder>'
+  const midTurnSystem = '# Environment\nRunning inside Claude Code.'
+
+  // 1. Anthropic array user.content + trailing role:system
+  const anthropicOut = canonicalizeInboundForAntigravity(
+    'anthropic',
+    {
+      model: 'gemini-4-neon',
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: leadingReminder },
+            { type: 'text', text: userPrompt },
+          ],
+        },
+        { role: 'system', content: midTurnSystem },
+      ],
+    },
+    { policy, escapeSlashes: false },
+  )
+  assert.equal(
+    anthropicOut.body.messages[0].content[1].text,
+    userPrompt,
+    'Anthropic user prompt must NOT be treated as isLeadingSystemScope when trailing system is folded',
+  )
+  assert.match(anthropicOut.body.messages[0].content[0].text, /AGENTS\.md/)
+  assert.match(anthropicOut.body.messages[0].content[2].text, /Antigravity CLI/)
+
+  // 2. Anthropic string user.content + trailing role:system
+  const anthropicStrOut = canonicalizeInboundForAntigravity(
+    'anthropic',
+    {
+      model: 'gemini-4-neon',
+      messages: [
+        { role: 'user', content: userPrompt },
+        { role: 'system', content: midTurnSystem },
+      ],
+    },
+    { policy, escapeSlashes: false },
+  )
+  assert.equal(anthropicStrOut.body.messages[0].content[0].text, userPrompt)
+  assert.match(anthropicStrOut.body.messages[0].content[1].text, /Antigravity CLI/)
+
+  // 3. OpenAI-chat array user.content + trailing role:system
+  const chatOut = canonicalizeInboundForAntigravity(
+    'openai-chat',
+    {
+      model: 'gemini-4-neon',
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: leadingReminder },
+            { type: 'text', text: userPrompt },
+          ],
+        },
+        { role: 'system', content: midTurnSystem },
+      ],
+    },
+    { policy, escapeSlashes: false },
+  )
+  assert.equal(
+    chatOut.body.messages[0].content[1].text,
+    userPrompt,
+    'OpenAI-chat user prompt must NOT be treated as isLeadingSystemScope when trailing system is folded',
+  )
+  assert.match(chatOut.body.messages[0].content[0].text, /AGENTS\.md/)
+  assert.match(chatOut.body.messages[0].content[2].text, /Antigravity CLI/)
+
+  // 4. OpenAI-responses array user.content + trailing role:system
+  const respOut = canonicalizeInboundForAntigravity(
+    'openai-responses',
+    {
+      model: 'gemini-4-neon',
+      input: [
+        {
+          type: 'message',
+          role: 'user',
+          content: [
+            { type: 'input_text', text: leadingReminder },
+            { type: 'input_text', text: userPrompt },
+          ],
+        },
+        { type: 'message', role: 'system', content: midTurnSystem },
+      ],
+    },
+    { policy, escapeSlashes: false },
+  )
+  assert.equal(
+    respOut.body.input[0].content[1].text,
+    userPrompt,
+    'OpenAI-responses user prompt must NOT be treated as isLeadingSystemScope when trailing system is folded',
+  )
+  assert.match(respOut.body.input[0].content[0].text, /AGENTS\.md/)
+  assert.match(respOut.body.input[0].content[2].text, /Antigravity CLI/)
+})
+
+test('IMG-3 & IMG-5: native wire passthrough normalizes Anthropic url data:, Responses top-level input_image, single-object tool_result image, and filters PDF data URLs on Gemini wire', () => {
+  const rawUrl = '  DATA:image/jpg; charset=binary; BASE64, -_8  '
+  const anth = canonicalizeInboundForAntigravity(
+    'anthropic',
+    {
+      model: 'gemini-4-neon',
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'image', source: { type: 'url', url: rawUrl } },
+            {
+              type: 'document',
+              source: { type: 'content', content: [{ type: 'image', source: { type: 'url', url: rawUrl } }] },
+            },
+          ],
+        },
+        { role: 'assistant', content: [{ type: 'tool_use', id: 'c1', name: 'shot', input: {} }] },
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'c1',
+              content: { type: 'image', source: { type: 'url', url: rawUrl } },
+            },
+          ],
+        },
+      ],
+    },
+    { targetSupportsAcpAdmission: true, escapeSlashes: false },
+  )
+  assert.deepEqual(anth.body.messages[0].content[0].source, {
+    type: 'base64',
+    media_type: 'image/jpeg',
+    data: '+/8=',
+  })
+  assert.deepEqual(anth.body.messages[0].content[1].source, {
+    type: 'base64',
+    media_type: 'image/jpeg',
+    data: '+/8=',
+  })
+  assert.deepEqual(anth.body.messages[2].content[0].content.source, {
+    type: 'base64',
+    media_type: 'image/jpeg',
+    data: '+/8=',
+  })
+
+  // OpenAI Responses top-level input_image gets wrapped with '.' dot-guard and normalized data URL
+  const resp = canonicalizeInboundForAntigravity(
+    'openai-responses',
+    {
+      model: 'gemini-4-neon',
+      input: [{ type: 'input_image', image_url: rawUrl }],
+    },
+    { targetSupportsAcpAdmission: true, escapeSlashes: false },
+  )
+  assert.deepEqual(resp.body.input[0], {
+    type: 'message',
+    role: 'user',
+    content: [
+      { type: 'input_image', image_url: 'data:image/jpeg;base64,+/8=' },
+      { type: 'input_text', text: '.' },
+    ],
+  })
+
+  // OpenAI Chat normalizes image_url data URL
+  const chat = canonicalizeInboundForAntigravity(
+    'openai-chat',
+    {
+      model: 'gemini-4-neon',
+      messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: rawUrl } }] }],
+    },
+    { targetSupportsAcpAdmission: true, escapeSlashes: false },
+  )
+  assert.equal(chat.body.messages[0].content[0].image_url.url, 'data:image/jpeg;base64,+/8=')
+
+  // Gemini wire normalizes inlineData & does NOT promote large data:application/pdf to inlineData
+  const pdfPayload = Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.alloc(7000, 0x41)]).toString('base64')
+  const gem = canonicalizeInboundForAntigravity(
+    'gemini',
+    {
+      model: 'gemini-4-neon',
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { inlineData: { mimeType: 'image/jpg; charset=binary', data: '-_8' } },
+            { text: `see data:application/pdf;base64,${pdfPayload}` },
+          ],
+        },
+      ],
+    },
+    { targetSupportsAcpAdmission: true, escapeSlashes: false },
+  )
+  assert.deepEqual(gem.body.contents[0].parts[0], { inlineData: { mimeType: 'image/jpeg', data: '+/8=' } })
+  assert.equal(
+    gem.body.contents[0].parts.some((p) => p.inlineData?.mimeType === 'application/pdf'),
+    false,
+  )
+  assert.match(gem.body.contents[0].parts[1].text, /inline application\/pdf data omitted/)
+})

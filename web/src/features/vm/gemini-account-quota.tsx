@@ -397,7 +397,7 @@ export function GeminiHeatQuotaRow({ vm, now }: { vm: Vm; now: number }) {
         ? 'grid-cols-2'
         : knownFamilies.length === 3
           ? 'grid-cols-3'
-          : 'grid-cols-4'
+          : 'grid-cols-2 sm:grid-cols-4'
 
   return (
     <div data-gemini-heat-quota className={cn('grid gap-1', colsClass)}>
@@ -437,7 +437,7 @@ export function GeminiHeatQuotaRow({ vm, now }: { vm: Vm; now: number }) {
               {fmtRemainingPct(pct)}
             </span>
             {reset ? (
-              <span className='ml-auto shrink-0 text-[10px] font-medium text-foreground/80'>
+              <span className='ml-auto min-w-0 truncate text-[10px] font-medium text-foreground/80'>
                 {reset}
               </span>
             ) : null}

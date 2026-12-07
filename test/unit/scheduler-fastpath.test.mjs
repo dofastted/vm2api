@@ -4,15 +4,15 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { AccountQuota } from '../../src/lib/pool/account-quota.mjs'
 import { AccountRuntimeRepo } from '../../src/lib/db/repos/account-runtime-repo.mjs'
 import { RequestAttemptsRepo } from '../../src/lib/db/repos/request-attempts-repo.mjs'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
 
-function fixture(t, { concurrency = 2, workerHealth } = {}) {
+async function fixture(t, { concurrency = 2, workerHealth } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'scheduler-fastpath-'))
-  const db = createDatabase({ dataDir: path.join(root, 'data') })
+  const { db, close } = await openTestDatabase({ prefix: 'sched_fastpath' })
   const sql = []
   const prepare = db.prepare.bind(db)
   db.prepare = (text) => {
@@ -74,14 +74,14 @@ function fixture(t, { concurrency = 2, workerHealth } = {}) {
   t.after(async () => {
     pool.stopMaintenance()
     await pool.maintenanceFlight
-    db.close()
+    await close()
     fs.rmSync(root, { recursive: true, force: true })
   })
   return { db, root, quota, runtime, pool, probes, sql }
 }
 
-test('scheduler reads account/runtime in one credential-free snapshot', (t) => {
-  const { runtime, sql } = fixture(t)
+test('scheduler reads account/runtime in one credential-free snapshot', async (t) => {
+  const { runtime, sql } = await fixture(t)
   sql.length = 0
   const snapshots = runtime.schedulingSnapshot(['fast-account-1', 'fast-account-2'])
   assert.equal(sql.length, 1)
@@ -93,7 +93,7 @@ test('scheduler reads account/runtime in one credential-free snapshot', (t) => {
 
 test('health singleflight survives caller cancellation and persists without touching account rows', async (t) => {
   let probes = 0
-  const { pool, runtime, sql } = fixture(t, {
+  const { pool, runtime, sql } = await fixture(t, {
     workerHealth: async () => {
       probes++
       await delay(30)
@@ -125,7 +125,7 @@ test('health singleflight survives caller cancellation and persists without touc
 })
 
 test('late heartbeat and generic runtime updates cannot overwrite newer health or cooldowns', async (t) => {
-  const { pool, runtime } = fixture(t)
+  const { pool, runtime } = await fixture(t)
   const exec = { vmId: 'vm-01', accountId: 'fast-account-1' }
   runtime.upsert({
     account_id: exec.accountId,
@@ -143,8 +143,8 @@ test('late heartbeat and generic runtime updates cannot overwrite newer health o
   assert.equal(after.cooldown_reason, 'operator_disabled')
 })
 
-test('timing migration persists new measurements and does not invent historical queue times', (t) => {
-  const { db } = fixture(t)
+test('timing migration persists new measurements and does not invent historical queue times', async (t) => {
+  const { db } = await fixture(t)
   const repo = new RequestAttemptsRepo(db)
   const current = repo.begin({ requestId: 'new', attemptNo: 1, waitMs: 250, queueWaitMs: 0, schedulingMs: 250 })
   assert.equal(current.queue_wait_ms, 0)

@@ -916,7 +916,7 @@ def _extract_crag_error_fields(payload):
     raw_retry = obj.get("retry_after_ms")
     if raw_retry is None and isinstance(nested, dict):
         raw_retry = nested.get("retry_after_ms")
-    retry_after_ms = raw_retry if type(raw_retry) is int and 1 <= raw_retry <= 3_600_000 else None
+    retry_after_ms = raw_retry if type(raw_retry) is int and 1 <= raw_retry <= 2_592_000_000 else None
 
     content_rejected = bool(
         obj.get("content_rejected") is True

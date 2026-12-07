@@ -61,15 +61,17 @@ const PLATFORM_METAS: readonly PlatformMeta[] = [
     id: 'anthropic',
     name: 'Anthropic',
     cardTitle: 'Anthropic 健康缓存',
-    subtitle: 'Claude 槽位 · 覆盖 /v1/messages 及映射入站的流式与非流式探测。',
+    subtitle:
+      'Claude 账号池 · 覆盖 /v1/messages 及兼容协议的流式与非流式健康探测。',
     minInterval: 30,
     minTtl: 30,
     defaultInterval: 600,
     defaultTtl: 900,
     supportsAllSlots: true,
     allModelsDesc:
-      '开启后自动覆盖 Anthropic 模型矩阵中全部已启用模型（排除 auto 并按别名去重），新同步模型自动生效。',
-    emptyModelsHint: '未选择任何模型时，Anthropic 探测请求均直接进入调度池。',
+      '开启后自动覆盖 Anthropic 模型矩阵中已启用的全部模型（自动排除 auto 并按别名去重），新同步模型自动生效。',
+    emptyModelsHint:
+      '未勾选具体模型时，Anthropic 健康探测将直接进入调度池，不使用缓存。',
     customPlaceholder: '如 claude-sonnet-4-6',
   },
   {
@@ -77,7 +79,7 @@ const PLATFORM_METAS: readonly PlatformMeta[] = [
     name: 'OpenAI',
     cardTitle: 'OpenAI 健康缓存',
     subtitle:
-      'GPT / Codex 槽位 · 覆盖 /v1/responses 与 /v1/chat/completions 探测。',
+      'GPT / Codex 实例 · 覆盖 /v1/responses 与 /v1/chat/completions 探测。',
     minInterval: 30,
     minTtl: 30,
     defaultInterval: 600,
@@ -324,13 +326,13 @@ export function HealthPane(props: HealthPaneProps) {
         <CardHeader>
           <CardTitle>{title}</CardTitle>
           <p className='text-xs text-muted-foreground'>
-            探测和测试请求在进入调度前就地应答，不占并发、会话席位和粘性。
+            探测和测试请求在进入调度前就地应答，不占并发、并发位与粘性绑定。
           </p>
         </CardHeader>
         <CardContent className='divide-y'>
           <SettingRow
             label='拦截预热请求'
-            desc='仅 Claude 模型的 /v1/messages。Claude Code 的 Warmup、标题生成、SUGGESTION MODE、haiku max_tokens=1 连通性检查直接返回模拟响应，不打上游。'
+            desc='仅作用于 Claude 模型的 /v1/messages 请求。Claude Code 发起的 Warmup、标题生成、输入建议（SUGGESTION MODE）及 haiku max_tokens=1 连通性探针将由网关直接返回模拟响应，不消耗真实账号额度。'
           >
             <Switch
               checked={probe.intercept_warmup === true}
@@ -740,7 +742,7 @@ function PlatformHealthCard({
         {meta.supportsAllSlots ? (
           <SettingRow
             label={`${meta.name} 全号轮询`}
-            desc='每个间隔对该平台支持对应模型的可调度槽按顺序逐槽探测（严格串行不并发）；关闭时首个成功槽即写入该模型缓存。'
+            desc='每个间隔对该平台支持对应模型的可调度实例按顺序逐个探测（严格串行不并发）；关闭时首个成功实例即写入该模型缓存。'
           >
             <Switch
               checked={draft.probe_all_slots === true}
@@ -845,11 +847,11 @@ function PlatformHealthCard({
                           {m.label && m.label !== m.id ? (
                             <span className='truncate text-[10px] text-muted-foreground'>
                               {m.label}
-                              {offline ? ' · 暂无在线槽位' : ''}
+                              {offline ? ' · 暂无在线实例' : ''}
                             </span>
                           ) : offline ? (
                             <span className='text-[10px] text-muted-foreground'>
-                              暂无在线槽位
+                              暂无在线实例
                             </span>
                           ) : null}
                         </Label>

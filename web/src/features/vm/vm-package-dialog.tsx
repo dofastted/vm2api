@@ -126,7 +126,7 @@ export function VmPackageDialog({
         }
       }}
     >
-      <DialogContent className='gap-5 sm:max-w-4xl'>
+      <DialogContent className='max-h-[90dvh] gap-4 overflow-y-auto p-4 sm:max-w-4xl sm:gap-5 sm:p-6'>
         <DialogHeader>
           <DialogTitle className='text-xl tracking-tight'>
             完整虚拟机信息
@@ -155,7 +155,7 @@ export function VmPackageDialog({
             </div>
             <div className='min-w-0 space-y-2'>
               <Textarea
-                className='h-80 font-mono text-[13px] leading-relaxed'
+                className='h-56 font-mono text-[13px] leading-relaxed sm:h-80'
                 spellCheck={false}
                 value={text}
                 disabled={busy}
@@ -221,7 +221,7 @@ export function VmPackageDialog({
               复制
             </Button>
           </div>
-          <div className='flex gap-2'>
+          <div className='flex flex-wrap justify-end gap-2'>
             <Button
               size='sm'
               variant='outline'

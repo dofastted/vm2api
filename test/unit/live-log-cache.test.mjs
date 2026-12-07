@@ -768,3 +768,184 @@ test('LiveLogCache L1/L2/L6/L9: omits sess:active, early-breaks inflight prune, 
   live.clearLocal()
   await client.close()
 })
+
+test('MultiTierCacheClient prunes expired entries from _localLocks once over threshold', async () => {
+  const client = new MultiTierCacheClient({ redisConfig: null })
+  const origDateNow = Date.now
+  let fakeNow = 1_700_000_000_000
+  Date.now = () => fakeNow
+  try {
+    // Acquire 260 short-lived locks without releasing them, then advance clock past TTL.
+    for (let i = 0; i < 260; i += 1) {
+      const res = await client.acquireDistributedLock(`stale-${i}`, { ttlMs: 1_000 })
+      assert.equal(res.acquired, true)
+    }
+    assert.equal(client._localLocks.size, 260)
+
+    // Keep one live lock with a longer TTL, advance past the 260 stale locks, then trigger prune on next acquire.
+    const liveLock = await client.acquireDistributedLock('live-lock', { ttlMs: 60_000 })
+    assert.equal(liveLock.acquired, true)
+    fakeNow += 2_000
+
+    const next = await client.acquireDistributedLock('fresh-lock', { ttlMs: 10_000 })
+    assert.equal(next.acquired, true)
+    assert.equal(client._localLocks.size, 2, 'all 260 expired local locks pruned while live locks remain')
+    assert.equal(client._localLocks.has('lock:live-lock'), true)
+    assert.equal(client._localLocks.has('lock:fresh-lock'), true)
+  } finally {
+    Date.now = origDateNow
+    await client.close()
+  }
+  assert.equal(client._localLocks.size, 0, 'close() clears _localLocks')
+})
+
+test('LiveLogCache pipeline uses EVALSHA and falls back to evalLua on NOSCRIPT', async () => {
+  const mockRedis = createLiveMockRedis()
+  const evalShaCalls = []
+  let noscriptOnce = true
+  let lastLoadedScript = ''
+  const origPipeline = mockRedis.pipeline.bind(mockRedis)
+  mockRedis.pipeline = () => {
+    const p = origPipeline()
+    const origExec = p.exec.bind(p)
+    const shaResults = []
+    let idx = 0
+    for (const k of [
+      'set',
+      'del',
+      'incr',
+      'decr',
+      'pexpire',
+      'expire',
+      'zadd',
+      'zrem',
+      'zcard',
+      'zremrangebyscore',
+      'zremrangebyrank',
+      'zrevrange',
+      'zrevrangebyscore',
+      'eval',
+    ]) {
+      if (typeof p[k] === 'function') {
+        const origFn = p[k].bind(p)
+        p[k] = (...a) => {
+          idx += 1
+          return origFn(...a)
+        }
+      }
+    }
+    p.evalsha = (sha, numKeys, ...rest) => {
+      evalShaCalls.push({ sha, numKeys, rest })
+      const slot = idx
+      idx += 1
+      if (noscriptOnce) {
+        noscriptOnce = false
+        shaResults.push({
+          slot,
+          run: async () => [new Error('NOSCRIPT No matching script. Please use EVAL.'), null],
+        })
+      } else {
+        shaResults.push({
+          slot,
+          run: async () => [null, await mockRedis.eval(lastLoadedScript, numKeys, ...rest)],
+        })
+      }
+      return p
+    }
+    p.exec = async () => {
+      const base = await origExec()
+      if (!shaResults.length) return base
+      const merged = [...base]
+      for (const item of shaResults) {
+        merged.splice(item.slot, 0, await item.run())
+      }
+      return merged
+    }
+    return p
+  }
+  const evalLuaCalls = []
+  const client = new MultiTierCacheClient({ redisConfig: null })
+  client.redis = mockRedis
+  client.redisReady = true
+  const origEvalLua = client.evalLua.bind(client)
+  client.evalLua = async (script, keys, args, opts) => {
+    lastLoadedScript = script
+    evalLuaCalls.push({ keys, args })
+    return origEvalLua(script, keys, args, opts)
+  }
+
+  const live = new LiveLogCache(client, { reqTtlMs: 300_000, recentTtlMs: 15_000 })
+  await live.startRequest('req_es_1', { started_at: Date.now(), session_id: 'sess_es_1', model: 'claude-sonnet-4-6' })
+  await live.flushPending()
+  await live.finishRequest('req_es_1', { status: 200, duration_ms: 40 })
+  await live.flushPending()
+
+  assert.equal(evalShaCalls.length, 1, 'pipeline must invoke evalsha when supported')
+  assert.match(evalShaCalls[0].sha, /^[0-9a-f]{40}$/)
+  assert.equal(evalLuaCalls.length, 1, 'NOSCRIPT in pipeline must retry once via cache.evalLua')
+  assert.equal(mockRedis.store.has('vm2api:live:req:req_es_1'), false)
+  assert.equal(mockRedis.store.has('vm2api:live:sess:conc:sess_es_1'), false)
+  assert.equal(mockRedis.store.has('vm2api:live:recent:req:req_es_1'), true)
+
+  // Second finish hits cached script SHA directly with zero evalLua fallback
+  await live.startRequest('req_es_2', { started_at: Date.now(), session_id: 'sess_es_2', model: 'claude-sonnet-4-6' })
+  await live.flushPending()
+  await live.finishRequest('req_es_2', { status: 200, duration_ms: 20 })
+  await live.flushPending()
+  assert.equal(evalShaCalls.length, 2)
+  assert.equal(evalLuaCalls.length, 1)
+
+  live.clearLocal()
+  await client.close()
+})
+
+test('MultiTierCacheClient getOrSetSWR bypass invalidates slower inflight load and honors concurrent invalidate', async () => {
+  const client = new MultiTierCacheClient({ redisConfig: null })
+  try {
+    let resolveSlow
+    const slow = client.getOrSetSWR(
+      'dash:test:bypass-race',
+      () =>
+        new Promise((resolve) => {
+          resolveSlow = resolve
+        }),
+      { freshTtlMs: 10_000, ttlMs: 30_000 },
+    )
+    await new Promise((r) => setTimeout(r, 5))
+    const fresh = await client.getOrSetSWR('dash:test:bypass-race', async () => 'fresh-bypass', {
+      freshTtlMs: 10_000,
+      ttlMs: 30_000,
+      bypass: true,
+    })
+    assert.equal(fresh, 'fresh-bypass')
+    resolveSlow('stale-inflight')
+    assert.equal(await slow, 'stale-inflight')
+    const afterSlow = await client.getOrSetSWR('dash:test:bypass-race', async () => 'unexpected-reload', {
+      freshTtlMs: 10_000,
+      ttlMs: 30_000,
+    })
+    assert.equal(afterSlow, 'fresh-bypass', 'slow pre-bypass load must not overwrite fresher bypass writeback')
+
+    // Intervening invalidate() while a bypass load is in flight must also prevent stale writeback.
+    let resolveBypass
+    const slowBypass = client.getOrSetSWR(
+      'dash:test:bypass-inv',
+      () =>
+        new Promise((resolve) => {
+          resolveBypass = resolve
+        }),
+      { freshTtlMs: 10_000, ttlMs: 30_000, bypass: true },
+    )
+    await new Promise((r) => setTimeout(r, 5))
+    await client.invalidate({ keys: ['dash:test:bypass-inv'] })
+    resolveBypass('stale-bypass')
+    await slowBypass
+    const afterInv = await client.getOrSetSWR('dash:test:bypass-inv', async () => 'post-mutation', {
+      freshTtlMs: 10_000,
+      ttlMs: 30_000,
+    })
+    assert.equal(afterInv, 'post-mutation', 'bypass load invalidated mid-flight must not populate cache')
+  } finally {
+    await client.close()
+  }
+})

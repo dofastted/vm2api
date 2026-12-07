@@ -7,13 +7,66 @@ const MODEL_RE = /^[a-z0-9][a-z0-9._-]{0,99}$/
 const REQUEST_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const CONV_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const VALID_WIRE_PROTOCOLS = new Set(['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'])
-const PASSTHROUGH_CODEX_HEADERS = Object.freeze(['x-codex-turn-metadata', 'x-codex-exclude-stream-fields'])
+const PASSTHROUGH_CODEX_HEADERS = Object.freeze([
+  'x-codex-turn-metadata',
+  'x-codex-exclude-stream-fields',
+  'x-craggemini-compact',
+  'x-claude-code-compaction',
+  'x-claude-code-request-class',
+  'x-stainless-helper',
+  'x-stainless-helper-method',
+])
 const MAX_PASSTHROUGH_HEADER_LEN = 4096
 const MAX_ENVELOPE_BYTES = 64 * 1024 * 1024
 const MAX_ERROR_BODY_BYTES = 64 * 1024
 const DEFAULT_TARGET_TTL_MS = 30_000
 const UNSUPPORTED_RETRY_MS = 5 * 60_000
 const MAX_CACHED_TARGETS = 1024
+export const MAX_QUOTA_RETRY_AFTER_MS = 30 * 86_400_000
+const RETRY_WAIT_MS_RE = /\b(?:retry\s+requires|provider\s+requested)\s+(\d{1,9})\s*ms\s+wait\b/i
+const RETRY_AFTER_MS_KV_RE = /\bretry-after-ms\s*=\s*(\d{1,9})\b/i
+const RESETS_IN_DURATION_RE =
+  /\b(?:resets?\s+in|reset\s+after)\s+([0-9]+(?:\.[0-9]+)?(?:ms|d|h|m|s)(?:\s*[0-9]+(?:\.[0-9]+)?(?:ms|d|h|m|s))*)/i
+const DURATION_PART_RE = /([0-9]+(?:\.[0-9]+)?)(ms|d|h|m|s)/gi
+const INDIVIDUAL_QUOTA_REACHED_RE = /\bindividual\s+quota\s+reached\b/i
+const COOLDOWN_FAST_FAIL_RE = /\bis in active\s+[a-z0-9_-]+\s+cooldown\b/i
+
+export function isIndividualQuotaReachedMessage(text) {
+  return typeof text === 'string' && INDIVIDUAL_QUOTA_REACHED_RE.test(text)
+}
+
+export function isGeminiCooldownFastFailMessage(text) {
+  return typeof text === 'string' && COOLDOWN_FAST_FAIL_RE.test(text)
+}
+
+export function parseRetryDurationMs(text) {
+  if (typeof text !== 'string' || !text) return null
+  const msMatch = RETRY_WAIT_MS_RE.exec(text) || RETRY_AFTER_MS_KV_RE.exec(text)
+  if (msMatch) {
+    const parsedMs = Number(msMatch[1])
+    if (Number.isFinite(parsedMs) && parsedMs >= 1) {
+      return Math.min(MAX_QUOTA_RETRY_AFTER_MS, Math.round(parsedMs))
+    }
+  }
+  const durMatch = RESETS_IN_DURATION_RE.exec(text)
+  const rawDur = durMatch ? durMatch[1] : text.trim()
+  if (!durMatch && !/^(?:[0-9]+(?:\.[0-9]+)?(?:ms|d|h|m|s)\s*)+$/i.test(rawDur)) {
+    return null
+  }
+  const UNIT_MS = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 }
+  let totalMs = 0
+  let matched = false
+  DURATION_PART_RE.lastIndex = 0
+  for (let m = DURATION_PART_RE.exec(rawDur); m; m = DURATION_PART_RE.exec(rawDur)) {
+    matched = true
+    const val = Number(m[1])
+    const unit = UNIT_MS[m[2].toLowerCase()]
+    if (!Number.isFinite(val) || !unit) return null
+    totalMs += val * unit
+  }
+  if (!matched || !Number.isFinite(totalMs) || totalMs < 1) return null
+  return Math.min(MAX_QUOTA_RETRY_AFTER_MS, Math.round(totalMs))
+}
 
 const ALLOWED_TOP_KEYS = new Set([
   'model',
@@ -420,7 +473,8 @@ const UPSTREAM_403_REASON_TOKENS = [
 ]
 const PROXY_EDGE_403_RE = /<html|<!doctype|cloudflare|cf-ray|just a moment|\bproxy\b/i
 const EMBEDDED_UPSTREAM_5XX_RE = /\b(?:http|status)[\s:=]+(520|521|522|523|524|529|503|504)\b/i
-const TOS_DISABLED_TEXT_RE = /terms of service|service has been disabled in this account/i
+const TOS_DISABLED_TEXT_RE =
+  /terms of service|service has been disabled in this account|违反服务条款|因违反服务条款已停用/i
 const ACCOUNT_SUSPENDED_TEXT_RE = /\baccount\s+(?:has been\s+|is\s+)?(?:suspended|disabled|banned)\b/i
 
 const GRPC_STATUS_TO_HTTP = Object.freeze({
@@ -712,32 +766,38 @@ export function extractCragErrorFields(payload) {
     null
 
   const rawRetryMs = upstreamObj?.retry_after_ms ?? obj.retry_after_ms ?? nested?.retry_after_ms
-  let retryAfterMs = Number.isInteger(rawRetryMs) && rawRetryMs >= 1 && rawRetryMs <= 86_400_000 ? rawRetryMs : null
+  let retryAfterMs =
+    Number.isInteger(rawRetryMs) && rawRetryMs >= 1 && rawRetryMs <= MAX_QUOTA_RETRY_AFTER_MS ? rawRetryMs : null
   if (retryAfterMs == null && typeof upstreamObj?.retry_after_raw === 'string' && upstreamObj.retry_after_raw.trim()) {
     const rawStr = upstreamObj.retry_after_raw.trim()
     const secMatch = /^(\d+(?:\.\d+)?)\s*s?$/i.exec(rawStr)
     if (secMatch) {
       const parsedMs = Math.round(Number(secMatch[1]) * 1000)
-      if (Number.isFinite(parsedMs) && parsedMs >= 1 && parsedMs <= 86_400_000) {
+      if (Number.isFinite(parsedMs) && parsedMs >= 1 && parsedMs <= MAX_QUOTA_RETRY_AFTER_MS) {
         retryAfterMs = parsedMs
       }
+    } else {
+      retryAfterMs = parseRetryDurationMs(rawStr)
     }
   }
   if (retryAfterMs == null && typeof message === 'string' && message) {
-    const retryReqMatch =
-      /\b(?:retry\s+requires|provider\s+requested)\s+(\d{1,9})\s*ms\s+wait\b/i.exec(message) ||
-      /\bretry-after-ms\s*=\s*(\d{1,9})\b/i.exec(message)
-    if (retryReqMatch) {
-      const parsedMs = Number(retryReqMatch[1])
-      if (Number.isInteger(parsedMs) && parsedMs >= 1 && parsedMs <= 86_400_000) {
-        retryAfterMs = parsedMs
-      }
-    }
+    retryAfterMs = parseRetryDurationMs(message)
   }
+  const workerCode =
+    (typeof obj.worker_code === 'string' && obj.worker_code.trim()) ||
+    (typeof nested?.worker_code === 'string' && nested.worker_code.trim()) ||
+    null
+  const upstreamCode =
+    (typeof nested?.upstream_code === 'string' && nested.upstream_code.trim()) ||
+    (typeof obj.upstream_code === 'string' && obj.upstream_code.trim()) ||
+    null
   const cooldownFastFail =
     obj.cooldown_fast_fail === true ||
     nested?.cooldown_fast_fail === true ||
-    (typeof message === 'string' && /\bis in active\s+[a-z0-9_]+\s+cooldown\b/i.test(message))
+    [rawCode, workerCode, upstreamCode, errorType].some(
+      (c) => typeof c === 'string' && c.trim().toLowerCase() === 'cooldown_fast_fail',
+    ) ||
+    isGeminiCooldownFastFailMessage(message)
   const nestedDetailsObj =
     nested?.details && typeof nested.details === 'object' && !Array.isArray(nested.details)
       ? nested.details
@@ -771,10 +831,7 @@ export function extractCragErrorFields(payload) {
 
   return {
     code: rawCode,
-    workerCode:
-      (typeof obj.worker_code === 'string' && obj.worker_code.trim()) ||
-      (typeof nested?.worker_code === 'string' && nested.worker_code.trim()) ||
-      null,
+    workerCode,
     message,
     upstreamStatus,
     upstreamReason: explicitReason,
@@ -1143,10 +1200,19 @@ export function mapCragWorkerError(httpStatus, payload) {
       err.retryable = false
       err.failoverable = false
       err.tripCircuit = false
-    } else {
-      // Google upstream 429 never fails over to a second account within the same request.
+    } else if (extracted.cooldownFastFail) {
+      // Worker rejected locally from its own active cooldown table before contacting Google.
+      err.localError = true
       err.retryable = false
-      err.failoverable = false
+      err.failoverable = typeof extracted.failoverable === 'boolean' ? extracted.failoverable : true
+      err.tripCircuit = false
+    } else {
+      // Google upstream 429 normally never fails over within the same request, except explicit
+      // account-level `Individual quota reached` which requires switching accounts cleanly.
+      const isIndividualQuota =
+        isIndividualQuotaReachedMessage(message) || isIndividualQuotaReachedMessage(extracted.upstreamReason)
+      err.retryable = false
+      err.failoverable = isIndividualQuota
     }
     return err
   }
@@ -1517,6 +1583,8 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
       providerResult = false,
       sessionReset = false,
       sessionEphemeral = false,
+      isCompact = false,
+      isResponsesCompact = false,
       conversationId = null,
       passthroughHeaders = null,
       stripThoughtSignatures = false,
@@ -1524,7 +1592,8 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
       timeoutMs = 300_000,
     },
   ) => {
-    const effectiveConversationId = sessionEphemeral ? null : conversationId
+    const effectiveEphemeral = sessionEphemeral === true || isCompact === true || isResponsesCompact === true
+    const effectiveConversationId = effectiveEphemeral ? null : conversationId
     const envelope = buildDirectEnvelope({
       model,
       requestId,
@@ -1566,7 +1635,10 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
     if (sessionReset === true) {
       headers['X-Craggemini-Session-Reset'] = '1'
     }
-    if (sessionEphemeral === true) {
+    if (isCompact === true || isResponsesCompact === true) {
+      headers['X-Craggemini-Compact'] = '1'
+    }
+    if (effectiveEphemeral) {
       headers['X-Craggemini-Session-Ephemeral'] = '1'
     } else if (typeof effectiveConversationId === 'string' && CONV_ID_RE.test(effectiveConversationId)) {
       headers['X-Craggemini-Conversation-Id'] = effectiveConversationId
@@ -1609,65 +1681,245 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
         if (signal) signal.removeEventListener('abort', onAbort)
         resolve(outcome)
       }
+      const compactPath =
+        isResponsesCompact === true &&
+        typeof target.messagePath === 'string' &&
+        target.messagePath.endsWith('/messages')
+          ? `${target.messagePath.slice(0, -'/messages'.length)}/responses/compact`
+          : null
+      const dispatchPath = (reqPath, allowCompactFallback) => {
+        req = http.request(
+          {
+            socketPath: target.socketPath,
+            method: 'POST',
+            path: reqPath,
+            agent: false,
+            headers,
+          },
+          async (res) => {
+            const contentType = String(res.headers['content-type'] || '')
+              .split(';')[0]
+              .trim()
+              .toLowerCase()
+            if (res.statusCode === 200 && contentType === 'text/event-stream') {
+              finish({ ok: true, res })
+              return
+            }
+            // Rolling-upgrade fallback for older craggemini kernels lacking `/responses/compact`.
+            if (allowCompactFallback && res.statusCode === 404) {
+              res.resume()
+              if (settled || signal?.aborted) return
+              dispatchPath(target.messagePath, false)
+              return
+            }
+            // Rotated token or account/route disappeared on shard -> fall back to Python /infer.
+            if (res.statusCode === 401 || res.statusCode === 404) {
+              res.resume()
+              finish({ ok: false, fallback: true, mayHaveSubmitted: false })
+              return
+            }
+            const payload = await readJsonErrorBody(res)
+            const mapped = mapCragWorkerError(res.statusCode || 502, payload)
+            finish({ ok: false, fallback: false, error: mapped })
+          },
+        )
+        socketConnected = false
+        // Attach a persistent 'error' handler immediately after http.request() so
+        // destroying req on abort/timeout or post-response socket reset never escalates
+        // into an uncaughtException (socket hang up).
+        req.on('socket', (sock) => {
+          if (sock.connecting === false) {
+            socketConnected = true
+          } else {
+            sock.once('connect', () => {
+              socketConnected = true
+            })
+          }
+        })
+        req.on('error', (err) => {
+          if (settled) return
+          if (signal?.aborted) {
+            onAbort()
+            return
+          }
+          const mayHaveSubmitted = socketConnected || !PRE_CONNECT_FALLBACK_CODES.has(err?.code)
+          if (TRANSPORT_FALLBACK_CODES.has(err?.code)) {
+            finish({ ok: false, fallback: true, mayHaveSubmitted })
+            return
+          }
+          finish({ ok: false, fallback: true, mayHaveSubmitted })
+        })
+        req.end(bodyBuf)
+      }
+      timer = setTimeout(() => {
+        if (req && !req.destroyed) req.destroy()
+        const err = new Error('The Gemini turn timed out.')
+        err.status = 504
+        err.code = 'gemini_inference_timeout'
+        finish({ ok: false, fallback: false, error: err })
+      }, timeoutMs)
+      if (signal) {
+        if (signal.aborted) {
+          onAbort()
+          return
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+      dispatchPath(compactPath || target.messagePath, Boolean(compactPath))
+    })
+  }
+
+  const submitDirectImages = ({ target, kind = 'generations', bodyObj, requestId, timeoutMs = 180_000, signal }) => {
+    if (!target || !bodyObj || typeof bodyObj !== 'object' || Array.isArray(bodyObj)) {
+      const err = new Error('Invalid direct Gemini images request.')
+      err.status = 400
+      err.code = 'gemini_invalid_request'
+      err.localError = true
+      return Promise.resolve({ ok: false, error: err })
+    }
+    const subpath = kind === 'edits' ? '/images/edits' : '/images/generations'
+    const imagesPath =
+      typeof target.messagePath === 'string' && target.messagePath.endsWith('/messages')
+        ? `${target.messagePath.slice(0, -'/messages'.length)}${subpath}`
+        : target.accountId
+          ? `/internal/v1/accounts/${target.accountId}${subpath}`
+          : `/internal/v1${subpath}`
+    const payloadObj =
+      typeof requestId === 'string' && requestId && bodyObj.request_id === undefined
+        ? { ...bodyObj, request_id: requestId }
+        : bodyObj
+    const bodyBuf = Buffer.from(JSON.stringify(payloadObj), 'utf8')
+    if (bodyBuf.length > MAX_ENVELOPE_BYTES) {
+      const err = new Error('Direct CRAGGemini images request body exceeds size limit.')
+      err.status = 413
+      err.code = 'gemini_inference_output_limit'
+      err.localError = true
+      return Promise.resolve({ ok: false, error: err })
+    }
+    const headers = {
+      Host: 'localhost',
+      'X-Kin-Internal-Token': target.token,
+      'Content-Type': 'application/json',
+      'Content-Length': bodyBuf.length,
+      Connection: 'close',
+    }
+    if (target.accountId) {
+      headers['X-Account-Id'] = target.accountId
+    }
+    if (signal?.aborted) {
+      const err = new Error('The Gemini image request was cancelled.')
+      err.status = 499
+      err.code = 'gemini_inference_cancelled'
+      return Promise.resolve({ ok: false, error: err })
+    }
+    return new Promise((resolve) => {
+      let settled = false
+      let timer = null
+      let req = null
+      let activeRes = null
+      const finish = (outcome) => {
+        if (settled) return
+        settled = true
+        if (timer) {
+          clearTimeout(timer)
+          timer = null
+        }
+        if (signal) signal.removeEventListener('abort', onAbort)
+        resolve(outcome)
+      }
+      const onAbort = () => {
+        if (activeRes && !activeRes.destroyed) activeRes.destroy()
+        if (req && !req.destroyed) req.destroy()
+        const err = new Error('The Gemini image request was cancelled.')
+        err.status = 499
+        err.code = 'gemini_inference_cancelled'
+        finish({ ok: false, error: err })
+      }
       req = http.request(
         {
           socketPath: target.socketPath,
           method: 'POST',
-          path: target.messagePath,
+          path: imagesPath,
           agent: false,
           headers,
         },
         async (res) => {
-          const contentType = String(res.headers['content-type'] || '')
-            .split(';')[0]
-            .trim()
-            .toLowerCase()
-          if (res.statusCode === 200 && contentType === 'text/event-stream') {
-            finish({ ok: true, res })
-            return
-          }
-          // Rotated token or account/route disappeared on shard -> fall back to Python /infer.
-          if (res.statusCode === 401 || res.statusCode === 404) {
-            res.resume()
-            finish({ ok: false, fallback: true, mayHaveSubmitted: false })
+          activeRes = res
+          const status = res.statusCode || 502
+          if (status === 200) {
+            const chunks = []
+            let total = 0
+            res.on('data', (chunk) => {
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+              total += buf.length
+              if (total > MAX_ENVELOPE_BYTES) {
+                res.destroy()
+                const err = new Error('CRAGGemini images response exceeds maximum allowed size.')
+                err.status = 502
+                err.code = 'gemini_inference_output_limit'
+                finish({ ok: false, status: 502, error: err })
+                return
+              }
+              chunks.push(buf)
+            })
+            res.on('end', () => {
+              if (settled) return
+              try {
+                const parsed = JSON.parse(Buffer.concat(chunks, total).toString('utf8'))
+                finish({ ok: true, status: 200, body: parsed })
+              } catch {
+                const err = new Error('CRAGGemini images endpoint returned invalid JSON.')
+                err.status = 502
+                err.code = 'gemini_inference_failed'
+                finish({ ok: false, status: 502, error: err })
+              }
+            })
+            res.on('error', () => {
+              const err = new Error('CRAGGemini images response stream interrupted.')
+              err.status = 502
+              err.code = 'gemini_upstream_unavailable'
+              err.failoverable = true
+              finish({ ok: false, status: 502, error: err })
+            })
             return
           }
           const payload = await readJsonErrorBody(res)
-          const mapped = mapCragWorkerError(res.statusCode || 502, payload)
-          finish({ ok: false, fallback: false, error: mapped })
+          if (status === 401) {
+            invalidate(target.accountId)
+          }
+          const errCode = payload?.error?.code || payload?.code || ''
+          if (status === 404 && !errCode) {
+            const err = new Error('The selected CRAGGemini worker does not support /images endpoints.')
+            err.status = 503
+            err.code = 'gemini_upstream_unavailable'
+            err.failoverable = true
+            finish({ ok: false, status: 404, error: err })
+            return
+          }
+          const mapped = mapCragWorkerError(status, payload)
+          finish({ ok: false, status, error: mapped })
         },
       )
-      // Attach a persistent 'error' handler immediately after http.request() so
-      // destroying req on abort/timeout or post-response socket reset never escalates
-      // into an uncaughtException (socket hang up).
-      req.on('socket', (sock) => {
-        if (sock.connecting === false) {
-          socketConnected = true
-        } else {
-          sock.once('connect', () => {
-            socketConnected = true
-          })
-        }
-      })
       req.on('error', (err) => {
         if (settled) return
         if (signal?.aborted) {
           onAbort()
           return
         }
-        const mayHaveSubmitted = socketConnected || !PRE_CONNECT_FALLBACK_CODES.has(err?.code)
-        if (TRANSPORT_FALLBACK_CODES.has(err?.code)) {
-          finish({ ok: false, fallback: true, mayHaveSubmitted })
-          return
-        }
-        finish({ ok: false, fallback: true, mayHaveSubmitted })
+        invalidate(target.accountId)
+        const mapped = new Error(`CRAGGemini images socket error: ${err?.code || err?.message || err}`)
+        mapped.status = 503
+        mapped.code = 'gemini_upstream_unavailable'
+        mapped.failoverable = true
+        finish({ ok: false, status: 503, error: mapped })
       })
       timer = setTimeout(() => {
-        if (!req.destroyed) req.destroy()
-        const err = new Error('The Gemini turn timed out.')
+        if (activeRes && !activeRes.destroyed) activeRes.destroy()
+        if (req && !req.destroyed) req.destroy()
+        const err = new Error('The Gemini image request timed out.')
         err.status = 504
         err.code = 'gemini_inference_timeout'
-        finish({ ok: false, fallback: false, error: err })
+        finish({ ok: false, status: 504, error: err })
       }, timeoutMs)
       if (signal) {
         if (signal.aborted) {
@@ -1737,6 +1989,7 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
   return {
     resolveTarget,
     openDirectStream,
+    submitDirectImages,
     cancelDirectTurn,
     hasExternalSchedulerSsot,
     invalidate,

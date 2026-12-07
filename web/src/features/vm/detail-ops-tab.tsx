@@ -184,7 +184,7 @@ export function VmOpsTab(props: VmOpsTabProps) {
                     确认迁移至宿主机并清理空壳容器？
                   </AlertDialogTitle>
                   <AlertDialogDescription>
-                    将把存量 Codex 槽位「{vm.name || vm.id}
+                    将把存量 Codex 实例「{vm.name || vm.id}
                     」切换为宿主机 Rust 内核运行形态（runtime.type =
                     host），并安全停用、清理原空壳{' '}
                     {vm.runtime_type === 'kvm' ? 'KVM 虚拟机' : 'Docker 容器'}；
@@ -211,7 +211,7 @@ export function VmOpsTab(props: VmOpsTabProps) {
             </AlertDialog>
           </CardHeader>
           <CardContent className='pt-0 text-xs text-muted-foreground'>
-            该 Codex 槽位当前仍登记为旧版{' '}
+            该 Codex 实例当前仍登记为旧版{' '}
             {vm.runtime_type === 'kvm' ? 'KVM' : 'Docker'}{' '}
             容器形态。推理已优先走宿主机 Rust
             内核，可一键清理旧空壳容器释放内存并固化为宿主机形态。
@@ -305,8 +305,8 @@ export function VmOpsTab(props: VmOpsTabProps) {
           loading={busy('/activate') || busy('/deactivate')}
           title={
             isActiveVmPointer(vm)
-              ? '清空面板默认槽位，不影响调度'
-              : '写入 vms/active.json，面板默认接口指向此槽'
+              ? '清空面板默认实例，不影响调度'
+              : '写入 vms/active.json，面板默认接口指向当前实例'
           }
           onClick={() =>
             onAction(isActiveVmPointer(vm) ? '/deactivate' : '/activate')
@@ -320,7 +320,7 @@ export function VmOpsTab(props: VmOpsTabProps) {
           loading={busy('/reload')}
           onClick={() => onAction('/reload')}
         >
-          {gpt ? '重载 Codex kernel' : '重载 worker'}
+          {gpt ? '重载 Codex kernel' : '重载内核进程'}
         </Button>
         {gpt ? null : (
           <Button
@@ -357,7 +357,7 @@ export function VmOpsTab(props: VmOpsTabProps) {
                 <TooltipContent>{REMOTE_UNSUPPORTED_TEXT}</TooltipContent>
               ) : !officialCc ? (
                 <TooltipContent>
-                  官方初装只支持完整 OAuth 凭证，当前槽为{' '}
+                  官方初装只支持完整 OAuth 凭证，当前实例为{' '}
                   {credTypeLabel(credType)}
                 </TooltipContent>
               ) : null}
@@ -410,7 +410,7 @@ export function VmOpsTab(props: VmOpsTabProps) {
                 id='wrap-template-help'
                 className='text-xs text-muted-foreground'
               >
-                用此槽的 Wrap CLI 文件替换现有模板。
+                用当前实例的 Wrap CLI 文件替换现有模板。
               </p>
             </div>
             <Button
@@ -431,7 +431,7 @@ export function VmOpsTab(props: VmOpsTabProps) {
           重置
         </Button>
         <Button size='sm' variant='destructive' onClick={onDelete}>
-          删除此槽位
+          删除此实例
         </Button>
       </div>
       <Dialog open={kernelOpen} onOpenChange={setKernelOpen}>

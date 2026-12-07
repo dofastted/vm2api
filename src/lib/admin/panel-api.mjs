@@ -151,6 +151,7 @@ import { normalizeVmConfig, memoryMiB } from '../vm/machine-spec.mjs'
 import { runtimeKind } from '../vm/runtime-kind.mjs'
 import { readComputerProfile, sanitizeComputerProfileForApi } from '../identity/unified-identity.mjs'
 import {
+  telemetryAuditRetentionDays,
   telemetryDefaultEnabled,
   telemetryDisableNonessentialTraffic,
   telemetryUploadInterval,
@@ -994,7 +995,7 @@ export async function buildDashboard({
     includeSessions: false,
   })
   const [liveById, snap, codexObs, liveSnap] = await Promise.all([
-    collectLivePanelCredentials(cfg.paths.project, listed),
+    collectLivePanelCredentials(cfg.paths.project, listed, { mirror: false }),
     typeof accountQuota?.snapshotAsync === 'function'
       ? accountQuota.snapshotAsync({ fresh: bypass })
       : accountQuota.snapshot(),
@@ -1127,6 +1128,11 @@ export async function buildDashboard({
     db_totals: dbTotals,
     billing,
     ops: opsWindow,
+    ...(Array.isArray(requestLog?.mutedErrorClasses ?? requestLog?.snapshot?.()?.muted_error_classes)
+      ? {
+          muted_error_classes: (requestLog?.mutedErrorClasses ?? requestLog?.snapshot?.()?.muted_error_classes).slice(),
+        }
+      : {}),
   })
 }
 
@@ -1157,7 +1163,7 @@ export async function buildVmList({
   const poolSnap = snapshotPool(proxyPool)
   const listed = filterVmsForPanel(listVms(cfg.paths.project, routingConfig), { role, userId: ownerUserId })
   const [liveById, snap, codexObs] = await Promise.all([
-    collectLivePanelCredentials(cfg.paths.project, listed),
+    collectLivePanelCredentials(cfg.paths.project, listed, { mirror: false }),
     readAccountSnapshotAsync(accountQuota, { fresh: bypass }),
     prefetchCodexObservabilityAsync(listed, { fresh: bypass }),
   ])
@@ -1255,7 +1261,7 @@ export async function buildVmDetail({
   const poolSnap = snapshotPool(proxyPool)
   const listed = [summarizeVm(vm, cfg.paths.project, routingConfig)]
   const [liveById, snap, codexObs, lcDetail] = await Promise.all([
-    collectLivePanelCredentials(cfg.paths.project, listed, { cacheMs: 0 }),
+    collectLivePanelCredentials(cfg.paths.project, listed, { cacheMs: 0, mirror: false }),
     readAccountSnapshotAsync(accountQuota, { fresh: bypass }),
     prefetchCodexObservabilityAsync(listed, { fresh: bypass }),
     lifecycleTracker ? Promise.resolve(lifecycleTracker.getSlotLifecycleDetailAsync?.(id)).catch(() => null) : null,
@@ -1289,9 +1295,27 @@ export async function buildVmDetail({
     credentialHistory: lcDetail ? lcDetail.credential_history : lifecycleTracker ? [] : undefined,
   })
   const acc = findAccount(accountQuota, summary, snap)
+  const billingVms = (() => {
+    try {
+      const fleet = listVms(cfg.paths.project, routingConfig)
+      if (!Array.isArray(fleet) || fleet.length === 0) return [summary]
+      let replaced = false
+      const mapped = fleet.map((item) => {
+        if (item.id === summary.id) {
+          replaced = true
+          return summary
+        }
+        return item
+      })
+      if (!replaced) mapped.push(summary)
+      return mapped
+    } catch {
+      return [summary]
+    }
+  })()
   const billing = await (async () => {
     try {
-      return await panelBillingStatsAsync(requestLog, accountQuota, [summary], snap, { bypass })
+      return await panelBillingStatsAsync(requestLog, accountQuota, billingVms, snap, { bypass })
     } catch {
       return null
     }
@@ -2184,6 +2208,7 @@ export async function buildRouting({ routingConfig, schedulerRuntime = null, poo
     notify: publicNotifyConfig(routingConfig?.notify),
     vm: normalizeVmConfig(routingConfig?.vm),
     telemetry: {
+      audit_retention_days: telemetryAuditRetentionDays(routingConfig),
       upload_interval_seconds: telemetryUploadInterval(routingConfig),
       default_enabled: telemetryDefaultEnabled(routingConfig),
       disable_nonessential_traffic: telemetryDisableNonessentialTraffic(routingConfig),
@@ -2213,7 +2238,7 @@ export async function snapshotAccountPool({
   const [liveById, snap, codexObs, liveSnap] = await Promise.all([
     (async () => {
       try {
-        return await collectLivePanelCredentials(cfg.paths.project, listed)
+        return await collectLivePanelCredentials(cfg.paths.project, listed, { mirror: false })
       } catch {
         return null
       }

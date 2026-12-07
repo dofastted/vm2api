@@ -4364,3 +4364,83 @@ test('parseInboundToGemini normalizes ultra reasoning effort to xhigh across inb
   assert.equal(parenIr.model, 'gemini-4-neon')
   assert.equal(parenIr.thinking?.effort, 'xhigh')
 })
+
+test('IMG-3 & IMG-5: MIME aliasing, uppercase DATA URLs, URL-safe/unpadded base64, assistant turn admission, and single-object Anthropic tool_result media', async () => {
+  const { normalizeAcpMime } = await import('../../src/lib/gemini/agy-acp-spec.mjs')
+  const { ANTIGRAVITY_INLINE_IMAGE_MIMES, canonicalizeInlineBase64, normalizeGeminiMediaMime } = await import(
+    '../../src/lib/protocol/gemini-model-policy.mjs'
+  )
+
+  assert.deepEqual([...ANTIGRAVITY_INLINE_IMAGE_MIMES], ['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+  assert.equal(normalizeAcpMime(' IMAGE/JPG ; charset=binary '), 'image/jpeg')
+  assert.equal(normalizeGeminiMediaMime(' Image/Jpg; name=a.jpg '), 'image/jpeg')
+
+  // Bytes 0xfb 0xff 0xfe -> std '+//+' ; url-safe '-__-' ; unpadded 2 bytes 0xfb 0xff -> '+/8=' vs '-_8'
+  assert.equal(canonicalizeInlineBase64('-_8'), '+/8=')
+  assert.equal(canonicalizeInlineBase64(' -__-\n'), '+//+')
+  assert.equal(canonicalizeInlineBase64('+-/_'), null) // mixed alphabet rejected
+  assert.equal(canonicalizeInlineBase64('abcde'), null) // len % 4 === 1 rejected
+
+  const dataUrl = '  DATA:IMAGE/JPG; charset=binary; BASE64, -_8  '
+  const anthIr = parseInboundToGemini('anthropic', {
+    model: 'gemini-4-neon',
+    messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'url', url: dataUrl } }] }],
+  })
+  assert.equal(anthIr.messages[0].parts[0].mediaType, 'image/jpeg')
+  assert.equal(anthIr.messages[0].parts[0].data, '+/8=')
+  assert.doesNotThrow(() => validateAntigravityTargetAdmission('anthropic', null, { ir: anthIr }))
+
+  const built = buildGeminiRequest(anthIr, { target: 'antigravity', model: 'gemini-4-neon' })
+  assert.deepEqual(built.contents[0].parts[0], { inlineData: { mimeType: 'image/jpeg', data: '+/8=' } })
+
+  // Historical assistant turn external URL / unsupported media MUST be rejected by admission
+  assert.throws(
+    () =>
+      validateAntigravityTargetAdmission('openai-chat', {
+        model: 'gemini-4-neon',
+        messages: [
+          { role: 'user', content: 'hi' },
+          { role: 'assistant', content: [{ type: 'image_url', image_url: { url: 'https://example.com/x.png' } }] },
+          { role: 'user', content: 'next' },
+        ],
+      }),
+    (err) => err.status === 400 && err.details?.reason === 'unsupported_media_type',
+  )
+
+  // Anthropic tool_result single-object image & flat MCP image preserved in IR images[]
+  const trIr = parseInboundToGemini('anthropic', {
+    model: 'gemini-4-neon',
+    messages: [
+      { role: 'user', content: 'snap' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: 'tu_1', name: 'snap', input: {} },
+          { type: 'tool_use', id: 'tu_2', name: 'snap', input: {} },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'tu_1',
+            content: { type: 'image', source: { type: 'url', url: dataUrl } },
+          },
+          {
+            type: 'tool_result',
+            tool_use_id: 'tu_2',
+            content: [{ type: 'image', mimeType: 'image/jpg; q=1', data: '-_8' }],
+          },
+        ],
+      },
+    ],
+  })
+  const trParts = trIr.messages[2].parts
+  assert.equal(trParts[0].images.length, 1)
+  assert.equal(trParts[0].images[0].mediaType, 'image/jpeg')
+  assert.equal(trParts[0].images[0].data, '+/8=')
+  assert.equal(trParts[1].images.length, 1)
+  assert.equal(trParts[1].images[0].mediaType, 'image/jpeg')
+  assert.equal(trParts[1].images[0].data, '+/8=')
+})

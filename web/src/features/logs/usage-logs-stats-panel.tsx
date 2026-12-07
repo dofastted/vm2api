@@ -15,15 +15,19 @@ function Tile({
   rows?: [string, string][]
 }) {
   return (
-    <div className='rounded-lg border border-border/50 bg-card/20 p-4'>
-      <div className='mb-1 text-sm text-muted-foreground'>{label}</div>
-      <div className='font-mono text-2xl font-semibold'>{value}</div>
+    <div className='min-w-0 rounded-lg border border-border/50 bg-card/20 p-3 sm:p-4'>
+      <div className='mb-1 truncate text-xs text-muted-foreground sm:text-sm'>
+        {label}
+      </div>
+      <div className='truncate font-mono text-lg font-semibold tabular-nums sm:text-2xl'>
+        {value}
+      </div>
       {rows ? (
         <div className='mt-2 space-y-1 text-xs text-muted-foreground'>
           {rows.map(([k, v]) => (
-            <div key={k} className='flex justify-between'>
-              <span>{k}:</span>
-              <span className='font-mono'>{v}</span>
+            <div key={k} className='flex justify-between gap-2'>
+              <span className='shrink-0'>{k}:</span>
+              <span className='truncate font-mono tabular-nums'>{v}</span>
             </div>
           ))}
         </div>
@@ -57,16 +61,16 @@ export function UsageLogsStatsPanel({ filters }: { filters: UsageLogFilters }) {
             </p>
           </div>
         </div>
-        <div className='px-4 py-4'>
+        <div className='px-3 py-3 sm:px-4 sm:py-4'>
           {isLoading ? (
-            <div className='grid gap-4 md:grid-cols-4'>
+            <div className='grid grid-cols-2 gap-2.5 sm:gap-4 md:grid-cols-4'>
               {[0, 1, 2, 3].map((i) => (
                 <div
                   key={i}
-                  className='space-y-2 rounded-lg border border-border/50 bg-card/20 p-4'
+                  className='space-y-2 rounded-lg border border-border/50 bg-card/20 p-3 sm:p-4'
                 >
-                  <Skeleton className='h-4 w-24' />
-                  <Skeleton className='h-8 w-32' />
+                  <Skeleton className='h-4 w-20 sm:w-24' />
+                  <Skeleton className='h-7 w-24 sm:h-8 sm:w-32' />
                 </div>
               ))}
             </div>
@@ -75,7 +79,7 @@ export function UsageLogsStatsPanel({ filters }: { filters: UsageLogFilters }) {
               {error instanceof Error ? error.message : '加载失败'}
             </div>
           ) : (
-            <div className='grid gap-4 md:grid-cols-4'>
+            <div className='grid grid-cols-2 gap-2.5 sm:gap-4 md:grid-cols-4'>
               <Tile
                 label='总请求数'
                 value={data.totalRequests.toLocaleString()}

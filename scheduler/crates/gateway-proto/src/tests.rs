@@ -3812,3 +3812,259 @@ fn sanitizer_prefix_cache_rule5_hard_exempt_channels_never_touch_cache() {
             .is_none()
     );
 }
+
+#[test]
+fn issue_3203_powershell_satisfies_shell_core_tool_alongside_bash() {
+    let pwsh_tools = vec![
+        json!({"name": "PowerShell", "input_schema": {"type": "object"}}),
+        json!({"name": "Read", "input_schema": {"type": "object"}}),
+        json!({"name": "Edit", "input_schema": {"type": "object"}}),
+    ];
+    assert!(has_standard_official_core_tools(&pwsh_tools));
+    assert!(!has_standard_official_core_tools(&[
+        json!({"name": "powershell"}),
+        json!({"name": "Read"}),
+        json!({"name": "Edit"}),
+    ]));
+    assert!(!has_standard_official_core_tools(&[
+        json!({"name": "PowerShell"}),
+        json!({"name": "Read"}),
+        json!({"name": "Glob"}),
+    ]));
+    assert!(!has_standard_official_core_tools(&[
+        json!({"name": "PowerShell"}),
+        json!({"name": "Edit"}),
+        json!({"name": "Glob"}),
+    ]));
+
+    let session_id = "11111111-2222-4333-8444-555555555555";
+    let device_id = "b".repeat(64);
+    let user_prompt = "run Get-ChildItem on Windows";
+    let fp3 = compute_fingerprint_from_text_utf16(user_prompt, "2.1.334");
+    let billing_line = format!(
+        "x-anthropic-billing-header: cc_version=2.1.334.{fp3}; cc_entrypoint=claude-desktop-3p; cch=00000;"
+    );
+
+    let body_ph = json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 1024,
+        "metadata": { "user_id": format!("user_{device_id}_account__session_{session_id}") },
+        "system": [
+            {"type": "text", "text": billing_line},
+            {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}
+        ],
+        "tools": pwsh_tools,
+        "messages": [{"role": "user", "content": user_prompt}]
+    });
+    let sealed = seal_cch_in_raw_json(&body_ph.to_string());
+    let body: serde_json::Value = serde_json::from_slice(&sealed).unwrap();
+
+    let headers = build_headers_with_ua(
+        "claude-cli/2.1.334 (external, claude-desktop-3p, agent-sdk/0.3.334)",
+        session_id,
+        true,
+    );
+    let direct = verify_official_claude_code_detailed(
+        &headers,
+        &body,
+        OfficialCcVerifyOptions {
+            raw_body_bytes: Some(&sealed),
+            ..Default::default()
+        },
+    );
+    assert_eq!(direct.tier, OfficialCcTier::OfficialDirect);
+    assert!(direct.official);
+    assert!(direct.allow_passthrough);
+
+    let mut relay_headers = HeaderMap::new();
+    relay_headers.insert("user-agent", HeaderValue::from_static("Go-http-client/2.0"));
+    let proxied = verify_official_claude_code_detailed(
+        &relay_headers,
+        &body,
+        OfficialCcVerifyOptions {
+            raw_body_bytes: Some(&sealed),
+            detect_proxied_official_cc: Some(true),
+            ..Default::default()
+        },
+    );
+    assert_eq!(proxied.tier, OfficialCcTier::OfficialProxied);
+    assert!(proxied.official);
+
+    // Boundary: missing Edit still fails with missing_standard_tools; bad fp3 still fails as SpoofedCc
+    let missing_edit_ph = json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 1024,
+        "metadata": { "user_id": format!("user_{device_id}_account__session_{session_id}") },
+        "system": [
+            {"type": "text", "text": billing_line},
+            {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}
+        ],
+        "tools": [
+            {"name": "PowerShell", "input_schema": {"type": "object"}},
+            {"name": "Read", "input_schema": {"type": "object"}},
+            {"name": "Glob", "input_schema": {"type": "object"}}
+        ],
+        "messages": [{"role": "user", "content": user_prompt}]
+    });
+    let sealed_missing = seal_cch_in_raw_json(&missing_edit_ph.to_string());
+    let body_missing: serde_json::Value = serde_json::from_slice(&sealed_missing).unwrap();
+    let v_missing = verify_official_claude_code_detailed(
+        &headers,
+        &body_missing,
+        OfficialCcVerifyOptions {
+            raw_body_bytes: Some(&sealed_missing),
+            ..Default::default()
+        },
+    );
+    assert!(!v_missing.official);
+    assert!(
+        v_missing
+            .fail_reasons
+            .iter()
+            .any(|r| r == "missing_standard_tools")
+    );
+
+    let bad_fp_ph = json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 1024,
+        "metadata": { "user_id": format!("user_{device_id}_account__session_{session_id}") },
+        "system": [
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.334.000; cc_entrypoint=claude-desktop-3p; cch=00000;"},
+            {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}
+        ],
+        "tools": pwsh_tools,
+        "messages": [{"role": "user", "content": user_prompt}]
+    });
+    let sealed_bad_fp = seal_cch_in_raw_json(&bad_fp_ph.to_string());
+    let body_bad_fp: serde_json::Value = serde_json::from_slice(&sealed_bad_fp).unwrap();
+    let v_spoofed = verify_official_claude_code_detailed(
+        &headers,
+        &body_bad_fp,
+        OfficialCcVerifyOptions {
+            raw_body_bytes: Some(&sealed_bad_fp),
+            ..Default::default()
+        },
+    );
+    assert_eq!(v_spoofed.tier, OfficialCcTier::SpoofedCc);
+    assert!(!v_spoofed.official);
+}
+
+#[test]
+fn gemini_inbound_preserves_function_response_nested_media_parts() {
+    use crate::wire::InboundParser;
+    use crate::wire::gemini::parse_gemini_endpoint_path;
+    use gateway_ir::{FlatBlock, MediaKind, MediaSource};
+
+    let body = json!({
+        "contents": [
+            { "role": "user", "parts": [{ "text": "take screenshot" }] },
+            {
+                "role": "model",
+                "parts": [{ "functionCall": { "id": "fc_img_1", "name": "screenshot", "args": {} } }]
+            },
+            {
+                "role": "user",
+                "parts": [{
+                    "functionResponse": {
+                        "id": "fc_img_1",
+                        "name": "screenshot",
+                        "response": { "output": "ok" },
+                        "parts": [
+                            { "inlineData": { "mimeType": "image/png", "data": "iVBORw0KGgo=" } },
+                            { "fileData": { "mimeType": "image/webp", "fileUri": "https://cdn.example.com/a.webp" } }
+                        ]
+                    }
+                }]
+            }
+        ]
+    });
+    let raw = serde_json::to_vec(&body).unwrap();
+    let headers = HeaderMap::new();
+    let (parser, _, _) = parse_gemini_endpoint_path("/v1beta/models/gemini-4-neon:generateContent");
+    let parsed = parser.parse(&raw, &headers).expect("parse gemini inbound");
+    assert!(parsed.facts.has_media);
+    assert!(parsed.facts.has_remote_images);
+
+    let tr = parsed
+        .items
+        .iter()
+        .find_map(|item| match &item.block {
+            FlatBlock::ToolResult {
+                call_id,
+                attachments,
+                ..
+            } if call_id == "fc_img_1" => Some(attachments),
+            _ => None,
+        })
+        .expect("ToolResult fc_img_1 must exist");
+
+    assert_eq!(tr.len(), 2);
+    assert_eq!(tr[0].kind, MediaKind::Image);
+    assert_eq!(tr[0].media_type, "image/png");
+    assert_eq!(
+        tr[0].source,
+        MediaSource::Base64 {
+            data: "iVBORw0KGgo=".into()
+        }
+    );
+    assert_eq!(tr[1].kind, MediaKind::Image);
+    assert_eq!(tr[1].media_type, "image/webp");
+    assert_eq!(
+        tr[1].source,
+        MediaSource::Url {
+            url: "https://cdn.example.com/a.webp".into()
+        }
+    );
+}
+
+#[test]
+fn issue_3231_empty_foreign_thinking_assistant_after_env_system_does_not_strand_system_before_user()
+{
+    use crate::body_prep::{
+        CragForeignThinkingMode, filter_foreign_thinking_in_place, thinking_signature_key,
+    };
+    use std::collections::HashMap;
+
+    let foreign_sig = "sig-foreign-account-0123456789abcdef";
+    let sig_key = thinking_signature_key(&json!({
+        "type": "thinking",
+        "thinking": "",
+        "signature": foreign_sig,
+    }))
+    .expect("signature key");
+    let mut owners = HashMap::new();
+    owners.insert(sig_key, "acct-other".to_owned());
+
+    let mut body = json!({
+        "model": "claude-opus-5-5",
+        "messages": [
+            { "role": "user", "content": [{ "type": "text", "text": "first user" }] },
+            { "role": "system", "content": [{ "type": "text", "text": "# Environment\nYou have been invoked in the following environment:" }] },
+            { "role": "assistant", "content": [{ "type": "thinking", "thinking": "", "signature": foreign_sig }] },
+            { "role": "user", "content": [{ "type": "text", "text": "second user" }] },
+            { "role": "assistant", "content": [{ "type": "text", "text": "prior answer" }] },
+            { "role": "user", "content": [{ "type": "text", "text": "latest ask" }] }
+        ]
+    });
+
+    let stats = filter_foreign_thinking_in_place(
+        &mut body,
+        "acct-current",
+        &owners,
+        CragForeignThinkingMode::All,
+        true,
+    );
+    assert_eq!(stats.dropped, 1);
+    assert_eq!(stats.dropped_turns, 1);
+
+    let msgs = body["messages"].as_array().expect("messages array");
+    let roles: Vec<&str> = msgs
+        .iter()
+        .filter_map(|m| m.get("role").and_then(|v| v.as_str()))
+        .collect();
+    assert_eq!(roles, vec!["user", "system", "assistant", "user"]);
+    let merged_user = msgs[0]["content"].as_array().expect("merged user content");
+    assert_eq!(merged_user.len(), 2);
+    assert_eq!(merged_user[0]["text"], "first user");
+    assert_eq!(merged_user[1]["text"], "second user");
+}

@@ -141,7 +141,7 @@ function ZoneField({
           : '改回跟随当前 SOCKS5'}
       </Button>
       <p className='text-[11px] text-muted-foreground'>
-        播种时由槽位写入，不经 extra_env
+        写入配置时由实例生成，不经 extra_env
       </p>
     </div>
   )
@@ -285,7 +285,7 @@ export function SeedPolicyCard({
   const fileError =
     readError ||
     (seed.seed_files?.ok === false
-      ? seed.seed_files.error || '所在 VM 的播种文件暂不可读'
+      ? seed.seed_files.error || '所在实例的配置文件暂不可读'
       : null)
   const editDisabled = locked || saving || !!fileError
 
@@ -296,7 +296,7 @@ export function SeedPolicyCard({
     <div className='grid items-start gap-4 xl:grid-cols-[minmax(0,1.4fr)_minmax(18rem,0.8fr)]'>
       <section className='min-w-0 overflow-hidden rounded-xl border bg-card'>
         <header className='flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 border-b px-4 py-3'>
-          <h2 className='text-sm font-semibold'>当前槽 settings.json</h2>
+          <h2 className='text-sm font-semibold'>当前实例 settings.json</h2>
           <p className='order-last w-full text-xs text-muted-foreground'>
             {seed.seed_files?.source === 'node'
               ? '所在节点文件'
@@ -316,11 +316,11 @@ export function SeedPolicyCard({
         </header>
         {fileError ? (
           <p role='alert' className='px-4 py-6 text-sm text-destructive'>
-            读取未确认：{fileError}。保留草稿，文件恢复后再播种。
+            读取未确认：{fileError}。保留草稿，文件恢复后再写入配置。
           </p>
         ) : fileMissing ? (
           <p className='px-4 py-8 text-sm text-muted-foreground'>
-            这槽还没有 settings.json。播种之后，这里显示写进文件的项。
+            当前实例还没有 settings.json。写入配置之后，这里显示写进文件的项。
           </p>
         ) : rows.length === 0 ? (
           <p className='px-4 py-8 text-sm text-muted-foreground'>
@@ -404,11 +404,11 @@ export function SeedPolicyCard({
                   />
                 ) : key === 'LC_ALL' ? (
                   <span className='font-mono text-xs text-muted-foreground'>
-                    {draft.locale} · 随 LANG 播种时固定
+                    {draft.locale} · 随 LANG 写入时固定
                   </span>
                 ) : (
                   <span className='font-mono text-xs text-muted-foreground'>
-                    {draft.env[key] === '' ? '空' : draft.env[key]} · 播种时固定
+                    {draft.env[key] === '' ? '空' : draft.env[key]} · 写入时固定
                   </span>
                 )}
               </div>
@@ -427,7 +427,7 @@ export function SeedPolicyCard({
                     {row.key}
                   </span>
                   <span className='font-mono text-xs text-muted-foreground'>
-                    {row.value} · 播种时固定
+                    {row.value} · 写入时固定
                   </span>
                 </div>
               ))}
@@ -509,7 +509,7 @@ export function SeedPolicyCard({
             placeholder='每行 KEY=value'
           />
           <p className='text-xs text-muted-foreground'>
-            换票只发布已保存的策略，不会重新开启遥测。
+            重新授权只发布已保存的策略，不会重新开启遥测。
             {dirty ? ' 有未发布的编辑。' : ' 尚未修改本次草稿。'}
           </p>
         </div>
@@ -530,7 +530,7 @@ export function SeedPolicyCard({
             }
             onClick={() => setAskSave(true)}
           >
-            {saving ? '写入中…' : '播种'}
+            {saving ? '写入中…' : '写入配置'}
           </Button>
           <Button
             size='sm'
@@ -547,8 +547,8 @@ export function SeedPolicyCard({
         <ConfirmDialog
           open={askUnlock}
           onOpenChange={setAskUnlock}
-          title='解锁种子配置'
-          desc='解锁后才能改当前槽的配置。改完仍要再次确认才会写入。'
+          title='解锁初始化配置'
+          desc='解锁后才能改当前实例的配置。改完仍要再次确认才会写入。'
           confirmText='解锁'
           cancelBtnText='取消'
           handleConfirm={() => {
@@ -561,8 +561,8 @@ export function SeedPolicyCard({
         <ConfirmDialog
           open={askSave}
           onOpenChange={setAskSave}
-          title='确认播种'
-          desc='只发布本次显式修改到当前 VM 的播种文件及原生通路，不更换身份或凭据。手动系统时区不会覆盖遥测的当前出口时区；发布完成与 VM 确认分开显示。'
+          title='确认写入配置'
+          desc='只发布本次显式修改到当前实例的配置文件及原生通路，不更换身份或凭据。手动系统时区不会覆盖遥测的当前出口时区；发布完成与实例确认分开显示。'
           confirmText='确认写入'
           cancelBtnText='取消'
           isLoading={saving}

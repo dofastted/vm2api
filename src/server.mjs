@@ -30,7 +30,6 @@ import {
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
-import { setTimeout as delay } from 'node:timers/promises'
 import { loadConfig, reloadActiveVm, routingConfigFile } from './lib/core/config.mjs'
 import { createGeminiCragSubscription } from './lib/gemini/subscription.mjs'
 import { createGeminiScheduler } from './lib/gemini/scheduler.mjs'
@@ -51,6 +50,7 @@ import {
   googleModelEntry,
   callGeminiHost,
   isGeminiPublicPath,
+  isGeminiResponsesCompactPath,
   isGeminiSharedPath,
   parseGeminiGeneratePath,
   parseGeminiModelGetPath,
@@ -94,7 +94,7 @@ import { createDeadSlotReaper, normalizeDeadSlotReapConfig } from './lib/vm/dead
 import { kernelFaults, rustKernelHealth, triggerRustKernelSlotReset } from './lib/transport/rust-kernel-client.mjs'
 import {
   getCodexKernelMode,
-  reconcileSharedCodexAccounts,
+  reconcileSharedCodexAccountsVerified,
   recycleStaleCodexKernels,
   stopAllCodexKernels,
   stopSharedCodexKernel,
@@ -180,7 +180,7 @@ import { installedCragV2Root } from './lib/vm/wrap-cli-runtime.mjs'
 import { makeClientOverload429Error, makeError, ErrorType, ErrorCode } from './lib/core/errors.mjs'
 import * as panel from './lib/admin/panel-api.mjs'
 import { ProxyPool } from './lib/vm/proxy-pool.mjs'
-import { ensureProxyEgress, proxyEgressReady } from './lib/vm/egress.mjs'
+import { ensureProxyEgress, proxyEgressReadyAsync } from './lib/vm/egress.mjs'
 import { syncIpv6ProxyEgress } from './lib/vm/proxy-policy-runtime.mjs'
 import { GATEWAY_CAPABILITIES } from './lib/vm/execution-context.mjs'
 import { isTelemetryPath, telemetryInterceptResponse } from './lib/identity/telemetry-rewrite.mjs'
@@ -242,10 +242,15 @@ import {
   repairLocalCredentialLink,
 } from './lib/transport/go-worker-client.mjs'
 import { requestKernelReloadWhenIdle, stopAllRustKernels } from './lib/transport/rust-kernel-supervisor.mjs'
-import { createRespond, parseRequestUrl } from './lib/http/respond.mjs'
+import { applyHttpServerTimeouts, createRespond, handleHttpClientError, parseRequestUrl } from './lib/http/respond.mjs'
 import { corsHeadersForRequest } from './lib/http/cors.mjs'
-import { isConsoleEntry, tryServeWebDist } from './lib/http/web-dist.mjs'
-import { createGracefulShutdown } from './lib/http/graceful-shutdown.mjs'
+import { isConsoleEntry, shouldSkipWebDistPath, tryServeWebDist } from './lib/http/web-dist.mjs'
+import {
+  createGracefulShutdown,
+  resolveDrainTimeoutMs,
+  resolveEmbeddedControlPlanePolicy,
+  runBoundedShutdownPhase,
+} from './lib/http/graceful-shutdown.mjs'
 import { createRoutingRuntime } from './lib/admin/routing-runtime.mjs'
 import { createImportCommit } from './lib/oauth/import-commit.mjs'
 import { createHandleProtocol } from './lib/protocol/handle-protocol.mjs'
@@ -306,7 +311,8 @@ if (!getPanelAdmin().password) {
 }
 // Egress state lives under the project root even when SQLite uses KIN_DATA_DIR.
 const stateDir = path.join(cfg.paths.project, 'data')
-const GATEWAY_EMBEDDED = process.env.KIN_GATEWAY_EMBEDDED === '1'
+const embeddedControlPlanePolicy = resolveEmbeddedControlPlanePolicy(process.env)
+const GATEWAY_EMBEDDED = embeddedControlPlanePolicy.embedded
 const inheritedLockFd = GATEWAY_EMBEDDED ? undefined : process.env.VM2API_BOOTSTRAP_LOCK_FD
 // Blue/green deploys: KIN_STANDBY=1 boots the HTTP server, DB and api-kernel but defers every
 // background job that mutates shared state (credential refresh, watchdogs, cluster links,
@@ -814,12 +820,16 @@ accountQuota = new AccountQuota({
   })),
 })
 accountQuota.loadVmQuotaOverrides(listVms(cfg.paths.project))
-if (getDbEngine() === 'postgres' && getPgPool()) {
-  accountQuota.startQuotaFlusher?.()
-}
+runAtActivation('quota-flusher', () => {
+  if (getDbEngine() === 'postgres' && getPgPool()) {
+    accountQuota.startQuotaFlusher?.()
+  }
+})
 
 const apiKeyStore = new ApiKeyStore({ dataDir: cfg.paths.data })
-apiKeyStore.startUsageFlusher()
+runAtActivation('api-key-usage-flusher', () => {
+  apiKeyStore.startUsageFlusher()
+})
 groupsRepo = new GroupsRepo()
 let geminiOwnersRepo = new GeminiOwnersRepo()
 const geminiOwnersProxy = {
@@ -852,7 +862,9 @@ requestLog.setLifecycleTracker?.(lifecycleTracker)
 requestLog.setSlotRegistry?.(slotRegistry)
 evidenceStore = new EvidenceStore({ dataDir: cfg.paths.data, db: getDb(), config: routingConfig?.evidence || {} })
 requestLog.setEvidenceStore(evidenceStore)
-if (evidenceStore.captureEnabled()) evidenceStore.start()
+runAtActivation('evidence-store', () => {
+  if (evidenceStore.captureEnabled()) evidenceStore.start()
+})
 // A revoked / disabled credential pins the slot's recent evidence so the
 // requests before the account event survive ordinary log retention.
 lifecycleTracker.setEndedListener?.(({ slotId, status, reason }) => {
@@ -901,7 +913,8 @@ proxyPool = new ProxyPool({
   },
   onDisableVm: (vmId, reason, proxyId) => reconcileProxyScheduleHold(cfg.paths.project, vmId, proxyId, reason),
   onEnableVm: (vmId, _reason, proxyId) => reconcileProxyScheduleHold(cfg.paths.project, vmId, proxyId),
-  egressCheck: (proxy) => proxyEgressReady(proxy, cfg.paths.project),
+  // The probe path checks the helper without spawning child processes on the control plane's thread.
+  egressCheck: (proxy) => proxyEgressReadyAsync(proxy, cfg.paths.project),
   repairEgress: (proxy, shouldStart) => ensureProxyEgress(cfg.paths.project, proxy, { shouldStart }),
 })
 // An upgrade replaces bin/ files; slots mounting data/run/slot-guest-bin must see the new ones.
@@ -1294,10 +1307,12 @@ backupService.onRestored(async (db) => {
   void schedulerRuntime?.pushTelemetryNow?.().catch(() => {})
   reloadActiveVm(cfg)
   vmTestSchedule.reload()
-  try {
-    await ensureRedaction(routingConfig, { projectRoot: cfg.paths.project })
-  } catch (err) {
-    console.warn('[backup] redaction resync after restore failed:', String(err?.message || err))
+  if (!embeddedControlPlanePolicy.skipRedactionPrewarm) {
+    try {
+      await ensureRedaction(routingConfig, { projectRoot: cfg.paths.project })
+    } catch (err) {
+      console.warn('[backup] redaction resync after restore failed:', String(err?.message || err))
+    }
   }
 })
 // A just-activated leader waits for the draining controller to exit before its catch-up backup:
@@ -2260,6 +2275,7 @@ const handlePanel = createPanelHandler({
   readBody,
   readRawBody,
   requireAuth,
+  requireAuthAsync,
   cfg,
   routingConfigPath,
   get routingConfig() {
@@ -2410,6 +2426,15 @@ function stopLeaderJobs() {
   try {
     notifyMonitor?.stop?.()
   } catch {}
+  try {
+    accountQuota?.stopQuotaFlusher?.()
+  } catch {}
+  try {
+    apiKeyStore?.stopUsageFlusher?.()
+  } catch {}
+  try {
+    evidenceStore?.stop?.()
+  } catch {}
 }
 
 // Blue/green step 2 (SIGUSR1): stop every leader job and hand the data-dir lock to the standby.
@@ -2428,8 +2453,12 @@ async function handoverLeadership() {
   // Flush final dirty sticky/penalty/quota deltas while still holding the leader flock. Not bounded:
   // demoting with a drain still running would drop the rest of its batches. A flush slower than the
   // script's wait costs a restart of this controller instead.
-  await accountQuota?.flushQuota?.().catch(() => {})
-  await schedulerRuntime?.drainPersistenceNow?.().catch(() => {})
+  await Promise.allSettled([
+    Promise.resolve().then(() => accountQuota?.flushQuota?.()),
+    (async () => {
+      await schedulerRuntime?.drainPersistenceNow?.()
+    })(),
+  ])
   schedulerRuntime?.demoteToStandby?.()
   setHandoverRole('draining')
   // Publish our live load first, so the new leader counts it from its first scheduling decision.
@@ -2467,10 +2496,11 @@ function endPanelStreams() {
 }
 
 const gracefulShutdown = createGracefulShutdown({
+  drainTimeoutMs: resolveDrainTimeoutMs(process.env),
   // A backup worker stuck in VACUUM INTO keeps process.exit() waiting on its thread; the database is
   // closed by now and the snapshot is a scratch copy, so after a short grace exit hard.
   exit: (code) => {
-    const deadline = Date.now() + 5_000
+    const deadline = Date.now() + (GATEWAY_EMBEDDED ? 500 : 5_000)
     const tick = () => {
       if (!backupService.busy) return process.exit(code)
       if (Date.now() > deadline) {
@@ -2494,98 +2524,80 @@ const gracefulShutdown = createGracefulShutdown({
       unsubDistillInvalidation?.()
     } catch {}
     foreignLoadWriter?.stop()
-    // Let host cleanup finish without extending shutdown to the launch deadline.
-    await Promise.race([geminiTerminalDrain, delay(2000, undefined, { ref: false })])
     try {
       stopVmWatch()
     } catch {}
     try {
       stopAllRustKernels()
     } catch {}
-    // Blue/green overlap protection: keep the shared Codex daemon running while handing over to the peer controller.
-    if (handoverRole() !== 'draining' && !isOverlap()) {
-      try {
-        await stopSharedCodexKernel({ projectRoot: cfg.paths.project })
-      } catch (e) {
-        console.warn('[shutdown] shared codex kernel stop failed', e?.message || e)
-      }
-      try {
-        stopAllCodexKernels()
-      } catch {}
-    }
-    try {
-      // After a handover the relay socket paths belong to the new leader: close ours, leave the files.
-      await clusterManager.stop({ unlink: handoverRole() !== 'draining' })
-    } catch {}
-    try {
-      await schedulerRuntime?.shutdown?.({
-        drain: handoverRole() !== 'draining',
-        stopProcess: !GATEWAY_EMBEDDED,
-      })
-    } catch (e) {
-      console.warn('[shutdown] scheduler-runtime shutdown failed', e?.message || e)
-    }
     try {
       accountQuota?.stopQuotaFlusher?.()
-      await accountQuota?.flushQuota?.()
-    } catch (e) {
-      console.warn('[shutdown] account-quota flush failed', e?.message || e)
-    }
+    } catch {}
     try {
-      await codexRuntimeStore?.close?.()
-    } catch (e) {
-      console.warn('[shutdown] codex-runtime-store flush failed', e?.message || e)
-    }
-    try {
-      await apiKeyStore.close()
-    } catch (e) {
-      console.warn('[shutdown] api-key usage flush failed', e?.message || e)
-    }
-    try {
-      await proxyPool?.flush?.()
-    } catch (e) {
-      console.warn('[shutdown] proxy-pool flush failed', e?.message || e)
-    }
+      apiKeyStore?.stopUsageFlusher?.()
+    } catch {}
     try {
       installJevUsageRecorder(null)
-      await jevUsageRepo.close()
-    } catch (e) {
-      console.warn('[shutdown] jev-usage flush failed', e?.message || e)
-    }
-    try {
-      await lifecycleTracker?.stop?.()
-    } catch (e) {
-      console.warn('[shutdown] credential-lifecycle flush failed', e?.message || e)
-    }
-    try {
-      await stopPgLogWriter()
-    } catch (e) {
-      console.warn('[shutdown] pg-log-writer stop failed', e?.message || e)
-    }
-    try {
-      flushWrites()
-    } catch (e) {
-      console.warn('[shutdown] write-behind flush failed', e?.message || e)
-    }
-    try {
-      await issuedToolReplayStore?.flush()
-    } catch (e) {
-      console.warn('[shutdown] issued-tool replay flush failed', e?.message || e)
-    }
-    try {
-      await evidenceStore?.close?.().catch(() => {})
-      await requestLog?.close?.()
-    } catch (e) {
-      console.warn('[shutdown] request-log close failed', e?.message || e)
-    }
-    try {
-      await closeCacheRuntime()
-    } catch (e) {
-      console.warn('[shutdown] cache runtime close failed', e?.message || e)
-    }
-    try {
-      await closeDatabaseAsync()
     } catch {}
+
+    const phase1TimeoutMs = GATEWAY_EMBEDDED ? 2_000 : 3_000
+    const phase2TimeoutMs = GATEWAY_EMBEDDED ? 1_000 : 3_000
+
+    // Phase 1: concurrently flush/stop all independent subsystems under bounded per-task timeouts.
+    const phase1Tasks = [
+      { name: 'gemini-terminal', timeoutMs: 2_000, fn: () => geminiTerminalDrain },
+      ...(handoverRole() !== 'draining' && !isOverlap()
+        ? [
+            {
+              name: 'shared-codex-kernel',
+              fn: async () => {
+                await stopSharedCodexKernel({ projectRoot: cfg.paths.project })
+                stopAllCodexKernels()
+              },
+            },
+          ]
+        : []),
+      {
+        name: 'cluster-manager',
+        // After a handover the relay socket paths belong to the new leader: close ours, leave the files.
+        fn: () => clusterManager.stop({ unlink: handoverRole() !== 'draining' }),
+      },
+      {
+        name: 'scheduler-runtime',
+        fn: () =>
+          schedulerRuntime?.shutdown?.({
+            drain: handoverRole() !== 'draining',
+            stopProcess: !GATEWAY_EMBEDDED,
+          }),
+      },
+      { name: 'account-quota', fn: () => accountQuota?.flushQuota?.() },
+      { name: 'codex-runtime-store', fn: () => codexRuntimeStore?.close?.() },
+      { name: 'api-key-usage', fn: () => apiKeyStore.close() },
+      { name: 'proxy-pool', fn: () => proxyPool?.flush?.() },
+      { name: 'jev-usage', fn: () => jevUsageRepo.close() },
+      { name: 'credential-lifecycle', fn: () => lifecycleTracker?.stop?.() },
+      { name: 'pg-log-writer', fn: () => stopPgLogWriter() },
+      { name: 'write-behind', fn: () => flushWrites() },
+      { name: 'issued-tool-replay', fn: () => issuedToolReplayStore?.flush?.() },
+      {
+        name: 'request-log',
+        fn: async () => {
+          await evidenceStore?.close?.().catch(() => {})
+          await requestLog?.close?.()
+        },
+      },
+    ]
+    await runBoundedShutdownPhase(phase1Tasks, { timeoutMs: phase1TimeoutMs, phase: 'shutdown' })
+
+    // Phase 2: sequentially close cache runtime and database pool after all business flushes settle.
+    await runBoundedShutdownPhase([{ name: 'cache-runtime', fn: () => closeCacheRuntime() }], {
+      timeoutMs: phase2TimeoutMs,
+      phase: 'shutdown',
+    })
+    await runBoundedShutdownPhase([{ name: 'database', fn: () => closeDatabaseAsync() }], {
+      timeoutMs: phase2TimeoutMs,
+      phase: 'shutdown',
+    })
   },
 })
 
@@ -2692,7 +2704,7 @@ const server = http.createServer(async (req, res) => {
       if (handled !== false) return
     }
 
-    if (req.method === 'GET' && tryServeWebDist(res, cfg.paths.project, p)) return
+    if (req.method === 'GET' && !shouldSkipWebDistPath(p) && tryServeWebDist(res, cfg.paths.project, p, req)) return
     if (req.method === 'GET' && isConsoleEntry(p)) {
       return json(res, 404, { error: { message: 'console not found; run pnpm -C web build' } })
     }
@@ -3147,6 +3159,10 @@ const server = http.createServer(async (req, res) => {
       if (!(await requireAuthAsync(req, res))) return
       if (keyScopeFromRequest(req).group_type === 'gemini') return handleGeminiPublic(req, res)
     }
+    if (req.method === 'POST' && isGeminiResponsesCompactPath(p)) {
+      if (!(await requireAuthAsync(req, res))) return
+      return handleGeminiPublic(req, res)
+    }
 
     if (req.method === 'POST' && (p === '/v1/chat/completions' || p === '/chat/completions')) {
       return await handleProtocol(req, res, 'openai.chat', p)
@@ -3208,26 +3224,7 @@ server.on('upgrade', (req, socket, head) => {
 })
 gracefulShutdown.setServer(server)
 
-server.on('clientError', (err, socket) => {
-  try {
-    console.error(
-      JSON.stringify({
-        event: 'http_client_error',
-        code: err?.code || null,
-        message: String(err?.message || err).slice(0, 200),
-      }),
-    )
-  } catch {}
-  if (!socket || !socket.writable) {
-    try {
-      socket?.destroy()
-    } catch {}
-    return
-  }
-  socket.end(
-    'HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{"error":{"type":"invalid_request_error","message":"malformed request"}}\n',
-  )
-})
+server.on('clientError', (err, socket) => handleHttpClientError(err, socket))
 
 const publicEndpoint = (suffix) => (cfg.base_url ? `${cfg.base_url}${suffix}` : null)
 
@@ -3398,7 +3395,11 @@ if (process.env.KIN_CRS_MOCK !== '1') {
     syncLocalSlotRestartPolicies(listVms(cfg.paths.project), { routing: routingConfig }),
   )
 }
-await bootApiKernel(cfg)
+if (embeddedControlPlanePolicy.skipApiKernelBoot) {
+  console.log('[api-kernel] skipped boot: Rust dataplane owns api platform in embedded mode')
+} else {
+  await bootApiKernel(cfg)
+}
 if (GATEWAY_EMBEDDED || process.env.KIN_CRS_MOCK !== '1' || fs.existsSync(schedulerRuntime.client.paths.binPath)) {
   try {
     await schedulerRuntime.start({ waitMs: 5_000, startLoops: true })
@@ -3406,9 +3407,7 @@ if (GATEWAY_EMBEDDED || process.env.KIN_CRS_MOCK !== '1' || fs.existsSync(schedu
     console.error('[scheduler-runtime] startup failed (Fail-Closed 503 until recovered):', e?.message || e)
   }
 }
-server.keepAliveTimeout = 120_000
-server.headersTimeout = 125_000
-server.timeout = 0
+applyHttpServerTimeouts(server)
 
 server.listen(cfg.port, cfg.host, () => {
   runAtActivation('background', () => {
@@ -3462,7 +3461,7 @@ server.listen(cfg.port, cfg.host, () => {
         void cragSubscription.refreshExpiredEntitlement().catch(() => {
           console.warn('[crag-subscription] expired quota refresh deferred')
         })
-      const timer = setInterval(refresh, 1_000).unref()
+      const timer = setInterval(refresh, 15_000).unref()
       onLeaderStop(() => clearInterval(timer))
       refresh()
     }
@@ -3651,14 +3650,21 @@ server.listen(cfg.port, cfg.host, () => {
         (v) => isCodexVm(v) && !HARD_DOWN_CODEX.has(String(v.status || '').toLowerCase()),
       )
       if (codexVms.length > 0) {
-        reconcileSharedCodexAccounts(codexVms, {
+        reconcileSharedCodexAccountsVerified(codexVms, {
           projectRoot: cfg.paths.project,
           routing: routingConfig,
         })
           .then((res) => {
-            if (res?.ok) {
+            if (res?.ok && res.verified) {
               console.log(
-                `[codex-shared] startup reconcile ok: accounts=${res.accounts ?? codexVms.length} state=${res.registryState || 'ready'}`,
+                `[codex-shared] startup reconcile ok: accounts=${res.accounts}/${codexVms.length} state=${res.registryState || 'ready'} (verified)`,
+              )
+            } else if (res?.ok) {
+              // The registry dropped refs the ack claimed: without this warning
+              // the boot log overstates the pool and every dropped slot 404s
+              // with account_unknown until an operator re-reconciles.
+              console.warn(
+                `[codex-shared] startup reconcile incomplete after ${res.attempt} attempt(s): kernel kept ${res.accounts}/${codexVms.length} accounts; missing: ${(res.missing || []).join(',')} — these slots fail with account_unknown until re-reconciled`,
               )
             } else if (res && res.reason !== 'binary_missing' && res.reason !== 'abi2_unsupported') {
               console.warn('[codex-shared] startup reconcile skipped:', res.reason || res.code || 'unknown')

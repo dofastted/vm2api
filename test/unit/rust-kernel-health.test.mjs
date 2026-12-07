@@ -1,8 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import http from 'node:http'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -14,12 +16,13 @@ import {
   rustKernelReachable,
   rustKernelNeedsRestart,
 } from '../../src/lib/transport/rust-kernel-client.mjs'
+import { createSchedulerClient } from '../../src/lib/transport/scheduler-client.mjs'
 import {
   createHandleAgentSessions,
   deriveScopedKernelSessionId,
 } from '../../src/lib/protocol/handle-agent-sessions.mjs'
 import { createDailySessionGate } from '../../src/lib/pool/daily-session-gate.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
@@ -36,6 +39,28 @@ function resolveSchedulerBin() {
     if (candidate && fs.existsSync(candidate)) return candidate
   }
   return null
+}
+
+function resolveGatewayBin() {
+  for (const candidate of [
+    process.env.KIN_GATEWAY_BIN,
+    path.join(REPO_ROOT, 'bin', process.platform === 'win32' ? 'kin-gateway.exe' : 'kin-gateway'),
+    path.join(REPO_ROOT, 'scheduler', 'target', 'release', 'kin-gateway'),
+  ]) {
+    if (candidate && fs.existsSync(candidate)) return candidate
+  }
+  return null
+}
+
+function getFreeTcpPort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer()
+    srv.once('error', reject)
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address()
+      srv.close(() => resolve(port))
+    })
+  })
 }
 
 test('toPublicKernelHealth keeps wrap cli-hop slot fields', () => {
@@ -1277,15 +1302,15 @@ test('handleAgentSessions + real kin-scheduler + DailySessionGate: pre-header re
   const binPath = resolveSchedulerBin()
   assert.ok(binPath, 'kin-scheduler binary must exist for Agent Sessions daily gate test')
   const root = temp(t)
-  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
-  t.after(() => db.close())
+  const { db, pgPool, close } = await openTestDatabase({ prefix: 'rust_kernel_health' })
+  t.after(async () => await close())
 
   const gateConfig = {
     enabled: true,
     reset_timezone: 'UTC',
     tier_limits: { default: 1, pro: 1, max_5x: 1, max_20x: 1, team: 1, enterprise: 1 },
   }
-  const dailySessionGate = createDailySessionGate({ config: gateConfig, db })
+  const dailySessionGate = createDailySessionGate({ config: gateConfig, db, pgPool })
 
   let mode = 'fail'
   const slot = await startMockCragSlot(t, root, 'vm-a', {
@@ -1329,10 +1354,11 @@ test('handleAgentSessions + real kin-scheduler + DailySessionGate: pre-header re
   const tenantA = { id: 'key-agent-a', group_type: 'all' }
   const tenantB = { id: 'key-agent-b', group_type: 'all' }
   const oldKernelSessionId = deriveScopedKernelSessionId('managed:key-agent-a', 'old-agent-sess')
+  const yesterdayKey = new Date(Date.now() - 30 * 3_600_000).toISOString().slice(0, 10)
   db.prepare(
     'INSERT INTO vm_daily_session_creations (platform, account_key, day_key, session_id, vm_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-  ).run('anthropic', 'acc-agent-dsg', '2026-11-30', oldKernelSessionId, 'vm-a', Date.now() - 30 * 3_600_000)
-  dailySessionGate.hydrate()
+  ).run('anthropic', 'acc-agent-dsg', yesterdayKey, oldKernelSessionId, 'vm-a', Date.now() - 30 * 3_600_000)
+  await dailySessionGate.hydrateAsync()
 
   const routing = {
     inference: { engine: 'rust', dataplane: 'crag', crag_kernel_version: 'v2' },
@@ -1438,4 +1464,156 @@ test('handleAgentSessions + real kin-scheduler + DailySessionGate: pre-header re
   const bBody = JSON.parse(Buffer.concat(rTenantB.chunks).toString('utf8'))
   assert.equal(bBody.error?.code, 'daily_session_limit')
   assert.ok(Number(rTenantB.headers['retry-after']) >= 1)
+})
+
+test('KIN_RUST_DATAPLANE_MODE=anthropic under KIN_GATEWAY_EMBEDDED=1 omits Node-owned Anthropic quota telemetry while mode=off emits it', () => {
+  const prevEmbedded = process.env.KIN_GATEWAY_EMBEDDED
+  const prevMode = process.env.KIN_RUST_DATAPLANE_MODE
+  const vm = {
+    id: 'vm-gw-1',
+    name: 'vm-gw-1',
+    platform: 'anthropic',
+    status: 'running',
+    schedulable: true,
+    claude: { account_uuid: 'acct-gw-1', subscription_type: 'pro' },
+  }
+  const rt = createSchedulerRuntime({
+    cfg: { paths: { project: '' } },
+    getDb: () => null,
+    getVms: () => [vm],
+    getRoutingConfig: () => ({}),
+    accountQuota: {
+      snapshot: () => ({
+        accounts: [
+          {
+            account_id: 'acct-gw-1',
+            vm_id: 'vm-gw-1',
+            unified: {
+              headers: {
+                '5h': { utilization: 0.42, reset: '2099-01-01T00:00:00Z', status: 'allowed' },
+                '7d': { utilization: 0.15, reset: '2099-01-07T00:00:00Z', status: 'allowed' },
+              },
+            },
+          },
+        ],
+      }),
+    },
+    telemetryIntervalMs: 0,
+  })
+  try {
+    process.env.KIN_GATEWAY_EMBEDDED = '1'
+    process.env.KIN_RUST_DATAPLANE_MODE = 'anthropic'
+    const rustOwned = rt.buildTelemetryBatch()[0]
+    assert.equal(rustOwned.node_key, 'claude_vm:vm-gw-1')
+    assert.equal('quota_util_5h_pct' in rustOwned, false)
+    assert.equal('quota_util_7d_pct' in rustOwned, false)
+
+    process.env.KIN_RUST_DATAPLANE_MODE = 'off'
+    const nodeOwned = rt.buildTelemetryBatch()[0]
+    assert.equal(nodeOwned.quota_util_5h_pct, 42)
+    assert.equal(nodeOwned.quota_util_7d_pct, 15)
+  } finally {
+    if (prevEmbedded === undefined) delete process.env.KIN_GATEWAY_EMBEDDED
+    else process.env.KIN_GATEWAY_EMBEDDED = prevEmbedded
+    if (prevMode === undefined) delete process.env.KIN_RUST_DATAPLANE_MODE
+    else process.env.KIN_RUST_DATAPLANE_MODE = prevMode
+  }
+})
+
+test('kin-gateway live healthz, reverse proxy to Node, and embedded UDS scheduler contract', async (t) => {
+  const gwBin = resolveGatewayBin()
+  if (!gwBin || process.platform === 'win32') {
+    t.skip('real kin-gateway binary integration test requires Linux/WSL binary')
+    return
+  }
+  const root = temp(t)
+  const dataDir = path.join(root, 'data')
+  const runDir = path.join(dataDir, 'run')
+  fs.mkdirSync(runDir, { recursive: true })
+  const sockPath = path.join(runDir, 'scheduler.sock')
+  const tokenPath = path.join(runDir, 'scheduler.token')
+  const capFile = path.join(runDir, 'scheduler.cap.json')
+
+  // Mock hosted Node HTTP backend
+  const mockNode = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true, proxied_path: req.url, via: 'mock-node' }))
+  })
+  await new Promise((resolve) => mockNode.listen(0, '127.0.0.1', resolve))
+  const nodePort = mockNode.address().port
+  const gwPort = await getFreeTcpPort()
+  t.after(async () => {
+    await new Promise((resolve) => mockNode.close(resolve))
+  })
+
+  const child = spawn(gwBin, [], {
+    env: {
+      ...process.env,
+      HOST: '127.0.0.1',
+      PORT: String(gwPort),
+      KIN_NODE_INTERNAL_PORT: String(nodePort),
+      KIN_GATEWAY_MANAGE_NODE: '0',
+      KIN_PROJECT_ROOT: root,
+      KIN_DATA_DIR: dataDir,
+      KIN_SCHEDULER_SOCK: sockPath,
+      KIN_SCHEDULER_TOKEN_FILE: tokenPath,
+      KIN_SCHEDULER_CAP_FILE: capFile,
+      KIN_RUST_DATAPLANE_MODE: 'off',
+      RUST_LOG: 'warn',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  t.after(async () => {
+    if (child.exitCode === null) {
+      child.kill('SIGTERM')
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL')
+          } catch {}
+          resolve()
+        }, 3_000)
+        child.once('exit', () => {
+          clearTimeout(timer)
+          resolve()
+        })
+      })
+    }
+  })
+
+  // Poll /healthz until kin-gateway is ready
+  let healthzRes = null
+  const deadline = Date.now() + 8_000
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) {
+      throw new Error(`kin-gateway exited early with code ${child.exitCode}`)
+    }
+    try {
+      const r = await fetch(`http://127.0.0.1:${gwPort}/healthz`)
+      if (r.status === 200) {
+        healthzRes = await r.json()
+        break
+      }
+    } catch {}
+    await new Promise((r) => setTimeout(r, 80))
+  }
+  assert.ok(healthzRes, 'kin-gateway /healthz must respond 200')
+  assert.equal(healthzRes.ok, true)
+
+  // Verify reverse proxy forwards non-local routes to hosted Node backend
+  const proxyResp = await fetch(`http://127.0.0.1:${gwPort}/v1/models`)
+  assert.equal(proxyResp.status, 200)
+  const proxyJson = await proxyResp.json()
+  assert.equal(proxyJson.via, 'mock-node')
+  assert.equal(proxyJson.proxied_path, '/v1/models')
+
+  // Verify embedded scheduler-daemon UDS server responds to SchedulerClient
+  const client = createSchedulerClient({
+    socketPath: sockPath,
+    tokenPath,
+    capFile,
+    manageProcess: false,
+  })
+  const schedHealth = await client.health()
+  assert.equal(schedHealth.ok, true)
 })

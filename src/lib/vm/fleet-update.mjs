@@ -11,13 +11,14 @@ import {
   rustKernelHealth,
   rustKernelPaths,
   supportsCragTelemetryApply,
+  supportsCragTelemetryAudit,
   verifyCragTelemetryPolicy,
 } from '../transport/rust-kernel-client.mjs'
 import { restartRustKernel, writeKernelConfig, wrapHopInflight } from '../transport/rust-kernel-supervisor.mjs'
 import path from 'node:path'
 import { syncNativeTelemetry } from './vm-runtime.mjs'
 import { writeSlotSeedFiles } from './slot-seed.mjs'
-import { readVmProxyGeo, writeVmProxyTelemetryEgress } from './native-telemetry.mjs'
+import { readVmProxyGeo, telemetryAuditRetentionDays, writeVmProxyTelemetryEgress } from './native-telemetry.mjs'
 import { slotHost } from './slot-host.mjs'
 import { readSlotProcessStatus, retireLegacyTelemetry } from './slot-process-status.mjs'
 import fs from 'node:fs'
@@ -236,7 +237,12 @@ export async function applyNativeTelemetry({
         if (!retired.running) return { ...result, ok: true, action: 'published', state: 'stopped' }
         if (!supportsApply)
           return { ...result, code: 'crag_telemetry_apply_unavailable', error: '运行中的 CRAG 不支持遥测生效路由' }
-        const verified = await verifyCragTelemetryPolicy(exec, enabled, timeoutMs)
+        const verified = await verifyCragTelemetryPolicy(
+          exec,
+          enabled,
+          timeoutMs,
+          supportsCragTelemetryAudit(health) ? telemetryAuditRetentionDays(routing, projectRoot) : undefined,
+        )
         if (publicationRevision(current()) !== revision) return superseded
         const needsRecreate = retired.needsRecreate === true
         const canRestartOrRecreate =

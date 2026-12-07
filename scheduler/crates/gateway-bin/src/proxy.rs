@@ -35,7 +35,7 @@ use gateway_upstream::{
     LeaseGuard, PriceCatalog, PricingChannelContext, UnifiedExecutionOutcome, UnifiedPricingInput,
     UnifiedRequestContext, derive_scoped_kernel_session_id, emit_sideband_observability,
     format_utc_rfc3339_ms, has_valid_agent_prompt, resolve_agent_tenant_principal,
-    should_force_sync_flush,
+    should_force_sync_flush, summarize_schedule_error,
 };
 use http_body_util::BodyExt;
 use hyper_util::client::legacy::Client;
@@ -44,8 +44,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use scheduler_core::SchedulerEngine;
 use scheduler_daemon::auth::{INTERNAL_TOKEN_HEADER, constant_time_token_eq};
 use scheduler_proto::{
-    AcquireRequest, ApiKeyScope, ErrorClass, FailureReport, ModelFamily, NodeKey, PoolBindingMode,
-    ReleaseOutcome,
+    AcquireRequest, ApiKeyScope, ErrorClass, FailureReport, ModelFamily, NodeKey, ReleaseOutcome,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
@@ -623,6 +622,9 @@ fn classify_inbound_http_route(method: &Method, uri: &Uri) -> Option<InboundEndp
             Some(InboundEndpointKind::OpenAiChatCompletions)
         }
         "/v1/responses" | "/responses" => Some(InboundEndpointKind::OpenAiResponsesHttp),
+        "/v1/responses/compact" | "/responses/compact" => {
+            Some(InboundEndpointKind::OpenAiResponsesCompact)
+        }
         "/v1/responses/input_tokens" | "/responses/input_tokens" => {
             Some(InboundEndpointKind::OpenAiResponsesInputTokens)
         }
@@ -1187,7 +1189,7 @@ async fn handle_unified_http(
         Err(GatewayError::Schedule(sched_err)) => {
             let status = sched_err.http_status_code();
             let canonical = CanonicalStreamError {
-                code: CompactString::from(format!("{:?}", sched_err.code()).to_ascii_lowercase()),
+                code: CompactString::const_new(sched_err.code().as_str()),
                 message: sched_err.to_string(),
                 status,
                 retryable: status == 429 || status >= 500,
@@ -1646,34 +1648,34 @@ async fn handle_agent_sessions_http(
     }
 
     let origin_pool_id = resolve_origin_pool_id(&parts.headers, &api_key.allowed_pool_ids);
-    let pool_binding_mode = if api_key.allowed_pool_ids.is_empty() {
-        PoolBindingMode::LegacyScope
-    } else {
-        PoolBindingMode::StrictPool
-    };
+    let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
+        api_key.resolve_scheduler_pool_scope(&origin_pool_id);
+    let (sched_owner_id, strict_tenant_only) = api_key.resolve_scheduler_owner_scope(false);
     let sched_model = if requested_model.is_empty() {
         CompactString::const_new("claude-sonnet-4-6")
     } else {
         CompactString::from(requested_model.as_str())
     };
+    let lower_sched_model = sched_model.to_ascii_lowercase();
+    let allowed_models = api_key.effective_scheduler_allowed_models(sched_model.as_str());
     let acq_req = AcquireRequest {
         request_id: req_id.clone(),
         attempt_no: 1,
         controller_epoch: CompactString::default(),
         min_config_version: 0,
-        origin_pool_id,
+        origin_pool_id: origin_pool_id.clone(),
         jev_downgrade_pool_id: None,
         api_key_scope: ApiKeyScope {
             api_key_id: api_key.id.clone(),
             pool_binding_mode,
-            default_pool_id: api_key.allowed_pool_ids.first().cloned(),
-            allowed_pool_ids: api_key.allowed_pool_ids.clone(),
-            allowed_models: api_key.allowed_models.clone(),
-            owner_id: api_key.owner_id.clone(),
-            strict_tenant_only: false,
+            default_pool_id,
+            allowed_pool_ids,
+            allowed_models,
+            owner_id: sched_owner_id,
+            strict_tenant_only,
             allowed_node_keys: eligible_crag_nodes,
         },
-        model: sched_model,
+        model: sched_model.clone(),
         model_family: ModelFamily::Claude,
         protocol: CompactString::const_new("anthropic.agent_sessions"),
         machine_id: extract_device_id(&parts.headers, None),
@@ -1693,7 +1695,7 @@ async fn handle_agent_sessions_http(
         quota_group: None,
         is_large_cold: false,
         estimated_uncached_tokens: None,
-        is_fable_model: false,
+        is_fable_model: lower_sched_model.contains("fable") || lower_sched_model.contains("mythos"),
         model_group: None,
         bypass_model_group_quota: false,
     };
@@ -1702,12 +1704,60 @@ async fn handle_agent_sessions_http(
         Ok(acq) => acq,
         Err(sched_err) => {
             let status = sched_err.http_status_code();
-            let mut resp = localized_error_response(
-                proto,
-                status,
-                "scheduler_unavailable",
-                sched_err.to_string(),
+            let code_str = sched_err.code().as_str();
+            let (excluded_summary, details_json) = summarize_schedule_error(&sched_err);
+            warn!(
+                request_id = %req_id,
+                path = "/v1/agent/sessions",
+                model = %sched_model,
+                api_key_id = %api_key.id,
+                origin_pool_id = %origin_pool_id,
+                status = status,
+                error_code = code_str,
+                excluded_summary = %excluded_summary,
+                "scheduler rejected agent session request"
             );
+            let now_ms = current_time_ms();
+            let row = UsageLogRow {
+                id: req_id.to_string(),
+                request_id: req_id.to_string(),
+                created_at: format_utc_rfc3339_ms(now_ms),
+                log_mode: Some("rust_dataplane".to_owned()),
+                method: Some("POST".to_owned()),
+                path: Some("/v1/agent/sessions".to_owned()),
+                protocol: Some("anthropic.agent_sessions".to_owned()),
+                model: Some(sched_model.to_string()),
+                requested_model: (!requested_model.is_empty()).then(|| requested_model.clone()),
+                stream: Some(i32::from(stream_flag)),
+                status: Some(status as i32),
+                duration_ms: Some(started_at.elapsed().as_millis() as i64),
+                api_key_kind: Some("managed".to_owned()),
+                api_key_id: Some(api_key.id.to_string()),
+                user_id: api_key.owner_id.as_ref().map(|s| s.to_string()),
+                rate_multiplier: Some(api_key.rate_multiplier),
+                via: Some("rust-scheduler".to_owned()),
+                upstream_type: Some("rust-scheduler".to_owned()),
+                attempt_count: Some(0),
+                final_state: Some("rejected".to_owned()),
+                error_code: Some(code_str.to_owned()),
+                error_message: Some(sched_err.to_string()),
+                error_details: details_json,
+                session_id: Some(public_session_id.clone()),
+                scheduler_session_id: Some(kernel_session_id.clone()),
+                ip_address: extract_client_ip(&parts.headers).map(|s| s.to_string()),
+                user_agent: parts
+                    .headers
+                    .get(header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
+                ..UsageLogRow::default()
+            };
+            if let Some(obs) = dp.observability.as_ref() {
+                emit_sideband_observability(obs, &row, now_ms, None);
+            }
+            dp.log_sink.enqueue_usage(row);
+
+            let mut resp = localized_error_response(proto, status, code_str, sched_err.to_string());
             if let Some(sec) = sched_err.retry_after_sec() {
                 if let Ok(val) = HeaderValue::from_str(&sec.to_string()) {
                     resp.headers_mut().insert(header::RETRY_AFTER, val);

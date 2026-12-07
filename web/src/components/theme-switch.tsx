@@ -10,16 +10,39 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 
+const THEME_COLOR_DARK = '#0b0c0f'
+const THEME_COLOR_LIGHT = '#fdfdfe'
+
 export function ThemeSwitch() {
-  const { theme, setTheme } = useTheme()
+  const { theme, resolvedTheme, setTheme } = useTheme()
 
   /* Update theme-color meta tag
-   * when theme is updated */
+   * when resolved theme is updated */
   useEffect(() => {
-    const themeColor = theme === 'dark' ? '#020817' : '#fff'
-    const metaThemeColor = document.querySelector("meta[name='theme-color']")
-    if (metaThemeColor) metaThemeColor.setAttribute('content', themeColor)
-  }, [theme])
+    const syncThemeColor = (isDark: boolean) => {
+      const metaThemeColor = document.querySelector("meta[name='theme-color']")
+      if (metaThemeColor) {
+        metaThemeColor.setAttribute(
+          'content',
+          isDark ? THEME_COLOR_DARK : THEME_COLOR_LIGHT
+        )
+      }
+    }
+
+    syncThemeColor(resolvedTheme === 'dark')
+
+    if (
+      theme !== 'system' ||
+      typeof window === 'undefined' ||
+      typeof window.matchMedia !== 'function'
+    ) {
+      return
+    }
+    const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)')
+    const handleChange = () => syncThemeColor(mediaQuery.matches)
+    mediaQuery.addEventListener('change', handleChange)
+    return () => mediaQuery.removeEventListener('change', handleChange)
+  }, [theme, resolvedTheme])
 
   return (
     <DropdownMenu modal={false}>

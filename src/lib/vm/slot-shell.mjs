@@ -36,6 +36,11 @@ const MAX_SESSIONS = 8
 const SESSION_ENV = 'KIN_PANEL_SHELL'
 const RC_ENV = 'KIN_PANEL_RC'
 const CREDENTIAL_SYNC_INTERVAL_MS = 60_000
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000
+// Terminal output can outrun a slow viewer; pause the exec stream above HIGH
+// and resume once ws send buffers drain below LOW (aligned with slot-desktop).
+const WS_HIGH_WATER = 8 << 20
+const WS_LOW_WATER = 1 << 20
 /**
  * Native login post-processing (read credentials + import) runs over the node
  * SSH link; a stalled link must not wedge the panel dialog in "waiting for
@@ -48,7 +53,7 @@ function loginCommitDeadlineMs() {
 }
 
 const LOGIN_COMMIT_TIMEOUT_MESSAGE =
-  '凭证确认超时（节点链路无响应）。请稍后在槽位详情确认凭证是否已写入；未写入则重新生成授权链接。'
+  '凭证确认超时（节点链路无响应）。请稍后在实例详情确认凭证是否已写入；未写入则重新生成授权链接。'
 
 /** Reject with a stable code when `ms` elapses before `promise` settles. */
 function loginDeadline(promise, ms) {
@@ -273,7 +278,7 @@ export function panelShellLaunch(cliBin, { homeDir = DEFAULT_SLOT_HOME } = {}) {
     'export USER_TYPE=external',
     'mkdir -p "$CLAUDE_CONFIG_DIR"',
     'if [ ! -e "$HOME/.claude.json" ] && [ -f "$CLAUDE_CONFIG_DIR/.claude.json" ]; then ln -s .claude/.claude.json "$HOME/.claude.json" 2>/dev/null || true; fi',
-    `claude() { case "$1:$2" in auth:login|setup-token:*) echo "请在面板账号页完成换票，再使用 /sync 同步凭证" >&2; return 2 ;; esac; export HOME="\${HOME:-${safeHome}}"; export CLAUDE_CONFIG_DIR="\${CLAUDE_CONFIG_DIR:-\$HOME/.claude}"; if [ -x ${q} ]; then ${q} "$@"; else echo "原生 Claude Code 未安装，请同步客户端" >&2; return 127; fi; }`,
+    `claude() { case "$1:$2" in auth:login|setup-token:*) echo "请在面板账号页重新授权，再使用 /sync 同步凭证" >&2; return 2 ;; esac; export HOME="\${HOME:-${safeHome}}"; export CLAUDE_CONFIG_DIR="\${CLAUDE_CONFIG_DIR:-\$HOME/.claude}"; if [ -x ${q} ]; then ${q} "$@"; else echo "原生 Claude Code 未安装，请同步客户端" >&2; return 127; fi; }`,
     'cc() { claude "$@"; }',
     'usage() { claude /usage "$@"; }',
     'if [ -n "${BASH_VERSION:-}" ]; then eval \'/usage() { usage "$@"; }\'; fi',
@@ -310,7 +315,7 @@ export function createSlotShell({
   checkClaude = assertAuthLoginReady,
   logger = console,
   importOauth = null,
-  heartbeatIntervalMs = 5_000,
+  heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
 } = {}) {
   if (!Number.isFinite(heartbeatIntervalMs) || heartbeatIntervalMs <= 0) {
     throw new RangeError('invalid shell heartbeat interval')
@@ -324,12 +329,13 @@ export function createSlotShell({
   async function issueTicket(vmId, { login = false, actor = null } = {}) {
     const vm = getVm(projectRoot, vmId)
     if (!vm) return refuse(404, 'vm_not_found', 'vm not found')
-    if (isCodexVm(vm)) return refuse(409, 'no_container', 'GPT 槽没有容器，无法打开终端')
+    if (isCodexVm(vm)) return refuse(409, 'no_container', 'GPT 实例没有容器，无法打开终端')
     if (slotHost(vm).native) return refuse(409, 'native_node_unsupported', '此节点不支持 VM 终端')
     if (login && (!hasBoundExit(vm.proxy) || proxyBlockedReason(vm.proxy))) {
-      return refuse(409, 'proxy_required', '请先为槽位绑定可用出口，再生成授权链接')
+      return refuse(409, 'proxy_required', '请先为实例绑定可用出口，再生成授权链接')
     }
-    if (login && activeLogins.has(vm.id)) return refuse(409, 'login_in_progress', '该槽已有原生 CC 登录会话')
+    if (login && activeLogins.has(vm.id))
+      return refuse(409, 'login_in_progress', '该实例已有正在进行的 Claude Code 授权会话')
     if (sessions >= MAX_SESSIONS) return refuse(429, 'shell_limit', `终端会话已达上限 ${MAX_SESSIONS}`)
     const now = Date.now()
     for (const [t, v] of tickets) if (v.exp <= now) tickets.delete(t)
@@ -433,7 +439,7 @@ export function createSlotShell({
         if (message && message !== lastSyncError) sendError(message)
         lastSyncError = message
       } catch {
-        const message = '客户端凭证同步失败，请在面板检查槽位凭证'
+        const message = '客户端凭证同步失败，请在面板检查实例凭证'
         if (message !== lastSyncError) sendError(message)
         lastSyncError = message
       } finally {
@@ -486,28 +492,28 @@ export function createSlotShell({
     const onPong = () => {
       missedPongs = 0
     }
-    const heartbeat = size.login
-      ? setInterval(() => {
-          if (ws.readyState !== ws.OPEN) return
-          if (missedPongs >= 3) {
-            ws.terminate()
-            return
-          }
-          missedPongs += 1
-          ws.ping((err) => {
-            if (err) ws.terminate()
-          })
-        }, heartbeatIntervalMs)
-      : undefined
-    heartbeat?.unref()
-    if (size.login) {
-      // Browsers reply to protocol ping even while the authorization tab is active.
-      ws.on('pong', onPong)
-      ws.on('error', () => ws.terminate())
-    }
-    ws.on('close', () => {
+    const heartbeat = setInterval(() => {
+      if (ws.readyState !== ws.OPEN) return
+      if (missedPongs >= 3) {
+        ws.terminate()
+        return
+      }
+      missedPongs += 1
+      ws.ping((err) => {
+        if (err) ws.terminate()
+      })
+    }, heartbeatIntervalMs)
+    heartbeat.unref?.()
+    const clearHeartbeat = () => {
       clearInterval(heartbeat)
       ws.removeListener('pong', onPong)
+    }
+    // Browsers reply to protocol ping even while the tab is open; detect dead peers
+    // on both login and interactive shells so exec TTYs and sync timers are reaped.
+    ws.on('pong', onPong)
+    ws.on('error', () => ws.terminate())
+    ws.on('close', () => {
+      clearHeartbeat()
       closed = true
       clearInterval(syncTimer)
       if (!session || ended) return
@@ -519,7 +525,7 @@ export function createSlotShell({
       const host = slotHost(vm)
       connect = host.dockerApi()
       if (size.login && (!hasBoundExit(vm.proxy) || proxyBlockedReason(vm.proxy))) {
-        throw new Error('槽位未绑定可用出口')
+        throw new Error('实例未绑定可用出口')
       }
       if (size.login) await checkClaude(projectRoot, vm)
       else {
@@ -566,6 +572,7 @@ export function createSlotShell({
         rows: size.rows,
       })
     } catch (err) {
+      clearHeartbeat()
       sendError(`打开终端失败：${err.message}`)
       if (size.login && connect) void closeExec()
       else release()
@@ -586,6 +593,7 @@ export function createSlotShell({
     const onEnd = async () => {
       if (ended) return
       ended = true
+      clearHeartbeat()
       clearInterval(syncTimer)
       // One deadline budget covers every node-link hop of the login commit:
       // inspectExec, readNativeLoginOauth and importOauth. A stalled link at
@@ -637,7 +645,9 @@ export function createSlotShell({
           if (err?.code === 'login_commit_timeout') {
             sendError(LOGIN_COMMIT_TIMEOUT_MESSAGE)
           } else {
-            sendError(err.code?.startsWith('auth_login_') ? err.message : '面板未能保存原生 CC 凭证，请检查槽位后重试')
+            sendError(
+              err.code?.startsWith('auth_login_') ? err.message : '面板未能保存 Claude Code 凭证，请检查实例状态后重试',
+            )
           }
         }
       } else if (size.login) {
@@ -647,7 +657,21 @@ export function createSlotShell({
       send(JSON.stringify({ t: 'exit', code: info?.ExitCode ?? null }))
       ws.close(1000)
     }
-    session.stream.on('data', (chunk) => send(chunk))
+    let paused = false
+    const onSent = () => {
+      if (paused && ws.bufferedAmount < WS_LOW_WATER && session?.stream && !session.stream.destroyed) {
+        paused = false
+        session.stream.resume()
+      }
+    }
+    session.stream.on('data', (chunk) => {
+      if (ws.readyState !== ws.OPEN) return
+      ws.send(chunk, onSent)
+      if (!paused && ws.bufferedAmount > WS_HIGH_WATER && session?.stream && !session.stream.destroyed) {
+        paused = true
+        session.stream.pause()
+      }
+    })
     session.stream.on('end', onEnd)
     session.stream.on('close', onEnd)
     session.stream.on('error', () => onEnd())

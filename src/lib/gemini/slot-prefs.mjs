@@ -27,6 +27,42 @@ export const DEFAULT_GEMINI_CONFIG = Object.freeze({
 
 const UNSCHEDULABLE_REASON_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
 const SLOT_CODE_RE = /^g-\d{2,}$/i
+const SAFE_UPSTREAM_REASON_RE = /^[A-Z][A-Z0-9_]{1,63}$/
+const SAFE_FORMS_PATH_RE = /^\/[A-Za-z0-9_-]{6,64}$/
+
+export function normalizeGoogleUpstreamReason(value) {
+  if (typeof value !== 'string') return null
+  const token = value.trim().toUpperCase()
+  return SAFE_UPSTREAM_REASON_RE.test(token) ? token : null
+}
+
+export function safeGoogleValidationUrl(value) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 2048) return null
+  try {
+    const url = new URL(value.trim())
+    if (url.origin !== 'https://accounts.google.com' || url.username || url.password || url.hash) return null
+    return url.href
+  } catch {
+    return null
+  }
+}
+
+export function safeGoogleAppealUrl(value) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 2048) return null
+  try {
+    const url = new URL(value.trim())
+    if (url.username || url.password || url.hash) return null
+    if (url.origin === 'https://forms.gle' && SAFE_FORMS_PATH_RE.test(url.pathname) && !url.search) {
+      return url.href
+    }
+    if (url.origin === 'https://support.google.com') {
+      return url.href
+    }
+    return null
+  } catch {
+    return null
+  }
+}
 
 export function parseGeminiSlotCode(value) {
   if (value === null || value === undefined || value === '') return { ok: true, value: null }
@@ -126,6 +162,12 @@ function sanitizeUnschedulable(raw) {
   if (typeof raw.error_code === 'string' && UNSCHEDULABLE_REASON_RE.test(raw.error_code.trim().toLowerCase())) {
     out.error_code = raw.error_code.trim().toLowerCase()
   }
+  const upstreamReason = normalizeGoogleUpstreamReason(raw.upstream_reason)
+  if (upstreamReason) out.upstream_reason = upstreamReason
+  const validationUrl = safeGoogleValidationUrl(raw.validation_url)
+  if (validationUrl) out.validation_url = validationUrl
+  const appealUrl = safeGoogleAppealUrl(raw.appeal_url || raw.validation_url)
+  if (appealUrl) out.appeal_url = appealUrl
   if (typeof raw.pause_until === 'string' && Number.isFinite(Date.parse(raw.pause_until.trim()))) {
     out.pause_until = raw.pause_until.trim().slice(0, 64)
   }
@@ -282,6 +324,9 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       unschedulable_detail: raw.unschedulable?.detail ?? null,
       unschedulable_at: raw.unschedulable?.at ?? null,
       unschedulable_pause_until: raw.unschedulable?.pause_until ?? null,
+      unschedulable_upstream_reason: raw.unschedulable?.upstream_reason ?? null,
+      unschedulable_validation_url: raw.unschedulable?.validation_url ?? null,
+      unschedulable_appeal_url: raw.unschedulable?.appeal_url ?? null,
       auto_stop: raw.auto_stop ?? null,
       subscription_expires_at: raw.subscription_expires_at,
     }

@@ -1465,7 +1465,7 @@ async fn live_pg18_and_redis8_hardening_integration() {
         "Redis Pub/Sub must invalidate Rust L1 within 1s"
     );
 
-    // 3. `live:inflight` ZSET + `live:req:*` lifecycle & zero residual after clear + drain.
+    // 3. `live:inflight` ZSET + `live:req:*` + `live:sess:conc:*` + `live:recent` lifecycle & zero residual.
     let sink = GatewayLogSink::new_with_cache(
         db.clone(),
         Some(Arc::clone(&cache)),
@@ -1474,14 +1474,19 @@ async fn live_pg18_and_redis8_hardening_integration() {
             ..LogSinkConfig::default()
         },
     );
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
     sink.mark_inflight(
         "req-live-redis-1",
         &InflightMeta {
             request_id: CompactString::const_new("req-live-redis-1"),
             protocol: CompactString::const_new("anthropic"),
             model: CompactString::const_new("claude-sonnet-4-6"),
-            started_at_ms: 1_700_000_000_000,
-            phase: CompactString::const_new("streaming"),
+            session_id: Some(CompactString::const_new("sess-phase4-1")),
+            started_at_ms: now_ms,
+            phase: CompactString::const_new("routing"),
             ..Default::default()
         },
     );
@@ -1498,6 +1503,46 @@ async fn live_pg18_and_redis8_hardening_integration() {
         .await
         .unwrap();
     assert_eq!(req_exists, 1);
+    let sess_conc_key = cache.redis_key("live:sess:conc:sess-phase4-1");
+    let sess_conc: i64 = redis::cmd("GET")
+        .arg(&sess_conc_key)
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    assert_eq!(sess_conc, 1, "mark_inflight must INCR live:sess:conc:*");
+    let sess_ttl: i64 = redis::cmd("TTL")
+        .arg(&sess_conc_key)
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    assert!(
+        (1..=600).contains(&sess_ttl),
+        "live:sess:conc:* TTL must be bounded to 600s, got {sess_ttl}"
+    );
+
+    // Repeated phase update for the same request_id must NOT double-INCR session concurrency.
+    sink.mark_inflight(
+        "req-live-redis-1",
+        &InflightMeta {
+            request_id: CompactString::const_new("req-live-redis-1"),
+            protocol: CompactString::const_new("anthropic"),
+            model: CompactString::const_new("claude-sonnet-4-6"),
+            session_id: Some(CompactString::const_new("sess-phase4-1")),
+            started_at_ms: now_ms,
+            phase: CompactString::const_new("streaming"),
+            ..Default::default()
+        },
+    );
+    sink.flush_live_inflight().await;
+    let sess_conc_after_phase: i64 = redis::cmd("GET")
+        .arg(&sess_conc_key)
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    assert_eq!(
+        sess_conc_after_phase, 1,
+        "repeated mark_inflight phase update must not double-INCR session concurrency"
+    );
 
     sink.clear_inflight("req-live-redis-1");
     let drain_stats = sink.drain(Duration::from_secs(3)).await.unwrap();
@@ -1517,6 +1562,364 @@ async fn live_pg18_and_redis8_hardening_integration() {
         .await
         .unwrap();
     assert_eq!(req_exists_after, 0);
+    let sess_exists_after: i64 = redis::cmd("EXISTS")
+        .arg(&sess_conc_key)
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    assert_eq!(
+        sess_exists_after, 0,
+        "zeroed live:sess:conc:* must be deleted on clear_inflight"
+    );
+
+    // 3b. `live:recent` + `live:recent:req:*` bridge (normal order + same-batch RecentOnly coalescing).
+    let live_tmp = TempDir::new("live-recent-redis");
+    let live_sqlite = SqliteStore::open(live_tmp.path.join("live.db")).unwrap();
+    init_test_sqlite_schema(&live_sqlite).await;
+    let recent_sink = GatewayLogSink::new_with_cache(
+        StoreDatabase::Sqlite(Arc::clone(&live_sqlite)),
+        Some(Arc::clone(&cache)),
+        LogSinkConfig {
+            auto_spawn_worker: false,
+            ..LogSinkConfig::default()
+        },
+    );
+    let now_iso_str = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    recent_sink.mark_inflight(
+        "req-recent-1",
+        &InflightMeta {
+            request_id: CompactString::const_new("req-recent-1"),
+            protocol: CompactString::const_new("anthropic"),
+            model: CompactString::const_new("claude-sonnet-4-6"),
+            session_id: Some(CompactString::const_new("sess-recent-1")),
+            started_at_ms: now_ms,
+            phase: CompactString::const_new("streaming"),
+            ..Default::default()
+        },
+    );
+    recent_sink.flush_live_inflight().await;
+    recent_sink.enqueue_usage(UsageLogRow {
+        id: "req-recent-1".to_string(),
+        request_id: "req-recent-1".to_string(),
+        created_at: now_iso_str.clone(),
+        user_id: Some("user-recent-1".to_string()),
+        ip_address: Some("198.51.100.7".to_string()),
+        model: Some("claude-sonnet-4-6".to_string()),
+        status: Some(200),
+        duration_ms: Some(321),
+        first_token_ms: Some(42),
+        session_id: Some("sess-recent-1".to_string()),
+        input_tokens: 120,
+        output_tokens: 45,
+        jev_state: Some("x".repeat(5_000)),
+        advisor_usage: Some("{\"secret\":1}".to_string()),
+        image_usage: Some("{\"img\":1}".to_string()),
+        ..Default::default()
+    });
+    recent_sink.clear_inflight("req-recent-1");
+    // Same-batch start + enqueue_usage + clear_inflight collapses into RecentOnly without inflight/session churn.
+    recent_sink.mark_inflight(
+        "req-recent-fast",
+        &InflightMeta {
+            request_id: CompactString::const_new("req-recent-fast"),
+            protocol: CompactString::const_new("anthropic"),
+            model: CompactString::const_new("claude-sonnet-4-6"),
+            session_id: Some(CompactString::const_new("sess-fast-1")),
+            started_at_ms: now_ms,
+            phase: CompactString::const_new("routing"),
+            ..Default::default()
+        },
+    );
+    recent_sink.enqueue_usage(UsageLogRow {
+        id: "req-recent-fast".to_string(),
+        request_id: "req-recent-fast".to_string(),
+        created_at: now_iso_str,
+        model: Some("claude-sonnet-4-6".to_string()),
+        status: Some(200),
+        duration_ms: Some(12),
+        session_id: Some("sess-fast-1".to_string()),
+        ..Default::default()
+    });
+    recent_sink.clear_inflight("req-recent-fast");
+    recent_sink.flush_live_inflight().await;
+
+    let recent_score: Option<f64> = redis::cmd("ZSCORE")
+        .arg(cache.redis_key("live:recent"))
+        .arg("req-recent-1")
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    assert!(
+        recent_score.is_some(),
+        "live:recent must record req-recent-1"
+    );
+    let recent_raw: String = redis::cmd("GET")
+        .arg(cache.redis_key("live:recent:req:req-recent-1"))
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    let recent_pttl: i64 = redis::cmd("PTTL")
+        .arg(cache.redis_key("live:recent:req:req-recent-1"))
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    assert!(
+        (1..=15_000).contains(&recent_pttl),
+        "live:recent:req:* PTTL must be <= 15000ms, got {recent_pttl}"
+    );
+    let recent_val: serde_json::Value = serde_json::from_str(&recent_raw).unwrap();
+    assert_eq!(recent_val["in_flight"], serde_json::json!(false));
+    assert_eq!(recent_val["status"], serde_json::json!(200));
+    assert_eq!(recent_val["user_id"], serde_json::json!("user-recent-1"));
+    assert_eq!(
+        recent_val["owner_user_id"],
+        serde_json::json!("user-recent-1")
+    );
+    assert_eq!(
+        recent_val["session_key"],
+        serde_json::json!("sess-recent-1")
+    );
+    assert_eq!(recent_val["ttft_ms"], serde_json::json!(42));
+    assert_eq!(recent_val["ip_address"], serde_json::json!("198.51.100.7"));
+    assert_eq!(recent_val["ip"], serde_json::json!("198.51.100.7"));
+    assert_eq!(recent_val["client_ip"], serde_json::json!("198.51.100.7"));
+    assert!(recent_val.get("advisor_usage").is_none());
+    assert!(recent_val.get("image_usage").is_none());
+    assert!(
+        recent_val["jev_state"]
+            .as_str()
+            .is_some_and(|s| s.len() < 4_200 && s.contains("truncated")),
+        "oversized jev_state must be truncated in live:recent payload"
+    );
+    let recent_sess_exists: i64 = redis::cmd("EXISTS")
+        .arg(cache.redis_key("live:sess:conc:sess-recent-1"))
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    assert_eq!(recent_sess_exists, 0);
+    let fast_score: Option<f64> = redis::cmd("ZSCORE")
+        .arg(cache.redis_key("live:recent"))
+        .arg("req-recent-fast")
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    assert!(
+        fast_score.is_some(),
+        "same-batch RecentOnly must write live:recent"
+    );
+    let fast_sess_exists: i64 = redis::cmd("EXISTS")
+        .arg(cache.redis_key("live:sess:conc:sess-fast-1"))
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    assert_eq!(fast_sess_exists, 0);
+
+    // Non-persisted terminal error path via `LogSink::record_live_recent` writes Redis live:recent
+    // through the single authoritative writer without enqueueing a DB `usage_logs` row.
+    recent_sink.record_live_recent(
+        &UsageLogRow {
+            id: "req-recent-err".to_string(),
+            request_id: "req-recent-err".to_string(),
+            user_id: Some("user-err-1".to_string()),
+            ip_address: Some("203.0.113.77".to_string()),
+            inbound_device_id: Some("dev-err-1".to_string()),
+            status: Some(400),
+            final_state: Some("refusal".to_string()),
+            error_code: Some("refusal_guard".to_string()),
+            ..Default::default()
+        },
+        now_ms,
+    );
+    // Idempotent/un-marked clear_inflight right after record_live_recent must preserve RecentOnly.
+    recent_sink.clear_inflight("req-recent-err");
+    recent_sink.flush_live_inflight().await;
+    let err_recent_raw: String = redis::cmd("GET")
+        .arg(cache.redis_key("live:recent:req:req-recent-err"))
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    let err_recent_val: serde_json::Value = serde_json::from_str(&err_recent_raw).unwrap();
+    assert_eq!(err_recent_val["in_flight"], serde_json::json!(false));
+    assert_eq!(err_recent_val["status"], serde_json::json!(400));
+    assert_eq!(
+        err_recent_val["owner_user_id"],
+        serde_json::json!("user-err-1")
+    );
+    assert_eq!(
+        err_recent_val["ip_address"],
+        serde_json::json!("203.0.113.77")
+    );
+    assert_eq!(err_recent_val["ip"], serde_json::json!("203.0.113.77"));
+    assert_eq!(
+        err_recent_val["client_ip"],
+        serde_json::json!("203.0.113.77")
+    );
+    assert_eq!(
+        err_recent_val["inbound_device_id"],
+        serde_json::json!("dev-err-1")
+    );
+    assert_eq!(err_recent_val["final_state"], serde_json::json!("refusal"));
+
+    // Duplicate clear_inflight after clear -> enqueue_usage on a flushed session keeps live:recent
+    // AND clears live:sess:conc:* with zero residual.
+    recent_sink.mark_inflight(
+        "req-recent-dup-clear",
+        &InflightMeta {
+            request_id: CompactString::const_new("req-recent-dup-clear"),
+            protocol: CompactString::const_new("anthropic"),
+            model: CompactString::const_new("claude-sonnet-4-6"),
+            session_id: Some(CompactString::const_new("sess-dup-clear")),
+            started_at_ms: now_ms,
+            phase: CompactString::const_new("streaming"),
+            ..Default::default()
+        },
+    );
+    recent_sink.flush_live_inflight().await;
+    recent_sink.clear_inflight("req-recent-dup-clear");
+    recent_sink.enqueue_usage(UsageLogRow {
+        id: "req-recent-dup-clear".to_string(),
+        request_id: "req-recent-dup-clear".to_string(),
+        user_id: Some("user-dup-1".to_string()),
+        session_id: Some("sess-dup-clear".to_string()),
+        status: Some(200),
+        final_state: Some("completed".to_string()),
+        ..Default::default()
+    });
+    recent_sink.clear_inflight("req-recent-dup-clear");
+    recent_sink.flush_live_inflight().await;
+    let dup_recent_raw: Option<String> = redis::cmd("GET")
+        .arg(cache.redis_key("live:recent:req:req-recent-dup-clear"))
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    assert!(
+        dup_recent_raw.is_some(),
+        "duplicate clear_inflight must not erase queued live:recent entry in Redis"
+    );
+    let dup_sess_exists: i64 = redis::cmd("EXISTS")
+        .arg(cache.redis_key("live:sess:conc:sess-dup-clear"))
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    assert_eq!(dup_sess_exists, 0);
+
+    // 3c. Session concurrency INCR/DECR balance when `session_id` transitions None -> Some
+    //     on an already-flushed request (both unflushed and flushed second phase).
+    let shared_sess_key = cache.redis_key("live:sess:conc:sess-shared-bal");
+    recent_sink.mark_inflight(
+        "req-bal-holder",
+        &InflightMeta {
+            request_id: CompactString::const_new("req-bal-holder"),
+            protocol: CompactString::const_new("anthropic"),
+            model: CompactString::const_new("claude-sonnet-4-6"),
+            session_id: Some(CompactString::const_new("sess-shared-bal")),
+            started_at_ms: now_ms,
+            phase: CompactString::const_new("streaming"),
+            ..Default::default()
+        },
+    );
+    recent_sink.mark_inflight(
+        "req-bal-unflushed",
+        &InflightMeta {
+            request_id: CompactString::const_new("req-bal-unflushed"),
+            protocol: CompactString::const_new("anthropic"),
+            model: CompactString::const_new("claude-sonnet-4-6"),
+            session_id: None,
+            started_at_ms: now_ms,
+            phase: CompactString::const_new("routing"),
+            ..Default::default()
+        },
+    );
+    recent_sink.mark_inflight(
+        "req-bal-flushed",
+        &InflightMeta {
+            request_id: CompactString::const_new("req-bal-flushed"),
+            protocol: CompactString::const_new("anthropic"),
+            model: CompactString::const_new("claude-sonnet-4-6"),
+            session_id: None,
+            started_at_ms: now_ms,
+            phase: CompactString::const_new("routing"),
+            ..Default::default()
+        },
+    );
+    recent_sink.flush_live_inflight().await;
+    // Update req-bal-unflushed with session_id WITHOUT flushing before clear_inflight: must NOT DECR holder's count!
+    recent_sink.mark_inflight(
+        "req-bal-unflushed",
+        &InflightMeta {
+            request_id: CompactString::const_new("req-bal-unflushed"),
+            protocol: CompactString::const_new("anthropic"),
+            model: CompactString::const_new("claude-sonnet-4-6"),
+            session_id: Some(CompactString::const_new("sess-shared-bal")),
+            started_at_ms: now_ms,
+            phase: CompactString::const_new("streaming"),
+            ..Default::default()
+        },
+    );
+    recent_sink.clear_inflight("req-bal-unflushed");
+    recent_sink.flush_live_inflight().await;
+    let bal_after_unflushed: i64 = redis::cmd("GET")
+        .arg(&shared_sess_key)
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    assert_eq!(
+        bal_after_unflushed, 1,
+        "clearing request whose session_id was never INCR'd must not decrement sibling request"
+    );
+
+    // Update req-bal-flushed with session_id AND flush: must INCR to 2, then DECR cleanly back to 1 on clear.
+    recent_sink.mark_inflight(
+        "req-bal-flushed",
+        &InflightMeta {
+            request_id: CompactString::const_new("req-bal-flushed"),
+            protocol: CompactString::const_new("anthropic"),
+            model: CompactString::const_new("claude-sonnet-4-6"),
+            session_id: Some(CompactString::const_new("sess-shared-bal")),
+            started_at_ms: now_ms,
+            phase: CompactString::const_new("streaming"),
+            ..Default::default()
+        },
+    );
+    recent_sink.flush_live_inflight().await;
+    let bal_after_late_inc: i64 = redis::cmd("GET")
+        .arg(&shared_sess_key)
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    assert_eq!(bal_after_late_inc, 2);
+    recent_sink.clear_inflight("req-bal-flushed");
+    recent_sink.flush_live_inflight().await;
+    let bal_after_late_dec: i64 = redis::cmd("GET")
+        .arg(&shared_sess_key)
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    assert_eq!(bal_after_late_dec, 1);
+    recent_sink.clear_inflight("req-bal-holder");
+    recent_sink.flush_live_inflight().await;
+    let bal_final_exists: i64 = redis::cmd("EXISTS")
+        .arg(&shared_sess_key)
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    assert_eq!(bal_final_exists, 0);
+    recent_sink.drain(Duration::from_secs(3)).await.unwrap();
+    let err_db_count: i64 = live_sqlite
+        .read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM usage_logs WHERE request_id = 'req-recent-err'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        err_db_count, 0,
+        "record_live_recent must bridge Redis without inserting into usage_logs"
+    );
 
     // 4. Lua SCRIPT FLUSH + NOSCRIPT auto-reload on concurrency slots.
     let _: String = redis::cmd("SCRIPT")
@@ -1530,6 +1933,85 @@ async fn live_pg18_and_redis8_hardening_integration() {
     drop(permit);
     tokio::time::sleep(Duration::from_millis(100)).await;
     let _permit2 = auth.acquire_concurrency("k_noscript", 1).await.unwrap();
+
+    // 5. `billing:keyusage:*` must strip legacy 86400s TTL via PERSIST (TTL == -1 under volatile-lru).
+    live_sqlite
+        .write(|conn| {
+            conn.execute(
+                "INSERT INTO api_keys (id, name, key, key_hash, status) VALUES ('k_persist', 'p', 'kp', 'hp', 'active')",
+                [],
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let delta_key = cache.redis_key("billing:keyusage:delta:k_persist");
+    let dirty_key = cache.redis_key("billing:keyusage:dirty");
+    let _: i64 = redis::cmd("HSET")
+        .arg(&delta_key)
+        .arg("requests")
+        .arg("1")
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    let _: i64 = redis::cmd("EXPIRE")
+        .arg(&delta_key)
+        .arg(86_400)
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    let _: i64 = redis::cmd("SADD")
+        .arg(&dirty_key)
+        .arg("k_persist")
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    let _: i64 = redis::cmd("EXPIRE")
+        .arg(&dirty_key)
+        .arg(86_400)
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    let persist_auth = GatewayAuthStore::new(
+        StoreDatabase::Sqlite(Arc::clone(&live_sqlite)),
+        Arc::clone(&cache),
+        AuthStoreConfig {
+            write_behind_enabled: true,
+            ..Default::default()
+        },
+    );
+    persist_auth
+        .record_billing_delta(BillingDelta {
+            api_key_id: CompactString::const_new("k_persist"),
+            requests: 2,
+            cost_usd: 0.5,
+            now_ms,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let delta_ttl: i64 = redis::cmd("TTL")
+        .arg(&delta_key)
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    let dirty_ttl: i64 = redis::cmd("TTL")
+        .arg(&dirty_key)
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    assert_eq!(
+        delta_ttl, -1,
+        "billing:keyusage:delta:* must have no TTL (PERSIST) under volatile-lru"
+    );
+    assert_eq!(
+        dirty_ttl, -1,
+        "billing:keyusage:dirty must have no TTL (PERSIST) under volatile-lru"
+    );
+    let flush_rep = persist_auth.flush_pending_billing(50).await.unwrap();
+    assert_eq!(flush_rep.flushed, 1);
+    assert_eq!(flush_rep.failed, 0);
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), pg_listener).await;

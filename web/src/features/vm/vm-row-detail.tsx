@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
+import { ExternalLink } from 'lucide-react'
 import {
   expiresAtToMs,
   fmtResetClock,
@@ -11,6 +12,7 @@ import { fmtNum, fmtUsd } from '@/lib/format'
 import {
   geminiAccountStatus,
   geminiEligibilityNotice,
+  geminiGoogleAccountBadge,
   geminiInferenceErrorAction,
   geminiInferenceErrorLabel,
   geminiQuotaLabel,
@@ -176,7 +178,7 @@ function HealthCard({ vm }: { vm: Vm }) {
             ))}
           </div>
           <HealthAxis range={range} />
-          <div className='mt-3 grid grid-cols-4 gap-2'>
+          <div className='mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4'>
             <div>
               <span className={KV_LABEL}>成功率</span>
               <b className={cn(KV_VALUE, HEALTH_FG[s.tone])}>
@@ -793,6 +795,7 @@ function RowDetailAccountStatus({ vm }: { vm: Vm }) {
   if (vm.gemini) {
     const env = vm.gemini
     const status = geminiAccountStatus(env, vm.unschedulable_text)
+    const googleBadge = geminiGoogleAccountBadge(env)
     const notice = geminiEligibilityNotice(env.account, status.lastInference)
     const quotaLabel = geminiQuotaLabel(env)
     const failedLabel =
@@ -828,6 +831,31 @@ function RowDetailAccountStatus({ vm }: { vm: Vm }) {
         <span>{email || '未提供邮箱'}</span>
         <span>{geminiPlanLabel(env.account) || 'Gemini'}</span>
         <StatusMark tone={statusTone} />
+        {googleBadge ? (
+          <span
+            data-google-account-badge={googleBadge.kind}
+            className={cn(
+              'inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-px text-[11px] font-semibold',
+              googleBadge.kind === 'verification_required'
+                ? 'border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                : 'border-red-500/40 bg-red-500/12 text-red-700 dark:text-red-300'
+            )}
+            title={googleBadge.title}
+          >
+            <span>{googleBadge.label}</span>
+            {googleBadge.url && googleBadge.urlLabel ? (
+              <a
+                href={googleBadge.url}
+                target='_blank'
+                rel='noopener noreferrer'
+                className='inline-flex items-center gap-0.5 underline underline-offset-2 hover:opacity-80'
+              >
+                {googleBadge.urlLabel}
+                <ExternalLink className='size-3 shrink-0' aria-hidden />
+              </a>
+            ) : null}
+          </span>
+        ) : null}
         {showCred ? <span>{credTone.text}</span> : null}
         <span>
           {env.models_discovered
@@ -908,10 +936,10 @@ export function VmRowDetail({
       role='region'
       aria-label={`${vm.id} 明细`}
       className={cn(
-        'border-b py-3 pr-4',
+        'border-b py-3 pr-3 sm:pr-4',
         isOps
-          ? 'border-border bg-[color:var(--ops-drawer-bg)] pl-4'
-          : 'border-border/40 bg-muted/40 pl-12'
+          ? 'border-border bg-[color:var(--ops-drawer-bg)] pl-3 sm:pl-4'
+          : 'border-border/40 bg-muted/40 pl-3 sm:pl-12'
       )}
     >
       <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
@@ -937,7 +965,7 @@ export function VmRowDetail({
           />
         </div>
       ) : null}
-      <div className='grid gap-3 lg:grid-cols-[1.3fr_1fr_1.1fr]'>
+      <div className='grid min-w-0 gap-3 lg:grid-cols-[1.3fr_1fr_1.1fr]'>
         <HealthCard vm={vm} />
         <WindowsCard vm={vm} now={now} theme={theme} />
         <CostCard vm={vm} accounts={accounts} />

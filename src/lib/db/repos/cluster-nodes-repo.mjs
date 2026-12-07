@@ -55,6 +55,50 @@ export class ClusterNodesRepo {
     `)
     this._remove = db.prepare('DELETE FROM cluster_nodes WHERE id = ?')
     this._stmts = new Map()
+    this._directLinksCache = null
+    this._directLinksCacheGen = 0
+  }
+
+  invalidateDirectLinksCache() {
+    this._directLinksCacheGen += 1
+    this._directLinksCache = null
+  }
+
+  _loadDirectLinksCacheSync() {
+    if (this._directLinksCache) return this._directLinksCache
+    const rows = this._stmt('SELECT node_id, address, port, token, cert_sha256 FROM cluster_node_direct_links').all()
+    const map = new Map()
+    for (const row of rows) {
+      map.set(row.node_id, {
+        address: row.address,
+        port: row.port,
+        token: maybeDecrypt(row.token),
+        certSha256: row.cert_sha256 || null,
+      })
+    }
+    this._directLinksCache = map
+    return map
+  }
+
+  async _loadDirectLinksCacheAsync(pgPool) {
+    if (this._directLinksCache) return this._directLinksCache
+    const gen = this._directLinksCacheGen
+    const { rows } = await pgPool.query(
+      'SELECT node_id, address, port, token, cert_sha256 FROM cluster_node_direct_links',
+    )
+    const map = new Map()
+    for (const row of rows) {
+      map.set(row.node_id, {
+        address: row.address,
+        port: row.port,
+        token: maybeDecrypt(row.token),
+        certSha256: row.cert_sha256 || null,
+      })
+    }
+    if (this._directLinksCacheGen === gen) {
+      this._directLinksCache = map
+    }
+    return map
   }
 
   list() {
@@ -133,7 +177,9 @@ export class ClusterNodesRepo {
   }
 
   remove(id) {
-    return this._remove.run(id).changes > 0
+    const removed = this._remove.run(id).changes > 0
+    if (removed) this.invalidateDirectLinksCache()
+    return removed
   }
 
   // Prepared on first use: callers that only load 026 (older fixtures) never touch this table.
@@ -158,17 +204,17 @@ export class ClusterNodesRepo {
 
   /** node_id → { address, port }; the gate token stays out of listings. */
   directLinks() {
-    const rows = this._stmt('SELECT node_id, address, port FROM cluster_node_direct_links').all()
-    return new Map(rows.map((row) => [row.node_id, { address: row.address, port: row.port }]))
+    const cache = this._loadDirectLinksCacheSync()
+    const out = new Map()
+    for (const [nodeId, entry] of cache) {
+      out.set(nodeId, { address: entry.address, port: entry.port })
+    }
+    return out
   }
 
   getDirectLink(id) {
-    const row = this._stmt(
-      'SELECT address, port, token, cert_sha256 FROM cluster_node_direct_links WHERE node_id = ?',
-    ).get(id)
-    return row
-      ? { address: row.address, port: row.port, token: maybeDecrypt(row.token), certSha256: row.cert_sha256 || null }
-      : null
+    const entry = this._loadDirectLinksCacheSync().get(id)
+    return entry ? { ...entry } : null
   }
 
   setDirectLink(id, { address, port, token }, now = new Date().toISOString()) {
@@ -177,15 +223,19 @@ export class ClusterNodesRepo {
       ON CONFLICT(node_id) DO UPDATE SET address = excluded.address, port = excluded.port,
         token = excluded.token, updated_at = excluded.updated_at
     `).run(id, address, port, maybeEncrypt(token), now)
+    this.invalidateDirectLinksCache()
   }
 
   /** The pin follows the node's gate, not the address: an address edit keeps it. */
   setDirectLinkCert(id, certSha256) {
     this._stmt('UPDATE cluster_node_direct_links SET cert_sha256 = ? WHERE node_id = ?').run(certSha256, id)
+    this.invalidateDirectLinksCache()
   }
 
   clearDirectLink(id) {
-    return this._stmt('DELETE FROM cluster_node_direct_links WHERE node_id = ?').run(id).changes > 0
+    const removed = this._stmt('DELETE FROM cluster_node_direct_links WHERE node_id = ?').run(id).changes > 0
+    this.invalidateDirectLinksCache()
+    return removed
   }
 
   _resolvePgPool() {
@@ -317,7 +367,10 @@ export class ClusterNodesRepo {
     if (!pgPool) return this.remove(id)
     const res = await pgPool.query('DELETE FROM cluster_nodes WHERE id = $1', [id])
     const removed = (res.rowCount || 0) > 0
-    if (removed) notifyPrimaryTablesMutated(this.db, ['cluster_nodes'])
+    if (removed) {
+      this.invalidateDirectLinksCache()
+      notifyPrimaryTablesMutated(this.db, ['cluster_nodes'])
+    }
     return removed
   }
 
@@ -340,21 +393,19 @@ export class ClusterNodesRepo {
   async directLinksAsync() {
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.directLinks()
-    const { rows } = await pgPool.query('SELECT node_id, address, port FROM cluster_node_direct_links')
-    return new Map(rows.map((row) => [row.node_id, { address: row.address, port: row.port }]))
+    const cache = await this._loadDirectLinksCacheAsync(pgPool)
+    const out = new Map()
+    for (const [nodeId, entry] of cache) {
+      out.set(nodeId, { address: entry.address, port: entry.port })
+    }
+    return out
   }
 
   async getDirectLinkAsync(id) {
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.getDirectLink(id)
-    const { rows } = await pgPool.query(
-      'SELECT address, port, token, cert_sha256 FROM cluster_node_direct_links WHERE node_id = $1',
-      [id],
-    )
-    const row = rows[0]
-    return row
-      ? { address: row.address, port: row.port, token: maybeDecrypt(row.token), certSha256: row.cert_sha256 || null }
-      : null
+    const entry = (await this._loadDirectLinksCacheAsync(pgPool)).get(id)
+    return entry ? { ...entry } : null
   }
 
   async setDirectLinkAsync(id, { address, port, token }, now = new Date().toISOString()) {
@@ -367,6 +418,7 @@ export class ClusterNodesRepo {
          token = excluded.token, updated_at = excluded.updated_at`,
       [id, address, port, maybeEncrypt(token), now],
     )
+    this.invalidateDirectLinksCache()
     notifyPrimaryTablesMutated(this.db, ['cluster_node_direct_links'])
   }
 
@@ -374,6 +426,7 @@ export class ClusterNodesRepo {
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.setDirectLinkCert(id, certSha256)
     await pgPool.query('UPDATE cluster_node_direct_links SET cert_sha256 = $1 WHERE node_id = $2', [certSha256, id])
+    this.invalidateDirectLinksCache()
     notifyPrimaryTablesMutated(this.db, ['cluster_node_direct_links'])
   }
 
@@ -382,6 +435,7 @@ export class ClusterNodesRepo {
     if (!pgPool) return this.clearDirectLink(id)
     const res = await pgPool.query('DELETE FROM cluster_node_direct_links WHERE node_id = $1', [id])
     const removed = (res.rowCount || 0) > 0
+    this.invalidateDirectLinksCache()
     if (removed) notifyPrimaryTablesMutated(this.db, ['cluster_node_direct_links'])
     return removed
   }

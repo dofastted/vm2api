@@ -88,6 +88,6 @@ describe('tool call history settings section', () => {
       tool_result_prune_cache_mib: 128,
     })
     expect(on).toContain('已开 · 128 MiB')
-    expect(on).toContain('精确还原被 middle-pruned 裁剪的旧工具结果原文')
+    expect(on).toContain('精确还原被客户端自动裁剪的旧工具结果原文')
   })
 })

@@ -1,13 +1,69 @@
+import { isValidElement, type ReactNode } from 'react'
 import type { RequestLogItem } from '@/types/panel-logs'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { RawDataTab } from './raw-data-tab'
 
-const fixture = vi.hoisted(() => ({ item: {} as RequestLogItem }))
+const fixture = vi.hoisted(() => ({
+  item: {} as RequestLogItem,
+  stateHarness: null as null | { values: unknown[]; cursor: number },
+}))
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useState: (initial: unknown) => {
+      const h = fixture.stateHarness
+      if (!h) return actual.useState(initial as never)
+      const i = h.cursor++
+      if (i >= h.values.length) {
+        h.values[i] =
+          typeof initial === 'function' ? (initial as () => unknown)() : initial
+      }
+      return [
+        h.values[i],
+        (next: unknown) => {
+          h.values[i] =
+            typeof next === 'function'
+              ? (next as (prev: unknown) => unknown)(h.values[i])
+              : next
+        },
+      ]
+    },
+  }
+})
 vi.mock('@tanstack/react-query', () => ({
   useQuery: () => ({ data: { item: fixture.item }, isLoading: false }),
 }))
 vi.mock('../queries', () => ({ requestLogQueryOptions: () => ({}) }))
+
+afterEach(() => {
+  fixture.stateHarness = null
+})
+
+function findButtonByText(
+  node: ReactNode,
+  label: string
+): (() => void) | undefined {
+  if (!isValidElement<{ children?: ReactNode; onClick?: () => void }>(node)) {
+    if (Array.isArray(node)) {
+      for (const child of node) {
+        const hit = findButtonByText(child, label)
+        if (hit) return hit
+      }
+    }
+    return undefined
+  }
+  const children = node.props.children
+  if (
+    typeof node.props.onClick === 'function' &&
+    Array.isArray(children) &&
+    children.includes(label)
+  ) {
+    return node.props.onClick
+  }
+  return findButtonByText(children, label)
+}
 
 function render(item: RequestLogItem) {
   fixture.item = item
@@ -41,5 +97,32 @@ describe('outbound request header provenance', () => {
     const html = render({ outbound_headers: { 'x-app': 'cli' } })
     expect(html).toContain('历史记录未标注采集位置')
     expect(html).not.toContain('>最终出站请求头<')
+  })
+
+  it('toggles word wrap between whitespace-pre-wrap and whitespace-pre', () => {
+    fixture.item = { inbound_body: { token: 'a'.repeat(120) } }
+    const harness = { values: [] as unknown[], cursor: 0 }
+    fixture.stateHarness = harness
+
+    const treeOn = RawDataTab({ requestId: 'test', logMode: 'debug' })
+    const htmlOn = renderToStaticMarkup(treeOn)
+    expect(htmlOn).toContain('自动换行')
+    expect(htmlOn).toContain('aria-pressed="true"')
+    expect(htmlOn).toContain('data-word-wrap="true"')
+    expect(htmlOn).toContain('whitespace-pre-wrap')
+    expect(htmlOn).toContain('break-all')
+
+    const toggle = findButtonByText(treeOn, '自动换行')
+    expect(toggle).toBeTypeOf('function')
+    toggle!()
+
+    harness.cursor = 0
+    const htmlOff = renderToStaticMarkup(
+      RawDataTab({ requestId: 'test', logMode: 'debug' })
+    )
+    expect(htmlOff).toContain('aria-pressed="false"')
+    expect(htmlOff).toContain('data-word-wrap="false"')
+    expect(htmlOff).toContain('whitespace-pre"')
+    expect(htmlOff).not.toContain('whitespace-pre-wrap')
   })
 })

@@ -553,3 +553,37 @@ test('stopped slot is replaced when imageId mismatches even if tag matches, and 
     false,
   )
 })
+
+test('readWorkerProxyEndpoint and readWorkerEgressMode cache unchanged worker.json and invalidate on edit or delete', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-worker-cache-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const runDir = path.join(root, 'vms', 'vm-77', 'run')
+  const cfgPath = path.join(runDir, 'worker.json')
+  fs.mkdirSync(runDir, { recursive: true })
+  fs.writeFileSync(cfgPath, JSON.stringify({ proxy_url: 'socks5h://u:p@10.0.0.7:1080', egress_mode: 'socks' }))
+
+  const origReadFileSync = fs.readFileSync
+  let workerReads = 0
+  t.mock.method(fs, 'readFileSync', (...args) => {
+    if (args[0] === cfgPath) workerReads += 1
+    return origReadFileSync.apply(fs, args)
+  })
+
+  assert.equal(readWorkerProxyEndpoint(root, 'vm-77'), '10.0.0.7:1080')
+  assert.equal(readWorkerEgressMode(root, 'vm-77'), 'socks')
+  assert.equal(readWorkerProxyEndpoint(root, 'vm-77'), '10.0.0.7:1080')
+  assert.equal(readWorkerEgressMode(root, 'vm-77'), 'socks')
+  assert.equal(workerReads, 1, 'unchanged worker.json must only be read from disk once')
+
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({ proxy_url: 'socks5h://u:p@10.0.0.8:2080', egress_mode: 'transparent', rev: 2 }),
+  )
+  assert.equal(readWorkerProxyEndpoint(root, 'vm-77'), '10.0.0.8:2080')
+  assert.equal(readWorkerEgressMode(root, 'vm-77'), 'transparent')
+  assert.equal(workerReads, 2, 'modified worker.json must invalidate cache')
+
+  fs.rmSync(cfgPath)
+  assert.equal(readWorkerProxyEndpoint(root, 'vm-77'), undefined)
+  assert.equal(readWorkerEgressMode(root, 'vm-77'), '')
+})

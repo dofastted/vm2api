@@ -3,6 +3,7 @@ import {
   rustKernelHealth,
   sanitizeCragTelemetryStatus,
   supportsCragTelemetryApply,
+  supportsCragTelemetryAudit,
   supportsCragTelemetryLog,
   supportsCragTelemetryUpload,
   toPublicKernelHealth,
@@ -10,7 +11,7 @@ import {
 } from '../transport/rust-kernel-client.mjs'
 import { cragV2KernelActive } from '../protocol/crag-print-prompt.mjs'
 import { isTelemetryEnabled } from '../protocol/seed-policy.mjs'
-import { telemetryUploadInterval } from './native-telemetry.mjs'
+import { telemetryAuditRetentionDays, telemetryUploadInterval } from './native-telemetry.mjs'
 import { slotExec } from './slot-runtime.mjs'
 import { resolveKernelDataplane } from './slot-engine.mjs'
 import { slotHost } from './slot-host.mjs'
@@ -193,7 +194,12 @@ export async function readSlotProcessStatus({
       })
     }
     if (!supportsCragTelemetryApply(observed)) return cragStatus({ error: '运行中的 CRAG 不支持遥测核验' })
-    const verified = await verifyCragTelemetryPolicy(exec, isTelemetryEnabled(vm.seed_policy), timeoutMs)
+    const verified = await verifyCragTelemetryPolicy(
+      exec,
+      isTelemetryEnabled(vm.seed_policy),
+      timeoutMs,
+      supportsCragTelemetryAudit(observed) ? telemetryAuditRetentionDays(routing) : undefined,
+    )
     return cragStatus({ ...verified, upload_supported: supportsCragTelemetryUpload(observed) })
   } catch {
     return crag ? cragStatus({ error: unconfirmed }) : unknown

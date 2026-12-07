@@ -35,6 +35,14 @@ function parseSettingRow(row) {
   }
 }
 
+function isSettingEntryFound(entry) {
+  if (!entry || typeof entry !== 'object') return false
+  if (entry.found === true) return true
+  // Backward compatibility with legacy Redis entries shaped as `{ value }` (without `found`).
+  if (entry.found === undefined && !entry.__missing && Object.hasOwn(entry, 'value')) return true
+  return false
+}
+
 export class SettingsRepo {
   constructor(db = getDb(), { pgPool = null } = {}) {
     this.db = db
@@ -83,7 +91,7 @@ export class SettingsRepo {
   get(key, fallback = null) {
     if (key != null && key !== '' && isPrimaryDb(this.db)) {
       const entry = getCacheRuntime().entity.getSettingSync(String(key), () => this._readParsedEntry(key))
-      if (!entry || !entry.found) return fallback
+      if (!isSettingEntryFound(entry)) return fallback
       return cloneSettingValue(entry.value)
     }
     const entry = this._readParsedEntry(key)
@@ -93,7 +101,7 @@ export class SettingsRepo {
   async getAsync(key, fallback = null) {
     if (key != null && key !== '' && isPrimaryDb(this.db)) {
       const entry = await getCacheRuntime().entity.getSetting(String(key), () => this._readParsedEntryAsync(key))
-      if (!entry || !entry.found) return fallback
+      if (!isSettingEntryFound(entry)) return fallback
       return cloneSettingValue(entry.value)
     }
     const entry = await this._readParsedEntryAsync(key)

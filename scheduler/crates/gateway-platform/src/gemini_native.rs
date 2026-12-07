@@ -307,6 +307,36 @@ impl PlatformBuilder for GeminiNativeBuilder {
                     sealed,
                 } => {
                     if let Some(blob) = sealed {
+                        if let SealedBlob::Opaque { payload, .. } = blob {
+                            if let Some(obj) = payload.as_object() {
+                                if obj.get("type").and_then(Value::as_str).is_some_and(
+                                    gateway_proto::wire::openai_responses::is_compaction_block_type,
+                                ) {
+                                    if let Some(compaction_text) =
+                                        gateway_proto::wire::openai_responses::extract_compaction_item_text(obj)
+                                    {
+                                        let trimmed = compaction_text.trim();
+                                        if !trimmed.is_empty() {
+                                            push_part(
+                                                &mut raw_turns,
+                                                wire_role,
+                                                json!({ "text": trimmed }),
+                                            );
+                                        }
+                                    }
+                                    if let Some(reminders) = mid_turn_reminders.remove(&idx) {
+                                        for rem in reminders {
+                                            push_part(
+                                                &mut raw_turns,
+                                                "user",
+                                                json!({ "text": rem }),
+                                            );
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         if matches!(
                             blob,
                             SealedBlob::AnthropicRedactedThinking { .. }
@@ -458,10 +488,41 @@ impl PlatformBuilder for GeminiNativeBuilder {
             );
         }
 
-        if raw_turns.last().is_some_and(|(r, _)| r == "model")
+        let is_responses_compact_route = draft
+            .passthrough()
+            .extra_fields
+            .get("is_responses_compact_route")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let body_is_compact = draft
+            .passthrough()
+            .extra_fields
+            .get("body_is_compact")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_compact = is_responses_compact_route
+            || draft
+                .passthrough()
+                .extra_fields
+                .get("is_compact")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+        if is_responses_compact_route && !body_is_compact {
+            push_part(
+                &mut raw_turns,
+                "user",
+                json!({ "text": gateway_proto::wire::openai_responses::DEFAULT_RESPONSES_COMPACT_PROMPT }),
+            );
+        } else if raw_turns.last().is_some_and(|(r, _)| r == "model")
             && (is_crag || draft.semantics().last_is_turn)
         {
-            raw_turns.push(("user".to_owned(), vec![json!({ "text": "Continue." })]));
+            let tail_prompt = if is_compact {
+                gateway_proto::wire::openai_responses::DEFAULT_RESPONSES_COMPACT_PROMPT
+            } else {
+                "Continue."
+            };
+            raw_turns.push(("user".to_owned(), vec![json!({ "text": tail_prompt })]));
         }
 
         let contents: Vec<Value> = raw_turns
@@ -469,7 +530,7 @@ impl PlatformBuilder for GeminiNativeBuilder {
             .map(|(role, parts)| json!({ "role": role, "parts": parts }))
             .collect();
 
-        // 4. Tools & ToolConfig (omitting `tools` completely when `ToolChoice::None`)
+        // 4. Tools & ToolConfig (omitting `tools` completely on compact turns or `ToolChoice::None`)
         let passthrough_mode_is_none = draft
             .passthrough()
             .extra_fields
@@ -478,8 +539,9 @@ impl PlatformBuilder for GeminiNativeBuilder {
             .and_then(|fcc| fcc.get("mode"))
             .and_then(Value::as_str)
             .is_some_and(|m| m.eq_ignore_ascii_case("NONE"));
-        let mode_is_none =
-            matches!(draft.tool_choice(), ToolChoice::None) || passthrough_mode_is_none;
+        let mode_is_none = is_compact
+            || matches!(draft.tool_choice(), ToolChoice::None)
+            || passthrough_mode_is_none;
 
         let (tools, tool_config) = if mode_is_none {
             let tc = if is_crag {
@@ -559,7 +621,23 @@ impl PlatformBuilder for GeminiNativeBuilder {
                 "x-craggemini-wire-protocol",
                 HeaderValue::from_static("gemini"),
             );
-            let path = if ctx.account_id.is_empty() {
+            if is_compact {
+                headers.insert("x-craggemini-compact", HeaderValue::from_static("1"));
+                headers.insert(
+                    "x-craggemini-session-ephemeral",
+                    HeaderValue::from_static("1"),
+                );
+            }
+            let path = if is_responses_compact_route {
+                if ctx.account_id.is_empty() {
+                    CompactString::const_new("/internal/v1/responses/compact")
+                } else {
+                    CompactString::new(format!(
+                        "/internal/v1/accounts/{}/responses/compact",
+                        ctx.account_id
+                    ))
+                }
+            } else if ctx.account_id.is_empty() {
                 CompactString::const_new("/internal/v1/messages")
             } else {
                 CompactString::new(format!("/internal/v1/accounts/{}/messages", ctx.account_id))
@@ -594,24 +672,26 @@ impl PlatformBuilder for GeminiNativeBuilder {
                     Value::String("zero".to_owned()),
                 );
             }
-            if let Some(session_seed) = draft
-                .facts()
-                .session_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let owner_scope = extra.get("owner_scope").and_then(Value::as_str);
-                let pool_id = extra.get("pool_id").and_then(Value::as_str);
-                let api_key_id = extra.get("api_key_id").and_then(Value::as_str);
-                let scoped_conv_id = derive_scoped_gemini_conversation_id(
-                    owner_scope,
-                    pool_id,
-                    api_key_id,
-                    ctx.account_id.as_str(),
-                    session_seed,
-                );
-                env_obj.insert("conversation_id".to_owned(), Value::String(scoped_conv_id));
+            if !is_compact {
+                if let Some(session_seed) = draft
+                    .facts()
+                    .session_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let owner_scope = extra.get("owner_scope").and_then(Value::as_str);
+                    let pool_id = extra.get("pool_id").and_then(Value::as_str);
+                    let api_key_id = extra.get("api_key_id").and_then(Value::as_str);
+                    let scoped_conv_id = derive_scoped_gemini_conversation_id(
+                        owner_scope,
+                        pool_id,
+                        api_key_id,
+                        ctx.account_id.as_str(),
+                        session_seed,
+                    );
+                    env_obj.insert("conversation_id".to_owned(), Value::String(scoped_conv_id));
+                }
             }
             if let Some(gp_obj) = extra
                 .get("gateway_policy")
@@ -1707,23 +1787,86 @@ impl GeminiUpstreamEventDecoder {
             _ => raw_obj,
         };
 
-        // 1. Upstream error frame check
+        // 1. Upstream error frame check (supports both Google `{"error":{"code":429,...}}`
+        //    and CRAGGemini RawEnvelope `{"code":"gemini_quota_exhausted","error":"...","status":429,"upstream_status":429,"message":"..."}`)
         if event_hint == Some("error") || chunk.get("error").is_some_and(|e| !e.is_null()) {
-            let err_val = chunk.get("error").unwrap_or(&chunk);
+            let err_val = chunk
+                .get("error")
+                .filter(|e| e.is_object())
+                .unwrap_or(&chunk);
             let status = err_val
                 .get("code")
                 .and_then(Value::as_u64)
+                .or_else(|| err_val.get("upstream_status").and_then(Value::as_u64))
+                .or_else(|| err_val.get("status").and_then(Value::as_u64))
+                .or_else(|| chunk.get("upstream_status").and_then(Value::as_u64))
+                .or_else(|| chunk.get("status").and_then(Value::as_u64))
                 .and_then(|c| u16::try_from(c).ok())
                 .filter(|c| (400..=599).contains(c))
                 .unwrap_or(502);
-            let code_str = err_val
-                .get("status")
-                .or_else(|| err_val.get("type"))
-                .and_then(Value::as_str)
-                .unwrap_or("upstream_error");
+            let is_cooldown_fast_fail = err_val
+                .get("cooldown_fast_fail")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || chunk
+                    .get("cooldown_fast_fail")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            // Preserve exempt local/worker 429 codes (parity with `gateway_risk::is_gemini_non_ban_429_code`)
+            // even when an object-shaped `error` also carries a generic `status`/`type`.
+            let exempt_code = [
+                err_val.get("code"),
+                err_val.get("upstream_code"),
+                err_val.get("worker_code"),
+                err_val.get("type"),
+                chunk.get("code"),
+                chunk.get("upstream_code"),
+                chunk.get("worker_code"),
+                chunk.get("type"),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .find(|code| {
+                matches!(
+                    code.to_ascii_lowercase().as_str(),
+                    "cooldown_fast_fail"
+                        | "gemini_pool_overloaded"
+                        | "gemini_no_account"
+                        | "pool_exhausted"
+                        | "session_queue_timeout"
+                )
+            });
+            let code_str = if is_cooldown_fast_fail {
+                "cooldown_fast_fail"
+            } else if let Some(exempt) = exempt_code {
+                exempt
+            } else {
+                err_val
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .or_else(|| err_val.get("type").and_then(Value::as_str))
+                    .or_else(|| err_val.get("code").and_then(Value::as_str))
+                    .or_else(|| chunk.get("code").and_then(Value::as_str))
+                    .unwrap_or("upstream_error")
+            };
             let msg = err_val
                 .get("message")
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    chunk
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    chunk
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
                 .unwrap_or("Gemini upstream stream error")
                 .to_owned();
             let lower_msg = msg.to_ascii_lowercase();
@@ -2598,5 +2741,222 @@ mod tests {
             .unwrap();
         let err = truncated_dec.finish(&mut trunc_events).unwrap_err();
         assert!(matches!(err, DecodeError::MalformedFrame(_)));
+    }
+
+    #[test]
+    fn builder_preserves_compaction_summaries_and_isolates_compact_turns() {
+        let enc = gateway_proto::wire::openai_responses::encode_compaction_summary(
+            "Prior checkpoint summary",
+        );
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            "gemini-2.5-pro",
+            false,
+        ));
+        req.facts.session_key = Some("sess_cmp_1".to_owned());
+        req.items.push(FlatItem::user_text(0, "Earlier request"));
+        req.items.push(FlatItem {
+            turn_index: 0,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::OpenAiResponses,
+                    payload: json!({
+                        "type": "compaction",
+                        "encrypted_content": enc,
+                    }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req.items.push(FlatItem {
+            turn_index: 0,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({
+                        "type": "compactionSummary",
+                        "shortSummary": "OMP delta checkpoint",
+                    }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req.tools.push(FlatToolDef::function(
+            "bash",
+            Some("Run shell".to_owned()),
+            json!({ "type": "object", "properties": {} }),
+        ));
+        req.after_parse();
+
+        let shared = Arc::new(req);
+        let mut ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-1");
+        ctx.account_id = CompactString::const_new("acct-1");
+
+        // 1. Explicit `/responses/compact` route with raw history ending in model turn
+        let mut draft_route = AttemptDraft::from_shared(Arc::clone(&shared));
+        draft_route
+            .passthrough_mut()
+            .extra_fields
+            .insert("is_compact".to_owned(), Value::Bool(true));
+        draft_route
+            .passthrough_mut()
+            .extra_fields
+            .insert("is_responses_compact_route".to_owned(), Value::Bool(true));
+        draft_route
+            .passthrough_mut()
+            .extra_fields
+            .insert("body_is_compact".to_owned(), Value::Bool(false));
+
+        let out_route = GeminiNativeBuilder::default()
+            .fill(&draft_route, &ctx)
+            .unwrap();
+        assert_eq!(
+            out_route.endpoint_path.as_str(),
+            "/internal/v1/accounts/acct-1/responses/compact"
+        );
+        assert_eq!(
+            out_route
+                .headers
+                .get("x-craggemini-compact")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert_eq!(
+            out_route
+                .headers
+                .get("x-craggemini-session-ephemeral")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let env_route = out_route.transport_envelope.unwrap();
+        assert!(env_route.get("conversation_id").is_none());
+        assert!(env_route["body"].get("tools").is_none());
+        let contents = env_route["body"]["contents"].as_array().unwrap();
+        assert_eq!(contents[1]["role"], "model");
+        assert_eq!(contents[1]["parts"][0]["text"], "Prior checkpoint summary");
+        assert_eq!(contents[1]["parts"][1]["text"], "OMP delta checkpoint");
+        assert_eq!(contents[2]["role"], "user");
+        assert!(
+            contents[2]["parts"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("context checkpoint compaction")
+        );
+
+        // 2. Non-route compact turn (e.g. Claude Code / OMP header on `/v1/messages`)
+        let mut draft_hdr = AttemptDraft::from_shared(shared);
+        draft_hdr
+            .passthrough_mut()
+            .extra_fields
+            .insert("is_compact".to_owned(), Value::Bool(true));
+        draft_hdr
+            .passthrough_mut()
+            .extra_fields
+            .insert("is_responses_compact_route".to_owned(), Value::Bool(false));
+        draft_hdr
+            .passthrough_mut()
+            .extra_fields
+            .insert("body_is_compact".to_owned(), Value::Bool(true));
+        let out_hdr = GeminiNativeBuilder::default()
+            .fill(&draft_hdr, &ctx)
+            .unwrap();
+        assert_eq!(
+            out_hdr.endpoint_path.as_str(),
+            "/internal/v1/accounts/acct-1/messages"
+        );
+        assert_eq!(
+            out_hdr
+                .headers
+                .get("x-craggemini-compact")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let env_hdr = out_hdr.transport_envelope.unwrap();
+        assert!(env_hdr.get("conversation_id").is_none());
+        assert!(env_hdr["body"].get("tools").is_none());
+    }
+
+    #[test]
+    fn gemini_decoder_handles_craggemini_raw_envelope_sse_errors() {
+        // CRAGGemini OutputProtocol::RawEnvelope puts a string in `error`, a string in `code`,
+        // and numeric HTTP status in `status` / `upstream_status`.
+        let mut dec = GeminiUpstreamEventDecoder::default();
+        let mut events = Vec::new();
+        let raw = r#"{"code":"gemini_quota_exhausted","error":"Individual quota reached. Resets in 157h.","status":429,"upstream_status":429,"message":"Individual quota reached. Resets in 157h."}"#;
+        dec.decode_chunk(Some("error"), raw, &mut events).unwrap();
+        match events.as_slice() {
+            [FlatStreamEvent::Error(ce)] => {
+                assert_eq!(ce.status, 429);
+                assert_eq!(ce.code.as_str(), "gemini_quota_exhausted");
+                assert_eq!(ce.message, "Individual quota reached. Resets in 157h.");
+                assert!(ce.retryable);
+            }
+            other => panic!("expected single Error event, got {other:?}"),
+        }
+
+        // Explicit `cooldown_fast_fail: true` JSON flag without cooldown phrasing maps code cleanly.
+        let mut dec_cd = GeminiUpstreamEventDecoder::default();
+        let mut cd_events = Vec::new();
+        let raw_cd = r#"{"code":"gemini_quota_exhausted","cooldown_fast_fail":true,"upstream_status":429,"error":"cooling down"}"#;
+        dec_cd
+            .decode_chunk(Some("error"), raw_cd, &mut cd_events)
+            .unwrap();
+        match cd_events.as_slice() {
+            [FlatStreamEvent::Error(ce)] => {
+                assert_eq!(ce.status, 429);
+                assert_eq!(ce.code.as_str(), "cooldown_fast_fail");
+                assert_eq!(ce.message, "cooling down");
+                assert!(ce.retryable);
+            }
+            other => panic!("expected single Error event, got {other:?}"),
+        }
+
+        // Object-shaped SSE error frames must not let generic `type`/`status` shadow exempt 429 codes.
+        for (raw_obj, expected_code) in [
+            (
+                r#"{"error":{"type":"rate_limit_error","code":"cooldown_fast_fail","status":429,"message":"cooling down"}}"#,
+                "cooldown_fast_fail",
+            ),
+            (
+                r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","upstream_code":"pool_exhausted","message":"busy"}}"#,
+                "pool_exhausted",
+            ),
+            (
+                r#"{"code":"cooldown_fast_fail","error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"cooling down"}}"#,
+                "cooldown_fast_fail",
+            ),
+            (
+                r#"{"code":"gemini_quota_exhausted","worker_code":"session_queue_timeout","status":429,"error":"queue full"}"#,
+                "session_queue_timeout",
+            ),
+        ] {
+            let mut dec_ex = GeminiUpstreamEventDecoder::default();
+            let mut ex_events = Vec::new();
+            dec_ex
+                .decode_chunk(Some("error"), raw_obj, &mut ex_events)
+                .unwrap();
+            match ex_events.as_slice() {
+                [FlatStreamEvent::Error(ce)] => {
+                    assert_eq!(ce.status, 429, "raw={raw_obj}");
+                    assert_eq!(ce.code.as_str(), expected_code, "raw={raw_obj}");
+                    assert!(ce.retryable, "raw={raw_obj}");
+                }
+                other => panic!("expected single Error event for {raw_obj}, got {other:?}"),
+            }
+        }
     }
 }

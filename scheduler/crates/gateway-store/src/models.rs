@@ -1,5 +1,5 @@
 use compact_str::CompactString;
-use scheduler_proto::{NodeKey, PoolId};
+use scheduler_proto::{NodeKey, PoolBindingMode, PoolId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -7,6 +7,11 @@ use std::path::PathBuf;
 
 /// Maximum UTF-8 byte length persisted in `request_log_debug.record_json` (512 KiB).
 pub const MAX_DEBUG_RECORD_BYTES: usize = 512 * 1024;
+
+/// Sentinel `owner_id` placed on platform-owned nodes by Node `SchedulerRuntime` (`__platform__`).
+pub const PLATFORM_OWNER_SENTINEL: &str = "__platform__";
+/// Fail-closed sentinel `owner_id` for `permission_tier = "tenant"` keys lacking a valid tenant owner.
+pub const UNOWNED_DENY_SENTINEL: &str = "__unowned_deny__";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WindowQuotaState {
@@ -19,12 +24,15 @@ pub struct WindowQuotaState {
 pub struct ApiKeyAuthRecord {
     pub id: CompactString,
     pub key_hash: CompactString,
+    /// Creator/account `api_keys.user_id` (used for `usage_logs.user_id`, billing, and non-admin tenant fallback).
     pub owner_id: Option<CompactString>,
     pub role: CompactString,
     pub status: CompactString,
     pub allowed_vms: Vec<CompactString>,
     pub allowed_pool_ids: Vec<PoolId>,
     pub allowed_models: Vec<CompactString>,
+    /// Multi-tier & Scheduler Center policy attributes (`category`, `group_type`, `permission_tier`,
+    /// `owner_id`, `pool_binding_mode`, `default_pool_id`, `allowed_endpoints`, `allowed_gemini_envs`).
     pub tier_policy: Option<serde_json::Value>,
     pub rate_multiplier: f64,
     pub quota_limit: Option<f64>,
@@ -33,6 +41,207 @@ pub struct ApiKeyAuthRecord {
     pub window_1d: WindowQuotaState,
     pub window_7d: WindowQuotaState,
     pub max_concurrency: Option<u32>,
+}
+
+fn strip_cc_1m_suffix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case("[1m]") {
+        trimmed[..trimmed.len() - 4].trim()
+    } else {
+        trimmed
+    }
+}
+
+impl ApiKeyAuthRecord {
+    pub fn is_master_or_admin_role(&self) -> bool {
+        self.id.as_str() == "__master__"
+            || self.role.eq_ignore_ascii_case("master")
+            || self.role.eq_ignore_ascii_case("admin")
+            || self.role.eq_ignore_ascii_case("super")
+    }
+
+    pub fn policy_str(&self, key: &str) -> Option<&str> {
+        self.tier_policy
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .and_then(|o| o.get(key))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn policy_string_list(&self, key: &str) -> Vec<CompactString> {
+        self.tier_policy
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .and_then(|o| o.get(key))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(CompactString::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 1:1 port of `ownerScopeFromRequest` + `ownerScopeFromApiKey` + `ownerIdForRustScope`
+    /// (`src/lib/admin/resource-owner.mjs:122-160` & `src/lib/scheduler/scheduler-runtime.mjs:1000-1032`).
+    pub fn resolve_scheduler_owner_scope(
+        &self,
+        panel_diagnostics: bool,
+    ) -> (Option<CompactString>, bool) {
+        if panel_diagnostics {
+            return (None, false);
+        }
+        if self.id.as_str() == "__master__" || self.role.eq_ignore_ascii_case("master") {
+            return (
+                Some(CompactString::const_new(PLATFORM_OWNER_SENTINEL)),
+                true,
+            );
+        }
+        if self.id.starts_with("__panel:") {
+            if self.is_master_or_admin_role() {
+                return (
+                    Some(CompactString::const_new(PLATFORM_OWNER_SENTINEL)),
+                    true,
+                );
+            }
+            if let Some(uid) = self
+                .owner_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return (Some(CompactString::from(uid)), true);
+            }
+            return (Some(CompactString::const_new(UNOWNED_DENY_SENTINEL)), true);
+        }
+
+        let strict_override = self
+            .tier_policy
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .and_then(|o| o.get("strict_tenant_only"))
+            .and_then(|b| b.as_bool());
+
+        let default_strict = self.tier_policy.is_some();
+        if let Some(owner) = self.policy_str("owner_id") {
+            return (
+                Some(CompactString::from(owner)),
+                strict_override.unwrap_or(default_strict),
+            );
+        }
+
+        let tier = self.policy_str("permission_tier").unwrap_or("");
+        let is_tenant_tier =
+            tier.eq_ignore_ascii_case("tenant") || tier.eq_ignore_ascii_case("own");
+
+        let user_id = self
+            .owner_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let Some(uid) = user_id else {
+            if is_tenant_tier {
+                return (Some(CompactString::const_new(UNOWNED_DENY_SENTINEL)), true);
+            }
+            return (
+                Some(CompactString::const_new(PLATFORM_OWNER_SENTINEL)),
+                true,
+            );
+        };
+
+        if self.is_master_or_admin_role() {
+            if is_tenant_tier {
+                return (Some(CompactString::const_new(UNOWNED_DENY_SENTINEL)), true);
+            }
+            return (
+                Some(CompactString::const_new(PLATFORM_OWNER_SENTINEL)),
+                true,
+            );
+        }
+
+        (
+            Some(CompactString::from(uid)),
+            strict_override.unwrap_or(default_strict),
+        )
+    }
+
+    /// 1:1 port of `buildApiKeyScope` pool binding resolution (`src/lib/scheduler/scheduler-runtime.mjs:1033-1067`),
+    /// preserving Fail-Closed `StrictPool` semantics (never widening to forged `origin_pool_id`).
+    pub fn resolve_scheduler_pool_scope(
+        &self,
+        _origin_pool_id: &PoolId,
+    ) -> (PoolBindingMode, Option<PoolId>, Vec<PoolId>) {
+        let is_master =
+            self.id.as_str() == "__master__" || self.role.eq_ignore_ascii_case("master");
+        let explicit_default = self
+            .policy_str("default_pool_id")
+            .map(CompactString::from)
+            .or_else(|| self.allowed_pool_ids.first().cloned());
+
+        let mode = if is_master {
+            PoolBindingMode::LegacyScope
+        } else if let Some(raw_mode) = self.policy_str("pool_binding_mode") {
+            if raw_mode.eq_ignore_ascii_case("strict_pool") || !self.allowed_pool_ids.is_empty() {
+                PoolBindingMode::StrictPool
+            } else {
+                PoolBindingMode::LegacyScope
+            }
+        } else if !self.allowed_pool_ids.is_empty() {
+            PoolBindingMode::StrictPool
+        } else {
+            PoolBindingMode::LegacyScope
+        };
+
+        let mut allowed = self.allowed_pool_ids.clone();
+        if let Some(ref dp) = explicit_default {
+            if !allowed.contains(dp) {
+                allowed.push(dp.clone());
+            }
+        }
+        (mode, explicit_default, allowed)
+    }
+
+    /// 1:1 port of `keyAllowsModel` (`[1m]` suffix normalization) + wildcard prefix expansion
+    /// (`src/lib/admin/key-models.mjs:68-74` & `src/lib/scheduler/scheduler-runtime.mjs:1079-1084`).
+    pub fn effective_scheduler_allowed_models(&self, requested_model: &str) -> Vec<CompactString> {
+        if self.allowed_models.is_empty() {
+            return Vec::new();
+        }
+        let req_trimmed = requested_model.trim();
+        if req_trimmed.is_empty() {
+            return self.allowed_models.clone();
+        }
+        let exact_hit = self
+            .allowed_models
+            .iter()
+            .any(|m| m.as_str() == "*" || m.eq_ignore_ascii_case(req_trimmed));
+        if exact_hit {
+            return self.allowed_models.clone();
+        }
+        let req_base = strip_cc_1m_suffix(req_trimmed);
+        let req_lower = req_trimmed.to_ascii_lowercase();
+        let matched = self.allowed_models.iter().any(|entry| {
+            let entry_trimmed = entry.trim();
+            if strip_cc_1m_suffix(entry_trimmed).eq_ignore_ascii_case(req_base) {
+                return true;
+            }
+            let pat_lower = entry_trimmed.to_ascii_lowercase();
+            pat_lower
+                .strip_suffix('*')
+                .is_some_and(|prefix| req_lower.starts_with(prefix))
+        });
+        let mut out = self.allowed_models.clone();
+        if matched {
+            out.push(CompactString::from(req_trimmed));
+        }
+        out
+    }
 }
 
 pub struct ConcurrencyPermit {
@@ -243,7 +452,10 @@ impl RequestDebugRow {
         Self {
             request_id,
             ts,
-            record_json: truncate_utf8_bytes(record_json, MAX_DEBUG_RECORD_BYTES).to_owned(),
+            record_json: crate::log_sink::truncate_debug_record_json(
+                record_json,
+                MAX_DEBUG_RECORD_BYTES,
+            ),
         }
     }
 }
@@ -330,4 +542,118 @@ pub struct ViolationEvent {
     pub rule_id: Option<CompactString>,
     pub detail: Option<String>,
     pub occurred_at_ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn scheduler_owner_scope_matches_node_resource_owner_ssot() {
+        // 1. Master key -> __platform__
+        let master = ApiKeyAuthRecord {
+            id: CompactString::const_new("__master__"),
+            role: CompactString::const_new("master"),
+            ..Default::default()
+        };
+        assert_eq!(
+            master.resolve_scheduler_owner_scope(false),
+            (Some(CompactString::const_new("__platform__")), true)
+        );
+        assert_eq!(master.resolve_scheduler_owner_scope(true), (None, false));
+
+        // 2. Admin-created panel API key (user_id = admin, permission_tier = platform) -> __platform__
+        let admin_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_admin"),
+            owner_id: Some(CompactString::const_new("usr_admin_1")),
+            role: CompactString::const_new("admin"),
+            tier_policy: Some(json!({ "permission_tier": "platform" })),
+            ..Default::default()
+        };
+        assert_eq!(
+            admin_key.resolve_scheduler_owner_scope(false),
+            (Some(CompactString::const_new("__platform__")), true)
+        );
+
+        // 3. Admin key with tenant tier but no explicit owner_id -> __unowned_deny__ (fail-closed)
+        let unowned_tenant = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_tenant_unowned"),
+            owner_id: Some(CompactString::const_new("usr_admin_1")),
+            role: CompactString::const_new("super"),
+            tier_policy: Some(json!({ "permission_tier": "tenant" })),
+            ..Default::default()
+        };
+        assert_eq!(
+            unowned_tenant.resolve_scheduler_owner_scope(false),
+            (Some(CompactString::const_new("__unowned_deny__")), true)
+        );
+
+        // 4. Explicit resource owner_id overrides admin creator -> tenant user scope
+        let explicit_owner = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_explicit"),
+            owner_id: Some(CompactString::const_new("usr_admin_1")),
+            role: CompactString::const_new("admin"),
+            tier_policy: Some(json!({ "owner_id": "usr_tenant_42", "permission_tier": "tenant" })),
+            ..Default::default()
+        };
+        assert_eq!(
+            explicit_owner.resolve_scheduler_owner_scope(false),
+            (Some(CompactString::const_new("usr_tenant_42")), true)
+        );
+
+        // 5. Regular user key -> user's own tenant scope
+        let user_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_user"),
+            owner_id: Some(CompactString::const_new("usr_customer_7")),
+            role: CompactString::const_new("user"),
+            tier_policy: Some(json!({ "permission_tier": "platform" })),
+            ..Default::default()
+        };
+        assert_eq!(
+            user_key.resolve_scheduler_owner_scope(false),
+            (Some(CompactString::const_new("usr_customer_7")), true)
+        );
+    }
+
+    #[test]
+    fn scheduler_pool_and_model_scope_fail_closed_and_normalize_1m_suffix() {
+        let origin = CompactString::const_new("__virtual_claude__");
+
+        // Unbound strict_pool key must stay StrictPool with empty allowed list (Fail-Closed)
+        let strict_unbound = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_strict"),
+            role: CompactString::const_new("admin"),
+            tier_policy: Some(json!({ "pool_binding_mode": "strict_pool" })),
+            ..Default::default()
+        };
+        let (mode, def_pool, allowed) = strict_unbound.resolve_scheduler_pool_scope(&origin);
+        assert_eq!(mode, PoolBindingMode::StrictPool);
+        assert!(def_pool.is_none());
+        assert!(allowed.is_empty());
+
+        // [1m] context suffix and wildcard prefix matching
+        let model_scoped = ApiKeyAuthRecord {
+            allowed_models: vec![
+                CompactString::const_new("claude-opus-5-5"),
+                CompactString::const_new("gpt-5.4-*"),
+            ],
+            ..Default::default()
+        };
+        assert!(
+            model_scoped
+                .effective_scheduler_allowed_models("claude-opus-5-5[1m]")
+                .contains(&CompactString::const_new("claude-opus-5-5[1m]"))
+        );
+        assert!(
+            model_scoped
+                .effective_scheduler_allowed_models("gpt-5.4-mini")
+                .contains(&CompactString::const_new("gpt-5.4-mini"))
+        );
+        assert!(
+            !model_scoped
+                .effective_scheduler_allowed_models("claude-sonnet-4-6")
+                .contains(&CompactString::const_new("claude-sonnet-4-6"))
+        );
+    }
 }

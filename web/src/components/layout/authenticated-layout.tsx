@@ -30,15 +30,15 @@ export function AuthenticatedLayout({
           <SidebarInset
             className={cn(
               // Set content container, so we can use container queries
-              '@container/content',
+              '@container/content min-w-0 pt-safe',
 
               // If layout is fixed, set the height
-              // to 100svh to prevent overflow
-              'has-data-[layout=fixed]:h-svh',
+              // to 100dvh to match mobile dynamic viewport height
+              'has-data-[layout=fixed]:h-dvh',
 
-              // If layout is fixed and sidebar is inset,
-              // set the height to 100svh - spacing (total margins) to prevent overflow
-              'peer-data-[variant=inset]:has-data-[layout=fixed]:h-[calc(100svh-(var(--spacing)*4))]'
+              // If layout is fixed and sidebar is inset on md+,
+              // subtract the inset outer margins (md:m-2) to prevent overflow
+              'md:peer-data-[variant=inset]:has-data-[layout=fixed]:h-[calc(100dvh-(var(--spacing)*4))]'
             )}
           >
             <AppHeader actions={headerActions} />

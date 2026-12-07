@@ -28,6 +28,31 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unauthorized => "unauthorized",
+            Self::BadRequest => "bad_request",
+            Self::SchedulerNotBootstrapped => "scheduler_not_bootstrapped",
+            Self::ConfigVersionTimeout => "config_version_timeout",
+            Self::PoolUnavailable => "pool_unavailable",
+            Self::PoolForbidden => "pool_forbidden",
+            Self::Forbidden => "forbidden",
+            Self::StandbyDrainForbidden => "standby_drain_forbidden",
+            Self::NodeNotFound => "node_not_found",
+            Self::LeaseNotFound => "lease_not_found",
+            Self::NodeBusy => "node_busy",
+            Self::SessionInFlight => "session_in_flight",
+            Self::SessionQueueFull => "session_queue_full",
+            Self::SessionQueueTimeout => "session_queue_timeout",
+            Self::SessionNodeBusy => "session_node_busy",
+            Self::PoolQueueFull => "pool_queue_full",
+            Self::PoolExhausted => "pool_exhausted",
+            Self::PoisonAbort => "poison_abort",
+            Self::SnapshotRequired => "snapshot_required",
+            Self::InternalError => "internal_error",
+        }
+    }
+
     pub fn http_status_code(&self) -> u16 {
         match self {
             Self::Unauthorized => 401,
@@ -160,6 +185,16 @@ impl ScheduleError {
             | Self::NotBootstrapped
             | Self::ConfigVersionTimeout { .. }
             | Self::NodeBusy { .. } => Some(1),
+            _ => None,
+        }
+    }
+
+    pub fn explain(&self) -> Option<&DecisionExplain> {
+        match self {
+            Self::NodeBusy { explain, .. }
+            | Self::SessionNodeBusy { explain, .. }
+            | Self::PoolQueueFull { explain }
+            | Self::PoolExhausted { explain, .. } => Some(explain),
             _ => None,
         }
     }

@@ -49,7 +49,7 @@ export function ClaudeLogin({
     if (!submitted || committed) return
     const timer = setTimeout(() => {
       setSubmitted(false)
-      toast.error('等待凭证确认超时，请检查槽位凭证状态后重试')
+      toast.error('等待凭证确认超时，请检查实例凭证状态后重试')
     }, 5 * 60_000)
     return () => clearTimeout(timer)
   }, [submitted, committed])
@@ -82,8 +82,8 @@ export function ClaudeLogin({
   return (
     <div className='space-y-2'>
       <p className='text-xs text-muted-foreground'>
-        使用随 CRAG 发布的原生 Claude Code 授权，凭证由面板保存和同步。
-        授权面板内嵌在本页：生成链接后可切到「桌面」tab 登录，再切回粘贴授权码。
+        使用随 CRAG 发布的官方 Claude Code 交互登录，凭证由面板保存与同步。
+        授权面板内嵌在本页：生成链接后可先切到「桌面」标签页完成登录，再切回粘贴授权码。
       </p>
       <Button
         type='button'
@@ -116,7 +116,7 @@ export function ClaudeLogin({
             </p>
             {committed ? (
               <p role='status' className='text-sm font-medium text-primary'>
-                凭证已保存并同步到槽位，可以收起此面板。
+                凭证已保存并同步到当前实例，可以收起此面板。
               </p>
             ) : null}
           </header>
@@ -127,7 +127,11 @@ export function ClaudeLogin({
                 id='native-auth-url'
                 readOnly
                 value={usableUrl}
-                placeholder={committed ? '授权已完成' : '等待原生 CC 输出链接…'}
+                placeholder={
+                  committed
+                    ? '授权已完成'
+                    : '正在启动 Claude Code 生成授权链接…'
+                }
                 className='h-10 min-w-0 font-mono text-base md:text-sm'
               />
               <div className='flex flex-wrap items-center gap-2'>
@@ -159,8 +163,7 @@ export function ClaudeLogin({
                 ) : null}
               </div>
               <p className='text-xs text-muted-foreground'>
-                在使用本槽绑定出口的浏览器中打开链接（「桌面」tab
-                的浏览器即走本槽出口）。
+                请在使用当前实例所绑代理出口的浏览器中打开链接（「桌面」标签页内置浏览器默认走当前实例出口）。
               </p>
             </div>
             <form

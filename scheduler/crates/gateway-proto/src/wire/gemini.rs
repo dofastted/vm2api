@@ -1029,6 +1029,20 @@ fn parse_gemini_full(
     } else {
         facts.client_origin = detect_non_cc_client_origin(headers, &facts.system_preview);
     }
+    facts.has_media = req.items.iter().any(|item| match &item.block {
+        FlatBlock::Media(_) => true,
+        FlatBlock::ToolResult { attachments, .. } => !attachments.is_empty(),
+        _ => false,
+    });
+    facts.has_remote_images = req.items.iter().any(|item| match &item.block {
+        FlatBlock::Media(m) => {
+            matches!(&m.source, MediaSource::Url { url } if url.starts_with("http://") || url.starts_with("https://"))
+        }
+        FlatBlock::ToolResult { attachments, .. } => attachments.iter().any(|m| {
+            matches!(&m.source, MediaSource::Url { url } if url.starts_with("http://") || url.starts_with("https://"))
+        }),
+        _ => false,
+    });
     facts.session_key = body_session.or_else(|| extract_header_session_key(headers));
     req.facts = facts;
 
@@ -1376,6 +1390,16 @@ fn parse_gemini_contents(
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
                 let (output_text, is_error) = unwrap_gemini_function_response(fr.get("response"));
+                let mut attachments = Vec::new();
+                if let Some(fr_parts) = fr.get("parts").and_then(Value::as_array) {
+                    for fp in fr_parts {
+                        if let Some(fp_obj) = fp.as_object() {
+                            if let Some(media) = parse_gemini_media_part(fp_obj) {
+                                attachments.push(media);
+                            }
+                        }
+                    }
+                }
 
                 // Invariant 2 & #26: `functionResponse` ALWAYS belongs to `FlatRole::User`!
                 req.items.push(FlatItem {
@@ -1385,7 +1409,7 @@ fn parse_gemini_contents(
                         call_id,
                         tool_name: name_opt,
                         output_text,
-                        attachments: Vec::new(),
+                        attachments,
                         is_error,
                         loaded_tools: Vec::new(),
                     },
@@ -1398,73 +1422,22 @@ fn parse_gemini_contents(
                 continue;
             }
 
-            if let Some(id_val) = pobj
+            if pobj
                 .get("inlineData")
                 .or_else(|| pobj.get("inline_data"))
                 .and_then(Value::as_object)
+                .is_some()
+                || pobj
+                    .get("fileData")
+                    .or_else(|| pobj.get("file_data"))
+                    .and_then(Value::as_object)
+                    .is_some()
             {
-                let mime = id_val
-                    .get("mimeType")
-                    .or_else(|| id_val.get("mime_type"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("application/octet-stream");
-                let data = id_val
-                    .get("data")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                req.items.push(FlatItem {
-                    turn_index: 0,
-                    role: base_role,
-                    block: FlatBlock::Media(FlatMedia {
-                        kind: media_kind_from_mime(mime),
-                        media_type: CompactString::from(mime),
-                        source: MediaSource::Base64 { data },
-                        detail: None,
-                        filename: None,
-                    }),
-                    block_boundary: true,
-                    cache_ttl: None,
-                    cache_scope: None,
-                    is_system_context: false,
-                    readonly_protected: true,
-                });
-                continue;
-            }
-
-            if let Some(fd_val) = pobj
-                .get("fileData")
-                .or_else(|| pobj.get("file_data"))
-                .and_then(Value::as_object)
-            {
-                let mime = fd_val
-                    .get("mimeType")
-                    .or_else(|| fd_val.get("mime_type"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("application/octet-stream");
-                let uri = fd_val
-                    .get("fileUri")
-                    .or_else(|| fd_val.get("file_uri"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .trim();
-                if !uri.is_empty() {
+                if let Some(media) = parse_gemini_media_part(pobj) {
                     req.items.push(FlatItem {
                         turn_index: 0,
                         role: base_role,
-                        block: FlatBlock::Media(FlatMedia {
-                            kind: media_kind_from_mime(mime),
-                            media_type: CompactString::from(mime),
-                            source: MediaSource::Url {
-                                url: uri.to_owned(),
-                            },
-                            detail: None,
-                            filename: None,
-                        }),
+                        block: FlatBlock::Media(media),
                         block_boundary: true,
                         cache_ttl: None,
                         cache_scope: None,
@@ -1541,6 +1514,65 @@ fn parse_gemini_contents(
     }
 
     Ok(())
+}
+
+fn parse_gemini_media_part(pobj: &Map<String, Value>) -> Option<FlatMedia> {
+    if let Some(id_val) = pobj
+        .get("inlineData")
+        .or_else(|| pobj.get("inline_data"))
+        .and_then(Value::as_object)
+    {
+        let mime = id_val
+            .get("mimeType")
+            .or_else(|| id_val.get("mime_type"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("application/octet-stream");
+        let data = id_val
+            .get("data")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        return Some(FlatMedia {
+            kind: media_kind_from_mime(mime),
+            media_type: CompactString::from(mime),
+            source: MediaSource::Base64 { data },
+            detail: None,
+            filename: None,
+        });
+    }
+    if let Some(fd_val) = pobj
+        .get("fileData")
+        .or_else(|| pobj.get("file_data"))
+        .and_then(Value::as_object)
+    {
+        let mime = fd_val
+            .get("mimeType")
+            .or_else(|| fd_val.get("mime_type"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("application/octet-stream");
+        let uri = fd_val
+            .get("fileUri")
+            .or_else(|| fd_val.get("file_uri"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if !uri.is_empty() {
+            return Some(FlatMedia {
+                kind: media_kind_from_mime(mime),
+                media_type: CompactString::from(mime),
+                source: MediaSource::Url {
+                    url: uri.to_owned(),
+                },
+                detail: None,
+                filename: None,
+            });
+        }
+    }
+    None
 }
 
 fn parse_gemini_tools(

@@ -121,6 +121,7 @@ export type Dashboard = {
   host?: HostStats
   proxy_pool?: Record<string, unknown>
   ops?: OpsWindow
+  muted_error_classes?: string[]
   billing?: BillingSnapshot
   routing?: {
     tiers?: Record<string, QuotaTierPolicy>

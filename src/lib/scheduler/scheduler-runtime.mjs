@@ -222,12 +222,74 @@ async function saveResetWatermarksPgAsync(executor, incoming, now = Date.now()) 
 }
 
 export const DEFAULT_TELEMETRY_INTERVAL_MS = 2_000
+export const DEFAULT_TELEMETRY_FULL_HEARTBEAT_MS = 45_000
+export const DEFAULT_AUTO_TIER_CHECK_INTERVAL_MS = 30_000
 const PERMANENT_PENALTY_THRESHOLD_MS = 8e15
 const DEFAULT_AUX_CACHE_TTL_MS = 10_000
 const DEFAULT_GEMINI_ENVS_TTL_MS = 5_000
 const AUX_CACHE_PREFIX = 'sched:aux:'
 const AUX_ENDPOINTS_KEY = `${AUX_CACHE_PREFIX}api_endpoints`
 const AUX_GEMINI_OWNERS_KEY = `${AUX_CACHE_PREFIX}gemini_owners`
+
+/**
+ * Mirror of Rust `DataplanePlatforms::parse_env` (`gateway-bin/src/config.rs`):
+ * resolves which node platforms have dynamic quota/busy state owned by the
+ * embedded Rust dataplane so Node's control-plane telemetry omits those fields.
+ */
+export function resolveRustDataplaneOwnedPlatforms(env = process.env) {
+  const off = { anthropic: false, codex: false, gemini: false, api: false }
+  if (String(env?.KIN_GATEWAY_EMBEDDED || '').trim() !== '1') return off
+  const platformsRaw = String(env?.KIN_RUST_DATAPLANE_PLATFORMS || '')
+    .trim()
+    .toLowerCase()
+  if (platformsRaw) {
+    if (platformsRaw === 'off' || platformsRaw === 'none' || platformsRaw === '0' || platformsRaw === 'false') {
+      return off
+    }
+    if (platformsRaw === 'all' || platformsRaw === '*') {
+      return { anthropic: true, codex: true, gemini: true, api: true }
+    }
+    const out = { ...off }
+    for (const tok of platformsRaw.split(',')) {
+      switch (tok.trim()) {
+        case 'all':
+        case '*':
+          return { anthropic: true, codex: true, gemini: true, api: true }
+        case 'anthropic':
+        case 'claude':
+        case 'cc':
+          out.anthropic = true
+          break
+        case 'codex':
+        case 'openai':
+          out.codex = true
+          break
+        case 'gemini':
+        case 'google':
+          out.gemini = true
+          break
+        case 'api':
+        case 'api_direct':
+        case 'direct':
+          out.api = true
+          break
+        default:
+          break
+      }
+    }
+    return out
+  }
+  const mode = String(env?.KIN_RUST_DATAPLANE_MODE || '')
+    .trim()
+    .toLowerCase()
+  if (mode === 'all' || mode === '*') {
+    return { anthropic: true, codex: true, gemini: true, api: true }
+  }
+  if (mode === 'anthropic') {
+    return { anthropic: true, codex: false, gemini: false, api: true }
+  }
+  return off
+}
 
 const VIRTUAL_POOL_SET = new Set(Object.values(VIRTUAL_POOL_IDS))
 
@@ -1321,6 +1383,7 @@ function geminiQuotaExhaustedError(explain, retryAfterSec = null) {
   })
   if (retryAfterSec != null) err.retryAfter = retryAfterSec
   err.upstreamReason = 'quota_exhausted'
+  err.localError = true
   return err
 }
 
@@ -1594,6 +1657,8 @@ export class SchedulerRuntime {
   #hostMemoryPressure
   #externalLoadProvider
   #telemetryIntervalMs
+  #telemetryFullHeartbeatMs
+  #autoTierCheckIntervalMs
   #drainIntervalMs
   #onError
   #pgPool
@@ -1611,6 +1676,9 @@ export class SchedulerRuntime {
   #hasCodexNodes = false
   #lastRuntimeRepo = null
   #telemetryTimer = null
+  #telemetryInFlight = false
+  #lastPushedTelemetryByKey = new Map()
+  #lastFullTelemetryPushAt = 0
   #syncInFlight = null
   #syncPending = false
   #penaltyRepo = null
@@ -1631,6 +1699,7 @@ export class SchedulerRuntime {
   #unsubLocalClearer = null
   #dailySessionLeases = new Map()
   #lastAutoTierSignature = ''
+  #lastAutoTierCheckedAt = 0
   #stickyCleanupHooks = new Set()
   #resetSlotKernel = null
 
@@ -1689,6 +1758,14 @@ export class SchedulerRuntime {
       options.telemetryIntervalMs != null
         ? Math.max(0, Number(options.telemetryIntervalMs))
         : DEFAULT_TELEMETRY_INTERVAL_MS
+    this.#telemetryFullHeartbeatMs =
+      options.telemetryFullHeartbeatMs != null
+        ? Math.max(0, Number(options.telemetryFullHeartbeatMs))
+        : DEFAULT_TELEMETRY_FULL_HEARTBEAT_MS
+    this.#autoTierCheckIntervalMs =
+      options.autoTierCheckIntervalMs != null
+        ? Math.max(0, Number(options.autoTierCheckIntervalMs))
+        : DEFAULT_AUTO_TIER_CHECK_INTERVAL_MS
     this.#drainIntervalMs =
       options.drainIntervalMs != null ? Math.max(50, Number(options.drainIntervalMs)) : DEFAULT_DRAIN_INTERVAL_MS
     this.#onError = typeof options.onError === 'function' ? options.onError : null
@@ -3194,6 +3271,7 @@ export class SchedulerRuntime {
       anthropic_quota: anthropicQuota,
     }
     this.#lastAutoTierSignature = `${resetPriority ? '1' : '0'}|${autoTierParts.join(',')}`
+    this.#lastAutoTierCheckedAt = Date.now()
     this.#lastSnapshot = snapshot
     this.#poolsById = poolsById
     this.#nodesByKey = nodesByKey
@@ -3239,6 +3317,7 @@ export class SchedulerRuntime {
       dailyGate.maybeRetryHydration?.(now)
     }
     const dailyGateFailClosed = Boolean(dailyGateCfg?.enabled && (dailyGate?.isHydrating || dailyGate?.hydrationError))
+    const ownedDataplane = resolveRustDataplaneOwnedPlatforms()
 
     for (const rawVm of vms) {
       if (!rawVm?.id) continue
@@ -3326,12 +3405,7 @@ export class SchedulerRuntime {
       const quotaOverride = !codex ? vmQuotaOverrideOf(vm) : null
       const modelAllowlist = normalizeModelAllowlist(vm)
       const extCount = Number(externalVms?.[vm.id] ?? externalVms?.[node_key] ?? 0)
-      const rustAnthropicDataplane =
-        process.env.KIN_GATEWAY_EMBEDDED === '1' &&
-        String(process.env.KIN_RUST_DATAPLANE_MODE || '')
-          .trim()
-          .toLowerCase() === 'anthropic'
-      const omitDynamicQuota = rustAnthropicDataplane && !codex
+      const omitDynamicQuota = codex ? ownedDataplane.codex : ownedDataplane.anthropic
       const update = {
         node_key,
         schedulable,
@@ -3382,54 +3456,54 @@ export class SchedulerRuntime {
     }
 
     const geminiEnvs = this.#loadGeminiEnvs()
+    const omitGeminiDynamic = ownedDataplane.gemini
     for (const env of geminiEnvs) {
       const node_id = String(env?.id ?? env?.env_id ?? env?.name ?? '').trim()
       if (!node_id) continue
       const node_key = formatNodeKey('gemini_env', node_id)
       const unschedReason = geminiUnschedulableReason(env)
       const extCount = Number(externalVms?.[node_key] ?? externalVms?.[node_id] ?? 0)
-      const quotaUtil = geminiSharedQuotaUtilPcts(env?.account, now)
-      const runtimeMaxConc =
-        Number.isFinite(Number(env?.runtime_max_concurrency)) && Number(env.runtime_max_concurrency) >= 1
-          ? Math.floor(Number(env.runtime_max_concurrency))
-          : null
-      const kernelBusy =
-        typeof env?.kernel_busy === 'boolean'
-          ? env.kernel_busy
-          : Boolean(
-              env?.circuit_open === true ||
-                (Number(env?.queued_turns) > 0 &&
-                  Number(env?.active_turns) >= Number(runtimeMaxConc || env?.max_concurrency || 1)),
-            )
       const memPressure = env?.memory_pressure === true || env?.host_memory_pressure === true
-      const modelGroupQuotas = buildGeminiModelGroupQuotas(env?.account, now, { models: env?.models || [] })
-      updates.push({
+      const update = {
         node_key,
         schedulable: !unschedReason,
         unschedulable_reason: unschedReason,
         active_hours_ok: true,
         host_memory_pressure: memPressure,
-        kernel_busy: kernelBusy,
-        ...(runtimeMaxConc != null ? { runtime_max_concurrency: runtimeMaxConc } : {}),
         proxy_ready: env?.proxy_ready !== false,
         crag_license_ok: env?.license_ok !== false,
         external_in_flight: Number.isFinite(extCount) && extCount > 0 ? Math.floor(extCount) : 0,
-        model_group_quotas: modelGroupQuotas,
-        ...(quotaUtil.u5 != null ? { quota_util_5h_pct: quotaUtil.u5 } : {}),
-        ...(quotaUtil.u7 != null ? { quota_util_7d_pct: quotaUtil.u7 } : {}),
-      })
+      }
+      if (!omitGeminiDynamic) {
+        const quotaUtil = geminiSharedQuotaUtilPcts(env?.account, now)
+        const runtimeMaxConc =
+          Number.isFinite(Number(env?.runtime_max_concurrency)) && Number(env.runtime_max_concurrency) >= 1
+            ? Math.floor(Number(env.runtime_max_concurrency))
+            : null
+        const kernelBusy =
+          typeof env?.kernel_busy === 'boolean'
+            ? env.kernel_busy
+            : Boolean(
+                env?.circuit_open === true ||
+                  (Number(env?.queued_turns) > 0 &&
+                    Number(env?.active_turns) >= Number(runtimeMaxConc || env?.max_concurrency || 1)),
+              )
+        const modelGroupQuotas = buildGeminiModelGroupQuotas(env?.account, now, { models: env?.models || [] })
+        update.kernel_busy = kernelBusy
+        if (runtimeMaxConc != null) update.runtime_max_concurrency = runtimeMaxConc
+        update.model_group_quotas = modelGroupQuotas
+        if (quotaUtil.u5 != null) update.quota_util_5h_pct = quotaUtil.u5
+        if (quotaUtil.u7 != null) update.quota_util_7d_pct = quotaUtil.u7
+      }
+      updates.push(update)
     }
 
-    const rustAnthropicDataplane =
-      process.env.KIN_GATEWAY_EMBEDDED === '1' &&
-      String(process.env.KIN_RUST_DATAPLANE_MODE || '')
-        .trim()
-        .toLowerCase() === 'anthropic'
+    const omitApiDynamic = ownedDataplane.api
     const endpoints = this.#loadApiEndpoints()
     for (const ep of endpoints) {
       const upd = buildApiEndpointTelemetryUpdate(ep, now)
       if (upd) {
-        if (rustAnthropicDataplane) {
+        if (omitApiDynamic) {
           delete upd.quota_util_5h_pct
           delete upd.quota_util_7d_pct
           delete upd.quota_fable_util_7d_pct
@@ -3726,14 +3800,25 @@ export class SchedulerRuntime {
     })
   }
 
+  #resetTelemetryTracking() {
+    this.#lastPushedTelemetryByKey.clear()
+    this.#lastFullTelemetryPushAt = 0
+    this.#lastAutoTierCheckedAt = 0
+  }
+
   #startTelemetryLoop() {
     this.#stopTelemetryLoop()
     if (this.#telemetryIntervalMs <= 0) return
     this.#telemetryTimer = setInterval(() => {
-      if (this.#client.stopped) return
-      this.pushTelemetryNow().catch((err) => {
-        this.#onError?.(err, { phase: 'telemetry_loop' })
-      })
+      if (this.#client.stopped || this.#telemetryInFlight) return
+      this.#telemetryInFlight = true
+      this.pushTelemetryNow(null, { diff: true })
+        .catch((err) => {
+          this.#onError?.(err, { phase: 'telemetry_loop' })
+        })
+        .finally(() => {
+          this.#telemetryInFlight = false
+        })
     }, this.#telemetryIntervalMs)
     this.#telemetryTimer.unref?.()
   }
@@ -3747,6 +3832,7 @@ export class SchedulerRuntime {
   async start({ waitMs = 5_000, startLoops = true } = {}) {
     const res = await this.#client.start({ waitMs, startLoops })
     this.#started = true
+    this.#resetTelemetryTracking()
     if (startLoops) {
       this.#startTelemetryLoop()
       void this.fetchLiveSnapshot({ force: true }).catch(() => {})
@@ -3756,17 +3842,21 @@ export class SchedulerRuntime {
 
   async promoteToLeader({ rebootstrap = true, startDrain = true } = {}) {
     await this.#client.promoteToLeader({ rebootstrap, startDrain })
+    this.#resetTelemetryTracking()
     if (this.#started) {
       this.#startTelemetryLoop()
     }
   }
 
   demoteToStandby() {
+    this.#stopTelemetryLoop()
+    this.#resetTelemetryTracking()
     this.#client.demoteToStandby()
   }
 
   async shutdown({ drain = true, stopProcess = true, timeoutMs = 2_000 } = {}) {
     this.#stopTelemetryLoop()
+    this.#resetTelemetryTracking()
     this.#clearTrackedDailySessionLeases()
     this.#started = false
     try {
@@ -3839,6 +3929,8 @@ export class SchedulerRuntime {
           const committed = Number.isFinite(ackVersion) && ackVersion > 0 ? ackVersion : nextVersion
           this.#configVersion = Math.max(this.#configVersion, committed)
           driftRetries = 0
+          this.#lastPushedTelemetryByKey.clear()
+          this.#lastFullTelemetryPushAt = 0
         }
         this.invalidateLiveSnapshot()
         if (this.#started && !this.#client.stopped) {
@@ -3865,6 +3957,11 @@ export class SchedulerRuntime {
   }
 
   enqueueTelemetry(updates) {
+    if (Array.isArray(updates)) {
+      for (const u of updates) {
+        if (u?.node_key) this.#lastPushedTelemetryByKey.delete(u.node_key)
+      }
+    }
     this.#client.enqueueTelemetry(updates)
   }
 
@@ -3918,6 +4015,7 @@ export class SchedulerRuntime {
       ...(u7 != null ? { quota_util_7d_pct: u7 } : {}),
       ...tempUnschedulableTelemetryFields(vm, now),
     }
+    this.#lastPushedTelemetryByKey.delete(update.node_key)
     this.#client.enqueueTelemetry?.([update])
     return update
   }
@@ -3954,11 +4052,13 @@ export class SchedulerRuntime {
     return `${resetPriority ? '1' : '0'}|${parts.join(',')}`
   }
 
-  async pushTelemetryNow(updates = null) {
+  async pushTelemetryNow(updates = null, { diff = false } = {}) {
     if (this.#client.stopped) return { ok: false, updated: 0 }
+    const now = Date.now()
+    const isExplicitArray = Array.isArray(updates)
     let batch = updates
     let snapshot = null
-    if (!Array.isArray(batch)) {
+    if (!isExplicitArray) {
       const db = this.#resolveDb()
       const pgPool = this.#resolvePgPool(db)
       if (pgPool && typeof pgPool.query === 'function') {
@@ -3971,7 +4071,7 @@ export class SchedulerRuntime {
         }
         ;[snapshot] = await Promise.all(tasks)
       }
-      batch = this.buildTelemetryBatch({ snapshot })
+      batch = this.buildTelemetryBatch({ now, snapshot })
       // Auto-resync ConfigSnapshot when 7d reset / day boundary shifts any auto_weight_tier
       // or when dailySessionGate config was hot-reloaded.
       if (this.#lastSnapshot && !this.#syncInFlight) {
@@ -3983,17 +4083,84 @@ export class SchedulerRuntime {
             JSON.stringify(normalizeDailySessionGate(prevDailyGate || {}))
         if (dailyGateChanged) {
           await this.syncConfigNow('daily_session_gate_changed').catch(() => {})
-        } else {
-          const nextSig = this.#computeAutoTierSignature(Date.now(), snapshot)
-          if (this.#lastAutoTierSignature && nextSig !== this.#lastAutoTierSignature) {
+        } else if (
+          this.#lastAutoTierSignature &&
+          (!diff ||
+            this.#autoTierCheckIntervalMs <= 0 ||
+            now - this.#lastAutoTierCheckedAt >= this.#autoTierCheckIntervalMs)
+        ) {
+          this.#lastAutoTierCheckedAt = now
+          const nextSig = this.#computeAutoTierSignature(now, snapshot)
+          if (nextSig !== this.#lastAutoTierSignature) {
             void this.syncConfigNow('auto_weight_tier_rollover').catch(() => {})
           }
         }
       }
     }
-    if (!batch.length) return { ok: true, updated: 0 }
-    const payload = process.env.KIN_GATEWAY_EMBEDDED === '1' ? { source: 'control_plane', nodes: batch } : batch
+    if (!batch.length) {
+      if (!isExplicitArray && this.#lastPushedTelemetryByKey.size > 0) {
+        this.#lastPushedTelemetryByKey.clear()
+      }
+      return { ok: true, updated: 0 }
+    }
+
+    let toPush = batch
+    let serialized = null
+    let isFullPush = !isExplicitArray
+    if (!isExplicitArray) {
+      serialized = batch.map((u) => [u.node_key, JSON.stringify(u), u])
+      if (diff) {
+        const fullHeartbeatDue =
+          this.#telemetryFullHeartbeatMs <= 0 ||
+          this.#lastFullTelemetryPushAt === 0 ||
+          now - this.#lastFullTelemetryPushAt >= this.#telemetryFullHeartbeatMs
+        let hasRemovedNodes = false
+        if (!fullHeartbeatDue && this.#lastPushedTelemetryByKey.size > 0) {
+          const currentKeys = new Set(serialized.map(([k]) => k))
+          for (const prevKey of this.#lastPushedTelemetryByKey.keys()) {
+            if (!currentKeys.has(prevKey)) {
+              hasRemovedNodes = true
+              break
+            }
+          }
+        }
+        if (fullHeartbeatDue || hasRemovedNodes) {
+          toPush = batch
+          isFullPush = true
+        } else {
+          const changed = []
+          for (const [key, json, u] of serialized) {
+            if (this.#lastPushedTelemetryByKey.get(key) !== json) {
+              changed.push([key, json, u])
+            }
+          }
+          if (!changed.length) {
+            return { ok: true, updated: 0, skipped: 'unchanged' }
+          }
+          toPush = changed.map(([, , u]) => u)
+          serialized = changed
+          isFullPush = false
+        }
+      }
+    }
+
+    const payload = process.env.KIN_GATEWAY_EMBEDDED === '1' ? { source: 'control_plane', nodes: toPush } : toPush
     const res = await this.#client.pushTelemetry(payload)
+    if (isExplicitArray) {
+      for (const u of toPush) {
+        if (u?.node_key) this.#lastPushedTelemetryByKey.delete(u.node_key)
+      }
+    } else if (isFullPush) {
+      this.#lastPushedTelemetryByKey.clear()
+      for (const [key, json] of serialized) {
+        this.#lastPushedTelemetryByKey.set(key, json)
+      }
+      this.#lastFullTelemetryPushAt = now
+    } else {
+      for (const [key, json] of serialized) {
+        this.#lastPushedTelemetryByKey.set(key, json)
+      }
+    }
     this.invalidateLiveSnapshot()
     return res
   }

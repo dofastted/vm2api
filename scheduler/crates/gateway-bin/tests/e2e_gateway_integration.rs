@@ -4483,3 +4483,390 @@ async fn closure_1_6_sideband_observability_evidence_and_atomic_windows_e2e() {
     wired.stop_background_jobs();
     up_task.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observability() {
+    use gateway_bin::{DataplanePlatforms, sync_runtime_vm_telemetry};
+    use scheduler_proto::{AnthropicQuotaPolicy, AnthropicQuotaRules};
+
+    let tmp = TempDir::new("managed-proxy-repro");
+    let data_dir = tmp.path.join("data");
+    let run_dir = data_dir.join("run");
+    let config_dir = tmp.path.join("config");
+    let vm_dir = tmp.path.join("vms").join("vm-10");
+    let vm_run_dir = vm_dir.join("run");
+    let vm_claude_dir = vm_dir.join("cli-home").join(".claude");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::create_dir_all(&vm_run_dir).unwrap();
+    fs::create_dir_all(&vm_claude_dir).unwrap();
+
+    fs::write(
+        config_dir.join("routing.json"),
+        r#"{"claude_code_only":false}"#,
+    )
+    .unwrap();
+
+    // VM metadata on disk: managed egress `proxy_id` without inline `proxy.url` or `proxy_ready`.
+    fs::write(
+        tmp.path.join("vms").join("vm-10.json"),
+        json!({
+            "id": "vm-10",
+            "status": "running",
+            "platform": "anthropic",
+            "dataplane": "worker",
+            "schedulable": true,
+            "proxy_id": "px-managed-1",
+            "claude": {
+                "account_uuid": "acct-mp-10"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(vm_run_dir.join("worker.token"), "tok-mp-10").unwrap();
+    fs::write(
+        vm_claude_dir.join(".credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-mock"}}"#,
+    )
+    .unwrap();
+
+    let crag_sock = vm_run_dir.join("kernel.sock");
+    let crag_listener = tokio::net::UnixListener::bind(&crag_sock).unwrap();
+    let crag_task = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/internal/v1/messages",
+            post(|_body: Bytes| async move {
+                Json(json!({
+                    "id": "msg_mp_ok",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-opus-5-5",
+                    "content": [{ "type": "text", "text": "managed proxy ok" }],
+                    "stop_reason": "end_turn",
+                    "stop_sequence": null,
+                    "usage": { "input_tokens": 120, "output_tokens": 30 }
+                }))
+            }),
+        );
+        while let Ok((stream, _)) = crag_listener.accept().await {
+            let svc = app.clone();
+            tokio::spawn(async move {
+                let _ = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                )
+                .serve_connection(
+                    TokioIo::new(stream),
+                    hyper_util::service::TowerToHyperService::new(svc),
+                )
+                .await;
+            });
+        }
+    });
+
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+
+    let raw_admin_key = "sk-kin-test-admin-key";
+    let cfg = GatewayConfig {
+        project_root: tmp.path.clone(),
+        data_dir: data_dir.clone(),
+        routing_file: config_dir.join("routing.json"),
+        db_driver: DbBackend::Sqlite,
+        dataplane_mode: DataplaneMode::All,
+        dataplane_platforms: DataplanePlatforms::all(),
+        manage_node: false,
+        ..Default::default()
+    };
+    let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
+        .await
+        .unwrap();
+    let sqlite = match &wired.store.db {
+        StoreDatabase::Sqlite(s) => Arc::clone(s),
+        StoreDatabase::Postgres(_) => panic!("expected sqlite"),
+    };
+    seed_e2e_sqlite(&sqlite, raw_admin_key, "http://127.0.0.1:1").await;
+
+    // Upgrade `api_keys` table to full PG18/production schema (`005` + `008`) and configure
+    // `ak_e2e_1` as an admin-owned key with 0 pool bindings and `legacy_scope`.
+    sqlite
+        .write(|conn| {
+            conn.execute_batch(
+                r#"
+                ALTER TABLE api_keys ADD COLUMN permission_tier TEXT NOT NULL DEFAULT 'platform';
+                ALTER TABLE api_keys ADD COLUMN owner_id TEXT;
+                ALTER TABLE api_keys ADD COLUMN default_pool_id TEXT;
+                ALTER TABLE api_keys ADD COLUMN pool_binding_mode TEXT NOT NULL DEFAULT 'legacy_scope';
+                INSERT INTO users (id, email, username, role, status)
+                VALUES ('usr_admin_1', 'admin@example.test', 'admin', 'admin', 'active');
+                DELETE FROM api_key_pool_bindings;
+                UPDATE api_keys
+                SET user_id = 'usr_admin_1',
+                    permission_tier = 'platform',
+                    owner_id = NULL,
+                    default_pool_id = NULL,
+                    vm_pool_id = NULL,
+                    pool_binding_mode = 'legacy_scope',
+                    allowed_vms = '[]',
+                    allowed_models = '[]'
+                WHERE id = 'ak_e2e_1';
+                "#,
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+    wired
+        .store
+        .cache
+        .invalidate_prefixes(&["apikey:".into()], Some("managed_proxy_seed"));
+
+    // Bootstrap `SchedulerEngine` identically to Node `SchedulerRuntime.buildConfigSnapshot`:
+    // platform VM has `owner_id = "__platform__"`, `plan_tier = "pro"`, `fable_requires_max = true`,
+    // and only virtual pools (`__virtual_claude__`), 0 custom pools.
+    let anthropic_quota = AnthropicQuotaPolicy {
+        quota: AnthropicQuotaRules {
+            fable_requires_max: true,
+            ..AnthropicQuotaRules::default()
+        },
+        ..AnthropicQuotaPolicy::default()
+    };
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("node-7-1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            anthropic_quota: Some(anthropic_quota),
+            nodes: vec![
+                BackendNodeConfig {
+                    node_key: CompactString::const_new("claude_vm:vm-10"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-10"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: Some(CompactString::const_new("__platform__")),
+                    plan_tier: Some(CompactString::const_new("pro")),
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 5,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        max_sessions: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                },
+                // Private tenant VM in the same virtual pool must NEVER receive platform/admin traffic!
+                BackendNodeConfig {
+                    node_key: CompactString::const_new("claude_vm:vm-tenant-private"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-tenant-private"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: Some(CompactString::const_new("usr_tenant_private")),
+                    plan_tier: Some(CompactString::const_new("max_20x")),
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 10,
+                    auto_weight_tier: None,
+                    sub_weight: 100,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        max_sessions: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                },
+            ],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_claude__"),
+                queue_wait_ms: 0,
+                members: vec![
+                    PoolMemberConfig {
+                        node_key: CompactString::const_new("claude_vm:vm-tenant-private"),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: CompactString::const_new("vm-tenant-private"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 0,
+                    },
+                    PoolMemberConfig {
+                        node_key: CompactString::const_new("claude_vm:vm-10"),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: CompactString::const_new("vm-10"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 1,
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm-10"),
+            schedulable: Some(true),
+            proxy_ready: Some(true),
+            crag_license_ok: Some(true),
+            ..Default::default()
+        }],
+        sticky_reset_watermarks: vec![],
+    });
+
+    // Simulate the 5s `metadata_telemetry_syncer` tick running after Node's bootstrap.
+    sync_runtime_vm_telemetry(wired.store.runtime_view.as_ref(), &engine);
+
+    let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
+    let state = GatewayHttpState::new(
+        handover,
+        DataplaneMode::All,
+        "127.0.0.1:1",
+        Some(wired.dataplane.clone()),
+    )
+    .with_dataplane_platforms(DataplanePlatforms::all());
+    let app = build_gateway_router(state);
+
+    // Phase A: `POST /v1/messages?beta=true` (`Go-http-client/2.0`, `claude-opus-5-5`)
+    // MUST succeed with 200 OK instead of failing with 503 PoolExhausted!
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/messages?beta=true")
+                .header("x-api-key", raw_admin_key)
+                .header("x-request-id", "req_mp_ok_1")
+                .header("user-agent", "Go-http-client/2.0")
+                .header("anthropic-version", "2023-06-01")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"claude-opus-5-5","max_tokens":64,"stream":false,"messages":[{"role":"user","content":"ping managed proxy"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ok_status = ok_resp.status();
+    let ok_bytes = ok_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        ok_status,
+        StatusCode::OK,
+        "expected 200 OK on virtual legacy_scope topology, got {ok_status}: {}",
+        String::from_utf8_lossy(&ok_bytes)
+    );
+    let ok_json: Value = serde_json::from_slice(&ok_bytes).unwrap();
+    assert_eq!(ok_json["content"][0]["text"], "managed proxy ok");
+
+    // Phase B: Stop background flushers so we can deterministically inspect pending `live:recent`
+    // sideband entries, then verify that when hosted Node marks `vm-10` unschedulable via
+    // ControlPlane telemetry, `sync_runtime_vm_telemetry` does NOT resurrect it to `schedulable=true`,
+    // `vm-tenant-private` remains blocked by `tenant_mismatch`, and the resulting 503 PoolExhausted
+    // records BOTH `live:recent` AND `usage_logs` (zero silent 503!).
+    wired.stop_background_jobs();
+    let _ = wired.flush_scheduler_and_observability().await;
+
+    engine.update_telemetry_from(
+        TelemetrySource::ControlPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:vm-10"),
+                schedulable: Some(false),
+                unschedulable_reason: Some(Some(CompactString::const_new("worker_offline"))),
+                ..Default::default()
+            }],
+        },
+    );
+    sync_runtime_vm_telemetry(wired.store.runtime_view.as_ref(), &engine);
+
+    let live_recent_before_503 = wired.store.logs.live_recent_enqueued_count();
+    let err_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/messages?beta=true")
+                .header("x-api-key", raw_admin_key)
+                .header("x-request-id", "req_mp_503_obs")
+                .header("user-agent", "Go-http-client/2.0")
+                .header("anthropic-version", "2023-06-01")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"claude-opus-5-5","max_tokens":64,"stream":false,"messages":[{"role":"user","content":"should record 503"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(err_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(err_resp.headers().contains_key(header::RETRY_AFTER));
+    let err_body_bytes = err_resp.into_body().collect().await.unwrap().to_bytes();
+    let err_json: Value = serde_json::from_slice(&err_body_bytes).unwrap();
+    assert_eq!(err_json["error"]["code"], "pool_exhausted");
+
+    // `GatewayLogSink` (single writer for `live:recent`) must have enqueued the 503 rejection entry!
+    let live_recent_after_503 = wired.store.logs.live_recent_enqueued_count();
+    assert!(
+        live_recent_after_503 > live_recent_before_503,
+        "expected live:recent entry in GatewayLogSink on 503 scheduler rejection (before={live_recent_before_503}, after={live_recent_after_503})"
+    );
+
+    wired.flush_scheduler_and_observability().await;
+    wired
+        .store
+        .logs
+        .drain(Duration::from_secs(3))
+        .await
+        .unwrap();
+
+    let (st_503, code_503, uid_503, details_503): (
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlite
+        .read(|conn| {
+            conn.query_row(
+                "SELECT status, error_code, user_id, error_details
+                     FROM usage_logs WHERE request_id = 'req_mp_503_obs'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(st_503, 503);
+    assert_eq!(code_503.as_deref(), Some("pool_exhausted"));
+    assert_eq!(uid_503.as_deref(), Some("usr_admin_1"));
+    let details_str = details_503.unwrap_or_default();
+    assert!(
+        details_str.contains("not_schedulable")
+            && details_str.contains("worker_offline")
+            && details_str.contains("tenant_mismatch"),
+        "expected DecisionExplain excluded summary (not_schedulable + tenant_mismatch) in usage_logs.error_details, got: {details_str}"
+    );
+
+    crag_task.abort();
+}

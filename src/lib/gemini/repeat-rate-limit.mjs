@@ -7,6 +7,7 @@
  * Once the identical request was rejected on two accounts it is answered locally for a while.
  */
 import crypto from 'node:crypto'
+import { isGeminiCooldownFastFailMessage } from './direct-client.mjs'
 import { isAccountWideGeminiQuota } from './error-policy.mjs'
 
 export const REPEAT_RATE_LIMIT = Object.freeze({
@@ -32,8 +33,11 @@ const ACCOUNT_LIMIT_REASON_RE = /^(?:QUOTA_EXHAUSTED|INSUFFICIENT_G1_CREDITS_BAL
  */
 export function isUpstreamResourceExhausted(failure, upstreamStatus) {
   return (
+    failure?.localError !== true &&
+    failure?.cooldownFastFail !== true &&
     failure?.code === 'gemini_quota_exhausted' &&
     upstreamStatus === 429 &&
+    !isGeminiCooldownFastFailMessage(failure?.message) &&
     UPSTREAM_EXHAUSTED_RE.test(String(failure.message || '')) &&
     !ACCOUNT_LIMIT_REASON_RE.test(String(failure.upstreamReason || '').trim()) &&
     !isAccountWideGeminiQuota(failure)

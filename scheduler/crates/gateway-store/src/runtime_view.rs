@@ -596,11 +596,21 @@ pub fn parse_vm_runtime_record(
     };
 
     let plan_tier = if is_codex {
-        Some(CompactString::const_new("codex"))
+        obj.get("codex")
+            .and_then(|c| c.get("plan_type"))
+            .or_else(|| obj.get("plan_type"))
+            .or_else(|| obj.get("chatgpt_plan_type"))
+            .or_else(|| obj.get("account_tier"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(CompactString::from)
     } else {
         obj.get("claude")
             .and_then(|c| c.get("account_tier").or_else(|| c.get("subscription_type")))
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(CompactString::from)
     };
 
@@ -621,10 +631,13 @@ pub fn parse_vm_runtime_record(
             })
     });
 
+    // Matches `src/lib/vm/proxy-policy.mjs` (`!proxyBlockedReason(vm.proxy)`):
+    // VMs bound via control-plane egress `proxy_id` or direct egress do not carry inline
+    // `proxy.url` or `proxy_ready` on disk and remain `proxy_ready = true` unless explicitly false.
     let proxy_ready = obj
         .get("proxy_ready")
         .and_then(|v| v.as_bool())
-        .unwrap_or_else(|| proxy_url.is_some());
+        .unwrap_or(true);
 
     let owner_id = obj
         .get("owner_user_id")

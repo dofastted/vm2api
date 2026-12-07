@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import {
   armWriteBehind,
   configureWriteBehind,
@@ -16,9 +16,9 @@ import {
   writeBehindStats,
 } from '../../src/lib/db/write-behind.mjs'
 
-test('finish returns before the usage row is written, and flush commits it', () => {
+test('finish returns before the usage row is written, and flush commits it', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-write-behind-'))
-  const db = createDatabase({ dataDir: dir })
+  const { db, close } = await openTestDatabase({ prefix: 'wb_finish' })
   const store = new RequestLogStore({ dataDir: dir, db, mode: 'normal' })
   resetWriteBehindStats()
   armWriteBehind(db)
@@ -45,14 +45,13 @@ test('finish returns before the usage row is written, and flush commits it', () 
   } finally {
     armWriteBehind(null)
     flushWrites()
-    db.close()
+    await close()
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
 
-test('write-behind enforces bounded maxQueueSize by draining a batch synchronously on overflow without data loss', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-write-behind-cap-'))
-  const db = createDatabase({ dataDir: dir })
+test('write-behind enforces bounded maxQueueSize by draining a batch synchronously on overflow without data loss', async () => {
+  const { db, close } = await openTestDatabase({ prefix: 'wb_cap' })
   resetWriteBehindStats()
   armWriteBehind(db, { maxQueueSize: 5, batchSize: 3 })
   try {
@@ -84,14 +83,12 @@ test('write-behind enforces bounded maxQueueSize by draining a batch synchronous
     configureWriteBehind({ maxQueueSize: 10_000, batchSize: 32 })
     armWriteBehind(null)
     flushWrites()
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
+    await close()
   }
 })
 
 test('write-behind isolates per-callback errors, avoids idle spin, and bounds unarmed queues', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-write-behind-err-'))
-  const db = createDatabase({ dataDir: dir })
+  const { db, close } = await openTestDatabase({ prefix: 'wb_err' })
   resetWriteBehindStats()
   armWriteBehind(db, { maxQueueSize: 4, batchSize: 4 })
   try {
@@ -132,7 +129,6 @@ test('write-behind isolates per-callback errors, avoids idle spin, and bounds un
     configureWriteBehind({ maxQueueSize: 10_000, batchSize: 32 })
     armWriteBehind(null)
     flushWrites()
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
+    await close()
   }
 })

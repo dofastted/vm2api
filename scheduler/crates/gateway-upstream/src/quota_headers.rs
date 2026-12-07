@@ -190,6 +190,7 @@ fn is_plan_limit_text(text_lower: &str) -> bool {
         || text_lower.contains("hit your weekly limit")
         || text_lower.contains("hit your 5-hour limit")
         || text_lower.contains("out of extra usage")
+        || text_lower.contains("individual quota reached")
 }
 
 fn is_refusal_text(text_lower: &str) -> bool {

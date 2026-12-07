@@ -41,9 +41,12 @@ import {
 import { isClientStream } from './convert.mjs'
 import {
   DEFAULT_GEMINI_EFFORT,
+  canonicalizeInlineBase64,
   classifyGeminiInlineMediaMime,
   extractImpliedModelEffort,
   isGeminiSeriesId,
+  normalizeGeminiMediaMime,
+  parseInlineDataUrl,
   resolveGeminiDefaultEffort,
   resolveGeminiModelFormatProfile,
   resolveThinkingFormatForModel,
@@ -1370,37 +1373,34 @@ export function sanitizeGeminiSchema(raw, { plain = false } = {}) {
 }
 
 function parseDataUrl(url) {
-  const match = /^data:([^,]*?)(;base64)?,(.*)$/is.exec(String(url || ''))
-  if (!match) return null
-  const mimeType = match[1] || 'application/octet-stream'
-  const isBase64 = Boolean(match[2])
-  const raw = match[3] || ''
-  if (isBase64) return { mimeType, data: raw }
-  try {
-    return { mimeType, data: Buffer.from(decodeURIComponent(raw), 'utf8').toString('base64') }
-  } catch {
-    return null
-  }
+  const parsed = parseInlineDataUrl(url)
+  if (!parsed) return null
+  return { mimeType: parsed.mimeType, data: parsed.data }
 }
 
 function mediaPartFromUrl(url, fallbackMime = 'image/png') {
   const s = String(url || '').trim()
   if (!s) return null
-  if (s.startsWith('data:')) {
+  if (/^data:/i.test(s)) {
     const parsed = parseDataUrl(s)
     if (!parsed) return null
-    const kind = parsed.mimeType.startsWith('image/') ? 'image' : 'file'
-    return { kind, mediaType: parsed.mimeType, data: parsed.data }
+    const mimeType =
+      parsed.mimeType && parsed.mimeType !== 'application/octet-stream'
+        ? parsed.mimeType
+        : normalizeGeminiMediaMime(fallbackMime) || 'application/octet-stream'
+    const kind = mimeType.startsWith('image/') ? 'image' : 'file'
+    return { kind, mediaType: mimeType, data: parsed.data }
   }
-  const kind = fallbackMime.startsWith('image/') ? 'image' : 'file'
-  return { kind, mediaType: fallbackMime, url: s }
+  const normFallback = normalizeGeminiMediaMime(fallbackMime) || 'image/png'
+  const kind = normFallback.startsWith('image/') ? 'image' : 'file'
+  return { kind, mediaType: normFallback, url: s }
 }
 
 function filePartFromDataOrUrl(rawVal, rawMime = '', filename = '', defaultMime = 'application/pdf') {
   const s = typeof rawVal === 'string' ? rawVal.trim() : ''
   if (!s) return null
   const effectiveMime = normalizeMediaMimeType(rawMime) || inferPlainTextMimeFromFilename(filename) || defaultMime
-  if (s.startsWith('data:')) {
+  if (/^data:/i.test(s)) {
     const parsed = parseDataUrl(s)
     if (!parsed) return null
     const resolvedMime =
@@ -1415,7 +1415,8 @@ function filePartFromDataOrUrl(rawVal, rawMime = '', filename = '', defaultMime 
     return { kind, mediaType: effectiveMime, url: s }
   }
   const kind = effectiveMime.startsWith('image/') ? 'image' : 'file'
-  return { kind, mediaType: effectiveMime, data: s }
+  const canonical = canonicalizeInlineBase64(s)
+  return { kind, mediaType: effectiveMime, data: canonical ?? s }
 }
 
 function extractGeminiSystemText(raw) {
@@ -1960,6 +1961,11 @@ function parseOpenAIChatInbound(body, { headers }) {
           out.push({ kind: 'text', text: decodedText || TRANSIT_DEFENSE_FALLBACK_TEXT, signature: '' })
         } else {
           out.push(media)
+        }
+      } else if (isCompactionBlockType(part.type)) {
+        const compactionText = extractCompactionText(part)
+        if (compactionText.trim() && !isPlaceholderText(compactionText)) {
+          out.push({ kind: 'text', text: compactionText.trim(), signature: '' })
         }
       } else {
         throw makeProtocolError(400, 'gemini_invalid_request', `Unsupported content part type: ${String(part.type)}`)
@@ -2516,6 +2522,11 @@ function parseOpenAIResponsesInbound(body, { headers }) {
         } else {
           out.push(media)
         }
+      } else if (isCompactionBlockType(part.type)) {
+        const compactionText = extractCompactionText(part)
+        if (compactionText.trim() && !isPlaceholderText(compactionText)) {
+          out.push({ kind: 'text', text: compactionText.trim(), signature: '' })
+        }
       } else {
         throw makeProtocolError(400, 'gemini_invalid_request', `Unsupported Responses part type: ${String(part.type)}`)
       }
@@ -2753,32 +2764,11 @@ function parseOpenAIResponsesInbound(body, { headers }) {
         if (typeof item.encrypted_content === 'string' && item.encrypted_content.trim()) {
           pendingEncryptedSig = item.encrypted_content.trim()
         }
-      } else if (item.type === 'compaction') {
-        // OpenAI Responses compaction items carry opaque OpenAI-encrypted state (`encrypted_content`)
-        // and/or optional readable summary/content. Preserve readable text when present; safely skip
-        // opaque ciphertext that Gemini cannot decrypt instead of failing cross-provider handoff with 400.
-        let compactionText = ''
-        if (typeof item.content === 'string') {
-          compactionText = item.content
-        } else if (Array.isArray(item.content)) {
-          const chunks = []
-          for (const sub of item.content) {
-            if (typeof sub === 'string') chunks.push(sub)
-            else if (isPlainObject(sub) && typeof sub.text === 'string') chunks.push(sub.text)
-          }
-          compactionText = chunks.join('\n')
-        } else if (typeof item.summary === 'string') {
-          compactionText = item.summary
-        } else if (Array.isArray(item.summary)) {
-          const chunks = []
-          for (const sub of item.summary) {
-            if (typeof sub === 'string') chunks.push(sub)
-            else if (isPlainObject(sub) && typeof sub.text === 'string') chunks.push(sub.text)
-          }
-          compactionText = chunks.join('\n')
-        } else if (typeof item.text === 'string') {
-          compactionText = item.text
-        }
+      } else if (isCompactionBlockType(item.type)) {
+        // OpenAI Responses / OMP compaction items carry opaque encrypted state, gateway `cmp_v1:`
+        // base64url summaries, and/or readable summary/content. Preserve decoded/readable text; skip
+        // opaque vendor ciphertext that Gemini cannot decrypt instead of failing with 400.
+        const compactionText = extractCompactionText(item)
         if (compactionText.trim() && !isPlaceholderText(compactionText)) {
           inLeadingSystem = false
           messages.push({
@@ -2988,24 +2978,25 @@ function parseAnthropicInbound(body, { headers }) {
       throw makeProtocolError(400, 'gemini_invalid_request', 'Anthropic Files API source (file_id) is not supported.')
     }
     if (source.type === 'base64' && typeof source.data === 'string') {
-      const mediaType = source.media_type || defaultMime
-      return { kind: mediaType.startsWith('image/') ? 'image' : 'file', mediaType, data: source.data }
+      const mediaType = normalizeGeminiMediaMime(source.media_type || defaultMime) || defaultMime
+      const canonical = canonicalizeInlineBase64(source.data)
+      return { kind: mediaType.startsWith('image/') ? 'image' : 'file', mediaType, data: canonical ?? source.data }
     }
     if (source.type === 'text' && typeof source.data === 'string') {
       return { kind: 'text', text: source.data, signature: '' }
     }
     if (source.type === 'url' && typeof source.url === 'string') {
       const trimmedUrl = source.url.trim()
-      if (trimmedUrl.startsWith('data:')) {
+      if (/^data:/i.test(trimmedUrl)) {
         const parsed = parseDataUrl(trimmedUrl)
         if (!parsed) return null
         const mediaType =
           parsed.mimeType && parsed.mimeType !== 'application/octet-stream'
             ? parsed.mimeType
-            : source.media_type || defaultMime
+            : normalizeGeminiMediaMime(source.media_type || defaultMime) || defaultMime
         return { kind: mediaType.startsWith('image/') ? 'image' : 'file', mediaType, data: parsed.data }
       }
-      const mediaType = source.media_type || defaultMime
+      const mediaType = normalizeGeminiMediaMime(source.media_type || defaultMime) || defaultMime
       return { kind: mediaType.startsWith('image/') ? 'image' : 'file', mediaType, url: trimmedUrl }
     }
     return null
@@ -3317,7 +3308,17 @@ function parseAnthropicInbound(body, { headers }) {
                   }
                 }
               } else if (isPlainObject(sub) && (sub.type === 'image' || sub.type === 'document')) {
-                const media = parseAnthropicSource(sub.source, sub.type === 'image' ? 'image/png' : 'application/pdf')
+                const media = isPlainObject(sub.source)
+                  ? parseAnthropicSource(sub.source, sub.type === 'image' ? 'image/png' : 'application/pdf')
+                  : sub.type === 'image' && typeof sub.data === 'string'
+                    ? {
+                        kind: 'image',
+                        mediaType:
+                          normalizeGeminiMediaMime(sub.mimeType || sub.media_type || sub.mime_type || 'image/png') ||
+                          'image/png',
+                        data: canonicalizeInlineBase64(sub.data) ?? sub.data,
+                      }
+                    : null
                 if (media) {
                   if (media.kind === 'text') chunks.push(media.text)
                   else {
@@ -3342,6 +3343,34 @@ function parseAnthropicInbound(body, { headers }) {
               }
             }
             text = chunks.join('\n')
+          } else if (
+            isPlainObject(block.content) &&
+            (block.content.type === 'image' || block.content.type === 'document')
+          ) {
+            const single = block.content
+            const media = isPlainObject(single.source)
+              ? parseAnthropicSource(single.source, single.type === 'image' ? 'image/png' : 'application/pdf')
+              : single.type === 'image' && typeof single.data === 'string'
+                ? {
+                    kind: 'image',
+                    mediaType:
+                      normalizeGeminiMediaMime(
+                        single.mimeType || single.media_type || single.mime_type || 'image/png',
+                      ) || 'image/png',
+                    data: canonicalizeInlineBase64(single.data) ?? single.data,
+                  }
+                : null
+            if (media) {
+              if (media.kind === 'text') text = media.text
+              else {
+                const decodedSingle = decodeInlineTextMediaOrThrow(media)
+                if (decodedSingle !== null) text = decodedSingle
+                else if (media.kind === 'image') images.push(media)
+                else extraFiles.push(media)
+              }
+            } else {
+              text = JSON.stringify(block.content)
+            }
           } else if (block.content != null) {
             text = JSON.stringify(block.content)
           }
@@ -3369,22 +3398,10 @@ function parseAnthropicInbound(body, { headers }) {
             pendingThinkingSig = block.data.trim()
             turnThinkingSig = pendingThinkingSig
           }
-        } else if (block.type === 'compaction') {
-          let compactionText = ''
-          if (typeof block.content === 'string') {
-            compactionText = block.content
-          } else if (Array.isArray(block.content)) {
-            const chunks = []
-            for (const sub of block.content) {
-              if (typeof sub === 'string') chunks.push(sub)
-              else if (isPlainObject(sub) && typeof sub.text === 'string') chunks.push(sub.text)
-            }
-            compactionText = chunks.join('\n')
-          } else if (typeof block.text === 'string') {
-            compactionText = block.text
-          }
-          if (compactionText && !isPlaceholderText(compactionText)) {
-            parts.push({ kind: 'text', text: compactionText, signature: pendingThinkingSig })
+        } else if (isCompactionBlockType(block.type)) {
+          const compactionText = extractCompactionText(block)
+          if (compactionText.trim() && !isPlaceholderText(compactionText)) {
+            parts.push({ kind: 'text', text: compactionText.trim(), signature: pendingThinkingSig })
             pendingThinkingSig = ''
           }
         } else if (block.type === 'server_tool_use') {
@@ -4054,7 +4071,8 @@ function assertValidAntigravityMedia(media) {
     throw err
   }
   const cleanData = typeof media.data === 'string' ? media.data.replace(/\s+/g, '') : ''
-  if (!cleanData || cleanData.length < 4 || cleanData.length % 4 === 1 || !BASE64_CHUNK_RE.test(cleanData)) {
+  const canonicalData = canonicalizeInlineBase64(cleanData)
+  if (!canonicalData || canonicalData.length < 4 || !BASE64_CHUNK_RE.test(cleanData)) {
     const err = makeProtocolError(400, 'gemini_invalid_request', 'Invalid base64 image payload.')
     err.details = { reason: 'invalid_media' }
     throw err
@@ -4155,6 +4173,8 @@ export function validateAntigravityTargetAdmission(
             if (!unconsumedByName.has(normName)) unconsumedByName.set(normName, [])
             unconsumedByName.get(normName).push(part.id)
           }
+        } else if (part?.kind === 'image' || part?.kind === 'file') {
+          assertValidAntigravityMedia(part)
         }
       }
       continue
@@ -4422,8 +4442,14 @@ export function buildGeminiRequest(
           parts.push(part)
         }
       } else if (p.kind === 'image' || p.kind === 'file') {
-        if (p.data) parts.push({ inlineData: { mimeType: p.mediaType, data: p.data } })
-        else if (p.url) {
+        if (p.data) {
+          parts.push({
+            inlineData: {
+              mimeType: normalizeGeminiMediaMime(p.mediaType) || p.mediaType,
+              data: canonicalizeInlineBase64(p.data) ?? p.data,
+            },
+          })
+        } else if (p.url) {
           if (ag) {
             const refText = sanitizeAgText(`[Attached ${p.mediaType || 'file'}: ${p.url}]`)
             if (refText.trim()) parts.push({ text: refText })
@@ -4494,8 +4520,14 @@ export function buildGeminiRequest(
           }
         }
         for (const media of mediaAttachments) {
-          if (media.data) parts.push({ inlineData: { mimeType: media.mediaType, data: media.data } })
-          else if (media.url) {
+          if (media.data) {
+            parts.push({
+              inlineData: {
+                mimeType: normalizeGeminiMediaMime(media.mediaType) || media.mediaType,
+                data: canonicalizeInlineBase64(media.data) ?? media.data,
+              },
+            })
+          } else if (media.url) {
             if (ag) {
               const refText = sanitizeAgText(`[Attached ${media.mediaType || 'image'}: ${media.url}]`)
               if (refText.trim()) parts.push({ text: refText })
@@ -6026,6 +6058,345 @@ export function renderGeminiProtocolResponse(
       ...(usage.total_tokens ? { total_tokens: usage.total_tokens } : {}),
       ...(usage.cache_read_tokens ? { cache_read_tokens: usage.cache_read_tokens } : {}),
       ...(usage.reasoning_tokens ? { reasoning_tokens: usage.reasoning_tokens } : {}),
+    },
+  }
+}
+
+export const SELF_COMPACTION_PREFIX = 'cmp_v1:'
+
+export const DEFAULT_RESPONSES_COMPACT_PROMPT =
+  'You are performing a context checkpoint compaction. ' +
+  'Create a concise, accurate handoff summary of the conversation above so another assistant can continue the task without the full history. ' +
+  'Preserve explicit user goals, constraints, key technical decisions, relevant file paths and symbols, important tool results, and pending next steps. ' +
+  'Respond with plain text only and do not call any tools.'
+
+const OPENCODE_COMPACTION_NUDGE_TEXT =
+  'The previous response did not fill in the required summary template. Do not call tools. Return the summary as text using the exact section headings from the template.'
+
+export function isCompactionBlockType(type) {
+  return type === 'compaction' || type === 'compaction_summary' || type === 'compactionSummary'
+}
+
+export function encodeCompactionSummary(summary) {
+  const b64 = Buffer.from(String(summary || ''), 'utf8')
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '')
+  return `${SELF_COMPACTION_PREFIX}${b64}`
+}
+
+export function decodeCompactionSummary(encoded) {
+  if (typeof encoded !== 'string') return ''
+  const trimmed = encoded.trim()
+  if (!trimmed.startsWith(SELF_COMPACTION_PREFIX)) return ''
+  const raw = trimmed.slice(SELF_COMPACTION_PREFIX.length)
+  if (!raw || !/^[A-Za-z0-9_-]+$/.test(raw)) return ''
+  try {
+    const pad = raw.length % 4 === 0 ? '' : '='.repeat(4 - (raw.length % 4))
+    const text = Buffer.from(raw.replace(/-/g, '+').replace(/_/g, '/') + pad, 'base64').toString('utf8')
+    return text.trim() ? text : ''
+  } catch {
+    return ''
+  }
+}
+
+export function extractCompactionText(obj) {
+  if (!isPlainObject(obj)) return ''
+  for (const key of ['content', 'summary']) {
+    const val = obj[key]
+    if (typeof val === 'string' && val) return val
+    if (Array.isArray(val)) {
+      const chunks = []
+      for (const sub of val) {
+        if (typeof sub === 'string' && sub) chunks.push(sub)
+        else if (isPlainObject(sub)) {
+          const piece = typeof sub.text === 'string' ? sub.text : typeof sub.content === 'string' ? sub.content : ''
+          if (piece) chunks.push(piece)
+        }
+      }
+      if (chunks.length) return chunks.join('\n')
+    }
+  }
+  if (typeof obj.text === 'string' && obj.text) return obj.text
+  if (typeof obj.shortSummary === 'string' && obj.shortSummary) return obj.shortSummary
+  return decodeCompactionSummary(obj.encrypted_content)
+}
+
+export function isGeminiCompactModel(model) {
+  const trimmed = String(model || '').trim()
+  if (!trimmed) return false
+  const slashIdx = trimmed.lastIndexOf('/')
+  let bare = (slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : trimmed).toLowerCase()
+  if (bare.endsWith('[1m]')) bare = bare.slice(0, -4)
+  return (
+    bare.startsWith('gemini-') ||
+    bare.startsWith('ag-') ||
+    bare.startsWith('antigravity-') ||
+    bare === 'nano-banana-2' ||
+    bare.startsWith('nano-banana-')
+  )
+}
+
+export function hasCompactHeader(rawHeaders) {
+  if (!rawHeaders || typeof rawHeaders !== 'object') return false
+  const read = (name) => {
+    for (const [k, v] of Object.entries(rawHeaders)) {
+      if (String(k).toLowerCase() !== name) continue
+      const first = Array.isArray(v) ? v[0] : v
+      return typeof first === 'string' ? first.trim() : ''
+    }
+    return ''
+  }
+  const flag = (name) => {
+    const v = read(name).toLowerCase()
+    return v === '1' || v === 'true'
+  }
+  if (flag('x-craggemini-compact') || flag('x-claude-code-compaction')) return true
+  if (read('x-claude-code-request-class').toLowerCase() === 'compaction') return true
+  for (const name of ['x-stainless-helper', 'x-stainless-helper-method']) {
+    if (read(name).toLowerCase().includes('compaction')) return true
+  }
+  return false
+}
+
+function isSystemReminderText(raw) {
+  const trimmed = String(raw || '')
+    .trim()
+    .toLowerCase()
+  return trimmed.startsWith('<system-reminder>') && trimmed.endsWith('</system-reminder>')
+}
+
+function isCompactSystemText(raw) {
+  const IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude."
+  const SUMMARIZER = 'You are a helpful AI assistant tasked with summarizing conversations.'
+  let text = String(raw || '').trim()
+  if (text.startsWith('x-anthropic-billing-header:')) {
+    const idIdx = text.indexOf(IDENTITY)
+    const nlIdx = text.indexOf('\n')
+    text = idIdx >= 0 ? text.slice(idIdx + IDENTITY.length) : nlIdx >= 0 ? text.slice(nlIdx + 1) : text
+  }
+  text = text.trim()
+  const stripped = text.startsWith(IDENTITY) ? text.slice(IDENTITY.length).trim() : text
+  if (stripped === SUMMARIZER) return true
+  const lower = stripped.toLowerCase()
+  return (
+    lower.startsWith('you are performing a context checkpoint compaction') ||
+    lower.includes('create a handoff summary for another llm that will resume the task') ||
+    lower.includes('context summarization assistant') ||
+    (lower.includes('component that summarizes internal chat history') && lower.includes('<state_snapshot>'))
+  )
+}
+
+function hasCompactSystemInBody(body) {
+  const checkVal = (val) => {
+    if (typeof val === 'string') return isCompactSystemText(val)
+    if (Array.isArray(val)) {
+      return val.some(
+        (b) => isPlainObject(b) && (b.type === 'text' || b.type === 'input_text') && isCompactSystemText(b.text),
+      )
+    }
+    if (isPlainObject(val) && Array.isArray(val.parts)) {
+      return val.parts.some((p) => isPlainObject(p) && isCompactSystemText(p.text))
+    }
+    return false
+  }
+  if (
+    checkVal(body.system) ||
+    checkVal(body.systemInstruction) ||
+    checkVal(body.system_instruction) ||
+    checkVal(body.instructions)
+  ) {
+    return true
+  }
+  for (const key of ['messages', 'input']) {
+    const arr = body[key]
+    if (!Array.isArray(arr)) continue
+    for (const item of arr) {
+      if (!isPlainObject(item)) break
+      if (item.role === 'system' || item.role === 'developer') {
+        if (checkVal(item.content)) return true
+        continue
+      }
+      if (key === 'input' && (item.type === 'configuration_update' || item.type === 'additional_tools')) {
+        continue
+      }
+      break
+    }
+  }
+  return false
+}
+
+function matchesCompactUserPrompt(raw, hasCompactSys) {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed || isSystemReminderText(trimmed)) return false
+  const text = trimmed.replace(/\r\n/g, '\n')
+  if (text === OPENCODE_COMPACTION_NUDGE_TEXT) return true
+  const lower = text.toLowerCase()
+  if (
+    lower.startsWith('you are performing a context checkpoint compaction') ||
+    lower.startsWith('create a handoff summary for another llm that will resume the task') ||
+    lower.startsWith('summarize the conversation above to continue in a new context window') ||
+    (lower.includes('context checkpoint compaction') && lower.includes('handoff summary'))
+  ) {
+    return true
+  }
+  if (
+    (lower.includes('## goal') &&
+      lower.includes('## constraints & preferences') &&
+      lower.includes('## next steps') &&
+      lower.includes('## critical context')) ||
+    (hasCompactSys &&
+      lower.includes('<conversation>') &&
+      (lower.includes('summarize') || lower.includes('summary') || lower.includes('checkpoint')))
+  ) {
+    return true
+  }
+  if (
+    lower.startsWith('first, reason in your scratchpad. then, generate the <state_snapshot>') ||
+    (lower.includes('<state_snapshot>') && hasCompactSys)
+  ) {
+    return true
+  }
+  const isCcSummary = (s) =>
+    s.startsWith('Your task is to create a detailed summary of the conversation so far,') ||
+    s.startsWith('Your task is to create a detailed summary of the RECENT portion of the conversation —') ||
+    s.startsWith(
+      'Your task is to create a detailed summary of this conversation. This summary will be placed at the start of a continuing session;',
+    )
+  if (isCcSummary(text)) return hasCompactSys
+  const ccPrefix =
+    'CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n' +
+    '- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n' +
+    '- You already have all the context you need in the conversation above.\n' +
+    '- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n' +
+    '- Your entire response must be plain text: '
+  if (!text.startsWith(ccPrefix)) return false
+  const rest = text.slice(ccPrefix.length)
+  const sepIdx = rest.indexOf('.\n\n')
+  if (sepIdx < 0) return false
+  const fmt = rest.slice(0, sepIdx)
+  if (fmt !== 'an <analysis> block followed by a <summary> block' && fmt !== 'a <summary> block') return false
+  const tailMarker = '\n\nREMINDER: Do NOT call any tools. Respond with plain text only — '
+  const markerIdx = rest.lastIndexOf(tailMarker)
+  if (markerIdx < sepIdx + 3) return false
+  const ask = rest.slice(sepIdx + 3, markerIdx)
+  const trailer = rest.slice(markerIdx + tailMarker.length)
+  const expectedTrailer = `${fmt}. Tool calls will be rejected and you will fail the task.`
+  if (!trailer.startsWith(expectedTrailer)) return false
+  return isCcSummary(ask) || ask.includes('<summary>')
+}
+
+export function isCompactInboundBody(body) {
+  if (!isPlainObject(body)) return false
+  const hasCompactSys = hasCompactSystemInBody(body)
+  const contentMatches = (content) => {
+    if (typeof content === 'string') return matchesCompactUserPrompt(content, hasCompactSys)
+    if (!Array.isArray(content)) return false
+    return content.some(
+      (b) =>
+        isPlainObject(b) &&
+        (b.type === 'text' || b.type === 'input_text') &&
+        typeof b.text === 'string' &&
+        matchesCompactUserPrompt(b.text, hasCompactSys),
+    )
+  }
+  if (Array.isArray(body.messages)) {
+    for (let i = body.messages.length - 1; i >= 0; i -= 1) {
+      const m = body.messages[i]
+      if (!isPlainObject(m) || m.role === 'system' || m.role === 'developer') continue
+      return m.role === 'user' && contentMatches(m.content)
+    }
+    return false
+  }
+  if (Array.isArray(body.contents)) {
+    for (let i = body.contents.length - 1; i >= 0; i -= 1) {
+      const c = body.contents[i]
+      if (!isPlainObject(c) || c.role === 'system' || c.role === 'developer') continue
+      if (c.role != null && c.role !== 'user') return false
+      return (
+        Array.isArray(c.parts) &&
+        c.parts.some(
+          (p) =>
+            isPlainObject(p) &&
+            p.thought !== true &&
+            typeof p.text === 'string' &&
+            matchesCompactUserPrompt(p.text, hasCompactSys),
+        )
+      )
+    }
+    return false
+  }
+  if (typeof body.input === 'string') return matchesCompactUserPrompt(body.input, hasCompactSys)
+  if (Array.isArray(body.input)) {
+    for (let i = body.input.length - 1; i >= 0; i -= 1) {
+      const item = body.input[i]
+      if (!isPlainObject(item)) continue
+      if (
+        item.type === 'configuration_update' ||
+        item.type === 'additional_tools' ||
+        item.type === 'item_reference' ||
+        item.role === 'system' ||
+        item.role === 'developer'
+      ) {
+        continue
+      }
+      return item.role === 'user' && contentMatches(item.content)
+    }
+  }
+  return false
+}
+
+export function renderGeminiResponsesCompaction(collected = {}, { passthroughJson = null } = {}) {
+  if (isPlainObject(passthroughJson) && passthroughJson.object === 'response.compaction') {
+    return { ok: true, body: passthroughJson }
+  }
+  let text = typeof collected?.text === 'string' ? collected.text : ''
+  if (!text.trim() && isPlainObject(passthroughJson) && Array.isArray(passthroughJson.output)) {
+    const pieces = []
+    for (const item of passthroughJson.output) {
+      if (!isPlainObject(item) || item.type !== 'message' || !Array.isArray(item.content)) continue
+      for (const part of item.content) {
+        if (isPlainObject(part) && typeof part.text === 'string' && part.text) pieces.push(part.text)
+      }
+    }
+    text = pieces.join('')
+  }
+  const trimmed = text.trim()
+  if (!trimmed) {
+    return {
+      ok: false,
+      status: 502,
+      code: 'empty_upstream_stream',
+      message: 'upstream returned an empty compaction summary',
+    }
+  }
+  const rawId =
+    (typeof passthroughJson?.id === 'string' && passthroughJson.id.startsWith('resp_') && passthroughJson.id) ||
+    (typeof collected?.responseId === 'string' && collected.responseId.startsWith('resp_') && collected.responseId) ||
+    (typeof collected?.id === 'string' && collected.id.startsWith('resp_') && collected.id) ||
+    `resp_${randomHex(12)}`
+  const createdAt =
+    Number.isInteger(passthroughJson?.created_at) && passthroughJson.created_at > 0
+      ? passthroughJson.created_at
+      : Math.floor(Date.now() / 1000)
+  const usage = isPlainObject(passthroughJson?.usage)
+    ? passthroughJson.usage
+    : toOpenAIResponsesUsage(collected?.usage || {})
+  return {
+    ok: true,
+    body: {
+      id: rawId,
+      object: 'response.compaction',
+      created_at: createdAt,
+      output: [
+        {
+          id: `cmp_${randomHex(12)}`,
+          type: 'compaction',
+          encrypted_content: encodeCompactionSummary(trimmed),
+        },
+      ],
+      usage,
     },
   }
 }

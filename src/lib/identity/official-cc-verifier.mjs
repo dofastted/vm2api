@@ -288,12 +288,12 @@ function isNonZeroUuid(raw) {
 export const OFFICIAL_CC_CORE_TOOLS = Object.freeze(['Bash', 'Read', 'Edit'])
 
 /**
- * Check whether `tools` contains all 3 core Claude Code built-in tools (`Bash`, `Read`, `Edit`)
+ * Check whether `tools` contains all 3 core Claude Code built-in tools (`Bash` or `PowerShell`, `Read`, `Edit`)
  * with exact case-sensitive names and custom/empty tool type. Extra tools are allowed.
  */
 export function hasStandardOfficialCoreTools(tools) {
   if (!Array.isArray(tools) || tools.length < OFFICIAL_CC_CORE_TOOLS.length) return false
-  let hasBash = false
+  let hasShell = false
   let hasRead = false
   let hasEdit = false
   for (const tool of tools) {
@@ -301,10 +301,10 @@ export function hasStandardOfficialCoreTools(tools) {
     const toolType = typeof tool.type === 'string' ? tool.type.trim() : ''
     if (toolType && toolType !== 'custom') continue
     const rawName = String(tool.name ?? '').trim()
-    if (rawName === 'Bash') hasBash = true
+    if (rawName === 'Bash' || rawName === 'PowerShell') hasShell = true
     else if (rawName === 'Read') hasRead = true
     else if (rawName === 'Edit') hasEdit = true
-    if (hasBash && hasRead && hasEdit) return true
+    if (hasShell && hasRead && hasEdit) return true
   }
   return false
 }

@@ -641,6 +641,33 @@ export function createCragSubscription({
   let expiryProbe
   let lastExpiryProbe
   let lastForceStatusProbe = 0
+  let localRightsCache = null
+
+  function fileStatSig(file) {
+    try {
+      const st = fs.lstatSync(file, { bigint: true })
+      return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.mode}:${st.uid}`
+    } catch (err) {
+      return err?.code === 'ENOENT' ? 'ENOENT' : `ERR:${err?.code || 'unknown'}`
+    }
+  }
+
+  function localRightsSig() {
+    const files = [
+      publicDir,
+      privateDir,
+      hostFile,
+      `${hostFile}.legacy`,
+      uuidFile,
+      entitlementFile,
+      marker,
+      intentFile,
+      rosterIntentFile,
+      ...(machineIdFile ? [machineIdFile].flat() : [HOST_ID_MOUNT]),
+      path.join(projectRoot, 'deploy', 'payload.json'),
+    ]
+    return files.map(fileStatSig).join('|')
+  }
 
   function machineIdRaw(file, native) {
     let raw
@@ -1013,6 +1040,10 @@ export function createCragSubscription({
   }
 
   function readLocalRights() {
+    const sig = process.platform === 'linux' ? localRightsSig() : null
+    if (sig && localRightsCache && localRightsCache.sig === sig) {
+      return { ...localRightsCache.value }
+    }
     // One resolution yields all three: the identity is resolved here anyway, so
     // carrying the displayable form and its source along costs nothing.
     const { hostId, uuid, source } = deviceIdentity()
@@ -1023,7 +1054,14 @@ export function createCragSubscription({
       load(rosterIntentFile, 0o600, 1024) != null
     const claims = previous?.claims ?? null
     if (claims && (!safeTime(claims.expires_at) || !safeTime(claims.revision))) throw fail()
-    return { hostId, uuid, source, claims, pending, previous }
+    const value = { hostId, uuid, source, claims, pending, previous }
+    if (sig && previous && !pending && uuid) {
+      const afterSig = localRightsSig()
+      localRightsCache = afterSig === sig ? { sig, value } : null
+    } else {
+      localRightsCache = null
+    }
+    return { ...value }
   }
 
   function unchangedRights(before, after) {

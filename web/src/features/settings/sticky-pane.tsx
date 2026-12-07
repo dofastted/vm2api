@@ -160,7 +160,7 @@ export function StickyPane({
   return (
     <div className='space-y-4'>
       <div>
-        <h2 className='text-base font-semibold'>粘性</h2>
+        <h2 className='text-base font-semibold'>会话粘性与绑定策略</h2>
         <p className='mt-1 text-sm text-muted-foreground'>
           全局默认设备粘性（默认 7 天）与会话粘性（默认 24
           小时）参数；各分组池可在「
@@ -170,7 +170,7 @@ export function StickyPane({
           >
             分组池
           </Link>
-          」独立覆写双级 TTL 与单会话 FIFO 队列参数。
+          」独立覆盖双级 TTL 与单会话 FIFO 队列参数。
         </p>
       </div>
       <div className='grid grid-cols-1 gap-3 lg:grid-cols-3'>
@@ -179,7 +179,7 @@ export function StickyPane({
             icon={Link2}
             title='会话绑定'
             value={enabled ? '已启用' : '已停用'}
-            desc='同一会话在 TTL 内优先回到绑定 VM；单轮结束即归还并发池席位'
+            desc='同一会话在 TTL 内优先回到绑定实例；单轮结束即释放并发位'
             pending={pendingCards ? !!pendingCards.binding : pending}
             disabled={saving}
             buttonRef={(node) => {
@@ -207,7 +207,7 @@ export function StickyPane({
             icon={Clock3}
             title='默认会话粘性 TTL（session_id）'
             value={formatTtlLabel(sessionTtl)}
-            desc='默认 24 小时；仅记忆 session → VM 路由亲和，不占并发池席位；CLI 空闲进程回收见「协议 → 槽空闲超时」'
+            desc='默认 24 小时；仅记忆 session → 实例路由亲和，不占并发位；CLI 空闲进程回收见「协议 → 实例空闲超时」'
             pending={pendingCards ? !!pendingCards.ttl : pending}
             disabled={saving}
             buttonRef={(node) => {
@@ -245,12 +245,11 @@ export function StickyPane({
       <div className='rounded-lg border bg-muted/20 p-4 text-sm'>
         <h3 className='font-medium'>身份识别与双级粘性</h3>
         <p className='mt-2 leading-6 text-muted-foreground'>
-          网关严格沿用 Claude Code 官方纯标准 UUIDv4 session
-          契约（零附加响应头），并由 Rust 调度中心对同一会话强制 FIFO
-          串行（单机占满默认「满了就换」立即切次优节点）。 设备粘性（默认 7
-          天）与会话粘性（默认 24 小时）均按分组池与模型家族严格隔离；
-          单轮请求结束即立即归还并发池席位，原生 CLI 空闲进程回收见「设置 → 协议
-          → 槽空闲超时」。
+          网关严格遵循 Claude Code 官方纯标准 UUIDv4
+          会话格式（不额外注入非标响应头），由调度器对同一会话保持顺序执行；若主节点占满则按“满了就换”策略立即溢出至其他高权重可用节点。设备粘性（默认
+          7 天）与会话粘性（默认 24
+          小时）均按分组池与模型家族严格隔离，请求结束后立即释放并发位；CLI
+          空闲进程回收可在「设置 → 协议 → 实例空闲超时」调整。
         </p>
       </div>
       <Dialog
@@ -287,7 +286,7 @@ export function StickyPane({
                   <Label htmlFor='sticky-dialog-enabled'>启用绑定</Label>
                   <p className='mt-1 text-xs text-muted-foreground'>
                     同一会话在 TTL 内优先回到绑定
-                    VM；单轮请求结束后立即归还并发池席位，不占用席位。
+                    实例；单轮请求结束后立即释放并发位，不长期占用。
                   </p>
                 </div>
                 <Switch
@@ -350,8 +349,8 @@ export function StickyPane({
                 />
                 <p className='text-xs leading-5 text-muted-foreground'>
                   仅记忆 session → VM
-                  路由亲和，单轮请求结束即立即归还并发池席位，不占用席位。原生
-                  Claude CLI 空闲进程回收由「设置 → 协议 → 槽空闲超时」控制。
+                  路由亲和，单轮请求结束即立即释放并发位，不长期占用。原生
+                  Claude CLI 空闲进程回收由「设置 → 协议 → 实例空闲超时」控制。
                 </p>
               </div>
             ) : null}
