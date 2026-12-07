@@ -36,6 +36,8 @@ import { canRevealClusterNodes, annotatePublicLocalProxy } from './local-proxy-n
 export const MAX_VMS_PER_PROXY = 5
 export const BIND_LIMIT_MIN = 1
 export const BIND_LIMIT_MAX = 32
+/** Gemini environments per proxy row (`config.bind_limit_gemini`); same range as `bind_limit`. */
+export const GEMINI_BIND_LIMIT_DEFAULT = 1
 export const PROXY_LABEL_MAX = 64
 // Local forwarder rows (127.0.0.1 -> sing-box) are probed one at a time: in parallel, the other probes' SOCKS/TLS
 // handshakes ran on the same event loop while one proxy's round trip was being timed, and that wait was counted as
@@ -66,6 +68,9 @@ const DEFAULT_CONFIG = {
   // operator pinned one by hand (vm.timezone_source === 'manual').
   follow_proxy_timezone: true,
   bind_limit: MAX_VMS_PER_PROXY,
+  // Gemini environments per row. Their use is counted from the Gemini host's own environment
+  // list and never stored on the row, so `bind_limit` and `bound_vm_ids` stay Claude-only.
+  bind_limit_gemini: GEMINI_BIND_LIMIT_DEFAULT,
   // Transparent-egress DNS tried first; the other built-ins remain as fallback.
   dns_primary: DNS_PRIMARY_AUTO,
   dns_disable_svcb_https: false,
@@ -586,6 +591,12 @@ export class ProxyPool extends EventEmitter {
     return clampBindLimit(this.state.config?.bind_limit, MAX_VMS_PER_PROXY)
   }
 
+  /** Per-row cap for one kind of user: `gemini` reads `bind_limit_gemini`, anything else `bind_limit`. */
+  bindLimitFor(kind) {
+    if (kind === 'gemini') return clampBindLimit(this.state.config?.bind_limit_gemini, GEMINI_BIND_LIMIT_DEFAULT)
+    return this.bindLimit()
+  }
+
   snapshot({ ownerUserId = undefined } = {}) {
     const limit = this.bindLimit()
     const owner = ownerUserId === undefined ? undefined : normalizeOwnerId(ownerUserId)
@@ -599,7 +610,7 @@ export class ProxyPool extends EventEmitter {
     const ok = available.filter((p) => p.enabled && p.status === 'ok').length
     const slotsUsed = proxies.reduce((n, p) => n + boundVmIdsOf(p).length, 0)
     return {
-      config: { ...this.state.config, bind_limit: limit },
+      config: { ...this.state.config, bind_limit: limit, bind_limit_gemini: this.bindLimitFor('gemini') },
       totals: {
         total: proxies.length,
         free: unused,
@@ -1213,6 +1224,12 @@ export class ProxyPool extends EventEmitter {
     if (patch.ipv6_enabled != null && typeof patch.ipv6_enabled !== 'boolean') {
       return { ok: false, error: 'invalid_ipv6_enabled' }
     }
+    if (patch.bind_limit_gemini != null) {
+      const n = Number(patch.bind_limit_gemini)
+      if (!Number.isInteger(n) || n < BIND_LIMIT_MIN || n > BIND_LIMIT_MAX) {
+        return { ok: false, error: 'invalid_bind_limit_gemini', min: BIND_LIMIT_MIN, max: BIND_LIMIT_MAX }
+      }
+    }
     if (patch.dns_primary != null && !validDnsPrimary(patch.dns_primary)) {
       return {
         ok: false,
@@ -1266,6 +1283,7 @@ export class ProxyPool extends EventEmitter {
       }
       this.state.config.bind_limit = n
     }
+    if (patch.bind_limit_gemini != null) this.state.config.bind_limit_gemini = Number(patch.bind_limit_gemini)
     if (patch.ipv6_enabled != null) this.state.config.ipv6_enabled = patch.ipv6_enabled
     this.save()
     if (patch.ipv6_enabled === false) {

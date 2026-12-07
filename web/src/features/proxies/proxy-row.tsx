@@ -751,7 +751,7 @@ function DetailField({
 }
 
 /** 地区：国家代码 · 城市，一行。时区、ISP 在悬停提示和展开详情里。 */
-function GeoText({
+export function GeoText({
   proxy,
   local = false,
 }: {
@@ -861,7 +861,13 @@ export function AnthropicHeader({ label }: { label: string }) {
 
 const BAR_H = [5, 8, 11]
 
-function Latency({ proxy, local }: { proxy: VmProxySnap; local: boolean }) {
+export function Latency({
+  proxy,
+  local,
+}: {
+  proxy: VmProxySnap
+  local: boolean
+}) {
   const tone = proxyLatencyTone(proxy)
   const bars = proxySignalBars(proxy)
   const color =

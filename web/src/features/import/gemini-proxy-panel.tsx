@@ -17,9 +17,12 @@ import {
   GEMINI_INVENTORY_KEY,
   geminiError,
   geminiProxyAddress,
+  geminiProxyHasSeat,
   geminiProxyOptionLabel,
   geminiProxyOptions,
   geminiResource,
+  type GeminiSeats,
+  geminiSeatsFullText,
   isGeminiProxy,
   syncGeminiEnvironment,
   useGeminiBusy,
@@ -31,9 +34,12 @@ type Probe = { ok: boolean; latency_ms: number | null; code?: string }
 export function GeminiProxyPanel({
   environment,
   active,
+  seats,
 }: {
   environment: GeminiEnvironment
   active: boolean
+  /** Gemini seats per row; a row whose seats other environments fill is not offered. */
+  seats?: GeminiSeats | null
 }) {
   const client = useQueryClient()
   const busy = useGeminiBusy()
@@ -45,9 +51,12 @@ export function GeminiProxyPanel({
   const boundId = environment.proxy_id
   const envOwnerId = environment.owner_user_id ?? null
   const bound = pool.find((proxy) => proxy.id === boundId)
-  const candidates = pool.filter(
+  const eligible = pool.filter(
     (proxy) =>
       proxy.id !== boundId && isGeminiProxy(proxy, { ownerUserId: envOwnerId })
+  )
+  const candidates = eligible.filter((proxy) =>
+    geminiProxyHasSeat(proxy.id, seats, environment.id)
   )
   const selected = candidates.find((proxy) => proxy.id === selection)
   const probe = useGeminiMutation({
@@ -188,8 +197,9 @@ export function GeminiProxyPanel({
             </p>
           ) : !candidates.length ? (
             <p className='text-sm text-muted-foreground'>
-              没有其他符合条件的 SOCKS5 / HTTP 代理（支持 IPv4 或域名，不支持
-              IPv6 / HTTPS）。
+              {seats && eligible.length
+                ? geminiSeatsFullText(seats.limit)
+                : '没有其他符合条件的 SOCKS5 / HTTP 代理（支持 IPv4 或域名，不支持 IPv6 / HTTPS）。'}
             </p>
           ) : null}
           <Button
