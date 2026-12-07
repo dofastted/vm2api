@@ -21,6 +21,7 @@
 //!    -> `ClientStreamEncoder` (SSE / JSON Array / WS bare JSON, never fabricating terminal frames
 //!    on truncated streams) or `FlatResultCollector` + `ClientResponseRenderer` + `write_error_as`.
 
+use crate::api_direct::{SelectedSubKey, is_api_content_policy_error_text};
 use crate::codex_uds::CodexBodyStream;
 use crate::crag_uds::{
     CragDispatchRequest, CragPromptSpec, DEFAULT_CRAG_COUNT_TOKENS_PATH, DEFAULT_CRAG_MESSAGES_PATH,
@@ -112,7 +113,7 @@ use http::{HeaderMap, StatusCode};
 use scheduler_proto::{
     AcquireRequest, ApiKeyScope, ClientSystemPolicy, ErrorClass, FailureReport, ModelFamily,
     NodeKey, NodeType, PoolBindingMode, PoolId, PromptPolicySource, ReleaseOutcome,
-    ResolvedPromptPolicy, SystemPromptMode,
+    ResolvedPromptPolicy, SystemPromptMode, TelemetryBatchRequest, TelemetrySource,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -1117,6 +1118,311 @@ pub(crate) fn resolve_legacy_allowed_node_keys(
         keys.push(CompactString::const_new(NO_ELIGIBLE_NODE_SENTINEL));
     }
     keys
+}
+
+#[inline]
+fn is_fable_51_model_id(s: &str) -> bool {
+    s.starts_with("claude-fable-5-1") || s.starts_with("claude-fable-5.1")
+}
+
+#[inline]
+fn is_opus_55_model_id(s: &str) -> bool {
+    s.starts_with("claude-opus-5-5") || s.starts_with("claude-opus-5.5")
+}
+
+/// Match `model` against a slot's `allowed_models` allowlist
+/// (parity with `src/lib/pool/slot-model-gate.mjs:modelMatchesAllowlist`).
+pub(crate) fn model_matches_allowlist_entry(model: &str, allowed: &[CompactString]) -> bool {
+    if allowed.is_empty() {
+        return true;
+    }
+    let a = model.trim().to_ascii_lowercase();
+    if a.is_empty() {
+        return false;
+    }
+    for entry in allowed {
+        let b = entry.trim().to_ascii_lowercase();
+        if b.is_empty() {
+            continue;
+        }
+        if a == b {
+            return true;
+        }
+        if is_fable_51_model_id(&a) != is_fable_51_model_id(&b) {
+            continue;
+        }
+        if is_opus_55_model_id(&a) != is_opus_55_model_id(&b) {
+            continue;
+        }
+        if a.strip_prefix(b.as_str())
+            .is_some_and(|rest| rest.starts_with('-'))
+            || b.strip_prefix(a.as_str())
+                .is_some_and(|rest| rest.starts_with('-'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Collect `NodeKey`s currently denied/cooled for `model` on `VmRuntimeRecord`
+/// (`model_denied_until`, `model_states`, `allowed_models`) so `keep_pin_on_model_gate`
+/// borrows cleanly without breaking session sticky affinity.
+pub(crate) fn collect_model_gated_nodes_for_request(
+    fleet: &dyn FleetSnapshotStore,
+    model: &str,
+    explicit_pin_node_key: Option<&NodeKey>,
+    model_family: ModelFamily,
+    now_ms: u64,
+) -> Vec<NodeKey> {
+    let mut out = Vec::new();
+    for vm in fleet.list_vms() {
+        if explicit_pin_node_key == Some(&vm.node_key) {
+            continue;
+        }
+        let matches_family = match model_family {
+            ModelFamily::Claude => {
+                !vm.node_key.starts_with("codex_vm:") && !vm.node_key.starts_with("gemini_env:")
+            }
+            ModelFamily::Openai => vm.node_key.starts_with("codex_vm:"),
+            ModelFamily::Gemini => vm.node_key.starts_with("gemini_env:"),
+            ModelFamily::Other => true,
+        };
+        if !matches_family {
+            continue;
+        }
+        let gated = vm.is_model_denied_or_cooling(model, now_ms)
+            || (!vm.allowed_models.is_empty()
+                && !model_matches_allowlist_entry(model, &vm.allowed_models));
+        if gated && !out.contains(&vm.node_key) {
+            out.push(vm.node_key.clone());
+        }
+    }
+    out
+}
+
+pub(crate) fn keep_pin_on_model_gate_enabled(routing_raw: &Value) -> bool {
+    routing_raw
+        .get("pool")
+        .and_then(|p| p.get("keep_pin_on_model_gate"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+pub(crate) fn is_upstream_model_gate_error(status: u16, reason: &str, err_text: &str) -> bool {
+    let r = reason.to_ascii_lowercase();
+    if matches!(
+        r.as_str(),
+        "model_not_found"
+            | "model_not_allowed"
+            | "model_cooldown"
+            | "model_denied"
+            | "fable_requires_max"
+            | "unsupported_model"
+    ) {
+        return true;
+    }
+    if matches!(status, 400 | 403 | 404) {
+        let lower = err_text.to_ascii_lowercase();
+        return lower.contains("model")
+            && (lower.contains("not_found")
+                || lower.contains("not found")
+                || lower.contains("unsupported")
+                || lower.contains("not allowed")
+                || lower.contains("does not exist")
+                || lower.contains("denied"));
+    }
+    false
+}
+
+/// Resolve Gemini quota bucket (`"3p"`, `"gemini-argon-wtu"`, or `"gemini"`)
+/// matching `src/lib/gemini/model-catalog.mjs:quotaGroupForModel`.
+pub(crate) fn quota_group_for_model(model: &str) -> Option<CompactString> {
+    let mut s = model.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("models/") {
+        s = &s[7..];
+    }
+    if s.len() >= 3 && s[..3].eq_ignore_ascii_case("ag-") {
+        s = &s[3..];
+    }
+    let lower = s.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.starts_with("claude-")
+        || lower.starts_with("gpt-")
+        || lower.starts_with("chatgpt-")
+        || lower.starts_with("codex")
+        || matches!(lower.as_str(), "o1" | "o3" | "o4")
+        || lower.starts_with("o1-")
+        || lower.starts_with("o3-")
+        || lower.starts_with("o4-")
+    {
+        Some(CompactString::const_new("3p"))
+    } else if lower.contains("argon") {
+        Some(CompactString::const_new("gemini-argon-wtu"))
+    } else {
+        Some(CompactString::const_new("gemini"))
+    }
+}
+
+/// Resolve Gemini per-model / effort `model_group` key with `quotaGroupForModel` fallback.
+pub(crate) fn resolve_gemini_model_group(
+    fleet: &dyn FleetSnapshotStore,
+    model: &str,
+    requested_effort: Option<&str>,
+) -> Option<CompactString> {
+    let mut s = model.trim();
+    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("models/") {
+        s = &s[7..];
+    }
+    if s.len() >= 3 && s[..3].eq_ignore_ascii_case("ag-") {
+        s = &s[3..];
+    }
+    let cleaned = s.trim().to_ascii_lowercase();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let effort_key = requested_effort
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(|e| {
+            let e_lower = e.to_ascii_lowercase();
+            if cleaned.ends_with(&format!("-{e_lower}")) {
+                cleaned.clone()
+            } else {
+                format!("{cleaned}-{e_lower}")
+            }
+        });
+
+    for env in fleet.list_gemini_envs() {
+        if let Some(mg) = env
+            .model_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+        {
+            let mg_lower = mg.to_ascii_lowercase();
+            if mg_lower == cleaned || effort_key.as_deref() == Some(mg_lower.as_str()) {
+                return Some(CompactString::from(mg_lower));
+            }
+        }
+    }
+    if let Some(ek) = effort_key {
+        return Some(CompactString::from(ek));
+    }
+    quota_group_for_model(model)
+}
+
+fn estimate_str_tokens_cjk_aware(s: &str) -> u64 {
+    let mut cjk = 0u64;
+    let mut non_cjk_bytes = 0u64;
+    for ch in s.chars() {
+        let cp = ch as u32;
+        if (0x4E00..=0x9FFF).contains(&cp)
+            || (0x3400..=0x4DBF).contains(&cp)
+            || (0x3040..=0x30FF).contains(&cp)
+            || (0xAC00..=0xD7AF).contains(&cp)
+        {
+            cjk += 1;
+        } else {
+            non_cjk_bytes += ch.len_utf8() as u64;
+        }
+    }
+    cjk + non_cjk_bytes.div_ceil(3)
+}
+
+fn value_has_cache_control(v: &Value) -> bool {
+    match v {
+        Value::Object(map) => {
+            if map.get("cache_control").is_some_and(|cc| !cc.is_null()) {
+                return true;
+            }
+            map.values().any(value_has_cache_control)
+        }
+        Value::Array(arr) => arr.iter().any(value_has_cache_control),
+        _ => false,
+    }
+}
+
+fn estimate_value_tokens(v: &Value) -> u64 {
+    match v {
+        Value::String(s) => estimate_str_tokens_cjk_aware(s),
+        Value::Array(arr) => arr.iter().map(estimate_value_tokens).sum(),
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some("image") {
+                return 1_600;
+            }
+            map.values().map(estimate_value_tokens).sum()
+        }
+        _ => 0,
+    }
+}
+
+/// Estimate `(is_large_cold, estimated_uncached_tokens)` for Anthropic requests
+/// (parity with `src/lib/pool/quota-request-risk.mjs`).
+pub(crate) fn estimate_anthropic_large_cold(
+    raw_body: &[u8],
+    routing_raw: &Value,
+) -> (bool, Option<u64>) {
+    let threshold = routing_raw
+        .get("quota")
+        .and_then(|q| q.get("large_cold_uncached_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(100_000);
+    if raw_body.len() < 32_000 {
+        return (false, Some((raw_body.len() as u64) / 4));
+    }
+    let Ok(val) = serde_json::from_slice::<Value>(raw_body) else {
+        let est = (raw_body.len() as u64) / 4;
+        return (threshold > 0 && est >= threshold, Some(est));
+    };
+    let has_cc = value_has_cache_control(&val);
+    let mut segments: Vec<(bool, u64)> = Vec::new();
+    let mut push_segment = |item: &Value| {
+        segments.push((value_has_cache_control(item), estimate_value_tokens(item)));
+    };
+    if let Some(sys) = val.get("system") {
+        if let Some(arr) = sys.as_array() {
+            for item in arr {
+                push_segment(item);
+            }
+        } else {
+            push_segment(sys);
+        }
+    }
+    if let Some(tools) = val.get("tools").and_then(Value::as_array) {
+        for tool in tools {
+            push_segment(tool);
+        }
+    }
+    if let Some(msgs) = val.get("messages").and_then(Value::as_array) {
+        for msg in msgs {
+            if let Some(arr) = msg.get("content").and_then(Value::as_array) {
+                for block in arr {
+                    push_segment(block);
+                }
+            } else {
+                push_segment(msg);
+            }
+        }
+    }
+    let uncached = if has_cc {
+        if let Some(last_cc_idx) = segments.iter().rposition(|(cc, _)| *cc) {
+            segments[last_cc_idx + 1..].iter().map(|(_, t)| *t).sum()
+        } else {
+            0
+        }
+    } else if segments.is_empty() {
+        (raw_body.len() as u64) / 4
+    } else {
+        segments.iter().map(|(_, t)| *t).sum()
+    };
+    let is_large_cold = !has_cc && threshold > 0 && uncached >= threshold;
+    (is_large_cold, Some(uncached))
 }
 
 /// Request-scoped model family classifier (#70 B2 fix):
@@ -2867,8 +3173,33 @@ impl FailoverRunner {
         } else {
             None
         };
+        let keep_pin_on_model_gate = keep_pin_on_model_gate_enabled(&routing_snap.raw);
+        let (anthropic_is_large_cold, anthropic_uncached_tokens) =
+            if model_family == ModelFamily::Claude && !is_anthropic_count_tokens {
+                estimate_anthropic_large_cold(ctx.raw_body.as_ref(), &routing_snap.raw)
+            } else {
+                (false, None)
+            };
+        let gemini_quota_group = if model_family == ModelFamily::Gemini {
+            quota_group_for_model(facts.requested_model.as_str())
+        } else {
+            None
+        };
+        let gemini_model_group = if model_family == ModelFamily::Gemini {
+            resolve_gemini_model_group(
+                self.fleet_store().as_ref(),
+                facts.requested_model.as_str(),
+                None,
+            )
+        } else {
+            None
+        };
+        let mut attempt_model_gated_nodes: Vec<NodeKey> = Vec::new();
 
-        let build_acq_req = |attempt_no: u32, excluded: Vec<NodeKey>| -> AcquireRequest {
+        let build_acq_req = |attempt_no: u32,
+                             mut excluded: Vec<NodeKey>,
+                             runtime_model_gated: &[NodeKey]|
+         -> AcquireRequest {
             let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
                 ctx.api_key.resolve_scheduler_pool_scope(&origin_pool_id);
             let allowed_node_keys: Vec<NodeKey> = if panel_diagnostics
@@ -2890,6 +3221,37 @@ impl FailoverRunner {
                 .api_key
                 .effective_scheduler_allowed_models(&facts.requested_model);
             let lower_model = facts.requested_model.to_ascii_lowercase();
+            let now_ms = self.engine().now_ms();
+            let mut model_gated_node_keys = collect_model_gated_nodes_for_request(
+                self.fleet_store().as_ref(),
+                facts.requested_model.as_str(),
+                pinned_node_key.as_ref(),
+                model_family,
+                now_ms,
+            );
+            for nk in runtime_model_gated {
+                if !model_gated_node_keys.contains(nk) {
+                    model_gated_node_keys.push(nk.clone());
+                }
+            }
+            for nk in &model_gated_node_keys {
+                if pinned_node_key.as_ref() != Some(nk) && !excluded.contains(nk) {
+                    excluded.push(nk.clone());
+                }
+            }
+            let skip_session_gate = is_anthropic_count_tokens
+                || panel_diagnostics
+                || facts.session_key.is_none()
+                || codex_skip_session_gate;
+            let continuing_node_keys = if !skip_session_gate
+                && model_family == ModelFamily::Claude
+                && !session_id.is_empty()
+            {
+                self.engine()
+                    .continuing_node_keys_for_session(session_id.as_str(), Some("anthropic"))
+            } else {
+                Vec::new()
+            };
             AcquireRequest {
                 request_id: ctx.request_id.clone(),
                 attempt_no,
@@ -2928,22 +3290,19 @@ impl FailoverRunner {
                 is_admin_diagnostic: panel_diagnostics,
                 pin_node_key: pinned_node_key.clone(),
                 exclude_nodes: excluded,
-                keep_pin_on_model_gate: false,
-                model_gated_node_keys: Vec::new(),
-                skip_session_gate: is_anthropic_count_tokens
-                    || panel_diagnostics
-                    || facts.session_key.is_none()
-                    || codex_skip_session_gate,
+                keep_pin_on_model_gate,
+                model_gated_node_keys,
+                skip_session_gate,
                 session_affinity_first: true,
-                continuing_node_keys: Vec::new(),
-                quota_group: None,
-                is_large_cold: false,
-                estimated_uncached_tokens: None,
+                continuing_node_keys,
+                quota_group: gemini_quota_group.clone(),
+                is_large_cold: anthropic_is_large_cold,
+                estimated_uncached_tokens: anthropic_uncached_tokens,
                 // Matches `isFableModel` in `src/lib/pool/upstream-error-policy.mjs:208` (`cc_native.rs:939`):
                 // never misclassify `claude-opus-*` as Max-only Fable!
                 is_fable_model: lower_model.contains("fable") || lower_model.contains("mythos"),
-                model_group: None,
-                bypass_model_group_quota: false,
+                model_group: gemini_model_group.as_ref().map(|s| s.to_string()),
+                bypass_model_group_quota: panel_diagnostics && pinned_node_key.is_some(),
             }
         };
 
@@ -2977,7 +3336,11 @@ impl FailoverRunner {
                     },
                     exit_id: self.resolve_exit_id(&prev_acq.selected_node),
                 };
-                let next_acq = build_acq_req(attempt_idx as u32, exclude_nodes.clone());
+                let next_acq = build_acq_req(
+                    attempt_idx as u32,
+                    exclude_nodes.clone(),
+                    &attempt_model_gated_nodes,
+                );
                 match prev_guard.switch_to(fail_report, next_acq).await {
                     Ok((next, next_guard)) => {
                         active_lease = Some((next_guard, next.clone()));
@@ -3003,7 +3366,7 @@ impl FailoverRunner {
                     }
                 }
             } else {
-                let acq_req = build_acq_req(1, exclude_nodes.clone());
+                let acq_req = build_acq_req(1, exclude_nodes.clone(), &attempt_model_gated_nodes);
                 match self.engine().acquire(acq_req).await {
                     Ok(acq) => {
                         let guard = LeaseGuard::with_node(
@@ -3115,6 +3478,16 @@ impl FailoverRunner {
                 );
 
             let virtual_cwd = vm_rec.as_ref().and_then(|v| v.virtual_cwd.clone());
+            let api_model_override = if matches!(target_channel, TargetChannel::ApiDirect(_)) {
+                ep_rec.as_ref().map(|ep| {
+                    CompactString::from(
+                        self.api_direct_client()
+                            .select_upstream_model(ep, facts.requested_model.as_str()),
+                    )
+                })
+            } else {
+                None
+            };
             let mut slot_ctx = SlotContext {
                 channel: target_channel,
                 slot_id: node.node_id.clone(),
@@ -3134,7 +3507,7 @@ impl FailoverRunner {
                     .and_then(|v| v.fingerprint_machine_id.clone()),
                 virtual_cwd,
                 persona_preset: resolved_persona_preset,
-                model_override: None,
+                model_override: api_model_override.map(|s| s.to_string()),
             };
 
             // Step 2: Parse & normalize once into `Arc<NormalizedFlatRequest>` (+ C4 async image materialization).
@@ -3168,12 +3541,42 @@ impl FailoverRunner {
             let shared_flat = Arc::clone(shared_flat_opt.as_ref().unwrap());
 
             // Inner same-slot loop supporting Codex `Unsatisfiable schema` -> `strict: false`
-            // self-heal AND Anthropic Sticky Rejected Betas 400 strip-and-retry!
+            // self-heal, Anthropic Sticky Rejected Betas 400 strip-and-retry, AND intra-endpoint
+            // `ApiEndpoint` multi-subkey rotation on retryable errors!
             let mut codex_schema_retried = false;
             let mut beta_strip_retries = 0u8;
+            let mut excluded_sub_keys: HashSet<String> = HashSet::new();
+            let max_sub_key_retries = ep_rec
+                .as_ref()
+                .map_or(0, |ep| ep.api_key_entries.len().min(8));
+            let mut sub_key_retries = 0usize;
             loop {
                 slot_ctx.sticky_rejected_betas =
                     self.sticky_rejected_betas_for(account_id.as_str());
+                let chosen_sub_key = if matches!(target_channel, TargetChannel::ApiDirect(_)) {
+                    if let Some(ref ep) = ep_rec {
+                        let picked = self.api_direct_client().select_sub_key(
+                            ep,
+                            &excluded_sub_keys,
+                            self.engine().now_ms(),
+                        );
+                        if picked.is_none() {
+                            last_canonical_err = Some(CanonicalStreamError {
+                                code: CompactString::const_new("api_endpoint_no_ready_sub_keys"),
+                                message: format!("api endpoint '{}' has no ready sub-keys", ep.id),
+                                status: 503,
+                                retryable: true,
+                                is_context_length_exceeded: false,
+                            });
+                            break;
+                        }
+                        picked
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
 
                 // Step 3: Fresh Copy-on-Write `AttemptDraft` + Pool Prompt Policy +
                 // `#3106` `SanitizerPrefixCache` + Platform Pre-Sanitizer + Fail-Closed Redactor.
@@ -3311,12 +3714,13 @@ impl FailoverRunner {
 
                 // Step 4: Strongly-typed PlatformBuilder::fill & Upstream Dispatch.
                 let dispatched = self
-                    .dispatch_built_attempt(
+                    .dispatch_built_attempt_with_sub_key(
                         &ctx,
                         &draft,
                         &slot_ctx,
                         vm_rec.as_deref(),
                         ep_rec.as_deref(),
+                        chosen_sub_key.as_ref(),
                         &eff_cfg,
                         &routing_snap.raw,
                     )
@@ -3368,6 +3772,24 @@ impl FailoverRunner {
                             )));
                         }
                         Err(e) => {
+                            if matches!(target_channel, TargetChannel::ApiDirect(_)) {
+                                if let (Some(ep), Some(kid)) = (
+                                    ep_rec.as_ref(),
+                                    chosen_sub_key.as_ref().and_then(|k| k.key_id.as_ref()),
+                                ) {
+                                    excluded_sub_keys.insert(kid.clone());
+                                    if sub_key_retries < max_sub_key_retries
+                                        && self.api_direct_client().has_ready_sub_key(
+                                            ep,
+                                            &excluded_sub_keys,
+                                            self.engine().now_ms(),
+                                        )
+                                    {
+                                        sub_key_retries += 1;
+                                        continue;
+                                    }
+                                }
+                            }
                             last_canonical_err = Some(CanonicalStreamError {
                                 code: CompactString::const_new("upstream_transport_error"),
                                 message: e.to_string(),
@@ -3530,8 +3952,64 @@ impl FailoverRunner {
                         ));
                     }
                     let is_ctx_overflow = is_context_length_exceeded_message(&err_text);
+                    let sub_key_retryable = !is_ctx_overflow
+                        && (class.retryable
+                            || up_status == StatusCode::UNAUTHORIZED
+                            || (up_status == StatusCode::FORBIDDEN
+                                && !is_api_content_policy_error_text(&err_text)));
+                    if matches!(target_channel, TargetChannel::ApiDirect(_)) {
+                        if let Some(ref ep) = ep_rec {
+                            let now_ms = self.engine().now_ms();
+                            let cooled_until = self
+                                .api_direct_client()
+                                .mark_sub_key_cooldown(
+                                    ep,
+                                    chosen_sub_key.as_ref().and_then(|k| k.key_id.as_deref()),
+                                    up_status,
+                                    class.retry_after_sec,
+                                    Some(&err_text),
+                                    now_ms,
+                                )
+                                .await;
+                            if cooled_until.is_some()
+                                && !self.api_direct_client().has_ready_sub_key(
+                                    ep,
+                                    &HashSet::new(),
+                                    now_ms,
+                                )
+                            {
+                                let upd = self
+                                    .api_direct_client()
+                                    .build_endpoint_telemetry_update(ep, now_ms);
+                                let _ = self.engine().update_telemetry_from(
+                                    TelemetrySource::DataPlane,
+                                    TelemetryBatchRequest {
+                                        source: TelemetrySource::DataPlane,
+                                        nodes: vec![upd],
+                                    },
+                                );
+                            }
+                            if sub_key_retryable {
+                                if let Some(kid) =
+                                    chosen_sub_key.as_ref().and_then(|k| k.key_id.as_ref())
+                                {
+                                    excluded_sub_keys.insert(kid.clone());
+                                    if sub_key_retries < max_sub_key_retries
+                                        && self.api_direct_client().has_ready_sub_key(
+                                            ep,
+                                            &excluded_sub_keys,
+                                            now_ms,
+                                        )
+                                    {
+                                        sub_key_retries += 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let canonical = CanonicalStreamError {
-                        code: class.reason,
+                        code: class.reason.clone(),
                         message: extract_readable_upstream_error(&err_text, up_status),
                         status: up_status.as_u16(),
                         retryable: class.retryable && !is_ctx_overflow,
@@ -3569,6 +4047,14 @@ impl FailoverRunner {
                     }
 
                     if canonical.retryable && can_switch_next(distinct_nodes.len()) {
+                        if is_upstream_model_gate_error(
+                            up_status.as_u16(),
+                            class.reason.as_str(),
+                            &err_text,
+                        ) && !attempt_model_gated_nodes.contains(&node.node_key)
+                        {
+                            attempt_model_gated_nodes.push(node.node_key.clone());
+                        }
                         last_canonical_err = Some(canonical);
                         break;
                     }
@@ -4823,7 +5309,7 @@ impl FailoverRunner {
         )))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     async fn dispatch_built_attempt(
         &self,
         ctx: &UnifiedRequestContext,
@@ -4831,6 +5317,82 @@ impl FailoverRunner {
         slot_ctx: &SlotContext,
         vm_rec: Option<&gateway_store::VmRuntimeRecord>,
         ep_rec: Option<&ApiEndpointRecord>,
+        eff_cfg: &FailoverConfig,
+        routing_raw: &Value,
+    ) -> Result<
+        (
+            StatusCode,
+            HeaderMap,
+            UnifiedRawStream,
+            AnyUpstreamDecoder,
+            String,
+        ),
+        GatewayError,
+    > {
+        self.dispatch_built_attempt_with_sub_key(
+            ctx,
+            draft,
+            slot_ctx,
+            vm_rec,
+            ep_rec,
+            None,
+            eff_cfg,
+            routing_raw,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_api_direct_http(
+        &self,
+        ep: &ApiEndpointRecord,
+        endpoint_path: &str,
+        upstream_model: String,
+        body_bytes: Bytes,
+        headers: HeaderMap,
+        fb_timeout: Duration,
+        idle_timeout: Duration,
+        selected_sub_key: Option<&SelectedSubKey>,
+    ) -> Result<crate::api_direct::ApiDirectResponse, crate::error::UpstreamStreamError> {
+        if let Some(sub_key) = selected_sub_key {
+            self.api_direct_client()
+                .dispatch_typed_http_with_selected_key(
+                    ep,
+                    endpoint_path,
+                    upstream_model,
+                    body_bytes,
+                    headers,
+                    self.config().tls_mode,
+                    fb_timeout,
+                    idle_timeout,
+                    sub_key,
+                )
+                .await
+        } else {
+            self.api_direct_client()
+                .dispatch_typed_http(
+                    ep,
+                    endpoint_path,
+                    upstream_model,
+                    body_bytes,
+                    headers,
+                    self.config().tls_mode,
+                    fb_timeout,
+                    idle_timeout,
+                )
+                .await
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_built_attempt_with_sub_key(
+        &self,
+        ctx: &UnifiedRequestContext,
+        draft: &AttemptDraft,
+        slot_ctx: &SlotContext,
+        vm_rec: Option<&gateway_store::VmRuntimeRecord>,
+        ep_rec: Option<&ApiEndpointRecord>,
+        selected_sub_key: Option<&SelectedSubKey>,
         eff_cfg: &FailoverConfig,
         routing_raw: &Value,
     ) -> Result<
@@ -4912,6 +5474,7 @@ impl FailoverRunner {
                         body_policy: None,
                         model_map: BTreeMap::new(),
                         enabled: true,
+                        ..ApiEndpointRecord::default()
                     };
                     let resp = self
                         .api_direct_client()
@@ -5135,16 +5698,15 @@ impl FailoverRunner {
                             (outbound.endpoint_path.as_str(), bytes)
                         };
                         let resp = self
-                            .api_direct_client()
-                            .dispatch_typed_http(
+                            .dispatch_api_direct_http(
                                 ep,
                                 endpoint_path,
                                 upstream_model.clone(),
                                 body_bytes,
                                 outbound.headers,
-                                self.config().tls_mode,
                                 fb_timeout,
                                 idle_timeout,
+                                selected_sub_key,
                             )
                             .await?;
                         Ok((
@@ -5178,16 +5740,15 @@ impl FailoverRunner {
                                 GatewayError::Upstream(format!("serialize outbound payload: {e}"))
                             })?);
                         let resp = self
-                            .api_direct_client()
-                            .dispatch_typed_http(
+                            .dispatch_api_direct_http(
                                 ep,
                                 outbound.endpoint_path.as_str(),
                                 upstream_model.clone(),
                                 body_bytes,
                                 outbound.headers,
-                                self.config().tls_mode,
                                 fb_timeout,
                                 idle_timeout,
+                                selected_sub_key,
                             )
                             .await?;
                         Ok((
@@ -5218,16 +5779,15 @@ impl FailoverRunner {
                                 GatewayError::Upstream(format!("serialize outbound payload: {e}"))
                             })?);
                         let resp = self
-                            .api_direct_client()
-                            .dispatch_typed_http(
+                            .dispatch_api_direct_http(
                                 ep,
                                 outbound.endpoint_path.as_str(),
                                 upstream_model.clone(),
                                 body_bytes,
                                 outbound.headers,
-                                self.config().tls_mode,
                                 fb_timeout,
                                 idle_timeout,
+                                selected_sub_key,
                             )
                             .await?;
                         Ok((
@@ -5256,16 +5816,15 @@ impl FailoverRunner {
                             .default_model
                             .unwrap_or_else(|| draft.effective_model().to_owned());
                         let resp = self
-                            .api_direct_client()
-                            .dispatch_typed_http(
+                            .dispatch_api_direct_http(
                                 ep,
                                 outbound.endpoint_path.as_str(),
                                 upstream_model.clone(),
                                 body_bytes,
                                 outbound.headers,
-                                self.config().tls_mode,
                                 fb_timeout,
                                 idle_timeout,
+                                selected_sub_key,
                             )
                             .await?;
                         let dec = GeminiUpstreamEventDecoder::new(None, upstream_model.clone())
@@ -6543,5 +7102,173 @@ mod tests {
             .unwrap();
         let env_legacy = out_legacy.transport_envelope.unwrap();
         assert_eq!(env_legacy["system_prompt_mode"], "zero");
+    }
+
+    struct StubFleetStore {
+        vms: Vec<Arc<gateway_store::VmRuntimeRecord>>,
+    }
+
+    impl FleetSnapshotStore for StubFleetStore {
+        fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+            self.vms.clone()
+        }
+
+        fn get_vm(&self, vm_id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+            self.vms.iter().find(|v| v.vm_id == vm_id).cloned()
+        }
+
+        fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+            Vec::new()
+        }
+
+        fn get_api_endpoint(&self, _endpoint_id: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+
+        fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+            Arc::new(gateway_store::RoutingSnapshot::default())
+        }
+
+        fn read_token_cached(
+            &self,
+            _path: &std::path::Path,
+        ) -> Result<Arc<str>, gateway_store::StoreError> {
+            Err(gateway_store::StoreError::Database(
+                "unused in unit stub".to_owned(),
+            ))
+        }
+    }
+
+    #[test]
+    fn collect_model_gated_nodes_checks_denied_states_and_allowlist() {
+        let now = 1_700_000_000_000u64;
+        let mut denied_map = BTreeMap::new();
+        denied_map.insert("claude-opus-5-5".to_owned(), now + 60_000);
+
+        let mut model_states = BTreeMap::new();
+        model_states.insert(
+            "claude-opus-5-5".to_owned(),
+            gateway_store::ModelStateRecord {
+                status: CompactString::const_new("cooldown"),
+                cooldown_until_ms: Some(now + 60_000),
+                reason: None,
+            },
+        );
+
+        let fleet = StubFleetStore {
+            vms: vec![
+                Arc::new(gateway_store::VmRuntimeRecord {
+                    vm_id: CompactString::const_new("vm-denied"),
+                    node_key: NodeKey::from("claude_vm:vm-denied"),
+                    model_denied_until: denied_map,
+                    ..Default::default()
+                }),
+                Arc::new(gateway_store::VmRuntimeRecord {
+                    vm_id: CompactString::const_new("vm-state-cool"),
+                    node_key: NodeKey::from("claude_vm:vm-state-cool"),
+                    model_states,
+                    ..Default::default()
+                }),
+                Arc::new(gateway_store::VmRuntimeRecord {
+                    vm_id: CompactString::const_new("vm-allowlist"),
+                    node_key: NodeKey::from("claude_vm:vm-allowlist"),
+                    allowed_models: vec![CompactString::const_new("claude-opus-5")],
+                    ..Default::default()
+                }),
+                Arc::new(gateway_store::VmRuntimeRecord {
+                    vm_id: CompactString::const_new("vm-healthy"),
+                    node_key: NodeKey::from("claude_vm:vm-healthy"),
+                    allowed_models: vec![CompactString::const_new("claude-opus-5-5")],
+                    ..Default::default()
+                }),
+            ],
+        };
+
+        // `claude-opus-5` allowlist must NOT match `claude-opus-5-5` (exact parity with slot-model-gate.mjs).
+        let gated = collect_model_gated_nodes_for_request(
+            &fleet,
+            "claude-opus-5-5",
+            None,
+            ModelFamily::Claude,
+            now,
+        );
+        assert_eq!(
+            gated,
+            vec![
+                NodeKey::from("claude_vm:vm-denied"),
+                NodeKey::from("claude_vm:vm-state-cool"),
+                NodeKey::from("claude_vm:vm-allowlist"),
+            ]
+        );
+
+        // Explicit admin pin skips model-gate exclusion on the pinned node.
+        let pin = NodeKey::from("claude_vm:vm-denied");
+        let gated_with_pin = collect_model_gated_nodes_for_request(
+            &fleet,
+            "claude-opus-5-5",
+            Some(&pin),
+            ModelFamily::Claude,
+            now,
+        );
+        assert!(!gated_with_pin.contains(&pin));
+    }
+
+    #[test]
+    fn gemini_quota_and_model_group_resolution() {
+        assert_eq!(
+            quota_group_for_model("models/claude-sonnet-4-6").as_deref(),
+            Some("3p")
+        );
+        assert_eq!(
+            quota_group_for_model("ag-gemini-2.5-pro-argon").as_deref(),
+            Some("gemini-argon-wtu")
+        );
+        assert_eq!(
+            quota_group_for_model("gemini-2.5-flash").as_deref(),
+            Some("gemini")
+        );
+
+        let fleet = StubFleetStore {
+            vms: vec![Arc::new(gateway_store::VmRuntimeRecord {
+                vm_id: CompactString::const_new("gem-1"),
+                node_key: NodeKey::from("gemini_env:gem-1"),
+                model_group: Some(CompactString::const_new("gemini-2.5-pro-high")),
+                ..Default::default()
+            })],
+        };
+        assert_eq!(
+            resolve_gemini_model_group(&fleet, "models/gemini-2.5-pro", Some("high")).as_deref(),
+            Some("gemini-2.5-pro-high")
+        );
+    }
+
+    #[test]
+    fn anthropic_large_cold_estimation() {
+        let routing_default = json!({});
+        let short = br#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}"#;
+        assert_eq!(
+            estimate_anthropic_large_cold(short, &routing_default),
+            (false, Some((short.len() as u64) / 4))
+        );
+
+        let big_text = "a".repeat(360_000);
+        let cold_body = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{"role": "user", "content": big_text}]
+        }))
+        .unwrap();
+        let (is_cold, est_cold) = estimate_anthropic_large_cold(&cold_body, &routing_default);
+        assert!(is_cold);
+        assert!(est_cold.unwrap() >= 100_000);
+
+        let warm_body = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "system": [{"type": "text", "text": big_text, "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": "short follow-up"}]
+        }))
+        .unwrap();
+        let (is_warm_cold, est_warm) = estimate_anthropic_large_cold(&warm_body, &routing_default);
+        assert!(!is_warm_cold);
+        assert!(est_warm.unwrap() < 100);
     }
 }

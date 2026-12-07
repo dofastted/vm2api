@@ -297,6 +297,7 @@ mod tests {
             active_penalties: vec![],
             initial_telemetry: vec![],
             sticky_reset_watermarks: vec![],
+            daily_session_creations: vec![],
         });
         engine
     }

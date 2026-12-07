@@ -119,6 +119,7 @@ impl GatewayStore {
 
         // Best-effort initial async warmups (empty DBs in tests succeed cleanly).
         let _ = runtime_view.refresh_api_endpoints_from_db().await;
+        let _ = runtime_view.refresh_vm_runtime_states_from_db().await;
         let _ = risk.refresh_all().await;
 
         Ok(Self {

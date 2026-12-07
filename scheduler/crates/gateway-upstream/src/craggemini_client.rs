@@ -98,6 +98,7 @@ impl CragGeminiClient {
                     body_policy: None,
                     model_map: BTreeMap::new(),
                     enabled: true,
+                    ..Default::default()
                 };
                 let path = format!("/v1beta/models/{model}:streamGenerateContent?alt=sse");
                 let resp = self
@@ -174,6 +175,7 @@ impl CragGeminiClient {
                 body_policy: None,
                 model_map: BTreeMap::new(),
                 enabled: true,
+                ..Default::default()
             };
             let resp = self
                 .http_bridge

@@ -456,6 +456,15 @@ impl Drop for ConcurrencyPermit {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelStateRecord {
+    pub status: CompactString,
+    #[serde(default)]
+    pub cooldown_until_ms: Option<u64>,
+    #[serde(default)]
+    pub reason: Option<CompactString>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct VmRuntimeRecord {
     pub vm_id: CompactString,
@@ -479,6 +488,86 @@ pub struct VmRuntimeRecord {
     pub virtual_cwd: Option<String>,
     #[serde(default)]
     pub persona_preset: Option<String>,
+    /// Per-account canonical model entitlement denials (`accounts.extra.unified.model_denied_until`).
+    #[serde(default)]
+    pub model_denied_until: BTreeMap<String, u64>,
+    /// Per-model runtime cooldown/health state (`account_runtime.model_states_json`).
+    #[serde(default)]
+    pub model_states: BTreeMap<String, ModelStateRecord>,
+    /// Optional per-slot model allowlist (`allowed_models` / `policy.allowed_models`).
+    #[serde(default)]
+    pub allowed_models: Vec<CompactString>,
+    /// Optional Gemini quota bucket (`"gemini"`, `"3p"`, `"gemini-argon-wtu"`).
+    #[serde(default)]
+    pub quota_group: Option<CompactString>,
+    /// Optional Gemini per-model/effort quota key override.
+    #[serde(default)]
+    pub model_group: Option<CompactString>,
+    /// Whether `GeminiEnv` bypasses per-model group quota gates.
+    #[serde(default)]
+    pub bypass_model_group_quota: bool,
+}
+
+impl VmRuntimeRecord {
+    /// Returns true when `model` is currently denied by `model_denied_until` or cooling/denied
+    /// in `model_states` at `now_ms`.
+    pub fn is_model_denied_or_cooling(&self, model: &str, now_ms: u64) -> bool {
+        let needle = model.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        if self
+            .model_denied_until
+            .iter()
+            .any(|(k, &until)| until > now_ms && k.eq_ignore_ascii_case(needle))
+        {
+            return true;
+        }
+        self.model_states.iter().any(|(k, st)| {
+            if !k.eq_ignore_ascii_case(needle) {
+                return false;
+            }
+            if st.cooldown_until_ms.is_some_and(|u| u > now_ms) {
+                return true;
+            }
+            let s = st.status.as_str();
+            s.eq_ignore_ascii_case("denied")
+                || s.eq_ignore_ascii_case("model_denied")
+                || s.eq_ignore_ascii_case("unsupported")
+        })
+    }
+
+    /// Collect all model keys actively denied or cooling at `now_ms`.
+    pub fn denied_models_at(&self, now_ms: u64) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for (model, &until) in &self.model_denied_until {
+            if until > now_ms && !out.iter().any(|m| m.eq_ignore_ascii_case(model)) {
+                out.push(model.clone());
+            }
+        }
+        for (model, st) in &self.model_states {
+            let active = st.cooldown_until_ms.is_some_and(|u| u > now_ms)
+                || st.status.eq_ignore_ascii_case("denied")
+                || st.status.eq_ignore_ascii_case("model_denied")
+                || st.status.eq_ignore_ascii_case("unsupported");
+            if active && !out.iter().any(|m| m.eq_ignore_ascii_case(model)) {
+                out.push(model.clone());
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiEndpointKeyRecord {
+    pub id: CompactString,
+    pub api_key: String,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub cooldown_until_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -493,6 +582,38 @@ pub struct ApiEndpointRecord {
     pub body_policy: Option<serde_json::Value>,
     pub model_map: BTreeMap<String, String>,
     pub enabled: bool,
+    /// All enabled sub-keys from `api_endpoint_keys` ordered by `(created_at, id)`.
+    #[serde(default)]
+    pub api_key_entries: Vec<ApiEndpointKeyRecord>,
+    /// Whether upstream 401/403/429 key cooling is disabled for this endpoint.
+    #[serde(default)]
+    pub disable_cooling: bool,
+    /// Optional model routing prefix (`<prefix>/<alias>`).
+    #[serde(default)]
+    pub prefix: Option<String>,
+    /// Full alias -> ordered list of upstream target model names (`api_endpoint_models`).
+    #[serde(default)]
+    pub model_aliases: BTreeMap<String, Vec<String>>,
+}
+
+impl ApiEndpointRecord {
+    /// Returns `api_key_entries` if populated, or synthesizes a legacy single-key entry from
+    /// `api_key`/`proxy_url` for backward-compatible callers and tests.
+    pub fn effective_key_entries(&self) -> Vec<ApiEndpointKeyRecord> {
+        if !self.api_key_entries.is_empty() {
+            return self.api_key_entries.clone();
+        }
+        if self.api_key.is_empty() {
+            return Vec::new();
+        }
+        vec![ApiEndpointKeyRecord {
+            id: CompactString::const_new("legacy"),
+            api_key: self.api_key.clone(),
+            proxy_url: self.proxy_url.clone(),
+            disabled: false,
+            cooldown_until_ms: None,
+        }]
+    }
 }
 
 /// Resolve a credential-free egress exit identity for shared-IP `poison_tracker`.

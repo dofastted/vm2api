@@ -225,6 +225,7 @@ impl CodexUdsClient {
                 body_policy: None,
                 model_map: BTreeMap::new(),
                 enabled: true,
+                ..Default::default()
             };
             let resp = self
                 .http_bridge

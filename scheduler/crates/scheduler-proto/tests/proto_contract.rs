@@ -486,11 +486,13 @@ fn sticky_ssot_fields_backward_compat_and_defaults() {
 
     let dr: DrainResponse = serde_json::from_str(r#"{"ok":true,"remaining":0}"#).unwrap();
     assert!(dr.sticky_reset_watermarks.is_empty());
+    assert!(dr.daily_session_creations.is_empty());
 
     let boot: BootstrapRequest =
         serde_json::from_str(r#"{"controller_epoch":"ep","config_snapshot":{"config_version":1}}"#)
             .unwrap();
     assert!(boot.sticky_reset_watermarks.is_empty());
+    assert!(boot.daily_session_creations.is_empty());
 }
 
 #[test]
@@ -932,4 +934,43 @@ fn telemetry_source_defaults_to_full_and_cache_invalidate_roundtrips() {
     let resp_parsed: CacheInvalidateResponse = serde_json::from_str(&resp_raw).unwrap();
     assert!(resp_parsed.ok);
     assert_eq!(resp_parsed.invalidated, 2);
+}
+
+#[test]
+fn daily_session_creation_dto_and_continuing_nodes_roundtrip() {
+    let dto = DailySessionCreationDto {
+        platform: CompactString::const_new("anthropic"),
+        account_key: CompactString::const_new("acc-1"),
+        day_key: CompactString::const_new("2026-12-08"),
+        session_id: CompactString::const_new("sess-1"),
+        vm_id: CompactString::const_new("vm1"),
+        created_at_ms: 1_765_152_000_000,
+    };
+    let boot = BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        daily_session_creations: vec![dto.clone()],
+        ..BootstrapRequest::default()
+    };
+    let raw = serde_json::to_string(&boot).unwrap();
+    let decoded: BootstrapRequest = serde_json::from_str(&raw).unwrap();
+    assert_eq!(decoded.daily_session_creations, vec![dto.clone()]);
+
+    let dr = DrainResponse {
+        ok: true,
+        daily_session_creations: vec![dto.clone()],
+        ..DrainResponse::default()
+    };
+    let dr_raw = serde_json::to_string(&dr).unwrap();
+    let dr_decoded: DrainResponse = serde_json::from_str(&dr_raw).unwrap();
+    assert_eq!(dr_decoded.daily_session_creations, vec![dto]);
+
+    let cont = ContinuingNodesResponse {
+        ok: true,
+        session_id: CompactString::const_new("sess-1"),
+        continuing_node_keys: vec![CompactString::const_new("claude_vm:vm1")],
+    };
+    let cont_raw = serde_json::to_string(&cont).unwrap();
+    let cont_decoded: ContinuingNodesResponse = serde_json::from_str(&cont_raw).unwrap();
+    assert!(cont_decoded.ok);
+    assert_eq!(cont_decoded.continuing_node_keys, vec!["claude_vm:vm1"]);
 }

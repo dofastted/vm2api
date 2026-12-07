@@ -9,12 +9,12 @@ use futures_util::stream;
 #[cfg(unix)]
 use gateway_bin::start_embedded_scheduler_uds;
 use gateway_bin::{
-    DataplaneMode, GatewayConfig, GatewayHttpState, GatewayRole, HandoverCoordinator,
-    WiredGatewayRuntime, build_gateway_router,
+    DataplaneMode, DataplanePlatforms, GatewayConfig, GatewayHttpState, GatewayRole,
+    HandoverCoordinator, WiredGatewayRuntime, build_gateway_router,
 };
 use gateway_store::{
-    CacheInvalidator, DbBackend, LogSink, PgPool, build_pg_pool, hmac_sha256_hex,
-    resolve_api_key_hash_secret,
+    CacheInvalidator, DbBackend, FleetSnapshotStore, LogSink, PgPool, build_pg_pool,
+    hmac_sha256_hex, resolve_api_key_hash_secret,
 };
 use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
@@ -221,8 +221,10 @@ async fn seed_e2e_pg(pool: &PgPool, raw_api_key: &str, upstream_base_url: &str) 
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL DEFAULT '',
                 disabled INTEGER NOT NULL DEFAULT 0,
+                prefix TEXT,
                 base_url TEXT NOT NULL,
                 headers_json TEXT,
+                disable_cooling INTEGER NOT NULL DEFAULT 0,
                 priority INTEGER NOT NULL DEFAULT 0,
                 protocol TEXT NOT NULL DEFAULT 'anthropic',
                 body_policy TEXT NOT NULL DEFAULT 'caller',
@@ -234,7 +236,43 @@ async fn seed_e2e_pg(pool: &PgPool, raw_api_key: &str, upstream_base_url: &str) 
                 api_key TEXT NOT NULL,
                 proxy_url TEXT,
                 disabled INTEGER NOT NULL DEFAULT 0,
+                cooldown_until TEXT,
                 created_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS vm_daily_session_creations (
+                platform TEXT NOT NULL,
+                account_key TEXT NOT NULL,
+                day_key TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                vm_id TEXT NOT NULL,
+                created_at BIGINT NOT NULL,
+                PRIMARY KEY (platform, account_key, day_key, session_id)
+            );
+            CREATE TABLE IF NOT EXISTS scheduler_sticky_bindings (
+                scope_kind TEXT NOT NULL,
+                pool_id TEXT NOT NULL,
+                model_family TEXT NOT NULL,
+                identity_id TEXT NOT NULL,
+                node_type TEXT NOT NULL,
+                node_id TEXT NOT NULL,
+                machine_id TEXT,
+                stood_in INTEGER NOT NULL DEFAULT 0,
+                bound_at_ms BIGINT NOT NULL,
+                last_seen_ms BIGINT NOT NULL,
+                expires_at_ms BIGINT NOT NULL,
+                hits BIGINT NOT NULL DEFAULT 1,
+                generation BIGINT NOT NULL DEFAULT 1,
+                PRIMARY KEY (scope_kind, pool_id, model_family, identity_id)
+            );
+            CREATE TABLE IF NOT EXISTS scheduler_node_penalties (
+                node_type TEXT NOT NULL,
+                node_id TEXT NOT NULL,
+                model_scope TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                cooldown_until_ms BIGINT NOT NULL,
+                ladder_step INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT,
+                PRIMARY KEY (node_type, node_id, model_scope)
             );
             CREATE TABLE IF NOT EXISTS api_endpoint_models (
                 id TEXT PRIMARY KEY,
@@ -586,6 +624,7 @@ async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_cache_invali
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        ..Default::default()
     });
 
     let uds_host = start_embedded_scheduler_uds(
@@ -1116,6 +1155,7 @@ async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streaming_concurre
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        ..Default::default()
     });
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
@@ -1533,6 +1573,7 @@ async fn wave4_usd_quota_sync_flush_pool_whitelist_allowed_models_and_internal_f
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        ..Default::default()
     });
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
@@ -2073,6 +2114,7 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        ..Default::default()
     });
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
@@ -2645,6 +2687,7 @@ async fn wave3_websocket_responses_warmup_continuation_platform_fallback_and_liv
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        ..Default::default()
     });
 
     // A) Real TCP WebSocket `GET /v1/responses`: Turn 1 warmup (`generate: false`) -> Turn 2 continuation!
@@ -3026,6 +3069,7 @@ async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_refusal_and_r
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        ..Default::default()
     });
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
@@ -3545,6 +3589,7 @@ async fn closure_1_3_three_layer_pricing_override_and_multiplatform_e2e() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        ..Default::default()
     });
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
@@ -3755,6 +3800,7 @@ async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hydration_e2e(
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        ..Default::default()
     });
 
     // Stop bg flusher before acquire so we prove `finalize_sigterm_with_persistence` persists it!
@@ -4114,6 +4160,7 @@ async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fallback_e2e() 
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        ..Default::default()
     });
 
     // Inject test-allow license verifier onto AgentSessionClient while keeping full WiredGatewayRuntime!
@@ -4494,6 +4541,7 @@ async fn closure_1_6_sideband_observability_evidence_and_atomic_windows_e2e() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        ..Default::default()
     });
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
@@ -4878,6 +4926,7 @@ async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observability() {
             ..Default::default()
         }],
         sticky_reset_watermarks: vec![],
+        ..Default::default()
     });
 
     // Simulate the 5s `metadata_telemetry_syncer` tick running after Node's bootstrap.
@@ -5329,6 +5378,7 @@ async fn multi_tier_key_acl_parity_blocks_pool_hijack_cross_family_resource_esca
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        ..Default::default()
     });
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
@@ -5460,5 +5510,399 @@ async fn multi_tier_key_acl_parity_blocks_pool_hijack_cross_family_resource_esca
     api_srv.abort();
     vip_srv.abort();
     drop(wired);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn e2e_daily_session_hydration_flush_and_sub_key_cooldown_persistence() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Some(pg) = TestPg::open("p1_hydration").await else {
+        return;
+    };
+    let tmp = TempDir::new("p1-hydration-subkey");
+    let data_dir = tmp.path.join("data");
+    let config_dir = tmp.path.join("config");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("routing.json"),
+        serde_json::to_string(&json!({
+            "quota": {
+                "daily_session_gate": {
+                    "enabled": true,
+                    "reset_timezone": "UTC",
+                    "tier_limits": { "default": 5, "pro": 5, "max_5x": 5, "max_20x": 5 }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1) Local TCP upstream server that rejects sk-sub-bad with 401 and accepts sk-sub-good with 200.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = listener.local_addr().unwrap();
+    let up_hits = Arc::new(AtomicUsize::new(0));
+    let up_hits_srv = Arc::clone(&up_hits);
+    let up_srv = tokio::spawn(async move {
+        for idx in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            up_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_str = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            let (status_line, body) = if idx == 0 {
+                assert!(req_str.contains("x-api-key: sk-sub-bad"));
+                (
+                    "HTTP/1.1 401 Unauthorized",
+                    r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
+                )
+            } else {
+                assert!(req_str.contains("x-api-key: sk-sub-good"));
+                (
+                    "HTTP/1.1 200 OK",
+                    r#"{"id":"msg_e2e_sk","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"e2e-subkey-ok"}],"stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":2}}"#,
+                )
+            };
+            let resp = format!(
+                "{status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    // Seed PG18 DB + multi-subkey endpoint + vm_daily_session_creations BEFORE opening WiredGatewayRuntime.
+    let cfg = GatewayConfig {
+        data_dir: data_dir.clone(),
+        routing_file: config_dir.join("routing.json"),
+        db_driver: DbBackend::Postgres,
+        database_url: Some(pg.url.clone()),
+        pg_pool_max: 4,
+        dataplane_mode: DataplaneMode::All,
+        manage_node: false,
+        ..Default::default()
+    };
+    let raw_key = "sk-e2e-p1-hydration";
+    seed_e2e_pg(&pg.pool, raw_key, &format!("http://{up_addr}")).await;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(
+                r#"
+                UPDATE api_keys SET category = 'api', group_type = 'all' WHERE id = 'ak_e2e_1';
+                DELETE FROM api_key_pool_bindings WHERE api_key_id = 'ak_e2e_1';
+                INSERT INTO api_key_pool_bindings (api_key_id, pool_id, is_default) VALUES ('ak_e2e_1', '__virtual_api__', 1);
+                DELETE FROM api_endpoint_keys WHERE endpoint_id = 'ep1';
+                INSERT INTO api_endpoint_keys (id, endpoint_id, api_key, disabled, created_at)
+                VALUES ('epk_bad', 'ep1', 'sk-sub-bad', 0, '2026-01-01T00:00:00Z'),
+                       ('epk_good', 'ep1', 'sk-sub-good', 0, '2026-01-01T00:00:01Z');
+                "#,
+            )
+            .await
+            .unwrap();
+        let now_i64 = now_ms as i64;
+        client
+            .execute(
+                "INSERT INTO vm_daily_session_creations (platform, account_key, day_key, session_id, vm_id, created_at)
+                 VALUES ('anthropic', 'vm-seeded', '2026-12-07', 'sess-preseeded', 'vm-seeded', $1)",
+                &[&now_i64],
+            )
+            .await
+            .unwrap();
+    }
+
+    // 2) First boot: WiredGatewayRuntime::open MUST hydrate pre-seeded `vm_daily_session_creations` into SchedulerEngine!
+    let engine1 = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let mut wired1 = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine1))
+        .await
+        .unwrap();
+    wired1.stop_background_jobs();
+    assert!(
+        engine1
+            .continuing_node_keys_for_session("sess-preseeded", Some("anthropic"))
+            .contains(&CompactString::const_new("claude_vm:vm-seeded")),
+        "WiredGatewayRuntime::open must hydrate daily_session_creations at startup"
+    );
+
+    // Bootstrap engine1 with `claude_vm:vm-new` (daily gate enabled) + `api_endpoint:ep1`,
+    // commit a lease for `sess-new`, flush, and verify persistence to SQLite!
+    let anthropic_quota: scheduler_proto::AnthropicQuotaPolicy = serde_json::from_value(json!({
+        "quota": {
+            "daily_session_gate": {
+                "enabled": true,
+                "reset_timezone": "UTC",
+                "tier_limits": { "default": 5, "pro": 5, "max_5x": 5, "max_20x": 5 }
+            }
+        }
+    }))
+    .unwrap();
+    engine1.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-p1-1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            anthropic_quota: Some(anthropic_quota),
+            nodes: vec![
+                BackendNodeConfig {
+                    node_key: CompactString::const_new("claude_vm:vm-new"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-new"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: None,
+                    plan_tier: Some(CompactString::const_new("max")),
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 9,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: Some(CompactString::const_new("vm-new")),
+                },
+                BackendNodeConfig {
+                    node_key: CompactString::const_new("api_endpoint:ep1"),
+                    node_type: NodeType::ApiEndpoint,
+                    node_id: CompactString::const_new("ep1"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 9,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                },
+            ],
+            pools: vec![
+                PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("claude_vm:vm-new"),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: CompactString::const_new("vm-new"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("__virtual_api__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("api_endpoint:ep1"),
+                        node_type: NodeType::ApiEndpoint,
+                        node_id: CompactString::const_new("ep1"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let acq = engine1
+        .acquire(scheduler_proto::AcquireRequest {
+            request_id: CompactString::const_new("req-daily-1"),
+            attempt_no: 1,
+            controller_epoch: CompactString::const_new("ep-p1-1"),
+            min_config_version: 0,
+            origin_pool_id: CompactString::const_new("__virtual_claude__"),
+            jev_downgrade_pool_id: None,
+            api_key_scope: scheduler_proto::ApiKeyScope {
+                api_key_id: CompactString::const_new("ak_e2e_1"),
+                pool_binding_mode: scheduler_proto::PoolBindingMode::LegacyScope,
+                ..Default::default()
+            },
+            model: CompactString::const_new("claude-sonnet-4-6"),
+            model_family: scheduler_proto::ModelFamily::Claude,
+            protocol: CompactString::const_new("anthropic"),
+            machine_id: None,
+            session_id: CompactString::const_new("sess-newly-committed"),
+            session_id_source: Some(CompactString::const_new("explicit")),
+            parent_session_id: None,
+            is_ephemeral_probe: false,
+            no_queue: false,
+            is_admin_diagnostic: false,
+            pin_node_key: None,
+            exclude_nodes: vec![],
+            keep_pin_on_model_gate: false,
+            model_gated_node_keys: vec![],
+            skip_session_gate: false,
+            session_affinity_first: true,
+            continuing_node_keys: vec![],
+            quota_group: None,
+            is_large_cold: false,
+            estimated_uncached_tokens: None,
+            is_fable_model: false,
+            model_group: None,
+            bypass_model_group_quota: false,
+        })
+        .await
+        .unwrap();
+    let committed = engine1.commit(scheduler_proto::CommitRequest {
+        lease_id: acq.lease_id.clone(),
+    });
+    assert!(committed.committed);
+    let _ = engine1.release(
+        serde_json::from_value::<scheduler_proto::ReleaseRequest>(json!({
+            "lease_id": acq.lease_id,
+            "outcome": "ok",
+            "ttft_ms": 10,
+            "tokens_used": 10
+        }))
+        .unwrap(),
+    );
+    let flushed = wired1.flush_scheduler_and_observability().await;
+    assert!(flushed > 0, "expected daily_session_creations delta flush");
+
+    // 3) Reopen runtime into fresh engine2 and confirm `sess-newly-committed` survived via PG18!
+    drop(wired1);
+    let engine2 = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let mut wired2 = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine2))
+        .await
+        .unwrap();
+    wired2.stop_background_jobs();
+    assert!(
+        engine2
+            .continuing_node_keys_for_session("sess-newly-committed", Some("anthropic"))
+            .contains(&CompactString::const_new("claude_vm:vm-new")),
+        "restarted runtime must hydrate committed daily_session_creations"
+    );
+
+    // 4) Sub-key rotation & DB cooldown persistence through WiredGatewayRuntime (`ApiDirectClient.with_runtime_view`).
+    let ep_before = wired2.store.runtime_view.get_api_endpoint("ep1").unwrap();
+    assert_eq!(ep_before.api_key_entries.len(), 2);
+
+    // Force `ep1` request through `GatewayHttpState` / `FailoverRunner` via `/v1/messages` using `__virtual_api__`.
+    engine2.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-p1-2"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: CompactString::const_new("api_endpoint:ep1"),
+                node_type: NodeType::ApiEndpoint,
+                node_id: CompactString::const_new("ep1"),
+                provider: Provider::Anthropic,
+                protocol: Some(CompactString::const_new("anthropic")),
+                owner_id: None,
+                plan_tier: None,
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 9,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 4,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_api__"),
+                members: vec![PoolMemberConfig {
+                    node_key: CompactString::const_new("api_endpoint:ep1"),
+                    node_type: NodeType::ApiEndpoint,
+                    node_id: CompactString::const_new("ep1"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    member_order: 1,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
+    let state = GatewayHttpState::new(
+        handover,
+        DataplaneMode::All,
+        "127.0.0.1:1",
+        Some(wired2.dataplane.clone()),
+    )
+    .with_dataplane_platforms(DataplanePlatforms::all());
+    let app = build_gateway_router(state);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/messages")
+                .header("x-api-key", raw_key)
+                .header("x-vm2api-pool", "__virtual_api__")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"claude-sonnet-4-6","max_tokens":32,"stream":false,"messages":[{"role":"user","content":"hello"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&body_bytes).contains("e2e-subkey-ok"));
+    assert_eq!(up_hits.load(Ordering::SeqCst), 2);
+
+    // Cooldown for `epk_bad` MUST have been persisted into RuntimeViewStore!
+    let ep_after = wired2.store.runtime_view.get_api_endpoint("ep1").unwrap();
+    let bad_entry = ep_after
+        .api_key_entries
+        .iter()
+        .find(|k| k.id == "epk_bad")
+        .unwrap();
+    assert!(
+        bad_entry.cooldown_until_ms.is_some(),
+        "epk_bad cooldown_until_ms should be persisted in RuntimeViewStore"
+    );
+
+    up_srv.abort();
+    wired2.stop_background_jobs();
+    drop(wired2);
     pg.cleanup().await;
 }
