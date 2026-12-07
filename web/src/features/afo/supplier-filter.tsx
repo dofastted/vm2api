@@ -25,7 +25,11 @@ export function SupplierFilterSelect({
 
   return (
     <Select value={value} onValueChange={onChange}>
-      <SelectTrigger size='sm' className='h-8 w-40' aria-label='按供应商筛选'>
+      <SelectTrigger
+        size='sm'
+        className='h-8 w-full sm:w-40'
+        aria-label='按供应商筛选'
+      >
         <SelectValue placeholder='全部供应商' />
       </SelectTrigger>
       <SelectContent align='start'>

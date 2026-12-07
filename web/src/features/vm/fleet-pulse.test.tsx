@@ -57,4 +57,18 @@ describe('fleet today cost wording', () => {
     expect(html).not.toContain('>受限</span>')
     expect(html).not.toContain('>额度耗尽</span>')
   })
+
+  it('uses a compact 2-column grid on mobile while keeping the xl 10-column layout', () => {
+    const html = renderToStaticMarkup(
+      <FleetPulse
+        vms={[{ id: 'vm-01', today_cost: 1.25 } as Vm]}
+        filter='all'
+        onFilter={() => undefined}
+      />
+    )
+    expect(html).toContain('grid-cols-2')
+    expect(html).toContain('xl:grid-cols-10')
+    expect(html).toContain('p-2.5')
+    expect(html).toContain('sm:p-3.5')
+  })
 })

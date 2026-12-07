@@ -61,7 +61,7 @@ function ScopeOption({
       <span className='min-w-0 flex-1 space-y-1'>
         <span className='block text-sm leading-none font-medium'>{title}</span>
         {desc ? (
-          <span className='block text-xs leading-snug text-muted-foreground'>
+          <span className='block text-xs leading-snug break-words text-muted-foreground'>
             {desc}
           </span>
         ) : null}
@@ -110,7 +110,7 @@ export function ExportDialog({
 
   return (
     <Dialog open={open} onOpenChange={(o) => !exporting && onOpenChange(o)}>
-      <DialogContent className='sm:max-w-md'>
+      <DialogContent className='max-h-[90dvh] overflow-y-auto p-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:max-w-md sm:p-6'>
         <DialogHeader>
           <DialogTitle>导出日志</DialogTitle>
           <DialogDescription>
@@ -145,7 +145,7 @@ export function ExportDialog({
                   >
                     <SelectTrigger
                       size='sm'
-                      className='mt-1.5 w-44'
+                      className='mt-1.5 w-full sm:w-44'
                       onClick={(e) => e.preventDefault()}
                     >
                       <SelectValue placeholder='错误类' />
@@ -163,7 +163,7 @@ export function ExportDialog({
               </ScopeOption>
             </RadioGroup>
           </div>
-          <div className='grid grid-cols-2 gap-3'>
+          <div className='grid grid-cols-1 gap-3 sm:grid-cols-2'>
             <div className='space-y-2'>
               <div className='space-y-1'>
                 <div className='text-xs font-medium text-muted-foreground'>

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { UsageLogFilters } from '@/types/panel-usage-logs'
-import { Minimize2 } from 'lucide-react'
+import { Eye, EyeOff, Minimize2 } from 'lucide-react'
 import { formatCurrency } from '@/lib/usage-format'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
@@ -69,22 +69,38 @@ export function LogsFullscreen({
 
   return (
     <div
-      className='fixed inset-0 z-[70] flex flex-col bg-background'
+      className='fixed inset-0 z-[70] flex flex-col bg-background pt-safe pr-safe pb-safe pl-safe'
       role='dialog'
       aria-modal='true'
     >
-      <div className='flex h-14 items-center justify-between gap-4 border-b bg-background/95 px-6 backdrop-blur supports-[backdrop-filter]:bg-background/70'>
+      <div className='flex h-14 shrink-0 items-center justify-between gap-2 border-b bg-background/95 px-3 backdrop-blur supports-[backdrop-filter]:bg-background/70 sm:gap-4 sm:px-6'>
         <div className='min-w-0'>
           <div className='truncate text-base font-semibold tracking-tight'>
             {title}
           </div>
         </div>
-        <div className='flex items-center gap-4'>
+        <div className='flex shrink-0 items-center gap-2 sm:gap-4'>
+          <Button
+            type='button'
+            variant={hideProvider ? 'secondary' : 'outline'}
+            size='sm'
+            aria-pressed={hideProvider}
+            aria-label={hideProvider ? '显示虚拟机列' : '隐藏虚拟机列'}
+            onClick={() => setHideProvider((prev) => !prev)}
+            className='gap-1.5 px-2.5 text-xs md:hidden pointer-coarse:inline-flex'
+          >
+            {hideProvider ? (
+              <Eye className='h-3.5 w-3.5' />
+            ) : (
+              <EyeOff className='h-3.5 w-3.5' />
+            )}
+            <span>{hideProvider ? '显示虚拟机' : '隐藏虚拟机'}</span>
+          </Button>
           <Button
             variant='outline'
             size='sm'
             onClick={onExit}
-            className='gap-2'
+            className='gap-1.5 px-2.5 sm:gap-2 sm:px-3'
           >
             <Minimize2 className='h-4 w-4' />
             退出全屏
@@ -129,7 +145,7 @@ export function LogsFullscreen({
         </div>
       </div>
 
-      <div className='group fixed top-20 right-0 z-[80] flex translate-x-[calc(100%-6px)] items-start transition-transform duration-300 focus-within:translate-x-0 hover:translate-x-0'>
+      <div className='group fixed top-20 right-0 z-[80] hidden translate-x-[calc(100%-6px)] items-start transition-transform duration-300 focus-within:translate-x-0 hover:translate-x-0 md:flex pointer-coarse:hidden'>
         <div className='mt-4 h-16 w-1.5 rounded-l-sm bg-primary/20 group-hover:bg-primary/50' />
         <div className='flex w-72 flex-col gap-3 rounded-l-lg border border-r-0 bg-popover p-4 shadow-xl'>
           <div className='flex items-center justify-between gap-3'>
@@ -143,7 +159,7 @@ export function LogsFullscreen({
         </div>
       </div>
 
-      <div className='flex-1 p-4'>
+      <div className='min-h-0 flex-1 p-2 sm:p-4'>
         <VirtualizedLogsTable
           filters={filters}
           autoRefreshEnabled
@@ -151,7 +167,7 @@ export function LogsFullscreen({
           hideStatusBar
           hideScrollToTop
           hiddenColumns={hideProvider ? ['provider'] : undefined}
-          bodyClassName='h-[calc(100dvh_-_56px_-_32px_-_40px)]'
+          bodyClassName='h-[calc(100dvh_-_56px_-_16px_-_env(safe-area-inset-top)_-_env(safe-area-inset-bottom))] sm:h-[calc(100dvh_-_56px_-_32px_-_env(safe-area-inset-top)_-_env(safe-area-inset-bottom))] md:h-[calc(100dvh_-_56px_-_32px_-_40px_-_env(safe-area-inset-top)_-_env(safe-area-inset-bottom))]'
           onOpenDetail={onOpenDetail}
         />
       </div>

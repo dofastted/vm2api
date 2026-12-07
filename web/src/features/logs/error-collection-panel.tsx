@@ -56,7 +56,7 @@ function ClassChip({
       <button
         type='button'
         onClick={() => onSelect(id)}
-        className='cursor-pointer font-medium'
+        className='cursor-pointer font-medium pointer-coarse:py-0.5'
         title={`只看${label}`}
       >
         {label} {count}
@@ -64,7 +64,7 @@ function ClassChip({
       <button
         type='button'
         onClick={() => onToggleMute(id)}
-        className='cursor-pointer opacity-60 transition-opacity hover:opacity-100'
+        className='relative cursor-pointer rounded-full opacity-60 transition-opacity hover:opacity-100 pointer-coarse:-mr-1 pointer-coarse:p-1.5 pointer-coarse:opacity-90 pointer-coarse:after:absolute pointer-coarse:after:-inset-2'
         title={muted ? '取消屏蔽' : '屏蔽这一类'}
         aria-label={muted ? `取消屏蔽${label}` : `屏蔽${label}`}
       >
@@ -76,48 +76,52 @@ function ClassChip({
 
 function IngressHitsTable({ hits }: { hits: IngressHit[] }) {
   return (
-    <div className='rounded-lg border border-border/60'>
+    <div className='overflow-hidden rounded-lg border border-border/60'>
       <div className='border-b border-border/60 bg-muted/30 px-3 py-1.5 text-xs font-medium text-muted-foreground'>
         入站鉴权失败来源（按 Key + IP 分组，前 40）
       </div>
-      <div className='flex h-7 items-center border-b border-border/60 px-3 text-[11px] font-medium text-muted-foreground/80'>
-        <div className='min-w-[160px] flex-[2] truncate'>
-          入站 Key（已掩码）
-        </div>
-        <div className='min-w-[110px] flex-1 truncate px-1.5'>IP</div>
-        <div className='min-w-[110px] flex-1 truncate px-1.5'>错误码</div>
-        <div className='min-w-[60px] flex-[0.6] truncate px-1.5 text-right'>
-          次数
-        </div>
-        <div className='min-w-[80px] flex-1 truncate px-1.5 text-right'>
-          最近
+      <div className='overflow-x-auto overscroll-y-auto'>
+        <div className='min-w-[560px]'>
+          <div className='flex h-7 items-center border-b border-border/60 px-3 text-[11px] font-medium text-muted-foreground/80'>
+            <div className='min-w-[160px] flex-[2] truncate'>
+              入站 Key（已掩码）
+            </div>
+            <div className='min-w-[110px] flex-1 truncate px-1.5'>IP</div>
+            <div className='min-w-[110px] flex-1 truncate px-1.5'>错误码</div>
+            <div className='min-w-[60px] flex-[0.6] truncate px-1.5 text-right'>
+              次数
+            </div>
+            <div className='min-w-[80px] flex-1 truncate px-1.5 text-right'>
+              最近
+            </div>
+          </div>
+          {hits.map((hit, i) => (
+            <div
+              key={`${maskPresentedKey(hit.api_key_presented)}-${hit.ip}-${i}`}
+              className='flex h-9 items-center border-b border-border/40 px-3 text-xs last:border-b-0'
+            >
+              {/* 明文不可回显：只渲染掩码结果，不设 title、不提供复制。 */}
+              <div className='min-w-[160px] flex-[2] truncate font-mono'>
+                {maskPresentedKey(hit.api_key_presented)}
+              </div>
+              <div className='min-w-[110px] flex-1 truncate px-1.5 font-mono text-muted-foreground'>
+                {hit.ip || '—'}
+              </div>
+              <div className='min-w-[110px] flex-1 truncate px-1.5 text-muted-foreground'>
+                {hit.error_code || '—'}
+              </div>
+              <div className='min-w-[60px] flex-[0.6] truncate px-1.5 text-right font-mono'>
+                {hit.count}
+              </div>
+              <div className='min-w-[80px] flex-1 truncate px-1.5 text-right font-mono text-muted-foreground'>
+                {hit.last_ts
+                  ? new Date(hit.last_ts).toTimeString().slice(0, 8)
+                  : '—'}
+              </div>
+            </div>
+          ))}
         </div>
       </div>
-      {hits.map((hit, i) => (
-        <div
-          key={`${maskPresentedKey(hit.api_key_presented)}-${hit.ip}-${i}`}
-          className='flex h-9 items-center border-b border-border/40 px-3 text-xs last:border-b-0'
-        >
-          {/* 明文不可回显：只渲染掩码结果，不设 title、不提供复制。 */}
-          <div className='min-w-[160px] flex-[2] truncate font-mono'>
-            {maskPresentedKey(hit.api_key_presented)}
-          </div>
-          <div className='min-w-[110px] flex-1 truncate px-1.5 font-mono text-muted-foreground'>
-            {hit.ip || '—'}
-          </div>
-          <div className='min-w-[110px] flex-1 truncate px-1.5 text-muted-foreground'>
-            {hit.error_code || '—'}
-          </div>
-          <div className='min-w-[60px] flex-[0.6] truncate px-1.5 text-right font-mono'>
-            {hit.count}
-          </div>
-          <div className='min-w-[80px] flex-1 truncate px-1.5 text-right font-mono text-muted-foreground'>
-            {hit.last_ts
-              ? new Date(hit.last_ts).toTimeString().slice(0, 8)
-              : '—'}
-          </div>
-        </div>
-      ))}
     </div>
   )
 }
@@ -136,68 +140,74 @@ function ByCodeTable({
   onSelectVm?: (vmId: string) => void
 }) {
   return (
-    <div className='rounded-lg border border-border/60'>
-      <div className='flex h-7 items-center border-b border-border/60 bg-muted/30 px-3 text-[11px] font-medium text-muted-foreground/80'>
-        <div className='min-w-[80px] flex-1 truncate'>归类</div>
-        <div className='min-w-[130px] flex-[1.4] truncate px-1.5'>错误码</div>
-        <div className='min-w-[56px] flex-[0.5] truncate px-1.5 text-right'>
-          次数
-        </div>
-        <div className='min-w-[160px] flex-[2.5] truncate px-1.5'>最近</div>
-      </div>
-      {codes.map((row) => (
-        <div
-          key={`${row.error_class}:${row.error_code}`}
-          role='button'
-          tabIndex={0}
-          onClick={() => onSelectClass(row.error_class)}
-          onKeyDown={(event) => {
-            if (event.target !== event.currentTarget) return
-            if (event.key === 'Enter' || event.key === ' ') {
-              event.preventDefault()
-              onSelectClass(row.error_class)
-            }
-          }}
-          className='flex h-9 w-full cursor-pointer items-center border-b border-border/40 px-3 text-left text-xs transition-colors last:border-b-0 hover:bg-accent/50'
-        >
-          <div className='min-w-[80px] flex-1 truncate'>
-            {row.error_label || row.error_class}
+    <div className='overflow-hidden rounded-lg border border-border/60'>
+      <div className='overflow-x-auto overscroll-y-auto'>
+        <div className='min-w-[460px]'>
+          <div className='flex h-7 items-center border-b border-border/60 bg-muted/30 px-3 text-[11px] font-medium text-muted-foreground/80'>
+            <div className='min-w-[80px] flex-1 truncate'>归类</div>
+            <div className='min-w-[130px] flex-[1.4] truncate px-1.5'>
+              错误码
+            </div>
+            <div className='min-w-[56px] flex-[0.5] truncate px-1.5 text-right'>
+              次数
+            </div>
+            <div className='min-w-[160px] flex-[2.5] truncate px-1.5'>最近</div>
           </div>
-          <div className='min-w-[130px] flex-[1.4] truncate px-1.5 font-mono'>
-            {row.error_code || '—'}
-          </div>
-          <div className='min-w-[56px] flex-[0.5] truncate px-1.5 text-right font-mono'>
-            {row.count}
-          </div>
-          <div className='flex min-w-[160px] flex-[2.5] items-center gap-1.5 overflow-hidden px-1.5 text-muted-foreground'>
-            {row.last_vm_code ? (
-              onSelectVm && row.last_vm_id ? (
-                <button
-                  type='button'
-                  onClick={(event) => {
-                    event.stopPropagation()
-                    onSelectVm(row.last_vm_id!)
-                  }}
-                  title={`点击按槽位 ${row.last_vm_code} 筛选日志`}
-                  className='shrink-0 cursor-pointer rounded border border-border/70 bg-muted/60 px-1 py-px font-mono text-[10.5px] leading-[1.4] text-foreground transition-colors hover:border-primary/50 hover:text-primary'
-                >
-                  {row.last_vm_code}
-                </button>
-              ) : (
-                <span className='shrink-0 rounded border border-border/70 bg-muted/60 px-1 py-px font-mono text-[10.5px] leading-[1.4] text-foreground'>
-                  {row.last_vm_code}
+          {codes.map((row) => (
+            <div
+              key={`${row.error_class}:${row.error_code}`}
+              role='button'
+              tabIndex={0}
+              onClick={() => onSelectClass(row.error_class)}
+              onKeyDown={(event) => {
+                if (event.target !== event.currentTarget) return
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault()
+                  onSelectClass(row.error_class)
+                }
+              }}
+              className='flex h-9 w-full cursor-pointer items-center border-b border-border/40 px-3 text-left text-xs transition-colors last:border-b-0 hover:bg-accent/50'
+            >
+              <div className='min-w-[80px] flex-1 truncate'>
+                {row.error_label || row.error_class}
+              </div>
+              <div className='min-w-[130px] flex-[1.4] truncate px-1.5 font-mono'>
+                {row.error_code || '—'}
+              </div>
+              <div className='min-w-[56px] flex-[0.5] truncate px-1.5 text-right font-mono'>
+                {row.count}
+              </div>
+              <div className='flex min-w-[160px] flex-[2.5] items-center gap-1.5 overflow-hidden px-1.5 text-muted-foreground'>
+                {row.last_vm_code ? (
+                  onSelectVm && row.last_vm_id ? (
+                    <button
+                      type='button'
+                      onClick={(event) => {
+                        event.stopPropagation()
+                        onSelectVm(row.last_vm_id!)
+                      }}
+                      title={`点击按槽位 ${row.last_vm_code} 筛选日志`}
+                      className='shrink-0 cursor-pointer rounded border border-border/70 bg-muted/60 px-1 py-px font-mono text-[10.5px] leading-[1.4] text-foreground transition-colors hover:border-primary/50 hover:text-primary'
+                    >
+                      {row.last_vm_code}
+                    </button>
+                  ) : (
+                    <span className='shrink-0 rounded border border-border/70 bg-muted/60 px-1 py-px font-mono text-[10.5px] leading-[1.4] text-foreground'>
+                      {row.last_vm_code}
+                    </span>
+                  )
+                ) : null}
+                <span className='min-w-0 truncate'>
+                  {row.last_message || '—'}
+                  {row.last_model
+                    ? ` · ${String(row.last_model).replace(/-\d{8}$/, '')}`
+                    : ''}
                 </span>
-              )
-            ) : null}
-            <span className='min-w-0 truncate'>
-              {row.last_message || '—'}
-              {row.last_model
-                ? ` · ${String(row.last_model).replace(/-\d{8}$/, '')}`
-                : ''}
-            </span>
-          </div>
+              </div>
+            </div>
+          ))}
         </div>
-      ))}
+      </div>
     </div>
   )
 }

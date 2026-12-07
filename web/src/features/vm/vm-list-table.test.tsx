@@ -12,6 +12,7 @@ import {
 } from '@/lib/gemini-quota-groups'
 import { SlotIdentity } from '@/components/platform-chip'
 import { restrictionTitle } from './clear-restriction'
+import { Field } from './detail-section-primitives'
 import { FleetPulse } from './fleet-pulse'
 import { geminiSlot } from './gemini-slot'
 import { VmThemeSwitch } from './list-page'
@@ -2990,5 +2991,96 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       },
     })
     expect(cancelledHtml).not.toContain('data-auto-stop-state')
+  })
+
+  it('keeps mobile-safe grid, sticky, touch visibility, and detail field rules', () => {
+    const vm: Vm = {
+      id: 'vm-mob-1',
+      email: 'mobile@example.com',
+      has_token: true,
+      schedule_state: 'on',
+    }
+    const matrixHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmHeatmapMatrix vms={[vm]} />
+      </QueryClientProvider>
+    )
+    expect(matrixHtml).toContain('minmax(min(100%,340px),1fr)')
+    expect(matrixHtml).not.toContain('minmax(340px,1fr)')
+    expect(matrixHtml).toContain(
+      'md:sticky md:top-[var(--app-header-height,4rem)] md:z-[6]'
+    )
+    expect(matrixHtml).not.toContain('sticky top-0 z-[6]')
+
+    const tableHtml = render({ has_token: true, schedule_state: 'on' })
+    expect(tableHtml).toContain('overscroll-y-auto')
+    expect(tableHtml).toContain('md:sticky md:z-[2]')
+    expect(tableHtml).not.toMatch(/class="[^"]*\bsticky z-\[2\]/)
+    expect(tableHtml).toContain('pointer-coarse:opacity-100')
+    expect(tableHtml).toContain('grid-cols-2')
+
+    const detailHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmRowDetail
+          id='row-mob-1'
+          vm={vm}
+          now={Date.now()}
+          onOpenDetail={() => undefined}
+        />
+      </QueryClientProvider>
+    )
+    expect(detailHtml).toContain('pl-3 sm:pl-12')
+
+    const rackHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmRack vms={[vm]} filter='all' size='l' />
+      </QueryClientProvider>
+    )
+    expect(rackHtml).toMatch(/<dl class="[^"]*flex-wrap[^"]*">/)
+
+    const fieldHtml = renderToStaticMarkup(
+      <Field label='邮箱'>mobile@example.com</Field>
+    )
+    expect(fieldHtml).toContain('grid-cols-1')
+    expect(fieldHtml).toContain('sm:grid-cols-[6.5rem_1fr]')
+    expect(fieldHtml).toContain('break-words')
+  })
+
+  it('keeps Button icon touch hitboxes centered without after:-inset-* offset collisions', async () => {
+    const tableHtml = render({ has_token: true, schedule_state: 'on' })
+    expect(tableHtml).not.toContain('pointer-coarse:after:-inset-')
+    expect(tableHtml).toMatch(
+      /class="[^"]*pointer-coarse:after:top-1\/2[^"]*pointer-coarse:after:left-1\/2[^"]*pointer-coarse:after:-translate-x-1\/2[^"]*pointer-coarse:after:-translate-y-1\/2[^"]*pointer-coarse:after:min-w-7[^"]*pointer-coarse:after:min-h-9[^"]*"[^>]*aria-label="打开 vm-01 详情页"/
+    )
+    expect(tableHtml).toMatch(
+      /class="[^"]*pointer-coarse:after:top-1\/2[^"]*pointer-coarse:after:left-1\/2[^"]*pointer-coarse:after:-translate-x-1\/2[^"]*pointer-coarse:after:-translate-y-1\/2[^"]*pointer-coarse:after:min-w-7[^"]*pointer-coarse:after:min-h-9[^"]*"[^>]*aria-label="展开 vm-01 明细"/
+    )
+    expect(tableHtml).not.toMatch(
+      /class="[^"]*pointer-coarse:after:min-h-11[^"]*"[^>]*aria-label="展开 vm-01 明细"/
+    )
+
+    const { VmActionMenu: RealVmActionMenu } =
+      await vi.importActual<typeof import('./vm-action-menu')>(
+        './vm-action-menu'
+      )
+    for (const target of [
+      { id: 'vm-std' } as Vm,
+      {
+        id: 'gem-1',
+        gemini: { auth_state: 'authorized', auth_method: 'oauth', models: [] },
+      } as unknown as Vm,
+    ]) {
+      const menuHtml = renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <RealVmActionMenu vm={target} />
+        </QueryClientProvider>
+      )
+      expect(menuHtml).not.toContain('pointer-coarse:after:-inset-')
+      expect(menuHtml).toContain('pointer-coarse:after:top-1/2')
+      expect(menuHtml).toContain('pointer-coarse:after:left-1/2')
+      expect(menuHtml).toContain('pointer-coarse:after:-translate-x-1/2')
+      expect(menuHtml).toContain('pointer-coarse:after:-translate-y-1/2')
+      expect(menuHtml).toContain('pointer-coarse:size-9')
+    }
   })
 })
