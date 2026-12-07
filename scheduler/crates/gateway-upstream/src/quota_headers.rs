@@ -274,6 +274,12 @@ fn is_grant_revoked(text_lower: &str) -> bool {
 }
 
 pub(crate) fn is_google_permanent_ban_text(text_lower: &str) -> bool {
+    if text_lower.contains("validation_required")
+        || text_lower.contains("gemini_account_verification_required")
+        || text_lower.contains("gemini_location_unsupported")
+    {
+        return false;
+    }
     text_lower.contains("tos_violation")
         || text_lower.contains("account_suspended")
         || text_lower.contains("account_tos_disabled")
@@ -346,6 +352,11 @@ fn is_license_error_text(text_lower: &str) -> bool {
         || text_lower.contains("license_unconfigured")
 }
 
+fn is_crag_host_admission_busy_text(text_lower: &str) -> bool {
+    text_lower.contains("license_crag_host_usage_unverified")
+        || text_lower.contains("license_crag_host_over_quota")
+}
+
 fn is_overloaded_text(text_lower: &str) -> bool {
     text_lower.contains("overloaded_error") || text_lower.contains("overloaded")
 }
@@ -408,6 +419,7 @@ pub fn parse_passive_upstream_signals(
             && !text_lower.trim().is_empty()
             && !is_proxy_edge_403(&text_lower)
             && !is_license_error_text(&text_lower)
+            && !is_crag_host_admission_busy_text(&text_lower)
             && (is_grant_revoked(&text_lower)
                 || is_google_auth_dead_403(&text_lower)
                 || text_lower.contains("authentication_error")
@@ -513,6 +525,15 @@ pub fn classify_upstream_http_response(
             auth_dead: false,
             refusal: false,
             reason: CompactString::const_new("oauth_unconfirmed"),
+            retry_after_sec: signals.retry_after_sec,
+        },
+        403 if is_crag_host_admission_busy_text(&text_lower) => UpstreamHttpClassification {
+            error_class: ErrorClass::KernelBusy,
+            retryable: true,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("crag_host_admission_busy"),
             retry_after_sec: signals.retry_after_sec,
         },
         403 if is_proxy_edge_403(&text_lower) => UpstreamHttpClassification {

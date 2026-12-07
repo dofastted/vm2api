@@ -43,6 +43,28 @@ impl GatewayError {
     pub fn is_blocked(&self) -> bool {
         matches!(self, Self::Blocked { .. })
     }
+
+    pub fn error_class(&self) -> ErrorClass {
+        match self {
+            Self::Proto(_) | Self::Blocked { .. } => ErrorClass::Client4xx,
+            Self::Upstream(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                if msg.starts_with("Timeout:")
+                    || msg.starts_with("IdleTimeout:")
+                    || lower.contains("timeout")
+                    || lower.contains("timed out")
+                    || lower.contains("deadline")
+                {
+                    ErrorClass::Timeout
+                } else {
+                    ErrorClass::Transport
+                }
+            }
+            Self::Schedule(_) | Self::Store(_) | Self::Risk(_) | Self::NotImplemented(_) => {
+                ErrorClass::Transport
+            }
+        }
+    }
 }
 
 /// Low-level transport/stream error kind from an upstream hop (`CragUdsClient` or `ApiDirectClient`).

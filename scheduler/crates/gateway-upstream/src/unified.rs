@@ -298,6 +298,331 @@ const PREV_RESPONSE_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_UPSTREAM_JSON_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ERROR_SNIPPET_BYTES: usize = 64 * 1024;
 
+fn release_outcome_for_failure(report: &FailureReport) -> ReleaseOutcome {
+    if report.error_class == ErrorClass::Timeout {
+        ReleaseOutcome::Timeout
+    } else {
+        ReleaseOutcome::Error
+    }
+}
+
+const MAX_GEMINI_RETRY_AFTER_SEC: u64 = 30 * 86_400;
+
+fn find_ascii_word_ci(haystack: &[u8], needle_lower: &[u8], from: usize) -> Option<usize> {
+    if needle_lower.is_empty()
+        || haystack.len() < needle_lower.len()
+        || from > haystack.len() - needle_lower.len()
+    {
+        return None;
+    }
+    let last = haystack.len() - needle_lower.len();
+    let mut i = from;
+    while i <= last {
+        if (i == 0 || !haystack[i - 1].is_ascii_alphanumeric())
+            && haystack[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_compound_duration_ms(s: &str) -> Option<(u64, usize)> {
+    let bytes = s.as_bytes();
+    let mut idx = 0usize;
+    let mut total_ms = 0.0_f64;
+    let mut matched = false;
+
+    while idx < bytes.len() {
+        let ws_start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        let num_start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == num_start {
+            idx = ws_start;
+            break;
+        }
+        if idx < bytes.len() && bytes[idx] == b'.' {
+            let frac_start = idx + 1;
+            if frac_start < bytes.len() && bytes[frac_start].is_ascii_digit() {
+                idx = frac_start;
+                while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                    idx += 1;
+                }
+            } else {
+                idx = ws_start;
+                break;
+            }
+        }
+        let Ok(val) = s[num_start..idx].parse::<f64>() else {
+            return None;
+        };
+        if !val.is_finite() || val < 0.0 {
+            return None;
+        }
+        let (unit_ms, unit_len) =
+            if idx + 2 <= bytes.len() && bytes[idx..idx + 2].eq_ignore_ascii_case(b"ms") {
+                (1.0_f64, 2usize)
+            } else if idx < bytes.len() {
+                match bytes[idx].to_ascii_lowercase() {
+                    b's' => (1_000.0, 1),
+                    b'm' => (60_000.0, 1),
+                    b'h' => (3_600_000.0, 1),
+                    b'd' => (86_400_000.0, 1),
+                    _ => {
+                        idx = ws_start;
+                        break;
+                    }
+                }
+            } else {
+                idx = ws_start;
+                break;
+            };
+        if idx + unit_len < bytes.len() && bytes[idx + unit_len].is_ascii_alphabetic() {
+            idx = ws_start;
+            break;
+        }
+        idx += unit_len;
+        total_ms += val * unit_ms;
+        matched = true;
+    }
+
+    if !matched || !total_ms.is_finite() || total_ms < 1.0 {
+        return None;
+    }
+    let max_ms = (MAX_GEMINI_RETRY_AFTER_SEC * 1_000) as f64;
+    Some((total_ms.round().min(max_ms) as u64, idx))
+}
+
+/// Extract retry/reset wait seconds from a Gemini 429 message or JSON payload
+/// (`src/lib/gemini/direct-client.mjs:parseRetryDurationMs` + Google RPC `quotaResetDelay`/`retryDelay`).
+pub(crate) fn parse_gemini_retry_after_sec(text: &str) -> Option<u64> {
+    if text.is_empty() {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let ms_to_sec = |ms: u64| -> Option<u64> {
+        if ms == 0 {
+            None
+        } else {
+            Some(ms.div_ceil(1_000).clamp(1, MAX_GEMINI_RETRY_AFTER_SEC))
+        }
+    };
+
+    for prefix in [
+        b"retry requires".as_slice(),
+        b"provider requested".as_slice(),
+    ] {
+        let mut pos = 0usize;
+        while let Some(found) = find_ascii_word_ci(bytes, prefix, pos) {
+            let mut i = found + prefix.len();
+            let ws = i;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i > ws {
+                let d_start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() && i - d_start < 9 {
+                    i += 1;
+                }
+                if i > d_start && (i >= bytes.len() || !bytes[i].is_ascii_digit()) {
+                    let ms_val = text[d_start..i].parse::<u64>().ok().unwrap_or(0);
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if i + 2 <= bytes.len() && bytes[i..i + 2].eq_ignore_ascii_case(b"ms") {
+                        i += 2;
+                        let ws2 = i;
+                        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        if i > ws2
+                            && i + 4 <= bytes.len()
+                            && bytes[i..i + 4].eq_ignore_ascii_case(b"wait")
+                            && (i + 4 == bytes.len() || !bytes[i + 4].is_ascii_alphanumeric())
+                        {
+                            if let Some(sec) = ms_to_sec(ms_val) {
+                                return Some(sec);
+                            }
+                        }
+                    }
+                }
+            }
+            pos = found + prefix.len();
+        }
+    }
+
+    {
+        let needle = b"retry-after-ms";
+        let mut pos = 0usize;
+        while let Some(found) = find_ascii_word_ci(bytes, needle, pos) {
+            let mut i = found + needle.len();
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'=' {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let d_start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() && i - d_start < 9 {
+                    i += 1;
+                }
+                if i > d_start && (i >= bytes.len() || !bytes[i].is_ascii_digit()) {
+                    if let Some(sec) = text[d_start..i].parse::<u64>().ok().and_then(ms_to_sec) {
+                        return Some(sec);
+                    }
+                }
+            }
+            pos = found + needle.len();
+        }
+    }
+
+    for prefix in [
+        b"resets in".as_slice(),
+        b"reset in".as_slice(),
+        b"reset after".as_slice(),
+    ] {
+        let mut pos = 0usize;
+        while let Some(found) = find_ascii_word_ci(bytes, prefix, pos) {
+            let mut i = found + prefix.len();
+            let ws = i;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i > ws {
+                if let Some((ms_val, _)) = parse_compound_duration_ms(&text[i..]) {
+                    if let Some(sec) = ms_to_sec(ms_val) {
+                        return Some(sec);
+                    }
+                }
+            }
+            pos = found + prefix.len();
+        }
+    }
+
+    for key in [b"quotaresetdelay".as_slice(), b"retrydelay".as_slice()] {
+        let mut pos = 0usize;
+        while let Some(found) = find_ascii_word_ci(bytes, key, pos) {
+            let mut i = found + key.len();
+            while i < bytes.len() && matches!(bytes[i], b'\\' | b'"' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b':' {
+                i += 1;
+                while i < bytes.len()
+                    && matches!(bytes[i], b'\\' | b'"' | b' ' | b'\t' | b'\r' | b'\n')
+                {
+                    i += 1;
+                }
+                if let Some((ms_val, consumed)) = parse_compound_duration_ms(&text[i..]) {
+                    let end = i + consumed;
+                    if end >= bytes.len() || matches!(bytes[end], b'"' | b'\\') {
+                        if let Some(sec) = ms_to_sec(ms_val) {
+                            return Some(sec);
+                        }
+                    }
+                }
+            }
+            pos = found + key.len();
+        }
+    }
+
+    None
+}
+
+/// Scope Gemini quota/rate-limit 429 cooldowns to the request's Antigravity quota group
+/// (`group:3p`, `group:gemini-argon-wtu`, or `group:gemini`), falling back to `*` only when
+/// the request's quota group is unknown and `account_wide` is true (`#3410` parity).
+pub(crate) fn resolve_gemini_cooldown_scope(
+    gemini_quota_group: Option<&str>,
+    account_wide: bool,
+) -> Option<CompactString> {
+    if let Some(grp) = gemini_quota_group.map(str::trim).filter(|g| !g.is_empty()) {
+        if grp.starts_with("group:") {
+            return Some(CompactString::from(grp));
+        }
+        return Some(CompactString::from(format!("group:{grp}")));
+    }
+    if account_wide {
+        Some(CompactString::const_new("*"))
+    } else {
+        None
+    }
+}
+
+fn failure_report_from_canonical_error(
+    err: &CanonicalStreamError,
+    quota_headers: Option<scheduler_proto::QuotaHeaders>,
+    gemini_quota_group: Option<&str>,
+) -> FailureReport {
+    let is_individual_quota = err.status == 429 && is_gemini_individual_quota_text(&err.message);
+    let lower_code = err.code.to_ascii_lowercase();
+    let lower_msg = err.message.to_ascii_lowercase();
+    let error_class =
+        if err.is_context_length_exceeded || is_context_length_exceeded_message(&err.message) {
+            ErrorClass::ContextTooLong
+        } else if lower_code.contains("timeout") || matches!(err.status, 408 | 504) {
+            ErrorClass::Timeout
+        } else if lower_code == "upstream_transport_error" || lower_code.contains("transport") {
+            ErrorClass::Transport
+        } else if lower_code == "runtime_queue_full"
+            || lower_msg.contains("runtime queue is full")
+            || lower_code == "crag_host_admission_busy"
+        {
+            ErrorClass::KernelBusy
+        } else {
+            match err.status {
+                429 if is_individual_quota => ErrorClass::QuotaExhausted,
+                429 => ErrorClass::RateLimit429,
+                529 => ErrorClass::Overloaded529,
+                401 | 403
+                    if crate::quota_headers::is_permanent_ban_text(&format!(
+                        "{lower_code} {lower_msg}"
+                    )) =>
+                {
+                    ErrorClass::PermanentBan
+                }
+                401 | 403 => ErrorClass::AuthError,
+                400..=499 => ErrorClass::Client4xx,
+                _ => ErrorClass::Server5xx,
+            }
+        };
+    let retry_after_sec = if matches!(
+        error_class,
+        ErrorClass::QuotaExhausted | ErrorClass::RateLimit429
+    ) {
+        parse_gemini_retry_after_sec(&err.message)
+    } else {
+        None
+    };
+    let cooldown_scope = if matches!(
+        error_class,
+        ErrorClass::QuotaExhausted | ErrorClass::RateLimit429
+    ) {
+        resolve_gemini_cooldown_scope(gemini_quota_group, is_individual_quota)
+    } else {
+        None
+    };
+    FailureReport {
+        http_status: err.status,
+        error_class,
+        error_signature: (!err.code.is_empty()).then(|| err.code.to_string()),
+        error_message: Some(err.message.clone()),
+        retry_after_sec,
+        quota_headers,
+        cooldown_scope,
+        exit_id: None,
+    }
+}
+
 /// Enabled target platform mask passed from `gateway-bin` (`KIN_RUST_DATAPLANE_PLATFORMS`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct EnabledTargetPlatforms {
@@ -1164,10 +1489,42 @@ fn pool_is_gemini_oauth_scoped(routing_raw: &Value, pool_id: &str) -> bool {
     }
 }
 
+fn pool_is_gemini_oauth_scoped_with_snapshot(
+    routing_raw: &Value,
+    config_snapshot: Option<&scheduler_core::snapshot::IndexedSnapshot>,
+    pool_id: &str,
+) -> bool {
+    if pool_is_gemini_oauth_scoped(routing_raw, pool_id) {
+        return true;
+    }
+    let Some(snap) = config_snapshot else {
+        return false;
+    };
+    let Some(pool) = snap.get_pool(pool_id) else {
+        return false;
+    };
+    if pool.provider_scope == scheduler_proto::ProviderScope::Google {
+        return true;
+    }
+    let mut saw_gemini_env = false;
+    for member in &pool.members {
+        if !member.enabled {
+            continue;
+        }
+        if member.node_type == NodeType::GeminiEnv {
+            saw_gemini_env = true;
+        } else {
+            return false;
+        }
+    }
+    saw_gemini_env
+}
+
 fn is_gemini_oauth_scoped_request(
     api_key: &ApiKeyAuthRecord,
     explicit_pool_id: Option<&str>,
     routing_raw: &Value,
+    config_snapshot: Option<&scheduler_core::snapshot::IndexedSnapshot>,
 ) -> bool {
     if api_key.effective_category() == "api" {
         return false;
@@ -1176,12 +1533,16 @@ fn is_gemini_oauth_scoped_request(
         return true;
     }
     if let Some(pid) = explicit_pool_id {
-        if pool_is_gemini_oauth_scoped(routing_raw, pid) {
+        if pool_is_gemini_oauth_scoped_with_snapshot(routing_raw, config_snapshot, pid) {
             return true;
         }
     }
     if api_key.allowed_pool_ids.len() == 1
-        && pool_is_gemini_oauth_scoped(routing_raw, api_key.allowed_pool_ids[0].as_str())
+        && pool_is_gemini_oauth_scoped_with_snapshot(
+            routing_raw,
+            config_snapshot,
+            api_key.allowed_pool_ids[0].as_str(),
+        )
     {
         return true;
     }
@@ -1563,31 +1924,49 @@ pub(crate) fn is_upstream_model_gate_error(status: u16, reason: &str, err_text: 
     false
 }
 
-/// Resolve Gemini quota bucket (`"3p"`, `"gemini-argon-wtu"`, or `"gemini"`)
-/// matching `src/lib/gemini/model-catalog.mjs:quotaGroupForModel`.
-pub(crate) fn quota_group_for_model(model: &str) -> Option<CompactString> {
-    let mut s = model.trim();
-    if s.is_empty() {
+fn strip_gemini_model_decorations(model: &str) -> Option<String> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    if s.len() >= 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"models/") {
-        s = &s[7..];
+    let mut s = trimmed.rsplit('/').next().unwrap_or(trimmed).trim();
+    if s.len() >= 4 && s.as_bytes()[s.len() - 4..].eq_ignore_ascii_case(b"[1m]") {
+        s = s[..s.len() - 4].trim();
     }
     if s.len() >= 3 && s.as_bytes()[..3].eq_ignore_ascii_case(b"ag-") {
         s = &s[3..];
+    } else if s.len() >= 12 && s.as_bytes()[..12].eq_ignore_ascii_case(b"antigravity-") {
+        s = &s[12..];
     }
     let lower = s.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return None;
-    }
+    (!lower.is_empty()).then_some(lower)
+}
+
+/// Resolve Gemini quota bucket (`"3p"`, `"gemini-argon-wtu"`, or `"gemini"`)
+/// matching `src/lib/gemini/model-catalog.mjs:quotaGroupForModel`.
+pub(crate) fn quota_group_for_model(model: &str) -> Option<CompactString> {
+    let lower = strip_gemini_model_decorations(model)?;
+    let is_openai_o_series = lower.starts_with('o')
+        && lower
+            .as_bytes()
+            .get(1)
+            .is_some_and(|b| (b'1'..=b'9').contains(b))
+        && lower
+            .as_bytes()
+            .get(2)
+            .is_none_or(|b| *b == b'-' || b.is_ascii_digit());
     if lower.starts_with("claude-")
+        || lower.starts_with("anthropic.claude-")
+        || matches!(lower.as_str(), "sonnet" | "opus" | "haiku" | "fable")
+        || lower.starts_with("sonnet-")
+        || lower.starts_with("opus-")
+        || lower.starts_with("haiku-")
+        || lower.starts_with("fable-")
+        || lower.starts_with("mythos-")
         || lower.starts_with("gpt-")
-        || lower.starts_with("chatgpt-")
+        || lower.starts_with("chatgpt")
         || lower.starts_with("codex")
-        || matches!(lower.as_str(), "o1" | "o3" | "o4")
-        || lower.starts_with("o1-")
-        || lower.starts_with("o3-")
-        || lower.starts_with("o4-")
+        || is_openai_o_series
     {
         Some(CompactString::const_new("3p"))
     } else if lower.contains("argon") {
@@ -1603,17 +1982,7 @@ pub(crate) fn resolve_gemini_model_group(
     model: &str,
     requested_effort: Option<&str>,
 ) -> Option<CompactString> {
-    let mut s = model.trim();
-    if s.len() >= 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"models/") {
-        s = &s[7..];
-    }
-    if s.len() >= 3 && s.as_bytes()[..3].eq_ignore_ascii_case(b"ag-") {
-        s = &s[3..];
-    }
-    let cleaned = s.trim().to_ascii_lowercase();
-    if cleaned.is_empty() {
-        return None;
-    }
+    let cleaned = strip_gemini_model_decorations(model)?;
     let effort_key = requested_effort
         .map(str::trim)
         .filter(|e| !e.is_empty())
@@ -1764,9 +2133,27 @@ pub fn classify_model_family_for_request(
     explicit_pool_id: Option<&str>,
     routing_raw: &Value,
 ) -> Option<(ModelFamily, &'static str)> {
+    classify_model_family_for_request_with_snapshot(
+        endpoint_kind,
+        model,
+        api_key,
+        explicit_pool_id,
+        routing_raw,
+        None,
+    )
+}
+
+pub fn classify_model_family_for_request_with_snapshot(
+    endpoint_kind: &InboundEndpointKind,
+    model: &str,
+    api_key: &ApiKeyAuthRecord,
+    explicit_pool_id: Option<&str>,
+    routing_raw: &Value,
+    config_snapshot: Option<&scheduler_core::snapshot::IndexedSnapshot>,
+) -> Option<(ModelFamily, &'static str)> {
     let base = classify_model_family_and_virtual_pool(endpoint_kind, model)?;
     if matches!(base.0, ModelFamily::Claude | ModelFamily::Openai)
-        && is_gemini_oauth_scoped_request(api_key, explicit_pool_id, routing_raw)
+        && is_gemini_oauth_scoped_request(api_key, explicit_pool_id, routing_raw, config_snapshot)
     {
         return Some((ModelFamily::Gemini, "__virtual_gemini__"));
     }
@@ -1818,28 +2205,17 @@ impl PendingAttemptFailure {
     fn from_canonical(
         canonical: CanonicalStreamError,
         quota_headers: Option<QuotaHeaders>,
+        gemini_quota_group: Option<&str>,
         retry_same_account: bool,
     ) -> Self {
-        let is_individual_quota = is_gemini_individual_quota_text(&canonical.message);
-        let is_perm_ban = {
-            let combined = format!("{} {}", canonical.code, canonical.message).to_ascii_lowercase();
-            crate::quota_headers::is_permanent_ban_text(&combined)
-        };
-        let error_class = match canonical.status {
-            429 if is_individual_quota => ErrorClass::QuotaExhausted,
-            429 => ErrorClass::RateLimit429,
-            529 => ErrorClass::Overloaded529,
-            401 | 403 if is_perm_ban => ErrorClass::PermanentBan,
-            401 | 403 => ErrorClass::AuthError,
-            400..=499 => ErrorClass::Client4xx,
-            _ => ErrorClass::Server5xx,
-        };
+        let report =
+            failure_report_from_canonical_error(&canonical, quota_headers, gemini_quota_group);
         Self {
             canonical,
-            error_class,
-            retry_after_sec: None,
-            quota_headers,
-            cooldown_scope: is_individual_quota.then(|| CompactString::const_new("*")),
+            error_class: report.error_class,
+            retry_after_sec: report.retry_after_sec,
+            quota_headers: report.quota_headers,
+            cooldown_scope: report.cooldown_scope,
             retry_same_account,
         }
     }
@@ -1848,7 +2224,8 @@ impl PendingAttemptFailure {
         FailureReport {
             http_status: self.canonical.status,
             error_class: self.error_class,
-            error_signature: Some(self.canonical.code.to_string()),
+            error_signature: (!self.canonical.code.is_empty())
+                .then(|| self.canonical.code.to_string()),
             error_message: Some(self.canonical.message.clone()),
             retry_after_sec: self.retry_after_sec,
             quota_headers: self.quota_headers.clone(),
@@ -1864,12 +2241,9 @@ fn release_active_lease_with_failure(
     exit_id: Option<String>,
 ) {
     if let Some((guard, _)) = active_lease.take() {
-        let outcome = if pending.error_class == ErrorClass::Timeout {
-            ReleaseOutcome::Timeout
-        } else {
-            ReleaseOutcome::Error
-        };
-        let _ = guard.release_failure(outcome, pending.to_failure_report(exit_id), None);
+        let report = pending.to_failure_report(exit_id);
+        let outcome = release_outcome_for_failure(&report);
+        let _ = guard.release_failure(outcome, report, None);
     }
 }
 
@@ -3489,37 +3863,40 @@ impl FailoverRunner {
         let has_virtual_api_pool = self.engine().has_pool("__virtual_api__");
         let key_cat = ctx.api_key.effective_category();
 
-        let (model_family, default_virtual_pool) = match classify_model_family_for_request(
-            &ctx.endpoint_kind,
-            &facts.requested_model,
-            &ctx.api_key,
-            explicit_pool.as_deref(),
-            &routing_snap.raw,
-        ) {
-            Some(pair) => pair,
-            None => {
-                if explicit_pool.is_some() {
-                    (ModelFamily::Other, "__virtual_claude__")
-                } else if key_cat == "api" && has_virtual_api_pool {
-                    (ModelFamily::Other, "__virtual_api__")
-                } else {
-                    let err = CanonicalStreamError {
-                        code: CompactString::const_new("model_not_supported"),
-                        message: format!(
-                            "Unsupported or unrecognized model `{}`",
-                            facts.requested_model
-                        ),
-                        status: 400,
-                        retryable: false,
-                        is_context_length_exceeded: false,
-                    };
-                    return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
-                        inbound_proto,
-                        &err,
-                    )));
+        let engine_cfg_snap = self.engine().config_snapshot();
+        let (model_family, default_virtual_pool) =
+            match classify_model_family_for_request_with_snapshot(
+                &ctx.endpoint_kind,
+                &facts.requested_model,
+                &ctx.api_key,
+                explicit_pool.as_deref(),
+                &routing_snap.raw,
+                Some(engine_cfg_snap.as_ref()),
+            ) {
+                Some(pair) => pair,
+                None => {
+                    if explicit_pool.is_some() {
+                        (ModelFamily::Other, "__virtual_claude__")
+                    } else if key_cat == "api" && has_virtual_api_pool {
+                        (ModelFamily::Other, "__virtual_api__")
+                    } else {
+                        let err = CanonicalStreamError {
+                            code: CompactString::const_new("model_not_supported"),
+                            message: format!(
+                                "Unsupported or unrecognized model `{}`",
+                                facts.requested_model
+                            ),
+                            status: 400,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        };
+                        return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                            inbound_proto,
+                            &err,
+                        )));
+                    }
                 }
-            }
-        };
+            };
 
         let prefer_virtual_api_pool = has_virtual_api_pool
             && (key_cat == "api"
@@ -5155,32 +5532,38 @@ impl FailoverRunner {
                             }
                             let err_msg = e.to_string();
                             let err_lower = err_msg.to_ascii_lowercase();
-                            let (code, error_class) = if err_lower.contains("runtime_queue_full")
+                            let typed_class = e.error_class();
+                            let (status, code, error_class) = if err_lower
+                                .contains("runtime_queue_full")
                                 || err_lower.contains("slot_busy")
                                 || err_lower.contains("runtime_queue_timeout")
                             {
                                 (
+                                    502,
                                     CompactString::const_new("runtime_queue_full"),
                                     ErrorClass::KernelBusy,
                                 )
-                            } else if err_lower.contains("timed out")
+                            } else if typed_class == ErrorClass::Timeout
+                                || err_lower.contains("timed out")
                                 || err_lower.contains("timeout")
                             {
                                 (
+                                    504,
                                     CompactString::const_new("upstream_timeout"),
                                     ErrorClass::Timeout,
                                 )
                             } else {
                                 (
+                                    502,
                                     CompactString::const_new("upstream_transport_error"),
-                                    ErrorClass::Transport,
+                                    typed_class,
                                 )
                             };
                             let pending = PendingAttemptFailure {
                                 canonical: CanonicalStreamError {
                                     code,
                                     message: err_msg,
-                                    status: 502,
+                                    status,
                                     retryable: true,
                                     is_context_length_exceeded: false,
                                 },
@@ -5425,9 +5808,40 @@ impl FailoverRunner {
                             }
                         }
                     }
+                    let readable_msg = extract_readable_upstream_error(&err_text, up_status);
+                    let is_individual_quota = up_status == StatusCode::TOO_MANY_REQUESTS
+                        && (is_gemini_individual_quota_text(&err_text)
+                            || is_gemini_individual_quota_text(&readable_msg)
+                            || is_gemini_individual_quota_text(class.reason.as_str()));
+                    let effective_error_class = if is_ctx_overflow {
+                        ErrorClass::ContextTooLong
+                    } else if is_individual_quota {
+                        ErrorClass::QuotaExhausted
+                    } else {
+                        class.error_class
+                    };
+                    let retry_after_sec = class.retry_after_sec.or_else(|| {
+                        if up_status == StatusCode::TOO_MANY_REQUESTS {
+                            parse_gemini_retry_after_sec(&err_text)
+                                .or_else(|| parse_gemini_retry_after_sec(&readable_msg))
+                        } else {
+                            None
+                        }
+                    });
+                    let cooldown_scope = if matches!(
+                        effective_error_class,
+                        ErrorClass::QuotaExhausted | ErrorClass::RateLimit429
+                    ) {
+                        resolve_gemini_cooldown_scope(
+                            gemini_quota_group.as_deref(),
+                            is_individual_quota,
+                        )
+                    } else {
+                        None
+                    };
                     let canonical = CanonicalStreamError {
                         code: class.reason.clone(),
-                        message: extract_readable_upstream_error(&err_text, up_status),
+                        message: readable_msg,
                         status: up_status.as_u16(),
                         retryable: class.retryable && !is_ctx_overflow,
                         is_context_length_exceeded: is_ctx_overflow,
@@ -5463,21 +5877,12 @@ impl FailoverRunner {
                             .await;
                     }
 
-                    let non_2xx_quota_headers = to_scheduler_quota_headers(&up_headers);
-                    let is_individual_quota = is_gemini_individual_quota_text(&err_text)
-                        || is_gemini_individual_quota_text(&canonical.message);
-                    let failure_error_class =
-                        if up_status == StatusCode::TOO_MANY_REQUESTS && is_individual_quota {
-                            ErrorClass::QuotaExhausted
-                        } else {
-                            class.error_class
-                        };
                     let pending = PendingAttemptFailure {
                         canonical: canonical.clone(),
-                        error_class: failure_error_class,
-                        retry_after_sec: class.retry_after_sec,
-                        quota_headers: non_2xx_quota_headers,
-                        cooldown_scope: is_individual_quota.then(|| CompactString::const_new("*")),
+                        error_class: effective_error_class,
+                        retry_after_sec,
+                        quota_headers: to_scheduler_quota_headers(&up_headers),
+                        cooldown_scope,
                         retry_same_account: class.retry_same_account,
                     };
                     let attempt_log = make_attempt_log(
@@ -5883,6 +6288,7 @@ impl FailoverRunner {
                                 let pending = PendingAttemptFailure::from_canonical(
                                     err,
                                     quota_hdrs.clone(),
+                                    gemini_quota_group.as_deref(),
                                     true,
                                 );
                                 let attempt_log = make_attempt_log(
@@ -6111,6 +6517,7 @@ impl FailoverRunner {
                             let pending = PendingAttemptFailure::from_canonical(
                                 err,
                                 quota_hdrs.clone(),
+                                gemini_quota_group.as_deref(),
                                 true,
                             );
                             let attempt_log =
@@ -6761,6 +7168,7 @@ impl FailoverRunner {
                                 let pending = PendingAttemptFailure::from_canonical(
                                     err,
                                     quota_hdrs.clone(),
+                                    gemini_quota_group.as_deref(),
                                     true,
                                 );
                                 let attempt_log = make_attempt_log(
@@ -7241,6 +7649,7 @@ impl FailoverRunner {
                     is_context_length_exceeded: false,
                 },
                 None,
+                gemini_quota_group.as_deref(),
                 false,
             )
         });
@@ -9827,6 +10236,11 @@ mod tests {
             Some("3p")
         );
         assert_eq!(
+            quota_group_for_model("antigravity-gpt-oss-120b").as_deref(),
+            Some("3p")
+        );
+        assert_eq!(quota_group_for_model("ag-o3-mini").as_deref(), Some("3p"));
+        assert_eq!(
             quota_group_for_model("ag-gemini-2.5-pro-argon").as_deref(),
             Some("gemini-argon-wtu")
         );
@@ -9834,7 +10248,30 @@ mod tests {
             quota_group_for_model("gemini-2.5-flash").as_deref(),
             Some("gemini")
         );
-
+        assert_eq!(
+            resolve_gemini_cooldown_scope(Some("3p"), true).as_deref(),
+            Some("group:3p")
+        );
+        assert_eq!(
+            resolve_gemini_cooldown_scope(None, true).as_deref(),
+            Some("*")
+        );
+        assert_eq!(
+            parse_gemini_retry_after_sec("Individual quota reached. Resets in 71h59m0s."),
+            Some(259_140)
+        );
+        assert_eq!(
+            parse_gemini_retry_after_sec("Your quota will reset after 159h48m18s."),
+            Some(575_298)
+        );
+        assert_eq!(
+            parse_gemini_retry_after_sec("provider requested 45000 ms wait"),
+            Some(45)
+        );
+        assert_eq!(
+            parse_gemini_retry_after_sec("{\"quotaResetDelay\":\"120s\"}"),
+            Some(120)
+        );
         let fleet = StubFleetStore {
             vms: vec![Arc::new(gateway_store::VmRuntimeRecord {
                 vm_id: CompactString::const_new("gem-1"),
@@ -12529,5 +12966,190 @@ mod tests {
             ProtoCacheTtl::OneHour,
             "conversation pin must expire after idle > 5m and adopt new routing 1h TTL"
         );
+    }
+
+    #[test]
+    fn failure_report_from_canonical_error_and_release_outcome_cover_every_classification_branch() {
+        let mk_err =
+            |status: u16, code: &str, message: &str, ctx_exceeded: bool| CanonicalStreamError {
+                code: CompactString::from(code),
+                message: message.to_owned(),
+                status,
+                retryable: status >= 500 || status == 429 || status == 408,
+                is_context_length_exceeded: ctx_exceeded,
+            };
+
+        // 1. ContextTooLong: explicit flag OR message match; counterexample without either -> Client4xx
+        let ctx_flag = failure_report_from_canonical_error(
+            &mk_err(400, "invalid_request_error", "bad input", true),
+            None,
+            None,
+        );
+        assert_eq!(ctx_flag.error_class, ErrorClass::ContextTooLong);
+        assert_eq!(
+            release_outcome_for_failure(&ctx_flag),
+            ReleaseOutcome::Error
+        );
+
+        let ctx_msg = failure_report_from_canonical_error(
+            &mk_err(
+                400,
+                "invalid_request_error",
+                "Prompt is too long: 250000 tokens > 200000",
+                false,
+            ),
+            None,
+            None,
+        );
+        assert_eq!(ctx_msg.error_class, ErrorClass::ContextTooLong);
+
+        let plain_400 = failure_report_from_canonical_error(
+            &mk_err(400, "invalid_request_error", "invalid temperature", false),
+            None,
+            None,
+        );
+        assert_eq!(plain_400.error_class, ErrorClass::Client4xx);
+
+        // 2. Timeout + ReleaseOutcome::Timeout: code contains "timeout", HTTP 408, HTTP 504; counterexample 502 -> Server5xx + Error
+        for err in [
+            mk_err(502, "upstream_timeout", "stream idle", false),
+            mk_err(408, "request_failed", "request timed out upstream", false),
+            mk_err(504, "gateway_error", "deadline exceeded", false),
+        ] {
+            let rep = failure_report_from_canonical_error(&err, None, None);
+            assert_eq!(
+                rep.error_class,
+                ErrorClass::Timeout,
+                "expected Timeout for {:?}",
+                err
+            );
+            assert_eq!(release_outcome_for_failure(&rep), ReleaseOutcome::Timeout);
+        }
+        let plain_502 = failure_report_from_canonical_error(
+            &mk_err(502, "bad_gateway", "upstream reset", false),
+            None,
+            None,
+        );
+        assert_eq!(plain_502.error_class, ErrorClass::Server5xx);
+        assert_eq!(
+            release_outcome_for_failure(&plain_502),
+            ReleaseOutcome::Error
+        );
+
+        // 3. Transport: code == "upstream_transport_error" or contains "transport"
+        let transport = failure_report_from_canonical_error(
+            &mk_err(502, "upstream_transport_error", "connection refused", false),
+            None,
+            None,
+        );
+        assert_eq!(transport.error_class, ErrorClass::Transport);
+        assert_eq!(
+            release_outcome_for_failure(&transport),
+            ReleaseOutcome::Error
+        );
+
+        // 4. KernelBusy: code == "runtime_queue_full", message contains "runtime queue is full", or code == "crag_host_admission_busy"
+        for err in [
+            mk_err(503, "runtime_queue_full", "busy", false),
+            mk_err(503, "api_error", "CRAG runtime queue is full", false),
+            mk_err(403, "crag_host_admission_busy", "host busy", false),
+        ] {
+            let rep = failure_report_from_canonical_error(&err, None, None);
+            assert_eq!(
+                rep.error_class,
+                ErrorClass::KernelBusy,
+                "expected KernelBusy for {:?}",
+                err
+            );
+            assert_eq!(release_outcome_for_failure(&rep), ReleaseOutcome::Error);
+        }
+        let plain_503 = failure_report_from_canonical_error(
+            &mk_err(503, "service_unavailable", "backend unavailable", false),
+            None,
+            None,
+        );
+        assert_eq!(plain_503.error_class, ErrorClass::Server5xx);
+
+        // 5. Individual quota 429 -> QuotaExhausted + parsed duration + scoped cooldown; generic 429 -> RateLimit429
+        let iq_3p = failure_report_from_canonical_error(
+            &mk_err(
+                429,
+                "resource_exhausted",
+                "Individual quota reached. Resets in 2m30s.",
+                false,
+            ),
+            None,
+            Some("3p"),
+        );
+        assert_eq!(iq_3p.error_class, ErrorClass::QuotaExhausted);
+        assert_eq!(iq_3p.retry_after_sec, Some(150));
+        assert_eq!(iq_3p.cooldown_scope.as_deref(), Some("group:3p"));
+
+        let iq_no_group = failure_report_from_canonical_error(
+            &mk_err(
+                429,
+                "resource_exhausted",
+                "Individual quota reached. Resets in 45s.",
+                false,
+            ),
+            None,
+            None,
+        );
+        assert_eq!(iq_no_group.error_class, ErrorClass::QuotaExhausted);
+        assert_eq!(iq_no_group.retry_after_sec, Some(45));
+        assert_eq!(iq_no_group.cooldown_scope.as_deref(), Some("*"));
+
+        let rl_3p = failure_report_from_canonical_error(
+            &mk_err(
+                429,
+                "rate_limit_error",
+                "Too many requests, try again in 12s",
+                false,
+            ),
+            None,
+            Some("3p"),
+        );
+        assert_eq!(rl_3p.error_class, ErrorClass::RateLimit429);
+        assert_eq!(rl_3p.cooldown_scope.as_deref(), Some("group:3p"));
+
+        let rl_claude = failure_report_from_canonical_error(
+            &mk_err(429, "rate_limit_error", "Rate limited", false),
+            None,
+            None,
+        );
+        assert_eq!(rl_claude.error_class, ErrorClass::RateLimit429);
+        assert_eq!(rl_claude.cooldown_scope, None);
+
+        // 6. 529 -> Overloaded529; 401/403 permanent ban vs transient/auth error; 422 -> Client4xx
+        let rep_529 = failure_report_from_canonical_error(
+            &mk_err(529, "overloaded_error", "Overloaded", false),
+            None,
+            None,
+        );
+        assert_eq!(rep_529.error_class, ErrorClass::Overloaded529);
+
+        let rep_ban = failure_report_from_canonical_error(
+            &mk_err(
+                403,
+                "permission_denied",
+                "Account disabled for TOS_VIOLATION",
+                false,
+            ),
+            None,
+            None,
+        );
+        assert_eq!(rep_ban.error_class, ErrorClass::PermanentBan);
+
+        let rep_auth = failure_report_from_canonical_error(
+            &mk_err(
+                403,
+                "permission_denied",
+                "VALIDATION_REQUIRED: verify account",
+                false,
+            ),
+            None,
+            None,
+        );
+        assert_eq!(rep_auth.error_class, ErrorClass::AuthError);
     }
 }
