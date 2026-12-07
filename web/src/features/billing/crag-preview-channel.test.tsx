@@ -408,7 +408,8 @@ describe('preview parent channel', () => {
       },
     })
     const canvas = render()
-    expect(html).toContain('首次开通使用权（一次性门槛）')
+    expect(html).toContain('新用户首次必选 · 一次性永久授权')
+    expect(html).toContain('一次买断 · 永久有效')
     expect(html).toContain('¥100')
     expect(html).toContain('¥120')
     state.layouts.forEach((effect) => effect())
