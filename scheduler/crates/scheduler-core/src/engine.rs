@@ -2332,7 +2332,6 @@ impl SchedulerEngine {
         if !rt.fast.has_free_concurrency_fast() {
             return;
         }
-
         for pool_id in pool_ids {
             let Some(queue) = self.pool_queues.get(pool_id) else {
                 continue;

@@ -1287,3 +1287,290 @@ async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one()
         .unwrap();
     assert_eq!(r_flash_ok.selected_node.node_key, "gemini_env:g1");
 }
+
+#[tokio::test]
+async fn anthropic_draining_band_soft_sinks_new_sessions_blocks_new_past_limit_and_keeps_full_concurrency()
+ {
+    use scheduler_core::{EngineOptions, SchedulerEngine};
+    use scheduler_proto::*;
+
+    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+
+    let mut vm_a = claude_node("drain_a");
+    vm_a.weight_tier = 9;
+    vm_a.plan_tier = Some(CompactString::const_new("pro"));
+    vm_a.capacity = NodeCapacityConfig {
+        max_concurrency: 4,
+        max_sessions: 16,
+        ..Default::default()
+    };
+    let mut vm_b = claude_node("open_b");
+    vm_b.weight_tier = 9;
+    vm_b.plan_tier = Some(CompactString::const_new("pro"));
+    vm_b.capacity = NodeCapacityConfig {
+        max_concurrency: 4,
+        max_sessions: 16,
+        ..Default::default()
+    };
+
+    let mut policy = AnthropicQuotaPolicy::default();
+    policy.quota.block_on_5h = true;
+    policy.quota.block_on_7d = true;
+    policy.quota.critical_band = 0.05;
+    policy.quota.gate_overshoot = 0.05;
+    policy.quota.exhaustion_guard = false;
+    policy.tiers.pro.limit_5h = 0.80;
+    policy.tiers.pro.limit_7d = 0.80;
+    policy.tiers.pro.max_concurrency = 4;
+
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_drain"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            anthropic_quota: Some(policy),
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("p_drain"),
+                provider_scope: ProviderScope::Anthropic,
+                queue_wait_ms: 0,
+                session_sticky_enabled: true,
+                session_busy_wait_ms: 0,
+                members: vec![
+                    PoolMemberConfig {
+                        node_key: vm_a.node_key.clone(),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: vm_a.node_id.clone(),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 1,
+                    },
+                    PoolMemberConfig {
+                        node_key: vm_b.node_key.clone(),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: vm_b.node_id.clone(),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 2,
+                    },
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![vm_a, vm_b],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+
+    let mk_req = |rid: &str, sid: &str, exclude: Vec<&str>| AcquireRequest {
+        request_id: CompactString::from(rid),
+        attempt_no: 1,
+        controller_epoch: CompactString::const_new("ep_drain"),
+        min_config_version: 1,
+        origin_pool_id: CompactString::const_new("p_drain"),
+        jev_downgrade_pool_id: None,
+        api_key_scope: ApiKeyScope {
+            api_key_id: CompactString::const_new("k_drain"),
+            pool_binding_mode: PoolBindingMode::StrictPool,
+            default_pool_id: Some(CompactString::const_new("p_drain")),
+            allowed_pool_ids: vec![CompactString::const_new("p_drain")],
+            ..Default::default()
+        },
+        model: CompactString::const_new("claude-sonnet-4-6"),
+        model_family: ModelFamily::Claude,
+        protocol: CompactString::const_new("anthropic"),
+        machine_id: None,
+        session_id: CompactString::from(sid),
+        session_id_source: Some(CompactString::const_new("caller")),
+        parent_session_id: None,
+        is_ephemeral_probe: false,
+        no_queue: true,
+        is_admin_diagnostic: false,
+        pin_node_key: None,
+        exclude_nodes: exclude.into_iter().map(CompactString::from).collect(),
+        keep_pin_on_model_gate: false,
+        model_gated_node_keys: vec![],
+        skip_session_gate: false,
+        session_affinity_first: true,
+        continuing_node_keys: vec![],
+        quota_group: None,
+        is_large_cold: false,
+        estimated_uncached_tokens: None,
+        is_fable_model: false,
+        model_group: None,
+        bypass_model_group_quota: false,
+    };
+
+    let release_ok = |e: &SchedulerEngine, lease_id: CompactString| {
+        e.release(ReleaseRequest {
+            lease_id,
+            outcome: ReleaseOutcome::Ok,
+            http_status: None,
+            error_class: None,
+            error_signature: None,
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+            cooldown_scope: None,
+        });
+    };
+
+    // 1. Seed two committed seated sessions `s_seated_1` and `s_seated_2` on `drain_a` while open (50%).
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:drain_a"),
+                quota_util_5h_pct: Some(50.0),
+                quota_util_7d_pct: Some(10.0),
+                ..Default::default()
+            },
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:open_b"),
+                quota_util_5h_pct: Some(20.0),
+                quota_util_7d_pct: Some(10.0),
+                ..Default::default()
+            },
+        ],
+    });
+    for sid in ["s_seated_1", "s_seated_2"] {
+        let seated = eng
+            .acquire(mk_req(
+                &format!("seed_{sid}"),
+                sid,
+                vec!["claude_vm:open_b"],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(seated.selected_node.node_key, "claude_vm:drain_a");
+        eng.commit(CommitRequest {
+            lease_id: seated.lease_id.clone(),
+        });
+        release_ok(&eng, seated.lease_id);
+    }
+
+    // 2. Pre-gate draining band `[limit - critical_band, limit)` (`76%` in `[75%, 80%)`):
+    //    - `/live` marks `drain_a` restricted (`QuotaGateReached`) WITHOUT reducing concurrency
+    //    - New unbound sessions prefer `open_b`, but fall back to `drain_a` when `open_b` is unavailable
+    //    - Per #3138, concurrent requests on `drain_a` are NOT capped to single-flight
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:drain_a"),
+            quota_util_5h_pct: Some(76.0),
+            ..Default::default()
+        }],
+    });
+    let live = eng.live_snapshot();
+    let live_a = live
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:drain_a")
+        .unwrap();
+    assert!(live_a.restricted);
+    assert!(
+        live_a
+            .restrict_reasons
+            .contains(&RestrictReason::QuotaGateReached)
+    );
+    assert_eq!(live_a.effective_max_concurrency, 4);
+
+    for i in 0..3 {
+        let resp = eng
+            .acquire(mk_req(
+                &format!("prefer_open_{i}"),
+                &format!("s_new_{i}"),
+                vec![],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.selected_node.node_key, "claude_vm:open_b",
+            "new unbound sessions must prefer open peer over draining-band node"
+        );
+        release_ok(&eng, resp.lease_id);
+    }
+
+    // Fallback + concurrent admission when open_b is excluded (no single-flight cap per #3138).
+    let c1 = eng
+        .acquire(mk_req("drain_fb_1", "s_fb_1", vec!["claude_vm:open_b"]))
+        .await
+        .unwrap();
+    let c2 = eng
+        .acquire(mk_req("drain_fb_2", "s_fb_2", vec!["claude_vm:open_b"]))
+        .await
+        .unwrap();
+    assert_eq!(c1.selected_node.node_key, "claude_vm:drain_a");
+    assert_eq!(c2.selected_node.node_key, "claude_vm:drain_a");
+    release_ok(&eng, c1.lease_id);
+    release_ok(&eng, c2.lease_id);
+
+    // 3. Overshoot band `[limit, limit + gate_overshoot)` (`82%` in `[80%, 85%)`):
+    //    - New sessions MUST NOT open on `drain_a` (`ExcludeReason::NewSessionBlocked`)
+    //    - Seated sessions `s_seated_1` & `s_seated_2` keep running concurrently on `drain_a`
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:drain_a"),
+            quota_util_5h_pct: Some(82.0),
+            ..Default::default()
+        }],
+    });
+    match eng
+        .acquire(mk_req(
+            "overshoot_new_blocked",
+            "s_brand_new",
+            vec!["claude_vm:open_b"],
+        ))
+        .await
+        .unwrap_err()
+    {
+        ScheduleError::PoolExhausted { explain, .. } => {
+            assert!(
+                explain.excluded.iter().any(|e| {
+                    e.node == "claude_vm:drain_a" && e.reason == ExcludeReason::NewSessionBlocked
+                }),
+                "new session past limit (82% >= 80%) must be blocked with NewSessionBlocked"
+            );
+        }
+        other => panic!("expected PoolExhausted(NewSessionBlocked), got {other:?}"),
+    }
+
+    let seated_o1 = eng
+        .acquire(mk_req("overshoot_seated_1", "s_seated_1", vec![]))
+        .await
+        .unwrap();
+    let seated_o2 = eng
+        .acquire(mk_req("overshoot_seated_2", "s_seated_2", vec![]))
+        .await
+        .unwrap();
+    assert_eq!(seated_o1.selected_node.node_key, "claude_vm:drain_a");
+    assert_eq!(seated_o2.selected_node.node_key, "claude_vm:drain_a");
+    release_ok(&eng, seated_o1.lease_id);
+    release_ok(&eng, seated_o2.lease_id);
+
+    // 4. Crossing `limit + gate_overshoot` (`85%`): even seated session yields `drain_a` and spills to `open_b`.
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:drain_a"),
+            quota_util_5h_pct: Some(85.0),
+            ..Default::default()
+        }],
+    });
+    let spilled = eng
+        .acquire(mk_req("gated_spill", "s_seated_1", vec![]))
+        .await
+        .unwrap();
+    assert_eq!(spilled.selected_node.node_key, "claude_vm:open_b");
+    release_ok(&eng, spilled.lease_id);
+}
