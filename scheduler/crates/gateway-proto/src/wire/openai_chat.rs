@@ -323,7 +323,7 @@ impl<'de> Visitor<'de> for ChatPartFactsSeed<'_> {
                 self.facts.has_media = true;
                 if img_url
                     .as_deref()
-                    .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"))
+                    .is_some_and(gateway_ir::is_remote_http_url_str)
                 {
                     self.facts.has_remote_images = true;
                 }
