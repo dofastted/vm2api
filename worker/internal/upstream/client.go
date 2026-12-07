@@ -86,10 +86,12 @@ func NewOAuthHTTPClient(proxyURL string, proxyRequired bool, timeout time.Durati
 		SetCookieJar(nil).
 		SetProxy(noProxy).
 		SetDial(dialContext)
-	client.GetClient().CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+	httpClient := client.GetClient()
+	httpClient.Timeout = timeout
+	httpClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
 		return errors.New("OAuth redirects are disabled")
 	}
-	return client.GetClient(), nil
+	return httpClient, nil
 }
 
 func NewTransparentHTTPClient(timeout time.Duration) (*http.Client, error) {
@@ -119,10 +121,12 @@ func NewTransparentOAuthHTTPClient(timeout time.Duration) (*http.Client, error) 
 		SetCookieJar(nil).
 		SetProxy(noProxy).
 		SetDial(dial)
-	client.GetClient().CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+	httpClient := client.GetClient()
+	httpClient.Timeout = timeout
+	httpClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
 		return errors.New("OAuth redirects are disabled")
 	}
-	return client.GetClient(), nil
+	return httpClient, nil
 }
 
 func noProxy(*http.Request) (*url.URL, error) {
@@ -178,6 +182,7 @@ func refuseHTTPClient(timeout time.Duration) *http.Client {
 		SetProxy(noProxy).
 		SetDial(refuse)
 	httpClient := client.GetClient()
+	httpClient.Timeout = timeout
 	httpClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
 		return errors.New("upstream redirects are disabled")
 	}
@@ -331,7 +336,7 @@ func normalizedPort(value *url.URL) string {
 	if value.Port() != "" {
 		return value.Port()
 	}
-	if value.Scheme == "https" {
+	if strings.EqualFold(value.Scheme, "https") {
 		return "443"
 	}
 	return "80"
