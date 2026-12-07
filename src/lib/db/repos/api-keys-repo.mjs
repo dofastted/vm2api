@@ -8,7 +8,7 @@
  */
 
 import { getDb } from '../database.mjs'
-import { notifyPrimaryTablesMutated, resolveRepoPgPool } from '../pg/repo-helper.mjs'
+import { notifyPrimaryTablesMutated, resolveRepoPgPool, withPgTransaction } from '../pg/repo-helper.mjs'
 
 const COLUMNS = [
   'id',
@@ -102,6 +102,13 @@ function toValue(rec, c) {
     return JSON.stringify(v)
   }
   return v
+}
+
+function normalizeAdvisoryPoolRef(rec) {
+  if (!rec || rec.deleted_at != null) return null
+  const ref = String(rec.vm_pool_id || '').trim()
+  if (!ref || ref.startsWith('__default_')) return null
+  return ref
 }
 
 const UPDATE_COLUMNS = COLUMNS.filter((c) => c !== 'id')
@@ -313,10 +320,21 @@ export class ApiKeysRepo {
   async insertAsync(rec) {
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.insert(rec)
-    const res = await pgPool.query(
-      PG_INSERT_SQL,
-      COLUMNS.map((c) => toValue(rec, c)),
-    )
+    const params = COLUMNS.map((c) => toValue(rec, c))
+    const poolRef = normalizeAdvisoryPoolRef(rec)
+    const res = poolRef
+      ? await withPgTransaction(pgPool, async (client) => {
+          await client.query("SELECT pg_advisory_xact_lock(hashtext('vm2api:vm_pool_ref'), hashtext($1))", [poolRef])
+          const existsRes = await client.query(
+            'SELECT (EXISTS (SELECT 1 FROM vm_pools WHERE id = $1) OR EXISTS (SELECT 1 FROM scheduler_pools WHERE id = $1)) AS ok',
+            [poolRef],
+          )
+          if (!existsRes?.rows?.[0]?.ok) {
+            throw Object.assign(new Error('账号池不存在'), { code: 'vm_pool_unknown' })
+          }
+          return client.query(PG_INSERT_SQL, params)
+        })
+      : await pgPool.query(PG_INSERT_SQL, params)
     notifyPrimaryTablesMutated(this.db, ['api_keys'])
     return rowToRec(res?.rows?.[0] || null)
   }
@@ -331,7 +349,25 @@ export class ApiKeysRepo {
   async updateAsync(rec) {
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.update(rec)
-    const res = await pgPool.query(PG_UPDATE_SQL, [...UPDATE_COLUMNS.map((c) => toValue(rec, c)), rec.id])
+    const params = [...UPDATE_COLUMNS.map((c) => toValue(rec, c)), rec.id]
+    const poolRef = normalizeAdvisoryPoolRef(rec)
+    const res = poolRef
+      ? await withPgTransaction(pgPool, async (client) => {
+          await client.query("SELECT pg_advisory_xact_lock(hashtext('vm2api:vm_pool_ref'), hashtext($1))", [poolRef])
+          const existsRes = await client.query(
+            `SELECT (
+              EXISTS (SELECT 1 FROM vm_pools WHERE id = $1)
+              OR EXISTS (SELECT 1 FROM scheduler_pools WHERE id = $1)
+              OR EXISTS (SELECT 1 FROM api_keys WHERE id = $2 AND vm_pool_id = $1 AND deleted_at IS NULL)
+            ) AS ok`,
+            [poolRef, rec.id],
+          )
+          if (!existsRes?.rows?.[0]?.ok) {
+            throw Object.assign(new Error('账号池不存在'), { code: 'vm_pool_unknown' })
+          }
+          return client.query(PG_UPDATE_SQL, params)
+        })
+      : await pgPool.query(PG_UPDATE_SQL, params)
     notifyPrimaryTablesMutated(this.db, ['api_keys'])
     return rowToRec(res?.rows?.[0] || null)
   }
