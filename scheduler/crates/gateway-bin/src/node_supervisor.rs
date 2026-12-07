@@ -318,18 +318,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn supervisor_propagates_env_reaps_sigkilled_child_and_wakes_backoff_on_shutdown() {
-        let mut cfg = GatewayConfig::default();
-        cfg.project_root = std::env::temp_dir();
-        cfg.data_dir = std::env::temp_dir().join("kin-sup-test-data");
-        cfg.dataplane_mode = DataplaneMode::Anthropic;
-        cfg.dataplane_platforms = DataplanePlatforms {
-            anthropic: true,
-            codex: false,
-            gemini: true,
-            api: false,
-        };
         // Spawn `/bin/sh <script>` ignoring SIGTERM so `shutdown()` exercises the SIGKILL + reap path.
-        cfg.node_bin = "/bin/sh".to_owned();
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -341,8 +330,20 @@ mod tests {
             "#!/bin/sh\ntrap '' TERM\nprintf '{\"event\":\"ready\",\"platforms\":\"%s\"}\\n' \"$KIN_RUST_DATAPLANE_PLATFORMS\"\nsleep 30\n",
         )
         .unwrap();
-        cfg.node_script = script_path.clone();
-
+        let cfg = GatewayConfig {
+            project_root: std::env::temp_dir(),
+            data_dir: std::env::temp_dir().join("kin-sup-test-data"),
+            dataplane_mode: DataplaneMode::Anthropic,
+            dataplane_platforms: DataplanePlatforms {
+                anthropic: true,
+                codex: false,
+                gemini: true,
+                api: false,
+            },
+            node_bin: "/bin/sh".to_owned(),
+            node_script: script_path.clone(),
+            ..Default::default()
+        };
         let sup = NodeSupervisor::spawn(cfg);
         let ev = sup
             .wait_for_event("ready", Duration::from_secs(3))
