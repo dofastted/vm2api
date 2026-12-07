@@ -24,8 +24,8 @@ use gateway_proto::{
 };
 use gateway_risk::{PreDispatchDecision, PreDispatchGate, PreDispatchInput};
 use gateway_store::{
-    ApiKeyAuthRecord, AuthStore, FleetSnapshotStore, LogSink, QuotaCheckVerdict, StoreError,
-    check_api_key_quota,
+    ApiKeyAuthRecord, AuthStore, FleetSnapshotStore, LogSink, MASTER_API_KEY_ID,
+    PANEL_SESSION_KEY_PREFIX, QuotaCheckVerdict, StoreError, check_api_key_quota,
 };
 use gateway_upstream::{
     EnabledTargetPlatforms, FailoverRunner, GatewayError, InboundEndpointKind,
@@ -37,14 +37,134 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use scheduler_daemon::auth::{INTERNAL_TOKEN_HEADER, constant_time_token_eq};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
 use tracing::{debug, warn};
 
 const MAX_ANTHROPIC_BODY_BYTES: usize = 64 * 1024 * 1024;
+const RATE_LIMITER_MAX_BUCKETS: usize = 10_000;
+
+#[derive(Clone, Debug)]
+struct RateBucket {
+    tokens: f64,
+    last: Instant,
+}
+
+/// Global token-bucket rate limiter matching `src/lib/core/security.mjs:61-94` (`createRateLimiter`)
+/// and `src/server.mjs` (`requireAuthAsync`):
+/// - `capacity <= 0 || refill_per_sec <= 0` disables limiting.
+/// - Bounded to `10_000` buckets (sweeps refilled buckets first, then evicts oldest).
+/// - Panel sessions (`__panel:<user>__`) are always bucketed under `panel:<user>`.
+/// - Master Key (`__master__`) is unlimited unless `rate_capacity_explicit == true` (`KIN_RATE_CAP` set).
+/// - Managed API keys follow their own panel limits (quota/window/concurrency).
+#[derive(Clone, Debug)]
+pub struct GatewayRateLimiter {
+    capacity: f64,
+    refill_per_sec: f64,
+    rate_capacity_explicit: bool,
+    buckets: Arc<Mutex<HashMap<String, RateBucket>>>,
+}
+
+impl GatewayRateLimiter {
+    pub fn new(capacity: f64, refill_per_sec: f64, rate_capacity_explicit: bool) -> Self {
+        Self {
+            capacity,
+            refill_per_sec,
+            rate_capacity_explicit,
+            buckets: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.capacity.is_finite()
+            && self.refill_per_sec.is_finite()
+            && self.capacity > 0.0
+            && self.refill_per_sec > 0.0
+    }
+
+    pub fn bucket_count(&self) -> usize {
+        self.buckets.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// Consume 1 token for `bucket_key`; returns `Err(retry_after_sec)` when rate-limited.
+    pub fn allow(&self, bucket_key: &str) -> Result<(), u64> {
+        if !self.is_enabled() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bucket) = guard.get_mut(bucket_key) {
+            let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
+            bucket.tokens = (bucket.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+            bucket.last = now;
+            if bucket.tokens < 1.0 {
+                let deficit = (1.0 - bucket.tokens).max(0.0);
+                let retry_after = (deficit / self.refill_per_sec).ceil().max(1.0) as u64;
+                return Err(retry_after);
+            }
+            bucket.tokens -= 1.0;
+            return Ok(());
+        }
+
+        if guard.len() >= RATE_LIMITER_MAX_BUCKETS {
+            let cap = self.capacity;
+            let refill = self.refill_per_sec;
+            guard.retain(|_, b| {
+                let elapsed = now.saturating_duration_since(b.last).as_secs_f64();
+                b.tokens + elapsed * refill < cap
+            });
+            if guard.len() >= RATE_LIMITER_MAX_BUCKETS {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, b)| b.last)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+        }
+
+        if self.capacity < 1.0 {
+            let deficit = (1.0 - self.capacity).max(0.0);
+            let retry_after = (deficit / self.refill_per_sec).ceil().max(1.0) as u64;
+            return Err(retry_after);
+        }
+        guard.insert(
+            bucket_key.to_owned(),
+            RateBucket {
+                tokens: self.capacity - 1.0,
+                last: now,
+            },
+        );
+        Ok(())
+    }
+
+    /// Apply Node `requireAuthAsync` rate-limit semantics to an authenticated key record.
+    pub fn check_authenticated(&self, api_key: &ApiKeyAuthRecord) -> Result<(), u64> {
+        if !self.is_enabled() {
+            return Ok(());
+        }
+        if api_key.id == MASTER_API_KEY_ID {
+            if self.rate_capacity_explicit {
+                let key = format!("master:{}", api_key.key_hash);
+                return self.allow(&key);
+            }
+            return Ok(());
+        }
+        if let Some(user) = api_key
+            .id
+            .strip_prefix(PANEL_SESSION_KEY_PREFIX)
+            .and_then(|s| s.strip_suffix("__"))
+        {
+            let key = format!("panel:{user}");
+            return self.allow(&key);
+        }
+        Ok(())
+    }
+}
 
 /// Trait-wired Rust dataplane handles injected into `GatewayHttpState`.
 /// Wave 3 binds the concrete constructors from `gateway-{store,risk,proto,upstream}`.
@@ -69,6 +189,7 @@ pub struct GatewayHttpState {
     pub internal_token: Option<Arc<String>>,
     pub stats: Option<GatewayStatsCollector>,
     pub spec_reload: Option<SpecReloadCoordinator>,
+    pub rate_limiter: Option<GatewayRateLimiter>,
 }
 
 impl GatewayHttpState {
@@ -93,7 +214,13 @@ impl GatewayHttpState {
             internal_token: None,
             stats: None,
             spec_reload: None,
+            rate_limiter: None,
         }
+    }
+
+    pub fn with_rate_limiter(mut self, rate_limiter: GatewayRateLimiter) -> Self {
+        self.rate_limiter = Some(rate_limiter);
+        self
     }
 
     pub fn with_dataplane_platforms(mut self, platforms: DataplanePlatforms) -> Self {
@@ -392,11 +519,35 @@ fn reject_overloaded(is_admin: bool, code: &str, message: &str) -> Response {
     resp
 }
 
+fn extract_panel_token(headers: &http::HeaderMap) -> Option<String> {
+    if let Some(v) = headers.get("x-panel-token").and_then(|v| v.to_str().ok()) {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+        for part in cookie_hdr.split(';') {
+            let trimmed = part.trim();
+            if let Some(val) = trimmed.strip_prefix("kin_panel_token=") {
+                let tok = val.trim();
+                if !tok.is_empty() {
+                    return Some(tok.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn extract_api_key_token(headers: &http::HeaderMap) -> Option<String> {
     extract_api_key_token_with_uri(headers, None)
 }
 
 fn extract_api_key_token_with_uri(headers: &http::HeaderMap, uri: Option<&Uri>) -> Option<String> {
+    if let Some(panel_tok) = extract_panel_token(headers) {
+        return Some(panel_tok);
+    }
     for hdr_name in ["x-api-key", "x-goog-api-key"] {
         if let Some(v) = headers.get(hdr_name).and_then(|v| v.to_str().ok()) {
             let trimmed = v.trim();
@@ -686,6 +837,7 @@ async fn handle_anthropic_shadow(
 
 async fn authenticate_and_check_quota(
     dp: &GatewayDataPlane,
+    rate_limiter: Option<&GatewayRateLimiter>,
     headers: &http::HeaderMap,
     uri: &Uri,
     proto: WireProtocol,
@@ -719,6 +871,21 @@ async fn authenticate_and_check_quota(
             ));
         }
     };
+
+    if let Some(limiter) = rate_limiter {
+        if let Err(retry_after) = limiter.check_authenticated(&api_key) {
+            let mut resp = localized_error_response(
+                proto,
+                429,
+                "gateway_rate_limit",
+                "Gateway rate limit exceeded. Retry later.",
+            );
+            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            return Err(resp);
+        }
+    }
 
     let now_ms = current_time_ms();
     match check_api_key_quota(&api_key, now_ms) {
@@ -879,7 +1046,15 @@ async fn handle_unified_http(
         }
     }
 
-    let api_key = match authenticate_and_check_quota(dp, &parts.headers, &parts.uri, proto).await {
+    let api_key = match authenticate_and_check_quota(
+        dp,
+        state.rate_limiter.as_ref(),
+        &parts.headers,
+        &parts.uri,
+        proto,
+    )
+    .await
+    {
         Ok(rec) => rec,
         Err(resp) => return resp,
     };
@@ -1028,6 +1203,7 @@ async fn handle_responses_websocket(
     let (mut parts, _body) = req.into_parts();
     let api_key = match authenticate_and_check_quota(
         &dp,
+        state.rate_limiter.as_ref(),
         &parts.headers,
         &parts.uri,
         WireProtocol::OpenAiResponses,
