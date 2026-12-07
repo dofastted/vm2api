@@ -1065,6 +1065,10 @@ pub(crate) fn flat_media_to_responses_part(media: &FlatMedia) -> Value {
                     }
                     Value::Object(obj)
                 }
+                MediaSource::Text { data } => json!({
+                    "type": "input_text",
+                    "text": data,
+                }),
                 MediaSource::FileId { file_id } => {
                     let mut obj = Map::new();
                     obj.insert("type".to_owned(), Value::String("input_image".to_owned()));
@@ -1103,6 +1107,12 @@ pub(crate) fn flat_media_to_responses_part(media: &FlatMedia) -> Value {
                         format!("data:{mime};base64,{data}")
                     };
                     obj.insert("file_data".to_owned(), Value::String(file_data));
+                }
+                MediaSource::Text { data } => {
+                    return json!({
+                        "type": "input_text",
+                        "text": data,
+                    });
                 }
                 MediaSource::Url { url } => {
                     obj.insert("file_url".to_owned(), Value::String(url.clone()));

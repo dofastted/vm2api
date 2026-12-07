@@ -24,8 +24,9 @@
 use crate::crypto_util::{hex_encode_lower, sha256};
 use crate::inbound::{
     CLAUDE_CODE_SECURITY_MONITOR_MARKERS, CLAUDE_CODE_SECURITY_MONITOR_MIN_LEN,
-    CLAUDE_CODE_SECURITY_MONITOR_PREFIX, OfficialCcDetailedVerdict, OfficialCcTier,
-    OfficialCcVerifyOptions, is_official_environment_block, parse_strict_official_user_id,
+    CLAUDE_CODE_SECURITY_MONITOR_PREFIX, DEFAULT_CC_REQUEST_CLASS, OfficialCcDetailedVerdict,
+    OfficialCcTier, OfficialCcVerifyOptions, is_official_environment_block,
+    normalize_allowed_cc_request_class, parse_strict_official_user_id,
     text_matches_clone_signature, verify_official_claude_code_detailed,
 };
 use crate::spec::current_spec;
@@ -1412,6 +1413,28 @@ fn parse_anthropic_full(
             Value::Array(header_betas.into_iter().map(Value::String).collect()),
         );
     }
+    if let Some(raw_val) = headers.get("x-claude-code-request-class") {
+        let normalized = raw_val
+            .to_str()
+            .ok()
+            .and_then(normalize_allowed_cc_request_class)
+            .unwrap_or(DEFAULT_CC_REQUEST_CLASS);
+        req.passthrough.extra_fields.insert(
+            "inbound_cc_request_class".to_owned(),
+            Value::String(normalized.to_owned()),
+        );
+    }
+    if let Some(raw_val) = headers.get("x-claude-1p-request-class") {
+        let normalized = raw_val
+            .to_str()
+            .ok()
+            .and_then(normalize_allowed_cc_request_class)
+            .unwrap_or(DEFAULT_CC_REQUEST_CLASS);
+        req.passthrough.extra_fields.insert(
+            "inbound_cc_1p_request_class".to_owned(),
+            Value::String(normalized.to_owned()),
+        );
+    }
 
     for (k, v) in obj {
         if matches!(
@@ -2203,7 +2226,7 @@ fn parse_anthropic_media_block(kind: MediaKind, bobj: &Map<String, Value>) -> Op
         }
         "text" => {
             let data = src.get("data").and_then(Value::as_str).unwrap_or("");
-            MediaSource::Base64 {
+            MediaSource::Text {
                 data: data.to_owned(),
             }
         }
@@ -3566,6 +3589,15 @@ impl AnthropicResponseRenderer {
                             "media_type": media.media_type.as_str(),
                             "data": data,
                         }),
+                        MediaSource::Text { data } => json!({
+                            "type": "text",
+                            "media_type": if media.media_type.is_empty() {
+                                "text/plain"
+                            } else {
+                                media.media_type.as_str()
+                            },
+                            "data": data,
+                        }),
                         MediaSource::Url { url } => json!({
                             "type": "url",
                             "url": url,
@@ -4057,5 +4089,152 @@ mod tests {
             } => assert_eq!(origin_account_id.as_deref(), Some("acct-owner-alpha")),
             other => panic!("expected AnthropicRedactedThinking, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_text_document_source_and_whitelisted_request_class_headers() {
+        let raw = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-5-5",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "document",
+                            "source": {
+                                "type": "text",
+                                "media_type": "text/plain",
+                                "data": "plain text doc\nline 2"
+                            }
+                        },
+                        {
+                            "type": "document",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "application/pdf",
+                                "data": "JVBERi0xLjQK"
+                            }
+                        }
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_doc_1",
+                            "name": "Read",
+                            "input": { "file_path": "notes.txt" }
+                        }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_doc_1",
+                            "content": [
+                                {
+                                    "type": "document",
+                                    "source": {
+                                        "type": "text",
+                                        "data": "nested tool text doc"
+                                    }
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("x-claude-code-request-class", "Subagent".parse().unwrap());
+        hdrs.insert("x-claude-1p-request-class", "COMPACTION".parse().unwrap());
+
+        let parsed = AnthropicWireParser.parse_normalized(&raw, &hdrs).unwrap();
+        match &parsed.items[0].block {
+            FlatBlock::Media(m) => {
+                assert_eq!(m.kind, MediaKind::Document);
+                assert_eq!(m.media_type.as_str(), "text/plain");
+                assert_eq!(
+                    m.source,
+                    MediaSource::Text {
+                        data: "plain text doc\nline 2".to_owned()
+                    }
+                );
+            }
+            other => panic!("expected MediaSource::Text document, got {other:?}"),
+        }
+        match &parsed.items[1].block {
+            FlatBlock::Media(m) => {
+                assert_eq!(m.media_type.as_str(), "application/pdf");
+                assert_eq!(
+                    m.source,
+                    MediaSource::Base64 {
+                        data: "JVBERi0xLjQK".to_owned()
+                    }
+                );
+            }
+            other => panic!("expected Base64 PDF document, got {other:?}"),
+        }
+        match &parsed.items[3].block {
+            FlatBlock::ToolResult { attachments, .. } => {
+                assert_eq!(attachments.len(), 1);
+                assert_eq!(attachments[0].media_type.as_str(), "text/plain");
+                assert_eq!(
+                    attachments[0].source,
+                    MediaSource::Text {
+                        data: "nested tool text doc".to_owned()
+                    }
+                );
+            }
+            other => panic!("expected ToolResult with text attachment, got {other:?}"),
+        }
+        assert_eq!(
+            parsed
+                .passthrough
+                .extra_fields
+                .get("inbound_cc_request_class")
+                .and_then(Value::as_str),
+            Some("subagent")
+        );
+        assert_eq!(
+            parsed
+                .passthrough
+                .extra_fields
+                .get("inbound_cc_1p_request_class")
+                .and_then(Value::as_str),
+            Some("compaction")
+        );
+
+        // Negative guard: unknown request-class falls back to `"main"`.
+        let mut bad_hdrs = HeaderMap::new();
+        bad_hdrs.insert(
+            "x-claude-code-request-class",
+            "evil_unknown".parse().unwrap(),
+        );
+        bad_hdrs.insert("x-claude-1p-request-class", "admin".parse().unwrap());
+        let parsed_bad = AnthropicWireParser
+            .parse_normalized(&raw, &bad_hdrs)
+            .unwrap();
+        assert_eq!(
+            parsed_bad
+                .passthrough
+                .extra_fields
+                .get("inbound_cc_request_class")
+                .and_then(Value::as_str),
+            Some("main")
+        );
+        assert_eq!(
+            parsed_bad
+                .passthrough
+                .extra_fields
+                .get("inbound_cc_1p_request_class")
+                .and_then(Value::as_str),
+            Some("main")
+        );
     }
 }

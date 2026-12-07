@@ -957,6 +957,12 @@ fn media_to_gemini_part(media: &FlatMedia, is_crag: bool) -> Option<Value> {
                 }
             }))
         }
+        MediaSource::Text { data } => {
+            if data.is_empty() {
+                return None;
+            }
+            Some(json!({ "text": data }))
+        }
         MediaSource::Url { url } => {
             if url.trim().is_empty() {
                 return None;

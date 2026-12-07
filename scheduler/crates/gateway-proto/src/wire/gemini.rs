@@ -2258,6 +2258,9 @@ fn encode_gemini_media_part(media: &FlatMedia) -> Option<Value> {
                 "data": data,
             }
         })),
+        MediaSource::Text { data } => Some(json!({
+            "text": data,
+        })),
         MediaSource::Url { url } => Some(json!({
             "fileData": {
                 "mimeType": media.media_type.as_str(),
