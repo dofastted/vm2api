@@ -333,3 +333,69 @@ test('write hooks receive parsed object directly and throttle hook error warning
   assert.equal(warns.length, 1, 'repeated hook errors on the same path within throttle window emit 1 warn')
   assert.match(warns[0], /hook boom/)
 })
+
+test('listVms uses parsed read cache and returns mutable nested summary copies', (t) => {
+  const root = makeProject()
+  t.after(() => {
+    invalidateReadCache()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  invalidateReadCache()
+  const file = writeVm(root, 'vm-cache-01', {
+    status: 'running',
+    machine: { memory: '2g', cpus: 2 },
+    runtime: { type: 'docker', ip: '127.0.0.1', pid: 101 },
+    stats: { requests: 7 },
+    fingerprint: { region: 'us' },
+    seed_policy: { mode: 'auto' },
+    unschedulable: { reason: 'manual' },
+    schedule_hold: { reason: 'maintenance' },
+    claude_reset_credits: { count: 1 },
+  })
+
+  const first = listVms(root)
+  assert.equal(first.length, 1)
+
+  const origReadFileSync = fs.readFileSync
+  let reads = 0
+  fs.readFileSync = function (...args) {
+    reads += 1
+    return origReadFileSync.apply(this, args)
+  }
+  let second
+  try {
+    second = listVms(root)
+  } finally {
+    fs.readFileSync = origReadFileSync
+  }
+  assert.equal(reads, 0, 'unchanged vms/*.json must hit parsed cache without fs.readFileSync')
+  assert.equal(second.length, 1)
+
+  // Mutating nested fields on the returned summary must never throw TypeError or poison cached records.
+  second[0].machine.memory = '8g'
+  second[0].runtime.pid = 999
+  second[0].stats.requests = 999
+  second[0].fingerprint.region = 'eu'
+  second[0].seed_policy.mode = 'manual'
+  second[0].unschedulable.reason = 'mutated'
+  second[0].schedule_hold.reason = 'mutated'
+  second[0].claude_reset_credits.count = 99
+
+  const third = listVms(root)
+  assert.equal(third[0].machine.memory, '2g')
+  assert.equal(third[0].runtime.pid, 101)
+  assert.equal(third[0].stats.requests, 7)
+  assert.equal(third[0].fingerprint.region, 'us')
+  assert.equal(third[0].seed_policy.mode, 'auto')
+  assert.equal(third[0].unschedulable.reason, 'manual')
+  assert.equal(third[0].schedule_hold.reason, 'maintenance')
+  assert.equal(third[0].claude_reset_credits.count, 1)
+
+  // External rewrite and deletion remain immediately visible.
+  atomicWriteJson(file, { id: 'vm-cache-01', name: 'updated', status: 'stopped', machine: { memory: '4g' } })
+  const updated = listVms(root)
+  assert.equal(updated[0].name, 'updated')
+  assert.equal(updated[0].machine.memory, '4g')
+  fs.rmSync(file)
+  assert.deepEqual(listVms(root), [])
+})

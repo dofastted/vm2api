@@ -9,12 +9,19 @@
 const DEFAULT_PG_PORT = 5432
 const DEFAULT_REDIS_PORT = 6379
 const DEFAULT_MAX_OPEN_CONNS = 25
+const EMBEDDED_DEFAULT_MAX_OPEN_CONNS = 8
 const MIN_MAX_OPEN_CONNS = 4
 const MAX_MAX_OPEN_CONNS = 200
 const DEFAULT_IDLE_TIMEOUT_MS = 30_000
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000
 const DEFAULT_STATEMENT_TIMEOUT_MS = 60_000
 const DEFAULT_IDLE_TX_TIMEOUT_MS = 30_000
+const DEFAULT_CACHE_L1_MAX_ITEMS = 8_192
+const EMBEDDED_DEFAULT_CACHE_L1_MAX_ITEMS = 1_024
+
+function isGatewayEmbedded(env = process.env) {
+  return String(env?.KIN_GATEWAY_EMBEDDED || '').trim() === '1'
+}
 
 function parseIntClamped(raw, fallback, min, max) {
   if (raw == null || raw === '') return fallback
@@ -72,9 +79,10 @@ export function resolvePgConfig({ connectionString, pgConfig, env = process.env 
   const explicitUrl =
     connectionString || pgConfig?.connectionString || env.VM2API_DATABASE_URL || env.DATABASE_URL || ''
 
+  const defaultMaxOpenConns = isGatewayEmbedded(env) ? EMBEDDED_DEFAULT_MAX_OPEN_CONNS : DEFAULT_MAX_OPEN_CONNS
   const totalMax = parseIntClamped(
     pgConfig?.max ?? env.VM2API_DB_MAX_OPEN_CONNS ?? env.DATABASE_MAX_OPEN_CONNS,
-    DEFAULT_MAX_OPEN_CONNS,
+    defaultMaxOpenConns,
     MIN_MAX_OPEN_CONNS,
     MAX_MAX_OPEN_CONNS,
   )
@@ -232,9 +240,10 @@ export function resolveRedisConfig({ redisUrl, redisConfig, env = process.env } 
 }
 
 export function resolveCacheConfig(env = process.env) {
+  const defaultL1MaxItems = isGatewayEmbedded(env) ? EMBEDDED_DEFAULT_CACHE_L1_MAX_ITEMS : DEFAULT_CACHE_L1_MAX_ITEMS
   return {
     disabled: parseBool(env.VM2API_CACHE_DISABLED, false),
-    l1MaxItems: parseIntClamped(env.VM2API_CACHE_L1_MAX_ITEMS, 8_192, 128, 200_000),
+    l1MaxItems: parseIntClamped(env.VM2API_CACHE_L1_MAX_ITEMS, defaultL1MaxItems, 128, 200_000),
     defaultTtlMs: parseIntClamped(env.VM2API_CACHE_TTL_MS, 60_000, 1_000, 3_600_000),
     apiKeyTtlMs: parseIntClamped(env.VM2API_APIKEY_CACHE_TTL_MS, 60_000, 1_000, 600_000),
     billingTtlMs: parseIntClamped(env.VM2API_BILLING_CACHE_TTL_MS, 300_000, 5_000, 3_600_000),

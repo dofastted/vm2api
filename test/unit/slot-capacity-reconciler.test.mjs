@@ -327,3 +327,51 @@ test('adopting a live limit is not refused on a host already over budget', async
   assert.equal(fx.events.filter((e) => e.kind === 'host_memory_exhausted').length, 0)
   fx.cleanup()
 })
+
+test('tick bounds readStats concurrency with a fixed worker pool and isolates per-slot errors', async (t) => {
+  const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'slot-cap-pool-'))
+  t.after(() => fs.rmSync(projectRoot, { recursive: true, force: true }))
+  const vms = Array.from({ length: 12 }, (_, i) => pro(`cf-${String(i).padStart(2, '0')}`))
+  let inFlight = 0
+  let peakInFlight = 0
+  const seen = []
+  const raised = []
+
+  const reconciler = createSlotCapacityReconciler({
+    projectRoot,
+    listTargets: () => vms.map((vm) => structuredClone(vm)),
+    getRouting: () => ({}),
+    concurrency: 4,
+    readStats: async (vm) => {
+      inFlight += 1
+      peakInFlight = Math.max(peakInFlight, inFlight)
+      seen.push(vm.id)
+      try {
+        await new Promise((r) => setTimeout(r, 15))
+        if (vm.id === 'cf-03') throw new Error('boom-async')
+        if (vm.id === 'cf-07') return Promise.reject(new Error('boom-reject'))
+        return { oomKills: 0, pidsMaxHits: 0, pidsLimit: 256, memoryCurrentBytes: 64 * 1024 ** 2 }
+      } finally {
+        inFlight -= 1
+      }
+    },
+    raiseMemory: async (_root, vm, memory) => {
+      raised.push([vm.id, memory])
+      return { ok: true, memory }
+    },
+    raisePids: async (_root, _vm, pids) => ({ ok: true, pids_limit: pids }),
+    hostMemory: () => ({ totalBytes: 64 * GiB, availableBytes: 64 * GiB }),
+    log: null,
+  })
+
+  const out = await reconciler.tick()
+  assert.equal(out.ok, true)
+  assert.equal(seen.length, 12, 'every running slot must be probed')
+  assert.ok(peakInFlight > 1, `expected parallel readStats fan-out, got peak=${peakInFlight}`)
+  assert.ok(peakInFlight <= 4, `expected peak concurrency <= 4, got ${peakInFlight}`)
+  assert.equal(inFlight, 0)
+  // cf-03 and cf-07 failed stats read (skipped cleanly), the remaining 10 still reconciled.
+  assert.equal(raised.length, 10)
+  assert.equal(out.results.find((r) => r.vm_id === 'cf-03')?.skipped, 'stats_unreadable')
+  assert.equal(out.results.find((r) => r.vm_id === 'cf-07')?.skipped, 'stats_unreadable')
+})

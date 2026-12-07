@@ -9,6 +9,7 @@ import {
   inspectDockerContainerMemory,
   parseCgroupMemoryLimit,
   raiseDockerSlotMemory,
+  readSlotCgroupStats,
   validateDockerMemoryRaise,
 } from '../../src/lib/vm/docker-slot-memory.mjs'
 
@@ -334,4 +335,101 @@ test('lost response with delayed daemon application stays unknown and never issu
   assert.equal(f.state.HostConfig.Memory, GIB)
   assert.equal(f.calls.filter((c) => c.path.endsWith('/update')).length, 1)
   assert.equal(f.saved().machine.memory, '512m')
+})
+
+test('readSlotCgroupStats reads all 5 cgroup files in a single docker exec call', async (t) => {
+  const f = await fixture(t, {
+    cgroup: ({ command }) => {
+      assert.equal(command[0], '/bin/sh')
+      assert.equal(command[1], '-c')
+      assert.match(command[2], /memory\.events/)
+      assert.match(command[2], /pids\.events/)
+      assert.match(command[2], /pids\.max/)
+      assert.match(command[2], /memory\.max/)
+      assert.match(command[2], /memory\.current/)
+      return {
+        exitCode: 0,
+        stdout: [
+          '',
+          '===KIN_CG:memEvents===',
+          'low 0',
+          'oom_kill 3',
+          '',
+          '===KIN_CG:pidsEvents===',
+          'max 2',
+          '',
+          '===KIN_CG:pidsMax===',
+          '512',
+          '',
+          '===KIN_CG:memMax===',
+          String(GIB),
+          '',
+          '===KIN_CG:memCurrent===',
+          String(HALF),
+          '',
+        ].join('\n'),
+      }
+    },
+  })
+  const stats = await readSlotCgroupStats(f.vm, { connect: f.connect, id: ID })
+  assert.deepEqual(stats, {
+    oomKills: 3,
+    pidsMaxHits: 2,
+    pidsLimit: 512,
+    memoryBytes: GIB,
+    memoryCurrentBytes: HALF,
+  })
+  assert.equal(f.calls.filter((c) => c.path.endsWith('/exec')).length, 1, 'must batch all 5 reads into 1 docker exec')
+})
+
+test('readSlotCgroupStats handles missing individual cgroup files and returns null when both event files are absent', async (t) => {
+  const fPartial = await fixture(t, {
+    cgroup: () => ({
+      exitCode: 0,
+      stdout: [
+        '===KIN_CG:memEvents===',
+        'oom_kill 1',
+        '===KIN_CG:pidsEvents===',
+        '__KIN_CG_MISSING__',
+        '===KIN_CG:pidsMax===',
+        'max',
+        '===KIN_CG:memMax===',
+        '__KIN_CG_MISSING__',
+        '===KIN_CG:memCurrent===',
+        '262144',
+      ].join('\n'),
+    }),
+  })
+  const partial = await readSlotCgroupStats(fPartial.vm, { connect: fPartial.connect, id: ID })
+  assert.deepEqual(partial, {
+    oomKills: 1,
+    pidsMaxHits: 0,
+    pidsLimit: null,
+    memoryBytes: null,
+    memoryCurrentBytes: 262144,
+  })
+
+  const fNone = await fixture(t, {
+    cgroup: () => ({
+      exitCode: 0,
+      stdout: [
+        '===KIN_CG:memEvents===',
+        '__KIN_CG_MISSING__',
+        '===KIN_CG:pidsEvents===',
+        '__KIN_CG_MISSING__',
+        '===KIN_CG:pidsMax===',
+        '512',
+        '===KIN_CG:memMax===',
+        String(GIB),
+        '===KIN_CG:memCurrent===',
+        String(HALF),
+      ].join('\n'),
+    }),
+  })
+  assert.equal(await readSlotCgroupStats(fNone.vm, { connect: fNone.connect, id: ID }), null)
+
+  const fFail = await fixture(t, {
+    cgroup: () => ({ exitCode: 1, stdout: '' }),
+  })
+  assert.equal(await readSlotCgroupStats(fFail.vm, { connect: fFail.connect, id: ID }), null)
 })
