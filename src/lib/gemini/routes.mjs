@@ -498,6 +498,15 @@ export function isGeminiResponsesCompactPath(value) {
   return value === '/v1/responses/compact' || value === '/responses/compact'
 }
 
+export function isGeminiImagesPath(value) {
+  return (
+    value === '/v1/images/generations' ||
+    value === '/images/generations' ||
+    value === '/v1/images/edits' ||
+    value === '/images/edits'
+  )
+}
+
 export function geminiKeyAllowsPath(pathname, method) {
   return (
     isGeminiPublicPath(pathname) ||
@@ -505,6 +514,7 @@ export function geminiKeyAllowsPath(pathname, method) {
     // for other callers is path-independent.
     isGeminiSharedPath(pathname) ||
     (method === 'POST' && isGeminiResponsesCompactPath(pathname)) ||
+    (method === 'POST' && isGeminiImagesPath(pathname)) ||
     (method === 'POST' && (pathname === '/v1/messages' || pathname === '/messages')) ||
     (method === 'GET' &&
       (['/models', '/v1/models', '/v1beta/models', '/v1/usage', '/v1/me/quota', '/v1/me/usage'].includes(pathname) ||

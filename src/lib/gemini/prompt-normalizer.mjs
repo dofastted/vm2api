@@ -19,6 +19,7 @@ import {
   normalizeCragGeminiInboundSystemMode,
 } from './inbound-system-policy.mjs'
 import {
+  canonicalizeInlineBase64,
   clampEffortToSupported,
   effortFromThinkingBudget,
   isDecodableInlineTextMime,
@@ -29,6 +30,7 @@ import {
   resolveGeminiModelFormatProfile,
   thinkingBudgetFromEffort,
 } from '../protocol/gemini-model-policy.mjs'
+import { normalizeAnthropicImageBlock, normalizeInlineImageDataUrl } from '../protocol/remote-image-materialize.mjs'
 import {
   DEFAULT_GEMINI_WAF_SANITIZER_CONFIG,
   PART_SCOPE,
@@ -1571,7 +1573,12 @@ function runCragWafSanitizeGeminiBody(
   const effectiveDataUrlMode = resolveEffectiveWafDataUrlMode(waf.text_data_url_mode, {
     respectEnv: respectDataUrlEnv,
   })
-  const processDataUrls = wafEnabled ? { mode: effectiveDataUrlMode } : false
+  const processDataUrls = wafEnabled
+    ? {
+        mode: effectiveDataUrlMode,
+        allowMime: (mime) => isSupportedGeminiInlineBinaryMime(mime, { target: 'antigravity' }),
+      }
+    : false
   const customRules = wafEnabled ? waf.custom_rules || [] : []
 
   if (!wafEnabled && mode === 'off') {
@@ -5298,6 +5305,59 @@ export function canonicalizeInboundForAntigravity(
     }
     return prependGlobalPromptIdempotent(policyRes.text, globalPrompt, getSystemOpts())
   }
+  const normalizeOpenAIWireImagePart = (part) => {
+    if (!isPlainObj(part)) return part
+    if (part.type === 'image_url') {
+      if (typeof part.image_url === 'string') {
+        const nextUrl = normalizeInlineImageDataUrl(part.image_url, 'image/png')
+        return nextUrl !== part.image_url ? { ...part, image_url: nextUrl } : part
+      }
+      if (isPlainObj(part.image_url) && typeof part.image_url.url === 'string') {
+        const nextUrl = normalizeInlineImageDataUrl(part.image_url.url, 'image/png')
+        return nextUrl !== part.image_url.url ? { ...part, image_url: { ...part.image_url, url: nextUrl } } : part
+      }
+      return part
+    }
+    if (part.type === 'input_image' || part.type === 'output_image') {
+      if (typeof part.image_url === 'string') {
+        const nextUrl = normalizeInlineImageDataUrl(part.image_url, 'image/png')
+        return nextUrl !== part.image_url ? { ...part, image_url: nextUrl } : part
+      }
+      if (isPlainObj(part.image_url) && typeof part.image_url.url === 'string') {
+        const nextUrl = normalizeInlineImageDataUrl(part.image_url.url, 'image/png')
+        return nextUrl !== part.image_url.url ? { ...part, image_url: { ...part.image_url, url: nextUrl } } : part
+      }
+      if (typeof part.url === 'string') {
+        const nextUrl = normalizeInlineImageDataUrl(part.url, 'image/png')
+        return nextUrl !== part.url ? { ...part, url: nextUrl } : part
+      }
+      return part
+    }
+    return part
+  }
+
+  const normalizeGeminiWireInlinePart = (part) => {
+    if (!isPlainObj(part)) return part
+    const key = isPlainObj(part.inlineData) ? 'inlineData' : isPlainObj(part.inline_data) ? 'inline_data' : null
+    if (!key) return part
+    const inner = part[key]
+    const mimeKey = inner.mimeType !== undefined ? 'mimeType' : inner.mime_type !== undefined ? 'mime_type' : null
+    const nextMime = mimeKey ? normalizeGeminiMediaMime(inner[mimeKey]) : undefined
+    const canonical = typeof inner.data === 'string' ? canonicalizeInlineBase64(inner.data) : null
+    const nextData = canonical ?? inner.data
+    if ((mimeKey && nextMime !== inner[mimeKey]) || nextData !== inner.data) {
+      return {
+        ...part,
+        [key]: {
+          ...inner,
+          ...(mimeKey ? { [mimeKey]: nextMime } : {}),
+          data: nextData,
+        },
+      }
+    }
+    return part
+  }
+
   const dataUrlAttachState = { attached: new Map(), attachedChars: 0 }
   const isAntigravityAttachableMime = (mime) => isSupportedGeminiInlineBinaryMime(mime, { target: 'antigravity' })
   const recordDataUrlChange = () => {
@@ -6078,12 +6138,20 @@ export function canonicalizeInboundForAntigravity(
               nextContent.push(blk)
               continue
             }
+            if (blk.type === 'image') {
+              const normImg = normalizeAnthropicImageBlock(blk)
+              if (normImg !== blk) contentChanged = true
+              nextContent.push(normImg)
+              continue
+            }
             if (blk.type === 'document' && isPlainObj(blk.source)) {
               if (blk.source.type === 'content' && Array.isArray(blk.source.content)) {
                 contentChanged = true
                 for (const sub of blk.source.content) {
                   if (isPlainObj(sub) && sub.type === 'text' && typeof sub.text === 'string') {
                     pushDecodedAnthropicText(sub.text, partIdx)
+                  } else if (isPlainObj(sub) && sub.type === 'image') {
+                    nextContent.push(normalizeAnthropicImageBlock(sub))
                   } else if (isPlainObj(sub) && sub.type === 'document' && isPlainObj(sub.source)) {
                     const subDecoded = decodeAnthropicDocText(sub.source)
                     if (subDecoded !== null) pushDecodedAnthropicText(subDecoded || '.', partIdx)
@@ -6200,7 +6268,11 @@ export function canonicalizeInboundForAntigravity(
                     }
                     preservedMediaSubs.push(sub)
                   } else if (isPlainObj(sub) && sub.type === 'image') {
-                    preservedMediaSubs.push(sub)
+                    const normSub = normalizeAnthropicImageBlock(sub)
+                    if (normSub !== sub) subChanged = true
+                    preservedMediaSubs.push(normSub)
+                    nextSub.push(normSub)
+                    continue
                   } else if (isPlainObj(sub) && sub.type === 'tool_reference' && typeof sub.tool_name === 'string') {
                     subChanged = true
                     const line = `Tool reference: ${sub.tool_name}`
@@ -6237,12 +6309,23 @@ export function canonicalizeInboundForAntigravity(
                   nextBlk = { ...nextBlk, content: nextSub }
                 }
               } else if (isPlainObj(blk.content)) {
-                const collapsedObj = cleanWireToolOutputObj(collapseWireDataUrlsInValue(blk.content))
-                if (collapsedObj !== blk.content) {
-                  contentChanged = true
-                  nextBlk = { ...nextBlk, content: collapsedObj }
+                if (blk.content.type === 'image' || blk.content.type === 'document') {
+                  const normSingle =
+                    blk.content.type === 'image' ? normalizeAnthropicImageBlock(blk.content) : blk.content
+                  preservedMediaSubs.push(normSingle)
+                  if (normSingle !== blk.content) {
+                    contentChanged = true
+                    nextBlk = { ...nextBlk, content: normSingle }
+                  }
+                  extractedText = ''
+                } else {
+                  const collapsedObj = cleanWireToolOutputObj(collapseWireDataUrlsInValue(blk.content))
+                  if (collapsedObj !== blk.content) {
+                    contentChanged = true
+                    nextBlk = { ...nextBlk, content: collapsedObj }
+                  }
+                  extractedText = JSON.stringify(collapsedObj)
                 }
-                extractedText = JSON.stringify(collapsedObj)
               }
               const rawUseId = typeof nextBlk.tool_use_id === 'string' ? nextBlk.tool_use_id.trim() : ''
               const match = tracker.matchResult({ id: rawUseId, name: nextBlk.name || '', reservedExactIds })
@@ -6645,6 +6728,15 @@ export function canonicalizeInboundForAntigravity(
                 }
                 continue
               }
+            }
+            if (
+              isPlainObj(part) &&
+              (part.type === 'image_url' || part.type === 'input_image' || part.type === 'output_image')
+            ) {
+              const normPart = normalizeOpenAIWireImagePart(part)
+              if (normPart !== part) cChanged = true
+              nextContent.push(normPart)
+              continue
             }
             if (isPlainObj(part) && typeof part.text === 'string') {
               if (isUser) {
@@ -7142,6 +7234,16 @@ export function canonicalizeInboundForAntigravity(
             }
             return cleanedTop === it.text ? it : { ...it, text: cleanedTop }
           }
+          if (it.type === 'input_image') {
+            inCallBatch = false
+            seenFirstUser = true
+            const normImg = normalizeOpenAIWireImagePart(it)
+            return {
+              type: 'message',
+              role: 'user',
+              content: [normImg, { type: 'input_text', text: '.' }],
+            }
+          }
           if (it.type === 'input_file') {
             inCallBatch = false
             const isFirstUserNoSystem = !seenFirstUser && !finalStaticSystemText && !hadInboundSystem
@@ -7308,6 +7410,15 @@ export function canonicalizeInboundForAntigravity(
                   continue
                 }
               }
+              if (
+                isPlainObj(part) &&
+                (part.type === 'image_url' || part.type === 'input_image' || part.type === 'output_image')
+              ) {
+                const normPart = normalizeOpenAIWireImagePart(part)
+                if (normPart !== part) cChanged = true
+                nextContent.push(normPart)
+                continue
+              }
               if (isPlainObj(part) && typeof part.text === 'string') {
                 if (isUser) {
                   const extracted = extractWireUserDataUrls(part.text)
@@ -7451,7 +7562,11 @@ export function canonicalizeInboundForAntigravity(
                   }
                   preservedMediaParts.push(sub)
                 } else if (isPlainObj(sub) && (sub.type === 'input_image' || sub.type === 'image_url')) {
-                  preservedMediaParts.push(sub)
+                  const normSub = normalizeOpenAIWireImagePart(sub)
+                  if (normSub !== sub) outArrChanged = true
+                  preservedMediaParts.push(normSub)
+                  nextOutArr.push(normSub)
+                  continue
                 } else if (isPlainObj(sub) && typeof sub.text === 'string') {
                   const cleanSub = cleanWireToolOutputText(
                     stripIllegalControlChars(collapseWireDataUrlsInText(sub.text)),
@@ -7486,8 +7601,9 @@ export function canonicalizeInboundForAntigravity(
                 nextItem.output.type === 'image_url' ||
                 nextItem.output.type === 'input_file'
               const foldedObj = isNativeMediaOut
-                ? nextItem.output
+                ? normalizeOpenAIWireImagePart(nextItem.output)
                 : cleanWireToolOutputObj(collapseWireDataUrlsInValue(nextItem.output))
+              if (isNativeMediaOut) preservedMediaParts.push(foldedObj)
               const cleanObj = sanitizeJsonControlCharsDeep(foldedObj)
               if (cleanObj !== nextItem.output) nextItem = { ...nextItem, output: cleanObj }
               extractedOutText = JSON.stringify(cleanObj)
@@ -7850,6 +7966,10 @@ export function canonicalizeInboundForAntigravity(
               continue
             }
           }
+          const normInline = normalizeGeminiWireInlinePart(p)
+          if (normInline !== p) turnChanged = true
+          nextParts.push(normInline)
+          continue
         }
         if (typeof p.text === 'string') {
           if (hasSignedThoughtField(p)) {
@@ -7963,7 +8083,10 @@ export function canonicalizeInboundForAntigravity(
                     }
                   }
                 }
-                preservedNestedMedia.push(np)
+                const normNested = normalizeGeminiWireInlinePart(np)
+                if (normNested !== np) nestedChanged = true
+                preservedNestedMedia.push(normNested)
+                return normNested
               } else if (isPlainObj(np.fileData) || isPlainObj(np.file_data)) {
                 preservedNestedMedia.push(np)
               } else if (typeof np.text === 'string' && !isProtectedThoughtPart(np)) {

@@ -168,7 +168,7 @@
     },
     "shm": {
       "require_shm": true,
-      "request_mb": 4,
+      "request_mb": 16,
       "response_mb": 16
     },
     "waf_sanitizer": {
@@ -206,6 +206,7 @@
     "crag_strict_passthrough": false,
     "preserve_pruned_tool_results": false,
     "tool_result_prune_cache_mib": 32,
+    "materialize_remote_images": true,
     "min_max_tokens": { "enabled": true, "value": 128, "mode": "floor" }
   },
   "official_cc": {

@@ -1995,7 +1995,7 @@ export function collapseTextDataUrlsInValue(value, { mode, minChars } = {}) {
  * (up to 16 attachments / 15 MB) and fold invalid, over-limit, or non-attachable locations
  * (`systemInstruction`, `model` turns, `functionResponse`) into compact length placeholders. Copy-on-write.
  */
-export function processTextDataUrls(body, { mode, minChars } = {}) {
+export function processTextDataUrls(body, { mode, minChars, allowMime = null } = {}) {
   if (!isPlainObj(body)) return { body, changed: false, count: 0 }
   const policy = resolveTextDataUrlPolicy({ mode, minChars })
   if (!policy) return { body, changed: false, count: 0 }
@@ -2073,6 +2073,7 @@ export function processTextDataUrls(body, { mode, minChars } = {}) {
           minChars: policy.minChars,
           attachable: true,
           state: attachState,
+          allowMime,
         })
 
         if (extracted.changed) {
