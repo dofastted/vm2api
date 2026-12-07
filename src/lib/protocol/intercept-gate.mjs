@@ -725,7 +725,7 @@ export function shouldEscalateJevBan(verdict, jev = null) {
   return score < JEV_BAN_CONFIDENCE_FLOOR
 }
 
-function mergeLogErrorDetails(logBag, patch) {
+export function mergeLogErrorDetails(logBag, patch) {
   if (!logBag || !patch || !Object.keys(patch).length) return
   logBag.error_details = { ...(logBag.error_details || {}), ...patch }
 }
