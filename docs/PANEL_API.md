@@ -366,7 +366,7 @@ H1 删除已绑定槽时，控制面保留最小私有回收记录，只有严�
 {"quota":{"daily_session_gate":{"enabled":false,"reset_timezone":"UTC","tier_limits":{"default":0,"pro":0,"max_5x":0,"max_20x":0,"team":0,"enterprise":0}}}}
 ```
 
-- `enabled`：布尔，默认 `false`；开启后按账号等级限制 Anthropic 槽位每个自然日的新建主会话数（已有粘性会话、子代理、临时探测及管理员 pin 诊断不拦截）。
+- `enabled`：布尔，默认 `false`；开启后按账号等级限制 Anthropic 槽位每个自然日的新建主会话数（已有会话的续接、管理员诊断及服务端生成的摘要压缩续接不拦截；子代理的新会话和普通临时探测同样受限）。
 - `reset_timezone`：标准 IANA 时区名（默认 `"UTC"`，拒绝纯偏移量如 `"+08:00"`），按该时区自然日零点重置。
 - `tier_limits`：`default` / `pro` / `max_5x` / `max_20x` / `team` / `enterprise` 六档整数 `0`–`100000`；`0` 始终表示该档不限（不回退 `default`），未识别或 Free 账号使用 `default`。
 - 全池因该闸门无法承接新主会话时返回 HTTP `429`（`type: "rate_limit_error"`，`code: "daily_session_limit"`，带 `Retry-After` 至最早重置时刻）。
