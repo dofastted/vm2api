@@ -13,6 +13,10 @@ use std::path::PathBuf;
 
 pub const MIN_WORKER_THREADS: usize = 1;
 pub const MAX_WORKER_THREADS: usize = 256;
+pub const DEFAULT_MAX_BODY_CEILING_BYTES: usize = 128 * 1024 * 1024;
+pub const DEFAULT_MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_REQUEST_MIB_MIN: u64 = 8;
+pub const MAX_REQUEST_MIB_MAX: u64 = 128;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -201,6 +205,7 @@ pub struct GatewayConfig {
     pub rate_capacity: f64,
     pub rate_refill_per_sec: f64,
     pub rate_capacity_explicit: bool,
+    pub max_body_bytes: usize,
 }
 
 impl Default for GatewayConfig {
@@ -242,6 +247,7 @@ impl Default for GatewayConfig {
             rate_capacity: 60.0,
             rate_refill_per_sec: 1.0,
             rate_capacity_explicit: false,
+            max_body_bytes: DEFAULT_MAX_BODY_CEILING_BYTES,
         }
     }
 }
@@ -365,6 +371,7 @@ impl GatewayConfig {
             std::env::var("KIN_RATE_CAP").ok().as_deref(),
             std::env::var("KIN_RATE_REFILL").ok().as_deref(),
         );
+        let max_body_bytes = parse_max_body_env(std::env::var("KIN_MAX_BODY").ok().as_deref());
 
         Self {
             project_root,
@@ -400,6 +407,7 @@ impl GatewayConfig {
             rate_capacity,
             rate_refill_per_sec,
             rate_capacity_explicit,
+            max_body_bytes,
         }
     }
 
@@ -435,6 +443,40 @@ pub fn parse_rate_limit_env(cap_raw: Option<&str>, refill_raw: Option<&str>) -> 
         .filter(|v| v.is_finite())
         .unwrap_or(1.0);
     (rate_capacity, rate_refill_per_sec, rate_capacity_explicit)
+}
+
+/// Parse `KIN_MAX_BODY` ceiling matching `src/lib/core/config.mjs:248`.
+pub fn parse_max_body_env(raw: Option<&str>) -> usize {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_BODY_CEILING_BYTES)
+}
+
+/// Resolve inbound request body limit from `routing.failover.max_request_mib` (`8..=128` MiB,
+/// default `32` MiB), capped by the process ceiling (`KIN_MAX_BODY`, default `128` MiB),
+/// matching `src/lib/core/config.mjs:69-91` (`maxRequestBytes` / `inboundBodyLimit`).
+pub fn resolve_inbound_body_limit_bytes(
+    routing: &serde_json::Value,
+    ceiling_bytes: usize,
+) -> usize {
+    let cap = if ceiling_bytes > 0 {
+        ceiling_bytes
+    } else {
+        DEFAULT_MAX_REQUEST_BYTES
+    };
+    let panel_bytes = routing
+        .get("failover")
+        .and_then(|f| f.get("max_request_mib"))
+        .and_then(|v| v.as_f64())
+        .filter(|&mib| mib.is_finite() && mib > 0.0)
+        .map(|mib| {
+            let clamped = (mib.round() as u64).clamp(MAX_REQUEST_MIB_MIN, MAX_REQUEST_MIB_MAX);
+            (clamped as usize).saturating_mul(1024 * 1024)
+        })
+        .unwrap_or(DEFAULT_MAX_REQUEST_BYTES);
+    cap.min(panel_bytes)
 }
 
 fn generate_ephemeral_token() -> String {

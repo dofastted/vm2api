@@ -150,6 +150,7 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
         cfg.rate_refill_per_sec,
         cfg.rate_capacity_explicit,
     ))
+    .with_max_body_bytes(cfg.max_body_bytes)
     .with_internal_stats(cfg.internal_token.clone(), stats_collector)
     .with_spec_reload(cfg.internal_token.clone(), spec_reload);
     let router = build_gateway_router(http_state);

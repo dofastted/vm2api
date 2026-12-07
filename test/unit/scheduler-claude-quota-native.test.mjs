@@ -259,3 +259,129 @@ test('real scheduler: draining band soft-sinks new sessions, blocks new seats pa
   assert.equal(seatedCont.selected_node.node_key, 'claude_vm:vm-a')
   await runtime.releaseLease(seatedCont.lease_id, 'ok')
 })
+
+test('real scheduler: honors Web limit=100% above 85% and applies per-slot quota_override via syncConfigNow', async (t) => {
+  const binPath = [
+    process.env.KIN_SCHEDULER_BIN,
+    path.resolve('bin/kin-scheduler'),
+    path.resolve('scheduler/target/release/kin-scheduler'),
+    path.resolve('scheduler/target/debug/kin-scheduler'),
+  ].find((file) => file && fs.existsSync(file))
+  assert.ok(binPath, 'build kin-scheduler or set KIN_SCHEDULER_BIN')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-web-cfg-'))
+  const vms = [
+    {
+      id: 'vm-hi',
+      owner_user_id: 'tenant-a',
+      status: 'running',
+      schedulable: true,
+      policy: { maxConcurrency: 4, priority: 10 },
+      claude: { account_uuid: 'account-hi', account_tier: 'pro' },
+    },
+    {
+      id: 'vm-lo',
+      owner_user_id: 'tenant-a',
+      status: 'running',
+      schedulable: true,
+      policy: { maxConcurrency: 4, priority: 3 },
+      claude: { account_uuid: 'account-lo', account_tier: 'pro' },
+    },
+  ]
+  const reset = new Date(Date.now() + 3_600_000).toISOString()
+  const accounts = [
+    {
+      account_id: 'account-hi',
+      vm_id: 'vm-hi',
+      unified: {
+        headers: {
+          '5h': { utilization: 0.86, reset, status: 'allowed' },
+          '7d': { utilization: 0.91, reset, status: 'allowed' },
+        },
+      },
+    },
+    {
+      account_id: 'account-lo',
+      vm_id: 'vm-lo',
+      unified: {
+        headers: {
+          '5h': { utilization: 0.1, reset, status: 'allowed' },
+          '7d': { utilization: 0.1, reset, status: 'allowed' },
+        },
+      },
+    },
+  ]
+  const runtime = createSchedulerRuntime({
+    getDb: () => null,
+    getVms: () => vms,
+    getRoutingConfig: () => ({
+      quota: {
+        block_on_5h: true,
+        block_on_7d: true,
+        critical_band: 0.05,
+        gate_overshoot: 0,
+        exhaustion_guard: true,
+        exhaustion_guard_new_session: 0.99,
+        exhaustion_guard_stop: 1,
+      },
+      tiers: {
+        default: { limit_5h: 1, limit_7d: 1, max_concurrency: 4 },
+        pro: { limit_5h: 1, limit_7d: 1, max_concurrency: 4 },
+        max: { limit_5h: 1, limit_7d: 1, max_concurrency: 8 },
+      },
+    }),
+    accountQuota: { snapshot: () => ({ accounts }) },
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath,
+      dataDir: tmp,
+      socketPath: path.join(tmp, 's.sock'),
+      tokenPath: path.join(tmp, 's.token'),
+      capFile: path.join(tmp, 's.cap.json'),
+    },
+  })
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  const key = {
+    id: 'web-cfg-key',
+    user_id: 'tenant-a',
+    group_type: 'anthropic',
+    allowed_vms: ['vm-hi', 'vm-lo'],
+  }
+  const mkParams = () => ({
+    apiKeyKind: 'managed',
+    apiKeyRecord: key,
+    ownerScope: { type: 'user', userId: 'tenant-a' },
+    model: 'claude-sonnet-4-6',
+    protocol: 'anthropic',
+    nodeTypes: ['claude_vm'],
+    sessionId: crypto.randomUUID(),
+    noQueue: true,
+  })
+
+  await runtime.start({ waitMs: 5_000, startLoops: false })
+  await runtime.pushTelemetryNow()
+
+  // 86% 5h / 91% 7d must remain unrestricted when Web limit=100%, critical_band=5% (drain line 95%).
+  const lease1 = await runtime.acquireNode(mkParams())
+  assert.equal(lease1.selected_node.node_key, 'claude_vm:vm-hi')
+  assert.equal(lease1.explain.order[0].sub_bucket, 0)
+  await runtime.releaseLease(lease1.lease_id, 'ok')
+
+  // Crossing 95% enters configured draining band and sinks below vm-lo.
+  accounts[0].unified.headers['7d'].utilization = 0.96
+  await runtime.pushTelemetryNow()
+  const lease2 = await runtime.acquireNode(mkParams())
+  assert.equal(lease2.selected_node.node_key, 'claude_vm:vm-lo')
+  await runtime.releaseLease(lease2.lease_id, 'ok')
+
+  // Per-slot override applied via syncConfigNow alone (without telemetry push) takes effect immediately.
+  vms[0].policy.quota = { block_on_7d: false }
+  await runtime.syncConfigNow('panel_vm_quota_override')
+  const lease3 = await runtime.acquireNode(mkParams())
+  assert.equal(lease3.selected_node.node_key, 'claude_vm:vm-hi')
+  assert.equal(lease3.explain.order[0].sub_bucket, 0)
+  await runtime.releaseLease(lease3.lease_id, 'ok')
+})

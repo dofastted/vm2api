@@ -1,11 +1,14 @@
 //! Error attribution, dual-granularity (node + node/model) cooldowns, 429 Sink,
 //! poison-request multi-node rollback (`poison_tracker`, 120s TTL), and manual `/admin/unrest`.
 
-use crate::admission::{applicable_cooldown_scopes, format_quota_group_scope};
+use crate::admission::{
+    applicable_cooldown_scopes, format_quota_group_scope, is_quota_near_limit_for_cooldown,
+};
 use crate::delta::DirtyDeltaRing;
 use crate::events::EventRingBuffer;
 use crate::lease::ActiveLease;
 use crate::node_state::{ModelCooldownEntry, NodeRuntimeState};
+use crate::snapshot::IndexedSnapshot;
 use compact_str::CompactString;
 use dashmap::DashMap;
 use scheduler_proto::{
@@ -207,6 +210,7 @@ fn is_iso_timestamp_like(s: &str) -> bool {
 pub fn apply_failure(
     lease: &ActiveLease,
     failure: &FailureReport,
+    snap: Option<&IndexedSnapshot>,
     nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
     poison_tracker: &DashMap<RequestId, PoisonWindow>,
     provider_last_healthy: &DashMap<Provider, AtomicU64>,
@@ -325,10 +329,14 @@ pub fn apply_failure(
 
                 let scope = resolve_cooldown_scope(lease, failure, true);
                 let retry_ms = failure.retry_after_sec.map(|s| s.saturating_mul(1000));
+                let quota_near_limit = snap
+                    .and_then(|s| s.get_node(&lease.node_key).map(|node| (s, node)))
+                    .map(|(s, node)| is_quota_near_limit_for_cooldown(s, node, &st, now_ms))
+                    .unwrap_or_else(|| st.effective_max_quota_pct(now_ms) >= 90.0);
                 let apply_cooldown = lease.node_type == NodeType::GeminiEnv
                     || failure.cooldown_scope.is_some()
                     || retry_ms.is_some_and(|ms| ms > 5_000)
-                    || st.max_quota_pct() >= 90.0;
+                    || quota_near_limit;
 
                 if apply_cooldown {
                     if scope.as_str() == "*" {
@@ -1252,6 +1260,7 @@ mod tests {
                 apply_failure(
                     &lease,
                     &failure,
+                    None,
                     &nodes,
                     &poison_tracker,
                     &provider_last_healthy,
