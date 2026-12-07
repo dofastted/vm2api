@@ -380,4 +380,46 @@ describe('preview parent channel', () => {
     })
     expect(parent.postMessage).not.toHaveBeenCalled()
   })
+
+  it('applies CRAGGemini commerce.access_pass drafts and relays access_pass selection', () => {
+    receive({
+      ...draft,
+      product: 'craggemini',
+      selected: 'custom',
+      draft: {
+        plans: [],
+        commerce: {
+          unit_amount_minor: 2000,
+          max_amount_minor: 999900,
+          min_slots: 1,
+          max_slots: 100,
+          min_months: 1,
+          max_months: 12,
+          custom_enabled: true,
+          custom_renewable: true,
+          access_pass: {
+            enabled: true,
+            amount_minor: 10000,
+            bonus_slots: 2,
+            bonus_days: 30,
+            name: 'CRAGGemini 使用权',
+          },
+        },
+      },
+    })
+    const canvas = render()
+    expect(html).toContain('首次开通使用权（一次性门槛）')
+    expect(html).toContain('¥100')
+    expect(html).toContain('¥120')
+    state.layouts.forEach((effect) => effect())
+    expect(parent.postMessage).toHaveBeenLastCalledWith(
+      { type: 'crag-preview:applied', seq: 1 },
+      origin
+    )
+    canvas.props.onPick('access_pass')
+    expect(parent.postMessage).toHaveBeenLastCalledWith(
+      { type: 'crag-preview:select', sku: 'access_pass' },
+      origin
+    )
+  })
 })
