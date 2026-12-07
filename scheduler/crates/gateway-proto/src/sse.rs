@@ -107,11 +107,15 @@ impl Utf8SseFrameDecoder {
         if self.buf.len().saturating_add(chunk.len()) > self.max_buffer_bytes {
             return Err(ProtoError::BufferLimitExceeded(self.max_buffer_bytes));
         }
+        // The buffered prefix contains no complete delimiter. Only the final two
+        // bytes can still start a delimiter (\n\n or \n\r\n) that ends in this chunk.
+        let mut scan_from = self.buf.len().saturating_sub(2);
         self.buf.extend_from_slice(chunk);
         let mut frames = Vec::new();
-        while let Some(end) = find_frame_delimiter(&self.buf) {
-            let frame = self.buf.split_to(end).freeze();
+        while let Some(end) = find_frame_delimiter(&self.buf[scan_from..]) {
+            let frame = self.buf.split_to(scan_from + end).freeze();
             frames.push(frame);
+            scan_from = 0;
         }
         Ok(frames)
     }
