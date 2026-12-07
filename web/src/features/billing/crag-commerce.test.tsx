@@ -1,7 +1,7 @@
 import type { ButtonHTMLAttributes, InputHTMLAttributes } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { api } from '@/lib/api'
+import { api, ApiError } from '@/lib/api'
 import { CragCommerce, type CommerceRules } from './crag-commerce'
 import { normalizeLayout } from './crag-layout'
 
@@ -418,5 +418,42 @@ describe('CragCommerce', () => {
       slots: 1,
       months: 1,
     })
+
+    // 3. When access-pass status check fails (e.g. 503 shop_device_unavailable), surface
+    // the actionable diagnostic with retry, do not misclassify as a new user, and do not
+    // fire a broken quote request.
+    state.values = []
+    vi.mocked(api).mockReset()
+    onOrder.mockReset()
+    vi.mocked(api).mockImplementation(async (path: string) => {
+      if (path === '/api/panel/gemini/crag-shop/access-pass') {
+        throw new ApiError('host unavailable', 503, 'shop_device_unavailable')
+      }
+      throw new Error(`unexpected quote call: ${path}`)
+    })
+    render({
+      rules: geminiRules,
+      plans: [],
+      sku: 'custom',
+      quoteEndpoint: '/api/panel/gemini/crag-shop/quote',
+      accessPassEndpoint: '/api/panel/gemini/crag-shop/access-pass',
+    })
+    await quote()
+    const failedHtml = render({
+      rules: geminiRules,
+      plans: [],
+      sku: 'custom',
+      quoteEndpoint: '/api/panel/gemini/crag-shop/quote',
+      accessPassEndpoint: '/api/panel/gemini/crag-shop/access-pass',
+    })
+    expect(failedHtml).toContain('无法读取本机宿主设备 ID')
+    expect(failedHtml).toContain('重试核验')
+    expect(failedHtml).not.toContain('首次开通使用权（一次性门槛）')
+    await quote()
+    expect(
+      vi
+        .mocked(api)
+        .mock.calls.some(([p]) => p === '/api/panel/gemini/crag-shop/quote')
+    ).toBe(false)
   })
 })

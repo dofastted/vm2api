@@ -3,7 +3,6 @@ import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { authorizePanelRoute } from '../../src/lib/admin/panel-acl.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
@@ -20,7 +19,9 @@ import {
 } from '../../src/lib/admin/crag-shop.mjs'
 import { createShopSupplier } from '../../src/lib/admin/crag-shop-supplier.mjs'
 import { deriveOrderReceipt, loadOrderReceiptKey } from '../../src/lib/admin/crag-shop-receipt.mjs'
-import { applyMigrations, createDatabase } from '../../src/lib/db/database.mjs'
+import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
+import { applyPgMigrations } from '../../src/lib/db/pg/migrations-runner.mjs'
+import { createPgSyncDb } from '../../src/lib/db/pg/pg-sync-db.mjs'
 import { checkCragLicense, cragTargetIds } from '../../src/lib/vm/crag-license.mjs'
 import { createCragSubscription } from '../../src/lib/vm/crag-subscription.mjs'
 import { cragSubscriptionPublicDirectory } from '../../src/lib/vm/crag-subscription-paths.mjs'
@@ -31,6 +32,7 @@ import {
   seedEncryptedPackage,
   signSubscriptionBytes,
 } from '../fixtures/crag-license.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
 const PANEL = 'https://panel.example.test'
 const SHOP = 'https://www.vm2api.org'
@@ -42,15 +44,30 @@ const ACTION = 'https://gateway.example.test/submit.php'
 const PROOF = 'fixture-receipt'
 const PERSON = { panelUser: 'alice', panelBuyerOwner: 'panel:alice-id' }
 const OTHER = { panelUser: 'bob', panelBuyerOwner: 'panel:bob-id', panelRole: 'admin' }
-const MIGRATIONS = new URL('../../src/lib/db/migrations/', import.meta.url)
-const MIGRATION = new URL('056_crag_shop_orders.sql', MIGRATIONS)
-const COMMERCE_MIGRATION = new URL('057_crag_shop_commerce.sql', MIGRATIONS)
-const ACTIVATION_MIGRATION = new URL('058_crag_shop_activation.sql', MIGRATIONS)
-const DISPATCH_MIGRATION = new URL('060_crag_shop_order_dispatch.sql', MIGRATIONS)
-const CLOSED_MIGRATION = new URL('062_crag_shop_order_closed.sql', MIGRATIONS)
-const DEVICE_HOST_MIGRATION = new URL('066_crag_shop_device_host.sql', MIGRATIONS)
-const ACTIVATION_ERROR_MIGRATION = new URL('067_crag_shop_activation_error.sql', MIGRATIONS)
 const PILOT_TOKEN_FILE_ENV = 'VM2API_CRAG_SHOP_PILOT_TOKEN_FILE'
+
+async function openShopTestDb(t, prefix = 'crag_shop') {
+  const testDb = await openTestDatabase({ prefix })
+  const extraHandles = []
+  t.after(async () => {
+    for (const handle of extraHandles) {
+      try {
+        await handle.close()
+      } catch {}
+    }
+    await testDb.close()
+  })
+  return {
+    db: testDb.db,
+    pgPool: testDb.pgPool,
+    async reopen() {
+      const next = await createPgSyncDb(resolvePgConfig({ connectionString: testDb.schemaUrl }))
+      next.engine = 'postgres'
+      extraHandles.push(next)
+      return next
+    },
+  }
+}
 
 test.beforeEach((t) => {
   const previous = process.env[PILOT_TOKEN_FILE_ENV]
@@ -61,58 +78,34 @@ test.beforeEach((t) => {
   })
 })
 
-test('shop migration numbering preserves applied schemas and orders from either parent', (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-migrations-'))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+test('PG18 crag_shop_orders schema applies idempotently and preserves order activation defaults', async (t) => {
+  const { db, pgPool } = await openShopTestDb(t, 'crag_shop_mig')
+  db.prepare(`INSERT INTO crag_shop_orders (order_id, owner, request_id, sku, payment_method, reserved_at)
+    VALUES ('fixture-order', ?, 'fixture-request', 'quarter', 'alipay', 1)`).run(PERSON.panelBuyerOwner)
+  db.prepare(`INSERT INTO crag_shop_orders (order_id, owner, request_id, sku, payment_method, reserved_at,
+    activation_vm_id, activation_fingerprint, activation_phase, activation_attempts)
+    VALUES ('fixture-ready', ?, 'fixture-ready-req', 'quarter', 'alipay', 1, 'vm-ready', ?, 'redeemed', 2)`).run(
+    PERSON.panelBuyerOwner,
+    'a'.repeat(64),
+  )
 
-  for (const legacy of [true, false]) {
-    const migrationsDir = path.join(root, legacy ? 'local' : 'upstream')
-    fs.mkdirSync(migrationsDir)
-    for (const name of fs.readdirSync(MIGRATIONS)) {
-      if (name >= '057_' || (legacy && name === '055_account_lifetime_usage.sql')) continue
-      const dest = legacy && name === '056_crag_shop_orders.sql' ? '055_crag_shop_orders.sql' : name
-      fs.copyFileSync(new URL(name, MIGRATIONS), path.join(migrationsDir, dest))
-    }
-    if (legacy) {
-      fs.copyFileSync(COMMERCE_MIGRATION, path.join(migrationsDir, '056_crag_shop_commerce.sql'))
-      fs.copyFileSync(ACTIVATION_MIGRATION, path.join(migrationsDir, '057_crag_shop_activation.sql'))
-    }
+  assert.deepEqual(await applyPgMigrations(pgPool), [])
 
-    const db = new DatabaseSync(':memory:')
-    t.after(() => db.close())
-    applyMigrations(db, { migrationsDir })
-    db.prepare(`INSERT INTO crag_shop_orders (order_id, owner, request_id, sku, payment_method, reserved_at)
-      VALUES ('fixture-order', ?, 'fixture-request', 'quarter', 'alipay', 1)`).run(PERSON.panelBuyerOwner)
-    if (legacy) {
-      db.prepare(`UPDATE crag_shop_orders SET activation_vm_id = 'vm-ready', activation_fingerprint = ?,
-        activation_phase = 'redeemed', activation_attempts = 2`).run('a'.repeat(64))
-    }
+  const saved = db.prepare("SELECT * FROM crag_shop_orders WHERE order_id = 'fixture-order'").get()
+  assert.equal(saved.owner, PERSON.panelBuyerOwner)
+  assert.equal(saved.activation_vm_id, null)
+  assert.equal(saved.activation_phase, 'waiting')
+  assert.equal(saved.activation_attempts, 0)
+  assert.equal(saved.dispatch_state, 'submitted')
+  assert.equal(saved.redemption_sha256, null)
+  assert.equal(saved.activation_error_code, null)
+  assert.equal(saved.activation_error_recovery, null)
+  assert.equal(saved.activation_request_id, null)
 
-    applyMigrations(db)
-    assert.deepEqual(applyMigrations(db), [])
-    assert.deepEqual(
-      db
-        .prepare("SELECT name FROM schema_migrations WHERE version BETWEEN '055' AND '058' ORDER BY version")
-        .all()
-        .map((r) => r.name),
-      [
-        '055_account_lifetime_usage.sql',
-        '056_crag_shop_orders.sql',
-        '057_crag_shop_commerce.sql',
-        '058_crag_shop_activation.sql',
-      ],
-    )
-    const saved = db.prepare("SELECT * FROM crag_shop_orders WHERE order_id = 'fixture-order'").get()
-    assert.equal(saved.owner, PERSON.panelBuyerOwner)
-    assert.equal(saved.activation_vm_id, legacy ? 'vm-ready' : null)
-    assert.equal(saved.activation_phase, legacy ? 'redeemed' : 'waiting')
-    assert.equal(saved.activation_attempts, legacy ? 2 : 0)
-    assert.equal(saved.dispatch_state, 'submitted')
-    assert.equal(saved.redemption_sha256, null)
-    assert.equal(saved.activation_error_code, null)
-    assert.equal(saved.activation_error_recovery, null)
-    assert.equal(saved.activation_request_id, null)
-  }
+  const ready = db.prepare("SELECT * FROM crag_shop_orders WHERE order_id = 'fixture-ready'").get()
+  assert.equal(ready.activation_vm_id, 'vm-ready')
+  assert.equal(ready.activation_phase, 'redeemed')
+  assert.equal(ready.activation_attempts, 2)
 })
 
 function order(id, status = 'pending') {
@@ -415,10 +408,8 @@ test('SQLite reservation survives restart; owners isolate retries, list, status 
   skip: process.platform !== 'linux',
 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-'))
-  const dbPath = path.join(root, 'kin.db')
-  let db = createDatabase({ dbPath })
+  let { db, reopen } = await openShopTestDb(t, 'crag_shop_res')
   t.after(() => {
-    db.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
   const saved = new Map()
@@ -514,8 +505,7 @@ test('SQLite reservation survives restart; owners isolate retries, list, status 
   // supplier is unavailable. The replay below still needs this reservation, so only the
   // offer is asserted here; `fulfilled` refusing a cancel is asserted further down.
   assert.equal(listed.cancelable, true)
-  db.close()
-  db = createDatabase({ dbPath })
+  db = await reopen()
   handle = handler()
   const replay = await call(PERSON, 'POST', '/orders', INPUT)
   assert.equal(replay.data.order_id, id)
@@ -572,9 +562,8 @@ test('cancels an unsent reservation even while price verification is in flight, 
   timeout: 5000,
 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-cancel-'))
-  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
+  const { db } = await openShopTestDb(t, 'crag_shop_cancel')
   t.after(() => {
-    db.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
   const began = Promise.withResolvers()
@@ -640,9 +629,8 @@ test('cancels an unsent reservation even while price verification is in flight, 
 
 test('device checkout skips panel login, scopes orders to browser and host, and applies without exposing the code', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-device-shop-'))
-  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
+  const { db } = await openShopTestDb(t, 'crag_shop_dev')
   t.after(() => {
-    db.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
   const deviceId = 'a'.repeat(64)
@@ -786,9 +774,8 @@ test('device checkout skips panel login, scopes orders to browser and host, and 
 
 test('a device order outlives its checkout cookie and is recoverable by its order id alone', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-device-reclaim-'))
-  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
+  const { db } = await openShopTestDb(t, 'crag_shop_reclaim')
   t.after(() => {
-    db.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
   const deviceId = 'a'.repeat(64)
@@ -930,10 +917,8 @@ test('a device order outlives its checkout cookie and is recoverable by its orde
 
 test('device order recovery projects only a matching durable redemption receipt, including after restart', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-device-recovery-'))
-  const dbPath = path.join(root, 'kin.db')
-  let db = createDatabase({ dbPath })
+  let { db, reopen } = await openShopTestDb(t, 'crag_shop_rec')
   t.after(() => {
-    db.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
   const hostId = 'a'.repeat(64)
@@ -1033,8 +1018,7 @@ test('device order recovery projects only a matching durable redemption receipt,
   // The administrator finishes the same voucher via subscription recovery, then
   // the process exits before the shop gets a chance to project that confirmation.
   proof = true
-  db.close()
-  db = createDatabase({ dbPath })
+  db = await reopen()
   handler = makeHandler()
   assert.equal((await call('GET', `/orders/${id}`)).data.activation.state, 'active')
   assert.equal((await call('POST', `/orders/${id}/apply`)).data.activation.state, 'active')
@@ -1113,9 +1097,8 @@ test('device order package recovery converges through subscription recovery and 
   skip: process.platform !== 'linux',
 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-device-integrated-'))
-  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
+  const { db } = await openShopTestDb(t, 'crag_shop_pkg')
   t.after(() => {
-    db.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
   const source = path.join(root, 'host-machine-id')
@@ -1204,27 +1187,17 @@ test('pinned fulfillment survives lost redeem and H2 bind replies without reappl
   skip: process.platform !== 'linux',
 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-auto-activation-'))
-  const dbPath = path.join(root, 'kin.db')
-  let db = new DatabaseSync(dbPath)
+  let { db, reopen } = await openShopTestDb(t, 'crag_shop_pin')
   t.after(() => {
-    db.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
-  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;')
-  db.exec(fs.readFileSync(MIGRATION, 'utf8'))
-  db.exec(fs.readFileSync(COMMERCE_MIGRATION, 'utf8'))
   const manualId = randomUUID()
   db.prepare(`INSERT INTO crag_shop_orders
     (order_id, owner, request_id, sku, payment_method, reserved_at, status, created_at, term, amount_minor, slot_limit)
-    VALUES (?, ?, 'legacy-id', 'quarter', 'alipay', 1, 'fulfilled', 1, '3m', 59900, 10)`).run(
+    VALUES (?, ?, 'legacy-id', 'quarter', 'alipay', 1, 'fulfilled', 1, '3m', 59900, '10')`).run(
     manualId,
     OTHER.panelBuyerOwner,
   )
-  db.exec(fs.readFileSync(ACTIVATION_MIGRATION, 'utf8'))
-  db.exec(fs.readFileSync(DISPATCH_MIGRATION, 'utf8'))
-  db.exec(fs.readFileSync(CLOSED_MIGRATION, 'utf8'))
-  db.exec(fs.readFileSync(DEVICE_HOST_MIGRATION, 'utf8'))
-  db.exec(fs.readFileSync(ACTIVATION_ERROR_MIGRATION, 'utf8'))
   // The legacy row normally already has a receipt key from its original checkout.
   const receiptKey = loadOrderReceiptKey(root, () => false)
   const publicDir = cragSubscriptionPublicDirectory(root)
@@ -1366,9 +1339,8 @@ test('pinned fulfillment survives lost redeem and H2 bind replies without reappl
     )
   }
   const due = (id) => db.prepare('UPDATE crag_shop_orders SET activation_next_at = 1 WHERE order_id = ?').run(id)
-  const restart = () => {
-    db.close()
-    db = new DatabaseSync(dbPath)
+  const restart = async () => {
+    db = await reopen()
     subscription = connect()
     handle = handler()
   }
@@ -1414,7 +1386,7 @@ test('pinned fulfillment survives lost redeem and H2 bind replies without reappl
     { id, operation: 'claim', method: 'POST' },
   ])
   assert.equal((await subscription.status()).state, 'sync_pending')
-  restart()
+  await restart()
   await subscription.recover()
   assert.equal(redeems, 1, 'generic recovery cannot launch an order-bound redeem without checking its pin')
   due(id)
@@ -1422,7 +1394,7 @@ test('pinned fulfillment survives lost redeem and H2 bind replies without reappl
   assert.equal(redeems, 2)
   assert.equal(bindAttempts, 1)
   assert.equal(checkCragLicense(root, slots[0]).ok, false)
-  restart()
+  await restart()
   due(id)
   await handle.pollActivation()
   assert.equal(redeems, 2, 'bind recovery must not redeem again')
@@ -1499,9 +1471,8 @@ test('pinned fulfillment survives lost redeem and H2 bind replies without reappl
 
 test('an unpaid checkout link closes once its payment window passes, unless the supplier took the money', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-expiry-'))
-  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
+  const { db } = await openShopTestDb(t, 'crag_shop_exp')
   t.after(() => {
-    db.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
   let supplied = 'pending'
@@ -1575,9 +1546,8 @@ test('migration 067 enforces sanitized activation failure columns and pollActiva
   skip: process.platform !== 'linux',
 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-auth-forbidden-'))
-  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
+  const { db } = await openShopTestDb(t, 'crag_shop_forbid')
   t.after(() => {
-    db.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
   loadOrderReceiptKey(root, () => false)
@@ -1861,9 +1831,8 @@ test('migration 067 enforces sanitized activation failure columns and pollActiva
 
 test('direct-credit purchase injects host_id, auto-syncs host rights on fulfillment, and supports locked-price order renewal without renewalProof', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-direct-'))
-  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
+  const { db } = await openShopTestDb(t, 'crag_shop_direct')
   t.after(() => {
-    db.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
   const hostId = 'd'.repeat(64)
@@ -2016,9 +1985,8 @@ test('direct-credit purchase injects host_id, auto-syncs host rights on fulfillm
 
 test('Gemini shop supplier prefix, ACL, order/cache/expiry isolation, and direct-credit sync({ sync: true })', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-gemini-shop-'))
-  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
+  const { db } = await openShopTestDb(t, 'crag_shop_gem')
   t.after(() => {
-    db.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
 
@@ -2258,9 +2226,8 @@ test('Gemini shop supplier prefix, ACL, order/cache/expiry isolation, and direct
 
 test('reflectOrder tolerates omitted optional fields on resume and rejects conflicting values', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-reflect-'))
-  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
+  const { db } = await openShopTestDb(t, 'crag_shop_reflect')
   t.after(() => {
-    db.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
   let resumeOrder = null
@@ -2345,9 +2312,8 @@ test('reflectOrder tolerates omitted optional fields on resume and rejects confl
 
 test('Gemini access pass catalog, status proxy, combined quote/order forwarding and 403/409 mapping', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-access-pass-'))
-  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
+  const { db } = await openShopTestDb(t, 'crag_shop_pass')
   t.after(() => {
-    db.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
 
@@ -2460,6 +2426,7 @@ test('Gemini access pass catalog, status proxy, combined quote/order forwarding 
     throw new Error(`unexpected url ${url}`)
   }
 
+  let hostIdAvailable = true
   const handler = createGeminiCragShopHandler({
     dataDir: root,
     publicBaseUrl: PANEL,
@@ -2467,7 +2434,11 @@ test('Gemini access pass catalog, status proxy, combined quote/order forwarding 
     json: (_, http, body) => ({ http, ...body }),
     readRawBody: (req) => req.raw,
     subscription: {
-      purchaseDeviceId: () => hostId,
+      purchaseDeviceId: () => {
+        if (!hostIdAvailable)
+          throw Object.assign(new Error('host id unreadable'), { code: 'crag_subscription_host_identity_unavailable' })
+        return hostId
+      },
       async status() {
         return { state: 'active' }
       },
@@ -2546,4 +2517,36 @@ test('Gemini access pass catalog, status proxy, combined quote/order forwarding 
   const dup = await call('POST', '/quote', { sku: 'access_pass' })
   assert.equal(dup.http, 409)
   assert.equal(dup.error.code, 'shop_access_pass_already_owned')
+
+  // 7. When local Gemini host identity is unreadable, access-pass status, quote, and order create
+  // surface 503 shop_device_unavailable instead of silently sending a hostless access-pass request.
+  hostIdAvailable = false
+  const stUnavailable = await call('GET', '/access-pass')
+  assert.equal(stUnavailable.http, 503)
+  assert.equal(stUnavailable.error.code, 'shop_device_unavailable')
+
+  const passQuoteUnavailable = await call('POST', '/quote', { sku: 'access_pass' })
+  assert.equal(passQuoteUnavailable.http, 503)
+  assert.equal(passQuoteUnavailable.error.code, 'shop_device_unavailable')
+
+  const comboQuoteUnavailable = await call('POST', '/quote', {
+    sku: 'custom',
+    slots: 1,
+    months: 1,
+    include_access_pass: true,
+  })
+  assert.equal(comboQuoteUnavailable.http, 503)
+  assert.equal(comboQuoteUnavailable.error.code, 'shop_device_unavailable')
+
+  const comboOrderUnavailable = await call('POST', '/orders', {
+    sku: 'custom',
+    slots: 1,
+    months: 1,
+    include_access_pass: true,
+    payment_method: 'alipay',
+    request_id: 'combo-req-unavailable-host',
+    expected_amount_minor: 12000,
+  })
+  assert.equal(comboOrderUnavailable.http, 503)
+  assert.equal(comboOrderUnavailable.error.code, 'shop_device_unavailable')
 })
