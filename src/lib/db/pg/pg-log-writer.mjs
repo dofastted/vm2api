@@ -271,6 +271,12 @@ function safeJsonStringify(value, fallback = '{"_error":"serialize_failed"}') {
       if (v && typeof v === 'object') {
         if (seen.has(v)) return '[Circular]'
         seen.add(v)
+        if (!Array.isArray(v) && Object.keys(v).some((k) => k.includes('\0'))) {
+          const cleaned = Object.create(null)
+          for (const [ok, ov] of Object.entries(v)) cleaned[stripNul(ok)] = ov
+          seen.add(cleaned)
+          return cleaned
+        }
       }
       return v
     })
@@ -514,10 +520,46 @@ export function normalizeDebugRecord(requestIdOrObj, ts, record, maxDebugBytes =
       _original_bytes: byteLen,
       _max_bytes: cap,
     }
-    if (rawRecord && typeof rawRecord === 'object' && !Array.isArray(rawRecord)) {
+    let metaObj = rawRecord && typeof rawRecord === 'object' && !Array.isArray(rawRecord) ? rawRecord : null
+    if (
+      !metaObj &&
+      typeof rawRecord === 'string' &&
+      byteLen <= 8 * 1024 * 1024 &&
+      recordJson.trimStart().startsWith('{')
+    ) {
+      try {
+        const parsed = JSON.parse(recordJson)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) metaObj = parsed
+      } catch {
+        // Leave non-JSON strings without extracted metadata.
+      }
+    }
+    const fitsWithPreview = (obj) => Buffer.byteLength(safeJsonStringify({ ...obj, preview: '' }), 'utf8') < cap
+    if (metaObj) {
+      if (metaObj.headers && typeof metaObj.headers === 'object' && !Array.isArray(metaObj.headers)) {
+        const hdrJson = stripNul(safeJsonStringify(metaObj.headers))
+        if (Buffer.byteLength(hdrJson, 'utf8') <= 8192) {
+          try {
+            const clonedHeaders = JSON.parse(hdrJson)
+            if (
+              clonedHeaders &&
+              typeof clonedHeaders === 'object' &&
+              !Array.isArray(clonedHeaders) &&
+              fitsWithPreview({ ...base, headers: clonedHeaders })
+            ) {
+              base.headers = clonedHeaders
+            }
+          } catch {
+            // Skip unparseable header snapshots on truncated records.
+          }
+        }
+      }
       for (const k of ['id', 'request_id', 'ts', 'status', 'model', 'path', 'method', 'error_code']) {
-        if (rawRecord[k] != null && typeof rawRecord[k] !== 'object') {
-          base[k] = stripNul(rawRecord[k])
+        if (metaObj[k] != null && typeof metaObj[k] !== 'object') {
+          const val = stripNul(metaObj[k])
+          if (fitsWithPreview({ ...base, [k]: val })) {
+            base[k] = val
+          }
         }
       }
     }

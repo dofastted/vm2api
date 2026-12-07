@@ -567,6 +567,10 @@ function buildMappedInferFailure(errBody, statusCode, headers = null) {
   if (mapped.bridgeDisconnected || (errBody?.code === 'bridge_disconnected' && errBody?.upstream_status == null)) {
     err.bridgeDisconnected = true
   }
+  if (mapped.cooldownFastFail === true || extracted.cooldownFastFail === true) {
+    err.cooldownFastFail = true
+    err.localError = true
+  }
   if (
     mapped.localError === true ||
     isLocalGeminiFailure(
@@ -830,6 +834,7 @@ function known(error) {
     if (typeof error.appealUrl === 'string' && error.appealUrl) out.appealUrl = error.appealUrl
     if (error.explain) out.explain = error.explain
     if (error.localError === true) out.localError = true
+    if (error.cooldownFastFail === true) out.cooldownFastFail = true
     if (error.contentRejected === true) out.contentRejected = true
     if (typeof error.workerCode === 'string' && error.workerCode) out.workerCode = error.workerCode
     if (typeof error.upstreamCode === 'string' && error.upstreamCode) out.upstreamCode = error.upstreamCode
@@ -4899,6 +4904,7 @@ export function createGeminiScheduler({
         : null
       if (gate && !gate.ok) {
         const err = fail(gate.status || 429, gate.code, gate.message)
+        err.localError = true
         const details = apiKeyGateDetails(gate)
         if (details) err.details = details
         if (gate.retry_after != null) err.retryAfter = gate.retry_after
@@ -5054,6 +5060,7 @@ export function createGeminiScheduler({
           if (!catalog.accounts.length) {
             const overloaded = fail(429, 'gemini_pool_overloaded', '号池负载过高，请稍后再试')
             overloaded.retryAfter = 5
+            overloaded.localError = true
             throw overloaded
           }
           const missing = fail(404, 'gemini_model_unavailable')
@@ -5436,11 +5443,16 @@ export function createGeminiScheduler({
             throw err
           }
           if (err instanceof SchedulerApiError) {
-            if (err.code === 'gemini_quota_exhausted') throw attachAttemptMeta(known(err))
+            if (err.code === 'gemini_quota_exhausted') {
+              const localQuotaErr = known(err)
+              localQuotaErr.localError = true
+              throw attachAttemptMeta(localQuotaErr)
+            }
             if (err.code === 'pool_exhausted') {
               const overloaded = fail(429, 'gemini_pool_overloaded', '号池负载过高，请稍后再试')
               overloaded.retryAfter = err.retryAfterSec || 5
               overloaded.explain = err.explain
+              overloaded.localError = true
               throw attachAttemptMeta(overloaded)
             }
             throw err
@@ -5472,12 +5484,15 @@ export function createGeminiScheduler({
               throw reErr
             }
             if (reErr instanceof SchedulerApiError && reErr.code === 'gemini_quota_exhausted') {
-              throw attachAttemptMeta(known(reErr))
+              const localQuotaErr = known(reErr)
+              localQuotaErr.localError = true
+              throw attachAttemptMeta(localQuotaErr)
             }
             if (reErr instanceof SchedulerApiError && reErr.code === 'pool_exhausted') {
               const overloaded = fail(429, 'gemini_pool_overloaded', '号池负载过高，请稍后再试')
               overloaded.retryAfter = reErr.retryAfterSec || 5
               overloaded.explain = reErr.explain
+              overloaded.localError = true
               throw attachAttemptMeta(overloaded)
             }
             throw reErr
@@ -5934,7 +5949,10 @@ export function createGeminiScheduler({
               passthroughInput &&
               typeof passthroughInput === 'object' &&
               Array.isArray(passthroughInput.contents) &&
-              (supportsGeminiWire || (!targetBodyFor && !geminiBody))
+              ((policy.official_passthrough !== false &&
+                policy.protocols?.['google.gemini']?.mode !== 'convert' &&
+                supportsGeminiWire) ||
+                (!targetBodyFor && !geminiBody))
             ) {
               const candidateBody = {
                 ...passthroughInput,
@@ -6299,7 +6317,9 @@ export function createGeminiScheduler({
                 { purified: sessionPurified, toolSeedKey: activeToolSeedKey },
               )
               if (target === 'antigravity') {
-                if (canonicalized?.prefixCommit) confirmSanitizerPrefix(canonicalized.prefixCommit, finishedAt)
+                if (passthroughProtocol && canonicalized?.prefixCommit) {
+                  confirmSanitizerPrefix(canonicalized.prefixCommit, finishedAt)
+                }
                 if (attemptIrPrefixCommit) confirmSanitizerPrefix(attemptIrPrefixCommit, finishedAt)
               }
             }
@@ -6453,7 +6473,7 @@ export function createGeminiScheduler({
               attempts: attemptRecords,
               upstream_status: lastUpstreamStatus ?? 200,
               ...(acpCalibration ? { acp_calibration: acpCalibration } : {}),
-              ...(canonicalized?.report ? { prompt_normalization: canonicalized.report } : {}),
+              ...(passthroughProtocol && canonicalized?.report ? { prompt_normalization: canonicalized.report } : {}),
               ...(reportedConvId ? { conversation_id: reportedConvId } : {}),
               ...(isLocalToolDrain
                 ? {
@@ -6957,7 +6977,9 @@ export function createGeminiScheduler({
                 }
                 if (switchErr instanceof SchedulerApiError && switchErr.code === 'gemini_quota_exhausted') {
                   recordSwitchFailure(switchErr, switchErr.code)
-                  throw attachAttemptMeta(known(switchErr))
+                  const localQuotaErr = known(switchErr)
+                  localQuotaErr.localError = true
+                  throw attachAttemptMeta(localQuotaErr)
                 }
                 const isTerminalSwitch =
                   switchErr instanceof SchedulerApiError &&
@@ -7016,6 +7038,7 @@ export function createGeminiScheduler({
         if (!lastError) {
           const overloaded = fail(429, 'gemini_pool_overloaded', '号池负载过高，请稍后再试')
           overloaded.retryAfter = 5
+          overloaded.localError = true
           throw attachAttemptMeta(overloaded)
         }
         throw attachAttemptMeta(lastError)

@@ -452,7 +452,10 @@ impl RequestDebugRow {
         Self {
             request_id,
             ts,
-            record_json: truncate_utf8_bytes(record_json, MAX_DEBUG_RECORD_BYTES).to_owned(),
+            record_json: crate::log_sink::truncate_debug_record_json(
+                record_json,
+                MAX_DEBUG_RECORD_BYTES,
+            ),
         }
     }
 }

@@ -29,9 +29,14 @@ const RESETS_IN_DURATION_RE =
   /\b(?:resets?\s+in|reset\s+after)\s+([0-9]+(?:\.[0-9]+)?(?:ms|d|h|m|s)(?:\s*[0-9]+(?:\.[0-9]+)?(?:ms|d|h|m|s))*)/i
 const DURATION_PART_RE = /([0-9]+(?:\.[0-9]+)?)(ms|d|h|m|s)/gi
 const INDIVIDUAL_QUOTA_REACHED_RE = /\bindividual\s+quota\s+reached\b/i
+const COOLDOWN_FAST_FAIL_RE = /\bis in active\s+[a-z0-9_-]+\s+cooldown\b/i
 
 export function isIndividualQuotaReachedMessage(text) {
   return typeof text === 'string' && INDIVIDUAL_QUOTA_REACHED_RE.test(text)
+}
+
+export function isGeminiCooldownFastFailMessage(text) {
+  return typeof text === 'string' && COOLDOWN_FAST_FAIL_RE.test(text)
 }
 
 export function parseRetryDurationMs(text) {
@@ -777,10 +782,21 @@ export function extractCragErrorFields(payload) {
   if (retryAfterMs == null && typeof message === 'string' && message) {
     retryAfterMs = parseRetryDurationMs(message)
   }
+  const workerCode =
+    (typeof obj.worker_code === 'string' && obj.worker_code.trim()) ||
+    (typeof nested?.worker_code === 'string' && nested.worker_code.trim()) ||
+    null
+  const upstreamCode =
+    (typeof nested?.upstream_code === 'string' && nested.upstream_code.trim()) ||
+    (typeof obj.upstream_code === 'string' && obj.upstream_code.trim()) ||
+    null
   const cooldownFastFail =
     obj.cooldown_fast_fail === true ||
     nested?.cooldown_fast_fail === true ||
-    (typeof message === 'string' && /\bis in active\s+[a-z0-9_]+\s+cooldown\b/i.test(message))
+    [rawCode, workerCode, upstreamCode, errorType].some(
+      (c) => typeof c === 'string' && c.trim().toLowerCase() === 'cooldown_fast_fail',
+    ) ||
+    isGeminiCooldownFastFailMessage(message)
   const nestedDetailsObj =
     nested?.details && typeof nested.details === 'object' && !Array.isArray(nested.details)
       ? nested.details
@@ -814,10 +830,7 @@ export function extractCragErrorFields(payload) {
 
   return {
     code: rawCode,
-    workerCode:
-      (typeof obj.worker_code === 'string' && obj.worker_code.trim()) ||
-      (typeof nested?.worker_code === 'string' && nested.worker_code.trim()) ||
-      null,
+    workerCode,
     message,
     upstreamStatus,
     upstreamReason: explicitReason,
@@ -1185,6 +1198,12 @@ export function mapCragWorkerError(httpStatus, payload) {
       err.contentRejected = true
       err.retryable = false
       err.failoverable = false
+      err.tripCircuit = false
+    } else if (extracted.cooldownFastFail) {
+      // Worker rejected locally from its own active cooldown table before contacting Google.
+      err.localError = true
+      err.retryable = false
+      err.failoverable = typeof extracted.failoverable === 'boolean' ? extracted.failoverable : true
       err.tripCircuit = false
     } else {
       // Google upstream 429 normally never fails over within the same request, except explicit

@@ -975,21 +975,185 @@ pub fn is_gemini_upstream_429(http_status: u16, error_code: Option<&str>) -> boo
     })
 }
 
+/// True when a Gemini 429 error text reports account-level `Individual quota reached`
+/// (`isIndividualQuotaReachedMessage` parity in `direct-client.mjs`).
+pub fn is_gemini_individual_quota_text(error_text: &str) -> bool {
+    if error_text.is_empty() {
+        return false;
+    }
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r"(?i)\bindividual\s+quota\s+reached\b").unwrap());
+    re.is_match(error_text)
+}
+
+fn is_gemini_cooldown_phrase(text: &str) -> bool {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)\bis in active\s+[a-z0-9_-]+\s+cooldown\b").unwrap()
+    });
+    re.is_match(text)
+}
+
+fn parse_gemini_429_json_object(
+    error_text: &str,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let trimmed = error_text.trim();
+    let is_json_container = (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'));
+    if !is_json_container || trimmed.len() > 65_536 {
+        return None;
+    }
+    match serde_json::from_str::<serde_json::Value>(trimmed).ok()? {
+        serde_json::Value::Object(obj) => Some(obj),
+        serde_json::Value::Array(arr) => match arr.into_iter().next()? {
+            serde_json::Value::Object(obj) => Some(obj),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_gemini_non_ban_429_json(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    if obj
+        .get("cooldown_fast_fail")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+    for field in ["code", "upstream_code", "worker_code", "type"] {
+        if is_gemini_non_ban_429_code(obj.get(field).and_then(serde_json::Value::as_str)) {
+            return true;
+        }
+    }
+    for field in ["message", "error", "upstream_reason"] {
+        if let Some(s) = obj.get(field).and_then(serde_json::Value::as_str) {
+            if is_gemini_individual_quota_text(s) || is_gemini_cooldown_phrase(s) {
+                return true;
+            }
+        }
+    }
+    if let Some(err_obj) = obj.get("error").and_then(serde_json::Value::as_object) {
+        if err_obj
+            .get("cooldown_fast_fail")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            return true;
+        }
+        for field in ["code", "upstream_code", "worker_code", "type"] {
+            if is_gemini_non_ban_429_code(err_obj.get(field).and_then(serde_json::Value::as_str)) {
+                return true;
+            }
+        }
+        for field in ["message", "error", "upstream_reason"] {
+            if let Some(msg) = err_obj.get(field).and_then(serde_json::Value::as_str) {
+                if is_gemini_individual_quota_text(msg) || is_gemini_cooldown_phrase(msg) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// True when a Gemini 429 error text reflects a local worker cooldown fast-fail,
+/// an exempt local/worker JSON error code (`cooldown_fast_fail`, pool/queue codes),
+/// or account-level `Individual quota reached` rather than a request-level Google 429.
+pub fn is_gemini_non_ban_429_text(error_text: &str) -> bool {
+    if error_text.is_empty() {
+        return false;
+    }
+    if let Some(obj) = parse_gemini_429_json_object(error_text) {
+        return is_gemini_non_ban_429_json(&obj);
+    }
+    if is_gemini_individual_quota_text(error_text) || is_gemini_cooldown_phrase(error_text) {
+        return true;
+    }
+    let trimmed = error_text.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        static FLAG_RE: OnceLock<regex::Regex> = OnceLock::new();
+        let flag_re = FLAG_RE
+            .get_or_init(|| regex::Regex::new(r#"(?i)"cooldown_fast_fail"\s*:\s*true"#).unwrap());
+        return flag_re.is_match(error_text);
+    }
+    false
+}
+
+pub fn is_gemini_non_ban_429_code(error_code: Option<&str>) -> bool {
+    error_code.is_some_and(|code| {
+        matches!(
+            code.trim().to_ascii_lowercase().as_str(),
+            "cooldown_fast_fail"
+                | "gemini_pool_overloaded"
+                | "gemini_no_account"
+                | "pool_exhausted"
+                | "session_queue_timeout"
+        )
+    })
+}
+
+/// True when a Gemini upstream 429 is eligible for immediate stop-loss + 10m session ban
+/// (`isGeminiUpstream429` parity including cooldown fast-fail, local pool/queue codes,
+/// and `Individual quota reached` exemptions).
+pub fn is_gemini_ban_eligible_429(
+    http_status: u16,
+    error_code: Option<&str>,
+    error_text: &str,
+) -> bool {
+    !is_gemini_non_ban_429_code(error_code)
+        && is_gemini_upstream_429(http_status, error_code)
+        && !is_gemini_non_ban_429_text(error_text)
+}
+
+/// Same as [`is_gemini_ban_eligible_429`] for an already JSON-decoded error `message`
+/// (e.g. SSE frames parsed by `GeminiUpstreamEventDecoder`), so a literal JSON string
+/// echoed inside `error.message` cannot be re-parsed as an envelope exemption.
+pub fn is_gemini_ban_eligible_429_message(
+    http_status: u16,
+    error_code: Option<&str>,
+    error_message: &str,
+) -> bool {
+    !is_gemini_non_ban_429_code(error_code)
+        && is_gemini_upstream_429(http_status, error_code)
+        && !is_gemini_individual_quota_text(error_message)
+        && !is_gemini_cooldown_phrase(error_message)
+}
+
 /// True when a Gemini upstream 429 carries `Resource has been exhausted` / `RESOURCE_EXHAUSTED`
-/// (`isGeminiResourceExhausted429` parity in `refusal-guard.mjs:1287-1309`).
+/// (`isGeminiResourceExhausted429` parity in `refusal-guard.mjs`).
 pub fn is_gemini_resource_exhausted_429(
     http_status: u16,
     error_code: Option<&str>,
     error_text: &str,
 ) -> bool {
-    if !is_gemini_upstream_429(http_status, error_code) {
+    if !is_gemini_ban_eligible_429(http_status, error_code, error_text) {
         return false;
     }
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         regex::Regex::new(r"(?i)resource\s+has\s+been\s+exhausted|\bresource_exhausted\b").unwrap()
     });
-    error_code.is_some_and(|c| re.is_match(c)) || re.is_match(error_text)
+    if error_code.is_some_and(|c| re.is_match(c)) {
+        return true;
+    }
+    if let Some(obj) = parse_gemini_429_json_object(error_text) {
+        let top_match = ["code", "status", "error", "message", "upstream_reason"]
+            .into_iter()
+            .filter_map(|f| obj.get(f).and_then(serde_json::Value::as_str))
+            .any(|s| re.is_match(s));
+        if top_match {
+            return true;
+        }
+        if let Some(err_obj) = obj.get("error").and_then(serde_json::Value::as_object) {
+            return ["code", "status", "error", "message", "upstream_reason"]
+                .into_iter()
+                .filter_map(|f| err_obj.get(f).and_then(serde_json::Value::as_str))
+                .any(|s| re.is_match(s));
+        }
+        return false;
+    }
+    re.is_match(error_text)
 }
 
 fn gemini_principal_scope(principal: &RiskPrincipal) -> String {
@@ -1081,8 +1245,115 @@ fn prefix_text_from_json_value(val: &serde_json::Value) -> String {
     }
 }
 
+const GEMINI_PREFIX_SEED_MAX_CHARS: usize = 8_192;
+const GEMINI_PREFIX_SYS_OVERFLOW_BUDGET: usize = 2_048;
+
+fn join_bounded_gemini_prefix_pieces(pieces: &[String]) -> String {
+    let full = normalize_text(&pieces.join("\n"));
+    let full_chars: Vec<char> = full.chars().collect();
+    if full_chars.len() <= GEMINI_PREFIX_SEED_MAX_CHARS {
+        return full;
+    }
+    let norm_pieces: Vec<String> = pieces
+        .iter()
+        .map(|p| normalize_text(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if norm_pieces.len() <= 1 {
+        return full_chars
+            .into_iter()
+            .take(GEMINI_PREFIX_SEED_MAX_CHARS)
+            .collect();
+    }
+    let char_pieces: Vec<Vec<char>> = norm_pieces.iter().map(|p| p.chars().collect()).collect();
+    let Some(total_budget) = GEMINI_PREFIX_SEED_MAX_CHARS.checked_sub(char_pieces.len() - 1) else {
+        return full_chars
+            .into_iter()
+            .take(GEMINI_PREFIX_SEED_MAX_CHARS)
+            .collect();
+    };
+    if total_budget == 0 {
+        return full_chars
+            .into_iter()
+            .take(GEMINI_PREFIX_SEED_MAX_CHARS)
+            .collect();
+    }
+    let is_sys: Vec<bool> = norm_pieces.iter().map(|p| p.starts_with("sys:")).collect();
+    let has_non_sys = is_sys.iter().any(|v| !*v);
+    let mut limits = vec![0usize; char_pieces.len()];
+    let mut remaining = total_budget;
+    let sys_indices: Vec<usize> = if has_non_sys {
+        is_sys
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| v.then_some(i))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if has_non_sys && !sys_indices.is_empty() {
+        let sys_cap = GEMINI_PREFIX_SYS_OVERFLOW_BUDGET.min(total_budget / 4);
+        let per_sys = (sys_cap / sys_indices.len()).max(1);
+        for &idx in &sys_indices {
+            let take = char_pieces[idx].len().min(per_sys).min(remaining);
+            limits[idx] = take;
+            remaining -= take;
+        }
+    }
+    let water_fill = |initial: Vec<usize>, limits: &mut [usize], remaining: &mut usize| {
+        let mut pending = initial;
+        while !pending.is_empty() && *remaining > 0 {
+            let share = (*remaining / pending.len()).max(1);
+            let mut next_pending = Vec::new();
+            let mut progressed = false;
+            for idx in pending {
+                let need = char_pieces[idx].len().saturating_sub(limits[idx]);
+                if need == 0 {
+                    continue;
+                }
+                let grant = need.min(share).min(*remaining);
+                if grant == 0 {
+                    continue;
+                }
+                limits[idx] += grant;
+                *remaining -= grant;
+                progressed = true;
+                if limits[idx] < char_pieces[idx].len() {
+                    next_pending.push(idx);
+                }
+            }
+            if !progressed {
+                break;
+            }
+            pending = next_pending;
+        }
+    };
+    let non_sys_indices: Vec<usize> = (0..char_pieces.len())
+        .filter(|&i| !(has_non_sys && is_sys[i]))
+        .collect();
+    water_fill(non_sys_indices, &mut limits, &mut remaining);
+    if has_non_sys && remaining > 0 && !sys_indices.is_empty() {
+        water_fill(sys_indices, &mut limits, &mut remaining);
+    }
+    normalize_text(
+        &char_pieces
+            .into_iter()
+            .zip(limits)
+            .filter_map(|(chars, lim)| {
+                if lim == 0 {
+                    return None;
+                }
+                let seg: String = chars.into_iter().take(lim).collect();
+                let trimmed = seg.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
 /// Extracts the normalized `turns[0..2]` prefix seed (`<= 8192` chars) from an inbound JSON body,
-/// matching `geminiConversationPrefixSeed` in `src/lib/core/refusal-guard.mjs:1662-1710`.
+/// matching `geminiConversationPrefixSeed` in `src/lib/core/refusal-guard.mjs`.
 pub fn derive_gemini_prefix_seed_from_json(raw_body: &[u8]) -> Option<String> {
     let root: serde_json::Value = serde_json::from_slice(raw_body).ok()?;
     let source = root.as_object()?;
@@ -1198,10 +1469,7 @@ pub fn derive_gemini_prefix_seed_from_json(raw_body: &[u8]) -> Option<String> {
     if pieces.is_empty() {
         return None;
     }
-    let normalized: String = normalize_text(&pieces.join("\n"))
-        .chars()
-        .take(8_192)
-        .collect();
+    let normalized = join_bounded_gemini_prefix_pieces(&pieces);
     (!normalized.is_empty()).then_some(normalized)
 }
 
@@ -2629,5 +2897,254 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn gemini_429_ban_exempts_cooldown_fast_fail_and_individual_quota_and_prefix_seed_avoids_long_sys_collision()
+     {
+        let cd_msg = "account gemini-1 is in active quota_exhausted cooldown for model gemini-4-hydrogen-medium (consecutive=1, retry_after=669s)";
+        let cd_hyphen = "account gemini-1 is in active rate-limit cooldown for model gemini-4";
+        let cd_json = r#"{"code":"gemini_quota_exhausted","cooldown_fast_fail":true,"message":"account cooling down"}"#;
+        let iq_msg = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 157h21m10s.";
+        let iq_multi_ws = "Individual  quota\treached.";
+        assert!(is_gemini_non_ban_429_text(cd_msg));
+        assert!(is_gemini_non_ban_429_text(cd_hyphen));
+        assert!(is_gemini_non_ban_429_text(cd_json));
+        assert!(is_gemini_non_ban_429_text(iq_msg));
+        assert!(is_gemini_individual_quota_text(iq_msg));
+        assert!(is_gemini_individual_quota_text(iq_multi_ws));
+        assert!(!is_gemini_ban_eligible_429(
+            429,
+            Some("gemini_quota_exhausted"),
+            cd_msg
+        ));
+        assert!(!is_gemini_ban_eligible_429(
+            429,
+            Some("gemini_quota_exhausted"),
+            cd_json
+        ));
+        assert!(!is_gemini_ban_eligible_429(
+            429,
+            Some("cooldown_fast_fail"),
+            "RESOURCE_EXHAUSTED"
+        ));
+        for local_code in [
+            "cooldown_fast_fail",
+            "gemini_pool_overloaded",
+            "gemini_no_account",
+            "pool_exhausted",
+            "session_queue_timeout",
+        ] {
+            assert!(
+                !is_gemini_ban_eligible_429(429, Some(local_code), "busy"),
+                "local code {local_code} must be exempt from 10m ban"
+            );
+            let raw_top_code = format!(r#"{{"code":"{local_code}","error":"busy","status":429}}"#);
+            assert!(
+                !is_gemini_ban_eligible_429(429, Some("rate_limited_429"), &raw_top_code),
+                "raw JSON top-level code {local_code} must be exempt via HTTP 429 path"
+            );
+            let raw_nested_code =
+                format!(r#"{{"error":{{"code":"{local_code}","message":"busy"}}}}"#);
+            assert!(
+                !is_gemini_ban_eligible_429(429, Some("rate_limited_429"), &raw_nested_code),
+                "raw JSON nested error.code {local_code} must be exempt"
+            );
+        }
+        assert!(!is_gemini_ban_eligible_429(
+            429,
+            Some("rate_limited_429"),
+            r#"{"error":{"upstream_code":"pool_exhausted","message":"busy"}}"#
+        ));
+        assert!(!is_gemini_ban_eligible_429(
+            429,
+            Some("rate_limited_429"),
+            r#"{"error":{"type":"cooldown_fast_fail","message":"cooling"}}"#
+        ));
+        assert!(!is_gemini_ban_eligible_429(
+            429,
+            Some("rate_limited_429"),
+            r#"{"error":{"code":"gemini_quota_exhausted","cooldown_fast_fail":true,"message":"cooling"}}"#
+        ));
+        assert!(!is_gemini_ban_eligible_429(
+            429,
+            Some("rate_limited_429"),
+            r#"{"code":"gemini_quota_exhausted","error":"Individual\u0020quota\u0020reached."}"#
+        ));
+        assert!(!is_gemini_resource_exhausted_429(
+            429,
+            Some("rate_limited_429"),
+            r#"{"code":"cooldown_fast_fail","error":"RESOURCE_EXHAUSTED"}"#
+        ));
+        assert!(is_gemini_ban_eligible_429(
+            429,
+            Some("rate_limited_429"),
+            r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted; quoted \"cooldown_fast_fail\":true and \"code\":\"cooldown_fast_fail\""}}"#
+        ));
+        assert!(is_gemini_ban_eligible_429(
+            429,
+            Some("RESOURCE_EXHAUSTED"),
+            r#"Resource has been exhausted; quoted "cooldown_fast_fail":true"#
+        ));
+        assert!(is_gemini_ban_eligible_429(
+            429,
+            Some("rate_limited_429"),
+            r#"{"error":{"code":429,"message":"Resource has been exhausted"},"extra":"Individual quota reached"}"#
+        ));
+        assert!(!is_gemini_ban_eligible_429(
+            429,
+            Some("account_quota_exhausted"),
+            r#"[{"code":"cooldown_fast_fail","error":"cooling down"}]"#
+        ));
+        assert!(!is_gemini_ban_eligible_429(
+            429,
+            Some("rate_limited_429"),
+            r#"{"code":"gemini_quota_exhausted","worker_code":"cooldown_fast_fail","error":"cooling"}"#
+        ));
+        assert!(!is_gemini_ban_eligible_429(
+            429,
+            Some("rate_limited_429"),
+            &format!(
+                r#"{{"cooldown_fast_fail":true,"pad":"{}"#,
+                "a".repeat(70_000)
+            )
+        ));
+        assert!(is_gemini_resource_exhausted_429(
+            429,
+            Some("rate_limited_429"),
+            r#"{"code":"gemini_quota_exhausted","error":"Resource\u0020has\u0020been\u0020exhausted."}"#
+        ));
+        assert!(!is_gemini_ban_eligible_429(
+            429,
+            Some("gemini_quota_exhausted"),
+            iq_msg
+        ));
+        assert!(!is_gemini_resource_exhausted_429(
+            429,
+            Some("RESOURCE_EXHAUSTED"),
+            cd_msg
+        ));
+        assert!(is_gemini_ban_eligible_429(
+            429,
+            Some("RESOURCE_EXHAUSTED"),
+            "Resource has been exhausted (e.g. check quota)."
+        ));
+        assert!(is_gemini_ban_eligible_429(
+            429,
+            Some("RATE_LIMIT_EXCEEDED"),
+            "Too many requests"
+        ));
+
+        let shared_sys = format!("{}{}", "alpha beta ".repeat(186), "x".repeat(10_000));
+        let raw_a1 = serde_json::to_vec(&serde_json::json!({
+            "systemInstruction": { "parts": [{ "text": shared_sys }] },
+            "contents": [
+                { "role": "user", "parts": [{ "text": "User A distinct first question about Rust borrow checker" }] },
+                { "role": "model", "parts": [{ "text": "Sure, let us look at lifetimes." }] },
+                { "role": "user", "parts": [{ "text": "Turn 3 variant A1" }] }
+            ]
+        }))
+        .unwrap();
+        let raw_a2 = serde_json::to_vec(&serde_json::json!({
+            "systemInstruction": { "parts": [{ "text": shared_sys }] },
+            "contents": [
+                { "role": "user", "parts": [{ "text": "User A distinct first question about Rust borrow checker" }] },
+                { "role": "model", "parts": [{ "text": "Sure, let us look at lifetimes." }] },
+                { "role": "user", "parts": [{ "text": "Turn 3 completely changed" }] }
+            ]
+        }))
+        .unwrap();
+        let raw_b = serde_json::to_vec(&serde_json::json!({
+            "systemInstruction": { "parts": [{ "text": shared_sys }] },
+            "contents": [
+                { "role": "user", "parts": [{ "text": "User B distinct first question about SQL indexes" }] }
+            ]
+        }))
+        .unwrap();
+        let seed_a1 = derive_gemini_prefix_seed_from_json(&raw_a1).unwrap();
+        assert!(seed_a1.chars().count() <= GEMINI_PREFIX_SEED_MAX_CHARS);
+        assert!(seed_a1.contains("rust borrow checker"));
+        let sid_a1 = derive_gemini_stateless_session_id(
+            Some("ak-shared"),
+            None,
+            "gemini-4",
+            Some(&raw_a1),
+            "",
+        )
+        .unwrap();
+        let sid_a2 = derive_gemini_stateless_session_id(
+            Some("ak-shared"),
+            None,
+            "gemini-4",
+            Some(&raw_a2),
+            "",
+        )
+        .unwrap();
+        let sid_b = derive_gemini_stateless_session_id(
+            Some("ak-shared"),
+            None,
+            "gemini-4",
+            Some(&raw_b),
+            "",
+        )
+        .unwrap();
+        assert_eq!(sid_a1, "gemfp_99879b7aa5a5c9ff73ec8412");
+        assert_eq!(sid_b, "gemfp_2599cfa48fa9b8d18e16b332");
+        assert_eq!(sid_a1, sid_a2);
+        assert_ne!(sid_a1, sid_b);
+
+        // Second-pass redistribution returns unused budget to `sys:` so tenants differing after
+        // char 2048 with identical short openers ("hi") still get distinct `gemfp_*` IDs.
+        let diff_a = serde_json::to_vec(&serde_json::json!({
+            "systemInstruction": { "parts": [{ "text": format!("{}TENANT_A_SECRET{}", "shared ".repeat(400), " pad".repeat(2000)) }] },
+            "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }]
+        }))
+        .unwrap();
+        let diff_b = serde_json::to_vec(&serde_json::json!({
+            "systemInstruction": { "parts": [{ "text": format!("{}TENANT_B_SECRET{}", "shared ".repeat(400), " pad".repeat(2000)) }] },
+            "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }]
+        }))
+        .unwrap();
+        let sid_diff_a =
+            derive_gemini_stateless_session_id(Some("ak-s"), None, "gemini-4", Some(&diff_a), "")
+                .unwrap();
+        let sid_diff_b =
+            derive_gemini_stateless_session_id(Some("ak-s"), None, "gemini-4", Some(&diff_b), "")
+                .unwrap();
+        assert_eq!(sid_diff_a, "gemfp_da69e345391c6b199e813c74");
+        assert_eq!(sid_diff_b, "gemfp_a083e7511f56d18cd3fa24b6");
+        assert_ne!(sid_diff_a, sid_diff_b);
+
+        // Cross-language Node parity for astral emojis, dual sys keys, whitespace-only role, and trailing `\`.
+        let emoji_dual = serde_json::to_vec(&serde_json::json!({
+            "systemInstruction": { "parts": [{ "text": format!("{}{}", "🚀🔥 ".repeat(700), "z".repeat(9000)) }] },
+            "system_instruction": { "parts": [{ "text": format!("second sys {}", "a".repeat(2000)) }] },
+            "contents": [
+                { "role": "   ", "parts": [{ "text": "user blank role 🚀" }] },
+                { "role": "model", "parts": [{ "text": "model reply \\" }] }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            derive_gemini_stateless_session_id(
+                Some("ak-e"),
+                None,
+                "gemini-4",
+                Some(&emoji_dual),
+                ""
+            )
+            .unwrap(),
+            "gemfp_f96b7de4a3531923f259772b"
+        );
+        let bs_body = serde_json::to_vec(&serde_json::json!({
+            "systemInstruction": { "parts": [{ "text": format!("{}\\{}", "a".repeat(2043), "b".repeat(8000)) }] },
+            "contents": [{ "role": "user", "parts": [{ "text": "hello world" }] }]
+        }))
+        .unwrap();
+        assert_eq!(
+            derive_gemini_stateless_session_id(Some("ak-b"), None, "gemini-4", Some(&bs_body), "")
+                .unwrap(),
+            "gemfp_151dfaaa9c89b0a23429363c"
+        );
     }
 }

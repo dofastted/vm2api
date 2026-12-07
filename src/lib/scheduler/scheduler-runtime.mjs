@@ -1383,6 +1383,7 @@ function geminiQuotaExhaustedError(explain, retryAfterSec = null) {
   })
   if (retryAfterSec != null) err.retryAfter = retryAfterSec
   err.upstreamReason = 'quota_exhausted'
+  err.localError = true
   return err
 }
 

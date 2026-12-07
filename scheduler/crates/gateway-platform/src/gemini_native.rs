@@ -1787,23 +1787,86 @@ impl GeminiUpstreamEventDecoder {
             _ => raw_obj,
         };
 
-        // 1. Upstream error frame check
+        // 1. Upstream error frame check (supports both Google `{"error":{"code":429,...}}`
+        //    and CRAGGemini RawEnvelope `{"code":"gemini_quota_exhausted","error":"...","status":429,"upstream_status":429,"message":"..."}`)
         if event_hint == Some("error") || chunk.get("error").is_some_and(|e| !e.is_null()) {
-            let err_val = chunk.get("error").unwrap_or(&chunk);
+            let err_val = chunk
+                .get("error")
+                .filter(|e| e.is_object())
+                .unwrap_or(&chunk);
             let status = err_val
                 .get("code")
                 .and_then(Value::as_u64)
+                .or_else(|| err_val.get("upstream_status").and_then(Value::as_u64))
+                .or_else(|| err_val.get("status").and_then(Value::as_u64))
+                .or_else(|| chunk.get("upstream_status").and_then(Value::as_u64))
+                .or_else(|| chunk.get("status").and_then(Value::as_u64))
                 .and_then(|c| u16::try_from(c).ok())
                 .filter(|c| (400..=599).contains(c))
                 .unwrap_or(502);
-            let code_str = err_val
-                .get("status")
-                .or_else(|| err_val.get("type"))
-                .and_then(Value::as_str)
-                .unwrap_or("upstream_error");
+            let is_cooldown_fast_fail = err_val
+                .get("cooldown_fast_fail")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || chunk
+                    .get("cooldown_fast_fail")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            // Preserve exempt local/worker 429 codes (parity with `gateway_risk::is_gemini_non_ban_429_code`)
+            // even when an object-shaped `error` also carries a generic `status`/`type`.
+            let exempt_code = [
+                err_val.get("code"),
+                err_val.get("upstream_code"),
+                err_val.get("worker_code"),
+                err_val.get("type"),
+                chunk.get("code"),
+                chunk.get("upstream_code"),
+                chunk.get("worker_code"),
+                chunk.get("type"),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .find(|code| {
+                matches!(
+                    code.to_ascii_lowercase().as_str(),
+                    "cooldown_fast_fail"
+                        | "gemini_pool_overloaded"
+                        | "gemini_no_account"
+                        | "pool_exhausted"
+                        | "session_queue_timeout"
+                )
+            });
+            let code_str = if is_cooldown_fast_fail {
+                "cooldown_fast_fail"
+            } else if let Some(exempt) = exempt_code {
+                exempt
+            } else {
+                err_val
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .or_else(|| err_val.get("type").and_then(Value::as_str))
+                    .or_else(|| err_val.get("code").and_then(Value::as_str))
+                    .or_else(|| chunk.get("code").and_then(Value::as_str))
+                    .unwrap_or("upstream_error")
+            };
             let msg = err_val
                 .get("message")
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    chunk
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    chunk
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
                 .unwrap_or("Gemini upstream stream error")
                 .to_owned();
             let lower_msg = msg.to_ascii_lowercase();
@@ -2825,5 +2888,75 @@ mod tests {
         let env_hdr = out_hdr.transport_envelope.unwrap();
         assert!(env_hdr.get("conversation_id").is_none());
         assert!(env_hdr["body"].get("tools").is_none());
+    }
+
+    #[test]
+    fn gemini_decoder_handles_craggemini_raw_envelope_sse_errors() {
+        // CRAGGemini OutputProtocol::RawEnvelope puts a string in `error`, a string in `code`,
+        // and numeric HTTP status in `status` / `upstream_status`.
+        let mut dec = GeminiUpstreamEventDecoder::default();
+        let mut events = Vec::new();
+        let raw = r#"{"code":"gemini_quota_exhausted","error":"Individual quota reached. Resets in 157h.","status":429,"upstream_status":429,"message":"Individual quota reached. Resets in 157h."}"#;
+        dec.decode_chunk(Some("error"), raw, &mut events).unwrap();
+        match events.as_slice() {
+            [FlatStreamEvent::Error(ce)] => {
+                assert_eq!(ce.status, 429);
+                assert_eq!(ce.code.as_str(), "gemini_quota_exhausted");
+                assert_eq!(ce.message, "Individual quota reached. Resets in 157h.");
+                assert!(ce.retryable);
+            }
+            other => panic!("expected single Error event, got {other:?}"),
+        }
+
+        // Explicit `cooldown_fast_fail: true` JSON flag without cooldown phrasing maps code cleanly.
+        let mut dec_cd = GeminiUpstreamEventDecoder::default();
+        let mut cd_events = Vec::new();
+        let raw_cd = r#"{"code":"gemini_quota_exhausted","cooldown_fast_fail":true,"upstream_status":429,"error":"cooling down"}"#;
+        dec_cd
+            .decode_chunk(Some("error"), raw_cd, &mut cd_events)
+            .unwrap();
+        match cd_events.as_slice() {
+            [FlatStreamEvent::Error(ce)] => {
+                assert_eq!(ce.status, 429);
+                assert_eq!(ce.code.as_str(), "cooldown_fast_fail");
+                assert_eq!(ce.message, "cooling down");
+                assert!(ce.retryable);
+            }
+            other => panic!("expected single Error event, got {other:?}"),
+        }
+
+        // Object-shaped SSE error frames must not let generic `type`/`status` shadow exempt 429 codes.
+        for (raw_obj, expected_code) in [
+            (
+                r#"{"error":{"type":"rate_limit_error","code":"cooldown_fast_fail","status":429,"message":"cooling down"}}"#,
+                "cooldown_fast_fail",
+            ),
+            (
+                r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","upstream_code":"pool_exhausted","message":"busy"}}"#,
+                "pool_exhausted",
+            ),
+            (
+                r#"{"code":"cooldown_fast_fail","error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"cooling down"}}"#,
+                "cooldown_fast_fail",
+            ),
+            (
+                r#"{"code":"gemini_quota_exhausted","worker_code":"session_queue_timeout","status":429,"error":"queue full"}"#,
+                "session_queue_timeout",
+            ),
+        ] {
+            let mut dec_ex = GeminiUpstreamEventDecoder::default();
+            let mut ex_events = Vec::new();
+            dec_ex
+                .decode_chunk(Some("error"), raw_obj, &mut ex_events)
+                .unwrap();
+            match ex_events.as_slice() {
+                [FlatStreamEvent::Error(ce)] => {
+                    assert_eq!(ce.status, 429, "raw={raw_obj}");
+                    assert_eq!(ce.code.as_str(), expected_code, "raw={raw_obj}");
+                    assert!(ce.retryable, "raw={raw_obj}");
+                }
+                other => panic!("expected single Error event for {raw_obj}, got {other:?}"),
+            }
+        }
     }
 }

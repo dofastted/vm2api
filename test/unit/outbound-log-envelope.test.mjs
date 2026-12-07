@@ -1123,3 +1123,131 @@ test('first upstream 400 preserves recordUpstream400SessionBlock risk fields in 
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('normalizeDebugRecord preserves compact inbound headers on oversized _truncated rows and drops oversized headers safely', async () => {
+  const { normalizeDebugRecord } = await import('../../src/lib/db/pg/pg-log-writer.mjs')
+  const cap = 1024
+  const compact = normalizeDebugRecord(
+    'req_trunc_hdr_1',
+    '2026-12-07T06:00:00.000Z',
+    {
+      request_id: 'req_trunc_hdr_1',
+      status: 200,
+      model: 'gemini-4-hydrogen-medium',
+      headers: { 'user-agent': 'Go-http-client/1.1', 'content-type': 'application/json' },
+      inbound_body: 'x'.repeat(4000),
+    },
+    cap,
+  )
+  assert.ok(Buffer.byteLength(compact.record_json, 'utf8') <= cap)
+  const parsedCompact = JSON.parse(compact.record_json)
+  assert.equal(parsedCompact._truncated, true)
+  assert.deepEqual(parsedCompact.headers, {
+    'user-agent': 'Go-http-client/1.1',
+    'content-type': 'application/json',
+  })
+
+  const hugeHdr = normalizeDebugRecord(
+    'req_trunc_hdr_2',
+    '2026-12-07T06:00:00.000Z',
+    {
+      request_id: 'req_trunc_hdr_2',
+      status: 200,
+      headers: { 'x-huge': 'h'.repeat(9000) },
+      inbound_body: 'x'.repeat(10_000),
+    },
+    cap,
+  )
+  assert.ok(Buffer.byteLength(hugeHdr.record_json, 'utf8') <= cap)
+  assert.equal(JSON.parse(hugeHdr.record_json).headers, undefined)
+
+  // NUL bytes in header keys/values, circular refs, and tight cap boundary (`base + headers + preview:"" == cap - 1`).
+  const nulAndCirc = { ['x-k\0ey']: 'v\0al', 'user-agent': 'Go-http-client/1.1' }
+  nulAndCirc.self = nulAndCirc
+  const sanitized = normalizeDebugRecord(
+    'req_trunc_hdr_3',
+    '2026-12-07T06:00:00.000Z',
+    { request_id: 'req_trunc_hdr_3', headers: nulAndCirc, inbound_body: 'x'.repeat(4000) },
+    512,
+  )
+  assert.ok(Buffer.byteLength(sanitized.record_json, 'utf8') <= 512)
+  assert.equal(sanitized.record_json.includes('\0'), false)
+  assert.equal(sanitized.record_json.includes('\\u0000'), false)
+  const parsedSanitized = JSON.parse(sanitized.record_json)
+  assert.equal(parsedSanitized.headers['x-key'], 'val')
+
+  const tightHdr = { 'user-agent': 'Go-http-client/1.1' }
+  const tightRec = { headers: tightHdr, inbound_body: '"'.repeat(4000) }
+  const origBytes = Buffer.byteLength(JSON.stringify(tightRec), 'utf8')
+  const probeBytes = Buffer.byteLength(
+    JSON.stringify({ _truncated: true, _original_bytes: origBytes, _max_bytes: 200, headers: tightHdr, preview: '' }),
+    'utf8',
+  )
+  for (let delta = 0; delta <= 4; delta += 1) {
+    const tightCap = probeBytes + delta
+    const out = normalizeDebugRecord('req_trunc_tight', '2026-12-07T06:00:00.000Z', tightRec, tightCap)
+    assert.ok(Buffer.byteLength(out.record_json, 'utf8') <= tightCap)
+  }
+
+  // Oversized or cap-crowding scalar `path` must not drop `request_id` or compact `headers`.
+  for (const pathLen of [2000, 385]) {
+    const out = normalizeDebugRecord(
+      'req_big_path',
+      '2026-12-07T06:00:00.000Z',
+      {
+        request_id: 'req_big_path',
+        path: '/'.repeat(pathLen),
+        headers: { 'user-agent': 'Go-http-client/1.1' },
+        inbound_body: 'x'.repeat(4000),
+      },
+      512,
+    )
+    assert.ok(Buffer.byteLength(out.record_json, 'utf8') <= 512)
+    const parsed = JSON.parse(out.record_json)
+    assert.equal(parsed.request_id, 'req_big_path')
+    assert.equal(parsed.path, undefined)
+    assert.deepEqual(parsed.headers, { 'user-agent': 'Go-http-client/1.1' })
+  }
+
+  // String `record_json` input retains compact `headers` (including `{}`) and strips JSON-escaped `\u0000`.
+  const fromStr = normalizeDebugRecord(
+    {
+      request_id: 'req_str_rec',
+      ts: '2026-12-07T06:00:00.000Z',
+      record_json: `{"request_id":"req_str_rec","headers":{"x-k\\u0000ey":"v\\u0000al"},"inbound_body":"${'x'.repeat(4000)}"}`,
+    },
+    undefined,
+    undefined,
+    512,
+  )
+  assert.ok(Buffer.byteLength(fromStr.record_json, 'utf8') <= 512)
+  assert.equal(fromStr.record_json.includes('\0'), false)
+  const parsedStr = JSON.parse(fromStr.record_json)
+  assert.equal(parsedStr.request_id, 'req_str_rec')
+  assert.deepEqual(parsedStr.headers, { 'x-key': 'val' })
+  assert.equal(JSON.stringify(parsedStr.headers).includes('\\u0000'), false)
+  const emptyFromStr = normalizeDebugRecord(
+    {
+      request_id: 'req_str_empty_hdr',
+      ts: '2026-12-07T06:00:00.000Z',
+      record_json: JSON.stringify({ request_id: 'req_str_empty_hdr', headers: {}, inbound_body: 'x'.repeat(4000) }),
+    },
+    undefined,
+    undefined,
+    512,
+  )
+  assert.deepEqual(JSON.parse(emptyFromStr.record_json).headers, {})
+
+  // Object `headers` whose custom `toJSON()` yields a non-object is skipped safely.
+  const badToJson = normalizeDebugRecord(
+    'req_bad_tojson',
+    '2026-12-07T06:00:00.000Z',
+    {
+      request_id: 'req_bad_tojson',
+      headers: { toJSON: () => ['not-an-object'] },
+      inbound_body: 'x'.repeat(4000),
+    },
+    512,
+  )
+  assert.equal(JSON.parse(badToJson.record_json).headers, undefined)
+})
