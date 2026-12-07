@@ -6,7 +6,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
-import { closeDatabase, openDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { AccountRuntimeRepo } from '../../src/lib/db/repos/account-runtime-repo.mjs'
 import { VmsRepo } from '../../src/lib/db/repos/vms-repo.mjs'
 import { UnitCircuit } from '../../src/lib/pool/unit-circuit.mjs'
@@ -878,9 +878,10 @@ test('maintainFleet reconciles DB inventory drift and clears stale circuits and 
   fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
   fs.mkdirSync(dataDir, { recursive: true })
 
-  const db = openDatabase({ dataDir })
-  t.after(() => {
-    closeDatabase()
+  const testDb = await openTestDatabase({ global: true, prefix: 'vm_maintain_db_circuit' })
+  const { db } = testDb
+  t.after(async () => {
+    await testDb.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
 
