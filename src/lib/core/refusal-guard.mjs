@@ -55,11 +55,15 @@ export const UPSTREAM_400_CATEGORIES = Object.freeze({
   upstream_overloaded: Object.freeze({ label: '上游过载或瞬时容量抖动', blockSession: false, group: 'skip' }),
   billing_credit: Object.freeze({ label: '上游账号余额或额度不足', blockSession: false, group: 'skip' }),
   model_unavailable: Object.freeze({ label: '上游模型不可用或无权限', blockSession: false, group: 'skip' }),
+  // Not a poisoned session: clients recover in-place in the same session via `/compact` or
+  // history trimming (`prompt is too long` / `context_length_exceeded`). Blocking the session for
+  // 10m would reject that immediate recovery request too, and aligns Anthropic with Gemini and
+  // Rust `gateway-risk` (`pre_dispatch.rs`) (#3146).
+  context_too_long: Object.freeze({ label: '上下文或 Token 超限', blockSession: false, group: 'skip' }),
 
   // --- Blocked for 10m (prevent repeat upstream 400 loops) ---
   policy_refusal: Object.freeze({ label: '上游内容/使用政策拒答', blockSession: true, group: 'session_block' }),
   third_party_client: Object.freeze({ label: '第三方客户端计费拒绝', blockSession: true, group: 'session_block' }),
-  context_too_long: Object.freeze({ label: '上下文或 Token 超限', blockSession: true, group: 'session_block' }),
   tool_pair_broken: Object.freeze({ label: '工具调用历史配对损坏', blockSession: true, group: 'session_block' }),
   thinking_history_broken: Object.freeze({
     label: 'Thinking/推理签名或配置损坏',
