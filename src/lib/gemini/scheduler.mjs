@@ -7557,10 +7557,40 @@ export function createGeminiScheduler({
             throw err
           } catch (err) {
             lastError = err
-            await releaseLeaseSafe({
-              outcome: signal?.aborted ? 'aborted' : 'error',
-              error_class: err?.code || 'unknown',
-            })
+            const aborted = Boolean(signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR')
+            if (aborted) {
+              await releaseLeaseSafe({ outcome: 'aborted' })
+            } else {
+              const attemptStatus = Number.isInteger(err?.upstreamStatus)
+                ? err.upstreamStatus
+                : Number.isInteger(lastUpstreamStatus)
+                  ? lastUpstreamStatus
+                  : Number.isInteger(err?.status)
+                    ? err.status
+                    : null
+              const classifiedPolicy = classifyGeminiFailure(err, {
+                attemptUpstreamStatus: attemptStatus,
+                committed: false,
+                model: resolved.publicId,
+                quotaGroup: resolved.quotaGroup || null,
+                quotaCooldownMs: policy?.failover?.quota_cooldown_ms ?? null,
+                now: now(),
+              })
+              const failureReport = buildGeminiFailureReport(err, attemptStatus, classifiedPolicy, {
+                model: resolved.publicId,
+                quotaGroup: resolved.quotaGroup || null,
+                quotaCooldownMs: policy?.failover?.quota_cooldown_ms ?? null,
+              })
+              await releaseLeaseSafe({
+                outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
+                http_status: failureReport.http_status || undefined,
+                error_class: failureReport.error_class,
+                error_signature: failureReport.error_signature,
+                error_message: failureReport.error_message,
+                retry_after_sec: failureReport.retry_after_sec,
+                ...(failureReport.cooldown_scope ? { cooldown_scope: failureReport.cooldown_scope } : {}),
+              })
+            }
             const canFailover =
               !signal?.aborted &&
               err?.failoverable !== false &&
