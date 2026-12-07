@@ -8,6 +8,7 @@
  */
 import { getCacheRuntime, notifyDbTablesMutated } from '../cache/index.mjs'
 import { DB_INSTANCE_ID, getDb as getPrimaryDb, isDbOpen } from '../db/database.mjs'
+import { isPrimaryDb } from '../db/pg/repo-helper.mjs'
 import {
   SCHEDULER_POOL_DEFAULTS,
   SchedulerPoolsRepo,
@@ -16,9 +17,10 @@ import {
   normalizeProviderScope,
   slugifyPoolName,
 } from '../db/repos/scheduler-pools-repo.mjs'
+import { listSlotIdentitiesByIdsPgAsync } from '../db/repos/slot-identities-repo.mjs'
 import { createSendCachedJson, deriveEtag } from '../http/respond.mjs'
 import { normalizeGeminiRouting } from '../gemini/routing-config.mjs'
-import { DEFAULT_GEMINI_WEIGHT } from '../gemini/slot-prefs.mjs'
+import { DEFAULT_GEMINI_WEIGHT, GEMINI_SLOT_PREFS_KEY } from '../gemini/slot-prefs.mjs'
 import { resolveCredentialScheduleLevel } from '../pool/credential-weight.mjs'
 import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
 import {
@@ -685,17 +687,31 @@ function buildEnrichedMember(
     routing = {},
     projectRoot = null,
     slotRegistry = null,
+    slotIdentitiesByKey = null,
   },
 ) {
   const node_key = `${member.node_type}:${member.node_id}`
   const penalty = penaltiesByNode.get(node_key) || null
   const liveNode = liveNodesByKey?.get?.(node_key) || null
-  const slotIdent = slotRegistry?.resolveSlotIdentity?.(member.node_id) || null
+  let slotIdent = null
+  if (member.node_type !== 'api_endpoint') {
+    if (slotIdentitiesByKey) {
+      const nid = String(member.node_id || '').trim()
+      slotIdent =
+        slotIdentitiesByKey.get(nid) ||
+        (member.node_type === 'gemini_env'
+          ? slotIdentitiesByKey.get(nid.startsWith('gemini:') ? nid.slice('gemini:'.length) : `gemini:${nid}`)
+          : null) ||
+        null
+    } else {
+      slotIdent = slotRegistry?.resolveSlotIdentity?.(member.node_id) || null
+    }
+  }
   const resetPriority = routing?.pool?.reset_priority !== false
 
   if (member.node_type === 'claude_vm' || member.node_type === 'codex_vm') {
     const vm = vmById.get(member.node_id) || null
-    const acct = vm && accountQuota ? panel.findAccount(accountQuota, vm, accountSnap) : null
+    const acct = vm && accountQuota && accountSnap ? panel.findAccount(accountQuota, vm, accountSnap) : null
     const unified = acct?.unified || (vm?.reset_7d ? { '7d': { resets_at: vm.reset_7d } } : {})
     const manualLevel = vm?.policy?.priority ?? vm?.schedule_level_manual
     const schedInfo = resolveCredentialScheduleLevel({
@@ -1146,6 +1162,7 @@ export function syncVmPoolToSchedulerPool(db, action, pool, vms = null) {
 
 export function createSchedulerPoolsHandler({
   getDb,
+  pgPool = null,
   getVms = null,
   getRouting = null,
   cfg = null,
@@ -1164,6 +1181,7 @@ export function createSchedulerPoolsHandler({
   readBody,
 }) {
   const resolveDb = () => (typeof getDb === 'function' ? getDb() : apiKeyStore?.db)
+  const resolvePgPool = () => (typeof pgPool === 'function' ? pgPool() : pgPool)
   const resolveRouting = () => (typeof getRouting === 'function' ? getRouting() || {} : {})
   const resolveRuntime = () => (typeof schedulerRuntime === 'function' ? schedulerRuntime() : schedulerRuntime)
   const cacheScopeOf = (db) => {
@@ -1203,16 +1221,21 @@ export function createSchedulerPoolsHandler({
         scope: cacheScopeOf(db),
         project: cfg?.paths?.project || null,
       },
-      () => {
-        const liveCtx = buildLiveContext(repo)
-        const allBound = repo.listAllBoundKeySummaries()
+      async () => {
+        const resolvedPgPool = repo._resolvePgPool()
+        const [rawPools, allBound, liveCtx] = await Promise.all([
+          repo.listAsync(),
+          repo.listAllBoundKeySummariesAsync(),
+          buildLiveContextAsync(repo, db, { bypass, pgPool: resolvedPgPool }),
+        ])
+        liveCtx.slotIdentitiesByKey = await loadSlotIdentitiesForPoolsAsync(rawPools, db, resolvedPgPool)
         const boundByPool = new Map()
         for (const b of allBound) {
           const list = boundByPool.get(b.pool_id) || []
           list.push(b)
           boundByPool.set(b.pool_id, list)
         }
-        const pools = repo.list().map((pool) => enrichPoolView(pool, boundByPool.get(pool.id) || [], liveCtx))
+        const pools = rawPools.map((pool) => enrichPoolView(pool, boundByPool.get(pool.id) || [], liveCtx))
         const mainPools = liveCtx.liveSnap?.main_pools || liveCtx.poolSnap?.main_pools || null
         return panel.ok({
           pools,
@@ -1260,13 +1283,9 @@ export function createSchedulerPoolsHandler({
     return []
   }
 
-  function buildLiveContext(repo) {
-    const routing = resolveRouting()
-    const vms = loadVms(routing)
+  function assembleLiveContext({ routing, vms, endpoints, accountSnap, geminiPrefs, penalties }) {
     const vmById = new Map(vms.map((v) => [v.id, v]))
-    const endpoints = apiEndpointStore?.listRaw?.() || []
-    const epById = new Map(endpoints.map((e) => [e.id, e]))
-    const accountSnap = accountQuota ? panel.readAccountSnapshot(accountQuota) : null
+    const epById = new Map((endpoints || []).map((e) => [e.id, e]))
     const schedObj = typeof poolScheduler === 'function' ? poolScheduler() : poolScheduler
     const liveSnap = resolveRuntime()?.peekLiveSnapshot?.() || null
     const liveNodesByKey = new Map()
@@ -1283,9 +1302,8 @@ export function createSchedulerPoolsHandler({
       const id = String(env?.id ?? env?.env_id ?? env?.name ?? '').trim()
       if (id) geminiById.set(id, env)
     }
-    const geminiPrefs = geminiSlotPrefs?.all?.() || geminiSlotPrefs?.getAll?.() || {}
     const penaltiesByNode = new Map()
-    for (const pen of repo.listActiveNodePenalties(Date.now())) {
+    for (const pen of penalties || []) {
       const nk = `${pen.node_type}:${pen.node_id}`
       if (!penaltiesByNode.has(nk) || pen.cooldown_until_ms > penaltiesByNode.get(nk).cooldown_until_ms) {
         penaltiesByNode.set(nk, pen)
@@ -1301,17 +1319,94 @@ export function createSchedulerPoolsHandler({
       liveSnap,
       liveNodesByKey,
       geminiById,
-      geminiPrefs,
+      geminiPrefs: geminiPrefs || {},
       penaltiesByNode,
       routing,
       projectRoot: cfg?.paths?.project || schedObj?.projectRoot || null,
       slotRegistry,
+      slotIdentitiesByKey: null,
     }
+  }
+
+  function buildLiveContext(repo) {
+    const routing = resolveRouting()
+    return assembleLiveContext({
+      routing,
+      vms: loadVms(routing),
+      endpoints: apiEndpointStore?.listRaw?.() || [],
+      accountSnap: accountQuota ? panel.readAccountSnapshot(accountQuota) : null,
+      geminiPrefs: geminiSlotPrefs?.all?.() || geminiSlotPrefs?.getAll?.() || {},
+      penalties: repo.listActiveNodePenalties(Date.now()),
+    })
+  }
+
+  async function readGeminiPrefsAsync(db, resolvedPgPool) {
+    if (!geminiSlotPrefs) return {}
+    if (typeof geminiSlotPrefs.allAsync === 'function') {
+      return (await geminiSlotPrefs.allAsync()) || {}
+    }
+    if (resolvedPgPool && isPrimaryDb(db)) {
+      const cache = getCacheRuntime()
+      if (cache?.client?.enabled) {
+        try {
+          await cache.entity.getSetting(GEMINI_SLOT_PREFS_KEY, async () => {
+            const res = await resolvedPgPool.query('SELECT value FROM settings WHERE key = $1', [GEMINI_SLOT_PREFS_KEY])
+            const row = res?.rows?.[0]
+            if (!row) return { found: false, value: null }
+            try {
+              return { found: true, value: JSON.parse(row.value) }
+            } catch {
+              return { found: false, value: null }
+            }
+          })
+        } catch {}
+      }
+    }
+    return geminiSlotPrefs.all?.() || geminiSlotPrefs.getAll?.() || {}
+  }
+
+  async function loadSlotIdentitiesForPoolsAsync(pools, db, resolvedPgPool) {
+    if (!slotRegistry || !resolvedPgPool || slotRegistry.repo?.db !== db) return null
+    const ids = []
+    for (const pool of pools || []) {
+      for (const m of pool?.members || []) {
+        if (!m?.node_id || m.node_type === 'api_endpoint') continue
+        const nid = String(m.node_id).trim()
+        if (!nid) continue
+        ids.push(nid)
+        if (m.node_type === 'gemini_env') {
+          ids.push(nid.startsWith('gemini:') ? nid.slice('gemini:'.length) : `gemini:${nid}`)
+        }
+      }
+    }
+    if (!ids.length) return new Map()
+    return listSlotIdentitiesByIdsPgAsync(resolvedPgPool, ids)
+  }
+
+  async function buildLiveContextAsync(repo, db, { bypass = false, pgPool: explicitPgPool = null } = {}) {
+    const routing = resolveRouting()
+    const vms = loadVms(routing)
+    const resolvedPgPool = explicitPgPool || repo._resolvePgPool()
+    const [endpoints, accountSnap, geminiPrefs, penalties] = await Promise.all([
+      typeof apiEndpointStore?.listRawAsync === 'function'
+        ? apiEndpointStore.listRawAsync()
+        : apiEndpointStore?.listRaw?.() || [],
+      accountQuota
+        ? typeof accountQuota.snapshotAsync === 'function'
+          ? Promise.resolve()
+              .then(() => accountQuota.snapshotAsync({ fresh: bypass }))
+              .catch(() => null)
+          : panel.readAccountSnapshot(accountQuota)
+        : null,
+      readGeminiPrefsAsync(db, resolvedPgPool),
+      repo.listActiveNodePenaltiesAsync(Date.now()),
+    ])
+    return assembleLiveContext({ routing, vms, endpoints, accountSnap, geminiPrefs, penalties })
   }
 
   return async function handleSchedulerPoolsRoute(req, res, p, url) {
     const db = resolveDb()
-    const repo = new SchedulerPoolsRepo(db)
+    const repo = new SchedulerPoolsRepo(db, { pgPool: resolvePgPool() })
 
     // GET /api/panel/pools — single shared unfiltered baseline SWR, filtered in JS to eliminate key fragmentation.
     if (req.method === 'GET' && p === '/api/panel/pools') {
@@ -1430,10 +1525,16 @@ export function createSchedulerPoolsHandler({
         })
       }
       if (baseline.cacheStatus !== 'miss' && baseline.cacheStatus !== 'bypass') {
-        const pool = repo.get(id)
+        const pool = await repo.getAsync(id)
         if (pool) {
-          const liveCtx = buildLiveContext(repo)
-          const enriched = enrichPoolView(pool, repo.listBoundKeySummariesByPool(id), liveCtx)
+          const resolvedPgPool = repo._resolvePgPool()
+          const [liveCtx, boundKeys, slotIdentitiesByKey] = await Promise.all([
+            buildLiveContextAsync(repo, db, { bypass, pgPool: resolvedPgPool }),
+            repo.listBoundKeySummariesByPoolAsync(id),
+            loadSlotIdentitiesForPoolsAsync([pool], db, resolvedPgPool),
+          ])
+          liveCtx.slotIdentitiesByKey = slotIdentitiesByKey
+          const enriched = enrichPoolView(pool, boundKeys, liveCtx)
           return sendCachedJson(req, res, 200, panel.ok({ pool: enriched }))
         }
       }
@@ -1641,12 +1742,15 @@ export function createSchedulerPoolsHandler({
     const poolKeysMatch = p.match(/^\/api\/panel\/pools\/([^/]+)\/keys$/)
     if (poolKeysMatch) {
       const id = decodeURIComponent(poolKeysMatch[1])
+      if (req.method === 'GET') {
+        const [pool, keys] = await Promise.all([repo.getAsync(id), repo.listBoundKeySummariesByPoolAsync(id)])
+        if (!pool) {
+          return json(res, 404, { ok: false, error: { code: 'pool_not_found', message: '分组池不存在' } })
+        }
+        return json(res, 200, panel.ok({ pool_id: id, keys }))
+      }
       if (!repo.get(id)) {
         return json(res, 404, { ok: false, error: { code: 'pool_not_found', message: '分组池不存在' } })
-      }
-      if (req.method === 'GET') {
-        const keys = repo.listBoundKeySummariesByPool(id)
-        return json(res, 200, panel.ok({ pool_id: id, keys }))
       }
       if (req.method === 'POST') {
         const body = await readBody(req, 16 * 1024).catch(() => ({}))

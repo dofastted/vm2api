@@ -1132,10 +1132,16 @@ export async function buildVmList({
   const nodePenalties = poolScheduler?.nodePenalties?.() || null
   const poolSnap = snapshotPool(proxyPool)
   const listed = filterVmsForPanel(listVms(cfg.paths.project, routingConfig), { role, userId: ownerUserId })
-  const [liveById, snap, codexObs] = await Promise.all([
+  const [liveById, snap, codexObs, slotIdentityById, lifecycleById] = await Promise.all([
     collectLivePanelCredentials(cfg.paths.project, listed, { mirror: false }),
     readAccountSnapshotAsync(accountQuota, { fresh: bypass }),
     prefetchCodexObservabilityAsync(listed, { fresh: bypass }),
+    typeof slotRegistry?.prefetchSlotIdentitiesAsync === 'function'
+      ? Promise.resolve(slotRegistry.prefetchSlotIdentitiesAsync(listed, { force: Boolean(bypass) })).catch(() => null)
+      : null,
+    typeof lifecycleTracker?.prefetchSlotLifecycleSummariesAsync === 'function'
+      ? Promise.resolve(lifecycleTracker.prefetchSlotLifecycleSummariesAsync(listed)).catch(() => null)
+      : null,
   ])
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
   const supplierById = supplierTagStore?.mapFor?.('vm') || null
@@ -1162,8 +1168,14 @@ export async function buildVmList({
       codexRpmByVmId: codexObs.rpmByVmId,
       supplierTag: supplierById?.get(v.id) || null,
       dailySessionGate,
-      slotIdentity: slotRegistry?.resolveSlotIdentity?.(v.id) || null,
-      credentialLifecycle: lifecycleTracker ? (lifecycleTracker.getSlotLifecycleSummary?.(v.id) ?? null) : undefined,
+      slotIdentity: slotIdentityById
+        ? (slotIdentityById.get(v.id) ?? null)
+        : slotRegistry?.resolveSlotIdentity?.(v.id) || null,
+      credentialLifecycle: lifecycleTracker
+        ? lifecycleById
+          ? (lifecycleById.get(v.id) ?? null)
+          : (lifecycleTracker.getSlotLifecycleSummary?.(v.id) ?? null)
+        : undefined,
     }),
   )
   const accounts = snap?.accounts || []
