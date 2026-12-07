@@ -451,7 +451,38 @@ describe('draft canvas shared presentation', () => {
     expect(passOnlyHtml).toContain('data-sku="access_pass"')
     expect(passOnlyHtml).toContain('data-active="true"')
     expect(passOnlyHtml).toContain('新用户应付（预览）')
+    expect(passOnlyHtml).toContain('未解锁 · 需先开通使用权门槛（预览）')
+    expect(passOnlyHtml).toContain('前往开通使用权门槛（¥100）')
     expect(passOnlyHtml).not.toContain('暂无可购买的套餐')
     expect(passOnlyHtml).not.toMatch(/<button[^>]*>创建订单<\/button>/)
+
+    // Grandfathered buyer perspective hides threshold card and unlocks CF download preview.
+    const grandfatheredHtml = renderToStaticMarkup(
+      <PreviewCanvas
+        draft={{ plans: [], commerce: geminiCommerce }}
+        product='craggemini'
+        selected='custom'
+        viewerMode='grandfathered'
+        onPick={vi.fn()}
+      />
+    )
+    expect(grandfatheredHtml).toContain('老用户豁免（¥0）')
+    expect(grandfatheredHtml).toContain('已解锁 · CF 专线（预览）')
+    expect(grandfatheredHtml).not.toContain('首次开通使用权（一次性门槛）')
+    expect(grandfatheredHtml).not.toContain('前往开通使用权门槛')
+
+    // Edit mode exposes inline access-pass fields and price focus trigger.
+    const editHtml = renderToStaticMarkup(
+      <PreviewCanvas
+        draft={{ plans: [], commerce: geminiCommerce }}
+        product='craggemini'
+        selected='access_pass'
+        edit
+        onPick={vi.fn()}
+      />
+    )
+    expect(editHtml).toContain('编辑使用权名称')
+    expect(editHtml).toContain('编辑使用权说明')
+    expect(editHtml).toContain('aria-label="编辑使用权价格"')
   })
 })
