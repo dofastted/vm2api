@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UnixStream;
 
 pub const DEFAULT_CRAG_MESSAGES_PATH: &str = "/internal/v1/messages";
+pub const DEFAULT_CRAG_COUNT_TOKENS_PATH: &str = "/internal/v1/messages/count_tokens";
 pub const DEFAULT_CRAG_CANCEL_PATH: &str = "/internal/v1/cancel";
 pub const DEFAULT_CRAG_SPEC_RELOAD_PATH: &str = "/internal/v1/spec/reload";
 pub const DEFAULT_NATIVE_TOOLS_MODE: &str = "caller";

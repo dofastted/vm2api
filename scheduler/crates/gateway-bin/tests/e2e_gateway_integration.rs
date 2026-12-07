@@ -296,20 +296,30 @@ async fn seed_e2e_sqlite(sqlite: &Arc<SqliteStore>, raw_api_key: &str, upstream_
                     minhash_sig TEXT
                 );
                 CREATE TABLE IF NOT EXISTS refusal_device_blocks (
-                    device_id_hash TEXT PRIMARY KEY,
+                    device_id TEXT PRIMARY KEY,
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    hit_count INTEGER NOT NULL DEFAULT 0,
+                    source_request_id TEXT,
+                    fingerprint TEXT,
                     reason TEXT,
-                    expires_at TEXT,
-                    created_at TEXT,
-                    updated_at TEXT,
-                    offense_count INTEGER NOT NULL DEFAULT 0
+                    subject_kind TEXT,
+                    identity_value TEXT,
+                    session_id TEXT,
+                    violations INTEGER NOT NULL DEFAULT 1,
+                    expires_at TEXT
                 );
                 CREATE TABLE IF NOT EXISTS refusal_session_blocks (
-                    session_id_hash TEXT PRIMARY KEY,
-                    reason TEXT,
-                    expires_at TEXT,
-                    created_at TEXT,
-                    updated_at TEXT,
-                    offense_count INTEGER NOT NULL DEFAULT 0
+                    session_id TEXT PRIMARY KEY,
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    hit_count INTEGER NOT NULL DEFAULT 0,
+                    source_request_id TEXT,
+                    reason TEXT
+                );
+                CREATE TABLE IF NOT EXISTS refusal_device_aliases (
+                    alias_key TEXT PRIMARY KEY,
+                    device_id TEXT NOT NULL
                 );
                 "#,
             )
@@ -1609,7 +1619,7 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
     fs::create_dir_all(&config_dir).unwrap();
     fs::write(
         config_dir.join("routing.json"),
-        r#"{"claude_code_only":false,"redaction":{"enabled":true,"custom_rules":[{"label":"tok","mode":"literal","pattern":"SECRET_TOKEN_XYZ999"}]}}"#,
+        r#"{"claude_code_only":false,"compatibility":{"count_tokens":true},"redaction":{"enabled":true,"custom_rules":[{"label":"tok","mode":"literal","pattern":"SECRET_TOKEN_XYZ999"}]}}"#,
     )
     .unwrap();
 
@@ -1722,28 +1732,42 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
         }
     });
 
-    // 3. Real HTTP mock Anthropic upstream for cross-protocol `OpenAI Chat -> Anthropic`
-    let mock_anthropic = Router::new().route(
-        "/v1/messages",
-        post(|| async move {
-            let sse = concat!(
-                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_xproto_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":20,\"output_tokens\":0}}}\n\n",
-                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Cross-proto Claude answer\"}}\n\n",
-                "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
-                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
-            );
-            (
-                StatusCode::OK,
-                [(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("text/event-stream"),
-                )],
-                Body::from(sse),
-            )
-        }),
-    );
+    // 3. Real HTTP mock Anthropic upstream for cross-protocol `OpenAI Chat -> Anthropic` + `count_tokens`
+    let mock_anthropic = Router::new()
+        .route(
+            "/v1/messages",
+            post(|| async move {
+                let sse = concat!(
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_xproto_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":20,\"output_tokens\":0}}}\n\n",
+                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Cross-proto Claude answer\"}}\n\n",
+                    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                );
+                (
+                    StatusCode::OK,
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/event-stream"),
+                    )],
+                    Body::from(sse),
+                )
+            }),
+        )
+        .route(
+            "/v1/messages/count_tokens",
+            post(|| async move {
+                (
+                    StatusCode::OK,
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    )],
+                    Body::from(r#"{"input_tokens":4242}"#),
+                )
+            }),
+        );
     let ant_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ant_addr = ant_listener.local_addr().unwrap();
     let ant_task = tokio::spawn(async move {
@@ -2123,7 +2147,11 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
     assert_eq!(ant_ct.status(), StatusCode::OK);
     let ant_ct_json: Value =
         serde_json::from_slice(&ant_ct.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert!(ant_ct_json["input_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(
+        ant_ct_json["input_tokens"].as_u64(),
+        Some(4242),
+        "Anthropic /v1/messages/count_tokens must forward to upstream when enabled"
+    );
 
     let resp_ct = app
         .clone()
@@ -2664,4 +2692,398 @@ async fn wave3_websocket_responses_warmup_continuation_platform_fallback_and_liv
     codex_task.abort();
     jev_task.abort();
     node_task.abort();
+}
+
+#[tokio::test]
+async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_refusal_and_raw_sse_e2e() {
+    use gateway_bin::{DataplanePlatforms, GatewayRateLimiter};
+    use gateway_store::{AuthStoreConfig, GatewayAuthStore, sha256_hex};
+
+    let tmp = TempDir::new("mode-all-parity");
+    let data_dir = tmp.path.join("data");
+    let config_dir = tmp.path.join("config");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&config_dir).unwrap();
+
+    // `compatibility.count_tokens` omitted -> MUST default OFF (404), `claude_code_only: true` ON!
+    fs::write(
+        config_dir.join("routing.json"),
+        r#"{"compatibility":{"claude_code_only":true}}"#,
+    )
+    .unwrap();
+
+    let panel_admin_tok = "kin-panel-e2e-admin-tok";
+    let panel_sessions_path = data_dir.join("panel-sessions.json");
+    let exp_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 3_600_000;
+    fs::write(
+        &panel_sessions_path,
+        serde_json::to_string(&json!({
+            sha256_hex(panel_admin_tok.as_bytes()): {
+                "user": "admin_e2e",
+                "role": "admin",
+                "exp": exp_ms
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let upstream_hits_srv = Arc::clone(&upstream_hits);
+    let mock_anthropic = Router::new().route(
+        "/v1/messages",
+        post(move |body: Bytes| {
+            let hits = Arc::clone(&upstream_hits_srv);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let text = String::from_utf8_lossy(&body);
+                if text.contains("TRIGGER_POLICY_REFUSAL") {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        [(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/json"),
+                        )],
+                        Body::from(
+                            r#"{"type":"error","error":{"type":"invalid_request_error","message":"Output blocked by content filtering policy (Usage Policy)"}}"#,
+                        ),
+                    );
+                }
+                // Include a raw SSE comment + exact frame payload to verify RawSseFastPath passthrough!
+                let sse = concat!(
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_raw_fp_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":15,\"output_tokens\":0}}}\n\n",
+                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"RawSSE fast path ok\"}}\n\n",
+                    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n",
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                );
+                (
+                    StatusCode::OK,
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/event-stream"),
+                    )],
+                    Body::from(sse),
+                )
+            }
+        }),
+    );
+    let ant_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ant_addr = ant_listener.local_addr().unwrap();
+    let ant_task = tokio::spawn(async move {
+        let _ = axum::serve(ant_listener, mock_anthropic).await;
+    });
+
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+
+    let raw_managed_key = "sk-managed-parity-key";
+    let raw_master_key = "sk-master-parity-key";
+    let cfg = GatewayConfig {
+        project_root: tmp.path.clone(),
+        data_dir: data_dir.clone(),
+        routing_file: config_dir.join("routing.json"),
+        db_driver: DbBackend::Sqlite,
+        dataplane_mode: DataplaneMode::All,
+        dataplane_platforms: DataplanePlatforms::all(),
+        manage_node: false,
+        ..Default::default()
+    };
+    let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
+        .await
+        .expect("open parity runtime");
+    let sqlite = match &wired.store.db {
+        StoreDatabase::Sqlite(s) => Arc::clone(s),
+        StoreDatabase::Postgres(_) => panic!("expected sqlite"),
+    };
+    seed_e2e_sqlite(&sqlite, raw_managed_key, &format!("http://{ant_addr}")).await;
+    wired
+        .store
+        .runtime_view
+        .refresh_api_endpoints_from_db()
+        .await
+        .unwrap();
+    wired.store.risk.refresh_all().await.unwrap();
+
+    // Inject explicit Master Key + panel sessions file into auth_store for deterministic test isolation.
+    let explicit_auth = GatewayAuthStore::new(
+        wired.store.db.clone(),
+        Arc::clone(&wired.store.cache),
+        AuthStoreConfig {
+            master_api_key: Some(raw_master_key.to_owned()),
+            panel_sessions_file: Some(panel_sessions_path),
+            ..AuthStoreConfig::default()
+        },
+    );
+    let mut dp = wired.dataplane.clone();
+    dp.auth_store = explicit_auth;
+
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-parity"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: CompactString::const_new("api_endpoint:ep1"),
+                node_type: NodeType::ApiEndpoint,
+                node_id: CompactString::const_new("ep1"),
+                provider: Provider::Anthropic,
+                protocol: Some(CompactString::const_new("anthropic")),
+                owner_id: None,
+                plan_tier: None,
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 9,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 10,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+            }],
+            pools: vec![
+                PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("api_endpoint:ep1"),
+                        node_type: NodeType::ApiEndpoint,
+                        node_id: CompactString::const_new("ep1"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("pool-e2e"),
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("api_endpoint:ep1"),
+                        node_type: NodeType::ApiEndpoint,
+                        node_id: CompactString::const_new("ep1"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+
+    let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
+    // Explicit rate cap = 2, slow refill -> caps Panel & explicit Master Key, while managed key follows panel limits.
+    let state = GatewayHttpState::new(
+        Arc::clone(&handover),
+        DataplaneMode::All,
+        "127.0.0.1:1",
+        Some(dp),
+    )
+    .with_dataplane_platforms(DataplanePlatforms::all())
+    .with_rate_limiter(GatewayRateLimiter::new(2.0, 0.001, true));
+    let app = build_gateway_router(state);
+
+    // 1) `/v1/messages/count_tokens` MUST return 404 when `routing.compatibility.count_tokens` is unset/false!
+    let ct_off = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/messages/count_tokens")
+                .header("x-api-key", raw_managed_key)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ct_off.status(),
+        StatusCode::NOT_FOUND,
+        "count_tokens must default OFF (404)"
+    );
+
+    // 2) Master Key + `x-kin-pin-vm` bypasses `claude_code_only` and streams via RawSseFastPath (eligible)!
+    for i in 0..2 {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/messages")
+                    .header("x-api-key", raw_master_key)
+                    .header("x-kin-pin-vm", "ep1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"model":"claude-sonnet-4-6","max_tokens":64,"stream":true,"messages":[{{"role":"user","content":"master diag {i}"}}]}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes())
+            .into_owned();
+        assert!(body.contains("RawSSE fast path ok"), "got: {body}");
+    }
+
+    // 3rd Master Key request hits explicit `KIN_RATE_CAP=2` -> HTTP 429 `gateway_rate_limit` + `Retry-After`!
+    let master_limited = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/messages")
+                .header("x-api-key", raw_master_key)
+                .header("x-kin-pin-vm", "ep1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"claude-sonnet-4-6","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"over cap"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(master_limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(master_limited.headers().contains_key(header::RETRY_AFTER));
+    let lim_body = String::from_utf8_lossy(
+        &master_limited
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .into_owned();
+    assert!(lim_body.contains("gateway_rate_limit"), "got: {lim_body}");
+
+    // 3) Panel session token via `Cookie: kin_panel_token=...` authenticates, bypasses `claude_code_only`
+    //    with `x-kin-pin-vm`, and hits 429 `gateway_rate_limit` after 2 requests!
+    for i in 0..2 {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/messages")
+                    .header(header::COOKIE, format!("foo=bar; kin_panel_token={panel_admin_tok}"))
+                    .header("x-kin-pin-vm", "ep1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"model":"claude-sonnet-4-6","max_tokens":64,"stream":true,"messages":[{{"role":"user","content":"panel diag {i}"}}]}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    let panel_limited = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/messages")
+                .header("x-panel-token", panel_admin_tok)
+                .header("x-kin-pin-vm", "ep1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"claude-sonnet-4-6","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"panel over cap"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(panel_limited.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 4) Non-official managed key is rejected (403 claude_code_only); then after switching
+    //    `claude_code_only: false` + `count_tokens: false`, upstream HTTP 400 Policy Refusal
+    //    writes back to Risk DB so Turn 2 on the same session is immediately blocked pre-dispatch
+    //    with ZERO additional upstream hits!
+    let unverified_managed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/messages")
+                .header("x-api-key", raw_managed_key)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"claude-sonnet-4-6","max_tokens":64,"stream":false,"messages":[{"role":"user","content":"spoofed"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unverified_managed.status(), StatusCode::FORBIDDEN);
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    fs::write(
+        config_dir.join("routing.json"),
+        r#"{"compatibility":{"claude_code_only":false,"count_tokens":false}}"#,
+    )
+    .unwrap();
+    wired.store.runtime_view.refresh_files_now();
+
+    let build_refusal_req = |msg: &str| {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/messages")
+            .header("x-api-key", raw_managed_key)
+            .header("x-session-id", "sess_e2e_refusal_writeback")
+            .header("x-device-id", "dev_e2e_refusal_writeback")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(
+                r#"{{"model":"claude-sonnet-4-6","max_tokens":64,"stream":false,"messages":[{{"role":"user","content":"{msg}"}}]}}"#
+            )))
+            .unwrap()
+    };
+
+    let hits_before_refusal = upstream_hits.load(Ordering::SeqCst);
+    let refusal_turn1 = app
+        .clone()
+        .oneshot(build_refusal_req("TRIGGER_POLICY_REFUSAL"))
+        .await
+        .unwrap();
+    assert_eq!(refusal_turn1.status(), StatusCode::BAD_REQUEST);
+    let hits_after_turn1 = upstream_hits.load(Ordering::SeqCst);
+    assert_eq!(hits_after_turn1, hits_before_refusal + 1);
+
+    let refusal_turn2 = app
+        .clone()
+        .oneshot(build_refusal_req("normal follow-up should be blocked"))
+        .await
+        .unwrap();
+    assert_eq!(refusal_turn2.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        upstream_hits.load(Ordering::SeqCst),
+        hits_after_turn1,
+        "Turn 2 on refused session/device must be blocked pre-dispatch with 0 upstream calls"
+    );
+
+    wired.stop_background_jobs();
+    ant_task.abort();
 }

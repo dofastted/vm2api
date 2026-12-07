@@ -73,8 +73,14 @@ impl GatewayStore {
             .await,
         );
 
-        let auth =
-            GatewayAuthStore::new(db.clone(), Arc::clone(&cache), AuthStoreConfig::default());
+        let auth = GatewayAuthStore::new(
+            db.clone(),
+            Arc::clone(&cache),
+            AuthStoreConfig {
+                panel_sessions_file: Some(config.data_dir.join("panel-sessions.json")),
+                ..AuthStoreConfig::default()
+            },
+        );
         let log_cfg = match config.db_driver {
             DbBackend::Sqlite => LogSinkConfig::for_sqlite(),
             DbBackend::Postgres => LogSinkConfig::default(),

@@ -3970,7 +3970,7 @@ mod tests {
                                 let betas = Arc::clone(&betas);
                                 let bodies = Arc::clone(&bodies);
                                 async move {
-                                    let idx = cn.fetch_add(1, Ordering::SeqCst);
+                                    let req_path = req.uri().path().to_owned();
                                     let beta_hdr = req
                                         .headers()
                                         .get("anthropic-beta")
@@ -3980,23 +3980,32 @@ mod tests {
                                     let b = req.into_body().collect().await.unwrap().to_bytes();
                                     let j: serde_json::Value =
                                         serde_json::from_slice(&b).unwrap_or_default();
-                                    betas.lock().unwrap().push(beta_hdr);
-                                    bodies.lock().unwrap().push(j);
 
-                                    let (status, resp_bytes) = if idx == 0 {
-                                        (
-                                            StatusCode::BAD_REQUEST,
-                                            Bytes::from_static(
-                                                br#"{"type":"error","error":{"type":"invalid_request_error","message":"Unexpected value(s) 'cache-diagnosis-2026-04-07' for the 'anthropic-beta' header"}}"#,
-                                            ),
-                                        )
-                                    } else {
+                                    let (status, resp_bytes) = if req_path.contains("count_tokens")
+                                    {
                                         (
                                             StatusCode::OK,
-                                            Bytes::from_static(
-                                                br#"{"id":"msg_w3_ok","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn","usage":{"input_tokens":8,"output_tokens":2}}"#,
-                                            ),
+                                            Bytes::from_static(br#"{"input_tokens":777}"#),
                                         )
+                                    } else {
+                                        let idx = cn.fetch_add(1, Ordering::SeqCst);
+                                        betas.lock().unwrap().push(beta_hdr);
+                                        bodies.lock().unwrap().push(j);
+                                        if idx == 0 {
+                                            (
+                                                StatusCode::BAD_REQUEST,
+                                                Bytes::from_static(
+                                                    br#"{"type":"error","error":{"type":"invalid_request_error","message":"Unexpected value(s) 'cache-diagnosis-2026-04-07' for the 'anthropic-beta' header"}}"#,
+                                                ),
+                                            )
+                                        } else {
+                                            (
+                                                StatusCode::OK,
+                                                Bytes::from_static(
+                                                    br#"{"id":"msg_w3_ok","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn","usage":{"input_tokens":8,"output_tokens":2}}"#,
+                                                ),
+                                            )
+                                        }
                                     };
                                     Ok::<_, Infallible>(
                                         Response::builder()
@@ -4022,6 +4031,7 @@ mod tests {
             routing_raw: serde_json::json!({
                 "compatibility": {
                     "claude_code_only": true,
+                    "count_tokens": true,
                     "blocked_clients": { "openclaw": true }
                 },
                 "anthropic": {
@@ -4125,6 +4135,11 @@ mod tests {
             panic!("expected 200 on master pinned count_tokens");
         };
         assert_eq!(ct_master_resp.status, StatusCode::OK);
+        let ct_json: serde_json::Value = serde_json::from_slice(&ct_master_resp.body).unwrap();
+        assert_eq!(
+            ct_json["input_tokens"], 777,
+            "count_tokens must forward to upstream instead of local chars/4 estimate"
+        );
 
         // C) Turn 1 triggers Sticky Beta 400 -> auto-strips `cache-diagnosis-2026-04-07` & `diagnostics`
         //    on same-slot retry, applies `ACME_SECRET -> CLEAN_CORP` + `virtual_cwd`, and confirms `#3106` prefix cache!
