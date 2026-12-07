@@ -453,7 +453,6 @@ test('post_import probe retries transient failures with backoff even when period
         confirmed,
         new Promise((_, reject) => {
           waitTimer = setTimeout(() => reject(new Error('timed out waiting for post_import retry')), 500)
-          waitTimer.unref?.()
         }),
       ])
     } finally {
