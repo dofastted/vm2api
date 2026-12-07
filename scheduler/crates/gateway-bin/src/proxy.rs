@@ -763,13 +763,21 @@ async fn handle_unified_http(
 ) -> Response {
     let proto = endpoint_kind.wire_protocol();
 
-    // Fast pre-body check: if Gemini endpoint arrives while neither `gemini` nor `api` is enabled,
-    // stream-proxy straight to hosted Node without buffering the body!
-    if matches!(endpoint_kind, InboundEndpointKind::Gemini { .. })
-        && !state.dataplane_platforms.gemini
-        && !state.dataplane_platforms.api
-    {
-        return proxy_http_streaming(state, req, inflight).await;
+    // Fast pre-body check: if a Gemini wire endpoint arrives and none of `gemini`, `api`, or the
+    // URL model's target family (`#70 B2`, e.g. `/v1beta/models/claude-sonnet-4-6:generateContent`)
+    // is enabled in `KIN_RUST_DATAPLANE_PLATFORMS`, stream-proxy straight to hosted Node!
+    if let InboundEndpointKind::Gemini { ref path_and_query } = endpoint_kind {
+        let (parser, _, _) =
+            gateway_proto::wire::gemini::parse_gemini_endpoint_path(path_and_query);
+        let url_model = parser.default_model.unwrap_or_default();
+        let enabled = to_enabled_target_platforms(state.dataplane_platforms);
+        let can_handle = state.dataplane_platforms.gemini
+            || state.dataplane_platforms.api
+            || gateway_upstream::classify_model_family_and_virtual_pool(&endpoint_kind, &url_model)
+                .is_some_and(|(fam, _)| enabled.allows_family_or_api(fam, enabled.api));
+        if !can_handle {
+            return proxy_http_streaming(state, req, inflight).await;
+        }
     }
 
     let Some(dp) = state.dataplane.as_ref() else {
@@ -824,17 +832,49 @@ async fn handle_unified_http(
     // Quick pre-auth platform fallback check so disabled platforms cleanly proxy to hosted Node
     // even before API-key/inbound-gate evaluation on non-owned families.
     if !state.dataplane_platforms.all_enabled() {
-        let model_probe = serde_json::from_slice::<serde_json::Value>(&plain_bytes)
+        let mut model_probe = serde_json::from_slice::<serde_json::Value>(&plain_bytes)
             .ok()
             .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_owned))
             .unwrap_or_default();
+        if model_probe.trim().is_empty() {
+            if let InboundEndpointKind::Gemini { ref path_and_query } = endpoint_kind {
+                let (parser, _, _) =
+                    gateway_proto::wire::gemini::parse_gemini_endpoint_path(path_and_query);
+                model_probe = parser.default_model.unwrap_or_default();
+            }
+        }
         if let Some((fam, _)) =
             gateway_upstream::classify_model_family_and_virtual_pool(&endpoint_kind, &model_probe)
         {
             let enabled = to_enabled_target_platforms(state.dataplane_platforms);
             if !enabled.allows_family_or_api(fam, enabled.api) {
-                let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
-                return proxy_http_streaming(state, rebuilt, inflight).await;
+                let mut gemini_key_override = false;
+                if enabled.gemini {
+                    if let Some(raw_tok) =
+                        extract_api_key_token_with_uri(&parts.headers, Some(&parts.uri))
+                    {
+                        if let Ok(Some(rec)) = dp.auth_store.authenticate_api_key(&raw_tok).await {
+                            let routing_snap = dp.fleet_store.routing();
+                            gemini_key_override =
+                                gateway_upstream::classify_model_family_for_request(
+                                    &endpoint_kind,
+                                    &model_probe,
+                                    &rec,
+                                    None,
+                                    &routing_snap.raw,
+                                )
+                                .is_some_and(
+                                    |(resolved_fam, _)| {
+                                        enabled.allows_family_or_api(resolved_fam, enabled.api)
+                                    },
+                                );
+                        }
+                    }
+                }
+                if !gemini_key_override {
+                    let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
+                    return proxy_http_streaming(state, rebuilt, inflight).await;
+                }
             }
         }
     }
@@ -858,62 +898,10 @@ async fn handle_unified_http(
             CompactString::from(format!("gw_{now:x}"))
         });
 
-    // Preserve 100% parity with Phase 1 Anthropic inbound dual-gates (`BlockedClient`,
-    // `ClaudeDesktopProbe`, `ClaudeCodeOnlyRejected`) on `/v1/messages`.
-    let mut resolved_device_id = extract_device_id(&parts.headers, None);
-    if endpoint_kind == InboundEndpointKind::AnthropicMessages {
-        if let Ok(inbound) = parse_anthropic_inbound(plain_bytes.clone()) {
-            let routing = dp.fleet_store.routing();
-            match evaluate_inbound_gates(&parts.headers, &inbound, &routing.raw, false) {
-                InboundGateOutcome::BlockedClient(blocked) => {
-                    return (
-                        StatusCode::FORBIDDEN,
-                        Json(json!({
-                            "error": {
-                                "type": "permission_error",
-                                "code": "blocked_client",
-                                "message": format!("Client {} is not allowed", blocked.label),
-                            }
-                        })),
-                    )
-                        .into_response();
-                }
-                InboundGateOutcome::ClaudeDesktopProbe => {
-                    return (
-                        StatusCode::OK,
-                        Json(json!({
-                            "id": format!("msg_probe_{req_id}"),
-                            "type": "message",
-                            "role": "assistant",
-                            "model": inbound.model.as_str(),
-                            "content": [{ "type": "text", "text": "OK" }],
-                            "stop_reason": "end_turn",
-                            "stop_sequence": null,
-                            "usage": { "input_tokens": 0, "output_tokens": 0 }
-                        })),
-                    )
-                        .into_response();
-                }
-                InboundGateOutcome::ClaudeCodeOnlyRejected { .. } => {
-                    return (
-                        StatusCode::FORBIDDEN,
-                        Json(json!({
-                            "error": {
-                                "type": "permission_error",
-                                "code": "claude_code_only",
-                                "message": "Only official Claude Code clients are allowed",
-                            }
-                        })),
-                    )
-                        .into_response();
-                }
-                InboundGateOutcome::Allowed { verdict, .. } => {
-                    resolved_device_id =
-                        extract_device_id(&parts.headers, verdict.user_id.as_ref());
-                }
-            }
-        }
-    }
+    // Inbound dual-gates (`BlockedClient`, `ClaudeDesktopProbe`, `claude_code_only`, and `#3141`
+    // `panelDiagnostics` bypass across `/v1/messages` AND `/v1/messages/count_tokens`) are enforced
+    // in `FailoverRunner::execute_unified` (SSOT).
+    let resolved_device_id = extract_device_id(&parts.headers, None);
 
     // Enforce API key concurrency limit; hold RAII permit until streaming response completes.
     let conc_permit = match dp

@@ -56,6 +56,18 @@ pub trait RiskDataStore: Send + Sync {
         &self,
         event: ViolationEvent,
     ) -> Result<Option<BanRecord>, StoreError>;
+
+    async fn record_session_ban(
+        &self,
+        _principal: &RiskPrincipal,
+        _session_id: &str,
+        _request_id: &str,
+        _reason: &str,
+        _ttl_ms: u64,
+        _now_ms: u64,
+    ) -> Result<Option<BanRecord>, StoreError> {
+        Ok(None)
+    }
 }
 
 pub trait CacheInvalidator: Send + Sync + 'static {

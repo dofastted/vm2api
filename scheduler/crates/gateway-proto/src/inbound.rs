@@ -1097,10 +1097,18 @@ fn trim_ascii(text: &str) -> &str {
     text.trim_matches([' ', '\t', '\n', '\r'])
 }
 
+static ID_META_REMINDER_OPEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)^<system-reminder\s+id="([0-9a-f]{16,32})">"#).unwrap());
+static BILLING_HEADER_FIRST_LINE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(\s*x-anthropic-billing-header:)([^\r\n]*)").unwrap());
+static BILLING_LINE_CCH_TOKEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\s*cch=[^;\s]*;?").unwrap());
+
 fn contains_any_meta_wrapper_tag(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("<system-reminder>")
-        || lower.contains("</system-reminder>")
+        || lower.contains("<system-reminder ")
+        || lower.contains("</system-reminder")
         || lower.contains("<local-command-caveat>")
         || lower.contains("</local-command-caveat>")
 }
@@ -1109,6 +1117,31 @@ struct MetaWrapperResult<'a> {
     stripped: &'a str,
     count: usize,
     valid: bool,
+}
+
+fn find_id_reminder_close(haystack: &str, open_id: &str) -> Option<(usize, usize)> {
+    const CLOSE_PREFIX: &str = "</system-reminder";
+    let mut search_from = 0usize;
+    while let Some(rel) = find_ascii_case_insensitive(&haystack[search_from..], CLOSE_PREFIX) {
+        let tag_start = search_from + rel;
+        let after_prefix = &haystack[tag_start + CLOSE_PREFIX.len()..];
+        if let Some(gt_rel) = after_prefix.find('>') {
+            let attr = trim_ascii(&after_prefix[..gt_rel]);
+            let tag_end = tag_start + CLOSE_PREFIX.len() + gt_rel + 1;
+            if attr.is_empty() {
+                return Some((tag_start, tag_end));
+            }
+            if attr.len() >= 5 && attr[..4].eq_ignore_ascii_case("id=\"") {
+                if let Some(val) = attr[4..].strip_suffix('"') {
+                    if val.eq_ignore_ascii_case(open_id) {
+                        return Some((tag_start, tag_end));
+                    }
+                }
+            }
+        }
+        search_from = tag_start + CLOSE_PREFIX.len();
+    }
+    None
 }
 
 fn consume_leading_meta_wrappers(text: &str) -> MetaWrapperResult<'_> {
@@ -1121,51 +1154,71 @@ fn consume_leading_meta_wrappers(text: &str) -> MetaWrapperResult<'_> {
     let mut caveat_count = 0usize;
     loop {
         let trimmed = trim_left_ascii(rest);
-        let (open_tag, close_tag, is_caveat, case_insensitive) =
-            if starts_with_ignore_ascii_case(trimmed, REMINDER_OPEN) {
-                (REMINDER_OPEN, REMINDER_CLOSE, false, true)
-            } else if trimmed.starts_with(CAVEAT_OPEN) {
-                (CAVEAT_OPEN, CAVEAT_CLOSE, true, false)
-            } else {
+        if starts_with_ignore_ascii_case(trimmed, REMINDER_OPEN) {
+            let Some(rel_close) =
+                find_ascii_case_insensitive(&trimmed[REMINDER_OPEN.len()..], REMINDER_CLOSE)
+            else {
                 return MetaWrapperResult {
-                    stripped: if count > 0 { trimmed } else { text },
-                    count,
-                    valid: true,
+                    stripped: text,
+                    count: 0,
+                    valid: false,
                 };
             };
-        if is_caveat && caveat_count >= 1 {
-            return MetaWrapperResult {
-                stripped: text,
-                count: 0,
-                valid: false,
-            };
+            let close_idx = REMINDER_OPEN.len() + rel_close;
+            rest = &trimmed[close_idx + REMINDER_CLOSE.len()..];
+            count += 1;
+            continue;
         }
-        let rel_close = if case_insensitive {
-            find_ascii_case_insensitive(&trimmed[open_tag.len()..], close_tag)
-        } else {
-            trimmed[open_tag.len()..].find(close_tag)
-        };
-        let Some(rel_close) = rel_close else {
-            return MetaWrapperResult {
-                stripped: text,
-                count: 0,
-                valid: false,
+        if let Some(caps) = ID_META_REMINDER_OPEN_RE.captures(trimmed) {
+            let open_len = caps.get(0).map_or(0, |m| m.end());
+            let open_id = caps.get(1).map_or("", |m| m.as_str());
+            let Some((rel_close_start, rel_close_end)) =
+                find_id_reminder_close(&trimmed[open_len..], open_id)
+            else {
+                return MetaWrapperResult {
+                    stripped: text,
+                    count: 0,
+                    valid: false,
+                };
             };
-        };
-        let close_idx = open_tag.len() + rel_close;
-        let inner = &trimmed[open_tag.len()..close_idx];
-        if is_caveat && contains_any_meta_wrapper_tag(inner) {
-            return MetaWrapperResult {
-                stripped: text,
-                count: 0,
-                valid: false,
-            };
+            let _inner = &trimmed[open_len..open_len + rel_close_start];
+            rest = &trimmed[open_len + rel_close_end..];
+            count += 1;
+            continue;
         }
-        rest = &trimmed[close_idx + close_tag.len()..];
-        count += 1;
-        if is_caveat {
+        if let Some(after_caveat_open) = trimmed.strip_prefix(CAVEAT_OPEN) {
+            if caveat_count >= 1 {
+                return MetaWrapperResult {
+                    stripped: text,
+                    count: 0,
+                    valid: false,
+                };
+            }
+            let Some(rel_close) = after_caveat_open.find(CAVEAT_CLOSE) else {
+                return MetaWrapperResult {
+                    stripped: text,
+                    count: 0,
+                    valid: false,
+                };
+            };
+            let inner = &after_caveat_open[..rel_close];
+            if contains_any_meta_wrapper_tag(inner) {
+                return MetaWrapperResult {
+                    stripped: text,
+                    count: 0,
+                    valid: false,
+                };
+            }
+            rest = &after_caveat_open[rel_close + CAVEAT_CLOSE.len()..];
+            count += 1;
             caveat_count += 1;
+            continue;
         }
+        return MetaWrapperResult {
+            stripped: if count > 0 { trimmed } else { text },
+            count,
+            valid: true,
+        };
     }
 }
 
@@ -1533,6 +1586,114 @@ pub fn compute_claude_code_cch(body_bytes: &[u8]) -> String {
     format!("{:05x}", h & 0xfffff)
 }
 
+fn normalize_billing_cch_text(text: &str) -> String {
+    let Some(caps) = BILLING_HEADER_FIRST_LINE_RE.captures(text) else {
+        return text.to_owned();
+    };
+    let line_match = caps.get(0).unwrap();
+    let first_line = line_match.as_str();
+    let remainder = &text[line_match.end()..];
+
+    let mut found = false;
+    let mut normalized_line = String::with_capacity(first_line.len() + 12);
+    let mut last = 0usize;
+    for m in BILLING_LINE_CCH_TOKEN_RE.find_iter(first_line) {
+        normalized_line.push_str(&first_line[last..m.start()]);
+        if !found {
+            found = true;
+            normalized_line.push_str(&format!(" cch={CCH_PLACEHOLDER};"));
+        }
+        last = m.end();
+    }
+    normalized_line.push_str(&first_line[last..]);
+
+    let final_first_line = if found {
+        normalized_line
+    } else {
+        let trimmed = normalized_line.trim_end_matches([' ', '\t']);
+        let semi = if trimmed.ends_with(';') { "" } else { ";" };
+        format!("{trimmed}{semi} cch={CCH_PLACEHOLDER};")
+    };
+
+    let mut out = String::with_capacity(final_first_line.len() + remainder.len());
+    out.push_str(&final_first_line);
+    out.push_str(remainder);
+    out
+}
+
+fn normalize_first_system_billing_cch(body: &Value) -> Option<Value> {
+    let top_obj = body.as_object()?;
+    let mut found = false;
+    let mut new_top = serde_json::Map::with_capacity(top_obj.len());
+
+    for (k, v) in top_obj {
+        if k == "system" && !found {
+            match v {
+                Value::String(s) if starts_with_billing_header(s) => {
+                    found = true;
+                    new_top.insert(k.clone(), Value::String(normalize_billing_cch_text(s)));
+                    continue;
+                }
+                Value::Array(arr) => {
+                    let mut new_arr = Vec::with_capacity(arr.len());
+                    for entry in arr {
+                        if !found {
+                            if let Some(s) = entry.as_str() {
+                                if starts_with_billing_header(s) {
+                                    found = true;
+                                    new_arr.push(Value::String(normalize_billing_cch_text(s)));
+                                    continue;
+                                }
+                            }
+                            if let Some(bobj) = entry.as_object() {
+                                if let Some(s) = bobj.get("text").and_then(Value::as_str) {
+                                    if starts_with_billing_header(s) {
+                                        found = true;
+                                        let mut new_bobj =
+                                            serde_json::Map::with_capacity(bobj.len());
+                                        for (bk, bv) in bobj {
+                                            if bk == "text" {
+                                                new_bobj.insert(
+                                                    bk.clone(),
+                                                    Value::String(normalize_billing_cch_text(s)),
+                                                );
+                                            } else {
+                                                new_bobj.insert(bk.clone(), bv.clone());
+                                            }
+                                        }
+                                        new_arr.push(Value::Object(new_bobj));
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        new_arr.push(entry.clone());
+                    }
+                    new_top.insert(k.clone(), Value::Array(new_arr));
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        new_top.insert(k.clone(), v.clone());
+    }
+
+    found.then_some(Value::Object(new_top))
+}
+
+/// Order-preserving compact JSON projection matching Node `projectClaudeCodeCchText`
+/// (`src/lib/identity/cch.mjs:98-107`): parses `raw_body_bytes` with `serde_json`
+/// (`preserve_order`), normalizes the first billing header's `cch=` to `00000`, emits compact
+/// UTF-8 JSON (immune to indentation, whitespace, and `\uXXXX` escapes), and returns
+/// `(projected_compact_json, unprojected_compact_json)`.
+pub fn project_claude_code_cch_text(raw_body_bytes: &[u8]) -> Option<(String, String)> {
+    let body: Value = serde_json::from_slice(raw_body_bytes).ok()?;
+    let normalized = normalize_first_system_billing_cch(&body)?;
+    let compact_reset = serde_json::to_string(&normalized).ok()?;
+    let projected = project_billing_fields(&compact_reset);
+    Some((projected, compact_reset))
+}
+
 fn replace_first_cch_value(raw_str: &str, cch_val: &str) -> Option<String> {
     let lower = raw_str.to_ascii_lowercase();
     let needle = format!("cch={}", cch_val.to_ascii_lowercase());
@@ -1638,14 +1799,23 @@ pub fn verify_billing_header(
             base.fail_reasons
                 .push(CompactString::const_new("cch_invalid"));
         } else if let Some(raw_bytes) = raw_body_bytes {
-            let raw_str = String::from_utf8_lossy(raw_bytes);
             let mut matched = false;
-            if let Some(reset) = replace_first_cch_value(&raw_str, cch_val) {
-                let projected = project_billing_fields(&reset);
+            if let Some((projected, compact_reset)) = project_claude_code_cch_text(raw_bytes) {
                 if compute_claude_code_cch(projected.as_bytes()) == cch_val
-                    || compute_claude_code_cch(reset.as_bytes()) == cch_val
+                    || compute_claude_code_cch(compact_reset.as_bytes()) == cch_val
                 {
                     matched = true;
+                }
+            }
+            if !matched {
+                let raw_str = String::from_utf8_lossy(raw_bytes);
+                if let Some(reset) = replace_first_cch_value(&raw_str, cch_val) {
+                    let projected = project_billing_fields(&reset);
+                    if compute_claude_code_cch(projected.as_bytes()) == cch_val
+                        || compute_claude_code_cch(reset.as_bytes()) == cch_val
+                    {
+                        matched = true;
+                    }
                 }
             }
             if matched {
@@ -2963,5 +3133,320 @@ pub fn verify_official_claude_code(
                 .cloned()
                 .or_else(|| Some(CompactString::const_new("unverified_client")))
         },
+    }
+}
+
+#[cfg(test)]
+mod inbound_waf_parity_tests {
+    use super::*;
+    use http::HeaderValue;
+    use serde_json::json;
+
+    fn official_2_1_337_sdk_cli_headers(session_id: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert("accept", HeaderValue::from_static("application/json"));
+        h.insert("content-type", HeaderValue::from_static("application/json"));
+        h.insert(
+            "user-agent",
+            HeaderValue::from_static("claude-cli/2.1.337 (external, sdk-cli)"),
+        );
+        h.insert(
+            "x-claude-code-session-id",
+            HeaderValue::from_str(session_id).unwrap(),
+        );
+        h.insert("x-stainless-arch", HeaderValue::from_static("x64"));
+        h.insert("x-stainless-lang", HeaderValue::from_static("js"));
+        h.insert("x-stainless-os", HeaderValue::from_static("Linux"));
+        h.insert(
+            "x-stainless-package-version",
+            HeaderValue::from_static("0.128.0"),
+        );
+        h.insert("x-stainless-retry-count", HeaderValue::from_static("0"));
+        h.insert("x-stainless-runtime", HeaderValue::from_static("node"));
+        h.insert(
+            "x-stainless-runtime-version",
+            HeaderValue::from_static("v26.12.1"),
+        );
+        h.insert("x-stainless-timeout", HeaderValue::from_static("600"));
+        h.insert(
+            "anthropic-beta",
+            HeaderValue::from_static(
+                "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07",
+            ),
+        );
+        h.insert(
+            "anthropic-dangerous-direct-browser-access",
+            HeaderValue::from_static("true"),
+        );
+        h.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+        h.insert("x-app", HeaderValue::from_static("cli"));
+        h.insert(
+            "x-claude-1p-request-class",
+            HeaderValue::from_static("main"),
+        );
+        h.insert(
+            "x-claude-code-prev-tool-durations",
+            HeaderValue::from_static("Read=14"),
+        );
+        h.insert(
+            "x-claude-code-prompt-id",
+            HeaderValue::from_static("ba67dd1e-aadc-4252-8a16-7a6822460261"),
+        );
+        h.insert(
+            "x-claude-code-request-class",
+            HeaderValue::from_static("main"),
+        );
+        h.insert(
+            "x-claude-code-sandy-plover",
+            HeaderValue::from_static("[{\"name\":\"Read\"}]"),
+        );
+        h.insert(
+            "x-client-request-id",
+            HeaderValue::from_static("f725396f-23d9-4f5a-ab10-7b8cc43df19c"),
+        );
+        h
+    }
+
+    #[test]
+    fn b1_pretty_formatted_root_cwd_turn2_verifies_as_official_direct_not_spoofed() {
+        let session_id = "0ce51473-c1b4-44d4-9dae-95977431d92d";
+        let headers = official_2_1_337_sdk_cli_headers(session_id);
+        let user_id_str = format!(
+            r#"{{"device_id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","account_uuid":"11111111-2222-4333-8444-555555555555","session_id":"{session_id}"}}"#
+        );
+
+        let mut unsealed = json!({
+            "model": "claude-sonnet-5-5",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "<system-reminder>\nCodebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.\n\n# Project Root Instructions\nAlways run unit tests.\n</system-reminder>"
+                        },
+                        {
+                            "type": "text",
+                            "text": "<system-reminder>\nAttribution for git commits and pull requests you create from here on:\n- End git commit messages with:\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\n- End pull request descriptions with:\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n</system-reminder>\n"
+                        },
+                        {
+                            "type": "text",
+                            "text": "Please read subproject/deep/leaf.ts"
+                        }
+                    ]
+                },
+                {
+                    "role": "system",
+                    "content": "# Environment\nYou have been invoked in the following environment: \n - Primary working directory: /tmp/repo\n - Is a git repository: true\n - Platform: linux\n - Shell: bash\n\nYou are powered by the model named Sonnet 5.5. The exact model ID is claude-sonnet-5-5. Assistant knowledge cutoff is June 2026.\n\nToday's date is 2026-12-06.",
+                    "output_config": {
+                        "effort": "medium"
+                    }
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_01CaptureReadLeaf",
+                            "name": "Read",
+                            "input": {
+                                "file_path": "/tmp/repo/subproject/deep/leaf.ts"
+                            }
+                        }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "tool_use_id": "toolu_01CaptureReadLeaf",
+                            "type": "tool_result",
+                            "content": "1\texport const leaf = 42;\n2\t"
+                        },
+                        {
+                            "type": "text",
+                            "text": "<system-reminder>\nContents of /tmp/repo/subproject/CLAUDE.md:\n\n# Subproject Instructions\nFollow subproject architecture.\n</system-reminder>",
+                            "cache_control": {
+                                "type": "ephemeral",
+                                "ttl": "1h"
+                            }
+                        }
+                    ]
+                }
+            ],
+            "system": [
+                {
+                    "type": "text",
+                    "text": "x-anthropic-billing-header: cc_version=2.1.337.acd; cc_entrypoint=sdk-cli; cch=00000; cc_prev_req=req_cap_1; cc_prompt_id=ba67dd1e-aadc-4252-8a16-7a6822460261; cc_turn_origin=sdk; cc_prompt_index=0; cc_turn_index=1;"
+                },
+                {
+                    "type": "text",
+                    "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+                },
+                {
+                    "type": "text",
+                    "text": "\nYou are an agent working with the user toward their goals, using your own judgment along the way.\n\n# Harness\n - Tools run behind a user-selected permission mode; a denied call means the user declined it — adjust, don't retry verbatim.\n - Reference code as `file_path:line_number` — it's clickable.",
+                    "cache_control": {
+                        "type": "ephemeral",
+                        "ttl": "1h",
+                        "scope": "global"
+                    }
+                }
+            ],
+            "tools": [
+                {
+                    "name": "Bash",
+                    "description": "Executes a bash command",
+                    "input_schema": { "type": "object", "properties": { "command": { "type": "string" } } }
+                },
+                {
+                    "name": "Read",
+                    "description": "Reads a file",
+                    "input_schema": { "type": "object", "properties": { "file_path": { "type": "string" } } }
+                },
+                {
+                    "name": "Edit",
+                    "description": "Edits a file",
+                    "input_schema": { "type": "object", "properties": { "file_path": { "type": "string" } } }
+                }
+            ],
+            "metadata": {
+                "user_id": user_id_str
+            },
+            "max_tokens": 32000,
+            "thinking": {
+                "type": "adaptive"
+            },
+            "output_config": {
+                "effort": "medium"
+            },
+            "stream": true
+        });
+
+        // Seal `cch` over compact JSON (exactly how CC 2.1.337 SDK seals before transmission).
+        let compact_unsealed = serde_json::to_string(&unsealed).unwrap();
+        let cch = compute_claude_code_cch(project_billing_fields(&compact_unsealed).as_bytes());
+        assert_ne!(cch, CCH_PLACEHOLDER);
+        unsealed["system"][0]["text"] = Value::String(
+            unsealed["system"][0]["text"]
+                .as_str()
+                .unwrap()
+                .replace("cch=00000;", &format!("cch={cch};")),
+        );
+
+        // Pretty-print with indentation AND `\uXXXX` escape (`\u2014` for `—`) to simulate proxy/Python formatting!
+        let pretty_str = serde_json::to_string_pretty(&unsealed)
+            .unwrap()
+            .replace('—', "\\u2014");
+        let parsed_pretty: Value = serde_json::from_str(&pretty_str).unwrap();
+
+        let verdict = verify_official_claude_code_detailed(
+            &headers,
+            &parsed_pretty,
+            OfficialCcVerifyOptions {
+                raw_body_bytes: Some(pretty_str.as_bytes()),
+                routing: None,
+                detect_proxied_official_cc: Some(true),
+                count_tokens: false,
+                allow_billing_version_mismatch: false,
+            },
+        );
+        assert_eq!(
+            verdict.tier,
+            OfficialCcTier::OfficialDirect,
+            "expected OfficialDirect on pretty-printed Turn 2 JSON, got {:?} fail_reasons={:?}",
+            verdict.tier,
+            verdict.fail_reasons
+        );
+        assert!(verdict.official);
+        assert!(verdict.allow_passthrough);
+        assert!(verdict.billing.cch_verified);
+        assert!(verdict.billing.fp3_verified);
+    }
+
+    #[test]
+    fn hex_id_system_reminder_stripped_in_meta_wrappers_without_fp3_mismatch() {
+        let session_id = "0ce51473-c1b4-44d4-9dae-95977431d92d";
+        let headers = official_2_1_337_sdk_cli_headers(session_id);
+        let user_id_str = format!(
+            r#"{{"device_id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","account_uuid":"11111111-2222-4333-8444-555555555555","session_id":"{session_id}"}}"#
+        );
+
+        // Both standalone hex-id `<system-reminder id="...">` block AND inline prepended hex-id reminder before `"hello"` (`fp3 = 946`).
+        let inline_wrapped = "<system-reminder id=\"0123456789abcdef0123\">\nDynamic hook note\n</system-reminder id=\"0123456789abcdef0123\">\nhello";
+        let stripped = consume_leading_meta_wrappers(inline_wrapped);
+        assert!(stripped.valid);
+        assert_eq!(stripped.count, 1);
+        assert_eq!(stripped.stripped, "hello");
+        assert!(is_meta_wrapper_only(
+            "<system-reminder id=\"abcdef0123456789abcd\">\nOnly meta\n</system-reminder id=\"abcdef0123456789abcd\">"
+        ));
+
+        let mut body = json!({
+            "model": "claude-sonnet-5-5",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "<system-reminder id=\"abcdef0123456789abcd\">\nProject rule\n</system-reminder id=\"abcdef0123456789abcd\">"
+                        },
+                        {
+                            "type": "text",
+                            "text": inline_wrapped
+                        }
+                    ]
+                }
+            ],
+            "system": [
+                {
+                    "type": "text",
+                    "text": "x-anthropic-billing-header: cc_version=2.1.337.946; cc_entrypoint=sdk-cli; cch=00000;"
+                },
+                {
+                    "type": "text",
+                    "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+                },
+                {
+                    "type": "text",
+                    "text": "\nYou are an agent working with the user toward their goals, using your own judgment along the way.\n\n# Harness\n - Prefer the dedicated file/search tools over shell commands when one fits."
+                }
+            ],
+            "tools": [
+                { "name": "Bash", "input_schema": { "type": "object" } },
+                { "name": "Read", "input_schema": { "type": "object" } },
+                { "name": "Edit", "input_schema": { "type": "object" } }
+            ],
+            "metadata": { "user_id": user_id_str },
+            "max_tokens": 16000,
+            "stream": true
+        });
+
+        let compact = serde_json::to_string(&body).unwrap();
+        let cch = compute_claude_code_cch(project_billing_fields(&compact).as_bytes());
+        body["system"][0]["text"] = Value::String(format!(
+            "x-anthropic-billing-header: cc_version=2.1.337.946; cc_entrypoint=sdk-cli; cch={cch};"
+        ));
+        let wire_bytes = serde_json::to_vec(&body).unwrap();
+
+        let verdict = verify_official_claude_code_detailed(
+            &headers,
+            &body,
+            OfficialCcVerifyOptions {
+                raw_body_bytes: Some(&wire_bytes),
+                routing: None,
+                detect_proxied_official_cc: Some(true),
+                count_tokens: false,
+                allow_billing_version_mismatch: false,
+            },
+        );
+        assert_eq!(
+            verdict.tier,
+            OfficialCcTier::OfficialDirect,
+            "hex-id <system-reminder> must not trigger fp3_mismatch: {:?}",
+            verdict.fail_reasons
+        );
+        assert!(verdict.billing.fp3_verified);
     }
 }
