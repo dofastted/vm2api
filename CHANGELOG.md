@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.0.46 — 2026-12-08 · PG18/Redis 部署调优、按需 PG `LISTEN`、HTTP 压缩与前端轮询收敛（Phase 6，#3323）
+
+这一版只含 1 个覆盖 PG18/Redis 部署、Rust 按需监听、Node HTTP/静态压缩与前端轮询收敛的 Phase 6 优化合并（#3323）。
+
+- **PG18 / Redis 部署调优与按需 `pg_notify_listener`（6 文件）**（#3323）：
+  - `docker-compose.yml` 与 `deploy/replace-db-to-pg.sh`：启用 PG18 `shm_size`（`256mb`）、`pg_stat_statements` 及参数化 I/O/WAL/autovacuum 调优（默认 `worker` 非 `io_uring`），支持 `--pgdg-pg18` / `VM2API_PGDG_PG18=1` 可选安装与原生 PG/Redis 配置下发（含 Redis `volatile-lru` 修复 `F06` 策略漂移与 `--no-auth-warning`）；补充 `docs/deploy/env.example` 与 `docs/nginx-shell.md`。
+  - `scheduler/crates/gateway-bin/src/wiring.rs`：新增 `should_run_pg_notify_listener` 与 `run_on_demand_pg_notify_supervisor` 仅在无 Redis 或 Redis 熔断时启用 `pg_notify_listener` 并在恢复后优雅停止（设 `VM2API_PG_NOTIFY_ALWAYS=1` 可强制常驻）。
+- **Redis 命名空间、HTTP 协商压缩与异步 `web-dist`（9 文件）**（#3323）：
+  - `src/lib/cache/{cache-client,entity-cache}.mjs`、`src/lib/db/repos/usage-logs-view.mjs`：完善 `invalidate` `extraPrefixes` 单键删除、`entity:ownerkeys:` 双清与增量统计缓存对齐。
+  - `src/lib/http/{respond,web-dist}.mjs` 与 `src/server.mjs`：`JSON_COMPRESS_MIN_BYTES = 1024` 按 RFC 9110 协商 `br`/`gzip`、合并 `Vary`、弱化强 ETag；`web-dist.mjs` 改为全异步读取 + 64 MiB/512 项有界 LRU + `.br`/`.gz` sidecar 复用与 `realpath` 防逃逸。
+- **前端 TanStack Query 与轮询收敛（19 文件，仅 `web/`）**（#3323）：
+  - `meQueryOptions` `staleTime` 与登出/401 清理、`StatisticsPage` 复用 `LeaderboardSection` 与 `prefetchQuery`、`ClusterPage`/`VmDetailPage`/`opsSince` 降频及 `api.ts` 仅对非空字符串请求体发送 `Content-Type`。
+- **载荷与数据库**：本版零 DDL 迁移，无 `deploy/payload.json` 变更（继续钉选 `payload-2026.12.07-cli-node-2.1.337-ssot`、CRAG `payload-2026.12.07-crag-6.0.6` 与 `crag-debian13 1.1.0`），无 Go 改动。
+- **验证**：
+  - `#3323` 合并前完成 `bash -n`、`node --check`、`biome check`、`prettier --check`、`cargo +1.86.0 fmt --check` / `clippy --workspace --all-targets -- -D warnings`、`cargo +1.86.0 test -p gateway-bin --locked`（34/34）、`npm run test:ci`（13/13）、Node 6 项关联单测（50/50）、Web `test:ci`（143/143）+ 4 项修改单测（18/18）+ `tsc -b` + `vite build` 及 `wiring.rs` / `respond.mjs` 双路 Broken-by-hand 验证。
+
 ## 2.0.45 — 2026-12-08 · 5000+ 槽位 PG 差分写、`egress` 端口收敛与 Rust/Node 边缘 403 / `exit_id` 守护（#3325）
 
 这一版只含 1 个高规模代理持久化、端口收敛与故障转移稳定性的综合修复合并（#3325）。

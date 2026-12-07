@@ -60,8 +60,9 @@ const FAILED_ONLY_PRED = `((status IS NULL OR status < 200 OR status >= 300) OR 
 const ENTITY_NAMES_TTL_MS = 60_000
 const OWNER_KEYS_TTL_MS = 30_000
 const OWNER_KEYS_L1_TTL_MS = 15_000
-const OWNER_KEYS_KEY_PREFIX = 'entity:names:api_keys:owner-keys:'
-const OWNER_KEYS_INVALIDATION_PREFIXES = ['entity:', 'entity:names:', 'entity:names:api_keys:']
+// Kept <= 3 colons (MAX_AUTO_PREFIX_DEPTH); mirrors `OWNER_KEYS_PREFIX` in `entity-cache.mjs`.
+const OWNER_KEYS_KEY_PREFIX = 'entity:ownerkeys:'
+const OWNER_KEYS_INVALIDATION_PREFIXES = ['entity:', 'entity:ownerkeys:']
 const ACTIVE_SESSIONS_FRESH_TTL_MS = 5_000
 const ACTIVE_SESSIONS_HARD_TTL_MS = 15_000
 const OVERVIEW_FRESH_TTL_MS = 5_000

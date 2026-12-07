@@ -2688,7 +2688,8 @@ const server = http.createServer(async (req, res) => {
       if (handled !== false) return
     }
 
-    if (req.method === 'GET' && !shouldSkipWebDistPath(p) && tryServeWebDist(res, cfg.paths.project, p, req)) return
+    if (req.method === 'GET' && !shouldSkipWebDistPath(p) && (await tryServeWebDist(res, cfg.paths.project, p, req)))
+      return
     if (req.method === 'GET' && isConsoleEntry(p)) {
       return json(res, 404, { error: { message: 'console not found; run pnpm -C web build' } })
     }
