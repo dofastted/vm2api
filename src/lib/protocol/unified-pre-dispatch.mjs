@@ -113,24 +113,30 @@ function settingCacheKey(db, key) {
   return db?.engine === 'postgres' ? String(key) : `${db?.[DB_INSTANCE_ID] || 'sqlite'}:${key}`
 }
 
+function isCachedSettingFound(wrapped) {
+  if (!wrapped || typeof wrapped !== 'object') return false
+  if (wrapped.__missing || wrapped.found === false) return false
+  return wrapped.found === true || Object.hasOwn(wrapped, 'value')
+}
+
 async function loadSettingWrappedAsync(targetDb, repo, key) {
   const pool = targetDb?.pgPool || (targetDb?.engine === 'postgres' ? getPgPool() : null)
   if (pool && typeof pool.query === 'function') {
     try {
       const res = await pool.query('SELECT value FROM settings WHERE key = $1', [key])
       const row = res?.rows?.[0]
-      if (!row) return { __missing: true }
+      if (!row) return { found: false, value: null }
       try {
-        return { value: JSON.parse(row.value) }
+        return { found: true, value: JSON.parse(row.value) }
       } catch {
-        return { __missing: true }
+        return { found: false, value: null }
       }
     } catch {
       // Fall back to sync SettingsRepo if async pool query fails
     }
   }
   const val = repo.get(key, SETTING_MISSING)
-  return val === SETTING_MISSING ? { __missing: true } : { value: val }
+  return val === SETTING_MISSING ? { found: false, value: null } : { found: true, value: val }
 }
 
 /**
@@ -149,9 +155,9 @@ export function readCachedSettingSync(key, fallback = null, { settings = null, d
   }
   const wrapped = ec.entity.getSettingSync(settingCacheKey(targetDb, key), () => {
     const val = repo.get(key, SETTING_MISSING)
-    return val === SETTING_MISSING ? { __missing: true } : { value: val }
+    return val === SETTING_MISSING ? { found: false, value: null } : { found: true, value: val }
   })
-  if (!wrapped || wrapped.__missing) return fallback
+  if (!isCachedSettingFound(wrapped)) return fallback
   return wrapped.value
 }
 
@@ -168,12 +174,12 @@ export async function readCachedSettingAsync(key, fallback = null, { settings = 
   const ec = resolveEntityCache(cache)
   if (!ec || !ec.enabled || typeof ec.entity.getSetting !== 'function') {
     const wrapped = await loadSettingWrappedAsync(targetDb, repo, key)
-    return !wrapped || wrapped.__missing ? fallback : wrapped.value
+    return !isCachedSettingFound(wrapped) ? fallback : wrapped.value
   }
   const wrapped = await ec.entity.getSetting(settingCacheKey(targetDb, key), () =>
     loadSettingWrappedAsync(targetDb, repo, key),
   )
-  if (!wrapped || wrapped.__missing) return fallback
+  if (!isCachedSettingFound(wrapped)) return fallback
   return wrapped.value
 }
 
