@@ -427,6 +427,10 @@ pub struct FailureReport {
     /// `"group:gemini-argon-wtu"`, or a specific model name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cooldown_scope: Option<CompactString>,
+    /// Optional egress exit identity (e.g. `proxy_id`) so `poison_tracker` does not
+    /// misclassify shared-IP edge errors across co-located slots as poison requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -489,6 +493,9 @@ pub struct ReleaseRequest {
     /// Optional target cooldown scope override for failure releases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cooldown_scope: Option<CompactString>,
+    /// Optional egress exit identity (e.g. `proxy_id`) for failure releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

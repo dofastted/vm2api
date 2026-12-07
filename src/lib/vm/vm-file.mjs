@@ -67,7 +67,7 @@ export function listVmRecordFiles(dir) {
 const readCache = new Map()
 
 /** Conservative bound: a large fleet of records + credential files, LRU. */
-export const VM_READ_CACHE_MAX_ENTRIES = 1024
+export const VM_READ_CACHE_MAX_ENTRIES = 16384
 
 const readCacheEnabled = (() => {
   const raw = process.env.KIN_VM_READ_CACHE_MS

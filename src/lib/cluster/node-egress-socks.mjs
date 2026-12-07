@@ -15,7 +15,16 @@ import crypto from 'node:crypto'
 import net from 'node:net'
 
 const HANDSHAKE_TIMEOUT_MS = 15_000
-const MAX_CONNECTIONS = 256
+export const MAX_CONNECTIONS = 2048
+const MAX_CONNECTIONS_CEILING = 65_536
+
+export function resolveNodeEgressMaxConnections(env = process.env) {
+  const raw = env?.KIN_NODE_EGRESS_SOCKS_MAX_CONNECTIONS
+  if (raw == null || String(raw).trim() === '') return MAX_CONNECTIONS
+  const n = Number(raw)
+  if (!Number.isInteger(n) || n < 1) return MAX_CONNECTIONS
+  return Math.min(MAX_CONNECTIONS_CEILING, n)
+}
 
 const REPLY = Object.freeze({
   ok: 0x00,
@@ -99,7 +108,11 @@ function sameSecret(given, secret) {
  * @param {object} opts
  * @param {(nodeId: string, host: string, port: number) => Promise<import('node:stream').Duplex>} opts.openChannel
  */
-export function createNodeEgressSocks({ openChannel, host = '127.0.0.1' }) {
+export function createNodeEgressSocks({
+  openChannel,
+  host = '127.0.0.1',
+  maxConnections = resolveNodeEgressMaxConnections(),
+}) {
   const secret = Buffer.from(crypto.randomBytes(24).toString('hex'))
   const sockets = new Set()
   const server = net.createServer({ allowHalfOpen: true }, (socket) => {
@@ -109,7 +122,11 @@ export function createNodeEgressSocks({ openChannel, host = '127.0.0.1' }) {
     socket.setTimeout(HANDSHAKE_TIMEOUT_MS, () => socket.destroy())
     serve(socket).catch(() => socket.destroy())
   })
-  server.maxConnections = MAX_CONNECTIONS
+  const resolvedMax =
+    Number.isInteger(Number(maxConnections)) && Number(maxConnections) >= 1
+      ? Math.min(MAX_CONNECTIONS_CEILING, Number(maxConnections))
+      : MAX_CONNECTIONS
+  server.maxConnections = resolvedMax
 
   async function serve(socket) {
     const [ver, nMethods] = await readExact(socket, 2)

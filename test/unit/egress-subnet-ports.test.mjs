@@ -180,7 +180,7 @@ test('portsForProxy stays a pure hash when no taken predicate is supplied', () =
   const a = portsForProxy('px-a1b2c3d4')
   assert.deepEqual(portsForProxy('px-a1b2c3d4'), a)
   assert.equal(a.dns, a.tcp + 1)
-  assert.ok(a.tcp >= 20000 && a.tcp < 20000 + 8000 * 2)
+  assert.ok(a.tcp >= 20000 && a.dns < 32000, 'ports must stay below Linux default ephemeral range 32768..60999')
   // The folding contract: every local row on a host shares one pair.
   assert.deepEqual(portsForProxy('px-local-node-a'), portsForProxy('px-local'))
   assert.deepEqual(portsForProxy('px-local-node-b'), portsForProxy('px-local'))
@@ -212,6 +212,7 @@ test('5000 distinct proxies each get a unique port pair when probing', () => {
   for (let i = 0; i < 5000; i++) {
     const pair = portsForProxy(`px-${i}`, { taken: (p) => used.has(p.tcp) || used.has(p.dns) })
     assert.ok(!used.has(pair.tcp) && !used.has(pair.dns), `pair ${pair.tcp} handed out twice`)
+    assert.ok(pair.tcp >= 20000 && pair.dns < 32768, `pair ${pair.tcp}/${pair.dns} overlaps Linux ephemeral ports`)
     used.add(pair.tcp)
     used.add(pair.dns)
   }

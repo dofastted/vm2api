@@ -593,6 +593,7 @@ async fn sse_events_endpoint_replays_valid_cursor() {
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
 
     // Request replay after ep_sse:1 (should stream seq 2 LeaseAcquired & seq 3 LeaseReleased)
@@ -751,6 +752,7 @@ async fn live_tcp_client_abort_mid_session_gate_wait_unblocks_next_waiter() {
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
 
     let r3 = tokio::time::timeout(Duration::from_secs(2), h3)
@@ -770,6 +772,7 @@ async fn live_tcp_client_abort_mid_session_gate_wait_unblocks_next_waiter() {
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
     assert_eq!(eng.health().active_session_gates, 0);
 
@@ -1000,6 +1003,7 @@ fn stress_500_concurrency_acquire_p99_and_zero_ghost_leases() {
                     tokens_used: None,
                     quota_headers: None,
                     cooldown_scope: None,
+                    exit_id: None,
                 });
                 us
             }));
@@ -1176,6 +1180,7 @@ async fn http_acquire_no_queue_waits_in_session_gate_fifo_and_enforces_session_q
             tokens_used: None,
             quota_headers: None,
             cooldown_scope: None,
+            exit_id: None,
         });
     };
 
@@ -1210,6 +1215,7 @@ async fn http_acquire_no_queue_waits_in_session_gate_fifo_and_enforces_session_q
             tokens_used: None,
             quota_headers: None,
             cooldown_scope: None,
+            exit_id: None,
         });
     });
     let resp = app.clone().oneshot(req).await.unwrap();
@@ -1454,6 +1460,7 @@ async fn http_delete_sticky_via_query_and_invalid_json_returns_400() {
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
 
     let app = build_router(eng, Arc::new(TEST_TOKEN.to_owned()));
@@ -1578,6 +1585,7 @@ async fn http_live_snapshot_requires_auth_and_returns_engine_state() {
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
 }
 
@@ -1625,6 +1633,7 @@ async fn http_sticky_delete_record_reset_and_acquire_ssot_fields() {
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
 
     // Quiet delete via JSON body record_reset: false
@@ -1788,6 +1797,7 @@ fn s2_stress_12k_sticky_and_saturated_200_waiter_burst_zero_leaks() {
                     tokens_used: None,
                     quota_headers: None,
                     cooldown_scope: None,
+                    exit_id: None,
                 });
                 us
             }));
@@ -1966,6 +1976,7 @@ fn s2_stress_12k_sticky_and_saturated_200_waiter_burst_zero_leaks() {
                                 tokens_used: None,
                                 quota_headers: None,
                                 cooldown_scope: None,
+                                exit_id: None,
                             });
                         } else {
                             e.release(ReleaseRequest {
@@ -1980,6 +1991,7 @@ fn s2_stress_12k_sticky_and_saturated_200_waiter_burst_zero_leaks() {
                                 tokens_used: None,
                                 quota_headers: None,
                                 cooldown_scope: None,
+                                exit_id: None,
                             });
                         }
                         ok_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

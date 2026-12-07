@@ -25,6 +25,7 @@ import {
   proxyDnsEmptyTypes,
   egressConfigBody,
   egressConfigFor,
+  EGRESS_NOFILE,
   gatewayFromSubnet,
   readSharedClaims,
   runExclusiveProxyEgress,
@@ -538,7 +539,7 @@ export function ipv4ConfigOf(info) {
   return null
 }
 
-async function ensureRemoteNetwork(docker, { name, bridge, masquerade, labels = {}, runIp, prefix } = {}) {
+export async function ensureRemoteNetwork(docker, { name, bridge, masquerade, labels = {}, runIp, prefix } = {}) {
   let info = await inspectNetworkOrNull(docker, name)
   if (!info) {
     const ipam = await remoteSubnetIpam(docker, name, runIp, prefix)
@@ -556,10 +557,11 @@ async function ensureRemoteNetwork(docker, { name, bridge, masquerade, labels = 
     })
     info = await inspectNetworkOrNull(docker, name)
   }
-  const subnet = info?.IPAM?.Config?.[0]?.Subnet || ''
-  if (!subnet) throw Object.assign(new Error(`egress network ${name} has no subnet`), { code: 'egress_network_failed' })
-  const gateway = info.IPAM.Config[0].Gateway || gatewayFromSubnet(subnet)
-  return { name, subnet, gateway, bridge }
+  const ipv4 = ipv4ConfigOf(info)
+  if (!ipv4?.subnet) {
+    throw Object.assign(new Error(`egress network ${name} has no subnet`), { code: 'egress_network_failed' })
+  }
+  return { name, subnet: ipv4.subnet, gateway: ipv4.gateway, bridge }
 }
 
 /**
@@ -660,7 +662,7 @@ export function remoteEgressContainer({ vmId, proxyId, dir, imageRef, body, host
   }
   const digest = crypto
     .createHash('sha256')
-    .update(`egress-v2\0${listen}\0${dir}\0`)
+    .update(`egress-v2\0${listen}\0${dir}\0nofile=${EGRESS_NOFILE}\0`)
     .update(imageRef)
     .update(user)
     .update(binaryDigest)
@@ -688,6 +690,7 @@ export function remoteEgressContainer({ vmId, proxyId, dir, imageRef, body, host
         ReadonlyRootfs: true,
         CapDrop: ['ALL'],
         SecurityOpt: ['no-new-privileges'],
+        Ulimits: [{ Name: 'nofile', Soft: EGRESS_NOFILE, Hard: EGRESS_NOFILE }],
       },
     },
   }
@@ -991,6 +994,7 @@ export async function ensureRemoteEgress(session, vm, { imageRef, binaryDigest =
     dnsUpstream: configuredDnsUpstream(),
     // Per outlet: this helper serves exactly this proxy.
     dnsEmptyTypes: proxyDnsEmptyTypes(proxy),
+    domainForward: proxy?.domain_forward === true,
   })
   const body = egressConfigBody(cfg)
   const { digest, spec } = remoteEgressContainer({

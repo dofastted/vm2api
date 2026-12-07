@@ -2590,7 +2590,7 @@ impl FailoverRunner {
 
         for attempt_idx in 1..=max_attempts {
             // Acquire on attempt 1, or switch on subsequent failover attempts.
-            let acquired = if let Some((prev_guard, _)) = active_lease.take() {
+            let acquired = if let Some((prev_guard, prev_acq)) = active_lease.take() {
                 let status_code = last_canonical_err.as_ref().map_or(502, |e| e.status);
                 let err_msg_opt = last_canonical_err.as_ref().map(|e| e.message.clone());
                 let is_individual_quota = err_msg_opt
@@ -2616,6 +2616,7 @@ impl FailoverRunner {
                     } else {
                         None
                     },
+                    exit_id: self.resolve_exit_id(&prev_acq.selected_node),
                 };
                 let next_acq = build_acq_req(attempt_idx as u32, exclude_nodes.clone());
                 match prev_guard.switch_to(fail_report, next_acq).await {
@@ -2678,6 +2679,13 @@ impl FailoverRunner {
             } else {
                 None
             };
+            let attempt_exit_id = ep_rec
+                .as_deref()
+                .and_then(|ep| ep.exit_id())
+                .or_else(|| vm_rec.as_deref().and_then(|vm| vm.exit_id()));
+            if let Some((ref mut active_guard, _)) = active_lease {
+                active_guard.set_exit_id(attempt_exit_id.clone());
+            }
 
             let target_channel = resolve_target_channel(
                 node.node_type,
@@ -3192,6 +3200,7 @@ impl FailoverRunner {
                                     retry_after_sec: class.retry_after_sec,
                                     quota_headers: to_scheduler_quota_headers(&up_headers),
                                     cooldown_scope: None,
+                                    exit_id: attempt_exit_id.clone(),
                                 },
                                 None,
                             );
@@ -3486,6 +3495,7 @@ impl FailoverRunner {
                                         error_signature: Some("gemini_429_stop_loss".to_owned()),
                                         error_message: Some(GEMINI_429_BLOCK_MESSAGE.to_owned()),
                                         quota_headers: quota_hdrs,
+                                        exit_id: attempt_exit_id.clone(),
                                         ..FailureReport::default()
                                     },
                                     None,
@@ -3602,6 +3612,7 @@ impl FailoverRunner {
                                                         error_class: ErrorClass::Server5xx,
                                                         error_message: Some(message.clone()),
                                                         quota_headers: quota_hdrs,
+                                                        exit_id: attempt_exit_id.clone(),
                                                         ..FailureReport::default()
                                                     },
                                                     None,
@@ -3763,6 +3774,7 @@ impl FailoverRunner {
                                             ));
                                             return;
                                         }
+                                        let exit_id = lease_guard.exit_id().map(str::to_owned);
                                         let _ = lease_guard.release_failure(
                                             ReleaseOutcome::Error,
                                             FailureReport {
@@ -3774,6 +3786,7 @@ impl FailoverRunner {
                                                         .to_owned(),
                                                 ),
                                                 quota_headers: quota_hdrs,
+                                                exit_id,
                                                 ..FailureReport::default()
                                             },
                                             None,
@@ -3787,6 +3800,7 @@ impl FailoverRunner {
                                         return;
                                     }
                                     Err(error) => {
+                                        let exit_id = lease_guard.exit_id().map(str::to_owned);
                                         let _ = lease_guard.release_failure(
                                             ReleaseOutcome::Error,
                                             FailureReport {
@@ -3794,6 +3808,7 @@ impl FailoverRunner {
                                                 error_class: ErrorClass::Server5xx,
                                                 error_message: Some(error.to_string()),
                                                 quota_headers: quota_hdrs,
+                                                exit_id,
                                                 ..FailureReport::default()
                                             },
                                             None,
@@ -3834,6 +3849,7 @@ impl FailoverRunner {
                             }
 
                             if truncated || stream_err_class.is_some() {
+                                let exit_id = lease_guard.exit_id().map(str::to_owned);
                                 let _ = lease_guard.release_failure(
                                     ReleaseOutcome::Error,
                                     FailureReport {
@@ -3841,6 +3857,7 @@ impl FailoverRunner {
                                         error_class: stream_err_class
                                             .unwrap_or(ErrorClass::Server5xx),
                                         quota_headers: quota_hdrs,
+                                        exit_id,
                                         ..FailureReport::default()
                                     },
                                     None,
@@ -3916,6 +3933,7 @@ impl FailoverRunner {
                                                 GEMINI_429_BLOCK_MESSAGE.to_owned(),
                                             ),
                                             quota_headers: quota_hdrs,
+                                            exit_id: attempt_exit_id.clone(),
                                             ..FailureReport::default()
                                         },
                                         None,
@@ -4178,12 +4196,14 @@ impl FailoverRunner {
                         }
 
                         if truncated || saw_error_event {
+                            let exit_id = lease_guard.exit_id().map(str::to_owned);
                             let _ = lease_guard.release_failure(
                                 ReleaseOutcome::Error,
                                 FailureReport {
                                     http_status: 502,
                                     error_class: ErrorClass::Server5xx,
                                     quota_headers: quota_hdrs,
+                                    exit_id,
                                     ..FailureReport::default()
                                 },
                                 None,

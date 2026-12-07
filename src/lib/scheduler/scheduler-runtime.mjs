@@ -108,6 +108,7 @@ import {
   createSchedulerClient,
 } from '../transport/scheduler-client.mjs'
 import { isCragDebian13Kernel, isCustomKvmMode, isCustomOsSlot } from '../vm/custom-os-runtime.mjs'
+import { isLocalEgressProxy } from '../vm/egress.mjs'
 import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
 import { isKvmRuntime } from '../vm/runtime-kind.mjs'
 import { effectiveSlotCount, isHeadlessBridgeSlot } from '../vm/slot-capacity.mjs'
@@ -441,20 +442,82 @@ export function normalizeSchedulerErrorClass(rawErrorClass, fallback = null) {
   })
 }
 
+export function vmProxyReady(vm, proxyPool, blockedProxy = proxyBlockedReason(vm?.proxy)) {
+  if (blockedProxy) return false
+  if (!proxyPool) return true
+  const proxyId = vm?.proxy?.id || vm?.proxy_id
+  let hit = null
+  if (proxyId && typeof proxyPool.getById === 'function') {
+    hit = proxyPool.getById(proxyId)
+  }
+  if (!hit && vm?.id && typeof proxyPool.findByVmId === 'function') {
+    hit = proxyPool.findByVmId(vm.id)
+  }
+  if (!hit) return true
+  if (hit.blocked_reason) return false
+  if (isLocalEgressProxy(hit)) return hit.enabled !== false
+  // Keep a single transient 'fail' eligible so boot_grace_min and max_failures stay authoritative.
+  return hit.enabled !== false && hit.status !== 'dead'
+}
+
+/**
+ * Resolve a credential-free egress exit identifier for shared-IP `poison_tracker`.
+ * Prefers managed `proxy_id`; falls back to O(1) `proxyPool.findByVmId(vm.id)` or
+ * normalized `scheme://host:port` with any `userinfo@`, path, query, and fragment stripped.
+ */
+export function resolveExitId({ vm = null, proxy = null, proxyPool = null, proxyUrl = null } = {}) {
+  const p = proxy || vm?.proxy || null
+  const directId = p?.id ?? vm?.proxy_id ?? null
+  if (typeof directId === 'string' && directId.trim()) return directId.trim()
+  if (vm?.id && typeof proxyPool?.findByVmId === 'function') {
+    const hit = proxyPool.findByVmId(vm.id)
+    if (typeof hit?.id === 'string' && hit.id.trim()) return hit.id.trim()
+  }
+  const host = typeof p?.host === 'string' ? p.host.trim() : ''
+  const port = Number(p?.port)
+  if (host && Number.isInteger(port) && port > 0 && port <= 65535) {
+    const scheme = String(p?.protocol || p?.scheme || 'socks5')
+      .trim()
+      .toLowerCase()
+    const fmtHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
+    return `${scheme}://${fmtHost.toLowerCase()}:${port}`
+  }
+  const rawUrl =
+    (typeof proxyUrl === 'string' && proxyUrl.trim()) ||
+    (typeof p?.url === 'string' && p.url.trim()) ||
+    (typeof p?.raw === 'string' && p.raw.trim()) ||
+    ''
+  if (!rawUrl) return null
+  const sep = rawUrl.indexOf('://')
+  const scheme = sep >= 0 ? rawUrl.slice(0, sep).trim().toLowerCase() : 'socks5'
+  const rest = sep >= 0 ? rawUrl.slice(sep + 3) : rawUrl
+  const authority = rest.split(/[/?#]/, 1)[0].trim()
+  const atIdx = authority.lastIndexOf('@')
+  const hostPort = (atIdx >= 0 ? authority.slice(atIdx + 1) : authority).trim()
+  return hostPort ? `${scheme}://${hostPort.toLowerCase()}` : null
+}
+
 export function classifyErrorClass({
   status = 0,
   errorCode = '',
   reason = '',
+  scope = '',
   upstreamType = '',
   isTimeout = false,
   isTransport = false,
 } = {}) {
   const st = Number(status) || 0
   const sig = `${errorCode || ''} ${reason || ''} ${upstreamType || ''}`.toLowerCase()
+  const normScope = String(scope || '')
+    .trim()
+    .toLowerCase()
   if (isTimeout || st === 504 || st === 408 || /timeout|timed_out/.test(sig)) return 'timeout'
   if (
     isTransport ||
-    /econnrefused|econnreset|epipe|enotfound|etimedout|socket|transport|network|fetch failed/.test(sig)
+    normScope === 'proxy' ||
+    /econnrefused|econnreset|epipe|enotfound|etimedout|socket|transport|network|fetch failed|proxy_or_edge_forbidden|proxy_edge_403|proxy_transport_failure/.test(
+      sig,
+    )
   ) {
     return 'transport'
   }
@@ -1732,6 +1795,7 @@ export class SchedulerRuntime {
   #activePenaltiesInflight = null
   #activePenaltiesObserved = false
   #liveStickyBindings = new Map()
+  #leaseExitIds = new Map()
   #started = false
   #apiEndpointsCache = null
   #geminiOwnerMapCache = null
@@ -3454,6 +3518,7 @@ export class SchedulerRuntime {
       const modelAllowlist = normalizeModelAllowlist(vm)
       const extCount = Number(externalVms?.[vm.id] ?? externalVms?.[node_key] ?? 0)
       const omitDynamicQuota = codex ? ownedDataplane.codex : ownedDataplane.anthropic
+      const proxyPool = this.#resolveProxyPool()
       const update = {
         node_key,
         schedulable,
@@ -3461,7 +3526,7 @@ export class SchedulerRuntime {
         active_hours_ok: Boolean(activeHoursRes.active),
         active_hours_window: activeHoursWindow,
         host_memory_pressure: Boolean(hostMemoryPressure),
-        proxy_ready: !blockedProxy,
+        proxy_ready: vmProxyReady(vm, proxyPool, blockedProxy),
         crag_license_ok: cragLicenseOk,
         external_in_flight: Number.isFinite(extCount) && extCount > 0 ? Math.floor(extCount) : 0,
         plan_tier: planTier,
@@ -4054,7 +4119,7 @@ export class SchedulerRuntime {
       active_hours_window: activeHoursWindow,
       host_memory_pressure: memLevel === HOST_PRESSURE_CRITICAL,
       new_sessions_blocked: false,
-      proxy_ready: !blockedProxy,
+      proxy_ready: vmProxyReady(vm, this.#resolveProxyPool(), blockedProxy),
       crag_license_ok: true,
       external_in_flight: 0,
       model_allowlist: normalizeModelAllowlist(vm),
@@ -4949,6 +5014,57 @@ export class SchedulerRuntime {
     return geminiUnschedulableReason(env) || (env?.proxy_ready === false ? 'proxy_not_ready' : entry.reason)
   }
 
+  #resolveExitIdForSelectedNode(selected) {
+    if (!selected?.node_id) return null
+    const nodeId = String(selected.node_id)
+    const nodeType = String(selected.node_type || '')
+    const proxyPool = this.#resolveProxyPool()
+    if (nodeType === 'api_endpoint') {
+      const cached = Array.isArray(this.#apiEndpointsCache)
+        ? this.#apiEndpointsCache.find((e) => String(e?.id || '') === nodeId)
+        : null
+      const ep =
+        cached || (typeof this.#apiEndpointStore?.get === 'function' ? this.#apiEndpointStore.get(nodeId) : null)
+      return resolveExitId({ proxyUrl: ep?.proxy_url || ep?.proxyUrl || null })
+    }
+    if (typeof proxyPool?.findByVmId === 'function') {
+      const hit = proxyPool.findByVmId(nodeId)
+      if (typeof hit?.id === 'string' && hit.id.trim()) return hit.id.trim()
+    }
+    if (nodeType === 'gemini_env') {
+      const env = this.#loadGeminiEnvs().find((e) => String(e?.id ?? e?.env_id ?? e?.name ?? '') === nodeId)
+      if (!env) return null
+      return resolveExitId({
+        vm: { id: nodeId, proxy_id: env.proxy_id, proxy: env.proxy },
+        proxyUrl: env.proxy_url || env.proxyUrl || null,
+      })
+    }
+    const vm = (this.#getVms() || []).find((v) => String(v?.id || '') === nodeId) || null
+    return vm ? resolveExitId({ vm, proxyPool }) : null
+  }
+
+  #trackLeaseExitId(res) {
+    const leaseId = String(res?.lease_id || '').trim()
+    if (!leaseId) return
+    const exitId = this.#resolveExitIdForSelectedNode(res?.selected_node)
+    if (!exitId) {
+      this.#leaseExitIds.delete(leaseId)
+      return
+    }
+    if (this.#leaseExitIds.size >= 16384) {
+      const oldest = this.#leaseExitIds.keys().next().value
+      if (oldest !== undefined) this.#leaseExitIds.delete(oldest)
+    }
+    this.#leaseExitIds.set(leaseId, exitId)
+  }
+
+  #takeLeaseExitId(leaseId) {
+    if (!leaseId) return null
+    const hit = this.#leaseExitIds.get(leaseId) ?? null
+    if (hit !== null) this.#leaseExitIds.delete(leaseId)
+    return hit
+  }
+
   async acquireNode(params = {}, opts = {}) {
     const snapOrPromise = this.#getOrWarmSnapshotForRequest(params)
     const snapshot = snapOrPromise && typeof snapOrPromise.then === 'function' ? await snapOrPromise : snapOrPromise
@@ -4963,6 +5079,7 @@ export class SchedulerRuntime {
     }
     this.invalidateLiveSnapshot()
     this.#trackDailySessionLease(res, req)
+    this.#trackLeaseExitId(res)
     return { ...this.#annotateSessionMove(res, req), _request: req }
   }
 
@@ -4976,6 +5093,7 @@ export class SchedulerRuntime {
       status: http_status,
       errorCode: rawFailure.error_code || rawFailure.errorCode,
       reason: rawFailure.reason,
+      scope: rawFailure.scope,
       upstreamType: rawFailure.upstream_type || rawFailure.upstreamType,
       isTimeout: Boolean(rawFailure.is_timeout || rawFailure.isTimeout),
       isTransport: Boolean(rawFailure.is_transport || rawFailure.isTransport),
@@ -4984,6 +5102,9 @@ export class SchedulerRuntime {
     const rawCooldownScope = rawFailure.cooldown_scope ?? rawFailure.cooldownScope
     const cooldownScope =
       typeof rawCooldownScope === 'string' && rawCooldownScope.trim() ? rawCooldownScope.trim() : null
+    const trackedExitId = this.#takeLeaseExitId(release_lease_id)
+    const rawExitId = rawFailure.exit_id ?? rawFailure.exitId ?? trackedExitId
+    const exitId = typeof rawExitId === 'string' && rawExitId.trim() ? rawExitId.trim() : null
     const failure = {
       http_status,
       error_class,
@@ -4993,6 +5114,7 @@ export class SchedulerRuntime {
         ? { retry_after_sec: Math.max(0, Math.round(Number(rawFailure.retry_after_sec))) }
         : {}),
       ...(cooldownScope ? { cooldown_scope: cooldownScope } : {}),
+      ...(exitId ? { exit_id: exitId } : {}),
       ...(rawFailure.quota_headers ? { quota_headers: rawFailure.quota_headers } : {}),
     }
 
@@ -5015,6 +5137,7 @@ export class SchedulerRuntime {
     }
     this.invalidateLiveSnapshot()
     this.#trackDailySessionLease(res, next_attempt)
+    this.#trackLeaseExitId(res)
     return { ...this.#annotateSessionMove(res, next_attempt), _request: next_attempt }
   }
 
@@ -5088,6 +5211,7 @@ export class SchedulerRuntime {
         status: parsedStatus || 0,
         errorCode: raw.error_code || raw.errorCode,
         reason: raw.reason,
+        scope: raw.scope,
         upstreamType: raw.upstream_type || raw.upstreamType,
         isTimeout: outcome === 'timeout' || Boolean(raw.is_timeout || raw.isTimeout),
         isTransport: Boolean(raw.is_transport || raw.isTransport),
@@ -5098,6 +5222,7 @@ export class SchedulerRuntime {
           status: parsedStatus || 0,
           errorCode: raw.error_code || raw.errorCode,
           reason: raw.reason,
+          scope: raw.scope,
           upstreamType: raw.upstream_type || raw.upstreamType,
           isTimeout: outcome === 'timeout' || Boolean(raw.is_timeout || raw.isTimeout),
           isTransport: Boolean(raw.is_transport || raw.isTransport),
@@ -5112,6 +5237,9 @@ export class SchedulerRuntime {
     const rawCooldownScope = raw.cooldown_scope ?? raw.cooldownScope
     const cooldownScope =
       typeof rawCooldownScope === 'string' && rawCooldownScope.trim() ? rawCooldownScope.trim() : null
+    const trackedExitId = this.#takeLeaseExitId(leaseIdToRelease)
+    const rawExitId = raw.exit_id ?? raw.exitId ?? (outcome === 'error' || outcome === 'timeout' ? trackedExitId : null)
+    const exitId = typeof rawExitId === 'string' && rawExitId.trim() ? rawExitId.trim() : null
     const payload = {
       lease_id: leaseIdToRelease,
       outcome,
@@ -5123,6 +5251,7 @@ export class SchedulerRuntime {
         ? { retry_after_sec: Math.max(0, Math.round(Number(retryAfter))) }
         : {}),
       ...(cooldownScope ? { cooldown_scope: cooldownScope } : {}),
+      ...(exitId ? { exit_id: exitId } : {}),
       ...(ttftMs != null && Number.isFinite(Number(ttftMs))
         ? { ttft_ms: Math.max(0, Math.round(Number(ttftMs))) }
         : {}),
