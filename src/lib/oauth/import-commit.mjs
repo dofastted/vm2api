@@ -38,6 +38,7 @@ import {
 import { activeCragManifestForSlot, supportsSlotMachineProfileKernel } from '../vm/slot-engine.mjs'
 import {
   credentialModeFromOauth,
+  credentialModeOfVm,
   canOfficialCc,
   canOfficialUsage,
   isOfficialSetupTokenMode,
@@ -227,9 +228,15 @@ export function createImportCommit(ctx) {
             routingConfig: routing(),
             accountQuota: ctx.accountQuota,
             applyVmConcurrency: ctx.applyVmConcurrency,
+            applyVmRpm: ctx.applyVmRpm,
           })
         } catch (err) {
           warn(`applyVmConcurrency(${vmId})`, err)
+        }
+      } else if (typeof ctx.probeUsageOne === 'function') {
+        const currentVm = getVm(ctx.cfg.paths.project, vmId)
+        if (currentVm && canOfficialUsage(credentialModeOfVm(currentVm))) {
+          Promise.resolve(ctx.probeUsageOne(vmId)).catch(() => {})
         }
       }
     }
@@ -657,7 +664,7 @@ export function createImportCommit(ctx) {
               email: importedCredential.email,
             },
           })
-      if (skipCc && canOfficialUsage(mode) && typeof ctx.probeUsageOne === 'function') {
+      if (!officialCc?.scheduled && canOfficialUsage(mode) && typeof ctx.probeUsageOne === 'function') {
         Promise.resolve(ctx.probeUsageOne(vmId)).catch(() => {})
       }
       return { ok: true, existing, client_sync: clientSync, official_cc_bootstrap: officialCc }

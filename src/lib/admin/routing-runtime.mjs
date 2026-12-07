@@ -29,6 +29,8 @@ import {
 } from '../core/config.mjs'
 
 import { accountTierKey, mergeTierMaps, normalizeTiers } from '../pool/quota-tiers.mjs'
+import { inferClaudeTier } from '../pool/claude-tier.mjs'
+import { listQuotaFromHeaders } from '../pool/quota-window.mjs'
 import { mergeBatchGroupConfig } from '../pool/batch-group.mjs'
 import { vmQuotaOverrideOf } from '../pool/vm-quota-override.mjs'
 import { mergeDailySessionGate, normalizeDailySessionGate } from '../pool/daily-session-gate.mjs'
@@ -206,13 +208,54 @@ export function createRoutingRuntime(ctx) {
     return v
   }
 
+  function vmQuotaForTier(acc) {
+    const u = acc?.unified || {}
+    const listed = listQuotaFromHeaders(u)
+    const oi =
+      listed.utilization_7d_oi != null || listed.status_7d_oi || listed.reset_7d_oi
+        ? { utilization: listed.utilization_7d_oi, status: listed.status_7d_oi, reset: listed.reset_7d_oi }
+        : u['7d_oi'] || {}
+    const fable = u.fable || null
+    return {
+      account_tier: u.account_tier || null,
+      account_tier_source: u.account_tier_source || null,
+      rate_limit_tier: u.rate_limit_tier || null,
+      fable,
+      '7d_oi': oi,
+      utilization_7d_oi:
+        oi.utilization != null ? Number(oi.utilization) : fable?.utilization != null ? Number(fable.utilization) : null,
+      reset_7d_oi: oi.reset || listed.reset_7d_oi || null,
+      status_7d_oi: oi.status || listed.status_7d_oi || null,
+      usage_has_fable: u.usage_has_fable,
+    }
+  }
+
   function vmTierKey(vm) {
-    const stored = String(vm.account_tier || vm.claude?.account_tier || '').toLowerCase()
-    if (stored === 'pro' || stored === 'max') return stored
-    const acc = ctx.accountQuota.repo.get(vm.claude?.account_uuid || vm.account_uuid || vm.id)
-    const accountTier = accountTierKey(acc)
-    if (accountTier !== 'default') return accountTier
-    return vm.claude?.has_access || vm.has_token ? 'pro' : accountTier
+    const acc = ctx.accountQuota?.repo?.get?.(vm.claude?.account_uuid || vm.account_uuid || vm.id) || null
+    const q = vmQuotaForTier(acc)
+    const storedTier = vm.account_tier || vm.claude?.account_tier || null
+    const storedSource = vm.account_tier_source ?? vm.claude?.account_tier_source ?? null
+    const hasToken = !!(
+      vm.has_token ||
+      vm.claude?.has_access ||
+      storedTier ||
+      q.account_tier ||
+      q.usage_has_fable != null ||
+      q.utilization_7d_oi != null ||
+      q.reset_7d_oi ||
+      q.status_7d_oi
+    )
+    const inferred = inferClaudeTier(
+      {
+        has_token: hasToken,
+        account_tier: storedTier,
+        account_tier_source: storedSource,
+        rate_limit_tier: vm.rate_limit_tier || vm.claude?.rate_limit_tier || null,
+      },
+      q,
+    ).key
+    if (inferred === 'pro' || inferred === 'max') return inferred
+    return accountTierKey(acc)
   }
 
   function applyRoutingTierConcurrency(tiers, { preserveExisting = false } = {}) {

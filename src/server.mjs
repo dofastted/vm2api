@@ -1181,7 +1181,8 @@ usageProbeMonitor = createUsageProbeMonitor({
       poolScheduler.syncQuotaSchedule(vm, account)
     } catch {}
   },
-  probeOne: (vm) => panel.buildProbeOne({ cfg, accountQuota, id: vm.id, routingConfig, applyVmConcurrency }),
+  probeOne: (vm) =>
+    panel.buildProbeOne({ cfg, accountQuota, id: vm.id, routingConfig, applyVmConcurrency, applyVmRpm }),
 })
 catalogMonitor = createCatalogMonitor({
   projectRoot: cfg.paths.project,
@@ -1730,6 +1731,7 @@ const importCommit = createImportCommit({
   slotRegistry,
   lifecycleTracker,
   applyVmConcurrency,
+  applyVmRpm,
   probeUsageOne: (vmId) => usageProbeMonitor?.probeNow?.(vmId, 'post_import'),
 })
 

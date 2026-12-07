@@ -387,3 +387,82 @@ test('server.mjs usageProbeActive covers codex slots instead of returning false'
   assert.match(body, /formatNodeKey\('codex_vm'/)
   assert.doesNotMatch(body, /if \(isCodexVm\(vm\)\) return false/)
 })
+
+test('unconfirmed default-tier Claude slots stay due for /usage confirmation even after passive Extra headers (#2801)', () => {
+  const now = Date.parse('2026-12-07T08:00:00.000Z')
+  const vmDefault = { ...live, account_tier: 'pro', account_tier_source: 'default' }
+  const passiveAccount = {
+    unified: {
+      headers: {
+        '5h': { utilization: 0.25, status: 'allowed', reset: '2026-12-07T12:00:00.000Z' },
+      },
+    },
+  }
+  assert.deepEqual(isUsageProbeDue(passiveAccount, { now, vm: vmDefault }), {
+    due: true,
+    reason: 'unconfirmed_tier',
+  })
+
+  // Respects the 15m probe gap after a recent attempt, then stops once tier is confirmed.
+  const recentAttempt = {
+    unified: {
+      ...passiveAccount.unified,
+      last_probe: { at: '2026-12-07T07:55:00.000Z', ok: false },
+    },
+  }
+  assert.equal(isUsageProbeDue(recentAttempt, { now, vm: vmDefault }).due, false)
+
+  const confirmedVm = { ...live, account_tier: 'max', account_tier_source: 'profile' }
+  assert.deepEqual(isUsageProbeDue(passiveAccount, { now, vm: confirmedVm }), {
+    due: false,
+    reason: 'list_passive_only',
+  })
+})
+
+test('post_import probe retries transient failures with backoff even when periodic usage_probe is disabled (#2801)', async () => {
+  let slot = { ...live, id: 'vm-retry', account_tier: 'pro', account_tier_source: 'default' }
+  let attempts = 0
+  let confirmedResolve
+  const confirmed = new Promise((resolve) => {
+    confirmedResolve = resolve
+  })
+
+  const monitor = createUsageProbeMonitor({
+    config: { enabled: false },
+    retryBaseMs: 20,
+    listTargets: () => [slot],
+    accountForVm: () => ({ unified: {} }),
+    probeOne: async () => {
+      attempts += 1
+      if (attempts < 3) return { ok: false }
+      slot = { ...slot, account_tier: 'max', account_tier_source: 'profile' }
+      confirmedResolve()
+      return { ok: true, source: 'vm-oauth-usage' }
+    },
+  })
+
+  try {
+    assert.deepEqual(monitor.start(), { started: false, reason: 'disabled' })
+    const first = await monitor.probeNow('vm-retry', 'post_import')
+    assert.equal(first.ok, false)
+    assert.equal(attempts, 1)
+
+    let waitTimer = null
+    try {
+      await Promise.race([
+        confirmed,
+        new Promise((_, reject) => {
+          waitTimer = setTimeout(() => reject(new Error('timed out waiting for post_import retry')), 500)
+          waitTimer.unref?.()
+        }),
+      ])
+    } finally {
+      if (waitTimer) clearTimeout(waitTimer)
+    }
+    assert.equal(attempts, 3)
+    assert.equal(slot.account_tier, 'max')
+    assert.equal(slot.account_tier_source, 'profile')
+  } finally {
+    monitor.stop()
+  }
+})
