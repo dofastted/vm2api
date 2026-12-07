@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.33 — 2026-12-07 · 同步 CRAG Shop 单测 KPay 网关域名夹具为 api.kaipay.cn（#3280）
+
+这一版只含 1 个测试夹具同步合并（#3280）。
+
+- **更新 CRAG Shop 单测 KPay 网关示例域名（1 文件）**（#3280）：
+  - `test/unit/crag-shop.test.mjs` L205 与 L238–L239 将过时测试网关夹具 URL `https://api.kpay.cc/...` 更新为 `https://api.kaipay.cn/...`，同步涵盖 `validGateway()` 允许回跳与拒绝异常路径边界用例；其余业务源码与生产路径无改动。
+- **载荷与数据库**：本版无新增数据库迁移，无 `deploy/payload.json` 变更（继续钉选 `payload-2026.12.07-cli-node-2.1.337-ssot`、CRAG `payload-2026.12.07-crag-6.0.6` 与 `crag-debian13 1.1.0`），无 `web/`、Rust 或 Go 改动。
+- **验证**：
+  - `#3280` GitHub Actions `ci`（`changes` / `backend` / `ci` / `Devin Review`）全绿；独立只读复核完成 `npx biome check test/unit/crag-shop.test.mjs`、PG18 `:15466` + Redis 8 `:16366` 隔离库 `crag-shop`（18/18）、`npm run test:ci`（13/13）及 `validGateway()` Broken-by-hand 验证。
+
 ## 2.0.32 — 2026-12-07 · Rust 调度器按 #3138 落实 Claude 临近闸线区软下沉与超限禁新席位（#3248）
 
 这一版只含 1 个兼容修复合并（#3248，`Co-authored-by: Niutopia`，Refs #2791, #3138）。
