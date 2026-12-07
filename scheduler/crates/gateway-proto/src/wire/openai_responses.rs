@@ -530,7 +530,7 @@ impl<'de> Visitor<'de> for SingleResponsesItemFactsSeed<'_> {
                 self.0.has_media = true;
                 if img_url
                     .as_deref()
-                    .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"))
+                    .is_some_and(gateway_ir::is_remote_http_url_str)
                 {
                     self.0.has_remote_images = true;
                 }
@@ -689,7 +689,7 @@ impl<'de> Visitor<'de> for SingleResponsesPartFactsSeed<'_> {
                 self.facts.has_media = true;
                 if img_url
                     .as_deref()
-                    .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"))
+                    .is_some_and(gateway_ir::is_remote_http_url_str)
                 {
                     self.facts.has_remote_images = true;
                 }
