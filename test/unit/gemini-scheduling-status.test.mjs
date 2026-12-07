@@ -1732,7 +1732,7 @@ test('Step 2 guard: closed §4 error dictionary, generic 400/413/422 zero-circui
   )
 })
 
-test('environmentView collapses Google models + emits model_efforts, and panel test-chat resolves effort across loopback and direct modes', async (t) => {
+test('environmentView collapses Google models + emits model_efforts, and panel test-chat fails closed without loopback while resolving effort via loopback', async (t) => {
   const settings = new Map()
   setGeminiModelPolicyTestHooks({
     settings: { get: (k, fb) => settings.get(k) ?? fb, set: (k, v) => settings.set(k, v) },
@@ -1740,7 +1740,8 @@ test('environmentView collapses Google models + emits model_efforts, and panel t
   t.after(() => setGeminiModelPolicyTestHooks(null))
   saveGeminiModelPolicy({ ...getGeminiModelPolicy(), allow_third_party_models: true })
 
-  // Direct host test-chat & environmentView via panel GET /environments
+  // Direct host test-chat bypass removed (#3141): environmentView via panel GET /environments still works,
+  // while POST /test-chat without loopback must fail closed with 503 gemini_loopback_unavailable.
   const hostCalls = []
   const envObj = {
     id: 'env-tc-1',
@@ -1762,7 +1763,7 @@ test('environmentView collapses Google models + emits model_efforts, and panel t
     snapshot: () => ({ proxies: [{ id: 'px-1', enabled: true, status: 'ok', owner_user_id: null }] }),
     getProxyByIdWithAuth: () => ({ id: 'px-1', enabled: true, status: 'ok', url: 'socks5h://192.0.2.10:1080' }),
   })
-  const directPanel = createGeminiPanelHandler({
+  const noLoopbackPanel = createGeminiPanelHandler({
     json: (_res, status, body) => ({ status, body }),
     readBody: async (req) => req.body,
     proxyPool,
@@ -1770,11 +1771,10 @@ test('environmentView collapses Google models + emits model_efforts, and panel t
       hostCalls.push([op, payload])
       if (op === 'list') return { payload_state: 'installed', environments: [envObj] }
       if (op === 'get') return envObj
-      if (op === 'test-chat') return { run_id: '0123456789abcdef0123456789abcdef' }
       throw new Error(`unexpected op ${op}`)
     },
   })
-  const listRes = await directPanel(
+  const listRes = await noLoopbackPanel(
     {
       method: 'GET',
       url: '/api/panel/gemini',
@@ -1793,7 +1793,7 @@ test('environmentView collapses Google models + emits model_efforts, and panel t
     'gemini-3.1-flash-image': { supported_efforts: [], default_effort: 'off' },
     'ag-claude-sonnet-4-6': { supported_efforts: ['high'], default_effort: 'high' },
   })
-  const directHigh = await directPanel(
+  const noLoopbackRes = await noLoopbackPanel(
     {
       method: 'POST',
       url: '/api/panel/gemini/environments/env-tc-1/test-chat',
@@ -1803,21 +1803,12 @@ test('environmentView collapses Google models + emits model_efforts, and panel t
     { setHeader() {} },
     '/api/panel/gemini/environments/env-tc-1/test-chat',
   )
-  assert.equal(directHigh.status, 200)
-  assert.equal(hostCalls.find(([op]) => op === 'test-chat')?.[1]?.model, 'gemini-4-neon-high')
-
-  const directBad = await directPanel(
-    {
-      method: 'POST',
-      url: '/api/panel/gemini/environments/env-tc-1/test-chat',
-      headers: { origin: 'http://127.0.0.1', host: '127.0.0.1' },
-      body: { model: 'no-such-model', prompt: 'hello' },
-    },
-    { setHeader() {} },
-    '/api/panel/gemini/environments/env-tc-1/test-chat',
+  assert.equal(noLoopbackRes.status, 503)
+  assert.equal(noLoopbackRes.body.error.code, 'gemini_loopback_unavailable')
+  assert.equal(
+    hostCalls.some(([op]) => op === 'test-chat'),
+    false,
   )
-  assert.equal(directBad.status, 409)
-  assert.equal(directBad.body.error.code, 'gemini_model_unavailable')
 
   // Loopback test-chat sends `/v1beta/models/<publicId>:streamGenerateContent?alt=sse` with `thinkingConfig`.
   const loopbackCaptured = []
@@ -1962,6 +1953,19 @@ test('environmentView collapses Google models + emits model_efforts, and panel t
     Array.isArray(directDispatched[0].body.tools?.[0]?.functionDeclarations) &&
       directDispatched[0].body.tools[0].functionDeclarations.length > 0,
   )
+
+  const loopbackBad = await loopbackPanel(
+    {
+      method: 'POST',
+      url: '/api/panel/gemini/environments/env-tc-1/test-chat',
+      headers: { origin: 'http://127.0.0.1', host: '127.0.0.1' },
+      body: { model: 'no-such-model', prompt: 'hello' },
+    },
+    { setHeader() {} },
+    '/api/panel/gemini/environments/env-tc-1/test-chat',
+  )
+  assert.equal(loopbackBad.status, 409)
+  assert.equal(loopbackBad.body.error.code, 'gemini_model_unavailable')
 })
 
 test('Phase B SSOT: classifyGeminiFailure, FailureDecision contract, 403 attribution, OAuth 401, worker-before-503, and helper parity', () => {
