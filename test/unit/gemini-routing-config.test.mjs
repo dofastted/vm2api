@@ -764,7 +764,10 @@ test('gemini.waf_sanitizer defaults, fail-closed validation, non-clobbering merg
   assert.equal(badRule.body.error.code, 'invalid_gemini_waf_sanitizer')
 })
 
-test('Gemini usage probe monitor aborts underlying hostClient request on timeout and stays compatible with signal-ignoring mocks', async () => {
+test('Gemini usage probe monitor aborts underlying hostClient request on timeout and stays compatible with signal-ignoring mocks', async (t) => {
+  // Keep Node 22's event loop alive while awaiting runWithAbortTimeout's unref'd timer.
+  const keepAlive = setTimeout(() => {}, 10_000)
+  t.after(() => clearTimeout(keepAlive))
   const envs = [
     {
       id: 'gem-abort',
