@@ -327,7 +327,7 @@ test('runVmTestChat reports crag dataplane when routing says crag', async (t) =>
   })
   assert.equal(result.ok, true)
   assert.equal(result.dataplane, 'crag')
-  assert.ok(result.log.some((l) => /CRAG v2 原生 worker/.test(l.message)))
+  assert.ok(result.log.some((l) => /CRAG v2 原生内核/.test(l.message)))
   assert.equal(
     result.log.some((l) => /cli-hop/.test(l.message)),
     false,

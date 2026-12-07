@@ -148,8 +148,8 @@ export function claudeResetWarnings(
       .map((item) => WINDOW_LABEL[item])
     out.push(
       rest.length
-        ? `这个槽本周没有 Fable 用量，用这张等于只清 ${rest.join('、')}。`
-        : '这个槽本周没有 Fable 用量，用这张等于什么都不清。'
+        ? `当前实例本周没有 Fable 用量，用这张等于只清 ${rest.join('、')}。`
+        : '当前实例本周没有 Fable 用量，用这张等于什么都不清。'
     )
   }
   return out

@@ -448,7 +448,7 @@ describe('VM row interaction and health', () => {
     )
     expect(block).toContain('主会话上限')
     expect(block).toContain('子代理 0/0 · 排队 2')
-    expect(block).toContain('本槽钉住；全局 关闭')
+    expect(block).toContain('当前实例单独指定；全局 关闭')
     expect(
       renderToStaticMarkup(
         <QueryClientProvider client={new QueryClient()}>
