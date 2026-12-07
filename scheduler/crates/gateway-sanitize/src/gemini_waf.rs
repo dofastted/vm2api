@@ -58,7 +58,128 @@ pub const MAX_REPLACEMENT_RULES: usize = 64;
 /// Hard byte ceiling (`256 KiB`) for any single field produced by custom `replacement-rules`.
 pub const MAX_REPLACEMENT_OUTPUT_BYTES: usize = 256 * 1024;
 
+/// Hard byte ceiling (`512 KiB`) for inbound `craggemini_system_prompt_rules` (`keyword_replace`).
+pub const MAX_INBOUND_SYSTEM_PROMPT_BYTES: usize = 512 * 1024;
+
+/// Maximum matches evaluated per inbound `craggemini_system_prompt_rules` pass.
+pub const MAX_INBOUND_SYSTEM_RULE_MATCHES: usize = 512;
+
+/// Maximum global `craggemini_system_prompt` length in Unicode scalar values.
+pub const MAX_GLOBAL_SYSTEM_PROMPT_CHARS: usize = 32_768;
+
 const CODE_PLACEHOLDER_PREFIX: &str = "__PROMPT_SANITIZER_CODE_BLOCK_";
+
+/// Outbound semantic normalization mode (`routing.compatibility.craggemini_prompt_normalization`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptNormalizationMode {
+    /// Scrubs system directives, Turn 1 leading/anchored system blocks, Turn 2+ `<system-*>`
+    /// envelopes, and tool descriptions, while leaving ordinary user prose untouched.
+    #[default]
+    Auto,
+    /// Also scrubs client/vendor persona declarations in ordinary user prose outside fenced code.
+    Strict,
+    /// Disables semantic/identity normalization (retaining optional billing strip & custom rules).
+    Off,
+}
+
+/// Inbound system prompt policy mode (`routing.compatibility.craggemini_inbound_system_mode`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboundSystemMode {
+    #[default]
+    Default,
+    /// Strips caller-supplied inbound `systemInstruction` / leading system directives completely.
+    StrictPure,
+    /// Applies `system_prompt_rules` (`craggemini_system_prompt_rules`) strictly to inbound
+    /// `Leading` system directives before prepending `global_prompt`.
+    KeywordReplace,
+}
+
+/// Action for an inbound `craggemini_system_prompt_rules` or `waf_sanitizer.custom_rules` entry.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleAction {
+    #[default]
+    Remove,
+    Replace,
+}
+
+/// Inbound `craggemini_system_prompt_rules` entry (`keyword_replace` mode).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InboundSystemPromptRule {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub match_type: ReplacementMatchMode,
+    pub pattern: String,
+    #[serde(default)]
+    pub action: RuleAction,
+    #[serde(default)]
+    pub replacement: String,
+    #[serde(default)]
+    pub case_sensitive: bool,
+}
+
+/// Scope for `routing.gemini.waf_sanitizer.custom_rules`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WafCustomRuleScope {
+    #[default]
+    All,
+    Prompt,
+    Tools,
+}
+
+/// Custom rule entry in `routing.gemini.waf_sanitizer.custom_rules`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WafCustomRule {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub scope: WafCustomRuleScope,
+    #[serde(default)]
+    pub match_type: ReplacementMatchMode,
+    pub pattern: String,
+    #[serde(default = "default_replace_action")]
+    pub action: RuleAction,
+    #[serde(default)]
+    pub replacement: String,
+    #[serde(default)]
+    pub case_sensitive: bool,
+}
+
+const fn default_replace_action() -> RuleAction {
+    RuleAction::Replace
+}
+
+/// CTF / dual-use security boilerplate strip policy (`waf_sanitizer.strip_ctf_policy`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CtfPolicyStripMode {
+    Off,
+    HarnessOnly,
+    Auto,
+    #[default]
+    All,
+}
+
+/// Inline `data:...;base64,...` handling mode (`waf_sanitizer.text_data_url_mode`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataUrlMode {
+    /// Promote valid user inline images to `FlatBlock::Media` and fold non-user/over-limit URLs.
+    #[default]
+    Attach,
+    /// Fold all `>= min_data_url_bytes` data URLs into compact length placeholders.
+    Omit,
+    /// Leave inline data URLs untouched.
+    Keep,
+}
 
 /// Inbound system prompt placement policy (Step B, executed before WAF v2).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -73,15 +194,15 @@ pub enum SystemPlacementMode {
     Strip,
 }
 
-/// Optional slash-command escaping policy for user prompts.
+/// Optional slash-command escaping policy for user prompts (`U+200B` zero-width prefix).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SlashEscapeMode {
     #[default]
     None,
-    /// Escape leading `/command` at prompt start (`\/command`).
+    /// Escape leading `/command` at line start outside fenced code (`\u{200B}/command`).
     CliLeading,
-    /// Escape any whitespace-preceded `/command` token (`\/command`).
+    /// Escape any whitespace-preceded `/...` token outside fenced code (`\u{200B}/...`).
     AllWhitespacePreceded,
 }
 
@@ -129,13 +250,41 @@ const fn default_true() -> bool {
 }
 
 /// Static/default configuration for [`GeminiWafPreSanitizer`].
-/// Can also be overridden per-request via `draft.passthrough().extra_fields["gemini_inbound_policy"]`.
+/// Supports both production `routing.json` (`compatibility.*` + `gemini.waf_sanitizer.*`) via
+/// [`GeminiWafConfig::from_routing_json`] and per-request overrides via
+/// `draft.passthrough().extra_fields["gemini_inbound_policy"]`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GeminiWafConfig {
     #[serde(default)]
     pub system_placement: SystemPlacementMode,
     #[serde(default)]
+    pub inbound_system_mode: InboundSystemMode,
+    #[serde(default)]
+    pub system_prompt_rules: Vec<InboundSystemPromptRule>,
+    #[serde(default)]
     pub global_prompt: Option<String>,
+    #[serde(default)]
+    pub persona_preset: Option<String>,
+    #[serde(default)]
+    pub prompt_normalization: PromptNormalizationMode,
+    #[serde(default = "default_true")]
+    pub waf_enabled: bool,
+    #[serde(default = "default_true")]
+    pub strip_billing_headers: bool,
+    #[serde(default = "default_true")]
+    pub strip_sdk_intro: bool,
+    #[serde(default)]
+    pub strip_ctf_policy: CtfPolicyStripMode,
+    #[serde(default = "default_true")]
+    pub rewrite_agent_guidelines: bool,
+    #[serde(default = "default_true")]
+    pub rewrite_codemode: bool,
+    #[serde(default = "default_true")]
+    pub sanitize_tools_description: bool,
+    #[serde(default)]
+    pub data_url_mode: DataUrlMode,
+    #[serde(default)]
+    pub waf_custom_rules: Vec<WafCustomRule>,
     #[serde(default)]
     pub escape_slashes: SlashEscapeMode,
     #[serde(default)]
@@ -152,12 +301,421 @@ impl Default for GeminiWafConfig {
     fn default() -> Self {
         Self {
             system_placement: SystemPlacementMode::System,
+            inbound_system_mode: InboundSystemMode::Default,
+            system_prompt_rules: Vec::new(),
             global_prompt: None,
+            persona_preset: None,
+            prompt_normalization: PromptNormalizationMode::Auto,
+            waf_enabled: true,
+            strip_billing_headers: true,
+            strip_sdk_intro: true,
+            strip_ctf_policy: CtfPolicyStripMode::All,
+            rewrite_agent_guidelines: true,
+            rewrite_codemode: true,
+            sanitize_tools_description: true,
+            data_url_mode: DataUrlMode::Attach,
+            waf_custom_rules: Vec::new(),
             escape_slashes: SlashEscapeMode::None,
             replacement_rules: Vec::new(),
             min_data_url_bytes: DEFAULT_TEXT_DATA_URL_MIN_BYTES,
         }
     }
+}
+
+impl GeminiWafConfig {
+    /// Builds [`GeminiWafConfig`] from a production `routing.json` object (or wrapped `{ routing: ... }`).
+    pub fn from_routing_json(routing: &Value) -> Self {
+        let mut cfg = Self::default();
+        let root = routing
+            .get("routing")
+            .filter(|v| v.is_object())
+            .unwrap_or(routing);
+        if let Some(obj) = root.as_object() {
+            cfg.apply_policy_object(obj);
+        }
+        cfg
+    }
+
+    /// Applies production `routing.json` (`compatibility.*`, `gemini.waf_sanitizer.*`,
+    /// `gemini.acp_spec.*`) and flat per-request policy overrides onto `self`.
+    pub fn apply_policy_object(&mut self, obj: &serde_json::Map<String, Value>) {
+        // 1. Nested `compatibility` section (`routing.compatibility.*`)
+        if let Some(compat) = obj.get("compatibility").and_then(Value::as_object) {
+            self.apply_compatibility_fields(compat);
+        }
+        // Also support flat `craggemini_*` keys directly on `obj`
+        self.apply_compatibility_fields(obj);
+
+        // 2. Nested `gemini.waf_sanitizer` and `gemini.acp_spec` sections
+        if let Some(gem) = obj.get("gemini").and_then(Value::as_object) {
+            if let Some(waf) = gem.get("waf_sanitizer").and_then(Value::as_object) {
+                self.apply_waf_sanitizer_fields(waf);
+            }
+            if let Some(acp) = gem.get("acp_spec").and_then(Value::as_object) {
+                if let Some(esc) = acp.get("escape_slash_in_acp") {
+                    self.escape_slashes = parse_slash_escape_mode(esc, self.escape_slashes);
+                }
+            }
+        }
+        if let Some(waf) = obj
+            .get("waf_sanitizer")
+            .or_else(|| obj.get("wafSanitizer"))
+            .and_then(Value::as_object)
+        {
+            self.apply_waf_sanitizer_fields(waf);
+        }
+        // Direct flat `waf_enabled` / `enabled` override support on `gemini_inbound_policy`
+        if let Some(en) = obj.get("waf_enabled").and_then(Value::as_bool) {
+            self.waf_enabled = en;
+        }
+
+        // 3. Legacy / direct test override keys (applied when explicitly present)
+        if let Some(sp) = obj.get("system_placement").and_then(Value::as_str) {
+            self.system_placement = match sp.trim().to_ascii_lowercase().as_str() {
+                "user_attachment" | "userattachment" | "attach" => {
+                    SystemPlacementMode::UserAttachment
+                }
+                "strip" | "drop" | "none" | "strict_pure" => SystemPlacementMode::Strip,
+                _ => SystemPlacementMode::System,
+            };
+        }
+        if let Some(gp) = obj
+            .get("global_prompt")
+            .or_else(|| obj.get("globalPrompt"))
+            .and_then(Value::as_str)
+        {
+            self.set_clamped_global_prompt(gp);
+        }
+        if let Some(es) = obj
+            .get("escape_slashes")
+            .or_else(|| obj.get("escapeSlashes"))
+            .or_else(|| obj.get("escape_slash_in_acp"))
+        {
+            self.escape_slashes = parse_slash_escape_mode(es, self.escape_slashes);
+        }
+        if let Some(rules_val) = obj.get("replacement_rules") {
+            if let Ok(parsed_rules) =
+                serde_json::from_value::<Vec<ReplacementRule>>(rules_val.clone())
+            {
+                self.replacement_rules = parsed_rules;
+            }
+        }
+        if let Some(min_b) = obj.get("min_data_url_bytes").and_then(Value::as_u64) {
+            if min_b >= 128 {
+                self.min_data_url_bytes = min_b as usize;
+            }
+        }
+    }
+
+    fn set_clamped_global_prompt(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.global_prompt = None;
+        } else {
+            let clamped: String = trimmed
+                .chars()
+                .take(MAX_GLOBAL_SYSTEM_PROMPT_CHARS)
+                .collect();
+            self.global_prompt = Some(clamped);
+        }
+    }
+
+    fn apply_compatibility_fields(&mut self, compat: &serde_json::Map<String, Value>) {
+        if let Some(preset) = compat
+            .get("craggemini_persona_preset")
+            .or_else(|| compat.get("persona_preset"))
+            .or_else(|| compat.get("preset"))
+            .and_then(Value::as_str)
+        {
+            let norm = match preset.trim().to_ascii_lowercase().as_str() {
+                "zero" | "0" | "replace" | "zero-inject" => "zero",
+                _ => "official_full",
+            };
+            self.persona_preset = Some(norm.to_owned());
+        }
+
+        if let Some(gp) = compat
+            .get("craggemini_system_prompt")
+            .and_then(Value::as_str)
+        {
+            self.set_clamped_global_prompt(gp);
+        }
+
+        if let Some(norm) = compat
+            .get("craggemini_prompt_normalization")
+            .or_else(|| compat.get("prompt_normalization"))
+            .or_else(|| compat.get("normalization"))
+            .and_then(Value::as_str)
+        {
+            self.prompt_normalization = match norm.trim().to_ascii_lowercase().as_str() {
+                "strict" => PromptNormalizationMode::Strict,
+                "off" | "false" | "0" | "none" => PromptNormalizationMode::Off,
+                _ => PromptNormalizationMode::Auto,
+            };
+        }
+
+        if let Some(mode_str) = compat
+            .get("craggemini_inbound_system_mode")
+            .or_else(|| compat.get("inbound_system_mode"))
+            .or_else(|| compat.get("inboundSystemMode"))
+            .and_then(Value::as_str)
+        {
+            match mode_str.trim().to_ascii_lowercase().as_str() {
+                "strict_pure" => {
+                    self.inbound_system_mode = InboundSystemMode::StrictPure;
+                    self.system_placement = SystemPlacementMode::Strip;
+                }
+                "keyword_replace" => {
+                    self.inbound_system_mode = InboundSystemMode::KeywordReplace;
+                }
+                _ => {
+                    self.inbound_system_mode = InboundSystemMode::Default;
+                }
+            }
+        }
+
+        if let Some(sys_rules_val) = compat
+            .get("craggemini_system_prompt_rules")
+            .or_else(|| compat.get("system_prompt_rules"))
+            .or_else(|| compat.get("systemPromptRules"))
+            .and_then(Value::as_array)
+        {
+            self.system_prompt_rules = parse_inbound_system_prompt_rules(sys_rules_val);
+        }
+    }
+
+    fn apply_waf_sanitizer_fields(&mut self, waf: &serde_json::Map<String, Value>) {
+        if let Some(en) = waf.get("enabled").and_then(Value::as_bool) {
+            self.waf_enabled = en;
+        }
+        if let Some(sb) = waf
+            .get("strip_billing_headers")
+            .or_else(|| waf.get("stripBillingHeaders"))
+            .and_then(Value::as_bool)
+        {
+            self.strip_billing_headers = sb;
+        }
+        if let Some(sdk) = waf
+            .get("strip_sdk_intro")
+            .or_else(|| waf.get("stripSdkIntroLines"))
+            .and_then(Value::as_bool)
+        {
+            self.strip_sdk_intro = sdk;
+        }
+        if let Some(ctf_val) = waf
+            .get("strip_ctf_policy")
+            .or_else(|| waf.get("stripCtfPolicy"))
+        {
+            self.strip_ctf_policy = match ctf_val {
+                Value::Bool(false) => CtfPolicyStripMode::Off,
+                Value::Bool(true) => CtfPolicyStripMode::All,
+                Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                    "false" | "off" | "0" | "none" => CtfPolicyStripMode::Off,
+                    "harness_only" => CtfPolicyStripMode::HarnessOnly,
+                    "auto" => CtfPolicyStripMode::Auto,
+                    _ => CtfPolicyStripMode::All,
+                },
+                _ => self.strip_ctf_policy,
+            };
+        }
+        if let Some(rag) = waf
+            .get("rewrite_agent_guidelines")
+            .or_else(|| waf.get("rewriteAgentGuidelines"))
+            .and_then(Value::as_bool)
+        {
+            self.rewrite_agent_guidelines = rag;
+        }
+        if let Some(rcm) = waf
+            .get("rewrite_codemode")
+            .or_else(|| waf.get("rewriteCodemode"))
+            .and_then(Value::as_bool)
+        {
+            self.rewrite_codemode = rcm;
+        }
+        if let Some(std_flag) = waf
+            .get("sanitize_tools_description")
+            .or_else(|| waf.get("sanitizeToolsDescription"))
+            .and_then(Value::as_bool)
+        {
+            self.sanitize_tools_description = std_flag;
+        }
+        if let Some(dum) = waf
+            .get("text_data_url_mode")
+            .or_else(|| waf.get("data_url_mode"))
+            .or_else(|| waf.get("dataUrlMode"))
+            .and_then(Value::as_str)
+        {
+            self.data_url_mode = match dum.trim().to_ascii_lowercase().as_str() {
+                "omit" | "strip" => DataUrlMode::Omit,
+                "keep" | "off" | "false" | "0" => DataUrlMode::Keep,
+                _ => DataUrlMode::Attach,
+            };
+        }
+        if let Some(cr_arr) = waf
+            .get("custom_rules")
+            .or_else(|| waf.get("customRules"))
+            .and_then(Value::as_array)
+        {
+            self.waf_custom_rules = parse_waf_custom_rules(cr_arr);
+        }
+    }
+}
+
+fn parse_slash_escape_mode(val: &Value, fallback: SlashEscapeMode) -> SlashEscapeMode {
+    match val {
+        Value::Bool(true) => SlashEscapeMode::AllWhitespacePreceded,
+        Value::Bool(false) => SlashEscapeMode::None,
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "all" | "all_whitespace_preceded" | "true" => SlashEscapeMode::AllWhitespacePreceded,
+            "cli" | "cli_leading" => SlashEscapeMode::CliLeading,
+            "none" | "false" | "off" | "0" => SlashEscapeMode::None,
+            _ => fallback,
+        },
+        _ => fallback,
+    }
+}
+
+fn parse_inbound_system_prompt_rules(arr: &[Value]) -> Vec<InboundSystemPromptRule> {
+    let mut out = Vec::new();
+    for item in arr.iter().take(MAX_REPLACEMENT_RULES) {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        let Some(pattern) = obj
+            .get("pattern")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let match_type = match obj
+            .get("match_type")
+            .or_else(|| obj.get("mode"))
+            .and_then(Value::as_str)
+            .unwrap_or("literal")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "regex" => ReplacementMatchMode::Regex,
+            "wildcard" => ReplacementMatchMode::Wildcard,
+            _ => ReplacementMatchMode::Literal,
+        };
+        let action = match obj
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("remove")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "replace" => RuleAction::Replace,
+            _ => RuleAction::Remove,
+        };
+        let replacement = obj
+            .get("replacement")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let case_sensitive = obj
+            .get("case_sensitive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        out.push(InboundSystemPromptRule {
+            id,
+            enabled,
+            match_type,
+            pattern: pattern.to_owned(),
+            action,
+            replacement,
+            case_sensitive,
+        });
+    }
+    out
+}
+
+fn parse_waf_custom_rules(arr: &[Value]) -> Vec<WafCustomRule> {
+    let mut out = Vec::new();
+    for item in arr.iter().take(MAX_REPLACEMENT_RULES) {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        let Some(pattern) = obj
+            .get("pattern")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let scope = match obj
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or("all")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "prompt" => WafCustomRuleScope::Prompt,
+            "tools" => WafCustomRuleScope::Tools,
+            _ => WafCustomRuleScope::All,
+        };
+        let match_type = match obj
+            .get("match_type")
+            .or_else(|| obj.get("mode"))
+            .and_then(Value::as_str)
+            .unwrap_or("literal")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "regex" => ReplacementMatchMode::Regex,
+            "wildcard" => ReplacementMatchMode::Wildcard,
+            _ => ReplacementMatchMode::Literal,
+        };
+        let action = match obj
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("replace")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "remove" => RuleAction::Remove,
+            _ => RuleAction::Replace,
+        };
+        let replacement = obj
+            .get("replacement")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let case_sensitive = obj
+            .get("case_sensitive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        out.push(WafCustomRule {
+            id,
+            enabled,
+            scope,
+            match_type,
+            pattern: pattern.to_owned(),
+            action,
+            replacement,
+            case_sensitive,
+        });
+    }
+    out
 }
 
 #[derive(Clone, Debug)]
@@ -173,11 +731,58 @@ enum CompiledMatcher {
     Regex(Regex),
 }
 
+#[derive(Clone, Debug)]
+struct CompiledWafCustomRule {
+    scope: WafCustomRuleScope,
+    matcher: CompiledMatcher,
+    replacement: String,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PartScope {
-    System,
-    Anchored,
-    Content,
+struct HeaderCleanOptions {
+    strip_billing_headers: bool,
+    strip_sdk_intro: bool,
+    strip_ctf_policy: CtfPolicyStripMode,
+    rewrite_agent_guidelines: bool,
+    rewrite_codemode: bool,
+}
+
+impl HeaderCleanOptions {
+    fn from_config(cfg: &GeminiWafConfig) -> Self {
+        if !cfg.waf_enabled {
+            return Self {
+                strip_billing_headers: false,
+                strip_sdk_intro: false,
+                strip_ctf_policy: CtfPolicyStripMode::Off,
+                rewrite_agent_guidelines: false,
+                rewrite_codemode: false,
+            };
+        }
+        if cfg.prompt_normalization == PromptNormalizationMode::Off {
+            return Self {
+                strip_billing_headers: cfg.strip_billing_headers,
+                strip_sdk_intro: false,
+                strip_ctf_policy: CtfPolicyStripMode::Off,
+                rewrite_agent_guidelines: false,
+                rewrite_codemode: false,
+            };
+        }
+        Self {
+            strip_billing_headers: cfg.strip_billing_headers,
+            strip_sdk_intro: cfg.strip_sdk_intro,
+            strip_ctf_policy: cfg.strip_ctf_policy,
+            rewrite_agent_guidelines: cfg.rewrite_agent_guidelines,
+            rewrite_codemode: cfg.rewrite_codemode,
+        }
+    }
+
+    fn is_noop(&self) -> bool {
+        !self.strip_billing_headers
+            && !self.strip_sdk_intro
+            && self.strip_ctf_policy == CtfPolicyStripMode::Off
+            && !self.rewrite_agent_guidelines
+            && !self.rewrite_codemode
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -195,54 +800,26 @@ impl GeminiWafPreSanitizer {
     }
 
     /// Resolves effective policy by merging `self.config` with optional per-request
-    /// `draft.passthrough().extra_fields["gemini_inbound_policy"]`.
+    /// `draft.passthrough().extra_fields["gemini_inbound_policy"]` (or `routing_config`).
     fn resolve_effective_config(&self, draft: &AttemptDraft) -> GeminiWafConfig {
-        let Some(policy_val) = draft
-            .passthrough()
-            .extra_fields
-            .get("gemini_inbound_policy")
-        else {
-            return self.config.clone();
-        };
-        let Some(obj) = policy_val.as_object() else {
-            return self.config.clone();
-        };
+        let extra = &draft.passthrough().extra_fields;
         let mut cfg = self.config.clone();
-        if let Some(sp) = obj.get("system_placement").and_then(Value::as_str) {
-            cfg.system_placement = match sp.trim().to_ascii_lowercase().as_str() {
-                "user_attachment" | "userattachment" | "attach" => {
-                    SystemPlacementMode::UserAttachment
-                }
-                "strip" | "drop" | "none" => SystemPlacementMode::Strip,
-                _ => SystemPlacementMode::System,
-            };
-        }
-        if let Some(gp) = obj.get("global_prompt").and_then(Value::as_str) {
-            let trimmed = gp.trim();
-            cfg.global_prompt = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-        }
-        if let Some(es) = obj.get("escape_slashes") {
-            cfg.escape_slashes = match es {
-                Value::Bool(true) => SlashEscapeMode::CliLeading,
-                Value::Bool(false) => SlashEscapeMode::None,
-                Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-                    "all" | "all_whitespace_preceded" => SlashEscapeMode::AllWhitespacePreceded,
-                    "cli" | "cli_leading" | "true" => SlashEscapeMode::CliLeading,
-                    _ => SlashEscapeMode::None,
-                },
-                _ => cfg.escape_slashes,
-            };
-        }
-        if let Some(rules_val) = obj.get("replacement_rules") {
-            if let Ok(parsed_rules) =
-                serde_json::from_value::<Vec<ReplacementRule>>(rules_val.clone())
-            {
-                cfg.replacement_rules = parsed_rules;
+        if let Some(routing_val) = extra.get("gemini_routing_config") {
+            let root = routing_val
+                .get("routing")
+                .filter(|v| v.is_object())
+                .unwrap_or(routing_val);
+            if let Some(obj) = root.as_object() {
+                cfg.apply_policy_object(obj);
             }
         }
-        if let Some(min_b) = obj.get("min_data_url_bytes").and_then(Value::as_u64) {
-            if min_b >= 128 {
-                cfg.min_data_url_bytes = min_b as usize;
+        if let Some(policy_val) = extra.get("gemini_inbound_policy") {
+            let root = policy_val
+                .get("routing")
+                .filter(|v| v.is_object())
+                .unwrap_or(policy_val);
+            if let Some(obj) = root.as_object() {
+                cfg.apply_policy_object(obj);
             }
         }
         cfg
@@ -325,10 +902,18 @@ impl GeminiWafPreSanitizer {
         draft: &mut AttemptDraft,
         cfg: &GeminiWafConfig,
     ) -> Result<(), SanitizeError> {
+        // 0. Run production `craggemini_inbound_system_mode == keyword_replace` rules strictly
+        //    on inbound caller `Leading` directives BEFORE `global_prompt` is prepended.
+        if cfg.inbound_system_mode == InboundSystemMode::KeywordReplace
+            && !cfg.system_prompt_rules.is_empty()
+        {
+            apply_inbound_keyword_replace_to_directives(draft, &cfg.system_prompt_rules)?;
+        }
+
         let compiled = compile_replacement_rules(&cfg.replacement_rules)?;
 
-        // 1. Run replacement-rules (`System` + `All` scopes) on Leading directives BEFORE placement
-        //    so relocated `<attached_system_prompt>` carries the rule-rewritten text.
+        // 1. Run legacy replacement-rules (`System` + `All` scopes) on Leading directives BEFORE
+        //    placement so relocated `<attached_system_prompt>` carries the rule-rewritten text.
         if !compiled.is_empty() {
             apply_compiled_rules_to_directives(draft, &compiled)?;
         }
@@ -339,8 +924,14 @@ impl GeminiWafPreSanitizer {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
+        let effective_placement = if cfg.inbound_system_mode == InboundSystemMode::StrictPure {
+            SystemPlacementMode::Strip
+        } else {
+            cfg.system_placement
+        };
+
         // 2. Apply SystemPlacementMode (`System` | `UserAttachment` | `Strip`).
-        match cfg.system_placement {
+        match effective_placement {
             SystemPlacementMode::Strip => {
                 let had_leading = draft
                     .directives()
@@ -413,11 +1004,6 @@ impl GeminiWafPreSanitizer {
             apply_compiled_rules_to_body_and_tools(draft, &compiled)?;
         }
 
-        // 4. Optional slash-command escaping on mutable user text items.
-        if cfg.escape_slashes != SlashEscapeMode::None {
-            apply_slash_escaping(draft, cfg.escape_slashes);
-        }
-
         Ok(())
     }
 
@@ -428,11 +1014,29 @@ impl GeminiWafPreSanitizer {
         draft: &mut AttemptDraft,
         min_b64_len: usize,
     ) {
+        self.apply_transport_hygiene_and_data_urls_with_mode(
+            draft,
+            min_b64_len,
+            DataUrlMode::Attach,
+        );
+    }
+
+    fn apply_transport_hygiene_and_data_urls_with_mode(
+        &self,
+        draft: &mut AttemptDraft,
+        min_b64_len: usize,
+        data_url_mode: DataUrlMode,
+    ) {
         // 1. ANSI & control-char hygiene on directives
         let mut dir_edits: Vec<(usize, String)> = Vec::new();
         for (idx, dir) in draft.directives().iter().enumerate() {
             let cleaned = strip_ansi_and_illegal_controls(&dir.text);
-            let folded = fold_all_large_data_urls(&cleaned, min_b64_len);
+            let folded = match data_url_mode {
+                DataUrlMode::Keep => cleaned,
+                DataUrlMode::Attach | DataUrlMode::Omit => {
+                    Cow::Owned(fold_all_large_data_urls(&cleaned, min_b64_len).into_owned())
+                }
+            };
             if folded != dir.text {
                 dir_edits.push((idx, folded.into_owned()));
             }
@@ -478,7 +1082,16 @@ impl GeminiWafPreSanitizer {
                     signature: None,
                 } => {
                     let hygienic = strip_ansi_and_illegal_controls(text);
-                    if item.role == FlatRole::User {
+                    if data_url_mode == DataUrlMode::Keep {
+                        if hygienic != *text {
+                            any_item_changed = true;
+                            let mut updated_item = item.clone();
+                            updated_item.block = FlatBlock::text(hygienic.into_owned());
+                            staged_items.push((old_idx, updated_item));
+                        } else {
+                            staged_items.push((old_idx, item.clone()));
+                        }
+                    } else if item.role == FlatRole::User && data_url_mode == DataUrlMode::Attach {
                         let (rewritten, promoted) = extract_or_fold_user_data_urls(
                             &hygienic,
                             min_b64_len,
@@ -523,7 +1136,12 @@ impl GeminiWafPreSanitizer {
                 }
                 FlatBlock::ToolResult { output_text, .. } => {
                     let hygienic = strip_ansi_and_illegal_controls(output_text);
-                    let folded = fold_all_large_data_urls(&hygienic, min_b64_len);
+                    let folded = match data_url_mode {
+                        DataUrlMode::Keep => hygienic,
+                        DataUrlMode::Attach | DataUrlMode::Omit => Cow::Owned(
+                            fold_all_large_data_urls(&hygienic, min_b64_len).into_owned(),
+                        ),
+                    };
                     if folded != *output_text {
                         any_item_changed = true;
                         let mut updated_item = item.clone();
@@ -578,60 +1196,106 @@ impl GeminiWafPreSanitizer {
 
     /// Step D (C5): Three-track WAF 429 v2 sanitization over `Leading` + `Anchored` + `Content` + `Tools`.
     pub fn apply_waf_v2_three_tracks(&self, draft: &mut AttemptDraft, ctx: &SlotContext) {
-        self.apply_waf_v2_internal(draft, ctx, false);
+        let cfg = self.resolve_effective_config(draft);
+        let _ = self.apply_waf_v2_internal(draft, ctx, &cfg, false);
     }
 
     fn apply_waf_v2_internal(
         &self,
         draft: &mut AttemptDraft,
         ctx: &SlotContext,
+        cfg: &GeminiWafConfig,
         skip_contents_system_waf: bool,
-    ) {
-        // Step D.0: Physically drop standalone single-line `x-anthropic-billing-header:` blocks
-        // BEFORE locking track indices so part indices never drift mid-pass.
-        if draft
-            .directives()
-            .iter()
-            .any(|d| is_standalone_billing_metadata(&d.text))
-        {
-            draft
-                .directives_mut()
-                .retain(|d| !is_standalone_billing_metadata(&d.text));
-        }
-        if draft.items().iter().any(|it| {
-            !it.readonly_protected
-                && matches!(&it.block, FlatBlock::Text { text, signature: None } if is_standalone_billing_metadata(text))
-        }) {
-            retain_items_with_remap(draft, |_idx, it| {
-                if !it.readonly_protected {
-                    if let FlatBlock::Text {
-                        text,
-                        signature: None,
-                    } = &it.block
-                    {
-                        return !is_standalone_billing_metadata(text);
-                    }
-                }
-                true
-            });
+    ) -> Result<(), SanitizeError> {
+        // Respect `waf_sanitizer.enabled = false` hard switch (#68 #1 / #75 #1).
+        if !cfg.waf_enabled {
+            return Ok(());
         }
 
-        let mut prompt_codemode_budget = PI_CODEMODE_SCAN_MAX_CHARS;
-        let deconflict_host_tags = !matches!(
-            ctx.persona_preset.as_deref(),
+        let header_opts = HeaderCleanOptions::from_config(cfg);
+        let compiled_waf_custom = compile_waf_custom_rules(&cfg.waf_custom_rules)?;
+        let has_prompt_custom = compiled_waf_custom.iter().any(|r| {
+            matches!(
+                r.scope,
+                WafCustomRuleScope::All | WafCustomRuleScope::Prompt
+            )
+        });
+        let has_tool_custom = compiled_waf_custom
+            .iter()
+            .any(|r| matches!(r.scope, WafCustomRuleScope::All | WafCustomRuleScope::Tools));
+
+        // Step D.0: Physically drop standalone single-line `x-anthropic-billing-header:` blocks
+        // BEFORE locking track indices so part indices never drift mid-pass.
+        if header_opts.strip_billing_headers {
+            if draft
+                .directives()
+                .iter()
+                .any(|d| is_standalone_billing_metadata(&d.text))
+            {
+                draft
+                    .directives_mut()
+                    .retain(|d| !is_standalone_billing_metadata(&d.text));
+            }
+            if draft.items().iter().any(|it| {
+                !it.readonly_protected
+                    && matches!(&it.block, FlatBlock::Text { text, signature: None } if is_standalone_billing_metadata(text))
+            }) {
+                retain_items_with_remap(draft, |_idx, it| {
+                    if !it.readonly_protected {
+                        if let FlatBlock::Text {
+                            text,
+                            signature: None,
+                        } = &it.block
+                        {
+                            return !is_standalone_billing_metadata(text);
+                        }
+                    }
+                    true
+                });
+            }
+        }
+
+        let mut prompt_codemode_budget = if header_opts.rewrite_codemode {
+            PI_CODEMODE_SCAN_MAX_CHARS
+        } else {
+            0
+        };
+        let effective_preset = ctx
+            .persona_preset
+            .as_deref()
+            .or(cfg.persona_preset.as_deref());
+        // #73 Iron Law: Host-reserved XML tag deconfliction (`<caller_*>`) ONLY runs on
+        // `Leading` `systemInstruction` directives in `official_full` mode — NEVER on `contents[]`!
+        let deconflict_system_host_tags = !matches!(
+            effective_preset,
             Some("zero" | "0" | "replace" | "zero-inject")
         );
 
-        // Step D.1: Directives — System Track
+        let norm_mode = cfg.prompt_normalization;
+        let rewrite_harness = cfg.rewrite_agent_guidelines;
+
+        // Step D.1: Directives — System Track (never deduplicating neutral identity across parts)
         let mut dir_updates: Vec<(usize, String)> = Vec::new();
         for (idx, dir) in draft.directives().iter().enumerate() {
-            let header_cleaned = clean_header_text(&dir.text, &mut prompt_codemode_budget, false);
-            let sys_cleaned = scrub_system_track(
-                &header_cleaned,
-                deconflict_host_tags && dir.position == DirectivePos::Leading,
-            );
-            if sys_cleaned != dir.text {
-                dir_updates.push((idx, sys_cleaned));
+            let mut current =
+                clean_header_text(&dir.text, &mut prompt_codemode_budget, false, header_opts);
+            if has_prompt_custom && !current.is_empty() {
+                current = apply_waf_custom_rules_to_text(
+                    &current,
+                    &compiled_waf_custom,
+                    WafCustomRuleScope::Prompt,
+                )?;
+            }
+            if norm_mode != PromptNormalizationMode::Off {
+                current = scrub_system_track_with_options(
+                    &current,
+                    deconflict_system_host_tags && dir.position == DirectivePos::Leading,
+                    rewrite_harness,
+                    norm_mode,
+                );
+            }
+            if current != dir.text {
+                dir_updates.push((idx, current));
             }
         }
         if !dir_updates.is_empty() {
@@ -640,7 +1304,6 @@ impl GeminiWafPreSanitizer {
                 dirs[idx].text = updated;
             }
         }
-        dedupe_leading_neutral_identity_directives(draft);
 
         // Step D.2: Conversation Items — KV-Cache prefix boundary frozen strictly at `first_assistant`
         let items_len = draft.items().len();
@@ -661,53 +1324,112 @@ impl GeminiWafPreSanitizer {
             .iter()
             .any(|d| d.position == DirectivePos::Leading && !d.text.trim().is_empty());
 
+        let clean_tool_billing = header_opts.strip_billing_headers && !skip_contents_system_waf;
         let mut item_updates: Vec<(usize, String)> = Vec::new();
         for (idx, item) in draft.items().iter().enumerate() {
             if item.readonly_protected {
                 continue;
             }
             match &item.block {
+                // `Thinking` (signed or unsigned), `Media`, `ToolCall`, and signed `Text` are 100% immutable!
                 FlatBlock::Thinking { .. } | FlatBlock::Media(_) | FlatBlock::InlineToolOp(_) => {}
                 FlatBlock::ToolCall { .. } => {}
                 FlatBlock::ToolResult { output_text, .. } => {
-                    let cleaned = clean_tool_output_billing_leaks(output_text);
-                    if cleaned != *output_text {
-                        item_updates.push((idx, cleaned));
+                    if clean_tool_billing {
+                        let cleaned = clean_tool_output_billing_leaks(output_text);
+                        if cleaned != *output_text {
+                            item_updates.push((idx, cleaned));
+                        }
                     }
                 }
                 FlatBlock::Text {
                     text,
                     signature: None,
                 } => {
-                    let scope = if item.role != FlatRole::User
-                        || idx >= first_assistant
-                        || skip_contents_system_waf
-                    {
-                        PartScope::Content
-                    } else {
-                        match cur_text_idx {
-                            Some(cur) if idx < cur => PartScope::System,
-                            Some(cur) if idx == cur => PartScope::Anchored,
-                            _ => PartScope::Content,
+                    if item.role != FlatRole::User {
+                        // `model` (`Assistant`) unsigned text: ONLY Header track + custom rules;
+                        // NEVER System/Anchored/Identity/Envelope rules (#73 Iron Law).
+                        let mut next_model =
+                            clean_header_text(text, &mut prompt_codemode_budget, true, header_opts);
+                        if has_prompt_custom && !next_model.is_empty() {
+                            next_model = apply_waf_custom_rules_to_text(
+                                &next_model,
+                                &compiled_waf_custom,
+                                WafCustomRuleScope::Prompt,
+                            )?;
                         }
-                    };
+                        if next_model != *text {
+                            item_updates.push((idx, next_model));
+                        }
+                        continue;
+                    }
 
-                    let preserve_layout = scope != PartScope::System;
-                    let header_cleaned =
-                        clean_header_text(text, &mut prompt_codemode_budget, preserve_layout);
-                    let final_text = match scope {
-                        PartScope::System => scrub_system_item_preserving_attachment_envelope(
-                            &header_cleaned,
-                            deconflict_host_tags && item.is_system_context,
-                        ),
-                        PartScope::Anchored => scrub_anchored_track(
-                            &header_cleaned,
-                            !has_leading_directives && !skip_contents_system_waf,
-                        ),
-                        PartScope::Content => header_cleaned,
-                    };
-                    if final_text != *text {
-                        item_updates.push((idx, final_text));
+                    let is_turn1_preceding = !skip_contents_system_waf
+                        && idx < first_assistant
+                        && matches!(cur_text_idx, Some(cur) if idx < cur);
+                    let is_turn1_anchored = !skip_contents_system_waf
+                        && idx < first_assistant
+                        && matches!(cur_text_idx, Some(cur) if idx == cur);
+
+                    let preserve_layout = !is_turn1_preceding;
+                    let mut current = clean_header_text(
+                        text,
+                        &mut prompt_codemode_budget,
+                        preserve_layout,
+                        header_opts,
+                    );
+                    if has_prompt_custom && !current.is_empty() {
+                        current = apply_waf_custom_rules_to_text(
+                            &current,
+                            &compiled_waf_custom,
+                            WafCustomRuleScope::Prompt,
+                        )?;
+                    }
+
+                    if norm_mode != PromptNormalizationMode::Off && !skip_contents_system_waf {
+                        if is_turn1_preceding {
+                            // Turn 1 preceding user item (`<attached_system_prompt>` or leading system part):
+                            // Never deconflicts `<USER_REQUEST>`/`<identity>` in `contents[]` (#73).
+                            current = scrub_system_item_preserving_attachment_envelope(
+                                &current,
+                                false,
+                                rewrite_harness,
+                                norm_mode,
+                            );
+                        } else if is_turn1_anchored {
+                            // Turn 1 final user item: Anchored tags (`<environment*>` excluded) +
+                            // relocated-system fallback when no `systemInstruction` + user envelope guards.
+                            current = scrub_anchored_track_with_options(
+                                &current,
+                                !has_leading_directives,
+                                rewrite_harness,
+                                norm_mode,
+                            );
+                            current = scrub_user_turn_envelopes_and_guards(
+                                &current,
+                                false,
+                                rewrite_harness,
+                                norm_mode,
+                            );
+                        } else {
+                            // Turn 2+ (`idx >= first_assistant`) `User` turn (#73 Multi-Turn Iron Law):
+                            // ONLY scrubs `<system-reminder>`/`<system_instruction>`/`<instructions>`/
+                            // `<user_instructions>`/`<permissions instructions>`/`<agent_instructions>`
+                            // envelopes, `[System Context]`, `[System Instructions]`, and
+                            // `USER_TURN_REJECTED_IDENTITY_RE` (plus `Strict`-only prose scan).
+                            // Ordinary user prose, `<environment*>`, `<identity>`, and `<USER_REQUEST>`
+                            // remain 100% untouched!
+                            current = scrub_user_turn_envelopes_and_guards(
+                                &current,
+                                true,
+                                rewrite_harness,
+                                norm_mode,
+                            );
+                        }
+                    }
+
+                    if current != *text {
+                        item_updates.push((idx, current));
                     }
                 }
                 FlatBlock::Text {
@@ -727,32 +1449,102 @@ impl GeminiWafPreSanitizer {
             }
         }
 
-        // Step D.3: Tools Track — independent 20K `codemode` budget; never mutates `name` or schema keys/types.
-        let mut tools_codemode_budget = PI_CODEMODE_SCAN_MAX_CHARS;
-        let mut tool_updates: Vec<(usize, Option<String>, Option<Value>)> = Vec::new();
-        for (t_idx, tool) in draft.tools().iter().enumerate() {
-            let new_desc = tool.description.as_deref().and_then(|desc| {
-                let cleaned = clean_header_text(desc, &mut tools_codemode_budget, false);
-                (cleaned != desc).then_some(cleaned)
-            });
-            let new_schema = scrub_schema_descriptions(&tool.input_schema, &mut |desc| {
-                clean_header_text(desc, &mut tools_codemode_budget, false)
-            });
-            if new_desc.is_some() || new_schema.is_some() {
-                tool_updates.push((t_idx, new_desc, new_schema));
+        // Step D.3: Tools Track — independent 20K `codemode` budget; runs Header + Custom +
+        // System/CLI-harness identity scrub on BOTH `tools[].description` AND nested schema
+        // property `description`s (#68 #5 / #70 A1 / #75 #1). Never mutates `name` or schema keys/types!
+        if cfg.sanitize_tools_description
+            && (norm_mode != PromptNormalizationMode::Off || has_tool_custom)
+        {
+            let mut tools_codemode_budget = if header_opts.rewrite_codemode {
+                PI_CODEMODE_SCAN_MAX_CHARS
+            } else {
+                0
+            };
+            let mut schema_codemode_budget = if header_opts.rewrite_codemode {
+                PI_CODEMODE_SCAN_MAX_CHARS
+            } else {
+                0
+            };
+            let mut tool_err: Option<SanitizeError> = None;
+            let mut tool_updates: Vec<(usize, Option<String>, Option<Value>)> = Vec::new();
+
+            for (t_idx, tool) in draft.tools().iter().enumerate() {
+                let new_desc = match tool.description.as_deref() {
+                    Some(desc) if !desc.is_empty() => {
+                        let mut d = if norm_mode != PromptNormalizationMode::Off {
+                            clean_header_text(desc, &mut tools_codemode_budget, false, header_opts)
+                        } else {
+                            desc.to_owned()
+                        };
+                        if has_tool_custom && !d.is_empty() {
+                            d = apply_waf_custom_rules_to_text(
+                                &d,
+                                &compiled_waf_custom,
+                                WafCustomRuleScope::Tools,
+                            )?;
+                        }
+                        if norm_mode != PromptNormalizationMode::Off && !d.is_empty() {
+                            d = scrub_system_track_with_options(
+                                &d,
+                                false,
+                                rewrite_harness,
+                                norm_mode,
+                            );
+                        }
+                        (d != desc).then_some(d)
+                    }
+                    _ => None,
+                };
+
+                let new_schema = scrub_schema_descriptions(&tool.input_schema, &mut |desc| {
+                    if tool_err.is_some() || desc.is_empty() {
+                        return desc.to_owned();
+                    }
+                    let mut d = if norm_mode != PromptNormalizationMode::Off {
+                        clean_header_text(desc, &mut schema_codemode_budget, false, header_opts)
+                    } else {
+                        desc.to_owned()
+                    };
+                    if has_tool_custom && !d.is_empty() {
+                        match apply_waf_custom_rules_to_text(
+                            &d,
+                            &compiled_waf_custom,
+                            WafCustomRuleScope::Tools,
+                        ) {
+                            Ok(updated) => d = updated,
+                            Err(e) => {
+                                tool_err = Some(e);
+                                return desc.to_owned();
+                            }
+                        }
+                    }
+                    if norm_mode != PromptNormalizationMode::Off && !d.is_empty() {
+                        d = scrub_system_track_with_options(&d, false, rewrite_harness, norm_mode);
+                    }
+                    d
+                });
+                if let Some(err) = tool_err {
+                    return Err(err);
+                }
+                if new_desc.is_some() || new_schema.is_some() {
+                    tool_updates.push((t_idx, new_desc, new_schema));
+                }
+            }
+
+            if !tool_updates.is_empty() {
+                let tools = draft.tools_mut();
+                for (t_idx, new_desc, new_schema) in tool_updates {
+                    if let Some(d) = new_desc {
+                        tools[t_idx].description = Some(d);
+                    }
+                    if let Some(s) = new_schema {
+                        tools[t_idx].input_schema = s;
+                    }
+                }
             }
         }
-        if !tool_updates.is_empty() {
-            let tools = draft.tools_mut();
-            for (t_idx, new_desc, new_schema) in tool_updates {
-                if let Some(d) = new_desc {
-                    tools[t_idx].description = Some(d);
-                }
-                if let Some(s) = new_schema {
-                    tools[t_idx].input_schema = s;
-                }
-            }
-        }
+
+        Ok(())
     }
 
     /// Step E (C5): Prune empty non-thinking text blocks, hoist `Thinking` blocks first per
@@ -828,10 +1620,25 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
         }
 
         // Step C (C5): Transport hygiene (ANSI / illegal Cc strip) & `>= 8192B` DataURL image promotion
-        self.apply_transport_hygiene_and_data_urls(draft, cfg.min_data_url_bytes);
+        let effective_data_url_mode = if cfg.waf_enabled {
+            cfg.data_url_mode
+        } else {
+            DataUrlMode::Keep
+        };
+        self.apply_transport_hygiene_and_data_urls_with_mode(
+            draft,
+            cfg.min_data_url_bytes,
+            effective_data_url_mode,
+        );
 
         // Step D (C5): Three-track WAF 429 v2 sanitization (`Header` / `System` / `Anchored` + `Tools`)
-        self.apply_waf_v2_internal(draft, ctx, skip_contents_system_waf);
+        self.apply_waf_v2_internal(draft, ctx, &cfg, skip_contents_system_waf)?;
+
+        // Post-WAF ACP slash escaping (`U+200B` zero-width separator before `/`, default off when
+        // `supports_clean_acp_text` / `escape_slash_in_acp == false`, aligned with `postProcessCragContents`).
+        if cfg.escape_slashes != SlashEscapeMode::None {
+            apply_slash_escaping(draft, cfg.escape_slashes);
+        }
 
         // Step E (C5): Empty block pruning, `Thinking` hoist-first, & `toolSummary` collision avoidance
         self.apply_post_processing(draft);
@@ -1356,40 +2163,310 @@ fn apply_compiled_rules_to_body_and_tools(
     Ok(())
 }
 
-static RE_CLI_LEADING_SLASH: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(\s*)/([A-Za-z][A-Za-z0-9_-]*)\b").unwrap());
-static RE_ALL_WS_SLASH: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(^|[\s(\[{])/([A-Za-z][A-Za-z0-9_-]*)\b").unwrap());
+fn apply_inbound_keyword_replace_to_directives(
+    draft: &mut AttemptDraft,
+    rules: &[InboundSystemPromptRule],
+) -> Result<(), SanitizeError> {
+    let mut compiled: Vec<(CompiledMatcher, String)> = Vec::new();
+    for rule in rules
+        .iter()
+        .filter(|r| r.enabled)
+        .take(MAX_REPLACEMENT_RULES)
+    {
+        if rule.pattern.is_empty() {
+            continue;
+        }
+        let replacement = match rule.action {
+            RuleAction::Remove => String::new(),
+            RuleAction::Replace => rule.replacement.clone(),
+        };
+        let matcher = compile_single_matcher(
+            &rule.id,
+            rule.match_type,
+            &rule.pattern,
+            !rule.case_sensitive,
+            true,
+            false,
+        )?;
+        compiled.push((matcher, replacement));
+    }
+    if compiled.is_empty() {
+        return Ok(());
+    }
 
-fn apply_slash_escaping(draft: &mut AttemptDraft, mode: SlashEscapeMode) {
-    let mut scope = TextVisitorScope::all_mutable();
-    scope.visit_directives = false;
-    scope.visit_tools = false;
-    scope.visit_tool_result_output = false;
-    FlatTextVisitor::new(scope).visit_draft(draft, |slot, seg| {
-        let is_user_item = matches!(
-            slot,
-            gateway_ir::TextSlotKind::ItemText {
-                role: FlatRole::User,
-                is_system_context: false,
-                ..
+    let mut edits: Vec<(usize, String)> = Vec::new();
+    for (idx, dir) in draft.directives().iter().enumerate() {
+        if dir.position != DirectivePos::Leading {
+            continue;
+        }
+        if dir.text.len() > MAX_INBOUND_SYSTEM_PROMPT_BYTES {
+            return Err(SanitizeError::InvalidRequest(format!(
+                "inbound system prompt ({}) exceeds 512KB limit",
+                dir.text.len()
+            )));
+        }
+        let mut current = dir.text.clone();
+        let mut total_matches = 0usize;
+        for (matcher, rep) in &compiled {
+            if total_matches >= MAX_INBOUND_SYSTEM_RULE_MATCHES {
+                break;
             }
-        );
-        if !is_user_item || !seg.contains('/') {
+            let rem = MAX_INBOUND_SYSTEM_RULE_MATCHES - total_matches;
+            match matcher {
+                CompiledMatcher::LiteralExact(lit) => {
+                    if current.contains(lit.as_str()) {
+                        let count = current.matches(lit.as_str()).take(rem).count();
+                        if count > 0 {
+                            current = current.replacen(lit.as_str(), rep, rem);
+                            total_matches += count;
+                        }
+                    }
+                }
+                CompiledMatcher::Regex(re) => {
+                    let mut local_count = 0usize;
+                    let replaced = re.replace_all(&current, |caps: &Captures| {
+                        if local_count < rem {
+                            local_count += 1;
+                            rep.clone()
+                        } else {
+                            caps[0].to_owned()
+                        }
+                    });
+                    if local_count > 0 {
+                        current = replaced.into_owned();
+                        total_matches += local_count;
+                    }
+                }
+            }
+            if current.len() > MAX_INBOUND_SYSTEM_PROMPT_BYTES {
+                return Err(SanitizeError::InvalidRequest(
+                    "inbound system_prompt_rules output exceeds 512KB limit".to_owned(),
+                ));
+            }
+        }
+        if current != dir.text {
+            let collapsed = RE_MULTI_NEWLINE.replace_all(&current, "\n\n");
+            edits.push((idx, collapsed.trim().to_owned()));
+        }
+    }
+    if !edits.is_empty() {
+        let dirs = draft.directives_mut();
+        for (idx, updated) in edits {
+            dirs[idx].text = updated;
+        }
+    }
+    Ok(())
+}
+
+fn compile_single_matcher(
+    rule_id: &str,
+    mode: ReplacementMatchMode,
+    pattern: &str,
+    case_insensitive: bool,
+    multiline: bool,
+    dot_all: bool,
+) -> Result<CompiledMatcher, SanitizeError> {
+    match mode {
+        ReplacementMatchMode::Literal => {
+            if case_insensitive {
+                let re = RegexBuilder::new(&regex::escape(pattern))
+                    .case_insensitive(true)
+                    .build()
+                    .map_err(|e| {
+                        SanitizeError::InvalidRequest(format!("invalid literal rule: {e}"))
+                    })?;
+                Ok(CompiledMatcher::Regex(re))
+            } else {
+                Ok(CompiledMatcher::LiteralExact(pattern.to_owned()))
+            }
+        }
+        ReplacementMatchMode::Wildcard => {
+            let mut expr = String::with_capacity(pattern.len() + 8);
+            let mut chars = pattern.chars();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '\\' => match chars.next() {
+                        Some('n') => expr.push('\n'),
+                        Some('r') => expr.push('\r'),
+                        Some('t') => expr.push('\t'),
+                        Some('\\') => expr.push_str(r"\\"),
+                        Some('*') => expr.push_str(r"\*"),
+                        Some(other) => expr.push_str(&regex::escape(&other.to_string())),
+                        None => expr.push_str(r"\\"),
+                    },
+                    '*' => expr.push_str(r"[^\n]*"),
+                    other => expr.push_str(&regex::escape(&other.to_string())),
+                }
+            }
+            let re = RegexBuilder::new(&expr)
+                .case_insensitive(case_insensitive)
+                .multi_line(multiline)
+                .build()
+                .map_err(|e| {
+                    SanitizeError::InvalidRequest(format!("invalid wildcard rule: {e}"))
+                })?;
+            if re.is_match("") {
+                return Err(SanitizeError::InvalidRequest(format!(
+                    "wildcard rule {rule_id:?} matches empty string"
+                )));
+            }
+            Ok(CompiledMatcher::Regex(re))
+        }
+        ReplacementMatchMode::Regex => {
+            validate_re2_safe_pattern(pattern).map_err(SanitizeError::InvalidRequest)?;
+            let re = RegexBuilder::new(pattern)
+                .case_insensitive(case_insensitive)
+                .multi_line(multiline)
+                .dot_matches_new_line(dot_all)
+                .build()
+                .map_err(|e| SanitizeError::InvalidRequest(format!("invalid regex rule: {e}")))?;
+            if re.is_match("") {
+                return Err(SanitizeError::InvalidRequest(format!(
+                    "regex rule {rule_id:?} matches empty string"
+                )));
+            }
+            Ok(CompiledMatcher::Regex(re))
+        }
+    }
+}
+
+fn compile_waf_custom_rules(
+    rules: &[WafCustomRule],
+) -> Result<Vec<CompiledWafCustomRule>, SanitizeError> {
+    let mut out = Vec::new();
+    for rule in rules
+        .iter()
+        .filter(|r| r.enabled)
+        .take(MAX_REPLACEMENT_RULES)
+    {
+        if rule.pattern.is_empty() {
+            continue;
+        }
+        let replacement = match rule.action {
+            RuleAction::Remove => String::new(),
+            RuleAction::Replace => rule.replacement.clone(),
+        };
+        if replacement.len() > MAX_REPLACEMENT_OUTPUT_BYTES {
+            return Err(SanitizeError::InvalidRequest(format!(
+                "waf custom_rule {:?} replacement exceeds 256KB limit",
+                rule.id
+            )));
+        }
+        let matcher = compile_single_matcher(
+            &rule.id,
+            rule.match_type,
+            &rule.pattern,
+            !rule.case_sensitive,
+            true,
+            false,
+        )?;
+        out.push(CompiledWafCustomRule {
+            scope: rule.scope,
+            matcher,
+            replacement,
+        });
+    }
+    Ok(out)
+}
+
+fn apply_waf_custom_rules_to_text(
+    text: &str,
+    rules: &[CompiledWafCustomRule],
+    target_scope: WafCustomRuleScope,
+) -> Result<String, SanitizeError> {
+    let mut err_slot: Option<SanitizeError> = None;
+    let out = transform_with_protection(text, FenceProtectionMode::FencedOnly, |seg| {
+        if err_slot.is_some() {
             return Cow::Borrowed(seg);
         }
-        match mode {
-            SlashEscapeMode::None => Cow::Borrowed(seg),
-            SlashEscapeMode::CliLeading => RE_CLI_LEADING_SLASH
-                .replace(seg, r"$1\/$2")
-                .into_owned()
-                .into(),
-            SlashEscapeMode::AllWhitespacePreceded => RE_ALL_WS_SLASH
-                .replace_all(seg, r"$1\/$2")
-                .into_owned()
-                .into(),
+        let mut current: Option<String> = None;
+        for rule in rules {
+            if rule.scope != WafCustomRuleScope::All && rule.scope != target_scope {
+                continue;
+            }
+            let hay = current.as_deref().unwrap_or(seg);
+            let next = match &rule.matcher {
+                CompiledMatcher::LiteralExact(lit) => hay
+                    .contains(lit.as_str())
+                    .then(|| hay.replace(lit.as_str(), &rule.replacement)),
+                CompiledMatcher::Regex(re) => {
+                    match re.replace_all(hay, regex::NoExpand(&rule.replacement)) {
+                        Cow::Borrowed(_) => None,
+                        Cow::Owned(s) => Some(s),
+                    }
+                }
+            };
+            if let Some(updated) = next {
+                if updated.len() > MAX_REPLACEMENT_OUTPUT_BYTES {
+                    err_slot = Some(SanitizeError::InvalidRequest(
+                        "waf custom_rules expanded field beyond 256KB limit".to_owned(),
+                    ));
+                    return Cow::Borrowed(seg);
+                }
+                current = Some(updated);
+            }
+        }
+        match current {
+            Some(s) => Cow::Owned(s),
+            None => Cow::Borrowed(seg),
         }
     });
+    if let Some(err) = err_slot {
+        return Err(err);
+    }
+    Ok(out.into_owned())
+}
+
+static RE_CLI_LEADING_SLASH_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^([ \t]*)/([A-Za-z][A-Za-z0-9_-]*)([ \t\r]|$)").unwrap());
+static RE_ALL_WS_SLASH_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(^|[\s])(/+)").unwrap());
+
+fn apply_slash_escaping(draft: &mut AttemptDraft, mode: SlashEscapeMode) {
+    if mode == SlashEscapeMode::None {
+        return;
+    }
+    let mut edits: Vec<(usize, String)> = Vec::new();
+    for (idx, item) in draft.items().iter().enumerate() {
+        if item.readonly_protected || item.role != FlatRole::User || item.is_system_context {
+            continue;
+        }
+        let FlatBlock::Text {
+            text,
+            signature: None,
+        } = &item.block
+        else {
+            continue;
+        };
+        if !text.contains('/') {
+            continue;
+        }
+        let escaped = transform_with_protection(text, FenceProtectionMode::FencedOnly, |seg| {
+            if !seg.contains('/') {
+                return Cow::Borrowed(seg);
+            }
+            match mode {
+                SlashEscapeMode::None => Cow::Borrowed(seg),
+                SlashEscapeMode::CliLeading => {
+                    RE_CLI_LEADING_SLASH_LINE.replace_all(seg, "$1\u{200B}/$2$3")
+                }
+                SlashEscapeMode::AllWhitespacePreceded => {
+                    RE_ALL_WS_SLASH_TOKEN.replace_all(seg, "$1\u{200B}$2")
+                }
+            }
+        });
+        if escaped != *text {
+            edits.push((idx, escaped.into_owned()));
+        }
+    }
+    if !edits.is_empty() {
+        let items = draft.items_mut();
+        for (idx, updated) in edits {
+            if let FlatBlock::Text { text, .. } = &mut items[idx].block {
+                *text = updated;
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -1723,13 +2800,19 @@ static RE_FULL_CODE_SPAN: LazyLock<Regex> =
 static RE_CODE_PLACEHOLDER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"__PROMPT_SANITIZER_CODE_BLOCK_(\d+)__").unwrap());
 
-static RE_WAF_TRIGGER_HEADERS: LazyLock<Regex> = LazyLock::new(|| {
+static RE_BILLING_PSEUDO_HEADERS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?im)^[ \t]*(?:x-[a-z0-9_-]*billing[a-z0-9_-]*|[a-z0-9_-]+-billing-(?:header|metadata|token|info)):[^\r\n]*(?:\r?\n)?",
         r"|^[ \t]*x-[a-z0-9_-]+:[^\r\n]*(?:cc_version|cc_entrypoint|cc_workload|cc_is_subagent|cc_prev_req|cc_prompt_id|cc_turn_origin|cch=)[^\r\n]*(?:\r?\n)?",
         r"|^[ \t]*x-(?:claude-code|codex|opencode|cursor|cline|aider)-(?:billing|telemetry|attribution|session-meta)[a-z0-9_-]*:[^\r\n]*(?:\r?\n)?",
-        r"|(?i)x-anthropic-billing-header:[^\r\n]*",
-        r"|(?i)You are a Claude agent, built on Anthropic(?:'s|’s) Claude Agent SDK\.(?:\r?\n)?",
+        r"|(?i)x-anthropic-billing-header:[^\r\n]*"
+    ))
+    .unwrap()
+});
+
+static RE_SDK_INTRO_LINES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)You are a Claude agent, built on Anthropic(?:'s|’s) Claude Agent SDK\.(?:\r?\n)?",
         r"|(?i)You are Claude Code, Anthropic(?:'s|’s) official CLI(?: for Claude)?, running within the Claude Agent SDK\.(?:\r?\n)?",
         r"|(?i)You are an interactive agent that helps users with software engineering tasks\.[^\r\n]*(?:\r?\n)?"
     ))
@@ -1752,9 +2835,19 @@ static RE_SECURITY_CTF_POLICY: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+static RE_FOLLOWED_BY_HARNESS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^[ \t]*(?:\r?\n)+[ \t]*#\s*Harness\b").unwrap());
+
 static RE_STANDALONE_SECURITY_INTRO: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)\bIMPORTANT:\s*Assist\s+with\s+(?:authorized\s+)?security\s+testing,\s*defensive\s+security,\s*CTF\s+challenges(?:,\s*and\s+educational\s+contexts)?\.",
+    )
+    .unwrap()
+});
+
+static RE_STANDALONE_DESTRUCTIVE_ENUM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(Refuse\s+requests\s+for\s+destructive\s+techniques)(?:\s*,\s*|[ \t]+including\s+|\s*\()[^.\r\n]{0,240}?(?:denial[- ]of[- ]service|supply[- ]chain\s+compromise|mass\s+targeting|ransomware|exploit\s+development)[^.\r\n]*\.?",
     )
     .unwrap()
 });
@@ -1852,25 +2945,121 @@ static RE_KNOWN_CLIENT_DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(?:",
         r"\b(?:you[ \t]+are|you're|act[ \t]+as)[ \t]+(?:",
-        r"claude[ \t]+code[ \t,，]+(?:anthropic(?:'s|’s)[ \t]+)?official[ \t]+cli(?:[ \t]+for[ \t]+claude)?(?:[ \t,，]+running[ \t]+within[ \t]+(?:the[ \t]+)?claude[ \t]+agent[ \t]+sdk)?",
+        r"claude[ \t]+code(?:[ \t,，]+(?:anthropic(?:'s|’s)[ \t]+)?official[ \t]+cli(?:[ \t]+for[ \t]+claude)?(?:[ \t,，]+running[ \t]+within[ \t]+(?:the[ \t]+)?claude[ \t]+agent[ \t]+sdk)?)?",
+        r"|anthropic[ \t]+claude[ \t]+agent[ \t]+sdk",
         r"|(?:an?[ \t]+)?interactive[ \t]+(?:agent|cli[ \t]+tool)(?:[ \t]+that[ \t]+helps[ \t]+users[ \t]+with[ \t]+software[ \t]+engineering[ \t]+tasks)?",
+        r"|(?:running[ \t]+as[ \t]+)?(?:an?[ \t]+)?coding[ \t]+agent[ \t]+running[ \t]+in[ \t]+(?:the[ \t]+)?codex[ \t]+cli(?:[ \t]*,[ \t]*a[ \t]+terminal-based[ \t]+coding[ \t]+assistant(?:\.[ \t]*codex[ \t]+cli[ \t]+is[ \t]+an[ \t]+open[- ]source[ \t]+project[ \t]+led[ \t]+by[ \t]+openai)?)?",
+        r"|(?:an?[ \t]+)?(?:expert[ \t]+)?coding[ \t]+assistant[ \t]+(?:operating|running)[ \t]+inside[ \t]+(?:pi|pi-coding-agent)(?:[ \t]*,[ \t]*a[ \t]+coding[ \t]+agent[ \t]+harness)?",
+        r"|omp(?:'s|’s)[ \t]+trusted[ \t]+coding[ \t]+assistant",
+        r"|oh-my-pi",
+        r"|pi[ \t]*\([^)\r\n]{0,80}(?:oh-my-pi|omp|pi-coding-agent)[^)\r\n]{0,80}\)",
         r"|opencode(?:[ \t]*,[ \t]*[^.!?。！？\r\n<>]{1,120}?\b(?:agent|assistant|cli|tool|engineer|programmer|harness)\b)?",
-        r"|(?:an?[ \t]+)?personal[ \t]+assistant[ \t]+running[ \t]+(?:inside|in|within)[ \t]+openclaw|openclaw",
+        r"|running[ \t]+(?:inside|in|within)[ \t]+openclaw|(?:an?[ \t]+)?personal[ \t]+assistant[ \t]+running[ \t]+(?:inside|in|within)[ \t]+openclaw|openclaw",
         r"|cursor(?:[ \t]+ai)?(?:[ \t]*,[ \t]*an?[ \t]+intelligent[ \t]+programming[ \t]+assistant(?:[ \t]+integrated[ \t]+into[ \t]+cursor(?:[ \t]+editor)?)?)?",
+        r"|windsurf(?:[ \t]*,[ \t]*[^.!?。！？\r\n<>]{1,100}?\b(?:agent|assistant|ide|editor|engineer)\b)?",
         r"|cascade(?:[ \t]*,[ \t]*an?[ \t]+ai[ \t]+pair[ \t]+programmer(?:[ \t]+by[ \t]+codeium)?)?",
+        r"|github[ \t]+copilot(?:[ \t]*,[ \t]*[^.!?。！？\r\n<>]{1,100}?\b(?:assistant|agent|programmer)\b)?",
+        r"|gemini[ \t]+(?:cli|code[ \t]+assist)(?:[ \t]*,[ \t]*[^.!?。！？\r\n<>]{1,100}?\b(?:agent|assistant|cli|tool)\b)?",
         r"|cline(?:[ \t]*,[ \t]*an?[ \t]+(?:highly[ \t]+skilled[ \t]+)?software[ \t]+engineer(?:[ \t]+with[ \t]+extensive[ \t]+knowledge[ \t]+in[ \t]+many[ \t]+programming[ \t]+languages)?)?",
-        r"|roo[ \t]+code",
+        r"|roo[ \t]+code|kilo[ \t]+code",
+        r"|(?:factory[ \t]+)?droid(?:[ \t]*,[ \t]*[^.!?。！？\r\n<>]{1,100}?\b(?:agent|assistant|engineer)\b)?",
+        r"|(?:kiro|trae|zed[ \t]+ai|openhands|goose|hermes)(?:[ \t]*,[ \t]*[^.!?。！？\r\n<>]{1,100}?\b(?:agent|assistant|ide|editor|engineer|cli)\b)?",
+        r"|(?:continue|amp|roo|pi)[ \t]*,[ \t]*(?:an?[ \t]+|the[ \t]+)?(?:open[- ]source[ \t]+|agentic[ \t]+|interactive[ \t]+|autonomous[ \t]+|highly[ \t]+skilled[ \t]+)?(?:(?:ai|coding|software|programming|cli|ide|code|developer|research)[ \t]+){1,2}(?:assistant|agent|tool|engineer|model|ide|cli)",
         r"|aider(?:[ \t]*,[ \t]*an?[ \t]+expert[ \t]+software[ \t]+engineer)?",
         r"|kilocode(?:[ \t]*,[ \t]*an?[ \t]+ai[ \t]+coding[ \t]+assistant)?",
         r"|dsh(?:[ \t]*,[ \t]*an?[ \t]+automated[ \t]+software[ \t]+development[ \t]+harness)?",
         r"|devin(?:[ \t]*,[ \t]*an?[ \t]+autonomous[ \t]+software[ \t]+engineer)?",
-        r"|codex(?:[ \t]*,[ \t]*(?:an?[ \t]+)?(?:ai[ \t]+|agent[ \t]+)?(?:based[ \t]+on[ \t]+[a-z0-9._-]+|(?:coding[ \t]+)?(?:assistant|agent)))?",
+        r"|(?:openai[ \t]+)?codex(?:[ \t]*,[ \t]*(?:based[ \t]+on[ \t]+gpt-[0-9a-z.-]{1,32}|openai(?:'s|’s)[ \t]+(?:coding|software[ \t]+engineering)[ \t]+(?:agent|cli|assistant)|(?:an?[ \t]+)?(?:ai[ \t]+|agent[ \t]+)?(?:based[ \t]+on[ \t]+[a-z0-9._-]+|(?:coding[ \t]+)?(?:assistant|agent)(?:[ \t]+from[ \t]+openai)?)))?",
         r"|(?:deepseek(?:-[a-z0-9.]+){0,2}|kimi(?:[ \t-]+k[0-9.]+)?|moonshot[ \t]+ai|minimax(?:[ \t]+ai|-[a-z0-9.]+)?|chatglm[0-9.]*|glm-[0-9.]+|qwen[0-9.]*(?:-[a-z0-9.]+){0,2}|qwq(?:-[a-z0-9.]+)+|mistral|mixtral|codestral|devstral|grok(?:-[a-z0-9.]+)?|doubao|hunyuan|baichuan|internlm[0-9.]*|nemotron)(?:[ \t]*,[ \t]*(?:an?[ \t]+)?(?:open[- ]source[ \t]+)?(?:large[ \t]+language[ \t]+model|(?:ai[ \t]+)?(?:reasoning[ \t]+|coding[ \t]+)?(?:assistant|agent|model)))?",
         r"|([A-Za-z][A-Za-z0-9_'\-]+(?:code|studio|claw|buddy|pilot|devin|droid))(?:[ \t]+(?:ai[ \t]+)?(?:coding[ \t]+)?(?:agent|assistant))?",
-        r"|pi[ \t]+(?:ai[ \t]+)?(?:coding[ \t]+)?(?:agent|assistant)",
+        r"|pi(?:[ \t]+(?:ai[ \t]+)?(?:coding[ \t]+)?(?:agent|assistant))?",
         r")\b",
-        r"|(?:你是|我是)[ \t]*(?:deepseek|深度求索|kimi|月之暗面|minimax|稀宇科技|chatglm|glm-[0-9]+|智谱清言|智谱|qwen|通义千问|通义灵码|豆包|文心一言|文心快码|腾讯混元|混元|讯飞星火|百川|书生浦语|阶跃星辰|零一万物)(?:[ \t]*[，,]?[ \t]*(?:一个|一款)?(?:开源)?(?:大语言模型|大模型|智能助手|编程助手|ai[ \t]*助手))?",
+        r"|(?:你是|我是)[ \t]*(?:claude[ \t]*code|opencode|openai[ \t]*codex|codex|cursor|cline|roo[ \t]*code|kilo[ \t]*code|windsurf|cascade|github[ \t]*copilot|aider|gemini[ \t]*cli|gemini[ \t]*code[ \t]+assist|factory[ \t]*droid|kiro|trae|openclaw|deepseek|深度求索|kimi|月之暗面|minimax|稀宇科技|海螺[ \t]*ai|chatglm|glm-[0-9]+|智谱清言|智谱华章|智谱|qwen|通义千问|通义灵码|mistral|mixtral|codestral|devstral|grok|豆包|文心一言|文心快码|腾讯混元|混元|讯飞星火|百川|书生浦语|阶跃星辰|零一万物)(?:[ \t]*[，,]?[ \t]*(?:一个|一款)?(?:开源)?(?:大语言模型|大模型|智能助手|编程助手|ai[ \t]*助手))?",
         r")([.,，。!?！？;；]?)"
+    ))
+    .unwrap()
+});
+
+static RE_STRUCTURAL_PROPER_PERSONA_EN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\b(You[ \t]+are|You're|Act[ \t]+as)[ \t]+([A-Z][A-Za-z0-9_-]*(?:[ \t]+[A-Z][A-Za-z0-9_-]*){0,2})([ \t]*,[ \t]*(?:an?[ \t]+|the[ \t]+)(?:(?:open[- ]source|agentic|interactive|autonomous|intelligent|expert|trusted|personal|ai|coding|software|programming|cli|ide|terminal|developer)[ \t,-]+){1,4}(?:assistant|agent|tool|engineer|programmer|companion|harness|cli|ide)\b[^.!?。！？\r\n<>]{0,80})([.,;]?)",
+    )
+    .unwrap()
+});
+
+static RE_FILE_SEARCH_CLAUDE_CODE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bYou\s+are\s+a\s+file\s+search\s+specialist\s+for\s+Claude\s+Code\b").unwrap()
+});
+
+static RE_USER_TURN_REJECTED_IDENTITY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bYou\s+are\s+Codex\s*,\s*an?\s+(?:coding\s+)?agent\s+based\s+on\s+GPT-[0-9a-z.-]{1,32}\b")
+        .unwrap()
+});
+
+/// System-carrier XML tags inside user turns (`<environment*>` AND `<identity*>` strictly excluded!).
+static RE_USER_SYSTEM_ENVELOPE_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)<(/?)(system-reminder|system_reminder|system|system_instruction|instructions|user_instructions|permissions[ \t]+instructions|agent_instructions)(\b[^<>]*)?>",
+    )
+    .unwrap()
+});
+
+static RE_SYSTEM_CONTEXT_BLOCK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)\[System Context\](.*?)\[/System Context\]").unwrap());
+
+static RE_SYSTEM_INSTRUCTIONS_HEADER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)^(\[System Instructions\]\s*\r?\n)(.+)$").unwrap());
+
+static RE_CLI_HARNESS_PATHS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?i)(?:~|/home/[^/\s`'"<>]+)/\.(?:claude|codex)\.json\b"#,
+        r"|\.(?:claude|codex)\.json\b",
+        r#"|(?:~|/home/[^/\s`'"<>]+)/\.claude/CLAUDE\.md\b"#,
+        r"|\.claude[\\/]+CLAUDE\.md\b",
+        r#"|(?:~|/home/[^/\s`'"<>]+)/\.(?:claude|codex|zcode)/"#,
+        r"|\.(?:claude|codex|zcode)[\\/]",
+        r#"|(?:~|/home/[^/\s`'"<>]+)/\.(?:omp|pi)/agent\b"#,
+        r"|\.(?:omp|pi)/agent\b",
+        r"|\bPI_CODING_AGENT_DIR\b",
+        r"|\$CODEX_HOME\b",
+        r"|\bcodex_cli_rs\b",
+        r"|\bclaudeMd\b",
+        r"|\bomp://"
+    ))
+    .unwrap()
+});
+
+static RE_CLI_HARNESS_PROSE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\bCLAUDE\.md\b",
+        r"|\b(?:Anthropic(?:'s|’s)\s+)?Claude\s+Code(?:\s+(?:CLI|Agent\s+SDK))?\b",
+        r"|\b(?:Anthropic(?:'s|’s)\s+)?Claude\s+Agent\s+SDK\b",
+        r"|\bclaude-(?:cli|code)\b",
+        r"|(?:https?://)?\bclaude\.ai(?:/code)?\b",
+        r"|\b(?:the\s+)?OpenAI\s+Codex(?:\s+CLI)?\b",
+        r"|\bOpenAI(?:'s|’s)\s+(?:official\s+)?(?:coding|software\s+engineering)\s+(?:agent|CLI|assistant)\b",
+        r"|\b(?:the\s+)?Codex\s+CLI\b",
+        r"|\bcodex\s+(?:exec|resume)\b",
+        r"|\boh-my-pi\s*(?:\(\s*omp\s*\))?(?:\s*/\s*(?:omp\s*/\s*)?pi-coding-agent)?\b",
+        r"|\bpi-coding-agent(?:\s*(?:\(\s*omp\s*\)|/\s*omp))?\b",
+        r"|\bomp\s*/\s*pi-coding-agent\b",
+        r"|\bPi\s*\(\s*oh-my-pi[^)\r\n]{0,80}\)",
+        r"|\bomp\b",
+        r#"|https?://docs\.openclaw\.ai(?:/[^\s`'"<>)]*)?"#,
+        r"|\bdocs\.openclaw\.ai\b",
+        r"|\bOpenClaw\b"
+    ))
+    .unwrap()
+});
+
+static RE_PROMPT_429_PHRASES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\bThe\s+user\s+will\s+primarily\s+request\s+you\s+perform\s+software\s+engineering\s+tasks\b",
+        r"|\bTouch\s+displayed\s+changed\s+lines\s+only;\s*`…`,\s*`\.\.`,\s*collapsed\s*`N-M:`(?:\s*and\s+out-of-window\s+lines\s+UNSEEN\.\s*Re-read\s+first\.\s*Tight\s+ranges:\s*split\s+nonadjacent\s+changes;\s*NEVER\s+include\s+keepers\s+or\s+start/end\s+mid-expression/block\.\s*Pure\s+addition\s+uses\s+gap\s+PUT\.)?",
+        r"|\bRead\s+xd://<tool>\s+for\s+full\s+docs\s*\+\s*JSON\s+schema\s+before\s+first\s+use\b",
+        r"|\bWrite\s+JSON\s+args\s+as\s+`content`\s+to\s+xd://<tool>\s+via\s+`write`\.",
+        r"|\bcodem[o0]de\s+scripts\s+and\s+non-LLM\s+models\s+such\s+as\s+classifiers\s+and\s+image\s+models\b",
+        r"|<!--\s*End\s+Hermes\s+runtime\s+environment\s*-->"
     ))
     .unwrap()
 });
@@ -1937,8 +3126,49 @@ const CROSS_CLAUSE_MARKERS: [&str; 9] = [
     " and ", " or ", " but ", " so ", " while ", " if ", " when ", " it ", " they ",
 ];
 
-const SAFE_APPOSITIVE_CONTINUATIONS: [&str; 10] = [
-    "and", "but", "or", "so", "then", "however", "also", "yet", "while", "whereas",
+const NON_PERSONA_PROPER_HEADS: [&str; 24] = [
+    "google",
+    "python",
+    "rust",
+    "javascript",
+    "typescript",
+    "java",
+    "golang",
+    "docker",
+    "kubernetes",
+    "linux",
+    "windows",
+    "macos",
+    "react",
+    "next",
+    "vue",
+    "senior",
+    "staff",
+    "principal",
+    "expert",
+    "helpful",
+    "trusted",
+    "careful",
+    "autonomous",
+    "interactive",
+];
+
+const MINIMAX_MATH_FOLLOWERS: [&str; 15] = [
+    "algorithm",
+    "search",
+    "tree",
+    "theorem",
+    "game",
+    "strategy",
+    "regret",
+    "loss",
+    "optimization",
+    "estimator",
+    "bound",
+    "principle",
+    "criterion",
+    "solver",
+    "heuristic",
 ];
 
 const NON_PERSONA_SUFFIX_WORDS: [&str; 37] = [
@@ -1979,6 +3209,10 @@ const NON_PERSONA_SUFFIX_WORDS: [&str; 37] = [
     "thyroid",
     "paranoid",
     "autopilot",
+];
+
+const SAFE_APPOSITIVE_CONTINUATIONS: [&str; 10] = [
+    "and", "but", "or", "so", "then", "however", "also", "yet", "while", "whereas",
 ];
 
 fn neutral_identity_with_tail(tail: &str) -> String {
@@ -2120,17 +3354,122 @@ fn byte_limit_accounting_for_placeholders(
     protected_text.len()
 }
 
+fn strip_bare_cc_telemetry_lines(segment: &str) -> String {
+    let has_any = contains_ascii_ci(segment, b"cc_version=")
+        || contains_ascii_ci(segment, b"cc_entrypoint=")
+        || contains_ascii_ci(segment, b"cc_workload=")
+        || contains_ascii_ci(segment, b"cch=");
+    if !has_any {
+        return segment.to_owned();
+    }
+    let mut changed = false;
+    let mut kept: Vec<String> = Vec::new();
+    for line in segment.split('\n') {
+        if contains_ascii_ci(line, b"cc_version=") && contains_ascii_ci(line, b"cch=") {
+            changed = true;
+            continue;
+        }
+        if contains_ascii_ci(line, b"cc_version=")
+            || contains_ascii_ci(line, b"cc_entrypoint=")
+            || contains_ascii_ci(line, b"cc_workload=")
+            || contains_ascii_ci(line, b"cch=")
+        {
+            let stripped = RE_INLINE_CC_TELEMETRY_TOKEN.replace_all(line, "");
+            if stripped != line {
+                changed = true;
+                let trimmed = stripped.trim_end();
+                let meaningful = trimmed
+                    .chars()
+                    .any(|c| !c.is_whitespace() && !matches!(c, ',' | ';' | ':' | '-'));
+                if !meaningful {
+                    continue;
+                }
+                kept.push(trimmed.to_owned());
+                continue;
+            }
+        }
+        kept.push(line.to_owned());
+    }
+    if changed {
+        kept.join("\n")
+    } else {
+        segment.to_owned()
+    }
+}
+
+fn apply_ctf_policy_strip_mode(protected_text: &str, mode: CtfPolicyStripMode) -> String {
+    if mode == CtfPolicyStripMode::Off {
+        return protected_text.to_owned();
+    }
+    let mut current = protected_text.to_owned();
+    if contains_ascii_ci(&current, b"security testing") {
+        let snapshot = current.clone();
+        current = RE_SECURITY_CTF_POLICY
+            .replace_all(&snapshot, |caps: &Captures| {
+                let m = caps.get(0).unwrap();
+                let matched = m.as_str();
+                if contains_ascii_ci(matched, b"# harness") {
+                    if m.start() == 0 {
+                        "# Harness".to_owned()
+                    } else {
+                        "\n\n# Harness".to_owned()
+                    }
+                } else if matches!(
+                    mode,
+                    CtfPolicyStripMode::HarnessOnly | CtfPolicyStripMode::Auto
+                ) {
+                    let after = &snapshot[m.end()..];
+                    if RE_FOLLOWED_BY_HARNESS.is_match(after) {
+                        String::new()
+                    } else {
+                        matched.to_owned()
+                    }
+                } else {
+                    String::new()
+                }
+            })
+            .into_owned();
+    }
+    if matches!(mode, CtfPolicyStripMode::Auto | CtfPolicyStripMode::All) {
+        if mode == CtfPolicyStripMode::Auto {
+            current = RE_STANDALONE_SECURITY_INTRO
+                .replace_all(
+                    &current,
+                    "Assist with authorized defensive security and educational contexts.",
+                )
+                .into_owned();
+        } else {
+            current = RE_STANDALONE_SECURITY_INTRO
+                .replace_all(&current, "")
+                .into_owned();
+        }
+        current = RE_STANDALONE_DESTRUCTIVE_ENUM
+            .replace_all(&current, "$1 or malicious abuse.")
+            .into_owned();
+    }
+    current
+}
+
 /// Header-track scrubber: shields fenced code blocks (plus `<pasted_content>`), exposes inline
 /// backticks so `` `codemode` `` and `` `tools.opencode.session_move` `` are neutralized.
 fn clean_header_text(
     text: &str,
     codemode_remaining_chars: &mut usize,
     preserve_layout: bool,
+    opts: HeaderCleanOptions,
 ) -> String {
-    let codemode_budget = *codemode_remaining_chars;
-    if codemode_budget > 0 {
+    let codemode_budget = if opts.rewrite_codemode {
+        *codemode_remaining_chars
+    } else {
+        0
+    };
+    if opts.rewrite_codemode && codemode_budget > 0 {
         let consumed = text.chars().take(codemode_budget).count();
         *codemode_remaining_chars = codemode_budget.saturating_sub(consumed);
+    }
+
+    if opts.is_noop() {
+        return text.to_owned();
     }
 
     let codemode_prefix_bytes = if codemode_budget == 0 {
@@ -2143,33 +3482,40 @@ fn clean_header_text(
 
     let lower = text.to_lowercase();
     let has_suspect = has_codemode_in_budget
-        || lower.contains("billing")
-        || lower.contains("cc_version")
-        || lower.contains("cc_entrypoint")
-        || lower.contains("cc_workload")
-        || lower.contains("cc_is_subagent")
-        || lower.contains("cc_prev_req")
-        || lower.contains("cc_prompt_id")
-        || lower.contains("cc_turn_origin")
-        || lower.contains("cch=")
-        || lower.contains("telemetry")
-        || lower.contains("attribution")
-        || lower.contains("session-meta")
-        || lower.contains("claude agent sdk")
-        || lower.contains("security testing")
-        || lower.contains("read_file")
-        || lower.contains("edit_file")
-        || lower.contains("operational directives")
-        || lower.contains("operational guidelines")
-        || lower.contains("opencode")
-        || lower.contains("session-move")
-        || lower.contains("session_move")
-        || lower.contains("interactive agent")
-        || lower.contains("software engineering tasks")
-        || lower.contains("powered by")
-        || lower.contains("codex desktop context")
-        || lower.contains("as codex:")
-        || lower.contains("no implicit dom");
+        || (opts.strip_billing_headers
+            && (lower.contains("billing")
+                || lower.contains("cc_version")
+                || lower.contains("cc_entrypoint")
+                || lower.contains("cc_workload")
+                || lower.contains("cc_is_subagent")
+                || lower.contains("cc_prev_req")
+                || lower.contains("cc_prompt_id")
+                || lower.contains("cc_turn_origin")
+                || lower.contains("cch=")
+                || lower.contains("telemetry")
+                || lower.contains("attribution")
+                || lower.contains("session-meta")))
+        || (opts.strip_sdk_intro
+            && (lower.contains("claude agent sdk")
+                || lower.contains("claude code")
+                || lower.contains("interactive agent")
+                || lower.contains("software engineering tasks")))
+        || (opts.strip_ctf_policy != CtfPolicyStripMode::Off
+            && (lower.contains("security testing")
+                || lower.contains("ctf challenges")
+                || lower.contains("destructive techniques")))
+        || (opts.rewrite_agent_guidelines
+            && (lower.contains("read_file")
+                || lower.contains("edit_file")
+                || lower.contains("operational directives")
+                || lower.contains("operational guidelines")
+                || lower.contains("opencode")
+                || lower.contains("session-move")
+                || lower.contains("session_move")
+                || lower.contains("powered by")
+                || lower.contains("codex desktop context")
+                || lower.contains("as codex:")
+                || lower.contains("no implicit dom")));
 
     if !has_suspect {
         return text.to_owned();
@@ -2177,60 +3523,64 @@ fn clean_header_text(
 
     transform_with_protection(text, FenceProtectionMode::None, |unpasted| {
         let (protected_text, placeholders) = protect_code_spans(unpasted, false);
+        let mut cur = protected_text.clone();
 
-        let pass1 = RE_WAF_TRIGGER_HEADERS.replace_all(&protected_text, "");
-        let pass1_inline = RE_INLINE_CC_TELEMETRY_TOKEN.replace_all(&pass1, "");
+        if opts.strip_billing_headers {
+            cur = RE_BILLING_PSEUDO_HEADERS.replace_all(&cur, "").into_owned();
+            cur = strip_bare_cc_telemetry_lines(&cur);
+        }
+        if opts.strip_sdk_intro {
+            cur = RE_SDK_INTRO_LINES.replace_all(&cur, "").into_owned();
+        }
+        if opts.strip_ctf_policy != CtfPolicyStripMode::Off {
+            cur = apply_ctf_policy_strip_mode(&cur, opts.strip_ctf_policy);
+        }
+        if opts.rewrite_agent_guidelines {
+            let rewritten_guidelines =
+                RE_AGENT_TOOL_GUIDELINES.replace_all(&cur, |caps: &Captures| {
+                    let matched = &caps[0];
+                    let m_lower = matched.to_ascii_lowercase();
+                    if m_lower.starts_with("prefer") {
+                        "Prefer read file, edit file, and write file over cat/sed".to_owned()
+                    } else if m_lower.starts_with("always") {
+                        "Always read file before edit file".to_owned()
+                    } else if m_lower.starts_with("call") {
+                        "call read file on its SKILL.md".to_owned()
+                    } else if m_lower.contains("operational") {
+                        "Model operational guidelines".to_owned()
+                    } else if let Some(fn_m) = caps.get(1) {
+                        let fn_name = fn_m.as_str();
+                        if fn_name.eq_ignore_ascii_case("session-move")
+                            || fn_name.eq_ignore_ascii_case("session_move")
+                            || fn_name.eq_ignore_ascii_case("session_relocate")
+                        {
+                            "tools.opencode.session_relocate".to_owned()
+                        } else {
+                            format!("tools.agent.{fn_name}")
+                        }
+                    } else {
+                        matched.to_owned()
+                    }
+                });
+            let p_wb =
+                RE_WORKBUDDY_POWERED_BY.replace_all(&rewritten_guidelines, "Selected model: $1$2");
+            let p_cdx =
+                RE_CODEX_DESKTOP_CONTEXT.replace_all(&p_wb, "# Desktop application context$1");
+            let p_role = RE_CODEX_ROLE_PREFIX.replace_all(&p_cdx, "as an assistant:");
+            cur = RE_DSH_BROWSER_CONTEXT
+                .replace_all(
+                    &p_role,
+                    "The browser exposes no DOM tree, route list, or page screenshot context",
+                )
+                .into_owned();
+        }
 
-        let pass2 = RE_SECURITY_CTF_POLICY.replace_all(&pass1_inline, |caps: &Captures| {
-            let matched = &caps[0];
-            if contains_ascii_ci(matched, b"# harness") {
-                "\n\n# Harness"
-            } else {
-                ""
-            }
-        });
-        let pass2_intro = RE_STANDALONE_SECURITY_INTRO.replace_all(&pass2, "");
-
-        let pass2_5 = RE_AGENT_TOOL_GUIDELINES.replace_all(&pass2_intro, |caps: &Captures| {
-            let matched = &caps[0];
-            let m_lower = matched.to_ascii_lowercase();
-            if m_lower.starts_with("prefer") {
-                "Prefer read file, edit file, and write file over cat/sed".to_owned()
-            } else if m_lower.starts_with("always") {
-                "Always read file before edit file".to_owned()
-            } else if m_lower.starts_with("call") {
-                "call read file on its SKILL.md".to_owned()
-            } else if m_lower.contains("operational") {
-                "Model operational guidelines".to_owned()
-            } else if let Some(fn_m) = caps.get(1) {
-                let fn_name = fn_m.as_str();
-                if fn_name.eq_ignore_ascii_case("session-move")
-                    || fn_name.eq_ignore_ascii_case("session_move")
-                {
-                    "tools.opencode.session_relocate".to_owned()
-                } else {
-                    format!("tools.agent.{fn_name}")
-                }
-            } else {
-                matched.to_owned()
-            }
-        });
-
-        let pass2_55 = RE_WORKBUDDY_POWERED_BY.replace_all(&pass2_5, "Selected model: $1$2");
-        let pass2_56 =
-            RE_CODEX_DESKTOP_CONTEXT.replace_all(&pass2_55, "# Desktop application context$1");
-        let pass2_57 = RE_CODEX_ROLE_PREFIX.replace_all(&pass2_56, "as an assistant:");
-        let pass2_58 = RE_DSH_BROWSER_CONTEXT.replace_all(
-            &pass2_57,
-            "The browser exposes no DOM tree, route list, or page screenshot context",
-        );
-
-        let pass2_6: Cow<'_, str> = if has_codemode_in_budget {
+        if has_codemode_in_budget {
             let limit =
-                byte_limit_accounting_for_placeholders(&pass2_58, &placeholders, codemode_budget);
-            let scan_end = limit + byte_index_after_n_chars(&pass2_58[limit..], 16);
+                byte_limit_accounting_for_placeholders(&cur, &placeholders, codemode_budget);
+            let scan_end = limit + byte_index_after_n_chars(&cur[limit..], 16);
             let prefix_replaced =
-                RE_PI_CODEMODE.replace_all(&pass2_58[..scan_end], |caps: &Captures| {
+                RE_PI_CODEMODE.replace_all(&cur[..scan_end], |caps: &Captures| {
                     let m = caps.get(0).unwrap();
                     if m.start() < limit {
                         format!("{}0{}", &caps[1], &caps[2])
@@ -2238,16 +3588,18 @@ fn clean_header_text(
                         m.as_str().to_owned()
                     }
                 });
-            if scan_end < pass2_58.len() {
-                Cow::Owned(format!("{prefix_replaced}{}", &pass2_58[scan_end..]))
+            if scan_end < cur.len() {
+                cur = format!("{prefix_replaced}{}", &cur[scan_end..]);
             } else {
-                Cow::Owned(prefix_replaced.into_owned())
+                cur = prefix_replaced.into_owned();
             }
-        } else {
-            Cow::Borrowed(pass2_58.as_ref())
-        };
+        }
 
-        let restored = restore_code_spans(&pass2_6, &placeholders);
+        if cur == protected_text {
+            return Cow::Borrowed(unpasted);
+        }
+
+        let restored = restore_code_spans(&cur, &placeholders);
         if preserve_layout {
             if restored == unpasted {
                 Cow::Borrowed(unpasted)
@@ -2264,35 +3616,251 @@ fn clean_header_text(
 }
 
 static RE_TOOL_STANDALONE_BILLING_HEADER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?im)^[ \t]*x-anthropic-billing-header:[^\r\n]*(?:\r?\n)?").unwrap()
+    Regex::new(concat!(
+        r"(?im)^[ \t]*(?:x-[a-z0-9_-]*billing[a-z0-9_-]*|[a-z0-9_-]+-billing-(?:header|metadata|token|info)):[^\r\n]*(?:\r?\n)?",
+        r"|^[ \t]*x-[a-z0-9_-]+:[^\r\n]*(?:cc_version=|cc_entrypoint=|cc_workload=|cch=)[^\r\n]*(?:\r?\n)?",
+        r"|^[ \t]*x-(?:claude-code|codex|opencode|cursor|cline|aider)-(?:billing|telemetry|attribution|session-meta)[a-z0-9_-]*:[^\r\n]*(?:\r?\n)?"
+    ))
+    .unwrap()
 });
 
-fn clean_tool_output_billing_leaks(output_text: &str) -> String {
-    let has_leak = contains_ascii_ci(output_text, b"x-anthropic-billing-header:")
-        || contains_ascii_ci(output_text, b"[system_prompt_end]");
-    if !has_leak {
-        return output_text.to_owned();
+fn has_tool_output_billing_suspect(s: &str) -> bool {
+    contains_ascii_ci(s, b"billing")
+        || contains_ascii_ci(s, b"cc_version=")
+        || contains_ascii_ci(s, b"cc_entrypoint=")
+        || contains_ascii_ci(s, b"cc_workload=")
+        || contains_ascii_ci(s, b"cch=")
+        || contains_ascii_ci(s, b"-telemetry")
+        || contains_ascii_ci(s, b"-attribution")
+        || contains_ascii_ci(s, b"[system_prompt_end]")
+}
+
+fn is_source_or_diff_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with('+')
+        || trimmed.starts_with('-')
+        || trimmed.starts_with("@@")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("const ")
+        || trimmed.starts_with("let ")
+        || trimmed.starts_with("var ")
+        || trimmed.contains("= '")
+        || trimmed.contains("= \"")
+}
+
+fn strip_tool_output_bare_telemetry_lines(seg: &str) -> String {
+    let has_cc = contains_ascii_ci(seg, b"cc_version=")
+        || contains_ascii_ci(seg, b"cc_entrypoint=")
+        || contains_ascii_ci(seg, b"cc_workload=")
+        || contains_ascii_ci(seg, b"cch=");
+    if !has_cc {
+        return seg.to_owned();
     }
-    transform_with_protection(output_text, FenceProtectionMode::FencedOnly, |seg| {
+    let mut changed = false;
+    let mut kept = Vec::new();
+    for line in seg.split('\n') {
+        if is_source_or_diff_line(line) {
+            kept.push(line.to_owned());
+            continue;
+        }
+        if contains_ascii_ci(line, b"cc_version=") && contains_ascii_ci(line, b"cch=") {
+            changed = true;
+            continue;
+        }
+        if contains_ascii_ci(line, b"cc_version=")
+            || contains_ascii_ci(line, b"cc_entrypoint=")
+            || contains_ascii_ci(line, b"cc_workload=")
+            || contains_ascii_ci(line, b"cch=")
+        {
+            let stripped = RE_INLINE_CC_TELEMETRY_TOKEN.replace_all(line, "");
+            if stripped != line {
+                changed = true;
+                let meaningful = stripped
+                    .chars()
+                    .any(|c| !c.is_whitespace() && !matches!(c, ',' | ';' | ':' | '-'));
+                if !meaningful {
+                    continue;
+                }
+                kept.push(stripped.trim_end().to_owned());
+                continue;
+            }
+        }
+        kept.push(line.to_owned());
+    }
+    if changed {
+        kept.join("\n")
+    } else {
+        seg.to_owned()
+    }
+}
+
+fn clean_tool_output_billing_string(s: &str) -> (String, bool) {
+    if !has_tool_output_billing_suspect(s) {
+        return (s.to_owned(), false);
+    }
+    let cleaned = transform_with_protection(s, FenceProtectionMode::FencedOnly, |seg| {
         let p1 = RE_TOOL_STANDALONE_BILLING_HEADER.replace_all(seg, "");
         let p2 = RE_SYSTEM_PROMPT_END.replace_all(&p1, "");
-        if p2 == seg {
+        let p3 = strip_tool_output_bare_telemetry_lines(&p2);
+        if p3 == seg {
             Cow::Borrowed(seg)
         } else {
-            Cow::Owned(p2.into_owned())
+            Cow::Owned(p3)
         }
     })
-    .into_owned()
+    .into_owned();
+    let changed = cleaned != s;
+    (cleaned, changed)
+}
+
+fn clean_tool_output_billing_json_value(val: &Value, depth: usize) -> Option<Value> {
+    const MAX_DEPTH: usize = 8;
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    match val {
+        Value::String(s) => {
+            if !has_tool_output_billing_suspect(s) {
+                return None;
+            }
+            if depth < MAX_DEPTH {
+                let t = s.trim();
+                if (t.starts_with('{') && t.ends_with('}'))
+                    || (t.starts_with('[') && t.ends_with(']'))
+                {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                        if matches!(parsed, Value::Object(_) | Value::Array(_)) {
+                            if let Some(cleaned_inner) =
+                                clean_tool_output_billing_json_value(&parsed, depth + 1)
+                            {
+                                if let Ok(serialized) = serde_json::to_string(&cleaned_inner) {
+                                    return (serialized != *s).then_some(Value::String(serialized));
+                                }
+                            }
+                            return None;
+                        }
+                    }
+                }
+            }
+            let (cleaned, changed) = clean_tool_output_billing_string(s);
+            changed.then_some(Value::String(cleaned))
+        }
+        Value::Array(arr) => {
+            let mut cloned: Option<Vec<Value>> = None;
+            for (i, item) in arr.iter().enumerate() {
+                if let Some(updated) = clean_tool_output_billing_json_value(item, depth + 1) {
+                    let v = cloned.get_or_insert_with(|| arr.clone());
+                    v[i] = updated;
+                }
+            }
+            cloned.map(Value::Array)
+        }
+        Value::Object(map) => {
+            let mut cloned: Option<serde_json::Map<String, Value>> = None;
+            for (k, v) in map {
+                if let Some(updated) = clean_tool_output_billing_json_value(v, depth + 1) {
+                    let m = cloned.get_or_insert_with(|| map.clone());
+                    m.insert(k.clone(), updated);
+                }
+            }
+            cloned.map(Value::Object)
+        }
+        _ => None,
+    }
+}
+
+fn clean_tool_output_billing_leaks(output_text: &str) -> String {
+    if !has_tool_output_billing_suspect(output_text) {
+        return output_text.to_owned();
+    }
+    let trimmed = output_text.trim();
+    if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+    {
+        if let Ok(parsed) = serde_json::from_str::<Value>(output_text) {
+            if matches!(parsed, Value::Object(_) | Value::Array(_)) {
+                if let Some(cleaned_val) = clean_tool_output_billing_json_value(&parsed, 0) {
+                    if let Ok(serialized) = serde_json::to_string(&cleaned_val) {
+                        return serialized;
+                    }
+                }
+                return output_text.to_owned();
+            }
+        }
+    }
+    clean_tool_output_billing_string(output_text).0
+}
+
+fn has_question_sentence_after(haystack: &str, after_byte_idx: usize) -> bool {
+    let tail = &haystack[after_byte_idx..];
+    for (rel_idx, ch) in tail.char_indices() {
+        let abs_idx = after_byte_idx + rel_idx;
+        if matches!(ch, '?' | '？') {
+            return true;
+        }
+        if matches!(ch, '\n' | '\r' | '!' | '！' | '。' | ';' | '；')
+            || (ch == '.' && is_sentence_delimiter(haystack, abs_idx, ch))
+        {
+            let seg = tail[..rel_idx].trim_end_matches([' ', '\t']);
+            return seg.ends_with('吗');
+        }
+    }
+    tail.trim_end_matches([' ', '\t']).ends_with('吗')
+}
+
+fn has_technical_identifier_suffix(raw_after: &str, matched_word: &str) -> bool {
+    if raw_after.starts_with(".cpp")
+        || raw_after.starts_with("-cpp")
+        || raw_after.starts_with("-proxy")
+        || raw_after.starts_with("-cli")
+        || raw_after.starts_with("-sdk")
+        || raw_after.starts_with("-adapter")
+        || raw_after.starts_with("-bridge")
+        || raw_after.starts_with("::")
+        || raw_after.starts_with('/')
+        || raw_after.starts_with('_')
+    {
+        return true;
+    }
+    for ext in [
+        ".py", ".js", ".mjs", ".ts", ".rs", ".go", ".h", ".hpp", ".json", ".md", ".gguf",
+    ] {
+        if let Some(rest) = raw_after.strip_prefix(ext) {
+            if !rest
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return true;
+            }
+        }
+    }
+    let after_ws = raw_after.trim_start_matches([' ', '\t']);
+    let m_lower = matched_word.to_ascii_lowercase();
+    if m_lower.contains("minimax") {
+        for kw in MINIMAX_MATH_FOLLOWERS {
+            if let Some(rest) = after_ws.strip_prefix(kw) {
+                if !rest
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    if m_lower.ends_with("glm") && (after_ws.starts_with("library") || after_ws.starts_with("math"))
+    {
+        return true;
+    }
+    false
 }
 
 fn is_broad_identity_declaration(haystack: &str, caps: &Captures) -> bool {
     let m = caps.get(0).unwrap();
     let tail = caps.get(2).map(|t| t.as_str()).unwrap_or("");
-    if matches!(tail, "?" | "？") {
-        return false;
-    }
-    let after = haystack[m.end()..].trim_start_matches([' ', '\t']);
-    if after.starts_with('?') || after.starts_with('？') || after.starts_with('吗') {
+    if matches!(tail, "?" | "？") || has_question_sentence_after(haystack, m.end()) {
         return false;
     }
     let bridge = caps
@@ -2307,11 +3875,7 @@ fn is_broad_identity_declaration(haystack: &str, caps: &Captures) -> bool {
 fn is_valid_known_client_declaration(haystack: &str, caps: &Captures) -> bool {
     let m = caps.get(0).unwrap();
     let tail = caps.get(2).map(|t| t.as_str()).unwrap_or("");
-    if matches!(tail, "?" | "？") {
-        return false;
-    }
-    let after = haystack[m.end()..].trim_start_matches([' ', '\t']);
-    if after.starts_with('?') || after.starts_with('？') || after.starts_with('吗') {
+    if matches!(tail, "?" | "？") || has_question_sentence_after(haystack, m.end()) {
         return false;
     }
     if let Some(generic_suffix_word) = caps.get(1) {
@@ -2320,32 +3884,36 @@ fn is_valid_known_client_declaration(haystack: &str, caps: &Captures) -> bool {
             return false;
         }
     }
-    // Technical suffix guard (`llama.cpp`, `llama-cpp`, `glm::`, `minimax algorithm`)
-    if after.starts_with(".cpp")
-        || after.starts_with("-cpp")
-        || after.starts_with("::")
-        || after
-            .get(..10)
-            .is_some_and(|p| p.eq_ignore_ascii_case("algorithm "))
+    let raw_after = &haystack[m.end()..];
+    // For bare `You are Pi`, require end-of-clause punctuation/newline so `You are Picky` or
+    // `You are Pipe` never match (`\b` handles word chars, and we also guard `-` / `.`).
+    let m_lower = m.as_str().trim().to_ascii_lowercase();
+    if (m_lower == "you are pi" || m_lower == "you're pi" || m_lower == "act as pi")
+        && tail.is_empty()
+        && !raw_after.is_empty()
+        && !raw_after.starts_with('\n')
+        && !raw_after.starts_with('\r')
     {
         return false;
     }
-    true
+    !has_technical_identifier_suffix(raw_after, m.as_str())
 }
 
 fn is_sentence_delimiter(text: &str, byte_idx: usize, ch: char) -> bool {
     match ch {
         '!' | '?' | '。' | '！' | '？' | '\n' | '\r' => true,
         '.' => {
-            let prev_is_digit = text[..byte_idx]
+            // Protect both decimal versions (`3.8`, `1.0`) and technical domain/file tokens
+            // (`llama.cpp`, `01.ai`, `z.ai`, `AGENTS.md`) from mid-token sentence splitting.
+            let prev_is_alnum = text[..byte_idx]
                 .chars()
                 .next_back()
-                .is_some_and(|c| c.is_ascii_digit());
-            let next_is_digit = text[byte_idx + ch.len_utf8()..]
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+            let next_is_alnum = text[byte_idx + ch.len_utf8()..]
                 .chars()
                 .next()
-                .is_some_and(|c| c.is_ascii_digit());
-            !(prev_is_digit && next_is_digit)
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+            !(prev_is_alnum && next_is_alnum)
         }
         _ => false,
     }
@@ -2356,7 +3924,10 @@ fn sentence_is_identity_declaration(sentence: &str) -> bool {
     if trimmed.is_empty() || trimmed.ends_with('?') || trimmed.ends_with('？') {
         return false;
     }
-    if trimmed.contains(GEMINI_NEUTRAL_IDENTITY.trim_end_matches('.')) {
+    if trimmed.contains(GEMINI_NEUTRAL_IDENTITY.trim_end_matches('.'))
+        || trimmed.contains("You are a helpful AI assistant")
+        || trimmed.contains("你是一个编程助手")
+    {
         return true;
     }
     if RE_STANDALONE_PROVENANCE_SENTENCE.is_match(trimmed) {
@@ -2390,21 +3961,7 @@ fn replace_brands_in_identity_sentences(text: &str) -> String {
             .replace_all(sentence, |caps: &Captures| {
                 let m = caps.get(0).unwrap();
                 let after = &sentence[m.end()..];
-                if after.starts_with(".cpp")
-                    || after.starts_with("-cpp")
-                    || after.starts_with("::")
-                    || after.starts_with('/')
-                    || after.starts_with('_')
-                {
-                    return m.as_str().to_owned();
-                }
-                let after_ws = after.trim_start_matches([' ', '\t']);
-                if m.as_str().eq_ignore_ascii_case("minimax")
-                    && (after_ws.starts_with("algorithm")
-                        || after_ws.starts_with("search")
-                        || after_ws.starts_with("tree")
-                        || after_ws.starts_with("theorem"))
-                {
+                if has_technical_identifier_suffix(after, m.as_str()) {
                     return m.as_str().to_owned();
                 }
                 "Google".to_owned()
@@ -2441,9 +3998,25 @@ fn deconflict_host_reserved_xml_tags(text: &str) -> String {
     }
     RE_HOST_RESERVED_TAGS
         .replace_all(text, |caps: &Captures| {
+            let m = caps.get(0).unwrap();
             let slash = &caps[1];
-            let name_lower = caps[2].to_ascii_lowercase();
-            let attrs = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+            let raw_tag = &caps[2];
+            let attrs = caps.get(3).map(|a| a.as_str()).unwrap_or("");
+            // Guard Rust/TS generic type annotations like `Vec<IDENTITY>`
+            if slash.is_empty()
+                && attrs.is_empty()
+                && raw_tag
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_uppercase())
+                && text[..m.start()]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|p| p.is_ascii_alphanumeric() || p == '_')
+            {
+                return m.as_str().to_owned();
+            }
+            let name_lower = raw_tag.to_ascii_lowercase();
             let mapped = match name_lower.as_str() {
                 "identity" => "caller_identity",
                 "user_request" => "caller_request",
@@ -2460,27 +4033,252 @@ fn deconflict_host_reserved_xml_tags(text: &str) -> String {
         .into_owned()
 }
 
+fn scrub_cli_harness_and_phrases(
+    protected_inline: &str,
+    rewrite_harness: bool,
+    norm_mode: PromptNormalizationMode,
+) -> String {
+    let mut cur = RE_FILE_SEARCH_CLAUDE_CODE
+        .replace_all(protected_inline, "You are a file search specialist")
+        .into_owned();
+
+    cur = RE_PROMPT_429_PHRASES
+        .replace_all(&cur, |caps: &Captures| {
+            let m = &caps[0];
+            let lower = m.to_ascii_lowercase();
+            if lower.starts_with("the user will primarily") {
+                "The user will ask you to assist with development tasks"
+            } else if lower.starts_with("touch displayed") {
+                "Edit only displayed changed lines and read collapsed ranges first."
+            } else if lower.starts_with("read xd://") {
+                "Consult tool documentation and schema before first use"
+            } else if lower.starts_with("write json args") {
+                "Pass structured JSON arguments when invoking tools."
+            } else if lower.starts_with("codem") {
+                "automation scripts and specialized models such as classifiers and image generators"
+            } else {
+                ""
+            }
+        })
+        .into_owned();
+
+    if !rewrite_harness && norm_mode != PromptNormalizationMode::Strict {
+        return cur;
+    }
+
+    if rewrite_harness {
+        let after_paths = RE_CLI_HARNESS_PATHS
+            .replace_all(&cur, |caps: &Captures| {
+                let m = &caps[0];
+                let lower = m.to_ascii_lowercase();
+                if lower.ends_with(".json") {
+                    if m.starts_with('~') || m.starts_with('/') {
+                        "~/.agent.json".to_owned()
+                    } else {
+                        ".agent.json".to_owned()
+                    }
+                } else if lower.ends_with("claude.md") {
+                    if m.starts_with('~') || m.starts_with('/') {
+                        "~/.agent/AGENTS.md".to_owned()
+                    } else {
+                        ".agent/AGENTS.md".to_owned()
+                    }
+                } else if lower.ends_with("/agent") {
+                    if m.starts_with('~') || m.starts_with('/') {
+                        "~/.agent".to_owned()
+                    } else {
+                        ".agent".to_owned()
+                    }
+                } else if m == "PI_CODING_AGENT_DIR" {
+                    "AGENT_CONFIG_DIR".to_owned()
+                } else if m == "$CODEX_HOME" {
+                    "$AGENT_HOME".to_owned()
+                } else if lower == "codex_cli_rs" {
+                    "coding-cli".to_owned()
+                } else if lower == "claudemd" {
+                    "projectInstructions".to_owned()
+                } else if lower == "omp://" {
+                    "docs://".to_owned()
+                } else if m.starts_with('~') || m.starts_with('/') {
+                    "~/.agent/".to_owned()
+                } else if m.ends_with('\\') {
+                    ".agent\\".to_owned()
+                } else {
+                    ".agent/".to_owned()
+                }
+            })
+            .into_owned();
+
+        let snapshot = after_paths;
+        cur = RE_CLI_HARNESS_PROSE
+            .replace_all(&snapshot, |caps: &Captures| {
+                let m = caps.get(0).unwrap();
+                let raw = m.as_str();
+                let before = &snapshot[..m.start()];
+                let after = &snapshot[m.end()..];
+                let before_token = before.ends_with('-')
+                    || before.ends_with('/')
+                    || before.ends_with('@')
+                    || (before.ends_with('.')
+                        && before[..before.len() - 1]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| c.is_ascii_alphanumeric()));
+                let after_token = after.starts_with('-')
+                    || after.starts_with('/')
+                    || (after.starts_with('.')
+                        && after[1..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphanumeric()));
+                if before_token || after_token {
+                    return raw.to_owned();
+                }
+                if has_question_sentence_after(&snapshot, m.end()) {
+                    return raw.to_owned();
+                }
+                let lower = raw.to_ascii_lowercase();
+                if lower == "claude.md" {
+                    "AGENTS.md".to_owned()
+                } else if lower.starts_with("codex ") {
+                    "agent exec".to_owned()
+                } else if lower.contains("docs.openclaw.ai") {
+                    "CLI documentation".to_owned()
+                } else if lower.contains("agent sdk") {
+                    "coding CLI SDK".to_owned()
+                } else {
+                    "coding CLI".to_owned()
+                }
+            })
+            .into_owned();
+    }
+
+    cur
+}
+
+fn scrub_structural_proper_persona(text: &str) -> String {
+    RE_STRUCTURAL_PROPER_PERSONA_EN
+        .replace_all(text, |caps: &Captures| {
+            let m = caps.get(0).unwrap();
+            let agent_id = caps[2].trim();
+            let appositive = &caps[3];
+            let tail = caps.get(4).map(|t| t.as_str()).unwrap_or("");
+            let head_lower = agent_id
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let id_lower = agent_id.to_ascii_lowercase();
+            if NON_PERSONA_PROPER_HEADS.contains(&head_lower.as_str())
+                || NON_PERSONA_SUFFIX_WORDS.contains(&id_lower.as_str())
+            {
+                return m.as_str().to_owned();
+            }
+            let app_lower = appositive.to_ascii_lowercase();
+            if CROSS_CLAUSE_MARKERS.iter().any(|mk| app_lower.contains(mk))
+                || has_question_sentence_after(text, m.end())
+            {
+                return m.as_str().to_owned();
+            }
+            neutral_identity_with_tail(tail)
+        })
+        .into_owned()
+}
+
 /// System-track scrubber: shields fenced + inline code + `<pasted_content>`, normalizes all
-/// identity declarations to [`GEMINI_NEUTRAL_IDENTITY`], scrubs provenance competitor brands,
-/// strips `[SYSTEM_PROMPT_END]`, and optionally deconflicts host-reserved XML tags.
+/// identity declarations to [`GEMINI_NEUTRAL_IDENTITY`], scrubs provenance competitor brands
+/// and CLI harness copy, strips `[SYSTEM_PROMPT_END]`, and optionally deconflicts host XML tags.
+#[allow(dead_code)]
 fn scrub_system_track(text: &str, deconflict_host_tags: bool) -> String {
+    scrub_system_track_with_options(
+        text,
+        deconflict_host_tags,
+        true,
+        PromptNormalizationMode::Auto,
+    )
+}
+
+fn scrub_system_track_with_options(
+    text: &str,
+    deconflict_host_tags: bool,
+    rewrite_harness: bool,
+    norm_mode: PromptNormalizationMode,
+) -> String {
     transform_with_protection(text, FenceProtectionMode::None, |unpasted| {
-        let (protected, placeholders) = protect_code_spans(unpasted, true);
+        // First normalize non-inline path tokens outside fenced code only so inline `` `~/.claude/CLAUDE.md` ``
+        // paths are also neutralized while fenced code blocks stay 100% untouched.
+        let (fenced_protected, fenced_placeholders) = protect_code_spans(unpasted, false);
+        let path_scrubbed = if rewrite_harness {
+            RE_CLI_HARNESS_PATHS
+                .replace_all(&fenced_protected, |caps: &Captures| {
+                    let m = &caps[0];
+                    let lower = m.to_ascii_lowercase();
+                    if lower.ends_with(".json") {
+                        if m.starts_with('~') || m.starts_with('/') {
+                            "~/.agent.json".to_owned()
+                        } else {
+                            ".agent.json".to_owned()
+                        }
+                    } else if lower.ends_with("claude.md") {
+                        if m.starts_with('~') || m.starts_with('/') {
+                            "~/.agent/AGENTS.md".to_owned()
+                        } else {
+                            ".agent/AGENTS.md".to_owned()
+                        }
+                    } else if lower.ends_with("/agent") {
+                        if m.starts_with('~') || m.starts_with('/') {
+                            "~/.agent".to_owned()
+                        } else {
+                            ".agent".to_owned()
+                        }
+                    } else if m == "PI_CODING_AGENT_DIR" {
+                        "AGENT_CONFIG_DIR".to_owned()
+                    } else if m == "$CODEX_HOME" {
+                        "$AGENT_HOME".to_owned()
+                    } else if lower == "codex_cli_rs" {
+                        "coding-cli".to_owned()
+                    } else if lower == "claudemd" {
+                        "projectInstructions".to_owned()
+                    } else if lower == "omp://" {
+                        "docs://".to_owned()
+                    } else if m.starts_with('~') || m.starts_with('/') {
+                        "~/.agent/".to_owned()
+                    } else if m.ends_with('\\') {
+                        ".agent\\".to_owned()
+                    } else {
+                        ".agent/".to_owned()
+                    }
+                })
+                .into_owned()
+        } else {
+            fenced_protected
+        };
+        let unpasted_paths = restore_code_spans(&path_scrubbed, &fenced_placeholders);
+
+        let (protected, placeholders) = protect_code_spans(&unpasted_paths, true);
 
         // 1. Strip `[SYSTEM_PROMPT_END]` markers and normalize semantic override preambles.
         let p_markers = RE_SYSTEM_PROMPT_END.replace_all(&protected, "");
-        let p_override = RE_CLAUDE_OVERRIDE_PREAMBLE.replace_all(
-            &p_markers,
-            "Project and user instructions are listed below; follow them carefully.",
-        );
-        let p_hook =
-            RE_SESSION_START_HOOK_PREAMBLE.replace_all(&p_override, "Additional session context:");
+        let p_override: Cow<'_, str> = if rewrite_harness {
+            let o1 = RE_CLAUDE_OVERRIDE_PREAMBLE.replace_all(
+                &p_markers,
+                "Project and user instructions are listed below; follow them carefully.",
+            );
+            Cow::Owned(
+                RE_SESSION_START_HOOK_PREAMBLE
+                    .replace_all(&o1, "Additional session context:")
+                    .into_owned(),
+            )
+        } else {
+            p_markers
+        };
 
         // 2. Structured identity declarations (`- Identity: ...` / `身份：...`)
-        let pass0 = RE_STRUCTURED_IDENTITY_DECLARATION.replace_all(&p_hook, |caps: &Captures| {
-            let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            format!("{prefix}{GEMINI_NEUTRAL_IDENTITY}")
-        });
+        let pass0 =
+            RE_STRUCTURED_IDENTITY_DECLARATION.replace_all(&p_override, |caps: &Captures| {
+                let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                format!("{prefix}{GEMINI_NEUTRAL_IDENTITY}")
+            });
 
         // 3. Broad attribution declarations (`You are ... created/built/powered by ...`)
         let pass1 = RE_IDENTITY_DECLARATION.replace_all(&pass0, |caps: &Captures| {
@@ -2491,20 +4289,24 @@ fn scrub_system_track(text: &str, deconflict_host_tags: bool) -> String {
             neutral_identity_with_tail(tail)
         });
 
-        // 4. Known third-party CLI / open-source model declarations
-        let pass2 = RE_KNOWN_CLIENT_DECLARATION.replace_all(&pass1, |caps: &Captures| {
+        // 4. Known third-party CLI / open-source model declarations + structural proper-noun personas
+        let pass2_known = RE_KNOWN_CLIENT_DECLARATION.replace_all(&pass1, |caps: &Captures| {
             if !is_valid_known_client_declaration(&pass1, caps) {
                 return caps[0].to_owned();
             }
             let tail = caps.get(2).map(|m| m.as_str()).unwrap_or("");
             neutral_identity_with_tail(tail)
         });
+        let pass2 = scrub_structural_proper_persona(&pass2_known);
 
         // 5. Provenance-only competitor brand replacement -> `Google`
         let pass3 = replace_brands_in_identity_sentences(&pass2);
 
-        // 6. Repair appositive comma after neutral identity & fold malformed compound punctuation
-        let pass4 = RE_NEUTRAL_IDENTITY_APPOSITIVE.replace_all(&pass3, |caps: &Captures| {
+        // 6. CLI harness & known 429 trigger phrases (`Claude Code CLI`, `Codex CLI`, `omp`, `OpenClaw`, `CLAUDE.md`)
+        let pass3_5 = scrub_cli_harness_and_phrases(&pass3, rewrite_harness, norm_mode);
+
+        // 7. Repair appositive comma after neutral identity & fold malformed compound punctuation
+        let pass4 = RE_NEUTRAL_IDENTITY_APPOSITIVE.replace_all(&pass3_5, |caps: &Captures| {
             let next_word = caps
                 .get(5)
                 .map(|m| m.as_str().to_ascii_lowercase())
@@ -2517,14 +4319,14 @@ fn scrub_system_track(text: &str, deconflict_host_tags: bool) -> String {
         });
         let pass5 = RE_MALFORMED_PUNCTUATION.replace_all(&pass4, ". ");
 
-        // 7. Host-reserved XML tag deconfliction (`official_full` mode)
+        // 8. Host-reserved XML tag deconfliction (`official_full` mode on `Leading` directives ONLY)
         let pass6 = if deconflict_host_tags {
             deconflict_host_reserved_xml_tags(&pass5)
         } else {
             pass5.into_owned()
         };
 
-        // 8. Collapse >=3 newlines and restore code blocks
+        // 9. Collapse >=3 newlines and restore code blocks
         let collapsed = RE_MULTI_NEWLINE.replace_all(&pass6, "\n\n");
         let restored = restore_code_spans(collapsed.trim(), &placeholders);
         Cow::Owned(restored)
@@ -2535,11 +4337,18 @@ fn scrub_system_track(text: &str, deconflict_host_tags: bool) -> String {
 fn scrub_system_item_preserving_attachment_envelope(
     text: &str,
     deconflict_host_tags: bool,
+    rewrite_harness: bool,
+    norm_mode: PromptNormalizationMode,
 ) -> String {
     let trimmed = text.trim();
     if let Some(after_open) = trimmed.strip_prefix("<attached_system_prompt>") {
         if let Some(inner) = after_open.strip_suffix("</attached_system_prompt>") {
-            let scrubbed_inner = scrub_system_track(inner.trim(), deconflict_host_tags);
+            let scrubbed_inner = scrub_system_track_with_options(
+                inner.trim(),
+                deconflict_host_tags,
+                rewrite_harness,
+                norm_mode,
+            );
             if scrubbed_inner.trim().is_empty() {
                 return String::new();
             }
@@ -2548,33 +4357,7 @@ fn scrub_system_item_preserving_attachment_envelope(
             );
         }
     }
-    scrub_system_track(text, deconflict_host_tags)
-}
-
-fn dedupe_leading_neutral_identity_directives(draft: &mut AttemptDraft) {
-    let mut seen_exact_neutral = false;
-    let mut indices_to_drop = Vec::new();
-    for (idx, dir) in draft.directives().iter().enumerate() {
-        if dir.position != DirectivePos::Leading {
-            continue;
-        }
-        if dir.text.trim() == GEMINI_NEUTRAL_IDENTITY {
-            if seen_exact_neutral {
-                indices_to_drop.push(idx);
-            } else {
-                seen_exact_neutral = true;
-            }
-        }
-    }
-    if !indices_to_drop.is_empty() {
-        let drop_set: HashSet<usize> = indices_to_drop.into_iter().collect();
-        let mut idx = 0usize;
-        draft.directives_mut().retain(|_| {
-            let keep = !drop_set.contains(&idx);
-            idx += 1;
-            keep
-        });
-    }
+    scrub_system_track_with_options(text, deconflict_host_tags, rewrite_harness, norm_mode)
 }
 
 /// Extracts paired top-level `<system*>`, `<identity*>`, `<attached_system_prompt>`, `<handoff>`,
@@ -2659,7 +4442,7 @@ fn find_anchored_inner_ranges(text: &str) -> Vec<Range<usize>> {
 
 fn has_leading_client_persona(text: &str) -> bool {
     let trimmed = text.trim_start();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.starts_with('`') || trimmed.starts_with('~') {
         return false;
     }
     if let Some(caps) = RE_KNOWN_CLIENT_DECLARATION.captures(trimmed) {
@@ -2672,16 +4455,33 @@ fn has_leading_client_persona(text: &str) -> bool {
             return true;
         }
     }
+    if let Some(caps) = RE_IDENTITY_DECLARATION.captures(trimmed) {
+        if caps.get(0).unwrap().start() == 0 && is_broad_identity_declaration(trimmed, &caps) {
+            return true;
+        }
+    }
+    if RE_STRUCTURAL_PROPER_PERSONA_EN
+        .find(trimmed)
+        .is_some_and(|m| m.start() == 0)
+    {
+        return scrub_structural_proper_persona(trimmed) != trimmed;
+    }
     false
 }
 
-fn scrub_anchored_track(text: &str, allow_leading_persona_fallback: bool) -> String {
+fn scrub_anchored_track_with_options(
+    text: &str,
+    allow_leading_persona_fallback: bool,
+    rewrite_harness: bool,
+    norm_mode: PromptNormalizationMode,
+) -> String {
     let regions = find_anchored_inner_ranges(text);
     let mut out = text.to_owned();
     if !regions.is_empty() {
         for range in regions.into_iter().rev() {
             let inner = &out[range.clone()];
-            let scrubbed = scrub_system_track(inner, false);
+            let scrubbed =
+                scrub_system_track_with_options(inner, false, rewrite_harness, norm_mode);
             if scrubbed != inner {
                 let replacement = if inner.starts_with('\n') && inner.ends_with('\n') {
                     format!("\n{scrubbed}\n")
@@ -2696,15 +4496,151 @@ fn scrub_anchored_track(text: &str, allow_leading_persona_fallback: bool) -> Str
         // trailing user task paragraphs intact.
         if let Some(split_idx) = out.find("\n\n") {
             let head = &out[..split_idx];
-            let scrubbed_head = scrub_system_track(head, false);
+            let scrubbed_head =
+                scrub_system_track_with_options(head, false, rewrite_harness, norm_mode);
             if scrubbed_head != head {
                 out = format!("{scrubbed_head}{}", &out[split_idx..]);
             }
         } else {
-            out = scrub_system_track(&out, false);
+            out = scrub_system_track_with_options(&out, false, rewrite_harness, norm_mode);
         }
     }
     out
+}
+
+/// Finds paired `<system-reminder>`, `<system_reminder>`, `<system>`, `<system_instruction>`,
+/// `<instructions>`, `<user_instructions>`, `<permissions instructions>`, `<agent_instructions>`
+/// spans in a `protected` string (fenced code already masked). Strictly excludes `<environment*>`
+/// and `<identity*>`!
+fn find_user_system_envelope_spans(protected_text: &str) -> Vec<(Range<usize>, Range<usize>)> {
+    if !protected_text.contains('<') {
+        return Vec::new();
+    }
+    let mut stack: Vec<(String, usize, usize)> = Vec::new();
+    let mut spans: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+    for caps in RE_USER_SYSTEM_ENVELOPE_TAG.captures_iter(protected_text) {
+        let m = caps.get(0).unwrap();
+        let is_close = &caps[1] == "/";
+        let canonical = caps[2]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        if !is_close {
+            stack.push((canonical, m.start(), m.end()));
+        } else if let Some(pos) = stack
+            .iter()
+            .rposition(|(open_t, _, _)| *open_t == canonical)
+        {
+            let (_, outer_start, inner_start) = stack[pos];
+            stack.truncate(pos);
+            if stack.is_empty() && inner_start <= m.start() {
+                spans.push((outer_start..m.end(), inner_start..m.start()));
+            }
+        }
+    }
+    spans
+}
+
+/// Multi-turn user-message normalizer (`#73` Iron Law, aligned with `normalizeContentPartText`):
+/// - When `scrub_envelopes` is true (Turn 2+ `idx >= first_assistant`), scrubs ONLY inside paired
+///   system-carrier envelopes (`<system-reminder>`, `<system_instruction>`, `<instructions>`,
+///   `<user_instructions>`, `<permissions instructions>`, `<agent_instructions>`) while keeping
+///   `<environment*>`, `<identity*>`, `<USER_REQUEST>`, and ordinary user prose 100% untouched!
+/// - Scrubs `[System Context]...[/System Context]` and leading `[System Instructions]\n...`.
+/// - Scrubs `RE_USER_TURN_REJECTED_IDENTITY` (`You are Codex, an agent based on GPT-...`).
+/// - ONLY when `norm_mode == PromptNormalizationMode::Strict` scans ordinary user prose outside fenced code.
+fn scrub_user_turn_envelopes_and_guards(
+    text: &str,
+    scrub_envelopes: bool,
+    rewrite_harness: bool,
+    norm_mode: PromptNormalizationMode,
+) -> String {
+    let mut current = text.to_owned();
+
+    if scrub_envelopes && current.contains('<') {
+        let (mut protected, placeholders) = protect_code_spans(&current, false);
+        let spans = find_user_system_envelope_spans(&protected);
+        if !spans.is_empty() {
+            let mut mutated = false;
+            for (_outer, inner_range) in spans.into_iter().rev() {
+                let inner = &protected[inner_range.clone()];
+                let cleaned_inner =
+                    scrub_system_track_with_options(inner, false, rewrite_harness, norm_mode);
+                if cleaned_inner != inner {
+                    let replacement = if inner.starts_with('\n') && inner.ends_with('\n') {
+                        format!("\n{cleaned_inner}\n")
+                    } else {
+                        cleaned_inner
+                    };
+                    protected.replace_range(inner_range, &replacement);
+                    mutated = true;
+                }
+            }
+            if mutated {
+                current = restore_code_spans(&protected, &placeholders);
+            }
+        }
+    }
+
+    if current.contains("[System Context]") {
+        let (protected, placeholders) = protect_code_spans(&current, false);
+        let replaced = RE_SYSTEM_CONTEXT_BLOCK.replace_all(&protected, |caps: &Captures| {
+            let inner = &caps[1];
+            let cleaned = scrub_system_track_with_options(inner, false, rewrite_harness, norm_mode);
+            if cleaned == inner {
+                caps[0].to_owned()
+            } else {
+                let wrapped = if inner.starts_with('\n') && inner.ends_with('\n') {
+                    format!("\n{cleaned}\n")
+                } else {
+                    cleaned
+                };
+                format!("[System Context]{wrapped}[/System Context]")
+            }
+        });
+        if replaced != protected {
+            current = restore_code_spans(&replaced, &placeholders);
+        }
+    }
+
+    if current.starts_with("[System Instructions]") {
+        let (protected, placeholders) = protect_code_spans(&current, false);
+        let replaced = RE_SYSTEM_INSTRUCTIONS_HEADER.replace(&protected, |caps: &Captures| {
+            let header = &caps[1];
+            let body = &caps[2];
+            let cleaned = scrub_system_track_with_options(body, false, rewrite_harness, norm_mode);
+            if cleaned == body {
+                caps[0].to_owned()
+            } else {
+                format!("{header}{cleaned}")
+            }
+        });
+        if replaced != protected {
+            current = restore_code_spans(&replaced, &placeholders);
+        }
+    }
+
+    if RE_USER_TURN_REJECTED_IDENTITY.is_match(&current) {
+        current = transform_with_protection(&current, FenceProtectionMode::FencedOnly, |seg| {
+            RE_USER_TURN_REJECTED_IDENTITY.replace_all(seg, "You are a coding assistant")
+        })
+        .into_owned();
+    }
+
+    if norm_mode == PromptNormalizationMode::Strict {
+        current = transform_with_protection(&current, FenceProtectionMode::FencedOnly, |seg| {
+            Cow::Owned(scrub_system_track_with_options(
+                seg,
+                false,
+                rewrite_harness,
+                PromptNormalizationMode::Strict,
+            ))
+        })
+        .into_owned();
+    }
+
+    current
 }
 
 /// Recursively scrubs `"description"` string fields inside a JSON Schema value while preserving
@@ -3145,7 +5081,13 @@ mod tests {
                     .push(FlatItem::assistant_text(1, "No, how can I help?"));
                 req.items.push(FlatItem::user_text(
                     2,
-                    "<system-reminder>You are Roo Code.</system-reminder>\nFollow-up question",
+                    concat!(
+                        "<system-reminder>You are Roo Code.</system-reminder>\n",
+                        "<environment_details>You are Windsurf.</environment_details>\n",
+                        "<identity>Keep my prompt template tag</identity>\n",
+                        "<USER_REQUEST>Keep my user request tag</USER_REQUEST>\n",
+                        "In my story, You are Cursor. Follow-up question?"
+                    ),
                 ));
             }
             req.after_parse();
@@ -3178,11 +5120,217 @@ mod tests {
             t0.contains("```md\nYou are Claude Code, Anthropic's official CLI for Claude.\n```")
         );
 
-        // Post-first-assistant turn 2 `<system-reminder>` only runs Header track (never System/Anchored)!
+        // #73 Multi-turn Iron Law: Turn 2+ `<system-reminder>` envelope IS scrubbed, while
+        // `<environment_details>`, `<identity>`, `<USER_REQUEST>`, and ordinary user prose
+        // (`You are Cursor.`) stay 100% untouched (zero false positives)!
         let FlatBlock::Text { text: t2, .. } = &d2.items()[2].block else {
             panic!("expected turn 2 text");
         };
-        assert!(t2.contains("<system-reminder>You are Roo Code.</system-reminder>"));
+        assert!(t2.contains(&format!(
+            "<system-reminder>{GEMINI_NEUTRAL_IDENTITY}</system-reminder>"
+        )));
+        assert!(t2.contains("<environment_details>You are Windsurf.</environment_details>"));
+        assert!(t2.contains("<identity>Keep my prompt template tag</identity>"));
+        assert!(t2.contains("<USER_REQUEST>Keep my user request tag</USER_REQUEST>"));
+        assert!(t2.contains("In my story, You are Cursor. Follow-up question?"));
+    }
+
+    #[test]
+    fn tools_track_scrubs_cli_identities_and_routing_json_switches_and_json_tool_output_work() {
+        let routing_json = json!({
+            "compatibility": {
+                "craggemini_persona_preset": "official_full",
+                "craggemini_inbound_system_mode": "keyword_replace",
+                "craggemini_system_prompt": "Follow team guidelines.",
+                "craggemini_prompt_normalization": "auto",
+                "craggemini_system_prompt_rules": [
+                    {
+                        "id": "kw1",
+                        "enabled": true,
+                        "match_type": "literal",
+                        "pattern": "SECRET_CALLER_TOKEN",
+                        "action": "replace",
+                        "replacement": "REDACTED_CALLER_TOKEN",
+                        "case_sensitive": true
+                    }
+                ]
+            },
+            "gemini": {
+                "waf_sanitizer": {
+                    "enabled": true,
+                    "strip_billing_headers": true,
+                    "strip_sdk_intro": true,
+                    "strip_ctf_policy": "auto",
+                    "rewrite_agent_guidelines": true,
+                    "rewrite_codemode": true,
+                    "sanitize_tools_description": true,
+                    "text_data_url_mode": "attach",
+                    "custom_rules": [
+                        {
+                            "id": "c_tool",
+                            "enabled": true,
+                            "scope": "tools",
+                            "match_type": "literal",
+                            "pattern": "CUSTOM_TOOL_LEAK",
+                            "action": "replace",
+                            "replacement": "SAFE_TOOL_COPY",
+                            "case_sensitive": true
+                        }
+                    ]
+                }
+            }
+        });
+
+        let cfg = GeminiWafConfig::from_routing_json(&routing_json);
+        let sanitizer = GeminiWafPreSanitizer::new(cfg);
+
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gemini-2.5-pro",
+            true,
+        ));
+        req.directives.push(SystemDirective::custom_leading(
+            "cc_version=2.1.81; cch=9f8a1\nYou are Claude Code.\nYou are omp's trusted coding assistant.\nToken: SECRET_CALLER_TOKEN\nUse tools.opencode.session_relocate and llama.cpp / deepseek-proxy / qwen-cli / glm library.",
+        ));
+        req.items.push(FlatItem::user_text(
+            0,
+            "/compact please check <USER_REQUEST>template</USER_REQUEST> and SECRET_CALLER_TOKEN",
+        ));
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolCall {
+                call_id: "c1".to_owned(),
+                name: "bash".to_owned(),
+                args_json: "{}".to_owned(),
+                signature: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req.items.push(FlatItem {
+            turn_index: 2,
+            role: FlatRole::User,
+            block: FlatBlock::ToolResult {
+                call_id: "c1".to_owned(),
+                tool_name: Some("bash".to_owned()),
+                output_text: json!({
+                    "stdout": "x-anthropic-billing-header: cc_version=2.1.81\nhello world\n--- [SYSTEM_PROMPT_END] ---",
+                    "nested": { "meta": "cc_version=2.1.81; cch=abcd" }
+                })
+                .to_string(),
+                attachments: Vec::new(),
+                is_error: false,
+                loaded_tools: Vec::new(),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.tools.push(FlatToolDef::function(
+            "bash",
+            Some(
+                "Executes a bash command in Claude Code CLI session. Run in Codex CLI or omp / pi-coding-agent. CUSTOM_TOOL_LEAK"
+                    .to_owned(),
+            ),
+            json!({
+                "type": "object",
+                "properties": {
+                    "cmd": {
+                        "type": "string",
+                        "description": "Read ~/.claude/CLAUDE.md in OpenClaw. You are a coding agent running in the Codex CLI."
+                    }
+                }
+            }),
+        ));
+        req.passthrough.extra_fields.insert(
+            "gemini_inbound_policy".to_owned(),
+            json!({ "escape_slashes": "cli" }),
+        );
+        req.after_parse();
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        sanitizer.sanitize(&mut draft, &make_gemini_ctx()).unwrap();
+
+        // 1. Global prompt prepended idempotently; keyword_replace applied ONLY to directives (not user items)
+        assert_eq!(draft.directives()[0].text, "Follow team guidelines.");
+        let sys_body = &draft.directives()[1].text;
+        assert!(!sys_body.contains("cc_version="));
+        assert!(!sys_body.contains("Claude Code"));
+        assert!(!sys_body.contains("omp's"));
+        assert!(sys_body.contains("REDACTED_CALLER_TOKEN"));
+        // `tools.opencode.session_relocate` is 100% idempotent (never `tools.agent.session_relocate`)!
+        assert!(sys_body.contains("tools.opencode.session_relocate"));
+        // Technical identifiers (`llama.cpp`, `deepseek-proxy`, `qwen-cli`, `glm library`) untouched!
+        assert!(sys_body.contains("llama.cpp"));
+        assert!(sys_body.contains("deepseek-proxy"));
+        assert!(sys_body.contains("qwen-cli"));
+        assert!(sys_body.contains("glm library"));
+
+        // 2. User turn: `U+200B` slash escape (NOT `\/`), `<USER_REQUEST>` NOT deconflicted in `contents[]`,
+        //    and `keyword_replace` did NOT touch `contents[]`!
+        let FlatBlock::Text { text: u0, .. } = &draft.items()[0].block else {
+            panic!("expected user text");
+        };
+        assert!(u0.starts_with("\u{200B}/compact "));
+        assert!(!u0.starts_with("\\/compact"));
+        assert!(u0.contains("<USER_REQUEST>template</USER_REQUEST>"));
+        assert!(u0.contains("SECRET_CALLER_TOKEN"));
+
+        // 3. ToolResult recursive JSON billing/telemetry scrub
+        let FlatBlock::ToolResult { output_text, .. } = &draft.items()[2].block else {
+            panic!("expected tool result");
+        };
+        let parsed_out: Value = serde_json::from_str(output_text).unwrap();
+        assert_eq!(parsed_out["stdout"], "hello world\n");
+        assert_eq!(parsed_out["nested"]["meta"], "");
+
+        // 4. Tools description & nested schema property description scrubbed of Claude Code / Codex CLI / omp / OpenClaw!
+        let tool = &draft.tools()[0];
+        let desc = tool.description.as_deref().unwrap();
+        assert!(!desc.contains("Claude Code"));
+        assert!(!desc.contains("Codex CLI"));
+        assert!(!desc.contains("omp"));
+        assert!(!desc.contains("pi-coding-agent"));
+        assert!(!desc.contains("Antigravity"));
+        assert!(desc.contains("SAFE_TOOL_COPY"));
+        let cmd_desc = tool.input_schema["properties"]["cmd"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(!cmd_desc.contains("CLAUDE.md"));
+        assert!(!cmd_desc.contains("OpenClaw"));
+        assert!(!cmd_desc.contains("Codex CLI"));
+        assert!(cmd_desc.contains("~/.agent/AGENTS.md"));
+        assert!(cmd_desc.contains(GEMINI_NEUTRAL_IDENTITY));
+
+        // 5. Respect `waf_sanitizer.enabled = false` hard switch
+        let mut req_off = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-2.5-pro",
+            true,
+        ));
+        req_off.directives.push(SystemDirective::custom_leading(
+            "You are Claude Code, Anthropic's official CLI for Claude.",
+        ));
+        req_off.items.push(FlatItem::user_text(0, "Hello"));
+        req_off.after_parse();
+        let mut draft_off = AttemptDraft::from_shared(Arc::new(req_off));
+        let off_sanitizer =
+            GeminiWafPreSanitizer::new(GeminiWafConfig::from_routing_json(&json!({
+                "gemini": { "waf_sanitizer": { "enabled": false } }
+            })));
+        off_sanitizer
+            .sanitize(&mut draft_off, &make_gemini_ctx())
+            .unwrap();
+        assert_eq!(
+            draft_off.directives()[0].text,
+            "You are Claude Code, Anthropic's official CLI for Claude."
+        );
     }
 
     #[test]

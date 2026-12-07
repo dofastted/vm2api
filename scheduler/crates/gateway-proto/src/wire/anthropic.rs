@@ -48,11 +48,83 @@ use http::{HeaderMap, StatusCode};
 use regex::Regex;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, RwLock};
 
 const CLIENT_SIG_PREFIX: &str = "sig_cr_";
+const SIG_OWNER_EDGE_CHARS: usize = 100;
+const SIG_OWNER_MIN_CHARS: usize = 8;
+const SIG_OWNER_MAX_ENTRIES: usize = 32_768;
+
+#[derive(Default)]
+struct SignatureOwnerRegistry {
+    owners: HashMap<String, CompactString>,
+    order: VecDeque<String>,
+}
+
+static ANTHROPIC_SIG_OWNERS: LazyLock<RwLock<SignatureOwnerRegistry>> =
+    LazyLock::new(|| RwLock::new(SignatureOwnerRegistry::default()));
+
+/// Computes a deterministic 32-hex key for an Anthropic `thinking.signature` or
+/// `redacted_thinking.data` blob (matching `thinking_signature_key` in `body_prep.rs:2170` /
+/// `thinking-owner.mjs:54` for `>= 24` chars and extending cleanly down to 8 chars).
+pub fn anthropic_signature_owner_key(raw: &str) -> Option<String> {
+    let sig = raw.trim();
+    let char_len = sig.chars().count();
+    if char_len < SIG_OWNER_MIN_CHARS {
+        return None;
+    }
+    let material = if char_len <= SIG_OWNER_EDGE_CHARS * 2 {
+        sig.to_owned()
+    } else {
+        let head: String = sig.chars().take(SIG_OWNER_EDGE_CHARS).collect();
+        let tail: String = sig.chars().skip(char_len - SIG_OWNER_EDGE_CHARS).collect();
+        format!("{head}{tail}")
+    };
+    let preimage = format!("{char_len}:{material}");
+    let digest = sha256(preimage.as_bytes());
+    Some(hex_encode_lower(&digest)[..32].to_owned())
+}
+
+/// Binds an upstream Anthropic `thinking.signature` or `redacted_thinking.data` payload to its
+/// issuing `account_id` without mutating wire signature bytes (#69 #2).
+pub fn record_anthropic_signature_owner(raw_sig_or_data: &str, account_id: &str) {
+    let acct = account_id.trim();
+    if acct.is_empty() {
+        return;
+    }
+    let Some(key) = anthropic_signature_owner_key(raw_sig_or_data) else {
+        return;
+    };
+    if let Ok(guard) = ANTHROPIC_SIG_OWNERS.read() {
+        if guard.owners.get(&key).is_some_and(|v| v.as_str() == acct) {
+            return;
+        }
+    }
+    if let Ok(mut guard) = ANTHROPIC_SIG_OWNERS.write() {
+        let existed = guard.owners.contains_key(&key);
+        guard.owners.insert(key.clone(), CompactString::from(acct));
+        if !existed {
+            if guard.order.len() >= SIG_OWNER_MAX_ENTRIES {
+                if let Some(oldest) = guard.order.pop_front() {
+                    guard.owners.remove(&oldest);
+                }
+            }
+            guard.order.push_back(key);
+        }
+    }
+}
+
+/// Resolves the `account_id` that originally issued an Anthropic `thinking.signature` or
+/// `redacted_thinking.data` blob.
+pub fn lookup_anthropic_signature_owner(raw_sig_or_data: &str) -> Option<CompactString> {
+    let key = anthropic_signature_owner_key(raw_sig_or_data)?;
+    ANTHROPIC_SIG_OWNERS
+        .read()
+        .ok()
+        .and_then(|g| g.owners.get(&key).cloned())
+}
 
 static CLAUDE_CLI_UA_VER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^claude-cli/(\d+\.\d+\.\d+)\b").unwrap());
@@ -2040,7 +2112,7 @@ fn extract_origin_account_from_block_or_sig(
             }
         }
     }
-    None
+    lookup_anthropic_signature_owner(sig_str)
 }
 
 fn parse_inline_tool_op(btype: &str, bobj: &Map<String, Value>) -> Option<InlineToolOp> {
@@ -2724,6 +2796,7 @@ struct OpenAnthropicBlock {
 pub struct AnthropicStreamEncoder {
     message_id: String,
     model: String,
+    service_tier: Option<CompactString>,
     started_message: bool,
     stopped: bool,
     errored: bool,
@@ -2734,9 +2807,79 @@ pub struct AnthropicStreamEncoder {
     ignored_upstream_indices: HashSet<u32>,
 }
 
+fn build_anthropic_usage_object(
+    usage: &FlatUsage,
+    service_tier: Option<&str>,
+    always_include_input: bool,
+    min_one_output: bool,
+) -> Map<String, Value> {
+    let mut usage_obj = Map::new();
+    if always_include_input {
+        usage_obj.insert(
+            "input_tokens".to_owned(),
+            Value::Number(usage.input_tokens.unwrap_or(0).into()),
+        );
+    } else if let Some(inp) = usage.input_tokens.filter(|&v| v > 0) {
+        usage_obj.insert("input_tokens".to_owned(), Value::Number(inp.into()));
+    }
+
+    let out_toks = if min_one_output {
+        usage.output_tokens.unwrap_or(1).max(1)
+    } else {
+        usage.output_tokens.unwrap_or(0)
+    };
+    usage_obj.insert("output_tokens".to_owned(), Value::Number(out_toks.into()));
+
+    if let Some(cr) = usage.cache_read_input_tokens.filter(|&v| v > 0) {
+        usage_obj.insert(
+            "cache_read_input_tokens".to_owned(),
+            Value::Number(cr.into()),
+        );
+    }
+
+    let five_opt = usage.cache_creation_5m_tokens;
+    let hour_opt = usage.cache_creation_1h_tokens;
+    let split_sum = five_opt.unwrap_or(0).saturating_add(hour_opt.unwrap_or(0));
+    let effective_cw = usage
+        .cache_creation_input_tokens
+        .map(|cw| cw.max(split_sum))
+        .or_else(|| (split_sum > 0).then_some(split_sum));
+    if let Some(cw) = effective_cw.filter(|&v| v > 0) {
+        usage_obj.insert(
+            "cache_creation_input_tokens".to_owned(),
+            Value::Number(cw.into()),
+        );
+    }
+    if five_opt.is_some() || hour_opt.is_some() {
+        usage_obj.insert(
+            "cache_creation".to_owned(),
+            json!({
+                "ephemeral_5m_input_tokens": five_opt.unwrap_or(0),
+                "ephemeral_1h_input_tokens": hour_opt.unwrap_or(0),
+            }),
+        );
+    }
+
+    if let Some(tier) = service_tier.map(str::trim).filter(|s| !s.is_empty()) {
+        usage_obj.insert("service_tier".to_owned(), Value::String(tier.to_owned()));
+    }
+
+    usage_obj
+}
+
 impl AnthropicStreamEncoder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_service_tier(mut self, tier: impl Into<CompactString>) -> Self {
+        let t = tier.into();
+        self.service_tier = (!t.trim().is_empty()).then_some(t);
+        self
+    }
+
+    pub fn set_service_tier(&mut self, tier: Option<CompactString>) {
+        self.service_tier = tier.filter(|t| !t.trim().is_empty());
     }
 
     fn effective_message_id(&self) -> String {
@@ -2757,27 +2900,8 @@ impl AnthropicStreamEncoder {
         }
         self.started_message = true;
         let id = self.effective_message_id();
-        let mut usage_obj = Map::new();
-        usage_obj.insert(
-            "input_tokens".to_owned(),
-            Value::Number(self.usage.input_tokens.unwrap_or(0).into()),
-        );
-        usage_obj.insert(
-            "output_tokens".to_owned(),
-            Value::Number(self.usage.output_tokens.unwrap_or(1).max(1).into()),
-        );
-        if let Some(cr) = self.usage.cache_read_input_tokens.filter(|&v| v > 0) {
-            usage_obj.insert(
-                "cache_read_input_tokens".to_owned(),
-                Value::Number(cr.into()),
-            );
-        }
-        if let Some(cw) = self.usage.cache_creation_input_tokens.filter(|&v| v > 0) {
-            usage_obj.insert(
-                "cache_creation_input_tokens".to_owned(),
-                Value::Number(cw.into()),
-            );
-        }
+        let usage_obj =
+            build_anthropic_usage_object(&self.usage, self.service_tier.as_deref(), true, true);
 
         let payload = json!({
             "type": "message_start",
@@ -2899,6 +3023,10 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
         WireProtocol::Anthropic
     }
 
+    fn set_service_tier(&mut self, tier: Option<CompactString>) {
+        AnthropicStreamEncoder::set_service_tier(self, tier);
+    }
+
     fn encode(&mut self, ev: FlatStreamEvent, out: &mut BytesMut) -> Result<(), WireError> {
         if self.stopped || self.errored {
             return Ok(());
@@ -2944,6 +3072,9 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 if signature.raw_signature.is_empty() {
                     return Ok(());
                 }
+                if let Some(ref acct) = signature.origin_account_id {
+                    record_anthropic_signature_owner(&signature.raw_signature, acct);
+                }
                 let c_idx =
                     self.ensure_open_thinking_or_text(out, index, AnthropicBlockKind::Thinking);
                 write_named_sse(
@@ -2961,7 +3092,13 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
             }
             FlatStreamEvent::SealedThinking { sealed, .. } => {
                 match sealed {
-                    SealedBlob::AnthropicRedactedThinking { data, .. } => {
+                    SealedBlob::AnthropicRedactedThinking {
+                        data,
+                        origin_account_id,
+                    } => {
+                        if let Some(ref acct) = origin_account_id {
+                            record_anthropic_signature_owner(&data, acct);
+                        }
                         self.ensure_message_start(out);
                         self.close_open_blocks(out, None, false);
                         let c_idx = self.next_client_index;
@@ -3171,26 +3308,12 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 };
                 let wire_reason = anthropic_wire_stop_reason(&effective_reason);
 
-                let mut usage_delta = Map::new();
-                usage_delta.insert(
-                    "output_tokens".to_owned(),
-                    Value::Number(self.usage.output_tokens.unwrap_or(0).into()),
+                let usage_delta = build_anthropic_usage_object(
+                    &self.usage,
+                    self.service_tier.as_deref(),
+                    false,
+                    false,
                 );
-                if let Some(inp) = self.usage.input_tokens.filter(|&v| v > 0) {
-                    usage_delta.insert("input_tokens".to_owned(), Value::Number(inp.into()));
-                }
-                if let Some(cr) = self.usage.cache_read_input_tokens.filter(|&v| v > 0) {
-                    usage_delta.insert(
-                        "cache_read_input_tokens".to_owned(),
-                        Value::Number(cr.into()),
-                    );
-                }
-                if let Some(cw) = self.usage.cache_creation_input_tokens.filter(|&v| v > 0) {
-                    usage_delta.insert(
-                        "cache_creation_input_tokens".to_owned(),
-                        Value::Number(cw.into()),
-                    );
-                }
 
                 write_named_sse(
                     out,
@@ -3325,14 +3448,11 @@ fn build_anthropic_error_json(err: &CanonicalStreamError) -> Value {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AnthropicResponseRenderer;
 
-impl ClientResponseRenderer for AnthropicResponseRenderer {
-    fn wire_protocol(&self) -> WireProtocol {
-        WireProtocol::Anthropic
-    }
-
-    fn render(
+impl AnthropicResponseRenderer {
+    pub fn render_with_service_tier(
         &self,
         response: &CollectedFlatResponse,
+        service_tier: Option<&str>,
     ) -> Result<RenderedClientResponse, WireError> {
         let id = if response.message_id.is_empty() {
             synth_prefixed_id("msg_", &response.model, response.blocks.len() as u64)
@@ -3354,7 +3474,13 @@ impl ClientResponseRenderer for AnthropicResponseRenderer {
                 } => {
                     if let Some(sealed_blob) = sealed {
                         match sealed_blob {
-                            SealedBlob::AnthropicRedactedThinking { data, .. } => {
+                            SealedBlob::AnthropicRedactedThinking {
+                                data,
+                                origin_account_id,
+                            } => {
+                                if let Some(acct) = origin_account_id {
+                                    record_anthropic_signature_owner(data, acct);
+                                }
                                 content.push(json!({
                                     "type": "redacted_thinking",
                                     "data": data,
@@ -3371,6 +3497,11 @@ impl ClientResponseRenderer for AnthropicResponseRenderer {
                         continue;
                     }
                     let thought_str = text.as_deref().unwrap_or("");
+                    if let Some(sig) = signature {
+                        if let Some(ref acct) = sig.origin_account_id {
+                            record_anthropic_signature_owner(&sig.raw_signature, acct);
+                        }
+                    }
                     let sig_str = signature
                         .as_ref()
                         .map(|s| s.raw_signature.as_str())
@@ -3460,31 +3591,7 @@ impl ClientResponseRenderer for AnthropicResponseRenderer {
         };
         let stop_reason_str = anthropic_wire_stop_reason(&effective_stop);
 
-        let mut usage_obj = Map::new();
-        usage_obj.insert(
-            "input_tokens".to_owned(),
-            Value::Number(response.usage.input_tokens.unwrap_or(0).into()),
-        );
-        usage_obj.insert(
-            "output_tokens".to_owned(),
-            Value::Number(response.usage.output_tokens.unwrap_or(0).into()),
-        );
-        if let Some(cr) = response.usage.cache_read_input_tokens.filter(|&v| v > 0) {
-            usage_obj.insert(
-                "cache_read_input_tokens".to_owned(),
-                Value::Number(cr.into()),
-            );
-        }
-        if let Some(cw) = response
-            .usage
-            .cache_creation_input_tokens
-            .filter(|&v| v > 0)
-        {
-            usage_obj.insert(
-                "cache_creation_input_tokens".to_owned(),
-                Value::Number(cw.into()),
-            );
-        }
+        let usage_obj = build_anthropic_usage_object(&response.usage, service_tier, true, false);
 
         let body_json = json!({
             "id": id,
@@ -3499,6 +3606,19 @@ impl ClientResponseRenderer for AnthropicResponseRenderer {
 
         let body = Bytes::from(serde_json::to_vec(&body_json)?);
         Ok(RenderedClientResponse::json(StatusCode::OK, body))
+    }
+}
+
+impl ClientResponseRenderer for AnthropicResponseRenderer {
+    fn wire_protocol(&self) -> WireProtocol {
+        WireProtocol::Anthropic
+    }
+
+    fn render(
+        &self,
+        response: &CollectedFlatResponse,
+    ) -> Result<RenderedClientResponse, WireError> {
+        self.render_with_service_tier(response, None)
     }
 }
 
@@ -3812,5 +3932,130 @@ mod tests {
         let trunc_sse = std::str::from_utf8(&trunc_out).unwrap();
         assert!(!trunc_sse.contains("message_stop"));
         assert!(!trunc_sse.contains("[DONE]"));
+    }
+
+    #[test]
+    fn stream_encoder_preserves_cache_creation_split_service_tier_and_binds_raw_signature_owner() {
+        let raw_real_sig = "EqoBCkYIARACGAIiQRealAnthropicSignatureWithoutPrefix0123456789";
+        let raw_redacted = "Ev4BCkYIARACGAIiQRealRedactedThinkingPayload0123456789abcdef";
+
+        let mut enc = AnthropicStreamEncoder::new().with_service_tier("standard");
+        let mut out = BytesMut::new();
+        let events = vec![
+            FlatStreamEvent::MessageStart {
+                message_id: "msg_sig_bind".to_owned(),
+                model: "claude-sonnet-5-5".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::Usage(FlatUsage {
+                input_tokens: Some(42),
+                output_tokens: Some(1),
+                cache_read_input_tokens: Some(1024),
+                cache_creation_input_tokens: Some(2560),
+                cache_creation_5m_tokens: Some(512),
+                cache_creation_1h_tokens: Some(2048),
+                reasoning_tokens: None,
+            }),
+            FlatStreamEvent::ThinkingStart { index: 0 },
+            FlatStreamEvent::ThinkingDelta {
+                index: 0,
+                text: "Checking invariants.".to_owned(),
+            },
+            FlatStreamEvent::ThinkingSignature {
+                index: 0,
+                signature: VendorSignature::new(
+                    VendorProto::Anthropic,
+                    Some(CompactString::const_new("acct-owner-alpha")),
+                    raw_real_sig,
+                ),
+            },
+            FlatStreamEvent::SealedThinking {
+                index: 1,
+                sealed: SealedBlob::AnthropicRedactedThinking {
+                    data: raw_redacted.to_owned(),
+                    origin_account_id: Some(CompactString::const_new("acct-owner-alpha")),
+                },
+            },
+            FlatStreamEvent::TextDelta {
+                index: 2,
+                text: "Done.".to_owned(),
+            },
+            FlatStreamEvent::Usage(FlatUsage {
+                output_tokens: Some(19),
+                ..Default::default()
+            }),
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+            },
+        ];
+
+        let mut collector = FlatResultCollector::new();
+        for ev in events {
+            collector.push(ev.clone());
+            enc.encode(ev, &mut out).unwrap();
+        }
+        enc.finish(&mut out).unwrap();
+
+        let sse = std::str::from_utf8(&out).unwrap();
+        assert!(sse.contains("\"ephemeral_1h_input_tokens\":2048"));
+        assert!(sse.contains("\"ephemeral_5m_input_tokens\":512"));
+        assert!(sse.contains("\"service_tier\":\"standard\""));
+        // Wire signature stays 100% unmutated (zero `sig_cr_` prefix injection on real signatures).
+        assert!(sse.contains(&format!("\"signature\":\"{raw_real_sig}\"")));
+
+        let collected = collector.finish().unwrap();
+        let rendered = AnthropicResponseRenderer
+            .render_with_service_tier(&collected, Some("standard"))
+            .unwrap();
+        let rendered_json: Value = serde_json::from_slice(&rendered.body).unwrap();
+        assert_eq!(
+            rendered_json["usage"]["cache_creation"]["ephemeral_1h_input_tokens"],
+            2048
+        );
+        assert_eq!(
+            rendered_json["usage"]["cache_creation"]["ephemeral_5m_input_tokens"],
+            512
+        );
+        assert_eq!(rendered_json["usage"]["service_tier"], "standard");
+
+        // Turn 2 replay: client echoes raw unprefixed `signature` and `redacted_thinking.data`;
+        // `AnthropicWireParser` resolves `origin_account_id == Some("acct-owner-alpha")`!
+        let turn2_raw = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-5-5",
+            "messages": [
+                { "role": "user", "content": "Hello" },
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "thinking", "thinking": "Checking invariants.", "signature": raw_real_sig },
+                        { "type": "redacted_thinking", "data": raw_redacted },
+                        { "type": "text", "text": "Done." }
+                    ]
+                },
+                { "role": "user", "content": "Next step" }
+            ]
+        }))
+        .unwrap();
+        let turn2_norm = AnthropicWireParser
+            .parse_normalized(&turn2_raw, &HeaderMap::new())
+            .unwrap();
+        match &turn2_norm.items[1].block {
+            FlatBlock::Thinking {
+                signature: Some(sig),
+                ..
+            } => assert_eq!(sig.origin_account_id.as_deref(), Some("acct-owner-alpha")),
+            other => panic!("expected signed Thinking, got {other:?}"),
+        }
+        match &turn2_norm.items[2].block {
+            FlatBlock::Thinking {
+                sealed:
+                    Some(SealedBlob::AnthropicRedactedThinking {
+                        origin_account_id, ..
+                    }),
+                ..
+            } => assert_eq!(origin_account_id.as_deref(), Some("acct-owner-alpha")),
+            other => panic!("expected AnthropicRedactedThinking, got {other:?}"),
+        }
     }
 }
