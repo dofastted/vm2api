@@ -34,6 +34,7 @@ import {
   refusalGuardError,
   refusalGuardPolicy,
   refusalSessionId,
+  resolveAuditSessionIdentity,
   resolveSessionBlockCopy,
   upstream400CategoryFromReason,
   upstream400ReasonFor,
@@ -2990,4 +2991,169 @@ test('Google/Gemini upstream 429 never fails over, marks session as Gemini-only 
   } finally {
     await closeCacheRuntime()
   }
+})
+
+test('deriveGeminiStatelessSessionId isolates shared [0..1] system/developer prefixes while preserving stateless turn continuation (#3252)', () => {
+  const model = 'gemini-4-neon'
+  const apiKeyId = 'shared-test-proxy-key'
+  const commonSystems = [
+    { role: 'system', content: 'You are a helpful coding assistant.' },
+    { role: 'system', content: 'Shared tool and workspace instructions.' },
+  ]
+
+  // 1. OpenAI chat messages: 2 shared system turns + distinct user turns must NOT collide.
+  const msgA = {
+    model,
+    messages: [...commonSystems, { role: 'user', content: 'Independent conversation A: explain a loop.' }],
+  }
+  const msgB = { model, messages: [...commonSystems, { role: 'user', content: 'hi' }] }
+  const sidA = deriveGeminiStatelessSessionId({ inbound: msgA, apiKeyId, model })
+  const sidB = deriveGeminiStatelessSessionId({ inbound: msgB, apiKeyId, model })
+  assert.match(sidA, /^gemfp_[0-9a-f]{24}$/)
+  assert.match(sidB, /^gemfp_[0-9a-f]{24}$/)
+  assert.notEqual(sidA, sidB, 'shared [0..1] system messages must not collide distinct user turns')
+
+  // 2. Developer role + long (>8KB) shared system prompts must still keep user turns in the seed.
+  const hugeSys = 'S'.repeat(6000)
+  const devA = {
+    model,
+    messages: [
+      { role: 'developer', content: hugeSys },
+      { role: 'system', content: hugeSys },
+      { role: 'user', content: 'Question alpha' },
+    ],
+  }
+  const devB = {
+    model,
+    messages: [
+      { role: 'developer', content: hugeSys },
+      { role: 'system', content: hugeSys },
+      { role: 'user', content: 'Question beta' },
+    ],
+  }
+  assert.notEqual(
+    deriveGeminiStatelessSessionId({ inbound: devA, apiKeyId, model }),
+    deriveGeminiStatelessSessionId({ inbound: devB, apiKeyId, model }),
+    'long shared developer/system prompts must not truncate out distinct user turns',
+  )
+
+  // 3. Responses `input` and Gemini `contents` arrays with leading system turns also isolate distinct user turns.
+  assert.notEqual(
+    deriveGeminiStatelessSessionId({
+      inbound: { model, input: [...commonSystems, { role: 'user', content: 'Input A' }] },
+      apiKeyId,
+      model,
+    }),
+    deriveGeminiStatelessSessionId({
+      inbound: { model, input: [...commonSystems, { role: 'user', content: 'Input B' }] },
+      apiKeyId,
+      model,
+    }),
+  )
+  assert.notEqual(
+    deriveGeminiStatelessSessionId({
+      inbound: {
+        contents: [
+          { role: 'system', parts: [{ text: 'Sys 1' }] },
+          { role: 'system', parts: [{ text: 'Sys 2' }] },
+          { role: 'user', parts: [{ text: 'Gemini A' }] },
+        ],
+      },
+      apiKeyId,
+      model,
+    }),
+    deriveGeminiStatelessSessionId({
+      inbound: {
+        contents: [
+          { role: 'system', parts: [{ text: 'Sys 1' }] },
+          { role: 'system', parts: [{ text: 'Sys 2' }] },
+          { role: 'user', parts: [{ text: 'Gemini B' }] },
+        ],
+      },
+      apiKeyId,
+      model,
+    }),
+  )
+
+  // 4. Legitimate stateless turn continuation (same leading system + first 2 non-system turns) stays stable.
+  const turn2 = {
+    model,
+    messages: [
+      ...commonSystems,
+      { role: 'user', content: 'Explain quicksort' },
+      { role: 'assistant', content: 'Quicksort partitions around a pivot.' },
+      { role: 'user', content: 'Now show Python code' },
+    ],
+  }
+  const turn2MutatedTail = {
+    model,
+    messages: [...turn2.messages.slice(0, 4), { role: 'user', content: 'Rewritten tail ask' }],
+  }
+  const turn3Continuation = {
+    model,
+    messages: [
+      ...turn2.messages,
+      { role: 'assistant', content: 'Here is Python code.' },
+      { role: 'user', content: 'Add type hints' },
+    ],
+  }
+  const sidTurn2 = deriveGeminiStatelessSessionId({ inbound: turn2, apiKeyId, model })
+  assert.equal(
+    deriveGeminiStatelessSessionId({ inbound: turn2MutatedTail, apiKeyId, model }),
+    sidTurn2,
+    'mutating tail turn must keep the same stateless session ID',
+  )
+  assert.equal(
+    deriveGeminiStatelessSessionId({ inbound: turn3Continuation, apiKeyId, model }),
+    sidTurn2,
+    'appending subsequent turns must keep the same stateless session ID',
+  )
+})
+
+// 5. Pre-dispatch integration: a 429 block on session A must not block session B sharing [0..1] system prompts.
+test('pre-dispatch isolates stateless Gemini 429 session blocks across shared [0..1] system prompts (#3252)', async () => {
+  const model = 'gemini-4-neon'
+  const apiKeyId = 'shared-test-proxy-key'
+  const commonSystems = [
+    { role: 'system', content: 'You are a helpful coding assistant.' },
+    { role: 'system', content: 'Shared tool and workspace instructions.' },
+  ]
+  const msgA = {
+    model,
+    messages: [...commonSystems, { role: 'user', content: 'Independent conversation A: explain a loop.' }],
+  }
+  const msgB = { model, messages: [...commonSystems, { role: 'user', content: 'hi' }] }
+  const sidA = deriveGeminiStatelessSessionId({ inbound: msgA, apiKeyId, model })
+
+  await withDb(async (db) => {
+    const devices = new RefusalDeviceBlocksRepo(db)
+    const guards = new RefusalGuardsRepo(db)
+    const sessions = new RefusalSessionBlocksRepo(db)
+    const policy = refusalGuardPolicy(() => undefined)
+    const identityA = resolveAuditSessionIdentity({
+      inbound: msgA,
+      principal: `key:${apiKeyId}`,
+      channel: 'gemini',
+      apiKeyId,
+      model,
+    })
+    assert.equal(identityA.sessionId, sidA)
+    devices.blockSession(identityA, {
+      requestId: 'req-3252-a',
+      reason: GEMINI_429_REFUSAL_REASON,
+      ttlMs: 10 * 60_000,
+    })
+    const preB = await runUnifiedPreDispatch({
+      req: { apiKeyRecord: { id: apiKeyId } },
+      inbound: msgB,
+      policy,
+      jev: { enabled: false, hard_regex_enabled: false },
+      repo: guards,
+      devices,
+      sessions,
+      requestId: 'req-3252-b',
+      channel: 'gemini',
+    })
+    assert.equal(preB.action, 'allow', 'unrelated session B with shared system prompts must not be blocked by A')
+  })
 })

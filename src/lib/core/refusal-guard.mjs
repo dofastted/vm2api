@@ -1755,7 +1755,7 @@ function joinBoundedGeminiPrefixPieces(pieces) {
   const charPieces = normPieces.map((p) => Array.from(p))
   const totalBudget = GEMINI_PREFIX_SEED_MAX_CHARS - (charPieces.length - 1)
   if (totalBudget <= 0) return fullChars.slice(0, GEMINI_PREFIX_SEED_MAX_CHARS).join('')
-  const isSys = normPieces.map((p) => p.startsWith('sys:'))
+  const isSys = normPieces.map((p) => p.startsWith('sys:') || /^[cmi]\d+:(?:system|developer):/.test(p))
   const hasNonSys = isSys.some((v) => !v)
   const limits = new Array(charPieces.length).fill(0)
   let remaining = totalBudget
@@ -1810,6 +1810,20 @@ function joinBoundedGeminiPrefixPieces(pieces) {
   )
 }
 
+const GEMINI_PREFIX_SYSTEM_ROLES = new Set(['system', 'developer'])
+
+function collectGeminiPrefixTurns(items, tag, extractText, pieces) {
+  let nonSystemCount = 0
+  for (let i = 0; i < items.length && nonSystemCount < 2; i += 1) {
+    const item = items[i]
+    const role = (typeof item?.role === 'string' && item.role.trim().toLowerCase()) || 'user'
+    const text = extractText(item)
+    if (!text) continue
+    pieces.push(`${tag}${i}:${role}:${text}`)
+    if (!GEMINI_PREFIX_SYSTEM_ROLES.has(role)) nonSystemCount += 1
+  }
+}
+
 function geminiConversationPrefixSeed(source) {
   if (!source || typeof source !== 'object') return ''
   const pieces = []
@@ -1822,23 +1836,18 @@ function geminiConversationPrefixSeed(source) {
     if (typeof gemini.contents === 'string' && gemini.contents.trim()) {
       pieces.push(`c0:${gemini.contents}`)
     } else if (Array.isArray(gemini.contents)) {
-      for (let i = 0; i < Math.min(2, gemini.contents.length); i += 1) {
-        const item = gemini.contents[i]
-        const role = (typeof item?.role === 'string' && item.role.trim().toLowerCase()) || 'user'
-        const text = typeof item === 'string' ? item : geminiPartsText(item)
-        if (text) pieces.push(`c${i}:${role}:${text}`)
-      }
+      collectGeminiPrefixTurns(
+        gemini.contents,
+        'c',
+        (item) => (typeof item === 'string' ? item : geminiPartsText(item)),
+        pieces,
+      )
     }
   }
   if (!pieces.length && Array.isArray(source.messages)) {
     const sys = prefixTextFromContent(source.system)
     if (sys) pieces.push(`sys:${sys}`)
-    for (let i = 0; i < Math.min(2, source.messages.length); i += 1) {
-      const msg = source.messages[i]
-      const role = (typeof msg?.role === 'string' && msg.role.trim().toLowerCase()) || 'user'
-      const text = prefixTextFromContent(msg?.content ?? msg)
-      if (text) pieces.push(`m${i}:${role}:${text}`)
-    }
+    collectGeminiPrefixTurns(source.messages, 'm', (msg) => prefixTextFromContent(msg?.content ?? msg), pieces)
   }
   if (!pieces.length && source.input !== undefined) {
     const sys = prefixTextFromContent(source.instructions)
@@ -1846,12 +1855,7 @@ function geminiConversationPrefixSeed(source) {
     if (typeof source.input === 'string' && source.input.trim()) {
       pieces.push(`i0:${source.input}`)
     } else if (Array.isArray(source.input)) {
-      for (let i = 0; i < Math.min(2, source.input.length); i += 1) {
-        const item = source.input[i]
-        const role = (typeof item?.role === 'string' && item.role.trim().toLowerCase()) || 'user'
-        const text = prefixTextFromContent(item)
-        if (text) pieces.push(`i${i}:${role}:${text}`)
-      }
+      collectGeminiPrefixTurns(source.input, 'i', (item) => prefixTextFromContent(item), pieces)
     }
   }
   if (!pieces.length && typeof source.prompt === 'string' && source.prompt.trim()) {
@@ -1863,7 +1867,7 @@ function geminiConversationPrefixSeed(source) {
 /**
  * Fallback deterministic session key for stateless Gemini clients (e.g. direct
  * `Go-http-client/1.1` calls to `/v1beta/models/...` without explicit session headers).
- * Keyed by `(apiKeyId || principal, modelFamily, prefixDigest(turns[0..1]))`.
+ * Keyed by `(apiKeyId || principal, modelFamily, prefixDigest(leading system + first 2 non-system turns))`.
  */
 export function deriveGeminiStatelessSessionId({
   inbound,
