@@ -27,6 +27,7 @@ import {
 import {
   ensureSharedCodexKernel,
   reconcileSharedCodexAccounts,
+  reconcileSharedCodexAccountsVerified,
   removeSharedCodexAccount,
   resetCodexKernelSupervisorCachesForTests,
   stopSharedCodexKernel,
@@ -938,4 +939,89 @@ test('real kin-codex-kernel ABI 2 --shared loopback: describe, reconcile, PUT/GE
   assert.equal(delB.removed, true)
   const afterDel = await listSharedCodexAccounts(target)
   assert.equal(afterDel.accounts.length, 1)
+})
+
+test('real kin-codex-kernel ABI 2 --shared loopback: verified reconcile detects dropped refs and re-registers them', {
+  skip: CAN_RUN_SHARED_KERNEL ? false : 'Linux + compiled kin-codex-kernel binary required',
+}, async (t) => {
+  const prevBin = process.env.KIN_CODEX_KERNEL_BIN
+  const prevMode = process.env.KIN_CODEX_KERNEL_MODE
+  process.env.KIN_CODEX_KERNEL_BIN = KERNEL_BIN
+  process.env.KIN_CODEX_KERNEL_MODE = 'shared'
+  resetCodexKernelClientCachesForTests()
+  resetCodexKernelSupervisorCachesForTests()
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-shared-verify-'))
+  const upstream = http.createServer(async (req, res) => {
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+  const { port } = upstream.address()
+  const baseUrl = `http://127.0.0.1:${port}/backend-api/codex`
+
+  t.after(async () => {
+    await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
+    resetCodexKernelClientCachesForTests()
+    resetCodexKernelSupervisorCachesForTests()
+    if (prevBin === undefined) delete process.env.KIN_CODEX_KERNEL_BIN
+    else process.env.KIN_CODEX_KERNEL_BIN = prevBin
+    if (prevMode === undefined) delete process.env.KIN_CODEX_KERNEL_MODE
+    else process.env.KIN_CODEX_KERNEL_MODE = prevMode
+    upstream.closeAllConnections?.()
+    await new Promise((resolve) => upstream.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  const started = await ensureSharedCodexKernel({
+    projectRoot: root,
+    testEndpoints: true,
+    chatgptBaseUrl: baseUrl,
+    oauthTokenUrl: `${baseUrl}/oauth/token`,
+    timeoutMs: 8000,
+  })
+  assert.equal(started.ok, true, `ensureSharedCodexKernel failed: ${JSON.stringify(started)}`)
+
+  const mkVm = (id) => ({
+    id,
+    platform: 'openai',
+    proxy: { id: 'px-local', scheme: 'local', host: 'local', port: 0 },
+  })
+  const vms = [mkVm('sh-ver-a'), mkVm('sh-ver-b')]
+
+  // Happy path: the verified wrapper reports the real registry count, not the
+  // submitted one.
+  const okRes = await reconcileSharedCodexAccountsVerified(vms, {
+    projectRoot: root,
+    verifyAttempts: 1,
+  })
+  assert.equal(okRes.ok, true)
+  assert.equal(okRes.verified, true)
+  assert.equal(okRes.accounts, 2)
+  assert.deepEqual(okRes.missing, [])
+
+  const target = { mode: 'shared', socketPath: started.socketPath, tokenPath: started.tokenPath, token: started.token }
+
+  // Simulate the production failure mode: the kernel registry silently drops
+  // an account that a plain reconcile ack already claimed.
+  const drop = await removeSharedCodexAccount('sh-ver-b', { projectRoot: root })
+  assert.equal(drop.ok, true)
+  const afterDrop = await listSharedCodexAccounts(target)
+  assert.equal(afterDrop.ok, true)
+  assert.equal(afterDrop.accounts.length, 1)
+
+  // The verified wrapper sees the missing ref, re-runs the reconcile, and
+  // converges within its retry budget.
+  const healRes = await reconcileSharedCodexAccountsVerified(vms, {
+    projectRoot: root,
+    verifyAttempts: 3,
+    verifyRetryDelayMs: 10,
+  })
+  assert.equal(healRes.ok, true)
+  assert.equal(healRes.verified, true)
+  assert.equal(healRes.accounts, 2)
+  assert.deepEqual(healRes.missing, [])
+
+  const afterHeal = await listSharedCodexAccounts(target)
+  assert.equal(afterHeal.accounts.length, 2)
 })
