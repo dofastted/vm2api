@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.25 — 2026-12-07 · 放宽官方工具校验允许 PowerShell 作为 Shell 核心工具（#3213）
+
+这一版只含 1 个兼容修复合并（#3213，`a3995b3c7`）。
+
+- **官方 Shell 核心工具兼容 `PowerShell`（4 文件）**（#3213 / #3203）：
+  - `src/lib/identity/official-cc-verifier.mjs` 与 `scheduler/crates/gateway-proto/src/inbound.rs` 同步将 `hasStandardOfficialCoreTools()` / `has_standard_official_core_tools()` 中的 Shell 核心工具判定由硬编码 `'Bash'` 放宽为 `'Bash' || 'PowerShell'`（`hasShell` / `has_shell`），继续要求大小写精确匹配、`type` 为空或 `'custom'`，以及同时具备 `Read` 与 `Edit`，并保持 `OFFICIAL_CC_CORE_TOOLS` 导出契约不变；`test/unit/strict-official-cc-verifier.test.mjs` 与 `scheduler/crates/gateway-proto/src/tests.rs` 补齐 direct/proxied 通过与缺 `Read`/`Edit`/`spoofed_cc` 边界断言。
+- **载荷与数据库**：本版无新增数据库迁移，无 `deploy/payload.json` 变更（继续钉选 `payload-2026.12.07-cli-node-2.1.337-ssot`、CRAG `payload-2026.12.07-crag-6.0.6` 与 `crag-debian13 1.1.0`），无 `web/` 或 Go 改动。
+- **验证**：
+  - `#3213` GitHub Actions `ci`（`changes` / `ci` / `Devin Review`）全绿；独立只读复核在 PG18 + Redis 8 下完成 `node --check`、`biome check`（2 文件）、`test/unit/strict-official-cc-verifier.test.mjs`（172/172）、`npm run test:ci`（13/13）、`cargo fmt/clippy/test --workspace --locked --no-fail-fast`（423/423）及 Node/Rust 双端手破验证（`#issuecomment-7475095238`）。
+
 ## 2.0.24 — 2026-12-07 · 控制面第 2 批嵌入态缩容、有界关闭、cgroup 批读、遥测 diff 与 web-dist 缓存（#3208）
 
 这一版只含 1 个 Node 控制面第 2 批性能优化合并（#3208，`1798b74d4`）。
