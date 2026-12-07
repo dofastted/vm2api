@@ -28,7 +28,7 @@ import {
   VM_DISK_GB_MIN,
 } from './machine-spec.mjs'
 import { kvmImageForKernel } from './os-catalog.mjs'
-import { isKvmRuntime, runtimeKind } from './runtime-kind.mjs'
+import { isHostRuntime, isKvmRuntime, runtimeKind } from './runtime-kind.mjs'
 import { resolveKernelDataplane } from './slot-engine.mjs'
 import { slotExecArgv } from './slot-exec.mjs'
 import { slotHome } from './slot-identity.mjs'
@@ -828,6 +828,7 @@ export async function maintainFleet(
 
   const inspectOne = async (vm) => {
     const isLocal = !vm.node_id
+    const hostRuntime = isHostRuntime(vm)
     const kvm = isKvmRuntime(vm)
     const customKvm = kvm && isCustomKvmMode({ vm })
     const name = containerName(vm.id)
@@ -843,7 +844,11 @@ export async function maintainFleet(
       else planned.push('sync_db')
     }
 
-    const containerOutcome = isLocal ? inspectContainerFn(name) : { status: 'remote' }
+    const containerOutcome = !isLocal
+      ? { status: 'remote' }
+      : hostRuntime
+        ? { status: 'host' }
+        : inspectContainerFn(name)
     const container = containerOutcome.status === 'found' ? containerOutcome.container : null
     const containerEnv = isLocal && container ? readEnvFn(name) : null
 
@@ -959,7 +964,7 @@ export async function maintainFleet(
     // 3. Runtime & container drift
     let needsRecreate = false
     let statusDriftTarget = null
-    if (has('runtime') && isLocal) {
+    if (has('runtime') && isLocal && !hostRuntime) {
       if (containerOutcome.status === 'error') {
         findings.push({ code: 'docker_inspect_error', severity: 'error', detail: containerOutcome.error })
       } else if (containerOutcome.status === 'missing' && vm.status === 'running') {
