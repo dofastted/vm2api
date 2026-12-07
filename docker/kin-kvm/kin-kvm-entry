@@ -707,13 +707,32 @@ VIRTIOFSD_PID=''
 TAIL_PID=''
 STOPPING=0
 
+# Root inside --cap-drop ALL containers without CAP_KILL gets EPERM from `kill -0`
+# against processes dropped to the slot uid via setpriv. Check /proc first so
+# liveness probes never mistake EPERM for an exited guest.
+# This container has no CAP_KILL, so with /proc mounted liveness must not rely on `kill -0`.
+pid_alive() {
+  local pid="${1:-}" proc_root="${KIN_PROC_ROOT:-/proc}" stat_line=""
+  [ -n "$pid" ] || return 1
+  if [ -d "$proc_root" ]; then
+    [ -e "$proc_root/$pid" ] || return 1
+    if [ -r "$proc_root/$pid/stat" ] && IFS= read -r stat_line < "$proc_root/$pid/stat" 2>/dev/null; then
+      stat_line="${stat_line##*) }"
+      [ "${stat_line%% *}" != "Z" ]
+      return $?
+    fi
+    return 0
+  fi
+  kill -0 "$pid" 2>/dev/null
+}
+
 cleanup() {
   rm -f "$KIN_KVM_KERNEL_SOCK" "$SLOT_KVM/virtiofs.sock"
   if [ "${EFFECTIVE_TRANSPORT:-}" = vsock ]; then
     rm -f "$KIN_KVM_AGENT_SOCK"
   fi
   for pid in "${SOCAT_PID:-}" "${AGENT_SOCAT_PID:-}" "${VIRTIOFSD_PID:-}" "${TAIL_PID:-}"; do
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    if pid_alive "$pid"; then
       kill "$pid" 2>/dev/null || true
     fi
   done
@@ -725,22 +744,25 @@ powerdown() {
   if [ -S "$SLOT_KVM/qmp.sock" ]; then
     qmp_cmd system_powerdown || true
   fi
-  local i=0
-  while [ "$i" -lt 25 ]; do
-    if [ -n "$QEMU_PID" ] && ! kill -0 "$QEMU_PID" 2>/dev/null; then
+  local i=0 max_wait="${KIN_KVM_POWERDOWN_WAIT_SEC:-25}" poll_sec="${KIN_KVM_POWERDOWN_POLL_SEC:-1}"
+  while [ "$i" -lt "$max_wait" ]; do
+    if [ -n "$QEMU_PID" ] && ! pid_alive "$QEMU_PID"; then
       break
     fi
-    sleep 1
+    sleep "$poll_sec"
     i=$((i + 1))
   done
-  if [ -n "$QEMU_PID" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
-    log "qemu still running after 25s; QMP quit"
+  if pid_alive "$QEMU_PID"; then
+    log "qemu still running after ${max_wait}s; QMP quit"
     qmp_cmd quit || true
-    sleep 1
+    sleep "$poll_sec"
   fi
-  if [ -n "$QEMU_PID" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
-    log "qemu still running; SIGKILL"
+  if pid_alive "$QEMU_PID"; then
+    log "qemu still running; attempting SIGKILL"
     kill -9 "$QEMU_PID" 2>/dev/null || true
+    if pid_alive "$QEMU_PID"; then
+      log "qemu still alive after SIGKILL attempt (no CAP_KILL); container teardown will reap it"
+    fi
   fi
   cleanup
   exit 0
@@ -1020,7 +1042,7 @@ PY
     VIRTIOFSD_PID=$!
     w=0
     while [ ! -S "$SLOT_KVM/virtiofs.sock" ] && [ "$w" -lt 50 ]; do
-      kill -0 "$VIRTIOFSD_PID" 2>/dev/null || die "virtiofsd exited prematurely; see $SLOT_KVM/virtiofsd.log"
+      pid_alive "$VIRTIOFSD_PID" || die "virtiofsd exited prematurely; see $SLOT_KVM/virtiofsd.log"
       sleep 0.1
       w=$((w + 1))
     done
@@ -1052,7 +1074,7 @@ PY
   QEMU_PID=$!
   log "spawned pid=$QEMU_PID"
   sleep 0.5
-  if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+  if ! pid_alive "$QEMU_PID"; then
     QEMU_PID=$(python3 -c 'import pathlib
 for d in pathlib.Path("/proc").iterdir():
     if not d.name.isdigit():
@@ -1210,7 +1232,7 @@ fi
 QEMU_PID=$!
 log "spawned pid=$QEMU_PID"
 sleep 0.5
-if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+if ! pid_alive "$QEMU_PID"; then
   # PID 1 already reaped setpriv if it forked; qemu is then an orphan.
   QEMU_PID=$(python3 -c 'import pathlib
 for d in pathlib.Path("/proc").iterdir():
