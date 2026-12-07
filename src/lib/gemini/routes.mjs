@@ -1128,14 +1128,10 @@ function environmentView(
     throw hostError(PROTOCOL_ERROR)
   }
   const normalizedOwner = normalizeOwnerId(ownerUserId)
-  let proxyUrl
-  if (proxyPool && (withProxyReady || value.last_inference != null || completionEvidence)) {
-    try {
-      proxyUrl = proxyFor(proxyPool(), value.proxy_id, { ownerUserId: normalizedOwner })
-    } catch (error) {
-      if (error?.code !== 'gemini_proxy_unavailable') throw error
-    }
-  }
+  const proxyUrl =
+    proxyPool && (withProxyReady || value.last_inference != null || completionEvidence)
+      ? inventoryProxyUrl(proxyPool, value.proxy_id, normalizedOwner)
+      : undefined
   // Compare with the current configured endpoint and credentials, not only the ID.
   // The digest is private to the host/control plane and is not projected out.
   const matchesProxy =
@@ -1689,6 +1685,17 @@ function proxyFor(proxyPool, proxyId, { allowUnhealthy = false, forBinding = fal
     throw hostError('gemini_proxy_unavailable', 409)
   }
   throw hostError('gemini_proxy_unavailable', 409)
+}
+
+// An unavailable bound proxy affects this row, not the host inventory.
+function inventoryProxyUrl(proxyPool, proxyId, ownerUserId) {
+  try {
+    const pool = typeof proxyPool === 'function' ? proxyPool() : proxyPool
+    return proxyFor(pool, proxyId, { ownerUserId })
+  } catch (error) {
+    if (error?.code !== 'gemini_proxy_unavailable') throw error
+    return undefined
+  }
 }
 
 async function readEnvironment(callHost, id) {
@@ -4036,12 +4043,14 @@ export function createGeminiPanelHandler({
             const resolvedPref = slotPrefs.resolved(id)
             const storedPref = slotPrefs.get(id)
             const runtimeState = restrictionFor(id)
-            const proxyReady = pool ? Boolean(proxyFor(pool, rawEnv.proxy_id, { ownerUserId: owner })) : null
+            const proxyUrl = pool ? inventoryProxyUrl(pool, rawEnv.proxy_id, owner) : undefined
+            // A credential or endpoint change invalidates inference evidence even if both proxies are ready.
+            const proxyDigest = proxyUrl ? crypto.createHash('sha256').update(proxyUrl).digest('hex') : null
             items.push([
               id,
               owner,
               supplier,
-              proxyReady,
+              proxyDigest,
               liveInflightOf(id),
               resolvedPref,
               storedPref?.subscription_expires_account ?? null,
