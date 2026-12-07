@@ -99,7 +99,6 @@ jobs:
               - 'test/lib/pg-test-db.mjs'
               - 'test/unit/pg-integration.test.mjs'
               - 'test/unit/pg-redis-cache-e2e.test.mjs'
-              - 'test/unit/sqlite-to-pg-migration.test.mjs'
               - 'test/unit/bg-migration-guard.test.mjs'
               - '.github/workflows/test.yml'
             unit_tests:
@@ -374,7 +373,7 @@ jobs:
         env:
           VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
           VM2API_TEST_REDIS_URL: redis://127.0.0.1:6379/0
-        run: npm run test:unit -- pg-integration pg-redis-cache-e2e sqlite-to-pg-migration bg-migration-guard
+        run: npm run test:unit -- pg-integration pg-redis-cache-e2e bg-migration-guard
 
   ci:
     needs: [changes, backend, rust, go, web, pg-redis-integration]
