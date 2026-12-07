@@ -32,6 +32,12 @@ const state = vi.hoisted(() => ({
   refetch: vi.fn(),
   inventory: undefined as GeminiInventory | undefined,
   downloadAvailable: true,
+  artifactReleases: [] as Array<{
+    tag: string
+    version: string
+    channel: string
+    assets: Record<string, { size: number; sha256: string }>
+  }>,
   values: [] as unknown[],
   cursor: 0,
   buttons: [] as ButtonProps[],
@@ -115,7 +121,11 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
     }
     if (queryKey.includes('artifact-catalog')) {
       return {
-        data: { product: 'craggemini', arch: 'linux-amd64', releases: [] },
+        data: {
+          product: 'craggemini',
+          arch: 'linux-amd64',
+          releases: state.artifactReleases,
+        },
         isPending: false,
         isError: false,
       }
@@ -252,6 +262,7 @@ beforeEach(() => {
     ],
   }
   state.values = []
+  state.artifactReleases = []
   state.cursor = 0
   state.buttons = []
   state.confirm = undefined
@@ -557,5 +568,69 @@ describe('CragGeminiKernelRow', () => {
     const unlockedHtml = renderRow()
     expect(unlockedHtml).toContain('前往下载页选择版本（CF 专线）')
     expect(unlockedHtml).toContain('CRAGGemini 下载版本')
+  })
+
+  it('one-click updates CRAGGemini to the latest catalog release without opening the version dropdown', () => {
+    state.artifactReleases = [
+      {
+        tag: 'payload-2026.12.04-gemini-0.6.14',
+        version: '0.6.14',
+        channel: 'stable',
+        assets: {},
+      },
+      {
+        tag: 'payload-2026.11.24-gemini-0.4.6',
+        version: '0.4.6',
+        channel: 'stable',
+        assets: {},
+      },
+    ]
+    const html = renderRow({ remoteVersions: undefined })
+    expect(html).toContain('一键更新到最新 0.6.14')
+    const latestButton = state.buttons.find(
+      (btn) => btn['aria-label'] === '一键将 CRAGGemini 更新到最新版本 0.6.14'
+    )
+    expect(latestButton?.disabled).toBe(false)
+    latestButton?.onClick?.({} as never)
+    renderRow({ remoteVersions: undefined })
+    expect(state.confirm?.open).toBe(true)
+    expect(state.confirm?.confirmText).toBe('更新到最新并重启')
+    state.confirm?.handleConfirm?.()
+    expect(startMaintenance).toHaveBeenCalledExactlyOnceWith({
+      action: 'update_native',
+      release_id: 'payload-2026.12.04-gemini-0.6.14',
+    })
+  })
+
+  it('reports already-latest status instead of restarting when CRAGGemini is already on the latest release', () => {
+    state.artifactReleases = [
+      {
+        tag: 'payload-2026.12.04-gemini-0.6.14',
+        version: '0.6.14',
+        channel: 'stable',
+        assets: {},
+      },
+    ]
+    state.maintenance = baseSnapshot({
+      payload: {
+        state: 'installed',
+        version: '0.6.14',
+        cli_version: '1.5.9',
+        activation_required: false,
+        issue: null,
+      },
+    })
+    renderRow({ remoteVersions: undefined })
+    const latestButton = state.buttons.find(
+      (btn) => btn['aria-label'] === '一键将 CRAGGemini 更新到最新版本 0.6.14'
+    )
+    expect(latestButton?.disabled).toBe(false)
+    latestButton?.onClick?.({} as never)
+    renderRow({ remoteVersions: undefined })
+    expect(state.confirm).toBeUndefined()
+    expect(startMaintenance).not.toHaveBeenCalled()
+    expect(toast.success).toHaveBeenCalledWith(
+      'CRAGGemini 已是最新版本 0.6.14，无需更新'
+    )
   })
 })

@@ -804,3 +804,128 @@ describe('one-click CRAG upgrade to the pinned payload', () => {
     )
   })
 })
+
+describe('one-click kernel update to latest release', () => {
+  const cragVm = {
+    id: 'slot-a',
+    resolved_dataplane: 'crag',
+    resolved_crag_kernel_version: 'v2',
+    status: 'running',
+  } as const
+
+  const latestButton = (label: 'CRAG' | 'cli-node') =>
+    state.buttons.find(
+      (entry) => entry['aria-label'] === `一键把 ${label} 槽位更新到最新版本`
+    )
+
+  it('pulls the latest CRAG release and upgrades only slots not already on that tag', async () => {
+    const latestTag = 'payload-2026.12.06-crag-5.2.0'
+    vi.mocked(pullKernelRelease).mockResolvedValueOnce({
+      kernel: {
+        id: 'crag',
+        name: 'CRAG',
+        paid: true,
+        ready: true,
+        version: '5.2.0',
+        payload_tag: latestTag,
+        updated_at: null,
+      },
+      release: {
+        tag: latestTag,
+        version: '5.2.0',
+        asset: 'crag-v2-licensed-amd64.tar.gz',
+        payload_tag: latestTag,
+      },
+    })
+    state.installations = {
+      'slot-b': {
+        kernel: 'crag',
+        version: '5.2.0',
+        installed_at: 'x',
+        payload_tag: latestTag,
+      },
+    }
+    const others = [
+      { ...cragVm, id: 'slot-b' },
+      { ...cragVm, id: 'slot-c' },
+    ] as Vm[]
+    render(cragVm, others)
+    const button = latestButton('CRAG')
+    expect(button?.disabled).toBe(false)
+    button?.onClick?.({} as Parameters<NonNullable<ButtonProps['onClick']>>[0])
+    render(cragVm, others)
+    expect(state.confirm?.open).toBe(true)
+    expect(state.confirm?.confirmText).toBe('一键更新并重启')
+    state.confirm?.handleConfirm?.()
+    await vi.waitFor(() =>
+      expect(installKernelTargets).toHaveBeenCalledTimes(2)
+    )
+    expect(pullKernelRelease).toHaveBeenCalledExactlyOnceWith({
+      kernel: 'crag',
+      latest: true,
+    })
+    expect(vi.mocked(installKernelTargets).mock.calls.flat(2)).toEqual([
+      { id: 'slot-a', kernel: 'crag', payload_tag: latestTag },
+      { id: 'slot-c', kernel: 'crag', payload_tag: latestTag },
+    ])
+    expect(toast.success).toHaveBeenCalledWith(
+      '2 个 CRAG 槽位已一键更新到最新版本并重启'
+    )
+  })
+
+  it('leaves every slot untouched when pulling the latest release fails', async () => {
+    vi.mocked(pullKernelRelease).mockRejectedValueOnce(new Error('拉取超时'))
+    render(cragVm)
+    latestButton('CRAG')?.onClick?.(
+      {} as Parameters<NonNullable<ButtonProps['onClick']>>[0]
+    )
+    render(cragVm)
+    state.confirm?.handleConfirm?.()
+    await vi.waitFor(() => expect(toast.error).toHaveBeenCalled())
+    expect(installKernelTargets).not.toHaveBeenCalled()
+    expect(toast.error).toHaveBeenCalledWith('拉取超时', {
+      description: '槽位未改动，请确认发布源后重试。',
+    })
+  })
+
+  it('pulls the latest cli-node release and upgrades eligible cli-node slots', async () => {
+    const cliTag = 'v1.5.9'
+    vi.mocked(pullKernelRelease).mockResolvedValueOnce({
+      kernel: {
+        id: 'cli-node',
+        name: 'cli-node',
+        paid: false,
+        ready: true,
+        version: cliTag,
+        release_tag: cliTag,
+        updated_at: null,
+      },
+      release: {
+        tag: cliTag,
+        version: cliTag,
+        asset: 'cli-node-linux-amd64.tar.gz',
+      },
+    })
+    const cliVm = { id: 'slot-cli', resolved_dataplane: 'wrap' } as const
+    render(cliVm, [cragVm])
+    const button = latestButton('cli-node')
+    expect(button?.disabled).toBe(false)
+    button?.onClick?.({} as Parameters<NonNullable<ButtonProps['onClick']>>[0])
+    render(cliVm, [cragVm])
+    expect(state.confirm?.open).toBe(true)
+    expect(String(state.confirm?.title)).toContain('1 个 cli-node 槽位')
+    state.confirm?.handleConfirm?.()
+    await vi.waitFor(() =>
+      expect(installKernelTargets).toHaveBeenCalledExactlyOnceWith([
+        { id: 'slot-cli', kernel: 'cli-node', expected_tag: cliTag },
+      ])
+    )
+    expect(pullKernelRelease).toHaveBeenCalledExactlyOnceWith({
+      kernel: 'cli-node',
+      latest: true,
+    })
+    expect(toast.success).toHaveBeenCalledWith(
+      '1 个 cli-node 槽位已一键更新到最新版本并重启'
+    )
+  })
+})
