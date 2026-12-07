@@ -736,6 +736,137 @@ export function mergeConsecutiveAnthropicMessages(
   return out
 }
 
+function isDirectiveOnlySystemTurn(message) {
+  if (!message || typeof message !== 'object') return false
+  if (message.role !== 'system' && message.role !== 'developer') return false
+  if (!anthropicContentIsEmpty(message.content) || message.clear_at != null) return false
+  return (
+    message.output_config != null &&
+    typeof message.output_config === 'object' &&
+    Object.keys(message.output_config).length > 0
+  )
+}
+
+function isAssistantEndingInServerToolResult(message) {
+  if (!message || typeof message !== 'object' || message.role !== 'assistant') return false
+  if (!Array.isArray(message.content) || message.content.length === 0) return false
+  const lastType = message.content[message.content.length - 1]?.type
+  return typeof lastType === 'string' && lastType !== 'tool_result' && lastType.endsWith('_tool_result')
+}
+
+function mergeTwoNonDirectiveSystemTurns(left, right) {
+  const merged = {
+    ...left,
+    role: 'system',
+    content: mergeAnthropicContent(left.content, right.content),
+  }
+  if (left.clear_at != null || right.clear_at != null) {
+    merged.clear_at =
+      left.clear_at != null && right.clear_at != null
+        ? Math.max(Number(left.clear_at), Number(right.clear_at))
+        : (right.clear_at ?? left.clear_at)
+  }
+  const leftCfg = left.output_config && typeof left.output_config === 'object' ? left.output_config : null
+  const rightCfg = right.output_config && typeof right.output_config === 'object' ? right.output_config : null
+  if (leftCfg || rightCfg) {
+    merged.output_config = { ...(leftCfg || {}), ...(rightCfg || {}) }
+  }
+  return merged
+}
+
+function pushOrMergeNonDirectiveSystemTurn(target, sysMsg) {
+  const trailingDirectives = []
+  while (target.length > 0 && isDirectiveOnlySystemTurn(target[target.length - 1])) {
+    trailingDirectives.unshift(target.pop())
+  }
+  const prev = target[target.length - 1]
+  if (prev && (prev.role === 'system' || prev.role === 'developer') && !isDirectiveOnlySystemTurn(prev)) {
+    target[target.length - 1] = mergeTwoNonDirectiveSystemTurns(prev, sysMsg)
+  } else {
+    target.push({ ...sysMsg, role: 'system' })
+  }
+  for (const directive of trailingDirectives) target.push(directive)
+}
+
+/**
+ * Dropping an empty thinking-only assistant turn after a mid-conversation
+ * `role: "system"` turn (such as `# Environment`) would otherwise leave
+ * `user -> system -> user`, which Anthropic rejects because non-directive
+ * `role: "system"` must precede `assistant` or end `messages[]` (#3231).
+ * Defer stranded non-directive system turns past the following user cluster
+ * before merging adjacent same-role messages.
+ */
+export function reanchorStrandedSystemTurns(messages, options = {}) {
+  if (!Array.isArray(messages) || messages.length === 0) return []
+  if (!messages.some((m) => m?.role === 'system' || m?.role === 'developer')) {
+    return mergeConsecutiveAnthropicMessages(messages, options)
+  }
+  const nextConversationRole = (fromIndex) => {
+    for (let j = fromIndex; j < messages.length; j++) {
+      const role = messages[j]?.role
+      if (role === 'user' || role === 'assistant') return role
+    }
+    return null
+  }
+  const hasLaterUserTurn = (fromIndex) => {
+    for (let j = fromIndex; j < messages.length; j++) {
+      if (messages[j]?.role === 'user') return true
+    }
+    return false
+  }
+  const lastNonDirectiveTurn = (list) => {
+    for (let j = list.length - 1; j >= 0; j--) {
+      if (!isDirectiveOnlySystemTurn(list[j])) return list[j]
+    }
+    return null
+  }
+
+  const reanchored = []
+  const deferredSystems = []
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i]
+    if (isDirectiveOnlySystemTurn(msg)) {
+      reanchored.push(msg)
+      continue
+    }
+    if (msg?.role === 'system' || msg?.role === 'developer') {
+      const anchor = lastNonDirectiveTurn(reanchored)
+      const validPrev =
+        anchor != null &&
+        (anchor.role === 'user' ||
+          anchor.role === 'system' ||
+          anchor.role === 'developer' ||
+          isAssistantEndingInServerToolResult(anchor))
+      const nextRole = nextConversationRole(i + 1)
+      const validNext = nextRole === null || nextRole === 'assistant'
+      if ((!validPrev || !validNext) && hasLaterUserTurn(i + 1)) {
+        deferredSystems.push(msg)
+      } else {
+        while (deferredSystems.length > 0) {
+          pushOrMergeNonDirectiveSystemTurn(reanchored, deferredSystems.shift())
+        }
+        pushOrMergeNonDirectiveSystemTurn(reanchored, msg)
+      }
+      continue
+    }
+    if (msg?.role === 'user') {
+      reanchored.push(msg)
+      const nextRole = nextConversationRole(i + 1)
+      if (deferredSystems.length > 0 && (nextRole === null || nextRole === 'assistant')) {
+        while (deferredSystems.length > 0) {
+          pushOrMergeNonDirectiveSystemTurn(reanchored, deferredSystems.shift())
+        }
+      }
+      continue
+    }
+    reanchored.push(msg)
+  }
+  while (deferredSystems.length > 0) {
+    pushOrMergeNonDirectiveSystemTurn(reanchored, deferredSystems.shift())
+  }
+  return mergeConsecutiveAnthropicMessages(reanchored, options)
+}
+
 function mergeAnthropicContent(left, right) {
   if (typeof left === 'string' && typeof right === 'string') return `${left}\n${right}`
   return [...asContentBlocks(left), ...asContentBlocks(right)]

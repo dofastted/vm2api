@@ -6,6 +6,7 @@ import {
   liftMidConversationSystemMessages,
   mergeConsecutiveAnthropicMessages,
   messageHasTurnControls,
+  reanchorStrandedSystemTurns,
   stripEmptyEffort,
   stripIllegalContentFields,
   sanitizeAnthropicBody,
@@ -310,7 +311,7 @@ export function stripInvalidThinkingBlocks(body = {}, { preserveThinkingBlocks =
   const withoutEmpty = stripped.filter(
     (message) => !anthropicContentIsEmpty(message?.content) || messageHasTurnControls(message),
   )
-  return dropEmptySystemControlTurns({ ...body, messages: mergeConsecutiveAnthropicMessages(withoutEmpty) })
+  return dropEmptySystemControlTurns({ ...body, messages: reanchorStrandedSystemTurns(withoutEmpty) })
 }
 
 /**
@@ -344,7 +345,7 @@ export function mapThinkingBlocks(body = {}, map = () => null) {
   const withoutEmpty = messages.filter(
     (message) => !anthropicContentIsEmpty(message?.content) || messageHasTurnControls(message),
   )
-  return { body: { ...body, messages: mergeConsecutiveAnthropicMessages(withoutEmpty) }, changed }
+  return { body: { ...body, messages: reanchorStrandedSystemTurns(withoutEmpty) }, changed }
 }
 export const CONTEXT_MANAGEMENT_BETA = 'context-management-2025-06-27'
 export const PROMPT_CACHING_SCOPE_BETA = 'prompt-caching-scope-2026-01-05'
