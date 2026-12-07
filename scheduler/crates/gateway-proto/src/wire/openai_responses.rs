@@ -24,10 +24,11 @@ use crate::wire::anthropic::{
     guess_image_media_type, is_agy_cli_identity_text, is_official_attribution_text,
     push_anthropic_text_segments, split_data_url, synth_prefixed_id,
 };
-use crate::wire::error_localize::is_context_length_exceeded_message;
+use crate::wire::error_localize::{is_context_length_exceeded_message, write_error_as};
 use crate::wire::{
     ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse, WireError,
 };
+use base64::Engine as _;
 use bytes::{Bytes, BytesMut};
 use compact_str::CompactString;
 use gateway_ir::{
@@ -1642,6 +1643,25 @@ fn parse_responses_message_content(
                             });
                         }
                     }
+                    "compaction" | "compaction_summary" | "compactionSummary" => {
+                        req.items.push(FlatItem {
+                            turn_index: 0,
+                            role,
+                            block: FlatBlock::Thinking {
+                                text: None,
+                                signature: None,
+                                sealed: Some(SealedBlob::Opaque {
+                                    proto: VendorProto::OpenAiResponses,
+                                    payload: part.clone(),
+                                }),
+                            },
+                            block_boundary: true,
+                            cache_ttl: None,
+                            cache_scope: None,
+                            is_system_context: false,
+                            readonly_protected: true,
+                        });
+                    }
                     _ => {}
                 }
             }
@@ -2899,6 +2919,316 @@ impl ClientResponseRenderer for OpenAiResponsesResponseRenderer {
     }
 }
 
+// ============================================================================
+// Gemini `/responses/compact` & Mainstream CLI Compaction Helpers (SSOT)
+// ============================================================================
+
+/// Wire prefix shared with `craggemini` for gateway-synthesized compaction items.
+pub const SELF_COMPACTION_PREFIX: &str = "cmp_v1:";
+
+/// Default handoff summarization instruction appended on explicit `/responses/compact` calls
+/// whose input contains raw conversation history without a trailing compaction prompt.
+pub const DEFAULT_RESPONSES_COMPACT_PROMPT: &str = concat!(
+    "You are performing a context checkpoint compaction. ",
+    "Create a concise, accurate handoff summary of the conversation above so another assistant can continue the task without the full history. ",
+    "Preserve explicit user goals, constraints, key technical decisions, relevant file paths and symbols, important tool results, and pending next steps. ",
+    "Respond with plain text only and do not call any tools."
+);
+
+const OPENCODE_COMPACTION_NUDGE: &str = "The previous response did not fill in the required summary template. Do not call tools. Return the summary as text using the exact section headings from the template.";
+
+pub fn is_compaction_block_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "compaction" | "compaction_summary" | "compactionSummary"
+    )
+}
+
+pub fn encode_compaction_summary(summary: &str) -> String {
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(summary.as_bytes());
+    format!("{SELF_COMPACTION_PREFIX}{encoded}")
+}
+
+pub fn decode_compaction_summary(encoded: &str) -> Option<String> {
+    let raw = encoded.trim().strip_prefix(SELF_COMPACTION_PREFIX)?;
+    if raw.is_empty() {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(raw.as_bytes())
+        .ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    (!text.trim().is_empty()).then_some(text)
+}
+
+pub fn extract_compaction_item_text(obj: &Map<String, Value>) -> Option<String> {
+    for key in ["content", "summary"] {
+        if let Some(val) = obj.get(key) {
+            match val {
+                Value::String(s) if !s.is_empty() => return Some(s.clone()),
+                Value::Array(items) => {
+                    let mut out = String::new();
+                    for item in items {
+                        let piece = match item {
+                            Value::String(s) => Some(s.as_str()),
+                            Value::Object(map) => map
+                                .get("text")
+                                .or_else(|| map.get("content"))
+                                .and_then(Value::as_str),
+                            _ => None,
+                        };
+                        if let Some(txt) = piece.filter(|s| !s.is_empty()) {
+                            if !out.is_empty() {
+                                out.push('\n');
+                            }
+                            out.push_str(txt);
+                        }
+                    }
+                    if !out.is_empty() {
+                        return Some(out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    obj.get("text")
+        .or_else(|| obj.get("shortSummary"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            obj.get("encrypted_content")
+                .and_then(Value::as_str)
+                .and_then(decode_compaction_summary)
+        })
+}
+
+fn header_bool_true(headers: &HeaderMap, name: &str) -> bool {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Detects explicit inbound compaction headers sent by Claude Code, Stainless SDK helpers,
+/// or gateway callers.
+pub fn has_compact_header(headers: &HeaderMap) -> bool {
+    if header_bool_true(headers, "x-craggemini-compact")
+        || header_bool_true(headers, "x-claude-code-compaction")
+    {
+        return true;
+    }
+    if headers
+        .get("x-claude-code-request-class")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("compaction"))
+    {
+        return true;
+    }
+    for name in ["x-stainless-helper", "x-stainless-helper-method"] {
+        if headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().contains("compaction"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_system_reminder_block_bytes(text: &str) -> bool {
+    const OPEN: &[u8] = b"<system-reminder>";
+    const CLOSE: &[u8] = b"</system-reminder>";
+    let bytes = text.trim().as_bytes();
+    bytes.len() >= OPEN.len() + CLOSE.len()
+        && bytes[..OPEN.len()].eq_ignore_ascii_case(OPEN)
+        && bytes[bytes.len() - CLOSE.len()..].eq_ignore_ascii_case(CLOSE)
+}
+
+fn is_compact_system_directive_text(raw: &str) -> bool {
+    const IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+    const SUMMARIZER: &str =
+        "You are a helpful AI assistant tasked with summarizing conversations.";
+    let text = raw.trim();
+    let text = if text.starts_with("x-anthropic-billing-header:") {
+        text.split_once(IDENTITY).map_or_else(
+            || text.split_once('\n').map_or(text, |(_, tail)| tail),
+            |(_, tail)| tail,
+        )
+    } else {
+        text
+    };
+    let stripped = text
+        .trim()
+        .strip_prefix(IDENTITY)
+        .unwrap_or(text.trim())
+        .trim();
+    if stripped == SUMMARIZER {
+        return true;
+    }
+    let lower = stripped.to_ascii_lowercase();
+    lower.starts_with("you are performing a context checkpoint compaction")
+        || lower.contains("create a handoff summary for another llm that will resume the task")
+        || lower.contains("context summarization assistant")
+        || (lower.contains("component that summarizes internal chat history")
+            && lower.contains("<state_snapshot>"))
+}
+
+fn matches_compact_user_prompt(raw: &str, has_compact_sys: bool) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_system_reminder_block_bytes(trimmed) {
+        return false;
+    }
+    let normalized = if trimmed.contains('\r') {
+        std::borrow::Cow::Owned(trimmed.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
+    if normalized == OPENCODE_COMPACTION_NUDGE {
+        return true;
+    }
+    let lower = normalized.to_ascii_lowercase();
+    if lower.starts_with("you are performing a context checkpoint compaction")
+        || lower.starts_with("create a handoff summary for another llm that will resume the task")
+        || lower.starts_with("summarize the conversation above to continue in a new context window")
+        || (lower.contains("context checkpoint compaction") && lower.contains("handoff summary"))
+    {
+        return true;
+    }
+    if (lower.contains("## goal")
+        && lower.contains("## constraints & preferences")
+        && lower.contains("## next steps")
+        && lower.contains("## critical context"))
+        || (has_compact_sys
+            && lower.contains("<conversation>")
+            && (lower.contains("summarize")
+                || lower.contains("summary")
+                || lower.contains("checkpoint")))
+    {
+        return true;
+    }
+    if lower.starts_with("first, reason in your scratchpad. then, generate the <state_snapshot>")
+        || (lower.contains("<state_snapshot>") && has_compact_sys)
+    {
+        return true;
+    }
+    let is_cc_summary = |s: &str| {
+        [
+            "Your task is to create a detailed summary of the conversation so far,",
+            "Your task is to create a detailed summary of the RECENT portion of the conversation —",
+            "Your task is to create a detailed summary of this conversation. This summary will be placed at the start of a continuing session;",
+        ]
+        .iter()
+        .any(|prefix| s.starts_with(prefix))
+    };
+    if is_cc_summary(&normalized) {
+        return has_compact_sys;
+    }
+    let Some(rest) = normalized.strip_prefix(concat!(
+        "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n",
+        "- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n",
+        "- You already have all the context you need in the conversation above.\n",
+        "- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n",
+        "- Your entire response must be plain text: ",
+    )) else {
+        return false;
+    };
+    let Some((format, rest)) = rest.split_once(".\n\n") else {
+        return false;
+    };
+    if !matches!(
+        format,
+        "an <analysis> block followed by a <summary> block" | "a <summary> block"
+    ) {
+        return false;
+    }
+    let Some((ask, trailer)) =
+        rest.rsplit_once("\n\nREMINDER: Do NOT call any tools. Respond with plain text only — ")
+    else {
+        return false;
+    };
+    let Some(appendix) = trailer
+        .strip_prefix(format)
+        .and_then(|s| s.strip_prefix(". Tool calls will be rejected and you will fail the task."))
+    else {
+        return false;
+    };
+    (is_cc_summary(ask) || ask.contains("<summary>"))
+        && (appendix.is_empty()
+            || appendix.starts_with(
+                "\n\nSome tool results above were left out whole because they did not fit,",
+            )
+            || appendix.starts_with(
+                "\n\nFor this reply only: write what the instructions above ask for, with the summary inside <summary></summary> tags.",
+            ))
+}
+
+/// Detects Claude Code, Codex CLI, OMP (`oh-my-pi`), OpenCode nudge, and Gemini CLI `/compress`
+/// compaction instructions on normalized flat IR (across all 4 inbound wire protocols).
+pub fn is_compact_flat_request(directives: &[SystemDirective], items: &[FlatItem]) -> bool {
+    let has_compact_sys = directives
+        .iter()
+        .filter(|d| matches!(d.position, DirectivePos::Leading))
+        .any(|d| is_compact_system_directive_text(&d.text));
+    for item in items.iter().rev() {
+        if item.role != FlatRole::User {
+            break;
+        }
+        if item.is_system_context {
+            continue;
+        }
+        if let FlatBlock::Text { text, .. } = &item.block {
+            if matches_compact_user_prompt(text, has_compact_sys) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Renders an OpenAI Responses `/v1/responses/compact` non-streaming `response.compaction` JSON
+/// payload matching `craggemini`'s `cmp_v1:` wire format.
+pub fn render_responses_compaction(
+    response: &CollectedFlatResponse,
+) -> Result<RenderedClientResponse, WireError> {
+    let mut summary = String::new();
+    for blk in &response.blocks {
+        if let FlatBlock::Text { text, .. } = blk {
+            summary.push_str(text);
+        }
+    }
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        let err = CanonicalStreamError {
+            code: CompactString::const_new("empty_upstream_stream"),
+            message: "upstream returned an empty compaction summary".to_owned(),
+            status: 502,
+            retryable: true,
+            is_context_length_exceeded: false,
+        };
+        return Ok(write_error_as(WireProtocol::OpenAiResponses, &err));
+    }
+    let created_at = unix_timestamp_secs();
+    let id = ensure_resp_prefix(&response.message_id, &response.model, created_at);
+    let cmp_id = synth_prefixed_id("cmp_", &id, created_at);
+    let body_val = json!({
+        "id": id,
+        "object": "response.compaction",
+        "created_at": created_at,
+        "output": [{
+            "id": cmp_id,
+            "type": "compaction",
+            "encrypted_content": encode_compaction_summary(trimmed),
+        }],
+        "usage": build_responses_usage_json(&response.usage),
+    });
+    let body = Bytes::from(serde_json::to_vec(&body_val)?);
+    Ok(RenderedClientResponse::json(StatusCode::OK, body))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3175,5 +3505,142 @@ mod tests {
         let err_sse = std::str::from_utf8(&err_out).unwrap();
         assert!(err_sse.contains("event: response.failed\n"));
         assert!(!err_sse.contains("[DONE]"));
+    }
+
+    #[test]
+    fn responses_compaction_roundtrip_headers_and_prompt_detection() {
+        let enc = encode_compaction_summary("Checkpoint: auth fixed in src/auth.rs");
+        assert!(enc.starts_with(SELF_COMPACTION_PREFIX));
+        assert_eq!(
+            decode_compaction_summary(&enc).as_deref(),
+            Some("Checkpoint: auth fixed in src/auth.rs")
+        );
+        assert_eq!(decode_compaction_summary("opaque_vendor_blob"), None);
+
+        // Extract from `content`, `summary` array, `shortSummary` (OMP), and `cmp_v1:`.
+        let from_enc: Map<String, Value> =
+            serde_json::from_value(json!({ "type": "compaction", "encrypted_content": enc }))
+                .unwrap();
+        assert_eq!(
+            extract_compaction_item_text(&from_enc).as_deref(),
+            Some("Checkpoint: auth fixed in src/auth.rs")
+        );
+        let from_omp: Map<String, Value> = serde_json::from_value(
+            json!({ "type": "compactionSummary", "shortSummary": "OMP brief" }),
+        )
+        .unwrap();
+        assert_eq!(
+            extract_compaction_item_text(&from_omp).as_deref(),
+            Some("OMP brief")
+        );
+        let from_summary_arr: Map<String, Value> = serde_json::from_value(json!({
+            "type": "compaction_summary",
+            "summary": [{ "type": "summary_text", "text": "Part A" }, { "type": "summary_text", "text": "Part B" }]
+        }))
+        .unwrap();
+        assert_eq!(
+            extract_compaction_item_text(&from_summary_arr).as_deref(),
+            Some("Part A\nPart B")
+        );
+
+        // Message-nested `compactionSummary` part is preserved as opaque sealed block.
+        let parsed_msg = OpenAiResponsesWireParser
+            .parse_normalized(
+                br#"{"model":"gemini-2.5-pro","input":[{"role":"assistant","content":[{"type":"compactionSummary","summary":"Keep me"}]},{"role":"user","content":"next"}]}"#,
+                &HeaderMap::new(),
+            )
+            .unwrap();
+        assert!(parsed_msg.items.iter().any(|it| matches!(
+            &it.block,
+            FlatBlock::Thinking { sealed: Some(SealedBlob::Opaque { payload, .. }), .. }
+                if payload.get("type").and_then(Value::as_str) == Some("compactionSummary")
+        )));
+
+        // Headers
+        let mut h = HeaderMap::new();
+        assert!(!has_compact_header(&h));
+        h.insert(
+            "x-stainless-helper",
+            HeaderValue::from_static("beta.messages.compaction"),
+        );
+        assert!(has_compact_header(&h));
+        let mut h_cc = HeaderMap::new();
+        h_cc.insert(
+            "x-claude-code-request-class",
+            HeaderValue::from_static("compaction"),
+        );
+        assert!(has_compact_header(&h_cc));
+
+        // Prompt detection across Codex, OMP, Gemini CLI, and CJK UTF-8 safety with <system-reminder>.
+        let omp_req = OpenAiResponsesWireParser
+            .parse_normalized(
+                serde_json::to_vec(&json!({
+                    "model": "gemini-2.5-pro",
+                    "instructions": "You are a context summarization assistant.",
+                    "input": [
+                        { "role": "user", "content": [
+                            { "type": "input_text", "text": "<conversation>hi</conversation>\nSummarize this." },
+                            { "type": "input_text", "text": "<system-reminder>中文提醒</system-reminder>" }
+                        ]}
+                    ]
+                }))
+                .unwrap()
+                .as_slice(),
+                &HeaderMap::new(),
+            )
+            .unwrap();
+        assert!(is_compact_flat_request(&omp_req.directives, &omp_req.items));
+
+        let normal_req = OpenAiResponsesWireParser
+            .parse_normalized(
+                br#"{"model":"gemini-2.5-pro","input":[{"role":"user","content":"Fix the login bug."}]}"#,
+                &HeaderMap::new(),
+            )
+            .unwrap();
+        assert!(!is_compact_flat_request(
+            &normal_req.directives,
+            &normal_req.items
+        ));
+
+        // Non-streaming `response.compaction` rendering + empty summary 502 guard.
+        let ok_resp = CollectedFlatResponse {
+            message_id: "resp_cmp_1".to_owned(),
+            model: "gemini-2.5-pro".to_owned(),
+            role: FlatRole::Assistant,
+            blocks: vec![FlatBlock::Text {
+                text: "  Final summary.  ".to_owned(),
+                signature: None,
+            }],
+            stop_reason: FlatStopReason::EndTurn,
+            usage: FlatUsage {
+                input_tokens: Some(40),
+                output_tokens: Some(12),
+                ..FlatUsage::default()
+            },
+            ..CollectedFlatResponse::default()
+        };
+        let rendered = render_responses_compaction(&ok_resp).unwrap();
+        assert_eq!(rendered.status, StatusCode::OK);
+        let body: Value = serde_json::from_slice(&rendered.body).unwrap();
+        assert_eq!(body["object"], "response.compaction");
+        assert_eq!(body["id"], "resp_cmp_1");
+        assert_eq!(body["output"][0]["type"], "compaction");
+        assert_eq!(
+            decode_compaction_summary(body["output"][0]["encrypted_content"].as_str().unwrap())
+                .as_deref(),
+            Some("Final summary.")
+        );
+
+        let empty_resp = CollectedFlatResponse {
+            blocks: vec![FlatBlock::Text {
+                text: "   ".to_owned(),
+                signature: None,
+            }],
+            ..ok_resp
+        };
+        let empty_rendered = render_responses_compaction(&empty_resp).unwrap();
+        assert_eq!(empty_rendered.status, StatusCode::BAD_GATEWAY);
+        let err_body: Value = serde_json::from_slice(&empty_rendered.body).unwrap();
+        assert_eq!(err_body["error"]["code"], "empty_upstream_stream");
     }
 }

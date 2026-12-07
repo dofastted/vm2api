@@ -7,7 +7,15 @@ const MODEL_RE = /^[a-z0-9][a-z0-9._-]{0,99}$/
 const REQUEST_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const CONV_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const VALID_WIRE_PROTOCOLS = new Set(['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'])
-const PASSTHROUGH_CODEX_HEADERS = Object.freeze(['x-codex-turn-metadata', 'x-codex-exclude-stream-fields'])
+const PASSTHROUGH_CODEX_HEADERS = Object.freeze([
+  'x-codex-turn-metadata',
+  'x-codex-exclude-stream-fields',
+  'x-craggemini-compact',
+  'x-claude-code-compaction',
+  'x-claude-code-request-class',
+  'x-stainless-helper',
+  'x-stainless-helper-method',
+])
 const MAX_PASSTHROUGH_HEADER_LEN = 4096
 const MAX_ENVELOPE_BYTES = 64 * 1024 * 1024
 const MAX_ERROR_BODY_BYTES = 64 * 1024
@@ -1555,6 +1563,8 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
       providerResult = false,
       sessionReset = false,
       sessionEphemeral = false,
+      isCompact = false,
+      isResponsesCompact = false,
       conversationId = null,
       passthroughHeaders = null,
       stripThoughtSignatures = false,
@@ -1562,7 +1572,8 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
       timeoutMs = 300_000,
     },
   ) => {
-    const effectiveConversationId = sessionEphemeral ? null : conversationId
+    const effectiveEphemeral = sessionEphemeral === true || isCompact === true || isResponsesCompact === true
+    const effectiveConversationId = effectiveEphemeral ? null : conversationId
     const envelope = buildDirectEnvelope({
       model,
       requestId,
@@ -1604,7 +1615,10 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
     if (sessionReset === true) {
       headers['X-Craggemini-Session-Reset'] = '1'
     }
-    if (sessionEphemeral === true) {
+    if (isCompact === true || isResponsesCompact === true) {
+      headers['X-Craggemini-Compact'] = '1'
+    }
+    if (effectiveEphemeral) {
       headers['X-Craggemini-Session-Ephemeral'] = '1'
     } else if (typeof effectiveConversationId === 'string' && CONV_ID_RE.test(effectiveConversationId)) {
       headers['X-Craggemini-Conversation-Id'] = effectiveConversationId
@@ -1647,61 +1661,78 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
         if (signal) signal.removeEventListener('abort', onAbort)
         resolve(outcome)
       }
-      req = http.request(
-        {
-          socketPath: target.socketPath,
-          method: 'POST',
-          path: target.messagePath,
-          agent: false,
-          headers,
-        },
-        async (res) => {
-          const contentType = String(res.headers['content-type'] || '')
-            .split(';')[0]
-            .trim()
-            .toLowerCase()
-          if (res.statusCode === 200 && contentType === 'text/event-stream') {
-            finish({ ok: true, res })
-            return
-          }
-          // Rotated token or account/route disappeared on shard -> fall back to Python /infer.
-          if (res.statusCode === 401 || res.statusCode === 404) {
-            res.resume()
-            finish({ ok: false, fallback: true, mayHaveSubmitted: false })
-            return
-          }
-          const payload = await readJsonErrorBody(res)
-          const mapped = mapCragWorkerError(res.statusCode || 502, payload)
-          finish({ ok: false, fallback: false, error: mapped })
-        },
-      )
-      // Attach a persistent 'error' handler immediately after http.request() so
-      // destroying req on abort/timeout or post-response socket reset never escalates
-      // into an uncaughtException (socket hang up).
-      req.on('socket', (sock) => {
-        if (sock.connecting === false) {
-          socketConnected = true
-        } else {
-          sock.once('connect', () => {
+      const compactPath =
+        isResponsesCompact === true &&
+        typeof target.messagePath === 'string' &&
+        target.messagePath.endsWith('/messages')
+          ? `${target.messagePath.slice(0, -'/messages'.length)}/responses/compact`
+          : null
+      const dispatchPath = (reqPath, allowCompactFallback) => {
+        req = http.request(
+          {
+            socketPath: target.socketPath,
+            method: 'POST',
+            path: reqPath,
+            agent: false,
+            headers,
+          },
+          async (res) => {
+            const contentType = String(res.headers['content-type'] || '')
+              .split(';')[0]
+              .trim()
+              .toLowerCase()
+            if (res.statusCode === 200 && contentType === 'text/event-stream') {
+              finish({ ok: true, res })
+              return
+            }
+            // Rolling-upgrade fallback for older craggemini kernels lacking `/responses/compact`.
+            if (allowCompactFallback && res.statusCode === 404) {
+              res.resume()
+              if (settled || signal?.aborted) return
+              dispatchPath(target.messagePath, false)
+              return
+            }
+            // Rotated token or account/route disappeared on shard -> fall back to Python /infer.
+            if (res.statusCode === 401 || res.statusCode === 404) {
+              res.resume()
+              finish({ ok: false, fallback: true, mayHaveSubmitted: false })
+              return
+            }
+            const payload = await readJsonErrorBody(res)
+            const mapped = mapCragWorkerError(res.statusCode || 502, payload)
+            finish({ ok: false, fallback: false, error: mapped })
+          },
+        )
+        socketConnected = false
+        // Attach a persistent 'error' handler immediately after http.request() so
+        // destroying req on abort/timeout or post-response socket reset never escalates
+        // into an uncaughtException (socket hang up).
+        req.on('socket', (sock) => {
+          if (sock.connecting === false) {
             socketConnected = true
-          })
-        }
-      })
-      req.on('error', (err) => {
-        if (settled) return
-        if (signal?.aborted) {
-          onAbort()
-          return
-        }
-        const mayHaveSubmitted = socketConnected || !PRE_CONNECT_FALLBACK_CODES.has(err?.code)
-        if (TRANSPORT_FALLBACK_CODES.has(err?.code)) {
+          } else {
+            sock.once('connect', () => {
+              socketConnected = true
+            })
+          }
+        })
+        req.on('error', (err) => {
+          if (settled) return
+          if (signal?.aborted) {
+            onAbort()
+            return
+          }
+          const mayHaveSubmitted = socketConnected || !PRE_CONNECT_FALLBACK_CODES.has(err?.code)
+          if (TRANSPORT_FALLBACK_CODES.has(err?.code)) {
+            finish({ ok: false, fallback: true, mayHaveSubmitted })
+            return
+          }
           finish({ ok: false, fallback: true, mayHaveSubmitted })
-          return
-        }
-        finish({ ok: false, fallback: true, mayHaveSubmitted })
-      })
+        })
+        req.end(bodyBuf)
+      }
       timer = setTimeout(() => {
-        if (!req.destroyed) req.destroy()
+        if (req && !req.destroyed) req.destroy()
         const err = new Error('The Gemini turn timed out.')
         err.status = 504
         err.code = 'gemini_inference_timeout'
@@ -1714,7 +1745,7 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
         }
         signal.addEventListener('abort', onAbort, { once: true })
       }
-      req.end(bodyBuf)
+      dispatchPath(compactPath || target.messagePath, Boolean(compactPath))
     })
   }
 

@@ -307,6 +307,36 @@ impl PlatformBuilder for GeminiNativeBuilder {
                     sealed,
                 } => {
                     if let Some(blob) = sealed {
+                        if let SealedBlob::Opaque { payload, .. } = blob {
+                            if let Some(obj) = payload.as_object() {
+                                if obj.get("type").and_then(Value::as_str).is_some_and(
+                                    gateway_proto::wire::openai_responses::is_compaction_block_type,
+                                ) {
+                                    if let Some(compaction_text) =
+                                        gateway_proto::wire::openai_responses::extract_compaction_item_text(obj)
+                                    {
+                                        let trimmed = compaction_text.trim();
+                                        if !trimmed.is_empty() {
+                                            push_part(
+                                                &mut raw_turns,
+                                                wire_role,
+                                                json!({ "text": trimmed }),
+                                            );
+                                        }
+                                    }
+                                    if let Some(reminders) = mid_turn_reminders.remove(&idx) {
+                                        for rem in reminders {
+                                            push_part(
+                                                &mut raw_turns,
+                                                "user",
+                                                json!({ "text": rem }),
+                                            );
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         if matches!(
                             blob,
                             SealedBlob::AnthropicRedactedThinking { .. }
@@ -458,10 +488,41 @@ impl PlatformBuilder for GeminiNativeBuilder {
             );
         }
 
-        if raw_turns.last().is_some_and(|(r, _)| r == "model")
+        let is_responses_compact_route = draft
+            .passthrough()
+            .extra_fields
+            .get("is_responses_compact_route")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let body_is_compact = draft
+            .passthrough()
+            .extra_fields
+            .get("body_is_compact")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_compact = is_responses_compact_route
+            || draft
+                .passthrough()
+                .extra_fields
+                .get("is_compact")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+        if is_responses_compact_route && !body_is_compact {
+            push_part(
+                &mut raw_turns,
+                "user",
+                json!({ "text": gateway_proto::wire::openai_responses::DEFAULT_RESPONSES_COMPACT_PROMPT }),
+            );
+        } else if raw_turns.last().is_some_and(|(r, _)| r == "model")
             && (is_crag || draft.semantics().last_is_turn)
         {
-            raw_turns.push(("user".to_owned(), vec![json!({ "text": "Continue." })]));
+            let tail_prompt = if is_compact {
+                gateway_proto::wire::openai_responses::DEFAULT_RESPONSES_COMPACT_PROMPT
+            } else {
+                "Continue."
+            };
+            raw_turns.push(("user".to_owned(), vec![json!({ "text": tail_prompt })]));
         }
 
         let contents: Vec<Value> = raw_turns
@@ -469,7 +530,7 @@ impl PlatformBuilder for GeminiNativeBuilder {
             .map(|(role, parts)| json!({ "role": role, "parts": parts }))
             .collect();
 
-        // 4. Tools & ToolConfig (omitting `tools` completely when `ToolChoice::None`)
+        // 4. Tools & ToolConfig (omitting `tools` completely on compact turns or `ToolChoice::None`)
         let passthrough_mode_is_none = draft
             .passthrough()
             .extra_fields
@@ -478,8 +539,9 @@ impl PlatformBuilder for GeminiNativeBuilder {
             .and_then(|fcc| fcc.get("mode"))
             .and_then(Value::as_str)
             .is_some_and(|m| m.eq_ignore_ascii_case("NONE"));
-        let mode_is_none =
-            matches!(draft.tool_choice(), ToolChoice::None) || passthrough_mode_is_none;
+        let mode_is_none = is_compact
+            || matches!(draft.tool_choice(), ToolChoice::None)
+            || passthrough_mode_is_none;
 
         let (tools, tool_config) = if mode_is_none {
             let tc = if is_crag {
@@ -559,7 +621,23 @@ impl PlatformBuilder for GeminiNativeBuilder {
                 "x-craggemini-wire-protocol",
                 HeaderValue::from_static("gemini"),
             );
-            let path = if ctx.account_id.is_empty() {
+            if is_compact {
+                headers.insert("x-craggemini-compact", HeaderValue::from_static("1"));
+                headers.insert(
+                    "x-craggemini-session-ephemeral",
+                    HeaderValue::from_static("1"),
+                );
+            }
+            let path = if is_responses_compact_route {
+                if ctx.account_id.is_empty() {
+                    CompactString::const_new("/internal/v1/responses/compact")
+                } else {
+                    CompactString::new(format!(
+                        "/internal/v1/accounts/{}/responses/compact",
+                        ctx.account_id
+                    ))
+                }
+            } else if ctx.account_id.is_empty() {
                 CompactString::const_new("/internal/v1/messages")
             } else {
                 CompactString::new(format!("/internal/v1/accounts/{}/messages", ctx.account_id))
@@ -594,24 +672,26 @@ impl PlatformBuilder for GeminiNativeBuilder {
                     Value::String("zero".to_owned()),
                 );
             }
-            if let Some(session_seed) = draft
-                .facts()
-                .session_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let owner_scope = extra.get("owner_scope").and_then(Value::as_str);
-                let pool_id = extra.get("pool_id").and_then(Value::as_str);
-                let api_key_id = extra.get("api_key_id").and_then(Value::as_str);
-                let scoped_conv_id = derive_scoped_gemini_conversation_id(
-                    owner_scope,
-                    pool_id,
-                    api_key_id,
-                    ctx.account_id.as_str(),
-                    session_seed,
-                );
-                env_obj.insert("conversation_id".to_owned(), Value::String(scoped_conv_id));
+            if !is_compact {
+                if let Some(session_seed) = draft
+                    .facts()
+                    .session_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let owner_scope = extra.get("owner_scope").and_then(Value::as_str);
+                    let pool_id = extra.get("pool_id").and_then(Value::as_str);
+                    let api_key_id = extra.get("api_key_id").and_then(Value::as_str);
+                    let scoped_conv_id = derive_scoped_gemini_conversation_id(
+                        owner_scope,
+                        pool_id,
+                        api_key_id,
+                        ctx.account_id.as_str(),
+                        session_seed,
+                    );
+                    env_obj.insert("conversation_id".to_owned(), Value::String(scoped_conv_id));
+                }
             }
             if let Some(gp_obj) = extra
                 .get("gateway_policy")
@@ -2598,5 +2678,152 @@ mod tests {
             .unwrap();
         let err = truncated_dec.finish(&mut trunc_events).unwrap_err();
         assert!(matches!(err, DecodeError::MalformedFrame(_)));
+    }
+
+    #[test]
+    fn builder_preserves_compaction_summaries_and_isolates_compact_turns() {
+        let enc = gateway_proto::wire::openai_responses::encode_compaction_summary(
+            "Prior checkpoint summary",
+        );
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            "gemini-2.5-pro",
+            false,
+        ));
+        req.facts.session_key = Some("sess_cmp_1".to_owned());
+        req.items.push(FlatItem::user_text(0, "Earlier request"));
+        req.items.push(FlatItem {
+            turn_index: 0,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::OpenAiResponses,
+                    payload: json!({
+                        "type": "compaction",
+                        "encrypted_content": enc,
+                    }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req.items.push(FlatItem {
+            turn_index: 0,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({
+                        "type": "compactionSummary",
+                        "shortSummary": "OMP delta checkpoint",
+                    }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req.tools.push(FlatToolDef::function(
+            "bash",
+            Some("Run shell".to_owned()),
+            json!({ "type": "object", "properties": {} }),
+        ));
+        req.after_parse();
+
+        let shared = Arc::new(req);
+        let mut ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-1");
+        ctx.account_id = CompactString::const_new("acct-1");
+
+        // 1. Explicit `/responses/compact` route with raw history ending in model turn
+        let mut draft_route = AttemptDraft::from_shared(Arc::clone(&shared));
+        draft_route
+            .passthrough_mut()
+            .extra_fields
+            .insert("is_compact".to_owned(), Value::Bool(true));
+        draft_route
+            .passthrough_mut()
+            .extra_fields
+            .insert("is_responses_compact_route".to_owned(), Value::Bool(true));
+        draft_route
+            .passthrough_mut()
+            .extra_fields
+            .insert("body_is_compact".to_owned(), Value::Bool(false));
+
+        let out_route = GeminiNativeBuilder::default()
+            .fill(&draft_route, &ctx)
+            .unwrap();
+        assert_eq!(
+            out_route.endpoint_path.as_str(),
+            "/internal/v1/accounts/acct-1/responses/compact"
+        );
+        assert_eq!(
+            out_route
+                .headers
+                .get("x-craggemini-compact")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert_eq!(
+            out_route
+                .headers
+                .get("x-craggemini-session-ephemeral")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let env_route = out_route.transport_envelope.unwrap();
+        assert!(env_route.get("conversation_id").is_none());
+        assert!(env_route["body"].get("tools").is_none());
+        let contents = env_route["body"]["contents"].as_array().unwrap();
+        assert_eq!(contents[1]["role"], "model");
+        assert_eq!(contents[1]["parts"][0]["text"], "Prior checkpoint summary");
+        assert_eq!(contents[1]["parts"][1]["text"], "OMP delta checkpoint");
+        assert_eq!(contents[2]["role"], "user");
+        assert!(
+            contents[2]["parts"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("context checkpoint compaction")
+        );
+
+        // 2. Non-route compact turn (e.g. Claude Code / OMP header on `/v1/messages`)
+        let mut draft_hdr = AttemptDraft::from_shared(shared);
+        draft_hdr
+            .passthrough_mut()
+            .extra_fields
+            .insert("is_compact".to_owned(), Value::Bool(true));
+        draft_hdr
+            .passthrough_mut()
+            .extra_fields
+            .insert("is_responses_compact_route".to_owned(), Value::Bool(false));
+        draft_hdr
+            .passthrough_mut()
+            .extra_fields
+            .insert("body_is_compact".to_owned(), Value::Bool(true));
+        let out_hdr = GeminiNativeBuilder::default()
+            .fill(&draft_hdr, &ctx)
+            .unwrap();
+        assert_eq!(
+            out_hdr.endpoint_path.as_str(),
+            "/internal/v1/accounts/acct-1/messages"
+        );
+        assert_eq!(
+            out_hdr
+                .headers
+                .get("x-craggemini-compact")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let env_hdr = out_hdr.transport_envelope.unwrap();
+        assert!(env_hdr.get("conversation_id").is_none());
+        assert!(env_hdr["body"].get("tools").is_none());
     }
 }
