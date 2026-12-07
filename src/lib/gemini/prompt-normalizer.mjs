@@ -3383,7 +3383,7 @@ function sanitizeToolSchemaPropertyDescriptions(schema, cleanFn, depth = 0) {
 function resolveWireLeadingInjectionBoundary(
   protocol,
   turns,
-  { isRespCallType = null, extraDecodableTextMimes = null } = {},
+  { isRespCallType = null, extraDecodableTextMimes = null, foldedReminderBlocks = null } = {},
 ) {
   if (!Array.isArray(turns) || turns.length === 0) {
     return { firstModelIdx: 0, boundary: { turnIdx: 0, partIdx: null } }
@@ -3440,6 +3440,7 @@ function resolveWireLeadingInjectionBoundary(
     if (Array.isArray(t.content)) {
       for (let pi = t.content.length - 1; pi >= 0; pi -= 1) {
         const part = t.content[pi]
+        if (foldedReminderBlocks?.has(part)) continue
         if (typeof part === 'string') {
           if (!isBillingMetadata(part)) return { firstModelIdx, boundary: { turnIdx: ti, partIdx: pi } }
           continue
@@ -5815,9 +5816,16 @@ export function canonicalizeInboundForAntigravity(
     // Fold mid-conversation system/developer messages into adjacent user turns (prefix-stable)
     const slicedMsgs = [...leadingDirectiveMsgs, ...rawMsgs.slice(leadIdx)]
     const foldedMsgs = []
+    const foldedReminderBlocks = new WeakSet()
+    const buildAnthropicReminderBlocks = (reminders) =>
+      reminders.map((r) => {
+        const block = { type: 'text', text: r }
+        foldedReminderBlocks.add(block)
+        return block
+      })
     let pendingReminders = []
     const prependAnthropicReminders = (msgContent, reminders) => {
-      const remBlocks = reminders.map((r) => ({ type: 'text', text: r }))
+      const remBlocks = buildAnthropicReminderBlocks(reminders)
       if (typeof msgContent === 'string') {
         return [...remBlocks, ...(msgContent ? [{ type: 'text', text: msgContent }] : [])]
       }
@@ -5825,7 +5833,7 @@ export function canonicalizeInboundForAntigravity(
       return remBlocks
     }
     const appendAnthropicReminders = (msgContent, reminders) => {
-      const remBlocks = reminders.map((r) => ({ type: 'text', text: r }))
+      const remBlocks = buildAnthropicReminderBlocks(reminders)
       if (typeof msgContent === 'string') {
         return [...(msgContent ? [{ type: 'text', text: msgContent }] : []), ...remBlocks]
       }
@@ -5885,7 +5893,7 @@ export function canonicalizeInboundForAntigravity(
             content: appendAnthropicReminders(prev.content, pendingReminders),
           }
         } else {
-          foldedMsgs.push({ role: 'user', content: pendingReminders.map((r) => ({ type: 'text', text: r })) })
+          foldedMsgs.push({ role: 'user', content: buildAnthropicReminderBlocks(pendingReminders) })
         }
         pendingReminders = []
       }
@@ -5899,7 +5907,7 @@ export function canonicalizeInboundForAntigravity(
           content: appendAnthropicReminders(prev.content, pendingReminders),
         }
       } else {
-        foldedMsgs.push({ role: 'user', content: pendingReminders.map((r) => ({ type: 'text', text: r })) })
+        foldedMsgs.push({ role: 'user', content: buildAnthropicReminderBlocks(pendingReminders) })
       }
       pendingReminders = []
     }
@@ -5923,7 +5931,10 @@ export function canonicalizeInboundForAntigravity(
 
     const tracker = createWireToolCallTracker()
     const mappedMsgs = new Array(foldedMsgs.length)
-    const wireBoundary = resolveWireLeadingInjectionBoundary('anthropic', foldedMsgs, { extraDecodableTextMimes })
+    const wireBoundary = resolveWireLeadingInjectionBoundary('anthropic', foldedMsgs, {
+      extraDecodableTextMimes,
+      foldedReminderBlocks,
+    })
     const canCacheTurns =
       Boolean(preparedWire) &&
       !agyCliAutoStripped &&
@@ -6353,6 +6364,7 @@ export function canonicalizeInboundForAntigravity(
 
     const slicedMsgs = rawMsgs.slice(leadIdx)
     const foldedMsgs = []
+    const foldedReminderBlocks = new WeakSet()
     let pendingReminders = []
     const mergeChatReminder = (msgContent, reminders, prepend) => {
       const joined = reminders.join('\n\n')
@@ -6361,7 +6373,11 @@ export function canonicalizeInboundForAntigravity(
         return base ? (prepend ? `${joined}\n\n${base}` : `${base}\n\n${joined}`) : joined
       }
       if (Array.isArray(msgContent)) {
-        const remParts = reminders.map((r) => ({ type: 'text', text: r }))
+        const remParts = reminders.map((r) => {
+          const part = { type: 'text', text: r }
+          foldedReminderBlocks.add(part)
+          return part
+        })
         return prepend ? [...remParts, ...msgContent] : [...msgContent, ...remParts]
       }
       return msgContent
@@ -6438,7 +6454,10 @@ export function canonicalizeInboundForAntigravity(
 
     const tracker = createWireToolCallTracker()
     const cleanedTurns = new Array(foldedMsgs.length)
-    const wireBoundary = resolveWireLeadingInjectionBoundary('openai-chat', foldedMsgs, { extraDecodableTextMimes })
+    const wireBoundary = resolveWireLeadingInjectionBoundary('openai-chat', foldedMsgs, {
+      extraDecodableTextMimes,
+      foldedReminderBlocks,
+    })
     const canCacheTurns =
       Boolean(preparedWire) &&
       !agyCliAutoStripped &&
@@ -6903,9 +6922,16 @@ export function canonicalizeInboundForAntigravity(
       }
     } else if (Array.isArray(slicedInput)) {
       const foldedItems = []
+      const foldedReminderBlocks = new WeakSet()
+      const buildRespReminderBlocks = (reminders) =>
+        reminders.map((r) => {
+          const block = { type: 'input_text', text: r }
+          foldedReminderBlocks.add(block)
+          return block
+        })
       let pendingReminders = []
       const mergeRespReminder = (item, reminders, prepend) => {
-        const remBlocks = reminders.map((r) => ({ type: 'input_text', text: r }))
+        const remBlocks = buildRespReminderBlocks(reminders)
         if (typeof item.content === 'string') {
           const joined = reminders.join('\n\n')
           return {
@@ -6965,7 +6991,7 @@ export function canonicalizeInboundForAntigravity(
             foldedItems.push({
               type: 'message',
               role: 'user',
-              content: pendingReminders.map((r) => ({ type: 'input_text', text: r })),
+              content: buildRespReminderBlocks(pendingReminders),
             })
           }
           pendingReminders = []
@@ -6980,7 +7006,7 @@ export function canonicalizeInboundForAntigravity(
           foldedItems.push({
             type: 'message',
             role: 'user',
-            content: pendingReminders.map((r) => ({ type: 'input_text', text: r })),
+            content: buildRespReminderBlocks(pendingReminders),
           })
         }
         pendingReminders = []
@@ -7018,6 +7044,7 @@ export function canonicalizeInboundForAntigravity(
       const wireBoundary = resolveWireLeadingInjectionBoundary('openai-responses', foldedItems, {
         isRespCallType,
         extraDecodableTextMimes,
+        foldedReminderBlocks,
       })
       const canCacheTurns =
         Boolean(preparedWire) &&
