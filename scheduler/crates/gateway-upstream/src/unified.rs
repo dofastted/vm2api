@@ -1124,6 +1124,111 @@ fn make_client_stream_encoder(kind: &InboundEndpointKind) -> Box<dyn ClientStrea
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Events update the active stream's encoding, restoration, and observation state"
+)]
+fn encode_stream_events(
+    raw_events: Vec<FlatStreamEvent>,
+    restorer: &mut SseRedactionRestorer,
+    encoder: &mut dyn ClientStreamEncoder,
+    usage: &mut FlatUsage,
+    collector: &mut Option<FlatResultCollector>,
+    saw_error_event: &mut bool,
+    saw_refusal: &mut bool,
+    id_map: &AttemptIdMap,
+) -> BytesMut {
+    let mut out_bytes = BytesMut::new();
+    for mut event in raw_events {
+        let mut pre_flushed = Vec::new();
+        restorer.restore_stream_event(&mut event, id_map, &mut pre_flushed);
+        for flushed in pre_flushed {
+            if let Some(collector) = collector.as_mut() {
+                collector.push(flushed.clone());
+            }
+            let _ = encoder.encode(flushed, &mut out_bytes);
+        }
+        if let FlatStreamEvent::Usage(ref event_usage) = event {
+            usage.merge_from(event_usage);
+        }
+        if matches!(event, FlatStreamEvent::Error(_)) {
+            *saw_error_event = true;
+        }
+        if matches!(
+            event,
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::Refusal,
+                ..
+            }
+        ) {
+            *saw_refusal = true;
+        }
+        if let Some(collector) = collector.as_mut() {
+            collector.push(event.clone());
+        }
+        let _ = encoder.encode(event, &mut out_bytes);
+    }
+    out_bytes
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "EOF output shares the active stream's encoding, restoration, and collection state"
+)]
+async fn flush_stream_tail(
+    tx: &mpsc::Sender<Bytes>,
+    tail_events: Vec<FlatStreamEvent>,
+    restorer: &mut SseRedactionRestorer,
+    encoder: &mut dyn ClientStreamEncoder,
+    usage: &mut FlatUsage,
+    collector: &mut Option<FlatResultCollector>,
+    saw_error_event: &mut bool,
+    saw_refusal: &mut bool,
+    id_map: &AttemptIdMap,
+    truncated: bool,
+) -> Result<(), mpsc::error::SendError<Bytes>> {
+    if !tail_events.is_empty() {
+        let tail_bytes = encode_stream_events(
+            tail_events,
+            restorer,
+            encoder,
+            usage,
+            collector,
+            saw_error_event,
+            saw_refusal,
+            id_map,
+        );
+        if !tail_bytes.is_empty() {
+            tx.send(tail_bytes.freeze()).await?;
+        }
+    }
+
+    // Defensive flush in case upstream closed cleanly without an explicit `Stop` event.
+    let mut remaining_events = Vec::new();
+    restorer.flush_remaining(id_map, &mut remaining_events);
+    if !remaining_events.is_empty() {
+        let mut remaining_bytes = BytesMut::new();
+        for event in remaining_events {
+            if let Some(collector) = collector.as_mut() {
+                collector.push(event.clone());
+            }
+            let _ = encoder.encode(event, &mut remaining_bytes);
+        }
+        if !remaining_bytes.is_empty() {
+            tx.send(remaining_bytes.freeze()).await?;
+        }
+    }
+
+    // #22 Iron Law 6: Never synthesize a terminal frame on truncated or errored streams.
+    if !truncated && !*saw_error_event {
+        let mut finish_bytes = BytesMut::new();
+        if encoder.finish(&mut finish_bytes).is_ok() && !finish_bytes.is_empty() {
+            tx.send(finish_bytes.freeze()).await?;
+        }
+    }
+    Ok(())
+}
+
 fn render_nonstream_for_endpoint(
     kind: &InboundEndpointKind,
     collected: &CollectedFlatResponse,
@@ -3277,6 +3382,7 @@ impl FailoverRunner {
                         .eligible;
 
                     if raw_sse_eligible {
+                        let delivery_mode = self.config().delivery_mode;
                         let channel_cap = self.config().stream_channel_capacity.max(8);
                         let (body_tx, body_rx) = mpsc::channel::<Bytes>(channel_cap);
                         let tx_watch = body_tx.clone();
@@ -3287,7 +3393,7 @@ impl FailoverRunner {
                             ..Default::default()
                         };
                         let mut processor = SseStreamProcessor::with_config(
-                            self.config().delivery_mode,
+                            delivery_mode,
                             SseTransformPlan::RawFastPath,
                             sse_cfg,
                             body_tx,
@@ -3295,21 +3401,54 @@ impl FailoverRunner {
 
                         let mut pre_commit_err: Option<UpstreamStreamError> = None;
                         let mut committed_first_byte = false;
-                        while let Some(chunk_res) = up_stream.next_chunk().await {
+                        let mut pre_commit_remainder = None;
+                        'pre_commit: while let Some(chunk_res) = up_stream.next_chunk().await {
                             match chunk_res {
                                 Ok(chunk) => {
-                                    if let Err(proto_err) = processor.push_chunk(&chunk).await {
-                                        if let Some((guard, _)) = active_lease.take() {
-                                            let _ =
-                                                guard.release_aborted(Some(proto_err.to_string()));
+                                    // Each line can complete at most one raw SSE frame. Return
+                                    // as soon as one is queued: the receiver cannot drain this
+                                    // bounded channel until the response has been returned.
+                                    let mut consumed = 0;
+                                    for line in chunk.split_inclusive(|byte| *byte == b'\n') {
+                                        if let Err(proto_err) = processor.push_chunk(line).await {
+                                            if matches!(
+                                                &proto_err,
+                                                gateway_proto::ProtoError::DownstreamClosed
+                                            ) {
+                                                if let Some((guard, _)) = active_lease.take() {
+                                                    let _ = guard.release_aborted(Some(
+                                                        "client_disconnected".into(),
+                                                    ));
+                                                }
+                                                return Err(GatewayError::Proto(proto_err));
+                                            }
+                                            let message = proto_err.to_string();
+                                            if let Some((guard, _)) = active_lease.take() {
+                                                let _ = guard.release_failure(
+                                                    ReleaseOutcome::Error,
+                                                    FailureReport {
+                                                        http_status: 502,
+                                                        error_class: ErrorClass::Server5xx,
+                                                        error_message: Some(message.clone()),
+                                                        quota_headers: quota_hdrs,
+                                                        ..FailureReport::default()
+                                                    },
+                                                    None,
+                                                );
+                                            }
+                                            return Err(GatewayError::Upstream(message));
                                         }
-                                        return Err(GatewayError::Proto(proto_err));
-                                    }
-                                    if self.config().delivery_mode == SseMode::Realtime
-                                        && tx_watch.capacity() < channel_cap
-                                    {
-                                        committed_first_byte = true;
-                                        break;
+                                        consumed += line.len();
+                                        if delivery_mode == SseMode::Realtime
+                                            && tx_watch.capacity() < channel_cap
+                                        {
+                                            committed_first_byte = true;
+                                            if consumed < chunk.len() {
+                                                pre_commit_remainder =
+                                                    Some(chunk.slice(consumed..));
+                                            }
+                                            break 'pre_commit;
+                                        }
                                     }
                                 }
                                 Err(stream_err) => {
@@ -3390,7 +3529,11 @@ impl FailoverRunner {
 
                         tokio::spawn(async move {
                             let mut truncated = false;
-                            if committed_first_byte {
+                            let mut protocol_error = match pre_commit_remainder {
+                                Some(chunk) => processor.push_chunk(&chunk).await.err(),
+                                None => None,
+                            };
+                            if committed_first_byte && protocol_error.is_none() {
                                 let mut keepalive_interval =
                                     tokio::time::interval(Duration::from_secs(15));
                                 keepalive_interval.set_missed_tick_behavior(
@@ -3409,9 +3552,9 @@ impl FailoverRunner {
                                         chunk_opt = up_stream.next_chunk() => {
                                             match chunk_opt {
                                                 Some(Ok(chunk)) => {
-                                                    if processor.push_chunk(&chunk).await.is_err() {
-                                                        let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
-                                                        return;
+                                                    if let Err(error) = processor.push_chunk(&chunk).await {
+                                                        protocol_error = Some(error);
+                                                        break;
                                                     }
                                                 }
                                                 Some(Err(_)) => {
@@ -3428,7 +3571,65 @@ impl FailoverRunner {
                             let outcome = if truncated {
                                 None
                             } else {
-                                processor.finish().await.ok()
+                                let finish_result = match protocol_error {
+                                    Some(error) => Err(error),
+                                    None => processor.finish().await,
+                                };
+                                match finish_result {
+                                    Ok(outcome)
+                                        if delivery_mode == SseMode::Verified
+                                            && (!outcome.terminal_verified
+                                                || outcome.error_class.is_some()) =>
+                                    {
+                                        // Verified mode discarded its buffered frames. The
+                                        // HTTP response is already committed, so surface the
+                                        // failed verification as SSE and never bill that buffer.
+                                        if tx_watch.send(Bytes::from_static(
+                                            b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Upstream stream ended without verified completion\"}}\n\n",
+                                        )).await.is_err() {
+                                            let _ = lease_guard.release_aborted(Some(
+                                                "client_disconnected".into(),
+                                            ));
+                                            return;
+                                        }
+                                        let _ = lease_guard.release_failure(
+                                            ReleaseOutcome::Error,
+                                            FailureReport {
+                                                http_status: 502,
+                                                error_class: outcome.error_class
+                                                    .unwrap_or(ErrorClass::Server5xx),
+                                                error_message: Some(
+                                                    "Upstream stream ended without verified completion"
+                                                        .to_owned(),
+                                                ),
+                                                quota_headers: quota_hdrs,
+                                                ..FailureReport::default()
+                                            },
+                                            None,
+                                        );
+                                        return;
+                                    }
+                                    Ok(outcome) => Some(outcome),
+                                    Err(gateway_proto::ProtoError::DownstreamClosed) => {
+                                        let _ = lease_guard
+                                            .release_aborted(Some("client_disconnected".into()));
+                                        return;
+                                    }
+                                    Err(error) => {
+                                        let _ = lease_guard.release_failure(
+                                            ReleaseOutcome::Error,
+                                            FailureReport {
+                                                http_status: 502,
+                                                error_class: ErrorClass::Server5xx,
+                                                error_message: Some(error.to_string()),
+                                                quota_headers: quota_hdrs,
+                                                ..FailureReport::default()
+                                            },
+                                            None,
+                                        );
+                                        return;
+                                    }
+                                }
                             };
 
                             let mut usage = FlatUsage::default();
@@ -3649,55 +3850,15 @@ impl FailoverRunner {
                         let mut saw_error_event = false;
                         let mut saw_refusal = false;
 
-                        let feed_events = |raw_evs: Vec<FlatStreamEvent>,
-                                           restorer: &mut SseRedactionRestorer,
-                                           encoder: &mut Box<dyn ClientStreamEncoder>,
-                                           usage: &mut FlatUsage,
-                                           collector: &mut Option<FlatResultCollector>,
-                                           saw_err: &mut bool,
-                                           saw_ref: &mut bool|
-                         -> BytesMut {
-                            let mut out_bytes = BytesMut::new();
-                            for mut ev in raw_evs {
-                                let mut pre_flushed = Vec::new();
-                                restorer.restore_stream_event(&mut ev, &id_map, &mut pre_flushed);
-                                for pf in pre_flushed {
-                                    if let Some(c) = collector.as_mut() {
-                                        c.push(pf.clone());
-                                    }
-                                    let _ = encoder.encode(pf, &mut out_bytes);
-                                }
-                                if let FlatStreamEvent::Usage(ref u) = ev {
-                                    usage.merge_from(u);
-                                }
-                                if matches!(ev, FlatStreamEvent::Error(_)) {
-                                    *saw_err = true;
-                                }
-                                if matches!(
-                                    ev,
-                                    FlatStreamEvent::Stop {
-                                        reason: FlatStopReason::Refusal,
-                                        ..
-                                    }
-                                ) {
-                                    *saw_ref = true;
-                                }
-                                if let Some(c) = collector.as_mut() {
-                                    c.push(ev.clone());
-                                }
-                                let _ = encoder.encode(ev, &mut out_bytes);
-                            }
-                            out_bytes
-                        };
-
-                        let first_bytes = feed_events(
+                        let first_bytes = encode_stream_events(
                             initial_events,
                             &mut restorer,
-                            &mut encoder,
+                            encoder.as_mut(),
                             &mut usage,
                             &mut collector,
                             &mut saw_error_event,
                             &mut saw_refusal,
+                            &id_map,
                         );
                         if !first_bytes.is_empty() && tx.send(first_bytes.freeze()).await.is_err() {
                             let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
@@ -3747,14 +3908,15 @@ impl FailoverRunner {
                                                 if let Some(st) = decoder.upstream_service_tier() {
                                                     encoder.set_service_tier(Some(st));
                                                 }
-                                                let out_bytes = feed_events(
+                                                let out_bytes = encode_stream_events(
                                                     raw_evs,
                                                     &mut restorer,
-                                                    &mut encoder,
+                                                    encoder.as_mut(),
                                                     &mut usage,
                                                     &mut collector,
                                                     &mut saw_error_event,
                                                     &mut saw_refusal,
+                                                    &id_map,
                                                 );
                                                 if !out_bytes.is_empty() && tx.send(out_bytes.freeze()).await.is_err() {
                                                     let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
@@ -3799,42 +3961,24 @@ impl FailoverRunner {
                             if let Some(st) = decoder.upstream_service_tier() {
                                 encoder.set_service_tier(Some(st));
                             }
-                            if !tail_evs.is_empty() {
-                                let tail_bytes = feed_events(
-                                    tail_evs,
-                                    &mut restorer,
-                                    &mut encoder,
-                                    &mut usage,
-                                    &mut collector,
-                                    &mut saw_error_event,
-                                    &mut saw_refusal,
-                                );
-                                if !tail_bytes.is_empty() {
-                                    let _ = tx.send(tail_bytes.freeze()).await;
-                                }
-                            }
-                            // Defensive flush in case upstream closed cleanly without an explicit `Stop` event.
-                            let mut rem_flushed = Vec::new();
-                            restorer.flush_remaining(&id_map, &mut rem_flushed);
-                            if !rem_flushed.is_empty() {
-                                let mut rem_bytes = BytesMut::new();
-                                for ev in rem_flushed {
-                                    if let Some(c) = collector.as_mut() {
-                                        c.push(ev.clone());
-                                    }
-                                    let _ = encoder.encode(ev, &mut rem_bytes);
-                                }
-                                if !rem_bytes.is_empty() {
-                                    let _ = tx.send(rem_bytes.freeze()).await;
-                                }
-                            }
-                            // #22 Iron Law 6: ONLY emit `encoder.finish()` when stream was NOT truncated
-                            // and did NOT terminate via an in-stream error event!
-                            if !truncated && !saw_error_event {
-                                let mut fin_bytes = BytesMut::new();
-                                if encoder.finish(&mut fin_bytes).is_ok() && !fin_bytes.is_empty() {
-                                    let _ = tx.send(fin_bytes.freeze()).await;
-                                }
+                            if flush_stream_tail(
+                                &tx,
+                                tail_evs,
+                                &mut restorer,
+                                encoder.as_mut(),
+                                &mut usage,
+                                &mut collector,
+                                &mut saw_error_event,
+                                &mut saw_refusal,
+                                &id_map,
+                                truncated,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                let _ =
+                                    lease_guard.release_aborted(Some("client_disconnected".into()));
+                                return;
                             }
                         }
 
@@ -5032,4 +5176,213 @@ async fn record_usage_and_billing_standalone(
         emit_sideband_observability(obs, &usage_row, now_ms, inbound_val.as_ref());
     }
     log_sink.enqueue_usage(usage_row);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TailOutput {
+        restorer: SseRedactionRestorer,
+        encoder: OpenAiChatStreamEncoder,
+        usage: FlatUsage,
+        collector: Option<FlatResultCollector>,
+        saw_error_event: bool,
+        saw_refusal: bool,
+        id_map: AttemptIdMap,
+    }
+
+    impl TailOutput {
+        fn new() -> Self {
+            Self {
+                restorer: SseRedactionRestorer::new(),
+                encoder: OpenAiChatStreamEncoder::new(),
+                usage: FlatUsage::default(),
+                collector: Some(FlatResultCollector::new()),
+                saw_error_event: false,
+                saw_refusal: false,
+                id_map: AttemptIdMap::default(),
+            }
+        }
+
+        async fn flush(
+            &mut self,
+            tx: &mpsc::Sender<Bytes>,
+            events: Vec<FlatStreamEvent>,
+            truncated: bool,
+        ) -> Result<(), mpsc::error::SendError<Bytes>> {
+            flush_stream_tail(
+                tx,
+                events,
+                &mut self.restorer,
+                &mut self.encoder,
+                &mut self.usage,
+                &mut self.collector,
+                &mut self.saw_error_event,
+                &mut self.saw_refusal,
+                &self.id_map,
+                truncated,
+            )
+            .await
+        }
+    }
+
+    fn completed_tail() -> Vec<FlatStreamEvent> {
+        vec![
+            FlatStreamEvent::MessageStart {
+                message_id: "chatcmpl-eof".into(),
+                model: "gpt-5.4".into(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::TextDelta {
+                index: 0,
+                text: "EOF text".into(),
+            },
+            FlatStreamEvent::Usage(FlatUsage {
+                input_tokens: Some(3),
+                output_tokens: Some(2),
+                ..FlatUsage::default()
+            }),
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn stream_tail_reports_disconnect_during_eof_event_delivery() {
+        let mut output = TailOutput::new();
+        let (tx, rx) = mpsc::channel(4);
+        drop(rx);
+
+        let error = output
+            .flush(&tx, completed_tail(), false)
+            .await
+            .unwrap_err();
+
+        let unsent = std::str::from_utf8(&error.0).unwrap();
+        assert!(unsent.contains("EOF text"));
+        assert!(!unsent.contains("[DONE]"));
+    }
+
+    #[tokio::test]
+    async fn stream_tail_reports_disconnect_during_restoration_flush() {
+        let mut output = TailOutput::new();
+        output
+            .id_map
+            .record_redaction("[[KIN_REDACT_0001]]", "secret");
+        let mut event = FlatStreamEvent::TextDelta {
+            index: 0,
+            text: "[[KIN_RED".into(),
+        };
+        output
+            .restorer
+            .restore_stream_event(&mut event, &output.id_map, &mut Vec::new());
+        let (tx, rx) = mpsc::channel(4);
+        drop(rx);
+
+        let error = output.flush(&tx, Vec::new(), false).await.unwrap_err();
+
+        assert!(std::str::from_utf8(&error.0).unwrap().contains("[[KIN_RED"));
+    }
+
+    #[tokio::test]
+    async fn stream_tail_reports_disconnect_during_terminal_frame_delivery() {
+        let mut output = TailOutput::new();
+        output
+            .encoder
+            .encode(
+                FlatStreamEvent::Stop {
+                    reason: FlatStopReason::EndTurn,
+                    stop_sequence: None,
+                },
+                &mut BytesMut::new(),
+            )
+            .unwrap();
+        let (tx, rx) = mpsc::channel(4);
+        drop(rx);
+
+        let error = output.flush(&tx, Vec::new(), false).await.unwrap_err();
+
+        assert_eq!(error.0, Bytes::from_static(b"data: [DONE]\n\n"));
+    }
+
+    #[tokio::test]
+    async fn stream_tail_delivers_completed_response_before_success() {
+        let mut output = TailOutput::new();
+        let (tx, mut rx) = mpsc::channel(4);
+
+        output.flush(&tx, completed_tail(), false).await.unwrap();
+        drop(tx);
+        let mut raw = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            raw.extend_from_slice(&chunk);
+        }
+
+        let body = std::str::from_utf8(&raw).unwrap();
+        assert!(body.contains("EOF text"));
+        assert!(body.ends_with("data: [DONE]\n\n"));
+        assert_eq!(output.usage.input_tokens, Some(3));
+        assert_eq!(output.usage.output_tokens, Some(2));
+        let collected = output.collector.unwrap().finish().unwrap();
+        assert_eq!(collected.message_id, "chatcmpl-eof");
+        assert_eq!(
+            collected.blocks,
+            vec![FlatBlock::Text {
+                text: "EOF text".into(),
+                signature: None,
+            }],
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_tail_preserves_refusal_for_risk_recording() {
+        let mut output = TailOutput::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut events = completed_tail();
+        *events.last_mut().unwrap() = FlatStreamEvent::Stop {
+            reason: FlatStopReason::Refusal,
+            stop_sequence: None,
+        };
+
+        output.flush(&tx, events, false).await.unwrap();
+        drop(tx);
+        let mut raw = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            raw.extend_from_slice(&chunk);
+        }
+
+        assert!(output.saw_refusal);
+        assert!(!output.saw_error_event);
+        assert!(std::str::from_utf8(&raw).unwrap().contains("EOF text"));
+        assert_eq!(
+            output.collector.unwrap().finish().unwrap().stop_reason,
+            FlatStopReason::Refusal,
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_tail_omits_terminal_frame_after_truncation_or_error() {
+        for (truncated, saw_error_event) in [(true, false), (false, true)] {
+            let mut output = TailOutput::new();
+            output
+                .encoder
+                .encode(
+                    FlatStreamEvent::Stop {
+                        reason: FlatStopReason::EndTurn,
+                        stop_sequence: None,
+                    },
+                    &mut BytesMut::new(),
+                )
+                .unwrap();
+            output.saw_error_event = saw_error_event;
+            let (tx, mut rx) = mpsc::channel(4);
+
+            output.flush(&tx, Vec::new(), truncated).await.unwrap();
+            drop(tx);
+
+            assert!(rx.recv().await.is_none());
+        }
+    }
 }
