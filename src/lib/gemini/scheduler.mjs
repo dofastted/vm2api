@@ -7316,6 +7316,7 @@ export function createGeminiScheduler({
       let activeLeaseId = null
       let attempts = 0
       let lastAccountId = null
+      let lastUpstreamModel = null
       let lastUpstreamStatus = null
       const releaseLeaseSafe = async (payload) => {
         const lid = activeLeaseId
@@ -7329,6 +7330,7 @@ export function createGeminiScheduler({
         if (!err || typeof err !== 'object') return err
         if (err.attemptCount == null) err.attemptCount = attempts
         if (err.accountId == null && lastAccountId) err.accountId = lastAccountId
+        if (err.upstreamModel == null && lastUpstreamModel) err.upstreamModel = lastUpstreamModel
         if (err.upstreamStatus == null && lastUpstreamStatus != null) err.upstreamStatus = lastUpstreamStatus
         return err
       }
@@ -7490,6 +7492,7 @@ export function createGeminiScheduler({
           }
           const { account, resolved } = item
           lastAccountId = id
+          lastUpstreamModel = resolved.upstreamModel || null
           activeRequests.set(id, (activeRequests.get(id) || 0) + 1)
           try {
             const envOwner = envOwnerOf(id)
@@ -7539,6 +7542,9 @@ export function createGeminiScheduler({
             if (outcome.ok) {
               lastUpstreamStatus = outcome.status || 200
               await releaseLeaseSafe({ outcome: 'ok' })
+              recordAccountUsage(apiKeyRecord, resolved.upstreamModel || effectiveModel, outcome.body?.usage || {}, {
+                via: 'gemini-images',
+              })
               return {
                 ok: true,
                 status: outcome.status || 200,
