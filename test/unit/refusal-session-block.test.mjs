@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import { closeDatabase, createDatabase, openDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { closeCacheRuntime, initCacheRuntime } from '../../src/lib/cache/index.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { RefusalDeviceBlocksRepo } from '../../src/lib/db/repos/refusal-device-blocks-repo.mjs'
@@ -66,13 +66,11 @@ function req(text, extra = {}) {
 }
 
 async function withDb(fn) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-refusal-session-'))
-  const db = createDatabase({ dataDir: dir })
+  const { db, close } = await openTestDatabase({ prefix: 'refusal_sess' })
   try {
     return await fn(db)
   } finally {
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
+    await close()
   }
 }
 
@@ -876,6 +874,10 @@ test('classifyUpstream400 separates non-session exclusions from session-blocking
     ['state_reference_invalid', mk('previous_response_id expired')],
     ['state_reference_invalid', mk('Invalid `previous_response_id`.')],
     ['state_reference_invalid', mk("Previous response with id 'resp_abc123' not found.")],
+    // #3146: context overflow recovers in-place via `/compact` or history trimming in the same session.
+    ['context_too_long', mk('prompt is too long: 215000 tokens > 200000 maximum')],
+    ['context_too_long', mk('This model maximum context length is 128000 tokens', { code: 'context_length_exceeded' })],
+    ['context_too_long', mk('The input token count exceeds the maximum number of tokens allowed 1048576.')],
   ]
   for (const [expectedCategory, result] of skippedCases) {
     const verdict = classifyUpstream400(result)
@@ -894,9 +896,6 @@ test('classifyUpstream400 separates non-session exclusions from session-blocking
       ),
     ],
     ['policy_refusal', mk('API Error: unable to respond to this request under our Usage Policy')],
-    ['context_too_long', mk('prompt is too long: 215000 tokens > 200000 maximum')],
-    ['context_too_long', mk('This model maximum context length is 128000 tokens', { code: 'context_length_exceeded' })],
-    ['context_too_long', mk('The input token count exceeds the maximum number of tokens allowed 1048576.')],
     ['tool_pair_broken', mk('messages.4.content.0: unexpected `tool_use_id` found in `tool_result` blocks')],
     ['tool_pair_broken', mk('No tool output found for function call call_abc123')],
     ['tool_pair_broken', mk('Please ensure that function response turn comes immediately after a function call turn.')],
@@ -973,6 +972,15 @@ test('recordUpstream400SessionBlock skips non-session 400s without banning and l
           },
         },
       ],
+      [
+        'context_too_long',
+        {
+          error: {
+            type: 'invalid_request_error',
+            message: 'prompt is too long: 1008693 tokens > 1000000 maximum',
+          },
+        },
+      ],
     ]) {
       const logBag = {}
       const ban = recordUpstream400SessionBlock({
@@ -996,20 +1004,39 @@ test('recordUpstream400SessionBlock skips non-session 400s without banning and l
       assert.equal(sanitized.upstream_400_action, 'skipped')
     }
 
+    // #3146: immediate `/compact` follow-up in the same session after Anthropic `prompt is too long`
+    // must NOT be rejected by pre-dispatch `refusal_guard`.
+    const compactInbound = req('Summarize this conversation for /compact continuation.')
+    const compactDecision = await evaluateProtocolIntercept({
+      inbound: compactInbound,
+      body: compactInbound,
+      headers,
+      identity,
+      policy,
+      devices,
+      requestId: 'req-compact-after-overflow',
+      now: start + 1_000,
+    })
+    assert.equal(compactDecision.action, 'pass')
+
     // Missing session id logs upstream_400_action = 'no_session' without failing.
     const noSessBag = {}
     const noSessBan = recordUpstream400SessionBlock({
       inbound: req('hello'),
       headers: {},
       identity: { principal: 'user:clean' },
-      result: { ok: false, status: 400, body: { error: { message: 'prompt is too long: 210000 > 200000' } } },
+      result: {
+        ok: false,
+        status: 400,
+        body: { error: { message: 'messages.2.content: text content blocks must be non-empty' } },
+      },
       logBag: noSessBag,
       policy,
       devices,
       now: start,
     })
     assert.equal(noSessBan, null)
-    assert.equal(noSessBag.error_details.upstream_400_category, 'context_too_long')
+    assert.equal(noSessBag.error_details.upstream_400_category, 'message_structure_invalid')
     assert.equal(noSessBag.error_details.upstream_400_action, 'no_session')
 
     // Risk audit diagnostic fields survive log sanitization without dropping or leaking arbitrary keys.
@@ -1453,7 +1480,7 @@ test('DELETE /api/panel/refusal-session-blocks unbans both tables + clears cache
   fs.mkdirSync(path.join(dir, 'config'), { recursive: true })
   await closeCacheRuntime()
   await initCacheRuntime({ redisConfig: null })
-  const db = openDatabase({ dbPath: path.join(dir, 'kin.db') })
+  const { db, close: closePg } = await openTestDatabase({ prefix: 'panel_unban', global: true })
   try {
     const syncReasons = []
     const panelHandler = createPanelHandler({
@@ -1617,7 +1644,7 @@ test('DELETE /api/panel/refusal-session-blocks unbans both tables + clears cache
       `expected PUT:/api/panel/onboarding sync, got ${JSON.stringify(syncReasons)}`,
     )
   } finally {
-    closeDatabase()
+    await closePg()
     await closeCacheRuntime()
     fs.rmSync(dir, { recursive: true, force: true })
   }

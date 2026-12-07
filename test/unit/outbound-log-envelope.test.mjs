@@ -986,12 +986,16 @@ test('first upstream 400 preserves recordUpstream400SessionBlock risk fields in 
   try {
     const finished = []
     let mode = 'nonstream_400'
+    const blockedSessions = []
     const refusalDevices = {
       findBan: () => null,
-      blockSession: (_identity, opts) => ({
-        device_id: 'session:test-3144',
-        expires_at: new Date((opts?.now || Date.now()) + (opts?.ttlMs || 600_000)).toISOString(),
-      }),
+      blockSession: (_identity, opts) => {
+        blockedSessions.push(opts?.reason || '')
+        return {
+          device_id: 'session:test-3144',
+          expires_at: new Date((opts?.now || Date.now()) + (opts?.ttlMs || 600_000)).toISOString(),
+        }
+      },
     }
     const { handleProtocol } = createHandleProtocol({
       cfg: {
@@ -1035,6 +1039,10 @@ test('first upstream 400 preserves recordUpstream400SessionBlock risk fields in 
       thinkingOwners: new ThinkingOwnerStore({ db: sharedThinkingTestDb.db }),
       failoverRunner: {
         async run({ onUpstreamRisk }) {
+          const message =
+            mode === 'context_too_long_400'
+              ? 'prompt is too long: 210000 tokens > 200000 maximum'
+              : 'messages.2.content: text content blocks must be non-empty'
           const result400 = {
             ok: false,
             status: 400,
@@ -1045,7 +1053,7 @@ test('first upstream 400 preserves recordUpstream400SessionBlock risk fields in 
               type: 'error',
               error: {
                 type: 'invalid_request_error',
-                message: 'prompt is too long: 210000 tokens > 200000 maximum',
+                message,
               },
             },
           }
@@ -1082,7 +1090,7 @@ test('first upstream 400 preserves recordUpstream400SessionBlock risk fields in 
     assert.equal(finished.length, 1)
     assert.equal(finished[0].upstream_type, 'invalid_request_error')
     assert.equal(finished[0].error_details?.upstream_type, 'invalid_request_error')
-    assert.equal(finished[0].error_details?.upstream_400_category, 'context_too_long')
+    assert.equal(finished[0].error_details?.upstream_400_category, 'message_structure_invalid')
     assert.equal(finished[0].error_details?.upstream_400_action, 'session_10m')
     assert.equal(finished[0].error_details?.punishment, 'session_10m_400')
 
@@ -1116,9 +1124,41 @@ test('first upstream 400 preserves recordUpstream400SessionBlock risk fields in 
     assert.equal(finished.length, 2)
     assert.equal(finished[1].upstream_type, 'invalid_request_error')
     assert.equal(finished[1].error_details?.upstream_type, 'invalid_request_error')
-    assert.equal(finished[1].error_details?.upstream_400_category, 'context_too_long')
+    assert.equal(finished[1].error_details?.upstream_400_category, 'message_structure_invalid')
     assert.equal(finished[1].error_details?.upstream_400_action, 'session_10m')
     assert.equal(finished[1].error_details?.punishment, 'session_10m_400')
+    assert.equal(blockedSessions.length, 2)
+
+    // 3. Anthropic `context_too_long` (#3146): logs `skipped` without 10m session punishment so `/compact` works
+    mode = 'context_too_long_400'
+    const res3 = fakeResponse()
+    await handleProtocol(
+      {
+        method: 'POST',
+        url: '/v1/messages',
+        headers: {
+          authorization: 'Bearer sk-vm-x',
+          'x-claude-code-session-id': '55555555-5555-4555-8555-555555555555',
+        },
+        apiKeyKind: 'managed',
+        apiKeyRecord: { id: 'key-3144' },
+        body: { model: 'claude-sonnet-4-6', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] },
+        once() {},
+        off() {},
+      },
+      res3,
+      'anthropic.messages',
+      '/v1/messages',
+    )
+    assert.equal(res3.statusCode, 400)
+    res3.finish()
+    assert.equal(finished.length, 3)
+    assert.equal(finished[2].upstream_type, 'invalid_request_error')
+    assert.equal(finished[2].error_details?.upstream_type, 'invalid_request_error')
+    assert.equal(finished[2].error_details?.upstream_400_category, 'context_too_long')
+    assert.equal(finished[2].error_details?.upstream_400_action, 'skipped')
+    assert.equal(finished[2].error_details?.punishment, undefined)
+    assert.equal(blockedSessions.length, 2)
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
