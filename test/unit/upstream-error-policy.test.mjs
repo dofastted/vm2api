@@ -79,7 +79,17 @@ test('a locally rejected CRAG quota hop can move to another slot without cooling
     assert.equal(policy.cooldownUntil, null)
     assert.equal(classifyUpstreamResult({ ...rejected, committed: true }).action, 'stop')
     assert.equal(classifyUpstreamResult({ ...rejected, upstreamExecutions: 1 }).action, 'stop')
+    // Rust gets the same verdict: no node cooldown, not an auth_dead slot.
+    assert.equal(
+      classifyErrorClass({ status: 403, errorCode: code, reason: policy.reason, upstreamType: 'permission_error' }),
+      'kernel_busy',
+    )
   }
+  // A real 403 from the provider is still a credential answer.
+  assert.equal(
+    classifyErrorClass({ status: 403, errorCode: 'permission_error', reason: 'permission_denied' }),
+    'auth_error',
+  )
 })
 
 test('unified account 429 without reset header uses usage window then 30 minutes', () => {
