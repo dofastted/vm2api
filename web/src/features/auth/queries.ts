@@ -6,6 +6,7 @@ export function meQueryOptions(enabled = true) {
   return queryOptions({
     queryKey: ['panel', 'me'] as const,
     queryFn: () => api<MeResponse>('/api/panel/me'),
+    staleTime: 5 * 60_000,
     enabled,
     retry: false,
   })

@@ -1179,23 +1179,42 @@ export class MultiTierCacheClient {
   }
 
   /** Delete keys and/or prefixes locally + in Redis (via O(1) namespace epoch) + broadcast cross-instance invalidation. */
-  async invalidate({ keys = [], prefixes = [], broadcast = true } = {}) {
+  async invalidate({ keys = [], prefixes = [], extraPrefixes = null, broadcast = true } = {}) {
     const cleanKeys = keys.filter(Boolean).map(String)
     const cleanPrefixes = prefixes.filter(Boolean).map(String)
+    const cleanExtraPrefixes = Array.isArray(extraPrefixes) ? extraPrefixes.filter(Boolean).map(String) : []
     for (const k of cleanKeys) this.l1.delete(k)
     for (const p of cleanPrefixes) this.l1.deleteByPrefix(p)
     this._markInflightInvalidated(cleanKeys, cleanPrefixes)
     this.invalidations += 1
 
+    const keyEpochPrefixes =
+      cleanExtraPrefixes.length || cleanPrefixes.length ? [...new Set([...cleanExtraPrefixes, ...cleanPrefixes])] : null
+    let preBumpRedisKeys = null
+    if (this.hasRedis && cleanKeys.length && cleanPrefixes.length) {
+      try {
+        preBumpRedisKeys = new Set()
+        for (const k of cleanKeys) {
+          preBumpRedisKeys.add(await this.resolveRedisKey(k, keyEpochPrefixes))
+          preBumpRedisKeys.add(await this.resolveRedisKey(k))
+        }
+      } catch {
+        preBumpRedisKeys = null
+      }
+    }
+
     const bumpedEpochs = cleanPrefixes.length ? await this._bumpPrefixEpochs(cleanPrefixes) : {}
 
     if (this.hasRedis && cleanKeys.length) {
       try {
-        const redisKeysToDel = new Set()
+        const redisKeysToDel = preBumpRedisKeys || new Set()
         for (const k of cleanKeys) {
           redisKeysToDel.add(this._redisKey(k))
-          const versioned = await this.resolveRedisKey(k)
-          redisKeysToDel.add(versioned)
+          redisKeysToDel.add(await this.resolveRedisKey(k, keyEpochPrefixes))
+          if (keyEpochPrefixes) {
+            // Also delete the default auto-prefix versioned key when writer omitted extraPrefixes.
+            redisKeysToDel.add(await this.resolveRedisKey(k))
+          }
         }
         await this.redis.del(...redisKeysToDel)
         this._recordRedisSuccess()

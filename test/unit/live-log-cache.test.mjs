@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import { EntityCache, OWNER_KEYS_PREFIX } from '../../src/lib/cache/entity-cache.mjs'
 import { LiveLogCache, MultiTierCacheClient } from '../../src/lib/cache/index.mjs'
 
 /** Minimal in-memory Redis mock supporting LiveLogCache commands, pipelines + Lua scripts. */
@@ -946,6 +948,110 @@ test('MultiTierCacheClient getOrSetSWR bypass invalidates slower inflight load a
     })
     assert.equal(afterInv, 'post-mutation', 'bypass load invalidated mid-flight must not populate cache')
   } finally {
+    await client.close()
+  }
+})
+
+test('MultiTierCacheClient.invalidate resolves depth >3 versioned Redis keys via extraPrefixes without bumping epochs', async () => {
+  const mockRedis = createLiveMockRedis()
+  mockRedis.get = async (k) => (await mockRedis.mget(k))[0]
+  mockRedis.publish = async () => 1
+
+  const client = new MultiTierCacheClient({ redisConfig: null })
+  client.redis = mockRedis
+  client.redisReady = true
+  try {
+    const deepPrefix = 'a:b:c:d:'
+    const prefixes = ['a:', 'a:b:', 'a:b:c:', deepPrefix]
+    const k1 = 'a:b:c:d:k1'
+    const k2 = 'a:b:c:d:k2'
+
+    // Seed non-zero epoch on depth-4 prefix so default auto-prefix resolution (depth <= 3) differs.
+    await client.invalidate({ prefixes: [deepPrefix], broadcast: false })
+    const epochBefore = mockRedis.store.get(`vm2api:epoch:${deepPrefix}`)?.value
+    assert.equal(epochBefore, '1')
+
+    await client.set(k1, { id: 1 }, { ttlMs: 30_000, prefixes })
+    await client.set(k2, { id: 2 }, { ttlMs: 30_000, prefixes })
+    const rk1 = await client.resolveRedisKey(k1, prefixes)
+    const rk2 = await client.resolveRedisKey(k2, prefixes)
+    const rk1Default = await client.resolveRedisKey(k1)
+    assert.notEqual(rk1, rk1Default, 'depth-4 prefix epoch must produce a distinct versioned Redis key')
+    assert.equal(mockRedis.store.has(rk1), true)
+    assert.equal(mockRedis.store.has(rk2), true)
+
+    // Without extraPrefixes, single-key invalidate misses the depth-4 versioned Redis key.
+    await client.invalidate({ keys: [k1], broadcast: false })
+    assert.equal(mockRedis.store.has(rk1), true)
+
+    // With extraPrefixes, single-key invalidate deletes k1 cleanly without bumping epoch or evicting sibling k2.
+    await client.invalidate({ keys: [k1], extraPrefixes: [deepPrefix], broadcast: false })
+    assert.equal(mockRedis.store.has(rk1), false, 'depth-4 versioned key must be actively deleted')
+    assert.equal(mockRedis.store.has(rk2), true, 'sibling key must remain cached')
+    assert.equal(
+      mockRedis.store.get(`vm2api:epoch:${deepPrefix}`)?.value,
+      epochBefore,
+      'extraPrefixes must not bump epoch',
+    )
+    assert.equal((await client.get(k2, { prefixes })).hit, true)
+
+    // Combining keys + prefixes deletes the pre-bump versioned Redis key AND bumps the prefix epoch.
+    await client.invalidate({ keys: [k2], prefixes: [deepPrefix], broadcast: false })
+    assert.equal(mockRedis.store.has(rk2), false, 'pre-bump versioned key must be actively deleted')
+    assert.equal(mockRedis.store.get(`vm2api:epoch:${deepPrefix}`)?.value, '2')
+  } finally {
+    client.redis = null
+    client.redisReady = false
+    await client.close()
+  }
+})
+
+test('EntityCache OWNER_KEYS_PREFIX stays <= 3 colons and stays coherent with invalidateNames(api_keys)', async () => {
+  assert.equal(OWNER_KEYS_PREFIX, 'entity:ownerkeys:')
+  assert.ok((OWNER_KEYS_PREFIX.match(/:/g) || []).length <= 3, 'prefix depth must not exceed MAX_AUTO_PREFIX_DEPTH')
+
+  // Guard against reintroducing legacy depth-4 owner-keys prefix in usage-logs-view.mjs.
+  const usageLogsSrc = fs.readFileSync(new URL('../../src/lib/db/repos/usage-logs-view.mjs', import.meta.url), 'utf8')
+  assert.equal(usageLogsSrc.includes('entity:names:api_keys:owner-keys:'), false)
+  assert.equal(usageLogsSrc.includes("'entity:ownerkeys:'"), true)
+
+  const mockRedis = createLiveMockRedis()
+  mockRedis.get = async (k) => (await mockRedis.mget(k))[0]
+  mockRedis.publish = async () => 1
+
+  const client = new MultiTierCacheClient({ redisConfig: null })
+  client.redis = mockRedis
+  client.redisReady = true
+  const entity = new EntityCache(client)
+  const ownerPrefixes = ['entity:', OWNER_KEYS_PREFIX]
+  try {
+    await client.set(`${OWNER_KEYS_PREFIX}u1`, ['k1'], { ttlMs: 30_000, prefixes: ownerPrefixes })
+    await client.set(`${OWNER_KEYS_PREFIX}u2`, ['k2'], { ttlMs: 30_000, prefixes: ownerPrefixes })
+    await entity.getEntityNames('api_keys', ['k1'], async () => new Map([['k1', 'Key One']]))
+
+    // Single-owner invalidation evicts only u1 on both L1 and Redis L2.
+    await entity.invalidateOwnerKeys('u1')
+    assert.equal(client.getL1(`${OWNER_KEYS_PREFIX}u1`).hit, false)
+    assert.equal((await client.get(`${OWNER_KEYS_PREFIX}u1`, { prefixes: ownerPrefixes })).hit, false)
+    assert.equal((await client.get(`${OWNER_KEYS_PREFIX}u2`, { prefixes: ownerPrefixes })).hit, true)
+
+    // invalidateNames('api_keys') clears BOTH api_keys names and ownerkeys across L1 & L2.
+    await client.set(`${OWNER_KEYS_PREFIX}u1`, ['k1'], { ttlMs: 30_000, prefixes: ownerPrefixes })
+    await entity.invalidateNames('api_keys')
+    assert.equal(client.getL1('entity:names:api_keys:k1').hit, false)
+    assert.equal(client.getL1(`${OWNER_KEYS_PREFIX}u1`).hit, false)
+    assert.equal(client.getL1(`${OWNER_KEYS_PREFIX}u2`).hit, false)
+    assert.equal((await client.get(`${OWNER_KEYS_PREFIX}u1`, { prefixes: ownerPrefixes })).hit, false)
+    assert.equal((await client.get(`${OWNER_KEYS_PREFIX}u2`, { prefixes: ownerPrefixes })).hit, false)
+
+    // invalidateNames() (full flush) also clears ownerkeys.
+    await client.set(`${OWNER_KEYS_PREFIX}u3`, ['k3'], { ttlMs: 30_000, prefixes: ownerPrefixes })
+    await entity.invalidateNames()
+    assert.equal(client.getL1(`${OWNER_KEYS_PREFIX}u3`).hit, false)
+    assert.equal((await client.get(`${OWNER_KEYS_PREFIX}u3`, { prefixes: ownerPrefixes })).hit, false)
+  } finally {
+    client.redis = null
+    client.redisReady = false
     await client.close()
   }
 })

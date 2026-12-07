@@ -15,6 +15,8 @@ import {
 
 const STATS_KEY = ['panel', 'statistics'] as const
 
+export const LEADERBOARD_DEFAULT_LIMIT = 50
+
 export function usageOverviewQueryOptions(tz: string) {
   return queryOptions({
     ...usageLogsOverviewQueryOptions(tz, 15_000),
