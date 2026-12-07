@@ -493,6 +493,40 @@ fn feistel_tool_id_bijection_and_conversation_ttl_pin() {
     );
 }
 
+#[test]
+fn sse_decoder_preserves_frames_at_every_chunk_boundary() {
+    let input = b"data: one\n\ndata: two\r\n\r\ndata: three\n\r\npartial";
+    let expected = [
+        Bytes::from_static(b"data: one\n\n"),
+        Bytes::from_static(b"data: two\r\n\r\n"),
+        Bytes::from_static(b"data: three\n\r\n"),
+    ];
+    for split in 0..=input.len() {
+        let mut decoder = Utf8SseFrameDecoder::new(1024);
+        let mut frames = decoder.push(&input[..split]).unwrap();
+        frames.extend(decoder.push(&input[split..]).unwrap());
+        assert_eq!(frames, expected, "split at {split}");
+        assert_eq!(decoder.finish(), Some(Bytes::from_static(b"partial")));
+    }
+}
+
+#[test]
+fn sse_decoder_keeps_a_long_frame_intact_when_fed_line_by_line() {
+    let mut decoder = Utf8SseFrameDecoder::new(128 * 1024);
+    let line = b": comment\r\n";
+    let mut expected = line.repeat(4096);
+    expected.extend_from_slice(b"\r\n");
+    for _ in 0..4096 {
+        assert!(decoder.push(line).unwrap().is_empty());
+    }
+    assert!(decoder.push(b"\r").unwrap().is_empty());
+    assert_eq!(
+        decoder.push(b"\n: next\n\n").unwrap(),
+        [Bytes::from(expected), Bytes::from_static(b": next\n\n")]
+    );
+    assert_eq!(decoder.finish(), None);
+}
+
 // --- Multi-byte UTF-8 split across arbitrary 1-byte chunks ---
 
 #[tokio::test]
