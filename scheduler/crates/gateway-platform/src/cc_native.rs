@@ -37,8 +37,9 @@ use gateway_ir::{
 };
 use gateway_proto::wire::anthropic::record_anthropic_signature_owner;
 use gateway_proto::{
-    ClaudeCodeSpec, compute_fingerprint_from_text_utf16, current_spec,
-    is_official_cc_boilerplate_system_block, strip_billing_lines_from_text, uuid_from_seed,
+    ClaudeCodeSpec, DEFAULT_CC_REQUEST_CLASS, compute_fingerprint_from_text_utf16, current_spec,
+    is_official_cc_boilerplate_system_block, normalize_allowed_cc_request_class,
+    strip_billing_lines_from_text, uuid_from_seed,
 };
 use http::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -78,6 +79,7 @@ const BETA_CLAUDE_CODE: &str = "claude-code-20250219";
 const BETA_OAUTH: &str = "oauth-2025-04-20";
 const BETA_INTERLEAVED_THINKING: &str = "interleaved-thinking-2025-05-14";
 const BETA_CONTEXT_MGMT: &str = "context-management-2025-06-27";
+const BETA_COMPACT_20260112: &str = "compact-2026-01-12";
 const BETA_CACHING_SCOPE: &str = "prompt-caching-scope-2026-01-05";
 const BETA_PER_TURN_CONTROL: &str = "per-turn-control-2026-07-01";
 const BETA_MID_CONV_TOOLS: &str = "mid-conversation-tool-changes-2026-07-01";
@@ -306,6 +308,7 @@ impl CcNativeBuilder {
                 .as_deref()
                 .is_some_and(|st| st.starts_with("advisor_"))
         });
+        let wants_compact_20260112 = wants_compact_20260112_beta(draft);
 
         // 5. Build ordered `anthropic-beta` token list (15 default / 15 haiku / 14 auto)
         //    minus any `sticky_rejected_betas`.
@@ -315,6 +318,7 @@ impl CcNativeBuilder {
             is_legacy_haiku,
             has_advisor_tool,
             thinking_display_updates,
+            wants_compact_20260112,
             wants_1m_context,
             &rejected_betas,
         );
@@ -498,10 +502,24 @@ impl CcNativeBuilder {
         };
 
         // 14. Build `context_management`, `output_config`, and `diagnostics` (respecting atomic beta strip).
+        let allow_compact_20260112 = !rejected_betas.contains(BETA_COMPACT_20260112);
         let context_management_val = if is_count_tokens || !allow_context_mgmt {
             None
-        } else if let Some(existing) = draft.passthrough().anthropic_context_management.clone() {
-            Some(existing)
+        } else if let Some(mut existing) = draft.passthrough().anthropic_context_management.clone()
+        {
+            if !allow_compact_20260112 {
+                if let Some(edits) = existing.get_mut("edits").and_then(Value::as_array_mut) {
+                    edits.retain(|e| {
+                        !e.get("type")
+                            .and_then(Value::as_str)
+                            .is_some_and(|ty| ty.eq_ignore_ascii_case("compact_20260112"))
+                    });
+                    if edits.is_empty() {
+                        existing = Value::Null;
+                    }
+                }
+            }
+            (!existing.is_null()).then_some(existing)
         } else if !is_official_cc_inbound {
             Some(json!({
                 "edits": [
@@ -565,6 +583,8 @@ impl CcNativeBuilder {
                 .get("authorization")
                 .and_then(Value::as_str)
         });
+        let (first_party_request_class, code_request_class) =
+            resolve_cc_request_classes(draft, ctx);
         let ordered_wire_headers = build_cc_2_1_337_wire_headers(
             &active_betas,
             &session_uuid,
@@ -573,6 +593,8 @@ impl CcNativeBuilder {
             ctx.attempt,
             &prev_tools,
             bearer,
+            first_party_request_class,
+            code_request_class,
         );
         let header_map = wire_headers_to_headermap(&ordered_wire_headers)?;
 
@@ -621,20 +643,72 @@ impl PlatformBuilder for CcNativeBuilder {
 // Wire Headers & `anthropic-beta` Builders (`2.1.337` Capture Parity)
 // ============================================================================
 
+/// Returns true when the inbound request opted into `compact-2026-01-12` via the
+/// `anthropic-beta` header, `context_management.edits` (`compact_20260112`), or an
+/// Anthropic `compaction` history block.
+fn wants_compact_20260112_beta(draft: &AttemptDraft) -> bool {
+    if let Some(betas) = draft
+        .passthrough()
+        .extra_fields
+        .get("inbound_anthropic_betas")
+        .and_then(Value::as_array)
+    {
+        if betas.iter().any(|b| {
+            b.as_str()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case(BETA_COMPACT_20260112))
+        }) {
+            return true;
+        }
+    }
+
+    if let Some(edits) = draft
+        .passthrough()
+        .anthropic_context_management
+        .as_ref()
+        .and_then(|cm| cm.get("edits"))
+        .and_then(Value::as_array)
+    {
+        if edits.iter().any(|edit| {
+            edit.get("type").and_then(Value::as_str).is_some_and(|ty| {
+                ty.eq_ignore_ascii_case("compact_20260112")
+                    || (ty.starts_with("compact_") && !ty.starts_with("compact_20260904"))
+            })
+        }) {
+            return true;
+        }
+    }
+
+    draft.items().iter().any(|item| {
+        matches!(
+            &item.block,
+            FlatBlock::Thinking {
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload,
+                }),
+                ..
+            } if payload.get("type").and_then(Value::as_str) == Some("compaction")
+        )
+    })
+}
+
 /// Builds the ordered `anthropic-beta` token list for CC `2.1.337`:
 /// - `fable` / `opus` / `sonnet`: 15 tokens (`claude-code-20250219` at index 0)
 /// - `haiku`: 15 tokens (`claude-code-20250219` at index 4, after `prompt-caching-scope-2026-01-05`)
 /// - `auto`: 14 tokens (`per-turn-control-2026-07-01` omitted)
-/// - Conditional slots: `advisor-tool-2026-03-01` after `tool-provenance-2026-10-26`,
+/// - Conditional slots: `compact-2026-01-12` after `context-management-2025-06-27`,
+///   `advisor-tool-2026-03-01` after `tool-provenance-2026-10-26`,
 ///   `thinking-display-updates-2026-08-18` after `thinking-binding-controls-2026-08-01`,
 ///   and `context-1m-2025-08-07` when `[1m]` is requested.
 /// - Filters out all `sticky_rejected_betas` (case-insensitive).
+#[allow(clippy::too_many_arguments)]
 pub fn build_ordered_anthropic_betas(
     model_lower: &str,
     is_auto_model: bool,
     is_legacy_haiku: bool,
     has_advisor_tool: bool,
     thinking_display_updates: bool,
+    wants_compact_20260112: bool,
     wants_1m_context: bool,
     rejected_betas: &HashSet<String>,
 ) -> Vec<String> {
@@ -648,10 +722,17 @@ pub fn build_ordered_anthropic_betas(
         DEFAULT_15_BETAS
     };
 
-    let mut out: Vec<String> = Vec::with_capacity(base_slice.len() + 3);
+    let mut out: Vec<String> = Vec::with_capacity(base_slice.len() + 4);
     for &token in base_slice {
         if !rejected_betas.contains(&token.to_ascii_lowercase()) {
             out.push(token.to_owned());
+        }
+        if token == BETA_CONTEXT_MGMT
+            && wants_compact_20260112
+            && !rejected_betas.contains(BETA_COMPACT_20260112)
+            && !out.iter().any(|b| b == BETA_COMPACT_20260112)
+        {
+            out.push(BETA_COMPACT_20260112.to_owned());
         }
         if token == BETA_TOOL_PROVENANCE
             && has_advisor_tool
@@ -666,6 +747,12 @@ pub fn build_ordered_anthropic_betas(
             out.push(BETA_THINKING_DISPLAY_UPDATES.to_owned());
         }
     }
+    if wants_compact_20260112
+        && !rejected_betas.contains(BETA_COMPACT_20260112)
+        && !out.iter().any(|b| b == BETA_COMPACT_20260112)
+    {
+        out.push(BETA_COMPACT_20260112.to_owned());
+    }
     if wants_1m_context
         && !rejected_betas.contains(BETA_CONTEXT_1M)
         && !out.iter().any(|b| b == BETA_CONTEXT_1M)
@@ -675,9 +762,44 @@ pub fn build_ordered_anthropic_betas(
     out
 }
 
+/// Resolves outbound `(x-claude-1p-request-class, x-claude-code-request-class)` header values.
+///
+/// Only verified official CC (or explicit `official_passthrough`) callers may pass through a
+/// whitelisted request class (`ALLOWED_CC_REQUEST_CLASSES`); non-official/spoofed callers and
+/// any missing or non-whitelisted values fail closed to `"main"`.
+fn resolve_cc_request_classes(
+    draft: &AttemptDraft,
+    ctx: &SlotContext,
+) -> (&'static str, &'static str) {
+    let allow_inbound_class =
+        draft.facts().client_origin.is_verified_official_cc() || ctx.official_passthrough;
+    if !allow_inbound_class {
+        return (DEFAULT_CC_REQUEST_CLASS, DEFAULT_CC_REQUEST_CLASS);
+    }
+
+    let extra = &draft.passthrough().extra_fields;
+    let code_opt = extra
+        .get("inbound_cc_request_class")
+        .and_then(Value::as_str)
+        .map(|raw| normalize_allowed_cc_request_class(raw).unwrap_or(DEFAULT_CC_REQUEST_CLASS));
+    let first_party_opt = extra
+        .get("inbound_cc_1p_request_class")
+        .and_then(Value::as_str)
+        .map(|raw| normalize_allowed_cc_request_class(raw).unwrap_or(DEFAULT_CC_REQUEST_CLASS));
+
+    let code_class = code_opt
+        .or(first_party_opt)
+        .unwrap_or(DEFAULT_CC_REQUEST_CLASS);
+    let first_party_class = first_party_opt
+        .or(code_opt)
+        .unwrap_or(DEFAULT_CC_REQUEST_CLASS);
+    (first_party_class, code_class)
+}
+
 /// Builds the exact CC `2.1.337` ordered application wire headers (22 headers on Turn 1 when
 /// `bearer_token` is supplied; +1 dynamic `x-claude-code-prev-tool-durations` on Turn 2+ after
 /// tool execution, matching `selectors/sonnet.json:11-99` and `root-cwd-turn2.json:80-103`).
+#[allow(clippy::too_many_arguments)]
 pub fn build_cc_2_1_337_wire_headers(
     active_betas: &[String],
     session_id: &str,
@@ -686,7 +808,13 @@ pub fn build_cc_2_1_337_wire_headers(
     attempt: u32,
     prev_tool_executions: &[(String, u32)],
     bearer_token: Option<&str>,
+    first_party_request_class: &str,
+    code_request_class: &str,
 ) -> Vec<(String, String)> {
+    let safe_1p_class = normalize_allowed_cc_request_class(first_party_request_class)
+        .unwrap_or(DEFAULT_CC_REQUEST_CLASS);
+    let safe_code_class =
+        normalize_allowed_cc_request_class(code_request_class).unwrap_or(DEFAULT_CC_REQUEST_CLASS);
     let mut headers: Vec<(String, String)> = Vec::with_capacity(23);
     // 1. Accept
     headers.push(("Accept".to_owned(), "application/json".to_owned()));
@@ -740,7 +868,10 @@ pub fn build_cc_2_1_337_wire_headers(
     // 17. x-app
     headers.push(("x-app".to_owned(), "cli".to_owned()));
     // 18. x-claude-1p-request-class (new in 2.1.337)
-    headers.push(("x-claude-1p-request-class".to_owned(), "main".to_owned()));
+    headers.push((
+        "x-claude-1p-request-class".to_owned(),
+        safe_1p_class.to_owned(),
+    ));
     // 18b. Dynamic Turn 2+ `x-claude-code-prev-tool-durations` (immediately after 1p-request-class)
     if !prev_tool_executions.is_empty() {
         let durations = prev_tool_executions
@@ -753,7 +884,10 @@ pub fn build_cc_2_1_337_wire_headers(
     // 19. x-claude-code-prompt-id
     headers.push(("x-claude-code-prompt-id".to_owned(), prompt_id.to_owned()));
     // 20. x-claude-code-request-class
-    headers.push(("x-claude-code-request-class".to_owned(), "main".to_owned()));
+    headers.push((
+        "x-claude-code-request-class".to_owned(),
+        safe_code_class.to_owned(),
+    ));
     // 21. x-claude-code-sandy-plover (`"[]"` on Turn 1; `"[{\"name\":\"Read\"}]"` on Turn 2+)
     let sandy_plover = if prev_tool_executions.is_empty() {
         "[]".to_owned()
@@ -1704,15 +1838,35 @@ fn serialize_flat_item_block(
             signature,
             sealed,
         } => {
-            if let Some(SealedBlob::AnthropicRedactedThinking { data, .. }) = sealed {
-                let mut obj = Map::new();
-                obj.insert(
-                    "type".to_owned(),
-                    Value::String("redacted_thinking".to_owned()),
-                );
-                obj.insert("data".to_owned(), Value::String(data.clone()));
-                // Anthropic forbids `cache_control` on `thinking` / `redacted_thinking`.
-                return Some(Value::Object(obj));
+            if let Some(sealed_blob) = sealed {
+                match sealed_blob {
+                    SealedBlob::AnthropicRedactedThinking { data, .. } => {
+                        let mut obj = Map::new();
+                        obj.insert(
+                            "type".to_owned(),
+                            Value::String("redacted_thinking".to_owned()),
+                        );
+                        obj.insert("data".to_owned(), Value::String(data.clone()));
+                        // Anthropic forbids `cache_control` on `thinking` / `redacted_thinking`.
+                        return Some(Value::Object(obj));
+                    }
+                    SealedBlob::Opaque {
+                        proto: VendorProto::Anthropic,
+                        payload,
+                    } => {
+                        let mut cloned = payload.clone();
+                        if let Some(obj) = cloned.as_object_mut() {
+                            // Never emit `scope: "global"` inside `messages[]` (#3084).
+                            if let Some(cc_obj) =
+                                obj.get_mut("cache_control").and_then(Value::as_object_mut)
+                            {
+                                cc_obj.remove("scope");
+                            }
+                        }
+                        return Some(cloned);
+                    }
+                    _ => return None,
+                }
             }
             let sig = signature.as_ref()?;
             if sig.proto != VendorProto::Anthropic {
@@ -1805,6 +1959,21 @@ fn serialize_flat_media_block(media: &FlatMedia) -> Option<Map<String, Value>> {
             "media_type": media.media_type.as_str(),
             "data": data,
         }),
+        MediaSource::Text { data } => {
+            if media.kind != MediaKind::Document {
+                return None;
+            }
+            let mime = if media.media_type.is_empty() {
+                "text/plain"
+            } else {
+                media.media_type.as_str()
+            };
+            json!({
+                "type": "text",
+                "media_type": mime,
+                "data": data,
+            })
+        }
         MediaSource::Url { url } => json!({
             "type": "url",
             "url": url,
@@ -3870,6 +4039,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             &HashSet::new(),
         );
         assert_eq!(auto_betas.len(), 14);
@@ -4187,5 +4357,362 @@ mod tests {
             }
         }
         keys
+    }
+
+    #[test]
+    fn cc_native_preserves_anthropic_opaque_compact_beta_text_docs_and_request_classes() {
+        // Bug #1 + Bug #2 + Bug #3 + Bug #4 comprehensive positive & negative coverage.
+        let mut facts = RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-5-5", true);
+        facts.client_origin = ClientOrigin::OfficialClaudeCode {
+            tier: OfficialCcOriginTier::OfficialDirect,
+            version: Some(CompactString::const_new("2.1.337")),
+        };
+        let mut req = NormalizedFlatRequest::new(facts);
+        req.passthrough.anthropic_context_management = Some(json!({
+            "edits": [
+                { "type": "compact_20260112", "trigger": { "type": "input_tokens", "value": 150000 } },
+                { "type": "clear_thinking_20251015", "keep": { "type": "thinking_turns", "value": 1 } }
+            ]
+        }));
+        req.passthrough.extra_fields.insert(
+            "inbound_anthropic_betas".to_owned(),
+            json!([
+                "context-management-2025-06-27",
+                "compact-2026-01-12",
+                "compact-2026-01-12"
+            ]),
+        );
+        req.passthrough
+            .extra_fields
+            .insert("inbound_cc_request_class".to_owned(), json!("subagent"));
+        req.passthrough
+            .extra_fields
+            .insert("inbound_cc_1p_request_class".to_owned(), json!("subagent"));
+        req.items
+            .push(FlatItem::user_text(0, "Review these files."));
+        req.items.push(FlatItem {
+            turn_index: 0,
+            role: FlatRole::User,
+            block: FlatBlock::Media(FlatMedia {
+                kind: MediaKind::Document,
+                media_type: CompactString::const_new("text/plain"),
+                source: MediaSource::Text {
+                    data: "E2E plain text document payload 7788\nline 2\n".to_owned(),
+                },
+                detail: None,
+                filename: None,
+            }),
+            block_boundary: true,
+            cache_ttl: Some(CacheTtl::FiveMin),
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req.items.push(FlatItem {
+            turn_index: 0,
+            role: FlatRole::User,
+            block: FlatBlock::Media(FlatMedia {
+                kind: MediaKind::Document,
+                media_type: CompactString::const_new("application/pdf"),
+                source: MediaSource::Base64 {
+                    data: "JVBERi0xLjQK".to_owned(),
+                },
+                detail: None,
+                filename: None,
+            }),
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({
+                        "type": "compaction",
+                        "content": "COMPACTION_SUMMARY_TOKEN_98765"
+                    }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({
+                        "type": "server_tool_use",
+                        "id": "srvtoolu_1",
+                        "name": "web_search",
+                        "input": { "query": "rust" },
+                        "cache_control": { "type": "ephemeral", "ttl": "1h", "scope": "global" }
+                    }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::OpenAiResponses,
+                    payload: json!({ "type": "compaction", "encrypted_content": "foreign" }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req.items.push(FlatItem::assistant_text(1, "Summarized."));
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolCall {
+                call_id: "toolu_read_1".to_owned(),
+                name: "Read".to_owned(),
+                args_json: r#"{"file_path":"notes.txt"}"#.to_owned(),
+                signature: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem {
+            turn_index: 2,
+            role: FlatRole::User,
+            block: FlatBlock::ToolResult {
+                call_id: "toolu_read_1".to_owned(),
+                tool_name: Some("Read".to_owned()),
+                output_text: "read ok".to_owned(),
+                attachments: vec![FlatMedia {
+                    kind: MediaKind::Document,
+                    media_type: CompactString::const_new("text/plain"),
+                    source: MediaSource::Text {
+                        data: "tool_result plain text doc".to_owned(),
+                    },
+                    detail: None,
+                    filename: None,
+                }],
+                is_error: false,
+                loaded_tools: Vec::new(),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req.after_parse();
+
+        let shared = Arc::new(req);
+        let draft = AttemptDraft::from_shared(Arc::clone(&shared));
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
+        ctx.official_passthrough = true;
+        let out = CcNativeBuilder.fill(&draft, &ctx).unwrap();
+
+        // Bug #1: Anthropic `compaction` & `server_tool_use` survive; foreign OpenAiResponses opaque dropped; `scope: global` stripped.
+        let asst_blocks = out.payload.messages[1]["content"].as_array().unwrap();
+        assert!(asst_blocks.iter().any(|b| {
+            b["type"] == "compaction" && b["content"] == "COMPACTION_SUMMARY_TOKEN_98765"
+        }));
+        let srv_block = asst_blocks
+            .iter()
+            .find(|b| b["type"] == "server_tool_use")
+            .expect("server_tool_use preserved");
+        assert!(srv_block["cache_control"].get("scope").is_none());
+        assert!(
+            !asst_blocks
+                .iter()
+                .any(|b| b.get("encrypted_content").is_some())
+        );
+
+        // Bug #2: `compact-2026-01-12` present exactly once right after `context-management-2025-06-27`.
+        let betas: Vec<&str> = out
+            .headers
+            .get("anthropic-beta")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(',')
+            .collect();
+        let cm_pos = betas
+            .iter()
+            .position(|&b| b == BETA_CONTEXT_MGMT)
+            .expect("context-management beta");
+        let compact_positions: Vec<usize> = betas
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &b)| (b == BETA_COMPACT_20260112).then_some(i))
+            .collect();
+        assert_eq!(compact_positions, vec![cm_pos + 1]);
+
+        // Bug #2 negative guard: sticky_rejected_betas strips `compact-2026-01-12` and its edit.
+        let mut rej_ctx = ctx.clone();
+        rej_ctx
+            .sticky_rejected_betas
+            .push("compact-2026-01-12".to_owned());
+        let out_rej = CcNativeBuilder.fill(&draft, &rej_ctx).unwrap();
+        let rej_betas = out_rej
+            .headers
+            .get("anthropic-beta")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(!rej_betas.contains(BETA_COMPACT_20260112));
+        let rej_edits = out_rej.payload.context_management.as_ref().unwrap()["edits"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rej_edits.len(), 1);
+        assert_eq!(rej_edits[0]["type"], "clear_thinking_20251015");
+
+        // Bug #3: top-level and tool_result `document` `source.type == "text"` preserved; PDF stays `"base64"`.
+        let user0_blocks = out.payload.messages[0]["content"].as_array().unwrap();
+        let text_doc = user0_blocks
+            .iter()
+            .find(|b| b["type"] == "document" && b["source"]["media_type"] == "text/plain")
+            .expect("top-level text document");
+        assert_eq!(text_doc["source"]["type"], "text");
+        assert_eq!(
+            text_doc["source"]["data"],
+            "E2E plain text document payload 7788\nline 2\n"
+        );
+        assert_eq!(text_doc["cache_control"]["ttl"], "5m");
+        let pdf_doc = user0_blocks
+            .iter()
+            .find(|b| b["type"] == "document" && b["source"]["media_type"] == "application/pdf")
+            .expect("top-level pdf document");
+        assert_eq!(pdf_doc["source"]["type"], "base64");
+        assert_eq!(pdf_doc["source"]["data"], "JVBERi0xLjQK");
+
+        let tr_content = out.payload.messages[2]["content"][0]["content"]
+            .as_array()
+            .unwrap();
+        let tr_doc = tr_content
+            .iter()
+            .find(|b| b["type"] == "document")
+            .expect("tool_result text document");
+        assert_eq!(tr_doc["source"]["type"], "text");
+        assert_eq!(tr_doc["source"]["media_type"], "text/plain");
+        assert_eq!(tr_doc["source"]["data"], "tool_result plain text doc");
+
+        // Bug #4: Official `passthrough=true` AND `fixed_official=true` pass through `subagent`.
+        assert_eq!(
+            out.headers.get("x-claude-code-request-class").unwrap(),
+            "subagent"
+        );
+        assert_eq!(
+            out.headers.get("x-claude-1p-request-class").unwrap(),
+            "subagent"
+        );
+        let mut fixed_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
+        fixed_ctx.fixed_official = true;
+        let out_fixed = CcNativeBuilder.fill(&draft, &fixed_ctx).unwrap();
+        assert_eq!(
+            out_fixed
+                .headers
+                .get("x-claude-code-request-class")
+                .unwrap(),
+            "subagent"
+        );
+        assert_eq!(
+            out_fixed.headers.get("x-claude-1p-request-class").unwrap(),
+            "subagent"
+        );
+
+        // Bug #4 negative guards:
+        // (a) Non-official/spoofed caller cannot inject request-class headers -> falls back to `"main"`.
+        let mut spoof_facts = RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-5-5", true);
+        spoof_facts.client_origin = ClientOrigin::SpoofedClaudeCode {
+            reason: Some(CompactString::const_new("bad_ua")),
+        };
+        let mut spoof_req = NormalizedFlatRequest::new(spoof_facts);
+        spoof_req.items.push(FlatItem::user_text(0, "hi"));
+        spoof_req
+            .passthrough
+            .extra_fields
+            .insert("inbound_cc_request_class".to_owned(), json!("subagent"));
+        spoof_req
+            .passthrough
+            .extra_fields
+            .insert("inbound_cc_1p_request_class".to_owned(), json!("subagent"));
+        spoof_req.after_parse();
+        let out_spoof = CcNativeBuilder
+            .fill(
+                &AttemptDraft::from_shared(Arc::new(spoof_req)),
+                &SlotContext::new(TargetChannel::CcNativeCrag, "slot-1"),
+            )
+            .unwrap();
+        assert_eq!(
+            out_spoof
+                .headers
+                .get("x-claude-code-request-class")
+                .unwrap(),
+            "main"
+        );
+        assert_eq!(
+            out_spoof.headers.get("x-claude-1p-request-class").unwrap(),
+            "main"
+        );
+
+        // (b) Official caller with invalid `1p` class and valid `code` class: invalid falls back to `"main"` independently.
+        let mut partial_facts =
+            RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-5-5", true);
+        partial_facts.client_origin = ClientOrigin::OfficialClaudeCode {
+            tier: OfficialCcOriginTier::OfficialAuxiliary,
+            version: Some(CompactString::const_new("2.1.337")),
+        };
+        let mut partial_req = NormalizedFlatRequest::new(partial_facts);
+        partial_req.items.push(FlatItem::user_text(0, "compact"));
+        partial_req
+            .passthrough
+            .extra_fields
+            .insert("inbound_cc_request_class".to_owned(), json!("compaction"));
+        partial_req
+            .passthrough
+            .extra_fields
+            .insert("inbound_cc_1p_request_class".to_owned(), json!("evil"));
+        partial_req.after_parse();
+        let out_partial = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(partial_req)), &ctx)
+            .unwrap();
+        assert_eq!(
+            out_partial
+                .headers
+                .get("x-claude-code-request-class")
+                .unwrap(),
+            "compaction"
+        );
+        assert_eq!(
+            out_partial
+                .headers
+                .get("x-claude-1p-request-class")
+                .unwrap(),
+            "main"
+        );
     }
 }
