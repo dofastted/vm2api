@@ -12,6 +12,12 @@ import { runtimeFileOwner } from '../oauth/oauth-credentials.mjs'
 export const TELEMETRY_UPLOAD_INTERVAL_DEFAULT = 600
 export const TELEMETRY_UPLOAD_INTERVAL_MIN = 60
 export const TELEMETRY_UPLOAD_INTERVAL_MAX = 86_400
+const TELEMETRY_AUDIT_RETENTION_DAYS = [1, 7, 30]
+
+export function telemetryAuditRetentionDays(routing, projectRoot) {
+  const days = (routing ?? (projectRoot ? routingFor(projectRoot) : null))?.telemetry?.audit_retention_days
+  return TELEMETRY_AUDIT_RETENTION_DAYS.includes(days) ? days : 7
+}
 
 /** routing.telemetry.upload_interval_seconds, whole minutes within 1 min–24 h; otherwise the 10 min default. */
 export function telemetryUploadInterval(routing) {
@@ -36,6 +42,12 @@ export function validateTelemetryRoutingPatch(body = {}) {
   if (!body || typeof body !== 'object' || body.telemetry == null) return []
   if (typeof body.telemetry !== 'object' || Array.isArray(body.telemetry)) return ['telemetry 必须是对象']
   const problems = []
+  if (
+    Object.hasOwn(body.telemetry, 'audit_retention_days') &&
+    !TELEMETRY_AUDIT_RETENTION_DAYS.includes(body.telemetry.audit_retention_days)
+  ) {
+    problems.push('telemetry.audit_retention_days 必须是 1、7 或 30')
+  }
   if (Object.hasOwn(body.telemetry, 'default_enabled') && typeof body.telemetry.default_enabled !== 'boolean') {
     problems.push('telemetry.default_enabled 必须是布尔值')
   }

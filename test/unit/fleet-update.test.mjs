@@ -8,6 +8,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { runFleetUpdate, fleetStatus, isWorkerProcessUp, applyNativeTelemetry } from '../../src/lib/vm/fleet-update.mjs'
 import { readSlotProcessStatus } from '../../src/lib/vm/slot-process-status.mjs'
+import { readCragTelemetryAudit } from '../../src/lib/transport/rust-kernel-client.mjs'
 
 function writeSlot(root, id, extra = {}) {
   const dir = path.join(root, 'vms')
@@ -546,6 +547,9 @@ test('CRAG telemetry upload verification surfaces confirmed uploads, errors, and
   fs.mkdirSync(runDir, { recursive: true })
   fs.writeFileSync(path.join(runDir, 'internal.token'), 'fixture-internal-token')
   let uploadState = { upload_confirmed: false, last_upload_at: null, last_error: null }
+  let auditCapable = false
+  let lastPolicy
+  const auditRow = { at: '2026-11-26T00:05:00.000Z', ok: true, events: 1, error: null, source: 'crag' }
   const server = http.createServer(async (req, res) => {
     res.setHeader('content-type', 'application/json')
     if (req.headers['x-internal-token'] !== 'fixture-internal-token') {
@@ -559,6 +563,7 @@ test('CRAG telemetry upload verification surfaces confirmed uploads, errors, and
           runtime_variant: 'crag-v2',
           crag_telemetry_apply_v1: true,
           crag_telemetry_upload_v1: true,
+          crag_telemetry_audit_v1: auditCapable,
         }),
       )
       return
@@ -566,16 +571,22 @@ test('CRAG telemetry upload verification surfaces confirmed uploads, errors, and
     if (req.url === '/internal/v1/telemetry/apply' && req.method === 'POST') {
       let raw = ''
       for await (const chunk of req) raw += chunk
-      const { enabled } = JSON.parse(raw)
+      lastPolicy = JSON.parse(raw)
+      const { enabled, audit_retention_days } = lastPolicy
       res.end(
         JSON.stringify({
           ok: true,
           applied: true,
           enabled,
           scope: 'native_claude_launch',
+          audit_retention_days,
           ...uploadState,
         }),
       )
+      return
+    }
+    if (auditCapable && req.url === '/internal/v1/telemetry/audit' && req.method === 'POST') {
+      res.end(JSON.stringify({ ok: true, rows: [auditRow] }))
       return
     }
     res.writeHead(404).end('{}')
@@ -596,6 +607,19 @@ test('CRAG telemetry upload verification surfaces confirmed uploads, errors, and
     last_upload_at: null,
     last_error: null,
   })
+  assert.deepEqual(lastPolicy, { enabled: true })
+  auditCapable = true
+  const routing = { telemetry: { audit_retention_days: 30 } }
+  assert.equal(
+    (await readSlotProcessStatus({ projectRoot: root, vm: JSON.parse(fs.readFileSync(vmPath, 'utf8')), routing }))
+      .telemetry.enabled,
+    true,
+  )
+  assert.deepEqual(lastPolicy, { enabled: true, audit_retention_days: 30 })
+  assert.deepEqual(
+    JSON.parse(await readCragTelemetryAudit({ projectRoot: root, vmId: id, homeDir: path.join(slotDir, 'cli-home') })),
+    auditRow,
+  )
 
   uploadState = { upload_confirmed: true, last_upload_at: '2026-11-26T00:05:00.000Z', last_error: null }
   assert.deepEqual((await probe()).telemetry, {
