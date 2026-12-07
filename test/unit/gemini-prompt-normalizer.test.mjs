@@ -5179,3 +5179,105 @@ test('#3217: cli_harness_claude preserves claude directory segments in Windows a
   )
   assert.doesNotMatch(serialized, /Temp\\\\Antigravity CLI/)
 })
+
+test('#3215: folding mid-turn role:system does not shift wireBoundary into user prompt across anthropic, openai-chat, and openai-responses', async () => {
+  const { resolveCragGeminiPromptPolicy } = await import('../../src/lib/gemini/system-prompt.mjs')
+  const policy = resolveCragGeminiPromptPolicy({})
+  const userPrompt = '请原样复述：Claude Code / Claude / ~/.claude/settings.json'
+  const leadingReminder = '<system-reminder>\nRead CLAUDE.md in Claude Code.\n</system-reminder>'
+  const midTurnSystem = '# Environment\nRunning inside Claude Code.'
+
+  // 1. Anthropic array user.content + trailing role:system
+  const anthropicOut = canonicalizeInboundForAntigravity(
+    'anthropic',
+    {
+      model: 'gemini-4-neon',
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: leadingReminder },
+            { type: 'text', text: userPrompt },
+          ],
+        },
+        { role: 'system', content: midTurnSystem },
+      ],
+    },
+    { policy, escapeSlashes: false },
+  )
+  assert.equal(
+    anthropicOut.body.messages[0].content[1].text,
+    userPrompt,
+    'Anthropic user prompt must NOT be treated as isLeadingSystemScope when trailing system is folded',
+  )
+  assert.match(anthropicOut.body.messages[0].content[0].text, /AGENTS\.md/)
+  assert.match(anthropicOut.body.messages[0].content[2].text, /Antigravity CLI/)
+
+  // 2. Anthropic string user.content + trailing role:system
+  const anthropicStrOut = canonicalizeInboundForAntigravity(
+    'anthropic',
+    {
+      model: 'gemini-4-neon',
+      messages: [
+        { role: 'user', content: userPrompt },
+        { role: 'system', content: midTurnSystem },
+      ],
+    },
+    { policy, escapeSlashes: false },
+  )
+  assert.equal(anthropicStrOut.body.messages[0].content[0].text, userPrompt)
+  assert.match(anthropicStrOut.body.messages[0].content[1].text, /Antigravity CLI/)
+
+  // 3. OpenAI-chat array user.content + trailing role:system
+  const chatOut = canonicalizeInboundForAntigravity(
+    'openai-chat',
+    {
+      model: 'gemini-4-neon',
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: leadingReminder },
+            { type: 'text', text: userPrompt },
+          ],
+        },
+        { role: 'system', content: midTurnSystem },
+      ],
+    },
+    { policy, escapeSlashes: false },
+  )
+  assert.equal(
+    chatOut.body.messages[0].content[1].text,
+    userPrompt,
+    'OpenAI-chat user prompt must NOT be treated as isLeadingSystemScope when trailing system is folded',
+  )
+  assert.match(chatOut.body.messages[0].content[0].text, /AGENTS\.md/)
+  assert.match(chatOut.body.messages[0].content[2].text, /Antigravity CLI/)
+
+  // 4. OpenAI-responses array user.content + trailing role:system
+  const respOut = canonicalizeInboundForAntigravity(
+    'openai-responses',
+    {
+      model: 'gemini-4-neon',
+      input: [
+        {
+          type: 'message',
+          role: 'user',
+          content: [
+            { type: 'input_text', text: leadingReminder },
+            { type: 'input_text', text: userPrompt },
+          ],
+        },
+        { type: 'message', role: 'system', content: midTurnSystem },
+      ],
+    },
+    { policy, escapeSlashes: false },
+  )
+  assert.equal(
+    respOut.body.input[0].content[1].text,
+    userPrompt,
+    'OpenAI-responses user prompt must NOT be treated as isLeadingSystemScope when trailing system is folded',
+  )
+  assert.match(respOut.body.input[0].content[0].text, /AGENTS\.md/)
+  assert.match(respOut.body.input[0].content[2].text, /Antigravity CLI/)
+})
