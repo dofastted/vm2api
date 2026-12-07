@@ -18,11 +18,13 @@ export function isPrimaryDb(db) {
 /**
  * Resolve the async `pg.Pool` bound to a repository instance.
  * - Explicit `explicitPgPool` always wins (enables schema-isolated async PG tests).
+ * - Next honors `db.pgPool` when explicitly attached to an isolated database handle.
  * - Otherwise returns the singleton `getPgPool()` only when `db` is the primary PG DB.
  * - Returns `null` for SQLite or isolated non-primary `PgSyncDb` instances.
  */
 export function resolveRepoPgPool(db, explicitPgPool = null) {
   if (explicitPgPool && typeof explicitPgPool.query === 'function') return explicitPgPool
+  if (db?.pgPool && typeof db.pgPool.query === 'function') return db.pgPool
   if (db?.engine === 'postgres' && isPrimaryDb(db)) {
     const pool = getPgPool()
     if (pool && typeof pool.query === 'function') return pool

@@ -20,6 +20,13 @@ import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { UsersRepo } from '../../src/lib/db/repos/users-repo.mjs'
 import { VmPoolsRepo } from '../../src/lib/db/repos/vm-pools-repo.mjs'
 import { AccountRuntimeRepo } from '../../src/lib/db/repos/account-runtime-repo.mjs'
+import { AccountsRepo } from '../../src/lib/db/repos/accounts-repo.mjs'
+import { DailySessionGateRepo } from '../../src/lib/db/repos/daily-session-gate-repo.mjs'
+import { JevUsageRepo } from '../../src/lib/db/repos/jev-usage-repo.mjs'
+import { RefusalDeviceBlocksRepo } from '../../src/lib/db/repos/refusal-device-blocks-repo.mjs'
+import { RefusalGuardsRepo } from '../../src/lib/db/repos/refusal-guards-repo.mjs'
+import { RefusalSessionBlocksRepo } from '../../src/lib/db/repos/refusal-session-blocks-repo.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
 import { StatisticsRepo } from '../../src/lib/db/repos/statistics-repo.mjs'
@@ -2103,4 +2110,166 @@ test('Phase 5 rollup: migration 027, chunked backfill, totalsAsync & billingStat
       await closeDatabaseAsync()
     }
   })
+})
+
+test('non-primary PG repositories isolate async reads and writes across two live PostgreSQL schemas without leaking into primary getPgPool()', {
+  skip: !PG_URL && 'VM2API_TEST_PG_URL not set',
+}, async () => {
+  const primary = await openTestDatabase({ prefix: 'vm2api_iso_primary', global: true })
+  const secondary = await openTestDatabase({ prefix: 'vm2api_iso_secondary', global: false })
+  try {
+    const nowMs = Date.now()
+    const nowIso = new Date(nowMs).toISOString()
+    const futureIso = new Date(nowMs + 3_600_000).toISOString()
+
+    // Seed primary schema A with distinct baseline records.
+    new AccountsRepo(primary.db).insert({ account_id: 'acct-only-a', email: 'a@example.com', status: 'active' })
+    const dsgA = new DailySessionGateRepo(primary.db)
+    await dsgA.recordCreationAsync({
+      platform: 'anthropic',
+      accountKey: 'acct-a',
+      dayKey: '2026-12-09',
+      sessionId: 'sess-a',
+      vmId: 'vm-a',
+      createdAt: nowMs,
+    })
+    const jevA = new JevUsageRepo(primary.db, { batchSize: 1 })
+    jevA.record({
+      id: 'jev-a-1',
+      created_at: nowIso,
+      request_id: 'req-a-1',
+      provider: 'hajimi',
+      model: 'jev-m',
+      key_fingerprint: 'fp-key-a',
+      http_status: 200,
+      outcome: 'success',
+      duration_ms: 10,
+      input_tokens: 5,
+      output_tokens: 5,
+      estimated_cost_nano_usd: 100,
+      input_nano_usd_per_token: 10,
+      output_nano_usd_per_token: 10,
+      pricing_basis: 'exact',
+    })
+    await jevA.close()
+    new RefusalDeviceBlocksRepo(primary.db).blockSession(
+      { sessionId: 'ban-sess-a' },
+      { reason: 'upstream_400', now: nowMs },
+    )
+    new RefusalGuardsRepo(primary.db).remember({
+      fingerprint: 'fp-guard-a',
+      model: 'claude-sonnet-4-6',
+      expiresAt: futureIso,
+    })
+    new RefusalSessionBlocksRepo(primary.db).block({ sessionId: 'perm-sess-a' })
+
+    // 1. Bare secondary PgSyncDb (no explicit pgPool and no db.pgPool): must NOT touch primary getPgPool().
+    new AccountsRepo(secondary.db).insert({ account_id: 'acct-only-b', email: 'b@example.com', status: 'active' })
+    const rtB = new AccountRuntimeRepo(secondary.db)
+    const snapsB1 = await rtB.listAllSnapshotsAsync()
+    assert.deepEqual([...snapsB1.keys()], ['acct-only-b'])
+
+    const dsgB1 = new DailySessionGateRepo(secondary.db)
+    assert.equal(dsgB1.isPgAsyncMode, false, 'unattached secondary PgSyncDb must not bind primary getPgPool()')
+    assert.equal(dsgB1.hasPersistentStore, true, 'unattached secondary PgSyncDb must retain sync PgSyncDb store')
+    await dsgB1.recordCreationAsync({
+      platform: 'anthropic',
+      accountKey: 'acct-b',
+      dayKey: '2026-12-09',
+      sessionId: 'sess-b1',
+      vmId: 'vm-b',
+      createdAt: nowMs,
+    })
+    assert.deepEqual(
+      (await dsgB1.listSinceAsync('anthropic', 0)).map((r) => r.session_id),
+      ['sess-b1'],
+    )
+    assert.equal(await dsgA.hasCommittedSessionAsync('anthropic', 'acct-b', 'sess-b1'), false)
+
+    const jevB1 = new JevUsageRepo(secondary.db, { batchSize: 1 })
+    jevB1.record({
+      id: 'jev-b-1',
+      created_at: nowIso,
+      request_id: 'req-b-1',
+      provider: 'hajimi',
+      model: 'jev-m',
+      key_fingerprint: 'fp-key-b1',
+      http_status: 200,
+      outcome: 'success',
+      duration_ms: 12,
+      input_tokens: 8,
+      output_tokens: 4,
+      estimated_cost_nano_usd: 120,
+      input_nano_usd_per_token: 10,
+      output_nano_usd_per_token: 10,
+      pricing_basis: 'exact',
+    })
+    await jevB1.close()
+    assert.equal(
+      Number(
+        (await primary.pgPool.query("SELECT COUNT(*)::int AS c FROM jev_usage_events WHERE id = 'jev-b-1'")).rows[0].c,
+      ),
+      0,
+    )
+
+    const devBlocksB1 = new RefusalDeviceBlocksRepo(secondary.db)
+    devBlocksB1.blockSession({ sessionId: 'ban-sess-b' }, { reason: 'upstream_400', now: nowMs })
+    assert.equal(await devBlocksB1.countAsync(nowIso), 1)
+    assert.deepEqual(
+      (await devBlocksB1.listAsync(10, nowIso)).map((r) => r.identity_value),
+      ['ban-sess-b'],
+    )
+
+    const guardsB1 = new RefusalGuardsRepo(secondary.db)
+    guardsB1.remember({ fingerprint: 'fp-guard-b', model: 'claude-sonnet-4-6', expiresAt: futureIso })
+    assert.equal(await guardsB1.countAsync(nowIso), 1)
+    assert.deepEqual(
+      (await guardsB1.listAsync(10, nowIso)).map((r) => r.fingerprint),
+      ['fp-guard-b'],
+    )
+
+    const sessBlocksB1 = new RefusalSessionBlocksRepo(secondary.db)
+    sessBlocksB1.block({ sessionId: 'perm-sess-b' })
+    assert.equal(await sessBlocksB1.countAsync(), 1)
+    assert.deepEqual(
+      (await sessBlocksB1.listAsync(10)).map((r) => r.session_id),
+      ['perm-sess-b'],
+    )
+
+    // 2. Attaching `secondary.db.pgPool = secondary.pgPool` routes async methods to schema B's pool (never schema A).
+    secondary.db.pgPool = secondary.pgPool
+    const dsgB2 = new DailySessionGateRepo(secondary.db)
+    assert.equal(dsgB2.isPgAsyncMode, true)
+    await dsgB2.recordCreationAsync({
+      platform: 'anthropic',
+      accountKey: 'acct-b',
+      dayKey: '2026-12-09',
+      sessionId: 'sess-b2',
+      vmId: 'vm-b',
+      createdAt: nowMs + 1,
+    })
+    assert.deepEqual((await dsgB2.listSinceAsync('anthropic', 0)).map((r) => r.session_id).sort(), [
+      'sess-b1',
+      'sess-b2',
+    ])
+    assert.deepEqual(
+      (await dsgA.listSinceAsync('anthropic', 0)).map((r) => r.session_id),
+      ['sess-a'],
+    )
+    assert.deepEqual([...(await rtB.listAllSnapshotsAsync()).keys()], ['acct-only-b'])
+    const jevB2 = new JevUsageRepo(secondary.db)
+    const keysB2 = await jevB2.configuredKeysAsync([{ key_fingerprint: 'fp-key-b1', label: 'B1' }])
+    assert.equal(Number(keysB2[0].requests), 1)
+    await jevB2.close()
+
+    const devBlocksB2 = new RefusalDeviceBlocksRepo(secondary.db)
+    const guardsB2 = new RefusalGuardsRepo(secondary.db)
+    const sessBlocksB2 = new RefusalSessionBlocksRepo(secondary.db)
+    assert.equal((await devBlocksB2.listAsync(10, nowIso))[0].identity_value, 'ban-sess-b')
+    assert.equal((await guardsB2.listAsync(10, nowIso))[0].fingerprint, 'fp-guard-b')
+    assert.equal((await sessBlocksB2.listAsync(10))[0].session_id, 'perm-sess-b')
+  } finally {
+    await secondary.close()
+    await primary.close()
+  }
 })

@@ -1,4 +1,5 @@
-import { getDb, getPgPool, withTransaction } from '../database.mjs'
+import { getDb, withTransaction } from '../database.mjs'
+import { resolveRepoPgPool } from '../pg/repo-helper.mjs'
 import { recordJevUsageDropped, recordJevUsageStorageError, shanghaiUsageDay } from '../../protocol/jev-usage.mjs'
 
 const FIELDS = [
@@ -180,9 +181,7 @@ export class JevUsageRepo {
   }
 
   _resolvePgPool(override = null) {
-    const pool =
-      override || this._explicitPgPool || this.db?.pgPool || (this.db?.engine === 'postgres' ? getPgPool() : null)
-    return pool && typeof pool.query === 'function' ? pool : null
+    return resolveRepoPgPool(this.db, override || this._explicitPgPool)
   }
 
   _armFlushTimer() {
@@ -404,12 +403,14 @@ export class JevUsageRepo {
 
   configuredKeys(keys) {
     const rows = this.db
-      .prepare(`SELECT key_fingerprint,
+      .prepare(
+        `SELECT key_fingerprint,
       COUNT(*) AS requests,
       SUM(CASE WHEN outcome='success' THEN 1 ELSE 0 END) AS successful,
       SUM(COALESCE(estimated_cost_nano_usd,0)) AS estimated_cost_nano_usd,
       SUM(CASE WHEN estimated_cost_nano_usd IS NULL THEN 1 ELSE 0 END) AS unknown_cost_requests
-      FROM jev_usage_events GROUP BY key_fingerprint`)
+      FROM jev_usage_events GROUP BY key_fingerprint`,
+      )
       .all()
     const totals = new Map(rows.map((row) => [row.key_fingerprint, row]))
     const latest = this._latestKeyEvent()

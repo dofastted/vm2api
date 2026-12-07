@@ -2,7 +2,8 @@
  * Permanent block of an inbound caller session after an upstream refusal.
  * Keyed by the root caller session id; empty ids are never stored.
  */
-import { getDb, getPgPool } from '../database.mjs'
+import { getDb } from '../database.mjs'
+import { resolveRepoPgPool } from '../pg/repo-helper.mjs'
 
 function rowToRec(row) {
   if (!row) return null
@@ -26,8 +27,9 @@ function clip(value, max) {
 }
 
 export class RefusalSessionBlocksRepo {
-  constructor(db = getDb()) {
+  constructor(db = getDb(), { pgPool = null } = {}) {
     this.db = db
+    this._pgPool = pgPool || null
     this._get = db.prepare('SELECT * FROM refusal_session_blocks WHERE session_id = ?')
     this._insert = db.prepare(`
       INSERT INTO refusal_session_blocks (
@@ -76,12 +78,7 @@ export class RefusalSessionBlocksRepo {
   }
 
   _resolvePgPool() {
-    if (this.db?.pgPool && typeof this.db.pgPool.query === 'function') return this.db.pgPool
-    if (this.db?.engine === 'postgres') {
-      const pool = getPgPool()
-      if (pool && typeof pool.query === 'function') return pool
-    }
-    return null
+    return resolveRepoPgPool(this.db, this._pgPool)
   }
 
   hit(sessionId) {
