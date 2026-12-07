@@ -540,18 +540,18 @@ async function readDistillSettingFromDbAsync(targetDb, repo) {
     try {
       const res = await pool.query('SELECT value FROM settings WHERE key = $1', [DISTILL_RULES_SETTING])
       const row = res?.rows?.[0]
-      if (!row) return { __missing: true }
+      if (!row) return { found: false, value: null }
       try {
-        return { value: JSON.parse(row.value) }
+        return { found: true, value: JSON.parse(row.value) }
       } catch {
-        return { __missing: true }
+        return { found: false, value: null }
       }
     } catch {
       // Fall back to sync SettingsRepo
     }
   }
   const val = repo.get(DISTILL_RULES_SETTING, DISTILL_SETTING_MISSING)
-  return val === DISTILL_SETTING_MISSING ? { __missing: true } : { value: val }
+  return val === DISTILL_SETTING_MISSING ? { found: false, value: null } : { found: true, value: val }
 }
 
 export function loadDistillRules(file) {
@@ -590,7 +590,13 @@ export async function loadDistillRulesFromSettings(db = null, cache = null, { fi
       } else {
         wrapped = await readDistillSettingFromDbAsync(targetDb, repo)
       }
-      if (wrapped && !wrapped.__missing && wrapped.value && typeof wrapped.value === 'object') {
+      if (
+        wrapped &&
+        !wrapped.__missing &&
+        wrapped.found !== false &&
+        wrapped.value &&
+        typeof wrapped.value === 'object'
+      ) {
         return normalizeDistillRules(wrapped.value, { migrateLegacyDefault: true })
       }
     }
@@ -610,13 +616,19 @@ export function loadDistillRulesFromSettingsSync(db = null, cache = null, { file
       if (ec && ec.enabled && typeof ec.entity.getSettingSync === 'function') {
         wrapped = ec.entity.getSettingSync(distillSettingCacheKey(targetDb), () => {
           const val = repo.get(DISTILL_RULES_SETTING, DISTILL_SETTING_MISSING)
-          return val === DISTILL_SETTING_MISSING ? { __missing: true } : { value: val }
+          return val === DISTILL_SETTING_MISSING ? { found: false, value: null } : { found: true, value: val }
         })
       } else {
         const val = repo.get(DISTILL_RULES_SETTING, DISTILL_SETTING_MISSING)
-        wrapped = val === DISTILL_SETTING_MISSING ? { __missing: true } : { value: val }
+        wrapped = val === DISTILL_SETTING_MISSING ? { found: false, value: null } : { found: true, value: val }
       }
-      if (wrapped && !wrapped.__missing && wrapped.value && typeof wrapped.value === 'object') {
+      if (
+        wrapped &&
+        !wrapped.__missing &&
+        wrapped.found !== false &&
+        wrapped.value &&
+        typeof wrapped.value === 'object'
+      ) {
         return normalizeDistillRules(wrapped.value, { migrateLegacyDefault: true })
       }
     }
