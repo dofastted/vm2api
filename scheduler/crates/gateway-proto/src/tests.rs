@@ -4016,3 +4016,55 @@ fn gemini_inbound_preserves_function_response_nested_media_parts() {
         }
     );
 }
+
+#[test]
+fn issue_3231_empty_foreign_thinking_assistant_after_env_system_does_not_strand_system_before_user()
+{
+    use crate::body_prep::{
+        CragForeignThinkingMode, filter_foreign_thinking_in_place, thinking_signature_key,
+    };
+    use std::collections::HashMap;
+
+    let foreign_sig = "sig-foreign-account-0123456789abcdef";
+    let sig_key = thinking_signature_key(&json!({
+        "type": "thinking",
+        "thinking": "",
+        "signature": foreign_sig,
+    }))
+    .expect("signature key");
+    let mut owners = HashMap::new();
+    owners.insert(sig_key, "acct-other".to_owned());
+
+    let mut body = json!({
+        "model": "claude-opus-5-5",
+        "messages": [
+            { "role": "user", "content": [{ "type": "text", "text": "first user" }] },
+            { "role": "system", "content": [{ "type": "text", "text": "# Environment\nYou have been invoked in the following environment:" }] },
+            { "role": "assistant", "content": [{ "type": "thinking", "thinking": "", "signature": foreign_sig }] },
+            { "role": "user", "content": [{ "type": "text", "text": "second user" }] },
+            { "role": "assistant", "content": [{ "type": "text", "text": "prior answer" }] },
+            { "role": "user", "content": [{ "type": "text", "text": "latest ask" }] }
+        ]
+    });
+
+    let stats = filter_foreign_thinking_in_place(
+        &mut body,
+        "acct-current",
+        &owners,
+        CragForeignThinkingMode::All,
+        true,
+    );
+    assert_eq!(stats.dropped, 1);
+    assert_eq!(stats.dropped_turns, 1);
+
+    let msgs = body["messages"].as_array().expect("messages array");
+    let roles: Vec<&str> = msgs
+        .iter()
+        .filter_map(|m| m.get("role").and_then(|v| v.as_str()))
+        .collect();
+    assert_eq!(roles, vec!["user", "system", "assistant", "user"]);
+    let merged_user = msgs[0]["content"].as_array().expect("merged user content");
+    assert_eq!(merged_user.len(), 2);
+    assert_eq!(merged_user[0]["text"], "first user");
+    assert_eq!(merged_user[1]["text"], "second user");
+}

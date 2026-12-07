@@ -4609,20 +4609,27 @@ export function createHandleProtocol(deps) {
             const outboundProfile = profileForPreset(effectiveCliPersona)
             // Render once from caller input with the selected slot's identity, not the pre-selection environment.
             if (!requestContext && !effectiveOfficialPassthrough) {
+              // Re-apply this account's thinking ownership before persona assembly so empty
+              // foreign thinking-only assistant turns collapse before `# Environment` anchors (#3231).
+              const filteredPersonaIn = filterThinkingForAccount(
+                attemptPersonaIn,
+                selected.accountId,
+                thinkingOwnerStore,
+              ).body
               if (cliPoolPassthrough) {
-                hopBody = shallowCopyBody(attemptPersonaIn)
+                hopBody = shallowCopyBody(filteredPersonaIn)
               } else if (cliDirectSpecOfficial) {
                 // Fixed official mode (`official` / `official_full`, no custom template):
                 // vm2api already stripped billing + official boilerplate and relocated
                 // foreign/auxiliary/third-party system into `<system-reminder>` on
                 // messages[firstUser]. Delete `system` and let `cli-node` render fixed
                 // 2.1.321 via `envelope.prompt_spec` with `caller_system.policy: "replace"`.
-                hopBody = prepareCliPersonaInput(shallowCopyBody(attemptPersonaIn), effectiveCliPersona)
+                hopBody = prepareCliPersonaInput(shallowCopyBody(filteredPersonaIn), effectiveCliPersona)
                 delete hopBody.system
               } else if (attemptPoolPrompt.applies && attemptPoolPrompt.mode === 'override') {
                 const callerInput = !officialTraffic
-                  ? foldThirdPartyRoleSystemMessages(shallowCopyBody(attemptPersonaIn))
-                  : shallowCopyBody(attemptPersonaIn)
+                  ? foldThirdPartyRoleSystemMessages(shallowCopyBody(filteredPersonaIn))
+                  : shallowCopyBody(filteredPersonaIn)
                 const overridden = applyPoolPromptToAnthropicBody(callerInput, attemptPoolPrompt)
                 hopBody = applyCrsUnofficialPersona(prepareCliPersonaInput(overridden, 'zero'), {
                   forceConfigured: true,
@@ -4644,9 +4651,9 @@ export function createHandleProtocol(deps) {
                 const preserveZeroRoleSystem = cliZeroInject && shouldPreserveCliNodeZeroRoleSystem(routingNow, cliCaps)
                 let callerInput
                 if (officialTraffic) {
-                  callerInput = shallowCopyBody(attemptPersonaIn)
+                  callerInput = shallowCopyBody(filteredPersonaIn)
                 } else if (preserveZeroRoleSystem) {
-                  callerInput = shallowCopyBody(attemptPersonaIn)
+                  callerInput = shallowCopyBody(filteredPersonaIn)
                   const hasRoleSystem =
                     Array.isArray(callerInput.messages) &&
                     callerInput.messages.some((m) => m?.role === 'system' || m?.role === 'developer')
@@ -4654,7 +4661,7 @@ export function createHandleProtocol(deps) {
                     logBag.hop_meta = { ...logBag.hop_meta, cli_zero_role_system: 'preserved' }
                   }
                 } else {
-                  const rawCopy = shallowCopyBody(attemptPersonaIn)
+                  const rawCopy = shallowCopyBody(filteredPersonaIn)
                   callerInput = foldThirdPartyRoleSystemMessages(rawCopy)
                   if (cliZeroInject && callerInput !== rawCopy) {
                     logBag.hop_meta = { ...logBag.hop_meta, cli_zero_role_system: 'folded' }
@@ -4675,8 +4682,6 @@ export function createHandleProtocol(deps) {
                   hopBody = applyPoolPromptToAnthropicBody(hopBody, attemptPoolPrompt)
                 }
               }
-              // The re-render starts from the raw caller body; re-apply this account's thinking ownership to it.
-              hopBody = filterThinkingForAccount(hopBody, selected.accountId, thinkingOwnerStore).body
               for (const policy of extra.repairs || []) hopBody = repairAnthropicRequest(hopBody, policy)
             }
             hopBody = prepareCliHopBody(hopBody, {
@@ -4874,9 +4879,18 @@ export function createHandleProtocol(deps) {
             : attemptPersonaIn
           personaHideTokens = 0
           personaResponseMask = null
-          const httpPersonaInput = isApiKeyMode(credMode) ? rawBeforeBrandSanitizeBody : attemptPersonaIn
-          const httpDefaultInput = isApiKeyMode(credMode) ? rawBeforeBrandSanitizeBody : httpAttemptInput
+          const rawHttpPersonaInput = isApiKeyMode(credMode) ? rawBeforeBrandSanitizeBody : attemptPersonaIn
+          const rawHttpDefaultInput = isApiKeyMode(credMode) ? rawBeforeBrandSanitizeBody : httpAttemptInput
           if (!requestContext && !effectiveHttpOfficialPassthrough) {
+            const httpPersonaInput = filterThinkingForAccount(
+              rawHttpPersonaInput,
+              selected.accountId,
+              thinkingOwnerStore,
+            ).body
+            const httpDefaultInput =
+              rawHttpDefaultInput === rawHttpPersonaInput
+                ? httpPersonaInput
+                : filterThinkingForAccount(rawHttpDefaultInput, selected.accountId, thinkingOwnerStore).body
             if (attemptPoolPrompt.applies && attemptPoolPrompt.mode === 'passthrough') {
               hopBody = officialMessagesBody(shallowCopyBody(httpPersonaInput))
               for (const policy of extra.repairs || []) hopBody = repairAnthropicRequest(hopBody, policy)
