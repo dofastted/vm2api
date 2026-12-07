@@ -14,6 +14,7 @@ import { createResponsesWsHandler } from '../../src/lib/protocol/responses-ws.mj
 import { createSchedulerRuntime, formatNodeKey } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { StickyRouter } from '../../src/lib/pool/sticky-router.mjs'
 import { listVms } from '../../src/lib/vm/vm-registry.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import {
   callCodexAccountOp,
   callCodexKernel,
@@ -553,11 +554,15 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
     },
   }
   fs.mkdirSync(path.join(rootWs, 'data'), { recursive: true })
+  const pgWs = await openTestDatabase({ global: true, prefix: 'kin_codex_loopback' })
   const stickyRouter = new StickyRouter({
+    db: pgWs.db,
     dataDir: path.join(rootWs, 'data'),
     config: wsRouting,
   })
-  t.after(() => stickyRouter.db?.close?.())
+  t.after(async () => {
+    await pgWs.close()
+  })
   const wsRoutingPath = path.join(rootWs, 'routing.json')
   fs.writeFileSync(wsRoutingPath, JSON.stringify(wsRouting))
   activeRoot = rootWs

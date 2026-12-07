@@ -7,21 +7,23 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { ProxyPool, isRemoteSocksProbeRow } from '../../src/lib/vm/proxy-pool.mjs'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 import { egressListeningAsync, egressRunDir, proxyEgressReadyAsync } from '../../src/lib/vm/egress.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
-function makePool(t, opts = {}) {
-  const pool = new ProxyPool({ db: openDatabase({ dbPath: ':memory:' }), ...opts })
+async function makePool(t, opts = {}) {
+  const pg = await openTestDatabase({ global: true, prefix: 'kin_proxy_egress_async' })
+  const pool = new ProxyPool({ db: pg.db, ...opts })
   pool.updateConfig({ enabled: false })
-  t.after(() => {
+  t.after(async () => {
     pool.stopScheduler()
-    closeDatabase()
+    await pool.flush()
+    await pg.close()
   })
   return pool
 }
 
 test('probeAll probes local forwarder rows one at a time', async (t) => {
-  const pool = makePool(t)
+  const pool = await makePool(t)
   const lines = Array.from({ length: 6 }, (_, i) => `socks5h://127.0.0.1:${10801 + i}`).join('\n')
   pool.importLines(lines)
   let active = 0
@@ -45,7 +47,7 @@ test('probeAll probes local forwarder rows one at a time', async (t) => {
 })
 
 test('probeOne awaits an async egress check and keeps its verdict', async (t) => {
-  const pool = makePool(t, {
+  const pool = await makePool(t, {
     egressCheck: async () => ({ ok: false, reason: 'not_listening' }),
   })
   const row = pool.importLines('socks5h://127.0.0.1:10899').items[0]
