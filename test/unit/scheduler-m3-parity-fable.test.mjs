@@ -11,7 +11,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
 import { fableRequiresMaxEnabled, slotDeniesFableForPlan } from '../../src/lib/pool/slot-model-gate.mjs'
 import {
@@ -48,9 +48,9 @@ function claudeVm(id, tier, priority) {
   }
 }
 
-function setup(t, { vms, routing, accounts = {} }) {
+async function setup(t, { vms, routing, accounts = {} }) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-m3-fable-'))
-  const db = createDatabase({ dbPath: path.join(tmp, 'kin.db') })
+  const { db, close } = await openTestDatabase({ prefix: 'm3_fable' })
   const state = { vms, routing }
   const accountQuota = {
     repo: { get: (id) => accounts[id] || null, list: () => Object.values(accounts) },
@@ -72,7 +72,7 @@ function setup(t, { vms, routing, accounts = {} }) {
   })
   t.after(async () => {
     await runtime.shutdown({ drain: false, stopProcess: true })
-    db.close()
+    await close()
     fs.rmSync(tmp, { recursive: true, force: true })
   })
   return { runtime, state, accountQuota }
@@ -95,7 +95,7 @@ function acquireParams(model, extra = {}) {
 const MIXED = () => [claudeVm('pro-a', 'pro', 10), claudeVm('pro-b', 'pro', 9), claudeVm('max-a', 'max', 1)]
 
 test('fable_requires_max: Pro+Max pool sends every Fable model to Max, other models keep priority order', async (t) => {
-  const { runtime } = setup(t, { vms: MIXED(), routing: { pool: { fable_requires_max: true } } })
+  const { runtime } = await setup(t, { vms: MIXED(), routing: { pool: { fable_requires_max: true } } })
   await runtime.start({ waitMs: 5_000, startLoops: false })
   await runtime.pushTelemetryNow()
 
@@ -115,7 +115,7 @@ test('fable_requires_max: Pro+Max pool sends every Fable model to Max, other mod
 })
 
 test('fable_requires_max: no Max slot -> immediate 429 fable_requires_max (acquire, explain, FailoverRunner)', async (t) => {
-  const { runtime } = setup(t, {
+  const { runtime } = await setup(t, {
     vms: [claudeVm('pro-a', 'pro', 10), claudeVm('pro-b', 'pro', 9)],
     routing: { pool: { fable_requires_max: true } },
   })
@@ -162,7 +162,7 @@ test('fable_requires_max: a full Max keeps 503 pool_exhausted, not 429 fable_req
   const vms = MIXED()
   const max = vms.find((vm) => vm.id === 'max-a')
   max.policy = { ...max.policy, max_concurrency: 1, session_slots: 1 }
-  const { runtime } = setup(t, { vms, routing: { pool: { fable_requires_max: true } } })
+  const { runtime } = await setup(t, { vms, routing: { pool: { fable_requires_max: true } } })
   await runtime.start({ waitMs: 5_000, startLoops: false })
   await runtime.pushTelemetryNow()
 
@@ -185,7 +185,7 @@ test('fable_requires_max: a full Max keeps 503 pool_exhausted, not 429 fable_req
 })
 
 test('fable_requires_max: removing the last Max at runtime flips to 429 after syncConfigNow', async (t) => {
-  const { runtime, state } = setup(t, { vms: MIXED(), routing: { pool: { fable_requires_max: true } } })
+  const { runtime, state } = await setup(t, { vms: MIXED(), routing: { pool: { fable_requires_max: true } } })
   await runtime.start({ waitMs: 5_000, startLoops: false })
   await runtime.pushTelemetryNow()
   const ok = await runtime.acquireNode(acquireParams('claude-fable-5-2'))
@@ -201,7 +201,7 @@ test('fable_requires_max: removing the last Max at runtime flips to 429 after sy
 })
 
 test('fable_requires_max off: 238 put Fable on the best slot regardless of plan', async (t) => {
-  const { runtime } = setup(t, { vms: MIXED(), routing: { pool: { fable_requires_max: false } } })
+  const { runtime } = await setup(t, { vms: MIXED(), routing: { pool: { fable_requires_max: false } } })
   await runtime.start({ waitMs: 5_000, startLoops: false })
   await runtime.pushTelemetryNow()
   const res = await runtime.acquireNode(acquireParams('claude-fable-5'))
@@ -210,7 +210,7 @@ test('fable_requires_max off: 238 put Fable on the best slot regardless of plan'
 })
 
 test('fable_requires_max: master pin bypasses the plan gate as in 238 (pinned skipped slotAllowsModel)', async (t) => {
-  const { runtime } = setup(t, { vms: MIXED(), routing: { pool: { fable_requires_max: true } } })
+  const { runtime } = await setup(t, { vms: MIXED(), routing: { pool: { fable_requires_max: true } } })
   await runtime.start({ waitMs: 5_000, startLoops: false })
   await runtime.pushTelemetryNow()
   const res = await runtime.acquireNode(
@@ -228,7 +228,7 @@ test('slotAllowsModel per-account model denial still drops the slot (238 model_n
       unified: { model_denied_until: { 'claude-fable-5': Date.now() + 3_600_000 } },
     },
   }
-  const { runtime } = setup(t, {
+  const { runtime } = await setup(t, {
     vms: [...MIXED(), claudeVm('max-b', 'max', 0)],
     routing: { pool: { fable_requires_max: true } },
     accounts,
@@ -274,7 +274,7 @@ function runtimeRepoWith(states) {
 
 test('model wait gate: Fable family cooldown on one Max sends Fable to the other Max; opus cooldown skips that slot (238 markWait)', async (t) => {
   const until = Date.now() + 3_600_000
-  const { runtime, accountQuota } = setup(t, {
+  const { runtime, accountQuota } = await setup(t, {
     vms: [...MIXED(), claudeVm('max-b', 'max', 0)],
     routing: { pool: { fable_requires_max: true } },
   })
@@ -298,7 +298,7 @@ test('model wait gate: Fable family cooldown on one Max sends Fable to the other
 })
 
 test('model wait gate: the only Max cooling is not reported as fable_requires_max', async (t) => {
-  const { runtime, accountQuota } = setup(t, { vms: MIXED(), routing: { pool: { fable_requires_max: true } } })
+  const { runtime, accountQuota } = await setup(t, { vms: MIXED(), routing: { pool: { fable_requires_max: true } } })
   accountQuota.runtimeRepo = runtimeRepoWith({
     'acct-max-a': {
       model_states: { fable: { cooldown_until: Date.now() + 3_600_000, reason: 'fable_credits_required' } },
@@ -322,7 +322,7 @@ async function turn(runtime, model, sessionId) {
 
 for (const keepPin of [true, false]) {
   test(`keep_pin_on_model_gate=${keepPin}: a Fable turn borrows Max; the next opus turn ${keepPin ? 'goes home' : 'stays on Max'} (238 reconcileSticky borrowed)`, async (t) => {
-    const { runtime } = setup(t, {
+    const { runtime } = await setup(t, {
       vms: MIXED(),
       routing: { pool: { fable_requires_max: true, keep_pin_on_model_gate: keepPin } },
     })
@@ -339,7 +339,7 @@ test('keep_pin_on_model_gate=true: a slot allowed_models miss borrows and keeps 
   const vms = MIXED()
   const home = vms.find((vm) => vm.id === 'pro-a')
   home.policy = { ...home.policy, allowed_models: ['claude-opus-4-6'] }
-  const { runtime } = setup(t, { vms, routing: { pool: { keep_pin_on_model_gate: true } } })
+  const { runtime } = await setup(t, { vms, routing: { pool: { keep_pin_on_model_gate: true } } })
   await runtime.start({ waitMs: 5_000, startLoops: false })
   await runtime.pushTelemetryNow()
   const sid = '00000000-0000-4000-8000-00000000f00d'
@@ -359,7 +359,7 @@ test('keep_pin_on_model_gate=true: a slot allowed_models miss borrows and keeps 
 })
 
 test('summary fork and seatless probe follow the conversation pin without sticking (238 summary familyVm / seatless reconcileSticky)', async (t) => {
-  const { runtime } = setup(t, { vms: MIXED(), routing: { pool: {} } })
+  const { runtime } = await setup(t, { vms: MIXED(), routing: { pool: {} } })
   await runtime.start({ waitMs: 5_000, startLoops: false })
   await runtime.pushTelemetryNow()
   const sid = '00000000-0000-4000-8000-00000000cafe'
