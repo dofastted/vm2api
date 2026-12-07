@@ -1,5 +1,26 @@
 # Changelog
 
+## 2.0.26 — 2026-12-07 · PG18/Redis 8 持久化与热路径优化、Gemini/Google 状态与图像管线加固及协议/风控批量修复
+
+这一版包含自 `v2.0.25` 以来的 **28 个 PR 合并**（`v2.0.25..139a17e05`），聚焦 PostgreSQL 18 + Redis 8 持久化与面板热路径性能优化、Gemini/Google 账号状态与入站管线加固、协议/风控缺陷修复及前端与 CI 现代化改造。
+
+- **PostgreSQL 18 / Redis 8 持久化、缓存一致性与面板热路径优化**（#3246、#3229、#3230、#3232、#3233）：
+  - **PG18 + Redis 8 Phase 4 硬化（#3246）**：Node（`billing-cache.mjs`）与 Rust（`gateway-store/src/auth.rs`）双端将 `billing:keyusage:*` 由 `EXPIRE 86400` 统一改为 `PERSIST`（刷盘后显式清理），并在 `docker-compose.yml` 参数化 `${REDIS_MAXMEMORY_POLICY:-volatile-lru}` 防止计费与版本键被 LRU 驱逐；补齐双端 `quota:` 缓存前缀与 `'logs-summary'` 别名；收敛 Rust `GatewayLogSink` 为 `live:recent` / `live:sess:conc:*` 唯一写者 SSOT（`FINISH_REQUEST_LUA` 原子执行）；收口 `createSendCachedJson`/`deriveEtag` 与面板高频 GET 热路径（`/pools`、`/gemini`、`/leaderboard`、`/request-logs/stats`、`/active-sessions`、`UsageLogsRepo.aggregateAsync`、`dashboard-aggregator` 物化 CTE、`sqlite-pool` least-inflight、`live-log-cache` `EVALSHA`、`cache-client` 熔断器与 `/database/metrics` Redis `INFO`）。
+  - **SQL 聚合下推、503 诊断与设置/调试日志修复（#3229、#3230、#3232、#3233）**：将 `billingStats`/`healthBuckets` 聚合下推 SQL 并隔离计费缓存、对齐 HTTP keep-alive（#3229）；对齐 `legacy_scope` 租户/代理准入并落盘 503 解释日志（#3230）；统一 `EntityCache` 设置条目结构防止 PG `settings` 误清空（#3232）；PG 调试日志单条上限提升至 4 MiB 并支持截断预览（#3233）。
+- **Gemini / Google 账号状态、图像入站与路由修复**（#3245、#3239、#3236、#3224、#3223、#3159、#2926、#3142）：
+  - **Google 账号验证/封禁状态持久化与前端闭环（#3245）**：后端持久化 `google_account_status` 与安全清洗后的验证/申诉外链，命中 `403 VALIDATION_REQUIRED` / `permanent_ban` 时即时推送不可调度遥测并在验证通过返回 200 OK 时自动恢复（TOS 封禁不自动恢复）；前端统一 `geminiGoogleAccountBadge` 徽章与操作入口。
+  - **入站图像管线与 429 防误封加固（#3239、#3236、#3224、#3223、#3159）**：加固 Gemini 入站图像管线（保留 `functionResponse` 嵌套媒体）与 `/v1/images` 路由（#3239）；豁免本地/冷却期 429 触发会话误封、贯通 `official_passthrough` 并保留截断调试响应头（#3236）；忽略 Wire 边界中折叠的 mid-turn system 块（#3224）；保留 `cli_harness_claude` 中的 claude 路径段（#3223）；未施加 Gemini 429 会话封锁时省略 10 分钟封禁报错（#3159）。
+  - **Gemini 席位与 Access Pass 展示增强（#2926、#3142）**：代理页支持每行一席 Gemini 槽位与席位表（#2926）；清晰透出 Gemini access-pass 宿主身份与下单错误（#3142）。
+- **协议安全、风控、调度与部署排空修复**（#3240、#3237、#3227、#3235、#3214、#3209、#3207、#3149、#3097、#3061）：
+  - **空 Thinking 轮次与 Context-Too-Long 恢复（#3240、#3237）**：Node 与 Rust `gateway-proto` 双端移除空 thinking-only assistant 轮次后自动重锚定悬空 `role=system`（`# Environment`），消除 `user -> system -> user` 上游 400（#3240 / #3231）；Anthropic `context_too_long` 不再触发 10 分钟会话封锁，保障 `/compact` 即时恢复（#3237 / #3146）。
+  - **风控提取、部署排空与多平台调度优化（#3227、#3235、#3214、#3209、#3207、#3149、#3097、#3061）**：JEV 与硬正则文档提取器严格遵守 `strip_reminders=false`（#3227）；控制面 Docker `stop_grace_period` 对齐 standalone 排空预算（#3235 / #3228）；Codex 共享内核对账校验与限额长退避（#3214）；宿主机运行时 VM 跳过容器漂移巡检（#3209 / #3206）；通知保留平台账号计数（#3207）；周配额拆分支持 Fable `x` 与常规 `1-x` 并保留 0%/100% 端点（#3149）；统一 Anthropic/Claude Code 调度、初始化与错误文案（#3097）；代理延迟探针消除事件循环阻塞（#3061）。
+- **面板体验、遥测与 CI 现代化**（#3216、#3238、#3153、#2952、#3162）：
+  - 移动端浏览器适配外框、日志与 VM 页（#3216）；明晰 Setup Token 授权链接 8h OAuth 有效期并重命名 Cookie 页签（#3238 / #3129）；内核页支持一键升级至最新版本（#3153）；面板留存 CRAG 上报回执（#2952）；CI 分层现代化改造并将 11 套单测迁移至 PG18、移除 5 套废弃 SQLite 单测（#3162）。
+- **载荷与数据库**：本版无新增数据库 DDL 迁移，无 `deploy/payload.json` 变更（继续钉选 `payload-2026.12.07-cli-node-2.1.337-ssot`、CRAG `payload-2026.12.07-crag-6.0.6` 与 `crag-debian13 1.1.0`）。
+- **验证**：
+  - 全部 28 个合入 PR 均在合入 `dev` 前通过 GitHub Actions `ci`（`changes` / `backend` / `web` / `rust` / `pg-redis-integration` / `ci` / `Devin Review`）及目标本地门禁与手破验证（含 `#3246` Run `47797425232`、`#3245` Run `47797366799`、`#3240` Run `47796250265`、`#3236` Run `47794654386` 等）。
+  - 发版准备分支仅修改 `VERSION` 与 `CHANGELOG.md`，全平台二进制与容器镜像由 `release.yml` 工作流统一构建发布。
+
 ## 2.0.25 — 2026-12-07 · 放宽官方工具校验允许 PowerShell 作为 Shell 核心工具（#3213）
 
 这一版只含 1 个兼容修复合并（#3213，`a3995b3c7`）。
