@@ -724,13 +724,13 @@ fn extract_device_id(
         .map(CompactString::from)
 }
 
-/// Resolve `origin_pool_id` for `/v1/messages`:
-/// Only trust `x-vm2api-pool` when the key has no pool restrictions (`allowed_pool_ids.is_empty()`)
-/// or when the requested pool is explicitly listed in `api_key.allowed_pool_ids`.
-/// Otherwise fall back to the key's first bound pool or `__virtual_claude__`.
+/// Resolve `origin_pool_id` for `/v1/agent/sessions`:
+/// Only master/admin-panel sessions (`api_key.is_master_session()`) may pick an arbitrary pool via
+/// `x-vm2api-pool` when unbound; managed keys may ONLY select pools explicitly authorized in
+/// `allowed_pool_ids` / `default_pool_id`, falling back to their bound default or `__virtual_claude__`.
 pub fn resolve_origin_pool_id(
     headers: &http::HeaderMap,
-    allowed_pool_ids: &[CompactString],
+    api_key: &ApiKeyAuthRecord,
 ) -> CompactString {
     let requested = headers
         .get("x-vm2api-pool")
@@ -738,18 +738,9 @@ pub fn resolve_origin_pool_id(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    match requested {
-        Some(pool)
-            if allowed_pool_ids.is_empty()
-                || allowed_pool_ids.iter().any(|p| p.as_str() == pool) =>
-        {
-            CompactString::from(pool)
-        }
-        _ => allowed_pool_ids
-            .first()
-            .cloned()
-            .unwrap_or_else(|| CompactString::const_new("__virtual_claude__")),
-    }
+    api_key
+        .resolve_requested_pool_id(requested)
+        .unwrap_or_else(|| CompactString::const_new("__virtual_claude__"))
 }
 
 fn flatten_headers_lowercase(headers: &http::HeaderMap) -> BTreeMap<String, String> {
@@ -1489,6 +1480,9 @@ async fn handle_agent_sessions_http(
         Ok(rec) => rec,
         Err(resp) => return resp,
     };
+    if let Err((err_code, err_msg)) = api_key.check_agent_sessions_access(&routing.raw) {
+        return localized_error_response(proto, 403, err_code, err_msg);
+    }
 
     let body_json: serde_json::Value =
         match serde_json::from_slice::<serde_json::Value>(&plain_bytes) {
@@ -1626,13 +1620,13 @@ async fn handle_agent_sessions_http(
             if !is_crag {
                 return false;
             }
-            if api_key.allowed_vms.is_empty() {
+            if api_key.has_pool_binding() {
                 true
             } else {
-                api_key
-                    .allowed_vms
-                    .iter()
-                    .any(|id| *id == vm.vm_id || *id == vm.node_key)
+                match api_key.constrained_vm_pins() {
+                    None => true,
+                    Some(pins) => pins.iter().any(|id| *id == vm.vm_id || *id == vm.node_key),
+                }
             }
         })
         .map(|vm| vm.node_key.clone())
@@ -1647,7 +1641,7 @@ async fn handle_agent_sessions_http(
         );
     }
 
-    let origin_pool_id = resolve_origin_pool_id(&parts.headers, &api_key.allowed_pool_ids);
+    let origin_pool_id = resolve_origin_pool_id(&parts.headers, &api_key);
     let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
         api_key.resolve_scheduler_pool_scope(&origin_pool_id);
     let (sched_owner_id, strict_tenant_only) = api_key.resolve_scheduler_owner_scope(false);

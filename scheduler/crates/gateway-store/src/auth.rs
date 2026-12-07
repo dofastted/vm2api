@@ -1867,9 +1867,18 @@ fn load_api_key_sqlite(
             }
         }
     }
+    let effective_vm_pool_id = if group_type.trim().eq_ignore_ascii_case("gemini") {
+        None
+    } else {
+        vm_pool_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
     if allowed_pool_ids.is_empty() {
-        if let Some(pid) = vm_pool_id.as_deref().filter(|s| !s.is_empty()) {
-            allowed_pool_ids.push(CompactString::from(pid));
+        if let Some(pid) = &effective_vm_pool_id {
+            allowed_pool_ids.push(CompactString::from(pid.as_str()));
         }
     }
 
@@ -1886,18 +1895,25 @@ fn load_api_key_sqlite(
         .filter(|s| !s.is_empty())
     };
     let key_owner_id = query_opt_text("owner_id");
-    let permission_tier = query_opt_text("permission_tier").unwrap_or_else(|| {
+    let raw_permission_tier = query_opt_text("permission_tier").unwrap_or_else(|| {
         if key_owner_id.is_some() {
             "tenant".to_owned()
         } else {
             "platform".to_owned()
         }
     });
+    let permission_tier =
+        if key_owner_id.is_some() && raw_permission_tier.eq_ignore_ascii_case("platform") {
+            "tenant".to_owned()
+        } else {
+            raw_permission_tier
+        };
     let pool_binding_mode =
         query_opt_text("pool_binding_mode").unwrap_or_else(|| "legacy_scope".to_owned());
     let default_pool_id = query_opt_text("default_pool_id")
         .or(default_binding_pool_id)
-        .or_else(|| vm_pool_id.clone().filter(|s| !s.is_empty()));
+        .or(effective_vm_pool_id);
+    let api_endpoint_id = query_opt_text("api_endpoint_id");
     let allowed_endpoints = parse_string_list(query_opt_text("allowed_endpoints").as_deref());
     let allowed_gemini_envs = parse_string_list(query_opt_text("allowed_gemini_envs").as_deref());
 
@@ -1913,6 +1929,7 @@ fn load_api_key_sqlite(
         "permission_tier": permission_tier,
         "pool_binding_mode": pool_binding_mode,
         "default_pool_id": default_pool_id,
+        "api_endpoint_id": api_endpoint_id,
         "allowed_endpoints": allowed_endpoints,
         "allowed_gemini_envs": allowed_gemini_envs,
     });
@@ -1988,7 +2005,8 @@ const LOAD_API_KEY_PG_BY_HASH_SQL: &str = r#"SELECT
     k.default_pool_id,
     COALESCE(k.pool_binding_mode, 'legacy_scope'),
     COALESCE(k.allowed_endpoints, '[]'),
-    COALESCE(k.allowed_gemini_envs, '[]')
+    COALESCE(k.allowed_gemini_envs, '[]'),
+    k.api_endpoint_id
  FROM api_keys k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
@@ -2030,7 +2048,8 @@ const LOAD_API_KEY_PG_BY_ID_SQL: &str = r#"SELECT
     k.default_pool_id,
     COALESCE(k.pool_binding_mode, 'legacy_scope'),
     COALESCE(k.allowed_endpoints, '[]'),
-    COALESCE(k.allowed_gemini_envs, '[]')
+    COALESCE(k.allowed_gemini_envs, '[]'),
+    k.api_endpoint_id
  FROM api_keys k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
@@ -2124,6 +2143,10 @@ async fn load_api_key_pg_with_client(
     let pool_binding_mode: String = row.get(32);
     let allowed_endpoints_raw: String = row.get(33);
     let allowed_gemini_envs_raw: String = row.get(34);
+    let api_endpoint_id: Option<String> = row
+        .get::<_, Option<String>>(35)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
 
     let mut allowed_pool_ids: Vec<PoolId> = Vec::new();
     let mut default_binding_pool_id: Option<String> = None;
@@ -2141,14 +2164,23 @@ async fn load_api_key_pg_with_client(
             }
         }
     }
+    let effective_vm_pool_id = if group_type.trim().eq_ignore_ascii_case("gemini") {
+        None
+    } else {
+        vm_pool_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
     if allowed_pool_ids.is_empty() {
-        if let Some(pid) = vm_pool_id.as_deref().filter(|s| !s.is_empty()) {
-            allowed_pool_ids.push(CompactString::from(pid));
+        if let Some(pid) = &effective_vm_pool_id {
+            allowed_pool_ids.push(CompactString::from(pid.as_str()));
         }
     }
     let default_pool_id = db_default_pool_id
         .or(default_binding_pool_id)
-        .or_else(|| vm_pool_id.clone().filter(|s| !s.is_empty()));
+        .or(effective_vm_pool_id);
 
     let tier_policy = serde_json::json!({
         "category": category,
@@ -2162,6 +2194,7 @@ async fn load_api_key_pg_with_client(
         "permission_tier": permission_tier,
         "pool_binding_mode": pool_binding_mode,
         "default_pool_id": default_pool_id,
+        "api_endpoint_id": api_endpoint_id,
         "allowed_endpoints": parse_string_list(Some(&allowed_endpoints_raw)),
         "allowed_gemini_envs": parse_string_list(Some(&allowed_gemini_envs_raw)),
     });
