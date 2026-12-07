@@ -23,6 +23,7 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 use scheduler_proto::{
     DecisionExplain, IntraTierStrategy, MemberRole, NodeKey, OrderEntry, PoolConfig, PoolId,
+    RestrictReason,
 };
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, HashMap};
@@ -49,19 +50,28 @@ pub fn role_ordinal(role: MemberRole) -> u8 {
     }
 }
 
-/// 3-segment health sub-bucket for explain & soft-fallback ordering:
-/// - `0`: Healthy (`quota < 85% && sink_seq == 0`)
-/// - `1`: Soft quota warning (`quota >= 85% && sink_seq == 0`)
+/// 3-segment health sub-bucket for explain & soft-fallback ordering (SSOT from admission):
+/// - `0`: Healthy (no `QuotaGateReached` restriction and `sink_seq == 0`)
+/// - `1`: Soft/policy quota restricted (`QuotaGateReached` and `sink_seq == 0`)
 /// - `2`: Recently 429 Sunk (`sink_seq > 0`, ordered ascending by `sink_seq`)
 #[inline]
-pub fn health_sub_bucket(metrics: &NodeMetricsSnapshot) -> u8 {
+pub fn health_sub_bucket_with_quota(metrics: &NodeMetricsSnapshot, quota_restricted: bool) -> u8 {
     if metrics.sink_seq > 0 {
         2
-    } else if metrics.max_quota_pct() >= 85.0 {
+    } else if quota_restricted {
         1
     } else {
         0
     }
+}
+
+#[inline]
+pub fn candidate_sub_bucket(cand: &AdmittedCandidate<'_>) -> u8 {
+    health_sub_bucket_with_quota(
+        &cand.metrics,
+        cand.restrict_reasons
+            .contains(&RestrictReason::QuotaGateReached),
+    )
 }
 
 /// Pure, read-only ranking of eligible candidates (safe for `/explain` and `/live`).
@@ -114,8 +124,8 @@ pub fn rank_candidates_with_context<'a, 'b>(
 
             if band == 1 {
                 // Soft-restricted fallback: soft quota warning (1) before 429 sink (2, sink_seq ASC).
-                let ba = health_sub_bucket(sa);
-                let bb = health_sub_bucket(sb);
+                let ba = candidate_sub_bucket(a);
+                let bb = candidate_sub_bucket(b);
                 return ba
                     .cmp(&bb)
                     .then_with(|| {
@@ -233,7 +243,7 @@ pub fn rank_candidates_with_context<'a, 'b>(
                     node: c.node_key.clone(),
                     tier: c.effective_weight_tier,
                     sub_weight: c.sub_weight,
-                    sub_bucket: health_sub_bucket(m),
+                    sub_bucket: candidate_sub_bucket(c),
                     in_flight: m.in_flight,
                     max_conc: m.max_concurrency,
                     active_sessions: m.active_sessions,

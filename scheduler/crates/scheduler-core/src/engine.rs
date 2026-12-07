@@ -379,7 +379,7 @@ impl SchedulerEngine {
 
         for node in &req.config_snapshot.nodes {
             let rt = self.get_or_ensure_node_state(&node.node_key);
-            rt.set_cfg_max_concurrency(node.capacity.max_concurrency);
+            rt.apply_config_sync(node.capacity.max_concurrency);
             health::mark_provider_healthy(&self.provider_last_healthy, node.provider, now);
         }
 
@@ -649,7 +649,7 @@ impl SchedulerEngine {
         req.config_snapshot.config_version = req.config_version;
         for node in &req.config_snapshot.nodes {
             let rt = self.get_or_ensure_node_state(&node.node_key);
-            rt.set_cfg_max_concurrency(node.capacity.max_concurrency);
+            rt.apply_config_sync(node.capacity.max_concurrency);
             self.provider_last_healthy
                 .entry(node.provider)
                 .or_insert_with(|| AtomicU64::new(now));
@@ -938,9 +938,11 @@ impl SchedulerEngine {
 
         // 2. Apply failure attribution & poison detection BEFORE waking waiters on the failed node
         //    so any new cooldown/sink is already visible to woken waiters!
+        let failure_snap = self.config.load();
         if let FailureVerdict::PoisonAbort(reason) = health::apply_failure(
             &old_lease,
             &req.failure,
+            Some(failure_snap.as_ref()),
             &self.nodes,
             &self.poison_tracker,
             &self.provider_last_healthy,
@@ -1875,31 +1877,6 @@ impl SchedulerEngine {
                 node.quota_override.clone()
             };
 
-            let tier_max_conc = if node.node_type == NodeType::ClaudeVm {
-                snap.raw
-                    .anthropic_quota
-                    .as_ref()
-                    .map(|p| {
-                        p.resolve_tier_policy(effective_plan_tier.as_deref())
-                            .max_concurrency
-                    })
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            let tier_max_rpm = if node.node_type == NodeType::ClaudeVm {
-                snap.raw
-                    .anthropic_quota
-                    .as_ref()
-                    .map(|p| {
-                        p.resolve_tier_policy(effective_plan_tier.as_deref())
-                            .max_rpm
-                    })
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-
             // Live gate re-check atomically inside `NodeMutable` lock (covers queued wakeups & races!)
             let group_keys = admission::applicable_gemini_group_keys(
                 req.model_group.as_deref(),
@@ -1971,11 +1948,9 @@ impl SchedulerEngine {
                 return None;
             }
 
-            // Concurrency & kernel-saturation limit
-            let mut eff_max_concurrency = st.effective_max_concurrency(cap);
-            if tier_max_conc > 0 {
-                eff_max_concurrency = eff_max_concurrency.min(tier_max_conc);
-            }
+            // Concurrency & kernel-saturation limit (SSOT: `node.capacity` already resolves
+            // inherited tier defaults vs. per-slot overrides, matching `admission` / `live_snapshot`).
+            let eff_max_concurrency = st.effective_max_concurrency(cap);
             if (!is_admin_pin && st.kernel_busy)
                 || eff_max_concurrency == 0
                 || st.effective_in_flight() >= eff_max_concurrency
@@ -2010,13 +1985,7 @@ impl SchedulerEngine {
                     }
                 }
 
-                let eff_max_rpm = match (cap.max_rpm, tier_max_rpm) {
-                    (Some(c), t) if t > 0 => Some(c.min(t)),
-                    (Some(c), _) => Some(c),
-                    (None, t) if t > 0 => Some(t),
-                    (None, _) => None,
-                };
-                if let Some(max_rpm) = eff_max_rpm {
+                if let Some(max_rpm) = cap.max_rpm {
                     st.prune_rpm(now);
                     if (st.rpm_ring.len() as u32) >= max_rpm {
                         return None;
@@ -3216,9 +3185,11 @@ impl SchedulerEngine {
                     }));
             if outcome != ReleaseOutcome::Aborted && !is_post_commit_timeout {
                 if let Some(f) = failure {
+                    let failure_snap = self.config.load();
                     health::apply_failure(
                         &lease,
                         f,
+                        Some(failure_snap.as_ref()),
                         &self.nodes,
                         &self.poison_tracker,
                         &self.provider_last_healthy,
@@ -3796,7 +3767,7 @@ impl SchedulerEngine {
                     node_id: cand.node_id.clone(),
                     rank: Some(idx as u32),
                     tier: cand.effective_weight_tier,
-                    sub_bucket: tier_rank::health_sub_bucket(m),
+                    sub_bucket: tier_rank::candidate_sub_bucket(cand),
                     in_flight: m.in_flight,
                     max_concurrency: m.max_concurrency,
                     active_sessions: m.active_sessions,
@@ -3829,7 +3800,7 @@ impl SchedulerEngine {
                     node_id,
                     rank: None,
                     tier,
-                    sub_bucket: tier_rank::health_sub_bucket(&m),
+                    sub_bucket: tier_rank::health_sub_bucket_with_quota(&m, false),
                     in_flight: m.in_flight,
                     max_concurrency: m.max_concurrency,
                     active_sessions: m.active_sessions,
