@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.24 — 2026-12-07 · 控制面第 2 批嵌入态缩容、有界关闭、cgroup 批读、遥测 diff 与 web-dist 缓存（#3208）
+
+这一版只含 1 个 Node 控制面第 2 批性能优化合并（#3208，`1798b74d4`）。
+
+- **第 2 批嵌入态缩容、有界关闭、cgroup 批读、遥测 diff 与 `web-dist` 缓存（19 文件）**（#3208）：
+  - **P0-4 有界关闭 & P1-1 嵌入态缩容**：`src/lib/http/graceful-shutdown.mjs` 与 `src/server.mjs` 将 `KIN_GATEWAY_EMBEDDED=1` 默认 `drainTimeoutMs` 收敛至 `5_000ms`（独立保持 `25s`、`KIN_SHUTDOWN_DRAIN_TIMEOUT_MS` 优先）并新增 `runBoundedShutdownPhase` 两阶段有界收尾（最坏 `9.5s < 10s`）、对称管理 `quotaFlusher`/`usageFlusher`/`evidenceStore` 启停并按 `rustPlatforms` 跳过 `bootApiKernel` 与 `ensureRedaction` 预热；`src/lib/db/pg/config.mjs`、`sqlite-pool.mjs`、`src/lib/cache/api-key-cache.mjs` 与 `src/lib/admin/evidence-store.mjs` 在嵌入态默认缩容 PG 池 `25->8`（6/2）、L1 `8192->1024`、读线程池 `->1`、负缓存 `4096->256`、`max_pending_mb` `512->128` 并在全 4 平台 Rust 接管时跳过 Node 捕获定时器。
+  - **P1-2 cgroup 批读、P1-4 遥测 diff 与 P1-7 `web-dist` 缓存**：`src/lib/vm/docker-slot-memory.mjs` 将 `readSlotCgroupStats` 合并为单次 `docker exec /bin/sh -c` 分段读取，`src/lib/vm/slot-capacity-reconciler.mjs` 改用 `runBoundedPool`（默认并发 5）；`src/lib/scheduler/scheduler-runtime.mjs` 修复 `demoteToStandby()` 停定时器、增加 `#telemetryInFlight` 防重入与节点级 diff / `45s` 全量心跳 / `30s` auto-tier 节流并扩展 `omitDynamicQuota` 至全 4 平台，`src/lib/vm/vm-registry.mjs` 改用 `readJsonParsedCached` 与浅拷贝；`src/lib/http/web-dist.mjs` 为 `/v1`/`/v1beta`/`/health*`/`/api`/`/internal`/`/admin`/`/` 零 `statSync` 跳过并提供有界内存索引（最多 32 目录）、弱 ETag 304 与 gzip 协商；配套 `test/unit/{docker-slot-memory,gemini-panel-evidence,graceful-shutdown,pg-sql-compat,scheduler-codex-quota-snapshot,slot-capacity-reconciler,vm-file,web-dist}.test.mjs` 补齐 98 项断言。
+- **载荷与数据库**：本版无新增数据库迁移，无 `deploy/payload.json` 变更（继续钉选 `payload-2026.12.07-cli-node-2.1.337-ssot`、CRAG `payload-2026.12.07-crag-6.0.6` 与 `crag-debian13 1.1.0`），无 `web/`、Rust 或 Go 改动。
+- **验证**：
+  - `#3208` GitHub Actions `ci`（`changes` / `ci` / `pg-redis-integration` / `Devin Review`）全绿；独立只读复核在 PG18 + Redis 8 + `KIN_SCHEDULER_BIN` 下完成全仓 `node --check`、19 文件 `biome check`、`npm run test:ci`（13/13，277/277）、8 份修改单测（98/98，Node 22/24 双版本）、101 个关联单测基线对照及手破验证（`#issuecomment-7474692202`）。
+  - 发版分支 `chore/release-v2.0.24` 在 `/mnt/x/vm2api-wt-rel-224` 核对 `git log --first-parent --oneline v2.0.23..origin/dev`（仅 `1798b74d4`），并执行 `NODE_USE_ENV_PROXY=1 timeout 180 node scripts/fetch-payload.mjs --dest /tmp/rel224-payload --skip-os` 与 `--dest /tmp/rel224-payload --check --skip-os`（`payload ok (payload-2026.12.07-cli-node-2.1.337-ssot, 24 files)`）。
+  - 未运行项：全量 552 份 `test:unit`、`test:e2e`、`web/`、Rust/Go 门禁、ARM64 原生构建、`ph24` 线上实测及 `--skip-os` 之外的 OS 镜像拉取校验未在本地运行（全平台镜像打包由 `release.yml` 执行）。
+
 ## 2.0.23 — 2026-12-07 · 暴露仅限 Gemini 的 /responses/compact 并支持主流 CLI 压缩请求转发（#3193）
 
 这一版只含 1 个 Gemini 压缩端点与多 CLI 转发对齐合并（#3193，`ad0225569`）。
