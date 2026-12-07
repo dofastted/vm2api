@@ -1039,6 +1039,75 @@ async fn poison_request_rollback_across_two_healthy_nodes_and_releases_session_g
 }
 
 #[tokio::test]
+async fn kernel_busy_never_contributes_to_two_node_503_poison_abort() {
+    for (first_class, second_class, expect_poison) in [
+        (ErrorClass::KernelBusy, ErrorClass::KernelBusy, false),
+        (ErrorClass::KernelBusy, ErrorClass::Server5xx, false),
+        (ErrorClass::Server5xx, ErrorClass::KernelBusy, false),
+        (ErrorClass::Server5xx, ErrorClass::Server5xx, true),
+    ] {
+        let pool = PoolConfig {
+            id: CompactString::const_new("p1"),
+            members: vec![
+                member("claude_vm:n1", "n1", MemberRole::Active, 1),
+                member("claude_vm:n2", "n2", MemberRole::Active, 2),
+                member("claude_vm:n3", "n3", MemberRole::Active, 3),
+            ],
+            ..Default::default()
+        };
+        let eng = boot_pool(
+            EngineOptions::default(),
+            pool,
+            vec![
+                node_cfg("claude_vm:n1", "n1", 9, 10, 4, 4),
+                node_cfg("claude_vm:n2", "n2", 8, 10, 4, 4),
+                node_cfg("claude_vm:n3", "n3", 7, 10, 4, 4),
+            ],
+            vec![],
+        );
+        let seed = eng.acquire(req("req_seed", "p1", "m", "s1")).await.unwrap();
+        release_ok(&eng, &seed.lease_id);
+
+        let mut attempt = req("req_503", "p1", "m", "s1");
+        let first = eng.acquire(attempt.clone()).await.unwrap();
+        assert_eq!(first.selected_node.node_key, "claude_vm:n1");
+        attempt.attempt_no = 2;
+        let failure = |error_class| FailureReport {
+            http_status: 503,
+            error_class,
+            error_signature: Some("runtime_queue_full".to_owned()),
+            ..Default::default()
+        };
+        let second = eng
+            .switch(SwitchRequest {
+                release_lease_id: first.lease_id,
+                failure: failure(first_class),
+                next_attempt: attempt.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(second.selected_node.node_key, "claude_vm:n2");
+        attempt.attempt_no = 3;
+        attempt.exclude_nodes.push(first.selected_node.node_key);
+        let third = eng
+            .switch(SwitchRequest {
+                release_lease_id: second.lease_id,
+                failure: failure(second_class),
+                next_attempt: attempt,
+            })
+            .await;
+        if expect_poison {
+            let error = third.unwrap_err();
+            assert_eq!(error.code(), ErrorCode::PoisonAbort);
+            assert_eq!(error.http_status_code(), 422);
+        } else {
+            let third = third.expect("busy nodes must not contribute to PoisonAbort");
+            assert_eq!(third.selected_node.node_key, "claude_vm:n3");
+        }
+    }
+}
+
+#[tokio::test]
 async fn all_cooled_probe_one_allows_single_soonest_probe_and_recovers_on_success() {
     let pool = PoolConfig {
         id: CompactString::const_new("p1"),
@@ -1967,6 +2036,11 @@ async fn aborted_timeout_and_request_fault_releases_keep_session_stick() {
             ReleaseOutcome::Error,
             Some(400u16),
             Some(ErrorClass::ContextTooLong),
+        ),
+        (
+            ReleaseOutcome::Error,
+            Some(503),
+            Some(ErrorClass::KernelBusy),
         ),
     ];
     for (i, (outcome, status, class)) in cases.into_iter().enumerate() {

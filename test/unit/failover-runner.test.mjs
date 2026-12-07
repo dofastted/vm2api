@@ -3952,6 +3952,43 @@ test('Requirement 4: 503 continuation_storage_error and WAL overloaded_error rec
   assert.equal(switchFailures[0].error_signature, 'continuation_storage_error')
 })
 
+test('503 CRAG runtime queue rejection is reported to Rust as kernel_busy', async () => {
+  const scheduler = new Scheduler([candidate(1), candidate(2)])
+  const baseRuntime = makeMockFailoverRuntime({ scheduler })
+  const failures = []
+  const schedulerRuntime = {
+    ...baseRuntime,
+    async switchNode(params, opts) {
+      failures.push(params.failure)
+      return baseRuntime.switchNode(params, opts)
+    },
+  }
+  const runner = new FailoverRunner({ scheduler, schedulerRuntime, config: { same_account_retry_delay_ms: 0 } })
+  const result = await runner.run({
+    requestId: 'req-kernel-busy',
+    canonicalBody: { model: 'claude-sonnet-test' },
+    model: 'claude-sonnet-test',
+    callAttempt: ({ candidate: selected }) =>
+      selected.accountId === 'account-1'
+        ? {
+            ok: false,
+            status: 503,
+            upstreamExecutions: 0,
+            terminalState: 'rejected',
+            body: {
+              type: 'error',
+              error: { code: 'slot_busy', type: 'overloaded_error', message: 'runtime queue is full' },
+            },
+          }
+        : success(),
+  })
+  assert.equal(result.ok, true)
+  assert.equal(failures.length, 1)
+  assert.equal(failures[0].http_status, 503)
+  assert.equal(failures[0].error_signature, 'runtime_queue_full')
+  assert.equal(failures[0].error_class, 'kernel_busy')
+})
+
 test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.json cooldowns and leaves current node clean', async (t) => {
   const { AccountRuntimeRepo } = await import('../../src/lib/db/repos/account-runtime-repo.mjs')
   const { PoolScheduler } = await import('../../src/lib/pool/pool-scheduler.mjs')

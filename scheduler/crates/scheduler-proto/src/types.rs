@@ -346,6 +346,8 @@ pub enum ErrorClass {
     RateLimit429,
     #[serde(alias = "overloaded_529")]
     Overloaded529,
+    /// The kernel's runtime queue is full, a transient capacity limit.
+    KernelBusy,
     QuotaExhausted,
     AuthError,
     Server5xx,
