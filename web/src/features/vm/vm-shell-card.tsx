@@ -189,7 +189,7 @@ export function VmShellCard({
   )
 
   return (
-    <Card>
+    <Card className='min-w-0 overflow-hidden'>
       <CardHeader className='flex flex-row items-center justify-between space-y-0 pb-2'>
         <CardTitle className='text-sm'>终端</CardTitle>
         {open ? (
@@ -205,7 +205,7 @@ export function VmShellCard({
       </CardHeader>
       <CardContent className='pt-0'>
         {open ? (
-          <div className='h-[420px]'>
+          <div className='h-[320px] max-w-full min-w-0 overflow-hidden sm:h-[420px]'>
             <WsTerminal
               key={`${id}:${vm.resolved_dataplane}:${vm.resolved_crag_kernel_version}`}
               ticketPath={`/api/panel/vms/${encodeURIComponent(id)}/shell-ticket`}

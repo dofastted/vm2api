@@ -176,7 +176,7 @@ function HealthCard({ vm }: { vm: Vm }) {
             ))}
           </div>
           <HealthAxis range={range} />
-          <div className='mt-3 grid grid-cols-4 gap-2'>
+          <div className='mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4'>
             <div>
               <span className={KV_LABEL}>成功率</span>
               <b className={cn(KV_VALUE, HEALTH_FG[s.tone])}>
@@ -908,10 +908,10 @@ export function VmRowDetail({
       role='region'
       aria-label={`${vm.id} 明细`}
       className={cn(
-        'border-b py-3 pr-4',
+        'border-b py-3 pr-3 sm:pr-4',
         isOps
-          ? 'border-border bg-[color:var(--ops-drawer-bg)] pl-4'
-          : 'border-border/40 bg-muted/40 pl-12'
+          ? 'border-border bg-[color:var(--ops-drawer-bg)] pl-3 sm:pl-4'
+          : 'border-border/40 bg-muted/40 pl-3 sm:pl-12'
       )}
     >
       <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
@@ -937,7 +937,7 @@ export function VmRowDetail({
           />
         </div>
       ) : null}
-      <div className='grid gap-3 lg:grid-cols-[1.3fr_1fr_1.1fr]'>
+      <div className='grid min-w-0 gap-3 lg:grid-cols-[1.3fr_1fr_1.1fr]'>
         <HealthCard vm={vm} />
         <WindowsCard vm={vm} now={now} theme={theme} />
         <CostCard vm={vm} accounts={accounts} />

@@ -19,7 +19,8 @@
     outline-offset: 2px;
   }
   html {
-    @apply overflow-x-hidden;
+    overflow-x: clip;
+    overscroll-behavior-y: none;
     color-scheme: light;
     accent-color: var(--primary);
     /* Inter 的 SF 化字形集：cv01 直角 1，cv03 开口 6/9，cv04 带尾 l，
@@ -36,6 +37,8 @@
   }
   body {
     @apply min-h-svh w-full bg-background text-foreground has-[div[data-variant='inset']]:bg-sidebar;
+    overflow-x: clip;
+    overscroll-behavior-y: none;
   }
 
   /* 字段字形：度量走等宽数字，身份走等宽，标签走 sans。 */
@@ -59,9 +62,12 @@
     font-feature-settings: 'tnum' 1;
   }
 
-  /* Override Radix scroll locking for sticky headers */
-  body[data-scroll-locked] {
-    overflow: unset !important;
+  /* Override Radix scroll locking on desktop to keep sticky headers stable;
+     preserve scroll locking on <md so drawers/dialogs don't scroll the page behind. */
+  @media (min-width: 768px) {
+    body[data-scroll-locked] {
+      overflow: unset !important;
+    }
   }
 
   /* Cursor pointer for buttons */
@@ -87,6 +93,19 @@
       font-size: 16px !important;
     }
   }
+}
+
+@utility pt-safe {
+  padding-top: max(env(safe-area-inset-top), 0px);
+}
+@utility pb-safe {
+  padding-bottom: max(env(safe-area-inset-bottom), 0px);
+}
+@utility pl-safe {
+  padding-left: max(env(safe-area-inset-left), 0px);
+}
+@utility pr-safe {
+  padding-right: max(env(safe-area-inset-right), 0px);
 }
 
 @utility container {
@@ -191,10 +210,16 @@
    - 保存条入场 320ms（这是本页唯一被授权的焦点动效）
    退出一律直接卸载（exit 比 enter 快的极限情况）。 */
 :root {
+  --app-header-height: 3.25rem;
   --motion-fast: 120ms;
   --motion-base: 240ms;
   --motion-slow: 320ms;
   --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+}
+@media (min-width: 768px) {
+  :root {
+    --app-header-height: 4rem;
+  }
 }
 
 /* 切换 tab：内容轻微上浮进场。位移只有 6px——盯一天的工作面，

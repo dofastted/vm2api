@@ -111,7 +111,10 @@ export function VmActionMenu({
             type='button'
             size='icon'
             variant='ghost'
-            className={cn('size-7 text-muted-foreground', className)}
+            className={cn(
+              'relative size-7 text-muted-foreground pointer-coarse:size-9',
+              className
+            )}
             aria-label={`更多操作 ${vm.name || vm.id}`}
             onClick={(e) => e.stopPropagation()}
           >
@@ -266,7 +269,10 @@ export function VmActionMenu({
           <Button
             size='icon'
             variant='ghost'
-            className={cn('size-7 text-muted-foreground', className)}
+            className={cn(
+              'relative size-7 text-muted-foreground pointer-coarse:size-9',
+              className
+            )}
             aria-label={`更多操作 ${vm.id}`}
             onClick={(e) => e.stopPropagation()}
           >

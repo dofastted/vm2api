@@ -118,6 +118,9 @@ describe('VM batch UI components', () => {
     expect(adminHtml).toContain('关闭调度 (1)')
     expect(adminHtml).toContain('重置槽位 (1)')
     expect(adminHtml).toContain('删除 (1)')
+    expect(adminHtml).toContain('hidden h-4 sm:block')
+    expect(adminHtml).toContain('sm:ms-auto')
+    expect(adminHtml).not.toContain('class="ms-auto')
 
     const userHtml = wrap(
       <VmBatchBar

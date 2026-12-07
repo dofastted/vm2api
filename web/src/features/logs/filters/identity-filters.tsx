@@ -58,7 +58,7 @@ function SessionIdInput({
         />
       </PopoverAnchor>
       <PopoverContent
-        className='w-[320px] p-0'
+        className='w-[min(320px,calc(100vw-2rem))] max-w-[calc(100vw-2rem)] p-0'
         align='start'
         onOpenAutoFocus={(event) => event.preventDefault()}
       >
@@ -133,9 +133,9 @@ export function IdentityFilters({
     }
   })
   return (
-    <div className='grid gap-4 sm:grid-cols-2'>
+    <div className='grid gap-3 sm:grid-cols-2 sm:gap-4'>
       {isAdmin ? (
-        <div className='space-y-2'>
+        <div className='min-w-0 space-y-2'>
           <Label>用户</Label>
           <FilterCombobox
             value={filters.userId}
@@ -150,7 +150,7 @@ export function IdentityFilters({
           />
         </div>
       ) : null}
-      <div className='space-y-2'>
+      <div className='min-w-0 space-y-2'>
         <Label>API 密钥</Label>
         <Select
           value={filters.keyId ?? ALL}
@@ -175,7 +175,7 @@ export function IdentityFilters({
         </Select>
       </div>
       {isAdmin ? (
-        <div className='space-y-2'>
+        <div className='min-w-0 space-y-2'>
           <Label>虚拟机</Label>
           <FilterCombobox
             value={filters.vmId}
@@ -188,7 +188,7 @@ export function IdentityFilters({
           />
         </div>
       ) : null}
-      <div className='space-y-2'>
+      <div className='min-w-0 space-y-2'>
         <Label>Session ID</Label>
         <SessionIdInput
           value={filters.sessionId}

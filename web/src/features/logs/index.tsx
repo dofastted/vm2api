@@ -240,7 +240,7 @@ export function LogsPage() {
       description={VIEW_DESCRIPTIONS.logs}
       fluid
     >
-      <div className='space-y-3'>
+      <div className='space-y-2.5 sm:space-y-3'>
         <ActiveSessionsList
           maxHeight='200px'
           autoRefreshEnabled={!isFullscreen && isAutoRefresh}
@@ -275,7 +275,7 @@ export function LogsPage() {
         ) : null}
         {filterCount > 0 ? <UsageLogsStatsPanel filters={apiFilters} /> : null}
         <Collapsible open={isFilterOpen} onOpenChange={setIsFilterOpen}>
-          <div className='flex items-center justify-between gap-3'>
+          <div className='flex flex-wrap items-center justify-between gap-2 sm:gap-3'>
             <CollapsibleTrigger asChild>
               <button
                 type='button'
@@ -299,7 +299,7 @@ export function LogsPage() {
                 />
               </button>
             </CollapsibleTrigger>
-            <div className='flex items-center gap-1'>
+            <div className='flex flex-wrap items-center gap-1'>
               <Button
                 variant='outline'
                 size='sm'
@@ -309,13 +309,15 @@ export function LogsPage() {
                 <Download className='h-3.5 w-3.5' />
                 导出
               </Button>
-              <ColumnVisibilityDropdown
-                hidden={hiddenColumns}
-                onChange={(next) => {
-                  setHiddenColumns(next)
-                  if (user) writeHiddenColumns(user, next)
-                }}
-              />
+              <div className='hidden md:inline-flex'>
+                <ColumnVisibilityDropdown
+                  hidden={hiddenColumns}
+                  onChange={(next) => {
+                    setHiddenColumns(next)
+                    if (user) writeHiddenColumns(user, next)
+                  }}
+                />
+              </div>
               <Button
                 variant='ghost'
                 size='icon'
@@ -357,7 +359,7 @@ export function LogsPage() {
             forceMount
             className={cn(!isFilterOpen && 'hidden')}
           >
-            <div className='mt-3 rounded-lg border border-border/60 bg-card p-4'>
+            <div className='mt-3 rounded-lg border border-border/60 bg-card p-3 sm:p-4'>
               <UsageLogsFilters
                 isAdmin={isAdmin}
                 filters={filters}

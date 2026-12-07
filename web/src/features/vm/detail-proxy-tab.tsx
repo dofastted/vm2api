@@ -252,7 +252,7 @@ export function VmProxyTab(props: VmProxyTabProps) {
         </div>
       ) : null}
       {!canManage ? null : free.length ? (
-        <div className='flex gap-2'>
+        <div className='flex flex-wrap items-center gap-2'>
           <Popover
             open={pickerOpen}
             onOpenChange={(open) => {
@@ -266,7 +266,7 @@ export function VmProxyTab(props: VmProxyTabProps) {
                 role='combobox'
                 aria-expanded={pickerOpen}
                 aria-label='选择出口'
-                className='h-9 w-64 justify-between px-3 font-normal'
+                className='h-9 w-full min-w-0 flex-1 justify-between px-3 font-normal sm:w-64 sm:flex-none'
               >
                 <span className='truncate'>
                   {selected ? proxyLabel(selected, labelOpts) : '选择出口'}
@@ -277,7 +277,10 @@ export function VmProxyTab(props: VmProxyTabProps) {
                 />
               </Button>
             </PopoverTrigger>
-            <PopoverContent align='start' className='w-80 p-0'>
+            <PopoverContent
+              align='start'
+              className='w-[min(20rem,calc(100vw-2rem))] p-0'
+            >
               {/* 自己过滤：与代理页同一套子串匹配，cmdk 默认的模糊打分会把不相干的地址也排进来。 */}
               <Command shouldFilter={false}>
                 <CommandInput

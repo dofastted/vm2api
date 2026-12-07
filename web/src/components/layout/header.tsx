@@ -26,23 +26,24 @@ export function Header({ className, fixed, children, ...props }: HeaderProps) {
   return (
     <header
       className={cn(
-        'z-50 h-16',
-        fixed && 'header-fixed peer/header sticky top-0 w-[inherit]',
-        offset > 10 && fixed ? 'shadow' : 'shadow-none',
+        'z-50 h-[var(--app-header-height)] md:h-16',
+        fixed &&
+          'header-fixed peer/header sticky top-0 w-full border-b border-border/60 bg-background/95 backdrop-blur-sm md:w-[inherit] md:border-b-0 md:bg-transparent md:backdrop-blur-none',
+        offset > 10 && fixed ? 'shadow-xs md:shadow' : 'shadow-none',
         className
       )}
       {...props}
     >
       <div
         className={cn(
-          'relative flex h-full items-center gap-3 p-4 sm:gap-4',
+          'relative flex h-full items-center gap-2 px-3 py-2 sm:gap-3 md:gap-4 md:p-4',
           offset > 10 &&
             fixed &&
-            'after:absolute after:inset-0 after:-z-10 after:bg-background/20 after:backdrop-blur-lg'
+            'md:after:absolute md:after:inset-0 md:after:-z-10 md:after:border-b md:after:border-border/50 md:after:bg-background/90 md:after:backdrop-blur-md'
         )}
       >
-        <SidebarTrigger variant='outline' className='max-md:scale-125' />
-        <Separator orientation='vertical' className='h-6' />
+        <SidebarTrigger variant='outline' />
+        <Separator orientation='vertical' className='h-5 md:h-6' />
         {children}
       </div>
     </header>
