@@ -982,3 +982,68 @@ export function poolSummaryMetrics(pool: SchedulerPool) {
     activeBoundKeysCount,
   }
 }
+
+function clampPoolStickyTtl(
+  raw: unknown,
+  min: number,
+  max: number,
+  fallback: number
+): number {
+  if (
+    raw === undefined ||
+    raw === null ||
+    raw === '' ||
+    typeof raw === 'boolean'
+  ) {
+    return fallback
+  }
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, Math.trunc(n)))
+}
+
+/** 从全局 `/api/panel/routing` 的 `sticky` 段提取新建分组池的默认双级粘性开关与 TTL。 */
+export function resolveGlobalStickyPoolDefaults(
+  routing: Record<string, unknown> | null | undefined
+): Pick<
+  SchedulerPoolDraft,
+  | 'machine_sticky_enabled'
+  | 'machine_ttl_seconds'
+  | 'session_sticky_enabled'
+  | 'session_ttl_seconds'
+> {
+  const rawSticky = routing?.sticky
+  const sticky =
+    rawSticky && typeof rawSticky === 'object' && !Array.isArray(rawSticky)
+      ? (rawSticky as Record<string, unknown>)
+      : null
+  if (!sticky) {
+    return {
+      machine_sticky_enabled: POOL_LOCKED_DEFAULTS.machine_sticky_enabled,
+      machine_ttl_seconds: POOL_LOCKED_DEFAULTS.machine_ttl_seconds,
+      session_sticky_enabled: POOL_LOCKED_DEFAULTS.session_sticky_enabled,
+      session_ttl_seconds: POOL_LOCKED_DEFAULTS.session_ttl_seconds,
+    }
+  }
+  const session_sticky_enabled = sticky.enabled !== false
+  const machine_sticky_enabled =
+    sticky.machine_enabled !== undefined
+      ? Boolean(sticky.machine_enabled)
+      : session_sticky_enabled
+  return {
+    machine_sticky_enabled,
+    machine_ttl_seconds: clampPoolStickyTtl(
+      sticky.machine_ttl_seconds ?? sticky.device_ttl_seconds,
+      MACHINE_TTL_MIN_SECONDS,
+      MACHINE_TTL_MAX_SECONDS,
+      POOL_LOCKED_DEFAULTS.machine_ttl_seconds
+    ),
+    session_sticky_enabled,
+    session_ttl_seconds: clampPoolStickyTtl(
+      sticky.session_ttl_seconds ?? sticky.ttl_seconds,
+      SESSION_TTL_MIN_SECONDS,
+      SESSION_TTL_MAX_SECONDS,
+      POOL_LOCKED_DEFAULTS.session_ttl_seconds
+    ),
+  }
+}

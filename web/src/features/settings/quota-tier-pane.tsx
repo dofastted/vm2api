@@ -523,7 +523,7 @@ function ClaudeDailySessionGate({
             启用每日新会话闸门
           </Label>
           <p className='text-xs leading-5 text-muted-foreground'>
-            按自然日限制单个 Anthropic / Claude 账号新建主会话的总数。达到上限后
+            按自然日限制单个 Anthropic / Claude 账号新建会话的总数。达到上限后
             仅拦截新会话落入该账号（子代理的新会话同样计入），既有会话的续接继续放行，跨日自动恢复。
           </p>
         </div>
