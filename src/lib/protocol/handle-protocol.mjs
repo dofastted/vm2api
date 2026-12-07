@@ -6202,6 +6202,8 @@ export function createHandleProtocol(deps) {
         originPoolId: geminiPoolAccess.originPool?.id || geminiPoolAccess.effectivePool?.id || null,
         schedulerRuntime: getSchedulerRuntime(req),
         inboundIdentity: imagesIdentity,
+        slotRegistry: deps.slotRegistry || null,
+        lifecycleTracker: deps.lifecycleTracker || null,
       })
     }
     if (parsedFromMultipart) {
