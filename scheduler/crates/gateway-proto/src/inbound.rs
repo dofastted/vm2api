@@ -612,7 +612,7 @@ pub fn has_standard_official_core_tools(tools: &[Value]) -> bool {
     if tools.len() < 3 {
         return false;
     }
-    let (mut has_bash, mut has_read, mut has_edit) = (false, false, false);
+    let (mut has_shell, mut has_read, mut has_edit) = (false, false, false);
     for tool in tools {
         let Some(obj) = tool.as_object() else {
             continue;
@@ -631,12 +631,12 @@ pub fn has_standard_official_core_tools(tools: &[Value]) -> bool {
             .map(str::trim)
             .unwrap_or("");
         match name {
-            "Bash" => has_bash = true,
+            "Bash" | "PowerShell" => has_shell = true,
             "Read" => has_read = true,
             "Edit" => has_edit = true,
             _ => {}
         }
-        if has_bash && has_read && has_edit {
+        if has_shell && has_read && has_edit {
             return true;
         }
     }
