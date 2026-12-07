@@ -165,8 +165,8 @@ pub enum FlatStreamEvent {
 }
 
 impl FlatStreamEvent {
-    /// Applies reverse tool-ID, tool-name, virtual-path, and redaction mappings from `id_map`
-    /// in-place so streaming and non-streaming outputs share one restoration step.
+    /// Applies reverse tool-ID, tool-name, virtual-path, Git-SHA, and redaction mappings from
+    /// `id_map` in-place so streaming and non-streaming outputs share one restoration step.
     pub fn apply_reverse_mappings(&mut self, id_map: &AttemptIdMap) {
         if id_map.is_empty() {
             return;
@@ -187,8 +187,7 @@ impl FlatStreamEvent {
                     *cid = id_map.to_client_tool_id(cid).to_owned();
                 }
                 if !partial_json.is_empty() {
-                    let unmasked = id_map.unmask_redacted_text(partial_json);
-                    *partial_json = id_map.restore_virtual_paths_in_text(&unmasked);
+                    *partial_json = restore_mapped_text(id_map, partial_json);
                 }
             }
             Self::ToolCallEnd {
@@ -198,13 +197,18 @@ impl FlatStreamEvent {
             }
             Self::TextDelta { text, .. } | Self::ThinkingDelta { text, .. } => {
                 if !text.is_empty() {
-                    let unmasked = id_map.unmask_redacted_text(text);
-                    *text = id_map.restore_virtual_paths_in_text(&unmasked);
+                    *text = restore_mapped_text(id_map, text);
                 }
             }
             _ => {}
         }
     }
+}
+
+fn restore_mapped_text(id_map: &AttemptIdMap, text: &str) -> String {
+    let unmasked = id_map.unmask_redacted_text(text);
+    let path_restored = id_map.restore_virtual_paths_in_text(&unmasked);
+    id_map.restore_git_shas_in_text(&path_restored)
 }
 
 /// Aggregated non-streaming response produced by [`FlatResultCollector`].
@@ -333,15 +337,29 @@ impl FlatResultCollector {
                 }
             }
             FlatStreamEvent::SealedThinking { index, sealed } => {
-                self.slots.insert(
-                    index,
-                    BlockAccumulator::Thinking {
+                let entry = self
+                    .slots
+                    .entry(index)
+                    .or_insert(BlockAccumulator::Thinking {
+                        text: String::new(),
+                        has_text: false,
+                        signature: None,
+                        sealed: None,
+                    });
+                if let BlockAccumulator::Thinking {
+                    sealed: sealed_slot,
+                    ..
+                } = entry
+                {
+                    *sealed_slot = Some(sealed);
+                } else {
+                    *entry = BlockAccumulator::Thinking {
                         text: String::new(),
                         has_text: false,
                         signature: None,
                         sealed: Some(sealed),
-                    },
-                );
+                    };
+                }
             }
             FlatStreamEvent::TextDelta { index, text } => {
                 let entry = self.slots.entry(index).or_insert(BlockAccumulator::Text {
