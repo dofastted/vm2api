@@ -103,9 +103,21 @@ export function getPanelAdmin() {
 
 const SESSION_TTL_MS = 7 * 24 * 3600 * 1000
 const MAX_PANEL_SESSIONS = 10_000
+const SESSION_RELOAD_COOLDOWN_MS = 1_000
+const SESSION_RENEW_SAVE_DEBOUNCE_MS = 1_000
+const EXIT_FLUSHERS_SYM = Symbol.for('vm2api.panelSessionExitFlushers')
 const panelSessions = new Map() // sha256(token) -> { user, role, exp }
 let _authenticateUser = null
 let _lookupRole = null
+let lastLoadedFile = ''
+let lastLoadedSig = null // null | 'missing' | `${ino}:${size}:${mtimeNs}:${ctimeNs}`
+let lastMissReloadAt = 0
+let lastRenewSaveAt = 0
+let pendingRenewTimer = null
+let pendingRenewSave = false
+let pendingRenewFile = ''
+let asyncSaveInFlight = null
+let saveGeneration = 0
 
 /** Optional DB-backed panel users. Env admin remains a fallback. */
 export function attachPanelAuth({ authenticate, lookupRole } = {}) {
@@ -125,6 +137,50 @@ function sessionFile() {
   return path.join(dir, 'panel-sessions.json')
 }
 
+function statSessionFile(file) {
+  try {
+    const st = fs.statSync(file, { bigint: true })
+    return `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`
+  } catch (err) {
+    if (err?.code === 'ENOENT') return 'missing'
+    return null
+  }
+}
+
+function registerExitFlusher(fn) {
+  let set = globalThis[EXIT_FLUSHERS_SYM]
+  if (!set) {
+    set = new Set()
+    globalThis[EXIT_FLUSHERS_SYM] = set
+    process.once('exit', () => {
+      for (const flush of [...set]) {
+        try {
+          flush()
+        } catch {}
+      }
+      set.clear()
+    })
+  }
+  set.add(fn)
+}
+
+function unregisterExitFlusher(fn) {
+  globalThis[EXIT_FLUSHERS_SYM]?.delete(fn)
+}
+
+function exitFlushPendingSessions() {
+  if (!pendingRenewSave && !pendingRenewTimer && !asyncSaveInFlight) return
+  if (pendingRenewFile && pendingRenewFile !== sessionFile()) return
+  saveSessions()
+}
+
+function clearPendingRenewTimer() {
+  if (pendingRenewTimer) {
+    clearTimeout(pendingRenewTimer)
+    pendingRenewTimer = null
+  }
+}
+
 function tightenSessionFile(file) {
   try {
     const mode = fs.statSync(file).mode & 0o777
@@ -135,10 +191,18 @@ function tightenSessionFile(file) {
   }
 }
 
-function loadSessions() {
+function loadSessions({ force = false, statSig } = {}) {
   try {
     const f = sessionFile()
-    if (!fs.existsSync(f)) return
+    const sig = statSig !== undefined ? statSig : statSessionFile(f)
+    if (sig === 'missing') {
+      lastLoadedFile = f
+      lastLoadedSig = 'missing'
+      return false
+    }
+    if (!force && f === lastLoadedFile && sig != null && sig === lastLoadedSig) {
+      return false
+    }
     tightenSessionFile(f)
     const raw = JSON.parse(fs.readFileSync(f, 'utf8'))
     const now = Date.now()
@@ -148,8 +212,12 @@ function loadSessions() {
         panelSessions.set(key, { user: s.user, role: s.role || null, exp: s.exp, buyer: s.buyer })
       }
     }
+    lastLoadedFile = f
+    lastLoadedSig = statSessionFile(f) ?? sig
+    return true
   } catch (err) {
     console.warn(`kin-security: failed to load panel sessions: ${err.message}`)
+    return false
   }
 }
 
@@ -164,20 +232,109 @@ function prunePanelSessions(now = Date.now()) {
   }
 }
 
+function snapshotActiveSessions(now = Date.now()) {
+  prunePanelSessions(now)
+  const obj = {}
+  for (const [token, s] of panelSessions.entries()) {
+    if (s.exp > now) obj[token] = s
+  }
+  return obj
+}
+
 function saveSessions() {
+  saveGeneration += 1
+  pendingRenewSave = false
+  pendingRenewFile = ''
+  clearPendingRenewTimer()
+  unregisterExitFlusher(exitFlushPendingSessions)
   try {
     const f = sessionFile()
     fs.mkdirSync(path.dirname(f), { recursive: true })
-    const now = Date.now()
-    prunePanelSessions(now)
-    const obj = {}
-    for (const [token, s] of panelSessions.entries()) {
-      if (s.exp > now) obj[token] = s
-    }
+    const obj = snapshotActiveSessions(Date.now())
     atomicWriteJson(f, obj, { mode: 0o600 })
+    lastLoadedFile = f
+    lastLoadedSig = statSessionFile(f)
   } catch (err) {
     console.warn(`kin-security: failed to persist panel sessions: ${err.message}`)
   }
+}
+
+async function flushRenewSaveAsync() {
+  if (asyncSaveInFlight) return asyncSaveInFlight
+  if (!pendingRenewSave) return
+  const f = sessionFile()
+  if (pendingRenewFile && pendingRenewFile !== f) {
+    pendingRenewSave = false
+    pendingRenewFile = ''
+    unregisterExitFlusher(exitFlushPendingSessions)
+    return
+  }
+  pendingRenewSave = false
+  const gen = saveGeneration
+  const dir = path.dirname(f)
+  const tmp = `${f}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`
+  const payload = JSON.stringify(snapshotActiveSessions(Date.now()), null, 2) + '\n'
+  const run = (async () => {
+    try {
+      await fs.promises.mkdir(dir, { recursive: true })
+      await fs.promises.writeFile(tmp, payload, { mode: 0o600 })
+      if (saveGeneration !== gen || f !== sessionFile()) {
+        await fs.promises.rm(tmp, { force: true }).catch(() => {})
+        return
+      }
+      fs.renameSync(tmp, f)
+      lastRenewSaveAt = Date.now()
+      lastLoadedFile = f
+      lastLoadedSig = statSessionFile(f)
+    } catch (err) {
+      await fs.promises.rm(tmp, { force: true }).catch(() => {})
+      console.warn(`kin-security: failed to persist panel sessions: ${err.message}`)
+    }
+  })()
+  asyncSaveInFlight = run.finally(() => {
+    if (asyncSaveInFlight === run) asyncSaveInFlight = null
+    if (pendingRenewSave) {
+      if (!pendingRenewTimer) {
+        pendingRenewTimer = setTimeout(() => {
+          pendingRenewTimer = null
+          void flushRenewSaveAsync()
+        }, SESSION_RENEW_SAVE_DEBOUNCE_MS)
+        pendingRenewTimer.unref?.()
+      }
+    } else if (!pendingRenewTimer) {
+      pendingRenewFile = ''
+      unregisterExitFlusher(exitFlushPendingSessions)
+    }
+  })
+  return asyncSaveInFlight
+}
+
+function scheduleRenewSave(now = Date.now()) {
+  if (!pendingRenewSave && !asyncSaveInFlight && now - lastRenewSaveAt >= SESSION_RENEW_SAVE_DEBOUNCE_MS) {
+    saveSessions()
+    lastRenewSaveAt = now
+    return
+  }
+  saveGeneration += 1
+  pendingRenewSave = true
+  pendingRenewFile = sessionFile()
+  registerExitFlusher(exitFlushPendingSessions)
+  if (pendingRenewTimer) return
+  const waitMs = Math.max(20, SESSION_RENEW_SAVE_DEBOUNCE_MS - (now - lastRenewSaveAt))
+  pendingRenewTimer = setTimeout(() => {
+    pendingRenewTimer = null
+    void flushRenewSaveAsync()
+  }, waitMs)
+  pendingRenewTimer.unref?.()
+}
+
+export function flushPanelSessions() {
+  if (pendingRenewSave || pendingRenewTimer || asyncSaveInFlight) {
+    saveSessions()
+    lastRenewSaveAt = Date.now()
+    return true
+  }
+  return false
 }
 
 loadSessions()
@@ -204,9 +361,25 @@ export function verifyPanelSession(token) {
   const key = panelSessionKey(token)
   let s = panelSessions.get(key)
   if (!s) {
-    // reload from disk once (multi-process / restart)
-    loadSessions()
-    s = panelSessions.get(key)
+    // reload from disk only when the file stat signature changed (multi-process / restart),
+    // with a 1s cooldown after fruitless reloads to prevent DoS via forged tokens.
+    const f = sessionFile()
+    if (f !== lastLoadedFile) {
+      lastLoadedSig = null
+      lastMissReloadAt = 0
+    }
+    const sig = statSessionFile(f)
+    if (sig === 'missing') {
+      lastLoadedFile = f
+      lastLoadedSig = 'missing'
+    } else if (sig != null && sig !== lastLoadedSig) {
+      const now = Date.now()
+      if (now - lastMissReloadAt >= SESSION_RELOAD_COOLDOWN_MS) {
+        loadSessions({ force: true, statSig: sig })
+        s = panelSessions.get(key)
+        if (!s) lastMissReloadAt = now
+      }
+    }
   }
   if (!s) return null
   if (Date.now() > s.exp) {
@@ -225,7 +398,7 @@ export function verifyPanelSession(token) {
   const remaining = s.exp - now
   if (remaining > 0 && remaining < SESSION_TTL_MS / 2) {
     s.exp = now + SESSION_TTL_MS
-    saveSessions()
+    scheduleRenewSave(now)
   }
   return s
 }

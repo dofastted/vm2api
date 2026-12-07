@@ -3332,7 +3332,7 @@ server.listen(cfg.port, cfg.host, () => {
         void cragSubscription.refreshExpiredEntitlement().catch(() => {
           console.warn('[crag-subscription] expired quota refresh deferred')
         })
-      const timer = setInterval(refresh, 1_000).unref()
+      const timer = setInterval(refresh, 15_000).unref()
       onLeaderStop(() => clearInterval(timer))
       refresh()
     }

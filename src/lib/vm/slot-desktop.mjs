@@ -58,6 +58,7 @@ const MAX_EARLY_BYTES = 1 << 20
 // buffers stay bounded instead of growing with the backlog.
 const WS_HIGH_WATER = 8 << 20
 const WS_LOW_WATER = 1 << 20
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000
 
 function parseBytes(raw, dflt) {
   const m = /^(\d+)([kmg])?$/i.exec(String(raw || '').trim())
@@ -335,7 +336,15 @@ export async function setSlotDesktopEnabled(projectRoot, id, enabled) {
  * session for a 30s single-use ticket; `GET /api/panel/vms/:id/desktop/ws?ticket=`
  * upgrades to a binary WebSocket carrying raw RFB, which noVNC speaks natively.
  */
-export function createSlotDesktop({ projectRoot, logger = console, ops = {} } = {}) {
+export function createSlotDesktop({
+  projectRoot,
+  logger = console,
+  ops = {},
+  heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
+} = {}) {
+  if (!Number.isFinite(heartbeatIntervalMs) || heartbeatIntervalMs <= 0) {
+    throw new RangeError('invalid desktop heartbeat interval')
+  }
   const ensure = ops.ensureSlotDesktop || ensureSlotDesktop
   const openStream = ops.openExecStream || openExecStream
   const tickets = new Map()
@@ -408,13 +417,37 @@ export function createSlotDesktop({ projectRoot, logger = console, ops = {} } = 
   async function attach(ws, vm) {
     let stream = null
     let closed = false
+    let missedPongs = 0
+    const onPong = () => {
+      missedPongs = 0
+    }
+    let heartbeat
     const close = () => {
       if (closed) return
       closed = true
+      clearInterval(heartbeat)
+      ws.removeListener('pong', onPong)
       viewers -= 1
       stream?.destroy()
       if (ws.readyState === ws.OPEN) ws.close()
     }
+    heartbeat = setInterval(() => {
+      if (closed || ws.readyState !== ws.OPEN) return
+      if (missedPongs >= 3) {
+        ws.terminate()
+        close()
+        return
+      }
+      missedPongs += 1
+      ws.ping((err) => {
+        if (err) {
+          ws.terminate()
+          close()
+        }
+      })
+    }, heartbeatIntervalMs)
+    heartbeat.unref?.()
+    ws.on('pong', onPong)
     ws.on('close', close)
     ws.on('error', close)
     // Bytes the viewer sends before the exec stream is up are queued, not lost (bounded).

@@ -502,3 +502,61 @@ test('ensureSlotDesktop drops an inherited profile before mounting, then labels 
   // The next ensure of the same occupant keeps the labeled volume.
   assert.equal(volumeOwnership(vm, engine.volumes['kin-20-desktop-home']), 'own')
 })
+
+test('desktop heartbeat rejects invalid intervals and reaps a dead viewer missing pong', async (t) => {
+  for (const heartbeatIntervalMs of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => createSlotDesktop({ heartbeatIntervalMs }), RangeError)
+  }
+
+  const root = projectWith([{ id: 'vm-02', desktop: { enabled: true } }])
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const execStream = new PassThrough()
+  const intervals = new Set()
+  const origSetInterval = globalThis.setInterval
+  const origClearInterval = globalThis.clearInterval
+  t.mock.method(globalThis, 'setInterval', (...args) => {
+    const timer = origSetInterval(...args)
+    intervals.add(timer)
+    return timer
+  })
+  t.mock.method(globalThis, 'clearInterval', (timer) => {
+    intervals.delete(timer)
+    return origClearInterval(timer)
+  })
+
+  const desk = createSlotDesktop({
+    projectRoot: root,
+    logger: { warn() {} },
+    heartbeatIntervalMs: 30,
+    ops: {
+      ensureSlotDesktop: async () => ({ ok: true, action: 'ok' }),
+      openExecStream: async () => ({ stream: execStream }),
+    },
+  })
+  const server = http.createServer()
+  server.on('upgrade', (req, socket, head) => desk.handleUpgrade(req, socket, head))
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => {
+    for (const timer of intervals) origClearInterval(timer)
+    server.closeAllConnections?.()
+    server.close()
+  })
+
+  const issued = await desk.issueTicket('vm-02')
+  assert.equal(issued.ok, true)
+  const ws = new WebSocket(
+    `ws://127.0.0.1:${server.address().port}/api/panel/vms/vm-02/desktop/ws?ticket=${issued.ticket}`,
+    'binary',
+    { autoPong: false },
+  )
+  t.after(() => ws.terminate())
+  await once(ws, 'open')
+  assert.equal(desk.viewerCount(), 1)
+  assert.equal(intervals.size, 1)
+
+  await once(ws, 'close', { signal: AbortSignal.timeout(1500) })
+  assert.equal(desk.viewerCount(), 0, 'viewer slot must be released after missed pongs')
+  assert.equal(execStream.destroyed, true, 'companion socat stream must be destroyed')
+  assert.equal(intervals.size, 0, 'desktop heartbeat timer must be cleared')
+})
