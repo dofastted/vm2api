@@ -49,33 +49,44 @@ impl DecompressError {
     }
 }
 
-/// Decompresses `raw` according to `headers["content-encoding"]` (if present and non-identity),
-/// enforcing `max_uncompressed_bytes`. When decompression occurs, strips `content-encoding` and
-/// updates `content-length` on `headers` so downstream handlers or Node fallback proxies see a
-/// self-consistent uncompressed HTTP request.
+pub const MAX_CONTENT_ENCODING_LAYERS: usize = 4;
+
+/// Decompresses `raw` according to all `headers["content-encoding"]` values (if present and
+/// non-identity), enforcing `max_uncompressed_bytes` and `MAX_CONTENT_ENCODING_LAYERS`. When
+/// decompression occurs, strips `content-encoding` and updates `content-length` on `headers` so
+/// downstream handlers or Node fallback proxies see a self-consistent uncompressed HTTP request.
 pub fn decompress_request_body_if_encoded(
     headers: &mut HeaderMap,
     raw: Bytes,
     max_uncompressed_bytes: usize,
 ) -> Result<Bytes, DecompressError> {
-    let Some(enc_val) = headers.get(CONTENT_ENCODING) else {
+    if !headers.contains_key(CONTENT_ENCODING) {
         return Ok(raw);
-    };
-    let enc_raw = enc_val.to_str().map_err(|_| {
-        DecompressError::UnsupportedEncoding("<non-ascii content-encoding>".to_owned())
-    })?;
+    }
 
-    let encodings: Vec<String> = enc_raw
-        .split(',')
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty() && s != "identity")
-        .collect();
+    let mut encodings: Vec<String> = Vec::new();
+    for enc_val in headers.get_all(CONTENT_ENCODING) {
+        let enc_raw = enc_val.to_str().map_err(|_| {
+            DecompressError::UnsupportedEncoding("<non-ascii content-encoding>".to_owned())
+        })?;
+        for token in enc_raw.split(',') {
+            let norm = token.trim().to_ascii_lowercase();
+            if !norm.is_empty() && norm != "identity" {
+                encodings.push(norm);
+            }
+        }
+    }
 
     if encodings.is_empty() {
         headers.remove(CONTENT_ENCODING);
         return Ok(raw);
     }
-
+    if encodings.len() > MAX_CONTENT_ENCODING_LAYERS {
+        return Err(DecompressError::UnsupportedEncoding(format!(
+            "too many stacked Content-Encoding layers ({} > {MAX_CONTENT_ENCODING_LAYERS})",
+            encodings.len()
+        )));
+    }
     let mut current = raw;
     // RFC 9110 §8.4: multiple Content-Encoding layers are decoded in reverse order of application.
     for enc in encodings.iter().rev() {
@@ -201,5 +212,39 @@ mod tests {
         let err = decompress_request_body_if_encoded(&mut h_bomb, Bytes::from(big_zstd), 1024)
             .unwrap_err();
         assert_eq!(err, DecompressError::PayloadTooLarge(1024));
+    }
+
+    #[test]
+    fn decodes_multiple_content_encoding_headers_and_caps_stacked_layers() {
+        let original = br#"{"model":"gpt-5.2-codex","input":"multi-header content-encoding"}"#;
+
+        // Applied in order: gzip first, then zstd on top -> two separate Content-Encoding headers.
+        let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz_enc.write_all(original).unwrap();
+        let gz_bytes = gz_enc.finish().unwrap();
+        let gz_then_zstd = zstd::stream::encode_all(&gz_bytes[..], 1).unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.append(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        headers.append(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+        let decoded =
+            decompress_request_body_if_encoded(&mut headers, Bytes::from(gz_then_zstd), 4096)
+                .unwrap();
+        assert_eq!(decoded.as_ref(), original);
+        assert!(headers.get(CONTENT_ENCODING).is_none());
+        assert_eq!(
+            headers.get(CONTENT_LENGTH).unwrap().to_str().unwrap(),
+            original.len().to_string()
+        );
+
+        // More than MAX_CONTENT_ENCODING_LAYERS stacked encodings is rejected as 415.
+        let mut stacked = HeaderMap::new();
+        stacked.insert(
+            CONTENT_ENCODING,
+            HeaderValue::from_static("gzip, gzip, gzip, gzip, gzip"),
+        );
+        let err = decompress_request_body_if_encoded(&mut stacked, Bytes::from_static(b"x"), 4096)
+            .unwrap_err();
+        assert_eq!(err.status_code(), http::StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 }
