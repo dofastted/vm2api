@@ -404,12 +404,12 @@ const PRICED_COLUMN_KEYS = [
 
 /** Image generation usage on this row; an Images endpoint row (`openai.images`) bills it alone. */
 function imageForLog(extra) {
-  const only = extra.protocol === 'openai.images'
+  const only = extra.protocol === 'openai.images' && (Boolean(extra.image_usage) || extra.via !== 'gemini-images')
   if (!extra.image_usage && !only) return null
   return { usage: extra.image_usage || null, model: extra.image_model || null, only }
 }
 
-function costColumnsForLog(usage, model, extra = {}) {
+export function costColumnsForLog(usage, model, extra = {}) {
   if (extra.pricing_model != null) {
     const out = {}
     for (const key of PRICED_COLUMN_KEYS) out[key] = extra[key] ?? null

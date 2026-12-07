@@ -16,8 +16,8 @@
 //!    and `<pasted_content id="xxxx">` blocks as protected and syncs `RoutingFacts` flags.
 
 use crate::model::{
-    DirectiveOrigin, DirectivePos, FlatBlock, FlatItem, FlatMedia, FlatRole, MediaSource,
-    NormalizedFlatRequest, OfficialHarnessKind,
+    DirectiveOrigin, DirectivePos, FlatBlock, FlatItem, FlatMedia, FlatRole, NormalizedFlatRequest,
+    OfficialHarnessKind,
 };
 use crate::protection::{FenceProtectionMode, transform_with_protection};
 use std::borrow::Cow;
@@ -457,7 +457,7 @@ impl NormalizedFlatRequest {
                         has_media = true;
                         if attachments.iter().any(|m| {
                             m.kind == crate::model::MediaKind::Image
-                                && matches!(&m.source, MediaSource::Url { url } if url.starts_with("http://") || url.starts_with("https://"))
+                                && m.source.is_remote_http_url()
                         }) {
                             has_remote_images = true;
                         }

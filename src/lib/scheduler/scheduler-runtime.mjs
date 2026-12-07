@@ -401,6 +401,46 @@ export function resolveVirtualPoolId({ modelFamily = null, nodeTypes = null, pro
   return VIRTUAL_POOL_IDS.all
 }
 
+export const VALID_SCHEDULER_ERROR_CLASSES = Object.freeze(
+  new Set([
+    'rate_limit429',
+    'overloaded529',
+    'kernel_busy',
+    'quota_exhausted',
+    'auth_error',
+    'server5xx',
+    'client4xx',
+    'context_too_long',
+    'request_protocol',
+    'jev_blocked',
+    'refusal',
+    'permanent_ban',
+    'transport',
+    'timeout',
+    'unknown',
+  ]),
+)
+
+const SCHEDULER_ERROR_CLASS_ALIASES = Object.freeze({
+  rate_limit_429: 'rate_limit429',
+  overloaded_529: 'overloaded529',
+})
+
+export function normalizeSchedulerErrorClass(rawErrorClass, fallback = null) {
+  const trimmed = typeof rawErrorClass === 'string' ? rawErrorClass.trim().toLowerCase() : ''
+  if (trimmed) {
+    if (VALID_SCHEDULER_ERROR_CLASSES.has(trimmed)) return trimmed
+    if (Object.hasOwn(SCHEDULER_ERROR_CLASS_ALIASES, trimmed)) {
+      return SCHEDULER_ERROR_CLASS_ALIASES[trimmed]
+    }
+  }
+  if (!fallback) return trimmed ? classifyErrorClass({ errorCode: trimmed }) : undefined
+  return classifyErrorClass({
+    ...fallback,
+    errorCode: fallback.errorCode || trimmed,
+  })
+}
+
 export function classifyErrorClass({
   status = 0,
   errorCode = '',
@@ -429,6 +469,11 @@ export function classifyErrorClass({
   if (/refusal/.test(sig)) return 'refusal'
   if (/context_length|context_too_long|prompt_too_long|too_many_tokens/.test(sig)) return 'context_too_long'
   if (sig.includes('runtime_queue_full')) return 'kernel_busy'
+  // CRAG host admission answers before dispatch (an entitlement republish holding the host lock, or the host
+  // subscription's running slots being full). They say nothing about the slot's credential, and the failover
+  // policy already moves on without a cooldown; reported as 403 auth_error they cooled every local slot for the
+  // retry-after window and showed it as auth_dead (不可调度) on the panel.
+  if (/license_crag_host_(?:usage_unverified|over_quota)/.test(sig)) return 'kernel_busy'
   if (
     st === 529 ||
     (/overload/.test(sig) &&
@@ -2204,6 +2249,9 @@ export class SchedulerRuntime {
       })
     }
     if (!updates.length) return
+    for (const u of updates) {
+      if (u?.node_key) this.#lastPushedTelemetryByKey.delete(u.node_key)
+    }
     if (typeof this.#client?.enqueueTelemetry === 'function') {
       try {
         this.#client.enqueueTelemetry(updates)
@@ -3724,6 +3772,7 @@ export class SchedulerRuntime {
         const ack = Number(res?.config_version)
         const committed = Number.isFinite(ack) && ack > 0 ? ack : nextVersion
         this.#configVersion = Math.max(this.#configVersion, committed)
+        this.#resetTelemetryTracking()
       },
     }
   }
@@ -4146,22 +4195,24 @@ export class SchedulerRuntime {
 
     const payload = process.env.KIN_GATEWAY_EMBEDDED === '1' ? { source: 'control_plane', nodes: toPush } : toPush
     const res = await this.#client.pushTelemetry(payload)
-    if (isExplicitArray) {
-      for (const u of toPush) {
-        if (u?.node_key) this.#lastPushedTelemetryByKey.delete(u.node_key)
+    if (res?.ok !== false) {
+      if (isExplicitArray) {
+        for (const u of toPush) {
+          if (u?.node_key) this.#lastPushedTelemetryByKey.delete(u.node_key)
+        }
+      } else if (isFullPush) {
+        this.#lastPushedTelemetryByKey.clear()
+        for (const [key, json] of serialized) {
+          this.#lastPushedTelemetryByKey.set(key, json)
+        }
+        this.#lastFullTelemetryPushAt = now
+      } else {
+        for (const [key, json] of serialized) {
+          this.#lastPushedTelemetryByKey.set(key, json)
+        }
       }
-    } else if (isFullPush) {
-      this.#lastPushedTelemetryByKey.clear()
-      for (const [key, json] of serialized) {
-        this.#lastPushedTelemetryByKey.set(key, json)
-      }
-      this.#lastFullTelemetryPushAt = now
-    } else {
-      for (const [key, json] of serialized) {
-        this.#lastPushedTelemetryByKey.set(key, json)
-      }
+      this.invalidateLiveSnapshot()
     }
-    this.invalidateLiveSnapshot()
     return res
   }
 
@@ -4920,17 +4971,15 @@ export class SchedulerRuntime {
     this.#clearDailySessionLease(release_lease_id)
     const rawFailure = params.failure || {}
     const http_status = Number(rawFailure.http_status ?? rawFailure.httpStatus ?? 0) || 0
-    const error_class =
-      rawFailure.error_class ||
-      rawFailure.errorClass ||
-      classifyErrorClass({
-        status: http_status,
-        errorCode: rawFailure.error_code || rawFailure.errorCode,
-        reason: rawFailure.reason,
-        upstreamType: rawFailure.upstream_type || rawFailure.upstreamType,
-        isTimeout: Boolean(rawFailure.is_timeout || rawFailure.isTimeout),
-        isTransport: Boolean(rawFailure.is_transport || rawFailure.isTransport),
-      })
+    const rawErrorClass = rawFailure.error_class ?? rawFailure.errorClass
+    const error_class = normalizeSchedulerErrorClass(rawErrorClass, {
+      status: http_status,
+      errorCode: rawFailure.error_code || rawFailure.errorCode,
+      reason: rawFailure.reason,
+      upstreamType: rawFailure.upstream_type || rawFailure.upstreamType,
+      isTimeout: Boolean(rawFailure.is_timeout || rawFailure.isTimeout),
+      isTransport: Boolean(rawFailure.is_transport || rawFailure.isTransport),
+    })
 
     const rawCooldownScope = rawFailure.cooldown_scope ?? rawFailure.cooldownScope
     const cooldownScope =
@@ -5032,8 +5081,18 @@ export class SchedulerRuntime {
       httpStatus != null && Number.isFinite(Number(httpStatus))
         ? Math.max(0, Math.round(Number(httpStatus)))
         : undefined
-    let errorClass = raw.error_class ?? raw.errorClass ?? undefined
-    if (!errorClass && (outcome === 'error' || outcome === 'timeout')) {
+    const rawErrorClass = raw.error_class ?? raw.errorClass ?? undefined
+    let errorClass
+    if (rawErrorClass != null && String(rawErrorClass).trim() !== '') {
+      errorClass = normalizeSchedulerErrorClass(rawErrorClass, {
+        status: parsedStatus || 0,
+        errorCode: raw.error_code || raw.errorCode,
+        reason: raw.reason,
+        upstreamType: raw.upstream_type || raw.upstreamType,
+        isTimeout: outcome === 'timeout' || Boolean(raw.is_timeout || raw.isTimeout),
+        isTransport: Boolean(raw.is_transport || raw.isTransport),
+      })
+    } else if (outcome === 'error' || outcome === 'timeout') {
       if (parsedStatus || raw.error_code || raw.errorCode || raw.reason || outcome === 'timeout') {
         errorClass = classifyErrorClass({
           status: parsedStatus || 0,

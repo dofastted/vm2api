@@ -30,6 +30,9 @@ pub trait FleetSnapshotStore: Send + Sync {
     fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>>;
     fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>>;
     fn get_api_endpoint(&self, id: &str) -> Option<Arc<ApiEndpointRecord>>;
+    fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+        Vec::new()
+    }
     fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError>;
 }
 

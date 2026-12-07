@@ -28,7 +28,7 @@ mod tests {
     use bytes::Bytes;
     use compact_str::CompactString;
     use futures_util::stream;
-    use gateway_store::CacheInvalidator;
+    use gateway_store::{ApiKeyAuthRecord, CacheInvalidator};
     use http_body_util::BodyExt;
     use hyper_util::rt::TokioIo;
     use scheduler_core::{EngineOptions, SchedulerEngine};
@@ -392,28 +392,52 @@ mod tests {
 
     #[test]
     fn resolve_origin_pool_id_enforces_allowed_pool_whitelist() {
-        let allowed = vec![
-            CompactString::const_new("pool_a"),
-            CompactString::const_new("pool_b"),
-        ];
+        let bound_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_bound"),
+            role: CompactString::const_new("user"),
+            allowed_pool_ids: vec![
+                CompactString::const_new("pool_a"),
+                CompactString::const_new("pool_b"),
+            ],
+            ..Default::default()
+        };
 
         // Allowed header override is accepted
         let mut h_ok = HeaderMap::new();
         h_ok.insert("x-vm2api-pool", HeaderValue::from_static("pool_b"));
-        assert_eq!(resolve_origin_pool_id(&h_ok, &allowed).as_str(), "pool_b");
+        assert_eq!(resolve_origin_pool_id(&h_ok, &bound_key).as_str(), "pool_b");
 
         // Spoofed/unauthorized pool header is rejected in favor of key's bound default pool
         let mut h_spoof = HeaderMap::new();
         h_spoof.insert("x-vm2api-pool", HeaderValue::from_static("pool_evil"));
         assert_eq!(
-            resolve_origin_pool_id(&h_spoof, &allowed).as_str(),
+            resolve_origin_pool_id(&h_spoof, &bound_key).as_str(),
             "pool_a"
         );
 
-        // Unrestricted key adopts header or falls back to __virtual_claude__
-        assert_eq!(resolve_origin_pool_id(&h_spoof, &[]).as_str(), "pool_evil");
+        // Unbound managed key MUST ignore spoofed `x-vm2api-pool` and fall back to `__virtual_claude__`
+        let unbound_managed = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_unbound"),
+            role: CompactString::const_new("admin"),
+            ..Default::default()
+        };
         assert_eq!(
-            resolve_origin_pool_id(&HeaderMap::new(), &[]).as_str(),
+            resolve_origin_pool_id(&h_spoof, &unbound_managed).as_str(),
+            "__virtual_claude__"
+        );
+
+        // Master session adopts header or falls back to `__virtual_claude__`
+        let master_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("__master__"),
+            role: CompactString::const_new("master"),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_origin_pool_id(&h_spoof, &master_key).as_str(),
+            "pool_evil"
+        );
+        assert_eq!(
+            resolve_origin_pool_id(&HeaderMap::new(), &master_key).as_str(),
             "__virtual_claude__"
         );
     }

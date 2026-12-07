@@ -352,6 +352,14 @@ impl FleetSnapshotStore for RuntimeViewStore {
             .map(|e| Arc::clone(e.value()))
     }
 
+    fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+        self.inner
+            .api_endpoints
+            .iter()
+            .map(|e| Arc::clone(e.value()))
+            .collect()
+    }
+
     fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
         self.read_file_cached(path)
     }

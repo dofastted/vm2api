@@ -101,7 +101,8 @@ use gateway_sanitize::codex::CodexPreSanitizer;
 use gateway_sanitize::gemini_waf::{GeminiWafConfig, GeminiWafPreSanitizer};
 use gateway_sanitize::redactor::{NativeRedactor, RedactorConfig, SseRedactionRestorer};
 use gateway_store::{
-    ApiEndpointRecord, ApiKeyAuthRecord, BillingDelta, RiskPrincipal, UsageLogRow,
+    ApiEndpointRecord, ApiKeyAuthRecord, BillingDelta, FleetSnapshotStore,
+    NO_ELIGIBLE_NODE_SENTINEL, RiskPrincipal, UsageLogRow,
 };
 use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{HeaderMap, StatusCode};
@@ -916,13 +917,10 @@ fn is_gemini_oauth_scoped_request(
     explicit_pool_id: Option<&str>,
     routing_raw: &Value,
 ) -> bool {
-    if api_key
-        .tier_policy
-        .as_ref()
-        .and_then(|tp| tp.get("group_type"))
-        .and_then(Value::as_str)
-        .is_some_and(|g| g.trim().eq_ignore_ascii_case("gemini"))
-    {
+    if api_key.effective_category() == "api" {
+        return false;
+    }
+    if api_key.effective_group_type() == "gemini" {
         return true;
     }
     if let Some(pid) = explicit_pool_id {
@@ -936,6 +934,154 @@ fn is_gemini_oauth_scoped_request(
         return true;
     }
     false
+}
+
+fn push_unique_node_key(keys: &mut Vec<NodeKey>, nk: NodeKey) {
+    if !keys.contains(&nk) {
+        keys.push(nk);
+    }
+}
+
+fn format_endpoint_node_key(ep_id: &str, fleet_store: &dyn FleetSnapshotStore) -> NodeKey {
+    if ep_id.contains(':') {
+        return CompactString::from(ep_id);
+    }
+    if let Some(ep) = fleet_store.get_api_endpoint(ep_id) {
+        if !ep.node_key.is_empty() {
+            return ep.node_key.clone();
+        }
+    }
+    CompactString::from(format!("api_endpoint:{ep_id}"))
+}
+
+fn push_all_active_endpoint_node_keys(
+    keys: &mut Vec<NodeKey>,
+    fleet_store: &dyn FleetSnapshotStore,
+) {
+    for ep in fleet_store.list_api_endpoints() {
+        if !ep.enabled {
+            continue;
+        }
+        let nk = if !ep.node_key.is_empty() {
+            ep.node_key.clone()
+        } else {
+            CompactString::from(format!("api_endpoint:{}", ep.id))
+        };
+        push_unique_node_key(keys, nk);
+    }
+}
+
+/// Build `ApiKeyScope::allowed_node_keys` for unbound legacy-scope keys, preserving Fail-Closed
+/// `NO_ELIGIBLE_NODE_SENTINEL` whenever a `resource`-tier or `category = "api"` key resolves
+/// to zero authorized nodes (matching `SchedulerRuntime.#computeAllowedNodeKeys`).
+pub(crate) fn resolve_legacy_allowed_node_keys(
+    api_key: &ApiKeyAuthRecord,
+    model_family: ModelFamily,
+    fleet_store: &dyn FleetSnapshotStore,
+) -> Vec<NodeKey> {
+    let cat = api_key.effective_category();
+    if cat == "api" {
+        let mut keys = Vec::new();
+        match api_key.constrained_endpoint_pins() {
+            Some(ep_ids) => {
+                for ep_id in ep_ids {
+                    push_unique_node_key(
+                        &mut keys,
+                        format_endpoint_node_key(ep_id.as_str(), fleet_store),
+                    );
+                }
+            }
+            None => {
+                push_all_active_endpoint_node_keys(&mut keys, fleet_store);
+            }
+        }
+        if keys.is_empty() {
+            keys.push(CompactString::const_new(NO_ELIGIBLE_NODE_SENTINEL));
+        }
+        return keys;
+    }
+
+    if model_family == ModelFamily::Gemini {
+        let Some(gem_envs) = api_key.constrained_gemini_env_pins() else {
+            return Vec::new();
+        };
+        let mut keys: Vec<NodeKey> = gem_envs
+            .into_iter()
+            .map(|env_id| {
+                if env_id.contains(':') {
+                    env_id
+                } else {
+                    CompactString::from(format!("gemini_env:{env_id}"))
+                }
+            })
+            .collect();
+        if cat == "all" {
+            match api_key.constrained_endpoint_pins() {
+                Some(ep_ids) => {
+                    for ep_id in ep_ids {
+                        push_unique_node_key(
+                            &mut keys,
+                            format_endpoint_node_key(ep_id.as_str(), fleet_store),
+                        );
+                    }
+                }
+                None => {
+                    push_all_active_endpoint_node_keys(&mut keys, fleet_store);
+                }
+            }
+        }
+        if keys.is_empty() {
+            keys.push(CompactString::const_new(NO_ELIGIBLE_NODE_SENTINEL));
+        }
+        return keys;
+    }
+
+    let Some(vm_ids) = api_key.constrained_vm_pins() else {
+        return Vec::new();
+    };
+    let mut keys: Vec<NodeKey> = vm_ids
+        .into_iter()
+        .map(|vm| {
+            if vm.contains(':') {
+                return vm;
+            }
+            if let Some(rec) = fleet_store.get_vm(vm.as_str()) {
+                if !rec.node_key.is_empty() {
+                    return rec.node_key.clone();
+                }
+            }
+            if let Some(ep) = fleet_store.get_api_endpoint(vm.as_str()) {
+                if !ep.node_key.is_empty() {
+                    return ep.node_key.clone();
+                }
+            }
+            let prefix = match model_family {
+                ModelFamily::Openai => "codex_vm",
+                ModelFamily::Gemini => "gemini_env",
+                ModelFamily::Claude | ModelFamily::Other => "claude_vm",
+            };
+            CompactString::from(format!("{prefix}:{vm}"))
+        })
+        .collect();
+    if cat == "all" {
+        match api_key.constrained_endpoint_pins() {
+            Some(ep_ids) => {
+                for ep_id in ep_ids {
+                    push_unique_node_key(
+                        &mut keys,
+                        format_endpoint_node_key(ep_id.as_str(), fleet_store),
+                    );
+                }
+            }
+            None => {
+                push_all_active_endpoint_node_keys(&mut keys, fleet_store);
+            }
+        }
+    }
+    if keys.is_empty() {
+        keys.push(CompactString::const_new(NO_ELIGIBLE_NODE_SENTINEL));
+    }
+    keys
 }
 
 /// Request-scoped model family classifier (#70 B2 fix):
@@ -1122,6 +1268,111 @@ fn make_client_stream_encoder(kind: &InboundEndpointKind) -> Box<dyn ClientStrea
             Box::new(GeminiStreamEncoder::new(alt_sse))
         }
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Events update the active stream's encoding, restoration, and observation state"
+)]
+fn encode_stream_events(
+    raw_events: Vec<FlatStreamEvent>,
+    restorer: &mut SseRedactionRestorer,
+    encoder: &mut dyn ClientStreamEncoder,
+    usage: &mut FlatUsage,
+    collector: &mut Option<FlatResultCollector>,
+    saw_error_event: &mut bool,
+    saw_refusal: &mut bool,
+    id_map: &AttemptIdMap,
+) -> BytesMut {
+    let mut out_bytes = BytesMut::new();
+    for mut event in raw_events {
+        let mut pre_flushed = Vec::new();
+        restorer.restore_stream_event(&mut event, id_map, &mut pre_flushed);
+        for flushed in pre_flushed {
+            if let Some(collector) = collector.as_mut() {
+                collector.push(flushed.clone());
+            }
+            let _ = encoder.encode(flushed, &mut out_bytes);
+        }
+        if let FlatStreamEvent::Usage(ref event_usage) = event {
+            usage.merge_from(event_usage);
+        }
+        if matches!(event, FlatStreamEvent::Error(_)) {
+            *saw_error_event = true;
+        }
+        if matches!(
+            event,
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::Refusal,
+                ..
+            }
+        ) {
+            *saw_refusal = true;
+        }
+        if let Some(collector) = collector.as_mut() {
+            collector.push(event.clone());
+        }
+        let _ = encoder.encode(event, &mut out_bytes);
+    }
+    out_bytes
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "EOF output shares the active stream's encoding, restoration, and collection state"
+)]
+async fn flush_stream_tail(
+    tx: &mpsc::Sender<Bytes>,
+    tail_events: Vec<FlatStreamEvent>,
+    restorer: &mut SseRedactionRestorer,
+    encoder: &mut dyn ClientStreamEncoder,
+    usage: &mut FlatUsage,
+    collector: &mut Option<FlatResultCollector>,
+    saw_error_event: &mut bool,
+    saw_refusal: &mut bool,
+    id_map: &AttemptIdMap,
+    truncated: bool,
+) -> Result<(), mpsc::error::SendError<Bytes>> {
+    if !tail_events.is_empty() {
+        let tail_bytes = encode_stream_events(
+            tail_events,
+            restorer,
+            encoder,
+            usage,
+            collector,
+            saw_error_event,
+            saw_refusal,
+            id_map,
+        );
+        if !tail_bytes.is_empty() {
+            tx.send(tail_bytes.freeze()).await?;
+        }
+    }
+
+    // Defensive flush in case upstream closed cleanly without an explicit `Stop` event.
+    let mut remaining_events = Vec::new();
+    restorer.flush_remaining(id_map, &mut remaining_events);
+    if !remaining_events.is_empty() {
+        let mut remaining_bytes = BytesMut::new();
+        for event in remaining_events {
+            if let Some(collector) = collector.as_mut() {
+                collector.push(event.clone());
+            }
+            let _ = encoder.encode(event, &mut remaining_bytes);
+        }
+        if !remaining_bytes.is_empty() {
+            tx.send(remaining_bytes.freeze()).await?;
+        }
+    }
+
+    // #22 Iron Law 6: Never synthesize a terminal frame on truncated or errored streams.
+    if !truncated && !*saw_error_event {
+        let mut finish_bytes = BytesMut::new();
+        if encoder.finish(&mut finish_bytes).is_ok() && !finish_bytes.is_empty() {
+            tx.send(finish_bytes.freeze()).await?;
+        }
+    }
+    Ok(())
 }
 
 fn render_nonstream_for_endpoint(
@@ -1782,30 +2033,9 @@ impl FailoverRunner {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let key_default_pool = ctx
-            .api_key
-            .policy_str("default_pool_id")
-            .map(CompactString::from)
-            .or_else(|| ctx.api_key.allowed_pool_ids.first().cloned());
-        let key_is_strict_pool = ctx
-            .api_key
-            .policy_str("pool_binding_mode")
-            .is_some_and(|m| m.eq_ignore_ascii_case("strict_pool"));
-
-        let explicit_pool = match requested_pool_hdr {
-            Some(p)
-                if (!key_is_strict_pool && ctx.api_key.allowed_pool_ids.is_empty())
-                    || ctx
-                        .api_key
-                        .allowed_pool_ids
-                        .iter()
-                        .any(|ap| ap.as_str() == p)
-                    || key_default_pool.as_deref() == Some(p) =>
-            {
-                Some(CompactString::from(p))
-            }
-            _ => key_default_pool,
-        };
+        let explicit_pool = ctx.api_key.resolve_requested_pool_id(requested_pool_hdr);
+        let has_virtual_api_pool = self.engine().has_pool("__virtual_api__");
+        let key_cat = ctx.api_key.effective_category();
 
         let (model_family, default_virtual_pool) = match classify_model_family_for_request(
             &ctx.endpoint_kind,
@@ -1818,6 +2048,8 @@ impl FailoverRunner {
             None => {
                 if explicit_pool.is_some() {
                     (ModelFamily::Other, "__virtual_claude__")
+                } else if key_cat == "api" && has_virtual_api_pool {
+                    (ModelFamily::Other, "__virtual_api__")
                 } else {
                     let err = CanonicalStreamError {
                         code: CompactString::const_new("model_not_supported"),
@@ -1837,8 +2069,33 @@ impl FailoverRunner {
             }
         };
 
-        let origin_pool_id: PoolId =
-            explicit_pool.unwrap_or_else(|| CompactString::from(default_virtual_pool));
+        let prefer_virtual_api_pool = has_virtual_api_pool
+            && (key_cat == "api"
+                || (key_cat == "all"
+                    && ctx.api_key.is_resource_tier()
+                    && ctx
+                        .api_key
+                        .constrained_endpoint_pins()
+                        .as_ref()
+                        .is_some_and(|eps| !eps.is_empty())
+                    && if model_family == ModelFamily::Gemini {
+                        ctx.api_key
+                            .constrained_gemini_env_pins()
+                            .as_ref()
+                            .is_some_and(Vec::is_empty)
+                    } else {
+                        ctx.api_key
+                            .constrained_vm_pins()
+                            .as_ref()
+                            .is_some_and(Vec::is_empty)
+                    }));
+        let origin_pool_id: PoolId = explicit_pool.clone().unwrap_or_else(|| {
+            if prefer_virtual_api_pool {
+                CompactString::const_new("__virtual_api__")
+            } else {
+                CompactString::from(default_virtual_pool)
+            }
+        });
 
         // Step 1c: Platform cutover gate — smoothly fall back to hosted Node `:8788` if target
         // platform is not enabled in `KIN_RUST_DATAPLANE_PLATFORMS` (evaluated BEFORE inbound
@@ -1887,6 +2144,53 @@ impl FailoverRunner {
                 inbound_proto,
                 &err,
             )));
+        }
+
+        // Step 1c1b: Unbound key `group_type` platform isolation (`handle-protocol.mjs:2273` &
+        // `src/lib/gemini/routes.mjs:6881`). Pool-bound keys authorize via pool membership.
+        if !panel_diagnostics
+            && !ctx.api_key.is_master_session()
+            && explicit_pool.is_none()
+            && !ctx.api_key.has_pool_binding()
+        {
+            let key_group = ctx.api_key.effective_group_type();
+            let group_allows_family = match key_group {
+                "all" => true,
+                "anthropic" => matches!(model_family, ModelFamily::Claude | ModelFamily::Other),
+                "openai" => matches!(model_family, ModelFamily::Openai | ModelFamily::Other),
+                "gemini" => matches!(model_family, ModelFamily::Gemini | ModelFamily::Other),
+                _ => true,
+            };
+            if !group_allows_family {
+                let (code, message) = if model_family == ModelFamily::Gemini
+                    && key_cat != "api"
+                    && matches!(
+                        ctx.endpoint_kind,
+                        InboundEndpointKind::Gemini { .. }
+                            | InboundEndpointKind::OpenAiResponsesCompact
+                    ) {
+                    (
+                        CompactString::const_new("gemini_key_required"),
+                        "This endpoint requires a Gemini or all-access API key.".to_owned(),
+                    )
+                } else {
+                    (
+                        CompactString::const_new("key_group_mismatch"),
+                        format!("此密钥仅可调用 {key_group}"),
+                    )
+                };
+                let err = CanonicalStreamError {
+                    code,
+                    message,
+                    status: 403,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                };
+                return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                    inbound_proto,
+                    &err,
+                )));
+            }
         }
 
         // Step 1c2: Inbound dual-gates (`BlockedClient`, `ClaudeDesktopProbe`, `claude_code_only`)
@@ -2183,75 +2487,19 @@ impl FailoverRunner {
         let build_acq_req = |attempt_no: u32, excluded: Vec<NodeKey>| -> AcquireRequest {
             let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
                 ctx.api_key.resolve_scheduler_pool_scope(&origin_pool_id);
-            let allowed_node_keys: Vec<NodeKey> =
-                if pool_binding_mode == PoolBindingMode::StrictPool || !allowed_pool_ids.is_empty()
-                {
-                    // Pool-bound keys authorize membership via the resolved pool; never intersect stale allowed_vms.
-                    Vec::new()
-                } else if model_family == ModelFamily::Gemini {
-                    // Gemini routes use `allowed_gemini_envs` (`gemini_env:<id>`), never VM pins (`allowed_vms`).
-                    let gem_envs = ctx.api_key.policy_string_list("allowed_gemini_envs");
-                    let ep_pins = ctx.api_key.policy_string_list("allowed_endpoints");
-                    let mut keys: Vec<NodeKey> = gem_envs
-                        .into_iter()
-                        .map(|env_id| {
-                            if env_id.contains(':') {
-                                env_id
-                            } else {
-                                CompactString::from(format!("gemini_env:{env_id}"))
-                            }
-                        })
-                        .collect();
-                    for ep_id in ep_pins {
-                        let nk = if ep_id.contains(':') {
-                            ep_id
-                        } else {
-                            CompactString::from(format!("api_endpoint:{ep_id}"))
-                        };
-                        if !keys.contains(&nk) {
-                            keys.push(nk);
-                        }
-                    }
-                    keys
-                } else {
-                    let mut keys: Vec<NodeKey> = ctx
-                        .api_key
-                        .allowed_vms
-                        .iter()
-                        .map(|vm| {
-                            if vm.contains(':') {
-                                return vm.clone();
-                            }
-                            if let Some(rec) = self.fleet_store().get_vm(vm.as_str()) {
-                                if !rec.node_key.is_empty() {
-                                    return rec.node_key.clone();
-                                }
-                            }
-                            if let Some(ep) = self.fleet_store().get_api_endpoint(vm.as_str()) {
-                                if !ep.node_key.is_empty() {
-                                    return ep.node_key.clone();
-                                }
-                            }
-                            let prefix = match model_family {
-                                ModelFamily::Openai => "codex_vm",
-                                ModelFamily::Gemini => "gemini_env",
-                                ModelFamily::Claude | ModelFamily::Other => "claude_vm",
-                            };
-                            CompactString::from(format!("{prefix}:{vm}"))
-                        })
-                        .collect();
-                    for ep_id in ctx.api_key.policy_string_list("allowed_endpoints") {
-                        let nk = if ep_id.contains(':') {
-                            ep_id
-                        } else {
-                            CompactString::from(format!("api_endpoint:{ep_id}"))
-                        };
-                        if !keys.contains(&nk) {
-                            keys.push(nk);
-                        }
-                    }
-                    keys
-                };
+            let allowed_node_keys: Vec<NodeKey> = if panel_diagnostics
+                || pool_binding_mode == PoolBindingMode::StrictPool
+                || !allowed_pool_ids.is_empty()
+            {
+                // Pool-bound keys authorize membership via the resolved pool; never intersect stale allowed_vms.
+                Vec::new()
+            } else {
+                resolve_legacy_allowed_node_keys(
+                    &ctx.api_key,
+                    model_family,
+                    self.fleet_store().as_ref(),
+                )
+            };
             let (sched_owner_id, strict_tenant_only) =
                 ctx.api_key.resolve_scheduler_owner_scope(panel_diagnostics);
             let allowed_models = ctx
@@ -3277,6 +3525,7 @@ impl FailoverRunner {
                         .eligible;
 
                     if raw_sse_eligible {
+                        let delivery_mode = self.config().delivery_mode;
                         let channel_cap = self.config().stream_channel_capacity.max(8);
                         let (body_tx, body_rx) = mpsc::channel::<Bytes>(channel_cap);
                         let tx_watch = body_tx.clone();
@@ -3287,7 +3536,7 @@ impl FailoverRunner {
                             ..Default::default()
                         };
                         let mut processor = SseStreamProcessor::with_config(
-                            self.config().delivery_mode,
+                            delivery_mode,
                             SseTransformPlan::RawFastPath,
                             sse_cfg,
                             body_tx,
@@ -3295,21 +3544,54 @@ impl FailoverRunner {
 
                         let mut pre_commit_err: Option<UpstreamStreamError> = None;
                         let mut committed_first_byte = false;
-                        while let Some(chunk_res) = up_stream.next_chunk().await {
+                        let mut pre_commit_remainder = None;
+                        'pre_commit: while let Some(chunk_res) = up_stream.next_chunk().await {
                             match chunk_res {
                                 Ok(chunk) => {
-                                    if let Err(proto_err) = processor.push_chunk(&chunk).await {
-                                        if let Some((guard, _)) = active_lease.take() {
-                                            let _ =
-                                                guard.release_aborted(Some(proto_err.to_string()));
+                                    // Each line can complete at most one raw SSE frame. Return
+                                    // as soon as one is queued: the receiver cannot drain this
+                                    // bounded channel until the response has been returned.
+                                    let mut consumed = 0;
+                                    for line in chunk.split_inclusive(|byte| *byte == b'\n') {
+                                        if let Err(proto_err) = processor.push_chunk(line).await {
+                                            if matches!(
+                                                &proto_err,
+                                                gateway_proto::ProtoError::DownstreamClosed
+                                            ) {
+                                                if let Some((guard, _)) = active_lease.take() {
+                                                    let _ = guard.release_aborted(Some(
+                                                        "client_disconnected".into(),
+                                                    ));
+                                                }
+                                                return Err(GatewayError::Proto(proto_err));
+                                            }
+                                            let message = proto_err.to_string();
+                                            if let Some((guard, _)) = active_lease.take() {
+                                                let _ = guard.release_failure(
+                                                    ReleaseOutcome::Error,
+                                                    FailureReport {
+                                                        http_status: 502,
+                                                        error_class: ErrorClass::Server5xx,
+                                                        error_message: Some(message.clone()),
+                                                        quota_headers: quota_hdrs,
+                                                        ..FailureReport::default()
+                                                    },
+                                                    None,
+                                                );
+                                            }
+                                            return Err(GatewayError::Upstream(message));
                                         }
-                                        return Err(GatewayError::Proto(proto_err));
-                                    }
-                                    if self.config().delivery_mode == SseMode::Realtime
-                                        && tx_watch.capacity() < channel_cap
-                                    {
-                                        committed_first_byte = true;
-                                        break;
+                                        consumed += line.len();
+                                        if delivery_mode == SseMode::Realtime
+                                            && tx_watch.capacity() < channel_cap
+                                        {
+                                            committed_first_byte = true;
+                                            if consumed < chunk.len() {
+                                                pre_commit_remainder =
+                                                    Some(chunk.slice(consumed..));
+                                            }
+                                            break 'pre_commit;
+                                        }
                                     }
                                 }
                                 Err(stream_err) => {
@@ -3390,7 +3672,11 @@ impl FailoverRunner {
 
                         tokio::spawn(async move {
                             let mut truncated = false;
-                            if committed_first_byte {
+                            let mut protocol_error = match pre_commit_remainder {
+                                Some(chunk) => processor.push_chunk(&chunk).await.err(),
+                                None => None,
+                            };
+                            if committed_first_byte && protocol_error.is_none() {
                                 let mut keepalive_interval =
                                     tokio::time::interval(Duration::from_secs(15));
                                 keepalive_interval.set_missed_tick_behavior(
@@ -3409,9 +3695,9 @@ impl FailoverRunner {
                                         chunk_opt = up_stream.next_chunk() => {
                                             match chunk_opt {
                                                 Some(Ok(chunk)) => {
-                                                    if processor.push_chunk(&chunk).await.is_err() {
-                                                        let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
-                                                        return;
+                                                    if let Err(error) = processor.push_chunk(&chunk).await {
+                                                        protocol_error = Some(error);
+                                                        break;
                                                     }
                                                 }
                                                 Some(Err(_)) => {
@@ -3428,7 +3714,65 @@ impl FailoverRunner {
                             let outcome = if truncated {
                                 None
                             } else {
-                                processor.finish().await.ok()
+                                let finish_result = match protocol_error {
+                                    Some(error) => Err(error),
+                                    None => processor.finish().await,
+                                };
+                                match finish_result {
+                                    Ok(outcome)
+                                        if delivery_mode == SseMode::Verified
+                                            && (!outcome.terminal_verified
+                                                || outcome.error_class.is_some()) =>
+                                    {
+                                        // Verified mode discarded its buffered frames. The
+                                        // HTTP response is already committed, so surface the
+                                        // failed verification as SSE and never bill that buffer.
+                                        if tx_watch.send(Bytes::from_static(
+                                            b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Upstream stream ended without verified completion\"}}\n\n",
+                                        )).await.is_err() {
+                                            let _ = lease_guard.release_aborted(Some(
+                                                "client_disconnected".into(),
+                                            ));
+                                            return;
+                                        }
+                                        let _ = lease_guard.release_failure(
+                                            ReleaseOutcome::Error,
+                                            FailureReport {
+                                                http_status: 502,
+                                                error_class: outcome.error_class
+                                                    .unwrap_or(ErrorClass::Server5xx),
+                                                error_message: Some(
+                                                    "Upstream stream ended without verified completion"
+                                                        .to_owned(),
+                                                ),
+                                                quota_headers: quota_hdrs,
+                                                ..FailureReport::default()
+                                            },
+                                            None,
+                                        );
+                                        return;
+                                    }
+                                    Ok(outcome) => Some(outcome),
+                                    Err(gateway_proto::ProtoError::DownstreamClosed) => {
+                                        let _ = lease_guard
+                                            .release_aborted(Some("client_disconnected".into()));
+                                        return;
+                                    }
+                                    Err(error) => {
+                                        let _ = lease_guard.release_failure(
+                                            ReleaseOutcome::Error,
+                                            FailureReport {
+                                                http_status: 502,
+                                                error_class: ErrorClass::Server5xx,
+                                                error_message: Some(error.to_string()),
+                                                quota_headers: quota_hdrs,
+                                                ..FailureReport::default()
+                                            },
+                                            None,
+                                        );
+                                        return;
+                                    }
+                                }
                             };
 
                             let mut usage = FlatUsage::default();
@@ -3649,55 +3993,15 @@ impl FailoverRunner {
                         let mut saw_error_event = false;
                         let mut saw_refusal = false;
 
-                        let feed_events = |raw_evs: Vec<FlatStreamEvent>,
-                                           restorer: &mut SseRedactionRestorer,
-                                           encoder: &mut Box<dyn ClientStreamEncoder>,
-                                           usage: &mut FlatUsage,
-                                           collector: &mut Option<FlatResultCollector>,
-                                           saw_err: &mut bool,
-                                           saw_ref: &mut bool|
-                         -> BytesMut {
-                            let mut out_bytes = BytesMut::new();
-                            for mut ev in raw_evs {
-                                let mut pre_flushed = Vec::new();
-                                restorer.restore_stream_event(&mut ev, &id_map, &mut pre_flushed);
-                                for pf in pre_flushed {
-                                    if let Some(c) = collector.as_mut() {
-                                        c.push(pf.clone());
-                                    }
-                                    let _ = encoder.encode(pf, &mut out_bytes);
-                                }
-                                if let FlatStreamEvent::Usage(ref u) = ev {
-                                    usage.merge_from(u);
-                                }
-                                if matches!(ev, FlatStreamEvent::Error(_)) {
-                                    *saw_err = true;
-                                }
-                                if matches!(
-                                    ev,
-                                    FlatStreamEvent::Stop {
-                                        reason: FlatStopReason::Refusal,
-                                        ..
-                                    }
-                                ) {
-                                    *saw_ref = true;
-                                }
-                                if let Some(c) = collector.as_mut() {
-                                    c.push(ev.clone());
-                                }
-                                let _ = encoder.encode(ev, &mut out_bytes);
-                            }
-                            out_bytes
-                        };
-
-                        let first_bytes = feed_events(
+                        let first_bytes = encode_stream_events(
                             initial_events,
                             &mut restorer,
-                            &mut encoder,
+                            encoder.as_mut(),
                             &mut usage,
                             &mut collector,
                             &mut saw_error_event,
                             &mut saw_refusal,
+                            &id_map,
                         );
                         if !first_bytes.is_empty() && tx.send(first_bytes.freeze()).await.is_err() {
                             let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
@@ -3747,14 +4051,15 @@ impl FailoverRunner {
                                                 if let Some(st) = decoder.upstream_service_tier() {
                                                     encoder.set_service_tier(Some(st));
                                                 }
-                                                let out_bytes = feed_events(
+                                                let out_bytes = encode_stream_events(
                                                     raw_evs,
                                                     &mut restorer,
-                                                    &mut encoder,
+                                                    encoder.as_mut(),
                                                     &mut usage,
                                                     &mut collector,
                                                     &mut saw_error_event,
                                                     &mut saw_refusal,
+                                                    &id_map,
                                                 );
                                                 if !out_bytes.is_empty() && tx.send(out_bytes.freeze()).await.is_err() {
                                                     let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
@@ -3799,42 +4104,24 @@ impl FailoverRunner {
                             if let Some(st) = decoder.upstream_service_tier() {
                                 encoder.set_service_tier(Some(st));
                             }
-                            if !tail_evs.is_empty() {
-                                let tail_bytes = feed_events(
-                                    tail_evs,
-                                    &mut restorer,
-                                    &mut encoder,
-                                    &mut usage,
-                                    &mut collector,
-                                    &mut saw_error_event,
-                                    &mut saw_refusal,
-                                );
-                                if !tail_bytes.is_empty() {
-                                    let _ = tx.send(tail_bytes.freeze()).await;
-                                }
-                            }
-                            // Defensive flush in case upstream closed cleanly without an explicit `Stop` event.
-                            let mut rem_flushed = Vec::new();
-                            restorer.flush_remaining(&id_map, &mut rem_flushed);
-                            if !rem_flushed.is_empty() {
-                                let mut rem_bytes = BytesMut::new();
-                                for ev in rem_flushed {
-                                    if let Some(c) = collector.as_mut() {
-                                        c.push(ev.clone());
-                                    }
-                                    let _ = encoder.encode(ev, &mut rem_bytes);
-                                }
-                                if !rem_bytes.is_empty() {
-                                    let _ = tx.send(rem_bytes.freeze()).await;
-                                }
-                            }
-                            // #22 Iron Law 6: ONLY emit `encoder.finish()` when stream was NOT truncated
-                            // and did NOT terminate via an in-stream error event!
-                            if !truncated && !saw_error_event {
-                                let mut fin_bytes = BytesMut::new();
-                                if encoder.finish(&mut fin_bytes).is_ok() && !fin_bytes.is_empty() {
-                                    let _ = tx.send(fin_bytes.freeze()).await;
-                                }
+                            if flush_stream_tail(
+                                &tx,
+                                tail_evs,
+                                &mut restorer,
+                                encoder.as_mut(),
+                                &mut usage,
+                                &mut collector,
+                                &mut saw_error_event,
+                                &mut saw_refusal,
+                                &id_map,
+                                truncated,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                let _ =
+                                    lease_guard.release_aborted(Some("client_disconnected".into()));
+                                return;
                             }
                         }
 
@@ -5032,4 +5319,213 @@ async fn record_usage_and_billing_standalone(
         emit_sideband_observability(obs, &usage_row, now_ms, inbound_val.as_ref());
     }
     log_sink.enqueue_usage(usage_row);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TailOutput {
+        restorer: SseRedactionRestorer,
+        encoder: OpenAiChatStreamEncoder,
+        usage: FlatUsage,
+        collector: Option<FlatResultCollector>,
+        saw_error_event: bool,
+        saw_refusal: bool,
+        id_map: AttemptIdMap,
+    }
+
+    impl TailOutput {
+        fn new() -> Self {
+            Self {
+                restorer: SseRedactionRestorer::new(),
+                encoder: OpenAiChatStreamEncoder::new(),
+                usage: FlatUsage::default(),
+                collector: Some(FlatResultCollector::new()),
+                saw_error_event: false,
+                saw_refusal: false,
+                id_map: AttemptIdMap::default(),
+            }
+        }
+
+        async fn flush(
+            &mut self,
+            tx: &mpsc::Sender<Bytes>,
+            events: Vec<FlatStreamEvent>,
+            truncated: bool,
+        ) -> Result<(), mpsc::error::SendError<Bytes>> {
+            flush_stream_tail(
+                tx,
+                events,
+                &mut self.restorer,
+                &mut self.encoder,
+                &mut self.usage,
+                &mut self.collector,
+                &mut self.saw_error_event,
+                &mut self.saw_refusal,
+                &self.id_map,
+                truncated,
+            )
+            .await
+        }
+    }
+
+    fn completed_tail() -> Vec<FlatStreamEvent> {
+        vec![
+            FlatStreamEvent::MessageStart {
+                message_id: "chatcmpl-eof".into(),
+                model: "gpt-5.4".into(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::TextDelta {
+                index: 0,
+                text: "EOF text".into(),
+            },
+            FlatStreamEvent::Usage(FlatUsage {
+                input_tokens: Some(3),
+                output_tokens: Some(2),
+                ..FlatUsage::default()
+            }),
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn stream_tail_reports_disconnect_during_eof_event_delivery() {
+        let mut output = TailOutput::new();
+        let (tx, rx) = mpsc::channel(4);
+        drop(rx);
+
+        let error = output
+            .flush(&tx, completed_tail(), false)
+            .await
+            .unwrap_err();
+
+        let unsent = std::str::from_utf8(&error.0).unwrap();
+        assert!(unsent.contains("EOF text"));
+        assert!(!unsent.contains("[DONE]"));
+    }
+
+    #[tokio::test]
+    async fn stream_tail_reports_disconnect_during_restoration_flush() {
+        let mut output = TailOutput::new();
+        output
+            .id_map
+            .record_redaction("[[KIN_REDACT_0001]]", "secret");
+        let mut event = FlatStreamEvent::TextDelta {
+            index: 0,
+            text: "[[KIN_RED".into(),
+        };
+        output
+            .restorer
+            .restore_stream_event(&mut event, &output.id_map, &mut Vec::new());
+        let (tx, rx) = mpsc::channel(4);
+        drop(rx);
+
+        let error = output.flush(&tx, Vec::new(), false).await.unwrap_err();
+
+        assert!(std::str::from_utf8(&error.0).unwrap().contains("[[KIN_RED"));
+    }
+
+    #[tokio::test]
+    async fn stream_tail_reports_disconnect_during_terminal_frame_delivery() {
+        let mut output = TailOutput::new();
+        output
+            .encoder
+            .encode(
+                FlatStreamEvent::Stop {
+                    reason: FlatStopReason::EndTurn,
+                    stop_sequence: None,
+                },
+                &mut BytesMut::new(),
+            )
+            .unwrap();
+        let (tx, rx) = mpsc::channel(4);
+        drop(rx);
+
+        let error = output.flush(&tx, Vec::new(), false).await.unwrap_err();
+
+        assert_eq!(error.0, Bytes::from_static(b"data: [DONE]\n\n"));
+    }
+
+    #[tokio::test]
+    async fn stream_tail_delivers_completed_response_before_success() {
+        let mut output = TailOutput::new();
+        let (tx, mut rx) = mpsc::channel(4);
+
+        output.flush(&tx, completed_tail(), false).await.unwrap();
+        drop(tx);
+        let mut raw = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            raw.extend_from_slice(&chunk);
+        }
+
+        let body = std::str::from_utf8(&raw).unwrap();
+        assert!(body.contains("EOF text"));
+        assert!(body.ends_with("data: [DONE]\n\n"));
+        assert_eq!(output.usage.input_tokens, Some(3));
+        assert_eq!(output.usage.output_tokens, Some(2));
+        let collected = output.collector.unwrap().finish().unwrap();
+        assert_eq!(collected.message_id, "chatcmpl-eof");
+        assert_eq!(
+            collected.blocks,
+            vec![FlatBlock::Text {
+                text: "EOF text".into(),
+                signature: None,
+            }],
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_tail_preserves_refusal_for_risk_recording() {
+        let mut output = TailOutput::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut events = completed_tail();
+        *events.last_mut().unwrap() = FlatStreamEvent::Stop {
+            reason: FlatStopReason::Refusal,
+            stop_sequence: None,
+        };
+
+        output.flush(&tx, events, false).await.unwrap();
+        drop(tx);
+        let mut raw = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            raw.extend_from_slice(&chunk);
+        }
+
+        assert!(output.saw_refusal);
+        assert!(!output.saw_error_event);
+        assert!(std::str::from_utf8(&raw).unwrap().contains("EOF text"));
+        assert_eq!(
+            output.collector.unwrap().finish().unwrap().stop_reason,
+            FlatStopReason::Refusal,
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_tail_omits_terminal_frame_after_truncation_or_error() {
+        for (truncated, saw_error_event) in [(true, false), (false, true)] {
+            let mut output = TailOutput::new();
+            output
+                .encoder
+                .encode(
+                    FlatStreamEvent::Stop {
+                        reason: FlatStopReason::EndTurn,
+                        stop_sequence: None,
+                    },
+                    &mut BytesMut::new(),
+                )
+                .unwrap();
+            output.saw_error_event = saw_error_event;
+            let (tx, mut rx) = mpsc::channel(4);
+
+            output.flush(&tx, Vec::new(), truncated).await.unwrap();
+            drop(tx);
+
+            assert!(rx.recv().await.is_none());
+        }
+    }
 }

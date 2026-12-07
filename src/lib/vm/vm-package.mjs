@@ -826,6 +826,7 @@ export async function commitVmPackage({
   // Tenants cannot read or write seed-settings; a package must not smuggle them in either.
   if (owner.role === 'user') spec.vm.seed_policy = null
   const create = mode === 'create'
+  const hasExplicitPackageName = Boolean(spec.vm.name && String(spec.vm.name).trim())
   let id = create ? spec.id : targetId
   let renamedFrom = null
   if (!isValidVmId(id)) return { ok: false, status: 400, error: { code: 'invalid_id', message: 'vm.id 无效' } }
@@ -1063,10 +1064,14 @@ export async function commitVmPackage({
       rawId: id,
       provider,
       email,
-      displayName: saved.name || null,
+      displayName: create && !hasExplicitPackageName ? null : saved.name || null,
     })
     if (ensuredSlot?.slot_code) {
-      const nextName = resolveMigratedVmName(saved.name, id, ensuredSlot.slot_code)
+      const nextName = resolveMigratedVmName(
+        create && !hasExplicitPackageName ? '' : saved.name,
+        id,
+        ensuredSlot.slot_code,
+      )
       if (
         saved.slot_code !== ensuredSlot.slot_code ||
         saved.slot_seq !== ensuredSlot.slot_seq ||

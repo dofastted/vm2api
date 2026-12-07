@@ -405,6 +405,7 @@ fn evaluate_anthropic_gates(
     // 1. Hard 5h / 7d quota gate + exhaustion_guard_stop
     let mut hard_quota_gated = false;
     let mut in_draining_band = false;
+    let mut past_limit_new_sess_blocked = false;
     let mut new_sess_guard_hit = false;
 
     for (enabled, u, lim, reset_at) in [
@@ -430,13 +431,19 @@ fn evaluate_anthropic_gates(
                 out.note_until(r, now_ms);
             }
         } else if lim > 0.0 {
+            if u + eps >= lim {
+                past_limit_new_sess_blocked = true;
+                if let Some(r) = reset_at {
+                    out.note_until(r, now_ms);
+                }
+            }
             let raw_band = policy.quota.critical_band;
             let drain_line = if raw_band > 0.5 {
                 raw_band.min(1.0)
             } else {
                 (lim - raw_band.clamp(0.0, 0.5)).max(0.0)
             };
-            if u + eps >= drain_line {
+            if u > 0.0 && u + eps >= drain_line {
                 in_draining_band = true;
             }
         }
@@ -465,15 +472,28 @@ fn evaluate_anthropic_gates(
             out.exclude_reason = Some(ExcludeReason::QuotaExhausted);
             out.exclude_detail = Some("anthropic_quota_gate".to_owned());
         }
-    } else if new_sess_guard_hit {
-        out.push_restrict(RestrictReason::NewSessionsBlocked);
-        if !continuing_known_session {
-            out.restricted_band = out.restricted_band.max(2);
-            out.dispatchable_now = false;
-            if out.exclude_reason.is_none() {
-                out.exclude_reason = Some(ExcludeReason::NewSessionBlocked);
-                out.exclude_detail = Some("exhaustion_guard_new_session".to_owned());
+    } else {
+        if past_limit_new_sess_blocked || new_sess_guard_hit {
+            out.push_restrict(RestrictReason::NewSessionsBlocked);
+            if !continuing_known_session {
+                out.restricted_band = out.restricted_band.max(2);
+                out.dispatchable_now = false;
+                if out.exclude_reason.is_none() {
+                    out.exclude_reason = Some(ExcludeReason::NewSessionBlocked);
+                    out.exclude_detail = Some(
+                        if past_limit_new_sess_blocked {
+                            "anthropic_quota_limit_new_session"
+                        } else {
+                            "exhaustion_guard_new_session"
+                        }
+                        .to_owned(),
+                    );
+                }
             }
+        }
+        if in_draining_band {
+            out.push_restrict(RestrictReason::QuotaGateReached);
+            out.restricted_band = out.restricted_band.max(1);
         }
     }
 

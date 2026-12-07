@@ -14,7 +14,7 @@ async function tmpRepo(t) {
     await testDb.close()
     fs.rmSync(dir, { recursive: true, force: true })
   })
-  return { dir, db: testDb.db, logs: new UsageLogsRepo(testDb.db) }
+  return { dir, db: testDb.db, testDb, logs: new UsageLogsRepo(testDb.db, { pgPool: testDb.pgPool }) }
 }
 
 function row(partial) {
@@ -243,4 +243,117 @@ test('billingStatsAsync isolates cache from routine panel mutations and coalesce
   assert.equal(b1.total.requests, 1)
   assert.equal(b2.total.requests, 1)
   assert.equal(b3.total.requests, 1)
+})
+
+test('billingRollupQuery avoids PG18 JIT explosion at 120 aligned windows and preserves exact-match null fable priority', async (t) => {
+  const { logs, testDb } = await tmpRepo(t)
+  const now = Date.UTC(2026, 11, 7, 12, 0, 0)
+  const HOUR = 3_600_000
+  const DAY = 86_400_000
+  const nowIso = new Date(now).toISOString()
+
+  // Seed 10,000 rows across 120 accounts + 1 exact-match row whose reset_7d_oi is NULL
+  // while another window for the same account_id has reset_7d_oi set (must NOT leak across priority levels).
+  await testDb.pgPool.query(
+    `
+    INSERT INTO usage_logs (
+      id, created_at, vm_id, account_id, final_account_id, usage_account_id,
+      model, upstream_model, pricing_model, status,
+      input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+      input_cost, output_cost, cache_read_cost, cache_creation_cost, total_cost
+    )
+    SELECT
+      'jit-' || g,
+      to_char((($1::timestamptz) - ((g % 10080) || ' minutes')::interval) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+      'vm-' || (g % 120),
+      'acct-' || (g % 120),
+      'acct-' || (g % 120),
+      'acct-' || (g % 120),
+      CASE WHEN g % 7 = 0 THEN 'claude-fable-4' ELSE 'claude-sonnet-4-6' END,
+      CASE WHEN g % 7 = 0 THEN 'claude-fable-4' ELSE 'claude-sonnet-4-6' END,
+      'claude-sonnet-4-6',
+      200,
+      100, 50, 200, 10,
+      0.01, 0.01, 0.005, 0.005, 0.03
+    FROM generate_series(1, 10000) AS g
+    `,
+    [nowIso],
+  )
+  await testDb.pgPool.query('ANALYZE usage_logs')
+
+  const accountWindows = [
+    // Exact match for (acct-0, vm-0) with reset_7d_oi = null must win over the second entry for acct-0.
+    {
+      account_id: 'acct-0',
+      vm_id: 'vm-0',
+      reset_5h: new Date(now + 2 * HOUR).toISOString(),
+      reset_7d: new Date(now + 3 * DAY).toISOString(),
+      reset_7d_oi: null,
+    },
+    {
+      account_id: 'acct-0',
+      vm_id: 'vm-other',
+      reset_5h: new Date(now + 4 * HOUR).toISOString(),
+      reset_7d: new Date(now + 6 * DAY).toISOString(),
+      reset_7d_oi: new Date(now + 2 * DAY).toISOString(),
+    },
+    ...Array.from({ length: 119 }, (_, idx) => {
+      const i = idx + 1
+      return {
+        account_id: `acct-${i}`,
+        vm_id: `vm-${i}`,
+        reset_5h: new Date(now + ((i % 4) + 1) * HOUR).toISOString(),
+        reset_7d: new Date(now + ((i % 6) + 1) * DAY).toISOString(),
+        reset_7d_oi: i % 3 === 0 ? new Date(now + 2 * DAY).toISOString() : null,
+      }
+    }),
+  ]
+
+  const todayStart = new Date(now - 12 * HOUR).toISOString()
+  const fiveHStart = new Date(now - 5 * HOUR).toISOString()
+  const sevenDStart = new Date(now - 7 * DAY).toISOString()
+  const rollup = logs._billingRollupQuery({ accountWindows, todayStart, fiveHStart, sevenDStart, now })
+
+  assert.match(rollup.sql, /\bwin_exact\b[\s\S]*\bAS MATERIALIZED\b/)
+  assert.match(rollup.sql, /\bscoped AS MATERIALIZED\b/)
+  assert.doesNotMatch(rollup.sql, /WHEN account_id = \?/, 'must not emit per-account CASE WHEN chains')
+
+  let pIdx = 0
+  const pgSql = rollup.sql.replace(/\?/g, () => `$${++pIdx}`)
+  const client = await testDb.pgPool.connect()
+  try {
+    await client.query('BEGIN')
+    await client.query('SET LOCAL jit = on')
+    const t0 = performance.now()
+    const exp = await client.query(`EXPLAIN (ANALYZE) ${pgSql}`, rollup.params)
+    const elapsedMs = performance.now() - t0
+    await client.query('COMMIT')
+    const planText = exp.rows.map((r) => r['QUERY PLAN']).join('\n')
+    assert.ok(elapsedMs < 3000, `expected <3000ms under PG18 jit=on with 120 windows, got ${elapsedMs.toFixed(1)}ms`)
+    assert.doesNotMatch(
+      planText,
+      /Optimization [1-9]\d{3,}\./,
+      `unexpected multi-second JIT optimization:\n${planText}`,
+    )
+  } finally {
+    client.release()
+  }
+
+  const stats = await logs.billingStatsAsync({ accountWindows, now, bypass: true })
+  const syncStats = logs.billingStats({ accountWindows, now })
+  assert.deepEqual(stats.total, syncStats.total)
+  assert.deepEqual(stats.today, syncStats.today)
+  const acct0 = stats.accounts.find((a) => a.account_id === 'acct-0' && a.vm_id === 'vm-0')
+  assert.ok(acct0, 'acct-0/vm-0 must be present')
+  assert.equal(acct0.window_fable, null, 'exact window with reset_7d_oi=null must not inherit fallback reset_7d_oi')
+
+  const acct3 = stats.accounts.find((a) => a.account_id === 'acct-3' && a.vm_id === 'vm-3')
+  assert.ok(
+    acct3?.window_fable && acct3.window_fable.requests > 0,
+    'acct-3 custom reset_7d_oi fable bucket must populate',
+  )
+  assert.deepEqual(
+    acct3.window_fable,
+    syncStats.accounts.find((a) => a.account_id === 'acct-3' && a.vm_id === 'vm-3')?.window_fable,
+  )
 })

@@ -4870,3 +4870,444 @@ async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observability() {
 
     crag_task.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn multi_tier_key_acl_parity_blocks_pool_hijack_cross_family_resource_escalation_and_unauthorized_agent_sessions()
+ {
+    let tmp = TempDir::new("multi-tier-key-acl");
+    let data_dir = tmp.path.join("data");
+    let config_dir = tmp.path.join("config");
+    let vms_dir = data_dir.join("vms").join("vm-crag-1");
+    fs::create_dir_all(&vms_dir).unwrap();
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(config_dir.join("routing.json"), r#"{}"#).unwrap();
+    fs::write(
+        vms_dir.join("meta.json"),
+        serde_json::to_vec(&json!({
+            "id": "vm-crag-1",
+            "dataplane": "crag",
+            "crag_kernel_version": "2.1.0",
+            "owner_id": "__platform__"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let api_hits = Arc::new(AtomicUsize::new(0));
+    let vip_hits = Arc::new(AtomicUsize::new(0));
+    let api_hits_c = Arc::clone(&api_hits);
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = api_listener.local_addr().unwrap();
+    let api_srv = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move || {
+                let api_hits_c = Arc::clone(&api_hits_c);
+                async move {
+                    api_hits_c.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({
+                        "id": "msg_api_e2e",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-6",
+                        "content": [{ "type": "text", "text": "api-channel-ok" }],
+                        "stop_reason": "end_turn",
+                        "usage": { "input_tokens": 12, "output_tokens": 4 }
+                    }))
+                }
+            }),
+        );
+        axum::serve(api_listener, app).await.unwrap();
+    });
+
+    let vip_hits_c = Arc::clone(&vip_hits);
+    let vip_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let vip_addr = vip_listener.local_addr().unwrap();
+    let vip_srv = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move || {
+                let vip_hits_c = Arc::clone(&vip_hits_c);
+                async move {
+                    vip_hits_c.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({
+                        "id": "msg_vip_e2e",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-6",
+                        "content": [{ "type": "text", "text": "vip-hijacked" }],
+                        "stop_reason": "end_turn",
+                        "usage": { "input_tokens": 12, "output_tokens": 4 }
+                    }))
+                }
+            }),
+        );
+        axum::serve(vip_listener, app).await.unwrap();
+    });
+
+    let raw_api_key = "sk-e2e-api-only-key";
+    let raw_oai_key = "sk-e2e-openai-only-key";
+    let raw_gem_res_key = "sk-e2e-gemini-resource-key";
+
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let cfg = GatewayConfig {
+        data_dir: data_dir.clone(),
+        routing_file: config_dir.join("routing.json"),
+        db_driver: DbBackend::Sqlite,
+        dataplane_mode: DataplaneMode::All,
+        manage_node: false,
+        ..Default::default()
+    };
+    let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
+        .await
+        .unwrap();
+    wired.stop_background_jobs();
+
+    let sqlite = match &wired.store.db {
+        StoreDatabase::Sqlite(s) => Arc::clone(s),
+        StoreDatabase::Postgres(_) => panic!("expected sqlite"),
+    };
+    seed_e2e_sqlite(&sqlite, raw_api_key, &format!("http://{api_addr}")).await;
+
+    let secret = resolve_api_key_hash_secret(None);
+    let h_oai = hmac_sha256_hex(secret.as_bytes(), raw_oai_key.as_bytes());
+    let h_gem_res = hmac_sha256_hex(secret.as_bytes(), raw_gem_res_key.as_bytes());
+    let vip_url = format!("http://{vip_addr}");
+
+    sqlite
+        .write(move |conn| {
+            conn.execute_batch(
+                r#"
+                ALTER TABLE api_keys ADD COLUMN permission_tier TEXT NOT NULL DEFAULT 'platform';
+                ALTER TABLE api_keys ADD COLUMN owner_id TEXT;
+                ALTER TABLE api_keys ADD COLUMN default_pool_id TEXT;
+                ALTER TABLE api_keys ADD COLUMN pool_binding_mode TEXT NOT NULL DEFAULT 'legacy_scope';
+                ALTER TABLE api_keys ADD COLUMN api_endpoint_id TEXT;
+                ALTER TABLE api_keys ADD COLUMN allowed_endpoints TEXT NOT NULL DEFAULT '[]';
+                ALTER TABLE api_keys ADD COLUMN allowed_gemini_envs TEXT NOT NULL DEFAULT '[]';
+                DELETE FROM api_key_pool_bindings;
+                UPDATE api_keys
+                   SET category = 'api',
+                       group_type = 'all',
+                       permission_tier = 'resource',
+                       api_endpoint_id = 'ep1',
+                       allowed_endpoints = '["ep1"]'
+                 WHERE id = 'ak_e2e_1';
+                "#,
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO api_endpoints (id, name, disabled, base_url, protocol, body_policy) VALUES ('ep_vip', 'VIP Endpoint', 0, ?1, 'anthropic', 'caller')",
+                (vip_url.as_str(),),
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO api_endpoint_keys (id, endpoint_id, api_key, disabled) VALUES ('epk_vip', 'ep_vip', 'sk-vip-up', 0)",
+                (),
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO api_keys (id, name, key, key_hash, status, category, group_type, permission_tier)
+                 VALUES ('ak_oai', 'oai', 'sk-oai-red', ?1, 'active', 'oauth', 'openai', 'platform')",
+                (h_oai.as_str(),),
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO api_keys (id, name, key, key_hash, status, category, group_type, permission_tier, allowed_vms, allowed_gemini_envs)
+                 VALUES ('ak_gem_res', 'gem-res', 'sk-gem-red', ?1, 'active', 'oauth', 'all', 'resource', '[]', '[\"gem-1\"]')",
+                (h_gem_res.as_str(),),
+            )
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    wired
+        .store
+        .cache
+        .invalidate_prefixes(&["apikey:".into()], Some("acl_e2e"));
+    wired
+        .store
+        .runtime_view
+        .refresh_api_endpoints_from_db()
+        .await
+        .unwrap();
+    wired.store.risk.refresh_all().await.unwrap();
+
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-acl-e2e"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![
+                BackendNodeConfig {
+                    node_key: CompactString::const_new("claude_vm:vm-crag-1"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-crag-1"),
+                    provider: Provider::Anthropic,
+                    protocol: None,
+                    owner_id: Some(CompactString::const_new("__platform__")),
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 9,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                },
+                BackendNodeConfig {
+                    node_key: CompactString::const_new("api_endpoint:ep1"),
+                    node_type: NodeType::ApiEndpoint,
+                    node_id: CompactString::const_new("ep1"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: Some(CompactString::const_new("__platform__")),
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 9,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                },
+                BackendNodeConfig {
+                    node_key: CompactString::const_new("api_endpoint:ep_vip"),
+                    node_type: NodeType::ApiEndpoint,
+                    node_id: CompactString::const_new("ep_vip"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: Some(CompactString::const_new("__platform__")),
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 10,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                },
+            ],
+            pools: vec![
+                PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("claude_vm:vm-crag-1"),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: CompactString::const_new("vm-crag-1"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("__virtual_api__"),
+                    members: vec![
+                        PoolMemberConfig {
+                            node_key: CompactString::const_new("api_endpoint:ep_vip"),
+                            node_type: NodeType::ApiEndpoint,
+                            node_id: CompactString::const_new("ep_vip"),
+                            enabled: true,
+                            member_role: MemberRole::Active,
+                            weight_tier_override: None,
+                            sub_weight_override: None,
+                            member_order: 1,
+                        },
+                        PoolMemberConfig {
+                            node_key: CompactString::const_new("api_endpoint:ep1"),
+                            node_type: NodeType::ApiEndpoint,
+                            node_id: CompactString::const_new("ep1"),
+                            enabled: true,
+                            member_role: MemberRole::Active,
+                            weight_tier_override: None,
+                            sub_weight_override: None,
+                            member_order: 2,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("pool_vip"),
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("api_endpoint:ep_vip"),
+                        node_type: NodeType::ApiEndpoint,
+                        node_id: CompactString::const_new("ep_vip"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+
+    let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
+    let state = GatewayHttpState::new(
+        Arc::clone(&handover),
+        DataplaneMode::All,
+        "127.0.0.1:1",
+        Some(wired.dataplane.clone()),
+    );
+    let app = build_gateway_router(state);
+
+    // 1) Unbound `category = 'api'` resource key pinned to `ep1` routes to `__virtual_api__`,
+    //    ignores spoofed `x-vm2api-pool: pool_vip`, and skips higher-weight `ep_vip`!
+    let resp_api = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/messages")
+                .header("x-api-key", raw_api_key)
+                .header("x-vm2api-pool", "pool_vip")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"claude-sonnet-4-6","max_tokens":32,"stream":false,"messages":[{"role":"user","content":"hi"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_api.status(), StatusCode::OK);
+    assert_eq!(api_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(vip_hits.load(Ordering::SeqCst), 0);
+
+    // 2) `category = 'api'` key calling `/v1/agent/sessions` -> 403 `agent_sessions_forbidden`
+    let resp_agent_api = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/agent/sessions")
+                .header("x-api-key", raw_api_key)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"prompt":"hello"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_agent_api.status(), StatusCode::FORBIDDEN);
+    let body_agent_api: Value = serde_json::from_slice(
+        &resp_agent_api
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(body_agent_api["error"]["code"], "agent_sessions_forbidden");
+
+    // 3) `group_type = 'openai'` key calling `/v1/messages` & `/v1/agent/sessions` -> 403 `key_group_mismatch`
+    for uri in ["/v1/messages", "/v1/agent/sessions"] {
+        let payload = if uri == "/v1/messages" {
+            r#"{"model":"claude-sonnet-4-6","max_tokens":32,"messages":[{"role":"user","content":"hi"}]}"#
+        } else {
+            r#"{"prompt":"hello"}"#
+        };
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(uri)
+                    .header("x-api-key", raw_oai_key)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let v: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(v["error"]["code"], "key_group_mismatch");
+    }
+
+    // 4) Gemini-only `permission_tier = 'resource'` key (`allowed_vms = []`, `allowed_gemini_envs = ["gem-1"]`,
+    //    `group_type = 'all'`) MUST NOT schedule onto `claude_vm:vm-crag-1` on `/v1/messages` OR `/v1/agent/sessions`!
+    let resp_gem_res_msg = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/messages")
+                .header("x-api-key", raw_gem_res_key)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"claude-sonnet-4-6","max_tokens":32,"messages":[{"role":"user","content":"hi"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_gem_res_msg.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let resp_gem_res_agent = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/agent/sessions")
+                .header("x-api-key", raw_gem_res_key)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"prompt":"hello"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_gem_res_agent.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let v_agent: Value = serde_json::from_slice(
+        &resp_gem_res_agent
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(v_agent["error"]["code"], "no_crag_agent_slot");
+
+    api_srv.abort();
+    vip_srv.abort();
+}

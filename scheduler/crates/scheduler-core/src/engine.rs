@@ -190,6 +190,11 @@ impl SchedulerEngine {
         self.opts.lease_ttl_ms
     }
 
+    #[inline]
+    pub fn has_pool(&self, pool_id: &str) -> bool {
+        self.config.load().get_pool(pool_id).is_some()
+    }
+
     fn next_lease_id(&self) -> LeaseId {
         let seq = self.lease_seq.fetch_add(1, Ordering::Relaxed);
         CompactString::from(format!(
@@ -2332,7 +2337,6 @@ impl SchedulerEngine {
         if !rt.fast.has_free_concurrency_fast() {
             return;
         }
-
         for pool_id in pool_ids {
             let Some(queue) = self.pool_queues.get(pool_id) else {
                 continue;

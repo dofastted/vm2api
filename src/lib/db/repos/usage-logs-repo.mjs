@@ -87,10 +87,22 @@ const LIFETIME_ACCOUNT_SQL = `COALESCE(NULLIF(usage_account_id, ''),
   NULLIF(NULLIF(COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, '')), COALESCE(vm_id, '')), '—'))`
 
 function posSql(col) {
-  return `CASE WHEN COALESCE(${col}, 0) > 0 THEN ${col} ELSE 0 END`
+  return `GREATEST(COALESCE(${col}, 0), 0)`
 }
 
-function buildAlignedWindowCase(accountWindows, selectSince, defaultValue) {
+function buildAlignedWindowValuesCte(name, cols, rows, params) {
+  if (!rows.length) return null
+  const tuples = rows.map((row, idx) => {
+    const placeholders = row.map((val) => {
+      params.push(val)
+      return idx === 0 ? 'CAST(? AS TEXT)' : '?'
+    })
+    return `(${placeholders.join(', ')})`
+  })
+  return `${name}(${cols.join(', ')}) AS MATERIALIZED (VALUES ${tuples.join(', ')})`
+}
+
+function buildAlignedWindowJoins(accountWindows, { fiveHStart, sevenDStart, now }) {
   const list = Array.isArray(accountWindows) ? accountWindows : []
   const exactRules = []
   const exactSeen = new Set()
@@ -98,74 +110,108 @@ function buildAlignedWindowCase(accountWindows, selectSince, defaultValue) {
   const accSeen = new Set()
   const vmRules = []
   const vmSeen = new Set()
-  let hasDiff = false
+  let hasCustomW5 = false
+  let hasCustomW7 = false
+  let hasCustomFable = false
 
   for (const w of list) {
-    const val = selectSince(w)
-    if (val !== defaultValue) hasDiff = true
+    const w5 = new Date(extraWindowSince(w?.reset_5h, WINDOW_5H_MS, now) ?? Date.parse(fiveHStart)).toISOString()
+    const w7 = new Date(extraWindowSince(w?.reset_7d, WINDOW_7D_MS, now) ?? Date.parse(sevenDStart)).toISOString()
+    const wf = w?.reset_7d_oi
+      ? new Date(extraWindowSince(w.reset_7d_oi, WINDOW_7D_MS, now) ?? Date.parse(sevenDStart)).toISOString()
+      : null
+    if (w5 !== fiveHStart) hasCustomW5 = true
+    if (w7 !== sevenDStart) hasCustomW7 = true
+    if (wf != null) hasCustomFable = true
+
     const acc = w?.account_id || ''
     const vm = w?.vm_id || ''
     const exactKey = `${acc}\0${vm}`
     if (!exactSeen.has(exactKey)) {
       exactSeen.add(exactKey)
-      exactRules.push([acc, vm, val])
+      exactRules.push([acc, vm, w5, w7, wf])
     }
     if (acc && !accSeen.has(acc)) {
       accSeen.add(acc)
-      accRules.push([acc, val])
+      accRules.push([acc, w5, w7, wf])
     }
     if (vm && !vmSeen.has(vm)) {
       vmSeen.add(vm)
-      vmRules.push([vm, val])
+      vmRules.push([vm, w5, w7, wf])
     }
   }
 
-  if (!hasDiff) {
-    return defaultValue == null
-      ? { sql: 'CAST(NULL AS TEXT)', params: [], hasCustom: false }
-      : { sql: 'CAST(? AS TEXT)', params: [defaultValue], hasCustom: false }
+  if (!hasCustomW5 && !hasCustomW7 && !hasCustomFable) {
+    return {
+      ctes: [],
+      joins: [],
+      cteParams: [],
+      w5Expr: 'CAST(? AS TEXT)',
+      w5Params: [fiveHStart],
+      w7Expr: 'CAST(? AS TEXT)',
+      w7Params: [sevenDStart],
+      wfExpr: null,
+      wantFable: false,
+    }
   }
 
-  const branches = []
-  const params = []
-  const thenExpr = (val) => {
-    if (val == null) return 'CAST(NULL AS TEXT)'
-    params.push(val)
-    return 'CAST(? AS TEXT)'
+  const ctes = []
+  const joins = []
+  const cteParams = []
+  const exactCte = buildAlignedWindowValuesCte('win_exact', ['acc', 'vm', 'w5', 'w7', 'wf'], exactRules, cteParams)
+  if (exactCte) {
+    ctes.push(exactCte)
+    joins.push("LEFT JOIN win_exact we ON we.acc = base.account_id AND we.vm = COALESCE(base.vm_id, '')")
   }
-  for (const [acc, vm, val] of exactRules) {
-    params.push(acc, vm)
-    branches.push(`WHEN account_id = ? AND COALESCE(vm_id, '') = ? THEN ${thenExpr(val)}`)
+  const accCte = buildAlignedWindowValuesCte('win_acc', ['acc', 'w5', 'w7', 'wf'], accRules, cteParams)
+  if (accCte) {
+    ctes.push(accCte)
+    joins.push('LEFT JOIN win_acc wa ON wa.acc = base.account_id')
   }
-  for (const [acc, val] of accRules) {
-    params.push(acc)
-    branches.push(`WHEN account_id = ? THEN ${thenExpr(val)}`)
+  const vmCte = buildAlignedWindowValuesCte('win_vm', ['vm', 'w5', 'w7', 'wf'], vmRules, cteParams)
+  if (vmCte) {
+    ctes.push(vmCte)
+    joins.push('LEFT JOIN win_vm wv ON wv.vm = base.vm_id')
   }
-  for (const [vm, val] of vmRules) {
-    params.push(vm)
-    branches.push(`WHEN vm_id = ? THEN ${thenExpr(val)}`)
+
+  const w5Parts = [exactCte && 'we.w5', accCte && 'wa.w5', vmCte && 'wv.w5', 'CAST(? AS TEXT)'].filter(Boolean)
+  const w7Parts = [exactCte && 'we.w7', accCte && 'wa.w7', vmCte && 'wv.w7', 'CAST(? AS TEXT)'].filter(Boolean)
+  const wfBranches = [
+    exactCte && 'WHEN we.w5 IS NOT NULL THEN we.wf',
+    accCte && 'WHEN wa.w5 IS NOT NULL THEN wa.wf',
+    vmCte && 'WHEN wv.w5 IS NOT NULL THEN wv.wf',
+  ].filter(Boolean)
+
+  return {
+    ctes,
+    joins,
+    cteParams,
+    w5Expr: `COALESCE(${w5Parts.join(', ')})`,
+    w5Params: [fiveHStart],
+    w7Expr: `COALESCE(${w7Parts.join(', ')})`,
+    w7Params: [sevenDStart],
+    wfExpr: hasCustomFable ? `CASE ${wfBranches.join(' ')} ELSE CAST(NULL AS TEXT) END` : null,
+    wantFable: hasCustomFable,
   }
-  const elseSql = defaultValue == null ? 'CAST(NULL AS TEXT)' : (params.push(defaultValue), 'CAST(? AS TEXT)')
-  return { sql: `CASE ${branches.join(' ')} ELSE ${elseSql} END`, params, hasCustom: true }
 }
 
-function rollupBucketColumnsSql(prefix, condExpr, { clampPositive = false } = {}) {
-  const num = (col) => (clampPositive ? posSql(col) : `COALESCE(${col}, 0)`)
+function rollupBucketColumnsSql(prefix, filterExpr, { clampPositive = false } = {}) {
+  const num = (col) => (clampPositive ? `GREATEST(${col}, 0)` : col)
   return `
-      SUM(CASE WHEN ${condExpr} THEN 1 ELSE 0 END) AS ${prefix}_requests,
-      SUM(CASE WHEN ${condExpr} THEN is_success ELSE 0 END) AS ${prefix}_success,
-      SUM(CASE WHEN ${condExpr} THEN is_error ELSE 0 END) AS ${prefix}_errors,
-      COALESCE(SUM(CASE WHEN ${condExpr} THEN ${num('input_tokens')} ELSE 0 END), 0) AS ${prefix}_input_tokens,
-      COALESCE(SUM(CASE WHEN ${condExpr} THEN ${num('output_tokens')} ELSE 0 END), 0) AS ${prefix}_output_tokens,
-      COALESCE(SUM(CASE WHEN ${condExpr} THEN ${num('cache_read_tokens')} ELSE 0 END), 0) AS ${prefix}_cache_read_tokens,
-      COALESCE(SUM(CASE WHEN ${condExpr} THEN ${num('cache_creation_tokens')} ELSE 0 END), 0) AS ${prefix}_cache_creation_tokens,
-      COALESCE(SUM(CASE WHEN ${condExpr} THEN prompt_tokens ELSE 0 END), 0) AS ${prefix}_prompt_tokens,
-      COALESCE(SUM(CASE WHEN ${condExpr} THEN ${num('input_cost')} ELSE 0 END), 0) AS ${prefix}_input_cost,
-      COALESCE(SUM(CASE WHEN ${condExpr} THEN ${num('output_cost')} ELSE 0 END), 0) AS ${prefix}_output_cost,
-      COALESCE(SUM(CASE WHEN ${condExpr} THEN ${num('cache_read_cost')} ELSE 0 END), 0) AS ${prefix}_cache_read_cost,
-      COALESCE(SUM(CASE WHEN ${condExpr} THEN ${num('cache_creation_cost')} ELSE 0 END), 0) AS ${prefix}_cache_creation_cost,
-      COALESCE(SUM(CASE WHEN ${condExpr} THEN ${num('total_cost')} ELSE 0 END), 0) AS ${prefix}_total_cost,
-      COALESCE(SUM(CASE WHEN ${condExpr} THEN is_unpriced ELSE 0 END), 0) AS ${prefix}_unpriced`
+      COUNT(*) FILTER (WHERE ${filterExpr}) AS ${prefix}_requests,
+      COALESCE(SUM(is_success) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_success,
+      COALESCE(SUM(is_error) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_errors,
+      COALESCE(SUM(${num('input_tokens')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_input_tokens,
+      COALESCE(SUM(${num('output_tokens')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_output_tokens,
+      COALESCE(SUM(${num('cache_read_tokens')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_cache_read_tokens,
+      COALESCE(SUM(${num('cache_creation_tokens')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_cache_creation_tokens,
+      COALESCE(SUM(prompt_tokens) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_prompt_tokens,
+      COALESCE(SUM(${num('input_cost')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_input_cost,
+      COALESCE(SUM(${num('output_cost')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_output_cost,
+      COALESCE(SUM(${num('cache_read_cost')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_cache_read_cost,
+      COALESCE(SUM(${num('cache_creation_cost')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_cache_creation_cost,
+      COALESCE(SUM(${num('total_cost')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_total_cost,
+      COALESCE(SUM(is_unpriced) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_unpriced`
 }
 
 function readRollupBucket(row, prefix, { roundCosts = false, emptyWithoutPrompt = false } = {}) {
@@ -1953,45 +1999,37 @@ export class UsageLogsRepo {
 
   _billingRollupQuery({ accountWindows = null, todayStart, fiveHStart, sevenDStart, now }) {
     const aligned = Array.isArray(accountWindows) && accountWindows.length > 0
-    const s5Expr = aligned
-      ? buildAlignedWindowCase(
-          accountWindows,
-          (w) => new Date(extraWindowSince(w?.reset_5h, WINDOW_5H_MS, now) ?? Date.parse(fiveHStart)).toISOString(),
-          fiveHStart,
-        )
-      : { sql: 'CAST(? AS TEXT)', params: [fiveHStart], hasCustom: false }
-    const s7Expr = aligned
-      ? buildAlignedWindowCase(
-          accountWindows,
-          (w) => new Date(extraWindowSince(w?.reset_7d, WINDOW_7D_MS, now) ?? Date.parse(sevenDStart)).toISOString(),
-          sevenDStart,
-        )
-      : { sql: 'CAST(? AS TEXT)', params: [sevenDStart], hasCustom: false }
-    const sfExpr = aligned
-      ? buildAlignedWindowCase(
-          accountWindows,
-          (w) =>
-            w?.reset_7d_oi
-              ? new Date(extraWindowSince(w.reset_7d_oi, WINDOW_7D_MS, now) ?? Date.parse(sevenDStart)).toISOString()
-              : null,
-          null,
-        )
-      : { sql: 'CAST(NULL AS TEXT)', params: [], hasCustom: false }
-    const wantFable = aligned && sfExpr.hasCustom
+    const win = aligned
+      ? buildAlignedWindowJoins(accountWindows, { fiveHStart, sevenDStart, now })
+      : {
+          ctes: [],
+          joins: [],
+          cteParams: [],
+          w5Expr: 'CAST(? AS TEXT)',
+          w5Params: [fiveHStart],
+          w7Expr: 'CAST(? AS TEXT)',
+          w7Params: [sevenDStart],
+          wfExpr: null,
+          wantFable: false,
+        }
+    const wantFable = aligned && win.wantFable
 
     const fableCols = wantFable
       ? `,
-      SUM(CASE WHEN valid_ts = 1 AND win_fable_since IS NOT NULL AND created_at >= win_fable_since AND is_fable = 1 THEN 1 ELSE 0 END) AS wf_requests,
-      COALESCE(SUM(CASE WHEN valid_ts = 1 AND win_fable_since IS NOT NULL AND created_at >= win_fable_since AND is_fable = 1 THEN ${posSql('input_tokens')} ELSE 0 END), 0) AS wf_input_tokens,
-      COALESCE(SUM(CASE WHEN valid_ts = 1 AND win_fable_since IS NOT NULL AND created_at >= win_fable_since AND is_fable = 1 THEN ${posSql('output_tokens')} ELSE 0 END), 0) AS wf_output_tokens,
-      COALESCE(SUM(CASE WHEN valid_ts = 1 AND win_fable_since IS NOT NULL AND created_at >= win_fable_since AND is_fable = 1 THEN ${posSql('cache_read_tokens')} ELSE 0 END), 0) AS wf_cache_read_tokens,
-      COALESCE(SUM(CASE WHEN valid_ts = 1 AND win_fable_since IS NOT NULL AND created_at >= win_fable_since AND is_fable = 1 THEN ${posSql('cache_creation_tokens')} ELSE 0 END), 0) AS wf_cache_creation_tokens,
-      COALESCE(SUM(CASE WHEN valid_ts = 1 AND win_fable_since IS NOT NULL AND created_at >= win_fable_since AND is_fable = 1 THEN ${posSql('total_cost')} ELSE 0 END), 0) AS wf_total_cost,
-      COALESCE(SUM(CASE WHEN valid_ts = 1 AND win_fable_since IS NOT NULL AND created_at >= win_fable_since AND is_fable = 1 THEN is_unpriced ELSE 0 END), 0) AS wf_unpriced`
+      COUNT(*) FILTER (WHERE in_wf) AS wf_requests,
+      COALESCE(SUM(GREATEST(input_tokens, 0)) FILTER (WHERE in_wf), 0) AS wf_input_tokens,
+      COALESCE(SUM(GREATEST(output_tokens, 0)) FILTER (WHERE in_wf), 0) AS wf_output_tokens,
+      COALESCE(SUM(GREATEST(cache_read_tokens, 0)) FILTER (WHERE in_wf), 0) AS wf_cache_read_tokens,
+      COALESCE(SUM(GREATEST(cache_creation_tokens, 0)) FILTER (WHERE in_wf), 0) AS wf_cache_creation_tokens,
+      COALESCE(SUM(GREATEST(total_cost, 0)) FILTER (WHERE in_wf), 0) AS wf_total_cost,
+      COALESCE(SUM(is_unpriced) FILTER (WHERE in_wf), 0) AS wf_unpriced`
       : ''
 
+    const winCteSql = win.ctes.length ? `${win.ctes.join(',\n      ')},\n      ` : ''
+    const winJoinSql = win.joins.length ? `\n        ${win.joins.join('\n        ')}` : ''
+
     const sql = `
-      WITH base AS (
+      WITH ${winCteSql}base AS (
         SELECT
           COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, ''), vm_id, '—') AS account_id,
           vm_id,
@@ -2014,13 +2052,32 @@ export class UsageLogsRepo {
           COALESCE(total_cost, 0) AS total_cost
         FROM usage_logs
       ),
-      scoped AS (
+      scoped AS MATERIALIZED (
         SELECT
-          base.*,
-          CAST(? AS TEXT) AS today_since,
-          ${s5Expr.sql} AS win_5h_since,
-          ${s7Expr.sql} AS win_7d_since${wantFable ? `,\n          ${sfExpr.sql} AS win_fable_since` : ''}
-        FROM base
+          base.account_id,
+          base.vm_id,
+          base.lifetime_account_id,
+          base.is_success,
+          base.is_error,
+          base.is_unpriced,
+          base.input_tokens,
+          base.output_tokens,
+          base.cache_read_tokens,
+          base.cache_creation_tokens,
+          base.prompt_tokens,
+          base.input_cost,
+          base.output_cost,
+          base.cache_read_cost,
+          base.cache_creation_cost,
+          base.total_cost,
+          (base.valid_ts = 1 AND base.created_at >= CAST(? AS TEXT)) AS in_today,
+          (base.valid_ts = 1 AND base.created_at >= (${win.w5Expr})) AS in_w5,
+          (base.valid_ts = 1 AND base.created_at >= (${win.w7Expr})) AS in_w7${
+            wantFable
+              ? `,\n          (base.valid_ts = 1 AND base.is_fable = 1 AND (${win.wfExpr}) IS NOT NULL AND base.created_at >= (${win.wfExpr})) AS in_wf`
+              : ''
+          }
+        FROM base${winJoinSql}
       )
       SELECT
         account_id,
@@ -2040,14 +2097,14 @@ export class UsageLogsRepo {
         COALESCE(SUM(cache_creation_cost), 0) AS all_cache_creation_cost,
         COALESCE(SUM(total_cost), 0) AS all_total_cost,
         COALESCE(SUM(is_unpriced), 0) AS all_unpriced,
-        ${rollupBucketColumnsSql('today', 'valid_ts = 1 AND created_at >= today_since')},
-        ${rollupBucketColumnsSql('w5', 'valid_ts = 1 AND created_at >= win_5h_since', { clampPositive: aligned })},
-        ${rollupBucketColumnsSql('w7', 'valid_ts = 1 AND created_at >= win_7d_since', { clampPositive: aligned })}${fableCols}
+        ${rollupBucketColumnsSql('today', 'in_today')},
+        ${rollupBucketColumnsSql('w5', 'in_w5', { clampPositive: aligned })},
+        ${rollupBucketColumnsSql('w7', 'in_w7', { clampPositive: aligned })}${fableCols}
       FROM scoped
       GROUP BY account_id, vm_id, lifetime_account_id
       ORDER BY all_total_cost DESC
     `
-    const params = [todayStart, ...s5Expr.params, ...s7Expr.params, ...(wantFable ? sfExpr.params : [])]
+    const params = [...win.cteParams, todayStart, ...win.w5Params, ...win.w7Params]
     return { sql, params, wantFable }
   }
 

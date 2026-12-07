@@ -7320,6 +7320,7 @@ export function createGeminiScheduler({
       let activeLeaseId = null
       let attempts = 0
       let lastAccountId = null
+      let lastUpstreamModel = null
       let lastUpstreamStatus = null
       const releaseLeaseSafe = async (payload) => {
         const lid = activeLeaseId
@@ -7333,6 +7334,7 @@ export function createGeminiScheduler({
         if (!err || typeof err !== 'object') return err
         if (err.attemptCount == null) err.attemptCount = attempts
         if (err.accountId == null && lastAccountId) err.accountId = lastAccountId
+        if (err.upstreamModel == null && lastUpstreamModel) err.upstreamModel = lastUpstreamModel
         if (err.upstreamStatus == null && lastUpstreamStatus != null) err.upstreamStatus = lastUpstreamStatus
         return err
       }
@@ -7494,6 +7496,7 @@ export function createGeminiScheduler({
           }
           const { account, resolved } = item
           lastAccountId = id
+          lastUpstreamModel = resolved.upstreamModel || null
           activeRequests.set(id, (activeRequests.get(id) || 0) + 1)
           try {
             const envOwner = envOwnerOf(id)
@@ -7543,6 +7546,9 @@ export function createGeminiScheduler({
             if (outcome.ok) {
               lastUpstreamStatus = outcome.status || 200
               await releaseLeaseSafe({ outcome: 'ok' })
+              recordAccountUsage(apiKeyRecord, resolved.upstreamModel || effectiveModel, outcome.body?.usage || {}, {
+                via: 'gemini-images',
+              })
               return {
                 ok: true,
                 status: outcome.status || 200,
@@ -7561,10 +7567,40 @@ export function createGeminiScheduler({
             throw err
           } catch (err) {
             lastError = err
-            await releaseLeaseSafe({
-              outcome: signal?.aborted ? 'aborted' : 'error',
-              error_class: err?.code || 'unknown',
-            })
+            const aborted = Boolean(signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR')
+            if (aborted) {
+              await releaseLeaseSafe({ outcome: 'aborted' })
+            } else {
+              const attemptStatus = Number.isInteger(err?.upstreamStatus)
+                ? err.upstreamStatus
+                : Number.isInteger(lastUpstreamStatus)
+                  ? lastUpstreamStatus
+                  : Number.isInteger(err?.status)
+                    ? err.status
+                    : null
+              const classifiedPolicy = classifyGeminiFailure(err, {
+                attemptUpstreamStatus: attemptStatus,
+                committed: false,
+                model: resolved.publicId,
+                quotaGroup: resolved.quotaGroup || null,
+                quotaCooldownMs: policy?.failover?.quota_cooldown_ms ?? null,
+                now: now(),
+              })
+              const failureReport = buildGeminiFailureReport(err, attemptStatus, classifiedPolicy, {
+                model: resolved.publicId,
+                quotaGroup: resolved.quotaGroup || null,
+                quotaCooldownMs: policy?.failover?.quota_cooldown_ms ?? null,
+              })
+              await releaseLeaseSafe({
+                outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
+                http_status: failureReport.http_status || undefined,
+                error_class: failureReport.error_class,
+                error_signature: failureReport.error_signature,
+                error_message: failureReport.error_message,
+                retry_after_sec: failureReport.retry_after_sec,
+                ...(failureReport.cooldown_scope ? { cooldown_scope: failureReport.cooldown_scope } : {}),
+              })
+            }
             const canFailover =
               !signal?.aborted &&
               err?.failoverable !== false &&
