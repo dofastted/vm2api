@@ -6,6 +6,7 @@ import {
   EyeOff,
   Info,
   KeyRound,
+  Lock,
   ReceiptText,
   RefreshCw,
 } from 'lucide-react'
@@ -17,6 +18,7 @@ import {
   formatPlanDetails,
   monthlyFor,
   termLabel,
+  yuan,
   type CopyKey,
   type CragProduct,
   type DraftPlan,
@@ -45,9 +47,12 @@ import {
   type PreviewEdit,
 } from './crag-preview-protocol'
 
+export type PreviewViewerMode = 'new' | 'grandfathered'
+
 export function CragPreviewPage() {
   const [message, setMessage] = useState<DraftMessage | null>(null)
   const [selected, setSelected] = useState<string | null>(null)
+  const [viewerMode, setViewerMode] = useState<PreviewViewerMode>('new')
   const parentOrigin = useRef<string | undefined>(undefined)
   const parentSource = useRef<Window | null>(null)
   const latestSeq = useRef<number | undefined>(undefined)
@@ -125,6 +130,8 @@ export function CragPreviewPage() {
       product={message.product}
       selected={selected}
       edit={message.edit}
+      viewerMode={viewerMode}
+      onViewerModeChange={setViewerMode}
       onPick={(sku) => {
         setSelected(sku)
         send({ type: 'crag-preview:select', sku })
@@ -147,6 +154,8 @@ export function PreviewCanvas({
   product,
   selected,
   edit = false,
+  viewerMode = 'new',
+  onViewerModeChange,
   onPick,
   onFocus,
   onEdit,
@@ -156,6 +165,8 @@ export function PreviewCanvas({
   product?: CragProduct
   selected: string | null
   edit?: boolean
+  viewerMode?: PreviewViewerMode
+  onViewerModeChange?: (mode: PreviewViewerMode) => void
   onPick: (sku: string) => void
   onFocus?: (sku: string) => void
   onEdit?: (change: PreviewEdit) => void
@@ -168,13 +179,23 @@ export function PreviewCanvas({
     (plan) => plan.sku === selected && plan.enabled === false
   )
   const customEnabled = !!commerce && commerce.custom_enabled !== false
-  const empty = !plans.length && !customEnabled
+  const accessPass = commerce?.access_pass?.enabled
+    ? commerce.access_pass
+    : undefined
+  const isNewViewer = viewerMode !== 'grandfathered'
+  const empty = !plans.length && !customEnabled && !accessPass
   const activeProduct: CragProduct =
     product ??
     (draft.plans.some((plan) => plan.product === 'craggemini')
       ? 'craggemini'
       : 'crag-v2')
   const isGemini = activeProduct === 'craggemini'
+  const minSlots = commerce?.min_slots ?? 1
+  const minMonths = commerce?.min_months ?? 1
+  const extensionEstimate =
+    commerce && customEnabled
+      ? minSlots * minMonths * commerce.unit_amount_minor
+      : 0
 
   // 纯函数，不包 useMemo：本文件的测试用手搓的 react mock 按调用顺序分配
   // useState/useRef/useEffect 游标，这里新增任何 hook 都会让既有断言错位。
@@ -198,8 +219,11 @@ export function PreviewCanvas({
   const copyFallback = (key: CopyKey) => {
     if (isGemini && key === 'title') return 'CRAGGemini 订阅'
     if (isGemini && key === 'description')
-      return '购买或续费 CRAGGemini 宿主机订阅，付款后自动到账并支持云端历史订单与原价续费。'
+      return accessPass && commerce
+        ? `新用户首次开通需支付一次性使用权 ${yuan(accessPass.amount_minor)}（赠送 ${accessPass.bonus_slots} 个槽位 ${accessPass.bonus_days} 天）；月度扩展槽位 ${yuan(commerce.unit_amount_minor)}/槽/月，老用户豁免门槛并沿用历史订单锁定续费价，支持一键切机。`
+        : '购买或续费 CRAGGemini 宿主机订阅，付款后自动到账并支持云端历史订单与原价续费。'
     if (key === 'plans_title') return '购买订阅'
+    if (key === 'custom_title' && accessPass) return '月度槽位扩展'
     return copyDefaults[key]
   }
 
@@ -377,13 +401,24 @@ export function PreviewCanvas({
   const selectedPlan = plans.find((plan) => plan.sku === selected) ?? plans[0]
   const unitLabel = isGemini ? '席位' : '槽位'
   const summaryFields: Array<[string, string]> = isGemini
-    ? [
-        ['订阅状态', '订阅有效（预览）'],
-        ['席位额度', '10'],
-        ['已占用席位', '0'],
-        ['可用席位', '10'],
-        ['到期', '—'],
-      ]
+    ? accessPass && commerce
+      ? [
+          ['订阅状态', '订阅有效（预览）'],
+          ['一次性使用权', `${yuan(accessPass.amount_minor)}（老用户豁免）`],
+          [
+            '使用权赠送',
+            `${accessPass.bonus_slots} 槽 · ${accessPass.bonus_days} 天`,
+          ],
+          ['扩展单价', `${yuan(commerce.unit_amount_minor)} / 槽 / 月`],
+          ['到期', '—'],
+        ]
+      : [
+          ['订阅状态', '订阅有效（预览）'],
+          ['席位额度', '10'],
+          ['已占用席位', '0'],
+          ['可用席位', '10'],
+          ['到期', '—'],
+        ]
     : [
         ['订阅状态', '订阅有效（预览）'],
         [
@@ -568,10 +603,161 @@ export function PreviewCanvas({
             </p>
           ) : null}
 
-          <div className={planGrid}>{plans.map(card)}</div>
+          {accessPass && commerce ? (
+            <div className='space-y-3'>
+              <div className='flex flex-wrap items-center justify-between gap-2'>
+                <span className='text-xs font-medium text-muted-foreground'>
+                  买家视角预览
+                </span>
+                <div
+                  role='group'
+                  aria-label='买家视角预览'
+                  className='inline-flex items-center gap-1 rounded-lg border bg-muted/40 p-0.5 text-xs'
+                >
+                  {(
+                    [
+                      ['new', '新用户（需开通使用权）'],
+                      ['grandfathered', '老用户（豁免门槛）'],
+                    ] as const
+                  ).map(([mode, label]) => {
+                    const active = viewerMode === mode
+                    return (
+                      <button
+                        key={mode}
+                        type='button'
+                        aria-pressed={active}
+                        onClick={() => onViewerModeChange?.(mode)}
+                        className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
+                          active
+                            ? 'bg-primary text-primary-foreground shadow-xs'
+                            : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+              {!isNewViewer ? (
+                <div
+                  role='status'
+                  className='rounded-xl border border-emerald-500/30 bg-emerald-500/5 px-4 py-3 text-sm'
+                >
+                  <p className='font-medium text-emerald-700 dark:text-emerald-300'>
+                    已拥有 {accessPass.name || 'CRAGGemini 使用权'}
+                    （老用户豁免）
+                  </p>
+                  <p className='mt-0.5 text-xs text-muted-foreground'>
+                    无需支付一次性使用权费用；可直接单独购买月度扩展槽位（
+                    {yuan(commerce.unit_amount_minor)}
+                    /槽/月），历史订单继续按原锁定价格续费，支持一键切机带走全部权益。
+                  </p>
+                </div>
+              ) : (
+                <fieldset
+                  data-sku='access_pass'
+                  data-active={selected === 'access_pass' || undefined}
+                  onClick={() => onPick('access_pass')}
+                  className={`cursor-pointer space-y-2 rounded-xl border bg-card px-4 py-3.5 shadow-xs transition-colors hover:border-primary/50 ${selected === 'access_pass' ? 'border-primary bg-primary/5 ring-2 ring-primary/20' : ''}`}
+                >
+                  <legend className='px-1 text-sm font-medium'>
+                    首次开通使用权（一次性门槛）
+                  </legend>
+                  <label className='flex cursor-pointer items-start gap-3 text-sm'>
+                    <input
+                      type='radio'
+                      name='preview-plan'
+                      aria-label='选择一次性使用权'
+                      checked={selected === 'access_pass'}
+                      onChange={() => onPick('access_pass')}
+                      onClick={(event) => event.stopPropagation()}
+                      className='mt-0.5 size-4 shrink-0 accent-primary'
+                    />
+                    <span className='min-w-0 flex-1 space-y-1'>
+                      <span className='flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-medium'>
+                        {edit ? (
+                          <PreviewField
+                            label='使用权名称'
+                            value={accessPass.name ?? ''}
+                            fallback='CRAGGemini 一次性使用权'
+                            editable
+                            maxLength={120}
+                            onSave={(value) =>
+                              onEdit?.({
+                                target: 'access_pass',
+                                field: 'name',
+                                value,
+                              })
+                            }
+                          />
+                        ) : (
+                          <span>
+                            {accessPass.name || 'CRAGGemini 一次性使用权'}
+                          </span>
+                        )}
+                        <span aria-hidden>·</span>
+                        {edit ? (
+                          <button
+                            type='button'
+                            aria-label='编辑使用权价格'
+                            title='在属性栏修改使用权门槛价格'
+                            className='cursor-pointer rounded-sm decoration-primary/60 decoration-dashed underline-offset-4 hover:underline focus-visible:underline focus-visible:outline-2 focus-visible:outline-ring'
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              onFocus?.('access_pass')
+                            }}
+                          >
+                            {yuan(accessPass.amount_minor)}
+                          </button>
+                        ) : (
+                          <span>{yuan(accessPass.amount_minor)}</span>
+                        )}
+                        <span>
+                          （赠送 {accessPass.bonus_slots} 个槽位 ·{' '}
+                          {accessPass.bonus_days} 天有效）
+                        </span>
+                      </span>
+                      <span className='block text-xs text-muted-foreground'>
+                        {edit ? (
+                          <PreviewField
+                            label='使用权说明'
+                            value={accessPass.description ?? ''}
+                            fallback={`一次性支付使用权门槛费，免费赠送 ${accessPass.bonus_slots} 个槽位使用 ${accessPass.bonus_days} 天（赠送槽位不计入月度续费）；也可选择下方扩展槽位一次结账同时开通。`}
+                            placeholder
+                            editable
+                            multiline
+                            maxLength={500}
+                            onSave={(value) =>
+                              onEdit?.({
+                                target: 'access_pass',
+                                field: 'description',
+                                value,
+                              })
+                            }
+                          />
+                        ) : (
+                          accessPass.description ||
+                          `一次性支付使用权门槛费，免费赠送 ${accessPass.bonus_slots} 个槽位使用 ${accessPass.bonus_days} 天（赠送槽位不计入月度续费）；也可选择下方扩展槽位一次结账同时开通。`
+                        )}
+                      </span>
+                    </span>
+                  </label>
+                </fieldset>
+              )}
+            </div>
+          ) : null}
+
+          {plans.length > 0 ? (
+            <div className={planGrid}>{plans.map(card)}</div>
+          ) : null}
 
           {customEnabled ? (
-            <fieldset className='space-y-3 rounded-xl border bg-card px-4 py-3.5 shadow-xs'>
+            <fieldset
+              data-sku='custom'
+              data-active={selected === 'custom' || undefined}
+              className={`space-y-3 rounded-xl border bg-card px-4 py-3.5 shadow-xs ${selected === 'custom' ? 'border-primary bg-primary/5 ring-2 ring-primary/20' : ''}`}
+            >
               <legend className='px-1 text-sm font-medium'>
                 {copy('custom_title')}
               </legend>
@@ -579,34 +765,133 @@ export function PreviewCanvas({
                 <input
                   type='radio'
                   name='preview-plan'
-                  aria-label='选择自定义套餐'
+                  aria-label={
+                    accessPass ? '选择使用权与月度扩展槽位' : '选择自定义套餐'
+                  }
                   checked={selected === 'custom'}
                   onChange={() => onPick('custom')}
                   className='mt-0.5 size-4 accent-primary'
                 />
                 <span className='grid gap-0.5'>
-                  <span className='font-medium'>选择自定义套餐</span>
+                  <span className='font-medium'>
+                    {accessPass && isNewViewer
+                      ? `一次结账：开通使用权（${yuan(accessPass.amount_minor)}，送 ${accessPass.bonus_slots} 槽 ${accessPass.bonus_days} 天）+ 月度扩展槽位`
+                      : accessPass
+                        ? '选择月度扩展槽位（老用户豁免使用权门槛）'
+                        : '选择自定义套餐'}
+                  </span>
                   <span className='text-xs text-muted-foreground'>
-                    {commerce.min_slots ?? 1}–{commerce.max_slots} 槽位 ·{' '}
-                    {commerce.min_months ?? 1}–{commerce.max_months} 个月
+                    {minSlots}–{commerce.max_slots} 槽位 · {minMonths}–
+                    {commerce.max_months} 个月
+                    {accessPass
+                      ? ` · 扩展单价 ${yuan(commerce.unit_amount_minor)}/槽/月（赠送槽位不计入续费）`
+                      : ''}
                   </span>
                 </span>
               </label>
               <div className='grid max-w-xl gap-3 sm:grid-cols-2'>
                 <div className='grid gap-1 text-xs text-muted-foreground'>
-                  <span>{unitLabel}数</span>
+                  <span>
+                    {accessPass && isNewViewer
+                      ? `额外扩展${unitLabel}数`
+                      : `${unitLabel}数`}
+                  </span>
                   <div className='flex h-9 items-center rounded-md border bg-muted/40 px-3 text-sm text-foreground tabular-nums'>
-                    {commerce.min_slots ?? 1}
+                    {minSlots}
                   </div>
                 </div>
                 <div className='grid gap-1 text-xs text-muted-foreground'>
                   <span>月数</span>
                   <div className='flex h-9 items-center rounded-md border bg-muted/40 px-3 text-sm text-foreground tabular-nums'>
-                    {commerce.min_months ?? 1}
+                    {minMonths}
                   </div>
                 </div>
               </div>
             </fieldset>
+          ) : null}
+
+          {accessPass && commerce ? (
+            <div
+              aria-label='使用权与扩展槽位报价预览'
+              className='space-y-2 rounded-xl border bg-muted/30 px-4 py-3 text-sm'
+            >
+              <dl className='grid grid-cols-[1fr_auto] gap-x-4 gap-y-1 tabular-nums'>
+                {!isNewViewer ? (
+                  <>
+                    <dt className='text-muted-foreground'>一次性使用权</dt>
+                    <dd className='text-emerald-700 dark:text-emerald-300'>
+                      老用户豁免（¥0）
+                    </dd>
+                    {customEnabled ? (
+                      <>
+                        <dt className='text-muted-foreground'>
+                          月度扩展槽位（{minSlots} 槽 × {minMonths} 个月）
+                        </dt>
+                        <dd>{yuan(extensionEstimate)}</dd>
+                      </>
+                    ) : null}
+                    <dt className='text-muted-foreground'>优惠码</dt>
+                    <dd className='text-xs text-muted-foreground'>
+                      支持整单抵扣
+                    </dd>
+                    <dt className='font-medium'>老用户仅买扩展应付（预览）</dt>
+                    <dd className='font-semibold'>
+                      {customEnabled ? yuan(extensionEstimate) : '—'}
+                    </dd>
+                  </>
+                ) : (
+                  <>
+                    <dt className='text-muted-foreground'>
+                      一次性使用权（送 {accessPass.bonus_slots} 槽 ·{' '}
+                      {accessPass.bonus_days} 天）
+                    </dt>
+                    <dd>{yuan(accessPass.amount_minor)}</dd>
+                    {customEnabled && selected !== 'access_pass' ? (
+                      <>
+                        <dt className='text-muted-foreground'>
+                          月度扩展槽位（{minSlots} 槽 × {minMonths} 个月）
+                        </dt>
+                        <dd>{yuan(extensionEstimate)}</dd>
+                        <dt className='text-muted-foreground'>优惠码</dt>
+                        <dd className='text-xs text-muted-foreground'>
+                          支持整单抵扣
+                        </dd>
+                        <dt className='font-medium'>
+                          新用户一次结账应付（预览）
+                        </dt>
+                        <dd className='font-semibold'>
+                          {yuan(accessPass.amount_minor + extensionEstimate)}
+                        </dd>
+                        <dt className='text-muted-foreground'>
+                          老用户仅买扩展应付（预览）
+                        </dt>
+                        <dd className='font-medium'>
+                          {yuan(extensionEstimate)}
+                        </dd>
+                      </>
+                    ) : (
+                      <>
+                        <dt className='text-muted-foreground'>优惠码</dt>
+                        <dd className='text-xs text-muted-foreground'>
+                          支持整单抵扣
+                        </dd>
+                        <dt className='font-medium'>新用户应付（预览）</dt>
+                        <dd className='font-semibold'>
+                          {yuan(accessPass.amount_minor)}
+                        </dd>
+                      </>
+                    )}
+                  </>
+                )}
+              </dl>
+              <p className='text-xs text-muted-foreground'>
+                {!isNewViewer
+                  ? '老用户豁免使用权门槛；历史订单继续按锁定原价续费，支持一键切机带走全部权益。'
+                  : customEnabled && selected !== 'access_pass'
+                    ? `赠送的 ${accessPass.bonus_slots} 个槽位 ${accessPass.bonus_days} 天后到期不收费；后续续费仅按扩展槽位锁定原价（${yuan(extensionEstimate)}）计算，支持一键切机带走全部权益。`
+                    : `一次性永久使用权；赠送的 ${accessPass.bonus_slots} 个槽位 ${accessPass.bonus_days} 天后到期不收费，后续可按需单独购买月度扩展槽位（${yuan(commerce.unit_amount_minor)}/槽/月）。`}
+              </p>
+            </div>
           ) : null}
 
           {!isGemini ? (
@@ -702,47 +987,83 @@ export function PreviewCanvas({
                     <h2 className='text-base font-semibold'>
                       CRAGGemini 云端鉴权下载
                     </h2>
-                    <span className='inline-flex items-center rounded-full bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary'>
-                      已解锁 · CF 专线（预览）
-                    </span>
+                    {accessPass && isNewViewer ? (
+                      <span className='inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-xs font-medium text-amber-800 dark:text-amber-200'>
+                        <Lock className='size-3' aria-hidden />
+                        未解锁 · 需先开通使用权门槛（预览）
+                      </span>
+                    ) : (
+                      <span className='inline-flex items-center rounded-full bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary'>
+                        已解锁 · CF 专线（预览）
+                      </span>
+                    )}
                   </div>
                   <span className={previewChip}>
                     <RefreshCw className='size-3' aria-hidden />
                     刷新版本
                   </span>
                 </div>
-                <p className='text-xs leading-5 text-muted-foreground'>
-                  购买或兑换有效 CRAGGemini 宿主机订阅后，可在此选择版本并生成
-                  Cloudflare 短期签名下载链接；旧 CRAGR1.
-                  授权与宿主机在线更新同样需要云端鉴权。
-                </p>
-                <div className='grid gap-2.5 sm:grid-cols-2'>
-                  <div className='grid gap-1 text-xs text-muted-foreground'>
-                    <span>下载版本（Cloudflare 私有制品库）</span>
-                    <div
-                      aria-label='下载版本预览'
-                      className='flex h-9 items-center rounded-md border bg-muted/40 px-3 text-sm text-foreground'
-                    >
-                      v0.6.14（最新）· payload-2026.12.04-gemini-0.6.14
+                {accessPass && isNewViewer ? (
+                  <div className='space-y-3 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3'>
+                    <div className='flex flex-wrap items-center justify-between gap-2'>
+                      <p className='min-w-0 flex-1 text-xs leading-5 text-muted-foreground'>
+                        新用户需先开通一次性使用权门槛（
+                        {yuan(accessPass.amount_minor)}，赠送{' '}
+                        {accessPass.bonus_slots} 槽 {accessPass.bonus_days} 天）
+                        或兑换有效 CRAGGemini
+                        宿主机订阅，即可解锁一键下载并安装到系统与离线安装包。
+                      </p>
+                      <button
+                        type='button'
+                        onClick={() => onPick('access_pass')}
+                        className='inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground shadow-xs transition-colors hover:bg-primary/90'
+                      >
+                        <KeyRound className='size-3.5' aria-hidden />
+                        前往开通使用权门槛（{yuan(accessPass.amount_minor)}）
+                      </button>
+                    </div>
+                    <div className='flex flex-wrap items-center gap-2 opacity-60'>
+                      <span className={previewChip}>
+                        <Lock className='size-3' aria-hidden />
+                        一键下载并安装到系统（解锁后可用）
+                      </span>
+                      <span className={previewChip}>
+                        下载完整安装包 (.tar.gz)
+                      </span>
                     </div>
                   </div>
-                  <div className='grid gap-1 text-xs text-muted-foreground'>
-                    <span>下载文件</span>
-                    <div
-                      aria-label='下载文件预览'
-                      className='flex h-9 items-center rounded-md border bg-muted/40 px-3 text-sm text-foreground'
-                    >
-                      craggemini（全部 5 个签名文件可选）
+                ) : (
+                  <>
+                    <p className='text-xs leading-5 text-muted-foreground'>
+                      购买或兑换有效 CRAGGemini
+                      宿主机订阅后，支持在面板内一键下载、验签并安装/更新到系统（自动维护），也可直接下载完整离线安装包（.tar.gz），无需逐个挑选文件。
+                    </p>
+                    <div className='flex flex-wrap items-end gap-3'>
+                      <div className='grid min-w-0 flex-1 gap-1 text-xs text-muted-foreground sm:max-w-xs'>
+                        <span>选择版本（Cloudflare R2 专线）</span>
+                        <div
+                          aria-label='下载版本预览'
+                          className='flex h-9 items-center rounded-md border bg-muted/40 px-3 text-sm text-foreground'
+                        >
+                          v0.6.14（最新）
+                        </div>
+                      </div>
+                      <div className='flex flex-wrap items-center gap-2'>
+                        <span className='inline-flex h-9 items-center gap-1.5 rounded-md bg-primary/85 px-3 text-xs font-medium text-primary-foreground opacity-85'>
+                          <Download className='size-3.5' aria-hidden />
+                          一键下载并安装到系统
+                        </span>
+                        <span className={previewChip}>
+                          下载完整安装包 (.tar.gz)
+                        </span>
+                      </div>
                     </div>
-                  </div>
-                </div>
-                <div className='flex flex-wrap items-center gap-2'>
-                  <span className='inline-flex h-8 items-center gap-1.5 rounded-md bg-primary/85 px-3 text-xs font-medium text-primary-foreground opacity-85'>
-                    <Download className='size-3.5' aria-hidden />
-                    生成 CF 短期下载链接
-                  </span>
-                  <span className={previewChip}>获取全部 5 个必要文件链接</span>
-                </div>
+                    <p className='text-xs text-muted-foreground'>
+                      已安装时自动切换为「一键下载并更新到最新版本 /
+                      重新校验并修复安装」维护模式。
+                    </p>
+                  </>
+                )}
               </section>
             ) : null}
 

@@ -147,7 +147,13 @@ import {
   standardSeedPolicy,
 } from '../protocol/seed-policy.mjs'
 
-import { resolveSelfLoopbackBaseUrl, resolveTestModels, runVmTestChat, syncCodexCatalog } from './vm-test-chat.mjs'
+import {
+  resolveSelfLoopbackBaseUrl,
+  resolveTestModels,
+  runVmCountTokensLoopback,
+  runVmTestChat,
+  syncCodexCatalog,
+} from './vm-test-chat.mjs'
 import { VmTestScheduleError } from './vm-test-schedule.mjs'
 import { readCatalogSync, syncClaudeCatalog, syncGptCatalog, syncGeminiCatalog } from './catalog-monitor.mjs'
 import { setPriceOverride, listPriceOverrides, syncModelsDev } from './price-catalog.mjs'
@@ -443,12 +449,7 @@ import { createArtifactDownloadHandler } from './artifact-routes.mjs'
 import { listPurchasedArtifactReleases } from './artifact-download.mjs'
 import { restartRustKernel, syncClaudeKernelConfigs, writeKernelConfig } from '../transport/rust-kernel-supervisor.mjs'
 
-import {
-  countTokensViaWorker,
-  syncClaudeClientCredentials,
-  withCredentialRefreshLock,
-} from '../transport/go-worker-client.mjs'
-import { apiKeyBetaHeader, setupTokenBetaHeader } from '../protocol/claude-code-betas.mjs'
+import { syncClaudeClientCredentials, withCredentialRefreshLock } from '../transport/go-worker-client.mjs'
 import { countTokensEnabled } from '../protocol/user-count-tokens.mjs'
 import {
   fetchCragTelemetryLog,
@@ -1719,12 +1720,18 @@ export function createPanelHandler(ctx) {
    * Account scope chips for the risk page: one entry per live platform+plan,
    * plus any selected pair that currently has no slot.
    */
-  function jevScopeInventory(selectedKeys = []) {
+  async function jevScopeInventory(selectedKeys = []) {
     let vms = []
     try {
       vms = listVms(cfg.paths.project)
     } catch {
       vms = []
+    }
+    let geminiEnvs =
+      typeof ctx.geminiScheduler?.listEnvironments === 'function' ? ctx.geminiScheduler.listEnvironments() : []
+    if ((!Array.isArray(geminiEnvs) || geminiEnvs.length === 0) && typeof ctx.geminiScheduler?.catalog === 'function') {
+      const cat = await ctx.geminiScheduler.catalog({ includeUnschedulable: true }).catch(() => null)
+      if (Array.isArray(cat?.accounts)) geminiEnvs = cat.accounts
     }
     // One snapshot for every slot in the inventory: the risk page only reads each
     // slot's quota, and resolving them one at a time re-read the account table
@@ -1733,6 +1740,7 @@ export function createPanelHandler(ctx) {
     const inventory = buildScopeInventory(
       vms.map((vm) => ({ ...vm, quota: panel.findAccount(accountQuota, vm, accountSnap)?.unified || null })),
       selectedKeys,
+      Array.isArray(geminiEnvs) ? geminiEnvs : [],
     )
     return inventory
   }
@@ -1762,7 +1770,7 @@ export function createPanelHandler(ctx) {
     }
   }
 
-  function jevInterceptSnapshot() {
+  async function jevInterceptSnapshot() {
     let config
     try {
       const settings = new SettingsRepo()
@@ -1772,7 +1780,7 @@ export function createPanelHandler(ctx) {
     }
     return {
       ...withJevEndpointStatus(config),
-      account_scope: jevScopeInventory(config.account_platform_plans),
+      account_scope: await jevScopeInventory(config.account_platform_plans),
     }
   }
 
@@ -6962,8 +6970,6 @@ export function createPanelHandler(ctx) {
             },
           })
         }
-        const exec = workerExecForVm(id)
-        if (!exec) return json(res, 404, { ok: false, error: { code: 'vm_not_found', message: 'vm not found' } })
         const reqBody = await readBody(req, 256 * 1024).catch(() => ({}))
         const model = String(reqBody.model || reqBody.model_id || '').trim()
         const messages = Array.isArray(reqBody.messages) ? reqBody.messages : null
@@ -6976,13 +6982,13 @@ export function createPanelHandler(ctx) {
         const anthropicBody = { model, messages }
         if (reqBody.system != null) anthropicBody.system = reqBody.system
         if (Array.isArray(reqBody.tools)) anthropicBody.tools = reqBody.tools
-        const hop = await countTokensViaWorker(exec, {
+        // Route through public `/v1/messages/count_tokens` loopback so panel probes never bypass
+        // gateway prompt policy or dial the worker directly.
+        const hop = await runVmCountTokensLoopback({
+          baseUrl: resolveSelfLoopbackBaseUrl(cfg),
+          apiKey: cfg.api_key,
+          vmId: id,
           body: anthropicBody,
-          headers: {
-            'user-agent': 'kin-inference/1.0',
-            'anthropic-version': '2023-06-01',
-            'anthropic-beta': isApiKeyMode(mode) ? apiKeyBetaHeader('') : setupTokenBetaHeader(model),
-          },
           timeoutMs: Math.min(Math.max(Number(reqBody.timeout_ms || reqBody.timeoutMs) || 45000, 5000), 120000),
         })
         if (!hop.ok) {
@@ -10961,7 +10967,7 @@ export function createPanelHandler(ctx) {
         )
       }
       if (req.method === 'GET' && p === '/api/panel/jev-intercept') {
-        return json(res, 200, panel.ok(jevInterceptSnapshot()))
+        return json(res, 200, panel.ok(await jevInterceptSnapshot()))
       }
       if (req.method === 'PUT' && p === '/api/panel/jev-intercept') {
         const body = await readBody(req, 64 * 1024).catch(() => ({}))
@@ -10981,13 +10987,13 @@ export function createPanelHandler(ctx) {
           200,
           panel.ok({
             ...withJevEndpointStatus(patched.config),
-            account_scope: jevScopeInventory(patched.config.account_platform_plans),
+            account_scope: await jevScopeInventory(patched.config.account_platform_plans),
           }),
         )
       }
       if (req.method === 'POST' && p === '/api/panel/jev-intercept/models') {
         const body = await readBody(req, 8192).catch(() => ({}))
-        const current = jevInterceptSnapshot()
+        const current = await jevInterceptSnapshot()
         const baseUrl = String(body?.base_url || current.base_url || '').trim()
         const typedKey = String(body?.api_key || '').trim()
         const stored = readJevConfig((key, fallback) => new SettingsRepo().get(key, fallback))

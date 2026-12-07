@@ -13,6 +13,7 @@ pub mod spec;
 pub mod sse;
 pub mod tool_id;
 pub mod truncation;
+pub mod wire;
 
 pub use body_prep::*;
 pub use error::*;

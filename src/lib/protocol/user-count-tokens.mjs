@@ -135,6 +135,14 @@ export function buildUsageView(listed = {}, source = 'extra') {
   }
 }
 
+function pinnedCountTokensVmId(req) {
+  if (req?.apiKeyKind !== 'master') return null
+  const raw = String(
+    req?.headers?.['x-kin-pin-vm'] || req?.headers?.['x-kin-vm-id'] || req?.headers?.['x-kin-vm'] || '',
+  ).trim()
+  return raw || null
+}
+
 export async function peekCurrentAccount({
   poolScheduler,
   stickyRouter,
@@ -149,6 +157,7 @@ export async function peekCurrentAccount({
 } = {}) {
   const detected = detectInboundPlatform(model)
   const platform = detected.ok ? detected.platform : undefined
+  const pinVmId = pinnedCountTokensVmId(req)
   const identity = resolveInboundIdentity({ inbound, body: inbound, headers: req?.headers || {} })
   const stickyKey =
     (stickyRouter?.config?.enabled !== false
@@ -171,12 +180,13 @@ export async function peekCurrentAccount({
       stickyKey,
       inboundIdentity: identity,
       signal,
-      ownerScope: ownerScopeFromRequest(req, usersRepo),
+      ownerScope: pinVmId ? { type: 'any' } : ownerScopeFromRequest(req, usersRepo),
       keyScope,
       apiKeyRecord: req?.apiKeyRecord || null,
       apiKeyKind: req?.apiKeyKind || null,
       poolAccess,
       schedulerRuntime,
+      ...(pinVmId ? { pinVmId, isAdminDiagnostic: true } : {}),
     })
   } catch (err) {
     if (err instanceof SchedulerUnavailableError || err?.code === 'scheduler_unavailable') {
@@ -571,15 +581,17 @@ export async function handleUserCountTokens(req, res, deps) {
       : { official: false, allowPassthrough: false }
   const officialTraffic = ccVerdict.official === true
   const allowOfficialPassthrough = ccVerdict.allowPassthrough === true
+  const panelDiagnostics = Boolean(pinnedCountTokensVmId(req))
   if (
     claudeCodeOnlyFromRouting(routing) &&
+    !panelDiagnostics &&
     targetPlatform === 'anthropic' &&
     !isClaudeCodeFamilyRequest(req?.headers || {}, inbound, { routing, countTokens: true })
   ) {
     const err = claudeCodeOnlyError()
     return json(res, err.status, err.body)
   }
-  const blockedClient = targetPlatform === 'anthropic' ? blockedClientFor(inbound, routing) : null
+  const blockedClient = !panelDiagnostics && targetPlatform === 'anthropic' ? blockedClientFor(inbound, routing) : null
   if (blockedClient) {
     const err = blockedClientError(blockedClient)
     return json(res, err.status, err.body)
@@ -654,8 +666,6 @@ export async function handleUserCountTokens(req, res, deps) {
     usersRepo: deps.apiKeyStore?.users || null,
     keyScopeOverride: poolKeyScopeOverride,
   })
-  const panelDiagnostics =
-    req?.apiKeyKind === 'master' && Boolean(req?.headers?.['x-kin-pin-vm'] || req?.headers?.['x-kin-vm-id'])
   if (!peeked.ok) {
     return sendPoolFail(res, json, peeked, { panelDiagnostics })
   }

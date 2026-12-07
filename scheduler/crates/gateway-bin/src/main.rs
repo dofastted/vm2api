@@ -1,13 +1,12 @@
 #[cfg(unix)]
 use gateway_bin::start_embedded_scheduler_uds_with_services;
 use gateway_bin::{
-    DataplaneMode, GatewayConfig, GatewayHttpState, GatewayRole, GatewayStatsCollector,
-    HandoverCoordinator, NodeSupervisor, SpecReloadCoordinator, WiredGatewayRuntime,
-    build_gateway_router,
+    DataplaneMode, GatewayConfig, GatewayHttpState, GatewayRateLimiter, GatewayRole,
+    GatewayStatsCollector, HandoverCoordinator, NodeSupervisor, SpecReloadCoordinator,
+    WiredGatewayRuntime, build_gateway_router,
 };
 use gateway_proto::{SpecRegistry, global_spec_registry};
 use scheduler_core::{EngineOptions, SchedulerEngine};
-use scheduler_proto::NodeType;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,8 +34,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error>> {
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    if cfg.dataplane_mode == DataplaneMode::Anthropic {
-        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm, NodeType::ApiEndpoint]);
+    let owned_node_types = cfg.dataplane_platforms.owned_node_types();
+    if !owned_node_types.is_empty() {
+        engine.set_dataplane_owned_node_types(&owned_node_types);
     }
 
     let initial_role = if cfg.standby_start {
@@ -142,6 +142,12 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
         node_addr,
         dataplane,
     )
+    .with_dataplane_platforms(cfg.dataplane_platforms)
+    .with_rate_limiter(GatewayRateLimiter::new(
+        cfg.rate_capacity,
+        cfg.rate_refill_per_sec,
+        cfg.rate_capacity_explicit,
+    ))
     .with_internal_stats(cfg.internal_token.clone(), stats_collector)
     .with_spec_reload(cfg.internal_token.clone(), spec_reload);
     let router = build_gateway_router(http_state);

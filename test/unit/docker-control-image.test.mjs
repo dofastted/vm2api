@@ -53,3 +53,29 @@ test('control-plane images include the guest AppArmor helper used by remote KVM 
     )
   }
 })
+
+test('docker entrypoint honors KIN_RUST_DATAPLANE_MODE=all and KIN_RUST_DATAPLANE_PLATFORMS', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const entry = fs.readFileSync(path.join(root, 'scripts/docker-entrypoint.sh'), 'utf8')
+  const startIdx = entry.indexOf('GATEWAY_ENABLED=0')
+  const endIdx = entry.indexOf('cd /opt/vm2api', startIdx)
+  assert.ok(startIdx >= 0 && endIdx > startIdx, 'expected GATEWAY_ENABLED block in docker-entrypoint.sh')
+  const snippet = `${entry.slice(startIdx, endIdx)}\nprintf '%s' "$GATEWAY_ENABLED"\n`
+
+  const evalFlag = (envVars) =>
+    execFileSync('sh', ['-c', snippet], {
+      env: { PATH: process.env.PATH || '/usr/bin:/bin', ...envVars },
+      encoding: 'utf8',
+    })
+
+  assert.equal(evalFlag({}), '0')
+  assert.equal(evalFlag({ KIN_RUST_DATAPLANE_MODE: 'off' }), '0')
+  assert.equal(evalFlag({ KIN_RUST_DATAPLANE_MODE: 'all' }), '1')
+  assert.equal(evalFlag({ KIN_RUST_DATAPLANE_MODE: 'ALL' }), '1')
+  assert.equal(evalFlag({ KIN_RUST_DATAPLANE_PLATFORMS: '   ' }), '0')
+  for (const offVal of ['off', 'OFF', 'none', 'NONE', '0', 'false', 'FALSE']) {
+    assert.equal(evalFlag({ KIN_RUST_DATAPLANE_PLATFORMS: offVal }), '0', `expected ${offVal} to stay 0`)
+  }
+  assert.equal(evalFlag({ KIN_RUST_DATAPLANE_PLATFORMS: 'all' }), '1')
+  assert.equal(evalFlag({ KIN_RUST_DATAPLANE_PLATFORMS: 'anthropic,codex' }), '1')
+})

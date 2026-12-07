@@ -246,7 +246,7 @@ export type JevScopeAccount = {
   platform: string | null
   plan_type: string | null
   account_tier?: string | null
-  /** `claude:max` / `gpt:plus`. The chip id. */
+  /** `claude:max` / `google:ultra` / `gpt:plus`. The chip id. */
   scope_key?: string
   schedulable: boolean
 }
@@ -797,7 +797,6 @@ export type GeminiRoutingConfig = {
     max_accounts_per_request?: number
     max_account_switches?: number
     quota_cooldown_ms?: number
-    account_cooldown_ms?: number
     unschedulable_on_502?: boolean
   }
   shm?: {

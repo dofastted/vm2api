@@ -164,8 +164,7 @@
     },
     "failover": {
       "max_account_switches": 3,
-      "quota_cooldown_ms": 60000,
-      "account_cooldown_ms": 300000
+      "quota_cooldown_ms": 60000
     },
     "shm": {
       "require_shm": true,

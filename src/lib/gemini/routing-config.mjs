@@ -72,7 +72,6 @@ export const DEFAULT_GEMINI_ROUTING = Object.freeze({
   failover: Object.freeze({
     max_account_switches: 3,
     quota_cooldown_ms: 60_000,
-    account_cooldown_ms: 300_000,
     unschedulable_on_502: false,
   }),
   shm: Object.freeze({
@@ -266,7 +265,6 @@ export function validateGeminiRoutingPatch(body = {}) {
     if (!failover) throw typedError('gemini.failover 必须是对象', 'invalid_gemini_failover')
     validateIntRange(failover, 'max_account_switches', 0, 20, 'gemini.failover', 'invalid_gemini_failover')
     validateIntRange(failover, 'quota_cooldown_ms', 5_000, 3_600_000, 'gemini.failover', 'invalid_gemini_failover')
-    validateIntRange(failover, 'account_cooldown_ms', 10_000, 3_600_000, 'gemini.failover', 'invalid_gemini_failover')
     validateBoolean(failover, 'unschedulable_on_502', 'gemini.failover', 'invalid_gemini_failover')
   }
 
@@ -391,7 +389,6 @@ export function normalizeGeminiRouting(raw = {}) {
   const failover = {
     max_account_switches: clampInt(rawFailover.max_account_switches, 0, 20, defFailover.max_account_switches),
     quota_cooldown_ms: clampInt(rawFailover.quota_cooldown_ms, 5_000, 3_600_000, defFailover.quota_cooldown_ms),
-    account_cooldown_ms: clampInt(rawFailover.account_cooldown_ms, 10_000, 3_600_000, defFailover.account_cooldown_ms),
     unschedulable_on_502:
       rawFailover.unschedulable_on_502 !== undefined
         ? rawFailover.unschedulable_on_502 !== false

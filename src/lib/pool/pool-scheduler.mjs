@@ -734,6 +734,8 @@ export class PoolScheduler extends EventEmitter {
     apiKeyKind = null,
     poolAccess = null,
     schedulerRuntime = null,
+    pinVmId = null,
+    isAdminDiagnostic = false,
   } = {}) {
     const rt = this.requireSchedulerRuntime(schedulerRuntime)
     const resolvedOriginPoolId =
@@ -756,6 +758,12 @@ export class PoolScheduler extends EventEmitter {
         sessionId: inboundIdentity?.sessionId || (stickyKey ? String(stickyKey) : crypto.randomUUID()),
         isEphemeralProbe: true,
         noQueue: true,
+        ...(pinVmId
+          ? {
+              pinNodeKey: formatNodeKey('claude_vm', pinVmId),
+              isAdminDiagnostic: isAdminDiagnostic !== false,
+            }
+          : {}),
       },
       { signal },
     )

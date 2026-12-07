@@ -1,8 +1,11 @@
-use crate::config::DataplaneMode;
+use crate::config::{DataplaneMode, DataplanePlatforms};
+use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::{GatewayRole, HandoverCoordinator, InflightGuard};
 use crate::telemetry::{is_telemetry_path, telemetry_intercept_response};
 use crate::wiring::{GatewayStatsCollector, SpecReloadCoordinator, parse_spec_reload_request_body};
 use axum::body::Body;
+use axum::extract::FromRequestParts;
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Request, State};
 use axum::http::header::{self, HeaderName, HeaderValue};
 use axum::http::{Method, StatusCode, Uri};
@@ -11,29 +14,157 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use compact_str::CompactString;
 use futures_util::stream;
+use gateway_ir::{CanonicalStreamError, WireProtocol};
+use gateway_proto::wire::InboundParser;
+use gateway_proto::wire::error_localize::write_error_as;
+use gateway_proto::wire::openai_responses::{OpenAiResponsesWireParser, render_ws_warmup_events};
 use gateway_proto::{
     InboundGateOutcome, RawSseGateInput, StrictOfficialUserId, evaluate_inbound_gates,
     evaluate_raw_sse_gate, parse_anthropic_inbound,
 };
 use gateway_risk::{PreDispatchDecision, PreDispatchGate, PreDispatchInput};
 use gateway_store::{
-    AuthStore, FleetSnapshotStore, LogSink, QuotaCheckVerdict, StoreError, check_api_key_quota,
+    ApiKeyAuthRecord, AuthStore, FleetSnapshotStore, LogSink, MASTER_API_KEY_ID,
+    PANEL_SESSION_KEY_PREFIX, QuotaCheckVerdict, StoreError, check_api_key_quota,
 };
-use gateway_upstream::{AnthropicRequestContext, FailoverRunner, GatewayError};
+use gateway_upstream::{
+    EnabledTargetPlatforms, FailoverRunner, GatewayError, InboundEndpointKind,
+    UnifiedExecutionOutcome, UnifiedRequestContext,
+};
 use http_body_util::BodyExt;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use scheduler_daemon::auth::{INTERNAL_TOKEN_HEADER, constant_time_token_eq};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
 use tracing::{debug, warn};
 
 const MAX_ANTHROPIC_BODY_BYTES: usize = 64 * 1024 * 1024;
+const RATE_LIMITER_MAX_BUCKETS: usize = 10_000;
+
+#[derive(Clone, Debug)]
+struct RateBucket {
+    tokens: f64,
+    last: Instant,
+}
+
+/// Global token-bucket rate limiter matching `src/lib/core/security.mjs:61-94` (`createRateLimiter`)
+/// and `src/server.mjs` (`requireAuthAsync`):
+/// - `capacity <= 0 || refill_per_sec <= 0` disables limiting.
+/// - Bounded to `10_000` buckets (sweeps refilled buckets first, then evicts oldest).
+/// - Panel sessions (`__panel:<user>__`) are always bucketed under `panel:<user>`.
+/// - Master Key (`__master__`) is unlimited unless `rate_capacity_explicit == true` (`KIN_RATE_CAP` set).
+/// - Managed API keys follow their own panel limits (quota/window/concurrency).
+#[derive(Clone, Debug)]
+pub struct GatewayRateLimiter {
+    capacity: f64,
+    refill_per_sec: f64,
+    rate_capacity_explicit: bool,
+    buckets: Arc<Mutex<HashMap<String, RateBucket>>>,
+}
+
+impl GatewayRateLimiter {
+    pub fn new(capacity: f64, refill_per_sec: f64, rate_capacity_explicit: bool) -> Self {
+        Self {
+            capacity,
+            refill_per_sec,
+            rate_capacity_explicit,
+            buckets: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.capacity.is_finite()
+            && self.refill_per_sec.is_finite()
+            && self.capacity > 0.0
+            && self.refill_per_sec > 0.0
+    }
+
+    pub fn bucket_count(&self) -> usize {
+        self.buckets.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// Consume 1 token for `bucket_key`; returns `Err(retry_after_sec)` when rate-limited.
+    pub fn allow(&self, bucket_key: &str) -> Result<(), u64> {
+        if !self.is_enabled() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bucket) = guard.get_mut(bucket_key) {
+            let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
+            bucket.tokens = (bucket.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+            bucket.last = now;
+            if bucket.tokens < 1.0 {
+                let deficit = (1.0 - bucket.tokens).max(0.0);
+                let retry_after = (deficit / self.refill_per_sec).ceil().max(1.0) as u64;
+                return Err(retry_after);
+            }
+            bucket.tokens -= 1.0;
+            return Ok(());
+        }
+
+        if guard.len() >= RATE_LIMITER_MAX_BUCKETS {
+            let cap = self.capacity;
+            let refill = self.refill_per_sec;
+            guard.retain(|_, b| {
+                let elapsed = now.saturating_duration_since(b.last).as_secs_f64();
+                b.tokens + elapsed * refill < cap
+            });
+            if guard.len() >= RATE_LIMITER_MAX_BUCKETS {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, b)| b.last)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+        }
+
+        if self.capacity < 1.0 {
+            let deficit = (1.0 - self.capacity).max(0.0);
+            let retry_after = (deficit / self.refill_per_sec).ceil().max(1.0) as u64;
+            return Err(retry_after);
+        }
+        guard.insert(
+            bucket_key.to_owned(),
+            RateBucket {
+                tokens: self.capacity - 1.0,
+                last: now,
+            },
+        );
+        Ok(())
+    }
+
+    /// Apply Node `requireAuthAsync` rate-limit semantics to an authenticated key record.
+    pub fn check_authenticated(&self, api_key: &ApiKeyAuthRecord) -> Result<(), u64> {
+        if !self.is_enabled() {
+            return Ok(());
+        }
+        if api_key.id == MASTER_API_KEY_ID {
+            if self.rate_capacity_explicit {
+                let key = format!("master:{}", api_key.key_hash);
+                return self.allow(&key);
+            }
+            return Ok(());
+        }
+        if let Some(user) = api_key
+            .id
+            .strip_prefix(PANEL_SESSION_KEY_PREFIX)
+            .and_then(|s| s.strip_suffix("__"))
+        {
+            let key = format!("panel:{user}");
+            return self.allow(&key);
+        }
+        Ok(())
+    }
+}
 
 /// Trait-wired Rust dataplane handles injected into `GatewayHttpState`.
 /// Wave 3 binds the concrete constructors from `gateway-{store,risk,proto,upstream}`.
@@ -50,6 +181,7 @@ pub struct GatewayDataPlane {
 pub struct GatewayHttpState {
     pub handover: Arc<HandoverCoordinator>,
     pub dataplane_mode: DataplaneMode,
+    pub dataplane_platforms: DataplanePlatforms,
     /// Loopback host:port of the hosted Node control-plane child (e.g. `"127.0.0.1:8788"`).
     pub node_addr: Arc<String>,
     pub http_client: Client<HttpConnector, Body>,
@@ -57,6 +189,7 @@ pub struct GatewayHttpState {
     pub internal_token: Option<Arc<String>>,
     pub stats: Option<GatewayStatsCollector>,
     pub spec_reload: Option<SpecReloadCoordinator>,
+    pub rate_limiter: Option<GatewayRateLimiter>,
 }
 
 impl GatewayHttpState {
@@ -74,13 +207,25 @@ impl GatewayHttpState {
         Self {
             handover,
             dataplane_mode,
+            dataplane_platforms: DataplanePlatforms::from_mode(dataplane_mode),
             node_addr: Arc::new(node_addr.into()),
             http_client,
             dataplane,
             internal_token: None,
             stats: None,
             spec_reload: None,
+            rate_limiter: None,
         }
+    }
+
+    pub fn with_rate_limiter(mut self, rate_limiter: GatewayRateLimiter) -> Self {
+        self.rate_limiter = Some(rate_limiter);
+        self
+    }
+
+    pub fn with_dataplane_platforms(mut self, platforms: DataplanePlatforms) -> Self {
+        self.dataplane_platforms = platforms;
+        self
     }
 
     pub fn with_internal_stats(
@@ -196,24 +341,37 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
         return (StatusCode::OK, Json(telemetry_intercept_response(&path))).into_response();
     }
 
-    // 4. WebSocket Upgrade transparent tunnel (covers all 4 control-plane WS endpoints)
+    // 4. WebSocket Upgrade: native Rust `/v1/responses` when Codex/API dataplane is enabled,
+    //    otherwise transparent tunnel to hosted Node (covering all control-plane WS endpoints).
     if is_websocket_upgrade(req.headers()) {
+        if (path == "/v1/responses" || path == "/responses")
+            && state.dataplane.is_some()
+            && (state.dataplane_platforms.codex || state.dataplane_platforms.api)
+        {
+            return handle_responses_websocket(&state, req, inflight).await;
+        }
         return proxy_websocket_upgrade(&state, req, inflight).await;
     }
 
-    // 5. `/v1/messages` & `/messages` dataplane dispatch according to `KIN_RUST_DATAPLANE_MODE`
-    if method == Method::POST && (path == "/v1/messages" || path == "/messages") {
-        match state.dataplane_mode {
-            DataplaneMode::Off => return proxy_http_streaming(&state, req, inflight).await,
-            DataplaneMode::Shadow => return handle_anthropic_shadow(&state, req, inflight).await,
-            DataplaneMode::Anthropic => {
-                return handle_anthropic_native(&state, req, inflight).await;
-            }
+    // 5. Shadow parity mode on `/v1/messages` & `/messages`
+    if state.dataplane_mode == DataplaneMode::Shadow
+        && method == Method::POST
+        && (path == "/v1/messages" || path == "/messages")
+    {
+        return handle_anthropic_shadow(&state, req, inflight).await;
+    }
+
+    // 6. Full-protocol unified Rust dataplane dispatch across Anthropic, OpenAI Chat,
+    //    OpenAI Responses (+ count_tokens / input_tokens), and Gemini `/v1beta/models/*`,
+    //    with smooth per-platform fallback to hosted Node `:8788`.
+    if state.dataplane_platforms.any_enabled() {
+        if let Some(endpoint_kind) = classify_inbound_http_route(&method, req.uri()) {
+            return handle_unified_http(&state, endpoint_kind, req, inflight).await;
         }
     }
 
-    // 6. All remaining routes (`/api/panel/*`, `/api/integration/*`, `/health`, `/v1/meta`,
-    //    OpenAI/Gemini/Codex, etc.) transparently stream-proxy to hosted Node `127.0.0.1:8788`.
+    // 7. All remaining routes (`/api/panel/*`, `/api/integration/*`, `/health`, `/v1/meta`, etc.)
+    //    transparently stream-proxy to hosted Node `127.0.0.1:8788`.
     proxy_http_streaming(&state, req, inflight).await
 }
 
@@ -361,11 +519,41 @@ fn reject_overloaded(is_admin: bool, code: &str, message: &str) -> Response {
     resp
 }
 
-fn extract_api_key_token(headers: &http::HeaderMap) -> Option<String> {
-    if let Some(v) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+fn extract_panel_token(headers: &http::HeaderMap) -> Option<String> {
+    if let Some(v) = headers.get("x-panel-token").and_then(|v| v.to_str().ok()) {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_owned());
+        }
+    }
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+        for part in cookie_hdr.split(';') {
+            let trimmed = part.trim();
+            if let Some(val) = trimmed.strip_prefix("kin_panel_token=") {
+                let tok = val.trim();
+                if !tok.is_empty() {
+                    return Some(tok.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_api_key_token(headers: &http::HeaderMap) -> Option<String> {
+    extract_api_key_token_with_uri(headers, None)
+}
+
+fn extract_api_key_token_with_uri(headers: &http::HeaderMap, uri: Option<&Uri>) -> Option<String> {
+    if let Some(panel_tok) = extract_panel_token(headers) {
+        return Some(panel_tok);
+    }
+    for hdr_name in ["x-api-key", "x-goog-api-key"] {
+        if let Some(v) = headers.get(hdr_name).and_then(|v| v.to_str().ok()) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
         }
     }
     if let Some(auth) = headers
@@ -383,7 +571,87 @@ fn extract_api_key_token(headers: &http::HeaderMap) -> Option<String> {
             }
         }
     }
+    if let Some(q) = uri.and_then(|u| u.query()) {
+        for pair in q.split('&') {
+            if let Some(val) = pair.strip_prefix("key=") {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
     None
+}
+
+fn classify_inbound_http_route(method: &Method, uri: &Uri) -> Option<InboundEndpointKind> {
+    if *method != Method::POST {
+        return None;
+    }
+    let path = uri.path();
+    match path {
+        "/v1/messages" | "/messages" => Some(InboundEndpointKind::AnthropicMessages),
+        "/v1/messages/count_tokens" | "/messages/count_tokens" => {
+            Some(InboundEndpointKind::AnthropicCountTokens)
+        }
+        "/v1/chat/completions" | "/chat/completions" | "/v1/completions" | "/completions" => {
+            Some(InboundEndpointKind::OpenAiChatCompletions)
+        }
+        "/v1/responses" | "/responses" => Some(InboundEndpointKind::OpenAiResponsesHttp),
+        "/v1/responses/input_tokens" | "/responses/input_tokens" => {
+            Some(InboundEndpointKind::OpenAiResponsesInputTokens)
+        }
+        _ if path.starts_with("/v1beta/models/") || path.starts_with("/models/") => {
+            if path.ends_with(":generateContent")
+                || path.ends_with(":streamGenerateContent")
+                || path.ends_with(":countTokens")
+            {
+                let pq = uri
+                    .path_and_query()
+                    .map(|p| p.as_str().to_owned())
+                    .unwrap_or_else(|| path.to_owned());
+                Some(InboundEndpointKind::Gemini { path_and_query: pq })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn to_enabled_target_platforms(p: DataplanePlatforms) -> EnabledTargetPlatforms {
+    EnabledTargetPlatforms {
+        anthropic: p.anthropic,
+        codex: p.codex,
+        gemini: p.gemini,
+        api: p.api,
+    }
+}
+
+fn rendered_to_axum_response(rendered: gateway_proto::wire::RenderedClientResponse) -> Response {
+    let mut builder = Response::builder().status(rendered.status);
+    for (k, v) in &rendered.headers {
+        builder = builder.header(k, v);
+    }
+    builder
+        .body(Body::from(rendered.body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn localized_error_response(
+    proto: WireProtocol,
+    status: u16,
+    code: &'static str,
+    message: impl Into<String>,
+) -> Response {
+    let canonical = CanonicalStreamError {
+        code: CompactString::const_new(code),
+        message: message.into(),
+        status,
+        retryable: matches!(status, 429 | 502 | 503 | 504),
+        is_context_length_exceeded: false,
+    };
+    rendered_to_axum_response(write_error_as(proto, &canonical))
 }
 
 fn current_time_ms() -> u64 {
@@ -567,128 +835,228 @@ async fn handle_anthropic_shadow(
     proxy_http_streaming(state, rebuilt, inflight).await
 }
 
-async fn handle_anthropic_native(
-    state: &GatewayHttpState,
-    req: Request,
-    inflight: InflightGuard,
-) -> Response {
-    let Some(dp) = state.dataplane.as_ref() else {
-        // Dataplane traits not wired yet (e.g. scaffold/standalone host) -> fail-safe 503.
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "dataplane_unwired",
-                    "message": "Rust Anthropic dataplane is not initialized",
-                }
-            })),
-        )
-            .into_response();
-    };
-
-    let (parts, body) = req.into_parts();
-    let raw_bytes = match axum::body::to_bytes(body, MAX_ANTHROPIC_BODY_BYTES).await {
-        Ok(b) => b,
-        Err(e) => {
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Json(json!({ "error": { "type": "invalid_request_error", "message": format!("request body error: {e}") } })),
-            )
-                .into_response();
-        }
-    };
-
-    let Some(raw_key) = extract_api_key_token(&parts.headers) else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": { "type": "authentication_error", "message": "Missing API key" } })),
-        )
-            .into_response();
+async fn authenticate_and_check_quota(
+    dp: &GatewayDataPlane,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    headers: &http::HeaderMap,
+    uri: &Uri,
+    proto: WireProtocol,
+) -> Result<ApiKeyAuthRecord, Response> {
+    let Some(raw_key) = extract_api_key_token_with_uri(headers, Some(uri)) else {
+        return Err(localized_error_response(
+            proto,
+            401,
+            "authentication_error",
+            "Missing API key",
+        ));
     };
 
     let api_key = match dp.auth_store.authenticate_api_key(&raw_key).await {
         Ok(Some(rec)) => rec,
         Ok(None) => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "error": { "type": "authentication_error", "message": "Invalid API key" } })),
-            )
-                .into_response();
+            return Err(localized_error_response(
+                proto,
+                401,
+                "authentication_error",
+                "Invalid API key",
+            ));
         }
         Err(e) => {
-            warn!(error = %e, "AuthStore error on /v1/messages");
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": { "type": "api_error", "message": "Auth store unavailable" } })),
-            )
-                .into_response();
+            warn!(error = %e, "AuthStore error on unified dataplane");
+            return Err(localized_error_response(
+                proto,
+                503,
+                "auth_store_unavailable",
+                "Auth store unavailable",
+            ));
         }
     };
 
-    // Enforce API key status, total USD quota, and 5h/1d/7d rolling spend windows.
+    if let Some(limiter) = rate_limiter {
+        if let Err(retry_after) = limiter.check_authenticated(&api_key) {
+            let mut resp = localized_error_response(
+                proto,
+                429,
+                "gateway_rate_limit",
+                "Gateway rate limit exceeded. Retry later.",
+            );
+            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            return Err(resp);
+        }
+    }
+
     let now_ms = current_time_ms();
     match check_api_key_quota(&api_key, now_ms) {
-        QuotaCheckVerdict::Allowed => {}
-        QuotaCheckVerdict::StatusDisabled { status } => {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({
-                    "error": {
-                        "type": "permission_error",
-                        "code": "api_key_disabled",
-                        "message": format!("API key status is {status}"),
-                    }
-                })),
-            )
-                .into_response();
-        }
-        QuotaCheckVerdict::UsdQuotaExhausted { .. } => {
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({
-                    "error": {
-                        "type": "rate_limit_error",
-                        "code": "quota_exhausted",
-                        "message": "API key quota exhausted",
-                    }
-                })),
-            )
-                .into_response();
-        }
+        QuotaCheckVerdict::Allowed => Ok(api_key),
+        QuotaCheckVerdict::StatusDisabled { status } => Err(localized_error_response(
+            proto,
+            403,
+            "api_key_disabled",
+            format!("API key status is {status}"),
+        )),
+        QuotaCheckVerdict::UsdQuotaExhausted { .. } => Err(localized_error_response(
+            proto,
+            429,
+            "quota_exhausted",
+            "API key quota exhausted",
+        )),
         QuotaCheckVerdict::WindowExceeded {
             window,
             reset_at_ms,
             ..
         } => {
             let retry_after = reset_at_ms.saturating_sub(now_ms).div_ceil(1_000).max(1);
-            let mut resp = (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({
-                    "error": {
-                        "type": "rate_limit_error",
-                        "code": "rate_limit_exceeded",
-                        "message": format!("API key {window} spend limit exceeded"),
-                    }
-                })),
-            )
-                .into_response();
+            let mut resp = localized_error_response(
+                proto,
+                429,
+                "rate_limit_exceeded",
+                format!("API key {window} spend limit exceeded"),
+            );
             if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
                 resp.headers_mut().insert(header::RETRY_AFTER, val);
             }
-            return resp;
+            Err(resp)
+        }
+    }
+}
+
+async fn handle_unified_http(
+    state: &GatewayHttpState,
+    endpoint_kind: InboundEndpointKind,
+    req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let proto = endpoint_kind.wire_protocol();
+
+    // Fast pre-body check: if a Gemini wire endpoint arrives and none of `gemini`, `api`, or the
+    // URL model's target family (`#70 B2`, e.g. `/v1beta/models/claude-sonnet-4-6:generateContent`)
+    // is enabled in `KIN_RUST_DATAPLANE_PLATFORMS`, stream-proxy straight to hosted Node!
+    if let InboundEndpointKind::Gemini { ref path_and_query } = endpoint_kind {
+        let (parser, _, _) =
+            gateway_proto::wire::gemini::parse_gemini_endpoint_path(path_and_query);
+        let url_model = parser.default_model.unwrap_or_default();
+        let enabled = to_enabled_target_platforms(state.dataplane_platforms);
+        let can_handle = state.dataplane_platforms.gemini
+            || state.dataplane_platforms.api
+            || gateway_upstream::classify_model_family_and_virtual_pool(&endpoint_kind, &url_model)
+                .is_some_and(|(fam, _)| enabled.allows_family_or_api(fam, enabled.api));
+        if !can_handle {
+            return proxy_http_streaming(state, req, inflight).await;
         }
     }
 
-    let inbound = match parse_anthropic_inbound(raw_bytes) {
-        Ok(parsed) => parsed,
+    let Some(dp) = state.dataplane.as_ref() else {
+        return localized_error_response(
+            proto,
+            503,
+            "dataplane_unwired",
+            "Rust unified dataplane is not initialized",
+        );
+    };
+
+    let (mut parts, body) = req.into_parts();
+    let raw_bytes = match axum::body::to_bytes(body, MAX_ANTHROPIC_BODY_BYTES).await {
+        Ok(b) => b,
         Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": { "type": "invalid_request_error", "message": e.to_string() } })),
-            )
-                .into_response();
+            return localized_error_response(
+                proto,
+                413,
+                "payload_too_large",
+                format!("request body error: {e}"),
+            );
         }
+    };
+
+    let plain_bytes = match decompress_request_body_if_encoded(
+        &mut parts.headers,
+        raw_bytes,
+        MAX_ANTHROPIC_BODY_BYTES,
+    ) {
+        Ok(b) => b,
+        Err(DecompressError::PayloadTooLarge(max_bytes)) => {
+            return localized_error_response(
+                proto,
+                413,
+                "payload_too_large",
+                format!("decompressed request body exceeds {max_bytes} bytes"),
+            );
+        }
+        Err(DecompressError::UnsupportedEncoding(enc)) => {
+            return localized_error_response(
+                proto,
+                415,
+                "unsupported_content_encoding",
+                format!("unsupported Content-Encoding `{enc}`"),
+            );
+        }
+        Err(e) => {
+            return localized_error_response(proto, 400, "invalid_compressed_body", e.to_string());
+        }
+    };
+
+    // Quick pre-auth platform fallback check so disabled platforms cleanly proxy to hosted Node
+    // even before API-key/inbound-gate evaluation on non-owned families.
+    if !state.dataplane_platforms.all_enabled() {
+        let mut model_probe = serde_json::from_slice::<serde_json::Value>(&plain_bytes)
+            .ok()
+            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_owned))
+            .unwrap_or_default();
+        if model_probe.trim().is_empty() {
+            if let InboundEndpointKind::Gemini { ref path_and_query } = endpoint_kind {
+                let (parser, _, _) =
+                    gateway_proto::wire::gemini::parse_gemini_endpoint_path(path_and_query);
+                model_probe = parser.default_model.unwrap_or_default();
+            }
+        }
+        if let Some((fam, _)) =
+            gateway_upstream::classify_model_family_and_virtual_pool(&endpoint_kind, &model_probe)
+        {
+            let enabled = to_enabled_target_platforms(state.dataplane_platforms);
+            if !enabled.allows_family_or_api(fam, enabled.api) {
+                let mut gemini_key_override = false;
+                if enabled.gemini {
+                    if let Some(raw_tok) =
+                        extract_api_key_token_with_uri(&parts.headers, Some(&parts.uri))
+                    {
+                        if let Ok(Some(rec)) = dp.auth_store.authenticate_api_key(&raw_tok).await {
+                            let routing_snap = dp.fleet_store.routing();
+                            gemini_key_override =
+                                gateway_upstream::classify_model_family_for_request(
+                                    &endpoint_kind,
+                                    &model_probe,
+                                    &rec,
+                                    None,
+                                    &routing_snap.raw,
+                                )
+                                .is_some_and(
+                                    |(resolved_fam, _)| {
+                                        enabled.allows_family_or_api(resolved_fam, enabled.api)
+                                    },
+                                );
+                        }
+                    }
+                }
+                if !gemini_key_override {
+                    let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
+                    return proxy_http_streaming(state, rebuilt, inflight).await;
+                }
+            }
+        }
+    }
+
+    let api_key = match authenticate_and_check_quota(
+        dp,
+        state.rate_limiter.as_ref(),
+        &parts.headers,
+        &parts.uri,
+        proto,
+    )
+    .await
+    {
+        Ok(rec) => rec,
+        Err(resp) => return resp,
     };
 
     let req_id = parts
@@ -705,61 +1073,10 @@ async fn handle_anthropic_native(
             CompactString::from(format!("gw_{now:x}"))
         });
 
-    // Enforce inbound dual-gates (`blocked_client`, Claude Desktop probe, `claude_code_only`).
-    let routing = dp.fleet_store.routing();
-    let (device_id, official_verdict, official_passthrough, strict_passthrough) =
-        match evaluate_inbound_gates(&parts.headers, &inbound, &routing.raw, false) {
-            InboundGateOutcome::BlockedClient(blocked) => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({
-                        "error": {
-                            "type": "permission_error",
-                            "code": "blocked_client",
-                            "message": format!("Client {} is not allowed", blocked.label),
-                        }
-                    })),
-                )
-                    .into_response();
-            }
-            InboundGateOutcome::ClaudeDesktopProbe => {
-                return (
-                    StatusCode::OK,
-                    Json(json!({
-                        "id": format!("msg_probe_{req_id}"),
-                        "type": "message",
-                        "role": "assistant",
-                        "model": inbound.model.as_str(),
-                        "content": [{ "type": "text", "text": "OK" }],
-                        "stop_reason": "end_turn",
-                        "stop_sequence": null,
-                        "usage": { "input_tokens": 0, "output_tokens": 0 }
-                    })),
-                )
-                    .into_response();
-            }
-            InboundGateOutcome::ClaudeCodeOnlyRejected { .. } => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({
-                        "error": {
-                            "type": "permission_error",
-                            "code": "claude_code_only",
-                            "message": "Only official Claude Code clients are allowed",
-                        }
-                    })),
-                )
-                    .into_response();
-            }
-            InboundGateOutcome::Allowed {
-                verdict,
-                official_passthrough,
-                strict_passthrough,
-            } => {
-                let dev = extract_device_id(&parts.headers, verdict.user_id.as_ref());
-                (dev, verdict, official_passthrough, strict_passthrough)
-            }
-        };
+    // Inbound dual-gates (`BlockedClient`, `ClaudeDesktopProbe`, `claude_code_only`, and `#3141`
+    // `panelDiagnostics` bypass across `/v1/messages` AND `/v1/messages/count_tokens`) are enforced
+    // in `FailoverRunner::execute_unified` (SSOT).
+    let resolved_device_id = extract_device_id(&parts.headers, None);
 
     // Enforce API key concurrency limit; hold RAII permit until streaming response completes.
     let conc_permit = match dp
@@ -769,49 +1086,49 @@ async fn handle_anthropic_native(
     {
         Ok(permit) => permit,
         Err(StoreError::ConcurrencyLimitExceeded { max, .. }) => {
-            let mut resp = (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({
-                    "error": {
-                        "type": "rate_limit_error",
-                        "code": "concurrency_limit_exceeded",
-                        "message": format!("API key max concurrency ({max}) exceeded"),
-                    }
-                })),
-            )
-                .into_response();
+            let mut resp = localized_error_response(
+                proto,
+                429,
+                "concurrency_limit_exceeded",
+                format!("API key max concurrency ({max}) exceeded"),
+            );
             resp.headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
             return resp;
         }
         Err(e) => {
-            warn!(error = %e, "AuthStore concurrency check error on /v1/messages");
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": { "type": "api_error", "message": "Concurrency limiter unavailable" } })),
-            )
-                .into_response();
+            warn!(error = %e, "AuthStore concurrency check error");
+            return localized_error_response(
+                proto,
+                503,
+                "concurrency_limiter_unavailable",
+                "Concurrency limiter unavailable",
+            );
         }
     };
 
-    let origin_pool_id = resolve_origin_pool_id(&parts.headers, &api_key.allowed_pool_ids);
-
     let client_ip = extract_client_ip(&parts.headers);
-    let ctx = AnthropicRequestContext {
+    let u_ctx = UnifiedRequestContext {
         request_id: req_id,
+        endpoint_kind,
+        method: parts.method.as_str().to_owned(),
+        path: parts.uri.path().to_owned(),
+        headers: parts.headers.clone(),
+        raw_body: plain_bytes.clone(),
         api_key,
-        headers: parts.headers,
         client_ip,
-        device_id,
-        origin_pool_id,
-        strict_passthrough,
-        official_passthrough,
-        official_verdict: Some(official_verdict),
-        ..Default::default()
+        device_id: resolved_device_id,
+        enabled_platforms: to_enabled_target_platforms(state.dataplane_platforms),
     };
 
-    match dp.failover.execute_anthropic(ctx, inbound).await {
-        Ok(stream_resp) => {
+    match dp.failover.execute_unified(u_ctx).await {
+        Ok(UnifiedExecutionOutcome::FallbackToNode) => {
+            drop(conc_permit);
+            let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
+            proxy_http_streaming(state, rebuilt, inflight).await
+        }
+        Ok(UnifiedExecutionOutcome::Immediate(rendered)) => rendered_to_axum_response(rendered),
+        Ok(UnifiedExecutionOutcome::Stream(stream_resp)) => {
             let body_stream = stream::unfold(
                 (stream_resp.body_rx, inflight, conc_permit),
                 |(mut rx, inflight, conc_permit)| async move {
@@ -833,17 +1150,25 @@ async fn handle_anthropic_native(
             code,
             message,
         }) => {
-            let status = StatusCode::from_u16(http_status).unwrap_or(StatusCode::FORBIDDEN);
-            (
-                status,
-                Json(json!({ "error": { "type": "permission_error", "code": code, "message": message } })),
-            )
-                .into_response()
+            let canonical = CanonicalStreamError {
+                code,
+                message,
+                status: http_status,
+                retryable: false,
+                is_context_length_exceeded: false,
+            };
+            rendered_to_axum_response(write_error_as(proto, &canonical))
         }
         Err(GatewayError::Schedule(sched_err)) => {
-            let status = StatusCode::from_u16(sched_err.http_status_code())
-                .unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
-            let mut resp = (status, Json(sched_err.to_envelope())).into_response();
+            let status = sched_err.http_status_code();
+            let canonical = CanonicalStreamError {
+                code: CompactString::from(format!("{:?}", sched_err.code()).to_ascii_lowercase()),
+                message: sched_err.to_string(),
+                status,
+                retryable: status == 429 || status >= 500,
+                is_context_length_exceeded: false,
+            };
+            let mut resp = rendered_to_axum_response(write_error_as(proto, &canonical));
             if let Some(sec) = sched_err.retry_after_sec() {
                 if let Ok(val) = HeaderValue::from_str(&sec.to_string()) {
                     resp.headers_mut().insert(header::RETRY_AFTER, val);
@@ -851,24 +1176,299 @@ async fn handle_anthropic_native(
             }
             resp
         }
-        Err(GatewayError::Proto(proto_err)) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": {
-                    "type": "invalid_request_error",
-                    "code": "invalid_request",
-                    "message": proto_err.to_string(),
-                }
-            })),
-        )
-            .into_response(),
+        Err(GatewayError::Proto(proto_err)) => {
+            localized_error_response(proto, 400, "invalid_request", proto_err.to_string())
+        }
         Err(e) => {
-            warn!(error = %e, "native Anthropic dataplane error");
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": { "type": "api_error", "message": e.to_string() } })),
-            )
-                .into_response()
+            warn!(error = %e, "unified dataplane execution error");
+            localized_error_response(proto, 502, "upstream_error", e.to_string())
+        }
+    }
+}
+
+async fn handle_responses_websocket(
+    state: &GatewayHttpState,
+    req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let Some(dp) = state.dataplane.clone() else {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            503,
+            "dataplane_unwired",
+            "Rust Responses WebSocket dataplane is not initialized",
+        );
+    };
+
+    let (mut parts, _body) = req.into_parts();
+    let api_key = match authenticate_and_check_quota(
+        &dp,
+        state.rate_limiter.as_ref(),
+        &parts.headers,
+        &parts.uri,
+        WireProtocol::OpenAiResponses,
+    )
+    .await
+    {
+        Ok(rec) => rec,
+        Err(resp) => return resp,
+    };
+
+    let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+        Ok(u) => u,
+        Err(rej) => return rej.into_response(),
+    };
+
+    let headers = parts.headers;
+    let path = parts.uri.path().to_owned();
+    let platforms = to_enabled_target_platforms(state.dataplane_platforms);
+
+    ws.on_upgrade(move |socket| async move {
+        run_responses_ws_session(socket, dp, headers, path, api_key, platforms, inflight).await;
+    })
+}
+
+async fn run_responses_ws_session(
+    mut socket: WebSocket,
+    dp: GatewayDataPlane,
+    headers: http::HeaderMap,
+    path: String,
+    api_key: ApiKeyAuthRecord,
+    enabled_platforms: EnabledTargetPlatforms,
+    _inflight: InflightGuard,
+) {
+    let client_ip = extract_client_ip(&headers);
+    let device_id = extract_device_id(&headers, None);
+    let mut turn_counter: u64 = 0;
+
+    while let Some(Ok(msg)) = socket.recv().await {
+        let frame_bytes: Vec<u8> = match msg {
+            WsMessage::Text(utf8) => utf8.as_bytes().to_vec(),
+            WsMessage::Binary(bin) => bin.to_vec(),
+            WsMessage::Ping(p) => {
+                let _ = socket.send(WsMessage::Pong(p)).await;
+                continue;
+            }
+            WsMessage::Pong(_) => continue,
+            WsMessage::Close(_) => break,
+        };
+
+        if frame_bytes.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+
+        // Ignore or acknowledge control frames (`ping`, `response.cancel`, `interrupt`).
+        if let Ok(ctrl) = serde_json::from_slice::<serde_json::Value>(&frame_bytes) {
+            if let Some(t) = ctrl.get("type").and_then(|v| v.as_str()) {
+                if t == "ping" {
+                    let _ = socket
+                        .send(WsMessage::Text(r#"{"type":"pong"}"#.into()))
+                        .await;
+                    continue;
+                }
+                if t == "response.cancel" || t == "interrupt" {
+                    let ack = json!({
+                        "type": "response.cancelled",
+                        "sequence_number": 0,
+                    })
+                    .to_string();
+                    let _ = socket.send(WsMessage::Text(ack.into())).await;
+                    continue;
+                }
+            }
+        }
+
+        turn_counter += 1;
+        let parsed_res = OpenAiResponsesWireParser.parse_normalized(&frame_bytes, &headers);
+        let mut parsed = match parsed_res {
+            Ok(p) => p,
+            Err(e) => {
+                let fail_frame = json!({
+                    "type": "response.failed",
+                    "sequence_number": 0,
+                    "response": {
+                        "object": "response",
+                        "status": "failed",
+                        "error": {
+                            "code": "invalid_request",
+                            "message": e.to_string(),
+                        }
+                    }
+                })
+                .to_string();
+                if socket
+                    .send(WsMessage::Text(fail_frame.into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        // Handle `"generate": false` warmup frame (#22 Rule 6): synthesize bare JSON warmup events
+        // and store warmup directives/items in `PreviousResponseStore` for Turn 2 continuation!
+        if parsed.passthrough.extra_fields.get("generate") == Some(&serde_json::Value::Bool(false))
+        {
+            dp.failover
+                .previous_responses()
+                .expand_into_request(&mut parsed);
+            let now_ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let warmup_id = format!("resp_warmup_{now_ns:x}_{turn_counter}");
+            let frames = render_ws_warmup_events(&parsed.facts.requested_model, Some(&warmup_id));
+            dp.failover
+                .previous_responses()
+                .record(warmup_id, parsed.directives, parsed.items);
+            let mut send_failed = false;
+            for frame in frames {
+                if socket.send(WsMessage::Text(frame.into())).await.is_err() {
+                    send_failed = true;
+                    break;
+                }
+            }
+            if send_failed {
+                break;
+            }
+            continue;
+        }
+
+        let conc_permit = match dp
+            .auth_store
+            .acquire_concurrency(api_key.id.as_str(), api_key.max_concurrency.unwrap_or(0))
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                let fail_frame = json!({
+                    "type": "response.failed",
+                    "sequence_number": 0,
+                    "response": {
+                        "object": "response",
+                        "status": "failed",
+                        "error": {
+                            "code": "rate_limit_exceeded",
+                            "message": e.to_string(),
+                        }
+                    }
+                })
+                .to_string();
+                if socket
+                    .send(WsMessage::Text(fail_frame.into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let req_id = CompactString::from(format!("ws_{now_ns:x}_{turn_counter}"));
+        let u_ctx = UnifiedRequestContext {
+            request_id: req_id,
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesWs,
+            method: "WS".to_owned(),
+            path: path.clone(),
+            headers: headers.clone(),
+            raw_body: Bytes::from(frame_bytes),
+            api_key: api_key.clone(),
+            client_ip: client_ip.clone(),
+            device_id: device_id.clone(),
+            enabled_platforms,
+        };
+
+        match dp.failover.execute_unified(u_ctx).await {
+            Ok(UnifiedExecutionOutcome::Stream(mut stream_resp)) => {
+                let mut line_buf = Vec::new();
+                let mut client_closed = false;
+                while let Some(chunk) = stream_resp.body_rx.recv().await {
+                    line_buf.extend_from_slice(&chunk);
+                    while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
+                        let line_bytes: Vec<u8> = line_buf.drain(..=nl).collect();
+                        let line = String::from_utf8_lossy(&line_bytes);
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty()
+                            && socket
+                                .send(WsMessage::Text(trimmed.to_owned().into()))
+                                .await
+                                .is_err()
+                        {
+                            client_closed = true;
+                            break;
+                        }
+                    }
+                    if client_closed {
+                        break;
+                    }
+                }
+                if !client_closed && !line_buf.is_empty() {
+                    let rem = String::from_utf8_lossy(&line_buf);
+                    let trimmed = rem.trim();
+                    if !trimmed.is_empty() {
+                        let _ = socket
+                            .send(WsMessage::Text(trimmed.to_owned().into()))
+                            .await;
+                    }
+                }
+                drop(conc_permit);
+                if client_closed {
+                    break;
+                }
+            }
+            Ok(UnifiedExecutionOutcome::Immediate(rendered)) => {
+                drop(conc_permit);
+                let body_str = String::from_utf8_lossy(&rendered.body);
+                let err_val: serde_json::Value = serde_json::from_str(&body_str)
+                    .unwrap_or_else(|_| json!({ "message": body_str }));
+                let fail_frame = json!({
+                    "type": "response.failed",
+                    "sequence_number": 0,
+                    "response": {
+                        "object": "response",
+                        "status": "failed",
+                        "error": err_val.get("error").cloned().unwrap_or(err_val),
+                    }
+                })
+                .to_string();
+                if socket
+                    .send(WsMessage::Text(fail_frame.into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(UnifiedExecutionOutcome::FallbackToNode) | Err(_) => {
+                drop(conc_permit);
+                let fail_frame = json!({
+                    "type": "response.failed",
+                    "sequence_number": 0,
+                    "response": {
+                        "object": "response",
+                        "status": "failed",
+                        "error": {
+                            "code": "upstream_unavailable",
+                            "message": "Responses WebSocket upstream unavailable",
+                        }
+                    }
+                })
+                .to_string();
+                if socket
+                    .send(WsMessage::Text(fail_frame.into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
         }
     }
 }

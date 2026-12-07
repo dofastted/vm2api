@@ -1,0 +1,544 @@
+//! Per-attempt Copy-on-Write (`AttemptDraft`) state and bidirectional reverse-mapping table
+//! (`AttemptIdMap`) ensuring 100% zero-pollution rollback across slot or platform failovers.
+
+use crate::facts::RoutingFacts;
+use crate::model::{
+    FlatItem, FlatToolDef, GenerationParams, NormalizedFlatRequest, PlatformPassthrough,
+    ProtocolSemantics, SystemDirective, ToolChoice,
+};
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+
+#[derive(Clone, Default, Eq, PartialEq)]
+struct BidirectionalMap {
+    client_to_upstream: HashMap<String, String>,
+    upstream_to_client: HashMap<String, String>,
+}
+
+impl BidirectionalMap {
+    fn insert(&mut self, client_val: impl Into<String>, upstream_val: impl Into<String>) {
+        let c = client_val.into();
+        let u = upstream_val.into();
+        if c == u {
+            return;
+        }
+        if let Some(prev_u) = self.client_to_upstream.insert(c.clone(), u.clone()) {
+            if prev_u != u {
+                self.upstream_to_client.remove(&prev_u);
+            }
+        }
+        if let Some(prev_c) = self.upstream_to_client.insert(u, c.clone()) {
+            if prev_c != c {
+                self.client_to_upstream.remove(&prev_c);
+            }
+        }
+    }
+
+    fn to_upstream<'a>(&'a self, client_val: &'a str) -> &'a str {
+        self.client_to_upstream
+            .get(client_val)
+            .map(String::as_str)
+            .unwrap_or(client_val)
+    }
+
+    fn to_client<'a>(&'a self, upstream_val: &'a str) -> &'a str {
+        self.upstream_to_client
+            .get(upstream_val)
+            .map(String::as_str)
+            .unwrap_or(upstream_val)
+    }
+
+    fn len(&self) -> usize {
+        self.client_to_upstream.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.client_to_upstream.is_empty()
+    }
+}
+
+/// Bidirectional per-attempt mapping table recording all outbound rewrites so response
+/// decoders / stream middlewares can deterministically restore client-facing identifiers
+/// and redacted secrets without cross-attempt leakage.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct AttemptIdMap {
+    tool_ids: BidirectionalMap,
+    tool_names: BidirectionalMap,
+    /// Keyed by `(upstream_tool_name_or_wildcard, param_name)`.
+    tool_params_to_upstream: HashMap<(String, String), String>,
+    tool_params_to_client: HashMap<(String, String), String>,
+    virtual_paths: BidirectionalMap,
+    git_shas: BidirectionalMap,
+    /// `placeholder -> raw_sensitive_secret` (never printed in `Debug` output).
+    redaction_placeholder_to_secret: HashMap<String, String>,
+    redaction_secret_to_placeholder: HashMap<String, String>,
+}
+
+impl fmt::Debug for AttemptIdMap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AttemptIdMap")
+            .field("tool_ids_count", &self.tool_ids.len())
+            .field("tool_names_count", &self.tool_names.len())
+            .field("tool_params_count", &self.tool_params_to_upstream.len())
+            .field("virtual_paths_count", &self.virtual_paths.len())
+            .field("git_shas_count", &self.git_shas.len())
+            .field(
+                "redaction_entries",
+                &format_args!("<{} redacted>", self.redaction_placeholder_to_secret.len()),
+            )
+            .finish()
+    }
+}
+
+impl AttemptIdMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tool_ids.is_empty()
+            && self.tool_names.is_empty()
+            && self.tool_params_to_upstream.is_empty()
+            && self.virtual_paths.is_empty()
+            && self.git_shas.is_empty()
+            && self.redaction_placeholder_to_secret.is_empty()
+    }
+
+    // --- Tool Call IDs (e.g. Feistel `toolu_*` / cross-protocol sanitized IDs) ---
+
+    pub fn record_tool_id(&mut self, client_id: impl Into<String>, upstream_id: impl Into<String>) {
+        self.tool_ids.insert(client_id, upstream_id);
+    }
+
+    pub fn to_upstream_tool_id<'a>(&'a self, client_id: &'a str) -> &'a str {
+        self.tool_ids.to_upstream(client_id)
+    }
+
+    pub fn to_client_tool_id<'a>(&'a self, upstream_id: &'a str) -> &'a str {
+        self.tool_ids.to_client(upstream_id)
+    }
+
+    // --- Tool Names (e.g. `mcp__*` flattening / namespace prefixing) ---
+
+    pub fn record_tool_name(
+        &mut self,
+        client_name: impl Into<String>,
+        upstream_name: impl Into<String>,
+    ) {
+        self.tool_names.insert(client_name, upstream_name);
+    }
+
+    pub fn to_upstream_tool_name<'a>(&'a self, client_name: &'a str) -> &'a str {
+        self.tool_names.to_upstream(client_name)
+    }
+
+    pub fn to_client_tool_name<'a>(&'a self, upstream_name: &'a str) -> &'a str {
+        self.tool_names.to_client(upstream_name)
+    }
+
+    // --- Tool Parameter Names (e.g. Gemini agy bridge `toolSummary` collision avoidance) ---
+
+    pub fn record_tool_param_name(
+        &mut self,
+        tool_name: impl Into<String>,
+        client_param: impl Into<String>,
+        upstream_param: impl Into<String>,
+    ) {
+        let t = tool_name.into();
+        let c = client_param.into();
+        let u = upstream_param.into();
+        if c == u {
+            return;
+        }
+        self.tool_params_to_upstream
+            .insert((t.clone(), c.clone()), u.clone());
+        self.tool_params_to_client.insert((t, u), c);
+    }
+
+    pub fn to_upstream_tool_param<'a>(&'a self, tool_name: &str, client_param: &'a str) -> &'a str {
+        self.tool_params_to_upstream
+            .get(&(tool_name.to_owned(), client_param.to_owned()))
+            .map(String::as_str)
+            .unwrap_or(client_param)
+    }
+
+    pub fn to_client_tool_param<'a>(&'a self, tool_name: &str, upstream_param: &'a str) -> &'a str {
+        self.tool_params_to_client
+            .get(&(tool_name.to_owned(), upstream_param.to_owned()))
+            .map(String::as_str)
+            .unwrap_or(upstream_param)
+    }
+
+    // --- Virtual CWD / Path Mappings ---
+
+    pub fn record_path_mapping(
+        &mut self,
+        client_path: impl Into<String>,
+        slot_virtual_path: impl Into<String>,
+    ) {
+        self.virtual_paths.insert(client_path, slot_virtual_path);
+    }
+
+    pub fn to_slot_path<'a>(&'a self, client_path: &'a str) -> &'a str {
+        self.virtual_paths.to_upstream(client_path)
+    }
+
+    pub fn to_client_path<'a>(&'a self, slot_path: &'a str) -> &'a str {
+        self.virtual_paths.to_client(slot_path)
+    }
+
+    /// Replaces any slot virtual path occurrences in `text` back to client paths.
+    pub fn restore_virtual_paths_in_text(&self, text: &str) -> String {
+        if self.virtual_paths.is_empty() || text.is_empty() {
+            return text.to_owned();
+        }
+        let mut out = text.to_owned();
+        // Replace longer virtual paths first to avoid prefix-shadowing.
+        let mut pairs: Vec<(&String, &String)> =
+            self.virtual_paths.upstream_to_client.iter().collect();
+        pairs.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        for (slot_p, client_p) in pairs {
+            if out.contains(slot_p.as_str()) {
+                out = out.replace(slot_p.as_str(), client_p.as_str());
+            }
+        }
+        out
+    }
+
+    // --- Git SHA Mappings ---
+
+    pub fn record_git_sha(&mut self, client_sha: impl Into<String>, slot_sha: impl Into<String>) {
+        self.git_shas.insert(client_sha, slot_sha);
+    }
+
+    pub fn to_slot_git_sha<'a>(&'a self, client_sha: &'a str) -> &'a str {
+        self.git_shas.to_upstream(client_sha)
+    }
+
+    pub fn to_client_git_sha<'a>(&'a self, slot_sha: &'a str) -> &'a str {
+        self.git_shas.to_client(slot_sha)
+    }
+
+    pub fn has_git_shas(&self) -> bool {
+        !self.git_shas.is_empty()
+    }
+
+    /// Replaces any slot-mapped Git SHA occurrences in `text` back to client Git SHAs,
+    /// sorted longest-first and guarded by strict hex word boundaries so short `7..=12` SHAs
+    /// never match inside longer 16/40/64-char hex strings.
+    pub fn restore_git_shas_in_text(&self, text: &str) -> String {
+        if self.git_shas.is_empty() || text.is_empty() {
+            return text.to_owned();
+        }
+        let mut out = text.to_owned();
+        let mut pairs: Vec<(&String, &String)> = self.git_shas.upstream_to_client.iter().collect();
+        pairs.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        for (slot_sha, client_sha) in pairs {
+            if out.contains(slot_sha.as_str()) {
+                out = replace_hex_word_bounded(&out, slot_sha.as_str(), client_sha.as_str());
+            }
+        }
+        out
+    }
+
+    /// Maximum byte length of any recorded slot-side `virtual_path` token.
+    pub fn max_virtual_path_hold_bytes(&self) -> usize {
+        self.virtual_paths
+            .upstream_to_client
+            .keys()
+            .map(String::len)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// True if `tail` is a non-empty strict prefix of any recorded slot `virtual_path`.
+    pub fn is_incomplete_virtual_path_prefix(&self, tail: &str) -> bool {
+        if tail.is_empty() {
+            return false;
+        }
+        self.virtual_paths
+            .upstream_to_client
+            .keys()
+            .any(|k| k.len() > tail.len() && k.starts_with(tail))
+    }
+
+    /// True if `tail` (a non-empty trailing hex run) equals or is a prefix of any recorded slot `git_sha`.
+    pub fn is_candidate_git_sha_prefix_or_exact(&self, tail: &str) -> bool {
+        if tail.is_empty() {
+            return false;
+        }
+        self.git_shas
+            .upstream_to_client
+            .keys()
+            .any(|k| k.len() >= tail.len() && k.starts_with(tail))
+    }
+
+    /// Maximum byte length of any recorded redaction placeholder token.
+    pub fn max_redaction_hold_bytes(&self) -> usize {
+        self.redaction_placeholder_to_secret
+            .keys()
+            .map(String::len)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// True if `tail` is a non-empty strict prefix of any recorded redaction placeholder.
+    pub fn is_incomplete_redaction_prefix(&self, tail: &str) -> bool {
+        if tail.is_empty() {
+            return false;
+        }
+        self.redaction_placeholder_to_secret
+            .keys()
+            .any(|k| k.len() > tail.len() && k.starts_with(tail))
+    }
+
+    /// Maximum byte length of any recorded slot-side `virtual_path` or `git_sha` token.
+    pub fn max_slot_token_hold_bytes(&self) -> usize {
+        let max_vp = self.max_virtual_path_hold_bytes();
+        let max_sha = self
+            .git_shas
+            .upstream_to_client
+            .keys()
+            .map(String::len)
+            .max()
+            .unwrap_or(0);
+        max_vp.max(max_sha)
+    }
+
+    /// True if `tail` is a non-empty strict prefix of any recorded slot `git_sha` or `virtual_path`.
+    pub fn is_incomplete_slot_token_prefix(&self, tail: &str) -> bool {
+        if tail.is_empty() {
+            return false;
+        }
+        self.git_shas
+            .upstream_to_client
+            .keys()
+            .any(|k| k.len() > tail.len() && k.starts_with(tail))
+            || self.is_incomplete_virtual_path_prefix(tail)
+    }
+
+    // --- Fail-Closed Redaction Placeholder Mappings ---
+
+    pub fn record_redaction(
+        &mut self,
+        placeholder: impl Into<String>,
+        raw_secret: impl Into<String>,
+    ) {
+        let p = placeholder.into();
+        let s = raw_secret.into();
+        if p.is_empty() || p == s {
+            return;
+        }
+        self.redaction_placeholder_to_secret
+            .insert(p.clone(), s.clone());
+        self.redaction_secret_to_placeholder.insert(s, p);
+    }
+
+    pub fn placeholder_for_secret<'a>(&'a self, raw_secret: &'a str) -> Option<&'a str> {
+        self.redaction_secret_to_placeholder
+            .get(raw_secret)
+            .map(String::as_str)
+    }
+
+    pub fn secret_for_placeholder<'a>(&'a self, placeholder: &'a str) -> Option<&'a str> {
+        self.redaction_placeholder_to_secret
+            .get(placeholder)
+            .map(String::as_str)
+    }
+
+    pub fn has_redactions(&self) -> bool {
+        !self.redaction_placeholder_to_secret.is_empty()
+    }
+
+    /// Restores all recorded redaction placeholders inside a completed text chunk.
+    pub fn unmask_redacted_text(&self, text: &str) -> String {
+        if self.redaction_placeholder_to_secret.is_empty() || text.is_empty() {
+            return text.to_owned();
+        }
+        let mut out = text.to_owned();
+        let mut pairs: Vec<(&String, &String)> =
+            self.redaction_placeholder_to_secret.iter().collect();
+        pairs.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        for (placeholder, secret) in pairs {
+            if out.contains(placeholder.as_str()) {
+                out = out.replace(placeholder.as_str(), secret.as_str());
+            }
+        }
+        out
+    }
+}
+
+fn replace_hex_word_bounded(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return haystack.to_owned();
+    }
+    let bytes = haystack.as_bytes();
+    let mut out = String::with_capacity(haystack.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = haystack[cursor..].find(needle) {
+        let start = cursor + rel;
+        let end = start + needle.len();
+        let prev_is_hex = start > 0 && bytes[start - 1].is_ascii_hexdigit();
+        let next_is_hex = end < bytes.len() && bytes[end].is_ascii_hexdigit();
+        if !prev_is_hex && !next_is_hex {
+            out.push_str(&haystack[cursor..start]);
+            out.push_str(replacement);
+            cursor = end;
+        } else {
+            // Advance safely to the next UTF-8 char boundary past `start`.
+            let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&haystack[cursor..start + step]);
+            cursor = start + step;
+        }
+    }
+    out.push_str(&haystack[cursor..]);
+    out
+}
+
+/// Copy-on-Write per-attempt draft derived in O(1) from `Arc<NormalizedFlatRequest>`.
+///
+/// Any mutation in `PlatformPreSanitizer`, `NativeRedactor`, or `Downgrade` model override
+/// clones only the touched section into this draft, leaving the shared `Arc<NormalizedFlatRequest>`
+/// 100% untouched for clean failover retries onto another slot or another platform.
+#[derive(Clone, Debug)]
+pub struct AttemptDraft {
+    base: Arc<NormalizedFlatRequest>,
+    effective_model_override: Option<String>,
+    directives_override: Option<Vec<SystemDirective>>,
+    items_override: Option<Vec<FlatItem>>,
+    tools_override: Option<Vec<FlatToolDef>>,
+    tool_choice_override: Option<ToolChoice>,
+    params_override: Option<GenerationParams>,
+    semantics_override: Option<ProtocolSemantics>,
+    passthrough_override: Option<PlatformPassthrough>,
+    pub id_map: AttemptIdMap,
+}
+
+impl AttemptDraft {
+    /// Constructs a fresh, zero-allocation COW view over `base`.
+    pub fn from_shared(base: Arc<NormalizedFlatRequest>) -> Self {
+        Self {
+            base,
+            effective_model_override: None,
+            directives_override: None,
+            items_override: None,
+            tools_override: None,
+            tool_choice_override: None,
+            params_override: None,
+            semantics_override: None,
+            passthrough_override: None,
+            id_map: AttemptIdMap::new(),
+        }
+    }
+
+    /// Returns the underlying immutable `Arc<NormalizedFlatRequest>`.
+    pub fn shared_base(&self) -> &Arc<NormalizedFlatRequest> {
+        &self.base
+    }
+
+    /// True if no section has been Copy-on-Write cloned and `id_map` is empty.
+    pub fn is_unmodified(&self) -> bool {
+        self.effective_model_override.is_none()
+            && self.directives_override.is_none()
+            && self.items_override.is_none()
+            && self.tools_override.is_none()
+            && self.tool_choice_override.is_none()
+            && self.params_override.is_none()
+            && self.semantics_override.is_none()
+            && self.passthrough_override.is_none()
+            && self.id_map.is_empty()
+    }
+
+    pub fn facts(&self) -> &RoutingFacts {
+        &self.base.facts
+    }
+
+    pub fn effective_model(&self) -> &str {
+        self.effective_model_override
+            .as_deref()
+            .unwrap_or(self.base.facts.requested_model.as_str())
+    }
+
+    pub fn set_effective_model(&mut self, model: impl Into<String>) {
+        self.effective_model_override = Some(model.into());
+    }
+
+    pub fn directives(&self) -> &[SystemDirective] {
+        self.directives_override
+            .as_deref()
+            .unwrap_or(&self.base.directives)
+    }
+
+    pub fn directives_mut(&mut self) -> &mut Vec<SystemDirective> {
+        self.directives_override
+            .get_or_insert_with(|| self.base.directives.clone())
+    }
+
+    pub fn items(&self) -> &[FlatItem] {
+        self.items_override.as_deref().unwrap_or(&self.base.items)
+    }
+
+    pub fn items_mut(&mut self) -> &mut Vec<FlatItem> {
+        self.items_override
+            .get_or_insert_with(|| self.base.items.clone())
+    }
+
+    pub fn tools(&self) -> &[FlatToolDef] {
+        self.tools_override.as_deref().unwrap_or(&self.base.tools)
+    }
+
+    pub fn tools_mut(&mut self) -> &mut Vec<FlatToolDef> {
+        self.tools_override
+            .get_or_insert_with(|| self.base.tools.clone())
+    }
+
+    pub fn tool_choice(&self) -> &ToolChoice {
+        self.tool_choice_override
+            .as_ref()
+            .unwrap_or(&self.base.tool_choice)
+    }
+
+    pub fn tool_choice_mut(&mut self) -> &mut ToolChoice {
+        self.tool_choice_override
+            .get_or_insert_with(|| self.base.tool_choice.clone())
+    }
+
+    pub fn params(&self) -> &GenerationParams {
+        self.params_override.as_ref().unwrap_or(&self.base.params)
+    }
+
+    pub fn params_mut(&mut self) -> &mut GenerationParams {
+        self.params_override
+            .get_or_insert_with(|| self.base.params.clone())
+    }
+
+    pub fn semantics(&self) -> &ProtocolSemantics {
+        self.semantics_override
+            .as_ref()
+            .unwrap_or(&self.base.semantics)
+    }
+
+    pub fn semantics_mut(&mut self) -> &mut ProtocolSemantics {
+        self.semantics_override
+            .get_or_insert_with(|| self.base.semantics)
+    }
+
+    pub fn passthrough(&self) -> &PlatformPassthrough {
+        self.passthrough_override
+            .as_ref()
+            .unwrap_or(&self.base.passthrough)
+    }
+
+    pub fn passthrough_mut(&mut self) -> &mut PlatformPassthrough {
+        self.passthrough_override
+            .get_or_insert_with(|| self.base.passthrough.clone())
+    }
+
+    /// Index of the first `FlatRole::Assistant` item in the current draft view.
+    pub fn first_assistant_index(&self) -> Option<usize> {
+        self.items()
+            .iter()
+            .position(|it| it.role == crate::model::FlatRole::Assistant)
+    }
+}

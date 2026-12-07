@@ -6,6 +6,7 @@ use gateway_store::{
     resolve_redis_command_timeout_ms_from_env, resolve_redis_connect_timeout_ms_from_env,
     resolve_redis_key_prefix_from_env, resolve_redis_url_from_env,
 };
+use scheduler_proto::NodeType;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -20,6 +21,7 @@ pub enum DataplaneMode {
     Off,
     Shadow,
     Anthropic,
+    All,
 }
 
 impl DataplaneMode {
@@ -27,6 +29,7 @@ impl DataplaneMode {
         match raw.unwrap_or("").trim().to_ascii_lowercase().as_str() {
             "shadow" => Self::Shadow,
             "anthropic" => Self::Anthropic,
+            "all" | "*" => Self::All,
             _ => Self::Off,
         }
     }
@@ -36,7 +39,115 @@ impl DataplaneMode {
             Self::Off => "off",
             Self::Shadow => "shadow",
             Self::Anthropic => "anthropic",
+            Self::All => "all",
         }
+    }
+}
+
+/// Per-platform Rust dataplane cutover switches (`KIN_RUST_DATAPLANE_PLATFORMS`).
+/// Defaults to all `false` (`off`) so production traffic remains 100% on hosted Node unless opted in.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DataplanePlatforms {
+    pub anthropic: bool,
+    pub codex: bool,
+    pub gemini: bool,
+    pub api: bool,
+}
+
+impl DataplanePlatforms {
+    pub const fn off() -> Self {
+        Self {
+            anthropic: false,
+            codex: false,
+            gemini: false,
+            api: false,
+        }
+    }
+
+    pub const fn all() -> Self {
+        Self {
+            anthropic: true,
+            codex: true,
+            gemini: true,
+            api: true,
+        }
+    }
+
+    pub const fn anthropic_default() -> Self {
+        Self {
+            anthropic: true,
+            codex: false,
+            gemini: false,
+            api: true,
+        }
+    }
+
+    pub fn from_mode(mode: DataplaneMode) -> Self {
+        match mode {
+            DataplaneMode::Off | DataplaneMode::Shadow => Self::off(),
+            DataplaneMode::Anthropic => Self::anthropic_default(),
+            DataplaneMode::All => Self::all(),
+        }
+    }
+
+    pub fn parse_env(platforms_raw: Option<&str>, fallback_mode: DataplaneMode) -> Self {
+        let Some(trimmed) = platforms_raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::from_mode(fallback_mode);
+        };
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(lower.as_str(), "off" | "none" | "0" | "false") {
+            return Self::off();
+        }
+        if matches!(lower.as_str(), "all" | "*") {
+            return Self::all();
+        }
+
+        let mut out = Self::off();
+        for tok in lower.split(',') {
+            match tok.trim() {
+                "all" | "*" => return Self::all(),
+                "anthropic" | "claude" | "cc" => out.anthropic = true,
+                "codex" | "openai" => out.codex = true,
+                "gemini" | "google" => out.gemini = true,
+                "api" | "api_direct" | "direct" => out.api = true,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    pub fn any_enabled(&self) -> bool {
+        self.anthropic || self.codex || self.gemini || self.api
+    }
+
+    pub fn all_enabled(&self) -> bool {
+        self.anthropic && self.codex && self.gemini && self.api
+    }
+
+    pub fn is_node_type_enabled(&self, node_type: NodeType) -> bool {
+        match node_type {
+            NodeType::ClaudeVm => self.anthropic,
+            NodeType::CodexVm => self.codex,
+            NodeType::GeminiEnv => self.gemini,
+            NodeType::ApiEndpoint => self.api,
+        }
+    }
+
+    pub fn owned_node_types(&self) -> Vec<NodeType> {
+        let mut out = Vec::with_capacity(4);
+        if self.anthropic {
+            out.push(NodeType::ClaudeVm);
+        }
+        if self.codex {
+            out.push(NodeType::CodexVm);
+        }
+        if self.gemini {
+            out.push(NodeType::GeminiEnv);
+        }
+        if self.api {
+            out.push(NodeType::ApiEndpoint);
+        }
+        out
     }
 }
 
@@ -71,6 +182,7 @@ pub struct GatewayConfig {
     pub scheduler_token_file: PathBuf,
     pub internal_token: String,
     pub dataplane_mode: DataplaneMode,
+    pub dataplane_platforms: DataplanePlatforms,
     pub db_driver: DbBackend,
     pub database_url: Option<String>,
     pub redis_url: Option<String>,
@@ -86,6 +198,9 @@ pub struct GatewayConfig {
     pub bluegreen_enabled: bool,
     pub standby_start: bool,
     pub crag_protocol_spec_path: Option<PathBuf>,
+    pub rate_capacity: f64,
+    pub rate_refill_per_sec: f64,
+    pub rate_capacity_explicit: bool,
 }
 
 impl Default for GatewayConfig {
@@ -109,6 +224,7 @@ impl Default for GatewayConfig {
             scheduler_token_file: run_dir.join("scheduler.token"),
             internal_token: generate_ephemeral_token(),
             dataplane_mode: DataplaneMode::Off,
+            dataplane_platforms: DataplanePlatforms::off(),
             db_driver: DbBackend::Sqlite,
             database_url: None,
             redis_url: None,
@@ -123,6 +239,9 @@ impl Default for GatewayConfig {
             bluegreen_enabled: false,
             standby_start: false,
             crag_protocol_spec_path: None,
+            rate_capacity: 60.0,
+            rate_refill_per_sec: 1.0,
+            rate_capacity_explicit: false,
         }
     }
 }
@@ -189,8 +308,21 @@ impl GatewayConfig {
             })
             .unwrap_or_else(generate_ephemeral_token);
 
-        let dataplane_mode =
+        let mut dataplane_mode =
             DataplaneMode::parse_env(std::env::var("KIN_RUST_DATAPLANE_MODE").ok().as_deref());
+        let dataplane_platforms = DataplanePlatforms::parse_env(
+            std::env::var("KIN_RUST_DATAPLANE_PLATFORMS")
+                .ok()
+                .as_deref(),
+            dataplane_mode,
+        );
+        if dataplane_mode == DataplaneMode::Off && dataplane_platforms.any_enabled() {
+            dataplane_mode = if dataplane_platforms == DataplanePlatforms::all() {
+                DataplaneMode::All
+            } else {
+                DataplaneMode::Anthropic
+            };
+        }
         let database_url = resolve_pg_database_url_from_env();
         let redis_url = resolve_redis_url_from_env();
         let db_driver = resolve_db_driver_from_env(database_url.as_deref());
@@ -229,6 +361,10 @@ impl GatewayConfig {
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
+        let (rate_capacity, rate_refill_per_sec, rate_capacity_explicit) = parse_rate_limit_env(
+            std::env::var("KIN_RATE_CAP").ok().as_deref(),
+            std::env::var("KIN_RATE_REFILL").ok().as_deref(),
+        );
 
         Self {
             project_root,
@@ -245,6 +381,7 @@ impl GatewayConfig {
             scheduler_token_file,
             internal_token,
             dataplane_mode,
+            dataplane_platforms,
             db_driver,
             database_url,
             redis_url,
@@ -260,6 +397,9 @@ impl GatewayConfig {
             bluegreen_enabled,
             standby_start,
             crag_protocol_spec_path,
+            rate_capacity,
+            rate_refill_per_sec,
+            rate_capacity_explicit,
         }
     }
 
@@ -278,6 +418,23 @@ impl GatewayConfig {
             redis_connect_timeout_ms: self.redis_connect_timeout_ms,
         }
     }
+}
+
+/// Parse `KIN_RATE_CAP` / `KIN_RATE_REFILL` matching `src/lib/core/config.mjs:255-257`.
+pub fn parse_rate_limit_env(cap_raw: Option<&str>, refill_raw: Option<&str>) -> (f64, f64, bool) {
+    let cap_trimmed = cap_raw.map(str::trim).filter(|s| !s.is_empty());
+    let rate_capacity_explicit = cap_trimmed.is_some();
+    let rate_capacity = cap_trimmed
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(60.0);
+    let rate_refill_per_sec = refill_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(1.0);
+    (rate_capacity, rate_refill_per_sec, rate_capacity_explicit)
 }
 
 fn generate_ephemeral_token() -> String {

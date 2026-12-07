@@ -1,0 +1,541 @@
+//! Symmetric response stream IR (`FlatStreamEvent` — 16 canonical variants) and
+//! `FlatResultCollector` (aggregates stream events into a non-streaming `CollectedFlatResponse`
+//! so streaming and non-streaming paths share 100% identical post-processing invariants).
+
+use crate::draft::AttemptIdMap;
+use crate::model::{FlatBlock, FlatMedia, FlatRole, IrError, SealedBlob, VendorSignature};
+use compact_str::CompactString;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// Exact count of canonical `FlatStreamEvent` variants in the symmetric response pipeline.
+pub const FLAT_STREAM_EVENT_VARIANT_COUNT: usize = 16;
+
+/// Protocol-neutral token usage telemetry.
+/// Uses `Option<u64>` so incremental `message_delta` updates do not overwrite `message_start`
+/// `input_tokens` / `cache_read_input_tokens` with zeros.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FlatUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_input_tokens: Option<u64>,
+    pub cache_creation_input_tokens: Option<u64>,
+    pub cache_creation_5m_tokens: Option<u64>,
+    pub cache_creation_1h_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+}
+
+impl FlatUsage {
+    pub fn merge_from(&mut self, newer: &Self) {
+        if let Some(v) = newer.input_tokens {
+            self.input_tokens = Some(v);
+        }
+        if let Some(v) = newer.output_tokens {
+            self.output_tokens = Some(v);
+        }
+        if let Some(v) = newer.cache_read_input_tokens {
+            self.cache_read_input_tokens = Some(v);
+        }
+        if let Some(v) = newer.cache_creation_input_tokens {
+            self.cache_creation_input_tokens = Some(v);
+        }
+        if let Some(v) = newer.cache_creation_5m_tokens {
+            self.cache_creation_5m_tokens = Some(v);
+        }
+        if let Some(v) = newer.cache_creation_1h_tokens {
+            self.cache_creation_1h_tokens = Some(v);
+        }
+        if let Some(v) = newer.reasoning_tokens {
+            self.reasoning_tokens = Some(v);
+        }
+    }
+}
+
+/// Canonical normalized stop reason across Anthropic, OpenAI Chat/Responses, and Gemini.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlatStopReason {
+    #[default]
+    EndTurn,
+    MaxTokens,
+    StopSequence,
+    ToolUse,
+    PauseTurn,
+    ContentFilter,
+    Refusal,
+    Other(CompactString),
+}
+
+/// Canonical in-stream or upstream error descriptor.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CanonicalStreamError {
+    pub code: CompactString,
+    pub message: String,
+    pub status: u16,
+    pub retryable: bool,
+    pub is_context_length_exceeded: bool,
+}
+
+/// The 16 canonical streaming events emitted by `UpstreamEventDecoder` implementations and
+/// consumed identically by `ClientStreamEncoder` (SSE) and `FlatResultCollector` (JSON).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum FlatStreamEvent {
+    // 1
+    MessageStart {
+        message_id: String,
+        model: String,
+        role: FlatRole,
+    },
+    // 2
+    ThinkingStart {
+        index: u32,
+    },
+    // 3
+    ThinkingDelta {
+        index: u32,
+        text: String,
+    },
+    // 4
+    ThinkingSignature {
+        index: u32,
+        signature: VendorSignature,
+    },
+    // 5
+    SealedThinking {
+        index: u32,
+        sealed: SealedBlob,
+    },
+    // 6
+    TextDelta {
+        index: u32,
+        text: String,
+    },
+    // 7
+    TextSignature {
+        index: u32,
+        signature: VendorSignature,
+    },
+    // 8
+    ToolCallStart {
+        index: u32,
+        call_id: String,
+        name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        signature: Option<VendorSignature>,
+    },
+    // 9
+    ToolCallArgsDelta {
+        index: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        partial_json: String,
+    },
+    // 10
+    ToolCallEnd {
+        index: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+    },
+    // 11
+    SearchResult {
+        index: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        payload: Value,
+    },
+    // 12
+    MediaOutput {
+        index: u32,
+        media: FlatMedia,
+    },
+    // 13
+    Usage(FlatUsage),
+    // 14
+    KeepAlive,
+    // 15
+    Stop {
+        reason: FlatStopReason,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stop_sequence: Option<String>,
+    },
+    // 16
+    Error(CanonicalStreamError),
+}
+
+impl FlatStreamEvent {
+    /// Applies reverse tool-ID, tool-name, virtual-path, and redaction mappings from `id_map`
+    /// in-place so streaming and non-streaming outputs share one restoration step.
+    pub fn apply_reverse_mappings(&mut self, id_map: &AttemptIdMap) {
+        if id_map.is_empty() {
+            return;
+        }
+        match self {
+            Self::ToolCallStart { call_id, name, .. } => {
+                let orig_id = id_map.to_client_tool_id(call_id).to_owned();
+                let orig_name = id_map.to_client_tool_name(name).to_owned();
+                *call_id = orig_id;
+                *name = orig_name;
+            }
+            Self::ToolCallArgsDelta {
+                call_id,
+                partial_json,
+                ..
+            } => {
+                if let Some(cid) = call_id {
+                    *cid = id_map.to_client_tool_id(cid).to_owned();
+                }
+                if !partial_json.is_empty() {
+                    let unmasked = id_map.unmask_redacted_text(partial_json);
+                    *partial_json = id_map.restore_virtual_paths_in_text(&unmasked);
+                }
+            }
+            Self::ToolCallEnd {
+                call_id: Some(cid), ..
+            } => {
+                *cid = id_map.to_client_tool_id(cid).to_owned();
+            }
+            Self::TextDelta { text, .. } | Self::ThinkingDelta { text, .. } => {
+                if !text.is_empty() {
+                    let unmasked = id_map.unmask_redacted_text(text);
+                    *text = id_map.restore_virtual_paths_in_text(&unmasked);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Aggregated non-streaming response produced by [`FlatResultCollector`].
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CollectedFlatResponse {
+    pub message_id: String,
+    pub model: String,
+    pub role: FlatRole,
+    pub blocks: Vec<FlatBlock>,
+    pub search_results: Vec<(Option<String>, Value)>,
+    pub stop_reason: FlatStopReason,
+    pub stop_sequence: Option<String>,
+    pub usage: FlatUsage,
+}
+
+#[derive(Debug)]
+enum BlockAccumulator {
+    Thinking {
+        text: String,
+        has_text: bool,
+        signature: Option<VendorSignature>,
+        sealed: Option<SealedBlob>,
+    },
+    Text {
+        text: String,
+        signature: Option<VendorSignature>,
+    },
+    ToolCall {
+        call_id: String,
+        name: String,
+        args_buf: String,
+        signature: Option<VendorSignature>,
+        closed: bool,
+    },
+    Media(FlatMedia),
+}
+
+/// Deterministic event-to-response aggregator ensuring `stream=false` responses undergo the
+/// exact same normalization rules as `stream=true`:
+/// - Empty `partial_json: ""` on zero-arg tools finalizes cleanly to `"{}"` on `ToolCallEnd`
+///   (#2101); unclosed tool calls without `ToolCallEnd` fail closed as truncated.
+/// - Nameless tool calls are filtered out.
+/// - Presence of valid `ToolCall` blocks promotes `EndTurn` stop reason to `ToolUse`.
+#[derive(Debug, Default)]
+pub struct FlatResultCollector {
+    message_id: String,
+    model: String,
+    role: FlatRole,
+    slots: BTreeMap<u32, BlockAccumulator>,
+    search_results: Vec<(Option<String>, Value)>,
+    usage: FlatUsage,
+    stop_reason: Option<FlatStopReason>,
+    stop_sequence: Option<String>,
+    terminal_error: Option<CanonicalStreamError>,
+}
+
+impl FlatResultCollector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, event: FlatStreamEvent) {
+        if self.terminal_error.is_some() {
+            return;
+        }
+        match event {
+            FlatStreamEvent::MessageStart {
+                message_id,
+                model,
+                role,
+            } => {
+                if !message_id.is_empty() {
+                    self.message_id = message_id;
+                }
+                if !model.is_empty() {
+                    self.model = model;
+                }
+                self.role = role;
+            }
+            FlatStreamEvent::ThinkingStart { index } => {
+                self.slots
+                    .entry(index)
+                    .or_insert(BlockAccumulator::Thinking {
+                        text: String::new(),
+                        has_text: false,
+                        signature: None,
+                        sealed: None,
+                    });
+            }
+            FlatStreamEvent::ThinkingDelta { index, text } => {
+                let entry = self
+                    .slots
+                    .entry(index)
+                    .or_insert(BlockAccumulator::Thinking {
+                        text: String::new(),
+                        has_text: false,
+                        signature: None,
+                        sealed: None,
+                    });
+                if let BlockAccumulator::Thinking {
+                    text: buf,
+                    has_text,
+                    ..
+                } = entry
+                {
+                    buf.push_str(&text);
+                    *has_text = true;
+                }
+            }
+            FlatStreamEvent::ThinkingSignature { index, signature } => {
+                let entry = self
+                    .slots
+                    .entry(index)
+                    .or_insert(BlockAccumulator::Thinking {
+                        text: String::new(),
+                        has_text: false,
+                        signature: None,
+                        sealed: None,
+                    });
+                if let BlockAccumulator::Thinking {
+                    signature: sig_slot,
+                    ..
+                } = entry
+                {
+                    *sig_slot = Some(signature);
+                }
+            }
+            FlatStreamEvent::SealedThinking { index, sealed } => {
+                self.slots.insert(
+                    index,
+                    BlockAccumulator::Thinking {
+                        text: String::new(),
+                        has_text: false,
+                        signature: None,
+                        sealed: Some(sealed),
+                    },
+                );
+            }
+            FlatStreamEvent::TextDelta { index, text } => {
+                let entry = self.slots.entry(index).or_insert(BlockAccumulator::Text {
+                    text: String::new(),
+                    signature: None,
+                });
+                if let BlockAccumulator::Text { text: buf, .. } = entry {
+                    buf.push_str(&text);
+                }
+            }
+            FlatStreamEvent::TextSignature { index, signature } => {
+                let entry = self.slots.entry(index).or_insert(BlockAccumulator::Text {
+                    text: String::new(),
+                    signature: None,
+                });
+                if let BlockAccumulator::Text {
+                    signature: sig_slot,
+                    ..
+                } = entry
+                {
+                    *sig_slot = Some(signature);
+                }
+            }
+            FlatStreamEvent::ToolCallStart {
+                index,
+                call_id,
+                name,
+                signature,
+            } => {
+                self.slots.insert(
+                    index,
+                    BlockAccumulator::ToolCall {
+                        call_id,
+                        name,
+                        args_buf: String::new(),
+                        signature,
+                        closed: false,
+                    },
+                );
+            }
+            FlatStreamEvent::ToolCallArgsDelta {
+                index,
+                partial_json,
+                ..
+            } => {
+                if let Some(BlockAccumulator::ToolCall { args_buf, .. }) =
+                    self.slots.get_mut(&index)
+                {
+                    // Explicit string handling: empty `""` delta is valid and never corrupts state.
+                    args_buf.push_str(&partial_json);
+                }
+            }
+            FlatStreamEvent::ToolCallEnd { index, .. } => {
+                if let Some(BlockAccumulator::ToolCall { closed, .. }) = self.slots.get_mut(&index)
+                {
+                    *closed = true;
+                }
+            }
+            FlatStreamEvent::SearchResult { query, payload, .. } => {
+                self.search_results.push((query, payload));
+            }
+            FlatStreamEvent::MediaOutput { index, media } => {
+                self.slots.insert(index, BlockAccumulator::Media(media));
+            }
+            FlatStreamEvent::Usage(u) => {
+                self.usage.merge_from(&u);
+            }
+            FlatStreamEvent::KeepAlive => {}
+            FlatStreamEvent::Stop {
+                reason,
+                stop_sequence,
+            } => {
+                self.stop_reason = Some(reason);
+                if stop_sequence.is_some() {
+                    self.stop_sequence = stop_sequence;
+                }
+            }
+            FlatStreamEvent::Error(err) => {
+                self.terminal_error = Some(err);
+            }
+        }
+    }
+
+    pub fn extend_events<I>(&mut self, events: I)
+    where
+        I: IntoIterator<Item = FlatStreamEvent>,
+    {
+        for ev in events {
+            self.push(ev);
+        }
+    }
+
+    /// Finalizes the collected stream into a [`CollectedFlatResponse`].
+    /// Fails closed on upstream `Error` events, missing `Stop` events, or unclosed `ToolCall` blocks.
+    pub fn finish(self) -> Result<CollectedFlatResponse, IrError> {
+        if let Some(err) = self.terminal_error {
+            return Err(IrError::StreamError {
+                code: err.code,
+                message: err.message,
+                status: err.status,
+            });
+        }
+        let Some(mut stop_reason) = self.stop_reason else {
+            return Err(IrError::TruncatedStream(
+                "stream ended without a terminal Stop event".to_owned(),
+            ));
+        };
+
+        let mut blocks = Vec::with_capacity(self.slots.len());
+        let mut has_valid_tool_call = false;
+
+        for (idx, slot) in self.slots {
+            match slot {
+                BlockAccumulator::Thinking {
+                    text,
+                    has_text,
+                    signature,
+                    sealed,
+                } => {
+                    blocks.push(FlatBlock::Thinking {
+                        text: has_text.then_some(text),
+                        signature,
+                        sealed,
+                    });
+                }
+                BlockAccumulator::Text { text, signature } => {
+                    if !text.is_empty() || signature.is_some() {
+                        blocks.push(FlatBlock::Text { text, signature });
+                    }
+                }
+                BlockAccumulator::ToolCall {
+                    call_id,
+                    name,
+                    args_buf,
+                    signature,
+                    closed,
+                } => {
+                    if !closed {
+                        return Err(IrError::TruncatedStream(format!(
+                            "tool_call at index {idx} ({name}) never received ToolCallEnd"
+                        )));
+                    }
+                    // Filter nameless calls uniformly across streaming & non-streaming.
+                    if name.trim().is_empty() {
+                        continue;
+                    }
+                    let trimmed = args_buf.trim();
+                    let args_json = if trimmed.is_empty() {
+                        "{}".to_owned()
+                    } else {
+                        strip_markdown_json_fence(trimmed).to_owned()
+                    };
+                    has_valid_tool_call = true;
+                    blocks.push(FlatBlock::ToolCall {
+                        call_id,
+                        name,
+                        args_json,
+                        signature,
+                    });
+                }
+                BlockAccumulator::Media(media) => {
+                    blocks.push(FlatBlock::Media(media));
+                }
+            }
+        }
+
+        if has_valid_tool_call && stop_reason == FlatStopReason::EndTurn {
+            stop_reason = FlatStopReason::ToolUse;
+        }
+
+        Ok(CollectedFlatResponse {
+            message_id: self.message_id,
+            model: self.model,
+            role: self.role,
+            blocks,
+            search_results: self.search_results,
+            stop_reason,
+            stop_sequence: self.stop_sequence,
+            usage: self.usage,
+        })
+    }
+}
+
+fn strip_markdown_json_fence(raw: &str) -> &str {
+    if let Some(rest) = raw
+        .strip_prefix("```json")
+        .or_else(|| raw.strip_prefix("```"))
+    {
+        if let Some(inner) = rest.strip_suffix("```") {
+            let trimmed = inner.trim();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    raw
+}

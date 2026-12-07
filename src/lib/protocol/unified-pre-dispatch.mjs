@@ -35,7 +35,7 @@ import { RefusalSessionBlocksRepo } from '../db/repos/refusal-session-blocks-rep
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { listVms } from '../vm/vm-registry.mjs'
 import { normalizeJevProfile, runProtocolIntercept } from './intercept-gate.mjs'
-import { JEV_SETTING, readJevConfig, scopeAccountFromVm } from './jev-intercept.mjs'
+import { JEV_SETTING, readJevConfig, scopeAccountFromGeminiEnv, scopeAccountFromVm } from './jev-intercept.mjs'
 
 const TRUSTED_DECISION_TAG = Symbol('vm2api.trusted_pre_dispatch')
 const SETTING_MISSING = Symbol('vm2api.setting_missing')
@@ -330,6 +330,24 @@ export function projectCandidateAccounts({
   return accounts
 }
 
+export function projectGeminiCandidateAccounts(geminiEnvs = [], { allowedEnvIds = null, ownerScope = null } = {}) {
+  const allowed =
+    allowedEnvIds instanceof Set ? allowedEnvIds : Array.isArray(allowedEnvIds) ? new Set(allowedEnvIds) : null
+  const accounts = []
+  for (const env of Array.isArray(geminiEnvs) ? geminiEnvs : []) {
+    if (!env || typeof env !== 'object') continue
+    if (env.schedulable === false || env.enabled === false) continue
+    if (env.auth_state && env.auth_state !== 'authorized') continue
+    const envId = String(env.id || env.env_id || '').trim()
+    if (!envId) continue
+    if (allowed && !allowed.has(envId)) continue
+    if (ownerScope && !vmMatchesOwnerScope(env, ownerScope)) continue
+    const account = scopeAccountFromGeminiEnv(env)
+    if (account) accounts.push(account)
+  }
+  return accounts
+}
+
 function sealDecision(decision) {
   Object.defineProperty(decision, TRUSTED_DECISION_TAG, {
     value: true,
@@ -469,7 +487,7 @@ export async function runUnifiedPreDispatch({
   const forceGate =
     enforceHardAndJev !== undefined
       ? enforceHardAndJev === true
-      : effectiveChannel === 'gemini' || effectiveChannel === 'search' || effectiveChannel === 'images'
+      : effectiveChannel === 'search' || effectiveChannel === 'images'
   const effectiveSkipDistill =
     skipDistill !== undefined ? skipDistill === true : effectiveChannel === 'search' || effectiveChannel === 'images'
 

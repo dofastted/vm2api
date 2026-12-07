@@ -185,6 +185,8 @@ export type UsageLogRow = {
   statusCode: number | null
   logMode: 'normal' | 'debug' | null
   inputTokens: number
+  /** 面板展示用实际加载总输入（含缓存写/读与上游原始注入提示词；不动计费）。 */
+  actualInputTokens?: number
   outputTokens: number
   /** null = 上游未报告写入量，不等于明确写入 0。 */
   cacheCreationInputTokens: number | null
