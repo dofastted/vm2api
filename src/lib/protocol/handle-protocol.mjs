@@ -2421,7 +2421,7 @@ export function createHandleProtocol(deps) {
           accountId: result?.account_id || result?.endpoint_id || null,
           apiKeyId: req.apiKeyRecord?.id || '',
         })
-        if (gemini429?.matched) {
+        if (gemini429?.matched && gemini429.clientError) {
           logBag.risk_upstream_reason = gemini429.reason
           logBag.risk_request_id = logCtx.request_id
           logBag._riskPolicy = riskState.policy
