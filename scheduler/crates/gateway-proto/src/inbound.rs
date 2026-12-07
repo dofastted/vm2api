@@ -662,6 +662,17 @@ pub fn is_official_claude_tool_name(
     )
 }
 
+fn has_official_only_tool_set(tools: &[Value]) -> bool {
+    if tools.is_empty() {
+        return false;
+    }
+    let spec = current_spec();
+    tools.iter().all(|tool| {
+        tool.is_object()
+            && is_official_claude_tool_name_with_spec(&spec, "", Some(tool), false, false)
+    })
+}
+
 /// Strict case-sensitive official Claude Code tool check evaluated against an explicit
 /// `ClaudeCodeSpec` instance (zero hardcoded builtin tool table).
 pub fn is_official_claude_tool_name_with_spec(
@@ -2476,7 +2487,15 @@ pub fn verify_official_claude_code_detailed(
                 &billing,
             );
         }
-        if !(is_explicit_aux_class || has_core_tools || (zero_tools && is_child_or_title_only)) {
+        let has_desktop_local_agent_tools = !has_core_tools
+            && has_verified_desktop_headers_map(&h)
+            && (!billing.present || billing.entrypoint == "local-agent")
+            && has_official_only_tool_set(tools);
+        if !(is_explicit_aux_class
+            || has_core_tools
+            || has_desktop_local_agent_tools
+            || (zero_tools && is_child_or_title_only))
+        {
             return make_result(
                 OfficialCcTier::SpoofedCc,
                 &[CompactString::const_new("missing_standard_tools")],
@@ -2646,7 +2665,11 @@ pub fn verify_official_claude_code_detailed(
                 &billing,
             );
         }
-        if !is_proxied_aux && !has_core_tools {
+        let has_proxied_cowork_tools = !has_core_tools
+            && billing.entrypoint == "local-agent"
+            && is_verified_proxied_cowork_local_agent(&h, body, &blocks)
+            && has_official_only_tool_set(tools);
+        if !is_proxied_aux && !has_core_tools && !has_proxied_cowork_tools {
             return make_result(
                 OfficialCcTier::ThirdParty,
                 &[CompactString::const_new("missing_standard_tools")],
