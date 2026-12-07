@@ -92,7 +92,8 @@ use gateway_proto::{
 use gateway_risk::{
     GEMINI_429_BLOCK_MESSAGE, PreDispatchDecision, PreDispatchInput,
     derive_gemini_prefix_seed_from_json, derive_gemini_stateless_session_id,
-    is_gemini_resource_exhausted_429, is_gemini_scope_model, is_gemini_upstream_429,
+    is_gemini_ban_eligible_429, is_gemini_ban_eligible_429_message,
+    is_gemini_individual_quota_text, is_gemini_resource_exhausted_429, is_gemini_scope_model,
 };
 use gateway_sanitize::PlatformPreSanitizer;
 use gateway_sanitize::anthropic::{AnthropicSanitizerConfig, ConfiguredAnthropicPreSanitizer};
@@ -2320,7 +2321,7 @@ impl FailoverRunner {
                 let err_msg_opt = last_canonical_err.as_ref().map(|e| e.message.clone());
                 let is_individual_quota = err_msg_opt
                     .as_deref()
-                    .is_some_and(|m| m.to_ascii_lowercase().contains("individual quota reached"));
+                    .is_some_and(is_gemini_individual_quota_text);
                 let error_class = match status_code {
                     429 if is_individual_quota => ErrorClass::QuotaExhausted,
                     429 => ErrorClass::RateLimit429,
@@ -2867,30 +2868,43 @@ impl FailoverRunner {
                         Some(&err_text),
                         self.engine().now_ms(),
                     );
-                    if let Some(obs) = self.observability() {
-                        let prov = match target_channel {
-                            TargetChannel::CodexOAuth
-                            | TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
-                            | TargetChannel::ApiDirect(WireProtocol::OpenAiResponses) => "openai",
-                            TargetChannel::GeminiCrag
-                            | TargetChannel::ApiDirect(WireProtocol::Gemini) => "gemini",
-                            _ => "anthropic",
-                        };
-                        if let Some(delta) = gateway_store::CredentialLifecycleDelta::attempt_error(
-                            node.node_id.as_str(),
-                            prov,
+                    let gemini_ban_eligible_429 = target_channel == TargetChannel::GeminiCrag
+                        && is_gemini_ban_eligible_429(
                             up_status.as_u16(),
-                            None,
-                        ) {
-                            obs.record_lifecycle_delta(delta);
+                            Some(class.reason.as_str()),
+                            &err_text,
+                        );
+                    let exempt_gemini_429_attempt_err = target_channel == TargetChannel::GeminiCrag
+                        && up_status == StatusCode::TOO_MANY_REQUESTS
+                        && !gemini_ban_eligible_429;
+                    if !exempt_gemini_429_attempt_err {
+                        if let Some(obs) = self.observability() {
+                            let prov = match target_channel {
+                                TargetChannel::CodexOAuth
+                                | TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
+                                | TargetChannel::ApiDirect(WireProtocol::OpenAiResponses) => {
+                                    "openai"
+                                }
+                                TargetChannel::GeminiCrag
+                                | TargetChannel::ApiDirect(WireProtocol::Gemini) => "gemini",
+                                _ => "anthropic",
+                            };
+                            if let Some(delta) =
+                                gateway_store::CredentialLifecycleDelta::attempt_error(
+                                    node.node_id.as_str(),
+                                    prov,
+                                    up_status.as_u16(),
+                                    None,
+                                )
+                            {
+                                obs.record_lifecycle_delta(delta);
+                            }
                         }
                     }
 
                     // `#3101` + `#3111` Google 429 immediate stop-loss + 10m channel-isolated session ban!
                     // NEVER cross-account switch on `TargetChannel::GeminiCrag` 429!
-                    if target_channel == TargetChannel::GeminiCrag
-                        && is_gemini_upstream_429(up_status.as_u16(), Some(class.reason.as_str()))
-                    {
+                    if gemini_ban_eligible_429 {
                         if let Some((guard, _)) = active_lease.take() {
                             let _ = guard.release_failure(
                                 ReleaseOutcome::Error,
@@ -3178,7 +3192,11 @@ impl FailoverRunner {
                         }
                         Err(err)
                             if target_channel == TargetChannel::GeminiCrag
-                                && is_gemini_upstream_429(err.status, Some(err.code.as_str())) =>
+                                && is_gemini_ban_eligible_429_message(
+                                    err.status,
+                                    Some(err.code.as_str()),
+                                    &err.message,
+                                ) =>
                         {
                             if let Some((guard, _)) = active_lease.take() {
                                 let _ = guard.release_failure(
@@ -3504,9 +3522,10 @@ impl FailoverRunner {
                             Ok(v) => v,
                             Err(err)
                                 if target_channel == TargetChannel::GeminiCrag
-                                    && is_gemini_upstream_429(
+                                    && is_gemini_ban_eligible_429_message(
                                         err.status,
                                         Some(err.code.as_str()),
+                                        &err.message,
                                     ) =>
                             {
                                 if let Some((guard, _)) = active_lease.take() {
@@ -4583,6 +4602,21 @@ async fn hold_until_first_stream_commit(
                         retryable: true,
                         is_context_length_exceeded: false,
                     })?;
+                if let Some(FlatStreamEvent::Error(err)) = buffered
+                    .iter()
+                    .find(|e| matches!(e, FlatStreamEvent::Error(_)))
+                {
+                    if buffered.iter().all(|e| {
+                        matches!(
+                            e,
+                            FlatStreamEvent::MessageStart { .. }
+                                | FlatStreamEvent::KeepAlive
+                                | FlatStreamEvent::Error(_)
+                        )
+                    }) {
+                        return Err(err.clone());
+                    }
+                }
                 if buffered.is_empty() {
                     return Err(CanonicalStreamError {
                         code: CompactString::const_new("upstream_empty_stream"),

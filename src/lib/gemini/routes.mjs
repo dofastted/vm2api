@@ -129,6 +129,7 @@ import {
 } from '../core/errors.mjs'
 import {
   GEMINI_UPSTREAM_UNSUPPORTED_MESSAGE,
+  isGeminiNonBan429Code,
   refusalPreview,
   refusalSessionId,
   resolveAuditSessionIdentity,
@@ -7242,10 +7243,14 @@ export function createGeminiPublicHandler({
       if (
         !isContentRejected &&
         (error.localError === true ||
+          error.cooldownFastFail === true ||
+          error instanceof SchedulerApiError ||
           error.details?.reason === GEMINI_CONTEXT_OVERFLOW_REASON ||
           errCode === 'gemini_unsupported_turn' ||
           errCode === 'gemini_session_conflict' ||
           errCode === 'gemini_operation_busy' ||
+          isGeminiNonBan429Code(errCode) ||
+          isGeminiNonBan429Code(error.workerCode) ||
           errCode === 'conversation_not_found')
       ) {
         return null

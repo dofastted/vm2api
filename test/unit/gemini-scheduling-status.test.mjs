@@ -2334,6 +2334,15 @@ test('Phase B routes parity: observeGeminiError feeds 429 content_rejected to re
     refusalDevices: {
       findBan: () => null,
       recordViolation: () => null,
+      blockSession: (identity, { requestId, reason, ttlMs, now = Date.now() }) => ({
+        device_id: `sess:${identity.sessionId}`,
+        subject_kind: 'session',
+        identity_value: identity.sessionId,
+        session_id: identity.sessionId,
+        source_request_id: requestId,
+        reason,
+        expires_at: new Date(now + ttlMs).toISOString(),
+      }),
     },
     requestLog: {
       start: () => ({ request_id: `req-pb-${logs.length + 1}` }),
@@ -4379,4 +4388,922 @@ test('Individual quota reached parses Resets in duration, switches Gemini accoun
   assert.equal(switchFailures[0].cooldown_scope, '*')
   assert.equal(switchFailures[0].retry_after_sec, 575_298)
   assert.equal(attemptErrors.length, 0, 'Individual quota reached must not increment attempt errors')
+})
+
+test('Worker cooldown fast-fail marks localError, stays failoverable, and gemini.official_passthrough=false forces standardized IR conversion', async () => {
+  const { mapCragWorkerError } = await import('../../src/lib/gemini/direct-client.mjs')
+  const { parseInboundToGemini, buildGeminiRequest } = await import('../../src/lib/protocol/gemini-convert.mjs')
+  const cdMsg =
+    'account env-cd-1 is in active quota_exhausted cooldown for model gemini-4-hydrogen-medium (consecutive=1, retry_after=669s)'
+  const mappedCd = mapCragWorkerError(429, {
+    code: 'gemini_quota_exhausted',
+    upstream_status: 429,
+    failoverable: true,
+    error: cdMsg,
+  })
+  assert.equal(mappedCd.cooldownFastFail, true)
+  assert.equal(mappedCd.localError, true)
+  assert.equal(mappedCd.failoverable, true)
+  assert.equal(mappedCd.tripCircuit, false)
+
+  const cdPolicy = classifyGeminiFailure(mappedCd, {
+    attemptUpstreamStatus: 429,
+    model: 'gemini-4-hydrogen-medium',
+    now: 1_700_000_000_000,
+  })
+  assert.equal(cdPolicy.action, 'continue')
+  assert.equal(cdPolicy.failoverable, true)
+  assert.equal(cdPolicy.exemptAttemptError, true)
+  assert.equal(cdPolicy.circuit, false)
+
+  // Verify panel toggle gemini.official_passthrough=false (and google.gemini.mode='convert')
+  // routes native Gemini inbound through targetBodyFor instead of raw prepareDirectNativeTurnBody passthrough.
+  const rawConsecutiveUser = {
+    contents: [
+      { role: 'user', parts: [{ text: 'first' }] },
+      { parts: [{ text: 'second omitted role' }] },
+      { role: 'user', parts: [{ text: 'third' }] },
+    ],
+  }
+  const runWithRouting = async (geminiCfg) => {
+    const sentBodies = []
+    let targetBodyCalls = 0
+    const env = makeEnv('env-pt-1', {
+      capabilities: ['streaming', 'multi_turn', 'generation_config', 'internal_gemini_wire_v1'],
+      models: ['gemini-4-hydrogen-medium'],
+    })
+    const directClient = {
+      async resolveTarget() {
+        return {
+          socketPath: '/tmp/fake-craggemini.sock',
+          messagePath: '/internal/v1/messages',
+          protocolCapabilities: { internal_wire_protocols: ['gemini'] },
+          capabilities: ['internal_gemini_wire_v1'],
+        }
+      },
+      async openDirectStream(_target, { bodyObj, wireProtocol }) {
+        sentBodies.push({ bodyObj, wireProtocol })
+        return { ok: true, res: okSse('ok') }
+      },
+      invalidate() {},
+    }
+    const scheduler = createGeminiScheduler({
+      schedulerRuntime: makeMockGeminiRuntime(),
+      directClient,
+      rateLimitRetryDelayMs: 0,
+      resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+      getRoutingConfig: () => ({ gemini: geminiCfg }),
+      callHost: async (op) => (op === 'list' ? { payload_state: 'installed', environments: [env] } : env),
+      callHostStream: async () => okSse('ok'),
+    })
+    const parsed = parseInboundToGemini('gemini', rawConsecutiveUser, {
+      routeModel: 'gemini-4-hydrogen-medium',
+      routeStream: false,
+    })
+    const turn = await scheduler.stream({
+      model: 'gemini-4-hydrogen-medium',
+      inboundProtocol: 'gemini',
+      rawInboundBody: rawConsecutiveUser,
+      parsedIr: parsed,
+      wantStream: false,
+      targetBodyFor: (target, meta) => {
+        targetBodyCalls += 1
+        return buildGeminiRequest({ ...parsed, model: meta?.upstreamModel || parsed.model }, { target })
+      },
+      onEvent() {},
+    })
+    return { sentBodies, targetBodyCalls, turn }
+  }
+
+  const nativeOn = await runWithRouting({ official_passthrough: true })
+  assert.equal(nativeOn.targetBodyCalls, 0, 'official_passthrough=true keeps native Gemini wire passthrough')
+  assert.equal(nativeOn.sentBodies[0].bodyObj.contents.length, 3)
+
+  const nativeOff = await runWithRouting({ official_passthrough: false })
+  assert.equal(nativeOff.targetBodyCalls, 1, 'official_passthrough=false must invoke standardized IR converter')
+  assert.equal(nativeOff.sentBodies[0].bodyObj.contents.length, 1, 'consecutive user turns merged into single turn')
+  assert.equal(nativeOff.sentBodies[0].bodyObj.contents[0].role, 'user')
+  assert.equal(
+    nativeOff.turn.prompt_normalization,
+    undefined,
+    'IR convert path must not return unused passthrough canonicalized.report',
+  )
+
+  const modeConvert = await runWithRouting({
+    official_passthrough: true,
+    protocols: { 'google.gemini': { enabled: true, mode: 'convert' } },
+  })
+  assert.equal(modeConvert.targetBodyCalls, 1, 'google.gemini.mode=convert must invoke standardized IR converter')
+  assert.equal(modeConvert.sentBodies[0].bodyObj.contents.length, 1)
+  assert.equal(modeConvert.turn.prompt_normalization, undefined)
+})
+
+test('Gemini public handler never bans sessions on local switchNode quota exhaustion, worker cooldown fast-fail, or Individual quota reached; genuine 429 still bans and >8KB systemInstruction avoids gemfp collision', async () => {
+  const { createHash } = await import('node:crypto')
+  const { EventEmitter } = await import('node:events')
+  const {
+    GEMINI_429_BLOCK_MESSAGE,
+    GEMINI_429_REFUSAL_REASON,
+    deriveGeminiStatelessSessionId,
+    isGeminiResourceExhausted429,
+    isGeminiUpstream429,
+  } = await import('../../src/lib/core/refusal-guard.mjs')
+
+  // Include env-c3 as authorized-but-cooled-in-scheduler (multi-account pool topology:
+  // env-c1=403, env-c2=502, env-c3=quota_exhausted in Rust scheduler) so switchNode IS invoked.
+  const envs = ['env-c1', 'env-c2', 'env-c3'].map((id) =>
+    makeEnv(id, {
+      capabilities: ['streaming', 'multi_turn', 'generation_config'],
+      models: ['gemini-4-hydrogen-medium'],
+    }),
+  )
+  const bans = new Map()
+  const devices = {
+    findBan({ principal, sessionId }) {
+      return (sessionId && bans.get(`${principal}:${sessionId}`)) || null
+    },
+    blockSession(identity, { requestId, reason, ttlMs, now = Date.now() }) {
+      const row = {
+        device_id: `sess:${identity.sessionId}`,
+        subject_kind: 'session',
+        identity_value: identity.sessionId,
+        session_id: identity.sessionId,
+        source_request_id: requestId,
+        reason,
+        first_seen_at: new Date(now).toISOString(),
+        last_seen_at: new Date(now).toISOString(),
+        expires_at: new Date(now + ttlMs).toISOString(),
+        hit_count: 0,
+      }
+      bans.set(`${identity.principal}:${identity.sessionId}`, row)
+      return row
+    },
+  }
+  const guards = { list: () => [], find: () => null, match: () => null }
+  const sessions = { get: () => null, find: () => null, block: () => null }
+  const settingMap = {
+    refusal_guard_enabled: true,
+    refusal_device_block_enabled: true,
+    refusal_session_block_enabled: true,
+    risk_audit_policy: {
+      ban_steps: [10, 10, 0],
+      blocked_tools: [],
+      block_system_prompt_rewrite: true,
+      upstream_policy_phrases: [],
+      downgrade_pool: '',
+      downgrade_endpoint: '',
+      downgrade_model: '',
+      route_margin: 0.15,
+      model_margin: 0.05,
+    },
+  }
+  const settings = { get: (k) => settingMap[k] }
+
+  let scenario = '403_502_switch_quota'
+  let leaseSeq = 0
+  let switchQuotaThrown = 0
+  const attempted = []
+  const attemptErrors = []
+  const pickNextEnv = (excludeNodes = []) => {
+    const excluded = new Set(excludeNodes || [])
+    return envs.find((e) => e.id !== 'env-c3' && !excluded.has(`gemini_env:${e.id}`)) || null
+  }
+  const runtime = {
+    async syncNodes() {},
+    async acquireNode(params = {}) {
+      const env = pickNextEnv(params.excludeNodes)
+      if (!env) {
+        throw new SchedulerApiError({
+          status: 429,
+          code: 'gemini_quota_exhausted',
+          message: 'All authorized accounts for this model have exhausted their quota.',
+        })
+      }
+      return {
+        lease_id: `lease-${env.id}-${++leaseSeq}`,
+        lease_ttl_ms: 30_000,
+        selected_node: { node_key: `gemini_env:${env.id}`, node_id: env.id, node_type: 'gemini_env' },
+        selection_reason: 'tier_rank',
+        attempt_no: params.attemptNo || 1,
+      }
+    },
+    async switchNode(payload = {}) {
+      const env = pickNextEnv(payload.next_attempt?.excludeNodes)
+      if (env) {
+        return {
+          lease_id: `lease-${env.id}-${++leaseSeq}`,
+          lease_ttl_ms: 30_000,
+          selected_node: { node_key: `gemini_env:${env.id}`, node_id: env.id, node_type: 'gemini_env' },
+          selection_reason: 'failover',
+          attempt_no: payload.next_attempt?.attemptNo || 2,
+        }
+      }
+      switchQuotaThrown += 1
+      throw new SchedulerApiError({
+        status: 429,
+        code: 'gemini_quota_exhausted',
+        message: 'All authorized accounts for this model have exhausted their quota.',
+      })
+    },
+    async releaseLease() {},
+    async commitLease() {},
+    async heartbeatLease() {},
+  }
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: runtime,
+    rateLimitRetryDelayMs: 0,
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async (_op, payload) => {
+      attempted.push(payload.id)
+      if (scenario === '403_502_switch_quota') {
+        if (payload.id === 'env-c1') {
+          return sseResponse(
+            [
+              JSON.stringify({
+                code: 'gemini_account_verification_required',
+                message: 'Verify your account to continue.',
+                upstream_status: 403,
+              }),
+            ],
+            { statusCode: 403, contentType: 'application/json' },
+          )
+        }
+        return sseResponse(
+          [
+            JSON.stringify({
+              code: 'gemini_inference_failed',
+              message: 'Authentication expired. Please log back in.',
+              upstream_status: 502,
+            }),
+          ],
+          { statusCode: 502, contentType: 'application/json' },
+        )
+      }
+      if (scenario === 'cooldown_fast_fail_then_ok' && payload.id === 'env-c1') {
+        return sseResponse(
+          [
+            JSON.stringify({
+              code: 'gemini_quota_exhausted',
+              message:
+                'account env-c1 is in active quota_exhausted cooldown for model gemini-4-hydrogen-medium (consecutive=1, retry_after=669s)',
+              upstream_status: 429,
+              failoverable: true,
+              upstream: { http_status: 429, grpc_status: 'RESOURCE_EXHAUSTED', reason: 'QUOTA_EXHAUSTED' },
+            }),
+          ],
+          { statusCode: 429, contentType: 'application/json' },
+        )
+      }
+      if (scenario === 'all_cooldown_fast_fail') {
+        return sseResponse(
+          [
+            JSON.stringify({
+              code: 'gemini_quota_exhausted',
+              message: `account ${payload.id} is in active quota_exhausted cooldown for model gemini-4-hydrogen-medium (consecutive=1, retry_after=669s)`,
+              upstream_status: 429,
+              failoverable: true,
+            }),
+          ],
+          { statusCode: 429, contentType: 'application/json' },
+        )
+      }
+      if (scenario === 'all_individual_quota') {
+        return sseResponse(
+          [
+            JSON.stringify({
+              code: 'gemini_quota_exhausted',
+              message:
+                'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 157h21m10s.',
+              upstream_status: 429,
+            }),
+          ],
+          { statusCode: 429, contentType: 'application/json' },
+        )
+      }
+      if (scenario === 'real_google_429') {
+        return sseResponse(
+          [
+            JSON.stringify({
+              code: 'gemini_quota_exhausted',
+              message: 'Resource has been exhausted (e.g. check quota).',
+              upstream_status: 429,
+              upstream_reason: 'RESOURCE_EXHAUSTED',
+            }),
+          ],
+          { statusCode: 429, contentType: 'application/json' },
+        )
+      }
+      return okSse('OK')
+    },
+    getRoutingConfig: () => ({
+      gemini: { failover: { max_account_switches: 3, quota_cooldown_ms: 60_000 } },
+    }),
+  })
+  scheduler.setLifecycleTracker({
+    recordAttemptError(ev) {
+      attemptErrors.push(ev)
+    },
+  })
+
+  const makeRes = () => ({
+    statusCode: 0,
+    headers: {},
+    body: null,
+    headersSent: false,
+    writableEnded: false,
+    setHeader(k, v) {
+      this.headers[String(k).toLowerCase()] = v
+    },
+    writeHead(code, hdrs = {}) {
+      this.statusCode = code
+      this.headersSent = true
+      for (const [k, v] of Object.entries(hdrs)) this.headers[String(k).toLowerCase()] = v
+    },
+    write() {},
+    end() {
+      this.writableEnded = true
+    },
+    on() {},
+    once() {},
+    off() {},
+  })
+  const respondJson = (res, statusCode, payload) => {
+    res.statusCode = statusCode
+    res.body = payload
+    res.headersSent = true
+    res.writableEnded = true
+    return res
+  }
+  const handler = createGeminiPublicHandler({
+    json: respondJson,
+    readBody: async (r) => r.body,
+    scheduler,
+    settings,
+    refusalGuards: guards,
+    refusalDevices: devices,
+    refusalSessions: sessions,
+  })
+  const makeReq = (body, apiKeyId = 'key-multi-account-bare') =>
+    Object.assign(new EventEmitter(), {
+      method: 'POST',
+      url: '/v1beta/models/gemini-4-hydrogen-medium:generateContent',
+      headers: { 'user-agent': 'Go-http-client/1.1' },
+      body,
+      apiKeyKind: 'managed',
+      apiKeyRecord: { id: apiKeyId, group_type: 'gemini', group_id: 1 },
+    })
+
+  // 1. Failover exhaustion: 403 -> failover to env-c2 -> 502 -> switchNode sees env-c3 cooled & throws local gemini_quota_exhausted
+  const simpleBody = { contents: [{ role: 'user', parts: [{ text: 'Reply with OK.' }] }] }
+  const r1 = makeRes()
+  await handler(makeReq(simpleBody), r1)
+  assert.deepEqual(attempted, ['env-c1', 'env-c2'])
+  assert.equal(switchQuotaThrown, 1, 'must exercise switchNode local gemini_quota_exhausted path')
+  assert.equal(r1.statusCode, 429, 'local switchNode quota exhaustion must return 429, not 400 refusal_guard')
+  assert.notEqual(r1.body?.error?.message, GEMINI_429_BLOCK_MESSAGE)
+  assert.equal(bans.size, 0, 'local switchNode quota exhaustion must never record a 10m session ban')
+
+  // Follow-up succeeds once healthy (was not falsely banned).
+  scenario = 'ok'
+  const r1Retry = makeRes()
+  await handler(makeReq(simpleBody), r1Retry)
+  assert.equal(r1Retry.statusCode, 200)
+
+  // 2. Worker local cooldown fast-fail fails over to env-c2 and succeeds without attempt error or ban.
+  attempted.length = 0
+  attemptErrors.length = 0
+  scenario = 'cooldown_fast_fail_then_ok'
+  const r2 = makeRes()
+  await handler(makeReq({ contents: [{ role: 'user', parts: [{ text: 'Cooldown failover test' }] }] }), r2)
+  assert.equal(r2.statusCode, 200)
+  assert.deepEqual(attempted, ['env-c1', 'env-c2'])
+  assert.equal(attemptErrors.length, 0, 'worker cooldown fast-fail must not increment attempt errors')
+  assert.equal(bans.size, 0)
+
+  // 3. All accounts in local worker cooldown -> 429, zero session ban.
+  attempted.length = 0
+  scenario = 'all_cooldown_fast_fail'
+  const r3 = makeRes()
+  await handler(makeReq({ contents: [{ role: 'user', parts: [{ text: 'All cooling down' }] }] }), r3)
+  assert.equal(r3.statusCode, 429)
+  assert.notEqual(r3.body?.error?.message, GEMINI_429_BLOCK_MESSAGE)
+  assert.equal(bans.size, 0)
+
+  // 4. All accounts return Individual quota reached -> 429, zero session ban.
+  attempted.length = 0
+  scenario = 'all_individual_quota'
+  const r4 = makeRes()
+  await handler(makeReq({ contents: [{ role: 'user', parts: [{ text: 'All individual quota' }] }] }), r4)
+  assert.equal(r4.statusCode, 429)
+  assert.notEqual(r4.body?.error?.message, GEMINI_429_BLOCK_MESSAGE)
+  assert.equal(bans.size, 0)
+
+  // 5. Genuine Google upstream 429 (Resource has been exhausted) STILL stops on 1 attempt and writes 10m ban.
+  attempted.length = 0
+  scenario = 'real_google_429'
+  const r5 = makeRes()
+  await handler(makeReq({ contents: [{ role: 'user', parts: [{ text: 'Genuine upstream 429 prompt' }] }] }), r5)
+  assert.deepEqual(attempted, ['env-c1'])
+  assert.equal(r5.statusCode, 400)
+  assert.equal(r5.headers['x-should-retry'], 'false')
+  assert.equal(r5.body?.error?.message, GEMINI_429_BLOCK_MESSAGE)
+  assert.equal(bans.size, 1)
+  assert.equal([...bans.values()][0].reason, GEMINI_429_REFUSAL_REASON)
+
+  // Direct isGeminiUpstream429 unit matrix
+  assert.equal(
+    isGeminiUpstream429({
+      ok: false,
+      status: 429,
+      upstreamStatus: 429,
+      upstreamExecutions: 1,
+      body: { error: { code: 'gemini_quota_exhausted', message: 'Individual quota reached. Resets in 157h21m10s.' } },
+    }),
+    false,
+  )
+  assert.equal(
+    isGeminiUpstream429({
+      ok: false,
+      status: 429,
+      upstreamStatus: 429,
+      upstreamExecutions: 1,
+      cooldownFastFail: true,
+      body: { error: { code: 'gemini_quota_exhausted', message: 'RESOURCE_EXHAUSTED' } },
+    }),
+    false,
+  )
+
+  // 6. >8192-char shared systemInstruction must preserve c0/c1 so distinct users do not collide onto one gemfp_*.
+  const sharedBigSystem = `${'alpha beta '.repeat(186)}${'x'.repeat(10_000)}`
+  const userABody = {
+    systemInstruction: { parts: [{ text: sharedBigSystem }] },
+    contents: [
+      { role: 'user', parts: [{ text: 'User A distinct first question about Rust borrow checker' }] },
+      { role: 'model', parts: [{ text: 'Sure, let us look at lifetimes.' }] },
+      { role: 'user', parts: [{ text: 'Turn 3 variant A1' }] },
+    ],
+  }
+  const userATailMutated = {
+    ...userABody,
+    contents: [
+      userABody.contents[0],
+      userABody.contents[1],
+      { role: 'user', parts: [{ text: 'Turn 3 completely changed' }] },
+    ],
+  }
+  const userBBody = {
+    systemInstruction: { parts: [{ text: sharedBigSystem }] },
+    contents: [{ role: 'user', parts: [{ text: 'User B distinct first question about SQL indexes' }] }],
+  }
+  const sidA1 = deriveGeminiStatelessSessionId({ inbound: userABody, apiKeyId: 'ak-shared', model: 'gemini-4' })
+  const sidA2 = deriveGeminiStatelessSessionId({ inbound: userATailMutated, apiKeyId: 'ak-shared', model: 'gemini-4' })
+  const sidB = deriveGeminiStatelessSessionId({ inbound: userBBody, apiKeyId: 'ak-shared', model: 'gemini-4' })
+  assert.equal(sidA1, 'gemfp_99879b7aa5a5c9ff73ec8412')
+  assert.equal(sidB, 'gemfp_2599cfa48fa9b8d18e16b332')
+  assert.equal(sidA1, sidA2, 'mutating turn 3 must preserve stateless gemfp_* fingerprint')
+  assert.notEqual(sidA1, sidB, 'distinct users sharing >8KB systemInstruction must get distinct gemfp_* IDs')
+
+  // Unused prefix budget redistributes back to `sys:` so distinct tenants differing after char 2048
+  // with identical short openers ("hi") still get distinct `gemfp_*` IDs (byte-identical with Rust).
+  const sidDiffA = deriveGeminiStatelessSessionId({
+    inbound: {
+      systemInstruction: { parts: [{ text: `${'shared '.repeat(400)}TENANT_A_SECRET${' pad'.repeat(2000)}` }] },
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+    },
+    apiKeyId: 'ak-s',
+    model: 'gemini-4',
+  })
+  const sidDiffB = deriveGeminiStatelessSessionId({
+    inbound: {
+      systemInstruction: { parts: [{ text: `${'shared '.repeat(400)}TENANT_B_SECRET${' pad'.repeat(2000)}` }] },
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+    },
+    apiKeyId: 'ak-s',
+    model: 'gemini-4',
+  })
+  assert.equal(sidDiffA, 'gemfp_da69e345391c6b199e813c74')
+  assert.equal(sidDiffB, 'gemfp_a083e7511f56d18cd3fa24b6')
+  assert.notEqual(sidDiffA, sidDiffB)
+
+  // Astral emojis, dual sys keys, whitespace-only role defaulting to `user`, and trailing `\` parity with Rust.
+  assert.equal(
+    deriveGeminiStatelessSessionId({
+      inbound: {
+        systemInstruction: { parts: [{ text: `${'🚀🔥 '.repeat(700)}${'z'.repeat(9000)}` }] },
+        system_instruction: { parts: [{ text: `second sys ${'a'.repeat(2000)}` }] },
+        contents: [
+          { role: '   ', parts: [{ text: 'user blank role 🚀' }] },
+          { role: 'model', parts: [{ text: 'model reply \\' }] },
+        ],
+      },
+      apiKeyId: 'ak-e',
+      model: 'gemini-4',
+    }),
+    'gemfp_f96b7de4a3531923f259772b',
+  )
+  assert.equal(
+    deriveGeminiStatelessSessionId({
+      inbound: {
+        systemInstruction: { parts: [{ text: `${'a'.repeat(2043)}\\${'b'.repeat(8000)}` }] },
+        contents: [{ role: 'user', parts: [{ text: 'hello world' }] }],
+      },
+      apiKeyId: 'ak-b',
+      model: 'gemini-4',
+    }),
+    'gemfp_151dfaaa9c89b0a23429363c',
+  )
+
+  for (const localCode of [
+    'gemini_pool_overloaded',
+    'gemini_no_account',
+    'pool_exhausted',
+    'session_queue_timeout',
+    'cooldown_fast_fail',
+  ]) {
+    assert.equal(
+      isGeminiUpstream429({
+        ok: false,
+        status: 429,
+        upstreamStatus: 429,
+        upstreamExecutions: 1,
+        body: { error: { code: localCode, message: 'busy' } },
+      }),
+      false,
+      `local code ${localCode} must never be classified as Google upstream 429`,
+    )
+    assert.equal(
+      isGeminiUpstream429({
+        ok: false,
+        status: 429,
+        upstreamStatus: 429,
+        upstreamExecutions: 1,
+        body: { code: localCode, error: 'busy', status: 429 },
+      }),
+      false,
+      `RawEnvelope top-level code ${localCode} must never be classified as Google upstream 429`,
+    )
+  }
+
+  // RawEnvelope string `body.error`, JSON string `body`, and `cooldown_fast_fail: true` (top-level & nested).
+  assert.equal(
+    isGeminiUpstream429({
+      ok: false,
+      status: 429,
+      upstreamStatus: 429,
+      upstreamExecutions: 1,
+      body: { code: 'gemini_quota_exhausted', error: 'Individual quota reached. Resets in 157h.', status: 429 },
+    }),
+    false,
+  )
+  assert.equal(
+    isGeminiUpstream429({
+      ok: false,
+      status: 429,
+      upstreamStatus: 429,
+      upstreamExecutions: 1,
+      body: {
+        code: 'gemini_quota_exhausted',
+        error: 'account genv-1 is in active quota_exhausted cooldown for model gemini-4',
+        status: 429,
+      },
+    }),
+    false,
+  )
+  assert.equal(
+    isGeminiUpstream429({
+      ok: false,
+      status: 429,
+      upstreamStatus: 429,
+      upstreamExecutions: 1,
+      body: { code: 'gemini_quota_exhausted', cooldown_fast_fail: true, error: 'cooling down', status: 429 },
+    }),
+    false,
+  )
+  assert.equal(
+    isGeminiUpstream429({
+      ok: false,
+      status: 429,
+      upstreamStatus: 429,
+      upstreamExecutions: 1,
+      body: { error: { code: 'gemini_quota_exhausted', cooldown_fast_fail: true, message: 'cooling down' } },
+    }),
+    false,
+  )
+  assert.equal(
+    isGeminiUpstream429({
+      ok: false,
+      status: 429,
+      upstreamStatus: 429,
+      upstreamExecutions: 1,
+      body: JSON.stringify({ code: 'cooldown_fast_fail', error: 'cooling down', status: 429 }),
+    }),
+    false,
+  )
+  assert.equal(
+    isGeminiUpstream429({
+      ok: false,
+      status: 429,
+      upstreamStatus: 429,
+      upstreamExecutions: 1,
+      body: JSON.stringify({ code: 'gemini_quota_exhausted', cooldown_fast_fail: true, error: 'cooling down' }),
+    }),
+    false,
+  )
+  const rawEnvelopeReal429 = {
+    ok: false,
+    status: 429,
+    upstreamStatus: 429,
+    upstreamExecutions: 1,
+    body: {
+      code: 'gemini_quota_exhausted',
+      error: 'Resource has been exhausted (e.g. check quota).',
+      status: 429,
+    },
+  }
+  assert.equal(isGeminiUpstream429(rawEnvelopeReal429), true)
+  assert.equal(isGeminiResourceExhausted429(rawEnvelopeReal429), true)
+  assert.equal(
+    isGeminiUpstream429({
+      ok: false,
+      status: 429,
+      upstreamStatus: 429,
+      upstreamExecutions: 1,
+      body: {
+        error: {
+          code: 429,
+          status: 'RESOURCE_EXHAUSTED',
+          message: 'Resource has been exhausted; quoted "cooldown_fast_fail":true and "code":"cooldown_fast_fail"',
+        },
+      },
+    }),
+    true,
+  )
+
+  // Code-only `cooldown_fast_fail` end-to-end through extractCragErrorFields -> mapCragWorkerError -> classifyGeminiFailure -> isGeminiUpstream429.
+  {
+    const codeOnlyPayload = { code: 'cooldown_fast_fail', error: 'cooling down', status: 429 }
+    assert.equal(extractCragErrorFields(codeOnlyPayload).cooldownFastFail, true)
+    const mapped = mapCragWorkerError(429, codeOnlyPayload)
+    assert.equal(mapped.cooldownFastFail, true)
+    assert.equal(mapped.localError, true)
+    assert.equal(mapped.failoverable, true)
+    assert.equal(mapped.workerCode, 'cooldown_fast_fail')
+    const classified = classifyGeminiFailure(mapped, { model: 'gemini-2.5-pro' })
+    assert.equal(classified.action, 'continue')
+    assert.equal(classified.failoverable, true)
+    assert.equal(classified.exemptAttemptError, true)
+    const directCodeFailure = classifyGeminiFailure(
+      { code: 'gemini_quota_exhausted', workerCode: 'cooldown_fast_fail', upstreamStatus: 429, message: 'cooling' },
+      { model: 'gemini-2.5-pro' },
+    )
+    assert.equal(directCodeFailure.action, 'continue')
+    assert.equal(directCodeFailure.failoverable, true)
+    assert.equal(directCodeFailure.exemptAttemptError, true)
+    assert.equal(
+      isGeminiUpstream429({
+        ok: false,
+        status: 429,
+        upstreamStatus: 429,
+        upstreamExecutions: 1,
+        workerCode: 'cooldown_fast_fail',
+        body: { error: { code: 'gemini_quota_exhausted', message: 'cooling down' } },
+      }),
+      false,
+    )
+    // Non-cooldown local 429 code preserved on `workerCode` by mapCragWorkerError must also be exempt.
+    const poolMapped = mapCragWorkerError(429, { code: 'gemini_pool_overloaded', error: 'busy', status: 429 })
+    assert.equal(poolMapped.workerCode, 'gemini_pool_overloaded')
+    assert.equal(
+      isGeminiUpstream429({
+        ok: false,
+        status: 429,
+        upstreamStatus: 429,
+        upstreamExecutions: 1,
+        workerCode: poolMapped.workerCode,
+        body: { error: { code: poolMapped.code, message: poolMapped.message } },
+      }),
+      false,
+    )
+    // Gemini REST array error envelope, truncated >64 KiB JSON flag, and object-vs-string body parity.
+    assert.equal(
+      isGeminiUpstream429({
+        ok: false,
+        status: 429,
+        upstreamStatus: 429,
+        upstreamExecutions: 1,
+        body: JSON.stringify([{ code: 'cooldown_fast_fail', error: 'cooling down' }]),
+      }),
+      false,
+    )
+    assert.equal(
+      isGeminiUpstream429({
+        ok: false,
+        status: 429,
+        upstreamStatus: 429,
+        upstreamExecutions: 1,
+        body: `{"cooldown_fast_fail":true,"pad":"${'a'.repeat(70_000)}`,
+      }),
+      false,
+    )
+    assert.equal(
+      isGeminiUpstream429({
+        ok: false,
+        status: 429,
+        upstreamStatus: 429,
+        upstreamExecutions: 1,
+        body: 'Resource has been exhausted; quoted "cooldown_fast_fail":true',
+      }),
+      true,
+    )
+    const objWithExtra = {
+      error: { code: 429, message: 'Resource has been exhausted' },
+      extra: 'Individual quota reached',
+    }
+    assert.equal(isGeminiUpstream429({ ok: false, status: 429, body: objWithExtra }), true)
+    assert.equal(isGeminiUpstream429({ ok: false, status: 429, body: JSON.stringify(objWithExtra) }), true)
+  }
+
+  // 7. reacquireForSameAccountRetry pool_exhausted after HTTP 429 duplicate_request must return 429 with 0 bans.
+  {
+    const localBans = new Map()
+    const localDevices = {
+      findBan({ principal, sessionId }) {
+        return (sessionId && localBans.get(`${principal}:${sessionId}`)) || null
+      },
+      blockSession(identity, { requestId, reason, ttlMs }) {
+        const row = {
+          session_id: identity.sessionId,
+          reason,
+          source_request_id: requestId,
+          expires_at: new Date(Date.now() + ttlMs).toISOString(),
+        }
+        localBans.set(`${identity.principal}:${identity.sessionId}`, row)
+        return row
+      },
+    }
+    let acq = 0
+    const singleEnv = [
+      makeEnv('env-reacq-1', {
+        capabilities: ['streaming', 'multi_turn', 'generation_config'],
+        models: ['gemini-4-hydrogen-medium'],
+      }),
+    ]
+    const reacqScheduler = createGeminiScheduler({
+      schedulerRuntime: {
+        async syncNodes() {},
+        async acquireNode() {
+          acq += 1
+          if (acq === 1) {
+            return {
+              lease_id: 'lease-r1',
+              lease_ttl_ms: 30_000,
+              selected_node: { node_key: 'gemini_env:env-reacq-1', node_id: 'env-reacq-1', node_type: 'gemini_env' },
+              attempt_no: 1,
+            }
+          }
+          throw new SchedulerApiError({
+            status: 429,
+            code: 'pool_exhausted',
+            message: 'all slots busy',
+            retryAfterSec: 5,
+          })
+        },
+        async releaseLease() {},
+        async commitLease() {},
+        async heartbeatLease() {},
+      },
+      rateLimitRetryDelayMs: 0,
+      resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+      callHost: async (op) => (op === 'list' ? { payload_state: 'installed', environments: singleEnv } : singleEnv[0]),
+      callHostStream: async () =>
+        sseResponse(
+          [
+            JSON.stringify({
+              code: 'gemini_session_conflict',
+              worker_code: 'duplicate_request',
+              message: 'duplicate request',
+            }),
+          ],
+          { statusCode: 429, contentType: 'application/json' },
+        ),
+      getRoutingConfig: () => ({ gemini: { failover: { max_account_switches: 3, quota_cooldown_ms: 60_000 } } }),
+    })
+    const reacqHandler = createGeminiPublicHandler({
+      json: respondJson,
+      readBody: async (r) => r.body,
+      scheduler: reacqScheduler,
+      settings,
+      refusalGuards: guards,
+      refusalDevices: localDevices,
+      refusalSessions: sessions,
+    })
+    const rReacq = makeRes()
+    await reacqHandler(
+      makeReq({ contents: [{ role: 'user', parts: [{ text: 'reacquire pool overload' }] }] }, 'ak-reacq'),
+      rReacq,
+    )
+    assert.equal(acq, 2, 'must exercise reacquireForSameAccountRetry path')
+    assert.equal(rReacq.statusCode, 429)
+    assert.equal(localBans.size, 0, 'local gemini_pool_overloaded must never write a 10m session ban')
+  }
+
+  // 8. >=100KB request hitting resource_exhausted worker cooldown_fast_fail on 2 accounts must NOT trigger repeatRateLimitGuard quarantine.
+  {
+    const threeEnvs = ['env-q1', 'env-q2', 'env-q3'].map((id) =>
+      makeEnv(id, {
+        capabilities: ['streaming', 'multi_turn', 'generation_config'],
+        models: ['gemini-4-hydrogen-medium'],
+      }),
+    )
+    let qSeq = 0
+    const qPick = (ex = []) => threeEnvs.find((e) => !ex.includes(`gemini_env:${e.id}`)) || null
+    const qHits = []
+    const qScheduler = createGeminiScheduler({
+      schedulerRuntime: {
+        async syncNodes() {},
+        async acquireNode(p = {}) {
+          const e = qPick(p.excludeNodes)
+          return {
+            lease_id: `ql-${++qSeq}`,
+            lease_ttl_ms: 30_000,
+            selected_node: { node_key: `gemini_env:${e.id}`, node_id: e.id, node_type: 'gemini_env' },
+            attempt_no: 1,
+          }
+        },
+        async switchNode(p = {}) {
+          const e = qPick(p.next_attempt?.excludeNodes)
+          if (!e) throw new SchedulerApiError({ status: 429, code: 'gemini_quota_exhausted', message: 'exhausted' })
+          return {
+            lease_id: `ql-${++qSeq}`,
+            lease_ttl_ms: 30_000,
+            selected_node: { node_key: `gemini_env:${e.id}`, node_id: e.id, node_type: 'gemini_env' },
+            attempt_no: 2,
+          }
+        },
+        async releaseLease() {},
+        async commitLease() {},
+        async heartbeatLease() {},
+      },
+      rateLimitRetryDelayMs: 0,
+      resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+      callHost: async (op, p) =>
+        op === 'list' ? { payload_state: 'installed', environments: threeEnvs } : threeEnvs.find((e) => e.id === p.id),
+      callHostStream: async (_op, p) => {
+        qHits.push(p.id)
+        if (p.id !== 'env-q3') {
+          return sseResponse(
+            [
+              JSON.stringify({
+                code: 'gemini_quota_exhausted',
+                upstream_status: 429,
+                failoverable: true,
+                message: `account ${p.id} is in active resource_exhausted cooldown for model gemini-4-hydrogen-medium (consecutive=1, retry_after=120s)`,
+                upstream: {
+                  http_status: 429,
+                  grpc_status: 'RESOURCE_EXHAUSTED',
+                  reason: 'RESOURCE_EXHAUSTED',
+                  retry_after_ms: 120_000,
+                },
+              }),
+            ],
+            { statusCode: 429, contentType: 'application/json' },
+          )
+        }
+        return okSse('OK_Q3')
+      },
+      getRoutingConfig: () => ({ gemini: { failover: { max_account_switches: 3, quota_cooldown_ms: 60_000 } } }),
+    })
+    const qHandler = createGeminiPublicHandler({
+      json: respondJson,
+      readBody: async (r) => r.body,
+      scheduler: qScheduler,
+    })
+    const bigReqBody = { contents: [{ role: 'user', parts: [{ text: 'x'.repeat(120_000) }] }] }
+    const rq1 = makeRes()
+    await qHandler(makeReq(bigReqBody, 'ak-q'), rq1)
+    assert.equal(rq1.statusCode, 200, 'must fail over through env-q1 and env-q2 to healthy env-q3')
+    assert.deepEqual(qHits, ['env-q1', 'env-q2', 'env-q3'])
+  }
+
+  const shortSid = deriveGeminiStatelessSessionId({
+    inbound: {
+      systemInstruction: { parts: [{ text: 'be concise' }] },
+      contents: [
+        { role: 'user', parts: [{ text: 'hello' }] },
+        { role: 'model', parts: [{ text: 'hi' }] },
+      ],
+    },
+    apiKeyId: 'ak-1',
+    model: 'models/gemini-2.5-pro',
+  })
+  const expectedShort = `gemfp_${createHash('sha256')
+    .update(JSON.stringify(['ak-1', 'gemini', 'sys:be concise c0:user:hello c1:model:hi']))
+    .digest('hex')
+    .slice(0, 24)}`
+  assert.equal(shortSid, expectedShort)
 })
