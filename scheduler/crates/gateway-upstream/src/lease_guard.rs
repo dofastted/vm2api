@@ -17,6 +17,7 @@ pub struct LeaseGuard {
     engine: Arc<SchedulerEngine>,
     lease_id: LeaseId,
     node_key: Option<NodeKey>,
+    exit_id: Option<String>,
     committed: AtomicBool,
     released: bool,
 }
@@ -27,6 +28,7 @@ impl LeaseGuard {
             engine,
             lease_id,
             node_key: None,
+            exit_id: None,
             committed: AtomicBool::new(false),
             released: false,
         }
@@ -37,9 +39,23 @@ impl LeaseGuard {
             engine,
             lease_id,
             node_key: Some(node_key),
+            exit_id: None,
             committed: AtomicBool::new(false),
             released: false,
         }
+    }
+
+    pub fn with_exit_id(mut self, exit_id: Option<String>) -> Self {
+        self.exit_id = exit_id;
+        self
+    }
+
+    pub fn set_exit_id(&mut self, exit_id: Option<String>) {
+        self.exit_id = exit_id;
+    }
+
+    pub fn exit_id(&self) -> Option<&str> {
+        self.exit_id.as_deref()
     }
 
     pub fn lease_id(&self) -> &LeaseId {
@@ -95,6 +111,7 @@ impl LeaseGuard {
             tokens_used,
             quota_headers,
             cooldown_scope: None,
+            exit_id: None,
         })
     }
 
@@ -112,6 +129,7 @@ impl LeaseGuard {
             tokens_used: None,
             quota_headers: None,
             cooldown_scope: None,
+            exit_id: None,
         })
     }
 
@@ -122,6 +140,7 @@ impl LeaseGuard {
         failure: FailureReport,
         ttft_ms: Option<u64>,
     ) -> ReleaseResponse {
+        let exit_id = failure.exit_id.or_else(|| self.exit_id.clone());
         self.release(ReleaseRequest {
             lease_id: LeaseId::default(),
             outcome,
@@ -138,6 +157,7 @@ impl LeaseGuard {
             tokens_used: None,
             quota_headers: failure.quota_headers,
             cooldown_scope: failure.cooldown_scope,
+            exit_id,
         })
     }
 
@@ -148,11 +168,14 @@ impl LeaseGuard {
     /// which synchronously pops the old lease before any `.await` point.
     pub async fn switch_to(
         mut self,
-        failure: FailureReport,
+        mut failure: FailureReport,
         next_attempt: AcquireRequest,
     ) -> Result<(AcquireResponse, LeaseGuard), ScheduleError> {
         let engine = Arc::clone(&self.engine);
         let old_lease_id = self.lease_id.clone();
+        if failure.exit_id.is_none() {
+            failure.exit_id = self.exit_id.clone();
+        }
         self.released = true;
 
         let resp = engine
@@ -194,6 +217,7 @@ impl Drop for LeaseGuard {
                 tokens_used: None,
                 quota_headers: None,
                 cooldown_scope: None,
+                exit_id: None,
             });
         }
     }

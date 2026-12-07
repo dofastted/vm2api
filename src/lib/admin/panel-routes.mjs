@@ -389,6 +389,8 @@ import { initializeSlotSeedFiles, writeSlotSeedFiles } from '../vm/slot-seed.mjs
 import {
   egressEnabled,
   ensureProxyEgress,
+  reloadSharedEgress,
+  sharedDnsEmptyTypes,
   stopProxyEgress,
   hasBoundExit,
   isLocalEgressId,
@@ -397,6 +399,8 @@ import {
   boundProxyUrl,
   dnsUpstreamChain,
 } from '../vm/egress.mjs'
+import { sharedEgressId } from '../vm/shared-egress.mjs'
+import { socksEndpoint } from '../vm/socks-address.mjs'
 import { collectSlotIdentity } from '../vm/guest-identity.mjs'
 import { applyOfficialFingerprintToVm, reconcileOfficialFingerprints } from '../identity/official-fingerprint.mjs'
 import { personaPreviewVars } from '../identity/crs-persona.mjs'
@@ -11306,6 +11310,28 @@ export function createPanelHandler(ctx) {
           nodes: clusterNodesOf(ctx),
         })
         if (ident.role !== 'admin') delete snap.config.dns_primary
+        const rawLimit = url.searchParams.get('limit')
+        const rawOffset = url.searchParams.get('offset')
+        const hasLimit = rawLimit != null && rawLimit.trim() !== ''
+        const hasOffset = rawOffset != null && rawOffset.trim() !== ''
+        if (hasLimit || hasOffset) {
+          const total = snap.proxies.length
+          const parsedOffset = hasOffset ? Number(rawOffset) : 0
+          const offset = Number.isFinite(parsedOffset) && parsedOffset > 0 ? Math.floor(parsedOffset) : 0
+          const parsedLimit = hasLimit ? Number(rawLimit) : total
+          const limit = hasLimit
+            ? Number.isFinite(parsedLimit) && parsedLimit >= 1
+              ? Math.min(1000, Math.floor(parsedLimit))
+              : 1
+            : Math.max(0, total - offset)
+          snap.proxies = snap.proxies.slice(offset, offset + limit)
+          snap.pagination = {
+            total,
+            limit,
+            offset,
+            has_more: offset + snap.proxies.length < total,
+          }
+        }
         return json(res, 200, panel.ok(snap))
       }
       if (req.method === 'POST' && p === '/api/panel/proxies/local') {
@@ -11391,13 +11417,14 @@ export function createPanelHandler(ctx) {
         return json(res, 200, panel.ok(result))
       }
       if (req.method === 'GET' && p === '/api/panel/proxies/config') {
-        const config = proxyPool.snapshot().config
+        const config = typeof proxyPool.getConfig === 'function' ? proxyPool.getConfig() : proxyPool.snapshot().config
         if (panelIdentity(req).role !== 'admin') delete config.dns_primary
         return json(res, 200, panel.ok(config))
       }
       if (req.method === 'PUT' && p === '/api/panel/proxies/config') {
         const body = await readBody(req, 64 * 1024)
-        const previousConfig = proxyPool.snapshot().config
+        const previousConfig =
+          typeof proxyPool.getConfig === 'function' ? proxyPool.getConfig() : proxyPool.snapshot().config
         const result = proxyPool.updateConfig(body)
         if (!result.ok)
           return json(res, 400, {
@@ -11413,7 +11440,8 @@ export function createPanelHandler(ctx) {
         const flipped = new Set(result.dns_disable_svcb_https_changed || [])
         if ((upstreamChanged || flipped.size) && egressEnabled() && process.env.KIN_CRS_MOCK !== '1') {
           const dnsUpstream = dnsUpstreamChain(result.config.dns_primary)
-          for (const proxy of proxyPool.snapshot().proxies) {
+          const poolProxies = proxyPool.snapshot().proxies
+          for (const proxy of poolProxies) {
             if (isLocalEgressProxy(proxy) || !proxy.bound_vm_ids?.length) continue
             if (!upstreamChanged && !flipped.has(proxy.id)) continue
             // dnsEmptyTypes is deliberately NOT passed: startProxyEgress reads
@@ -11423,6 +11451,23 @@ export function createPanelHandler(ctx) {
               dnsUpstream,
             })
             egress.push({ proxy_id: proxy.id, ok: r.ok, error: r.ok ? null : r.error })
+          }
+          const sharedId = sharedEgressId('')
+          const blockedEndpoints = new Set()
+          for (const proxy of poolProxies) {
+            if (proxy?.dns_disable_svcb_https !== true) continue
+            const endpoint = socksEndpoint(proxy.host, proxy.port)
+            if (endpoint) blockedEndpoints.add(endpoint)
+          }
+          const sharedReload = ctx.reloadSharedEgress || reloadSharedEgress
+          const r = await sharedReload(cfg.paths.project, {
+            nodeId: '',
+            dnsUpstream,
+            resolveDnsEmptyTypes: (members) => sharedDnsEmptyTypes(members, blockedEndpoints),
+            ...(ctx.ensureSharedEgress ? { start: ctx.ensureSharedEgress } : {}),
+          })
+          if (!r?.skipped) {
+            egress.push({ proxy_id: sharedId, ok: r.ok, error: r.ok ? null : r.error })
           }
         }
         if (body.ipv6_enabled != null && process.env.KIN_CRS_MOCK !== '1') {
@@ -11694,7 +11739,10 @@ export function createPanelHandler(ctx) {
         const id = p.split('/')[4]
         const body = await readBody(req, 64 * 1024)
         const vmId = String(body.vm_id || '').trim()
-        const snap = proxyPool.snapshot().proxies.find((proxy) => proxy.id === id)
+        const snap =
+          typeof proxyPool.getById === 'function'
+            ? proxyPool.getById(id)
+            : proxyPool.snapshot().proxies.find((proxy) => proxy.id === id)
         const targets = vmId
           ? [vmId]
           : snap?.bound_vm_ids?.length
@@ -11719,7 +11767,10 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'DELETE' && /^\/api\/panel\/proxies\/[^/]+$/.test(p)) {
         const id = p.split('/').pop()
-        const snap = proxyPool.snapshot().proxies.find((proxy) => proxy.id === id)
+        const snap =
+          typeof proxyPool.getById === 'function'
+            ? proxyPool.getById(id)
+            : proxyPool.snapshot().proxies.find((proxy) => proxy.id === id)
         const targets = snap?.bound_vm_ids?.length ? snap.bound_vm_ids : snap?.bound_vm_id ? [snap.bound_vm_id] : []
         const result = proxyPool.remove(id)
         if (!result.ok)

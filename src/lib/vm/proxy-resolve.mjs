@@ -14,10 +14,21 @@ import { slotHost } from './slot-host.mjs'
 import { configuredIpv6Enabled, proxyBlockedReason } from './proxy-policy.mjs'
 
 function poolHitForVm(proxyPool, vm) {
-  if (!proxyPool || typeof proxyPool.snapshot !== 'function') return null
-  const list = proxyPool.snapshot()?.proxies || []
+  if (!proxyPool) return null
   const id = vm?.proxy?.id || vm?.proxy_id
   const vmId = vm?.id
+  if (typeof proxyPool.getById === 'function' || typeof proxyPool.findByVmId === 'function') {
+    if (id && typeof proxyPool.getById === 'function') {
+      const byId = proxyPool.getById(id)
+      if (byId) return byId
+    }
+    if (vmId && typeof proxyPool.findByVmId === 'function') {
+      return proxyPool.findByVmId(vmId) || null
+    }
+    return null
+  }
+  if (typeof proxyPool.snapshot !== 'function') return null
+  const list = proxyPool.snapshot()?.proxies || []
   return (
     list.find((p) => {
       if (id && p.id === id) return true
@@ -44,8 +55,12 @@ export function poolProxyUnavailable(hit) {
 
 export function resolveImportProxy({ vm, proxyPool, overrideUrl = null } = {}) {
   const hit = poolHitForVm(proxyPool, vm)
-  const ipv6Enabled = proxyPool?.snapshot?.().config?.ipv6_enabled ?? configuredIpv6Enabled()
-  const blocked = proxyBlockedReason(overrideUrl ? { url: overrideUrl } : hit || vm?.proxy, ipv6Enabled)
+  const ipv6Enabled =
+    typeof proxyPool?.getConfig === 'function'
+      ? proxyPool.getConfig()?.ipv6_enabled
+      : (proxyPool?.state?.config?.ipv6_enabled ?? proxyPool?.snapshot?.().config?.ipv6_enabled)
+  const resolvedIpv6Enabled = ipv6Enabled ?? configuredIpv6Enabled()
+  const blocked = proxyBlockedReason(overrideUrl ? { url: overrideUrl } : hit || vm?.proxy, resolvedIpv6Enabled)
   if (blocked || hit?.blocked_reason) {
     return { ok: false, proxyUrl: null, blocked: true, reason: blocked || hit.blocked_reason }
   }

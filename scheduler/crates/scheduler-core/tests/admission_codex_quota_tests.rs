@@ -871,6 +871,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
             tokens_used: None,
             quota_headers: None,
             cooldown_scope: None,
+            exit_id: None,
         });
     }
 
@@ -892,6 +893,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
 
     // 2. Fable Max gate + model_allowlist prefix safety (claude-fable-5 allows dated suffix, rejects claude-fable-5-1!)
@@ -914,6 +916,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
 
     let mut r_fable_51 = ant_req("fab51", "claude-fable-5-1", "s_fab51");
@@ -962,6 +965,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
 
     // 4. exhaustion_guard (0.85 new_session + continuing exempt) + large_cold + quota_override (0.90 hard stop)
@@ -999,6 +1003,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
 
     let mut r_large_cold = r_cont_ok.clone();
@@ -1159,6 +1164,7 @@ async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one()
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
 
     // 2. Sibling gemini-flash AND 3P bypass_model_group_quota stay on Tier-9 g1!
@@ -1185,6 +1191,7 @@ async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one()
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
 
     let r_3p = eng
@@ -1210,6 +1217,7 @@ async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one()
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
 
     // 3. When only exhausted g1 remains -> PoolExhausted with dynamic retry_after_sec == 30 (NO probeOne!)
@@ -1257,6 +1265,7 @@ async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one()
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
     // gemini-pro on g1 must NOT probeOne (returns PoolExhausted with 90s), while gemini-flash STILL runs on g1!
     match eng
@@ -1421,6 +1430,7 @@ async fn anthropic_draining_band_soft_sinks_new_sessions_blocks_new_past_limit_a
             tokens_used: None,
             quota_headers: None,
             cooldown_scope: None,
+            exit_id: None,
         });
     };
 
@@ -1779,6 +1789,7 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
 
     // 2. Codex at 91% 7d with codex_quota=100% stays unrestricted (including lock-free fast path).
@@ -1811,6 +1822,7 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
 
     // 3. Crossing configured draining band (95% >= 100%-5%) soft-sinks p_t10 with sub_bucket=1,
@@ -1855,6 +1867,7 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
     let live_after_91 = eng.live_snapshot();
     let m_node_91 = live_after_91
@@ -1898,6 +1911,7 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
             resets_at_ms: None,
         }),
         cooldown_scope: None,
+        exit_id: None,
     });
     let live_after_95 = eng.live_snapshot();
     let m_node_95 = live_after_95
@@ -1948,6 +1962,7 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
     let p10_live = eng
         .live_snapshot()
@@ -2132,6 +2147,7 @@ async fn per_slot_concurrency_and_rpm_exceed_tier_defaults_without_clamping() {
             tokens_used: None,
             quota_headers: None,
             cooldown_scope: None,
+            exit_id: None,
         });
     }
 
@@ -2166,6 +2182,7 @@ async fn per_slot_concurrency_and_rpm_exceed_tier_defaults_without_clamping() {
             tokens_used: None,
             quota_headers: None,
             cooldown_scope: None,
+            exit_id: None,
         });
     }
 }

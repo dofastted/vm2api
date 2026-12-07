@@ -825,6 +825,8 @@ impl FailoverRunner {
             let selected = &acquired.selected_node;
             let node_key = selected.node_key.clone();
             let account_key = self.resolve_account_key(selected);
+            let exit_id = self.resolve_exit_id(selected);
+            guard.set_exit_id(exit_id.clone());
             attempted_accounts.insert(account_key.clone());
 
             let attempt_started_at = Instant::now();
@@ -843,6 +845,7 @@ impl FailoverRunner {
                     retry_after_sec: Some(1),
                     quota_headers: None,
                     cooldown_scope: None,
+                    exit_id: exit_id.clone(),
                 };
                 let _ = guard.release_failure(ReleaseOutcome::Timeout, fail, None);
                 return self.finish_with_last_or_error(
@@ -902,6 +905,7 @@ impl FailoverRunner {
                         retry_after_sec: None,
                         quota_headers: None,
                         cooldown_scope: None,
+                        exit_id: exit_id.clone(),
                     };
                     let _ = guard.release_failure(ReleaseOutcome::Error, fail, None);
                     self.emit_usage_log(UsageLogParams {
@@ -946,6 +950,7 @@ impl FailoverRunner {
                         retry_after_sec: None,
                         quota_headers: None,
                         cooldown_scope: None,
+                        exit_id: exit_id.clone(),
                     };
                     let _ = guard.release_failure(ReleaseOutcome::Error, fail, None);
                     return Err(GatewayError::Proto(err));
@@ -961,6 +966,7 @@ impl FailoverRunner {
                         retry_after_sec: None,
                         quota_headers: None,
                         cooldown_scope: None,
+                        exit_id: exit_id.clone(),
                     };
                     self.emit_attempt_log(RequestAttemptRow {
                         request_id: ctx.request_id.to_string(),
@@ -1091,6 +1097,7 @@ impl FailoverRunner {
                     retry_after_sec: class.retry_after_sec,
                     quota_headers,
                     cooldown_scope: None,
+                    exit_id: exit_id.clone(),
                 };
 
                 self.emit_attempt_log(RequestAttemptRow {
@@ -1386,6 +1393,7 @@ impl FailoverRunner {
                             retry_after_sec: None,
                             quota_headers,
                             cooldown_scope: None,
+                            exit_id: exit_id.clone(),
                         };
                         match self
                             .advance_pre_commit_failure(
@@ -1493,6 +1501,7 @@ impl FailoverRunner {
                     retry_after_sec: None,
                     quota_headers,
                     cooldown_scope: None,
+                    exit_id: exit_id.clone(),
                 };
                 self.emit_attempt_log(RequestAttemptRow {
                     request_id: ctx.request_id.to_string(),
@@ -1651,6 +1660,7 @@ impl FailoverRunner {
                     retry_after_sec: None,
                     quota_headers,
                     cooldown_scope: None,
+                    exit_id: exit_id.clone(),
                 };
                 self.emit_attempt_log(RequestAttemptRow {
                     request_id: ctx.request_id.to_string(),
@@ -2384,6 +2394,21 @@ impl FailoverRunner {
         }
     }
 
+    pub(crate) fn resolve_exit_id(
+        &self,
+        selected: &scheduler_proto::SelectedNodeInfo,
+    ) -> Option<String> {
+        if selected.node_type == NodeType::ApiEndpoint {
+            self.fleet_store
+                .get_api_endpoint(selected.node_id.as_str())
+                .and_then(|ep| ep.exit_id())
+        } else {
+            self.fleet_store
+                .get_vm(selected.node_id.as_str())
+                .and_then(|vm| vm.exit_id())
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finish_with_last_or_error(
         &self,
@@ -2817,6 +2842,7 @@ async fn run_committed_stream_pump(
             retry_after_sec: None,
             quota_headers: meta.quota_headers,
             cooldown_scope: None,
+            exit_id: guard.exit_id().map(str::to_owned),
         };
         let rel_outcome = if err.error_class() == ErrorClass::Timeout {
             ReleaseOutcome::Timeout

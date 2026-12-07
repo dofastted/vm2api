@@ -335,11 +335,11 @@ test('names stay short and stable per proxy id', () => {
   assert.ok(chainName('px-a1b2c3d4').startsWith('KEG'))
 })
 
-test('ports are even/odd pair in 20000-35999', () => {
+test('ports are even/odd pair in 20000-31999 (disjoint from ephemeral 32768-60999)', () => {
   const a = portsForProxy('px-a1b2c3d4')
   const b = portsForProxy('px-ffffffff')
   assert.equal(a.dns, a.tcp + 1)
-  assert.ok(a.tcp >= 20000 && a.tcp < 36000)
+  assert.ok(a.tcp >= 20000 && a.dns < 32000)
   assert.notEqual(a.tcp, b.tcp)
 })
 

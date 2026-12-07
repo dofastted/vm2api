@@ -1918,6 +1918,60 @@ mod tests {
     }
 
     #[test]
+    fn classify_upstream_403_edge_keywords_and_empty_body_do_not_mark_auth_dead() {
+        let headers = HeaderMap::new();
+        let now_ms = 1_796_500_000;
+
+        for body in [
+            "upstream proxy denied access",
+            "Please solve the captcha to continue",
+            "Cloudflare turnstile widget failed",
+            "script src=\"/cdn-cgi/challenge-platform/h/g/orchestrate\"",
+        ] {
+            let sig =
+                parse_passive_upstream_signals(StatusCode::FORBIDDEN, &headers, Some(body), now_ms);
+            assert!(!sig.auth_dead, "edge 403 must not set auth_dead: {body}");
+            let class = classify_upstream_http_response(
+                StatusCode::FORBIDDEN,
+                &headers,
+                Some(body),
+                now_ms,
+            );
+            assert_eq!(
+                class.error_class,
+                scheduler_proto::ErrorClass::Transport,
+                "edge 403 must map to Transport: {body}"
+            );
+            assert!(
+                !class.auth_dead,
+                "edge 403 class must not set auth_dead: {body}"
+            );
+            assert_eq!(class.reason.as_str(), "proxy_edge_403");
+        }
+
+        for empty in [None, Some(""), Some("   \r\n\t ")] {
+            let sig =
+                parse_passive_upstream_signals(StatusCode::FORBIDDEN, &headers, empty, now_ms);
+            assert!(!sig.auth_dead, "empty 403 must not lock schedulable=false");
+            let class =
+                classify_upstream_http_response(StatusCode::FORBIDDEN, &headers, empty, now_ms);
+            assert!(
+                !class.auth_dead,
+                "empty 403 classification must not set auth_dead"
+            );
+            assert_eq!(class.error_class, scheduler_proto::ErrorClass::AuthError);
+        }
+
+        let real_auth = parse_passive_upstream_signals(
+            StatusCode::FORBIDDEN,
+            &headers,
+            Some(r#"{"type":"error","error":{"type":"permission_error","message":"denied"}}"#),
+            now_ms,
+        );
+        assert!(real_auth.auth_dead);
+    }
+
+    #[test]
     fn pricing_calculates_usd_rate_multiplier_long_context_and_sync_flush() {
         use gateway_proto::CacheTtl;
         use gateway_store::WindowQuotaState;
@@ -5785,5 +5839,301 @@ mod tests {
             clamped_hi.stream_idle_timeout_ms,
             STREAM_IDLE_TIMEOUT_MAX_MS
         );
+    }
+
+    #[tokio::test]
+    async fn execute_unified_wires_exit_id_to_suppress_shared_proxy_poison_abort() {
+        use scheduler_proto::{ApiKeyScope, ReleaseOutcome, ReleaseRequest};
+        use serde_json::json;
+
+        // 1. Unit assertions for `parse_vm_runtime_record` + credential-free `exit_id()`.
+        let parsed = gateway_store::parse_vm_runtime_record(
+            Path::new("/tmp/vm2api-exit-id-test"),
+            &json!({
+                "id": "vm-parsed",
+                "status": "running",
+                "proxy": {
+                    "id": "px-managed",
+                    "url": "socks5://alice:s3cr3t@10.1.2.3:1080/x?y=1"
+                }
+            }),
+        )
+        .expect("vm record parses");
+        assert_eq!(parsed.proxy_id.as_deref(), Some("px-managed"));
+        assert_eq!(parsed.exit_id().as_deref(), Some("px-managed"));
+
+        let url_only = VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-url"),
+            node_key: CompactString::const_new("claude_vm:vm-url"),
+            dataplane: CompactString::const_new("crag"),
+            proxy_url: Some("HTTP://bob:p@ss@10.9.8.7:8080/sub?tok=1".to_owned()),
+            ..VmRuntimeRecord::default()
+        };
+        assert_eq!(url_only.exit_id().as_deref(), Some("http://10.9.8.7:8080"));
+        assert!(
+            !url_only.exit_id().unwrap().contains("p@ss"),
+            "exit_id must never leak proxy credentials"
+        );
+
+        let ep = ApiEndpointRecord {
+            id: CompactString::const_new("ep-proxy"),
+            node_key: CompactString::const_new("api_endpoint:ep-proxy"),
+            proxy_url: Some("socks5://u:pw@[2001:DB8::1]:1080".to_owned()),
+            ..ApiEndpointRecord::default()
+        };
+        assert_eq!(ep.exit_id().as_deref(), Some("socks5://[2001:db8::1]:1080"));
+
+        // 2. End-to-end 3-node failover through real `FailoverRunner::execute_unified` + `SchedulerEngine`.
+        for (case_name, proxy_ids, expect_third_hit) in [
+            ("shared_exit", ["px-shared", "px-shared", "px-other"], true),
+            ("distinct_exit", ["px-a", "px-b", "px-c"], false),
+        ] {
+            let h_a = Arc::new(AtomicUsize::new(0));
+            let h_b = Arc::new(AtomicUsize::new(0));
+            let h_c = Arc::new(AtomicUsize::new(0));
+            let (url_a, ta) = spawn_mock_http_endpoint(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                vec![("content-type", "application/json")],
+                vec![
+                    br#"{"error":{"code":500,"message":"edge backend error","status":"INTERNAL"}}"#,
+                ],
+                Arc::clone(&h_a),
+            )
+            .await;
+            let (url_b, tb) = spawn_mock_http_endpoint(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                vec![("content-type", "application/json")],
+                vec![
+                    br#"{"error":{"code":500,"message":"edge backend error","status":"INTERNAL"}}"#,
+                ],
+                Arc::clone(&h_b),
+            )
+            .await;
+            let (url_c, tc) = spawn_mock_http_endpoint(
+                StatusCode::OK,
+                vec![("content-type", "application/json")],
+                vec![br#"{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}"#],
+                Arc::clone(&h_c),
+            )
+            .await;
+
+            let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+            let mk_node = |id: &'static str, weight: u16| BackendNodeConfig {
+                node_key: CompactString::from(format!("gemini_env:{id}")),
+                node_type: NodeType::GeminiEnv,
+                node_id: CompactString::const_new(id),
+                provider: Provider::Google,
+                protocol: None,
+                owner_id: None,
+                plan_tier: None,
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: weight,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 4,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+            };
+            let mk_member = |id: &'static str, weight: u16, order: i32| PoolMemberConfig {
+                node_key: CompactString::from(format!("gemini_env:{id}")),
+                node_type: NodeType::GeminiEnv,
+                node_id: CompactString::const_new(id),
+                enabled: true,
+                member_role: MemberRole::Active,
+                weight_tier_override: Some(weight),
+                sub_weight_override: None,
+                member_order: order,
+            };
+            let snap = ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![
+                    mk_node("genv-a", 10),
+                    mk_node("genv-b", 8),
+                    mk_node("genv-c", 5),
+                ],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_gemini__"),
+                    members: vec![
+                        mk_member("genv-a", 10, 1),
+                        mk_member("genv-b", 8, 2),
+                        mk_member("genv-c", 5, 3),
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            engine.bootstrap(BootstrapRequest {
+                controller_epoch: CompactString::const_new("ep-exit"),
+                role: Role::Leader,
+                config_version: Some(1),
+                config_snapshot: snap,
+                active_sticky_bindings: vec![],
+                active_penalties: vec![],
+                initial_telemetry: vec![],
+                sticky_reset_watermarks: vec![],
+            });
+
+            // Warm up Provider::Google so `poison_tracker` treats the provider as healthy.
+            let warm = engine
+                .acquire(AcquireRequest {
+                    request_id: CompactString::const_new("req_warm"),
+                    attempt_no: 1,
+                    controller_epoch: CompactString::const_new("ep-exit"),
+                    min_config_version: 1,
+                    origin_pool_id: CompactString::const_new("__virtual_gemini__"),
+                    jev_downgrade_pool_id: None,
+                    api_key_scope: ApiKeyScope {
+                        api_key_id: CompactString::const_new("key_warm"),
+                        allowed_pool_ids: vec![CompactString::const_new("__virtual_gemini__")],
+                        ..ApiKeyScope::default()
+                    },
+                    model: CompactString::const_new("gemini-2.5-pro"),
+                    model_family: ModelFamily::Gemini,
+                    protocol: CompactString::const_new("google.gemini"),
+                    machine_id: None,
+                    session_id: CompactString::const_new("sess_warm"),
+                    session_id_source: None,
+                    parent_session_id: None,
+                    is_ephemeral_probe: false,
+                    no_queue: true,
+                    is_admin_diagnostic: true,
+                    pin_node_key: Some(CompactString::const_new("gemini_env:genv-c")),
+                    exclude_nodes: vec![],
+                    keep_pin_on_model_gate: false,
+                    model_gated_node_keys: vec![],
+                    skip_session_gate: true,
+                    session_affinity_first: false,
+                    continuing_node_keys: vec![],
+                    quota_group: None,
+                    is_large_cold: false,
+                    estimated_uncached_tokens: None,
+                    is_fable_model: false,
+                    model_group: None,
+                    bypass_model_group_quota: false,
+                })
+                .await
+                .unwrap();
+            engine.release(ReleaseRequest {
+                lease_id: warm.lease_id,
+                outcome: ReleaseOutcome::Ok,
+                http_status: Some(200),
+                error_class: None,
+                error_signature: None,
+                error_message: None,
+                retry_after_sec: None,
+                ttft_ms: Some(10),
+                tokens_used: Some(2),
+                quota_headers: None,
+                cooldown_scope: None,
+                exit_id: None,
+            });
+
+            let mut fleet = MockFleetStore {
+                routing_raw: json!({
+                    "failover": {
+                        "max_accounts_per_request": 3,
+                        "max_account_switches": 3,
+                        "max_total_attempts": 4,
+                        "max_same_account_retries": 0
+                    },
+                    "gemini": {
+                        "failover": { "max_account_switches": 3 }
+                    }
+                }),
+                ..Default::default()
+            };
+            for ((id, url), px) in [("genv-a", url_a), ("genv-b", url_b), ("genv-c", url_c)]
+                .into_iter()
+                .zip(proxy_ids)
+            {
+                fleet.vms.insert(
+                    id.to_owned(),
+                    Arc::new(VmRuntimeRecord {
+                        vm_id: CompactString::from(id),
+                        node_key: CompactString::from(format!("gemini_env:{id}")),
+                        dataplane: CompactString::const_new("http_mock"),
+                        account_id: Some(CompactString::from(id)),
+                        proxy_id: Some(CompactString::from(px)),
+                        proxy_url: Some(url),
+                        schedulable: true,
+                        ..VmRuntimeRecord::default()
+                    }),
+                );
+            }
+            let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+            let runner = FailoverRunner::with_config(
+                Arc::clone(&engine),
+                Arc::new(MockAuthStore::default()),
+                Arc::clone(&fleet_arc),
+                Arc::new(MockLogSink::default()) as Arc<dyn LogSink>,
+                Arc::new(NoopPreDispatchGate),
+                Arc::new(CragUdsClient::new(
+                    PathBuf::from("/virtual"),
+                    Arc::clone(&fleet_arc),
+                    Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+                )),
+                Arc::new(ApiDirectClient::default()),
+                FailoverConfig {
+                    max_accounts_per_request: 3,
+                    max_account_switches: 3,
+                    max_total_attempts: 4,
+                    max_same_account_retries: 0,
+                    ..Default::default()
+                },
+            );
+
+            let path = "/v1beta/models/gemini-2.5-pro:generateContent";
+            let _ = runner
+                .execute_unified(UnifiedRequestContext {
+                    request_id: CompactString::from(format!("req_exit_{case_name}")),
+                    endpoint_kind: InboundEndpointKind::Gemini {
+                        path_and_query: path.to_owned(),
+                    },
+                    method: "POST".to_owned(),
+                    path: path.to_owned(),
+                    headers: HeaderMap::new(),
+                    raw_body: Bytes::from_static(
+                        br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+                    ),
+                    api_key: ApiKeyAuthRecord {
+                        id: CompactString::const_new("key_exit"),
+                        rate_multiplier: 1.0,
+                        ..ApiKeyAuthRecord::default()
+                    },
+                    client_ip: Some(CompactString::const_new("127.0.0.1")),
+                    device_id: None,
+                    enabled_platforms: EnabledTargetPlatforms::all(),
+                })
+                .await;
+
+            assert_eq!(h_a.load(Ordering::SeqCst), 1, "{case_name}: genv-a hit");
+            assert_eq!(h_b.load(Ordering::SeqCst), 1, "{case_name}: genv-b hit");
+            if expect_third_hit {
+                assert_eq!(
+                    h_c.load(Ordering::SeqCst),
+                    1,
+                    "{case_name}: shared proxy_id must NOT trigger false PoisonAbort and must reach genv-c"
+                );
+            } else {
+                assert_eq!(
+                    h_c.load(Ordering::SeqCst),
+                    0,
+                    "{case_name}: distinct proxy_ids must trigger real PoisonAbort before genv-c"
+                );
+            }
+
+            ta.abort();
+            tb.abort();
+            tc.abort();
+        }
     }
 }

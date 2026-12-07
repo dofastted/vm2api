@@ -67,6 +67,7 @@ pub enum FailureVerdict {
 #[derive(Clone, Debug)]
 pub struct PoisonNodeSnapshot {
     pub node_key: NodeKey,
+    pub exit_id: Option<String>,
     pub model: CompactString,
     pub prev_node_cooldown_until_ms: u64,
     pub prev_node_cooldown_reason: Option<CompactString>,
@@ -84,6 +85,33 @@ pub struct PoisonWindow {
     pub signature: String,
     pub hits: Vec<PoisonNodeSnapshot>,
     pub expires_at_ms: u64,
+}
+
+fn normalize_exit_id(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Require >=2 distinct `node_key` hits with independent exits when `exit_id` is supplied.
+/// When `exit_id` is `None` on both hits, preserve the original `>=2` distinct nodes rule.
+fn has_independent_poison_hits(hits: &[PoisonNodeSnapshot]) -> bool {
+    for (i, a) in hits.iter().enumerate() {
+        for b in &hits[i + 1..] {
+            if a.node_key == b.node_key {
+                continue;
+            }
+            let independent = match (a.exit_id.as_deref(), b.exit_id.as_deref()) {
+                (Some(ea), Some(eb)) => ea != eb,
+                (None, None) => true,
+                (Some(_), None) | (None, Some(_)) => false,
+            };
+            if independent {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Apply upstream quota response headers to a node's runtime state.
@@ -295,6 +323,7 @@ pub fn apply_failure(
         (
             PoisonNodeSnapshot {
                 node_key: lease.node_key.clone(),
+                exit_id: normalize_exit_id(failure.exit_id.as_deref()),
                 model: model_snap_key.clone(),
                 prev_node_cooldown_until_ms: st.node_cooldown_until_ms,
                 prev_node_cooldown_reason: st.node_cooldown_reason.clone(),
@@ -838,7 +867,7 @@ pub fn apply_failure(
                 if !entry.hits.iter().any(|h| h.node_key == lease.node_key) {
                     entry.hits.push(pre_snap);
                 }
-                if entry.hits.len() >= 2 {
+                if has_independent_poison_hits(&entry.hits) {
                     Some(entry.hits.clone())
                 } else {
                     None
@@ -1362,5 +1391,193 @@ mod tests {
         let st = rt.inner.lock();
         assert!(!st.has_committed_in_flight());
         assert!(st.committed_leases.is_empty());
+    }
+
+    #[test]
+    fn poison_tracker_requires_distinct_exit_id_when_present_and_preserves_none_behavior() {
+        let make_lease = |node_id: &str, req_id: &str| ActiveLease {
+            lease_id: CompactString::from(format!("ls_{node_id}_{req_id}")),
+            request_id: CompactString::from(req_id),
+            attempt_no: 1,
+            controller_epoch: CompactString::const_new("ep1"),
+            origin_pool_id: CompactString::const_new("pool_1"),
+            resolved_pool_id: CompactString::const_new("pool_1"),
+            node_key: CompactString::from(format!("claude_vm:{node_id}")),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::from(node_id),
+            provider: Provider::Anthropic,
+            model: CompactString::const_new("claude-sonnet-4"),
+            model_group: None,
+            model_family: ModelFamily::Claude,
+            quota_group: None,
+            session_key: ScopedSessionKey::new("pool_1", ModelFamily::Claude, "sess_1"),
+            parent_session_key: None,
+            machine_id: None,
+            daily_account_key: None,
+            is_ephemeral_probe: false,
+            is_probe_one: false,
+            stood_in: false,
+            preserve_machine_home: false,
+            keep_session_pin: false,
+            prior_node_key: None,
+            prior_generation: 0,
+            parent_node_key: None,
+            reset_generation: 0,
+            target_generation: 0,
+            committed: false,
+            strict_session_overflow: false,
+            gate_hold: None,
+            created_at_ms: 1_000,
+            expires_at_ms: 10_000,
+        };
+        let setup = || {
+            let nodes = DashMap::new();
+            for id in ["vm1", "vm2", "vm3"] {
+                nodes.insert(
+                    CompactString::from(format!("claude_vm:{id}")),
+                    Arc::new(NodeRuntimeState::default()),
+                );
+            }
+            let poison_tracker = DashMap::new();
+            let provider_last_healthy = DashMap::new();
+            mark_provider_healthy(&provider_last_healthy, Provider::Anthropic, 1_000);
+            (
+                nodes,
+                poison_tracker,
+                provider_last_healthy,
+                AtomicU64::new(0),
+                DirtyDeltaRing::new(),
+                EventRingBuffer::new("ep1"),
+            )
+        };
+        let fail_with_exit = |exit_id: Option<&str>| FailureReport {
+            http_status: 403,
+            error_class: ErrorClass::Transport,
+            error_signature: Some("proxy_edge_403".to_owned()),
+            exit_id: exit_id.map(str::to_owned),
+            ..Default::default()
+        };
+
+        // 1. Same exit_id across 2 distinct nodes must NOT trigger PoisonAbort;
+        //    a 3rd node on a distinct exit_id DOES trigger and rolls back all 3.
+        let (nodes, pt, plh, sink, delta, events) = setup();
+        assert_eq!(
+            apply_failure(
+                &make_lease("vm1", "r_shared"),
+                &fail_with_exit(Some("px-shared")),
+                None,
+                &nodes,
+                &pt,
+                &plh,
+                &sink,
+                &delta,
+                &events,
+                1_001
+            ),
+            FailureVerdict::Recorded
+        );
+        assert_eq!(
+            apply_failure(
+                &make_lease("vm2", "r_shared"),
+                &fail_with_exit(Some("px-shared")),
+                None,
+                &nodes,
+                &pt,
+                &plh,
+                &sink,
+                &delta,
+                &events,
+                1_002
+            ),
+            FailureVerdict::Recorded,
+            "co-located slots sharing one exit_id must not trigger PoisonAbort"
+        );
+        assert!(matches!(
+            apply_failure(
+                &make_lease("vm3", "r_shared"),
+                &fail_with_exit(Some("px-other")),
+                None,
+                &nodes,
+                &pt,
+                &plh,
+                &sink,
+                &delta,
+                &events,
+                1_003
+            ),
+            FailureVerdict::PoisonAbort(_)
+        ));
+        for id in ["vm1", "vm2", "vm3"] {
+            let key = format!("claude_vm:{id}");
+            let rt = nodes.get(key.as_str()).unwrap();
+            let st = rt.inner.lock();
+            assert_eq!(st.consecutive_failures, 0, "{id} should be rolled back");
+        }
+
+        // 2. None exit_id on both nodes preserves original >=2 distinct node_key behavior.
+        let (nodes, pt, plh, sink, delta, events) = setup();
+        assert_eq!(
+            apply_failure(
+                &make_lease("vm1", "r_none"),
+                &fail_with_exit(None),
+                None,
+                &nodes,
+                &pt,
+                &plh,
+                &sink,
+                &delta,
+                &events,
+                1_001
+            ),
+            FailureVerdict::Recorded
+        );
+        assert!(matches!(
+            apply_failure(
+                &make_lease("vm2", "r_none"),
+                &fail_with_exit(None),
+                None,
+                &nodes,
+                &pt,
+                &plh,
+                &sink,
+                &delta,
+                &events,
+                1_002
+            ),
+            FailureVerdict::PoisonAbort(_)
+        ));
+
+        // 3. Mixed Some + None does not falsely assume exit independence.
+        let (nodes, pt, plh, sink, delta, events) = setup();
+        assert_eq!(
+            apply_failure(
+                &make_lease("vm1", "r_mix"),
+                &fail_with_exit(Some("px-a")),
+                None,
+                &nodes,
+                &pt,
+                &plh,
+                &sink,
+                &delta,
+                &events,
+                1_001
+            ),
+            FailureVerdict::Recorded
+        );
+        assert_eq!(
+            apply_failure(
+                &make_lease("vm2", "r_mix"),
+                &fail_with_exit(None),
+                None,
+                &nodes,
+                &pt,
+                &plh,
+                &sink,
+                &delta,
+                &events,
+                1_002
+            ),
+            FailureVerdict::Recorded
+        );
     }
 }

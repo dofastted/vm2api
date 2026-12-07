@@ -272,7 +272,7 @@ function refusalCodes(result, code, workerCode) {
   ]
 }
 
-const PROXY_EDGE_403_RE = /<html|<!doctype|cloudflare|cf-ray|just a moment|proxy/i
+const PROXY_EDGE_403_RE = /<html|<!doctype|cloudflare|cf-ray|just a moment|proxy|captcha|turnstile|challenge-platform/i
 
 /** True when a 403 payload looks like an HTML, Cloudflare, or proxy-edge block. */
 export function isProxyEdge403Text(text) {
