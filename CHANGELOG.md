@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.39 — 2026-12-08 · Rust 网关 CRAGGemini 0.6.18 故障分类/R2 预览与 Rust 共享缓存构建适配（#3301 + c583a4fce）
+
+这一版包含 `v2.0.38..origin/dev` 期间的 2 项提交：`#3301`（Rust 上游故障分类与前端预览）与 `c583a4fce`（Rust 构建缓存工程化配置）。
+
+- **Rust `gateway-upstream` CRAGGemini 0.6.18 故障分类与前端 R2 预览对齐（4 文件）**（#3301）：
+  - **Rust `gateway-upstream`**：`src/quota_headers.rs` 在 `500..=599` 响应分类新增 `acp_models_uninitialized`（`Server5xx`、不重试同号直接跨号故障转移）与 `acp_worker_draining`（`Server5xx`、允许同号重试）；`src/lib.rs` 补充上述错误类与透传 `403 account_reauth_required`（`AuthError`、`auth_dead=true`）单元测试。
+  - **Web 预览面板**：`web/src/features/billing/crag-preview.tsx` 同步下载预览版本号至 `v0.6.18（最新）`，`web/src/features/billing/crag-preview.test.tsx` 补齐断言（0 新增测试文件）。
+- **Rust 构建工具链 `mise` 与 `mr-boxington` 共享缓存适配（7 文件）**（`c583a4fce`）：
+  - 新增 `scheduler/mise.toml`（锁定 `rust = "1.86.0"` 与 `mr_boxington = true`）、将 `.gitignore` 的 `/scheduler/target/` 调整为 `/scheduler/target` 以同时忽略 `mbx` 软链接、`package.json`（`test:rust`）与文档同步为 `cargo +1.86.0`，并更新 `README.md`、`docs/BUILD.md`、`docs/DEVELOPMENT.md` 与 `docs/scheduler-m3-parity.md`。
+- **载荷与数据库**：本版无新增数据库迁移，无 `deploy/payload.json` 变更（继续钉选 `payload-2026.12.07-cli-node-2.1.337-ssot`、CRAG `payload-2026.12.07-crag-6.0.6` 与 `crag-debian13 1.1.0`），无 Node 后端或 Go 改动。
+- **验证**：
+  - `#3301` GitHub Actions `ci`（`changes` / `rust` / `web` / `ci`）全绿；在合并最新 `origin/dev` 后完成 Rust 1.86.0 `cargo fmt/clippy/test`（461/461）、Web `prettier --check`、Web `test:ci`（9/9，139/139）、`crag-preview.test.tsx`（39/39）、`tsc -b && vite build` 及 Web/Rust 双端 Broken-by-hand 验证；`c583a4fce` 完成 `package.json` 校验、`scheduler/` `cargo +1.86.0` 与 `.gitignore` 软链接对照验证。
+
 ## 2.0.38 — 2026-12-08 · CRAG/CRAGGemini 按单 30 天原子订单、兑换券按券价续费与占位凭据 403 竞态修复（#3297）
 
 这一版只含 1 个订阅计费与原子订单闭环修复合并（#3297）。
