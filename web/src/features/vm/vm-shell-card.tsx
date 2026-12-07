@@ -106,7 +106,7 @@ function postVm<T>(id: string, path: string) {
 }
 
 /**
- * 运维 tab 的槽容器终端。默认不连：每次打开都会在槽里起一个 bash，
+ * 运维 tab 的实例容器终端。默认不连：每次打开都会在容器里起一个 bash，
  * 只在运维真要用时才建。快捷指令走面板接口，与按钮同一条后端路径。
  */
 export function VmShellCard({
@@ -128,7 +128,7 @@ export function VmShellCard({
     () => [
       {
         name: '/sync',
-        desc: '将面板凭证同步给 VM 原生 CC',
+        desc: '将面板凭证同步给当前实例 Claude Code',
         run: async () => {
           await postVm(id, '/credentials/sync')
           onChanged()
@@ -137,7 +137,7 @@ export function VmShellCard({
       },
       {
         name: '/usage',
-        desc: '打开本槽 CRAG 原生 Claude Code 的用量',
+        desc: '查看当前实例 Claude Code 的实时额度用量',
         input: 'usage',
       },
       {
@@ -174,7 +174,7 @@ export function VmShellCard({
       },
       {
         name: '/reload',
-        desc: '重载 worker',
+        desc: '重载内核进程',
         run: async () => {
           const r = await postVm<{ reload?: { rust?: Step } }>(id, '/reload')
           onChanged()
@@ -189,7 +189,7 @@ export function VmShellCard({
   )
 
   return (
-    <Card>
+    <Card className='min-w-0 overflow-hidden'>
       <CardHeader className='flex flex-row items-center justify-between space-y-0 pb-2'>
         <CardTitle className='text-sm'>终端</CardTitle>
         {open ? (
@@ -205,7 +205,7 @@ export function VmShellCard({
       </CardHeader>
       <CardContent className='pt-0'>
         {open ? (
-          <div className='h-[420px]'>
+          <div className='h-[320px] max-w-full min-w-0 overflow-hidden sm:h-[420px]'>
             <WsTerminal
               key={`${id}:${vm.resolved_dataplane}:${vm.resolved_crag_kernel_version}`}
               ticketPath={`/api/panel/vms/${encodeURIComponent(id)}/shell-ticket`}
@@ -220,9 +220,9 @@ export function VmShellCard({
             </Button>
             <span className='text-xs text-muted-foreground'>
               进入 <span className='font-mono'>{container || id}</span>{' '}
-              容器，终端使用 CRAG 包内原生 CC。凭证自动同步，也可输入 /sync
-              手动修复链接。空行输入 <span className='font-mono'>/help</span>{' '}
-              查看快捷指令
+              容器，终端运行 CRAG 内置官方 Claude Code。凭证自动同步，也可输入
+              /sync 手动刷新凭证。空行输入{' '}
+              <span className='font-mono'>/help</span> 查看快捷指令
             </span>
           </div>
         )}

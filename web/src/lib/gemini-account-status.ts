@@ -117,6 +117,10 @@ type AccountUnschedulable = {
   at?: string
   upstream_status?: number
   error_code?: string
+  upstream_reason?: string | null
+  validation_url?: string | null
+  appeal_url?: string | null
+  permanent?: boolean
 }
 
 type AccountCheckMeta = {
@@ -126,10 +130,29 @@ type AccountCheckMeta = {
   error_message?: string | null
   http_status?: number | null
   eligibility?: string | null
+  upstream_reason?: string | null
+  validation_url?: string | null
+  appeal_url?: string | null
+}
+
+export type GoogleAccountStatusKind =
+  'online' | 'verification_required' | 'banned' | 'unavailable'
+
+export type GoogleAccountBadge = {
+  kind: 'verification_required' | 'banned'
+  label: '需验证' | '已封禁'
+  url: string | null
+  urlLabel: string | null
+  title: string
 }
 
 type Account = Authorization &
   InferenceEvidence & {
+    status?: string | null
+    google_account_status?: GoogleAccountStatusKind | null
+    validation_url?: string | null
+    appeal_url?: string | null
+    disabled_reason?: string | null
     models_discovered?: boolean
     models: readonly string[]
     proxy_ready?: boolean
@@ -1110,20 +1133,162 @@ const UNSCHEDULABLE_REASON_LABELS: Readonly<Record<string, string>> = {
   upstream_502: '上游 502 异常 · 已暂停调度',
   proxy_502: '代理 502 异常 · 已暂停调度',
   reauth_required: 'OAuth 凭证失效 · 需重新授权',
-  verification_required: '需完成 Google 身份验证',
+  verification_required: '需验证',
+  account_verification_required: '需验证',
   location_unsupported: '地区不受支持 · 请更换代理节点',
   ineligible: '账号资格受限',
-  account_suspended: '账号已停用/封禁 · 需申诉或换号',
-  account_tos_disabled: '违反服务条款 · 已停用',
-  permanent_ban: '账号已永久封禁',
+  account_suspended: '已封禁 · 账号已停用',
+  account_tos_disabled: '已封禁 · 违反服务条款',
+  permanent_ban: '已永久封禁',
   quota_exhausted_paused: '配额耗尽 · 已暂停调度',
-  tos_violation: '违反服务条款 · 已停用',
-  suspended: '账号已停用/封禁 · 需申诉或换号',
+  tos_violation: '已封禁 · 违反服务条款',
+  suspended: '已封禁 · 账号已停用',
   env_not_ready: '宿主环境未就绪 · 已暂停调度',
   quota_restricted: '配额受限 · 已暂停调度',
   client_unsupported: '客户端版本不受支持 · 已暂停调度',
   error: '账号检查失败 · 已暂停调度',
   partial: '账号信息不完整 · 已暂停调度',
+}
+
+const BANNED_UNSCHEDULABLE_REASONS = new Set([
+  'account_tos_disabled',
+  'tos_violation',
+  'account_suspended',
+  'suspended',
+  'permanent_ban',
+])
+
+const TOS_BANNED_TEXT_RE =
+  /terms of service|service has been disabled in this account|违反服务条款|因违反服务条款已停用/i
+
+const TOS_BANNED_FULL_COPY =
+  'Google 因违反服务条款已停用该账号的 Antigravity 服务（403 TOS_VIOLATION），请通过申诉链接提交复核或更换其他健康账号 (gemini_account_ineligible)'
+
+function accountCheckSupersededByInference(
+  account?: AccountCheckMeta | null,
+  lastInference?: Pick<LastInference, 'state' | 'finished_at'> | null
+): boolean {
+  if (lastInference?.state !== 'completed' || !lastInference.finished_at) {
+    return false
+  }
+  const checked = account?.checked_at ? Date.parse(account.checked_at) : NaN
+  const finished = Date.parse(lastInference.finished_at)
+  return (
+    Number.isFinite(checked) && Number.isFinite(finished) && finished >= checked
+  )
+}
+
+/**
+ * SSOT for Google account status badges (`需验证` / `已封禁`) displayed across
+ * the VM table, heatmap matrix, rack blade, and expanded detail views.
+ */
+export function geminiGoogleAccountBadge(
+  environment?: Pick<
+    Account,
+    | 'google_account_status'
+    | 'status'
+    | 'unschedulable'
+    | 'unschedulable_reason'
+    | 'validation_url'
+    | 'appeal_url'
+    | 'disabled_reason'
+    | 'account'
+    | 'last_inference'
+  > | null
+): GoogleAccountBadge | null {
+  if (!environment) return null
+  const reason = String(
+    environment.unschedulable?.reason || environment.unschedulable_reason || ''
+  )
+    .trim()
+    .toLowerCase()
+  const statusKind = String(
+    environment.google_account_status || environment.status || ''
+  )
+    .trim()
+    .toLowerCase()
+  const superseded = accountCheckSupersededByInference(
+    environment.account,
+    environment.last_inference
+  )
+  const acctEligibility = superseded ? null : environment.account?.eligibility
+  const acctUpstreamReason = String(
+    environment.account?.upstream_reason ||
+      environment.unschedulable?.upstream_reason ||
+      ''
+  )
+    .trim()
+    .toUpperCase()
+  const acctErrMsg = String(
+    environment.account?.error_message ||
+      environment.unschedulable?.detail ||
+      environment.disabled_reason ||
+      ''
+  ).trim()
+
+  const isVerify =
+    statusKind === 'verification_required' ||
+    reason === 'verification_required' ||
+    reason === 'account_verification_required' ||
+    acctEligibility === 'verification_required'
+
+  if (isVerify) {
+    const url = safeGoogleValidationUrl(
+      environment.validation_url ??
+        environment.unschedulable?.validation_url ??
+        environment.account?.validation_url ??
+        environment.last_inference?.validation_url
+    )
+    return {
+      kind: 'verification_required',
+      label: '需验证',
+      url,
+      urlLabel: url ? '去验证' : null,
+      title:
+        'Google 要求完成账号身份验证（403 VALIDATION_REQUIRED），当前不可调用',
+    }
+  }
+
+  const isTosOrSuspendedFromAccount =
+    acctEligibility === 'ineligible' &&
+    (acctUpstreamReason === 'TOS_VIOLATION' ||
+      acctUpstreamReason === 'ACCOUNT_SUSPENDED' ||
+      environment.account?.error_code === 'gemini_account_suspended' ||
+      TOS_BANNED_TEXT_RE.test(acctErrMsg))
+
+  const isBanned =
+    statusKind === 'banned' ||
+    BANNED_UNSCHEDULABLE_REASONS.has(reason) ||
+    environment.unschedulable?.permanent === true ||
+    isTosOrSuspendedFromAccount
+
+  if (isBanned) {
+    const url = safeGoogleAppealUrl(
+      environment.appeal_url ??
+        environment.unschedulable?.appeal_url ??
+        environment.account?.appeal_url ??
+        environment.last_inference?.appeal_url ??
+        environment.unschedulable?.validation_url ??
+        environment.account?.validation_url
+    )
+    const isTos =
+      reason === 'account_tos_disabled' ||
+      reason === 'tos_violation' ||
+      acctUpstreamReason === 'TOS_VIOLATION' ||
+      TOS_BANNED_TEXT_RE.test(acctErrMsg)
+    return {
+      kind: 'banned',
+      label: '已封禁',
+      url,
+      urlLabel: url ? '申诉' : null,
+      title: isTos
+        ? TOS_BANNED_FULL_COPY
+        : environment.disabled_reason ||
+          'Google 已停用或封禁该账号的 Antigravity 服务（403），当前不可调用',
+    }
+  }
+
+  return null
 }
 
 export function geminiUnschedulableLabel(
@@ -1186,6 +1351,10 @@ function candidateBlocker(
       environment.unschedulable.reason,
       environment.unschedulable.detail
     )
+  }
+  const googleBadge = geminiGoogleAccountBadge(environment)
+  if (googleBadge) {
+    return googleBadge.label
   }
   if (environment.auth_method === 'oauth' && environment.oauth_imported) {
     return '需完成官方 Google 授权'
@@ -1252,10 +1421,15 @@ export function geminiAccountStatus(
       : null
   const quotaExhausted = environment.quota_status?.state === 'exhausted'
 
-  // A persisted ban (unschedulable) wins over 调度关: see geminiSlot.
+  const googleBadge = geminiGoogleAccountBadge(environment)
+
+  // A persisted ban / verification block (unschedulable) wins over 调度关: see geminiSlot.
   if (
     environment.schedulable === false &&
-    !(auth === 'authorized' && environment.unschedulable?.reason)
+    !(
+      auth === 'authorized' &&
+      (environment.unschedulable?.reason || googleBadge)
+    )
   ) {
     availability = 'unavailable'
     tone = { key: 'off', cls: 'off', text: '调度关' }

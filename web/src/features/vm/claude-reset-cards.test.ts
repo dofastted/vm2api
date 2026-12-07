@@ -69,7 +69,7 @@ describe('claude reset cards', () => {
     const pro = { fiveHour: 0, sevenDay: 99, fable: null, sevenDayGate: 95 }
     expect(claudeResetWarnings(fable, pro, [fable, full])).toEqual([
       '7 天已用 99%，到了闸线，这张清不掉；要清 7 天请用全量卡。',
-      '这个槽本周没有 Fable 用量，用这张等于只清 5 小时。',
+      '当前实例本周没有 Fable 用量，用这张等于只清 5 小时。',
     ])
     expect(claudeResetWarnings(fable, pro, [fable])[0]).toBe(
       '7 天已用 99%，到了闸线，这张清不掉。'

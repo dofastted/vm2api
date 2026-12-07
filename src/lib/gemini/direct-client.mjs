@@ -29,9 +29,14 @@ const RESETS_IN_DURATION_RE =
   /\b(?:resets?\s+in|reset\s+after)\s+([0-9]+(?:\.[0-9]+)?(?:ms|d|h|m|s)(?:\s*[0-9]+(?:\.[0-9]+)?(?:ms|d|h|m|s))*)/i
 const DURATION_PART_RE = /([0-9]+(?:\.[0-9]+)?)(ms|d|h|m|s)/gi
 const INDIVIDUAL_QUOTA_REACHED_RE = /\bindividual\s+quota\s+reached\b/i
+const COOLDOWN_FAST_FAIL_RE = /\bis in active\s+[a-z0-9_-]+\s+cooldown\b/i
 
 export function isIndividualQuotaReachedMessage(text) {
   return typeof text === 'string' && INDIVIDUAL_QUOTA_REACHED_RE.test(text)
+}
+
+export function isGeminiCooldownFastFailMessage(text) {
+  return typeof text === 'string' && COOLDOWN_FAST_FAIL_RE.test(text)
 }
 
 export function parseRetryDurationMs(text) {
@@ -468,7 +473,8 @@ const UPSTREAM_403_REASON_TOKENS = [
 ]
 const PROXY_EDGE_403_RE = /<html|<!doctype|cloudflare|cf-ray|just a moment|\bproxy\b/i
 const EMBEDDED_UPSTREAM_5XX_RE = /\b(?:http|status)[\s:=]+(520|521|522|523|524|529|503|504)\b/i
-const TOS_DISABLED_TEXT_RE = /terms of service|service has been disabled in this account/i
+const TOS_DISABLED_TEXT_RE =
+  /terms of service|service has been disabled in this account|违反服务条款|因违反服务条款已停用/i
 const ACCOUNT_SUSPENDED_TEXT_RE = /\baccount\s+(?:has been\s+|is\s+)?(?:suspended|disabled|banned)\b/i
 
 const GRPC_STATUS_TO_HTTP = Object.freeze({
@@ -777,10 +783,21 @@ export function extractCragErrorFields(payload) {
   if (retryAfterMs == null && typeof message === 'string' && message) {
     retryAfterMs = parseRetryDurationMs(message)
   }
+  const workerCode =
+    (typeof obj.worker_code === 'string' && obj.worker_code.trim()) ||
+    (typeof nested?.worker_code === 'string' && nested.worker_code.trim()) ||
+    null
+  const upstreamCode =
+    (typeof nested?.upstream_code === 'string' && nested.upstream_code.trim()) ||
+    (typeof obj.upstream_code === 'string' && obj.upstream_code.trim()) ||
+    null
   const cooldownFastFail =
     obj.cooldown_fast_fail === true ||
     nested?.cooldown_fast_fail === true ||
-    (typeof message === 'string' && /\bis in active\s+[a-z0-9_]+\s+cooldown\b/i.test(message))
+    [rawCode, workerCode, upstreamCode, errorType].some(
+      (c) => typeof c === 'string' && c.trim().toLowerCase() === 'cooldown_fast_fail',
+    ) ||
+    isGeminiCooldownFastFailMessage(message)
   const nestedDetailsObj =
     nested?.details && typeof nested.details === 'object' && !Array.isArray(nested.details)
       ? nested.details
@@ -814,10 +831,7 @@ export function extractCragErrorFields(payload) {
 
   return {
     code: rawCode,
-    workerCode:
-      (typeof obj.worker_code === 'string' && obj.worker_code.trim()) ||
-      (typeof nested?.worker_code === 'string' && nested.worker_code.trim()) ||
-      null,
+    workerCode,
     message,
     upstreamStatus,
     upstreamReason: explicitReason,
@@ -1185,6 +1199,12 @@ export function mapCragWorkerError(httpStatus, payload) {
       err.contentRejected = true
       err.retryable = false
       err.failoverable = false
+      err.tripCircuit = false
+    } else if (extracted.cooldownFastFail) {
+      // Worker rejected locally from its own active cooldown table before contacting Google.
+      err.localError = true
+      err.retryable = false
+      err.failoverable = typeof extracted.failoverable === 'boolean' ? extracted.failoverable : true
       err.tripCircuit = false
     } else {
       // Google upstream 429 normally never fails over within the same request, except explicit
@@ -1749,6 +1769,169 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
     })
   }
 
+  const submitDirectImages = ({ target, kind = 'generations', bodyObj, requestId, timeoutMs = 180_000, signal }) => {
+    if (!target || !bodyObj || typeof bodyObj !== 'object' || Array.isArray(bodyObj)) {
+      const err = new Error('Invalid direct Gemini images request.')
+      err.status = 400
+      err.code = 'gemini_invalid_request'
+      err.localError = true
+      return Promise.resolve({ ok: false, error: err })
+    }
+    const subpath = kind === 'edits' ? '/images/edits' : '/images/generations'
+    const imagesPath =
+      typeof target.messagePath === 'string' && target.messagePath.endsWith('/messages')
+        ? `${target.messagePath.slice(0, -'/messages'.length)}${subpath}`
+        : target.accountId
+          ? `/internal/v1/accounts/${target.accountId}${subpath}`
+          : `/internal/v1${subpath}`
+    const payloadObj =
+      typeof requestId === 'string' && requestId && bodyObj.request_id === undefined
+        ? { ...bodyObj, request_id: requestId }
+        : bodyObj
+    const bodyBuf = Buffer.from(JSON.stringify(payloadObj), 'utf8')
+    if (bodyBuf.length > MAX_ENVELOPE_BYTES) {
+      const err = new Error('Direct CRAGGemini images request body exceeds size limit.')
+      err.status = 413
+      err.code = 'gemini_inference_output_limit'
+      err.localError = true
+      return Promise.resolve({ ok: false, error: err })
+    }
+    const headers = {
+      Host: 'localhost',
+      'X-Kin-Internal-Token': target.token,
+      'Content-Type': 'application/json',
+      'Content-Length': bodyBuf.length,
+      Connection: 'close',
+    }
+    if (target.accountId) {
+      headers['X-Account-Id'] = target.accountId
+    }
+    if (signal?.aborted) {
+      const err = new Error('The Gemini image request was cancelled.')
+      err.status = 499
+      err.code = 'gemini_inference_cancelled'
+      return Promise.resolve({ ok: false, error: err })
+    }
+    return new Promise((resolve) => {
+      let settled = false
+      let timer = null
+      let req = null
+      let activeRes = null
+      const finish = (outcome) => {
+        if (settled) return
+        settled = true
+        if (timer) {
+          clearTimeout(timer)
+          timer = null
+        }
+        if (signal) signal.removeEventListener('abort', onAbort)
+        resolve(outcome)
+      }
+      const onAbort = () => {
+        if (activeRes && !activeRes.destroyed) activeRes.destroy()
+        if (req && !req.destroyed) req.destroy()
+        const err = new Error('The Gemini image request was cancelled.')
+        err.status = 499
+        err.code = 'gemini_inference_cancelled'
+        finish({ ok: false, error: err })
+      }
+      req = http.request(
+        {
+          socketPath: target.socketPath,
+          method: 'POST',
+          path: imagesPath,
+          agent: false,
+          headers,
+        },
+        async (res) => {
+          activeRes = res
+          const status = res.statusCode || 502
+          if (status === 200) {
+            const chunks = []
+            let total = 0
+            res.on('data', (chunk) => {
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+              total += buf.length
+              if (total > MAX_ENVELOPE_BYTES) {
+                res.destroy()
+                const err = new Error('CRAGGemini images response exceeds maximum allowed size.')
+                err.status = 502
+                err.code = 'gemini_inference_output_limit'
+                finish({ ok: false, status: 502, error: err })
+                return
+              }
+              chunks.push(buf)
+            })
+            res.on('end', () => {
+              if (settled) return
+              try {
+                const parsed = JSON.parse(Buffer.concat(chunks, total).toString('utf8'))
+                finish({ ok: true, status: 200, body: parsed })
+              } catch {
+                const err = new Error('CRAGGemini images endpoint returned invalid JSON.')
+                err.status = 502
+                err.code = 'gemini_inference_failed'
+                finish({ ok: false, status: 502, error: err })
+              }
+            })
+            res.on('error', () => {
+              const err = new Error('CRAGGemini images response stream interrupted.')
+              err.status = 502
+              err.code = 'gemini_upstream_unavailable'
+              err.failoverable = true
+              finish({ ok: false, status: 502, error: err })
+            })
+            return
+          }
+          const payload = await readJsonErrorBody(res)
+          if (status === 401) {
+            invalidate(target.accountId)
+          }
+          const errCode = payload?.error?.code || payload?.code || ''
+          if (status === 404 && !errCode) {
+            const err = new Error('The selected CRAGGemini worker does not support /images endpoints.')
+            err.status = 503
+            err.code = 'gemini_upstream_unavailable'
+            err.failoverable = true
+            finish({ ok: false, status: 404, error: err })
+            return
+          }
+          const mapped = mapCragWorkerError(status, payload)
+          finish({ ok: false, status, error: mapped })
+        },
+      )
+      req.on('error', (err) => {
+        if (settled) return
+        if (signal?.aborted) {
+          onAbort()
+          return
+        }
+        invalidate(target.accountId)
+        const mapped = new Error(`CRAGGemini images socket error: ${err?.code || err?.message || err}`)
+        mapped.status = 503
+        mapped.code = 'gemini_upstream_unavailable'
+        mapped.failoverable = true
+        finish({ ok: false, status: 503, error: mapped })
+      })
+      timer = setTimeout(() => {
+        if (activeRes && !activeRes.destroyed) activeRes.destroy()
+        if (req && !req.destroyed) req.destroy()
+        const err = new Error('The Gemini image request timed out.')
+        err.status = 504
+        err.code = 'gemini_inference_timeout'
+        finish({ ok: false, status: 504, error: err })
+      }, timeoutMs)
+      if (signal) {
+        if (signal.aborted) {
+          onAbort()
+          return
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+      req.end(bodyBuf)
+    })
+  }
+
   const cancelDirectTurn = (target, requestId) => {
     if (!target || typeof requestId !== 'string' || !REQUEST_ID_RE.test(requestId)) {
       return Promise.resolve(false)
@@ -1806,6 +1989,7 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
   return {
     resolveTarget,
     openDirectStream,
+    submitDirectImages,
     cancelDirectTurn,
     hasExternalSchedulerSsot,
     invalidate,

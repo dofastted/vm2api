@@ -279,7 +279,7 @@ describe('Three-platform multi-model health probe settings', () => {
     expect(html).toContain('可用 1/2')
     expect(html).toContain('gpt-custom-preview')
     expect(html).toContain('移除模型 gpt-custom-preview')
-    expect(html).toContain('暂无在线槽位')
+    expect(html).toContain('暂无在线实例')
     expect(
       html.match(/<input[^>]*aria-label="OpenAI 探测间隔"[^>]*>/)?.[0]
     ).toContain('value="900"')

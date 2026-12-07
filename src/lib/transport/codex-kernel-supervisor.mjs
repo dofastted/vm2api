@@ -1277,6 +1277,64 @@ export async function reconcileSharedCodexAccounts(vms = [], opts = {}) {
   }
 }
 
+/** Refs from `expectedRefs` that the shared kernel's live registry is missing. */
+export function missingSharedAccountRefs(expectedRefs, listedAccounts) {
+  const live = new Set(
+    (Array.isArray(listedAccounts) ? listedAccounts : [])
+      .map((row) => String(row?.ref || '').trim())
+      .filter(Boolean),
+  )
+  return (Array.isArray(expectedRefs) ? expectedRefs : [])
+    .map((ref) => String(ref || '').trim())
+    .filter((ref) => ref && !live.has(ref))
+}
+
+/**
+ * Reconcile the shared codex kernel and VERIFY the live registry afterwards.
+ *
+ * The kernel's reconcile ack may report fewer accounts than were submitted
+ * (and `reconcileSharedCodexAccounts` returns `ack.accounts ?? built.length`,
+ * i.e. the submitted count when the ack omits one), while the serving path
+ * 404s with `account_unknown` for any ref the registry actually dropped.
+ * Re-read the registry, retry the reconcile while refs are missing, and
+ * return the verified counts so boot logs can be trusted.
+ */
+export async function reconcileSharedCodexAccountsVerified(vms = [], opts = {}) {
+  const maxAttempts = Math.max(1, Number(opts.verifyAttempts ?? 3) || 1)
+  const retryDelayMs = Math.max(0, Number(opts.verifyRetryDelayMs ?? 1_500) || 0)
+  const expectedRefs = (Array.isArray(vms) ? vms : [])
+    .map((vm) => String(vm?.id || '').trim())
+    .filter(Boolean)
+  let last = null
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    last = await reconcileSharedCodexAccounts(vms, opts)
+    if (!last?.ok) return { ...last, verified: false, attempt }
+    const target = {
+      mode: 'shared',
+      socketPath: last.socketPath,
+      tokenPath: last.tokenPath,
+      token: last.token,
+    }
+    const listed = await listSharedCodexAccounts(target, { timeoutMs: opts.timeoutMs ?? 5_000 }).catch(() => null)
+    const missing = missingSharedAccountRefs(expectedRefs, listed?.ok ? listed.accounts : [])
+    if (missing.length === 0) {
+      return {
+        ...last,
+        verified: true,
+        attempt,
+        accounts: (listed?.accounts ?? []).length || last.accounts || expectedRefs.length,
+        registryState: listed?.registry_state || last.registryState,
+        missing,
+      }
+    }
+    if (attempt >= maxAttempts) {
+      return { ...last, verified: false, attempt, missing, accounts: expectedRefs.length - missing.length }
+    }
+    await new Promise((resolve) => setTimeout(resolve, retryDelayMs * attempt))
+  }
+  return { ...last, verified: false }
+}
+
 export async function upsertSharedCodexAccount(vm, opts = {}) {
   if (!vm?.id) return { ok: false, reason: 'invalid_vm' }
   const ref = String(vm.id).trim()

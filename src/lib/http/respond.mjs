@@ -2,10 +2,54 @@
  * Shared HTTP helpers for protocol and panel. SSE headers flush immediately
  * and optionally disable Nagle so Claude Code subagent tokens are not delayed.
  */
+import crypto from 'node:crypto'
+import { computeEtag, matchesEtag } from '../cache/cache-client.mjs'
 import { ErrorCode, ErrorType, makeError } from '../core/errors.mjs'
 import { CORS_ALLOW_HEADERS, corsHeadersForRequest } from './cors.mjs'
 
 export { CORS_ALLOW_HEADERS } from './cors.mjs'
+export const PANEL_STATUS_SYM = Symbol.for('vm2api.panelStatus')
+
+/**
+ * Derive a fixed-length, collision-free ETag from a cached baseline ETag and arbitrary
+ * filter/selector parts (prevents delimiter collisions and unbounded header reflection).
+ */
+export function deriveEtag(baseEtag, tag, parts) {
+  if (typeof baseEtag !== 'string' || !baseEtag.endsWith('"')) return null
+  const suffix = crypto.createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 12)
+  return `${baseEtag.slice(0, -1)}-${tag}:${suffix}"`
+}
+
+/**
+ * Shared ETag / HTTP 304 conditional JSON response helper (SSOT across panel routes,
+ * scheduler pools routes, and Gemini panel routes). Always stamps `res[PANEL_STATUS_SYM] = 304`
+ * so outer telemetry/invalidation wrappers observe the exact status code.
+ */
+export function createSendCachedJson({ json, statusSymbol = PANEL_STATUS_SYM }) {
+  return function sendCachedJson(req, res, status, payload, { etag = null, cacheStatus = null } = {}) {
+    const tag = etag || computeEtag(payload)
+    if (typeof res?.setHeader === 'function') {
+      res.setHeader('ETag', tag)
+      res.setHeader('Cache-Control', 'private, no-cache')
+      if (cacheStatus) res.setHeader('X-Snapshot-Cache', cacheStatus)
+    }
+    const inm = req?.headers?.['if-none-match']
+    if (inm && matchesEtag(inm, tag) && typeof res?.writeHead === 'function' && typeof res?.end === 'function') {
+      if (res && typeof res === 'object') res[statusSymbol] = 304
+      res.writeHead(
+        304,
+        corsHeadersForRequest(req, {
+          ETag: tag,
+          'Cache-Control': 'private, no-cache',
+          ...(cacheStatus ? { 'X-Snapshot-Cache': cacheStatus } : {}),
+        }),
+      )
+      res.end()
+      return true
+    }
+    return json(res, status, payload)
+  }
+}
 
 export function corsHeaders(extra = {}, req = null) {
   return corsHeadersForRequest(req, extra)
@@ -190,6 +234,55 @@ export function extractOfficialResponseHeaders(upstreamHeaders = null) {
     out[key] = value
   }
   return out
+}
+
+/**
+ * HTTP/1.1 keep-alive timeout must stay strictly above upstream reverse proxies
+ * (HAProxy 120s-130s, Nginx/Caddy 60s-75s) so the proxy closes idle pooled sockets
+ * first instead of reusing a socket right as Node sends FIN (-> ECONNRESET).
+ */
+export const HTTP_KEEP_ALIVE_TIMEOUT_MS = 150_000
+export const HTTP_HEADERS_TIMEOUT_MS = 155_000
+
+export function applyHttpServerTimeouts(server) {
+  if (!server) return server
+  server.keepAliveTimeout = HTTP_KEEP_ALIVE_TIMEOUT_MS
+  server.headersTimeout = HTTP_HEADERS_TIMEOUT_MS
+  server.timeout = 0
+  return server
+}
+
+/**
+ * Canonical Node.js http.Server `clientError` handler.
+ * Idle keep-alive pool sweeps from reverse proxies or HTTP clients emit ECONNRESET
+ * with no malformed request; destroy quietly instead of spamming stderr or writing
+ * a 400 response onto a reset socket. Real HTTP parse errors still log and get 400.
+ */
+export function handleHttpClientError(err, socket, logger = console.error) {
+  if (err?.code === 'ECONNRESET') {
+    try {
+      socket?.destroy?.()
+    } catch {}
+    return
+  }
+  try {
+    logger(
+      JSON.stringify({
+        event: 'http_client_error',
+        code: err?.code || null,
+        message: String(err?.message || err).slice(0, 200),
+      }),
+    )
+  } catch {}
+  if (!socket || !socket.writable) {
+    try {
+      socket?.destroy?.()
+    } catch {}
+    return
+  }
+  socket.end(
+    'HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{"error":{"type":"invalid_request_error","message":"malformed request"}}\n',
+  )
 }
 
 export function createRespond(cfg, options = {}) {

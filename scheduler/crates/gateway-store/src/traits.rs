@@ -36,6 +36,9 @@ pub trait FleetSnapshotStore: Send + Sync {
 #[async_trait]
 pub trait LogSink: Send + Sync {
     fn enqueue_usage(&self, row: UsageLogRow);
+    /// Bridge a completed request summary directly into Redis `live:recent` without
+    /// enqueueing a DB `usage_logs` row (for non-persisted terminal error paths).
+    fn record_live_recent(&self, _row: &UsageLogRow, _completed_at_ms: u64) {}
     fn enqueue_attempt(&self, row: RequestAttemptRow);
     fn enqueue_debug(&self, row: RequestDebugRow);
     fn mark_inflight(&self, req_id: &str, meta: &InflightMeta);

@@ -282,7 +282,7 @@ function ClaudeGates({
         <SliderSetting
           id='claude-gate-overshoot'
           label='闸线超出量'
-          desc='已入座的会话可以越过闸线继续跑这么多，再让出这台 VM；从「闸线 − 临界带宽」起就不再优先给新会话开席位。0 表示到闸线即切。'
+          desc='已建立的活跃会话允许额外超出配额闸线继续运行此比例，之后切到其他可用账号；从「闸线 − 临界带宽」起不再优先接入新会话，且同一账号一次只执行一个请求。设为 0% 表示到达闸线立即切换。'
           value={Math.round(numberOf(quota.gate_overshoot, 0.05) * 100)}
           min={0}
           max={10}
@@ -351,7 +351,7 @@ function ClaudeGates({
           <span>
             <span className='block text-sm font-medium'>实验：周仓拆分</span>
             <span className='block text-xs text-muted-foreground'>
-              保留当前固定份额行为，仅 Claude 可用。
+              在 Fable 和常规模型之间分配周额度，仅 Claude 可用。
             </span>
           </span>
           {weeklyExpanded ? (
@@ -366,7 +366,8 @@ function ClaudeGates({
               <div>
                 <Label>启用周仓拆分</Label>
                 <p className='text-xs text-muted-foreground'>
-                  7d 余量按固定比例留给 Max/Fable。
+                  Fable 占周额度的 x，常规模型占 1−x；0% 表示不允许 Fable，100%
+                  表示只允许 Fable。
                 </p>
               </div>
               <Switch
@@ -565,7 +566,7 @@ function ClaudeDailySessionGate({
         <div className='border-b px-3 py-2.5'>
           <div className='text-sm font-medium'>按账号等级配置每日上限</div>
           <p className='text-xs leading-5 text-muted-foreground'>
-            0 表示该等级不限（不会回落到「默认」）；单槽可在 VM
+            0 表示该等级不限（不会回落到「默认」）；单实例可在 VM
             调度弹窗单独覆盖。
             {!enabled ? ' 当前总开关未启用，可先预设各等级上限再开启。' : ''}
           </p>
@@ -775,7 +776,7 @@ export function QuotaTierPane({
           ? '请求速率'
           : dialog === 'daily_sessions'
             ? '每日新会话闸门'
-            : '生效账号与本槽覆盖'
+            : '生效账号与当前实例覆盖'
 
   return (
     <div className='space-y-4'>
@@ -834,7 +835,7 @@ export function QuotaTierPane({
             icon={MessageSquare}
             title='每日新会话闸门'
             value={formatDailySessionGateSummary(quota.daily_session_gate)}
-            desc='按账号等级限制 Anthropic 单槽每日新建主会话数；0 = 不限'
+            desc='按账号等级限制 Anthropic 单实例每日新建主会话数；0 = 不限'
             pending={pendingCards ? !!pendingCards.dailySessions : pending}
             buttonRef={(node) => {
               triggerRefs.current.daily_sessions = node
@@ -856,10 +857,11 @@ export function QuotaTierPane({
           <Info className='size-4 text-muted-foreground' aria-hidden />
           <span className='min-w-0 flex-1'>
             <span className='block text-sm font-medium'>
-              生效账号与本槽覆盖
+              生效账号与当前实例覆盖
             </span>
             <span className='block text-xs font-normal text-muted-foreground'>
-              查看来源、运行状态，并进入单槽 VM 调度；这里不复制逐槽编辑器。
+              查看账号来源、运行状态，并直达单实例调度配置（单实例独立覆写请在「VM
+              管理」详情弹窗调整）。
             </span>
           </span>
         </Button>
@@ -868,7 +870,7 @@ export function QuotaTierPane({
       <PaneSection
         icon={HardDrive}
         title='请求体上限'
-        desc='入站请求正文的最大大小（受当前进程 KIN_MAX_BODY 封顶），图片和工具写入的大文件都算在内，超过返回 413。Claude 与 GPT 共用（Gemini 独立走宿主限制）；保存后 Claude 槽在无在飞请求时重载 kernel，GPT 槽的 codex-kernel 在下次空闲请求时应用新上限。'
+        desc='入站请求正文的最大大小（受当前进程 KIN_MAX_BODY 封顶），图片和工具写入的大文件都算在内，超过返回 413。Claude 与 GPT 共用（Gemini 独立走宿主限制）；保存后 Claude 实例在无进行中请求时重载 kernel，GPT 实例的 codex-kernel 在下次空闲请求时应用新上限。'
       >
         <fieldset disabled={saving} className='min-w-0 border-0 p-0'>
           <SliderSetting

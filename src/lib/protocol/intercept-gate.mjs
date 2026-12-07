@@ -11,7 +11,6 @@ import {
   classifyUpstream400,
   classifyUpstreamError,
   DEFAULT_BAN_STEPS,
-  GEMINI_429_BLOCK_MESSAGE,
   GEMINI_429_REFUSAL_REASON,
   GEMINI_429_SESSION_BLOCK_MS,
   GEMINI_429_SESSION_REASON,
@@ -33,7 +32,6 @@ import {
   refusalSessionId,
   resolveAuditSessionIdentity,
   resolveSessionBlockCopy,
-  sessionBlockCopyScenario,
   UPSTREAM_400_SESSION_BLOCK_MS,
   UPSTREAM_400_SESSION_REASON,
 } from '../core/refusal-guard.mjs'
@@ -960,7 +958,7 @@ export function recordGeminiUpstream429Risk({
 
   const sessionBlocked = Boolean(ban)
   if (logBag) {
-    logBag.risk_upstream_reason = reason
+    if (sessionBlocked) logBag.risk_upstream_reason = reason
     logBag.risk_request_id = requestId || ''
     logBag.audit_upstream_error_status = 429
     if (logBag._jevPassState) logBag.jev_state ||= logBag._jevPassState
@@ -977,18 +975,7 @@ export function recordGeminiUpstream429Risk({
     ...jevScoreDetails(logBag?._jevPassScores),
   })
 
-  const clientError = ban
-    ? refusalGuardError(requestId, { kind: 'device', row: ban }, policy)
-    : makeRefusalGuardError({
-        requestId,
-        blockedBy: 'session',
-        message: GEMINI_429_BLOCK_MESSAGE,
-        details: {
-          reason: 'session',
-          ban_reason: reason,
-          session_block_scenario: sessionBlockCopyScenario(reason),
-        },
-      })
+  const clientError = ban ? refusalGuardError(requestId, { kind: 'device', row: ban }, policy) : null
 
   return {
     matched: true,
@@ -1561,10 +1548,14 @@ export async function evaluateProtocolIntercept({
       })
     }
 
-    const document = prepareInterceptText(rawDocument ?? jevDocument(scan.inbound, scan.body, scan.opts), {
-      stripReminders: jev?.strip_reminders !== false,
-      expandBase64: jev?.expand_base64 !== false,
-    })
+    const stripReminders = jev?.strip_reminders !== false
+    const document = prepareInterceptText(
+      rawDocument ?? jevDocument(scan.inbound, scan.body, { ...scan.opts, stripReminders }),
+      {
+        stripReminders,
+        expandBase64: jev?.expand_base64 !== false,
+      },
+    )
     const distillOn = distillRules?.enabled !== false && !skipDistill
     const hardOn = jev?.hard_regex_enabled !== false
     const rules = hardRulesFor(jev, distillOn, openaiPlatform)
@@ -1659,9 +1650,10 @@ export async function evaluateProtocolIntercept({
 
   if (jev?.enabled) {
     const scan = getScanPair()
+    const stripReminders = jev?.strip_reminders !== false
     const modelDocument = jev?.prescreen?.enabled
-      ? jevPrescreenDocument(scan.inbound, scan.body, scan.opts)
-      : jevModelDocument(scan.inbound, scan.body, scan.opts)
+      ? jevPrescreenDocument(scan.inbound, scan.body, { ...scan.opts, stripReminders })
+      : jevModelDocument(scan.inbound, scan.body, { ...scan.opts, stripReminders })
     const verdict = await classifyJev(modelDocument, { ...jev, policy_request_id: requestId }, fetchImpl, now)
     if (verdict.action === 'block') {
       const unavailable = verdict.reason === 'unavailable'

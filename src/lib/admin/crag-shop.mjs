@@ -1180,8 +1180,11 @@ export function createCragShopHandler({
         })
       }
       if (route === 'access-pass') {
-        const directHostId = tryHostId()
-        if (!directHostId || typeof supplier.accessPassStatus !== 'function') {
+        if (typeof supplier.accessPassStatus !== 'function') {
+          return ok({ required: false, owned: false, bonus_slots: 0 })
+        }
+        const directHostId = ownerPrefix ? deviceIdentity() : tryHostId()
+        if (!directHostId) {
           return ok({ required: false, owned: false, bonus_slots: 0 })
         }
         return ok(await supplier.accessPassStatus(directHostId))
@@ -1194,8 +1197,8 @@ export function createCragShopHandler({
           const renewHostId = deviceIdentity()
           return ok(await supplier.quote({ ...input, host_id: renewHostId }, undefined, supplierOptions))
         }
-        const quoteHostId =
-          ownerPrefix || input.sku === 'access_pass' || input.include_access_pass ? tryHostId() : undefined
+        const needsHostForQuote = input.sku === 'access_pass' || Boolean(input.include_access_pass)
+        const quoteHostId = needsHostForQuote ? deviceIdentity() : ownerPrefix ? tryHostId() : undefined
         const quoteInput = quoteHostId ? { ...input, host_id: quoteHostId } : input
         return ok(await supplier.quote(quoteInput, await renewalProof(req, input.sku), supplierOptions))
       }
@@ -1256,7 +1259,9 @@ export function createCragShopHandler({
           }
         }
         const lockedOrderRenewal = row.sku === 'renewal' && !!input.purchase.renew_order_id
-        const directHostId = lockedOrderRenewal
+        const needsHostForOrder =
+          lockedOrderRenewal || row.sku === 'access_pass' || Boolean(input.purchase.include_access_pass)
+        const directHostId = needsHostForOrder
           ? deviceIdentity()
           : !row.activation_vm_id
             ? device

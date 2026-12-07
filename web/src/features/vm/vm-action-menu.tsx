@@ -111,7 +111,10 @@ export function VmActionMenu({
             type='button'
             size='icon'
             variant='ghost'
-            className={cn('size-7 text-muted-foreground', className)}
+            className={cn(
+              'relative size-7 text-muted-foreground pointer-coarse:size-9',
+              className
+            )}
             aria-label={`更多操作 ${vm.name || vm.id}`}
             onClick={(e) => e.stopPropagation()}
           >
@@ -125,7 +128,7 @@ export function VmActionMenu({
         >
           <DropdownMenuItem onSelect={() => actions.openTest(vm)}>
             <Play className='text-[color:var(--status-ok)]' />
-            测试链接
+            连通性测试
           </DropdownMenuItem>
           <DropdownMenuItem onSelect={() => actions.openStats(vm)}>
             <BarChart3 className='text-[color:var(--tier-pro-solid)]' />
@@ -266,7 +269,10 @@ export function VmActionMenu({
           <Button
             size='icon'
             variant='ghost'
-            className={cn('size-7 text-muted-foreground', className)}
+            className={cn(
+              'relative size-7 text-muted-foreground pointer-coarse:size-9',
+              className
+            )}
             aria-label={`更多操作 ${vm.id}`}
             onClick={(e) => e.stopPropagation()}
           >
@@ -281,7 +287,7 @@ export function VmActionMenu({
           {perms.test ? (
             <DropdownMenuItem onSelect={() => actions.openTest(vm)}>
               <Play className='text-[color:var(--status-ok)]' />
-              测试链接
+              连通性测试
             </DropdownMenuItem>
           ) : null}
           <DropdownMenuItem onSelect={() => actions.openStats(vm)}>
@@ -350,8 +356,8 @@ export function VmActionMenu({
               }
               title={
                 isActiveVmPointer(vm)
-                  ? '清空面板默认槽位，不影响调度'
-                  : '写入 vms/active.json，面板默认接口指向此槽'
+                  ? '清空面板默认实例，不影响调度'
+                  : '写入 vms/active.json，面板默认接口指向当前实例'
               }
               onSelect={() =>
                 isActiveVmPointer(vm)
@@ -382,7 +388,7 @@ export function VmActionMenu({
           {actions.reset ? (
             <DropdownMenuItem onSelect={() => actions.reset?.(vm)}>
               <RotateCcw />
-              重置槽位
+              重置实例
             </DropdownMenuItem>
           ) : null}
           {actions.remove ? (

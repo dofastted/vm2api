@@ -432,7 +432,7 @@ export function accountStatus(vm: Vm | undefined): StatusTone {
     exp.cls !== 'ok' &&
     exp.cls !== 'caution'
   ) {
-    return { cls: 'bad', key: 'bad', text: '被吊销' }
+    return { cls: 'bad', key: 'bad', text: '已吊销' }
   }
   if (ticketExpiredDead(vm)) return { cls: 'bad', key: 'bad', text: '已过期' }
   const u5 = pct(vm.utilization_5h)
@@ -846,7 +846,7 @@ export function poolStatus(vm: Vm | undefined): StatusTone {
     exp.cls !== 'ok' &&
     exp.cls !== 'caution'
   ) {
-    return { key: 'bad', text: '被吊销', cls: 'bad' }
+    return { key: 'bad', text: '已吊销', cls: 'bad' }
   }
   // 过期无 refresh 才是死票。有 refresh 时 leftover 过期 access 仍可刷。
   if (ticketExpiredDead(vm)) return { key: 'bad', text: '已过期', cls: 'bad' }

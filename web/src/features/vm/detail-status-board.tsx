@@ -239,7 +239,7 @@ export function VmStatusBoard(props: Props) {
   return (
     <section className='rounded-lg border bg-card'>
       <div className='grid xl:grid-cols-[minmax(0,1.05fr)_minmax(0,1.15fr)_minmax(0,0.95fr)]'>
-        <div className='min-w-0 p-4 xl:pr-5'>
+        <div className='min-w-0 p-3 sm:p-4 xl:pr-5'>
           <div className='flex items-start justify-between gap-3'>
             <div className='min-w-0'>
               <h2 className='text-lg leading-none font-semibold'>现状</h2>
@@ -330,7 +330,7 @@ export function VmStatusBoard(props: Props) {
           </div>
         </div>
 
-        <div className='min-w-0 border-t p-4 xl:border-t-0 xl:border-l xl:px-5'>
+        <div className='min-w-0 border-t p-3 sm:p-4 xl:border-t-0 xl:border-l xl:px-5'>
           <h3 className='text-sm font-medium'>额度</h3>
           <div className='mt-3 grid gap-3'>
             {isCodexVm(vm) ? (
@@ -395,14 +395,14 @@ export function VmStatusBoard(props: Props) {
                   </div>
                 )}
                 {split ? (
-                  <div className='grid grid-cols-2 gap-3'>
+                  <div className='grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2'>
                     <Meter
-                      label='普通半仓'
+                      label='常规周额度'
                       value={Math.min(100, split.regularFill)}
                       hint={`周限 ${(split.regularUsed * 100).toFixed(1)}%`}
                     />
                     <Meter
-                      label='Fable 半仓'
+                      label='Fable 周额度'
                       value={Math.min(100, split.fableFill)}
                       hint={`周限 ${(split.fableUsed * 100).toFixed(1)}%`}
                     />
@@ -427,10 +427,10 @@ export function VmStatusBoard(props: Props) {
           </div>
         </div>
 
-        <div className='min-w-0 border-t p-4 xl:border-t-0 xl:border-l xl:pl-5'>
+        <div className='min-w-0 border-t p-3 sm:p-4 xl:border-t-0 xl:border-l xl:pl-5'>
           <h3 className='text-sm font-medium'>运行</h3>
-          <div className='mt-3 grid grid-cols-2 gap-3'>
-            <div>
+          <div className='mt-3 grid min-w-0 grid-cols-2 gap-3'>
+            <div className='min-w-0'>
               <div className='text-xs text-muted-foreground'>
                 今日 · 北京时间
               </div>
@@ -444,7 +444,7 @@ export function VmStatusBoard(props: Props) {
                 {fmtNum(today.requests)} req
               </div>
             </div>
-            <div>
+            <div className='min-w-0'>
               <div className='text-xs text-muted-foreground'>5h 窗口</div>
               <div className='mt-0.5 text-lg font-semibold tabular-nums'>
                 {fmtUsd(cost.w, 2)}

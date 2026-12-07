@@ -5,6 +5,7 @@ import {
   useQueryClient,
   type QueryClient,
 } from '@tanstack/react-query'
+import { RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { wrapSyncKernelFails } from '@/lib/wrap-health'
@@ -170,21 +171,26 @@ export function FleetActions() {
   })
 
   return (
-    <div className='hidden items-center gap-2 md:flex'>
+    <div className='flex items-center gap-2'>
       <Button
         variant='outline'
         size='sm'
+        aria-label='刷新'
+        title='刷新'
+        className='max-md:size-8 max-md:px-0'
         onClick={() => refresh.mutate()}
         disabled={refresh.isPending}
         loading={refresh.isPending}
       >
-        刷新
+        <RefreshCw aria-hidden='true' className='size-4 md:hidden' />
+        <span className='hidden md:inline'>刷新</span>
       </Button>
       {canManage ? (
         <>
           <Button
             variant='outline'
             size='sm'
+            className='hidden md:inline-flex'
             onClick={() => probe.mutate()}
             disabled={probe.isPending}
             loading={probe.isPending}
@@ -194,6 +200,7 @@ export function FleetActions() {
           <Button
             variant='outline'
             size='sm'
+            className='hidden md:inline-flex'
             onClick={() => setFleetOpen(true)}
             disabled={fleet.isPending}
             loading={fleet.isPending}
@@ -203,6 +210,7 @@ export function FleetActions() {
           <Button
             variant='outline'
             size='sm'
+            className='hidden md:inline-flex'
             onClick={() => setKernelOpen(true)}
             disabled={wrapSync.isPending}
             loading={wrapSync.isPending}

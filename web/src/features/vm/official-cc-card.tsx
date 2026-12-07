@@ -14,16 +14,16 @@ import {
 } from '@/features/vm/queries'
 
 const STEP_LABELS: Record<string, string> = {
-  queued: '排队',
-  wipe: '清空初装环境',
-  refresh: '刷新过期票',
-  login: '写入官方登录文件',
+  queued: '排队中',
+  wipe: '清空旧状态',
+  refresh: '刷新过期凭证',
+  login: '写入官方登录凭证',
   hello: '首次对话 hello',
-  usage: '槽内 /usage 额度',
+  usage: '查询 /usage 额度',
   profile: '读取账号等级与模型',
-  seed: '后置覆写播种',
-  telemetry: '写入遥测',
-  resident: 'hello 后常驻',
+  seed: '初装后覆写配置',
+  telemetry: '写入遥测策略',
+  resident: 'hello 后保持常驻',
   done: '完成',
 }
 
@@ -35,19 +35,21 @@ export function officialCcErrorHint(err?: string | null): string {
   const s = String(err || '')
   if (!s) return ''
   if (/invalid_grant|refresh token not found|could not be refreshed/i.test(s))
-    return '刷新票已失效。请重新换票；若票是新的，可再点一次「执行官方初装」。'
+    return '刷新凭证已失效，请重新授权；若已更换新凭证，可再点击一次「执行官方初装」。'
   if (/not logged in|please run \/login/i.test(s))
-    return '官方 CLI 未登录。确认换票已写入后，再执行一次官方初装。'
+    return '官方 CLI 尚未完成登录，请确认凭证已写入后再次执行官方初装。'
   if (/timed out|timeout/i.test(s))
-    return '官方对话超时。可在本页再次执行官方初装。'
+    return '首次对话超时，可在本页重新执行一次官方初装。'
   if (/\/usage|usage probe|official-cc-usage/i.test(s))
-    return '槽内 /usage 重试 2 次仍失败。检查槽位 SOCKS5 后，再执行一次官方初装。'
+    return '实例内 /usage 探测重试 2 次仍失败，请检查实例 SOCKS5 代理是否可用后再试。'
   if (/no live oauth|no_credential|credential/i.test(s))
-    return '此槽没有可用 OAuth。先换票，再执行官方初装。'
-  if (/already_running/i.test(s)) return '初装已在运行，稍等或刷新进度。'
+    return '当前实例尚无可用 OAuth 凭证，请先完成授权导入后再执行官方初装。'
+  if (/already_running/i.test(s))
+    return '官方初装正在进行中，请稍候或刷新查看进度。'
   if (/disabled/i.test(s))
-    return '设置里关闭了换票后自动初装。可在本页手动执行。'
-  if (/bridge/i.test(s)) return '槽位 SOCKS5 桥没起来。检查代理后再次执行。'
+    return '当前已关闭“授权后自动初装”，可在本页手动触发执行。'
+  if (/bridge/i.test(s))
+    return '实例 SOCKS5 本地代理桥接启动失败，请检查代理配置后重试。'
   return '可在本页再次执行官方初装。'
 }
 
@@ -57,7 +59,7 @@ const TRACK: [string, string][] = [
   ['login', '写入'],
   ['hello', 'hello'],
   ['stats', '额度'],
-  ['seed', '播种'],
+  ['seed', '覆写配置'],
   ['done', '完成'],
 ]
 
@@ -121,7 +123,7 @@ export function OfficialCcFacts({ cc }: { cc: OfficialCcStatus | null }) {
   if (!cc) {
     return (
       <p className='text-xs text-muted-foreground'>
-        用本槽凭证跑一次官方初装。成功后按设置写入官方身份并开遥测。
+        使用当前实例凭证运行一次官方初装，成功后按配置写入设备身份与遥测策略。
       </p>
     )
   }
@@ -202,15 +204,15 @@ export function OfficialCcCard({
     onSuccess: (r) => {
       const d = (r as { scheduled?: boolean; reason?: string }) || {}
       if (d.scheduled === false && d.reason === 'already_initialized') {
-        toast.success('此槽已初装过，未再跑官方 CLI')
+        toast.success('当前实例已初装过，未再跑官方 CLI')
       } else if (d.scheduled === false && d.reason === 'disabled') {
-        toast.info('设置里关闭了换票后自动初装，本次为手动执行')
+        toast.info('设置里关闭了授权后自动初装，本次为手动执行')
       } else if (
         d.scheduled === false &&
         d.reason === 'credential_mode_unsupported'
       ) {
         // 与「刷新凭证」的同名 400 语义不同：这里是初装不适用，不是凭证坏了
-        toast.info('官方初装只支持完整 OAuth 凭证，此槽不适用')
+        toast.info('官方初装只支持完整 OAuth 凭证，当前实例不适用')
       } else if (d.scheduled === false && d.reason) {
         toast.info(`官方初装未排队 · ${d.reason}`)
       } else {
@@ -274,7 +276,7 @@ export function OfficialCcCard({
           ) : null}
           {!cc ? (
             <span>
-              用本槽凭证跑一次官方初装。成功后按设置写入官方身份并开遥测。
+              用当前实例凭证跑一次官方初装。成功后按设置写入官方身份并开遥测。
             </span>
           ) : null}
         </div>

@@ -25,7 +25,10 @@ import {
 } from 'lucide-react'
 import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
 import { fmtNum, fmtUsd } from '@/lib/format'
-import { geminiAccountStatus } from '@/lib/gemini-account-status'
+import {
+  geminiAccountStatus,
+  geminiGoogleAccountBadge,
+} from '@/lib/gemini-account-status'
 import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { tierVisual } from '@/lib/tier-visual'
 import { cn } from '@/lib/utils'
@@ -253,7 +256,7 @@ export function HeatQuotaTile({
             {lb}
           </span>
         ) : null}
-        <span className='font-sans text-[10.5px] text-[color:var(--text-tertiary)]'>
+        <span className='min-w-0 truncate font-sans text-[10.5px] text-[color:var(--text-tertiary)]'>
           不适用
         </span>
       </div>
@@ -294,7 +297,7 @@ export function HeatQuotaTile({
           </span>
         ) : null}
         <span className='font-sans text-muted-foreground'>—</span>
-        <span className='ml-auto font-sans text-[10px] text-muted-foreground'>
+        <span className='ml-auto min-w-0 truncate font-sans text-[10px] text-muted-foreground'>
           未探测
         </span>
       </div>
@@ -342,7 +345,7 @@ export function HeatQuotaTile({
       </span>
       <span
         className={cn(
-          'ml-auto truncate text-[10.5px] text-foreground/85',
+          'ml-auto min-w-0 truncate text-[10px] text-foreground/85 sm:text-[10.5px]',
           full ? 'font-bold' : 'font-medium'
         )}
       >
@@ -413,6 +416,7 @@ function HeatCard({
   const geminiStatus = vm.gemini
     ? geminiAccountStatus(vm.gemini, vm.unschedulable_text)
     : null
+  const googleBadge = vm.gemini ? geminiGoogleAccountBadge(vm.gemini) : null
   const reason = vm.gemini
     ? restricted && restrictLabel
       ? `受限 · ${restrictLabel}`
@@ -493,10 +497,10 @@ function HeatCard({
       )}
     >
       {/* k1: 详情按钮 / 勾选 + 状态图标 + 槽位名 + 套餐/内核/Credits + 7D 花费 + 展开/菜单 */}
-      <div className='flex h-5 min-w-0 items-center gap-[3px] whitespace-nowrap'>
+      <div className='flex min-h-5 min-w-0 flex-wrap items-center gap-x-[3px] gap-y-1 sm:h-5 sm:flex-nowrap sm:whitespace-nowrap pointer-coarse:min-h-8'>
         {selection ? (
           <span
-            className='-ml-1 inline-flex size-[22px] shrink-0 items-center justify-center'
+            className='-ml-1 inline-flex size-[22px] shrink-0 items-center justify-center pointer-coarse:ml-0 pointer-coarse:size-8'
             onClick={(e) => {
               e.stopPropagation()
               selection.onToggle(vm.id, e.shiftKey)
@@ -518,7 +522,7 @@ function HeatCard({
             onClick={onOpenDetail}
             aria-label={`打开 ${m.displayName} 详情页`}
             title='打开详情页（Shift+Enter）'
-            className='-ml-[5px] inline-grid size-[22px] shrink-0 place-items-center rounded-[5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground'
+            className='relative -ml-[5px] inline-grid size-[22px] shrink-0 place-items-center rounded-[5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground pointer-coarse:ml-0 pointer-coarse:size-8 pointer-coarse:after:absolute pointer-coarse:after:-inset-1'
           >
             <ExternalLink className='size-3.5' />
           </button>
@@ -604,7 +608,7 @@ function HeatCard({
           aria-label={`${open ? '收起' : '展开'} ${m.displayName} 明细`}
           title='展开明细（Enter）'
           onClick={onToggle}
-          className='inline-grid size-[22px] shrink-0 place-items-center rounded-[5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground'
+          className='relative inline-grid size-[22px] shrink-0 place-items-center rounded-[5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground pointer-coarse:size-8 pointer-coarse:after:absolute pointer-coarse:after:-inset-1'
         >
           <ChevronDown
             className={cn(
@@ -613,7 +617,7 @@ function HeatCard({
             )}
           />
         </button>
-        <VmActionMenu vm={vm} />
+        <VmActionMenu vm={vm} className='pointer-coarse:size-8' />
       </div>
 
       {/* k2: 48 格 24h 健康时间线（铺满宽度）+ 成功率 + ok/req */}
@@ -680,7 +684,7 @@ function HeatCard({
       </div>
 
       {/* k4: 调度开关 + 优先级 + 原因/代理 + 微缩数字（今/席/排/飞） */}
-      <div className='flex h-4 min-w-0 items-center gap-1.5 text-[11px] whitespace-nowrap'>
+      <div className='flex min-h-4 min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px] sm:h-4 sm:flex-nowrap sm:whitespace-nowrap pointer-coarse:min-h-7'>
         <SchedulableSwitch {...vmSchedulableProps(vm)} />
         <span
           className={cn(
@@ -711,6 +715,32 @@ function HeatCard({
             isDim && 'opacity-50'
           )}
         >
+          {googleBadge ? (
+            <span
+              data-google-account-badge={googleBadge.kind}
+              className={cn(
+                'inline-flex shrink-0 items-center gap-1 rounded-[4px] border px-1.5 py-px text-[10px] leading-[1.4] font-semibold',
+                googleBadge.kind === 'verification_required'
+                  ? 'border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                  : 'border-red-500/40 bg-red-500/12 text-red-700 dark:text-red-300'
+              )}
+              title={googleBadge.title}
+            >
+              <span>{googleBadge.label}</span>
+              {googleBadge.url && googleBadge.urlLabel ? (
+                <a
+                  href={googleBadge.url}
+                  target='_blank'
+                  rel='noopener noreferrer'
+                  onClick={(e) => e.stopPropagation()}
+                  className='inline-flex items-center gap-0.5 underline underline-offset-2 hover:opacity-80'
+                >
+                  {googleBadge.urlLabel}
+                  <ExternalLink className='size-2.5 shrink-0' aria-hidden />
+                </a>
+              ) : null}
+            </span>
+          ) : null}
           {reason ? (
             <span
               className={cn(
@@ -1005,7 +1035,7 @@ export function VmHeatmapMatrix({
       {/* 方案 3 专属排序条 + 右侧热力/健康图例 */}
       <div
         data-vm-heat-sortbar
-        className='sticky top-0 z-[6] flex min-h-[30px] flex-wrap items-center gap-1.5 rounded-t-[6px] border border-border bg-[color:var(--ops-head-bg)] px-3 py-1 text-[11px]'
+        className='flex min-h-[30px] flex-wrap items-center gap-1.5 rounded-t-[6px] border border-border bg-[color:var(--ops-head-bg)] px-2.5 py-1 text-[11px] sm:px-3 md:sticky md:top-[var(--app-header-height,4rem)] md:z-[6]'
       >
         <span className='mr-0.5 font-semibold text-muted-foreground'>排序</span>
         {MATRIX_SORT_CHIPS.map((chip) => {
@@ -1085,7 +1115,7 @@ export function VmHeatmapMatrix({
           return (
             <div key={sec.key} className='space-y-1.5'>
               {sec.head ? (
-                <div className='flex flex-wrap items-center gap-4 rounded-[5px] border border-border bg-[color:var(--ops-group-bg)] px-2.5 py-1 text-[11.5px] text-muted-foreground'>
+                <div className='flex flex-wrap items-center gap-x-3 gap-y-1 rounded-[5px] border border-border bg-[color:var(--ops-group-bg)] px-2.5 py-1 text-[11.5px] text-muted-foreground sm:gap-4'>
                   <button
                     type='button'
                     aria-expanded={!isCol}
@@ -1152,7 +1182,7 @@ export function VmHeatmapMatrix({
                 <div
                   role='list'
                   aria-label='槽位热力卡片矩阵'
-                  className='grid grid-flow-row-dense grid-cols-[repeat(auto-fill,minmax(340px,1fr))] gap-1.5'
+                  className='grid grid-flow-row-dense grid-cols-[repeat(auto-fill,minmax(min(100%,340px),1fr))] gap-1.5'
                 >
                   {sec.items.map((m) => {
                     const open = expanded.has(m.vm.id)
@@ -1198,7 +1228,7 @@ export function VmHeatmapMatrix({
       <p className='px-1 text-[11.5px] text-[color:var(--text-tertiary)]'>
         热力卡片矩阵：每台一张微卡，24h
         健康条加额度热块（底色越深用得越多），受限和不可调度换描边。
-        <span className='ml-2'>
+        <span className='ml-2 hidden sm:inline'>
           <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
             Enter
           </kbd>{' '}

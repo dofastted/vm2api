@@ -2,6 +2,7 @@ import type { ScheduleState, Vm, VmProxySnap } from '@/types/panel-vm'
 import {
   geminiAccountErrorText,
   geminiAccountStatus,
+  geminiGoogleAccountBadge,
   geminiHostBlocker,
   geminiUnschedulableLabel,
 } from '@/lib/gemini-account-status'
@@ -173,12 +174,13 @@ export function geminiSlot(
       ? environment.circuit
       : null
   const persistedUnsched = environment.unschedulable ?? null
+  const googleBadge = geminiGoogleAccountBadge(environment)
   const accountError = geminiAccountErrorText(account)
   // Transitional schedule_state aligned with Frozen Contract §5:
   // 'on' whenever availability_state === 'available' (restricted lives inside available);
   // 'off' | 'unschedulable' when unavailable.
   const scheduleState: ScheduleState =
-    auth === 'authorized' && persistedUnsched?.reason
+    auth === 'authorized' && (persistedUnsched?.reason || googleBadge)
       ? 'unschedulable'
       : auth === 'disabled' || environment.schedulable === false
         ? 'off'
@@ -203,22 +205,30 @@ export function geminiSlot(
     ? environment.unavailable_reasons
     : status.availability === 'unavailable'
       ? [
-          ...(auth === 'disabled' || environment.schedulable === false
-            ? ['disabled']
-            : auth === 'reauth_required'
+          ...(googleBadge?.kind === 'banned'
+            ? ['permanent_ban']
+            : googleBadge?.kind === 'verification_required'
               ? ['auth_dead']
-              : persistedUnsched?.reason
-                ? ['permanent_ban']
-                : environment.proxy_ready === false
-                  ? ['proxy_not_ready']
-                  : ['disabled']),
+              : auth === 'disabled' || environment.schedulable === false
+                ? ['disabled']
+                : auth === 'reauth_required'
+                  ? ['auth_dead']
+                  : persistedUnsched?.reason
+                    ? ['permanent_ban']
+                    : environment.proxy_ready === false
+                      ? ['proxy_not_ready']
+                      : ['disabled']),
         ]
       : []
   const unschedulableReason =
     persistedUnsched?.reason ??
-    (auth === 'reauth_required'
-      ? 'reauth_required'
-      : (account?.eligibility ?? account?.error_code ?? null))
+    (googleBadge?.kind === 'verification_required'
+      ? 'verification_required'
+      : googleBadge?.kind === 'banned'
+        ? 'account_tos_disabled'
+        : auth === 'reauth_required'
+          ? 'reauth_required'
+          : (account?.eligibility ?? account?.error_code ?? null))
   const unschedulableText = persistedUnsched
     ? geminiUnschedulableLabel(persistedUnsched.reason, persistedUnsched.detail)
     : (status.blocker ??

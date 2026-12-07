@@ -1,10 +1,45 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ActiveFiltersDisplay } from './filters/active-filters-display'
+import { TimeFilters } from './filters/time-filters'
 import { UsageLogsFilters } from './filters/usage-logs-filters'
 
+const mobileState = vi.hoisted(() => ({ isMobile: false }))
+
 vi.mock('@/lib/api', () => ({ api: vi.fn() }))
+vi.mock('@/hooks/use-mobile', () => ({
+  useIsMobile: () => mobileState.isMobile,
+}))
+vi.mock('@/components/ui/popover', () => ({
+  Popover: ({ children }: { children?: React.ReactNode }) => <>{children}</>,
+  PopoverTrigger: ({ children }: { children?: React.ReactNode }) => (
+    <>{children}</>
+  ),
+  PopoverAnchor: ({ children }: { children?: React.ReactNode }) => (
+    <>{children}</>
+  ),
+  PopoverContent: ({
+    children,
+    className,
+  }: {
+    children?: React.ReactNode
+    className?: string
+  }) => (
+    <div data-slot='popover-content' className={className}>
+      {children}
+    </div>
+  ),
+}))
+vi.mock('@/components/ui/calendar', () => ({
+  Calendar: ({ numberOfMonths }: { numberOfMonths?: number }) => (
+    <div data-slot='calendar' data-months={numberOfMonths} />
+  ),
+}))
+
+beforeEach(() => {
+  mobileState.isMobile = false
+})
 
 const START = Date.parse('2026-11-21T09:15:30')
 const END = Date.parse('2026-11-21T17:45:01')
@@ -58,5 +93,22 @@ describe('one-sided log date filters', () => {
     const section = html.slice(start, html.indexOf('</button>', start))
     const badge = section.match(/data-slot="badge"[^>]*>(\d+)<\/span>/)
     expect(badge?.[1]).toBe(count)
+  })
+
+  it('switches date range calendar to single month on mobile and wraps quick buttons', () => {
+    mobileState.isMobile = false
+    const desktopHtml = renderToStaticMarkup(
+      <TimeFilters filters={{}} onChange={() => {}} />
+    )
+    expect(desktopHtml).toContain('data-months="2"')
+
+    mobileState.isMobile = true
+    const mobileHtml = renderToStaticMarkup(
+      <TimeFilters filters={{}} onChange={() => {}} />
+    )
+    expect(mobileHtml).toContain('data-months="1"')
+    expect(mobileHtml).toContain('flex-wrap')
+    expect(mobileHtml).toContain('sm:min-w-[200px]')
+    expect(mobileHtml).toContain('max-w-[calc(100vw-2rem)]')
   })
 })

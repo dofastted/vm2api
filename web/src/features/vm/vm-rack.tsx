@@ -40,7 +40,7 @@ function RackHeader({
   const t = rackTotals(rack.vms, accounts)
   const groups = GROUP_SWATCH.filter((g) => t.groups[g.key] > 0)
   return (
-    <header className='grid items-center gap-x-6 gap-y-2.5 border-b border-[color:var(--hairline)] px-4 py-3 md:grid-cols-[minmax(160px,auto)_minmax(200px,1fr)] xl:grid-cols-[minmax(180px,auto)_minmax(220px,1fr)_auto]'>
+    <header className='grid items-center gap-x-6 gap-y-2.5 border-b border-[color:var(--hairline)] px-3 py-2.5 sm:px-4 sm:py-3 md:grid-cols-[minmax(160px,auto)_minmax(200px,1fr)] xl:grid-cols-[minmax(180px,auto)_minmax(220px,1fr)_auto]'>
       <div className='grid gap-0.5'>
         <h2 className='m-0 flex items-center gap-2 text-sm font-[620] tracking-[-0.01em]'>
           <Server className='size-4 text-muted-foreground' aria-hidden='true' />
@@ -81,7 +81,7 @@ function RackHeader({
           ))}
         </div>
       </div>
-      <dl className='m-0 flex gap-5 md:col-span-2 xl:col-span-1'>
+      <dl className='m-0 flex flex-wrap gap-x-4 gap-y-1.5 sm:gap-x-5 md:col-span-2 xl:col-span-1'>
         {t.seatsMax > 0 ? (
           <div className='grid min-w-16 gap-0.5'>
             <dt className='text-[11.5px] text-muted-foreground'>
@@ -167,7 +167,7 @@ export function VmRack({
                 key={zone.key}
                 className='border-[color:var(--hairline)] [&+&]:border-t'
               >
-                <div className='flex items-center gap-2 px-4 pt-2.5 text-[12.5px]'>
+                <div className='flex items-center gap-2 px-3 pt-2.5 text-[12.5px] sm:px-4'>
                   <StatusMark
                     tone={{
                       cls: zone.tone,
@@ -193,7 +193,7 @@ export function VmRack({
                   {selection?.onToggleMany ? (
                     <button
                       type='button'
-                      className='shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/10'
+                      className='shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/10 pointer-coarse:min-h-8 pointer-coarse:px-2'
                       onClick={() =>
                         selection.onToggleMany?.(zoneIds, !zoneAllSelected)
                       }
@@ -252,7 +252,7 @@ export function VmRack({
                 type='button'
                 onClick={onCreate}
                 className={cn(
-                  'inline-flex h-7 items-center gap-1.5 rounded-lg border border-dashed px-2.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground'
+                  'inline-flex h-7 items-center gap-1.5 rounded-lg border border-dashed px-2.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground pointer-coarse:h-9 pointer-coarse:px-3'
                 )}
               >
                 <Plus className='size-3.5' aria-hidden='true' />

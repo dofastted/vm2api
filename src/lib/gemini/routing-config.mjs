@@ -84,6 +84,16 @@ export const DEFAULT_GEMINI_ROUTING = Object.freeze({
   waf_sanitizer: DEFAULT_GEMINI_WAF_SANITIZER_CONFIG,
 })
 
+export const DEFAULT_MATERIALIZE_REMOTE_IMAGES = true
+
+/**
+ * SSOT reader for `compatibility.materialize_remote_images` (matches Rust `gateway-upstream/src/unified.rs`).
+ * Defaults to `true`; set `compatibility.materialize_remote_images: false` to disable remote image fetching.
+ */
+export function resolveMaterializeRemoteImages(routing) {
+  return routing?.compatibility?.materialize_remote_images !== false
+}
+
 const PROTOCOL_KEYS = Object.freeze(Object.keys(DEFAULT_GEMINI_ROUTING.protocols))
 // Legacy routing.json & panel defaults that caused 15s mid-stream idle timeouts on thinking/tool turns.
 const LEGACY_DEFAULT_IDLE_TIMEOUT_MS = 15_000

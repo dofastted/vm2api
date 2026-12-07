@@ -78,7 +78,10 @@ export function VmBatchBar({
             （含 {hiddenSelectedCount} 台不在当前筛选）
           </span>
         ) : null}
-        <Separator orientation='vertical' className='mx-1 h-4' />
+        <Separator
+          orientation='vertical'
+          className='mx-1 hidden h-4 sm:block'
+        />
         <Button
           type='button'
           size='sm'
@@ -126,7 +129,7 @@ export function VmBatchBar({
         ) : null}
       </div>
 
-      <div className='ms-auto flex flex-wrap items-center gap-1.5'>
+      <div className='flex flex-wrap items-center gap-1.5 sm:ms-auto'>
         {perms.recover ? (
           <Button
             type='button'
@@ -214,7 +217,10 @@ export function VmBatchBar({
             删除{deleteCount > 0 ? ` (${deleteCount})` : ''}
           </Button>
         ) : null}
-        <Separator orientation='vertical' className='mx-0.5 h-4' />
+        <Separator
+          orientation='vertical'
+          className='mx-0.5 hidden h-4 sm:block'
+        />
         <Button
           type='button'
           size='sm'

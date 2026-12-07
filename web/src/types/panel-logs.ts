@@ -64,6 +64,11 @@ export type RequestLogItem = {
   outbound_headers?: Record<string, unknown> | null
   outbound_headers_source?: 'cli_final' | 'unavailable' | null
   worker_envelope_headers?: Record<string, unknown> | null
+  /** 超出单条 debug 记录体积上限时，PG 写入器会截断为 `{ _truncated: true, _original_bytes, _max_bytes, preview }`。 */
+  _truncated?: boolean
+  _original_bytes?: number
+  _max_bytes?: number
+  preview?: string
   [key: string]: unknown
 }
 

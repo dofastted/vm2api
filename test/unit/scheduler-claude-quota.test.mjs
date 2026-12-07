@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { AccountQuota } from '../../src/lib/pool/account-quota.mjs'
 import { resolveCredentialScheduleLevel } from '../../src/lib/pool/credential-weight.mjs'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
@@ -96,9 +96,9 @@ test('Claude Rust takeover: soft quota never sets schedulable=false; raw util + 
 })
 
 // #2790: missing block_on_* keys default to on (`!== false`) in both AccountQuota and Rust ConfigSnapshot.anthropic_quota.
-test('Claude ConfigSnapshot.anthropic_quota treats missing block_on_5h/7d keys as on, matching the panel', (t) => {
-  const db = createDatabase({ dbPath: ':memory:' })
-  t.after(() => db.close())
+test('Claude ConfigSnapshot.anthropic_quota treats missing block_on_5h/7d keys as on, matching the panel', async (t) => {
+  const { db, close } = await openTestDatabase({ prefix: 'sched_claude_quota' })
+  t.after(async () => await close())
   const { account, routing, telemetry, snapshot } = fixture()
   delete routing.quota.block_on_5h
   delete routing.quota.block_on_7d

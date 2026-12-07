@@ -129,6 +129,71 @@ fn seed_node(
 }
 
 #[test]
+fn anthropic_weekly_split_uses_complementary_shares_including_endpoints() {
+    use scheduler_proto::{AnthropicQuotaPolicy, AnthropicWeeklySplitPolicy, ExcludeReason};
+
+    let node = claude_node("weekly_split");
+    for (share, u7, u_oi, fable_blocked, regular_blocked) in [
+        (0.3, 65.0, 0.0, false, false),
+        (0.3, 70.0, 0.0, false, true),
+        (0.3, 30.0, 100.0, true, false),
+        (0.0, 0.0, 0.0, true, false),
+        (0.0, 99.0, 0.0, true, false),
+        (1.0, 0.0, 0.0, false, true),
+        (1.0, 99.0, 99.0, false, true),
+        (0.5, 10.0, 20.0, false, false),
+        (0.5, 50.0, 0.0, false, true),
+        (0.5, 50.0, 100.0, true, false),
+        (0.5, 100.0, 100.0, true, true),
+    ] {
+        let mut policy = AnthropicQuotaPolicy::default();
+        policy.quota.block_on_5h = false;
+        policy.quota.block_on_7d = false;
+        policy.quota.fable_requires_max = false;
+        policy.quota.weekly_split = AnthropicWeeklySplitPolicy {
+            enabled: true,
+            fable_share: share,
+        };
+        let snap = IndexedSnapshot::from_config(ConfigSnapshot {
+            config_version: 1,
+            anthropic_quota: Some(policy),
+            pools: vec![pool_with(node.clone())],
+            nodes: vec![node.clone()],
+            ..Default::default()
+        });
+        let nodes = DashMap::new();
+        seed_node(
+            &nodes,
+            &node.node_key,
+            NodeTelemetryUpdate {
+                node_key: node.node_key.clone(),
+                quota_util_7d_pct: Some(u7),
+                quota_fable_util_7d_pct: Some(u_oi),
+                ..Default::default()
+            },
+        );
+        for (model, blocked, detail) in [
+            ("claude-fable-5", fable_blocked, "fable_split"),
+            ("claude-sonnet-5", regular_blocked, "regular_split"),
+        ] {
+            let req = make_req(model, ModelFamily::Claude);
+            let (admitted, excluded) =
+                filter_members(&snap, &snap.raw.pools[0], &req, &nodes, 1_000);
+            assert_eq!(
+                admitted.len(),
+                usize::from(!blocked),
+                "share={share}, u7={u7}%, uOi={u_oi}%, model={model}: {excluded:?}"
+            );
+            assert_eq!(excluded.len(), usize::from(blocked));
+            if blocked {
+                assert_eq!(excluded[0].reason, ExcludeReason::QuotaExhausted);
+                assert_eq!(excluded[0].detail, detail);
+            }
+        }
+    }
+}
+
+#[test]
 fn codex_soft_quota_uses_snapshot_fraction_not_hardcoded_95() {
     let node = codex_node("c1", None, None);
     let snap = IndexedSnapshot::from_config(ConfigSnapshot {

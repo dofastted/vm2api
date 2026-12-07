@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const PG_NOTIFY_CHANNEL: &str = "vm2api_cache_invalidate";
 
 pub const ALL_CACHE_PREFIXES: &[&str] = &[
-    "apikey:", "billing:", "sched:", "dash:", "entity:", "risk:", "live:",
+    "apikey:", "billing:", "sched:", "dash:", "entity:", "risk:", "live:", "quota:",
 ];
 
 const MAX_AUTO_PREFIX_DEPTH: usize = 3;
@@ -1481,6 +1481,10 @@ mod tests {
 
     #[test]
     fn extract_prefixes_and_epoch_tag_match_node_format() {
+        assert!(
+            ALL_CACHE_PREFIXES.contains(&"quota:"),
+            "ALL_CACHE_PREFIXES must include quota: for reconnect invalidation parity"
+        );
         let prefixes = GatewayCache::extract_key_prefixes(
             "apikey:auth:deadbeef",
             &["apikey:", "apikey:auth:"],

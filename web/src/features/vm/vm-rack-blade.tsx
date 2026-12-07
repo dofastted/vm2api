@@ -136,7 +136,10 @@ export function BladeControls({
 }) {
   return (
     <div
-      className={cn('ms-auto flex items-center gap-0.5', className)}
+      className={cn(
+        'ms-auto flex shrink-0 items-center gap-0.5 pointer-coarse:gap-1.5',
+        className
+      )}
       onClick={(e) => e.stopPropagation()}
       onKeyDown={(e) => e.stopPropagation()}
     >
@@ -368,7 +371,7 @@ function CalloutAction({
     <button
       type='button'
       onClick={onClick}
-      className='inline-flex h-[26px] items-center gap-1.5 rounded-md border border-current px-2.5 text-xs transition-colors hover:bg-[color:color-mix(in_oklch,currentColor_12%,transparent)] [&_svg]:size-3'
+      className='inline-flex h-[26px] items-center gap-1.5 rounded-md border border-current px-2.5 text-xs transition-colors hover:bg-[color:color-mix(in_oklch,currentColor_12%,transparent)] pointer-coarse:h-9 pointer-coarse:px-3 [&_svg]:size-3'
     >
       {icon}
       {children}

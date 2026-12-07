@@ -12,6 +12,7 @@ import {
 } from '@/lib/gemini-quota-groups'
 import { SlotIdentity } from '@/components/platform-chip'
 import { restrictionTitle } from './clear-restriction'
+import { Field } from './detail-section-primitives'
 import { FleetPulse } from './fleet-pulse'
 import { geminiSlot } from './gemini-slot'
 import { VmThemeSwitch } from './list-page'
@@ -447,7 +448,7 @@ describe('VM row interaction and health', () => {
     )
     expect(block).toContain('主会话上限')
     expect(block).toContain('子代理 0/0 · 排队 2')
-    expect(block).toContain('本槽钉住；全局 关闭')
+    expect(block).toContain('当前实例单独指定；全局 关闭')
     expect(
       renderToStaticMarkup(
         <QueryClientProvider client={new QueryClient()}>
@@ -2990,5 +2991,208 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       },
     })
     expect(cancelledHtml).not.toContain('data-auto-stop-state')
+  })
+
+  it('keeps mobile-safe grid, sticky, touch visibility, and detail field rules', () => {
+    const vm: Vm = {
+      id: 'vm-mob-1',
+      email: 'mobile@example.com',
+      has_token: true,
+      schedule_state: 'on',
+    }
+    const matrixHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmHeatmapMatrix vms={[vm]} />
+      </QueryClientProvider>
+    )
+    expect(matrixHtml).toContain('minmax(min(100%,340px),1fr)')
+    expect(matrixHtml).not.toContain('minmax(340px,1fr)')
+    expect(matrixHtml).toContain(
+      'md:sticky md:top-[var(--app-header-height,4rem)] md:z-[6]'
+    )
+    expect(matrixHtml).not.toContain('sticky top-0 z-[6]')
+
+    const tableHtml = render({ has_token: true, schedule_state: 'on' })
+    expect(tableHtml).toContain('overscroll-y-auto')
+    expect(tableHtml).toContain('md:sticky md:z-[2]')
+    expect(tableHtml).not.toMatch(/class="[^"]*\bsticky z-\[2\]/)
+    expect(tableHtml).toContain('pointer-coarse:opacity-100')
+    expect(tableHtml).toContain('grid-cols-2')
+
+    const detailHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmRowDetail
+          id='row-mob-1'
+          vm={vm}
+          now={Date.now()}
+          onOpenDetail={() => undefined}
+        />
+      </QueryClientProvider>
+    )
+    expect(detailHtml).toContain('pl-3 sm:pl-12')
+
+    const rackHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmRack vms={[vm]} filter='all' size='l' />
+      </QueryClientProvider>
+    )
+    expect(rackHtml).toMatch(/<dl class="[^"]*flex-wrap[^"]*">/)
+
+    const fieldHtml = renderToStaticMarkup(
+      <Field label='邮箱'>mobile@example.com</Field>
+    )
+    expect(fieldHtml).toContain('grid-cols-1')
+    expect(fieldHtml).toContain('sm:grid-cols-[6.5rem_1fr]')
+    expect(fieldHtml).toContain('break-words')
+  })
+
+  it('keeps Button icon touch hitboxes centered without after:-inset-* offset collisions', async () => {
+    const tableHtml = render({ has_token: true, schedule_state: 'on' })
+    expect(tableHtml).not.toContain('pointer-coarse:after:-inset-')
+    expect(tableHtml).toMatch(
+      /class="[^"]*pointer-coarse:after:top-1\/2[^"]*pointer-coarse:after:left-1\/2[^"]*pointer-coarse:after:-translate-x-1\/2[^"]*pointer-coarse:after:-translate-y-1\/2[^"]*pointer-coarse:after:min-w-7[^"]*pointer-coarse:after:min-h-9[^"]*"[^>]*aria-label="打开 vm-01 详情页"/
+    )
+    expect(tableHtml).toMatch(
+      /class="[^"]*pointer-coarse:after:top-1\/2[^"]*pointer-coarse:after:left-1\/2[^"]*pointer-coarse:after:-translate-x-1\/2[^"]*pointer-coarse:after:-translate-y-1\/2[^"]*pointer-coarse:after:min-w-7[^"]*pointer-coarse:after:min-h-9[^"]*"[^>]*aria-label="展开 vm-01 明细"/
+    )
+    expect(tableHtml).not.toMatch(
+      /class="[^"]*pointer-coarse:after:min-h-11[^"]*"[^>]*aria-label="展开 vm-01 明细"/
+    )
+
+    const { VmActionMenu: RealVmActionMenu } =
+      await vi.importActual<typeof import('./vm-action-menu')>(
+        './vm-action-menu'
+      )
+    for (const target of [
+      { id: 'vm-std' } as Vm,
+      {
+        id: 'gem-1',
+        gemini: { auth_state: 'authorized', auth_method: 'oauth', models: [] },
+      } as unknown as Vm,
+    ]) {
+      const menuHtml = renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <RealVmActionMenu vm={target} />
+        </QueryClientProvider>
+      )
+      expect(menuHtml).not.toContain('pointer-coarse:after:-inset-')
+      expect(menuHtml).toContain('pointer-coarse:after:top-1/2')
+      expect(menuHtml).toContain('pointer-coarse:after:left-1/2')
+      expect(menuHtml).toContain('pointer-coarse:after:-translate-x-1/2')
+      expect(menuHtml).toContain('pointer-coarse:after:-translate-y-1/2')
+      expect(menuHtml).toContain('pointer-coarse:size-9')
+    }
+  })
+
+  it('always renders visible 需验证 and 已封禁 badges with clickable links for blocked Gemini accounts', () => {
+    const verifyVm = geminiSlot({
+      id: 'gem-verify-ui',
+      name: 'gem-verify-ui',
+      proxy_id: 'px-1',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      runtime_ready: true,
+      billing_ready: true,
+      proxy_ready: true,
+      kernel_version: '0.3.0',
+      created_at: '2026-12-07T00:00:00Z',
+      updated_at: '2026-12-07T00:00:00Z',
+      models: [],
+      schedulable: false,
+      google_account_status: 'verification_required',
+      validation_url: 'https://accounts.google.com/v3/signin/challenge?id=ui1',
+      unschedulable: {
+        reason: 'verification_required',
+        upstream_reason: 'VALIDATION_REQUIRED',
+        validation_url:
+          'https://accounts.google.com/v3/signin/challenge?id=ui1',
+      },
+      account: {
+        state: 'ok',
+        checked_at: null,
+        email: 'verify-ui@gmail.com',
+        project_id: null,
+        region: null,
+        plan: null,
+        expires_at: null,
+        quotas: [],
+        quota_groups: [],
+        credits: [],
+        eligibility: 'verification_required',
+        validation_url:
+          'https://accounts.google.com/v3/signin/challenge?id=ui1',
+      },
+    })
+    const banVm = geminiSlot({
+      id: 'gem-ban-ui',
+      name: 'gem-ban-ui',
+      proxy_id: 'px-1',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      runtime_ready: true,
+      billing_ready: true,
+      proxy_ready: true,
+      kernel_version: '0.3.0',
+      created_at: '2026-12-07T00:00:00Z',
+      updated_at: '2026-12-07T00:00:00Z',
+      models: [],
+      schedulable: false,
+      google_account_status: 'banned',
+      appeal_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+      unschedulable: {
+        reason: 'account_tos_disabled',
+        upstream_reason: 'TOS_VIOLATION',
+        detail:
+          'Google 因违反服务条款已停用该账号的 Antigravity 服务（403 TOS_VIOLATION），请通过申诉链接提交复核或更换其他健康账号 (gemini_account_ineligible)',
+        appeal_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+      },
+      account: {
+        state: 'ok',
+        checked_at: null,
+        email: 'ban-ui@gmail.com',
+        project_id: null,
+        region: null,
+        plan: null,
+        expires_at: null,
+        quotas: [],
+        quota_groups: [],
+        credits: [],
+        eligibility: 'ineligible',
+        upstream_reason: 'TOS_VIOLATION',
+        appeal_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+      },
+    })
+
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmTable vms={[verifyVm, banVm]} />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('data-google-account-badge="verification_required"')
+    expect(html).toContain('需验证')
+    expect(html).toContain(
+      'href="https://accounts.google.com/v3/signin/challenge?id=ui1"'
+    )
+    expect(html).toContain('去验证')
+
+    expect(html).toContain('data-google-account-badge="banned"')
+    expect(html).toContain('已封禁')
+    expect(html).toContain('href="https://forms.gle/hGzM9MEUv2azZsrb9"')
+    expect(html).toContain('申诉')
+
+    const verifyDetail = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmRowDetail
+          id='row-gem-verify'
+          vm={verifyVm}
+          now={Date.now()}
+          onOpenDetail={() => undefined}
+        />
+      </QueryClientProvider>
+    )
+    expect(verifyDetail).toContain('需验证')
+    expect(verifyDetail).toContain(
+      'href="https://accounts.google.com/v3/signin/challenge?id=ui1"'
+    )
   })
 })

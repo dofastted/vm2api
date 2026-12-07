@@ -451,7 +451,7 @@ function VmDetailBody({
         error={detail.error}
         skeleton={<VmDetailSkeleton />}
       >
-        <div className='mb-4 flex flex-wrap items-center gap-2'>
+        <div className='mb-4 flex min-w-0 flex-wrap items-center gap-2'>
           <Button variant='ghost' size='sm' asChild>
             <Link to='/vm'>列表</Link>
           </Button>
@@ -462,7 +462,10 @@ function VmDetailBody({
                 navigate({ to: '/vm/$id', params: { id: next } })
               }
             >
-              <SelectTrigger className='h-8 w-[220px]' aria-label='切换节点'>
+              <SelectTrigger
+                className='h-8 w-full min-w-0 sm:w-[220px]'
+                aria-label='切换节点'
+              >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -504,7 +507,7 @@ function VmDetailBody({
             <SchedulableSwitch {...vmSchedulableProps(vm)} />
           </div>
           {perms.power ? (
-            <div className='ms-auto flex flex-wrap gap-2'>
+            <div className='flex flex-wrap gap-2 sm:ms-auto'>
               {vmRunning(vm) ? (
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -568,8 +571,8 @@ function VmDetailBody({
           onSave={(name) => saveName.mutate(name)}
           onSaveId={(nextId) => saveId.mutate(nextId)}
         />
-        <Tabs value={tab} onValueChange={onTabChange}>
-          <TabsList>
+        <Tabs value={tab} onValueChange={onTabChange} className='min-w-0'>
+          <TabsList className='w-full justify-start sm:w-fit'>
             <TabsTrigger value='overview'>概览</TabsTrigger>
             <TabsTrigger value='account'>账号</TabsTrigger>
             <TabsTrigger value='proxy'>代理</TabsTrigger>

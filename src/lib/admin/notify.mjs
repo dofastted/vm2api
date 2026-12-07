@@ -12,7 +12,7 @@ import { CREDENTIAL_REFRESH_FAIL } from '../pool/availability.mjs'
 import { publicCaptchaSolverConfig } from '../oauth/profile-policy.mjs'
 import { createNoiseEngine } from './notify/noise-engine.mjs'
 import { createReportScheduler, REPORT_TYPES } from './notify/report-scheduler.mjs'
-import { detectOperationalSignals } from './notify/snapshot.mjs'
+import { copyNotifySnapshot, detectOperationalSignals } from './notify/snapshot.mjs'
 import { proxyUrlHasCredentials, redactProxyUrl, sendTelegramMessage } from './notify/telegram-client.mjs'
 import {
   renderIncidentMessage,
@@ -2108,7 +2108,7 @@ export function createNotifyMonitor(opts = {}) {
       let delivered = false
       const poolSnapshot = typeof opts.snapshot === 'function' ? await opts.snapshot() : null
       const prev = snapshot
-      let next = poolSnapshot ? { ...poolSnapshot } : null
+      let next = poolSnapshot ? copyNotifySnapshot(poolSnapshot) : null
       if (next && opts.vmSnapshot) {
         const previousVms = new Map((prev?.vms || []).map((vm) => [vm.id, vm]))
         next.vms = (await opts.vmSnapshot()).map((vm) => {

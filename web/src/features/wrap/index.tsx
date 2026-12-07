@@ -85,10 +85,12 @@ type InstallProgress = {
 }
 
 /**
- * `crag-update` swaps the payload on slots that already run CRAG; `install`
- * is the ordinary path that can also switch a slot's kernel type.
+ * `crag-update` swaps the payload on slots that already run CRAG to the pinned
+ * release; `latest-update` pulls the newest release for a kernel and upgrades
+ * every eligible slot running that kernel in one click; `install` is the
+ * ordinary path that can also switch a slot's kernel type.
  */
-type InstallMode = 'install' | 'crag-update'
+type InstallMode = 'install' | 'crag-update' | 'latest-update'
 type ConfirmState = { targets: KernelTarget[]; mode: InstallMode }
 
 export function formatCragReleaseLabel(
@@ -310,6 +312,27 @@ export function WrapSamplePage() {
     setConfirm({ targets, mode: 'crag-update' })
   }
 
+  /**
+   * One click pulls the latest release for the chosen kernel and upgrades
+   * every eligible slot currently running that kernel, skipping slots already
+   * on the pulled version.
+   */
+  function requestLatestUpgrade(kernel: KernelId) {
+    if (!canEdit || busy) return
+    const targets = eligible
+      .filter(({ vm }) =>
+        kernel === 'crag'
+          ? vm.resolved_dataplane === 'crag'
+          : vm.resolved_dataplane !== 'crag'
+      )
+      .map((row): KernelTarget => ({ id: row.vm.id, kernel }))
+    if (!targets.length) {
+      toast.error(`没有正在运行 ${KERNEL_NAMES[kernel]} 的槽位`)
+      return
+    }
+    setConfirm({ targets, mode: 'latest-update' })
+  }
+
   async function forceCancel(id: string) {
     try {
       await cancelKernelInstall(id)
@@ -329,10 +352,63 @@ export function WrapSamplePage() {
     let failures = 0
     let reclaimPending = 0
     let unconfirmed = false
+    let effectiveTargets = targets
     try {
-      // The install reads the cached package, so the pin has to be local before
-      // the first slot stops. A failed download must never touch a slot.
-      if (
+      // The install reads the cached package, so the target release has to be
+      // local before the first slot stops. A failed download must never touch a slot.
+      if (mode === 'latest-update') {
+        const kernel = targets[0].kernel
+        let pulledTag: string | undefined
+        try {
+          const pulled = await pullKernelRelease({
+            kernel,
+            latest: true,
+            ...(kernel === 'crag' && cragSource === 'cf_r2'
+              ? { source: 'cf_r2' as const }
+              : {}),
+          })
+          await qc.invalidateQueries({
+            queryKey: kernelCatalogQueryOptions().queryKey,
+          })
+          pulledTag =
+            pulled.release?.payload_tag ||
+            pulled.release?.tag ||
+            pulled.kernel?.payload_tag ||
+            pulled.kernel?.release_tag
+        } catch (error) {
+          toast.error(
+            error instanceof Error
+              ? error.message
+              : `拉取 ${KERNEL_NAMES[kernel]} 最新版本失败`,
+            { description: '槽位未改动，请确认发布源后重试。' }
+          )
+          return
+        }
+        const stamped = targets
+          .filter((target) => {
+            if (!pulledTag) return true
+            const installed = catalog.data?.installations?.[target.id]
+            if (!installed) return true
+            return kernel === 'crag'
+              ? installed.payload_tag !== pulledTag
+              : installed.version !== pulledTag
+          })
+          .map((target): KernelTarget => ({
+            ...target,
+            ...(pulledTag
+              ? kernel === 'crag'
+                ? { payload_tag: pulledTag }
+                : { expected_tag: pulledTag }
+              : {}),
+          }))
+        if (!stamped.length) {
+          toast.success(
+            `${targets.length} 个 ${KERNEL_NAMES[kernel]} 槽位已是最新版本${pulledTag ? ` ${cragReleaseLabel(pulledTag) || pulledTag}` : ''}，无需更新`
+          )
+          return
+        }
+        effectiveTargets = stamped
+      } else if (
         mode === 'crag-update' &&
         cragProduct?.payload_tag !== targets[0].payload_tag
       ) {
@@ -354,13 +430,13 @@ export function WrapSamplePage() {
         }
       }
       setJob({
-        total: targets.length,
+        total: effectiveTargets.length,
         completed: 0,
-        activeId: targets[0].id,
+        activeId: effectiveTargets[0].id,
         results: {},
       })
-      for (let index = 0; index < targets.length; index++) {
-        const target = targets[index]
+      for (let index = 0; index < effectiveTargets.length; index++) {
+        const target = effectiveTargets[index]
         setJob((previous) =>
           previous ? { ...previous, activeId: target.id } : previous
         )
@@ -418,11 +494,11 @@ export function WrapSamplePage() {
         })
       else if (failures)
         toast.error(
-          `${targets.length - failures}/${targets.length} 台安装成功，请检查失败项`
+          `${effectiveTargets.length - failures}/${effectiveTargets.length} 台安装成功，请检查失败项`
         )
       else if (reclaimPending)
         toast.warning(
-          `${targets.length} 台内核已安装并重启，${reclaimPending} 个 CRAG 绑定待回收`,
+          `${effectiveTargets.length} 台内核已安装并重启，${reclaimPending} 个 CRAG 绑定待回收`,
           {
             description:
               '启用槽位回收后，请重装 cli-node 完成回收，额度以服务端确认为准。',
@@ -431,8 +507,10 @@ export function WrapSamplePage() {
       else
         toast.success(
           mode === 'crag-update'
-            ? `${targets.length} 个 CRAG 槽位已升级到锁定版本并重启`
-            : `${targets.length} 台内核已安装并重启，调度状态已更新`
+            ? `${effectiveTargets.length} 个 CRAG 槽位已升级到锁定版本并重启`
+            : mode === 'latest-update'
+              ? `${effectiveTargets.length} 个 ${KERNEL_NAMES[effectiveTargets[0].kernel]} 槽位已一键更新到最新版本并重启`
+              : `${effectiveTargets.length} 台内核已安装并重启，调度状态已更新`
         )
     } finally {
       setJob((previous) =>
@@ -735,8 +813,18 @@ export function WrapSamplePage() {
                   >
                     应用缓存到全部槽位
                   </Button>
+                  <Button
+                    className='h-11'
+                    aria-label={`一键把 ${KERNEL_NAMES[product.id]} 槽位更新到最新版本`}
+                    disabled={!canEdit || busy || !eligible.length}
+                    onClick={() => requestLatestUpgrade(product.id)}
+                  >
+                    <RefreshCw aria-hidden='true' />
+                    一键更新到最新
+                  </Button>
                   {product.id === 'crag' && catalog.data?.crag_pin ? (
                     <Button
+                      variant='outline'
                       className='h-11'
                       aria-label={`把全部 CRAG 槽位升级到锁定版本 ${catalog.data.crag_pin.tag}`}
                       disabled={!canEdit || busy || !eligible.length}
@@ -1150,9 +1238,11 @@ export function WrapSamplePage() {
             ? `迁移 ${vmById.get(confirmTargets?.[0]?.id || '')?.name || confirmTargets?.[0]?.id} 的授权并安装 CRAG？`
             : confirm?.mode === 'crag-update'
               ? `把 ${confirmTargets?.length || 0} 个 CRAG 槽位升级到锁定版本并重启？`
-              : confirmTargets?.length === 1
-                ? `重装 ${vmById.get(confirmTargets[0].id)?.name || confirmTargets[0].id} 并重启？`
-                : `重装全部 ${confirmTargets?.length || 0} 台 VM 并重启？`
+              : confirm?.mode === 'latest-update' && confirmTargets?.[0]
+                ? `一键把 ${confirmTargets.length} 个 ${KERNEL_NAMES[confirmTargets[0].kernel]} 槽位更新到最新版本并重启？`
+                : confirmTargets?.length === 1
+                  ? `重装 ${vmById.get(confirmTargets[0].id)?.name || confirmTargets[0].id} 并重启？`
+                  : `重装全部 ${confirmTargets?.length || 0} 台 VM 并重启？`
         }
         desc={
           <>
@@ -1160,18 +1250,23 @@ export function WrapSamplePage() {
               ? '确认使用本机有效订阅，为此槽位换签所选发行包的授权，再安装并重启 CRAG。校验失败会明确报错；不会自动改用其他发行包。'
               : confirm?.mode === 'crag-update'
                 ? '只替换 CRAG 发行包并重启，内核类型、凭据和工作数据不变；已是锁定版本的槽位已跳过。'
-                : '按所选内核安装并重启，健康检查完成后恢复调度；手动关闭和凭证限制保留。凭据和工作数据不变。'}
+                : confirm?.mode === 'latest-update'
+                  ? '将先自动拉取最新版本到缓存（拉取失败不会停机或改动任何槽位），再逐台更新并重启；已是最新版本的槽位将自动跳过。凭据和工作数据不变。'
+                  : '按所选内核安装并重启，健康检查完成后恢复调度；手动关闭和凭证限制保留。凭据和工作数据不变。'}
             {confirmedCrag ? (
               <>
                 <p className='mt-2'>
                   CRAG 会在停机前校验授权和运行名额。校验未通过的 VM 不会停机。
                 </p>
-                <p className='mt-2 wrap-anywhere'>
-                  CRAG 安装版本：{confirmedCragTag || '未记录'}
-                  {confirmedCragLabel && confirmedCragLabel !== confirmedCragTag
-                    ? `（${confirmedCragLabel}）`
-                    : null}
-                </p>
+                {confirm?.mode !== 'latest-update' ? (
+                  <p className='mt-2 wrap-anywhere'>
+                    CRAG 安装版本：{confirmedCragTag || '未记录'}
+                    {confirmedCragLabel &&
+                    confirmedCragLabel !== confirmedCragTag
+                      ? `（${confirmedCragLabel}）`
+                      : null}
+                  </p>
+                ) : null}
               </>
             ) : null}
           </>
@@ -1181,7 +1276,9 @@ export function WrapSamplePage() {
             ? '确认迁移并安装'
             : confirm?.mode === 'crag-update'
               ? '升级并重启'
-              : '重装并重启'
+              : confirm?.mode === 'latest-update'
+                ? '一键更新并重启'
+                : '重装并重启'
         }
         cancelBtnText='取消'
         disabled={!canEdit || busy}

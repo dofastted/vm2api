@@ -19,6 +19,7 @@ import {
   normalizeCragGeminiInboundSystemMode,
 } from './inbound-system-policy.mjs'
 import {
+  canonicalizeInlineBase64,
   clampEffortToSupported,
   effortFromThinkingBudget,
   isDecodableInlineTextMime,
@@ -29,6 +30,7 @@ import {
   resolveGeminiModelFormatProfile,
   thinkingBudgetFromEffort,
 } from '../protocol/gemini-model-policy.mjs'
+import { normalizeAnthropicImageBlock, normalizeInlineImageDataUrl } from '../protocol/remote-image-materialize.mjs'
 import {
   DEFAULT_GEMINI_WAF_SANITIZER_CONFIG,
   PART_SCOPE,
@@ -639,7 +641,7 @@ const NORMALIZATION_RULES = Object.freeze([
           )
           .replace(/(?<![A-Za-z0-9_@.-])Anthropic(?:'s|’s)?(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi, 'Antigravity CLI')
           .replace(
-            /(?<![A-Za-z0-9_@.-])Claude(?:'s|’s)?(?![A-Za-z0-9_-]|-?(?:opus|sonnet|haiku|3|4)\b|\.[A-Za-z0-9_*])/gi,
+            /(?<![A-Za-z0-9_@.\\/-])Claude(?:'s|’s)?(?![A-Za-z0-9_\\-]|\/(?!(?:Antigravity|Anthropic|Codex|Gemini)\b)|-?(?:opus|sonnet|haiku|3|4)\b|\.[A-Za-z0-9_*])/gi,
             'Antigravity CLI',
           ),
       )
@@ -1571,7 +1573,12 @@ function runCragWafSanitizeGeminiBody(
   const effectiveDataUrlMode = resolveEffectiveWafDataUrlMode(waf.text_data_url_mode, {
     respectEnv: respectDataUrlEnv,
   })
-  const processDataUrls = wafEnabled ? { mode: effectiveDataUrlMode } : false
+  const processDataUrls = wafEnabled
+    ? {
+        mode: effectiveDataUrlMode,
+        allowMime: (mime) => isSupportedGeminiInlineBinaryMime(mime, { target: 'antigravity' }),
+      }
+    : false
   const customRules = wafEnabled ? waf.custom_rules || [] : []
 
   if (!wafEnabled && mode === 'off') {
@@ -3383,7 +3390,7 @@ function sanitizeToolSchemaPropertyDescriptions(schema, cleanFn, depth = 0) {
 function resolveWireLeadingInjectionBoundary(
   protocol,
   turns,
-  { isRespCallType = null, extraDecodableTextMimes = null } = {},
+  { isRespCallType = null, extraDecodableTextMimes = null, foldedReminderBlocks = null } = {},
 ) {
   if (!Array.isArray(turns) || turns.length === 0) {
     return { firstModelIdx: 0, boundary: { turnIdx: 0, partIdx: null } }
@@ -3440,6 +3447,7 @@ function resolveWireLeadingInjectionBoundary(
     if (Array.isArray(t.content)) {
       for (let pi = t.content.length - 1; pi >= 0; pi -= 1) {
         const part = t.content[pi]
+        if (foldedReminderBlocks?.has(part)) continue
         if (typeof part === 'string') {
           if (!isBillingMetadata(part)) return { firstModelIdx, boundary: { turnIdx: ti, partIdx: pi } }
           continue
@@ -5297,6 +5305,59 @@ export function canonicalizeInboundForAntigravity(
     }
     return prependGlobalPromptIdempotent(policyRes.text, globalPrompt, getSystemOpts())
   }
+  const normalizeOpenAIWireImagePart = (part) => {
+    if (!isPlainObj(part)) return part
+    if (part.type === 'image_url') {
+      if (typeof part.image_url === 'string') {
+        const nextUrl = normalizeInlineImageDataUrl(part.image_url, 'image/png')
+        return nextUrl !== part.image_url ? { ...part, image_url: nextUrl } : part
+      }
+      if (isPlainObj(part.image_url) && typeof part.image_url.url === 'string') {
+        const nextUrl = normalizeInlineImageDataUrl(part.image_url.url, 'image/png')
+        return nextUrl !== part.image_url.url ? { ...part, image_url: { ...part.image_url, url: nextUrl } } : part
+      }
+      return part
+    }
+    if (part.type === 'input_image' || part.type === 'output_image') {
+      if (typeof part.image_url === 'string') {
+        const nextUrl = normalizeInlineImageDataUrl(part.image_url, 'image/png')
+        return nextUrl !== part.image_url ? { ...part, image_url: nextUrl } : part
+      }
+      if (isPlainObj(part.image_url) && typeof part.image_url.url === 'string') {
+        const nextUrl = normalizeInlineImageDataUrl(part.image_url.url, 'image/png')
+        return nextUrl !== part.image_url.url ? { ...part, image_url: { ...part.image_url, url: nextUrl } } : part
+      }
+      if (typeof part.url === 'string') {
+        const nextUrl = normalizeInlineImageDataUrl(part.url, 'image/png')
+        return nextUrl !== part.url ? { ...part, url: nextUrl } : part
+      }
+      return part
+    }
+    return part
+  }
+
+  const normalizeGeminiWireInlinePart = (part) => {
+    if (!isPlainObj(part)) return part
+    const key = isPlainObj(part.inlineData) ? 'inlineData' : isPlainObj(part.inline_data) ? 'inline_data' : null
+    if (!key) return part
+    const inner = part[key]
+    const mimeKey = inner.mimeType !== undefined ? 'mimeType' : inner.mime_type !== undefined ? 'mime_type' : null
+    const nextMime = mimeKey ? normalizeGeminiMediaMime(inner[mimeKey]) : undefined
+    const canonical = typeof inner.data === 'string' ? canonicalizeInlineBase64(inner.data) : null
+    const nextData = canonical ?? inner.data
+    if ((mimeKey && nextMime !== inner[mimeKey]) || nextData !== inner.data) {
+      return {
+        ...part,
+        [key]: {
+          ...inner,
+          ...(mimeKey ? { [mimeKey]: nextMime } : {}),
+          data: nextData,
+        },
+      }
+    }
+    return part
+  }
+
   const dataUrlAttachState = { attached: new Map(), attachedChars: 0 }
   const isAntigravityAttachableMime = (mime) => isSupportedGeminiInlineBinaryMime(mime, { target: 'antigravity' })
   const recordDataUrlChange = () => {
@@ -5815,9 +5876,16 @@ export function canonicalizeInboundForAntigravity(
     // Fold mid-conversation system/developer messages into adjacent user turns (prefix-stable)
     const slicedMsgs = [...leadingDirectiveMsgs, ...rawMsgs.slice(leadIdx)]
     const foldedMsgs = []
+    const foldedReminderBlocks = new WeakSet()
+    const buildAnthropicReminderBlocks = (reminders) =>
+      reminders.map((r) => {
+        const block = { type: 'text', text: r }
+        foldedReminderBlocks.add(block)
+        return block
+      })
     let pendingReminders = []
     const prependAnthropicReminders = (msgContent, reminders) => {
-      const remBlocks = reminders.map((r) => ({ type: 'text', text: r }))
+      const remBlocks = buildAnthropicReminderBlocks(reminders)
       if (typeof msgContent === 'string') {
         return [...remBlocks, ...(msgContent ? [{ type: 'text', text: msgContent }] : [])]
       }
@@ -5825,7 +5893,7 @@ export function canonicalizeInboundForAntigravity(
       return remBlocks
     }
     const appendAnthropicReminders = (msgContent, reminders) => {
-      const remBlocks = reminders.map((r) => ({ type: 'text', text: r }))
+      const remBlocks = buildAnthropicReminderBlocks(reminders)
       if (typeof msgContent === 'string') {
         return [...(msgContent ? [{ type: 'text', text: msgContent }] : []), ...remBlocks]
       }
@@ -5885,7 +5953,7 @@ export function canonicalizeInboundForAntigravity(
             content: appendAnthropicReminders(prev.content, pendingReminders),
           }
         } else {
-          foldedMsgs.push({ role: 'user', content: pendingReminders.map((r) => ({ type: 'text', text: r })) })
+          foldedMsgs.push({ role: 'user', content: buildAnthropicReminderBlocks(pendingReminders) })
         }
         pendingReminders = []
       }
@@ -5899,7 +5967,7 @@ export function canonicalizeInboundForAntigravity(
           content: appendAnthropicReminders(prev.content, pendingReminders),
         }
       } else {
-        foldedMsgs.push({ role: 'user', content: pendingReminders.map((r) => ({ type: 'text', text: r })) })
+        foldedMsgs.push({ role: 'user', content: buildAnthropicReminderBlocks(pendingReminders) })
       }
       pendingReminders = []
     }
@@ -5923,7 +5991,10 @@ export function canonicalizeInboundForAntigravity(
 
     const tracker = createWireToolCallTracker()
     const mappedMsgs = new Array(foldedMsgs.length)
-    const wireBoundary = resolveWireLeadingInjectionBoundary('anthropic', foldedMsgs, { extraDecodableTextMimes })
+    const wireBoundary = resolveWireLeadingInjectionBoundary('anthropic', foldedMsgs, {
+      extraDecodableTextMimes,
+      foldedReminderBlocks,
+    })
     const canCacheTurns =
       Boolean(preparedWire) &&
       !agyCliAutoStripped &&
@@ -6067,12 +6138,20 @@ export function canonicalizeInboundForAntigravity(
               nextContent.push(blk)
               continue
             }
+            if (blk.type === 'image') {
+              const normImg = normalizeAnthropicImageBlock(blk)
+              if (normImg !== blk) contentChanged = true
+              nextContent.push(normImg)
+              continue
+            }
             if (blk.type === 'document' && isPlainObj(blk.source)) {
               if (blk.source.type === 'content' && Array.isArray(blk.source.content)) {
                 contentChanged = true
                 for (const sub of blk.source.content) {
                   if (isPlainObj(sub) && sub.type === 'text' && typeof sub.text === 'string') {
                     pushDecodedAnthropicText(sub.text, partIdx)
+                  } else if (isPlainObj(sub) && sub.type === 'image') {
+                    nextContent.push(normalizeAnthropicImageBlock(sub))
                   } else if (isPlainObj(sub) && sub.type === 'document' && isPlainObj(sub.source)) {
                     const subDecoded = decodeAnthropicDocText(sub.source)
                     if (subDecoded !== null) pushDecodedAnthropicText(subDecoded || '.', partIdx)
@@ -6189,7 +6268,11 @@ export function canonicalizeInboundForAntigravity(
                     }
                     preservedMediaSubs.push(sub)
                   } else if (isPlainObj(sub) && sub.type === 'image') {
-                    preservedMediaSubs.push(sub)
+                    const normSub = normalizeAnthropicImageBlock(sub)
+                    if (normSub !== sub) subChanged = true
+                    preservedMediaSubs.push(normSub)
+                    nextSub.push(normSub)
+                    continue
                   } else if (isPlainObj(sub) && sub.type === 'tool_reference' && typeof sub.tool_name === 'string') {
                     subChanged = true
                     const line = `Tool reference: ${sub.tool_name}`
@@ -6226,12 +6309,23 @@ export function canonicalizeInboundForAntigravity(
                   nextBlk = { ...nextBlk, content: nextSub }
                 }
               } else if (isPlainObj(blk.content)) {
-                const collapsedObj = cleanWireToolOutputObj(collapseWireDataUrlsInValue(blk.content))
-                if (collapsedObj !== blk.content) {
-                  contentChanged = true
-                  nextBlk = { ...nextBlk, content: collapsedObj }
+                if (blk.content.type === 'image' || blk.content.type === 'document') {
+                  const normSingle =
+                    blk.content.type === 'image' ? normalizeAnthropicImageBlock(blk.content) : blk.content
+                  preservedMediaSubs.push(normSingle)
+                  if (normSingle !== blk.content) {
+                    contentChanged = true
+                    nextBlk = { ...nextBlk, content: normSingle }
+                  }
+                  extractedText = ''
+                } else {
+                  const collapsedObj = cleanWireToolOutputObj(collapseWireDataUrlsInValue(blk.content))
+                  if (collapsedObj !== blk.content) {
+                    contentChanged = true
+                    nextBlk = { ...nextBlk, content: collapsedObj }
+                  }
+                  extractedText = JSON.stringify(collapsedObj)
                 }
-                extractedText = JSON.stringify(collapsedObj)
               }
               const rawUseId = typeof nextBlk.tool_use_id === 'string' ? nextBlk.tool_use_id.trim() : ''
               const match = tracker.matchResult({ id: rawUseId, name: nextBlk.name || '', reservedExactIds })
@@ -6353,6 +6447,7 @@ export function canonicalizeInboundForAntigravity(
 
     const slicedMsgs = rawMsgs.slice(leadIdx)
     const foldedMsgs = []
+    const foldedReminderBlocks = new WeakSet()
     let pendingReminders = []
     const mergeChatReminder = (msgContent, reminders, prepend) => {
       const joined = reminders.join('\n\n')
@@ -6361,7 +6456,11 @@ export function canonicalizeInboundForAntigravity(
         return base ? (prepend ? `${joined}\n\n${base}` : `${base}\n\n${joined}`) : joined
       }
       if (Array.isArray(msgContent)) {
-        const remParts = reminders.map((r) => ({ type: 'text', text: r }))
+        const remParts = reminders.map((r) => {
+          const part = { type: 'text', text: r }
+          foldedReminderBlocks.add(part)
+          return part
+        })
         return prepend ? [...remParts, ...msgContent] : [...msgContent, ...remParts]
       }
       return msgContent
@@ -6438,7 +6537,10 @@ export function canonicalizeInboundForAntigravity(
 
     const tracker = createWireToolCallTracker()
     const cleanedTurns = new Array(foldedMsgs.length)
-    const wireBoundary = resolveWireLeadingInjectionBoundary('openai-chat', foldedMsgs, { extraDecodableTextMimes })
+    const wireBoundary = resolveWireLeadingInjectionBoundary('openai-chat', foldedMsgs, {
+      extraDecodableTextMimes,
+      foldedReminderBlocks,
+    })
     const canCacheTurns =
       Boolean(preparedWire) &&
       !agyCliAutoStripped &&
@@ -6626,6 +6728,15 @@ export function canonicalizeInboundForAntigravity(
                 }
                 continue
               }
+            }
+            if (
+              isPlainObj(part) &&
+              (part.type === 'image_url' || part.type === 'input_image' || part.type === 'output_image')
+            ) {
+              const normPart = normalizeOpenAIWireImagePart(part)
+              if (normPart !== part) cChanged = true
+              nextContent.push(normPart)
+              continue
             }
             if (isPlainObj(part) && typeof part.text === 'string') {
               if (isUser) {
@@ -6903,9 +7014,16 @@ export function canonicalizeInboundForAntigravity(
       }
     } else if (Array.isArray(slicedInput)) {
       const foldedItems = []
+      const foldedReminderBlocks = new WeakSet()
+      const buildRespReminderBlocks = (reminders) =>
+        reminders.map((r) => {
+          const block = { type: 'input_text', text: r }
+          foldedReminderBlocks.add(block)
+          return block
+        })
       let pendingReminders = []
       const mergeRespReminder = (item, reminders, prepend) => {
-        const remBlocks = reminders.map((r) => ({ type: 'input_text', text: r }))
+        const remBlocks = buildRespReminderBlocks(reminders)
         if (typeof item.content === 'string') {
           const joined = reminders.join('\n\n')
           return {
@@ -6965,7 +7083,7 @@ export function canonicalizeInboundForAntigravity(
             foldedItems.push({
               type: 'message',
               role: 'user',
-              content: pendingReminders.map((r) => ({ type: 'input_text', text: r })),
+              content: buildRespReminderBlocks(pendingReminders),
             })
           }
           pendingReminders = []
@@ -6980,7 +7098,7 @@ export function canonicalizeInboundForAntigravity(
           foldedItems.push({
             type: 'message',
             role: 'user',
-            content: pendingReminders.map((r) => ({ type: 'input_text', text: r })),
+            content: buildRespReminderBlocks(pendingReminders),
           })
         }
         pendingReminders = []
@@ -7018,6 +7136,7 @@ export function canonicalizeInboundForAntigravity(
       const wireBoundary = resolveWireLeadingInjectionBoundary('openai-responses', foldedItems, {
         isRespCallType,
         extraDecodableTextMimes,
+        foldedReminderBlocks,
       })
       const canCacheTurns =
         Boolean(preparedWire) &&
@@ -7114,6 +7233,16 @@ export function canonicalizeInboundForAntigravity(
               }
             }
             return cleanedTop === it.text ? it : { ...it, text: cleanedTop }
+          }
+          if (it.type === 'input_image') {
+            inCallBatch = false
+            seenFirstUser = true
+            const normImg = normalizeOpenAIWireImagePart(it)
+            return {
+              type: 'message',
+              role: 'user',
+              content: [normImg, { type: 'input_text', text: '.' }],
+            }
           }
           if (it.type === 'input_file') {
             inCallBatch = false
@@ -7281,6 +7410,15 @@ export function canonicalizeInboundForAntigravity(
                   continue
                 }
               }
+              if (
+                isPlainObj(part) &&
+                (part.type === 'image_url' || part.type === 'input_image' || part.type === 'output_image')
+              ) {
+                const normPart = normalizeOpenAIWireImagePart(part)
+                if (normPart !== part) cChanged = true
+                nextContent.push(normPart)
+                continue
+              }
               if (isPlainObj(part) && typeof part.text === 'string') {
                 if (isUser) {
                   const extracted = extractWireUserDataUrls(part.text)
@@ -7424,7 +7562,11 @@ export function canonicalizeInboundForAntigravity(
                   }
                   preservedMediaParts.push(sub)
                 } else if (isPlainObj(sub) && (sub.type === 'input_image' || sub.type === 'image_url')) {
-                  preservedMediaParts.push(sub)
+                  const normSub = normalizeOpenAIWireImagePart(sub)
+                  if (normSub !== sub) outArrChanged = true
+                  preservedMediaParts.push(normSub)
+                  nextOutArr.push(normSub)
+                  continue
                 } else if (isPlainObj(sub) && typeof sub.text === 'string') {
                   const cleanSub = cleanWireToolOutputText(
                     stripIllegalControlChars(collapseWireDataUrlsInText(sub.text)),
@@ -7459,8 +7601,9 @@ export function canonicalizeInboundForAntigravity(
                 nextItem.output.type === 'image_url' ||
                 nextItem.output.type === 'input_file'
               const foldedObj = isNativeMediaOut
-                ? nextItem.output
+                ? normalizeOpenAIWireImagePart(nextItem.output)
                 : cleanWireToolOutputObj(collapseWireDataUrlsInValue(nextItem.output))
+              if (isNativeMediaOut) preservedMediaParts.push(foldedObj)
               const cleanObj = sanitizeJsonControlCharsDeep(foldedObj)
               if (cleanObj !== nextItem.output) nextItem = { ...nextItem, output: cleanObj }
               extractedOutText = JSON.stringify(cleanObj)
@@ -7823,6 +7966,10 @@ export function canonicalizeInboundForAntigravity(
               continue
             }
           }
+          const normInline = normalizeGeminiWireInlinePart(p)
+          if (normInline !== p) turnChanged = true
+          nextParts.push(normInline)
+          continue
         }
         if (typeof p.text === 'string') {
           if (hasSignedThoughtField(p)) {
@@ -7936,7 +8083,10 @@ export function canonicalizeInboundForAntigravity(
                     }
                   }
                 }
-                preservedNestedMedia.push(np)
+                const normNested = normalizeGeminiWireInlinePart(np)
+                if (normNested !== np) nestedChanged = true
+                preservedNestedMedia.push(normNested)
+                return normNested
               } else if (isPlainObj(np.fileData) || isPlainObj(np.file_data)) {
                 preservedNestedMedia.push(np)
               } else if (typeof np.text === 'string' && !isProtectedThoughtPart(np)) {

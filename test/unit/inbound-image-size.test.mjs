@@ -396,3 +396,319 @@ test('mapUpstreamError normalizes upstream Anthropic image dimension errors and 
   assert.equal(classified?.error_class, 'request')
   assert.equal(classified?.error_owner, 'client')
 })
+
+test('remote-image-materialize SSRF single-violation counterexamples (each violates only its own rule)', async () => {
+  const http = await import('node:http')
+  const {
+    DEFAULT_MAX_REMOTE_IMAGE_BYTES,
+    fetchRemoteImageAsBase64,
+    isDisallowedRemoteIp,
+    materializeGeminiInboundRemoteImages,
+    validateAndResolveRemoteImageUrl,
+  } = await import('../../src/lib/protocol/remote-image-materialize.mjs')
+
+  // Public IP baseline passes
+  assert.equal(isDisallowedRemoteIp('93.184.216.34'), false)
+  assert.equal(isDisallowedRemoteIp('2606:2800:220:1:248:1893:25c8:1946'), false)
+
+  // 1. Non-http(s) schemes
+  for (const url of [
+    'file:///etc/passwd',
+    'ftp://93.184.216.34/a.png',
+    'gopher://93.184.216.34/a.png',
+    'javascript:alert(1)',
+  ]) {
+    await assert.rejects(
+      () => validateAndResolveRemoteImageUrl(url),
+      (err) => {
+        assert.equal(err.status, 400)
+        assert.equal(err.details?.reason, 'unsupported_media_type')
+        return true
+      },
+    )
+  }
+
+  // 2. Embedded credentials
+  await assert.rejects(
+    () => validateAndResolveRemoteImageUrl('https://user:pass@93.184.216.34/a.png'),
+    (err) => {
+      assert.equal(err.status, 400)
+      assert.equal(err.details?.reason, 'ssrf_blocked')
+      return true
+    },
+  )
+
+  // 3. Private / local / metadata hostnames (public-IP DNS stub isolates hostname rule from IP check)
+  for (const host of ['localhost', 'sub.localhost', 'printer.local', 'metadata.google.internal', 'service.internal']) {
+    await assert.rejects(
+      () =>
+        validateAndResolveRemoteImageUrl(`https://${host}/a.png`, {
+          lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+        }),
+      (err) => {
+        assert.equal(err.status, 400)
+        assert.equal(err.details?.reason, 'ssrf_blocked')
+        return true
+      },
+    )
+  }
+
+  // 4-11. Individual disallowed literal IP classes (every other URL component is valid https + clean path)
+  const blockedIps = [
+    ['ipv4_loopback', '127.0.0.1'],
+    ['ipv6_loopback', '[::1]'],
+    ['ipv4_mapped_ipv6_loopback', '[::ffff:127.0.0.1]'],
+    ['ipv4_mapped_ipv6_hex', '[::ffff:7f00:1]'],
+    ['ipv4_mapped_ipv6_metadata', '[::ffff:169.254.169.254]'],
+    ['rfc1918_10', '10.0.0.1'],
+    ['rfc1918_172', '172.16.0.1'],
+    ['rfc1918_192', '192.168.1.1'],
+    ['link_local_metadata', '169.254.169.254'],
+    ['ipv6_link_local', '[fe80::1]'],
+    ['cgnat_100_64', '100.64.0.1'],
+    ['ipv6_ula_fc00', '[fc00::1]'],
+    ['ipv6_ula_fd00', '[fd12:3456::1]'],
+    ['unspecified_v4', '0.0.0.0'],
+    ['unspecified_v6', '[::]'],
+    ['multicast_v4', '224.0.0.1'],
+    ['reserved_v4', '240.0.0.1'],
+  ]
+  for (const [label, ipLiteral] of blockedIps) {
+    await assert.rejects(
+      () => validateAndResolveRemoteImageUrl(`https://${ipLiteral}/img.png`),
+      (err) => {
+        assert.equal(err.status, 400, label)
+        assert.equal(err.details?.reason, 'ssrf_blocked', label)
+        return true
+      },
+      `expected SSRF block for ${label} (${ipLiteral})`,
+    )
+  }
+
+  // 12. Multi-record DNS where one answer is public and another is private
+  await assert.rejects(
+    () =>
+      validateAndResolveRemoteImageUrl('https://dual.example.com/a.png', {
+        lookup: async () => [
+          { address: '93.184.216.34', family: 4 },
+          { address: '10.0.0.5', family: 4 },
+        ],
+      }),
+    (err) => err.status === 400 && err.details?.reason === 'ssrf_blocked',
+  )
+
+  // 13. DNS rebinding / pinned IP proof on outbound socket options (Host + SNI + custom lookup)
+  const validPng = makePng(16, 12)
+  let capturedReqOpts = null
+  let dnsCalls = 0
+  const fakeReq = (opts, cb) => {
+    capturedReqOpts = opts
+    const req = new EventEmitter()
+    req.destroy = () => {}
+    req.end = () => {
+      const res = new EventEmitter()
+      res.statusCode = 200
+      res.headers = { 'content-type': 'image/png' }
+      res.resume = () => {}
+      res.destroy = () => {}
+      cb(res)
+      queueMicrotask(() => {
+        res.emit('data', validPng)
+        res.emit('end')
+      })
+    }
+    return req
+  }
+  const pinnedRes = await fetchRemoteImageAsBase64('https://img.example.com/pic.png', {
+    lookup: async () => {
+      dnsCalls += 1
+      return [{ address: dnsCalls === 1 ? '93.184.216.34' : '127.0.0.1', family: 4 }]
+    },
+    requestImpl: fakeReq,
+  })
+  assert.equal(pinnedRes.mimeType, 'image/png')
+  assert.equal(pinnedRes.width, 16)
+  assert.equal(pinnedRes.height, 12)
+  assert.equal(capturedReqOpts.host, '93.184.216.34')
+  assert.equal(capturedReqOpts.headers.Host, 'img.example.com')
+  assert.equal(capturedReqOpts.servername, 'img.example.com')
+  const lookupPin = await new Promise((resolve) =>
+    capturedReqOpts.lookup('img.example.com', {}, (_e, addr, fam) => resolve({ addr, fam })),
+  )
+  assert.deepEqual(lookupPin, { addr: '93.184.216.34', fam: 4 })
+
+  // 14. Multi-hop redirect landing on private metadata IP is blocked before second hop request
+  let redirectHopCalls = 0
+  await assert.rejects(
+    () =>
+      fetchRemoteImageAsBase64('https://cdn.example.com/start.png', {
+        lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+        requestImpl: (_opts, cb) => {
+          redirectHopCalls += 1
+          const req = new EventEmitter()
+          req.destroy = () => {}
+          req.end = () => {
+            const res = new EventEmitter()
+            res.statusCode = 302
+            res.headers = { location: 'http://169.254.169.254/latest/meta-data/' }
+            res.resume = () => {}
+            res.destroy = () => {}
+            cb(res)
+          }
+          return req
+        },
+      }),
+    (err) => err.status === 400 && err.details?.reason === 'ssrf_blocked',
+  )
+  assert.equal(redirectHopCalls, 1)
+
+  // Real local loopback HTTP server for redirect count, size, MIME, magic, and dimension tests
+  const server = http.createServer((req, res) => {
+    if (req.url === '/ok.png') {
+      res.writeHead(200, { 'content-type': 'image/png; charset=binary' })
+      res.end(validPng)
+    } else if (req.url === '/ok.jpg') {
+      res.writeHead(200, { 'content-type': 'image/jpg; charset=binary' })
+      res.end(makeJpeg(20, 10))
+    } else if (req.url === '/r1') {
+      res.writeHead(302, { location: '/r2' })
+      res.end()
+    } else if (req.url === '/r2') {
+      res.writeHead(302, { location: '/ok.png' })
+      res.end()
+    } else if (req.url === '/loop') {
+      res.writeHead(302, { location: '/loop' })
+      res.end()
+    } else if (req.url === '/declared-huge') {
+      res.writeHead(200, {
+        'content-type': 'image/png',
+        'content-length': String(DEFAULT_MAX_REMOTE_IMAGE_BYTES + 1),
+      })
+      res.end()
+    } else if (req.url === '/stream-huge') {
+      res.writeHead(200, { 'content-type': 'image/png' })
+      res.end(Buffer.concat([validPng, Buffer.alloc(1024)]))
+    } else if (req.url === '/bad-mime') {
+      res.writeHead(200, { 'content-type': 'text/html' })
+      res.end(validPng)
+    } else if (req.url === '/fake-magic') {
+      res.writeHead(200, { 'content-type': 'image/png' })
+      res.end('<html>not actually a png</html>')
+    } else if (req.url === '/too-wide') {
+      res.writeHead(200, { 'content-type': 'image/png' })
+      res.end(makePng(8001, 10))
+    } else {
+      res.writeHead(404)
+      res.end()
+    }
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  const base = `http://127.0.0.1:${port}`
+  try {
+    // Redirect within 3 hops succeeds
+    const rOk = await fetchRemoteImageAsBase64(`${base}/r1`, { blockPrivateIps: false })
+    assert.equal(rOk.mimeType, 'image/png')
+    assert.equal(rOk.data, validPng.toString('base64'))
+
+    // image/jpg; charset=binary normalized to image/jpeg
+    const jOk = await fetchRemoteImageAsBase64(`${base}/ok.jpg`, { blockPrivateIps: false })
+    assert.equal(jOk.mimeType, 'image/jpeg')
+
+    // 15. Redirect > 3 hops
+    await assert.rejects(
+      () => fetchRemoteImageAsBase64(`${base}/loop`, { blockPrivateIps: false }),
+      (err) => err.status === 400 && err.details?.reason === 'too_many_redirects',
+    )
+
+    // 16a. Declared Content-Length > 20 MiB
+    await assert.rejects(
+      () => fetchRemoteImageAsBase64(`${base}/declared-huge`, { blockPrivateIps: false }),
+      (err) => err.status === 400 && err.details?.reason === 'media_too_large',
+    )
+
+    // 16b. Streaming body > maxBytes
+    await assert.rejects(
+      () => fetchRemoteImageAsBase64(`${base}/stream-huge`, { blockPrivateIps: false, maxBytes: 128 }),
+      (err) => err.status === 400 && err.details?.reason === 'media_too_large',
+    )
+
+    // 17. Disallowed Content-Type header (even with valid PNG body)
+    await assert.rejects(
+      () => fetchRemoteImageAsBase64(`${base}/bad-mime`, { blockPrivateIps: false }),
+      (err) => err.status === 400 && err.details?.reason === 'unsupported_media_type',
+    )
+
+    // 18. Fake magic bytes (even with image/png header)
+    await assert.rejects(
+      () => fetchRemoteImageAsBase64(`${base}/fake-magic`, { blockPrivateIps: false }),
+      (err) => err.status === 400 && err.details?.reason === 'unsupported_media_type',
+    )
+
+    // 19. Pixel dimension > 8000px
+    await assert.rejects(
+      () => fetchRemoteImageAsBase64(`${base}/too-wide`, { blockPrivateIps: false }),
+      (err) => err.status === 400 && err.details?.reason === 'image_too_large',
+    )
+
+    // Cross-protocol copy-on-write materialization + per-request dedupe
+    const b64 = validPng.toString('base64')
+    const anth = await materializeGeminiInboundRemoteImages(
+      'anthropic',
+      {
+        messages: [
+          { role: 'user', content: [{ type: 'image', source: { type: 'url', url: `${base}/ok.png` } }] },
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: 't1',
+                content: [{ type: 'image', source: { type: 'url', url: `${base}/ok.png` } }],
+              },
+            ],
+          },
+        ],
+      },
+      { blockPrivateIps: false },
+    )
+    assert.equal(anth.changed, true)
+    assert.deepEqual(anth.body.messages[0].content[0].source, { type: 'base64', media_type: 'image/png', data: b64 })
+    assert.deepEqual(anth.body.messages[1].content[0].content[0].source, {
+      type: 'base64',
+      media_type: 'image/png',
+      data: b64,
+    })
+
+    const chat = await materializeGeminiInboundRemoteImages(
+      'openai-chat',
+      { messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: `${base}/ok.png` } }] }] },
+      { blockPrivateIps: false },
+    )
+    assert.equal(chat.body.messages[0].content[0].image_url.url, `data:image/png;base64,${b64}`)
+
+    const resp = await materializeGeminiInboundRemoteImages(
+      'openai-responses',
+      { input: [{ type: 'input_image', image_url: `${base}/ok.png` }] },
+      { blockPrivateIps: false },
+    )
+    assert.equal(resp.body.input[0].image_url, `data:image/png;base64,${b64}`)
+
+    const gem = await materializeGeminiInboundRemoteImages(
+      'gemini',
+      { contents: [{ role: 'user', parts: [{ fileData: { mimeType: 'image/png', fileUri: `${base}/ok.png` } }] }] },
+      { blockPrivateIps: false },
+    )
+    assert.deepEqual(gem.body.contents[0].parts[0], { inlineData: { mimeType: 'image/png', data: b64 } })
+
+    const imgs = await materializeGeminiInboundRemoteImages(
+      'openai-images',
+      { images: [{ image_url: `${base}/ok.png` }], mask: `${base}/ok.png` },
+      { blockPrivateIps: false },
+    )
+    assert.equal(imgs.body.images[0].image_url, `data:image/png;base64,${b64}`)
+    assert.equal(imgs.body.mask, `data:image/png;base64,${b64}`)
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+  }
+})

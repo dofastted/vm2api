@@ -78,7 +78,7 @@ const LIVE: Record<LiveKey, { legend: string; swatch: string; text: string }> =
       text: 'text-[var(--status-warn)]',
     },
     parked: {
-      legend: '槽已停 · 待确认',
+      legend: '实例已停 · 待确认',
       swatch: 'bg-[var(--ok-2)]',
       text: 'text-muted-foreground',
     },
@@ -169,8 +169,8 @@ function contractRows(
 function pipeline(interval: number): { title: string; body: string }[] {
   return [
     {
-      title: '播种',
-      body: 'cli-node 热读；CRAG 必要时排空并重启内核，随后复验并恢复调度。停机槽只发布设置。',
+      title: '写入配置',
+      body: 'cli-node 热读；CRAG 必要时排空并重启内核，随后复验并恢复调度。停机实例只写入配置。',
     },
     {
       title: '身份',
@@ -276,6 +276,8 @@ function IntervalSetting({
 }
 
 export function TelemetryPane({
+  auditRetention,
+  onAuditRetentionChange,
   interval,
   defaultEnabled,
   disableNonessentialTraffic,
@@ -283,6 +285,8 @@ export function TelemetryPane({
   onDefaultEnabledChange,
   onDisableNonessentialTrafficChange,
 }: {
+  auditRetention: number
+  onAuditRetentionChange: (days: number) => void
   interval: number
   defaultEnabled: boolean
   disableNonessentialTraffic: boolean
@@ -382,14 +386,14 @@ export function TelemetryPane({
     const verb = enabled ? '开启' : '关闭'
     if (failed.length) {
       toast.error(
-        `原生确认${verb} ${confirmed} 槽，待确认 ${pending.length}，写入失败 ${failed.length}：${failed.join('、')}`
+        `原生确认${verb} ${confirmed} 个实例，待确认 ${pending.length}，写入失败 ${failed.length}：${failed.join('、')}`
       )
     } else if (pending.length) {
       toast.warning(
-        `原生确认${verb} ${confirmed} 槽；已保存但未确认：${pending.join('、')}`
+        `原生确认${verb} ${confirmed} 个实例；已保存但未确认：${pending.join('、')}`
       )
     } else {
-      toast.success(`原生确认${verb} ${confirmed} 槽`)
+      toast.success(`原生确认${verb} ${confirmed} 个实例`)
     }
   }
 
@@ -423,17 +427,17 @@ export function TelemetryPane({
         <CardHeader className='flex flex-wrap items-start justify-between gap-x-6 gap-y-3 py-6'>
           <div className='min-w-0 space-y-1.5'>
             <div className='flex flex-wrap items-center gap-2'>
-              <CardTitle className='text-base'>槽位遥测开关</CardTitle>
+              <CardTitle className='text-base'>实例遥测开关</CardTitle>
               <Badge variant='secondary'>即时生效</Badge>
             </div>
             <p className='max-w-[68ch] text-sm text-muted-foreground'>
-              单槽开关与「全部开启 / 全部关闭」会立即下发到对应 VM（写入{' '}
+              单实例开关与「全部开启 / 全部关闭」会立即下发到对应实例（写入{' '}
               <code className='font-mono text-xs text-foreground'>
                 telemetry_disabled === false
               </code>{' '}
               才算开，缺这个值也是关），无需点击底部保存按钮。CRAG
               核验原生启动策略并记录真实原生上传结果，不发送测试遥测；展开任意
-              Claude 槽可查看最近 40 条脱敏上传计数日志。
+              Claude 实例可查看最近 40 条脱敏上传计数日志。
               {codexCount
                 ? ` GPT 使用独立统计链路，${codexCount} 个不在此列。`
                 : ''}
@@ -528,10 +532,11 @@ export function TelemetryPane({
         </CardContent>
         <div className='border-t border-[var(--hairline)]'>
           {dash.isLoading ? (
-            <p className='px-6 py-5 text-sm text-muted-foreground'>读取槽位…</p>
+            <p className='px-6 py-5 text-sm text-muted-foreground'>读取实例…</p>
           ) : slots.length === 0 ? (
             <p className='px-6 py-5 text-sm text-muted-foreground'>
-              还没有 Claude 槽。建好槽并完成官方初装后，这里会列出它的遥测状态。
+              还没有 Claude
+              实例。建好实例并完成官方初装后，这里会列出它的遥测状态。
             </p>
           ) : (
             <ul className='divide-y divide-[var(--hairline)]'>
@@ -561,11 +566,28 @@ export function TelemetryPane({
           </div>
           <p className='max-w-[68ch] text-sm text-muted-foreground'>
             以下配置修改后不会立即生效，需要点击页面底部的「保存」按钮统一写入全局路由配置并同步至
-            Claude 槽。
+            Claude 实例。
           </p>
         </CardHeader>
         <CardContent className='space-y-4'>
           <IntervalSetting value={interval} onChange={onIntervalChange} />
+          <div className='space-y-2 border-t border-[var(--hairline)] pt-4'>
+            <p className='text-sm'>CRAG 上传回执保留时间</p>
+            <p className='text-xs text-muted-foreground'>
+              默认 1 周。定时清理每个槽位的过期回执，仅保留最近 40
+              条；不影响待发事件。需要内核支持。
+            </p>
+            <ChipGroup
+              label='CRAG 上传回执保留时间'
+              value={auditRetention}
+              options={[
+                [1, '1 天'],
+                [7, '1 周'],
+                [30, '1 个月（30 天）'],
+              ]}
+              onChange={onAuditRetentionChange}
+            />
+          </div>
           <div className='space-y-2 border-t border-[var(--hairline)] pt-4'>
             <div className='flex items-center justify-between gap-3'>
               <div className='min-w-0'>
@@ -573,26 +595,26 @@ export function TelemetryPane({
                   htmlFor='telemetry-default-enabled'
                   className='text-sm font-normal'
                 >
-                  默认开启遥测（保存时同步现有 Claude 槽）
+                  默认开启遥测（保存时同步现有 Claude 实例）
                 </Label>
                 <p className='text-xs text-muted-foreground'>
                   从关闭切为开启并保存后，除了新建 Claude
-                  槽默认开启，还会把当前所有已关闭的现有 Claude
-                  槽一并开启；关闭保存仅影响之后新建的槽，不会自动关闭现有槽。
+                  实例默认开启，还会把当前所有已关闭的现有 Claude
+                  实例一并开启；关闭保存仅影响之后新建的实例，不会自动关闭现有实例。
                 </p>
               </div>
               <Switch
                 id='telemetry-default-enabled'
                 checked={defaultEnabled}
                 onCheckedChange={onDefaultEnabledChange}
-                aria-label='默认开启遥测（保存时同步现有 Claude 槽）'
+                aria-label='默认开启遥测（保存时同步现有 Claude 实例）'
               />
             </div>
             {willRetroactivelyEnable ? (
               <Alert>
                 <AlertDescription className='text-xs'>
                   注意：当前有 {offCount} 个现有 Claude
-                  槽处于关闭状态。点击底部「保存」后，这些现有槽也会一并开启遥测。
+                  实例处于关闭状态。点击底部「保存」后，这些现有实例也会一并开启遥测。
                 </AlertDescription>
               </Alert>
             ) : null}
@@ -613,7 +635,8 @@ export function TelemetryPane({
                 默认关闭（保持{' '}
                 <code className='font-mono text-[11px]'>unset</code>），原生{' '}
                 <code className='font-mono text-[11px]'>/usage</code>{' '}
-                用量查询与非必要请求正常可用；开启并保存后统一向各 Claude 槽写入{' '}
+                用量查询与非必要请求正常可用；开启并保存后统一向各 Claude
+                实例写入{' '}
                 <code className='font-mono text-[11px]'>&quot;1&quot;</code>
                 ，官方 CLI 将屏蔽{' '}
                 <code className='font-mono text-[11px]'>/usage</code>{' '}
@@ -632,10 +655,10 @@ export function TelemetryPane({
 
       <Card className='gap-5'>
         <CardHeader>
-          <CardTitle className='text-base'>播种写什么</CardTitle>
+          <CardTitle className='text-base'>写入哪些配置</CardTitle>
           <p className='text-sm text-muted-foreground'>
             开关只认
-            telemetry_disabled。下面是播种时跟着写的镜像，手改环境变量不会保持，也不能单独当开关。槽内这些键是锁定项，种子页的
+            telemetry_disabled。下面是写入配置时同步生成的字段，手改环境变量不会保持，也不能单独当开关。实例内这些键是锁定项，初始化配置页的
             extra_env 改不动。
           </p>
         </CardHeader>
@@ -720,14 +743,16 @@ export function TelemetryPane({
         open={confirm !== null}
         onOpenChange={(next) => !next && setConfirm(null)}
         title={
-          confirm ? '开启全部 Claude 槽的遥测？' : '关闭全部 Claude 槽的遥测？'
+          confirm
+            ? '开启全部 Claude 实例的遥测？'
+            : '关闭全部 Claude 实例的遥测？'
         }
         desc={
           <div className='space-y-2'>
             <p>
-              依次重写 {pendingTargets.length} 个槽的种子文件
+              依次重写 {pendingTargets.length} 个实例的初始化配置文件
               {pendingRunning
-                ? `；其中 ${pendingRunning} 个运行中。CRAG 若需重启，先排空再重启内核，不重启 VM 或出口`
+                ? `；其中 ${pendingRunning} 个运行中。CRAG 若需重启，先排空再重启内核，不重启实例或出口`
                 : ''}
               。
             </p>
@@ -736,7 +761,7 @@ export function TelemetryPane({
                 只有本 VM 的有效 profile 凭据、真实身份和新鲜出口信息齐备后，
                 才按周期发送必要原生 1P 事件。不会制造初装活动或从控制面代发。
                 {pendingRemote
-                  ? ` ${pendingRemote} 个集群槽必须完成所在节点的文件发布与原生确认。`
+                  ? ` ${pendingRemote} 个集群实例必须完成所在节点的文件发布与原生确认。`
                   : ''}
               </p>
             ) : null}

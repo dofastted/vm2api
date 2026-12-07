@@ -3948,3 +3948,123 @@ fn issue_3203_powershell_satisfies_shell_core_tool_alongside_bash() {
     assert_eq!(v_spoofed.tier, OfficialCcTier::SpoofedCc);
     assert!(!v_spoofed.official);
 }
+
+#[test]
+fn gemini_inbound_preserves_function_response_nested_media_parts() {
+    use crate::wire::InboundParser;
+    use crate::wire::gemini::parse_gemini_endpoint_path;
+    use gateway_ir::{FlatBlock, MediaKind, MediaSource};
+
+    let body = json!({
+        "contents": [
+            { "role": "user", "parts": [{ "text": "take screenshot" }] },
+            {
+                "role": "model",
+                "parts": [{ "functionCall": { "id": "fc_img_1", "name": "screenshot", "args": {} } }]
+            },
+            {
+                "role": "user",
+                "parts": [{
+                    "functionResponse": {
+                        "id": "fc_img_1",
+                        "name": "screenshot",
+                        "response": { "output": "ok" },
+                        "parts": [
+                            { "inlineData": { "mimeType": "image/png", "data": "iVBORw0KGgo=" } },
+                            { "fileData": { "mimeType": "image/webp", "fileUri": "https://cdn.example.com/a.webp" } }
+                        ]
+                    }
+                }]
+            }
+        ]
+    });
+    let raw = serde_json::to_vec(&body).unwrap();
+    let headers = HeaderMap::new();
+    let (parser, _, _) = parse_gemini_endpoint_path("/v1beta/models/gemini-4-neon:generateContent");
+    let parsed = parser.parse(&raw, &headers).expect("parse gemini inbound");
+    assert!(parsed.facts.has_media);
+    assert!(parsed.facts.has_remote_images);
+
+    let tr = parsed
+        .items
+        .iter()
+        .find_map(|item| match &item.block {
+            FlatBlock::ToolResult {
+                call_id,
+                attachments,
+                ..
+            } if call_id == "fc_img_1" => Some(attachments),
+            _ => None,
+        })
+        .expect("ToolResult fc_img_1 must exist");
+
+    assert_eq!(tr.len(), 2);
+    assert_eq!(tr[0].kind, MediaKind::Image);
+    assert_eq!(tr[0].media_type, "image/png");
+    assert_eq!(
+        tr[0].source,
+        MediaSource::Base64 {
+            data: "iVBORw0KGgo=".into()
+        }
+    );
+    assert_eq!(tr[1].kind, MediaKind::Image);
+    assert_eq!(tr[1].media_type, "image/webp");
+    assert_eq!(
+        tr[1].source,
+        MediaSource::Url {
+            url: "https://cdn.example.com/a.webp".into()
+        }
+    );
+}
+
+#[test]
+fn issue_3231_empty_foreign_thinking_assistant_after_env_system_does_not_strand_system_before_user()
+{
+    use crate::body_prep::{
+        CragForeignThinkingMode, filter_foreign_thinking_in_place, thinking_signature_key,
+    };
+    use std::collections::HashMap;
+
+    let foreign_sig = "sig-foreign-account-0123456789abcdef";
+    let sig_key = thinking_signature_key(&json!({
+        "type": "thinking",
+        "thinking": "",
+        "signature": foreign_sig,
+    }))
+    .expect("signature key");
+    let mut owners = HashMap::new();
+    owners.insert(sig_key, "acct-other".to_owned());
+
+    let mut body = json!({
+        "model": "claude-opus-5-5",
+        "messages": [
+            { "role": "user", "content": [{ "type": "text", "text": "first user" }] },
+            { "role": "system", "content": [{ "type": "text", "text": "# Environment\nYou have been invoked in the following environment:" }] },
+            { "role": "assistant", "content": [{ "type": "thinking", "thinking": "", "signature": foreign_sig }] },
+            { "role": "user", "content": [{ "type": "text", "text": "second user" }] },
+            { "role": "assistant", "content": [{ "type": "text", "text": "prior answer" }] },
+            { "role": "user", "content": [{ "type": "text", "text": "latest ask" }] }
+        ]
+    });
+
+    let stats = filter_foreign_thinking_in_place(
+        &mut body,
+        "acct-current",
+        &owners,
+        CragForeignThinkingMode::All,
+        true,
+    );
+    assert_eq!(stats.dropped, 1);
+    assert_eq!(stats.dropped_turns, 1);
+
+    let msgs = body["messages"].as_array().expect("messages array");
+    let roles: Vec<&str> = msgs
+        .iter()
+        .filter_map(|m| m.get("role").and_then(|v| v.as_str()))
+        .collect();
+    assert_eq!(roles, vec!["user", "system", "assistant", "user"]);
+    let merged_user = msgs[0]["content"].as_array().expect("merged user content");
+    assert_eq!(merged_user.len(), 2);
+    assert_eq!(merged_user[0]["text"], "first user");
+    assert_eq!(merged_user[1]["text"], "second user");
+}

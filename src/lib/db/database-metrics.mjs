@@ -122,6 +122,7 @@ export async function snapshotDatabaseMetricsAsync({
   usageCache = null,
   cacheRuntime = null,
   bypass = false,
+  withMeta = false,
   now = () => Date.now(),
   clock = () => performance.now(),
 } = {}) {
@@ -251,8 +252,16 @@ export async function snapshotDatabaseMetricsAsync({
     const syncPoolStats = typeof db?.poolStats === 'function' ? db.poolStats() : null
     const cacheStats = cacheRuntime?.stats?.() ?? snapshotCacheMetrics()
     let redisPing = null
+    let redisInfo = null
     if (cacheRuntime?.client?.hasRedis) {
-      redisPing = await cacheRuntime.client.pingRedis(clock)
+      const [pingRes, infoRes] = await Promise.all([
+        cacheRuntime.client.pingRedis(clock),
+        typeof cacheRuntime.client.getRedisInfo === 'function'
+          ? cacheRuntime.client.getRedisInfo().catch(() => null)
+          : null,
+      ])
+      redisPing = pingRes
+      redisInfo = infoRes
     }
 
     return {
@@ -300,6 +309,7 @@ export async function snapshotDatabaseMetricsAsync({
         ? {
             ...cacheStats,
             ...(redisPing ? { redis_ping_ms: redisPing.latencyMs, redis_ping_ok: redisPing.ok } : {}),
+            ...(redisInfo ? { redis_info: redisInfo } : {}),
           }
         : null,
     }
@@ -315,8 +325,10 @@ export async function snapshotDatabaseMetricsAsync({
         freshTtlMs: 10_000,
         ttlMs: 25_000,
         bypass,
+        withMeta,
       },
     )
   }
-  return compute()
+  const value = await compute()
+  return withMeta ? { value, etag: null, cacheStatus: 'bypass' } : value
 }

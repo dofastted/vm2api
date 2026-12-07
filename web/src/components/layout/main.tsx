@@ -11,7 +11,7 @@ export function Main({ fixed, className, fluid, ...props }: MainProps) {
     <main
       data-layout={fixed ? 'fixed' : 'auto'}
       className={cn(
-        'px-4 py-6',
+        'min-w-0 px-3 pt-4 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] sm:px-4 sm:pt-6 sm:pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))]',
 
         // If layout is fixed, make the main container flex and grow
         fixed && 'flex grow flex-col overflow-hidden',

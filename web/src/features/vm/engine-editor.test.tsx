@@ -174,14 +174,14 @@ describe('VM page kernel switch feedback', () => {
       const vm = { runtime_type: 'kvm' as const, node_id }
       const html = render(vm)
       expect(mocks.buttons).toContainEqual({
-        children: '本槽切到 CRAG v2',
+        children: '当前实例切到 CRAG v2',
         disabled: false,
       })
       expect(mocks.buttons).toContainEqual({
         children: 'CRAG 授权 / 续期',
         disabled: false,
       })
-      expect(html).not.toContain('KVM 槽不运行 CRAG v2')
+      expect(html).not.toContain('KVM 实例不运行 CRAG v2')
       expect(mocks.queries).toContainEqual(
         expect.objectContaining({
           queryKey: ['panel', 'vm', 'vm-01', 'crag-license'],
@@ -201,7 +201,7 @@ describe('VM page kernel switch feedback', () => {
         resolved_crag_kernel_version: 'v2',
       })
       expect(mocks.buttons).toContainEqual({
-        children: '本槽切回 cli-node',
+        children: '当前实例切回 cli-node',
         disabled: false,
       })
     }
@@ -210,7 +210,7 @@ describe('VM page kernel switch feedback', () => {
   it('keeps native macOS switching and license controls unavailable', () => {
     const html = render({ node_id: 'node-mac', node_platform: 'darwin' })
     expect(mocks.buttons).toContainEqual({
-      children: '本槽切到 CRAG v2',
+      children: '当前实例切到 CRAG v2',
       disabled: true,
     })
     expect(html).not.toContain('CRAG 授权 / 续期')
@@ -221,8 +221,8 @@ describe('VM page kernel switch feedback', () => {
 
   it('does not expose Claude kernel or license controls for Codex KVM slots', () => {
     const html = render({ runtime_type: 'kvm', family: 'codex' })
-    expect(html).not.toContain('本槽切到 CRAG v2')
-    expect(html).not.toContain('本槽切回 cli-node')
+    expect(html).not.toContain('当前实例切到 CRAG v2')
+    expect(html).not.toContain('当前实例切回 cli-node')
     expect(html).not.toContain('CRAG 授权 / 续期')
     expect(mocks.queries).toEqual([])
   })
@@ -230,9 +230,9 @@ describe('VM page kernel switch feedback', () => {
   it('does not describe remote KVM switching as replacing a Docker container', () => {
     mocks.mutationState = { isPending: true, variables: 'v2' }
     const html = render({ runtime_type: 'kvm', node_id: 'node-kvm' })
-    expect(html).toContain('切换并重启本槽内核')
+    expect(html).toContain('切换并重启当前实例内核')
     expect(html).toContain('原有调度关闭设置不变')
-    expect(html).not.toContain('重建本槽容器以更换内核命令')
+    expect(html).not.toContain('重建当前实例容器以更换内核命令')
   })
 
   it.each(['wrap', 'v2'] as const)(
@@ -254,7 +254,7 @@ describe('VM page kernel switch feedback', () => {
   it('explains remote recreation without promising to keep the old container', () => {
     mocks.mutationState = { isPending: true, variables: 'v2' }
     const html = render({ node_id: 'node-jp' })
-    expect(html).toContain('重建本槽容器以更换内核命令')
+    expect(html).toContain('重建当前实例容器以更换内核命令')
     expect(html).toContain('保留凭证和数据')
     expect(html).toContain('原有调度关闭设置不变')
     expect(html).not.toContain('不删容器')
@@ -269,7 +269,7 @@ describe('VM page kernel switch feedback', () => {
   ])('allows CRAG selection and licensing on KVM placement %j', (placement) => {
     const html = render(placement)
     const button = html.match(
-      /<button\b([^>]*)>(?:(?!<\/button>)[\s\S])*?本槽切到 CRAG v2(?:(?!<\/button>)[\s\S])*?<\/button>/
+      /<button\b([^>]*)>(?:(?!<\/button>)[\s\S])*?当前实例切到 CRAG v2(?:(?!<\/button>)[\s\S])*?<\/button>/
     )
     expect(button).not.toBeNull()
     expect(button?.[1]).not.toContain(' disabled=""')
@@ -277,13 +277,13 @@ describe('VM page kernel switch feedback', () => {
     mocks.mutationState = { isPending: true, variables: 'v2' }
     const pending = render(placement)
     expect(pending).toContain('保留 KVM 虚拟机和磁盘')
-    expect(pending).not.toContain('重建本槽容器以更换内核命令')
+    expect(pending).not.toContain('重建当前实例容器以更换内核命令')
   })
 
   it('keeps CRAG selection unavailable on native macOS nodes', () => {
     const html = render({ node_platform: 'darwin' })
     const button = html.match(
-      /<button\b([^>]*)>(?:(?!<\/button>)[\s\S])*?本槽切到 CRAG v2(?:(?!<\/button>)[\s\S])*?<\/button>/
+      /<button\b([^>]*)>(?:(?!<\/button>)[\s\S])*?当前实例切到 CRAG v2(?:(?!<\/button>)[\s\S])*?<\/button>/
     )
     expect(button?.[1]).toContain(' disabled=""')
     expect(html).not.toContain('CRAG 授权 / 续期')
@@ -495,8 +495,8 @@ describe('VM page kernel switch feedback', () => {
   it('does not query or expose kernel switching for non-admin users', () => {
     mocks.admin = false
     const html = render({ node_id: 'node-docker' })
-    expect(html).not.toContain('本槽切到 CRAG v2')
-    expect(html).not.toContain('本槽切回 cli-node')
+    expect(html).not.toContain('当前实例切到 CRAG v2')
+    expect(html).not.toContain('当前实例切回 cli-node')
     expect(mocks.queries).toEqual([])
     expect(startVmKernelSwitch).not.toHaveBeenCalled()
   })
@@ -504,7 +504,7 @@ describe('VM page kernel switch feedback', () => {
   it('waits for the initial remote job lookup before enabling a new switch', () => {
     mocks.jobState = { isPending: true, isFetching: true }
     const html = render({ node_id: 'node-docker' })
-    expect(html).toContain('正在核对本槽是否有未完成的内核切换')
+    expect(html).toContain('正在核对当前实例是否有未完成的内核切换')
     expect(mocks.buttons.every((button) => button.disabled)).toBe(true)
     expect(html).not.toContain('内核切换完成')
   })
@@ -632,17 +632,17 @@ describe('VM page kernel switch feedback', () => {
       }
       render(failedVm)
       expect(mocks.buttons).toContainEqual({
-        children: '本槽切到 CRAG v2',
+        children: '当前实例切到 CRAG v2',
         disabled: false,
       })
       render({ ...failedVm, status: 'stopped' })
       expect(mocks.buttons).toContainEqual({
-        children: '本槽切到 CRAG v2',
+        children: '当前实例切到 CRAG v2',
         disabled: true,
       })
       render({ ...failedVm, unschedulable_reason: 'proxy_unavailable' })
       expect(mocks.buttons).toContainEqual({
-        children: '本槽切到 CRAG v2',
+        children: '当前实例切到 CRAG v2',
         disabled: true,
       })
     }
@@ -690,19 +690,19 @@ describe('VM page kernel switch feedback', () => {
   it('never blocks switching to CRAG v2 even when single-slot license is unlicensed, and surfaces deferred_start cleanly', () => {
     render({ status: 'running' })
     const switchButton = mocks.buttons.find(
-      (button) => button.children === '本槽切到 CRAG v2'
+      (button) => button.children === '当前实例切到 CRAG v2'
     )
     expect(switchButton?.disabled).toBe(false)
 
     options().onSuccess(
-      { deferred_start: true, start_error: '运行中的 CRAG 槽位已达订阅上限' },
+      { deferred_start: true, start_error: '运行中的 CRAG 实例已达订阅上限' },
       'v2'
     )
     expect(mocks.warning).toHaveBeenCalledWith(
-      '本槽已切换到 CRAG v2（暂未启动）',
+      '当前实例已切换到 CRAG v2（暂未启动）',
       expect.objectContaining({
         id: 'vm-kernel-switch-vm-01',
-        description: '运行中的 CRAG 槽位已达订阅上限',
+        description: '运行中的 CRAG 实例已达订阅上限',
       })
     )
 
@@ -711,7 +711,7 @@ describe('VM page kernel switch feedback', () => {
       variables: 'v2',
       data: {
         deferred_start: true,
-        start_error: '运行中的 CRAG 槽位已达订阅上限',
+        start_error: '运行中的 CRAG 实例已达订阅上限',
       },
     }
     const deferredHtml = render({
@@ -720,7 +720,7 @@ describe('VM page kernel switch feedback', () => {
       resolved_crag_kernel_version: 'v2',
     })
     expect(deferredHtml).toContain('内核切换完成（暂未启动）')
-    expect(deferredHtml).toContain('运行中的 CRAG 槽位已达订阅上限')
+    expect(deferredHtml).toContain('运行中的 CRAG 实例已达订阅上限')
   })
 
   it('drops obsolete cc-node, legacy crag and Go HTTP forwarding copy', () => {

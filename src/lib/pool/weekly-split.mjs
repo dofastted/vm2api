@@ -1,9 +1,10 @@
 /**
- * Experimental weekly quota split: Fable vs regular models each get
- * `fable_share` of the official 7d pool (default 50/50).
+ * Experimental weekly quota split: Fable gets `fable_share` of the official
+ * 7d pool and regular models get the rest (default 50/50). The endpoints 0 and 1
+ * reserve the whole pool for regular models and Fable, respectively.
  *
  * Calibrated from Anthropic tables only (7d + 7d_oi). No local token ledger.
- *   fableUsed    = uOi * share          // 7d_oi full  ==  half of weekly
+ *   fableUsed    = uOi * share
  *   regularUsed  = max(0, u7 - fableUsed)
  * Off by default; callers must honor `enabled`.
  */
@@ -11,6 +12,10 @@
 import { parseResetMs } from './quota-window.mjs'
 
 export const DEFAULT_FABLE_SHARE = 0.5
+
+function normalizeFableShare(share) {
+  return Number.isFinite(share) && share >= 0 && share <= 1 ? share : DEFAULT_FABLE_SHARE
+}
 
 function clamp01(n) {
   const x = Number(n)
@@ -27,10 +32,9 @@ export function normalizeUtil(v) {
 
 export function weeklySplitConfig(quota = {}) {
   const raw = quota?.weekly_split && typeof quota.weekly_split === 'object' ? quota.weekly_split : {}
-  const share = Number(raw.fable_share)
   return {
     enabled: raw.enabled === true,
-    fable_share: Number.isFinite(share) && share > 0 && share < 1 ? share : DEFAULT_FABLE_SHARE,
+    fable_share: normalizeFableShare(raw.fable_share),
   }
 }
 
@@ -43,10 +47,8 @@ export function computeWeeklySplit({
   enabled = true,
   now = Date.now(),
 } = {}) {
-  const share =
-    Number.isFinite(Number(fable_share)) && Number(fable_share) > 0 && Number(fable_share) < 1
-      ? Number(fable_share)
-      : DEFAULT_FABLE_SHARE
+  const share = normalizeFableShare(fable_share)
+  const regularShare = 1 - share
   const u7 = normalizeUtil(utilization_7d) ?? 0
   const uOi = normalizeUtil(utilization_7d_oi) ?? 0
   let oiRejected = ['rejected', 'rate_limited'].includes(String(status_7d_oi || '').toLowerCase())
@@ -55,7 +57,7 @@ export function computeWeeklySplit({
   const fableUsed = Math.min(share, Math.max(0, uOi * share))
   const regularUsed = Math.min(1, Math.max(0, u7 - fableUsed))
   const fableRemain = Math.max(0, share - fableUsed)
-  const regularRemain = Math.max(0, share - regularUsed)
+  const regularRemain = Math.max(0, regularShare - regularUsed)
   const fableBlocked = !!enabled && (fableRemain <= 1e-9 || oiRejected || uOi >= 1)
   const regularBlocked = !!enabled && regularRemain <= 1e-9
   let mode = 'open'

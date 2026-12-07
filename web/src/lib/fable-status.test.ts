@@ -1,5 +1,33 @@
 import { describe, expect, it } from 'vitest'
-import { fableCardInfo, fableState, fableUsedOf } from './fable-status'
+import {
+  fableCardInfo,
+  fableState,
+  fableUsedOf,
+  weeklySplitInfo,
+} from './fable-status'
+
+describe('Weekly split readings', () => {
+  it.each([
+    [0.3, 0.35, 0.15, 50, 50],
+    [0, 0.65, 0, 65, 0],
+    [1, 0, 0.65, 0, 65],
+    [0.5, 0.25, 0.125, 50, 25],
+  ])(
+    'uses each model group’s own share (%s)',
+    (share, regularUsed, fableUsed, regularFill, fableFill) => {
+      expect(
+        weeklySplitInfo({
+          weekly_split: {
+            enabled: true,
+            fable_share: share,
+            regular_used_weekly: regularUsed,
+            fable_used_weekly: fableUsed,
+          },
+        })
+      ).toMatchObject({ share, regularFill, fableFill })
+    }
+  )
+})
 
 describe('Fable quota readings', () => {
   it('shows 无额度 instead of 未探测 while upstream wants usage credits', () => {

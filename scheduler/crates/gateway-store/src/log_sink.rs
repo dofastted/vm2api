@@ -6,6 +6,10 @@ use crate::models::{
     DrainStats, InflightMeta, MAX_DEBUG_RECORD_BYTES, RequestAttemptRow, RequestDebugRow,
     UsageLogRow, truncate_utf8_bytes,
 };
+use crate::observability::{
+    LIVE_RECENT_MAX_ENTRIES, LIVE_RECENT_REQ_PREFIX, LIVE_RECENT_TRIM_INTERVAL_MS,
+    LIVE_RECENT_TTL_MS, LIVE_RECENT_ZSET_KEY, LiveRecentEntry, format_live_recent_from_usage_log,
+};
 use crate::traits::LogSink;
 use async_trait::async_trait;
 use compact_str::CompactString;
@@ -25,10 +29,46 @@ pub const DEFAULT_SQLITE_FLUSH_INTERVAL_MS: u64 = 50;
 
 const LIVE_INFLIGHT_ZSET_KEY: &str = "live:inflight";
 const LIVE_REQ_KEY_PREFIX: &str = "live:req:";
+const LIVE_SESS_CONC_PREFIX: &str = "live:sess:conc:";
 const LIVE_REQ_TTL_SEC: u64 = 300;
 const LIVE_INFLIGHT_PEXPIRE_MS: u64 = 600_000;
+const LIVE_SESS_CONC_TTL_SEC: u64 = 600;
 const LIVE_FLUSH_INTERVAL_MS: u64 = 50;
 const LIVE_BATCH_SIZE: usize = 64;
+
+// Exact Lua parity with `FINISH_REQUEST_LUA` in `src/lib/cache/live-log-cache.mjs`:
+// atomically ZREM from `live:inflight`, DEL `live:req:{id}`, decrement `live:sess:conc:{sess}`
+// (DEL when <= 0, guarded by `removed == 1` for idempotency), and record `live:recent`.
+const FINISH_REQUEST_LUA: &str = r#"
+local inflightKey = KEYS[1]
+local reqKey = KEYS[2]
+local sessConcKey = KEYS[3]
+local recentZsetKey = KEYS[4]
+local recentReqKey = KEYS[5]
+
+local reqId = ARGV[1]
+local completedAt = tonumber(ARGV[2]) or 0
+local recentJson = ARGV[3] or ''
+local recentTtlMs = tonumber(ARGV[4]) or 15000
+local hasSess = ARGV[5] == '1'
+
+local removed = redis.call('ZREM', inflightKey, reqId)
+redis.call('DEL', reqKey)
+
+if hasSess and removed == 1 then
+  local next = redis.call('DECR', sessConcKey)
+  if next <= 0 then
+    redis.call('DEL', sessConcKey)
+  end
+end
+
+if recentJson ~= '' then
+  redis.call('SET', recentReqKey, recentJson, 'PX', recentTtlMs)
+  redis.call('ZADD', recentZsetKey, completedAt, reqId)
+end
+
+return removed
+"#;
 
 /// Exact 77 columns matching `USAGE_LOG_COLUMN_SPECS` in `src/lib/db/pg/pg-log-writer.mjs`.
 pub const USAGE_LOG_COLUMNS: &[(&str, &str)] = &[
@@ -247,8 +287,85 @@ fn strip_nul_opt(opt: &Option<String>) -> Option<String> {
     opt.as_deref().map(strip_nul)
 }
 
+const MAX_TRUNCATED_DEBUG_HEADERS_BYTES: usize = 8 * 1024;
+
+#[derive(Default)]
+struct TruncatedDebugMeta {
+    id: Option<serde_json::Value>,
+    request_id: Option<serde_json::Value>,
+    ts: Option<serde_json::Value>,
+    status: Option<serde_json::Value>,
+    model: Option<serde_json::Value>,
+    path: Option<serde_json::Value>,
+    method: Option<serde_json::Value>,
+    error_code: Option<serde_json::Value>,
+    headers: Option<serde_json::Value>,
+}
+
+fn parse_truncated_debug_meta(raw: &str) -> Option<TruncatedDebugMeta> {
+    struct MetaVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for MetaVisitor {
+        type Value = TruncatedDebugMeta;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = TruncatedDebugMeta::default();
+            while let Some(key) = map.next_key::<String>()? {
+                match key.as_str() {
+                    "id" => out.id = Some(map.next_value()?),
+                    "request_id" => out.request_id = Some(map.next_value()?),
+                    "ts" => out.ts = Some(map.next_value()?),
+                    "status" => out.status = Some(map.next_value()?),
+                    "model" => out.model = Some(map.next_value()?),
+                    "path" => out.path = Some(map.next_value()?),
+                    "method" => out.method = Some(map.next_value()?),
+                    "error_code" => out.error_code = Some(map.next_value()?),
+                    "headers" => out.headers = Some(map.next_value()?),
+                    _ => {
+                        let _: serde::de::IgnoredAny = map.next_value()?;
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    if !raw.trim_start().starts_with('{') {
+        return None;
+    }
+    let mut de = serde_json::Deserializer::from_str(raw);
+    let meta = serde::Deserializer::deserialize_map(&mut de, MetaVisitor).ok()?;
+    de.end().ok()?;
+    Some(meta)
+}
+
+fn strip_nul_json_value(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(s) => serde_json::Value::String(strip_nul(&s)),
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.into_iter().map(strip_nul_json_value).collect())
+        }
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(strip_nul(&k), strip_nul_json_value(v));
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other,
+    }
+}
+
 /// Truncate a debug JSON payload to at most `max_bytes` UTF-8 bytes while always
-/// producing valid JSON (matching `normalizeDebugRecord` in `pg-log-writer.mjs`).
+/// producing valid JSON (matching `normalizeDebugRecord` in `pg-log-writer.mjs`),
+/// retaining compact scalar metadata and `headers` (<= 8 KiB) when they fit.
 pub fn truncate_debug_record_json(raw: &str, max_bytes: usize) -> String {
     let cleaned = strip_nul(raw);
     if max_bytes == 0 || cleaned.len() <= max_bytes {
@@ -265,6 +382,54 @@ pub fn truncate_debug_record_json(raw: &str, max_bytes: usize) -> String {
         "_max_bytes".to_string(),
         serde_json::Value::Number(max_bytes.into()),
     );
+
+    let fits_with_preview = |map: &serde_json::Map<String, serde_json::Value>| -> bool {
+        let mut probe = map.clone();
+        probe.insert(
+            "preview".to_string(),
+            serde_json::Value::String(String::new()),
+        );
+        serde_json::to_string(&probe).is_ok_and(|s| s.len() < max_bytes)
+    };
+    if let Some(meta) = parse_truncated_debug_meta(&cleaned) {
+        // Reserve compact `headers` (<= 8 KiB) first so a single large scalar (e.g. `path`)
+        // that fits alone under `max_bytes` cannot crowd out inbound header diagnostics.
+        if let Some(hdr) = meta.headers.filter(serde_json::Value::is_object) {
+            let sanitized_headers = strip_nul_json_value(hdr);
+            if serde_json::to_string(&sanitized_headers)
+                .is_ok_and(|s| s.len() <= MAX_TRUNCATED_DEBUG_HEADERS_BYTES)
+            {
+                base.insert("headers".to_string(), sanitized_headers);
+                if !fits_with_preview(&base) {
+                    base.remove("headers");
+                }
+            }
+        }
+        for (key, value) in [
+            ("id", meta.id),
+            ("request_id", meta.request_id),
+            ("ts", meta.ts),
+            ("status", meta.status),
+            ("model", meta.model),
+            ("path", meta.path),
+            ("method", meta.method),
+            ("error_code", meta.error_code),
+        ] {
+            if let Some(val) = value.filter(|v| {
+                matches!(
+                    v,
+                    serde_json::Value::Bool(_)
+                        | serde_json::Value::Number(_)
+                        | serde_json::Value::String(_)
+                )
+            }) {
+                base.insert(key.to_string(), strip_nul_json_value(val));
+                if !fits_with_preview(&base) {
+                    base.remove(key);
+                }
+            }
+        }
+    }
 
     let mut probe = base.clone();
     probe.insert(
@@ -459,6 +624,7 @@ struct Counters {
     dropped_usage: AtomicUsize,
     dropped_attempts: AtomicUsize,
     dropped_debug: AtomicUsize,
+    live_recent_enqueued: AtomicUsize,
     errors: AtomicUsize,
 }
 
@@ -471,6 +637,7 @@ impl Default for Counters {
             dropped_usage: AtomicUsize::new(0),
             dropped_attempts: AtomicUsize::new(0),
             dropped_debug: AtomicUsize::new(0),
+            live_recent_enqueued: AtomicUsize::new(0),
             errors: AtomicUsize::new(0),
         }
     }
@@ -480,14 +647,32 @@ enum LiveInflightOp {
     Start {
         started_at_ms: u64,
         payload_json: String,
+        session_key: Option<String>,
     },
-    Finish,
+    Finish {
+        session_key: Option<String>,
+        recent: Option<(u64, String)>,
+    },
+    RecentOnly {
+        completed_at_ms: u64,
+        payload_json: String,
+    },
 }
 
 #[derive(Default)]
 struct LiveSyncState {
     pending: HashMap<String, LiveInflightOp>,
     flushed_in_redis: HashSet<String>,
+    flushed_sessions: HashMap<String, String>,
+    pending_recent: HashMap<String, (u64, String)>,
+    last_recent_trim_ms: u64,
+    recent_writes_since_trim: usize,
+}
+
+fn normalize_session_key(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 fn format_live_inflight_json(req_id: &str, meta: &InflightMeta, started_at_ms: u64) -> String {
@@ -619,17 +804,22 @@ impl GatewayLogSink {
     pub async fn flush_live_inflight(&self) -> usize {
         let _guard = self.live_flush_lock.lock().await;
         let Some(ref cache) = self.cache else {
-            self.live_sync.lock().pending.clear();
+            let mut state = self.live_sync.lock();
+            state.pending.clear();
+            state.pending_recent.clear();
             return 0;
         };
         let Some(mut conn) = cache.redis_connection() else {
-            // Redis unavailable / circuit open: drop pending Start ops to prevent unbounded
-            // memory growth during an outage, but preserve `flushed_in_redis` so any request
-            // that ALREADY succeeded `ZADD` before the outage gets `ZREM`+`DEL` once Redis recovers.
-            self.live_sync.lock().pending.clear();
+            // Redis unavailable / circuit open: drop pending Start/recent ops to prevent unbounded
+            // memory growth during an outage, but preserve `flushed_in_redis` + `flushed_sessions`
+            // so any request that ALREADY succeeded `ZADD` gets atomic `ZREM`+`DEL`+`DECR` on recovery.
+            let mut state = self.live_sync.lock();
+            state.pending.clear();
+            state.pending_recent.clear();
             return 0;
         };
-        let ops = {
+        let now_ms = current_time_ms();
+        let (ops, already_incremented_sessions, last_trim_ms, prev_recent_writes) = {
             let mut state = self.live_sync.lock();
             let mut ops = std::mem::take(&mut state.pending);
             // Re-schedule Finish for any ID previously flushed to Redis that is no longer
@@ -641,19 +831,70 @@ impl GatewayLogSink {
                 .cloned()
                 .collect();
             for id in stale_ids {
-                ops.entry(id).or_insert(LiveInflightOp::Finish);
+                let sess = state.flushed_sessions.get(&id).cloned();
+                let recent = state.pending_recent.remove(&id);
+                match ops.get_mut(&id) {
+                    Some(LiveInflightOp::Finish {
+                        session_key: existing_sess,
+                        recent: existing_recent,
+                    }) => {
+                        if existing_sess.is_none() {
+                            *existing_sess = sess;
+                        }
+                        if existing_recent.is_none() {
+                            *existing_recent = recent;
+                        }
+                    }
+                    Some(LiveInflightOp::RecentOnly {
+                        completed_at_ms,
+                        payload_json,
+                    }) => {
+                        let upgraded_recent =
+                            Some((*completed_at_ms, std::mem::take(payload_json)));
+                        ops.insert(
+                            id,
+                            LiveInflightOp::Finish {
+                                session_key: sess,
+                                recent: upgraded_recent.or(recent),
+                            },
+                        );
+                    }
+                    None => {
+                        ops.insert(
+                            id,
+                            LiveInflightOp::Finish {
+                                session_key: sess,
+                                recent,
+                            },
+                        );
+                    }
+                    Some(LiveInflightOp::Start { .. }) => {}
+                }
             }
             if ops.is_empty() {
                 return 0;
             }
-            ops
+            let already_inc: HashSet<String> = ops
+                .keys()
+                .filter(|id| state.flushed_sessions.contains_key(id.as_str()))
+                .cloned()
+                .collect();
+            (
+                ops,
+                already_inc,
+                state.last_recent_trim_ms,
+                state.recent_writes_since_trim,
+            )
         };
         let count = ops.len();
 
         let inflight_zset = cache.redis_key(LIVE_INFLIGHT_ZSET_KEY);
+        let recent_zset = cache.redis_key(LIVE_RECENT_ZSET_KEY);
+        let no_sess_key = cache.redis_key(&format!("{LIVE_SESS_CONC_PREFIX}__none__"));
         let mut pipe = redis::pipe();
         let mut has_start = false;
-        let mut started_ids = Vec::new();
+        let mut recent_writes = 0usize;
+        let mut started_ids: Vec<(String, Option<String>)> = Vec::new();
         let mut finished_ids = Vec::new();
 
         for (req_id, op) in ops {
@@ -662,6 +903,7 @@ impl GatewayLogSink {
                 LiveInflightOp::Start {
                     started_at_ms,
                     payload_json,
+                    session_key,
                 } => {
                     pipe.cmd("SETEX")
                         .arg(&req_key)
@@ -671,13 +913,71 @@ impl GatewayLogSink {
                         .arg(&inflight_zset)
                         .arg(started_at_ms)
                         .arg(&req_id);
+                    let incremented_sess = if !already_incremented_sessions.contains(&req_id) {
+                        if let Some(ref sk) = session_key {
+                            let conc_key = cache.redis_key(&format!("{LIVE_SESS_CONC_PREFIX}{sk}"));
+                            pipe.cmd("INCR").arg(&conc_key);
+                            pipe.cmd("EXPIRE")
+                                .arg(&conc_key)
+                                .arg(LIVE_SESS_CONC_TTL_SEC);
+                            Some(sk.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     has_start = true;
-                    started_ids.push(req_id);
+                    started_ids.push((req_id, incremented_sess));
                 }
-                LiveInflightOp::Finish => {
-                    pipe.cmd("ZREM").arg(&inflight_zset).arg(&req_id);
-                    pipe.cmd("DEL").arg(&req_key);
+                LiveInflightOp::Finish {
+                    session_key,
+                    recent,
+                } => {
+                    let conc_key = match session_key {
+                        Some(ref sk) => cache.redis_key(&format!("{LIVE_SESS_CONC_PREFIX}{sk}")),
+                        None => no_sess_key.clone(),
+                    };
+                    let recent_req_key =
+                        cache.redis_key(&format!("{LIVE_RECENT_REQ_PREFIX}{req_id}"));
+                    let (completed_at_ms, recent_json) = match recent {
+                        Some((ts, json)) => {
+                            recent_writes += 1;
+                            (ts, json)
+                        }
+                        None => (now_ms, String::new()),
+                    };
+                    pipe.cmd("EVAL")
+                        .arg(FINISH_REQUEST_LUA)
+                        .arg(5)
+                        .arg(&inflight_zset)
+                        .arg(&req_key)
+                        .arg(&conc_key)
+                        .arg(&recent_zset)
+                        .arg(&recent_req_key)
+                        .arg(&req_id)
+                        .arg(completed_at_ms)
+                        .arg(&recent_json)
+                        .arg(LIVE_RECENT_TTL_MS)
+                        .arg(if session_key.is_some() { "1" } else { "0" });
                     finished_ids.push(req_id);
+                }
+                LiveInflightOp::RecentOnly {
+                    completed_at_ms,
+                    payload_json,
+                } => {
+                    let recent_req_key =
+                        cache.redis_key(&format!("{LIVE_RECENT_REQ_PREFIX}{req_id}"));
+                    pipe.cmd("SET")
+                        .arg(&recent_req_key)
+                        .arg(&payload_json)
+                        .arg("PX")
+                        .arg(LIVE_RECENT_TTL_MS);
+                    pipe.cmd("ZADD")
+                        .arg(&recent_zset)
+                        .arg(completed_at_ms)
+                        .arg(&req_id);
+                    recent_writes += 1;
                 }
             }
         }
@@ -686,6 +986,29 @@ impl GatewayLogSink {
                 .arg(&inflight_zset)
                 .arg(LIVE_INFLIGHT_PEXPIRE_MS);
         }
+        let mut did_trim = false;
+        if recent_writes > 0 {
+            let total_since = prev_recent_writes.saturating_add(recent_writes);
+            if last_trim_ms == 0
+                || now_ms.saturating_sub(last_trim_ms) >= LIVE_RECENT_TRIM_INTERVAL_MS
+                || total_since >= (LIVE_RECENT_MAX_ENTRIES as usize)
+            {
+                did_trim = true;
+                let cutoff = now_ms.saturating_sub(LIVE_RECENT_TTL_MS);
+                let stop_rank = -(LIVE_RECENT_MAX_ENTRIES + 1);
+                pipe.cmd("ZREMRANGEBYSCORE")
+                    .arg(&recent_zset)
+                    .arg("-inf")
+                    .arg(cutoff);
+                pipe.cmd("ZREMRANGEBYRANK")
+                    .arg(&recent_zset)
+                    .arg(0)
+                    .arg(stop_rank);
+                pipe.cmd("PEXPIRE")
+                    .arg(&recent_zset)
+                    .arg(LIVE_RECENT_TTL_MS * 2);
+            }
+        }
 
         let ok: Option<()> = cache
             .redis_op(async { pipe.query_async(&mut conn).await })
@@ -693,25 +1016,88 @@ impl GatewayLogSink {
 
         let mut state = self.live_sync.lock();
         if ok.is_some() {
-            for id in started_ids {
+            if recent_writes > 0 {
+                if did_trim {
+                    state.last_recent_trim_ms = now_ms;
+                    state.recent_writes_since_trim = 0;
+                } else {
+                    state.recent_writes_since_trim =
+                        state.recent_writes_since_trim.saturating_add(recent_writes);
+                }
+            }
+            for (id, incremented_sess) in started_ids {
+                if let Some(sk) = incremented_sess {
+                    state.flushed_sessions.entry(id.clone()).or_insert(sk);
+                }
                 if self.inflight.contains_key(id.as_str()) {
                     state.flushed_in_redis.insert(id);
                 } else {
                     // Cleared concurrently while Start pipeline was in flight: schedule Finish so 0 residual!
+                    let tracked_sess = state.flushed_sessions.get(&id).cloned();
+                    let recent = state.pending_recent.remove(&id);
                     state.flushed_in_redis.insert(id.clone());
-                    state.pending.entry(id).or_insert(LiveInflightOp::Finish);
+                    match state.pending.get_mut(&id) {
+                        Some(LiveInflightOp::Finish {
+                            session_key: existing_sess,
+                            recent: existing_recent,
+                        }) => {
+                            if existing_sess.is_none() {
+                                *existing_sess = tracked_sess;
+                            }
+                            if existing_recent.is_none() {
+                                *existing_recent = recent;
+                            }
+                        }
+                        Some(LiveInflightOp::RecentOnly {
+                            completed_at_ms,
+                            payload_json,
+                        }) => {
+                            let upgraded_recent =
+                                Some((*completed_at_ms, std::mem::take(payload_json)));
+                            state.pending.insert(
+                                id,
+                                LiveInflightOp::Finish {
+                                    session_key: tracked_sess,
+                                    recent: upgraded_recent.or(recent),
+                                },
+                            );
+                        }
+                        _ => {
+                            state.pending.insert(
+                                id,
+                                LiveInflightOp::Finish {
+                                    session_key: tracked_sess,
+                                    recent,
+                                },
+                            );
+                        }
+                    }
                 }
             }
             for id in finished_ids {
                 state.flushed_in_redis.remove(&id);
+                state.flushed_sessions.remove(&id);
+                state.pending_recent.remove(&id);
             }
             count
         } else {
             // Pipeline failed (e.g. Redis mid-restart): preserve `flushed_in_redis` and record
             // uncertain `started_ids` (bounded by circuit-breaker threshold) so idempotent
-            // ZREM+DEL cleans up any half-committed ZADD once Redis reconnects.
-            for id in started_ids {
-                state.flushed_in_redis.insert(id);
+            // ZREM+DEL+DECR cleans up any half-committed ZADD once Redis reconnects.
+            for (id, incremented_sess) in started_ids {
+                state.flushed_in_redis.insert(id.clone());
+                if let Some(sk) = incremented_sess {
+                    if let Some(LiveInflightOp::Finish {
+                        session_key: existing_sess,
+                        ..
+                    }) = state.pending.get_mut(&id)
+                    {
+                        if existing_sess.is_none() {
+                            *existing_sess = Some(sk.clone());
+                        }
+                    }
+                    state.flushed_sessions.entry(id).or_insert(sk);
+                }
             }
             0
         }
@@ -827,6 +1213,46 @@ impl GatewayLogSink {
         self.flush_done.notify_waiters();
         res
     }
+    /// Total `live:recent` entries enqueued into this sink's single-writer Redis bridge.
+    pub fn live_recent_enqueued_count(&self) -> usize {
+        self.counters.live_recent_enqueued.load(Ordering::Relaxed)
+    }
+
+    fn enqueue_live_recent_entry(&self, entry: LiveRecentEntry) {
+        let req_id = entry.request_id;
+        if req_id.trim().is_empty() || entry.payload_json.is_empty() {
+            return;
+        }
+        self.counters
+            .live_recent_enqueued
+            .fetch_add(1, Ordering::Relaxed);
+        let completed_at_ms = entry.completed_at_ms;
+        let payload_json = entry.payload_json;
+        let should_wake_live = {
+            let mut state = self.live_sync.lock();
+            if let Some(LiveInflightOp::Finish { recent, .. }) = state.pending.get_mut(&req_id) {
+                *recent = Some((completed_at_ms, payload_json));
+                false
+            } else if self.inflight.contains_key(req_id.as_str()) {
+                state
+                    .pending_recent
+                    .insert(req_id, (completed_at_ms, payload_json));
+                false
+            } else {
+                state.pending.insert(
+                    req_id,
+                    LiveInflightOp::RecentOnly {
+                        completed_at_ms,
+                        payload_json,
+                    },
+                );
+                state.pending.len() >= LIVE_BATCH_SIZE
+            }
+        };
+        if should_wake_live {
+            self.live_wake.notify_one();
+        }
+    }
 }
 
 #[async_trait]
@@ -836,6 +1262,13 @@ impl LogSink for GatewayLogSink {
             self.counters.dropped_usage.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        let recent_bridge = if self.cache.is_some()
+            && (!row.request_id.trim().is_empty() || !row.id.trim().is_empty())
+        {
+            Some(format_live_recent_from_usage_log(&row, current_time_ms()))
+        } else {
+            None
+        };
         let should_wake = {
             let mut q = self.queues.lock();
             if q.total_len() >= self.max_pending {
@@ -852,9 +1285,22 @@ impl LogSink for GatewayLogSink {
             q.usage.push_back(row);
             q.total_len() >= self.batch_size
         };
+        if let Some(entry) = recent_bridge {
+            self.enqueue_live_recent_entry(entry);
+        }
         if should_wake {
             self.wake.notify_one();
         }
+    }
+
+    fn record_live_recent(&self, row: &UsageLogRow, completed_at_ms: u64) {
+        if self.cache.is_none() || self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if row.request_id.trim().is_empty() && row.id.trim().is_empty() {
+            return;
+        }
+        self.enqueue_live_recent_entry(format_live_recent_from_usage_log(row, completed_at_ms));
     }
 
     fn enqueue_attempt(&self, row: RequestAttemptRow) {
@@ -912,8 +1358,6 @@ impl LogSink for GatewayLogSink {
         if req_id.is_empty() {
             return;
         }
-        self.inflight
-            .insert(CompactString::from(req_id), meta.clone());
         if self.cache.is_some() {
             let started_at_ms = if meta.started_at_ms > 0 {
                 meta.started_at_ms
@@ -921,13 +1365,17 @@ impl LogSink for GatewayLogSink {
                 current_time_ms()
             };
             let payload_json = format_live_inflight_json(req_id, meta, started_at_ms);
+            let session_key = normalize_session_key(meta.session_id.as_deref());
             let should_wake = {
                 let mut state = self.live_sync.lock();
+                self.inflight
+                    .insert(CompactString::from(req_id), meta.clone());
                 state.pending.insert(
                     req_id.to_string(),
                     LiveInflightOp::Start {
                         started_at_ms,
                         payload_json,
+                        session_key,
                     },
                 );
                 state.pending.len() >= LIVE_BATCH_SIZE
@@ -935,6 +1383,9 @@ impl LogSink for GatewayLogSink {
             if should_wake {
                 self.live_wake.notify_one();
             }
+        } else {
+            self.inflight
+                .insert(CompactString::from(req_id), meta.clone());
         }
     }
 
@@ -942,29 +1393,106 @@ impl LogSink for GatewayLogSink {
         if req_id.is_empty() {
             return;
         }
-        self.inflight.remove(req_id);
         if self.cache.is_some() {
             let should_wake = {
                 let mut state = self.live_sync.lock();
-                if !state.flushed_in_redis.contains(req_id)
-                    && matches!(
-                        state.pending.get(req_id),
-                        Some(LiveInflightOp::Start { .. })
-                    )
-                {
-                    // Coalesce start + finish within the same micro-batch window (zero Redis churn).
-                    state.pending.remove(req_id);
-                    false
+                let was_inflight = self.inflight.remove(req_id).is_some();
+                let was_flushed = state.flushed_in_redis.contains(req_id);
+                let recent = state.pending_recent.remove(req_id);
+                let prev_op = state.pending.remove(req_id);
+                if !was_flushed && matches!(prev_op, Some(LiveInflightOp::Start { .. })) {
+                    // Coalesce start + finish within the same micro-batch window (zero inflight/session churn);
+                    // keep recent bridge write if usage was recorded.
+                    if let Some((completed_at_ms, payload_json)) = recent {
+                        state.pending.insert(
+                            req_id.to_string(),
+                            LiveInflightOp::RecentOnly {
+                                completed_at_ms,
+                                payload_json,
+                            },
+                        );
+                        state.pending.len() >= LIVE_BATCH_SIZE
+                    } else {
+                        false
+                    }
+                } else if !was_inflight && !was_flushed {
+                    // Idempotent duplicate clear or clear after un-marked `record_live_recent`:
+                    // preserve any already-queued Finish/RecentOnly payload without spurious EVAL.
+                    match prev_op {
+                        Some(LiveInflightOp::Finish {
+                            session_key: prev_sess,
+                            recent: prev_recent,
+                        }) => {
+                            let session_key =
+                                prev_sess.or_else(|| state.flushed_sessions.get(req_id).cloned());
+                            state.pending.insert(
+                                req_id.to_string(),
+                                LiveInflightOp::Finish {
+                                    session_key,
+                                    recent: recent.or(prev_recent),
+                                },
+                            );
+                            state.pending.len() >= LIVE_BATCH_SIZE
+                        }
+                        Some(LiveInflightOp::RecentOnly {
+                            completed_at_ms,
+                            payload_json,
+                        }) => {
+                            let (ts, json) = recent.unwrap_or((completed_at_ms, payload_json));
+                            state.pending.insert(
+                                req_id.to_string(),
+                                LiveInflightOp::RecentOnly {
+                                    completed_at_ms: ts,
+                                    payload_json: json,
+                                },
+                            );
+                            state.pending.len() >= LIVE_BATCH_SIZE
+                        }
+                        _ => {
+                            if let Some((completed_at_ms, payload_json)) = recent {
+                                state.pending.insert(
+                                    req_id.to_string(),
+                                    LiveInflightOp::RecentOnly {
+                                        completed_at_ms,
+                                        payload_json,
+                                    },
+                                );
+                                state.pending.len() >= LIVE_BATCH_SIZE
+                            } else {
+                                false
+                            }
+                        }
+                    }
                 } else {
-                    state
-                        .pending
-                        .insert(req_id.to_string(), LiveInflightOp::Finish);
+                    // Only DECR a session key that was actually INCR'd in Redis; if a Start
+                    // pipeline is currently in flight, its completion handler patches `session_key`.
+                    let (prev_sess, prev_recent) = match prev_op {
+                        Some(LiveInflightOp::Finish {
+                            session_key,
+                            recent,
+                        }) => (session_key, recent),
+                        Some(LiveInflightOp::RecentOnly {
+                            completed_at_ms,
+                            payload_json,
+                        }) => (None, Some((completed_at_ms, payload_json))),
+                        _ => (None, None),
+                    };
+                    let session_key = state.flushed_sessions.get(req_id).cloned().or(prev_sess);
+                    state.pending.insert(
+                        req_id.to_string(),
+                        LiveInflightOp::Finish {
+                            session_key,
+                            recent: recent.or(prev_recent),
+                        },
+                    );
                     state.pending.len() >= LIVE_BATCH_SIZE
                 }
             };
             if should_wake {
                 self.live_wake.notify_one();
             }
+        } else {
+            self.inflight.remove(req_id);
         }
     }
 
@@ -1021,7 +1549,45 @@ impl LogSink for GatewayLogSink {
                     .cloned()
                     .collect();
                 for id in stale_ids {
-                    state.pending.entry(id).or_insert(LiveInflightOp::Finish);
+                    let sess = state.flushed_sessions.get(&id).cloned();
+                    let recent = state.pending_recent.remove(&id);
+                    match state.pending.get_mut(&id) {
+                        Some(LiveInflightOp::Finish {
+                            session_key: existing_sess,
+                            recent: existing_recent,
+                        }) => {
+                            if existing_sess.is_none() {
+                                *existing_sess = sess;
+                            }
+                            if existing_recent.is_none() {
+                                *existing_recent = recent;
+                            }
+                        }
+                        Some(LiveInflightOp::RecentOnly {
+                            completed_at_ms,
+                            payload_json,
+                        }) => {
+                            let upgraded_recent =
+                                Some((*completed_at_ms, std::mem::take(payload_json)));
+                            state.pending.insert(
+                                id,
+                                LiveInflightOp::Finish {
+                                    session_key: sess,
+                                    recent: upgraded_recent.or(recent),
+                                },
+                            );
+                        }
+                        None => {
+                            state.pending.insert(
+                                id,
+                                LiveInflightOp::Finish {
+                                    session_key: sess,
+                                    recent,
+                                },
+                            );
+                        }
+                        Some(LiveInflightOp::Start { .. }) => {}
+                    }
                 }
             }
             for _ in 0..4 {
@@ -1937,6 +2503,287 @@ mod tests {
                 !state.flushed_in_redis.contains("req_during_outage"),
                 "request started during outage was never ZADD'd and must not enter flushed_in_redis"
             );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncate_debug_record_json_preserves_compact_headers_and_metadata() {
+        let cap = 1024;
+        let compact_raw = serde_json::json!({
+            "request_id": "req_trunc_hdr_1",
+            "status": 200,
+            "model": "gemini-4-hydrogen-medium",
+            "path": "/v1beta/models/gemini-4:generateContent",
+            "method": "POST",
+            "inbound_body": "x".repeat(4000),
+            "headers": {
+                "user-agent": "Go-http-client/1.1",
+                "content-type": "application/json"
+            }
+        })
+        .to_string();
+        let compact = truncate_debug_record_json(&compact_raw, cap);
+        assert!(compact.len() <= cap);
+        let parsed: serde_json::Value = serde_json::from_str(&compact).unwrap();
+        assert_eq!(parsed["_truncated"], serde_json::Value::Bool(true));
+        assert_eq!(parsed["request_id"], "req_trunc_hdr_1");
+        assert_eq!(parsed["status"], 200);
+        assert_eq!(parsed["model"], "gemini-4-hydrogen-medium");
+        assert_eq!(parsed["headers"]["user-agent"], "Go-http-client/1.1");
+        assert_eq!(parsed["headers"]["content-type"], "application/json");
+        assert!(parsed["preview"].is_string());
+
+        // Empty object headers `{}` is preserved to distinguish headerless callers from dropped snapshots.
+        let empty_hdr_raw = serde_json::json!({
+            "request_id": "req_empty_hdr",
+            "headers": {},
+            "inbound_body": "x".repeat(4000),
+        })
+        .to_string();
+        let empty_hdr = truncate_debug_record_json(&empty_hdr_raw, cap);
+        assert!(empty_hdr.len() <= cap);
+        let parsed_empty: serde_json::Value = serde_json::from_str(&empty_hdr).unwrap();
+        assert_eq!(parsed_empty["headers"], serde_json::json!({}));
+
+        // Oversized headers (> 8 KiB) are dropped cleanly while keeping record valid and bounded.
+        let huge_hdr_raw = serde_json::json!({
+            "request_id": "req_trunc_hdr_2",
+            "status": 200,
+            "headers": { "x-huge": "h".repeat(9000) },
+            "inbound_body": "x".repeat(10_000),
+        })
+        .to_string();
+        let huge_hdr = truncate_debug_record_json(&huge_hdr_raw, 16_384);
+        assert!(huge_hdr.len() <= 16_384);
+        let parsed_huge: serde_json::Value = serde_json::from_str(&huge_hdr).unwrap();
+        assert!(parsed_huge.get("headers").is_none());
+        assert_eq!(parsed_huge["request_id"], "req_trunc_hdr_2");
+
+        // Non-object headers (array) and non-scalar metadata (object model) are skipped.
+        let non_obj_raw = serde_json::json!({
+            "model": { "nested": true },
+            "headers": ["not-an-object"],
+            "inbound_body": "x".repeat(4000),
+        })
+        .to_string();
+        let non_obj = truncate_debug_record_json(&non_obj_raw, cap);
+        let parsed_non_obj: serde_json::Value = serde_json::from_str(&non_obj).unwrap();
+        assert!(parsed_non_obj.get("headers").is_none());
+        assert!(parsed_non_obj.get("model").is_none());
+
+        // Raw NUL bytes and JSON-escaped `\u0000` in header keys/values and scalar metadata are stripped.
+        let nul_raw = format!(
+            "{{\"request_id\":\"req_\\u00003\",\"headers\":{{\"x-k\\u0000ey\":\"v\\u0000al\",\"x-r\0aw\":\"a\0b\"}},\"inbound_body\":\"{}\"}}",
+            "x".repeat(4000)
+        );
+        let nul_out = truncate_debug_record_json(&nul_raw, 512);
+        assert!(nul_out.len() <= 512);
+        assert!(!nul_out.contains('\0'));
+        let parsed_nul: serde_json::Value = serde_json::from_str(&nul_out).unwrap();
+        assert_eq!(parsed_nul["request_id"], "req_3");
+        assert_eq!(parsed_nul["headers"]["x-key"], "val");
+        assert_eq!(parsed_nul["headers"]["x-raw"], "ab");
+        assert!(
+            !serde_json::to_string(&parsed_nul["headers"])
+                .unwrap()
+                .contains("\\u0000")
+        );
+
+        // Oversized scalar field does not crowd out compact headers.
+        let big_path_raw = serde_json::json!({
+            "request_id": "req_big_path",
+            "path": "/".repeat(2000),
+            "headers": { "user-agent": "Go-http-client/1.1" },
+            "inbound_body": "x".repeat(4000),
+        })
+        .to_string();
+        let big_path_out = truncate_debug_record_json(&big_path_raw, 512);
+        assert!(big_path_out.len() <= 512);
+        let parsed_big_path: serde_json::Value = serde_json::from_str(&big_path_out).unwrap();
+        assert!(parsed_big_path.get("path").is_none());
+        assert_eq!(
+            parsed_big_path["headers"]["user-agent"],
+            "Go-http-client/1.1"
+        );
+
+        // A scalar field that fits under `max_bytes` alone (385 bytes under cap=512) must not evict compact headers.
+        let med_path_raw = serde_json::json!({
+            "request_id": "req_med_path",
+            "path": "/".repeat(385),
+            "headers": { "user-agent": "Go-http-client/1.1" },
+            "inbound_body": "x".repeat(4000),
+        })
+        .to_string();
+        let med_path_out = truncate_debug_record_json(&med_path_raw, 512);
+        assert!(med_path_out.len() <= 512);
+        let parsed_med_path: serde_json::Value = serde_json::from_str(&med_path_out).unwrap();
+        assert_eq!(parsed_med_path["request_id"], "req_med_path");
+        assert_eq!(
+            parsed_med_path["headers"]["user-agent"],
+            "Go-http-client/1.1"
+        );
+
+        // `RequestDebugRow::with_truncated_json` reuses `truncate_debug_record_json` (valid JSON + headers).
+        let huge_row_raw = serde_json::json!({
+            "request_id": "req_row_helper",
+            "headers": { "user-agent": "Go-http-client/1.1" },
+            "inbound_body": "x".repeat(MAX_DEBUG_RECORD_BYTES + 4096),
+        })
+        .to_string();
+        let row = RequestDebugRow::with_truncated_json(
+            "req_row_helper".to_string(),
+            "2026-12-07T00:00:00Z".to_string(),
+            &huge_row_raw,
+        );
+        assert!(row.record_json.len() <= MAX_DEBUG_RECORD_BYTES);
+        let parsed_row: serde_json::Value = serde_json::from_str(&row.record_json).unwrap();
+        assert_eq!(parsed_row["_truncated"], serde_json::Value::Bool(true));
+        assert_eq!(parsed_row["headers"]["user-agent"], "Go-http-client/1.1");
+
+        // Tight cap boundary around `base + headers + preview:""` never overflows `max_bytes`.
+        let tight_hdr = serde_json::json!({ "user-agent": "Go-http-client/1.1" });
+        let tight_raw = serde_json::json!({
+            "headers": tight_hdr,
+            "inbound_body": "\"".repeat(4000),
+        })
+        .to_string();
+        let mut probe_map = serde_json::Map::new();
+        probe_map.insert("_truncated".to_string(), serde_json::Value::Bool(true));
+        probe_map.insert(
+            "_original_bytes".to_string(),
+            serde_json::Value::Number(tight_raw.len().into()),
+        );
+        probe_map.insert(
+            "_max_bytes".to_string(),
+            serde_json::Value::Number(200.into()),
+        );
+        probe_map.insert("headers".to_string(), tight_hdr);
+        probe_map.insert(
+            "preview".to_string(),
+            serde_json::Value::String(String::new()),
+        );
+        let probe_len = serde_json::to_string(&probe_map).unwrap().len();
+        for delta in 0..=4 {
+            let tight_cap = probe_len + delta;
+            let out = truncate_debug_record_json(&tight_raw, tight_cap);
+            assert!(out.len() <= tight_cap, "delta={delta} len={}", out.len());
+            let parsed_tight: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(parsed_tight["_truncated"], serde_json::Value::Bool(true));
+        }
+
+        // Duplicate top-level keys (last wins) and tiny caps degrade gracefully.
+        let dup_raw = format!(
+            r#"{{"model":"old","model":"new","headers":{{"a":"1"}},"body":"{}"}}"#,
+            "z".repeat(4000)
+        );
+        let dup_out = truncate_debug_record_json(&dup_raw, 512);
+        let parsed_dup: serde_json::Value = serde_json::from_str(&dup_out).unwrap();
+        assert_eq!(parsed_dup["model"], "new");
+        assert_eq!(parsed_dup["headers"]["a"], "1");
+
+        let tiny = truncate_debug_record_json(&compact_raw, 20);
+        assert_eq!(tiny, r#"{"_truncated":true}"#);
+    }
+
+    #[tokio::test]
+    async fn clear_inflight_preserves_queued_live_recent_when_idempotent_or_unmarked() {
+        let dir = std::env::temp_dir().join(format!(
+            "gateway-store-logsink-recent-idem-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let sqlite = SqliteStore::open(dir.join("test.sqlite")).expect("open sqlite");
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let sink = GatewayLogSink::new_with_cache(
+            StoreDatabase::Sqlite(sqlite),
+            Some(Arc::clone(&cache)),
+            LogSinkConfig {
+                auto_spawn_worker: false,
+                ..LogSinkConfig::default()
+            },
+        );
+
+        let mk_row = |id: &str| UsageLogRow {
+            id: id.to_string(),
+            request_id: id.to_string(),
+            user_id: Some("u-1".to_string()),
+            status: Some(400),
+            final_state: Some("refusal".to_string()),
+            ..UsageLogRow::default()
+        };
+
+        // 1. Un-marked `record_live_recent` followed by `clear_inflight` keeps RecentOnly.
+        sink.record_live_recent(&mk_row("req-unmarked"), 1_796_612_400_000);
+        sink.clear_inflight("req-unmarked");
+        {
+            let state = sink.live_sync.lock();
+            assert!(
+                matches!(
+                    state.pending.get("req-unmarked"),
+                    Some(LiveInflightOp::RecentOnly { payload_json, .. }) if !payload_json.is_empty()
+                ),
+                "clear_inflight after un-marked record_live_recent must preserve RecentOnly"
+            );
+        }
+
+        // 2. Coalesced same-batch mark -> clear -> enqueue_usage -> duplicate clear keeps RecentOnly.
+        sink.mark_inflight("req-fast-idem", &InflightMeta::default());
+        sink.clear_inflight("req-fast-idem");
+        sink.enqueue_usage(mk_row("req-fast-idem"));
+        sink.clear_inflight("req-fast-idem");
+        {
+            let state = sink.live_sync.lock();
+            assert!(
+                matches!(
+                    state.pending.get("req-fast-idem"),
+                    Some(LiveInflightOp::RecentOnly { payload_json, .. }) if !payload_json.is_empty()
+                ),
+                "duplicate clear_inflight must not overwrite RecentOnly with Finish(recent: None)"
+            );
+        }
+
+        // 3. Flushed Start (with session) -> clear -> enqueue_usage -> duplicate clear keeps Finish{sess, Some(recent)}.
+        sink.mark_inflight(
+            "req-flushed-idem",
+            &InflightMeta {
+                session_id: Some(CompactString::from("sess-idem")),
+                ..InflightMeta::default()
+            },
+        );
+        {
+            let mut state = sink.live_sync.lock();
+            state.pending.remove("req-flushed-idem");
+            state
+                .flushed_in_redis
+                .insert("req-flushed-idem".to_string());
+            state
+                .flushed_sessions
+                .insert("req-flushed-idem".to_string(), "sess-idem".to_string());
+        }
+        sink.clear_inflight("req-flushed-idem");
+        sink.enqueue_usage(mk_row("req-flushed-idem"));
+        sink.clear_inflight("req-flushed-idem");
+        {
+            let state = sink.live_sync.lock();
+            assert!(
+                matches!(
+                    state.pending.get("req-flushed-idem"),
+                    Some(LiveInflightOp::Finish {
+                        session_key: Some(sk),
+                        recent: Some((_, json)),
+                    }) if sk == "sess-idem" && !json.is_empty()
+                ),
+                "duplicate clear_inflight on flushed request must preserve session_key and recent payload"
+            );
+        }
+
+        // 4. Clearing an unknown/never-marked request is a no-op (no spurious Finish op).
+        sink.clear_inflight("req-never-seen");
+        {
+            let state = sink.live_sync.lock();
+            assert!(!state.pending.contains_key("req-never-seen"));
         }
 
         let _ = std::fs::remove_dir_all(&dir);

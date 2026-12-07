@@ -52,12 +52,12 @@ export function LogDetailDialog({
       {/* z-[90]: must sit above the fullscreen log view (z-[70]/z-[80]). */}
       <DialogPortal>
         <DialogOverlay className='z-[90]' />
-        <DialogPrimitive.Content className='fixed top-1/2 left-1/2 z-[90] flex max-h-[90vh] w-[min(96vw,1100px)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-lg border bg-background shadow-lg duration-200 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95 data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95'>
-          <DialogPrimitive.Close className='absolute top-4 right-4 rounded-xs opacity-70 transition-opacity hover:opacity-100 focus:ring-2 focus:ring-ring focus:outline-hidden'>
+        <DialogPrimitive.Content className='fixed top-1/2 left-1/2 z-[90] flex max-h-[92dvh] w-[calc(100vw-1rem)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-lg border bg-background pb-safe shadow-lg duration-200 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95 data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95 sm:max-h-[90dvh] sm:w-[min(96vw,1100px)]'>
+          <DialogPrimitive.Close className='absolute top-3 right-3 rounded-xs opacity-70 transition-opacity hover:opacity-100 focus:ring-2 focus:ring-ring focus:outline-hidden sm:top-4 sm:right-4 pointer-coarse:after:absolute pointer-coarse:after:-inset-2'>
             <XIcon className='size-4' />
             <span className='sr-only'>关闭</span>
           </DialogPrimitive.Close>
-          <DialogHeader className='border-b px-6 pt-5 pb-3'>
+          <DialogHeader className='border-b px-3 pt-4 pr-10 pb-3 sm:px-6 sm:pt-5 sm:pr-12'>
             <DialogTitle className='flex items-center gap-2'>
               请求详情
               {row ? (
@@ -82,8 +82,8 @@ export function LogDetailDialog({
               onValueChange={(value) => setTab(value as DetailTab)}
               className='flex min-h-0 flex-1 flex-col'
             >
-              <div className='px-6 pt-3'>
-                <TabsList className='grid h-auto w-full grid-cols-4 p-1'>
+              <div className='px-3 pt-2.5 sm:px-6 sm:pt-3'>
+                <TabsList className='grid h-auto w-full grid-cols-2 gap-1 p-1 sm:grid-cols-4 sm:gap-0'>
                   <TabsTrigger value='summary' className={TAB_TRIGGER}>
                     <FileText className={TAB_ICON} />
                     <span>概览</span>
@@ -102,7 +102,7 @@ export function LogDetailDialog({
                   </TabsTrigger>
                 </TabsList>
               </div>
-              <div className='min-h-0 flex-1 overflow-y-auto px-6 pt-4 pb-6'>
+              <div className='min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pt-3 pb-4 sm:px-6 sm:pt-4 sm:pb-6'>
                 <TabsContent value='summary' className='mt-0'>
                   <SummaryTab
                     row={row}

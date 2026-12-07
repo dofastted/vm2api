@@ -59,7 +59,7 @@ OAuth 环境仍由 Gemini host 管理 token、HOME 和代理绑定；请求进�
 | --------------------------- | ---------------------------------------------------- | ----------------------------------------------------------------------- |
 | `PUT /concurrency`          | `{max_concurrency}`，`1–64` 整数                     | 环境视图，含更新后的 `max_concurrency`                                  |
 | `POST /proxy/probe`         | 无                                                   | `ok`、`latency_ms`，失败附 `code`                                       |
-| `PUT /proxy`                | `{proxy_id}`                                         | 环境视图                                                                |
+| `PUT /proxy`                | `{proxy_id}`                                         | 环境视图；目标代理的 Gemini 席位已被别的环境占满时 `409 gemini_proxy_seat_taken`（见 `bind_limit_gemini`） |
 | `POST /models`              | 无                                                                | 环境视图，含 `models`、`models_discovered` 及可选 `model_efforts`       |
 | `POST /usage`               | 无（单账号单飞去重，宿主在独立临时沙箱 `HOME` 执行 `agy -p /usage --output-format json`，失败保留上次有效额度） | `{ok,id,source:'agy_usage',environment,probe}`                          |
 | `POST /test-chat`           | `{model,prompt,effort?}`，限现拉模型和 4096 UTF-8 字节提示词；`effort` 可选 | `{run_id}`                                                              |

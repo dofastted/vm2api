@@ -38,6 +38,7 @@ import {
   geminiBusinessEvidenceValid,
   geminiEligibilityNotice,
   geminiEvidenceDetail,
+  geminiGoogleAccountBadge,
   geminiInferenceErrorAction,
   geminiInferenceErrorLabel,
   geminiModelAvailability,
@@ -448,9 +449,9 @@ function geminiTelemetryBadge(env: NonNullable<Vm['gemini']>): {
   }
 }
 
-/** 悬停才出现的次要信息。 */
+/** 悬停才出现的次要信息；触屏（pointer-coarse）常显以免操作入口不可达。 */
 const SEC =
-  'group-data-[pin=true]/tbl:opacity-100 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100 group-aria-expanded:opacity-100 motion-reduce:transition-none'
+  'group-data-[pin=true]/tbl:opacity-100 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100 group-aria-expanded:opacity-100 pointer-coarse:opacity-100 motion-reduce:transition-none'
 
 const NUM = 'justify-end font-mono tabular-nums'
 const TERT = 'text-[color:var(--text-tertiary)]'
@@ -572,6 +573,7 @@ function SchedCell({ vm }: { vm: Vm }) {
           ? TriangleAlert
           : style.icon
   const geminiSummary = geminiSchedSummary(vm)
+  const googleBadge = vm.gemini ? geminiGoogleAccountBadge(vm.gemini) : null
   const reason = geminiSummary
     ? restricted && restrictLabel
       ? `受限 · ${restrictLabel}`
@@ -609,6 +611,33 @@ function SchedCell({ vm }: { vm: Vm }) {
         />
         {label}
       </span>
+      {googleBadge ? (
+        <span
+          data-google-account-badge={googleBadge.kind}
+          className={cn(
+            'inline-flex shrink-0 items-center gap-1 rounded-[4px] border px-1.5 py-px text-[10.5px] leading-[1.4] font-semibold',
+            googleBadge.kind === 'verification_required'
+              ? 'border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300'
+              : 'border-red-500/40 bg-red-500/12 text-red-700 dark:text-red-300'
+          )}
+          title={googleBadge.title}
+        >
+          <span>{googleBadge.label}</span>
+          {googleBadge.url && googleBadge.urlLabel ? (
+            <a
+              href={googleBadge.url}
+              target='_blank'
+              rel='noopener noreferrer'
+              data-row-stop=''
+              onClick={(e) => e.stopPropagation()}
+              className='inline-flex items-center gap-0.5 underline underline-offset-2 hover:opacity-80'
+            >
+              {googleBadge.urlLabel}
+              <ExternalLink className='size-2.5 shrink-0' aria-hidden />
+            </a>
+          ) : null}
+        </span>
+      ) : null}
       <span
         className={cn(
           'w-[42px] shrink-0 rounded-[3px] px-1 text-center text-[11px] leading-[1.5] font-bold tabular-nums',
@@ -1288,7 +1317,9 @@ function ProdCell({
           className={cn(
             'pointer-events-none absolute top-1/2 right-1.5 z-[3] flex max-w-[calc(100%-12px)] -translate-y-1/2 items-center gap-1.5 overflow-x-auto rounded-md bg-[var(--row-bg)] pl-2 shadow-[-10px_0_10px_-2px_var(--row-bg)]',
             'opacity-0 transition-opacity duration-150 motion-reduce:transition-none',
-            'group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 group-aria-expanded:pointer-events-auto group-aria-expanded:opacity-100'
+            'group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 group-aria-expanded:pointer-events-auto group-aria-expanded:opacity-100',
+            'pointer-coarse:pointer-events-auto pointer-coarse:static pointer-coarse:shrink-0 pointer-coarse:translate-y-0 pointer-coarse:bg-transparent pointer-coarse:pl-1 pointer-coarse:opacity-100 pointer-coarse:shadow-none',
+            !customWidth && 'pointer-coarse:max-w-none'
           )}
         >
           <AccountBadges vm={vm} now={now} theme={theme} />
@@ -1616,7 +1647,7 @@ function Kpi({
   tone?: string
 }) {
   return (
-    <div className='min-w-0 flex-1 border-l px-3 first:border-l-0'>
+    <div className='min-w-0 border-border/60 px-3 py-1.5 max-sm:border-t sm:max-lg:border-t lg:flex-1 lg:border-t-0 lg:border-l lg:py-0 lg:first:border-l-0 sm:max-lg:[&:not(:nth-child(3n+1))]:border-l max-sm:[&:nth-child(-n+2)]:border-t-0 sm:max-lg:[&:nth-child(-n+3)]:border-t-0 max-sm:[&:nth-child(even)]:border-l'>
       <div className='text-[11px] text-muted-foreground'>{k}</div>
       <div className='flex items-baseline gap-2 whitespace-nowrap'>
         <b className={cn('font-mono text-[15px] tabular-nums', tone)}>{v}</b>
@@ -1652,10 +1683,10 @@ function SummaryBar({
       aria-label='全局汇总'
       data-ops-summary={ops ? 'true' : undefined}
       className={cn(
-        'flex flex-wrap gap-y-2 bg-card',
+        'grid grid-cols-2 bg-card sm:grid-cols-3 lg:flex lg:flex-wrap lg:gap-y-2',
         ops
-          ? 'min-h-[54px] items-center rounded-[6px] border border-border px-1.5 py-2'
-          : 'rounded-lg border border-border/60 py-2'
+          ? 'rounded-[6px] border border-border py-0.5 lg:min-h-[54px] lg:items-center lg:px-1.5 lg:py-2'
+          : 'rounded-lg border border-border/60 py-0.5 lg:py-2'
       )}
     >
       <Kpi
@@ -2148,7 +2179,7 @@ export function VmTable({
     }
   }
 
-  const stickyLeft = 'sticky z-[2] bg-[var(--row-bg)]'
+  const stickyLeft = 'relative bg-[var(--row-bg)] md:sticky md:z-[2]'
   // 账号、出口单独成列只在「次要信息常显」时；不常显时不占槽位格宽度。
   const accountCol = pinSec
   const visibleCols = visibleColOrder(colOrder, accountCol).map((id) =>
@@ -2255,7 +2286,7 @@ export function VmTable({
         data-pin={pinSec}
         data-first-col-mode={customWidth ? 'custom' : 'auto'}
         className={cn(
-          'group/tbl overflow-x-auto border bg-card text-[12.5px]',
+          'group/tbl overflow-x-auto overscroll-y-auto border bg-card text-[12.5px]',
           isOps ? 'rounded-[6px] border-border' : 'rounded-lg border-border/60'
         )}
       >
@@ -2285,7 +2316,7 @@ export function VmTable({
                 role='columnheader'
                 className={cn(
                   stickyLeft,
-                  'left-0 flex items-center justify-center'
+                  'flex items-center justify-center md:left-0'
                 )}
               >
                 <Checkbox
@@ -2303,7 +2334,10 @@ export function VmTable({
             ) : null}
             <div
               role='columnheader'
-              className={cn(stickyLeft, selection ? 'left-[34px]' : 'left-0')}
+              className={cn(
+                stickyLeft,
+                selection ? 'md:left-[34px]' : 'md:left-0'
+              )}
             >
               <span className='sr-only'>详情页</span>
             </div>
@@ -2312,7 +2346,7 @@ export function VmTable({
               role='columnheader'
               className={cn(
                 stickyLeft,
-                selection ? 'left-[68px]' : 'left-[34px]',
+                selection ? 'md:left-[68px]' : 'md:left-[34px]',
                 'flex items-center justify-between border-r border-[color:var(--hairline)] pr-3 pl-2'
               )}
             >
@@ -2495,7 +2529,7 @@ export function VmTable({
                       isOps ? 'bg-[color:var(--ops-group-bg)]' : 'bg-muted/50'
                     )}
                   >
-                    <div className='sticky left-0 flex h-8 w-max items-center gap-4 px-2.5 text-[11.5px] whitespace-nowrap text-muted-foreground'>
+                    <div className='sticky left-0 flex min-h-8 max-w-[calc(100vw-2rem)] flex-wrap items-center gap-x-3 gap-y-1 px-2.5 py-1 text-[11.5px] text-muted-foreground md:h-8 md:w-max md:max-w-none md:flex-nowrap md:gap-4 md:py-0 md:whitespace-nowrap'>
                       <button
                         type='button'
                         aria-expanded={!isCol}
@@ -2617,7 +2651,7 @@ export function VmTable({
                                 role='cell'
                                 className={cn(
                                   stickyLeft,
-                                  'left-0 flex items-center justify-center',
+                                  'flex items-center justify-center md:left-0',
                                   max &&
                                     'shadow-[inset_2px_0_0_var(--tier-max-border)]',
                                   vm.gemini &&
@@ -2644,8 +2678,8 @@ export function VmTable({
                               className={cn(
                                 stickyLeft,
                                 selection
-                                  ? 'left-[34px] flex items-center justify-center'
-                                  : 'left-0 flex items-center justify-center',
+                                  ? 'flex items-center justify-center md:left-[34px]'
+                                  : 'flex items-center justify-center md:left-0',
                                 !selection &&
                                   max &&
                                   'shadow-[inset_2px_0_0_var(--tier-max-border)]',
@@ -2658,7 +2692,12 @@ export function VmTable({
                                 type='button'
                                 size='icon'
                                 variant='ghost'
-                                className='size-6 text-muted-foreground hover:text-foreground'
+                                className={cn(
+                                  'size-6 text-muted-foreground hover:text-foreground pointer-coarse:after:min-w-7',
+                                  isOps
+                                    ? 'pointer-coarse:after:min-h-8'
+                                    : 'pointer-coarse:after:min-h-9'
+                                )}
                                 title='打开详情页（Shift+Enter）'
                                 aria-label={`打开 ${vm.id} 详情页`}
                                 onClick={() => actions.openDetail(vm)}
@@ -2670,7 +2709,7 @@ export function VmTable({
                               role='cell'
                               className={cn(
                                 stickyLeft,
-                                selection ? 'left-[68px]' : 'left-[34px]',
+                                selection ? 'md:left-[68px]' : 'md:left-[34px]',
                                 'flex min-w-0 items-center gap-1.5 overflow-hidden border-r border-[color:var(--hairline)] px-2 whitespace-nowrap',
                                 dim && 'opacity-50'
                               )}
@@ -2712,7 +2751,12 @@ export function VmTable({
                                 type='button'
                                 size='icon'
                                 variant='ghost'
-                                className='size-6 text-muted-foreground'
+                                className={cn(
+                                  'size-6 text-muted-foreground pointer-coarse:after:min-w-7',
+                                  isOps
+                                    ? 'pointer-coarse:after:min-h-8'
+                                    : 'pointer-coarse:after:min-h-9'
+                                )}
                                 aria-expanded={open}
                                 aria-controls={detailId}
                                 aria-label={`${open ? '收起' : '展开'} ${vm.id} 明细`}
@@ -2727,20 +2771,37 @@ export function VmTable({
                                 />
                               </Button>
                               <span className={SEC}>
-                                <VmActionMenu vm={vm} />
+                                <VmActionMenu
+                                  vm={vm}
+                                  className={cn(
+                                    'pointer-coarse:size-7 pointer-coarse:after:min-w-7',
+                                    isOps
+                                      ? 'pointer-coarse:after:min-h-8'
+                                      : 'pointer-coarse:after:min-h-9'
+                                  )}
+                                />
                               </span>
                             </div>
                           </div>
                           {open ? (
-                            <div className='col-span-full'>
-                              <VmRowDetail
-                                id={detailId}
-                                vm={vm}
-                                accounts={accounts}
-                                now={now}
-                                theme={theme}
-                                onOpenDetail={() => actions.openDetail(vm)}
-                              />
+                            <div
+                              className={cn(
+                                'col-span-full',
+                                isOps
+                                  ? 'bg-[color:var(--ops-drawer-bg)]'
+                                  : 'bg-muted/40'
+                              )}
+                            >
+                              <div className='sticky left-0 max-w-[calc(100vw-2rem)] md:static md:max-w-none'>
+                                <VmRowDetail
+                                  id={detailId}
+                                  vm={vm}
+                                  accounts={accounts}
+                                  now={now}
+                                  theme={theme}
+                                  onOpenDetail={() => actions.openDetail(vm)}
+                                />
+                              </div>
                             </div>
                           ) : null}
                         </div>

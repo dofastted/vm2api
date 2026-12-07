@@ -165,8 +165,8 @@ export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
                   ? '无凭证 · 测试会被拒绝，请先导入凭证'
                   : `${credTypeLabel(credType)}${
                       credType === 'setup-token' || credType === 'apikey'
-                        ? ' · 按 inference 入站，不走官方 Claude Code 四门'
-                        : ' · 官方 Claude Code 入站'
+                        ? ' · 按通用兼容接口测试，不要求官方 Claude Code 客户端特征'
+                        : ' · 按官方 Claude Code 请求形态测试'
                     }`}
             </p>
           </div>

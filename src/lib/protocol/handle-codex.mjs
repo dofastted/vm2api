@@ -29,7 +29,7 @@ import {
   extraFromCodexHeaders,
   codexCreditsFromHeaders,
   codexQuotaPark,
-  CODEX_DEFAULT_PARK_MS,
+  codexFailureParkFallbackMs,
 } from './codex-usage.mjs'
 import { disjointOpenaiUsage, mergeUsage, preferUsage } from './openai-usage.mjs'
 import {
@@ -306,8 +306,12 @@ function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = nu
   const failureDecision = classifyCodexFailure(result)
   const isUsageLimitFailure = failureDecision?.reason === 'usage_limit_reached'
   if (isCodexFailoverError(result) && (Number(result?.status) === 429 || isUsageLimitFailure)) {
-    const park = extra ? codexQuotaPark(extra, now) : { limited: true, until: now + CODEX_DEFAULT_PARK_MS }
-    limitedUntil = park.until || now + CODEX_DEFAULT_PARK_MS
+    // A usage_limit_reached body carries no rate-limit headers, so the generic
+    // 60s fallback would bounce a spent slot back into the eligible pool every
+    // minute; quota failures park on the longer bounded window instead.
+    const fallbackParkMs = codexFailureParkFallbackMs({ usageLimitReached: isUsageLimitFailure })
+    const park = extra ? codexQuotaPark(extra, now) : { limited: true, until: now + fallbackParkMs }
+    limitedUntil = park.until || now + fallbackParkMs
     quotaExceeded = isUsageLimitFailure
   }
   if (!extra && !limitedUntil && !codexCreditsFromHeaders(headers, now)) return null

@@ -27,6 +27,7 @@ import {
   archiveReferencedRefusalEvidencePgAsync,
   pruneOrphanedRefusalEvidencePgAsync,
 } from '../repos/refusal-evidence-logs-repo.mjs'
+import { markDashboardUsageDirty } from './dashboard-aggregator.mjs'
 
 // SSOT column specs matching PostgreSQL DDL (`001_init.sql` + `006` + `007`).
 const USAGE_LOG_COLUMN_SPECS = Object.freeze([
@@ -174,7 +175,7 @@ const DEFAULT_FLUSH_INTERVAL_MS = 200
 const DEFAULT_MAX_PENDING = 20_000
 const DEFAULT_CONCURRENCY = 2
 const MAX_CONCURRENCY = 4
-const DEFAULT_MAX_DEBUG_BYTES = 512 * 1024
+const DEFAULT_MAX_DEBUG_BYTES = 4 * 1024 * 1024
 const DEFAULT_MAX_PARAMS_PER_QUERY = 60_000
 const DEFAULT_CLEANUP_BATCH_SIZE = 5000
 const DEFAULT_CLEANUP_MAX_BATCHES = 200
@@ -271,6 +272,12 @@ function safeJsonStringify(value, fallback = '{"_error":"serialize_failed"}') {
       if (v && typeof v === 'object') {
         if (seen.has(v)) return '[Circular]'
         seen.add(v)
+        if (!Array.isArray(v) && Object.keys(v).some((k) => k.includes('\0'))) {
+          const cleaned = Object.create(null)
+          for (const [ok, ov] of Object.entries(v)) cleaned[stripNul(ok)] = ov
+          seen.add(cleaned)
+          return cleaned
+        }
       }
       return v
     })
@@ -514,10 +521,46 @@ export function normalizeDebugRecord(requestIdOrObj, ts, record, maxDebugBytes =
       _original_bytes: byteLen,
       _max_bytes: cap,
     }
-    if (rawRecord && typeof rawRecord === 'object' && !Array.isArray(rawRecord)) {
+    let metaObj = rawRecord && typeof rawRecord === 'object' && !Array.isArray(rawRecord) ? rawRecord : null
+    if (
+      !metaObj &&
+      typeof rawRecord === 'string' &&
+      byteLen <= 8 * 1024 * 1024 &&
+      recordJson.trimStart().startsWith('{')
+    ) {
+      try {
+        const parsed = JSON.parse(recordJson)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) metaObj = parsed
+      } catch {
+        // Leave non-JSON strings without extracted metadata.
+      }
+    }
+    const fitsWithPreview = (obj) => Buffer.byteLength(safeJsonStringify({ ...obj, preview: '' }), 'utf8') < cap
+    if (metaObj) {
+      if (metaObj.headers && typeof metaObj.headers === 'object' && !Array.isArray(metaObj.headers)) {
+        const hdrJson = stripNul(safeJsonStringify(metaObj.headers))
+        if (Buffer.byteLength(hdrJson, 'utf8') <= 8192) {
+          try {
+            const clonedHeaders = JSON.parse(hdrJson)
+            if (
+              clonedHeaders &&
+              typeof clonedHeaders === 'object' &&
+              !Array.isArray(clonedHeaders) &&
+              fitsWithPreview({ ...base, headers: clonedHeaders })
+            ) {
+              base.headers = clonedHeaders
+            }
+          } catch {
+            // Skip unparseable header snapshots on truncated records.
+          }
+        }
+      }
       for (const k of ['id', 'request_id', 'ts', 'status', 'model', 'path', 'method', 'error_code']) {
-        if (rawRecord[k] != null && typeof rawRecord[k] !== 'object') {
-          base[k] = stripNul(rawRecord[k])
+        if (metaObj[k] != null && typeof metaObj[k] !== 'object') {
+          const val = stripNul(metaObj[k])
+          if (fitsWithPreview({ ...base, [k]: val })) {
+            base[k] = val
+          }
         }
       }
     }
@@ -634,7 +677,7 @@ export class PgLogWriter {
     this.synchronousCommit = resolveSynchronousCommit(opts.synchronousCommit)
     this.useUnnest = opts.useUnnest !== false
     this.maxDebugBytes = clampPositiveInt(
-      opts.maxDebugBytes ?? opts.maxDebugRecordBytes,
+      opts.maxDebugBytes ?? opts.maxDebugRecordBytes ?? process.env.VM2API_PG_LOG_MAX_DEBUG_BYTES,
       DEFAULT_MAX_DEBUG_BYTES,
       0,
       50 * 1024 * 1024,
@@ -1002,6 +1045,9 @@ export class PgLogWriter {
     this._stats.lastFlushMs = Math.round(Math.max(0, performance.now() - started) * 1000) / 1000
     this._stats.lastFlushAt = new Date().toISOString()
 
+    if (usageFlushed > 0) {
+      markDashboardUsageDirty()
+    }
     if (usageFlushed + attemptsFlushed + debugFlushed > 0) {
       this._notifyFlushed({
         usageLogs: usageFlushed,

@@ -94,7 +94,7 @@ import { createDeadSlotReaper, normalizeDeadSlotReapConfig } from './lib/vm/dead
 import { kernelFaults, rustKernelHealth, triggerRustKernelSlotReset } from './lib/transport/rust-kernel-client.mjs'
 import {
   getCodexKernelMode,
-  reconcileSharedCodexAccounts,
+  reconcileSharedCodexAccountsVerified,
   recycleStaleCodexKernels,
   stopAllCodexKernels,
   stopSharedCodexKernel,
@@ -180,7 +180,7 @@ import { installedCragV2Root } from './lib/vm/wrap-cli-runtime.mjs'
 import { makeClientOverload429Error, makeError, ErrorType, ErrorCode } from './lib/core/errors.mjs'
 import * as panel from './lib/admin/panel-api.mjs'
 import { ProxyPool } from './lib/vm/proxy-pool.mjs'
-import { ensureProxyEgress, proxyEgressReady } from './lib/vm/egress.mjs'
+import { ensureProxyEgress, proxyEgressReadyAsync } from './lib/vm/egress.mjs'
 import { syncIpv6ProxyEgress } from './lib/vm/proxy-policy-runtime.mjs'
 import { GATEWAY_CAPABILITIES } from './lib/vm/execution-context.mjs'
 import { isTelemetryPath, telemetryInterceptResponse } from './lib/identity/telemetry-rewrite.mjs'
@@ -242,7 +242,7 @@ import {
   repairLocalCredentialLink,
 } from './lib/transport/go-worker-client.mjs'
 import { requestKernelReloadWhenIdle, stopAllRustKernels } from './lib/transport/rust-kernel-supervisor.mjs'
-import { createRespond, parseRequestUrl } from './lib/http/respond.mjs'
+import { applyHttpServerTimeouts, createRespond, handleHttpClientError, parseRequestUrl } from './lib/http/respond.mjs'
 import { corsHeadersForRequest } from './lib/http/cors.mjs'
 import { isConsoleEntry, shouldSkipWebDistPath, tryServeWebDist } from './lib/http/web-dist.mjs'
 import {
@@ -911,7 +911,8 @@ proxyPool = new ProxyPool({
   },
   onDisableVm: (vmId, reason, proxyId) => reconcileProxyScheduleHold(cfg.paths.project, vmId, proxyId, reason),
   onEnableVm: (vmId, _reason, proxyId) => reconcileProxyScheduleHold(cfg.paths.project, vmId, proxyId),
-  egressCheck: (proxy) => proxyEgressReady(proxy, cfg.paths.project),
+  // The probe path checks the helper without spawning child processes on the control plane's thread.
+  egressCheck: (proxy) => proxyEgressReadyAsync(proxy, cfg.paths.project),
   repairEgress: (proxy, shouldStart) => ensureProxyEgress(cfg.paths.project, proxy, { shouldStart }),
 })
 // An upgrade replaces bin/ files; slots mounting data/run/slot-guest-bin must see the new ones.
@@ -2258,6 +2259,7 @@ const handlePanel = createPanelHandler({
   readBody,
   readRawBody,
   requireAuth,
+  requireAuthAsync,
   cfg,
   routingConfigPath,
   get routingConfig() {
@@ -3092,26 +3094,7 @@ server.on('upgrade', (req, socket, head) => {
 })
 gracefulShutdown.setServer(server)
 
-server.on('clientError', (err, socket) => {
-  try {
-    console.error(
-      JSON.stringify({
-        event: 'http_client_error',
-        code: err?.code || null,
-        message: String(err?.message || err).slice(0, 200),
-      }),
-    )
-  } catch {}
-  if (!socket || !socket.writable) {
-    try {
-      socket?.destroy()
-    } catch {}
-    return
-  }
-  socket.end(
-    'HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{"error":{"type":"invalid_request_error","message":"malformed request"}}\n',
-  )
-})
+server.on('clientError', (err, socket) => handleHttpClientError(err, socket))
 
 const publicEndpoint = (suffix) => (cfg.base_url ? `${cfg.base_url}${suffix}` : null)
 
@@ -3294,9 +3277,7 @@ if (GATEWAY_EMBEDDED || process.env.KIN_CRS_MOCK !== '1' || fs.existsSync(schedu
     console.error('[scheduler-runtime] startup failed (Fail-Closed 503 until recovered):', e?.message || e)
   }
 }
-server.keepAliveTimeout = 120_000
-server.headersTimeout = 125_000
-server.timeout = 0
+applyHttpServerTimeouts(server)
 
 server.listen(cfg.port, cfg.host, () => {
   runAtActivation('background', () => {
@@ -3539,14 +3520,21 @@ server.listen(cfg.port, cfg.host, () => {
         (v) => isCodexVm(v) && !HARD_DOWN_CODEX.has(String(v.status || '').toLowerCase()),
       )
       if (codexVms.length > 0) {
-        reconcileSharedCodexAccounts(codexVms, {
+        reconcileSharedCodexAccountsVerified(codexVms, {
           projectRoot: cfg.paths.project,
           routing: routingConfig,
         })
           .then((res) => {
-            if (res?.ok) {
+            if (res?.ok && res.verified) {
               console.log(
-                `[codex-shared] startup reconcile ok: accounts=${res.accounts ?? codexVms.length} state=${res.registryState || 'ready'}`,
+                `[codex-shared] startup reconcile ok: accounts=${res.accounts}/${codexVms.length} state=${res.registryState || 'ready'} (verified)`,
+              )
+            } else if (res?.ok) {
+              // The registry dropped refs the ack claimed: without this warning
+              // the boot log overstates the pool and every dropped slot 404s
+              // with account_unknown until an operator re-reconciles.
+              console.warn(
+                `[codex-shared] startup reconcile incomplete after ${res.attempt} attempt(s): kernel kept ${res.accounts}/${codexVms.length} accounts; missing: ${(res.missing || []).join(',')} — these slots fail with account_unknown until re-reconciled`,
               )
             } else if (res && res.reason !== 'binary_missing' && res.reason !== 'abi2_unsupported') {
               console.warn('[codex-shared] startup reconcile skipped:', res.reason || res.code || 'unknown')

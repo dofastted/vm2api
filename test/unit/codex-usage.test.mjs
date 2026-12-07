@@ -6,9 +6,20 @@ import {
   buildCodexUsageView,
   extraFromCodexHeaders,
   codexQuotaPark,
+  codexFailureParkFallbackMs,
   CODEX_DEFAULT_PARK_MS,
+  CODEX_USAGE_LIMIT_PARK_MS,
   codexWindowIdFromMinutes,
 } from '../../src/lib/protocol/codex-usage.mjs'
+
+test('usage-limit failures park on the longer bounded fallback', () => {
+  assert.equal(codexFailureParkFallbackMs(), CODEX_DEFAULT_PARK_MS)
+  assert.equal(codexFailureParkFallbackMs({}), CODEX_DEFAULT_PARK_MS)
+  assert.equal(codexFailureParkFallbackMs({ usageLimitReached: false }), CODEX_DEFAULT_PARK_MS)
+  assert.equal(codexFailureParkFallbackMs({ usageLimitReached: true }), CODEX_USAGE_LIMIT_PARK_MS)
+  // A spent slot must not bounce back into the eligible pool within seconds.
+  assert.ok(CODEX_USAGE_LIMIT_PARK_MS >= 5 * 60_000)
+})
 
 test('extra maps 5h/7d used percent without inversion', () => {
   const snap = extraToCodexSnapshot({
