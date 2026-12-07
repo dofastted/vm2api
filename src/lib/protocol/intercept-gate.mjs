@@ -11,7 +11,6 @@ import {
   classifyUpstream400,
   classifyUpstreamError,
   DEFAULT_BAN_STEPS,
-  GEMINI_429_BLOCK_MESSAGE,
   GEMINI_429_REFUSAL_REASON,
   GEMINI_429_SESSION_BLOCK_MS,
   GEMINI_429_SESSION_REASON,
@@ -33,7 +32,6 @@ import {
   refusalSessionId,
   resolveAuditSessionIdentity,
   resolveSessionBlockCopy,
-  sessionBlockCopyScenario,
   UPSTREAM_400_SESSION_BLOCK_MS,
   UPSTREAM_400_SESSION_REASON,
 } from '../core/refusal-guard.mjs'
@@ -960,7 +958,7 @@ export function recordGeminiUpstream429Risk({
 
   const sessionBlocked = Boolean(ban)
   if (logBag) {
-    logBag.risk_upstream_reason = reason
+    if (sessionBlocked) logBag.risk_upstream_reason = reason
     logBag.risk_request_id = requestId || ''
     logBag.audit_upstream_error_status = 429
     if (logBag._jevPassState) logBag.jev_state ||= logBag._jevPassState
@@ -977,18 +975,7 @@ export function recordGeminiUpstream429Risk({
     ...jevScoreDetails(logBag?._jevPassScores),
   })
 
-  const clientError = ban
-    ? refusalGuardError(requestId, { kind: 'device', row: ban }, policy)
-    : makeRefusalGuardError({
-        requestId,
-        blockedBy: 'session',
-        message: GEMINI_429_BLOCK_MESSAGE,
-        details: {
-          reason: 'session',
-          ban_reason: reason,
-          session_block_scenario: sessionBlockCopyScenario(reason),
-        },
-      })
+  const clientError = ban ? refusalGuardError(requestId, { kind: 'device', row: ban }, policy) : null
 
   return {
     matched: true,
