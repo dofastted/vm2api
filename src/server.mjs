@@ -242,7 +242,7 @@ import {
   repairLocalCredentialLink,
 } from './lib/transport/go-worker-client.mjs'
 import { requestKernelReloadWhenIdle, stopAllRustKernels } from './lib/transport/rust-kernel-supervisor.mjs'
-import { createRespond, parseRequestUrl } from './lib/http/respond.mjs'
+import { applyHttpServerTimeouts, createRespond, handleHttpClientError, parseRequestUrl } from './lib/http/respond.mjs'
 import { corsHeadersForRequest } from './lib/http/cors.mjs'
 import { isConsoleEntry, shouldSkipWebDistPath, tryServeWebDist } from './lib/http/web-dist.mjs'
 import {
@@ -3093,26 +3093,7 @@ server.on('upgrade', (req, socket, head) => {
 })
 gracefulShutdown.setServer(server)
 
-server.on('clientError', (err, socket) => {
-  try {
-    console.error(
-      JSON.stringify({
-        event: 'http_client_error',
-        code: err?.code || null,
-        message: String(err?.message || err).slice(0, 200),
-      }),
-    )
-  } catch {}
-  if (!socket || !socket.writable) {
-    try {
-      socket?.destroy()
-    } catch {}
-    return
-  }
-  socket.end(
-    'HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{"error":{"type":"invalid_request_error","message":"malformed request"}}\n',
-  )
-})
+server.on('clientError', (err, socket) => handleHttpClientError(err, socket))
 
 const publicEndpoint = (suffix) => (cfg.base_url ? `${cfg.base_url}${suffix}` : null)
 
@@ -3295,9 +3276,7 @@ if (GATEWAY_EMBEDDED || process.env.KIN_CRS_MOCK !== '1' || fs.existsSync(schedu
     console.error('[scheduler-runtime] startup failed (Fail-Closed 503 until recovered):', e?.message || e)
   }
 }
-server.keepAliveTimeout = 120_000
-server.headersTimeout = 125_000
-server.timeout = 0
+applyHttpServerTimeouts(server)
 
 server.listen(cfg.port, cfg.host, () => {
   runAtActivation('background', () => {

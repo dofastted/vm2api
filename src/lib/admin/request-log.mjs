@@ -1719,6 +1719,10 @@ export class RequestLogStore {
     return this.repo.billingStats(opts)
   }
 
+  billingStatsAsync(opts = {}) {
+    return this.repo.billingStatsAsync(opts)
+  }
+
   healthBuckets(opts = {}) {
     return this.repo.healthBuckets(opts)
   }

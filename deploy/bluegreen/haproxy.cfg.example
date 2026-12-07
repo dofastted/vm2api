@@ -20,7 +20,8 @@ defaults
     timeout client 3700s
     timeout server 3700s
     timeout http-request 120s
-    timeout http-keep-alive 130s
+    # Strictly below Node backend server.keepAliveTimeout (150s) to avoid FIN/RST keep-alive races
+    timeout http-keep-alive 120s
     timeout queue 60s
     timeout tunnel 3700s
 
