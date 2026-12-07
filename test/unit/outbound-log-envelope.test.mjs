@@ -980,3 +980,146 @@ unixTest('CRAG forwards the same Bash history in a parent continuation and a fre
     echo,
   )
 })
+
+test('first upstream 400 preserves recordUpstream400SessionBlock risk fields in logBag.error_details across mapProtocolClientError and stream error', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-400-logbag-'))
+  try {
+    const finished = []
+    let mode = 'nonstream_400'
+    const refusalDevices = {
+      findBan: () => null,
+      blockSession: (_identity, opts) => ({
+        device_id: 'session:test-3144',
+        expires_at: new Date((opts?.now || Date.now()) + (opts?.ttlMs || 600_000)).toISOString(),
+      }),
+    }
+    const { handleProtocol } = createHandleProtocol({
+      cfg: {
+        paths: { data: root, project: root },
+        limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 5000, stream_idle_timeout_ms: 5000 },
+        rewrite: { enabled: false },
+        intercept: { rules: [] },
+        distill: { enabled: false },
+      },
+      stats: { errors: 0, requests: 0, by_route: {} },
+      requestLog: {
+        start: () => ({ request_id: `req-3144-${finished.length}`, mode: 'normal' }),
+        finish: (_ctx, extra) => finished.push(extra),
+      },
+      requireAuth: () => true,
+      readBody: async (r) => r.body,
+      json: (res, status, body) => {
+        res.statusCode = status
+        res.setHeader('content-type', 'application/json')
+        res.end(JSON.stringify(body))
+        return status
+      },
+      writeSSEHeaders: (res) => {
+        res.headersSent = true
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+      },
+      getRouting: () => ({ compatibility: {}, failover: {} }),
+      settings: {
+        get: (key, fallback) => {
+          if (key === 'refusal_guard_enabled') return true
+          if (key === 'refusal_session_block_enabled') return true
+          if (key === 'refusal_device_block_enabled') return false
+          return fallback
+        },
+      },
+      refusalDevices,
+      stickyRouter: { extractPoolKey: () => null, collectPoolKeys: () => [] },
+      accountQuota: { ingestHeaders() {} },
+      apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
+      groupsRepo: { rateMultiplier: () => 1 },
+      thinkingOwners: new ThinkingOwnerStore({ db: sharedThinkingTestDb.db }),
+      failoverRunner: {
+        async run({ onUpstreamRisk }) {
+          const result400 = {
+            ok: false,
+            status: 400,
+            upstreamStatus: 400,
+            attemptCount: 1,
+            finalState: 'upstream_error',
+            body: {
+              type: 'error',
+              error: {
+                type: 'invalid_request_error',
+                message: 'prompt is too long: 210000 tokens > 200000 maximum',
+              },
+            },
+          }
+          if (mode === 'stream_after_headers_400') {
+            onUpstreamRisk?.(result400)
+          }
+          return result400
+        },
+      },
+    })
+
+    // 1. Non-stream: afterHop -> recordUpstream400SessionBlock -> mapProtocolClientError
+    const res1 = fakeResponse()
+    await handleProtocol(
+      {
+        method: 'POST',
+        url: '/v1/messages',
+        headers: {
+          authorization: 'Bearer sk-vm-x',
+          'x-claude-code-session-id': '33333333-3333-4333-8333-333333333333',
+        },
+        apiKeyKind: 'managed',
+        apiKeyRecord: { id: 'key-3144' },
+        body: { model: 'claude-sonnet-4-6', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] },
+        once() {},
+        off() {},
+      },
+      res1,
+      'anthropic.messages',
+      '/v1/messages',
+    )
+    assert.equal(res1.statusCode, 400)
+    res1.finish()
+    assert.equal(finished.length, 1)
+    assert.equal(finished[0].upstream_type, 'invalid_request_error')
+    assert.equal(finished[0].error_details?.upstream_type, 'invalid_request_error')
+    assert.equal(finished[0].error_details?.upstream_400_category, 'context_too_long')
+    assert.equal(finished[0].error_details?.upstream_400_action, 'session_10m')
+    assert.equal(finished[0].error_details?.punishment, 'session_10m_400')
+
+    // 2. Stream after headersSent: onUpstreamRisk -> streamErr merge must preserve risk fields too
+    mode = 'stream_after_headers_400'
+    const res2 = fakeResponse()
+    await handleProtocol(
+      {
+        method: 'POST',
+        url: '/v1/messages',
+        headers: {
+          authorization: 'Bearer sk-vm-x',
+          'x-claude-code-session-id': '44444444-4444-4444-8444-444444444444',
+        },
+        apiKeyKind: 'managed',
+        apiKeyRecord: { id: 'key-3144' },
+        body: {
+          model: 'claude-sonnet-4-6',
+          max_tokens: 64,
+          stream: true,
+          messages: [{ role: 'user', content: 'hi' }],
+        },
+        once() {},
+        off() {},
+      },
+      res2,
+      'anthropic.messages',
+      '/v1/messages',
+    )
+    res2.finish()
+    assert.equal(finished.length, 2)
+    assert.equal(finished[1].upstream_type, 'invalid_request_error')
+    assert.equal(finished[1].error_details?.upstream_type, 'invalid_request_error')
+    assert.equal(finished[1].error_details?.upstream_400_category, 'context_too_long')
+    assert.equal(finished[1].error_details?.upstream_400_action, 'session_10m')
+    assert.equal(finished[1].error_details?.punishment, 'session_10m_400')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
