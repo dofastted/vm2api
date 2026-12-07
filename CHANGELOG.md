@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.35 — 2026-12-07 · 移动端 VM 表格首列紧凑截断排版（#3284）
+
+这一版只含 1 个前端响应式体验修复合并（#3284）。
+
+- **移动端 VM 表格首列紧凑化与长邮箱截断（2 文件）**（#3284）：
+  - `web/src/features/vm/vm-list-table.tsx` 引入 `useIsMobile()` 并在 `buildVmTableGridTemplate`、`buildVmTableMinWidth`、`ProdCell`、`VmTable` 新增 `mobile` 模式：`<md` 窄屏将首列锁为紧凑 `156px`（`FIRST_COL_MOBILE_WIDTH`）并隐藏列头调宽手柄与次要徽章浮层，主邮箱/别名保持 `truncate`；桌面端 `auto`/`customWidth` 与拖拽调宽行为完全保持不变。
+  - `web/src/features/vm/vm-list-table.test.tsx` 在现有单测文件末尾补充移动端轨道宽、`data-first-col-mode="mobile"` 及长邮箱截断与桌面端不变性断言（0 新增测试文件）。
+- **载荷与数据库**：本版无新增数据库迁移，无 `deploy/payload.json` 变更（继续钉选 `payload-2026.12.07-cli-node-2.1.337-ssot`、CRAG `payload-2026.12.07-crag-6.0.6` 与 `crag-debian13 1.1.0`），无 Node 后端、Rust 或 Go 改动。
+- **验证**：
+  - `#3284` GitHub Actions `ci`（`changes` / `web` / `ci` / `Devin Review`）全绿；独立只读复核完成 `prettier --check`、`pnpm -C web test:ci`（9/9，113/113）、`vm-list-table.test.tsx`（54/54）、`pnpm -C web typecheck`、`pnpm -C web build` 及运行态 Broken-by-hand 验证。
+
 ## 2.0.34 — 2026-12-07 · PG18 账单聚合 JIT 根修、Gemini 图像/缓存/租约修复与 Rust 网关 SSE/ACL/媒体整流加固
 
 这一版包含自 `v2.0.33` 以来的 **8 个 PR 合并**（`v2.0.33..96beb571f`），覆盖 PostgreSQL 18 账单聚合 LLVM JIT 编译爆炸根修、Gemini `/v1/images` 计费与租约/缓存一致性修复、CRAG 宿主容量 403 归类修正及 Rust 统一网关媒体重定向/SSE 防死锁/API Key ACL 隔离对齐。
