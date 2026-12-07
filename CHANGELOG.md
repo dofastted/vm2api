@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.18 — 2026-12-07 · 将内核运行时队列满 503 识别为 kernel_busy 而非节点故障（#3148 / #2786）
+
+这一版只含 1 个调度器错误分类修复合并（#3148，`ad3ced60a`，Refs `#2786`）。
+
+- **将内核运行时队列满（503 `runtime_queue_full`）归类为 `kernel_busy`**（#3148）：
+  - **调度器契约与 Rust 隔离策略**：`scheduler/crates/scheduler-proto/src/types.rs` 与 `tests/proto_contract.rs` 新增 `ErrorClass::KernelBusy`（wire 值 `"kernel_busy"`）；`scheduler/crates/scheduler-core/src/health.rs` 与 `tests/tier_rank_health_tests.rs` 将其纳入 `is_request_fault`（不累加 `consecutive_failures`、不触发节点/模型冷却、不进 `poison_tracker`、在 `/schedule/switch` 与 `/schedule/release` 保留 `keep_session_home` 粘性并仅在单次重试切换排除繁忙节点），`infer_error_class` 对未显式带类别的 `503` + `runtime_queue_full` 兜底推断为 `KernelBusy`（`504` 超时仍归 `Timeout`）。
+  - **Node 分类与回归测试**：`src/lib/scheduler/scheduler-runtime.mjs` 的 `classifyErrorClass` 对 `runtime_queue_full` 返回 `kernel_busy`（Node 与 `bin/kin-scheduler` 同仓同发版升级）；`test/unit/upstream-error-policy.test.mjs` 与 `test/unit/failover-runner.test.mjs` 补充回归断言（76/76、132/132）。
+- **载荷与数据库**：本版无新增数据库迁移，无 `deploy/payload.json` 变更（继续钉选 `payload-2026.12.07-cli-node-2.1.337`、CRAG `payload-2026.12.07-crag-6.0.6` 与 `crag-debian13 1.1.0`）；`bin/kin-scheduler` 随 `release.yml` 重编发布。
+- **验证**：
+  - `#3148` GitHub Actions `ci`（run `47750022248`：`changes` / `ci` / `Devin Review`）全绿；独立复核在 PG18 + Redis 8 + 实编 `bin/kin-scheduler` 下完成 `node --check`、`npx biome check`、Rust 1.86.0 `cargo fmt --check` / `clippy` / `cargo test --workspace --locked`（377 passed）、`npm run build:scheduler && npm run test:ci`（13/13，271/271）、12 份受影响单测及两处手破故障注入验证（`#issuecomment-7472285890`）。
+  - 发版分支 `chore/release-v2.0.18` 在 `/mnt/x/vm2api-wt-rel-218` 核对 `git log --first-parent --oneline v2.0.17..origin/dev`（仅 `ad3ced60a`），并执行 `NODE_USE_ENV_PROXY=1 timeout 180 node scripts/fetch-payload.mjs --dest /tmp/rel218-payload --skip-os` 与 `--dest /tmp/rel218-payload --check --skip-os`（`payload ok (payload-2026.12.07-cli-node-2.1.337, 24 files)`）。
+  - 未运行项：前端 `web/` 测试构建、ARM64 原生交叉构建、`ph24` 线上实测及 `--skip-os` 之外的 OS 镜像拉取校验未在本地运行（全平台构建与镜像发布由 `release.yml` 执行）。
+
 ## 2.0.17 — 2026-12-07 · 更新通用载荷 cli-node 至 2.1.337 并同步 ARM64 源码校验（#3187）
 
 这一版只含 1 个载荷钉选升级合并（#3187，`2a2b540d4`）。
