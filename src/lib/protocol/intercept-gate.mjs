@@ -1548,10 +1548,14 @@ export async function evaluateProtocolIntercept({
       })
     }
 
-    const document = prepareInterceptText(rawDocument ?? jevDocument(scan.inbound, scan.body, scan.opts), {
-      stripReminders: jev?.strip_reminders !== false,
-      expandBase64: jev?.expand_base64 !== false,
-    })
+    const stripReminders = jev?.strip_reminders !== false
+    const document = prepareInterceptText(
+      rawDocument ?? jevDocument(scan.inbound, scan.body, { ...scan.opts, stripReminders }),
+      {
+        stripReminders,
+        expandBase64: jev?.expand_base64 !== false,
+      },
+    )
     const distillOn = distillRules?.enabled !== false && !skipDistill
     const hardOn = jev?.hard_regex_enabled !== false
     const rules = hardRulesFor(jev, distillOn, openaiPlatform)
@@ -1646,9 +1650,10 @@ export async function evaluateProtocolIntercept({
 
   if (jev?.enabled) {
     const scan = getScanPair()
+    const stripReminders = jev?.strip_reminders !== false
     const modelDocument = jev?.prescreen?.enabled
-      ? jevPrescreenDocument(scan.inbound, scan.body, scan.opts)
-      : jevModelDocument(scan.inbound, scan.body, scan.opts)
+      ? jevPrescreenDocument(scan.inbound, scan.body, { ...scan.opts, stripReminders })
+      : jevModelDocument(scan.inbound, scan.body, { ...scan.opts, stripReminders })
     const verdict = await classifyJev(modelDocument, { ...jev, policy_request_id: requestId }, fetchImpl, now)
     if (verdict.action === 'block') {
       const unavailable = verdict.reason === 'unavailable'
