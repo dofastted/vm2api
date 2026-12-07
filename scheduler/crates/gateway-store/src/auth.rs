@@ -1,5 +1,5 @@
 use crate::cache::GatewayCache;
-use crate::crypto::hmac_sha256_hex;
+use crate::crypto::{constant_time_eq, hmac_sha256_hex, sha256_hex};
 use crate::db::StoreDatabase;
 use crate::error::StoreError;
 use crate::models::{ApiKeyAuthRecord, BillingDelta, ConcurrencyPermit, WindowQuotaState};
@@ -13,9 +13,20 @@ use redis::Script;
 use scheduler_proto::PoolId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const MASTER_API_KEY_ID: &str = "__master__";
+pub const PANEL_SESSION_KEY_PREFIX: &str = "__panel:";
+pub const PANEL_TOKEN_PREFIX: &str = "kin-panel-";
+
+/// Returns `true` for synthetic non-DB authentication records (Master Key or Panel sessions)
+/// that must never write billing deltas into the `api_keys` table.
+pub fn is_synthetic_auth_key_id(key_id: &str) -> bool {
+    key_id == MASTER_API_KEY_ID || key_id.starts_with(PANEL_SESSION_KEY_PREFIX)
+}
 
 pub const WINDOW_5H_MS: u64 = 5 * 3_600_000;
 pub const WINDOW_1D_MS: u64 = 24 * 3_600_000;
@@ -409,6 +420,13 @@ pub struct BillingFlushReport {
 #[derive(Clone, Debug)]
 pub struct AuthStoreConfig {
     pub hash_secret: Option<String>,
+    /// Optional explicit Master API Key override.
+    /// - `None`: resolves from `VM2API_API_KEY` / `KIN_API_KEY` env vars (matching Node `config.mjs`).
+    /// - `Some("")`: explicitly disables Master Key authentication.
+    /// - `Some(non_empty)`: uses the provided Master Key verbatim.
+    pub master_api_key: Option<String>,
+    /// Path to Node's persisted panel session registry (`data/panel-sessions.json`).
+    pub panel_sessions_file: Option<PathBuf>,
     pub l1_ttl: Duration,
     pub l2_ttl: Duration,
     pub neg_ttl: Duration,
@@ -421,6 +439,8 @@ impl Default for AuthStoreConfig {
     fn default() -> Self {
         Self {
             hash_secret: None,
+            master_api_key: None,
+            panel_sessions_file: None,
             l1_ttl: Duration::from_millis(DEFAULT_API_KEY_L1_TTL_MS),
             l2_ttl: Duration::from_millis(DEFAULT_API_KEY_L2_TTL_MS),
             neg_ttl: Duration::from_millis(DEFAULT_API_KEY_NEG_TTL_MS),
@@ -429,6 +449,43 @@ impl Default for AuthStoreConfig {
             write_behind_enabled: true,
         }
     }
+}
+
+/// Resolve the Master API Key matching `src/lib/core/config.mjs` (`VM2API_API_KEY` / `KIN_API_KEY`).
+pub fn resolve_master_api_key(explicit: Option<&str>) -> Option<String> {
+    if let Some(s) = explicit {
+        let trimmed = s.trim();
+        return if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        };
+    }
+    for env_key in ["VM2API_API_KEY", "KIN_API_KEY"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct PanelSessionEntry {
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    exp: u64,
+}
+
+#[derive(Default)]
+struct PanelSessionsCache {
+    mtime: Option<SystemTime>,
+    entries: HashMap<String, PanelSessionEntry>,
 }
 
 /// Resolve the HMAC-SHA256 API key hash secret matching `src/lib/admin/api-keys.mjs`.
@@ -460,6 +517,9 @@ pub struct GatewayAuthStore {
     db: StoreDatabase,
     cache: Arc<GatewayCache>,
     hash_secret: String,
+    master_api_key: Option<String>,
+    panel_sessions_file: Option<PathBuf>,
+    panel_sessions_cache: Arc<Mutex<PanelSessionsCache>>,
     l1_ttl: Duration,
     l2_ttl: Duration,
     neg_ttl: Duration,
@@ -482,10 +542,14 @@ pub struct GatewayAuthStore {
 impl GatewayAuthStore {
     pub fn new(db: StoreDatabase, cache: Arc<GatewayCache>, config: AuthStoreConfig) -> Arc<Self> {
         let hash_secret = resolve_api_key_hash_secret(config.hash_secret.as_deref());
+        let master_api_key = resolve_master_api_key(config.master_api_key.as_deref());
         let store = Arc::new(Self {
             db,
             cache: Arc::clone(&cache),
             hash_secret,
+            master_api_key,
+            panel_sessions_file: config.panel_sessions_file,
+            panel_sessions_cache: Arc::new(Mutex::new(PanelSessionsCache::default())),
             l1_ttl: config.l1_ttl,
             l2_ttl: config.l2_ttl,
             neg_ttl: config.neg_ttl,
@@ -521,6 +585,90 @@ impl GatewayAuthStore {
 
     pub fn hash_api_key(&self, raw_key: &str) -> String {
         hmac_sha256_hex(self.hash_secret.as_bytes(), raw_key.as_bytes())
+    }
+
+    fn verify_master_api_key(&self, raw_key: &str) -> Option<ApiKeyAuthRecord> {
+        let expected = self.master_api_key.as_deref()?;
+        if expected.is_empty() || !constant_time_eq(expected, raw_key) {
+            return None;
+        }
+        Some(ApiKeyAuthRecord {
+            id: CompactString::const_new(MASTER_API_KEY_ID),
+            key_hash: CompactString::from(sha256_hex(raw_key.as_bytes())),
+            owner_id: None,
+            role: CompactString::const_new("master"),
+            status: CompactString::const_new("active"),
+            allowed_vms: Vec::new(),
+            allowed_pool_ids: Vec::new(),
+            allowed_models: Vec::new(),
+            tier_policy: None,
+            rate_multiplier: 1.0,
+            quota_limit: None,
+            quota_used: 0.0,
+            window_5h: WindowQuotaState::default(),
+            window_1d: WindowQuotaState::default(),
+            window_7d: WindowQuotaState::default(),
+            max_concurrency: None,
+        })
+    }
+
+    fn verify_panel_session(&self, raw_token: &str, now_ms: u64) -> Option<ApiKeyAuthRecord> {
+        if !raw_token.starts_with(PANEL_TOKEN_PREFIX) {
+            return None;
+        }
+        let path = self.panel_sessions_file.as_ref()?;
+        let mut cache = self.panel_sessions_cache.lock();
+        match std::fs::metadata(path).and_then(|m| m.modified()) {
+            Ok(mtime) => {
+                if cache.mtime != Some(mtime) {
+                    if let Ok(content) = std::fs::read_to_string(path) {
+                        if let Ok(parsed) =
+                            serde_json::from_str::<HashMap<String, PanelSessionEntry>>(&content)
+                        {
+                            cache.entries = parsed;
+                            cache.mtime = Some(mtime);
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                cache.entries.clear();
+                cache.mtime = None;
+                return None;
+            }
+        }
+        let token_hash = sha256_hex(raw_token.as_bytes());
+        let entry = cache.entries.get(&token_hash)?;
+        if entry.exp <= now_ms {
+            return None;
+        }
+        let user = entry.user.trim();
+        if user.is_empty() {
+            return None;
+        }
+        let role = if entry.role.trim().eq_ignore_ascii_case("admin") {
+            CompactString::const_new("master")
+        } else {
+            CompactString::const_new("panel_user")
+        };
+        Some(ApiKeyAuthRecord {
+            id: CompactString::from(format!("{PANEL_SESSION_KEY_PREFIX}{user}__")),
+            key_hash: CompactString::from(token_hash),
+            owner_id: Some(CompactString::from(user)),
+            role,
+            status: CompactString::const_new("active"),
+            allowed_vms: Vec::new(),
+            allowed_pool_ids: Vec::new(),
+            allowed_models: Vec::new(),
+            tier_policy: None,
+            rate_multiplier: 1.0,
+            quota_limit: None,
+            quota_used: 0.0,
+            window_5h: WindowQuotaState::default(),
+            window_1d: WindowQuotaState::default(),
+            window_7d: WindowQuotaState::default(),
+            max_concurrency: None,
+        })
     }
 
     pub fn pending_local_dirty_count(&self) -> usize {
@@ -943,7 +1091,7 @@ impl GatewayAuthStore {
     async fn apply_billing_batch_to_db(
         &self,
         entries: &[AccumulatedBillingDelta],
-        now_ms: u64,
+        _now_ms: u64,
         now_iso_str: &str,
         strong_commit: bool,
     ) -> Result<Vec<ApiKeyAuthRecord>, StoreError> {
@@ -960,7 +1108,7 @@ impl GatewayAuthStore {
             StoreDatabase::Sqlite(sqlite) => {
                 let iso = now_iso_str.to_string();
                 sqlite
-                    .write(move |conn| apply_billing_batch_sqlite(conn, &sorted, now_ms, &iso))
+                    .write(move |conn| apply_billing_batch_sqlite(conn, &sorted, &iso))
                     .await
             }
         }
@@ -1154,9 +1302,20 @@ impl AuthStore for GatewayAuthStore {
         if raw_key.is_empty() {
             return Ok(None);
         }
+        let now_ms = current_time_ms();
+
+        // 0. Synthetic auth parity (`src/server.mjs` `requireAuthAsync`):
+        //    Panel session tokens (`kin-panel-*` from `data/panel-sessions.json`) and
+        //    Master env API key (`VM2API_API_KEY` / `KIN_API_KEY`) bypass DB & negative cache.
+        if let Some(panel_rec) = self.verify_panel_session(raw_key, now_ms) {
+            return Ok(Some(panel_rec));
+        }
+        if let Some(master_rec) = self.verify_master_api_key(raw_key) {
+            return Ok(Some(master_rec));
+        }
+
         let hash = self.hash_api_key(raw_key);
         let cache_key = format!("{}{}", APIKEY_AUTH_PREFIX, hash);
-        let now_ms = current_time_ms();
 
         // 1. Positive L1 cache
         if let Some(raw_json) = self.cache.get_l1_raw(&cache_key) {
@@ -1333,7 +1492,7 @@ impl AuthStore for GatewayAuthStore {
     }
 
     async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError> {
-        if delta.api_key_id.is_empty() {
+        if delta.api_key_id.is_empty() || is_synthetic_auth_key_id(delta.api_key_id.as_str()) {
             return Ok(());
         }
         let now_ms = if delta.now_ms > 0 {
@@ -2135,10 +2294,68 @@ async fn apply_billing_batch_pg(
     Ok(refreshed)
 }
 
+const APPLY_BILLING_BATCH_SQLITE_SQL: &str = r#"
+  UPDATE api_keys SET
+    requests = COALESCE(requests, 0) + ?1,
+    quota_requests_used = COALESCE(quota_requests_used, 0) + ?2,
+    tokens_in = COALESCE(tokens_in, 0) + ?3,
+    tokens_out = COALESCE(tokens_out, 0) + ?4,
+    cache_read_tokens = COALESCE(cache_read_tokens, 0) + ?5,
+    cache_creation_tokens = COALESCE(cache_creation_tokens, 0) + ?6,
+    quota_used = COALESCE(quota_used, 0) + ?7,
+    usage_5h = CASE
+      WHEN window_5h_start IS NULL OR window_5h_start = '' OR julianday(window_5h_start) IS NULL
+        OR ROUND((julianday(?8) - julianday(window_5h_start)) * 86400000.0) >= 18000000
+      THEN ?7
+      ELSE COALESCE(usage_5h, 0) + ?7
+    END,
+    window_5h_start = CASE
+      WHEN window_5h_start IS NULL OR window_5h_start = '' OR julianday(window_5h_start) IS NULL
+        OR ROUND((julianday(?8) - julianday(window_5h_start)) * 86400000.0) >= 18000000
+      THEN ?8
+      ELSE window_5h_start
+    END,
+    usage_1d = CASE
+      WHEN window_1d_start IS NULL OR window_1d_start = '' OR julianday(window_1d_start) IS NULL
+        OR ROUND((julianday(?8) - julianday(window_1d_start)) * 86400000.0) >= 86400000
+      THEN ?7
+      ELSE COALESCE(usage_1d, 0) + ?7
+    END,
+    window_1d_start = CASE
+      WHEN window_1d_start IS NULL OR window_1d_start = '' OR julianday(window_1d_start) IS NULL
+        OR ROUND((julianday(?8) - julianday(window_1d_start)) * 86400000.0) >= 86400000
+      THEN ?8
+      ELSE window_1d_start
+    END,
+    usage_7d = CASE
+      WHEN window_7d_start IS NULL OR window_7d_start = '' OR julianday(window_7d_start) IS NULL
+        OR ROUND((julianday(?8) - julianday(window_7d_start)) * 86400000.0) >= 604800000
+      THEN ?7
+      ELSE COALESCE(usage_7d, 0) + ?7
+    END,
+    window_7d_start = CASE
+      WHEN window_7d_start IS NULL OR window_7d_start = '' OR julianday(window_7d_start) IS NULL
+        OR ROUND((julianday(?8) - julianday(window_7d_start)) * 86400000.0) >= 604800000
+      THEN ?8
+      ELSE window_7d_start
+    END,
+    status = CASE
+      WHEN status = 'active' AND COALESCE(quota, 0) > 0 AND (COALESCE(quota_used, 0) + ?7) >= quota
+      THEN 'quota_exhausted'
+      ELSE status
+    END,
+    last_used_at = CASE
+      WHEN ?9 IS NOT NULL AND ?9 <> '' AND (last_used_at IS NULL OR ?9 > last_used_at)
+      THEN ?9
+      ELSE COALESCE(last_used_at, ?8)
+    END,
+    updated_at = ?8
+  WHERE id = ?10 AND deleted_at IS NULL
+"#;
+
 fn apply_billing_batch_sqlite(
     conn: &mut rusqlite::Connection,
     sorted_entries: &[AccumulatedBillingDelta],
-    now_ms: u64,
     now_iso_str: &str,
 ) -> Result<Vec<ApiKeyAuthRecord>, StoreError> {
     let tx = conn
@@ -2148,47 +2365,12 @@ fn apply_billing_batch_sqlite(
     let mut updated_ids = Vec::with_capacity(sorted_entries.len());
     {
         let mut update_stmt = tx
-            .prepare(
-                "UPDATE api_keys SET
-                    requests = COALESCE(requests, 0) + ?1,
-                    quota_requests_used = COALESCE(quota_requests_used, 0) + ?2,
-                    tokens_in = COALESCE(tokens_in, 0) + ?3,
-                    tokens_out = COALESCE(tokens_out, 0) + ?4,
-                    cache_read_tokens = COALESCE(cache_read_tokens, 0) + ?5,
-                    cache_creation_tokens = COALESCE(cache_creation_tokens, 0) + ?6,
-                    quota_used = COALESCE(quota_used, 0) + ?7,
-                    usage_5h = ?8, window_5h_start = ?9,
-                    usage_1d = ?10, window_1d_start = ?11,
-                    usage_7d = ?12, window_7d_start = ?13,
-                    status = ?14,
-                    last_used_at = ?15,
-                    updated_at = ?16
-                 WHERE id = ?17 AND deleted_at IS NULL",
-            )
+            .prepare_cached(APPLY_BILLING_BATCH_SQLITE_SQL)
             .map_err(|e| StoreError::Database(e.to_string()))?;
 
         for entry in sorted_entries {
-            let Some(current) = load_api_key_sqlite(&tx, &entry.key_id, true)? else {
-                continue;
-            };
-            let usd = entry.cost_usd;
-            let w5 = roll_spend_window(&current.window_5h, WINDOW_5H_MS, usd, now_ms, now_iso_str);
-            let w1d = roll_spend_window(&current.window_1d, WINDOW_1D_MS, usd, now_ms, now_iso_str);
-            let w7d = roll_spend_window(&current.window_7d, WINDOW_7D_MS, usd, now_ms, now_iso_str);
-            let next_quota_used = current.quota_used + usd;
-            let next_status = if current.status == "active"
-                && current
-                    .quota_limit
-                    .map(|lim| lim > 0.0 && next_quota_used >= lim)
-                    .unwrap_or(false)
-            {
-                "quota_exhausted"
-            } else {
-                current.status.as_str()
-            };
             let last_used = entry.last_used_at.as_deref().unwrap_or(now_iso_str);
-
-            update_stmt
+            let changed = update_stmt
                 .execute(rusqlite::params![
                     entry.requests,
                     entry.quota_requests_used,
@@ -2196,20 +2378,15 @@ fn apply_billing_batch_sqlite(
                     entry.tokens_out,
                     entry.cache_read_tokens,
                     entry.cache_creation_tokens,
-                    usd,
-                    w5.used,
-                    w5.window_start,
-                    w1d.used,
-                    w1d.window_start,
-                    w7d.used,
-                    w7d.window_start,
-                    next_status,
-                    last_used,
+                    entry.cost_usd,
                     now_iso_str,
-                    entry.key_id,
+                    last_used,
+                    &entry.key_id,
                 ])
                 .map_err(|e| StoreError::Database(e.to_string()))?;
-            updated_ids.push(entry.key_id.clone());
+            if changed > 0 {
+                updated_ids.push(entry.key_id.clone());
+            }
         }
     }
 
@@ -2247,4 +2424,354 @@ pub(crate) fn parse_iso_to_ms(s: &str) -> Option<u64> {
     DateTime::parse_from_rfc3339(s)
         .ok()
         .map(|dt| dt.timestamp_millis().max(0) as u64)
+}
+
+#[cfg(test)]
+mod master_panel_auth_tests {
+    use super::*;
+    use crate::cache::{GatewayCache, GatewayCacheConfig};
+    use crate::config::{DbBackend, StoreConfig};
+
+    #[tokio::test]
+    async fn master_key_and_panel_session_auth_parity() {
+        let dir = std::env::temp_dir().join(format!(
+            "gw-auth-master-panel-{}-{}",
+            std::process::id(),
+            current_time_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sessions_path = dir.join("panel-sessions.json");
+
+        let admin_tok = "kin-panel-admin-secret-token";
+        let user_tok = "kin-panel-user-secret-token";
+        let expired_tok = "kin-panel-expired-token";
+        let now_ms = current_time_ms();
+        let sessions_json = serde_json::json!({
+            sha256_hex(admin_tok.as_bytes()): { "user": "alice", "role": "admin", "exp": now_ms + 3_600_000 },
+            sha256_hex(user_tok.as_bytes()): { "user": "bob", "role": "user", "exp": now_ms + 3_600_000 },
+            sha256_hex(expired_tok.as_bytes()): { "user": "charlie", "role": "admin", "exp": now_ms.saturating_sub(1_000) }
+        });
+        std::fs::write(
+            &sessions_path,
+            serde_json::to_string(&sessions_json).unwrap(),
+        )
+        .unwrap();
+
+        let store_cfg = StoreConfig {
+            project_root: dir.clone(),
+            data_dir: dir.clone(),
+            db_driver: DbBackend::Sqlite,
+            ..StoreConfig::default()
+        };
+        let db = StoreDatabase::open(&store_cfg).unwrap();
+        if let StoreDatabase::Sqlite(ref sqlite) = db {
+            sqlite
+                .write(|conn| {
+                    conn.execute_batch(
+                        "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, role TEXT, status TEXT, deleted_at TEXT);
+                         CREATE TABLE IF NOT EXISTS groups (id INTEGER PRIMARY KEY, rate_multiplier REAL DEFAULT 1.0, deleted_at TEXT);
+                         CREATE TABLE IF NOT EXISTS api_keys (id TEXT PRIMARY KEY, key TEXT, key_hash TEXT, status TEXT, user_id TEXT, group_id INTEGER, max_concurrency INTEGER, quota REAL, quota_used REAL, rate_limit_5h REAL, rate_limit_1d REAL, rate_limit_7d REAL, usage_5h REAL, usage_1d REAL, usage_7d REAL, window_5h_start TEXT, window_1d_start TEXT, window_7d_start TEXT, deleted_at TEXT, category TEXT, group_type TEXT, allowed_vms TEXT, vm_pool_id TEXT, allowed_models TEXT, expires_at TEXT, quota_requests INTEGER, quota_requests_used INTEGER, rpm INTEGER);
+                         CREATE TABLE IF NOT EXISTS api_key_pool_bindings (api_key_id TEXT, pool_id TEXT, is_default INTEGER);",
+                    )
+                    .map_err(|e| StoreError::Database(e.to_string()))
+                })
+                .await
+                .unwrap();
+        }
+        let cache = Arc::new(GatewayCache::connect(GatewayCacheConfig::default()).await);
+        let auth = GatewayAuthStore::new(
+            db,
+            cache,
+            AuthStoreConfig {
+                master_api_key: Some("sk-master-super-secret".to_owned()),
+                panel_sessions_file: Some(sessions_path.clone()),
+                ..AuthStoreConfig::default()
+            },
+        );
+
+        // 1) Master key constant-time verification
+        let master = auth
+            .authenticate_api_key("sk-master-super-secret")
+            .await
+            .unwrap()
+            .expect("master key must authenticate");
+        assert_eq!(master.id.as_str(), MASTER_API_KEY_ID);
+        assert_eq!(master.role.as_str(), "master");
+        assert_eq!(master.status.as_str(), "active");
+        assert!(
+            auth.authenticate_api_key("sk-wrong-key")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 2) Panel admin session -> master role; non-admin -> panel_user; expired -> None
+        let panel_admin = auth
+            .authenticate_api_key(admin_tok)
+            .await
+            .unwrap()
+            .expect("admin panel token must authenticate");
+        assert_eq!(panel_admin.id.as_str(), "__panel:alice__");
+        assert_eq!(panel_admin.role.as_str(), "master");
+        assert_eq!(panel_admin.owner_id.as_deref(), Some("alice"));
+
+        let panel_user = auth
+            .authenticate_api_key(user_tok)
+            .await
+            .unwrap()
+            .expect("user panel token must authenticate");
+        assert_eq!(panel_user.id.as_str(), "__panel:bob__");
+        assert_eq!(panel_user.role.as_str(), "panel_user");
+
+        assert!(
+            auth.authenticate_api_key(expired_tok)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 3) Synthetic keys must never enqueue billing deltas into api_keys table
+        auth.record_billing_delta(BillingDelta {
+            api_key_id: master.id.clone(),
+            requests: 1,
+            cost_usd: 1.0,
+            ..BillingDelta::default()
+        })
+        .await
+        .unwrap();
+        auth.record_billing_delta(BillingDelta {
+            api_key_id: panel_admin.id.clone(),
+            requests: 1,
+            cost_usd: 1.0,
+            ..BillingDelta::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(auth.pending_billing_count(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod atomic_window_tests {
+    use super::*;
+    use crate::cache::GatewayCacheConfig;
+    use crate::config::{DbBackend, StoreConfig};
+    use crate::traits::AuthStore;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn redisless_dual_process_concurrent_sqlite_billing_preserves_every_cent_and_rolls_windows_atomically()
+     {
+        let dir = std::env::temp_dir().join(format!("kin_atomic_auth_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mk_db = || {
+            StoreDatabase::open(&StoreConfig {
+                data_dir: dir.clone(),
+                db_driver: DbBackend::Sqlite,
+                ..StoreConfig::default()
+            })
+            .unwrap()
+        };
+
+        let db_a = mk_db();
+        if let StoreDatabase::Sqlite(ref sq) = db_a {
+            sq.write(|conn| {
+                conn.execute_batch(
+                    "CREATE TABLE api_keys (
+                        id TEXT PRIMARY KEY,
+                        key_hash TEXT,
+                        user_id TEXT,
+                        status TEXT DEFAULT 'active',
+                        allowed_vms TEXT DEFAULT '[]',
+                        vm_pool_id TEXT,
+                        allowed_models TEXT DEFAULT '[]',
+                        quota REAL DEFAULT 0,
+                        quota_used REAL DEFAULT 0,
+                        rate_limit_5h REAL DEFAULT 0,
+                        usage_5h REAL DEFAULT 0,
+                        window_5h_start TEXT,
+                        rate_limit_1d REAL DEFAULT 0,
+                        usage_1d REAL DEFAULT 0,
+                        window_1d_start TEXT,
+                        rate_limit_7d REAL DEFAULT 0,
+                        usage_7d REAL DEFAULT 0,
+                        window_7d_start TEXT,
+                        max_concurrency INTEGER DEFAULT 0,
+                        category TEXT DEFAULT 'oauth',
+                        group_type TEXT DEFAULT 'all',
+                        group_id INTEGER,
+                        expires_at TEXT,
+                        quota_requests INTEGER DEFAULT 0,
+                        quota_requests_used INTEGER DEFAULT 0,
+                        requests INTEGER DEFAULT 0,
+                        tokens_in INTEGER DEFAULT 0,
+                        tokens_out INTEGER DEFAULT 0,
+                        cache_read_tokens INTEGER DEFAULT 0,
+                        cache_creation_tokens INTEGER DEFAULT 0,
+                        rpm INTEGER DEFAULT 0,
+                        last_used_at TEXT,
+                        updated_at TEXT,
+                        deleted_at TEXT
+                    );
+                    INSERT INTO api_keys (id, key_hash, status, quota)
+                    VALUES ('k-race-1', 'hash-race-1', 'active', 100.0);",
+                )
+                .map_err(|e| StoreError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+        }
+
+        // Two completely independent GatewayAuthStore instances without Redis (simulating Rust + sibling writer)
+        let db_b = mk_db();
+        let store_a = GatewayAuthStore::new(
+            db_a.clone(),
+            Arc::new(GatewayCache::new(GatewayCacheConfig::default())),
+            AuthStoreConfig {
+                write_behind_enabled: false,
+                ..AuthStoreConfig::default()
+            },
+        );
+        let store_b = GatewayAuthStore::new(
+            db_b,
+            Arc::new(GatewayCache::new(GatewayCacheConfig::default())),
+            AuthStoreConfig {
+                write_behind_enabled: false,
+                ..AuthStoreConfig::default()
+            },
+        );
+
+        let base_ms: u64 = 1_796_601_600_000; // 2026-12-07T00:00:00.000Z
+        let mut handles = Vec::new();
+        for i in 0..40u64 {
+            let st = if i % 2 == 0 {
+                Arc::clone(&store_a)
+            } else {
+                Arc::clone(&store_b)
+            };
+            handles.push(tokio::spawn(async move {
+                st.record_billing_delta(BillingDelta {
+                    api_key_id: CompactString::const_new("k-race-1"),
+                    requests: 1,
+                    tokens_in: 100,
+                    tokens_out: 50,
+                    cache_read: 20,
+                    cache_write: 10,
+                    cost_usd: 0.25,
+                    now_ms: base_ms + (i * 10),
+                    force_sync_flush: true,
+                })
+                .await
+                .unwrap();
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        // Verify 40 concurrent dual-instance writes produced ZERO lost updates!
+        let check_row = |db: &StoreDatabase| {
+            let db = db.clone();
+            async move {
+                if let StoreDatabase::Sqlite(ref sq) = db {
+                    sq.read(|conn| {
+                        conn.query_row(
+                            "SELECT requests, quota_requests_used, tokens_in, tokens_out,
+                                    quota_used, usage_5h, window_5h_start, usage_1d, usage_7d
+                             FROM api_keys WHERE id = 'k-race-1'",
+                            [],
+                            |r| {
+                                Ok((
+                                    r.get::<_, i64>(0)?,
+                                    r.get::<_, i64>(1)?,
+                                    r.get::<_, i64>(2)?,
+                                    r.get::<_, i64>(3)?,
+                                    r.get::<_, f64>(4)?,
+                                    r.get::<_, f64>(5)?,
+                                    r.get::<_, Option<String>>(6)?,
+                                    r.get::<_, f64>(7)?,
+                                    r.get::<_, f64>(8)?,
+                                ))
+                            },
+                        )
+                        .map_err(|e| StoreError::Database(e.to_string()))
+                    })
+                    .await
+                    .unwrap()
+                } else {
+                    unreachable!()
+                }
+            }
+        };
+
+        let (reqs, q_reqs, t_in, t_out, q_used, u5h, w5_start, u1d, u7d) = check_row(&db_a).await;
+        assert_eq!(reqs, 40);
+        assert_eq!(q_reqs, 40);
+        assert_eq!(t_in, 4_000);
+        assert_eq!(t_out, 2_000);
+        assert!((q_used - 10.0).abs() < 1e-9);
+        assert!((u5h - 10.0).abs() < 1e-9);
+        assert!((u1d - 10.0).abs() < 1e-9);
+        assert!((u7d - 10.0).abs() < 1e-9);
+        let initial_w5_ms = parse_iso_to_ms(w5_start.as_deref().unwrap()).unwrap();
+
+        // 1ms BEFORE 5h window expiry -> still accumulates into `usage_5h`!
+        let before_5h_iso = ms_to_iso(initial_w5_ms + WINDOW_5H_MS - 1);
+        if let StoreDatabase::Sqlite(ref sq) = db_a {
+            sq.write(move |conn| {
+                apply_billing_batch_sqlite(
+                    conn,
+                    &[AccumulatedBillingDelta {
+                        key_id: "k-race-1".to_string(),
+                        requests: 1,
+                        quota_requests_used: 1,
+                        cost_usd: 1.5,
+                        last_used_at: Some(before_5h_iso.clone()),
+                        ..Default::default()
+                    }],
+                    &before_5h_iso,
+                )
+            })
+            .await
+            .unwrap();
+        }
+        let (_, _, _, _, _, u5h_before, w5_before, u1d_before, _) = check_row(&db_a).await;
+        assert!((u5h_before - 11.5).abs() < 1e-9);
+        assert_eq!(w5_before, w5_start);
+        assert!((u1d_before - 11.5).abs() < 1e-9);
+
+        // Exact 5h boundary (`+18_000_000 ms`) -> `usage_5h` resets to `2.0`, while `usage_1d` & `usage_7d` accumulate to `13.5`!
+        let at_5h_iso = ms_to_iso(initial_w5_ms + WINDOW_5H_MS);
+        let at_5h_expected = at_5h_iso.clone();
+        if let StoreDatabase::Sqlite(ref sq) = db_a {
+            sq.write(move |conn| {
+                apply_billing_batch_sqlite(
+                    conn,
+                    &[AccumulatedBillingDelta {
+                        key_id: "k-race-1".to_string(),
+                        requests: 1,
+                        quota_requests_used: 1,
+                        cost_usd: 2.0,
+                        last_used_at: Some(at_5h_iso.clone()),
+                        ..Default::default()
+                    }],
+                    &at_5h_iso,
+                )
+            })
+            .await
+            .unwrap();
+        }
+        let (_, _, _, _, q_after, u5h_after, w5_after, u1d_after, u7d_after) =
+            check_row(&db_a).await;
+        assert!((q_after - 13.5).abs() < 1e-9);
+        assert!((u5h_after - 2.0).abs() < 1e-9);
+        assert_eq!(w5_after.as_deref(), Some(at_5h_expected.as_str()));
+        assert!((u1d_after - 13.5).abs() < 1e-9);
+        assert!((u7d_after - 13.5).abs() < 1e-9);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

@@ -10,6 +10,18 @@ import {
 } from '../../src/lib/pool/upstream-error-policy.mjs'
 import { classifyErrorClass } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
+test('scheduler classifies only a full runtime queue as kernel_busy', () => {
+  assert.equal(classifyErrorClass({ status: 503, errorCode: 'runtime_queue_full' }), 'kernel_busy')
+  assert.equal(
+    classifyErrorClass({ status: 503, errorCode: 'runtime_queue_full', upstreamType: 'overloaded_error' }),
+    'kernel_busy',
+  )
+  assert.equal(classifyErrorClass({ status: 503, errorCode: 'provider_error' }), 'server5xx')
+  assert.equal(classifyErrorClass({ status: 503, errorCode: 'slot_busy' }), 'server5xx')
+  assert.equal(classifyErrorClass({ status: 504, errorCode: 'runtime_queue_timeout' }), 'timeout')
+  assert.equal(classifyErrorClass({ status: 503, errorCode: 'overloaded' }), 'overloaded529')
+})
+
 test('broken native handoff contracts stop without replaying or cooling an account', () => {
   for (const code of [
     'native_handoff_missing',

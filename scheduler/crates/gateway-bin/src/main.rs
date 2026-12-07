@@ -1,9 +1,9 @@
 #[cfg(unix)]
 use gateway_bin::start_embedded_scheduler_uds_with_services;
 use gateway_bin::{
-    DataplaneMode, GatewayConfig, GatewayHttpState, GatewayRole, GatewayStatsCollector,
-    HandoverCoordinator, NodeSupervisor, SpecReloadCoordinator, WiredGatewayRuntime,
-    build_gateway_router,
+    DataplaneMode, GatewayConfig, GatewayHttpState, GatewayRateLimiter, GatewayRole,
+    GatewayStatsCollector, HandoverCoordinator, NodeSupervisor, SpecReloadCoordinator,
+    WiredGatewayRuntime, build_gateway_router,
 };
 use gateway_proto::{SpecRegistry, global_spec_registry};
 use scheduler_core::{EngineOptions, SchedulerEngine};
@@ -69,6 +69,8 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
     let dataplane = wired.as_ref().map(|w| w.dataplane.clone());
     let log_sink = wired.as_ref().map(|w| Arc::clone(&w.dataplane.log_sink));
     let billing_auth = wired.as_ref().map(|w| Arc::clone(&w.store.auth));
+    let scheduler_store = wired.as_ref().map(|w| Arc::clone(&w.store.scheduler_store));
+    let observability = wired.as_ref().map(|w| Arc::clone(&w.store.observability));
     let bg_tasks = wired
         .as_ref()
         .map(|w| w.background_task_names())
@@ -143,6 +145,11 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
         dataplane,
     )
     .with_dataplane_platforms(cfg.dataplane_platforms)
+    .with_rate_limiter(GatewayRateLimiter::new(
+        cfg.rate_capacity,
+        cfg.rate_refill_per_sec,
+        cfg.rate_capacity_explicit,
+    ))
     .with_internal_stats(cfg.internal_token.clone(), stats_collector)
     .with_spec_reload(cfg.internal_token.clone(), spec_reload);
     let router = build_gateway_router(http_state);
@@ -198,11 +205,13 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
                         }
                     }
                     handover
-                        .handle_sigusr1(
+                        .handle_sigusr1_with_persistence(
                             node_supervisor.as_ref(),
                             log_sink.as_ref(),
                             billing_auth.as_ref(),
                             Some(&engine),
+                            scheduler_store.as_ref(),
+                            observability.as_ref(),
                         )
                         .await;
                 }
@@ -227,11 +236,13 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
                         w.stop_background_jobs_graceful(Duration::from_secs(3)).await;
                     }
                     handover
-                        .finalize_sigterm(
+                        .finalize_sigterm_with_persistence(
                             node_supervisor,
                             log_sink.as_ref(),
                             billing_auth.as_ref(),
                             Some(&engine),
+                            scheduler_store.as_ref(),
+                            observability.as_ref(),
                         )
                         .await;
                     break;
@@ -251,11 +262,13 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
                         w.stop_background_jobs_graceful(Duration::from_secs(3)).await;
                     }
                     handover
-                        .finalize_sigterm(
+                        .finalize_sigterm_with_persistence(
                             node_supervisor,
                             log_sink.as_ref(),
                             billing_auth.as_ref(),
                             Some(&engine),
+                            scheduler_store.as_ref(),
+                            observability.as_ref(),
                         )
                         .await;
                     break;
@@ -278,11 +291,13 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
                 .await;
         }
         handover
-            .finalize_sigterm(
+            .finalize_sigterm_with_persistence(
                 node_supervisor,
                 log_sink.as_ref(),
                 billing_auth.as_ref(),
                 Some(&engine),
+                scheduler_store.as_ref(),
+                observability.as_ref(),
             )
             .await;
     }

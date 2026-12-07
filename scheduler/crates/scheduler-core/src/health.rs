@@ -215,7 +215,7 @@ pub fn apply_failure(
     events: &EventRingBuffer,
     now_ms: u64,
 ) -> FailureVerdict {
-    // 1. Classify request faults that MUST NOT penalize or cool down the node.
+    // 1. Classify non-node faults that MUST NOT penalize or cool down the node.
     //    Infer first so callers that omit `error_class` (e.g. plain 400/404/413/422) are exempt too.
     let effective_class = infer_error_class(failure);
     if is_request_fault(effective_class, failure.http_status) {
@@ -789,6 +789,7 @@ pub fn apply_failure(
             | ErrorClass::Refusal
             | ErrorClass::ContextTooLong
             | ErrorClass::RequestProtocol
+            | ErrorClass::KernelBusy
             | ErrorClass::PermanentBan => {}
         }
         st.sync_fast(&node_rt.fast);
@@ -918,6 +919,14 @@ pub fn infer_error_class(f: &FailureReport) -> ErrorClass {
         return f.error_class;
     }
     if f.http_status == 503
+        && [f.error_signature.as_deref(), f.error_message.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|detail| detail.to_ascii_lowercase().contains("runtime_queue_full"))
+    {
+        return ErrorClass::KernelBusy;
+    }
+    if f.http_status == 503
         && (f.error_signature.as_deref().is_some_and(|sig| {
             sig.eq_ignore_ascii_case("gemini_upstream_unavailable")
                 || sig.eq_ignore_ascii_case("upstream_unavailable")
@@ -954,13 +963,14 @@ pub fn infer_error_class(f: &FailureReport) -> ErrorClass {
     }
 }
 
-/// Request-side faults (including local protocol validation and plain 4xx except 403/429)
-/// are never the node's fault: no cooldown, no Sink, no sticky unbinding.
+/// Request-side faults and kernel queue saturation are not node faults:
+/// no cooldown, no Sink, no sticky unbinding.
 pub fn is_request_fault(effective_class: ErrorClass, http_status: u16) -> bool {
     match effective_class {
         ErrorClass::JevBlocked
         | ErrorClass::Refusal
         | ErrorClass::ContextTooLong
+        | ErrorClass::KernelBusy
         | ErrorClass::RequestProtocol => true,
         ErrorClass::Client4xx => http_status != 403 && http_status != 429,
         _ => false,
@@ -1174,6 +1184,123 @@ pub fn unrest_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scheduler_proto::{ModelFamily, ScopedSessionKey};
+
+    #[test]
+    fn kernel_busy_records_repeated_failures_without_node_penalty() {
+        let node_key = CompactString::const_new("claude_vm:n1");
+        let lease = ActiveLease {
+            lease_id: CompactString::const_new("lease_1"),
+            request_id: CompactString::const_new("req_busy"),
+            attempt_no: 1,
+            controller_epoch: CompactString::const_new("ep1"),
+            origin_pool_id: CompactString::const_new("p1"),
+            resolved_pool_id: CompactString::const_new("p1"),
+            model: CompactString::const_new("m"),
+            model_group: None,
+            model_family: ModelFamily::Claude,
+            quota_group: None,
+            provider: Provider::Anthropic,
+            node_key: node_key.clone(),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::const_new("n1"),
+            session_key: ScopedSessionKey::new("p1", ModelFamily::Claude, "s1"),
+            parent_session_key: None,
+            machine_id: None,
+            daily_account_key: None,
+            is_ephemeral_probe: false,
+            is_probe_one: false,
+            stood_in: false,
+            preserve_machine_home: false,
+            keep_session_pin: false,
+            prior_node_key: None,
+            prior_generation: 0,
+            parent_node_key: None,
+            reset_generation: 0,
+            target_generation: 0,
+            committed: false,
+            strict_session_overflow: false,
+            gate_hold: None,
+            created_at_ms: 1_000,
+            expires_at_ms: 10_000,
+        };
+        let nodes = DashMap::new();
+        let node = Arc::new(NodeRuntimeState::default());
+        nodes.insert(node_key, Arc::clone(&node));
+        let poison_tracker = DashMap::new();
+        let provider_last_healthy = DashMap::new();
+        mark_provider_healthy(&provider_last_healthy, Provider::Anthropic, 1_000);
+        let sink_counter = AtomicU64::new(0);
+        let delta_ring = DirtyDeltaRing::new();
+        let events = EventRingBuffer::new("ep1");
+        let failure = FailureReport {
+            http_status: 503,
+            error_class: ErrorClass::KernelBusy,
+            error_signature: Some("runtime_queue_full".to_owned()),
+            retry_after_sec: Some(30),
+            ..Default::default()
+        };
+
+        for now_ms in 1_001..=1_003 {
+            assert_eq!(
+                apply_failure(
+                    &lease,
+                    &failure,
+                    &nodes,
+                    &poison_tracker,
+                    &provider_last_healthy,
+                    &sink_counter,
+                    &delta_ring,
+                    &events,
+                    now_ms,
+                ),
+                FailureVerdict::Recorded
+            );
+            let state = node.inner.lock();
+            assert_eq!(state.node_cooldown_until_ms, 0);
+            assert!(state.model_cooldowns.is_empty());
+            assert_eq!(state.consecutive_failures, 0);
+            assert_eq!(state.sink_seq, 0);
+            assert!(
+                poison_tracker.is_empty(),
+                "kernel busy entered the poison window"
+            );
+        }
+    }
+
+    #[test]
+    fn infers_kernel_busy_from_503_signature_or_message() {
+        for (signature, message, status, expected) in [
+            (
+                Some("worker: runtime_queue_full"),
+                None,
+                503,
+                ErrorClass::KernelBusy,
+            ),
+            (
+                None,
+                Some("kernel: RUNTIME_QUEUE_FULL"),
+                503,
+                ErrorClass::KernelBusy,
+            ),
+            (Some("provider_error"), None, 503, ErrorClass::Server5xx),
+            (
+                Some("runtime_queue_timeout"),
+                None,
+                504,
+                ErrorClass::Timeout,
+            ),
+            (Some("runtime_queue_full"), None, 504, ErrorClass::Timeout),
+        ] {
+            let failure = FailureReport {
+                http_status: status,
+                error_signature: signature.map(str::to_owned),
+                error_message: message.map(str::to_owned),
+                ..Default::default()
+            };
+            assert_eq!(infer_error_class(&failure), expected);
+        }
+    }
 
     #[test]
     fn forced_release_before_commit_recovery_never_leaks_committed_in_flight() {

@@ -24,37 +24,173 @@ use gateway_proto::{
 };
 use gateway_risk::{PreDispatchDecision, PreDispatchGate, PreDispatchInput};
 use gateway_store::{
-    ApiKeyAuthRecord, AuthStore, FleetSnapshotStore, LogSink, QuotaCheckVerdict, StoreError,
-    check_api_key_quota,
+    ApiKeyAuthRecord, AuthStore, BillingDelta, FleetSnapshotStore, LogSink, MASTER_API_KEY_ID,
+    PANEL_SESSION_KEY_PREFIX, QuotaCheckVerdict, SidebandObservabilitySink, StoreError,
+    UsageLogRow, check_api_key_quota,
 };
 use gateway_upstream::{
-    EnabledTargetPlatforms, FailoverRunner, GatewayError, InboundEndpointKind,
-    UnifiedExecutionOutcome, UnifiedRequestContext,
+    AGENT_SESSION_DEFAULT_TIMEOUT_MS, AgentSessionClient, AgentSessionDispatchRequest,
+    AgentSessionDispatchResult, AgentSessionStreamEvent, AgentSessionTerminalUsage,
+    ClusterDirectDialer, EnabledTargetPlatforms, FailoverRunner, GatewayError, InboundEndpointKind,
+    LeaseGuard, PriceCatalog, PricingChannelContext, UnifiedExecutionOutcome, UnifiedPricingInput,
+    UnifiedRequestContext, derive_scoped_kernel_session_id, emit_sideband_observability,
+    format_utc_rfc3339_ms, has_valid_agent_prompt, resolve_agent_tenant_principal,
+    should_force_sync_flush,
 };
 use http_body_util::BodyExt;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use scheduler_core::SchedulerEngine;
 use scheduler_daemon::auth::{INTERNAL_TOKEN_HEADER, constant_time_token_eq};
+use scheduler_proto::{
+    AcquireRequest, ApiKeyScope, ErrorClass, FailureReport, ModelFamily, NodeKey, PoolBindingMode,
+    ReleaseOutcome,
+};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
 use tracing::{debug, warn};
 
 const MAX_ANTHROPIC_BODY_BYTES: usize = 64 * 1024 * 1024;
+const RATE_LIMITER_MAX_BUCKETS: usize = 10_000;
+
+#[derive(Clone, Debug)]
+struct RateBucket {
+    tokens: f64,
+    last: Instant,
+}
+
+/// Global token-bucket rate limiter matching `src/lib/core/security.mjs:61-94` (`createRateLimiter`)
+/// and `src/server.mjs` (`requireAuthAsync`):
+/// - `capacity <= 0 || refill_per_sec <= 0` disables limiting.
+/// - Bounded to `10_000` buckets (sweeps refilled buckets first, then evicts oldest).
+/// - Panel sessions (`__panel:<user>__`) are always bucketed under `panel:<user>`.
+/// - Master Key (`__master__`) is unlimited unless `rate_capacity_explicit == true` (`KIN_RATE_CAP` set).
+/// - Managed API keys follow their own panel limits (quota/window/concurrency).
+#[derive(Clone, Debug)]
+pub struct GatewayRateLimiter {
+    capacity: f64,
+    refill_per_sec: f64,
+    rate_capacity_explicit: bool,
+    buckets: Arc<Mutex<HashMap<String, RateBucket>>>,
+}
+
+impl GatewayRateLimiter {
+    pub fn new(capacity: f64, refill_per_sec: f64, rate_capacity_explicit: bool) -> Self {
+        Self {
+            capacity,
+            refill_per_sec,
+            rate_capacity_explicit,
+            buckets: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.capacity.is_finite()
+            && self.refill_per_sec.is_finite()
+            && self.capacity > 0.0
+            && self.refill_per_sec > 0.0
+    }
+
+    pub fn bucket_count(&self) -> usize {
+        self.buckets.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// Consume 1 token for `bucket_key`; returns `Err(retry_after_sec)` when rate-limited.
+    pub fn allow(&self, bucket_key: &str) -> Result<(), u64> {
+        if !self.is_enabled() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bucket) = guard.get_mut(bucket_key) {
+            let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
+            bucket.tokens = (bucket.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+            bucket.last = now;
+            if bucket.tokens < 1.0 {
+                let deficit = (1.0 - bucket.tokens).max(0.0);
+                let retry_after = (deficit / self.refill_per_sec).ceil().max(1.0) as u64;
+                return Err(retry_after);
+            }
+            bucket.tokens -= 1.0;
+            return Ok(());
+        }
+
+        if guard.len() >= RATE_LIMITER_MAX_BUCKETS {
+            let cap = self.capacity;
+            let refill = self.refill_per_sec;
+            guard.retain(|_, b| {
+                let elapsed = now.saturating_duration_since(b.last).as_secs_f64();
+                b.tokens + elapsed * refill < cap
+            });
+            if guard.len() >= RATE_LIMITER_MAX_BUCKETS {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, b)| b.last)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+        }
+
+        if self.capacity < 1.0 {
+            let deficit = (1.0 - self.capacity).max(0.0);
+            let retry_after = (deficit / self.refill_per_sec).ceil().max(1.0) as u64;
+            return Err(retry_after);
+        }
+        guard.insert(
+            bucket_key.to_owned(),
+            RateBucket {
+                tokens: self.capacity - 1.0,
+                last: now,
+            },
+        );
+        Ok(())
+    }
+
+    /// Apply Node `requireAuthAsync` rate-limit semantics to an authenticated key record.
+    pub fn check_authenticated(&self, api_key: &ApiKeyAuthRecord) -> Result<(), u64> {
+        if !self.is_enabled() {
+            return Ok(());
+        }
+        if api_key.id == MASTER_API_KEY_ID {
+            if self.rate_capacity_explicit {
+                let key = format!("master:{}", api_key.key_hash);
+                return self.allow(&key);
+            }
+            return Ok(());
+        }
+        if let Some(user) = api_key
+            .id
+            .strip_prefix(PANEL_SESSION_KEY_PREFIX)
+            .and_then(|s| s.strip_suffix("__"))
+        {
+            let key = format!("panel:{user}");
+            return self.allow(&key);
+        }
+        Ok(())
+    }
+}
 
 /// Trait-wired Rust dataplane handles injected into `GatewayHttpState`.
 /// Wave 3 binds the concrete constructors from `gateway-{store,risk,proto,upstream}`.
 #[derive(Clone)]
 pub struct GatewayDataPlane {
+    pub engine: Arc<SchedulerEngine>,
     pub auth_store: Arc<dyn AuthStore>,
     pub fleet_store: Arc<dyn FleetSnapshotStore>,
     pub pre_dispatch: Arc<dyn PreDispatchGate>,
     pub failover: Arc<FailoverRunner>,
     pub log_sink: Arc<dyn LogSink>,
+    pub agent_sessions: Arc<AgentSessionClient>,
+    pub price_catalog: Arc<PriceCatalog>,
+    pub direct_dialer: Arc<ClusterDirectDialer>,
+    pub observability: Option<Arc<dyn SidebandObservabilitySink>>,
 }
 
 #[derive(Clone)]
@@ -69,6 +205,7 @@ pub struct GatewayHttpState {
     pub internal_token: Option<Arc<String>>,
     pub stats: Option<GatewayStatsCollector>,
     pub spec_reload: Option<SpecReloadCoordinator>,
+    pub rate_limiter: Option<GatewayRateLimiter>,
 }
 
 impl GatewayHttpState {
@@ -93,7 +230,13 @@ impl GatewayHttpState {
             internal_token: None,
             stats: None,
             spec_reload: None,
+            rate_limiter: None,
         }
+    }
+
+    pub fn with_rate_limiter(mut self, rate_limiter: GatewayRateLimiter) -> Self {
+        self.rate_limiter = Some(rate_limiter);
+        self
     }
 
     pub fn with_dataplane_platforms(mut self, platforms: DataplanePlatforms) -> Self {
@@ -232,6 +375,15 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
         && (path == "/v1/messages" || path == "/messages")
     {
         return handle_anthropic_shadow(&state, req, inflight).await;
+    }
+
+    // 5b. CRAG V5.1 `POST /v1/agent/sessions` (native Rust multisession streaming when Anthropic
+    //     dataplane is enabled; falls back to hosted Node `:8788` otherwise).
+    if method == Method::POST && (path == "/v1/agent/sessions" || path == "/agent/sessions") {
+        if state.dataplane_platforms.anthropic && state.dataplane.is_some() {
+            return handle_agent_sessions_http(&state, req, inflight).await;
+        }
+        return proxy_http_streaming(&state, req, inflight).await;
     }
 
     // 6. Full-protocol unified Rust dataplane dispatch across Anthropic, OpenAI Chat,
@@ -392,11 +544,35 @@ fn reject_overloaded(is_admin: bool, code: &str, message: &str) -> Response {
     resp
 }
 
+fn extract_panel_token(headers: &http::HeaderMap) -> Option<String> {
+    if let Some(v) = headers.get("x-panel-token").and_then(|v| v.to_str().ok()) {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+        for part in cookie_hdr.split(';') {
+            let trimmed = part.trim();
+            if let Some(val) = trimmed.strip_prefix("kin_panel_token=") {
+                let tok = val.trim();
+                if !tok.is_empty() {
+                    return Some(tok.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn extract_api_key_token(headers: &http::HeaderMap) -> Option<String> {
     extract_api_key_token_with_uri(headers, None)
 }
 
 fn extract_api_key_token_with_uri(headers: &http::HeaderMap, uri: Option<&Uri>) -> Option<String> {
+    if let Some(panel_tok) = extract_panel_token(headers) {
+        return Some(panel_tok);
+    }
     for hdr_name in ["x-api-key", "x-goog-api-key"] {
         if let Some(v) = headers.get(hdr_name).and_then(|v| v.to_str().ok()) {
             let trimmed = v.trim();
@@ -686,6 +862,7 @@ async fn handle_anthropic_shadow(
 
 async fn authenticate_and_check_quota(
     dp: &GatewayDataPlane,
+    rate_limiter: Option<&GatewayRateLimiter>,
     headers: &http::HeaderMap,
     uri: &Uri,
     proto: WireProtocol,
@@ -719,6 +896,21 @@ async fn authenticate_and_check_quota(
             ));
         }
     };
+
+    if let Some(limiter) = rate_limiter {
+        if let Err(retry_after) = limiter.check_authenticated(&api_key) {
+            let mut resp = localized_error_response(
+                proto,
+                429,
+                "gateway_rate_limit",
+                "Gateway rate limit exceeded. Retry later.",
+            );
+            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            return Err(resp);
+        }
+    }
 
     let now_ms = current_time_ms();
     match check_api_key_quota(&api_key, now_ms) {
@@ -879,7 +1071,15 @@ async fn handle_unified_http(
         }
     }
 
-    let api_key = match authenticate_and_check_quota(dp, &parts.headers, &parts.uri, proto).await {
+    let api_key = match authenticate_and_check_quota(
+        dp,
+        state.rate_limiter.as_ref(),
+        &parts.headers,
+        &parts.uri,
+        proto,
+    )
+    .await
+    {
         Ok(rec) => rec,
         Err(resp) => return resp,
     };
@@ -1011,6 +1211,852 @@ async fn handle_unified_http(
     }
 }
 
+struct AgentSessionBillingCtx {
+    dp: GatewayDataPlane,
+    request_id: CompactString,
+    api_key: ApiKeyAuthRecord,
+    requested_model: String,
+    public_session_id: String,
+    kernel_session_id: String,
+    vm_id: String,
+    account_id: Option<String>,
+    stream: bool,
+    client_ip: Option<String>,
+    user_agent: Option<String>,
+    inbound_body: serde_json::Value,
+    started_at: Instant,
+}
+
+impl AgentSessionBillingCtx {
+    async fn record_outcome(
+        &self,
+        status: u16,
+        usage: Option<&AgentSessionTerminalUsage>,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+    ) {
+        let now_ms = current_time_ms();
+        let duration_ms = self.started_at.elapsed().as_millis() as i64;
+        let resolved_model = usage
+            .and_then(|u| u.model.as_deref())
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or(if self.requested_model.trim().is_empty() {
+                "claude-sonnet-4-6"
+            } else {
+                self.requested_model.as_str()
+            });
+
+        let (in_tok, out_tok, cr_tok, cc_tok, official_cost, is_err, stop_reason) = match usage {
+            Some(u) => (
+                u.input_tokens,
+                u.output_tokens,
+                u.cache_read_tokens,
+                u.cache_creation_tokens,
+                u.official_cost_usd,
+                u.is_error,
+                u.subtype.clone(),
+            ),
+            None => (
+                0,
+                0,
+                0,
+                0,
+                None,
+                status >= 400 || error_code.is_some(),
+                None,
+            ),
+        };
+
+        let pricing_in = UnifiedPricingInput {
+            input_tokens: in_tok,
+            output_tokens: out_tok,
+            cache_read_tokens: cr_tok,
+            cache_creation_tokens: cc_tok,
+            channel: PricingChannelContext {
+                via: Some("crag-agent-sessions".to_owned()),
+                auth_method: None,
+            },
+            ..UnifiedPricingInput::default()
+        };
+        let mut cost = self.dp.price_catalog.calculate_cost(
+            resolved_model,
+            &pricing_in,
+            self.api_key.rate_multiplier,
+            now_ms as i64,
+        );
+        if let Some(off) = official_cost.filter(|c| c.is_finite() && *c > 0.0) {
+            let mult = if self.api_key.rate_multiplier.is_finite()
+                && self.api_key.rate_multiplier >= 0.0
+            {
+                self.api_key.rate_multiplier
+            } else {
+                1.0
+            };
+            cost.total_cost = off;
+            cost.actual_cost = (off * mult * 1_000_000.0).round() / 1_000_000.0;
+        }
+
+        let has_billable =
+            in_tok > 0 || out_tok > 0 || cr_tok > 0 || cc_tok > 0 || cost.actual_cost > 0.0;
+        if has_billable {
+            let force_sync_flush = should_force_sync_flush(&self.api_key, cost.actual_cost, now_ms);
+            let _ = self
+                .dp
+                .auth_store
+                .record_billing_delta(BillingDelta {
+                    api_key_id: self.api_key.id.clone(),
+                    requests: 1,
+                    tokens_in: in_tok,
+                    tokens_out: out_tok,
+                    cache_read: cr_tok,
+                    cache_write: cc_tok,
+                    cost_usd: cost.actual_cost,
+                    now_ms,
+                    force_sync_flush,
+                })
+                .await;
+        }
+
+        let final_state = if is_err || status >= 400 {
+            "error"
+        } else {
+            "completed"
+        };
+        let row = UsageLogRow {
+            id: self.request_id.to_string(),
+            request_id: self.request_id.to_string(),
+            created_at: format_utc_rfc3339_ms(now_ms),
+            log_mode: Some("rust_dataplane".to_owned()),
+            method: Some("POST".to_owned()),
+            path: Some("/v1/agent/sessions".to_owned()),
+            protocol: Some("anthropic.agent_sessions".to_owned()),
+            model: Some(resolved_model.to_owned()),
+            stream: Some(i32::from(self.stream)),
+            status: Some(status as i32),
+            duration_ms: Some(duration_ms),
+            api_key_kind: Some("managed".to_owned()),
+            api_key_id: Some(self.api_key.id.to_string()),
+            vm_id: Some(self.vm_id.clone()),
+            account_id: self.account_id.clone(),
+            input_tokens: in_tok as i64,
+            output_tokens: out_tok as i64,
+            error_code: error_code.map(str::to_owned),
+            error_message: error_message.map(str::to_owned),
+            user_agent: self.user_agent.clone(),
+            ip_address: self.client_ip.clone(),
+            via: Some("crag-agent-sessions".to_owned()),
+            cache_read_tokens: cr_tok as i64,
+            cache_creation_tokens: Some(cc_tok as i64),
+            requested_model: (!self.requested_model.is_empty())
+                .then(|| self.requested_model.clone()),
+            upstream_model: Some(resolved_model.to_owned()),
+            stop_reason,
+            attempt_count: Some(1),
+            final_state: Some(final_state.to_owned()),
+            final_account_id: self.account_id.clone(),
+            usage_account_id: self.account_id.clone(),
+            input_cost: Some(cost.input_cost),
+            output_cost: Some(cost.output_cost),
+            cache_read_cost: Some(cost.cache_read_cost),
+            cache_creation_cost: Some(cost.cache_creation_cost),
+            web_search_requests: cost.web_search_requests as i32,
+            web_search_cost: Some(cost.web_search_cost),
+            total_cost: Some(cost.total_cost),
+            pricing_model: {
+                let pm = cost.db_pricing_model();
+                (!pm.is_empty()).then(|| pm.to_owned())
+            },
+            price_source: cost.price_source.clone(),
+            price_version: cost.price_version.clone(),
+            user_id: self.api_key.owner_id.as_ref().map(|s| s.to_string()),
+            actual_cost: Some(cost.actual_cost),
+            rate_multiplier: Some(self.api_key.rate_multiplier),
+            session_id: Some(self.public_session_id.clone()),
+            outbound_session_id: Some(self.kernel_session_id.clone()),
+            scheduler_session_id: Some(self.kernel_session_id.clone()),
+            upstream_status: Some(status as i32),
+            upstream_type: Some("crag-uds".to_owned()),
+            ..UsageLogRow::default()
+        };
+
+        if let Some(obs) = self.dp.observability.as_ref() {
+            emit_sideband_observability(obs, &row, now_ms, Some(&self.inbound_body));
+        }
+        self.dp.log_sink.enqueue_usage(row);
+    }
+}
+
+fn is_model_allowed_by_key(allowed_models: &[CompactString], requested: &str) -> bool {
+    if allowed_models.is_empty() || requested.trim().is_empty() {
+        return true;
+    }
+    let req_lower = requested.trim().to_ascii_lowercase();
+    allowed_models.iter().any(|pattern| {
+        let pat = pattern.trim().to_ascii_lowercase();
+        if pat == "*" || pat == req_lower {
+            true
+        } else if let Some(prefix) = pat.strip_suffix('*') {
+            req_lower.starts_with(prefix)
+        } else {
+            false
+        }
+    })
+}
+
+async fn handle_agent_sessions_http(
+    state: &GatewayHttpState,
+    req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let proto = WireProtocol::Anthropic;
+    let Some(dp) = state.dataplane.clone() else {
+        return localized_error_response(
+            proto,
+            503,
+            "dataplane_unwired",
+            "Rust agent sessions dataplane is not initialized",
+        );
+    };
+
+    let started_at = Instant::now();
+    let (mut parts, body) = req.into_parts();
+    let raw_bytes = match axum::body::to_bytes(body, MAX_ANTHROPIC_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(e) => {
+            return localized_error_response(
+                proto,
+                413,
+                "payload_too_large",
+                format!("request body error: {e}"),
+            );
+        }
+    };
+    let plain_bytes = match decompress_request_body_if_encoded(
+        &mut parts.headers,
+        raw_bytes,
+        MAX_ANTHROPIC_BODY_BYTES,
+    ) {
+        Ok(b) => b,
+        Err(DecompressError::PayloadTooLarge(max_bytes)) => {
+            return localized_error_response(
+                proto,
+                413,
+                "payload_too_large",
+                format!("decompressed request body exceeds {max_bytes} bytes"),
+            );
+        }
+        Err(DecompressError::UnsupportedEncoding(enc)) => {
+            return localized_error_response(
+                proto,
+                415,
+                "unsupported_content_encoding",
+                format!("unsupported Content-Encoding `{enc}`"),
+            );
+        }
+        Err(e) => {
+            return localized_error_response(proto, 400, "invalid_compressed_body", e.to_string());
+        }
+    };
+
+    // Routing opt-out check (`routing.agent_sessions.enabled === false`).
+    let routing = dp.fleet_store.routing();
+    if routing
+        .raw
+        .get("agent_sessions")
+        .and_then(|v| v.get("enabled"))
+        .and_then(|v| v.as_bool())
+        == Some(false)
+    {
+        return localized_error_response(
+            proto,
+            403,
+            "agent_sessions_disabled",
+            "Agent sessions endpoint is disabled by routing policy",
+        );
+    }
+
+    let api_key = match authenticate_and_check_quota(
+        &dp,
+        state.rate_limiter.as_ref(),
+        &parts.headers,
+        &parts.uri,
+        proto,
+    )
+    .await
+    {
+        Ok(rec) => rec,
+        Err(resp) => return resp,
+    };
+
+    let body_json: serde_json::Value =
+        match serde_json::from_slice::<serde_json::Value>(&plain_bytes) {
+            Ok(v) if v.is_object() => v,
+            Ok(_) => {
+                return localized_error_response(
+                    proto,
+                    400,
+                    "invalid_request_error",
+                    "Request body must be a JSON object",
+                );
+            }
+            Err(e) => {
+                return localized_error_response(
+                    proto,
+                    400,
+                    "invalid_request_error",
+                    format!("Invalid JSON body: {e}"),
+                );
+            }
+        };
+
+    if !has_valid_agent_prompt(&body_json) {
+        return localized_error_response(
+            proto,
+            400,
+            "invalid_request_error",
+            "Missing non-empty prompt, message.content, or user message in messages",
+        );
+    }
+
+    let requested_model = body_json
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_default();
+    if !is_model_allowed_by_key(&api_key.allowed_models, &requested_model) {
+        return localized_error_response(
+            proto,
+            403,
+            "model_not_allowed",
+            format!("Model '{requested_model}' is not allowed for this API key"),
+        );
+    }
+
+    let conc_permit = match dp
+        .auth_store
+        .acquire_concurrency(api_key.id.as_str(), api_key.max_concurrency.unwrap_or(0))
+        .await
+    {
+        Ok(p) => p,
+        Err(StoreError::ConcurrencyLimitExceeded { max, .. }) => {
+            let mut resp = localized_error_response(
+                proto,
+                429,
+                "concurrency_limit_exceeded",
+                format!("API key max concurrency ({max}) exceeded"),
+            );
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            return resp;
+        }
+        Err(e) => {
+            warn!(error = %e, "AuthStore concurrency check error on agent sessions");
+            return localized_error_response(
+                proto,
+                503,
+                "concurrency_limiter_unavailable",
+                "Concurrency limiter unavailable",
+            );
+        }
+    };
+
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let req_id = parts
+        .headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CompactString::from)
+        .unwrap_or_else(|| CompactString::from(format!("ags_{now_ns:x}")));
+
+    let public_session_id = body_json
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            parts
+                .headers
+                .get("x-claude-code-session-id")
+                .or_else(|| parts.headers.get("x-session-id"))
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| format!("sess_{now_ns:x}"));
+
+    let tenant_principal = resolve_agent_tenant_principal(
+        Some(api_key.id.as_str()),
+        Some("managed"),
+        None,
+        api_key.owner_id.as_deref(),
+    );
+    let kernel_session_id = derive_scoped_kernel_session_id(&tenant_principal, &public_session_id);
+    let stream_flag = body_json.get("stream").and_then(|v| v.as_bool()) != Some(false);
+    let timeout_ms = body_json
+        .get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .filter(|&v| v > 0)
+        .unwrap_or(AGENT_SESSION_DEFAULT_TIMEOUT_MS);
+    let accept_header = parts
+        .headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
+    // Filter eligible CRAG v2 slots (respecting api_key.allowed_vms when set).
+    let eligible_crag_nodes: Vec<NodeKey> = dp
+        .fleet_store
+        .list_vms()
+        .into_iter()
+        .filter(|vm| {
+            let is_crag = vm.dataplane.eq_ignore_ascii_case("crag")
+                || vm.crag_kernel_version.is_some()
+                || vm.kernel_socket.is_some();
+            if !is_crag {
+                return false;
+            }
+            if api_key.allowed_vms.is_empty() {
+                true
+            } else {
+                api_key
+                    .allowed_vms
+                    .iter()
+                    .any(|id| *id == vm.vm_id || *id == vm.node_key)
+            }
+        })
+        .map(|vm| vm.node_key.clone())
+        .collect();
+
+    if eligible_crag_nodes.is_empty() {
+        return localized_error_response(
+            proto,
+            503,
+            "no_crag_agent_slot",
+            "No eligible CRAG agent session slot available",
+        );
+    }
+
+    let origin_pool_id = resolve_origin_pool_id(&parts.headers, &api_key.allowed_pool_ids);
+    let pool_binding_mode = if api_key.allowed_pool_ids.is_empty() {
+        PoolBindingMode::LegacyScope
+    } else {
+        PoolBindingMode::StrictPool
+    };
+    let sched_model = if requested_model.is_empty() {
+        CompactString::const_new("claude-sonnet-4-6")
+    } else {
+        CompactString::from(requested_model.as_str())
+    };
+    let acq_req = AcquireRequest {
+        request_id: req_id.clone(),
+        attempt_no: 1,
+        controller_epoch: CompactString::default(),
+        min_config_version: 0,
+        origin_pool_id,
+        jev_downgrade_pool_id: None,
+        api_key_scope: ApiKeyScope {
+            api_key_id: api_key.id.clone(),
+            pool_binding_mode,
+            default_pool_id: api_key.allowed_pool_ids.first().cloned(),
+            allowed_pool_ids: api_key.allowed_pool_ids.clone(),
+            allowed_models: api_key.allowed_models.clone(),
+            owner_id: api_key.owner_id.clone(),
+            strict_tenant_only: false,
+            allowed_node_keys: eligible_crag_nodes,
+        },
+        model: sched_model,
+        model_family: ModelFamily::Claude,
+        protocol: CompactString::const_new("anthropic.agent_sessions"),
+        machine_id: extract_device_id(&parts.headers, None),
+        session_id: CompactString::from(kernel_session_id.as_str()),
+        session_id_source: Some(CompactString::const_new("agent_sessions")),
+        parent_session_id: None,
+        is_ephemeral_probe: false,
+        no_queue: false,
+        is_admin_diagnostic: false,
+        pin_node_key: None,
+        exclude_nodes: vec![],
+        keep_pin_on_model_gate: false,
+        model_gated_node_keys: vec![],
+        skip_session_gate: false,
+        session_affinity_first: true,
+        continuing_node_keys: vec![],
+        quota_group: None,
+        is_large_cold: false,
+        estimated_uncached_tokens: None,
+        is_fable_model: false,
+        model_group: None,
+        bypass_model_group_quota: false,
+    };
+
+    let acquired = match dp.engine.acquire(acq_req).await {
+        Ok(acq) => acq,
+        Err(sched_err) => {
+            let status = sched_err.http_status_code();
+            let mut resp = localized_error_response(
+                proto,
+                status,
+                "scheduler_unavailable",
+                sched_err.to_string(),
+            );
+            if let Some(sec) = sched_err.retry_after_sec() {
+                if let Ok(val) = HeaderValue::from_str(&sec.to_string()) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, val);
+                }
+            }
+            return resp;
+        }
+    };
+
+    let guard = LeaseGuard::with_node(
+        Arc::clone(&dp.engine),
+        acquired.lease_id.clone(),
+        acquired.selected_node.node_key.clone(),
+    );
+
+    let Some(vm) = dp
+        .fleet_store
+        .get_vm(acquired.selected_node.node_id.as_str())
+    else {
+        let _ = guard.release_aborted(Some("selected VM record missing".to_owned()));
+        return localized_error_response(
+            proto,
+            503,
+            "slot_not_found",
+            "Selected CRAG slot runtime record not found",
+        );
+    };
+
+    let client_ip = extract_client_ip(&parts.headers).map(|s| s.to_string());
+    let user_agent = parts
+        .headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let billing_ctx = AgentSessionBillingCtx {
+        dp: dp.clone(),
+        request_id: req_id.clone(),
+        api_key: api_key.clone(),
+        requested_model: requested_model.clone(),
+        public_session_id: public_session_id.clone(),
+        kernel_session_id: kernel_session_id.clone(),
+        vm_id: vm.vm_id.to_string(),
+        account_id: vm.account_id.as_ref().map(|a| a.to_string()),
+        stream: stream_flag,
+        client_ip,
+        user_agent,
+        inbound_body: body_json.clone(),
+        started_at,
+    };
+
+    let dispatch_req = AgentSessionDispatchRequest {
+        request_id: req_id,
+        public_session_id: public_session_id.clone(),
+        kernel_session_id,
+        tenant_principal,
+        model: (!requested_model.is_empty()).then_some(requested_model),
+        stream: stream_flag,
+        accept_header,
+        body: body_json,
+        timeout_ms,
+        max_request_bytes: MAX_ANTHROPIC_BODY_BYTES,
+    };
+
+    match dp.agent_sessions.dispatch(&vm, dispatch_req).await {
+        Ok(AgentSessionDispatchResult::Json(non_stream)) => {
+            let ok_2xx = (200..300).contains(&non_stream.status);
+            if ok_2xx {
+                let _ = guard.commit();
+            }
+            let is_err = !ok_2xx
+                || non_stream
+                    .terminal_usage
+                    .as_ref()
+                    .is_some_and(|u| u.is_error);
+            let ttft_ms = started_at.elapsed().as_millis() as u64;
+            if is_err {
+                let _ = guard.release_failure(
+                    ReleaseOutcome::Error,
+                    FailureReport {
+                        http_status: non_stream.status,
+                        error_class: if non_stream.status >= 500 {
+                            ErrorClass::Server5xx
+                        } else {
+                            ErrorClass::Client4xx
+                        },
+                        error_signature: Some("agent_session_error".to_owned()),
+                        error_message: None,
+                        retry_after_sec: None,
+                        quota_headers: None,
+                        cooldown_scope: None,
+                    },
+                    Some(ttft_ms),
+                );
+            } else {
+                let total_tok = non_stream.terminal_usage.as_ref().map(|u| {
+                    u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_creation_tokens
+                });
+                let _ = guard.release_ok(Some(ttft_ms), total_tok, None);
+            }
+            billing_ctx
+                .record_outcome(
+                    non_stream.status,
+                    non_stream.terminal_usage.as_ref(),
+                    is_err.then_some("agent_session_error"),
+                    None,
+                )
+                .await;
+
+            let body_bytes =
+                serde_json::to_vec(&non_stream.body).unwrap_or_else(|_| b"{}".to_vec());
+            let mut builder = Response::builder()
+                .status(non_stream.status)
+                .header(header::CONTENT_TYPE, "application/json; charset=utf-8");
+            for (k, v) in &non_stream.headers {
+                if k == header::CONTENT_LENGTH
+                    || k == header::TRANSFER_ENCODING
+                    || k == header::CONTENT_TYPE
+                {
+                    continue;
+                }
+                builder = builder.header(k, v);
+            }
+            if let Ok(hv) = HeaderValue::from_str(&public_session_id) {
+                builder = builder.header("x-claude-code-session-id", hv);
+            }
+            builder
+                .body(Body::from(body_bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Ok(AgentSessionDispatchResult::Streaming(stream_resp)) => {
+            let status = stream_resp.status;
+            if (200..300).contains(&status) {
+                let _ = guard.commit();
+            }
+            let content_type = stream_resp.content_type.clone();
+            let resp_headers = stream_resp.headers.clone();
+
+            struct AgentStreamState {
+                rx: tokio::sync::mpsc::Receiver<AgentSessionStreamEvent>,
+                guard: Option<LeaseGuard>,
+                _inflight: InflightGuard,
+                _conc_permit: gateway_store::ConcurrencyPermit,
+                billing: AgentSessionBillingCtx,
+                status: u16,
+                billed: bool,
+                finished: bool,
+            }
+
+            let init_state = AgentStreamState {
+                rx: stream_resp.rx,
+                guard: Some(guard),
+                _inflight: inflight,
+                _conc_permit: conc_permit,
+                billing: billing_ctx,
+                status,
+                billed: false,
+                finished: false,
+            };
+
+            let body_stream = stream::unfold(init_state, |mut st| async move {
+                if st.finished {
+                    return None;
+                }
+                loop {
+                    match st.rx.recv().await {
+                        Some(AgentSessionStreamEvent::Chunk(bytes)) => {
+                            return Some((Ok::<Bytes, Infallible>(bytes), st));
+                        }
+                        Some(AgentSessionStreamEvent::TerminalUsage(usage)) => {
+                            if !st.billed {
+                                st.billed = true;
+                                let ttft_ms = st.billing.started_at.elapsed().as_millis() as u64;
+                                if let Some(g) = st.guard.take() {
+                                    if usage.is_error || st.status >= 400 {
+                                        let _ = g.release_failure(
+                                            ReleaseOutcome::Error,
+                                            FailureReport {
+                                                http_status: st.status,
+                                                error_class: ErrorClass::Server5xx,
+                                                error_signature: Some(
+                                                    "agent_session_terminal_error".to_owned(),
+                                                ),
+                                                error_message: usage.subtype.clone(),
+                                                retry_after_sec: None,
+                                                quota_headers: None,
+                                                cooldown_scope: None,
+                                            },
+                                            Some(ttft_ms),
+                                        );
+                                    } else {
+                                        let total_tok = usage.input_tokens
+                                            + usage.output_tokens
+                                            + usage.cache_read_tokens
+                                            + usage.cache_creation_tokens;
+                                        let _ = g.release_ok(Some(ttft_ms), Some(total_tok), None);
+                                    }
+                                }
+                                st.billing
+                                    .record_outcome(
+                                        st.status,
+                                        Some(&usage),
+                                        usage.is_error.then_some("agent_session_error"),
+                                        None,
+                                    )
+                                    .await;
+                            }
+                        }
+                        Some(AgentSessionStreamEvent::Error {
+                            status: err_status,
+                            code,
+                            message,
+                        }) => {
+                            st.finished = true;
+                            if !st.billed {
+                                st.billed = true;
+                                if let Some(g) = st.guard.take() {
+                                    let _ = g.release_failure(
+                                        ReleaseOutcome::Error,
+                                        FailureReport {
+                                            http_status: err_status,
+                                            error_class: ErrorClass::Server5xx,
+                                            error_signature: Some(code.to_string()),
+                                            error_message: Some(message.clone()),
+                                            retry_after_sec: None,
+                                            quota_headers: None,
+                                            cooldown_scope: None,
+                                        },
+                                        None,
+                                    );
+                                }
+                                st.billing
+                                    .record_outcome(
+                                        err_status,
+                                        None,
+                                        Some(code.as_str()),
+                                        Some(message.as_str()),
+                                    )
+                                    .await;
+                            }
+                            let frame = format!(
+                                "{}\n",
+                                json!({
+                                    "type": "error",
+                                    "error": { "code": code, "message": message }
+                                })
+                            );
+                            return Some((Ok::<Bytes, Infallible>(Bytes::from(frame)), st));
+                        }
+                        None => {
+                            st.finished = true;
+                            if let Some(g) = st.guard.take() {
+                                if (200..300).contains(&st.status) {
+                                    let _ = g.release_ok(None, None, None);
+                                } else {
+                                    let _ = g.release_aborted(Some("agent stream eof".to_owned()));
+                                }
+                            }
+                            if !st.billed {
+                                st.billed = true;
+                                st.billing.record_outcome(st.status, None, None, None).await;
+                            }
+                            return None;
+                        }
+                    }
+                }
+            });
+
+            let mut builder = Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::CACHE_CONTROL, "no-cache")
+                .header("x-accel-buffering", "no");
+            for (k, v) in &resp_headers {
+                if k == header::CONTENT_LENGTH
+                    || k == header::TRANSFER_ENCODING
+                    || k == header::CONTENT_TYPE
+                    || k == header::CACHE_CONTROL
+                    || k.as_str().eq_ignore_ascii_case("x-accel-buffering")
+                {
+                    continue;
+                }
+                builder = builder.header(k, v);
+            }
+            if let Ok(hv) = HeaderValue::from_str(&public_session_id) {
+                builder = builder.header("x-claude-code-session-id", hv);
+            }
+            builder
+                .body(Body::from_stream(body_stream))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(GatewayError::Blocked {
+            http_status,
+            code,
+            message,
+        }) => {
+            let _ = guard.release_failure(
+                ReleaseOutcome::Error,
+                FailureReport {
+                    http_status,
+                    error_class: ErrorClass::Client4xx,
+                    error_signature: Some(code.to_string()),
+                    error_message: Some(message.clone()),
+                    retry_after_sec: None,
+                    quota_headers: None,
+                    cooldown_scope: None,
+                },
+                None,
+            );
+            billing_ctx
+                .record_outcome(
+                    http_status,
+                    None,
+                    Some(code.as_str()),
+                    Some(message.as_str()),
+                )
+                .await;
+            let canonical = CanonicalStreamError {
+                code,
+                message,
+                status: http_status,
+                retryable: false,
+                is_context_length_exceeded: false,
+            };
+            rendered_to_axum_response(write_error_as(proto, &canonical))
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            let _ = guard.release_failure(
+                ReleaseOutcome::Error,
+                FailureReport {
+                    http_status: 502,
+                    error_class: ErrorClass::Transport,
+                    error_signature: Some("agent_session_dispatch_failed".to_owned()),
+                    error_message: Some(msg.clone()),
+                    retry_after_sec: None,
+                    quota_headers: None,
+                    cooldown_scope: None,
+                },
+                None,
+            );
+            billing_ctx
+                .record_outcome(502, None, Some("upstream_error"), Some(msg.as_str()))
+                .await;
+            warn!(error = %msg, "agent session dispatch error");
+            localized_error_response(proto, 502, "upstream_error", msg)
+        }
+    }
+}
+
 async fn handle_responses_websocket(
     state: &GatewayHttpState,
     req: Request,
@@ -1028,6 +2074,7 @@ async fn handle_responses_websocket(
     let (mut parts, _body) = req.into_parts();
     let api_key = match authenticate_and_check_quota(
         &dp,
+        state.rate_limiter.as_ref(),
         &parts.headers,
         &parts.uri,
         WireProtocol::OpenAiResponses,

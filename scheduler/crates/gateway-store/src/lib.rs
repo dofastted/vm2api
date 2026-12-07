@@ -7,8 +7,10 @@ pub mod error;
 pub mod log_sink;
 pub mod migrations;
 pub mod models;
+pub mod observability;
 pub mod risk_store;
 pub mod runtime_view;
+pub mod scheduler_persistence;
 pub mod traits;
 
 pub use auth::*;
@@ -20,8 +22,10 @@ pub use error::*;
 pub use log_sink::*;
 pub use migrations::*;
 pub use models::*;
+pub use observability::*;
 pub use risk_store::*;
 pub use runtime_view::*;
+pub use scheduler_persistence::*;
 pub use traits::*;
 
 use serde::{Deserialize, Serialize};
@@ -52,6 +56,8 @@ pub struct GatewayStore {
     pub logs: Arc<GatewayLogSink>,
     pub runtime_view: Arc<RuntimeViewStore>,
     pub risk: Arc<RiskSnapshotStore>,
+    pub observability: Arc<GatewayObservabilityStore>,
+    pub scheduler_store: Arc<SchedulerPersistenceStore>,
 }
 
 impl GatewayStore {
@@ -73,8 +79,14 @@ impl GatewayStore {
             .await,
         );
 
-        let auth =
-            GatewayAuthStore::new(db.clone(), Arc::clone(&cache), AuthStoreConfig::default());
+        let auth = GatewayAuthStore::new(
+            db.clone(),
+            Arc::clone(&cache),
+            AuthStoreConfig {
+                panel_sessions_file: Some(config.data_dir.join("panel-sessions.json")),
+                ..AuthStoreConfig::default()
+            },
+        );
         let log_cfg = match config.db_driver {
             DbBackend::Sqlite => LogSinkConfig::for_sqlite(),
             DbBackend::Postgres => LogSinkConfig::default(),
@@ -87,6 +99,12 @@ impl GatewayStore {
         )?;
         let risk =
             RiskSnapshotStore::new(db.clone(), Arc::clone(&cache), RiskStoreConfig::default());
+        let observability = GatewayObservabilityStore::new(
+            db.clone(),
+            Some(Arc::clone(&cache)),
+            config.data_dir.clone(),
+        );
+        let scheduler_store = Arc::new(SchedulerPersistenceStore::new(db.clone()));
 
         // Best-effort initial async warmups (empty DBs in tests succeed cleanly).
         let _ = runtime_view.refresh_api_endpoints_from_db().await;
@@ -99,6 +117,8 @@ impl GatewayStore {
             logs,
             runtime_view,
             risk,
+            observability,
+            scheduler_store,
         })
     }
 

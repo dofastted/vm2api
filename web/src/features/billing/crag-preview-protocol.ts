@@ -31,6 +31,11 @@ export type PreviewEdit =
       field: 'name' | 'description'
       value: string
     }
+  | {
+      target: 'access_pass'
+      field: 'name' | 'description'
+      value: string
+    }
   // 推荐角标文案走 edit 通道而不是 layout 通道：父页的 crag-preview:layout
   // 只认 plan_columns / orders_position / featured_sku，其余 key 一律丢弃，
   // featured_label 在它的 crag-preview:edit 分支里以 target:'layout' 处理，
