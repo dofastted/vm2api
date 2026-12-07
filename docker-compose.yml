@@ -14,6 +14,7 @@ services:
     image: ${VM2API_PG_IMAGE:-postgres:18-alpine}
     container_name: ${VM2API_PG_CONTAINER_NAME:-vm2api-postgres}
     restart: unless-stopped
+    shm_size: ${PG_SHM_SIZE:-256mb}
     ports:
       - "127.0.0.1:${VM2API_PG_PORT:-5432}:5432"
     environment:
@@ -36,7 +37,9 @@ services:
       - -c
       - maintenance_work_mem=${PG_MAINTENANCE_WORK_MEM:-128MB}
       - -c
-      - wal_buffers=16MB
+      - wal_buffers=${PG_WAL_BUFFERS:-16MB}
+      - -c
+      - wal_compression=${PG_WAL_COMPRESSION:-lz4}
       - -c
       - checkpoint_completion_target=${PG_CHECKPOINT_COMPLETION_TARGET:-0.9}
       - -c
@@ -44,7 +47,22 @@ services:
       - -c
       - idle_in_transaction_session_timeout=${PG_IDLE_IN_TX_TIMEOUT_MS:-60000}
       - -c
-      - random_page_cost=1.1
+      - random_page_cost=${PG_RANDOM_PAGE_COST:-1.1}
+      # PG18 异步 I/O 默认保持 worker（勿默认 io_uring，Docker 默认 seccomp 会拒绝 io_uring_setup）
+      - -c
+      - io_method=${PG_IO_METHOD:-worker}
+      - -c
+      - io_workers=${PG_IO_WORKERS:-4}
+      - -c
+      - log_min_duration_statement=${PG_LOG_MIN_DURATION_MS:-200}
+      - -c
+      - autovacuum_vacuum_insert_scale_factor=${PG_AUTOVACUUM_INSERT_SCALE_FACTOR:-0.05}
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.max=5000
+      - -c
+      - pg_stat_statements.track=top
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -73,7 +91,7 @@ services:
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a \"${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}\" ping | grep -q PONG"]
+      test: ["CMD-SHELL", "redis-cli -a \"${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}\" --no-auth-warning ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
       retries: 10

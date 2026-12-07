@@ -11,7 +11,7 @@ use gateway_risk::{
     LocalCragLicenseVerifier, PreDispatchGate, RemoteHttpJevClassifier, UnifiedPreDispatchGate,
 };
 use gateway_store::{
-    DbBackend, FleetSnapshotStore, GatewayStore, SchedulerPersistenceStore,
+    DbBackend, FleetSnapshotStore, GatewayCache, GatewayStore, SchedulerPersistenceStore,
     SidebandObservabilitySink, StoreError, spawn_pg_notify_listener,
     spawn_redis_invalidation_subscriber, spawn_redis_reconnect_supervisor,
 };
@@ -822,13 +822,29 @@ impl WiredGatewayRuntime {
         }
 
         // 2. PG18 `LISTEN vm2api_cache_invalidate` dedicated auto-reconnecting listener.
+        //    When Redis Pub/Sub is configured, supervise it on-demand so healthy deployments
+        //    do not hold an idle PG connection (set `VM2API_PG_NOTIFY_ALWAYS=1` to force always-on).
         if cfg.db_driver == DbBackend::Postgres {
             if let Some(ref db_url) = cfg.database_url {
-                let pg_listener = spawn_pg_notify_listener(
-                    db_url.clone(),
-                    Arc::clone(&store.cache),
-                    shutdown_tx.subscribe(),
-                );
+                let redis_configured = cfg.redis_url.is_some();
+                let always_on = pg_notify_always_enabled();
+                let pg_listener =
+                    if should_run_pg_notify_listener(redis_configured, true, always_on) {
+                        spawn_pg_notify_listener(
+                            db_url.clone(),
+                            Arc::clone(&store.cache),
+                            shutdown_tx.subscribe(),
+                        )
+                    } else {
+                        debug!(
+                            "Redis Pub/Sub configured; supervising pg_notify_listener on-demand"
+                        );
+                        spawn_on_demand_pg_notify_listener(
+                            db_url.clone(),
+                            Arc::clone(&store.cache),
+                            shutdown_tx.subscribe(),
+                        )
+                    };
                 bg_tasks.push(("pg_notify_listener", pg_listener));
                 task_names.push("pg_notify_listener");
             }
@@ -920,5 +936,284 @@ impl WiredGatewayRuntime {
                 }
             }
         }
+    }
+}
+
+const PG_NOTIFY_ALWAYS_ENV: &str = "VM2API_PG_NOTIFY_ALWAYS";
+const PG_NOTIFY_SUPERVISOR_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const PG_NOTIFY_REDIS_RECOVERY_TICKS: u8 = 2;
+const PG_NOTIFY_CHILD_STOP_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn parse_env_bool(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn pg_notify_always_enabled() -> bool {
+    std::env::var(PG_NOTIFY_ALWAYS_ENV)
+        .ok()
+        .is_some_and(|v| parse_env_bool(&v))
+}
+
+fn should_run_pg_notify_listener(redis_configured: bool, has_redis: bool, always_on: bool) -> bool {
+    always_on || !redis_configured || !has_redis
+}
+
+async fn stop_child_pg_notify_listener(
+    child_tx: watch::Sender<bool>,
+    mut handle: tokio::task::JoinHandle<()>,
+    timeout: Duration,
+) {
+    let _ = child_tx.send(true);
+    if tokio::time::timeout(timeout, &mut handle).await.is_err() {
+        warn!("on-demand pg_notify_listener exceeded stop timeout; aborting");
+        handle.abort();
+    }
+}
+
+async fn run_on_demand_pg_notify_supervisor<H, S, F>(
+    poll_interval: Duration,
+    recovery_ticks: u8,
+    stop_timeout: Duration,
+    mut shutdown: watch::Receiver<bool>,
+    has_redis: H,
+    mut spawn_child: S,
+    mut on_fallback_activated: F,
+) where
+    H: Fn() -> bool,
+    S: FnMut(watch::Receiver<bool>) -> tokio::task::JoinHandle<()>,
+    F: FnMut(),
+{
+    let required_recovery = recovery_ticks.max(1);
+    let mut ticker = tokio::time::interval(poll_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await; // consume immediate first tick so initial check runs once at t=0
+
+    let mut active_child: Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)> = None;
+    let mut healthy_streak: u8 = 0;
+    let mut ever_saw_redis_healthy = false;
+
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+
+        let want_listener = should_run_pg_notify_listener(true, has_redis(), false);
+        if want_listener {
+            healthy_streak = 0;
+            if active_child
+                .as_ref()
+                .is_some_and(|(_, handle)| handle.is_finished())
+            {
+                let _ = active_child.take();
+            }
+            if active_child.is_none() {
+                let (child_tx, child_rx) = watch::channel(false);
+                info!("starting on-demand pg_notify_listener while Redis is unavailable");
+                let handle = spawn_child(child_rx);
+                active_child = Some((child_tx, handle));
+                if ever_saw_redis_healthy {
+                    on_fallback_activated();
+                }
+            }
+        } else {
+            ever_saw_redis_healthy = true;
+            healthy_streak = healthy_streak.saturating_add(1);
+            if healthy_streak >= required_recovery {
+                if let Some((child_tx, handle)) = active_child.take() {
+                    info!("stopping on-demand pg_notify_listener after Redis recovered");
+                    stop_child_pg_notify_listener(child_tx, handle, stop_timeout).await;
+                }
+            }
+        }
+
+        tokio::select! {
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            _ = ticker.tick() => {}
+        }
+    }
+
+    if let Some((child_tx, handle)) = active_child.take() {
+        stop_child_pg_notify_listener(child_tx, handle, stop_timeout).await;
+    }
+}
+
+fn spawn_on_demand_pg_notify_listener(
+    db_url: String,
+    cache: Arc<GatewayCache>,
+    shutdown: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let health_cache = Arc::clone(&cache);
+        let spawn_cache = Arc::clone(&cache);
+        let invalidate_cache = Arc::clone(&cache);
+        run_on_demand_pg_notify_supervisor(
+            PG_NOTIFY_SUPERVISOR_POLL_INTERVAL,
+            PG_NOTIFY_REDIS_RECOVERY_TICKS,
+            PG_NOTIFY_CHILD_STOP_TIMEOUT,
+            shutdown,
+            move || health_cache.has_redis(),
+            move |child_rx| {
+                spawn_pg_notify_listener(db_url.clone(), Arc::clone(&spawn_cache), child_rx)
+            },
+            move || {
+                invalidate_cache.invalidate_all_after_reconnect("pg_notify_fallback_activated");
+            },
+        )
+        .await;
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    async fn wait_for_count(counter: &AtomicUsize, target: usize, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while counter.load(Ordering::SeqCst) != target {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for counter {} -> {}",
+                counter.load(Ordering::SeqCst),
+                target
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[test]
+    fn pg_notify_policy_and_env_bool() {
+        assert!(should_run_pg_notify_listener(false, false, false));
+        assert!(should_run_pg_notify_listener(false, true, false));
+        assert!(!should_run_pg_notify_listener(true, true, false));
+        assert!(should_run_pg_notify_listener(true, false, false));
+        assert!(should_run_pg_notify_listener(true, true, true));
+
+        for truthy in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(parse_env_bool(truthy), "expected truthy for {truthy:?}");
+        }
+        for falsy in ["", "0", "false", "no", "off", "2"] {
+            assert!(!parse_env_bool(falsy), "expected falsy for {falsy:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn on_demand_pg_notify_stays_idle_when_redis_healthy_and_falls_back_on_outage() {
+        let redis_ok = Arc::new(AtomicBool::new(true));
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let invalidations = Arc::new(AtomicUsize::new(0));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let r_flag = Arc::clone(&redis_ok);
+        let sp = Arc::clone(&spawns);
+        let ac = Arc::clone(&active);
+        let st = Arc::clone(&stops);
+        let inv = Arc::clone(&invalidations);
+
+        let sup = tokio::spawn(run_on_demand_pg_notify_supervisor(
+            Duration::from_millis(15),
+            2,
+            Duration::from_millis(200),
+            shutdown_rx,
+            move || r_flag.load(Ordering::SeqCst),
+            move |mut child_rx| {
+                sp.fetch_add(1, Ordering::SeqCst);
+                ac.fetch_add(1, Ordering::SeqCst);
+                let ac_done = Arc::clone(&ac);
+                let st_done = Arc::clone(&st);
+                tokio::spawn(async move {
+                    while !*child_rx.borrow() {
+                        if child_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    ac_done.fetch_sub(1, Ordering::SeqCst);
+                    st_done.fetch_add(1, Ordering::SeqCst);
+                })
+            },
+            move || {
+                inv.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+
+        // Healthy Redis: zero idle PG listener connections spawned.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(spawns.load(Ordering::SeqCst), 0);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(invalidations.load(Ordering::SeqCst), 0);
+
+        // Redis outage / circuit open: activates fallback listener & flushes L1 once.
+        redis_ok.store(false, Ordering::SeqCst);
+        wait_for_count(&spawns, 1, Duration::from_secs(1)).await;
+        wait_for_count(&active, 1, Duration::from_secs(1)).await;
+        assert_eq!(invalidations.load(Ordering::SeqCst), 1);
+
+        // Redis recovers for 2 consecutive ticks: tears down child listener cleanly.
+        redis_ok.store(true, Ordering::SeqCst);
+        wait_for_count(&stops, 1, Duration::from_secs(1)).await;
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+
+        // Second outage + outer shutdown tears down running child cleanly.
+        redis_ok.store(false, Ordering::SeqCst);
+        wait_for_count(&spawns, 2, Duration::from_secs(1)).await;
+        wait_for_count(&invalidations, 2, Duration::from_secs(1)).await;
+        let _ = shutdown_tx.send(true);
+        sup.await.expect("supervisor task should exit cleanly");
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(stops.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn on_demand_pg_notify_starts_immediately_when_redis_unavailable_at_boot() {
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let invalidations = Arc::new(AtomicUsize::new(0));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let sp = Arc::clone(&spawns);
+        let ac = Arc::clone(&active);
+        let inv = Arc::clone(&invalidations);
+
+        let sup = tokio::spawn(run_on_demand_pg_notify_supervisor(
+            Duration::from_millis(200),
+            2,
+            Duration::from_millis(200),
+            shutdown_rx,
+            || false,
+            move |mut child_rx| {
+                sp.fetch_add(1, Ordering::SeqCst);
+                ac.fetch_add(1, Ordering::SeqCst);
+                let ac_done = Arc::clone(&ac);
+                tokio::spawn(async move {
+                    while !*child_rx.borrow() {
+                        if child_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    ac_done.fetch_sub(1, Ordering::SeqCst);
+                })
+            },
+            move || {
+                inv.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+
+        wait_for_count(&spawns, 1, Duration::from_millis(150)).await;
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+        assert_eq!(invalidations.load(Ordering::SeqCst), 0);
+
+        let _ = shutdown_tx.send(true);
+        sup.await.expect("supervisor task should exit cleanly");
+        assert_eq!(active.load(Ordering::SeqCst), 0);
     }
 }

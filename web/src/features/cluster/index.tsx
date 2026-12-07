@@ -97,10 +97,7 @@ function checkedTime(iso: string | null | undefined): string | null {
 
 export function ClusterPage() {
   const qc = useQueryClient()
-  const dash = useQuery({
-    ...dashboardQueryOptions(5000),
-    refetchIntervalInBackground: false,
-  })
+  const dash = useQuery(dashboardQueryOptions())
   const me = useQuery(meQueryOptions())
   const cluster = useQuery(clusterNodesQueryOptions(5000))
   const localLink = useQuery(clusterLocalQueryOptions())
