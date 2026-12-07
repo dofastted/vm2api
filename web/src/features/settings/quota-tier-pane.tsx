@@ -282,7 +282,7 @@ function ClaudeGates({
         <SliderSetting
           id='claude-gate-overshoot'
           label='闸线超出量'
-          desc='已入座的会话可以越过闸线继续跑这么多，再让出这台 VM；从「闸线 − 临界带宽」起就不再优先给新会话开席位，且同一账号一次只跑一个请求（读数滞后于在飞请求）。0 表示到闸线即切。'
+          desc='已入座的会话可以越过闸线继续跑这么多，再让出这台 VM；从「闸线 − 临界带宽」起就不再优先给新会话开席位。0 表示到闸线即切。'
           value={Math.round(numberOf(quota.gate_overshoot, 0.05) * 100)}
           min={0}
           max={10}
@@ -312,7 +312,7 @@ function ClaudeGates({
         <SliderSetting
           id='claude-critical-band'
           label='临界带宽'
-          desc='闸线下这一段与超出量一起构成临近闸线区：一次只跑一个请求，并按单笔冷缓存风险判断。'
+          desc='闸线下这一段与超出量一起构成临近闸线区：不再优先给新会话开席位，并按单笔冷缓存风险判断。'
           value={Math.round(numberOf(quota.critical_band, 0.05) * 100)}
           min={1}
           max={15}
@@ -523,7 +523,7 @@ function ClaudeDailySessionGate({
           </Label>
           <p className='text-xs leading-5 text-muted-foreground'>
             按自然日限制单个 Anthropic / Claude 账号新建主会话的总数。达到上限后
-            仅拦截新主会话落入该账号，既有对话与子代理继续放行，跨日自动恢复。
+            仅拦截新会话落入该账号（子代理的新会话同样计入），既有会话的续接继续放行，跨日自动恢复。
           </p>
         </div>
         <Switch

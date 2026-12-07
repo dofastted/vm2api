@@ -650,6 +650,25 @@ pub fn parse_vm_runtime_record(
         })
         .map(CompactString::from);
 
+    let virtual_cwd = obj
+        .get("virtual_cwd")
+        .or_else(|| obj.get("workspace_cwd"))
+        .or_else(|| obj.get("cwd"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            obj.get("fingerprint")
+                .and_then(|f| f.get("cwd").or_else(|| f.get("virtual_cwd")))
+                .and_then(|v| v.as_str())
+        })
+        .or_else(|| {
+            obj.get("machine_profile")
+                .and_then(|m| m.get("cwd").or_else(|| m.get("virtual_cwd")))
+                .and_then(|v| v.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
     Some(VmRuntimeRecord {
         vm_id: CompactString::from(id),
         node_key,
@@ -666,6 +685,7 @@ pub fn parse_vm_runtime_record(
         owner_id,
         schedulable,
         fingerprint_machine_id,
+        virtual_cwd,
     })
 }
 

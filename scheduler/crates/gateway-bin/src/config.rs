@@ -198,6 +198,9 @@ pub struct GatewayConfig {
     pub bluegreen_enabled: bool,
     pub standby_start: bool,
     pub crag_protocol_spec_path: Option<PathBuf>,
+    pub rate_capacity: f64,
+    pub rate_refill_per_sec: f64,
+    pub rate_capacity_explicit: bool,
 }
 
 impl Default for GatewayConfig {
@@ -236,6 +239,9 @@ impl Default for GatewayConfig {
             bluegreen_enabled: false,
             standby_start: false,
             crag_protocol_spec_path: None,
+            rate_capacity: 60.0,
+            rate_refill_per_sec: 1.0,
+            rate_capacity_explicit: false,
         }
     }
 }
@@ -355,6 +361,10 @@ impl GatewayConfig {
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
+        let (rate_capacity, rate_refill_per_sec, rate_capacity_explicit) = parse_rate_limit_env(
+            std::env::var("KIN_RATE_CAP").ok().as_deref(),
+            std::env::var("KIN_RATE_REFILL").ok().as_deref(),
+        );
 
         Self {
             project_root,
@@ -387,6 +397,9 @@ impl GatewayConfig {
             bluegreen_enabled,
             standby_start,
             crag_protocol_spec_path,
+            rate_capacity,
+            rate_refill_per_sec,
+            rate_capacity_explicit,
         }
     }
 
@@ -405,6 +418,23 @@ impl GatewayConfig {
             redis_connect_timeout_ms: self.redis_connect_timeout_ms,
         }
     }
+}
+
+/// Parse `KIN_RATE_CAP` / `KIN_RATE_REFILL` matching `src/lib/core/config.mjs:255-257`.
+pub fn parse_rate_limit_env(cap_raw: Option<&str>, refill_raw: Option<&str>) -> (f64, f64, bool) {
+    let cap_trimmed = cap_raw.map(str::trim).filter(|s| !s.is_empty());
+    let rate_capacity_explicit = cap_trimmed.is_some();
+    let rate_capacity = cap_trimmed
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(60.0);
+    let rate_refill_per_sec = refill_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(1.0);
+    (rate_capacity, rate_refill_per_sec, rate_capacity_explicit)
 }
 
 fn generate_ephemeral_token() -> String {

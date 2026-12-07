@@ -50,6 +50,10 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
+fn default_true() -> bool {
+    true
+}
+
 /// Replacement mode for competitor brand and open-source model declarations.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -59,29 +63,275 @@ pub enum BrandReplacementMode {
     Blank,
 }
 
-/// Optional configuration for [`AnthropicPreSanitizer`].
+/// Target scope for an inline line-glob rule in `routing.anthropic.brand_sanitizer.custom_rules`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnthropicCustomRuleScope {
+    #[default]
+    All,
+    Prompt,
+    Tools,
+}
+
+impl AnthropicCustomRuleScope {
+    pub fn matches_prompt(self) -> bool {
+        matches!(self, Self::All | Self::Prompt)
+    }
+
+    pub fn matches_tools(self) -> bool {
+        matches!(self, Self::All | Self::Tools)
+    }
+}
+
+/// User-configured line-glob replacement rule under `routing.anthropic.brand_sanitizer.custom_rules`
+/// (`src/lib/protocol/anthropic-brand-sanitizer.mjs:337-407`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AnthropicCustomRule {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub scope: AnthropicCustomRuleScope,
+    pub pattern: String,
+    #[serde(default)]
+    pub replacement: String,
+}
+
+const CUSTOM_RULE_MAX_RULES: usize = 64;
+const CUSTOM_RULE_MAX_ID_CHARS: usize = 64;
+const CUSTOM_RULE_MAX_LABEL_CHARS: usize = 128;
+const CUSTOM_RULE_MAX_PATTERN_CHARS: usize = 8192;
+const CUSTOM_RULE_MAX_REPLACEMENT_CHARS: usize = 16384;
+
+/// Production configuration for [`AnthropicPreSanitizer`], aligned 1:1 with
+/// `routing.anthropic.brand_sanitizer` (`anthropic-brand-sanitizer.mjs:58-65`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AnthropicSanitizerConfig {
-    pub brand_enabled: bool,
+    #[serde(default = "default_true", alias = "brand_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
     pub replacement_mode: BrandReplacementMode,
+    #[serde(default = "default_true")]
     pub clean_competitor_brands: bool,
+    #[serde(default = "default_true")]
     pub clean_open_source_models: bool,
+    #[serde(default = "default_true")]
     pub sanitize_tools_description: bool,
+    #[serde(default)]
+    pub custom_rules: Vec<AnthropicCustomRule>,
+    #[serde(default = "default_true")]
     pub rewrite_mcp_tools: bool,
+    #[serde(default)]
     pub preserve_tool_names: bool,
 }
 
 impl Default for AnthropicSanitizerConfig {
     fn default() -> Self {
         Self {
-            brand_enabled: true,
+            enabled: true,
             replacement_mode: BrandReplacementMode::Claude,
             clean_competitor_brands: true,
             clean_open_source_models: true,
             sanitize_tools_description: true,
+            custom_rules: Vec::new(),
             rewrite_mcp_tools: true,
             preserve_tool_names: false,
         }
+    }
+}
+
+impl AnthropicSanitizerConfig {
+    /// Parses `routing.anthropic.brand_sanitizer` from the live `routing.json` SSOT object
+    /// (also accepting a direct `brand_sanitizer` object for unit/integration callers).
+    pub fn from_routing_json(routing: &Value) -> Self {
+        let Some(root) = routing.as_object() else {
+            return Self::default();
+        };
+        let section = root
+            .get("anthropic")
+            .and_then(Value::as_object)
+            .and_then(|a| a.get("brand_sanitizer"))
+            .and_then(Value::as_object)
+            .or_else(|| root.get("brand_sanitizer").and_then(Value::as_object))
+            .or_else(|| {
+                if root.contains_key("replacement_mode")
+                    || root.contains_key("clean_competitor_brands")
+                    || root.contains_key("clean_open_source_models")
+                    || root.contains_key("custom_rules")
+                {
+                    Some(root)
+                } else {
+                    None
+                }
+            });
+        let Some(src) = section else {
+            return Self::default();
+        };
+        Self::from_brand_sanitizer_map(src)
+    }
+
+    /// Normalizes a `brand_sanitizer` JSON map using the exact limits and defaults from
+    /// `normalizeAnthropicBrandSanitizerConfig` (`anthropic-brand-sanitizer.mjs:337-407`).
+    pub fn from_brand_sanitizer_map(src: &Map<String, Value>) -> Self {
+        let enabled = src.get("enabled").and_then(Value::as_bool) != Some(false);
+        let replacement_mode = match src
+            .get("replacement_mode")
+            .and_then(Value::as_str)
+            .map(str::trim)
+        {
+            Some(s) if s.eq_ignore_ascii_case("blank") => BrandReplacementMode::Blank,
+            _ => BrandReplacementMode::Claude,
+        };
+        let clean_competitor_brands =
+            src.get("clean_competitor_brands").and_then(Value::as_bool) != Some(false);
+        let clean_open_source_models =
+            src.get("clean_open_source_models").and_then(Value::as_bool) != Some(false);
+        let sanitize_tools_description = src
+            .get("sanitize_tools_description")
+            .and_then(Value::as_bool)
+            != Some(false);
+
+        let mut custom_rules = Vec::new();
+        if let Some(raw_rules) = src.get("custom_rules").and_then(Value::as_array) {
+            let mut explicit_ids = HashSet::new();
+            for item in raw_rules {
+                if let Some(tid) = item
+                    .as_object()
+                    .and_then(|o| o.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                {
+                    if is_valid_brand_rule_id(tid) {
+                        explicit_ids.insert(tid.to_owned());
+                    }
+                }
+            }
+            let mut seen_ids = HashSet::new();
+            let mut auto_seq = 1usize;
+            for item in raw_rules {
+                if custom_rules.len() >= CUSTOM_RULE_MAX_RULES {
+                    break;
+                }
+                let Some(robj) = item.as_object() else {
+                    continue;
+                };
+                let Some(pattern) = robj.get("pattern").and_then(Value::as_str) else {
+                    continue;
+                };
+                if pattern.is_empty() || pattern.chars().count() > CUSTOM_RULE_MAX_PATTERN_CHARS {
+                    continue;
+                }
+                if parse_line_glob_pattern(pattern).is_empty_match {
+                    continue;
+                }
+
+                let mut id = String::new();
+                if let Some(tid) = robj.get("id").and_then(Value::as_str).map(str::trim) {
+                    if is_valid_brand_rule_id(tid) && !seen_ids.contains(tid) {
+                        id = tid.to_owned();
+                    }
+                }
+                if id.is_empty() {
+                    while explicit_ids.contains(&format!("brand-rule-{auto_seq}"))
+                        || seen_ids.contains(&format!("brand-rule-{auto_seq}"))
+                    {
+                        auto_seq += 1;
+                    }
+                    id = format!("brand-rule-{auto_seq}");
+                    auto_seq += 1;
+                }
+                seen_ids.insert(id.clone());
+
+                let label = robj
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .map(|s| truncate_chars(s, CUSTOM_RULE_MAX_LABEL_CHARS))
+                    .unwrap_or_default();
+                let rule_enabled = robj.get("enabled").and_then(Value::as_bool) != Some(false);
+                let scope = match robj.get("scope").and_then(Value::as_str).map(str::trim) {
+                    Some(s) if s.eq_ignore_ascii_case("prompt") => AnthropicCustomRuleScope::Prompt,
+                    Some(s) if s.eq_ignore_ascii_case("tools") => AnthropicCustomRuleScope::Tools,
+                    _ => AnthropicCustomRuleScope::All,
+                };
+                let replacement = robj
+                    .get("replacement")
+                    .and_then(Value::as_str)
+                    .map(|s| truncate_chars(s, CUSTOM_RULE_MAX_REPLACEMENT_CHARS))
+                    .unwrap_or_default();
+
+                custom_rules.push(AnthropicCustomRule {
+                    id,
+                    label,
+                    enabled: rule_enabled,
+                    scope,
+                    pattern: pattern.to_owned(),
+                    replacement,
+                });
+            }
+        }
+
+        Self {
+            enabled,
+            replacement_mode,
+            clean_competitor_brands,
+            clean_open_source_models,
+            sanitize_tools_description,
+            custom_rules,
+            rewrite_mcp_tools: true,
+            preserve_tool_names: false,
+        }
+    }
+
+    fn has_active_prompt_work(&self) -> bool {
+        self.enabled
+            && (self.clean_competitor_brands
+                || self.clean_open_source_models
+                || self
+                    .custom_rules
+                    .iter()
+                    .any(|r| r.enabled && r.scope.matches_prompt() && !r.pattern.is_empty()))
+    }
+
+    fn has_active_tools_work(&self) -> bool {
+        self.enabled
+            && self.sanitize_tools_description
+            && (self.clean_competitor_brands
+                || self.clean_open_source_models
+                || self
+                    .custom_rules
+                    .iter()
+                    .any(|r| r.enabled && r.scope.matches_tools() && !r.pattern.is_empty()))
+    }
+}
+
+fn is_valid_brand_rule_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    let mut count = 1usize;
+    for ch in chars {
+        count += 1;
+        if count > CUSTOM_RULE_MAX_ID_CHARS
+            || !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => s[..byte_idx].to_owned(),
+        None => s.to_owned(),
     }
 }
 
@@ -124,14 +374,14 @@ static RE_STRUCTURED_DECL_LINE: LazyLock<Regex> = LazyLock::new(|| {
 
 static RE_EN_IDENTITY_OR_PROVENANCE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:you\s+are|i\s+am|i'm|act\s+as|acting\s+as|pretend\s+to\s+be|behave\s+as|serve\s+as|your\s+name\s+is|my\s+name\s+is|powered\s+by|developed\s+by|created\s+by|built\s+by|built\s+on|trained\s+by|made\s+by|based\s+on|backed\s+by|running\s+on|provided\s+by|hosted\s+by|produced\s+by|authored\s+by|this\s+conversation\s+is\s+powered\s+by|current\s+model|selected\s+model|underlying\s+model|default\s+model|model\s+family|ai\s+assistant|coding\s+assistant|language\s+model|large\s+language\s+model|reasoning\s+model|open[- ]source\s+model|official\s+(?:ai|assistant|model|cli|agent))\b",
+        r"(?i)\b(?:you\s+are|i\s+am|i'm|act\s+as|acting\s+as|pretend\s+to\s+be|behave\s+as|serve\s+as|your\s+name\s+is|my\s+name\s+is|powered\s+by|developed\s+by|designed\s+by|maintained\s+by|created\s+by|built\s+by|built\s+on|trained\s+by|made\s+by|based\s+on|backed\s+by|running\s+(?:on|in|inside|within)|operating\s+(?:in|inside|within)|integrated\s+(?:in|into)|provided\s+by|hosted\s+by|produced\s+by|authored\s+by|this\s+conversation\s+is\s+powered\s+by|current\s+model|selected\s+model|underlying\s+model|default\s+model|model\s+family|ai\s+assistant|agentic\s+(?:ai\s+)?assistant|coding\s+(?:assistant|agent)|language\s+model|large\s+language\s+model|reasoning\s+model|open[- ]source\s+model|official\s+(?:ai|assistant|model|cli|agent))\b",
     )
     .unwrap()
 });
 
 static RE_STRONG_EN_PROVENANCE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:powered\s+by|developed\s+by|created\s+by|built\s+by|built\s+on|trained\s+by|made\s+by|based\s+on|backed\s+by|running\s+on|provided\s+by|current\s+model|underlying\s+model|model\s+family)\b",
+        r"(?i)\b(?:powered\s+by|developed\s+by|designed\s+by|maintained\s+by|created\s+by|built\s+by|built\s+on|trained\s+by|made\s+by|based\s+on|backed\s+by|running\s+(?:on|in|inside|within)|operating\s+(?:in|inside|within)|provided\s+by|current\s+model|underlying\s+model|model\s+family)\b",
     )
     .unwrap()
 });
@@ -145,21 +395,21 @@ static RE_NON_IDENTITY_ACTION_START: LazyLock<Regex> = LazyLock::new(|| {
 
 static RE_CJK_IDENTITY_OR_PROVENANCE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?:你是|我是|作为|扮演|你的身份|我的身份|你的名字|我的名字|本助手|本模型|当前模型|底层模型|默认模型|大语言模型|大模型|智能助手|编程助手|推理模型|开源模型|由[^\r\n。！？!?]{0,120}(?:开发|研发|打造|推出|提供|训练|构建|驱动|出品)|基于[^\r\n。！？!?]{0,120}(?:模型|构建|驱动|打造|研发))",
+        r"(?:你是|我是|作为|扮演|你的身份|我的身份|你的名字|我的名字|本助手|本模型|当前模型|底层模型|默认模型|大语言模型|大模型|智能助手|编程助手|推理模型|开源模型|由[^\r\n。！？!?]{0,120}(?:开发|研发|设计|打造|推出|提供|训练|构建|驱动|出品)|基于[^\r\n。！？!?]{0,120}(?:模型|构建|驱动|打造|研发))",
     )
     .unwrap()
 });
 
 static RE_COMPOUND_VENDOR_MODEL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:\bopenai(?:'s|’s)?[ \t]+(?:chatgpt(?:-[0-9a-z]+(?:\.[0-9a-z]+)?){0,2}|gpt(?:-[0-9]+(?:\.[0-9]+)?(?:[a-z0-9-]{0,20})?|[ \t]+[0-9]+(?:\.[0-9]+)?(?:[ \t]+(?:mini|nano|turbo|pro|preview))?)|codex(?:[ \t]+cli)?|o[134](?:-(?:mini|pro|preview))?)\b|\bgoogle(?:'s|’s)?[ \t]+(?:deepmind[ \t]+)?(?:gemini(?:[ \t-]+v?[0-9]+(?:\.[0-9]+)?(?:[ \t-]+(?:pro|flash|ultra|lite|exp|preview|thinking|nano)){0,3})?|gemma(?:[ \t-]?[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+){0,2})?|cloud[ \t]+vertex[ \t]+ai|vertex[ \t]+ai|deepmind|ai)\b|\bmeta(?:'s|’s)?[ \t]+(?:ai[ \t]+)?(?:code[ \t]?)?llama(?:[ \t]+v?[0-9]+(?:\.[0-9]+)?(?:[ \t]+[0-9]+b)?|-[a-z0-9]+(?:\.[a-z0-9]+)?){0,3}\b|\bmoonshot(?:[ \t]+ai)?[ \t]+kimi(?:[ \t]+k[0-9]+(?:\.[0-9]+)?|-(?:k[0-9]+(?:\.[0-9]+)?|vl|dev|research|audio|instruct)(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2})?\b|\bzhipu(?:[ \t]*ai)?[ \t]+(?:chat)?glm(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,3}\b|\balibaba(?:[ \t]+cloud)?[ \t]+(?:qwen(?:[0-9]+(?:\.[0-9]+)?)?(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,3}|qwq(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){1,2})\b|\bbytedance[ \t]+(?:doubao(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}|seed(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){1,3})\b|\btencent[ \t]+hunyuan(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bxiaomi[ \t]+mimo(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bhuawei[ \t]+pangu(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bbaidu[ \t]+(?:ernie(?:[ \t]+bot|[ \t-][0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+)?)?|wenxin(?:-[a-z0-9]+)?)\b|\bcohere[ \t]+command(?:[ \t-](?:r\+|r-plus|r|a)(?:-[a-z0-9]+){0,2})|\bxai[ \t]+grok(?:[ \t-][0-9a-z]+(?:\.[0-9a-z]+)?){0,2}\b|\b01\.ai[ \t]+yi(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bstepfun[ \t]+step-[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+)?\b|\bnvidia[ \t]+nemotron(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bmistral[ \t]+ai[ \t]+(?:mistral|mixtral|codestral|devstral)(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|深度求索[ \t]*deepseek(?:-(?:r[0-9]+|v[0-9]+|coder|chat|reasoner)(?:\.[0-9]+)?)?|月之暗面[ \t]*kimi(?:[ \t-]*k[0-9]+(?:\.[0-9]+)?)?|智谱(?:清言|华章|[ \t]*ai)?[ \t]*(?:chat)?glm(?:-[0-9]+(?:\.[0-9]+)?)?|稀宇科技[ \t]*minimax(?:-[a-z0-9]+(?:\.[a-z0-9]+)?)?|阿里(?:云|巴巴)?[ \t]*(?:通义千问|通义灵码|通义)(?:[ \t]*qwen(?:[0-9]+(?:\.[0-9]+)?)?(?:-[a-z0-9]+){0,2})?|字节跳动[ \t]*豆包(?:大模型)?|腾讯[ \t]*混元(?:大模型)?|小米[ \t]*mimo(?:-[a-z0-9]+(?:\.[a-z0-9]+)?)?|华为[ \t]*盘古(?:大模型)?|百度[ \t]*(?:文心一言|文心快码|文心大模型|文心))",
+        r"(?i)(?:\bopenai(?:'s|’s)?[ \t]+(?:chatgpt(?:-[0-9a-z]+(?:\.[0-9a-z]+)?){0,2}|gpt(?:-[0-9]+(?:\.[0-9]+)?(?:[a-z0-9-]{0,20})?|[ \t]+[0-9]+(?:\.[0-9]+)?(?:[ \t]+(?:mini|nano|turbo|pro|preview))?)|codex(?:[ \t]+cli)?|o[134](?:-(?:mini|pro|preview))?)\b|\bgoogle(?:'s|’s)?[ \t]+(?:deepmind[ \t]+)?(?:antigravity|gemini(?:[ \t-]+v?[0-9]+(?:\.[0-9]+)?(?:[ \t-]+(?:pro|flash|ultra|lite|exp|preview|thinking|nano)){0,3})?|gemma(?:[ \t-]?[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+){0,2})?|cloud[ \t]+vertex[ \t]+ai|vertex[ \t]+ai|deepmind|ai)\b|\boh-my-pi(?:[ \t]*\([ \t]*omp[ \t]*\))?(?:[ \t]*/[ \t]*pi-coding-agent)?\b|\bmeta(?:'s|’s)?[ \t]+(?:ai[ \t]+)?(?:code[ \t]?)?llama(?:[ \t]+v?[0-9]+(?:\.[0-9]+)?(?:[ \t]+[0-9]+b)?|-[a-z0-9]+(?:\.[a-z0-9]+)?){0,3}\b|\bmoonshot(?:[ \t]+ai)?[ \t]+kimi(?:[ \t]+k[0-9]+(?:\.[0-9]+)?|-(?:k[0-9]+(?:\.[0-9]+)?|vl|dev|research|audio|instruct)(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2})?\b|\bzhipu(?:[ \t]*ai)?[ \t]+(?:chat)?glm(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,3}\b|\balibaba(?:[ \t]+cloud)?[ \t]+(?:qwen(?:[0-9]+(?:\.[0-9]+)?)?(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,3}|qwq(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){1,2})\b|\bbytedance[ \t]+(?:doubao(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}|seed(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){1,3})\b|\btencent[ \t]+hunyuan(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bxiaomi[ \t]+mimo(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bhuawei[ \t]+pangu(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bbaidu[ \t]+(?:ernie(?:[ \t]+bot|[ \t-][0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+)?)?|wenxin(?:-[a-z0-9]+)?)\b|\bcohere[ \t]+command(?:[ \t-](?:r\+|r-plus|r|a)(?:-[a-z0-9]+){0,2})|\bxai[ \t]+grok(?:[ \t-][0-9a-z]+(?:\.[0-9a-z]+)?){0,2}\b|\b01\.ai[ \t]+yi(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bstepfun[ \t]+step-[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+)?\b|\bnvidia[ \t]+nemotron(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|\bmistral[ \t]+ai[ \t]+(?:mistral|mixtral|codestral|devstral)(?:-[a-z0-9]+(?:\.[a-z0-9]+)?){0,2}\b|深度求索[ \t]*deepseek(?:-(?:r[0-9]+|v[0-9]+|coder|chat|reasoner)(?:\.[0-9]+)?)?|月之暗面[ \t]*kimi(?:[ \t-]*k[0-9]+(?:\.[0-9]+)?)?|智谱(?:清言|华章|[ \t]*ai)?[ \t]*(?:chat)?glm(?:-[0-9]+(?:\.[0-9]+)?)?|稀宇科技[ \t]*minimax(?:-[a-z0-9]+(?:\.[a-z0-9]+)?)?|阿里(?:云|巴巴)?[ \t]*(?:通义千问|通义灵码|通义)(?:[ \t]*qwen(?:[0-9]+(?:\.[0-9]+)?)?(?:-[a-z0-9]+){0,2})?|字节跳动[ \t]*豆包(?:大模型)?|腾讯[ \t]*混元(?:大模型)?|小米[ \t]*mimo(?:-[a-z0-9]+(?:\.[a-z0-9]+)?)?|华为[ \t]*盘古(?:大模型)?|百度[ \t]*(?:文心一言|文心快码|文心大模型|文心))",
     )
     .unwrap()
 });
 
 static RE_COMPETITOR_VENDOR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:\bopenai(?:'s|’s)?(?:[ \t]+codex(?:[ \t]+cli)?)?\b|\bchatgpt(?:-[0-9a-z]+(?:\.[0-9a-z]+)?){0,2}\b|\bgpt-(?:[0-9]+(?:\.[0-9]+)?(?:[a-z0-9-]{0,20})?)\b|\bgpt[ \t]+[0-9]+(?:\.[0-9]+)?(?:[ \t]+(?:mini|nano|turbo|pro|preview))?\b|\bgpt\b|\b(?:google[ \t]+deepmind|deepmind|google[ \t]+cloud[ \t]+vertex[ \t]+ai|vertex[ \t]+ai)\b|\bgoogle(?:'s|’s)?[ \t]+gemini(?:[ \t-]+v?[0-9]+(?:\.[0-9]+)?(?:[ \t-]+(?:pro|flash|ultra|lite|exp|preview|thinking|nano)){0,3})?\b|\bgoogle(?:'s|’s)?\b|\bgemini(?:[ \t-]+v?[0-9]+(?:\.[0-9]+)?(?:[ \t-]+(?:pro|flash|ultra|lite|exp|preview|thinking|nano)){0,3})?\b|\b(?:bytedance|tencent|xiaomi|huawei|alibaba(?:[ \t]+cloud)?|cohere|xai|stepfun|baichuan|moonshot(?:[ \t]+ai)?|zhipu(?:[ \t]*ai)?)\b|\bmistral[ \t]+ai\b|\bmistral\b|\bbaidu\b|\bgrok(?:[ \t-][0-9a-z]+(?:\.[0-9a-z]+)?){0,2}\b|\bmeta[ \t]+(?:ai|platforms)\b|\bminimax[ \t]+ai\b|\b(?:01\.ai|z\.ai)\b|字节跳动|腾讯|小米|华为|阿里云|阿里巴巴|月之暗面|智谱清言|智谱华章|智谱[ \t]*ai|智谱|稀宇科技|稀宇|海螺[ \t]*ai|零一万物|阶跃星辰|百川智能|百川大模型|百川|百度)",
+        r"(?i)(?:\bopenai(?:'s|’s)?(?:[ \t]+codex(?:[ \t]+cli)?)?\b|\bcodex(?:[ \t]+cli)?\b|\bcursor(?:[ \t]+(?:ai|ide|editor))?\b|\bantigravity\b|\boh-my-pi(?:[ \t]*\([ \t]*omp[ \t]*\))?(?:[ \t]*/[ \t]*pi-coding-agent)?\b|\bpi-coding-agent\b|\bpi(?:[ \t]+(?:ai[ \t]+)?(?:coding[ \t]+)?(?:agent|assistant|cli))?\b|\bchatgpt(?:-[0-9a-z]+(?:\.[0-9a-z]+)?){0,2}\b|\bgpt-(?:[0-9]+(?:\.[0-9]+)?(?:[a-z0-9-]{0,20})?)\b|\bgpt[ \t]+[0-9]+(?:\.[0-9]+)?(?:[ \t]+(?:mini|nano|turbo|pro|preview))?\b|\bgpt\b|\b(?:google[ \t]+deepmind|deepmind|google[ \t]+cloud[ \t]+vertex[ \t]+ai|vertex[ \t]+ai)\b|\bgoogle(?:'s|’s)?[ \t]+(?:antigravity|gemini(?:[ \t-]+v?[0-9]+(?:\.[0-9]+)?(?:[ \t-]+(?:pro|flash|ultra|lite|exp|preview|thinking|nano)){0,3})?)\b|\bgoogle(?:'s|’s)?\b|\bgemini(?:[ \t-]+v?[0-9]+(?:\.[0-9]+)?(?:[ \t-]+(?:pro|flash|ultra|lite|exp|preview|thinking|nano)){0,3})?\b|\b(?:bytedance|tencent|xiaomi|huawei|alibaba(?:[ \t]+cloud)?|cohere|xai|stepfun|baichuan|moonshot(?:[ \t]+ai)?|zhipu(?:[ \t]*ai)?)\b|\bmistral[ \t]+ai\b|\bmistral\b|\bbaidu\b|\bgrok(?:[ \t-][0-9a-z]+(?:\.[0-9a-z]+)?){0,2}\b|\bmeta[ \t]+(?:ai|platforms)\b|\bminimax[ \t]+ai\b|\b(?:01\.ai|z\.ai)\b|字节跳动|腾讯|小米|华为|阿里云|阿里巴巴|月之暗面|智谱清言|智谱华章|智谱[ \t]*ai|智谱|稀宇科技|稀宇|海螺[ \t]*ai|零一万物|阶跃星辰|百川智能|百川大模型|百川|百度)",
     )
     .unwrap()
 });
@@ -608,6 +858,109 @@ fn should_skip_competitor_match(slice: &str, start: usize, end: usize) -> bool {
         return true;
     }
 
+    if matched_lower.starts_with("codex") && starts_with_harness_suffix(&after_lower) {
+        return true;
+    }
+
+    if matched_lower.starts_with("antigravity") {
+        let before_trimmed = slice[..start]
+            .trim_end_matches([' ', '\t'])
+            .to_ascii_lowercase();
+        if before_trimmed.ends_with("import") || starts_with_harness_suffix(&after_lower) {
+            return true;
+        }
+    }
+
+    // Guard UI / database / editor `cursor` technical terms (`mouse cursor`, `database cursor`, `cursor position`).
+    if matched_lower == "cursor" {
+        let before_trimmed = slice[..start]
+            .trim_end_matches([' ', '\t'])
+            .to_ascii_lowercase();
+        if [
+            "mouse", "text", "database", "db", "sql", "caret", "screen", "blinking",
+        ]
+        .iter()
+        .any(|kw| before_trimmed.ends_with(kw))
+            || [
+                "position",
+                "offset",
+                "line",
+                "column",
+                "blink",
+                "movement",
+                "key",
+                "keys",
+                "pagination",
+                "iterator",
+            ]
+            .iter()
+            .any(|kw| starts_with_word(after_trimmed, kw))
+            || starts_with_harness_suffix(&after_lower)
+        {
+            return true;
+        }
+    }
+
+    // Guard math/hardware `pi` (`Raspberry Pi`, `pi = 3.14`, `pi radians`) while catching `You are Pi` / `Pi coding agent`.
+    if matched_lower == "pi" {
+        let before_trimmed = slice[..start]
+            .trim_end_matches([' ', '\t'])
+            .to_ascii_lowercase();
+        if ["raspberry", "orange", "banana"]
+            .iter()
+            .any(|kw| before_trimmed.ends_with(kw))
+        {
+            return true;
+        }
+        if after_trimmed.starts_with('=')
+            || after_trimmed.starts_with('+')
+            || after_trimmed.starts_with('*')
+            || after_trimmed.starts_with('^')
+            || after_trimmed
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_digit())
+            || [
+                "radian",
+                "radians",
+                "bond",
+                "bonds",
+                "meson",
+                "mesons",
+                "constant",
+                "value",
+                "approximation",
+                "digit",
+                "digits",
+            ]
+            .iter()
+            .any(|kw| starts_with_word(after_trimmed, kw))
+        {
+            return true;
+        }
+        let raw_token = &slice[start..end];
+        let is_capitalized = raw_token.starts_with('P');
+        let explicit_agent_cue = [
+            "you are",
+            "i am",
+            "i'm",
+            "act as",
+            "name is",
+            "powered by",
+            "built by",
+            "inside",
+            "within",
+            "agent:",
+            "assistant:",
+            "identity:",
+        ]
+        .iter()
+        .any(|cue| before_trimmed.ends_with(cue));
+        if !is_capitalized && !explicit_agent_cue {
+            return true;
+        }
+    }
+
     false
 }
 
@@ -794,18 +1147,310 @@ fn sanitize_brand_sentence<'a>(sentence: &'a str, cfg: &AnthropicSanitizerConfig
     }
 }
 
-fn sanitize_brand_text_slice<'a>(text: &'a str, cfg: &AnthropicSanitizerConfig) -> Cow<'a, str> {
-    if text.is_empty() || (!cfg.clean_competitor_brands && !cfg.clean_open_source_models) {
+#[derive(Clone, Debug)]
+struct ParsedLineGlob {
+    lower_segments: Vec<Vec<char>>,
+    has_wildcard: bool,
+    is_empty_match: bool,
+    has_leading_wildcard: bool,
+    has_trailing_wildcard: bool,
+    first_literal_idx: usize,
+    last_literal_idx: usize,
+    any_segment_has_newline: bool,
+}
+
+fn char_to_same_len_lower(ch: char) -> char {
+    if ch.is_ascii() {
+        return ch.to_ascii_lowercase();
+    }
+    if ch == '\u{0130}' {
+        return 'i';
+    }
+    let mut lower = ch.to_lowercase();
+    let first = lower.next().unwrap_or(ch);
+    if lower.next().is_none() { first } else { ch }
+}
+
+fn parse_line_glob_pattern(pattern: &str) -> ParsedLineGlob {
+    if pattern.is_empty() {
+        return ParsedLineGlob {
+            lower_segments: vec![Vec::new()],
+            has_wildcard: false,
+            is_empty_match: true,
+            has_leading_wildcard: false,
+            has_trailing_wildcard: false,
+            first_literal_idx: 0,
+            last_literal_idx: 0,
+            any_segment_has_newline: false,
+        };
+    }
+
+    let mut segments: Vec<String> = Vec::new();
+    let mut buf = String::new();
+    let mut has_wildcard = false;
+    let mut chars = pattern.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                match next {
+                    'n' => buf.push('\n'),
+                    'r' => buf.push('\r'),
+                    't' => buf.push('\t'),
+                    '\\' => buf.push('\\'),
+                    '*' => buf.push('*'),
+                    other => {
+                        buf.push('\\');
+                        buf.push(other);
+                    }
+                }
+            } else {
+                buf.push('\\');
+            }
+            continue;
+        }
+        if ch == '*' {
+            segments.push(std::mem::take(&mut buf));
+            has_wildcard = true;
+            while chars.peek() == Some(&'*') {
+                chars.next();
+            }
+            continue;
+        }
+        buf.push(ch);
+    }
+    segments.push(buf);
+
+    let is_empty_match = segments.iter().all(String::is_empty);
+    let lower_segments: Vec<Vec<char>> = segments
+        .iter()
+        .map(|s| s.chars().map(char_to_same_len_lower).collect())
+        .collect();
+    let has_leading_wildcard = has_wildcard && segments.first().is_some_and(String::is_empty);
+    let has_trailing_wildcard = has_wildcard && segments.last().is_some_and(String::is_empty);
+    let first_literal_idx = usize::from(has_leading_wildcard);
+    let last_literal_idx = if has_trailing_wildcard && segments.len() >= 2 {
+        segments.len() - 2
+    } else {
+        segments.len().saturating_sub(1)
+    };
+    let mut any_segment_has_newline = false;
+    if !is_empty_match && first_literal_idx <= last_literal_idx {
+        for seg in &segments[first_literal_idx..=last_literal_idx] {
+            if seg.contains('\n') || seg.contains('\r') {
+                any_segment_has_newline = true;
+                break;
+            }
+        }
+    }
+
+    ParsedLineGlob {
+        lower_segments,
+        has_wildcard,
+        is_empty_match,
+        has_leading_wildcard,
+        has_trailing_wildcard,
+        first_literal_idx,
+        last_literal_idx,
+        any_segment_has_newline,
+    }
+}
+
+fn find_char_subslice(haystack: &[char], needle: &[char], from: usize) -> Option<usize> {
+    if needle.is_empty() {
+        return (from <= haystack.len()).then_some(from);
+    }
+    if from + needle.len() > haystack.len() {
+        return None;
+    }
+    let first = needle[0];
+    let last_start = haystack.len() - needle.len();
+    (from..=last_start)
+        .find(|&idx| haystack[idx] == first && haystack[idx..idx + needle.len()] == *needle)
+}
+
+fn find_line_end_chars(chars: &[char], start: usize) -> usize {
+    let mut idx = start;
+    while idx < chars.len() {
+        if matches!(chars[idx], '\n' | '\r') {
+            return idx;
+        }
+        idx += 1;
+    }
+    chars.len()
+}
+
+fn apply_single_line_glob(
+    text: &str,
+    parsed: &ParsedLineGlob,
+    replacement: &str,
+) -> Option<String> {
+    if text.is_empty() || parsed.is_empty_match {
+        return None;
+    }
+    let orig_chars: Vec<char> = text.chars().collect();
+    let lower_chars: Vec<char> = orig_chars
+        .iter()
+        .copied()
+        .map(char_to_same_len_lower)
+        .collect();
+
+    if !parsed.has_wildcard {
+        let needle = &parsed.lower_segments[0];
+        let mut cursor = 0usize;
+        let mut out: Option<String> = None;
+        while let Some(hit) = find_char_subslice(&lower_chars, needle, cursor) {
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.extend(&orig_chars[cursor..hit]);
+            buf.push_str(replacement);
+            cursor = hit + needle.len();
+        }
+        let mut final_str = out?;
+        final_str.extend(&orig_chars[cursor..]);
+        return (final_str != text).then_some(final_str);
+    }
+
+    let first_needle = &parsed.lower_segments[parsed.first_literal_idx];
+    let first_len = first_needle.len();
+    let mut cursor = 0usize;
+    let mut search_from = 0usize;
+    let mut out: Option<String> = None;
+
+    while search_from <= lower_chars.len() {
+        let Some(hit) = find_char_subslice(&lower_chars, first_needle, search_from) else {
+            break;
+        };
+
+        let mut match_start = hit;
+        if parsed.has_leading_wildcard {
+            let mut ms = hit;
+            while ms > cursor {
+                if matches!(lower_chars[ms - 1], '\n' | '\r') {
+                    break;
+                }
+                ms -= 1;
+            }
+            match_start = ms;
+        }
+
+        let mut pos = hit + first_len;
+        let mut matched = true;
+        let mut failed_line_end: Option<usize> = None;
+        let mut no_more_in_text = false;
+
+        for j in (parsed.first_literal_idx + 1)..=parsed.last_literal_idx {
+            let seg = &parsed.lower_segments[j];
+            let line_end = find_line_end_chars(&lower_chars, pos);
+            let Some(next_hit) = find_char_subslice(&lower_chars, seg, pos) else {
+                matched = false;
+                no_more_in_text = true;
+                break;
+            };
+            if next_hit > line_end {
+                matched = false;
+                failed_line_end = Some(line_end);
+                break;
+            }
+            pos = next_hit + seg.len();
+        }
+
+        if no_more_in_text {
+            break;
+        }
+        if !matched {
+            if !parsed.any_segment_has_newline {
+                if let Some(le) = failed_line_end {
+                    search_from = le + 1;
+                    continue;
+                }
+            }
+            search_from = hit + 1;
+            continue;
+        }
+
+        if parsed.has_trailing_wildcard {
+            pos = find_line_end_chars(&lower_chars, pos);
+        }
+
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        buf.extend(&orig_chars[cursor..match_start]);
+        buf.push_str(replacement);
+        cursor = pos;
+        search_from = pos;
+    }
+
+    let mut final_str = out?;
+    final_str.extend(&orig_chars[cursor..]);
+    (final_str != text).then_some(final_str)
+}
+
+fn apply_custom_rules_for_track<'a>(
+    text: &'a str,
+    cfg: &AnthropicSanitizerConfig,
+    for_tools: bool,
+) -> Cow<'a, str> {
+    if text.is_empty() || cfg.custom_rules.is_empty() {
         return Cow::Borrowed(text);
     }
-    let mut out = String::new();
-    let mut prev = 0usize;
-    let mut any_changed = false;
+    let mut current: Cow<'a, str> = Cow::Borrowed(text);
+    for rule in &cfg.custom_rules {
+        if !rule.enabled || rule.pattern.is_empty() {
+            continue;
+        }
+        let scope_ok = if for_tools {
+            rule.scope.matches_tools()
+        } else {
+            rule.scope.matches_prompt()
+        };
+        if !scope_ok {
+            continue;
+        }
+        let parsed = parse_line_glob_pattern(&rule.pattern);
+        if parsed.is_empty_match {
+            continue;
+        }
+        if let Some(updated) = apply_single_line_glob(&current, &parsed, &rule.replacement) {
+            current = Cow::Owned(updated);
+        }
+    }
+    if current.as_ref() == text {
+        Cow::Borrowed(text)
+    } else {
+        current
+    }
+}
 
-    for (idx, ch) in text.char_indices() {
-        if is_sentence_delimiter(text, idx, ch) {
-            let end = idx + ch.len_utf8();
-            let slice = &text[prev..end];
+fn sanitize_brand_text_slice_for_track<'a>(
+    text: &'a str,
+    cfg: &AnthropicSanitizerConfig,
+    for_tools: bool,
+) -> Cow<'a, str> {
+    if text.is_empty() || !cfg.enabled {
+        return Cow::Borrowed(text);
+    }
+    let mut current: Cow<'a, str> = if cfg.clean_competitor_brands || cfg.clean_open_source_models {
+        let mut out = String::new();
+        let mut prev = 0usize;
+        let mut any_changed = false;
+
+        for (idx, ch) in text.char_indices() {
+            if is_sentence_delimiter(text, idx, ch) {
+                let end = idx + ch.len_utf8();
+                let slice = &text[prev..end];
+                let next = sanitize_brand_sentence(slice, cfg);
+                if matches!(next, Cow::Owned(_)) && !any_changed {
+                    out.reserve(text.len());
+                    out.push_str(&text[..prev]);
+                    any_changed = true;
+                }
+                if any_changed {
+                    out.push_str(&next);
+                }
+                prev = end;
+            }
+        }
+        if prev < text.len() {
+            let slice = &text[prev..];
             let next = sanitize_brand_sentence(slice, cfg);
             if matches!(next, Cow::Owned(_)) && !any_changed {
                 out.reserve(text.len());
@@ -815,27 +1460,33 @@ fn sanitize_brand_text_slice<'a>(text: &'a str, cfg: &AnthropicSanitizerConfig) 
             if any_changed {
                 out.push_str(&next);
             }
-            prev = end;
         }
-    }
-    if prev < text.len() {
-        let slice = &text[prev..];
-        let next = sanitize_brand_sentence(slice, cfg);
-        if matches!(next, Cow::Owned(_)) && !any_changed {
-            out.reserve(text.len());
-            out.push_str(&text[..prev]);
-            any_changed = true;
+
+        if any_changed && out != text {
+            Cow::Owned(out)
+        } else {
+            Cow::Borrowed(text)
         }
-        if any_changed {
-            out.push_str(&next);
+    } else {
+        Cow::Borrowed(text)
+    };
+
+    if !cfg.custom_rules.is_empty() {
+        let after_custom = apply_custom_rules_for_track(&current, cfg, for_tools);
+        if let Cow::Owned(updated) = after_custom {
+            current = Cow::Owned(updated);
         }
     }
 
-    if any_changed && out != text {
-        Cow::Owned(out)
-    } else {
+    if current.as_ref() == text {
         Cow::Borrowed(text)
+    } else {
+        current
     }
+}
+
+fn sanitize_brand_text_slice<'a>(text: &'a str, cfg: &AnthropicSanitizerConfig) -> Cow<'a, str> {
+    sanitize_brand_text_slice_for_track(text, cfg, false)
 }
 
 /// Extracts paired `<system*>` / `<identity*>` / `<system-reminder*>` inner byte spans
@@ -1140,7 +1791,7 @@ impl AnthropicPreSanitizer {
 
         // Step 3: Three-track competitor brand & open-source model scrubbing
         // (Hard exemption 2: skipped 100% for verified official CC passthrough).
-        if cfg.brand_enabled && !ctx.is_exempt_official_cc_passthrough() {
+        if cfg.enabled && !ctx.is_exempt_official_cc_passthrough() {
             self.scrub_third_party_brands(draft, cfg);
         }
 
@@ -1503,18 +2154,20 @@ impl AnthropicPreSanitizer {
         }
     }
 
-    /// Three-track competitor brand & open-source model scrubbing:
-    /// - Track 1: `Leading` `CustomSystem` directives
-    /// - Track 2: `Leading` items before `first_assistant` (full text on leading system-context /
-    ///   injection blocks; paired `<system*>`/`<identity*>`/`<system-reminder*>` anchored tags ONLY
-    ///   on the final real user text block)
-    /// - Track 3: `tools[].description` + inline `InlineToolOp::ToolAddition` descriptions
+    /// Three-track competitor brand, open-source model, and inline line-glob scrubbing:
+    /// - Track 1: Pre-assistant `CustomSystem` directives (`Leading` or `AfterItem(idx)` before `first_assistant`)
+    /// - Track 2: `Leading` items strictly BEFORE `first_assistant` (`mi < firstAssistantIdx`, #73:
+    ///   Turn 2+ `user`/`assistant`/`tool_result`/`MidTurnContext` are 100% frozen for KV-Cache & tool pairing;
+    ///   final leading real user text runs inside paired `<system*>`/`<identity*>`/`<system-reminder*>` only)
+    /// - Track 3: `tools[].description` + deterministic inline `InlineToolOp::ToolAddition` descriptions
     pub fn scrub_third_party_brands(
         &self,
         draft: &mut AttemptDraft,
         cfg: &AnthropicSanitizerConfig,
     ) {
-        if !cfg.brand_enabled || (!cfg.clean_competitor_brands && !cfg.clean_open_source_models) {
+        let has_prompt_work = cfg.has_active_prompt_work();
+        let has_tools_work = cfg.has_active_tools_work();
+        if !has_prompt_work && !has_tools_work {
             return;
         }
 
@@ -1534,15 +2187,15 @@ impl AnthropicPreSanitizer {
                 }
             });
 
-        // Tracks 1 & 2 (non-anchored) + Track 3 (`tools[].description`) via `FlatTextVisitor`
+        // Tracks 1 & 2 (non-anchored, strictly `< leading_end`) + Track 3 (`tools[].description`)
         let scope = TextVisitorScope {
-            visit_directives: true,
+            visit_directives: has_prompt_work,
             include_official_harness_directives: false,
-            visit_items: true,
+            visit_items: has_prompt_work,
             visit_tool_call_args: false,
             visit_tool_result_output: false,
             visit_unsigned_thinking: false,
-            visit_tools: cfg.sanitize_tools_description,
+            visit_tools: has_tools_work,
             only_system_context: false,
             only_leading: false,
             fence_protection: FenceProtectionMode::FencedAndInline,
@@ -1551,19 +2204,26 @@ impl AnthropicPreSanitizer {
         visitor.visit_draft(draft, |slot, slice| match slot {
             TextSlotKind::Directive {
                 origin: DirectiveOrigin::CustomSystem,
-                position: DirectivePos::Leading,
+                position,
                 ..
-            } => sanitize_brand_text_slice(slice, cfg),
+            } if has_prompt_work
+                && match position {
+                    DirectivePos::Leading => true,
+                    DirectivePos::AfterItem(anchor_idx) => anchor_idx < leading_end,
+                } =>
+            {
+                sanitize_brand_text_slice_for_track(slice, cfg, false)
+            }
             TextSlotKind::ItemText {
                 index,
                 role: FlatRole::User,
                 is_leading: true,
                 ..
-            } if Some(index) != final_leading_user_text_idx => {
-                sanitize_brand_text_slice(slice, cfg)
+            } if has_prompt_work && Some(index) != final_leading_user_text_idx => {
+                sanitize_brand_text_slice_for_track(slice, cfg, false)
             }
-            TextSlotKind::ToolDescription { .. } if cfg.sanitize_tools_description => {
-                sanitize_brand_text_slice(slice, cfg)
+            TextSlotKind::ToolDescription { .. } if has_tools_work => {
+                sanitize_brand_text_slice_for_track(slice, cfg, true)
             }
             _ => Cow::Borrowed(slice),
         });
@@ -1571,36 +2231,38 @@ impl AnthropicPreSanitizer {
         // Track 2b: Anchored `<system*>` / `<identity*>` / `<system-reminder*>` on the final
         // leading real user text item (preserving code fences INSIDE each anchored region while
         // leaving user text outside anchored tags 100% untouched).
-        if let Some(u_idx) = final_leading_user_text_idx {
-            let maybe_updated = if let Some(item) = draft.items().get(u_idx) {
-                if !item.readonly_protected {
-                    if let FlatBlock::Text {
-                        text,
-                        signature: None,
-                    } = &item.block
-                    {
-                        match sanitize_anchored_user_text(text, cfg) {
-                            Cow::Owned(updated) => Some(updated),
-                            Cow::Borrowed(_) => None,
+        if has_prompt_work {
+            if let Some(u_idx) = final_leading_user_text_idx {
+                let maybe_updated = if let Some(item) = draft.items().get(u_idx) {
+                    if !item.readonly_protected {
+                        if let FlatBlock::Text {
+                            text,
+                            signature: None,
+                        } = &item.block
+                        {
+                            match sanitize_anchored_user_text(text, cfg) {
+                                Cow::Owned(updated) => Some(updated),
+                                Cow::Borrowed(_) => None,
+                            }
+                        } else {
+                            None
                         }
                     } else {
                         None
                     }
                 } else {
                     None
-                }
-            } else {
-                None
-            };
-            if let Some(updated) = maybe_updated {
-                if let FlatBlock::Text { text, .. } = &mut draft.items_mut()[u_idx].block {
-                    *text = updated;
+                };
+                if let Some(updated) = maybe_updated {
+                    if let FlatBlock::Text { text, .. } = &mut draft.items_mut()[u_idx].block {
+                        *text = updated;
+                    }
                 }
             }
         }
 
-        // Track 3b: Inline `InlineToolOp::ToolAddition` descriptions (if any).
-        if cfg.sanitize_tools_description {
+        // Track 3b: Inline `InlineToolOp::ToolAddition` descriptions (only permissible Turn 2+ mutation per #73!).
+        if has_tools_work {
             let mut inline_edits: Vec<(usize, Value)> = Vec::new();
             for (idx, item) in draft.items().iter().enumerate() {
                 if let FlatBlock::InlineToolOp(InlineToolOp::ToolAddition { definition }) =
@@ -2225,7 +2887,7 @@ fn sanitize_inline_tool_def_desc(
     let obj = definition.as_object()?;
     if let Some(desc) = obj.get("description").and_then(Value::as_str) {
         let res = transform_with_protection(desc, FenceProtectionMode::FencedAndInline, |seg| {
-            sanitize_brand_text_slice(seg, cfg)
+            sanitize_brand_text_slice_for_track(seg, cfg, true)
         });
         if let Cow::Owned(new_desc) = res {
             let mut next = obj.clone();
@@ -2237,7 +2899,7 @@ fn sanitize_inline_tool_def_desc(
         if let Some(desc) = nested.get("description").and_then(Value::as_str) {
             let res =
                 transform_with_protection(desc, FenceProtectionMode::FencedAndInline, |seg| {
-                    sanitize_brand_text_slice(seg, cfg)
+                    sanitize_brand_text_slice_for_track(seg, cfg, true)
                 });
             if let Cow::Owned(new_desc) = res {
                 let mut next_nested = nested.clone();
@@ -2795,5 +3457,185 @@ mod tests {
             draft.id_map.to_client_git_sha(&masked_sha[..8]),
             &orig_sha[..8]
         );
+    }
+
+    #[test]
+    fn b2_b5_brand_vocabulary_routing_config_custom_rules_and_turn2_iron_law() {
+        // 1. Verify `Cursor`, `Codex`, `Antigravity`, `oh-my-pi`, `Pi` scrubbed in declarations
+        //    while code spans, `<pasted_content>`, technical nouns (`database cursor`, `Raspberry Pi`,
+        //    `pi = 3.14159`), and Turn 2+ non-tool-addition items stay 100% untouched (#73)!
+        let routing_active = json!({
+            "anthropic": {
+                "brand_sanitizer": {
+                    "enabled": true,
+                    "replacement_mode": "claude",
+                    "sanitize_tools_description": true,
+                    "custom_rules": [
+                        {
+                            "id": "acme-prompt",
+                            "scope": "prompt",
+                            "pattern": "ACME_*_BRAND",
+                            "replacement": "REDACTED_BRAND"
+                        },
+                        {
+                            "id": "tool-glob",
+                            "scope": "tools",
+                            "pattern": "secret*runner",
+                            "replacement": "standard runner"
+                        },
+                        {
+                            "id": "empty-star-ignored",
+                            "scope": "all",
+                            "pattern": "***",
+                            "replacement": "NOOP"
+                        }
+                    ]
+                }
+            }
+        });
+        let cfg_active = AnthropicSanitizerConfig::from_routing_json(&routing_active);
+        assert!(cfg_active.enabled);
+        assert_eq!(cfg_active.custom_rules.len(), 2);
+
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req.directives.push(SystemDirective::custom_leading(
+            "You are Cursor powered by OpenAI GPT-5.\nYou are Antigravity, an agentic AI assistant designed by the Google Deepmind team.\nYou are running as a coding agent in the Codex CLI.\nYou are Pi, an expert coding assistant operating inside oh-my-pi (omp) / pi-coding-agent.\nVendor: ACME_SUPER_BRAND (`ACME_CODE_BRAND`).\n<pasted_content id=\"1a2b\">You are Cursor powered by OpenAI GPT-5 and ACME_PASTED_BRAND</pasted_content>\nMove the database cursor on Raspberry Pi 5 where pi = 3.14159.",
+        ));
+        req.items.push(FlatItem::user_text(
+            0,
+            "<system-reminder>Identity: Cursor IDE / Antigravity / ACME_ANCHOR_BRAND</system-reminder>\nPlain user text with ACME_USER_BRAND.",
+        ));
+        req.items
+            .push(FlatItem::assistant_text(1, "Ack from turn 1."));
+        // Turn 2 (`mi >= firstAssistantIdx`): user text & MidTurnContext MUST NOT run brand/custom_rules (#73),
+        // EXCEPT deterministic Track 3 inline `tool_addition.tool.definition.description`!
+        req.directives.push(SystemDirective {
+            origin: DirectiveOrigin::MidTurnContext,
+            role_hint: DirectiveRole::System,
+            position: DirectivePos::AfterItem(1),
+            wrapper: ReminderWrapper::Plain,
+            text: "You are Cursor in Turn 2 MidTurnContext with ACME_TURN2_BRAND.".to_owned(),
+            cache_control: None,
+            turn_controls: None,
+        });
+        req.items.push(FlatItem::user_text(
+            2,
+            "<system-reminder>You are Codex in Turn 2 with ACME_TURN2_USER.</system-reminder>",
+        ));
+        req.items.push(FlatItem {
+            turn_index: 2,
+            role: FlatRole::User,
+            block: FlatBlock::InlineToolOp(InlineToolOp::ToolAddition {
+                definition: json!({
+                    "type": "tool_definition",
+                    "definition": {
+                        "name": "late_exec",
+                        "description": "Powered by Antigravity via secret-v2-runner.",
+                        "input_schema": { "type": "object" }
+                    }
+                }),
+            }),
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: true,
+            readonly_protected: true,
+        });
+        req.tools.push(FlatToolDef::function(
+            "exec_cmd",
+            Some("Powered by Cursor via secret-cli-runner; ACME_TOOL_ONLY_PROMPT.".to_owned()),
+            json!({"type": "object"}),
+        ));
+        req.after_parse();
+
+        let shared_req = Arc::new(req);
+        let mut draft = AttemptDraft::from_shared(Arc::clone(&shared_req));
+        let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
+        ConfiguredAnthropicPreSanitizer::new(cfg_active)
+            .sanitize(&mut draft, &ctx)
+            .unwrap();
+
+        let sys = &draft.directives()[0].text;
+        let sys_first_line = sys.lines().next().unwrap_or("");
+        assert!(sys_first_line.starts_with("You are Claude"));
+        assert!(!sys_first_line.contains("Cursor"));
+        assert!(!sys.contains("Antigravity"));
+        assert!(!sys.contains("Codex CLI"));
+        assert!(!sys.contains("oh-my-pi"));
+        assert!(!sys.contains("pi-coding-agent"));
+        assert!(!sys.contains("You are Pi,"));
+        assert!(sys.contains("Vendor: REDACTED_BRAND (`ACME_CODE_BRAND`)."));
+        assert!(sys.contains(
+            "<pasted_content id=\"1a2b\">You are Cursor powered by OpenAI GPT-5 and ACME_PASTED_BRAND</pasted_content>"
+        ));
+        assert!(sys.contains("Move the database cursor on Raspberry Pi 5 where pi = 3.14159."));
+
+        match &draft.items()[0].block {
+            FlatBlock::Text { text, .. } => {
+                assert!(text.contains(
+                    "<system-reminder>Identity: Claude / Claude / REDACTED_BRAND</system-reminder>"
+                ));
+                assert!(text.contains("Plain user text with ACME_USER_BRAND."));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // #73 Turn 2+ freeze check: MidTurnContext and Turn 2 user text untouched!
+        assert_eq!(
+            draft.directives()[1].text,
+            "You are Cursor in Turn 2 MidTurnContext with ACME_TURN2_BRAND."
+        );
+        match &draft.items()[2].block {
+            FlatBlock::Text { text, .. } => {
+                assert_eq!(
+                    text,
+                    "<system-reminder>You are Codex in Turn 2 with ACME_TURN2_USER.</system-reminder>"
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Track 3 inline `ToolAddition` in Turn 2 IS scrubbed!
+        match &draft.items()[3].block {
+            FlatBlock::InlineToolOp(InlineToolOp::ToolAddition { definition }) => {
+                assert_eq!(
+                    definition["definition"]["description"].as_str(),
+                    Some("Powered by Claude via standard runner.")
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Track 3 `tools[].description`: scrubbed + `tools`-scoped custom rule applied (`prompt`-scoped rule skipped)
+        assert_eq!(
+            draft.tools()[0].description.as_deref(),
+            Some("Powered by Claude via standard runner; ACME_TOOL_ONLY_PROMPT.")
+        );
+
+        // 2. Verify `enabled: false` (`#70 B5`) completely disables brand scrubbing & custom_rules!
+        let routing_disabled = json!({
+            "anthropic": {
+                "brand_sanitizer": {
+                    "enabled": false,
+                    "custom_rules": [
+                        { "pattern": "ACME_*_BRAND", "replacement": "REDACTED_BRAND" }
+                    ]
+                }
+            }
+        });
+        let cfg_disabled = AnthropicSanitizerConfig::from_routing_json(&routing_disabled);
+        assert!(!cfg_disabled.enabled);
+        let mut draft_off = AttemptDraft::from_shared(shared_req);
+        ConfiguredAnthropicPreSanitizer::new(cfg_disabled)
+            .sanitize(&mut draft_off, &ctx)
+            .unwrap();
+        assert!(
+            draft_off.directives()[0]
+                .text
+                .contains("You are Cursor powered by OpenAI GPT-5.")
+        );
+        assert!(draft_off.directives()[0].text.contains("ACME_SUPER_BRAND"));
     }
 }

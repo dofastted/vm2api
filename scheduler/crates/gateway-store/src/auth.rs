@@ -1,5 +1,5 @@
 use crate::cache::GatewayCache;
-use crate::crypto::hmac_sha256_hex;
+use crate::crypto::{constant_time_eq, hmac_sha256_hex, sha256_hex};
 use crate::db::StoreDatabase;
 use crate::error::StoreError;
 use crate::models::{ApiKeyAuthRecord, BillingDelta, ConcurrencyPermit, WindowQuotaState};
@@ -13,9 +13,20 @@ use redis::Script;
 use scheduler_proto::PoolId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const MASTER_API_KEY_ID: &str = "__master__";
+pub const PANEL_SESSION_KEY_PREFIX: &str = "__panel:";
+pub const PANEL_TOKEN_PREFIX: &str = "kin-panel-";
+
+/// Returns `true` for synthetic non-DB authentication records (Master Key or Panel sessions)
+/// that must never write billing deltas into the `api_keys` table.
+pub fn is_synthetic_auth_key_id(key_id: &str) -> bool {
+    key_id == MASTER_API_KEY_ID || key_id.starts_with(PANEL_SESSION_KEY_PREFIX)
+}
 
 pub const WINDOW_5H_MS: u64 = 5 * 3_600_000;
 pub const WINDOW_1D_MS: u64 = 24 * 3_600_000;
@@ -409,6 +420,13 @@ pub struct BillingFlushReport {
 #[derive(Clone, Debug)]
 pub struct AuthStoreConfig {
     pub hash_secret: Option<String>,
+    /// Optional explicit Master API Key override.
+    /// - `None`: resolves from `VM2API_API_KEY` / `KIN_API_KEY` env vars (matching Node `config.mjs`).
+    /// - `Some("")`: explicitly disables Master Key authentication.
+    /// - `Some(non_empty)`: uses the provided Master Key verbatim.
+    pub master_api_key: Option<String>,
+    /// Path to Node's persisted panel session registry (`data/panel-sessions.json`).
+    pub panel_sessions_file: Option<PathBuf>,
     pub l1_ttl: Duration,
     pub l2_ttl: Duration,
     pub neg_ttl: Duration,
@@ -421,6 +439,8 @@ impl Default for AuthStoreConfig {
     fn default() -> Self {
         Self {
             hash_secret: None,
+            master_api_key: None,
+            panel_sessions_file: None,
             l1_ttl: Duration::from_millis(DEFAULT_API_KEY_L1_TTL_MS),
             l2_ttl: Duration::from_millis(DEFAULT_API_KEY_L2_TTL_MS),
             neg_ttl: Duration::from_millis(DEFAULT_API_KEY_NEG_TTL_MS),
@@ -429,6 +449,43 @@ impl Default for AuthStoreConfig {
             write_behind_enabled: true,
         }
     }
+}
+
+/// Resolve the Master API Key matching `src/lib/core/config.mjs` (`VM2API_API_KEY` / `KIN_API_KEY`).
+pub fn resolve_master_api_key(explicit: Option<&str>) -> Option<String> {
+    if let Some(s) = explicit {
+        let trimmed = s.trim();
+        return if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        };
+    }
+    for env_key in ["VM2API_API_KEY", "KIN_API_KEY"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct PanelSessionEntry {
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    exp: u64,
+}
+
+#[derive(Default)]
+struct PanelSessionsCache {
+    mtime: Option<SystemTime>,
+    entries: HashMap<String, PanelSessionEntry>,
 }
 
 /// Resolve the HMAC-SHA256 API key hash secret matching `src/lib/admin/api-keys.mjs`.
@@ -460,6 +517,9 @@ pub struct GatewayAuthStore {
     db: StoreDatabase,
     cache: Arc<GatewayCache>,
     hash_secret: String,
+    master_api_key: Option<String>,
+    panel_sessions_file: Option<PathBuf>,
+    panel_sessions_cache: Arc<Mutex<PanelSessionsCache>>,
     l1_ttl: Duration,
     l2_ttl: Duration,
     neg_ttl: Duration,
@@ -482,10 +542,14 @@ pub struct GatewayAuthStore {
 impl GatewayAuthStore {
     pub fn new(db: StoreDatabase, cache: Arc<GatewayCache>, config: AuthStoreConfig) -> Arc<Self> {
         let hash_secret = resolve_api_key_hash_secret(config.hash_secret.as_deref());
+        let master_api_key = resolve_master_api_key(config.master_api_key.as_deref());
         let store = Arc::new(Self {
             db,
             cache: Arc::clone(&cache),
             hash_secret,
+            master_api_key,
+            panel_sessions_file: config.panel_sessions_file,
+            panel_sessions_cache: Arc::new(Mutex::new(PanelSessionsCache::default())),
             l1_ttl: config.l1_ttl,
             l2_ttl: config.l2_ttl,
             neg_ttl: config.neg_ttl,
@@ -521,6 +585,90 @@ impl GatewayAuthStore {
 
     pub fn hash_api_key(&self, raw_key: &str) -> String {
         hmac_sha256_hex(self.hash_secret.as_bytes(), raw_key.as_bytes())
+    }
+
+    fn verify_master_api_key(&self, raw_key: &str) -> Option<ApiKeyAuthRecord> {
+        let expected = self.master_api_key.as_deref()?;
+        if expected.is_empty() || !constant_time_eq(expected, raw_key) {
+            return None;
+        }
+        Some(ApiKeyAuthRecord {
+            id: CompactString::const_new(MASTER_API_KEY_ID),
+            key_hash: CompactString::from(sha256_hex(raw_key.as_bytes())),
+            owner_id: None,
+            role: CompactString::const_new("master"),
+            status: CompactString::const_new("active"),
+            allowed_vms: Vec::new(),
+            allowed_pool_ids: Vec::new(),
+            allowed_models: Vec::new(),
+            tier_policy: None,
+            rate_multiplier: 1.0,
+            quota_limit: None,
+            quota_used: 0.0,
+            window_5h: WindowQuotaState::default(),
+            window_1d: WindowQuotaState::default(),
+            window_7d: WindowQuotaState::default(),
+            max_concurrency: None,
+        })
+    }
+
+    fn verify_panel_session(&self, raw_token: &str, now_ms: u64) -> Option<ApiKeyAuthRecord> {
+        if !raw_token.starts_with(PANEL_TOKEN_PREFIX) {
+            return None;
+        }
+        let path = self.panel_sessions_file.as_ref()?;
+        let mut cache = self.panel_sessions_cache.lock();
+        match std::fs::metadata(path).and_then(|m| m.modified()) {
+            Ok(mtime) => {
+                if cache.mtime != Some(mtime) {
+                    if let Ok(content) = std::fs::read_to_string(path) {
+                        if let Ok(parsed) =
+                            serde_json::from_str::<HashMap<String, PanelSessionEntry>>(&content)
+                        {
+                            cache.entries = parsed;
+                            cache.mtime = Some(mtime);
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                cache.entries.clear();
+                cache.mtime = None;
+                return None;
+            }
+        }
+        let token_hash = sha256_hex(raw_token.as_bytes());
+        let entry = cache.entries.get(&token_hash)?;
+        if entry.exp <= now_ms {
+            return None;
+        }
+        let user = entry.user.trim();
+        if user.is_empty() {
+            return None;
+        }
+        let role = if entry.role.trim().eq_ignore_ascii_case("admin") {
+            CompactString::const_new("master")
+        } else {
+            CompactString::const_new("panel_user")
+        };
+        Some(ApiKeyAuthRecord {
+            id: CompactString::from(format!("{PANEL_SESSION_KEY_PREFIX}{user}__")),
+            key_hash: CompactString::from(token_hash),
+            owner_id: Some(CompactString::from(user)),
+            role,
+            status: CompactString::const_new("active"),
+            allowed_vms: Vec::new(),
+            allowed_pool_ids: Vec::new(),
+            allowed_models: Vec::new(),
+            tier_policy: None,
+            rate_multiplier: 1.0,
+            quota_limit: None,
+            quota_used: 0.0,
+            window_5h: WindowQuotaState::default(),
+            window_1d: WindowQuotaState::default(),
+            window_7d: WindowQuotaState::default(),
+            max_concurrency: None,
+        })
     }
 
     pub fn pending_local_dirty_count(&self) -> usize {
@@ -1154,9 +1302,20 @@ impl AuthStore for GatewayAuthStore {
         if raw_key.is_empty() {
             return Ok(None);
         }
+        let now_ms = current_time_ms();
+
+        // 0. Synthetic auth parity (`src/server.mjs` `requireAuthAsync`):
+        //    Panel session tokens (`kin-panel-*` from `data/panel-sessions.json`) and
+        //    Master env API key (`VM2API_API_KEY` / `KIN_API_KEY`) bypass DB & negative cache.
+        if let Some(panel_rec) = self.verify_panel_session(raw_key, now_ms) {
+            return Ok(Some(panel_rec));
+        }
+        if let Some(master_rec) = self.verify_master_api_key(raw_key) {
+            return Ok(Some(master_rec));
+        }
+
         let hash = self.hash_api_key(raw_key);
         let cache_key = format!("{}{}", APIKEY_AUTH_PREFIX, hash);
-        let now_ms = current_time_ms();
 
         // 1. Positive L1 cache
         if let Some(raw_json) = self.cache.get_l1_raw(&cache_key) {
@@ -1333,7 +1492,7 @@ impl AuthStore for GatewayAuthStore {
     }
 
     async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError> {
-        if delta.api_key_id.is_empty() {
+        if delta.api_key_id.is_empty() || is_synthetic_auth_key_id(delta.api_key_id.as_str()) {
             return Ok(());
         }
         let now_ms = if delta.now_ms > 0 {
@@ -2247,4 +2406,131 @@ pub(crate) fn parse_iso_to_ms(s: &str) -> Option<u64> {
     DateTime::parse_from_rfc3339(s)
         .ok()
         .map(|dt| dt.timestamp_millis().max(0) as u64)
+}
+
+#[cfg(test)]
+mod master_panel_auth_tests {
+    use super::*;
+    use crate::cache::{GatewayCache, GatewayCacheConfig};
+    use crate::config::{DbBackend, StoreConfig};
+
+    #[tokio::test]
+    async fn master_key_and_panel_session_auth_parity() {
+        let dir = std::env::temp_dir().join(format!(
+            "gw-auth-master-panel-{}-{}",
+            std::process::id(),
+            current_time_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sessions_path = dir.join("panel-sessions.json");
+
+        let admin_tok = "kin-panel-admin-secret-token";
+        let user_tok = "kin-panel-user-secret-token";
+        let expired_tok = "kin-panel-expired-token";
+        let now_ms = current_time_ms();
+        let sessions_json = serde_json::json!({
+            sha256_hex(admin_tok.as_bytes()): { "user": "alice", "role": "admin", "exp": now_ms + 3_600_000 },
+            sha256_hex(user_tok.as_bytes()): { "user": "bob", "role": "user", "exp": now_ms + 3_600_000 },
+            sha256_hex(expired_tok.as_bytes()): { "user": "charlie", "role": "admin", "exp": now_ms.saturating_sub(1_000) }
+        });
+        std::fs::write(
+            &sessions_path,
+            serde_json::to_string(&sessions_json).unwrap(),
+        )
+        .unwrap();
+
+        let store_cfg = StoreConfig {
+            project_root: dir.clone(),
+            data_dir: dir.clone(),
+            db_driver: DbBackend::Sqlite,
+            ..StoreConfig::default()
+        };
+        let db = StoreDatabase::open(&store_cfg).unwrap();
+        if let StoreDatabase::Sqlite(ref sqlite) = db {
+            sqlite
+                .write(|conn| {
+                    conn.execute_batch(
+                        "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, role TEXT, status TEXT, deleted_at TEXT);
+                         CREATE TABLE IF NOT EXISTS groups (id INTEGER PRIMARY KEY, rate_multiplier REAL DEFAULT 1.0, deleted_at TEXT);
+                         CREATE TABLE IF NOT EXISTS api_keys (id TEXT PRIMARY KEY, key TEXT, key_hash TEXT, status TEXT, user_id TEXT, group_id INTEGER, max_concurrency INTEGER, quota REAL, quota_used REAL, rate_limit_5h REAL, rate_limit_1d REAL, rate_limit_7d REAL, usage_5h REAL, usage_1d REAL, usage_7d REAL, window_5h_start TEXT, window_1d_start TEXT, window_7d_start TEXT, deleted_at TEXT, category TEXT, group_type TEXT, allowed_vms TEXT, vm_pool_id TEXT, allowed_models TEXT, expires_at TEXT, quota_requests INTEGER, quota_requests_used INTEGER, rpm INTEGER);
+                         CREATE TABLE IF NOT EXISTS api_key_pool_bindings (api_key_id TEXT, pool_id TEXT, is_default INTEGER);",
+                    )
+                    .map_err(|e| StoreError::Database(e.to_string()))
+                })
+                .await
+                .unwrap();
+        }
+        let cache = Arc::new(GatewayCache::connect(GatewayCacheConfig::default()).await);
+        let auth = GatewayAuthStore::new(
+            db,
+            cache,
+            AuthStoreConfig {
+                master_api_key: Some("sk-master-super-secret".to_owned()),
+                panel_sessions_file: Some(sessions_path.clone()),
+                ..AuthStoreConfig::default()
+            },
+        );
+
+        // 1) Master key constant-time verification
+        let master = auth
+            .authenticate_api_key("sk-master-super-secret")
+            .await
+            .unwrap()
+            .expect("master key must authenticate");
+        assert_eq!(master.id.as_str(), MASTER_API_KEY_ID);
+        assert_eq!(master.role.as_str(), "master");
+        assert_eq!(master.status.as_str(), "active");
+        assert!(
+            auth.authenticate_api_key("sk-wrong-key")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 2) Panel admin session -> master role; non-admin -> panel_user; expired -> None
+        let panel_admin = auth
+            .authenticate_api_key(admin_tok)
+            .await
+            .unwrap()
+            .expect("admin panel token must authenticate");
+        assert_eq!(panel_admin.id.as_str(), "__panel:alice__");
+        assert_eq!(panel_admin.role.as_str(), "master");
+        assert_eq!(panel_admin.owner_id.as_deref(), Some("alice"));
+
+        let panel_user = auth
+            .authenticate_api_key(user_tok)
+            .await
+            .unwrap()
+            .expect("user panel token must authenticate");
+        assert_eq!(panel_user.id.as_str(), "__panel:bob__");
+        assert_eq!(panel_user.role.as_str(), "panel_user");
+
+        assert!(
+            auth.authenticate_api_key(expired_tok)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 3) Synthetic keys must never enqueue billing deltas into api_keys table
+        auth.record_billing_delta(BillingDelta {
+            api_key_id: master.id.clone(),
+            requests: 1,
+            cost_usd: 1.0,
+            ..BillingDelta::default()
+        })
+        .await
+        .unwrap();
+        auth.record_billing_delta(BillingDelta {
+            api_key_id: panel_admin.id.clone(),
+            requests: 1,
+            cost_usd: 1.0,
+            ..BillingDelta::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(auth.pending_billing_count(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

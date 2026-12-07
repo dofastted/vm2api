@@ -1,9 +1,9 @@
 #[cfg(unix)]
 use gateway_bin::start_embedded_scheduler_uds_with_services;
 use gateway_bin::{
-    DataplaneMode, GatewayConfig, GatewayHttpState, GatewayRole, GatewayStatsCollector,
-    HandoverCoordinator, NodeSupervisor, SpecReloadCoordinator, WiredGatewayRuntime,
-    build_gateway_router,
+    DataplaneMode, GatewayConfig, GatewayHttpState, GatewayRateLimiter, GatewayRole,
+    GatewayStatsCollector, HandoverCoordinator, NodeSupervisor, SpecReloadCoordinator,
+    WiredGatewayRuntime, build_gateway_router,
 };
 use gateway_proto::{SpecRegistry, global_spec_registry};
 use scheduler_core::{EngineOptions, SchedulerEngine};
@@ -143,6 +143,11 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
         dataplane,
     )
     .with_dataplane_platforms(cfg.dataplane_platforms)
+    .with_rate_limiter(GatewayRateLimiter::new(
+        cfg.rate_capacity,
+        cfg.rate_refill_per_sec,
+        cfg.rate_capacity_explicit,
+    ))
     .with_internal_stats(cfg.internal_token.clone(), stats_collector)
     .with_spec_reload(cfg.internal_token.clone(), spec_reload);
     let router = build_gateway_router(http_state);
