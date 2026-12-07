@@ -79,6 +79,18 @@ function validPlan(value: unknown): value is DraftPlan {
   )
 }
 
+function validAccessPass(value: unknown): boolean {
+  if (!record(value)) return false
+  return (
+    typeof value.enabled === 'boolean' &&
+    integer(value.amount_minor, 1) &&
+    integer(value.bonus_slots, 0) &&
+    integer(value.bonus_days, 1) &&
+    (value.name === undefined || text(value.name, 120)) &&
+    (value.description === undefined || text(value.description, 500))
+  )
+}
+
 function validCommerce(value: unknown): value is CommerceRules {
   if (!record(value)) return false
   return (
@@ -93,7 +105,8 @@ function validCommerce(value: unknown): value is CommerceRules {
     (value.custom_enabled === undefined ||
       typeof value.custom_enabled === 'boolean') &&
     (value.custom_renewable === undefined ||
-      typeof value.custom_renewable === 'boolean')
+      typeof value.custom_renewable === 'boolean') &&
+    (value.access_pass === undefined || validAccessPass(value.access_pass))
   )
 }
 

@@ -10,6 +10,7 @@
  */
 
 import { getDb, getPgPool, isDbOpen } from '../database.mjs'
+import { resolveRepoPgPool } from '../pg/repo-helper.mjs'
 import { getCacheRuntime } from '../../cache/index.mjs'
 import {
   DEFAULT_MUTED_ERROR_CLASSES,
@@ -30,6 +31,8 @@ import {
 } from './usage-log-preds.mjs'
 import { decodeSlotIdentityRow, listSlotIdentitiesByIdsPgAsync } from './slot-identities-repo.mjs'
 import { rawIdFromSlotId } from '../../vm/slot-code.mjs'
+import { normalizeUsage } from '../../admin/pricing.mjs'
+import { disjointOpenaiUsage } from '../../protocol/openai-usage.mjs'
 
 const LIST_LIMIT_DEFAULT = 50
 const LIST_LIMIT_MAX = 100
@@ -163,20 +166,18 @@ function dbLoadEntityNames(db, table, ids) {
   return map
 }
 
-async function dbLoadEntityNamesAsync(db, table, ids) {
+async function dbLoadEntityNamesAsync(db, table, ids, { pgPool = null } = {}) {
   const cfg = NAME_TABLE_QUERIES[table]
   const list = uniq(ids)
   if (!cfg || !list.length) return new Map()
-  if (db?.engine === 'postgres') {
-    const pgPool = getPgPool()
-    if (pgPool && typeof pgPool.query === 'function') {
-      const map = new Map()
-      const res = await pgPool.query(cfg.pgSql, [list.map(String)])
-      for (const r of res?.rows || []) {
-        map.set(String(r.id), cfg.nameOf(r))
-      }
-      return map
+  const pool = resolveRepoPgPool(db, pgPool)
+  if (pool) {
+    const map = new Map()
+    const res = await pool.query(cfg.pgSql, [list.map(String)])
+    for (const r of res?.rows || []) {
+      map.set(String(r.id), cfg.nameOf(r))
     }
+    return map
   }
   return dbLoadEntityNames(db, table, list)
 }
@@ -234,17 +235,15 @@ export function loadSlotIdentitiesMap(db, ids = []) {
   return map
 }
 
-export async function loadSlotIdentitiesMapAsync(db, ids = []) {
+export async function loadSlotIdentitiesMapAsync(db, ids = [], { pgPool = null } = {}) {
   const list = expandSlotLookupIds(ids)
   if (!list.length) return new Map()
-  if (db?.engine === 'postgres') {
-    const pgPool = getPgPool()
-    if (pgPool && typeof pgPool.query === 'function') {
-      try {
-        return await listSlotIdentitiesByIdsPgAsync(pgPool, list)
-      } catch {
-        return new Map()
-      }
+  const pool = resolveRepoPgPool(db, pgPool)
+  if (pool) {
+    try {
+      return await listSlotIdentitiesByIdsPgAsync(pool, list)
+    } catch {
+      return new Map()
     }
   }
   return loadSlotIdentitiesMap(db, list)
@@ -390,7 +389,7 @@ export function lookupNames(
 export async function lookupNamesAsync(
   db,
   { userIds = [], keyIds = [], vmIds = [], accountIds = [] } = {},
-  { cache = null, bypass = false } = {},
+  { cache = null, bypass = false, pgPool = null } = {},
 ) {
   const useCache = !bypass && shouldUseSharedCache(db, cache)
   const entity = useCache ? resolveCacheRuntime(cache)?.entity : null
@@ -398,11 +397,11 @@ export async function lookupNamesAsync(
     const list = uniq(ids)
     if (!list.length) return new Map()
     if (entity && typeof entity.getEntityNames === 'function') {
-      return entity.getEntityNames(table, list, (missing) => dbLoadEntityNamesAsync(db, table, missing), {
+      return entity.getEntityNames(table, list, (missing) => dbLoadEntityNamesAsync(db, table, missing, { pgPool }), {
         ttlMs: ENTITY_NAMES_TTL_MS,
       })
     }
-    return dbLoadEntityNamesAsync(db, table, list)
+    return dbLoadEntityNamesAsync(db, table, list, { pgPool })
   }
   const slotQueryIds = [...(vmIds || []), ...(accountIds || []).filter(isGeminiRawId)]
   const [users, keys, vms, accounts, slots] = await Promise.all([
@@ -410,7 +409,7 @@ export async function lookupNamesAsync(
     resolve('api_keys', keyIds),
     resolve('vms', vmIds),
     resolve('accounts', accountIds),
-    loadSlotIdentitiesMapAsync(db, slotQueryIds),
+    loadSlotIdentitiesMapAsync(db, slotQueryIds, { pgPool }),
   ])
   return { users, keys, vms, accounts, slots }
 }
@@ -565,13 +564,44 @@ async function loadToolContinuationsAsync(db, rows) {
   return loadToolContinuations(db, rows)
 }
 
+function rawAttemptInputTokens(attempts) {
+  if (!Array.isArray(attempts) || !attempts.length) return null
+  let chosen = null
+  for (let i = attempts.length - 1; i >= 0; i--) {
+    const a = attempts[i]
+    if (!a?.usage_json) continue
+    if (a.downstream_committed) {
+      chosen = a
+      break
+    }
+    if (!chosen) chosen = a
+  }
+  if (!chosen) return null
+  try {
+    const parsed = typeof chosen.usage_json === 'string' ? JSON.parse(chosen.usage_json) : chosen.usage_json
+    if (!parsed || typeof parsed !== 'object') return null
+    const u = normalizeUsage(disjointOpenaiUsage(parsed) || parsed)
+    const input = Math.max(0, Number(u.input_tokens) || 0)
+    const cacheRead = Math.max(0, Number(u.cache_read_tokens ?? u.cache_read_input_tokens) || 0)
+    const cacheWrite = Math.max(0, Number(u.cache_creation_tokens ?? u.cache_creation_input_tokens) || 0)
+    const total = input + cacheRead + cacheWrite
+    return total > 0 ? total : null
+  } catch {
+    return null
+  }
+}
+
 /** Raw `usage_logs` row (already `enrichLogRow`-ed) + batched names → `UsageLogRow`. */
-export function toUsageLogRow(row, names, chain = [], toolContinuations = []) {
+export function toUsageLogRow(row, names, chain = [], toolContinuations = [], rawAttempts = []) {
   const accountId = row.final_account_id || row.account_id || null
   const inputTokens = num(row.input_tokens)
   const outputTokens = num(row.output_tokens)
   const cacheCreation = nullableNum(row.cache_creation_tokens)
   const cacheRead = num(row.cache_read_tokens)
+  const billedInputTotal = inputTokens + (cacheCreation ?? 0) + cacheRead
+  const fromLiveRaw = nullableNum(row.actual_input_tokens)
+  const fromAttemptRaw = rawAttemptInputTokens(rawAttempts)
+  const actualInputTokens = Math.max(billedInputTotal, fromLiveRaw ?? 0, fromAttemptRaw ?? 0)
   const blocked = blockedBy(row)
   const errorDetails = parseErrorDetails(row.error_details)
   const slotView = resolveLogSlotView(row.vm_id, accountId, names)
@@ -603,6 +633,7 @@ export function toUsageLogRow(row, names, chain = [], toolContinuations = []) {
     statusCode: nullableNum(row.status),
     logMode: row.log_mode === 'debug' || row.log_mode === 'normal' ? row.log_mode : null,
     inputTokens,
+    actualInputTokens,
     outputTokens,
     cacheCreationInputTokens: cacheCreation,
     cacheReadInputTokens: cacheRead,
@@ -1217,7 +1248,7 @@ function mapRawActiveSessionRow(r, names) {
 
 export class UsageLogsView {
   /**
-   * @param {import('node:sqlite').DatabaseSync} db
+   * @param {import('../pg/pg-sync-db.mjs').PgSyncDb} db
    * @param {{ mutedErrorClasses?: string[], cache?: any }} [opts] settings default mute list
    */
   constructor(db = getDb(), { mutedErrorClasses = DEFAULT_MUTED_ERROR_CLASSES, cache = null } = {}) {
@@ -1606,9 +1637,10 @@ export class UsageLogsView {
     }
     return rows.map((row) => {
       const own = (row.request_id && chains.get(row.request_id)) || []
-      const chain = own.filter((a) => attemptWithinRow(a, row)).map((a) => toProviderChainItem(a, names))
+      const ownWithinRow = own.filter((a) => attemptWithinRow(a, row))
+      const chain = ownWithinRow.map((a) => toProviderChainItem(a, names))
       const mergedTools = (row.request_id && continuations?.get(String(row.request_id))) || []
-      return toUsageLogRow(row, names, chain, mergedTools)
+      return toUsageLogRow(row, names, chain, mergedTools, ownWithinRow)
     })
   }
 

@@ -366,7 +366,7 @@ H1 删除已绑定槽时，控制面保留最小私有回收记录，只有严�
 {"quota":{"daily_session_gate":{"enabled":false,"reset_timezone":"UTC","tier_limits":{"default":0,"pro":0,"max_5x":0,"max_20x":0,"team":0,"enterprise":0}}}}
 ```
 
-- `enabled`：布尔，默认 `false`；开启后按账号等级限制 Anthropic 槽位每个自然日的新建主会话数（已有粘性会话、子代理、临时探测及管理员 pin 诊断不拦截）。
+- `enabled`：布尔，默认 `false`；开启后按账号等级限制 Anthropic 槽位每个自然日的新建主会话数（已有会话的续接、管理员诊断及服务端生成的摘要压缩续接不拦截；子代理的新会话和普通临时探测同样受限）。
 - `reset_timezone`：标准 IANA 时区名（默认 `"UTC"`，拒绝纯偏移量如 `"+08:00"`），按该时区自然日零点重置。
 - `tier_limits`：`default` / `pro` / `max_5x` / `max_20x` / `team` / `enterprise` 六档整数 `0`–`100000`；`0` 始终表示该档不限（不回退 `default`），未识别或 Free 账号使用 `default`。
 - 全池因该闸门无法承接新主会话时返回 HTTP `429`（`type: "rate_limit_error"`，`code: "daily_session_limit"`，带 `Retry-After` 至最早重置时刻）。
@@ -492,7 +492,7 @@ Claude `routing.quota` 的 5h/7d 闸分三段（`critical_band` 默认 0.05，`g
 | 用量 `u`（相对档位/VM 覆盖的闸线 `limit`） | 状态 | 行为 |
 |------|------|------|
 | `u < limit − critical_band` | 正常 | 照常调度 |
-| `limit − critical_band ≤ u < limit + gate_overshoot` | 临近闸线（`availability.key = drain`） | 已入座会话留在本 VM 继续；同账号一次只跑一个请求，第二个并发在本 VM 排队（不换 VM，超时 529）；新会话优先开到其他正常 VM，没有时才开在这里；用量已过闸线时不再开新席位 |
+| `limit − critical_band ≤ u < limit + gate_overshoot` | 临近闸线（`availability.key = drain`） | 已入座会话留在本 VM 继续（此区不额外限制同账号并发）；新会话优先开到其他正常 VM，没有时才开在这里；用量已过闸线时不再开新席位 |
 | `u ≥ limit + gate_overshoot` | 闸上（`quota_5h_safety` / `quota_7d_safety`，受限） | 让出席位换 VM |
 
 上游 rejected / 100% / 429 冷却永远先于上表。闸线 0.95 + 默认超出量 0.05 = 1.0 时，闸上与上游满额重合。

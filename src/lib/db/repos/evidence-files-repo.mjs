@@ -7,6 +7,7 @@
  * so ordinary cleanup can never remove evidence held for an account event.
  */
 import { getDb } from '../database.mjs'
+import { notifyPrimaryTablesMutated, resolveRepoPgPool } from '../pg/repo-helper.mjs'
 
 export const EVIDENCE_KIND_REFUSAL = 'refusal'
 export const EVIDENCE_KIND_AUTH_EVENT = 'auth_event'
@@ -57,8 +58,9 @@ export function isPinnedRow(row, nowIso = new Date().toISOString()) {
 }
 
 export class EvidenceFilesRepo {
-  constructor(db = getDb()) {
+  constructor(db = getDb(), { pgPool = null } = {}) {
     this.db = db
+    this._pgPool = pgPool
   }
 
   insert(row) {
@@ -290,6 +292,268 @@ export class EvidenceFilesRepo {
   totalBytes() {
     try {
       return Number(this.db.prepare('SELECT COALESCE(SUM(bytes), 0) AS n FROM evidence_files').get()?.n || 0)
+    } catch (err) {
+      if (isMissingTableError(err)) return 0
+      throw err
+    }
+  }
+
+  _resolvePgPool() {
+    return resolveRepoPgPool(this.db, this._pgPool)
+  }
+
+  async insertAsync(row) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.insert(row)
+    const values = COLUMNS.map((c) => {
+      if (c === 'hold') return row.hold ? 1 : 0
+      return row[c] ?? null
+    })
+    const placeholders = COLUMNS.map((_, i) => `$${i + 1}`).join(', ')
+    await pgPool.query(
+      `INSERT INTO evidence_files (${COLUMNS.join(', ')}) VALUES (${placeholders})
+       ON CONFLICT(evidence_id) DO NOTHING`,
+      values,
+    )
+    notifyPrimaryTablesMutated(this.db, ['evidence_files'])
+  }
+
+  async getAsync(evidenceId) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.get(evidenceId)
+    try {
+      const { rows } = await pgPool.query('SELECT * FROM evidence_files WHERE evidence_id = $1', [evidenceId])
+      return decodeRow(rows[0])
+    } catch (err) {
+      if (isMissingTableError(err)) return null
+      throw err
+    }
+  }
+
+  async listByRequestIdAsync(requestId) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.listByRequestId(requestId)
+    try {
+      const { rows } = await pgPool.query(
+        'SELECT * FROM evidence_files WHERE request_id = $1 ORDER BY created_at ASC',
+        [requestId],
+      )
+      return rows.map(decodeRow)
+    } catch (err) {
+      if (isMissingTableError(err)) return []
+      throw err
+    }
+  }
+
+  async findReplaceableSnapshotAsync(sessionKey, nowIso = new Date().toISOString()) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.findReplaceableSnapshot(sessionKey, nowIso)
+    const { rows } = await pgPool.query(
+      `SELECT * FROM evidence_files
+       WHERE session_key = $1 AND kind = $2 AND hold = 0
+         AND (pinned_until IS NULL OR pinned_until <= $3)
+       ORDER BY created_at DESC LIMIT 1`,
+      [sessionKey, EVIDENCE_KIND_SESSION_SNAPSHOT, nowIso],
+    )
+    return decodeRow(rows[0])
+  }
+
+  async holdSessionSnapshotsAsync(sessionKey) {
+    if (!sessionKey) return 0
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.holdSessionSnapshots(sessionKey)
+    const res = await pgPool.query(
+      'UPDATE evidence_files SET hold = 1 WHERE session_key = $1 AND kind = $2 AND hold = 0',
+      [sessionKey, EVIDENCE_KIND_SESSION_SNAPSHOT],
+    )
+    const changed = Number(res.rowCount || 0)
+    if (changed > 0) notifyPrimaryTablesMutated(this.db, ['evidence_files'])
+    return changed
+  }
+
+  async deleteIfUnpinnedAsync(evidenceId, nowIso) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.deleteIfUnpinned(evidenceId, nowIso)
+    const res = await pgPool.query(
+      'DELETE FROM evidence_files WHERE evidence_id = $1 AND (pinned_until IS NULL OR pinned_until <= $2)',
+      [evidenceId, nowIso],
+    )
+    const changed = Number(res.rowCount || 0)
+    if (changed > 0) notifyPrimaryTablesMutated(this.db, ['evidence_files'])
+    return changed
+  }
+
+  async deleteIfReplaceableAsync(evidenceId, nowIso) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.deleteIfReplaceable(evidenceId, nowIso)
+    const res = await pgPool.query(
+      'DELETE FROM evidence_files WHERE evidence_id = $1 AND hold = 0 AND (pinned_until IS NULL OR pinned_until <= $2)',
+      [evidenceId, nowIso],
+    )
+    const changed = Number(res.rowCount || 0)
+    if (changed > 0) notifyPrimaryTablesMutated(this.db, ['evidence_files'])
+    return changed
+  }
+
+  async pinForAccountEventAsync({ accountId = null, vmId = null, sinceIso, untilIso, reason, nowIso }) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.pinForAccountEvent({ accountId, vmId, sinceIso, untilIso, reason, nowIso })
+    const subjects = []
+    const params = [untilIso, nowIso, reason]
+    if (accountId) {
+      params.push(accountId)
+      subjects.push(`account_id = $${params.length}`)
+    }
+    if (vmId) {
+      params.push(vmId)
+      subjects.push(`vm_id = $${params.length}`)
+    }
+    if (!subjects.length) return 0
+    params.push(sinceIso)
+    const sinceIdx = params.length
+    params.push(untilIso)
+    const untilIdx = params.length
+    const res = await pgPool.query(
+      `UPDATE evidence_files
+       SET pinned_until = $1, pinned_at = $2, pin_reason = $3, unpinned_at = NULL, unpinned_by = NULL
+       WHERE (${subjects.join(' OR ')})
+         AND created_at >= $${sinceIdx}
+         AND (pinned_until IS NULL OR pinned_until < $${untilIdx})`,
+      params,
+    )
+    const changed = Number(res.rowCount || 0)
+    if (changed > 0) notifyPrimaryTablesMutated(this.db, ['evidence_files'])
+    return changed
+  }
+
+  async pinOneAsync(evidenceId, { untilIso, reason, nowIso }) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.pinOne(evidenceId, { untilIso, reason, nowIso })
+    const res = await pgPool.query(
+      `UPDATE evidence_files
+       SET pinned_until = $1, pinned_at = $2, pin_reason = $3, unpinned_at = NULL, unpinned_by = NULL
+       WHERE evidence_id = $4`,
+      [untilIso, nowIso, reason, evidenceId],
+    )
+    const changed = Number(res.rowCount || 0)
+    if (changed > 0) notifyPrimaryTablesMutated(this.db, ['evidence_files'])
+    return changed
+  }
+
+  async unpinAsync({ evidenceId = null, accountId = null, vmId = null, by = null, nowIso }) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.unpin({ evidenceId, accountId, vmId, by, nowIso })
+    let where
+    let target
+    if (evidenceId) {
+      where = 'evidence_id = $3'
+      target = evidenceId
+    } else if (accountId) {
+      where = 'account_id = $3'
+      target = accountId
+    } else if (vmId) {
+      where = 'vm_id = $3'
+      target = vmId
+    } else {
+      return 0
+    }
+    const res = await pgPool.query(
+      `UPDATE evidence_files SET pinned_until = NULL, unpinned_at = $1, unpinned_by = $2
+       WHERE ${where} AND pinned_until IS NOT NULL`,
+      [nowIso, by, target],
+    )
+    const changed = Number(res.rowCount || 0)
+    if (changed > 0) notifyPrimaryTablesMutated(this.db, ['evidence_files'])
+    return changed
+  }
+
+  async listAsync({ accountId = null, vmId = null, kind = null, pinned = null, limit = 50, nowIso } = {}) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.list({ accountId, vmId, kind, pinned, limit, nowIso })
+    const where = []
+    const params = []
+    if (accountId) {
+      params.push(accountId)
+      where.push(`account_id = $${params.length}`)
+    }
+    if (vmId) {
+      params.push(vmId)
+      where.push(`vm_id = $${params.length}`)
+    }
+    if (kind) {
+      params.push(kind)
+      where.push(`kind = $${params.length}`)
+    }
+    if (pinned === true) {
+      params.push(nowIso)
+      where.push(`pinned_until > $${params.length}`)
+    } else if (pinned === false) {
+      params.push(nowIso)
+      where.push(`(pinned_until IS NULL OR pinned_until <= $${params.length})`)
+    }
+    const n = Math.max(1, Math.min(500, Number(limit) || 50))
+    params.push(n)
+    try {
+      const { rows } = await pgPool.query(
+        `SELECT * FROM evidence_files ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+         ORDER BY created_at DESC LIMIT $${params.length}`,
+        params,
+      )
+      return rows.map(decodeRow)
+    } catch (err) {
+      if (isMissingTableError(err)) return []
+      throw err
+    }
+  }
+
+  async listExpiredAsync({ refusalCutoffIso, snapshotCutoffIso, nowIso, limit = 1000 }) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.listExpired({ refusalCutoffIso, snapshotCutoffIso, nowIso, limit })
+    try {
+      const { rows } = await pgPool.query(
+        `SELECT * FROM evidence_files
+         WHERE (pinned_until IS NULL OR pinned_until <= $1)
+           AND ((kind = $2 AND hold = 0 AND created_at < $3)
+             OR ((kind <> $4 OR hold = 1) AND created_at < $5))
+         ORDER BY created_at ASC LIMIT $6`,
+        [
+          nowIso,
+          EVIDENCE_KIND_SESSION_SNAPSHOT,
+          snapshotCutoffIso,
+          EVIDENCE_KIND_SESSION_SNAPSHOT,
+          refusalCutoffIso,
+          Math.max(1, Number(limit) || 1000),
+        ],
+      )
+      return rows.map(decodeRow)
+    } catch (err) {
+      if (isMissingTableError(err)) return []
+      throw err
+    }
+  }
+
+  async listUnpinnedOldestAsync({ nowIso, limit = 1000 }) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.listUnpinnedOldest({ nowIso, limit })
+    try {
+      const { rows } = await pgPool.query(
+        `SELECT * FROM evidence_files WHERE (pinned_until IS NULL OR pinned_until <= $1)
+         ORDER BY created_at ASC LIMIT $2`,
+        [nowIso, Math.max(1, Number(limit) || 1000)],
+      )
+      return rows.map(decodeRow)
+    } catch (err) {
+      if (isMissingTableError(err)) return []
+      throw err
+    }
+  }
+
+  async totalBytesAsync() {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.totalBytes()
+    try {
+      const { rows } = await pgPool.query('SELECT COALESCE(SUM(bytes), 0) AS n FROM evidence_files')
+      return Number(rows[0]?.n || 0)
     } catch (err) {
       if (isMissingTableError(err)) return 0
       throw err

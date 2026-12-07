@@ -257,6 +257,7 @@ pub struct CragPromptSpec {
     pub identity: CragPromptIdentitySpec,
     pub sections: CragPromptSectionsSpec,
     pub caller_system: CragCallerSystemSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_blocks: Option<CragCustomBlocksSpec>,
     pub passthrough: bool,
     #[serde(default = "default_native_tools_mode")]

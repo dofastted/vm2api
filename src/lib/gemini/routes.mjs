@@ -327,6 +327,7 @@ const HOST_ERRORS = {
   gemini_invalid_concurrency: [400, '并发数必须为 1 到 64 的整数'],
   gemini_proxy_calibration_mismatch: [409, '绑定代理校验摘要不匹配，请重新校准代理'],
   gemini_run_not_found: [404, '测试会话不存在或已过期'],
+  gemini_loopback_unavailable: [503, '网关回环测试通道未就绪，禁止绕过系统直连宿主测试'],
   gemini_proxy_probe_failed: [502, '无法通过绑定代理连接 Gemini'],
   gemini_usage_probe_timeout: [504, 'Gemini 额度探测超时，请检查代理或稍后重试'],
   gemini_usage_probe_failed: [502, 'Gemini 额度探测失败'],
@@ -4975,14 +4976,7 @@ export function createGeminiPanelHandler({
           panelTestRuns.delete(id)
           return ok({ cancelled: true })
         }
-        if (resolveTestChatLoopback()) {
-          throw hostError('gemini_run_not_found', 404)
-        }
-        const payload = { id, run_id: runId }
-        if (req.method === 'GET') return ok(runView(await callHost('test-chat-status', payload)))
-        const result = await callHost('test-chat-cancel', payload)
-        if (result?.cancelled !== true) throw hostError(PROTOCOL_ERROR)
-        return ok({ cancelled: true })
+        throw hostError('gemini_run_not_found', 404)
       }
       if (req.method === 'PUT' && action === 'concurrency') {
         const body = await readBody(req, 1024)
@@ -5168,7 +5162,7 @@ export function createGeminiPanelHandler({
 
         const rawEnv = await callHost('get', { id })
         const environment = environmentView(rawEnv, { id })
-        const proxyTarget = boundProxy(proxyPool, environment, { ownerUserId: envOwnerOf(id) })
+        boundProxy(proxyPool, environment, { ownerUserId: envOwnerOf(id) })
         const rawEnvModels = items(
           Array.isArray(rawEnv?.models) && rawEnv.models.length
             ? rawEnv.models
@@ -5202,41 +5196,27 @@ export function createGeminiPanelHandler({
             })
           : null
         const loopbackTarget = resolveTestChatLoopback()
-        if (loopbackTarget) {
-          if (environment.auth_state !== 'authorized' || environment.oauth_imported === true) {
-            throw hostError('gemini_environment_not_ready', 409)
-          }
-          if (
-            !resolved ||
-            !isGeminiModelEnabled(activeModelPolicy, resolved.upstreamModel, { effort: resolved.resolvedEffort })
-          ) {
-            throw hostError('gemini_model_unavailable', 409)
-          }
-          const started = startPanelLoopbackTestRun({
-            envId: id,
-            model: resolved.publicId,
-            prompt,
-            target: loopbackTarget,
-            effort: resolved.resolvedEffort,
-            thinkingDisabled: thinkingDisabledReq,
-          })
-          return ok({ run_id: started.run_id })
+        if (!loopbackTarget) {
+          throw hostError('gemini_loopback_unavailable', 503)
+        }
+        if (environment.auth_state !== 'authorized' || environment.oauth_imported === true) {
+          throw hostError('gemini_environment_not_ready', 409)
         }
         if (
-          rawEnvModels.length > 0 &&
-          (!resolved ||
-            !isGeminiModelEnabled(activeModelPolicy, resolved.upstreamModel, { effort: resolved.resolvedEffort }))
+          !resolved ||
+          !isGeminiModelEnabled(activeModelPolicy, resolved.upstreamModel, { effort: resolved.resolvedEffort })
         ) {
           throw hostError('gemini_model_unavailable', 409)
         }
-        const result = await callHost('test-chat', {
-          id,
-          ...proxyTarget,
-          model: resolved?.upstreamModel || model,
+        const started = startPanelLoopbackTestRun({
+          envId: id,
+          model: resolved.publicId,
           prompt,
+          target: loopbackTarget,
+          effort: resolved.resolvedEffort,
+          thinkingDisabled: thinkingDisabledReq,
         })
-        if (!validRunId(result?.run_id)) throw hostError(PROTOCOL_ERROR)
-        return ok({ run_id: result.run_id })
+        return ok({ run_id: started.run_id })
       }
       if (req.method === 'POST' && action === 'terminal-ticket') {
         if (!terminal) throw hostError('gemini_terminal_unavailable')

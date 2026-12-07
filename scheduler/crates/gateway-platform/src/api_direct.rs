@@ -1,0 +1,3447 @@
+//! Direct Upstream API Builders (`AnthropicApiDirectBuilder`, `OpenAiApiDirectBuilder`,
+//! `GeminiApiDirectBuilder`) and `OpenAiChatUpstreamEventDecoder` — replacing Go `bin/kin-api-kernel`
+//! in Phase 4.
+//!
+//! C2 & C4 compliance:
+//! - Preserves caller `system` instructions without injecting CC `2.1.337` 4-block templates or
+//!   Gemini WAF v2 identity replacements.
+//! - [`OpenAiApiDirectBuilder`] is physically distinct from [`crate::codex_oauth::CodexOAuthBuilder`]:
+//!   it preserves `temperature`, `top_p`, `max_tokens`, `max_output_tokens`, `response_format`,
+//!   `store`, and `stream` verbatim, and supports both `/v1/chat/completions` (enforcing `#22`
+//!   Iron Rule 4 `role:"tool"` split & no empty trailing `user`) and `/v1/responses` wire modes.
+//! - [`OpenAiChatUpstreamEventDecoder`] decodes OpenAI Chat Completions SSE (`data: {...}` &
+//!   `data: [DONE]`), extracting `reasoning_content`, code-fence-protected `<think>...</think>`
+//!   blocks, concurrent indexed `tool_calls`, and uncached `PromptTokens` usage (`#22` Iron Rule 6).
+
+use crate::codex_oauth::{
+    build_codex_function_tools, build_responses_instructions_and_input,
+    build_responses_tool_choice, strip_billing_header_lines,
+};
+use crate::{BuildError, DecodeError, OutboundRequest, PlatformBuilder, UpstreamEventDecoder};
+use compact_str::CompactString;
+use gateway_ir::{
+    AttemptDraft, CacheTtl, CanonicalStreamError, DirectiveOrigin, DirectivePos, DirectiveRole,
+    FlatBlock, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent, FlatUsage, MediaKind,
+    MediaSource, OfficialHarnessKind, SealedBlob, SlotContext, SystemDirective, ThinkingMode,
+    ToolChoice, VendorProto, VendorSignature,
+};
+use gateway_proto::wire::error_localize::is_context_length_exceeded_message;
+use http::{HeaderMap, HeaderValue};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, HashMap};
+
+const ANTHROPIC_MAX_CACHE_BREAKPOINTS: usize = 4;
+const DEFAULT_ANTHROPIC_DIRECT_MAX_TOKENS: u32 = 8_192;
+const SKIP_GEMINI_THOUGHT_SIG: &str = "skip_thought_signature_validator";
+
+/// Resolves the target upstream model using `SlotContext::model_override`, builder `model_map`,
+/// or `passthrough.extra_fields["model_map"]` (supporting exact, case-insensitive, bare-slug, and
+/// `"*"` wildcard mappings).
+pub fn resolve_api_direct_model(
+    draft: &AttemptDraft,
+    ctx: &SlotContext,
+    builder_map: &BTreeMap<String, String>,
+) -> Result<String, BuildError> {
+    if let Some(ov) = ctx
+        .model_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(ov.to_owned());
+    }
+
+    let raw = draft.effective_model().trim();
+    if raw.is_empty() {
+        return Err(BuildError::InvalidDraft(
+            "API-Direct builder requires a non-empty target model".to_owned(),
+        ));
+    }
+
+    if let Some(mapped) = lookup_model_in_btree(raw, builder_map) {
+        return Ok(mapped);
+    }
+
+    if let Some(extra_map) = draft
+        .passthrough()
+        .extra_fields
+        .get("model_map")
+        .or_else(|| draft.passthrough().extra_fields.get("endpoint_model_map"))
+        .and_then(Value::as_object)
+    {
+        if let Some(mapped) = lookup_model_in_json_map(raw, extra_map) {
+            return Ok(mapped);
+        }
+    }
+
+    Ok(raw.to_owned())
+}
+
+fn lookup_model_in_btree(raw: &str, map: &BTreeMap<String, String>) -> Option<String> {
+    if map.is_empty() {
+        return None;
+    }
+    if let Some(exact) = map.get(raw).filter(|v| !v.trim().is_empty()) {
+        return Some(exact.trim().to_owned());
+    }
+    let bare = raw.rsplit('/').next().unwrap_or(raw);
+    if bare != raw {
+        if let Some(by_bare) = map.get(bare).filter(|v| !v.trim().is_empty()) {
+            return Some(by_bare.trim().to_owned());
+        }
+    }
+    for (k, v) in map {
+        if !v.trim().is_empty() && (k.eq_ignore_ascii_case(raw) || k.eq_ignore_ascii_case(bare)) {
+            return Some(v.trim().to_owned());
+        }
+    }
+    map.get("*")
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| v.trim().to_owned())
+}
+
+fn lookup_model_in_json_map(raw: &str, map: &Map<String, Value>) -> Option<String> {
+    if map.is_empty() {
+        return None;
+    }
+    if let Some(exact) = map
+        .get(raw)
+        .and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty())
+    {
+        return Some(exact.trim().to_owned());
+    }
+    let bare = raw.rsplit('/').next().unwrap_or(raw);
+    if bare != raw {
+        if let Some(by_bare) = map
+            .get(bare)
+            .and_then(Value::as_str)
+            .filter(|v| !v.trim().is_empty())
+        {
+            return Some(by_bare.trim().to_owned());
+        }
+    }
+    for (k, val) in map {
+        if let Some(v) = val.as_str().filter(|s| !s.trim().is_empty()) {
+            if k.eq_ignore_ascii_case(raw) || k.eq_ignore_ascii_case(bare) {
+                return Some(v.trim().to_owned());
+            }
+        }
+    }
+    map.get("*")
+        .and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| v.trim().to_owned())
+}
+
+// ============================================================================
+// 1. Anthropic API-Direct (`AnthropicApiDirectBuilder`)
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AnthropicApiDirectPayload {
+    pub model: String,
+    pub messages: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<Value>,
+    pub max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub stop_sequences: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_config: Option<Value>,
+    pub stream: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AnthropicApiDirectBuilder {
+    pub model_map: BTreeMap<String, String>,
+}
+
+impl AnthropicApiDirectBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_model_map(model_map: BTreeMap<String, String>) -> Self {
+        Self { model_map }
+    }
+}
+
+impl PlatformBuilder for AnthropicApiDirectBuilder {
+    type NativePayload = AnthropicApiDirectPayload;
+
+    fn builder_name(&self) -> &'static str {
+        "anthropic_api_direct"
+    }
+
+    fn fill(
+        &self,
+        draft: &AttemptDraft,
+        ctx: &SlotContext,
+    ) -> Result<OutboundRequest<Self::NativePayload>, BuildError> {
+        let model = resolve_api_direct_model(draft, ctx, &self.model_map)?;
+        let mut cache_budget_used = 0usize;
+
+        // 1) Tools (preserving caller schema, capping total `cache_control <= 4`, zero `scope: "global"`)
+        let tools = build_anthropic_direct_tools(draft, &mut cache_budget_used);
+        let has_tools = tools.as_ref().is_some_and(|t| !t.is_empty());
+
+        // 2) Top-level `system` (preserves caller custom system verbatim; never injects CC 4-block
+        //    templates or `<system-reminder>` override preambles, C4)
+        let mut mid_turn_dirs: HashMap<usize, Vec<&SystemDirective>> = HashMap::new();
+        let mut system_blocks: Vec<Value> = Vec::new();
+        for dir in draft.directives() {
+            if dir.origin
+                == DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate)
+                && dir
+                    .text
+                    .trim_start()
+                    .starts_with("x-anthropic-billing-header:")
+            {
+                continue;
+            }
+            match dir.position {
+                DirectivePos::Leading => {
+                    let cleaned = strip_billing_header_lines(&dir.text);
+                    if cleaned.trim().is_empty() {
+                        continue;
+                    }
+                    let mut block = Map::new();
+                    block.insert("type".to_owned(), Value::String("text".to_owned()));
+                    block.insert("text".to_owned(), Value::String(cleaned));
+                    if let Some(ttl) = dir.cache_ttl() {
+                        if cache_budget_used < ANTHROPIC_MAX_CACHE_BREAKPOINTS {
+                            cache_budget_used += 1;
+                            block.insert("cache_control".to_owned(), ephemeral_cache_json(ttl));
+                        }
+                    }
+                    system_blocks.push(Value::Object(block));
+                }
+                DirectivePos::AfterItem(idx) => {
+                    mid_turn_dirs.entry(idx).or_default().push(dir);
+                }
+            }
+        }
+        let system = (!system_blocks.is_empty()).then_some(system_blocks);
+
+        // 3) Messages (strictly alternating `user` / `assistant`, `tool_result` first in `user`,
+        //    trailing-assistant prefill guard when `semantics.last_is_turn`)
+        let messages =
+            build_anthropic_direct_messages(draft, ctx, &mid_turn_dirs, &mut cache_budget_used);
+
+        // 4) Thinking & generation parameters
+        let (thinking, mut max_tokens) = resolve_anthropic_direct_thinking_and_max_tokens(draft);
+        let thinking_active = thinking
+            .as_ref()
+            .and_then(|t| t.get("type"))
+            .and_then(Value::as_str)
+            .is_some_and(|ty| matches!(ty, "enabled" | "adaptive"));
+
+        let tool_choice = build_anthropic_direct_tool_choice(draft, has_tools, thinking_active);
+
+        // Anthropic API rejects `temperature != 1.0` / `top_k` when extended thinking is active.
+        let (temperature, top_p, top_k) = if thinking_active {
+            (None, draft.params().top_p, None)
+        } else {
+            (
+                draft.params().temperature,
+                draft.params().top_p,
+                draft.params().top_k,
+            )
+        };
+        if max_tokens == 0 {
+            max_tokens = DEFAULT_ANTHROPIC_DIRECT_MAX_TOKENS;
+        }
+
+        let output_config = build_anthropic_direct_output_config(draft);
+
+        let payload = AnthropicApiDirectPayload {
+            model,
+            messages,
+            system,
+            tools,
+            tool_choice,
+            max_tokens,
+            temperature,
+            top_p,
+            top_k,
+            stop_sequences: draft.params().stop_sequences.clone(),
+            thinking,
+            output_config,
+            stream: draft.facts().stream,
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+
+        Ok(OutboundRequest {
+            payload,
+            headers,
+            endpoint_path: CompactString::const_new("/v1/messages"),
+            transport_envelope: None,
+        })
+    }
+}
+
+fn ephemeral_cache_json(ttl: CacheTtl) -> Value {
+    json!({
+        "type": "ephemeral",
+        "ttl": ttl.as_str(),
+    })
+}
+
+fn build_anthropic_direct_tools(
+    draft: &AttemptDraft,
+    cache_budget_used: &mut usize,
+) -> Option<Vec<Value>> {
+    if draft.tools().is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(draft.tools().len());
+    for tool in draft.tools() {
+        if let Some(srv_ty) = tool.server_tool_type.as_deref() {
+            if let Some(spec) = &tool.raw_server_spec {
+                out.push(spec.clone());
+            } else if srv_ty.starts_with("web_search") {
+                out.push(json!({
+                    "type": "web_search_20250305",
+                    "name": "web_search",
+                }));
+            }
+            continue;
+        }
+        let name = tool.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let upstream_name = draft.id_map.to_upstream_tool_name(name);
+        let schema = if tool.input_schema.is_object() {
+            tool.input_schema.clone()
+        } else {
+            json!({ "type": "object", "properties": {} })
+        };
+        let mut obj = Map::new();
+        obj.insert("name".to_owned(), Value::String(upstream_name.to_owned()));
+        if let Some(desc) = &tool.description {
+            obj.insert("description".to_owned(), Value::String(desc.clone()));
+        }
+        obj.insert("input_schema".to_owned(), schema);
+        if let Some(strict) = tool.strict {
+            obj.insert("strict".to_owned(), Value::Bool(strict));
+        }
+        if let Some(eager) = tool.eager_input_streaming {
+            obj.insert("eager_input_streaming".to_owned(), Value::Bool(eager));
+        }
+        if let Some(ttl) = tool.cache_ttl {
+            if *cache_budget_used < ANTHROPIC_MAX_CACHE_BREAKPOINTS {
+                *cache_budget_used += 1;
+                obj.insert("cache_control".to_owned(), ephemeral_cache_json(ttl));
+            }
+        }
+        out.push(Value::Object(obj));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn build_anthropic_direct_tool_choice(
+    draft: &AttemptDraft,
+    has_tools: bool,
+    thinking_active: bool,
+) -> Option<Value> {
+    if !has_tools {
+        return None;
+    }
+    match draft.tool_choice() {
+        ToolChoice::Auto => None,
+        ToolChoice::None => Some(json!({ "type": "none" })),
+        // Anthropic rejects forced `any` / `tool` when extended thinking is active; degrade safely to `auto`.
+        ToolChoice::Any => {
+            if thinking_active {
+                Some(json!({ "type": "auto" }))
+            } else {
+                Some(json!({ "type": "any" }))
+            }
+        }
+        ToolChoice::Tool { name } => {
+            if thinking_active || name.trim().is_empty() {
+                Some(json!({ "type": "auto" }))
+            } else {
+                Some(json!({
+                    "type": "tool",
+                    "name": draft.id_map.to_upstream_tool_name(name.trim()),
+                }))
+            }
+        }
+        ToolChoice::Allowed { submode, .. } => {
+            if !thinking_active
+                && (submode.eq_ignore_ascii_case("any") || submode.eq_ignore_ascii_case("required"))
+            {
+                Some(json!({ "type": "any" }))
+            } else {
+                Some(json!({ "type": "auto" }))
+            }
+        }
+    }
+}
+
+fn resolve_anthropic_direct_thinking_and_max_tokens(draft: &AttemptDraft) -> (Option<Value>, u32) {
+    let mut max_tokens = draft
+        .params()
+        .max_tokens
+        .unwrap_or(DEFAULT_ANTHROPIC_DIRECT_MAX_TOKENS)
+        .max(1);
+    let thinking = match &draft.params().thinking {
+        ThinkingMode::Unspecified => None,
+        ThinkingMode::Disabled => Some(json!({ "type": "disabled" })),
+        ThinkingMode::Adaptive { .. } => Some(json!({ "type": "adaptive" })),
+        ThinkingMode::Enabled { budget_tokens, .. } => {
+            let budget = budget_tokens.unwrap_or(4_096).max(1_024);
+            if max_tokens <= budget {
+                max_tokens = budget.saturating_add(4_096);
+            }
+            Some(json!({
+                "type": "enabled",
+                "budget_tokens": budget,
+            }))
+        }
+        ThinkingMode::Level { level } => {
+            let l = level.trim().to_ascii_lowercase();
+            if matches!(l.as_str(), "none" | "off") {
+                Some(json!({ "type": "disabled" }))
+            } else {
+                let budget = match l.as_str() {
+                    "minimal" | "low" => 2_048,
+                    "high" | "xhigh" | "max" | "ultra" => 16_384,
+                    _ => 8_192,
+                };
+                if max_tokens <= budget {
+                    max_tokens = budget.saturating_add(4_096);
+                }
+                Some(json!({
+                    "type": "enabled",
+                    "budget_tokens": budget,
+                }))
+            }
+        }
+    };
+    (thinking, max_tokens)
+}
+
+fn build_anthropic_direct_output_config(draft: &AttemptDraft) -> Option<Value> {
+    let mut cfg = Map::new();
+    if let Some(eff) = draft
+        .params()
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+    {
+        let normalized = match eff.to_ascii_lowercase().as_str() {
+            "low" | "minimal" => Some("low"),
+            "medium" => Some("medium"),
+            "high" => Some("high"),
+            "xhigh" | "max" | "ultra" => Some("max"),
+            _ => None,
+        };
+        if let Some(e) = normalized {
+            cfg.insert("effort".to_owned(), Value::String(e.to_owned()));
+        }
+    }
+    if let Some(rf) = &draft.params().response_format {
+        if let Some(schema) = rf
+            .get("json_schema")
+            .and_then(|js| js.get("schema"))
+            .or_else(|| rf.get("schema"))
+        {
+            cfg.insert(
+                "format".to_owned(),
+                json!({
+                    "type": "json_schema",
+                    "schema": schema,
+                }),
+            );
+        }
+    }
+    (!cfg.is_empty()).then_some(Value::Object(cfg))
+}
+
+fn build_anthropic_direct_messages(
+    draft: &AttemptDraft,
+    ctx: &SlotContext,
+    mid_turn_dirs: &HashMap<usize, Vec<&SystemDirective>>,
+    cache_budget_used: &mut usize,
+) -> Vec<Value> {
+    let mut out_messages: Vec<(FlatRole, Vec<Value>)> = Vec::new();
+    let target_acct = ctx.account_id.as_str();
+
+    let push_block = |msgs: &mut Vec<(FlatRole, Vec<Value>)>, role: FlatRole, block: Value| {
+        if let Some((last_role, last_blocks)) = msgs.last_mut() {
+            if *last_role == role {
+                last_blocks.push(block);
+                return;
+            }
+        }
+        msgs.push((role, vec![block]));
+    };
+
+    for (idx, item) in draft.items().iter().enumerate() {
+        let mut maybe_cache = |ttl_opt: Option<CacheTtl>, obj: &mut Map<String, Value>| {
+            if let Some(ttl) = ttl_opt {
+                if *cache_budget_used < ANTHROPIC_MAX_CACHE_BREAKPOINTS {
+                    *cache_budget_used += 1;
+                    obj.insert("cache_control".to_owned(), ephemeral_cache_json(ttl));
+                }
+            }
+        };
+
+        match item.role {
+            FlatRole::User => match &item.block {
+                FlatBlock::Text { text, .. } => {
+                    if !text.is_empty() {
+                        let mut obj = Map::new();
+                        obj.insert("type".to_owned(), Value::String("text".to_owned()));
+                        obj.insert("text".to_owned(), Value::String(text.clone()));
+                        maybe_cache(item.cache_ttl, &mut obj);
+                        push_block(&mut out_messages, FlatRole::User, Value::Object(obj));
+                    }
+                }
+                FlatBlock::Media(media) => {
+                    if let Some(mut obj) = flat_media_to_anthropic_block(media) {
+                        maybe_cache(item.cache_ttl, &mut obj);
+                        push_block(&mut out_messages, FlatRole::User, Value::Object(obj));
+                    }
+                }
+                FlatBlock::ToolResult {
+                    call_id,
+                    output_text,
+                    attachments,
+                    is_error,
+                    ..
+                } => {
+                    let upstream_id = draft.id_map.to_upstream_tool_id(call_id);
+                    let content_val = if attachments.is_empty() {
+                        Value::String(output_text.clone())
+                    } else {
+                        let mut parts = Vec::with_capacity(attachments.len() + 1);
+                        if !output_text.is_empty() {
+                            parts.push(json!({ "type": "text", "text": output_text }));
+                        }
+                        for att in attachments {
+                            if let Some(att_obj) = flat_media_to_anthropic_block(att) {
+                                parts.push(Value::Object(att_obj));
+                            }
+                        }
+                        Value::Array(parts)
+                    };
+                    let mut obj = Map::new();
+                    obj.insert("type".to_owned(), Value::String("tool_result".to_owned()));
+                    obj.insert(
+                        "tool_use_id".to_owned(),
+                        Value::String(upstream_id.to_owned()),
+                    );
+                    obj.insert("content".to_owned(), content_val);
+                    if *is_error {
+                        obj.insert("is_error".to_owned(), Value::Bool(true));
+                    }
+                    maybe_cache(item.cache_ttl, &mut obj);
+                    push_block(&mut out_messages, FlatRole::User, Value::Object(obj));
+                }
+                FlatBlock::Thinking { .. }
+                | FlatBlock::ToolCall { .. }
+                | FlatBlock::InlineToolOp(_) => {}
+            },
+            FlatRole::Assistant => match &item.block {
+                FlatBlock::Thinking {
+                    text,
+                    signature,
+                    sealed,
+                } => {
+                    if let Some(SealedBlob::AnthropicRedactedThinking {
+                        data,
+                        origin_account_id,
+                    }) = sealed
+                    {
+                        let acct_ok = match origin_account_id.as_deref() {
+                            Some(owner) if !owner.is_empty() && !target_acct.is_empty() => {
+                                owner == target_acct
+                            }
+                            _ => true,
+                        };
+                        if acct_ok && !data.is_empty() {
+                            push_block(
+                                &mut out_messages,
+                                FlatRole::Assistant,
+                                json!({
+                                    "type": "redacted_thinking",
+                                    "data": data,
+                                }),
+                            );
+                        }
+                    } else if let (Some(think_text), Some(sig)) = (text.as_deref(), signature) {
+                        if sig.matches_account(VendorProto::Anthropic, target_acct)
+                            && !sig.raw_signature.is_empty()
+                        {
+                            push_block(
+                                &mut out_messages,
+                                FlatRole::Assistant,
+                                json!({
+                                    "type": "thinking",
+                                    "thinking": think_text,
+                                    "signature": sig.raw_signature,
+                                }),
+                            );
+                        }
+                    }
+                }
+                FlatBlock::Text { text, .. } => {
+                    if !text.is_empty() {
+                        let mut obj = Map::new();
+                        obj.insert("type".to_owned(), Value::String("text".to_owned()));
+                        obj.insert("text".to_owned(), Value::String(text.clone()));
+                        maybe_cache(item.cache_ttl, &mut obj);
+                        push_block(&mut out_messages, FlatRole::Assistant, Value::Object(obj));
+                    }
+                }
+                FlatBlock::ToolCall {
+                    call_id,
+                    name,
+                    args_json,
+                    ..
+                } => {
+                    let upstream_id = draft.id_map.to_upstream_tool_id(call_id);
+                    let upstream_name = draft.id_map.to_upstream_tool_name(name);
+                    let parsed_input = serde_json::from_str::<Value>(args_json)
+                        .ok()
+                        .filter(Value::is_object)
+                        .unwrap_or_else(|| json!({}));
+                    let mut obj = Map::new();
+                    obj.insert("type".to_owned(), Value::String("tool_use".to_owned()));
+                    obj.insert("id".to_owned(), Value::String(upstream_id.to_owned()));
+                    obj.insert("name".to_owned(), Value::String(upstream_name.to_owned()));
+                    obj.insert("input".to_owned(), parsed_input);
+                    maybe_cache(item.cache_ttl, &mut obj);
+                    push_block(&mut out_messages, FlatRole::Assistant, Value::Object(obj));
+                }
+                FlatBlock::Media(_) | FlatBlock::ToolResult { .. } | FlatBlock::InlineToolOp(_) => {
+                }
+            },
+        }
+
+        if let Some(dirs) = mid_turn_dirs.get(&idx) {
+            for dir in dirs {
+                let cleaned = strip_billing_header_lines(&dir.text);
+                if cleaned.trim().is_empty() {
+                    continue;
+                }
+                let wrapped =
+                    gateway_ir::ReminderWrapper::wrap_bare_idempotent(cleaned.trim(), false);
+                push_block(
+                    &mut out_messages,
+                    FlatRole::User,
+                    json!({ "type": "text", "text": wrapped }),
+                );
+            }
+        }
+    }
+
+    // Ensure every `user` message places `tool_result` blocks first, and every `assistant`
+    // message places `thinking`/`redacted_thinking` blocks first.
+    for (role, blocks) in &mut out_messages {
+        match role {
+            FlatRole::User => {
+                blocks.sort_by_key(|b| {
+                    usize::from(b.get("type").and_then(Value::as_str) != Some("tool_result"))
+                });
+            }
+            FlatRole::Assistant => {
+                blocks.sort_by_key(|b| {
+                    usize::from(!matches!(
+                        b.get("type").and_then(Value::as_str),
+                        Some("thinking" | "redacted_thinking")
+                    ))
+                });
+            }
+        }
+    }
+
+    // Ensure first message is `user` (`messages[0].role != "assistant"`).
+    if out_messages
+        .first()
+        .is_none_or(|(role, _)| *role != FlatRole::User)
+    {
+        out_messages.insert(
+            0,
+            (FlatRole::User, vec![json!({ "type": "text", "text": "." })]),
+        );
+    }
+
+    // Invariant 3: Prevent accidental Anthropic continuation prefill when inbound was OpenAI
+    // Chat/Responses (`last_is_turn == true`) and conversation ended on an `assistant` turn.
+    if draft.semantics().last_is_turn
+        && out_messages
+            .last()
+            .is_some_and(|(role, _)| *role == FlatRole::Assistant)
+    {
+        out_messages.push((
+            FlatRole::User,
+            vec![json!({ "type": "text", "text": "Continue." })],
+        ));
+    }
+
+    out_messages
+        .into_iter()
+        .map(|(role, content)| {
+            let role_str = match role {
+                FlatRole::User => "user",
+                FlatRole::Assistant => "assistant",
+            };
+            json!({
+                "role": role_str,
+                "content": content,
+            })
+        })
+        .collect()
+}
+
+fn flat_media_to_anthropic_block(media: &FlatMedia) -> Option<Map<String, Value>> {
+    match media.kind {
+        MediaKind::Image => {
+            let mut obj = Map::new();
+            obj.insert("type".to_owned(), Value::String("image".to_owned()));
+            match &media.source {
+                MediaSource::Base64 { data } => {
+                    let mime = if media.media_type.is_empty() {
+                        "image/png"
+                    } else {
+                        media.media_type.as_str()
+                    };
+                    obj.insert(
+                        "source".to_owned(),
+                        json!({
+                            "type": "base64",
+                            "media_type": mime,
+                            "data": data,
+                        }),
+                    );
+                }
+                MediaSource::Url { url } => {
+                    obj.insert(
+                        "source".to_owned(),
+                        json!({
+                            "type": "url",
+                            "url": url,
+                        }),
+                    );
+                }
+                MediaSource::FileId { file_id } => {
+                    obj.insert(
+                        "source".to_owned(),
+                        json!({
+                            "type": "file",
+                            "file_id": file_id,
+                        }),
+                    );
+                }
+            }
+            Some(obj)
+        }
+        MediaKind::Document => {
+            let mut obj = Map::new();
+            obj.insert("type".to_owned(), Value::String("document".to_owned()));
+            match &media.source {
+                MediaSource::Base64 { data } => {
+                    let mime = if media.media_type.is_empty() {
+                        "application/pdf"
+                    } else {
+                        media.media_type.as_str()
+                    };
+                    obj.insert(
+                        "source".to_owned(),
+                        json!({
+                            "type": "base64",
+                            "media_type": mime,
+                            "data": data,
+                        }),
+                    );
+                }
+                MediaSource::Url { url } => {
+                    obj.insert(
+                        "source".to_owned(),
+                        json!({
+                            "type": "url",
+                            "url": url,
+                        }),
+                    );
+                }
+                MediaSource::FileId { file_id } => {
+                    obj.insert(
+                        "source".to_owned(),
+                        json!({
+                            "type": "file",
+                            "file_id": file_id,
+                        }),
+                    );
+                }
+            }
+            Some(obj)
+        }
+        MediaKind::Audio | MediaKind::Video => None,
+    }
+}
+
+// ============================================================================
+// 2. OpenAI API-Direct (`OpenAiApiDirectBuilder` — ChatCompletions & Responses, C2)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OpenAiDirectWireMode {
+    #[default]
+    ChatCompletions,
+    Responses,
+}
+
+/// Extended standard OpenAI `/v1/responses` payload carrying `store`, structured output `text`,
+/// and session fields while preserving full C2 parameter fidelity.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OpenAiStandardResponsesPayload {
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    pub input: Vec<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub tools: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_calls: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_response_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub include: Vec<String>,
+    pub stream: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum OpenAiApiDirectPayload {
+    ChatCompletions {
+        model: String,
+        messages: Vec<Value>,
+        #[serde(skip_serializing_if = "Vec::is_empty", default)]
+        tools: Vec<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_choice: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        temperature: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        top_p: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_tokens: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_completion_tokens: Option<u32>,
+        #[serde(skip_serializing_if = "Vec::is_empty", default)]
+        stop: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning_effort: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        response_format: Option<Value>,
+        stream: bool,
+    },
+    Responses {
+        model: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+        input: Vec<Value>,
+        #[serde(skip_serializing_if = "Vec::is_empty", default)]
+        tools: Vec<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_choice: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        temperature: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        top_p: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_output_tokens: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning: Option<Value>,
+        stream: bool,
+    },
+    StandardResponses(OpenAiStandardResponsesPayload),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct OpenAiApiDirectBuilder {
+    pub mode: OpenAiDirectWireMode,
+    pub model_map: BTreeMap<String, String>,
+}
+
+impl OpenAiApiDirectBuilder {
+    pub fn new(mode: OpenAiDirectWireMode) -> Self {
+        Self {
+            mode,
+            model_map: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_model_map(mut self, model_map: BTreeMap<String, String>) -> Self {
+        self.model_map = model_map;
+        self
+    }
+}
+
+impl PlatformBuilder for OpenAiApiDirectBuilder {
+    type NativePayload = OpenAiApiDirectPayload;
+
+    fn builder_name(&self) -> &'static str {
+        match self.mode {
+            OpenAiDirectWireMode::ChatCompletions => "openai_api_direct_chat",
+            OpenAiDirectWireMode::Responses => "openai_api_direct_responses",
+        }
+    }
+
+    fn fill(
+        &self,
+        draft: &AttemptDraft,
+        ctx: &SlotContext,
+    ) -> Result<OutboundRequest<Self::NativePayload>, BuildError> {
+        let model = resolve_api_direct_model(draft, ctx, &self.model_map)?;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+
+        match self.mode {
+            OpenAiDirectWireMode::ChatCompletions => {
+                let messages = build_openai_chat_messages(draft);
+                let tools = build_openai_chat_tools(draft);
+                let tool_choice = build_openai_chat_tool_choice(draft, !tools.is_empty());
+
+                let prefer_max_completion_tokens = draft
+                    .passthrough()
+                    .extra_fields
+                    .get("use_max_completion_tokens")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || draft
+                        .passthrough()
+                        .extra_fields
+                        .contains_key("max_completion_tokens");
+                let (max_tokens, max_completion_tokens) = if prefer_max_completion_tokens {
+                    let mct = draft
+                        .passthrough()
+                        .extra_fields
+                        .get("max_completion_tokens")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .or(draft.params().max_tokens);
+                    (None, mct)
+                } else {
+                    (draft.params().max_tokens, None)
+                };
+
+                let reasoning_effort = resolve_openai_direct_effort(draft);
+
+                let payload = OpenAiApiDirectPayload::ChatCompletions {
+                    model,
+                    messages,
+                    tools,
+                    tool_choice,
+                    temperature: draft.params().temperature,
+                    top_p: draft.params().top_p,
+                    max_tokens,
+                    max_completion_tokens,
+                    stop: draft.params().stop_sequences.clone(),
+                    reasoning_effort,
+                    response_format: draft.params().response_format.clone(),
+                    stream: draft.facts().stream,
+                };
+
+                Ok(OutboundRequest {
+                    payload,
+                    headers,
+                    endpoint_path: CompactString::const_new("/v1/chat/completions"),
+                    transport_envelope: None,
+                })
+            }
+            OpenAiDirectWireMode::Responses => {
+                let instructions_kept = draft
+                    .passthrough()
+                    .extra_fields
+                    .get("instructions_kept")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let (instructions, input) =
+                    build_responses_instructions_and_input(draft, instructions_kept);
+                let tools = build_codex_function_tools(draft, None, "openai_api_direct", false);
+                let tool_choice = build_responses_tool_choice(draft, !tools.is_empty());
+                let reasoning = build_standard_responses_reasoning(draft);
+                let text =
+                    response_format_to_responses_text(draft.params().response_format.as_ref());
+                let store = draft
+                    .passthrough()
+                    .extra_fields
+                    .get("store")
+                    .and_then(Value::as_bool);
+                let parallel_tool_calls = draft
+                    .params()
+                    .parallel_tool_calls
+                    .filter(|_| !tools.is_empty());
+                let service_tier = draft
+                    .params()
+                    .service_tier
+                    .as_ref()
+                    .map(ToString::to_string);
+                let include = draft.passthrough().responses_include.clone();
+                let previous_response_id = draft.passthrough().previous_response_id.clone();
+                let prompt_cache_key = draft.passthrough().prompt_cache_key.clone();
+
+                let has_extended_fields = text.is_some()
+                    || store.is_some()
+                    || parallel_tool_calls.is_some()
+                    || previous_response_id.is_some()
+                    || prompt_cache_key.is_some()
+                    || service_tier.is_some()
+                    || !include.is_empty();
+
+                let payload = if has_extended_fields {
+                    OpenAiApiDirectPayload::StandardResponses(OpenAiStandardResponsesPayload {
+                        model,
+                        instructions,
+                        input,
+                        tools,
+                        tool_choice,
+                        parallel_tool_calls,
+                        temperature: draft.params().temperature,
+                        top_p: draft.params().top_p,
+                        max_output_tokens: draft.params().max_tokens,
+                        reasoning,
+                        text,
+                        store,
+                        previous_response_id,
+                        prompt_cache_key,
+                        service_tier,
+                        include,
+                        stream: draft.facts().stream,
+                    })
+                } else {
+                    OpenAiApiDirectPayload::Responses {
+                        model,
+                        instructions,
+                        input,
+                        tools,
+                        tool_choice,
+                        temperature: draft.params().temperature,
+                        top_p: draft.params().top_p,
+                        max_output_tokens: draft.params().max_tokens,
+                        reasoning,
+                        stream: draft.facts().stream,
+                    }
+                };
+
+                Ok(OutboundRequest {
+                    payload,
+                    headers,
+                    endpoint_path: CompactString::const_new("/v1/responses"),
+                    transport_envelope: None,
+                })
+            }
+        }
+    }
+}
+
+fn resolve_openai_direct_effort(draft: &AttemptDraft) -> Option<String> {
+    if draft.params().thinking == ThinkingMode::Disabled {
+        return None;
+    }
+    draft
+        .params()
+        .effort
+        .as_deref()
+        .or(match &draft.params().thinking {
+            ThinkingMode::Level { level } => Some(level.as_str()),
+            _ => None,
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn build_standard_responses_reasoning(draft: &AttemptDraft) -> Option<Value> {
+    if draft.params().thinking == ThinkingMode::Disabled {
+        return None;
+    }
+    let mut obj = draft
+        .passthrough()
+        .extra_fields
+        .get("reasoning")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(eff) = resolve_openai_direct_effort(draft) {
+        obj.insert("effort".to_owned(), Value::String(eff));
+    } else if matches!(
+        draft.params().thinking,
+        ThinkingMode::Enabled { .. } | ThinkingMode::Adaptive { .. }
+    ) && !obj.contains_key("summary")
+    {
+        obj.insert("summary".to_owned(), Value::String("auto".to_owned()));
+    }
+    (!obj.is_empty()).then_some(Value::Object(obj))
+}
+
+fn response_format_to_responses_text(rf: Option<&Value>) -> Option<Value> {
+    let fmt = rf?.as_object()?;
+    let fmt_type = fmt.get("type").and_then(Value::as_str).unwrap_or("");
+    match fmt_type {
+        "json_object" => Some(json!({
+            "format": { "type": "json_object" }
+        })),
+        "json_schema" => {
+            if let Some(js) = fmt.get("json_schema").and_then(Value::as_object) {
+                let mut inner = Map::new();
+                inner.insert("type".to_owned(), Value::String("json_schema".to_owned()));
+                if let Some(name) = js.get("name") {
+                    inner.insert("name".to_owned(), name.clone());
+                }
+                if let Some(schema) = js.get("schema") {
+                    inner.insert("schema".to_owned(), schema.clone());
+                }
+                if let Some(strict) = js.get("strict") {
+                    inner.insert("strict".to_owned(), strict.clone());
+                }
+                Some(json!({ "format": Value::Object(inner) }))
+            } else {
+                Some(json!({ "format": fmt }))
+            }
+        }
+        "text" => Some(json!({
+            "format": { "type": "text" }
+        })),
+        _ => Some(json!({ "format": fmt })),
+    }
+}
+
+fn build_openai_chat_tools(draft: &AttemptDraft) -> Vec<Value> {
+    let mut out = Vec::with_capacity(draft.tools().len());
+    for tool in draft.tools() {
+        if tool.server_tool_type.is_some() {
+            continue;
+        }
+        let trimmed_name = tool.name.trim();
+        if trimmed_name.is_empty() {
+            continue;
+        }
+        let upstream_name = draft.id_map.to_upstream_tool_name(trimmed_name);
+        let parameters = if tool.input_schema.is_object() {
+            tool.input_schema.clone()
+        } else {
+            json!({ "type": "object", "properties": {} })
+        };
+        let mut fn_obj = Map::new();
+        fn_obj.insert("name".to_owned(), Value::String(upstream_name.to_owned()));
+        if let Some(desc) = &tool.description {
+            fn_obj.insert("description".to_owned(), Value::String(desc.clone()));
+        }
+        fn_obj.insert("parameters".to_owned(), parameters);
+        if let Some(strict) = tool.strict {
+            fn_obj.insert("strict".to_owned(), Value::Bool(strict));
+        }
+        out.push(json!({
+            "type": "function",
+            "function": Value::Object(fn_obj),
+        }));
+    }
+    out
+}
+
+fn build_openai_chat_tool_choice(draft: &AttemptDraft, has_tools: bool) -> Option<Value> {
+    match draft.tool_choice() {
+        ToolChoice::Auto => None,
+        ToolChoice::Any => has_tools.then(|| Value::String("required".to_owned())),
+        ToolChoice::None => Some(Value::String("none".to_owned())),
+        ToolChoice::Tool { name } => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                has_tools.then(|| Value::String("required".to_owned()))
+            } else {
+                Some(json!({
+                    "type": "function",
+                    "function": {
+                        "name": draft.id_map.to_upstream_tool_name(trimmed),
+                    }
+                }))
+            }
+        }
+        ToolChoice::Allowed { submode, tools } => {
+            let mode = if submode.eq_ignore_ascii_case("required")
+                || submode.eq_ignore_ascii_case("any")
+            {
+                "required"
+            } else {
+                "auto"
+            };
+            let mapped: Vec<Value> = tools
+                .iter()
+                .map(|n| n.trim())
+                .filter(|n| !n.is_empty())
+                .map(|n| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": draft.id_map.to_upstream_tool_name(n),
+                        }
+                    })
+                })
+                .collect();
+            if mapped.is_empty() {
+                Some(Value::String(mode.to_owned()))
+            } else {
+                Some(json!({
+                    "type": "allowed_tools",
+                    "mode": mode,
+                    "tools": mapped,
+                }))
+            }
+        }
+    }
+}
+
+/// Builds OpenAI Chat Completions `messages[]`, enforcing `#22` Iron Rule 4:
+/// 1. `Leading` directives emit as `role: "system" | "developer"`.
+/// 2. When a `User` turn carries both `ToolResult` and `Text`/`Media`, independent `role: "tool"`
+///    messages (`tool_call_id` + non-null string `content`, zero extra `name`) are emitted FIRST,
+///    followed by the remaining `role: "user"` message (with any `ToolResult` image attachments
+///    promoted into that `user` message).
+/// 3. When a `User` turn carries ONLY `ToolResult`(s) and no remaining text/attachments, NO
+///    trailing empty `role: "user"` message is emitted!
+fn build_openai_chat_messages(draft: &AttemptDraft) -> Vec<Value> {
+    let mut messages: Vec<Value> = Vec::with_capacity(draft.items().len() + 2);
+    let mut after_item_dirs: HashMap<usize, Vec<&SystemDirective>> = HashMap::new();
+
+    for dir in draft.directives() {
+        if dir.origin == DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate)
+            && dir
+                .text
+                .trim_start()
+                .starts_with("x-anthropic-billing-header:")
+        {
+            continue;
+        }
+        match dir.position {
+            DirectivePos::Leading => {
+                let cleaned = strip_billing_header_lines(&dir.text);
+                if cleaned.trim().is_empty() {
+                    continue;
+                }
+                let role = match dir.role_hint {
+                    DirectiveRole::Developer => "developer",
+                    DirectiveRole::System => "system",
+                };
+                messages.push(json!({
+                    "role": role,
+                    "content": cleaned.trim(),
+                }));
+            }
+            DirectivePos::AfterItem(idx) => {
+                after_item_dirs.entry(idx).or_default().push(dir);
+            }
+        }
+    }
+
+    let replay_reasoning = draft
+        .effective_model()
+        .to_ascii_lowercase()
+        .contains("deepseek")
+        || draft
+            .passthrough()
+            .extra_fields
+            .get("replay_reasoning_content")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+    let items = draft.items();
+    let mut cursor = 0usize;
+    // Mid-turn directives landing right after an Assistant `tool_calls` message must wait until
+    // after the answering `role: "tool"` messages so strict Chat upstreams never see a system
+    // message wedged between `tool_calls` and `tool`!
+    let mut deferred_mid_dirs: Vec<&SystemDirective> = Vec::new();
+
+    while cursor < items.len() {
+        let seg_role = items[cursor].role;
+        let seg_start = cursor;
+        while cursor < items.len() && items[cursor].role == seg_role {
+            let cur = cursor;
+            cursor += 1;
+            // Break same-role User segment at an explicit `AfterItem(cur)` boundary so mid-turn
+            // developer/system context stays in exact conversation order.
+            if seg_role == FlatRole::User && after_item_dirs.contains_key(&cur) {
+                break;
+            }
+        }
+        let segment = &items[seg_start..cursor];
+
+        match seg_role {
+            FlatRole::User => {
+                let mut tool_msgs: Vec<Value> = Vec::new();
+                let mut promoted_media_parts: Vec<Value> = Vec::new();
+                let mut user_parts: Vec<(bool, Value)> = Vec::new(); // `(is_plain_text, part)`
+
+                for item in segment {
+                    match &item.block {
+                        FlatBlock::ToolResult {
+                            call_id,
+                            output_text,
+                            attachments,
+                            ..
+                        } => {
+                            let upstream_id = draft.id_map.to_upstream_tool_id(call_id);
+                            tool_msgs.push(json!({
+                                "role": "tool",
+                                "tool_call_id": upstream_id,
+                                "content": output_text,
+                            }));
+                            for media in attachments {
+                                promoted_media_parts.push(flat_media_to_chat_part(media));
+                            }
+                        }
+                        FlatBlock::Text { text, signature } => {
+                            if text.is_empty() && signature.is_some() {
+                                continue;
+                            }
+                            if !text.is_empty() || (tool_msgs.is_empty() && user_parts.is_empty()) {
+                                user_parts.push((true, json!({ "type": "text", "text": text })));
+                            }
+                        }
+                        FlatBlock::Media(media) => {
+                            user_parts.push((false, flat_media_to_chat_part(media)));
+                        }
+                        FlatBlock::Thinking { .. }
+                        | FlatBlock::ToolCall { .. }
+                        | FlatBlock::InlineToolOp(_) => {}
+                    }
+                }
+
+                messages.extend(tool_msgs);
+
+                // Flush any mid-turn directives that were held across the `tool_calls -> tool` bridge.
+                for dir in deferred_mid_dirs.drain(..) {
+                    emit_chat_directive(&mut messages, dir);
+                }
+
+                let has_promoted = !promoted_media_parts.is_empty();
+                if has_promoted || !user_parts.is_empty() {
+                    let all_plain = !has_promoted && user_parts.iter().all(|(plain, _)| *plain);
+                    if all_plain && user_parts.len() == 1 {
+                        let single_text = user_parts[0]
+                            .1
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        messages.push(json!({
+                            "role": "user",
+                            "content": single_text,
+                        }));
+                    } else {
+                        let mut arr =
+                            Vec::with_capacity(promoted_media_parts.len() + user_parts.len());
+                        arr.extend(promoted_media_parts);
+                        arr.extend(user_parts.into_iter().map(|(_, v)| v));
+                        messages.push(json!({
+                            "role": "user",
+                            "content": arr,
+                        }));
+                    }
+                }
+
+                // Emit mid-turn directives anchored within this User segment.
+                for idx in seg_start..cursor {
+                    if let Some(dirs) = after_item_dirs.get(&idx) {
+                        for dir in dirs {
+                            emit_chat_directive(&mut messages, dir);
+                        }
+                    }
+                }
+            }
+            FlatRole::Assistant => {
+                let mut text_buf = String::new();
+                let mut reasoning_buf = String::new();
+                let mut tool_calls: Vec<Value> = Vec::new();
+
+                for item in segment {
+                    match &item.block {
+                        FlatBlock::Text { text, .. } => {
+                            text_buf.push_str(text);
+                        }
+                        FlatBlock::Thinking { text, .. } => {
+                            if let Some(t) = text {
+                                reasoning_buf.push_str(t);
+                            }
+                        }
+                        FlatBlock::ToolCall {
+                            call_id,
+                            name,
+                            args_json,
+                            ..
+                        } => {
+                            let upstream_id = draft.id_map.to_upstream_tool_id(call_id);
+                            let upstream_name = draft.id_map.to_upstream_tool_name(name);
+                            let args = if args_json.trim().is_empty() {
+                                "{}"
+                            } else {
+                                args_json.as_str()
+                            };
+                            tool_calls.push(json!({
+                                "id": upstream_id,
+                                "type": "function",
+                                "function": {
+                                    "name": upstream_name,
+                                    "arguments": args,
+                                }
+                            }));
+                        }
+                        FlatBlock::Media(_)
+                        | FlatBlock::ToolResult { .. }
+                        | FlatBlock::InlineToolOp(_) => {}
+                    }
+                }
+
+                let has_calls = !tool_calls.is_empty();
+                if !text_buf.is_empty()
+                    || has_calls
+                    || (replay_reasoning && !reasoning_buf.is_empty())
+                {
+                    let mut msg = Map::new();
+                    msg.insert("role".to_owned(), Value::String("assistant".to_owned()));
+                    if !text_buf.is_empty() || !has_calls {
+                        msg.insert("content".to_owned(), Value::String(text_buf));
+                    }
+                    if replay_reasoning && !reasoning_buf.is_empty() {
+                        msg.insert("reasoning_content".to_owned(), Value::String(reasoning_buf));
+                    }
+                    if has_calls {
+                        msg.insert("tool_calls".to_owned(), Value::Array(tool_calls));
+                    }
+                    messages.push(Value::Object(msg));
+                }
+
+                for idx in seg_start..cursor {
+                    if let Some(dirs) = after_item_dirs.get(&idx) {
+                        if has_calls && cursor < items.len() {
+                            deferred_mid_dirs.extend(dirs.iter().copied());
+                        } else {
+                            for dir in dirs {
+                                emit_chat_directive(&mut messages, dir);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for dir in deferred_mid_dirs {
+        emit_chat_directive(&mut messages, dir);
+    }
+
+    messages
+}
+
+fn emit_chat_directive(messages: &mut Vec<Value>, dir: &SystemDirective) {
+    let cleaned = strip_billing_header_lines(&dir.text);
+    if cleaned.trim().is_empty() {
+        return;
+    }
+    let role = match dir.role_hint {
+        DirectiveRole::Developer => "developer",
+        DirectiveRole::System => "system",
+    };
+    messages.push(json!({
+        "role": role,
+        "content": cleaned.trim(),
+    }));
+}
+
+fn flat_media_to_chat_part(media: &FlatMedia) -> Value {
+    match media.kind {
+        MediaKind::Image => {
+            let url = match &media.source {
+                MediaSource::Url { url } => url.clone(),
+                MediaSource::Base64 { data } => {
+                    if data.starts_with("data:") {
+                        data.clone()
+                    } else {
+                        let mime = if media.media_type.is_empty() {
+                            "image/png"
+                        } else {
+                            media.media_type.as_str()
+                        };
+                        format!("data:{mime};base64,{data}")
+                    }
+                }
+                MediaSource::FileId { file_id } => file_id.clone(),
+            };
+            let mut img_obj = Map::new();
+            img_obj.insert("url".to_owned(), Value::String(url));
+            if let Some(det) = media.detail.as_deref() {
+                let d = det.trim().to_ascii_lowercase();
+                let mapped = match d.as_str() {
+                    "low" | "high" | "auto" => Some(d.as_str()),
+                    "original" => Some("high"),
+                    _ => None,
+                };
+                if let Some(valid_det) = mapped {
+                    img_obj.insert("detail".to_owned(), Value::String(valid_det.to_owned()));
+                }
+            }
+            json!({
+                "type": "image_url",
+                "image_url": Value::Object(img_obj),
+            })
+        }
+        MediaKind::Audio => match &media.source {
+            MediaSource::Base64 { data } => {
+                let fmt = media
+                    .media_type
+                    .strip_prefix("audio/")
+                    .unwrap_or(media.media_type.as_str());
+                json!({
+                    "type": "input_audio",
+                    "input_audio": {
+                        "data": data,
+                        "format": if fmt.is_empty() { "wav" } else { fmt },
+                    }
+                })
+            }
+            MediaSource::Url { url } => {
+                json!({ "type": "text", "text": format!("[Audio: {url}]") })
+            }
+            MediaSource::FileId { file_id } => {
+                json!({ "type": "text", "text": format!("[Audio file: {file_id}]") })
+            }
+        },
+        MediaKind::Document | MediaKind::Video => {
+            let mut file_obj = Map::new();
+            if let Some(fname) = &media.filename {
+                if !fname.is_empty() {
+                    file_obj.insert("filename".to_owned(), Value::String(fname.clone()));
+                }
+            }
+            match &media.source {
+                MediaSource::Base64 { data } => {
+                    let mime = if media.media_type.is_empty() {
+                        "application/octet-stream"
+                    } else {
+                        media.media_type.as_str()
+                    };
+                    let uri = if data.starts_with("data:") {
+                        data.clone()
+                    } else {
+                        format!("data:{mime};base64,{data}")
+                    };
+                    file_obj.insert("file_data".to_owned(), Value::String(uri));
+                }
+                MediaSource::FileId { file_id } => {
+                    file_obj.insert("file_id".to_owned(), Value::String(file_id.clone()));
+                }
+                MediaSource::Url { url } => {
+                    return json!({ "type": "text", "text": format!("[Attached file: {url}]") });
+                }
+            }
+            json!({
+                "type": "file",
+                "file": Value::Object(file_obj),
+            })
+        }
+    }
+}
+
+// ============================================================================
+// 3. OpenAI Chat Completions Upstream SSE Decoder (`OpenAiChatUpstreamEventDecoder`)
+// ============================================================================
+
+/// Tracks Markdown inline backtick spans and fenced code blocks across arbitrary SSE chunk splits
+/// so `<think>` closing tags quoted as code examples (`#2634`) never terminate reasoning early.
+#[derive(Clone, Debug, Default)]
+struct MdCodeTracker {
+    span_ticks: usize,
+    fence_ticks: usize,
+    mid_line: bool,
+}
+
+impl MdCodeTracker {
+    /// Finds the byte index of `close_tag` outside Markdown code in `s`.
+    /// When `is_final` is `false`, returns `(None, hold_bytes)` for trailing partial backtick runs
+    /// or partial `close_tag` prefixes that must wait for the next chunk.
+    fn find_outside_code(
+        &mut self,
+        s: &str,
+        close_tag: &str,
+        is_final: bool,
+    ) -> (Option<usize>, usize) {
+        let bytes = s.as_bytes();
+        let len = bytes.len();
+        let mut j = 0usize;
+
+        while j < len {
+            match bytes[j] {
+                b'`' => {
+                    let mut k = j;
+                    while k < len && bytes[k] == b'`' {
+                        k += 1;
+                    }
+                    if k == len && !is_final {
+                        return (None, len - j);
+                    }
+                    let count = k - j;
+                    if self.fence_ticks > 0 {
+                        if !self.mid_line && count >= self.fence_ticks {
+                            self.fence_ticks = 0;
+                        }
+                    } else if self.span_ticks > 0 {
+                        if count == self.span_ticks {
+                            self.span_ticks = 0;
+                        }
+                    } else if !self.mid_line && count >= 3 {
+                        self.fence_ticks = count;
+                    } else {
+                        self.span_ticks = count;
+                    }
+                    self.mid_line = true;
+                    j = k;
+                }
+                b'\n' => {
+                    self.span_ticks = 0;
+                    self.mid_line = false;
+                    j += 1;
+                }
+                b' ' | b'\t' | b'\r' => {
+                    j += 1;
+                }
+                b'<' if self.span_ticks == 0 && self.fence_ticks == 0 => {
+                    let rest = &s[j..];
+                    if rest.starts_with(close_tag) {
+                        return (Some(j), 0);
+                    }
+                    if !is_final && close_tag.starts_with(rest) {
+                        return (None, len - j);
+                    }
+                    self.mid_line = true;
+                    j += 1;
+                }
+                _ => {
+                    self.mid_line = true;
+                    j += 1;
+                }
+            }
+        }
+        (None, 0)
+    }
+}
+
+/// Incremental JSON balance tracker used to detect when an open `tool_calls` argument stream has
+/// formed a complete JSON object/array so a subsequent indexed tool call can start cleanly.
+#[derive(Clone, Debug, Default)]
+struct JsonWholeTracker {
+    depth: i32,
+    in_str: bool,
+    escaped: bool,
+    began: bool,
+}
+
+impl JsonWholeTracker {
+    fn feed(&mut self, fragment: &str) -> bool {
+        for b in fragment.bytes() {
+            if self.escaped {
+                self.escaped = false;
+            } else if self.in_str {
+                if b == b'\\' {
+                    self.escaped = true;
+                } else if b == b'"' {
+                    self.in_str = false;
+                }
+            } else {
+                match b {
+                    b'"' => {
+                        self.in_str = true;
+                        if self.depth == 0 {
+                            self.began = false;
+                        }
+                    }
+                    b'{' | b'[' => {
+                        self.depth += 1;
+                        self.began = true;
+                    }
+                    b'}' | b']' => {
+                        self.depth -= 1;
+                    }
+                    b' ' | b'\t' | b'\n' | b'\r' => {}
+                    _ if self.depth == 0 => {
+                        self.began = false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.began && self.depth == 0 && !self.in_str
+    }
+}
+
+#[derive(Debug)]
+struct ActiveChatToolCall {
+    chat_index: u32,
+    flat_index: u32,
+    call_id: String,
+    whole: JsonWholeTracker,
+    is_json_complete: bool,
+}
+
+#[derive(Debug)]
+struct HeldChatToolCall {
+    chat_index: u32,
+    call_id: String,
+    name: String,
+    signature: Option<VendorSignature>,
+    args_buf: String,
+}
+
+const LEADING_THINK_TAGS: [(&str, &str); 3] = [
+    ("<think>", "</think>"),
+    ("<thinking>", "</thinking>"),
+    ("<thought>", "</thought>"),
+];
+
+#[derive(Debug, Default)]
+pub struct OpenAiChatUpstreamEventDecoder {
+    message_started: bool,
+    terminated: bool,
+    emitted_stop: bool,
+    saw_done_marker: bool,
+    saw_tool_call: bool,
+    next_flat_index: u32,
+    thinking_flat_index: Option<u32>,
+    thinking_started: bool,
+    text_flat_index: Option<u32>,
+    selected_choice_index: Option<u64>,
+    // Fence-protected `<think>...</think>` state machine:
+    lead_buf: String,
+    in_think_tag: bool,
+    think_close_tag: &'static str,
+    md_code: MdCodeTracker,
+    past_leading_think: bool,
+    trim_post_think_newlines: bool,
+    // Concurrent indexed `tool_calls` aggregation:
+    active_tool: Option<ActiveChatToolCall>,
+    held_tools: Vec<HeldChatToolCall>,
+    auto_call_seq: usize,
+}
+
+impl OpenAiChatUpstreamEventDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn saw_done_marker(&self) -> bool {
+        self.saw_done_marker
+    }
+
+    fn alloc_index(&mut self) -> u32 {
+        let idx = self.next_flat_index;
+        self.next_flat_index += 1;
+        idx
+    }
+
+    fn ensure_started(&mut self, id: &str, model: &str, out: &mut Vec<FlatStreamEvent>) {
+        if self.message_started {
+            return;
+        }
+        self.message_started = true;
+        out.push(FlatStreamEvent::MessageStart {
+            message_id: if id.is_empty() {
+                "chatcmpl_direct".to_owned()
+            } else {
+                id.to_owned()
+            },
+            model: model.to_owned(),
+            role: FlatRole::Assistant,
+        });
+    }
+
+    fn emit_thinking_piece(&mut self, piece: &str, out: &mut Vec<FlatStreamEvent>) {
+        if piece.is_empty() {
+            return;
+        }
+        let idx = match self.thinking_flat_index {
+            Some(i) => i,
+            None => {
+                let i = self.alloc_index();
+                self.thinking_flat_index = Some(i);
+                i
+            }
+        };
+        if !self.thinking_started {
+            self.thinking_started = true;
+            out.push(FlatStreamEvent::ThinkingStart { index: idx });
+        }
+        out.push(FlatStreamEvent::ThinkingDelta {
+            index: idx,
+            text: piece.to_owned(),
+        });
+    }
+
+    fn emit_text_piece(&mut self, piece: &str, out: &mut Vec<FlatStreamEvent>) {
+        if piece.is_empty() {
+            return;
+        }
+        // Close any completed text-preceding thinking context cleanly by allocating distinct flat index.
+        let idx = match self.text_flat_index {
+            Some(i) => i,
+            None => {
+                let i = self.alloc_index();
+                self.text_flat_index = Some(i);
+                i
+            }
+        };
+        out.push(FlatStreamEvent::TextDelta {
+            index: idx,
+            text: piece.to_owned(),
+        });
+    }
+
+    fn feed_content_with_think_tags(&mut self, chunk: &str, out: &mut Vec<FlatStreamEvent>) {
+        let mut work = chunk.to_owned();
+
+        if !self.past_leading_think && !self.in_think_tag {
+            self.lead_buf.push_str(&work);
+            let trimmed_lead = self.lead_buf.trim_start_matches([' ', '\t', '\r', '\n']);
+            if trimmed_lead.is_empty() {
+                return;
+            }
+            // Wait if `trimmed_lead` is still a strict prefix of any `<think>`/`<thinking>`/`<thought>` tag.
+            for (open_tag, _) in LEADING_THINK_TAGS {
+                if trimmed_lead.len() < open_tag.len() && open_tag.starts_with(trimmed_lead) {
+                    return;
+                }
+            }
+            let matched = LEADING_THINK_TAGS
+                .iter()
+                .find(|(open_tag, _)| trimmed_lead.starts_with(*open_tag));
+            let Some(&(open_tag, close_tag)) = matched else {
+                self.past_leading_think = true;
+                let buffered = std::mem::take(&mut self.lead_buf);
+                self.emit_text_piece(&buffered, out);
+                return;
+            };
+
+            work = trimmed_lead[open_tag.len()..].to_owned();
+            self.lead_buf.clear();
+            self.in_think_tag = true;
+            self.think_close_tag = close_tag;
+        }
+
+        if self.in_think_tag {
+            let combined = if self.lead_buf.is_empty() {
+                work
+            } else {
+                let mut s = std::mem::take(&mut self.lead_buf);
+                s.push_str(&work);
+                s
+            };
+
+            let close_tag = self.think_close_tag;
+            let (found_at, hold_bytes) =
+                self.md_code.find_outside_code(&combined, close_tag, false);
+            if let Some(pos) = found_at {
+                if pos > 0 {
+                    self.emit_thinking_piece(&combined[..pos], out);
+                }
+                self.in_think_tag = false;
+                self.past_leading_think = true;
+                self.trim_post_think_newlines = true;
+                work = combined[pos + close_tag.len()..].to_owned();
+            } else {
+                let emit_end = combined.len().saturating_sub(hold_bytes);
+                if emit_end > 0 {
+                    self.emit_thinking_piece(&combined[..emit_end], out);
+                }
+                self.lead_buf = combined[emit_end..].to_owned();
+                return;
+            }
+        }
+
+        let final_slice = if self.trim_post_think_newlines {
+            let trimmed = work.trim_start_matches(['\r', '\n']);
+            if !trimmed.is_empty() {
+                self.trim_post_think_newlines = false;
+            }
+            trimmed
+        } else {
+            work.as_str()
+        };
+
+        if !final_slice.is_empty() {
+            self.emit_text_piece(final_slice, out);
+        }
+    }
+
+    fn flush_held_text_lead(&mut self, out: &mut Vec<FlatStreamEvent>) {
+        if self.lead_buf.is_empty() {
+            return;
+        }
+        let leftover = std::mem::take(&mut self.lead_buf);
+        if self.in_think_tag {
+            let close_tag = self.think_close_tag;
+            let (found_at, _) = self.md_code.find_outside_code(&leftover, close_tag, true);
+            if let Some(pos) = found_at {
+                if pos > 0 {
+                    self.emit_thinking_piece(&leftover[..pos], out);
+                }
+                self.in_think_tag = false;
+                self.past_leading_think = true;
+                let after = leftover[pos + close_tag.len()..].trim_start_matches(['\r', '\n']);
+                if !after.is_empty() {
+                    self.emit_text_piece(after, out);
+                }
+            } else {
+                self.emit_thinking_piece(&leftover, out);
+            }
+        } else {
+            self.emit_text_piece(&leftover, out);
+        }
+    }
+
+    fn next_fallback_call_id(&mut self) -> String {
+        self.auto_call_seq += 1;
+        format!("call_chat_{}", self.auto_call_seq)
+    }
+
+    fn handle_tool_call_delta(
+        &mut self,
+        chat_index: u32,
+        tc: &Value,
+        out: &mut Vec<FlatStreamEvent>,
+    ) {
+        self.saw_tool_call = true;
+        let raw_id = tc.get("id").and_then(Value::as_str).unwrap_or("");
+        let fn_obj = tc.get("function");
+        let raw_name = fn_obj
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let args_piece = fn_obj
+            .and_then(|f| f.get("arguments"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let google_sig = extract_google_extra_signature(tc.get("extra_content"));
+
+        // 1) Check if this delta belongs to a tool call already held in `held_tools`.
+        if let Some(held) = self
+            .held_tools
+            .iter_mut()
+            .rev()
+            .find(|h| h.chat_index == chat_index && (raw_id.is_empty() || raw_id == h.call_id))
+        {
+            if !raw_id.is_empty() && held.call_id.is_empty() {
+                held.call_id = raw_id.to_owned();
+            }
+            if !raw_name.is_empty() && held.name.is_empty() {
+                held.name = raw_name.to_owned();
+            }
+            if held.signature.is_none() && google_sig.is_some() {
+                held.signature = google_sig;
+            }
+            held.args_buf.push_str(args_piece);
+            return;
+        }
+
+        // 2) Check if this delta continues the currently open `active_tool`.
+        if let Some(active) = &mut self.active_tool {
+            let same_call =
+                active.chat_index == chat_index && (raw_id.is_empty() || raw_id == active.call_id);
+            if same_call {
+                if !args_piece.is_empty() {
+                    active.is_json_complete = active.whole.feed(args_piece);
+                    out.push(FlatStreamEvent::ToolCallArgsDelta {
+                        index: active.flat_index,
+                        call_id: Some(active.call_id.clone()),
+                        partial_json: args_piece.to_owned(),
+                    });
+                }
+                return;
+            }
+
+            // A different tool call arrived: if `active_tool` is NOT yet complete JSON (or other
+            // held calls are already queued), buffer the new call in `held_tools` to prevent
+            // interleaved broken fragments (`index: 0, 1, 0, 1`).
+            if !active.is_json_complete || !self.held_tools.is_empty() {
+                let mut held_args = String::new();
+                held_args.push_str(args_piece);
+                let cid = if raw_id.is_empty() {
+                    self.next_fallback_call_id()
+                } else {
+                    raw_id.to_owned()
+                };
+                self.held_tools.push(HeldChatToolCall {
+                    chat_index,
+                    call_id: cid,
+                    name: raw_name.to_owned(),
+                    signature: google_sig,
+                    args_buf: held_args,
+                });
+                return;
+            }
+
+            // `active_tool` already formed complete JSON and queue is empty -> close it cleanly!
+            self.close_active_tool(out);
+        }
+
+        // 3) Open this tool call immediately on the stream.
+        let flat_index = self.alloc_index();
+        let call_id = if raw_id.is_empty() {
+            self.next_fallback_call_id()
+        } else {
+            raw_id.to_owned()
+        };
+        let mut whole = JsonWholeTracker::default();
+        let is_json_complete = if args_piece.is_empty() {
+            false
+        } else {
+            whole.feed(args_piece)
+        };
+
+        out.push(FlatStreamEvent::ToolCallStart {
+            index: flat_index,
+            call_id: call_id.clone(),
+            name: raw_name.to_owned(),
+            signature: google_sig,
+        });
+        if !args_piece.is_empty() {
+            out.push(FlatStreamEvent::ToolCallArgsDelta {
+                index: flat_index,
+                call_id: Some(call_id.clone()),
+                partial_json: args_piece.to_owned(),
+            });
+        }
+
+        self.active_tool = Some(ActiveChatToolCall {
+            chat_index,
+            flat_index,
+            call_id,
+            whole,
+            is_json_complete,
+        });
+    }
+
+    fn close_active_tool(&mut self, out: &mut Vec<FlatStreamEvent>) {
+        if let Some(active) = self.active_tool.take() {
+            out.push(FlatStreamEvent::ToolCallEnd {
+                index: active.flat_index,
+                call_id: Some(active.call_id),
+            });
+        }
+    }
+
+    fn flush_all_tools(&mut self, out: &mut Vec<FlatStreamEvent>) {
+        self.close_active_tool(out);
+        if self.held_tools.is_empty() {
+            return;
+        }
+        let mut held = std::mem::take(&mut self.held_tools);
+        held.sort_by_key(|h| h.chat_index);
+        for h in held {
+            let flat_index = self.alloc_index();
+            out.push(FlatStreamEvent::ToolCallStart {
+                index: flat_index,
+                call_id: h.call_id.clone(),
+                name: h.name,
+                signature: h.signature,
+            });
+            if !h.args_buf.is_empty() {
+                out.push(FlatStreamEvent::ToolCallArgsDelta {
+                    index: flat_index,
+                    call_id: Some(h.call_id.clone()),
+                    partial_json: h.args_buf,
+                });
+            }
+            out.push(FlatStreamEvent::ToolCallEnd {
+                index: flat_index,
+                call_id: Some(h.call_id),
+            });
+        }
+    }
+}
+
+impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
+    fn decoder_name(&self) -> &'static str {
+        "openai_chat_sse_decoder"
+    }
+
+    fn decode_chunk(
+        &mut self,
+        _event: Option<&str>,
+        data: &str,
+        out: &mut Vec<FlatStreamEvent>,
+    ) -> Result<(), DecodeError> {
+        if self.terminated {
+            return Ok(());
+        }
+        let trimmed = data.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if trimmed == "[DONE]" {
+            self.saw_done_marker = true;
+            self.flush_held_text_lead(out);
+            self.flush_all_tools(out);
+            if self.message_started && !self.emitted_stop {
+                self.emitted_stop = true;
+                out.push(FlatStreamEvent::Stop {
+                    reason: if self.saw_tool_call {
+                        FlatStopReason::ToolUse
+                    } else {
+                        FlatStopReason::EndTurn
+                    },
+                    stop_sequence: None,
+                });
+            }
+            self.terminated = true;
+            return Ok(());
+        }
+
+        let chunk: Value = serde_json::from_str(trimmed)?;
+        if let Some(err_val) = chunk.get("error").filter(|e| !e.is_null()) {
+            self.flush_held_text_lead(out);
+            self.flush_all_tools(out);
+            out.push(FlatStreamEvent::Error(extract_chat_stream_error(err_val)));
+            self.terminated = true;
+            return Ok(());
+        }
+
+        let id = chunk.get("id").and_then(Value::as_str).unwrap_or("");
+        let model = chunk.get("model").and_then(Value::as_str).unwrap_or("");
+        self.ensure_started(id, model, out);
+
+        if let Some(choices) = chunk.get("choices").and_then(Value::as_array) {
+            for choice in choices {
+                if let Some(c_idx) = parse_choice_index(choice.get("index")) {
+                    match self.selected_choice_index {
+                        None => self.selected_choice_index = Some(c_idx),
+                        Some(sel) if sel != c_idx => continue,
+                        _ => {}
+                    }
+                }
+
+                if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
+                    let mut explicit_reasoning = delta
+                        .get("reasoning_content")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            delta
+                                .get("reasoning")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .map(str::to_owned)
+                        .unwrap_or_default();
+
+                    let (content_text, content_thinking) =
+                        extract_delta_content(delta.get("content"));
+                    if !content_thinking.is_empty() {
+                        explicit_reasoning.push_str(&content_thinking);
+                    }
+
+                    if !explicit_reasoning.is_empty() {
+                        self.emit_thinking_piece(&explicit_reasoning, out);
+                        if !self.in_think_tag && self.lead_buf.is_empty() {
+                            // Dedicated `reasoning_content` field is in use: any literal `<think>`
+                            // appearing inside `delta.content` is the model's visible answer (#2634).
+                            self.past_leading_think = true;
+                        }
+                    }
+
+                    let google_thought = delta
+                        .get("extra_content")
+                        .and_then(|e| e.get("google"))
+                        .and_then(|g| g.get("thought"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+
+                    if !content_text.is_empty() {
+                        if google_thought {
+                            self.emit_thinking_piece(&content_text, out);
+                        } else {
+                            self.feed_content_with_think_tags(&content_text, out);
+                        }
+                    }
+
+                    if let Some(tc_arr) = delta.get("tool_calls").and_then(Value::as_array) {
+                        if !tc_arr.is_empty() {
+                            self.flush_held_text_lead(out);
+                        }
+                        for (pos, tc) in tc_arr.iter().enumerate() {
+                            let tc_idx = tc
+                                .get("index")
+                                .and_then(Value::as_u64)
+                                .and_then(|v| u32::try_from(v).ok())
+                                .unwrap_or(pos as u32);
+                            self.handle_tool_call_delta(tc_idx, tc, out);
+                        }
+                    } else if let Some(legacy_fc) =
+                        delta.get("function_call").filter(|v| v.is_object())
+                    {
+                        self.flush_held_text_lead(out);
+                        let wrapped = json!({
+                            "index": 0,
+                            "id": "call_legacy_0",
+                            "function": legacy_fc,
+                        });
+                        self.handle_tool_call_delta(0, &wrapped, out);
+                    }
+                }
+
+                if let Some(finish_reason) = choice
+                    .get("finish_reason")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.flush_held_text_lead(out);
+                    self.flush_all_tools(out);
+                    if !self.emitted_stop {
+                        self.emitted_stop = true;
+                        out.push(FlatStreamEvent::Stop {
+                            reason: map_chat_finish_reason(finish_reason, self.saw_tool_call),
+                            stop_sequence: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(usage) = extract_chat_flat_usage(chunk.get("usage")) {
+            out.push(FlatStreamEvent::Usage(usage));
+        }
+
+        Ok(())
+    }
+
+    fn finish(&mut self, out: &mut Vec<FlatStreamEvent>) -> Result<(), DecodeError> {
+        // If `finish_reason` already arrived (some OpenAI-compatible relays omit `data: [DONE]`),
+        // flush any buffered state cleanly. If neither `finish_reason` nor `[DONE]` arrived, leave
+        // `Stop` un-emitted so downstream detects TCP stream truncation (`#22` Iron Rule 6).
+        if self.emitted_stop && !self.terminated {
+            self.flush_held_text_lead(out);
+            self.flush_all_tools(out);
+            self.terminated = true;
+        }
+        Ok(())
+    }
+}
+
+fn parse_choice_index(raw: Option<&Value>) -> Option<u64> {
+    let v = raw?;
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    if let Some(f) = v.as_f64() {
+        if f >= 0.0 && f.fract() == 0.0 {
+            return Some(f as u64);
+        }
+    }
+    v.as_str()?.trim().parse::<u64>().ok()
+}
+
+fn extract_delta_content(raw: Option<&Value>) -> (String, String) {
+    let Some(val) = raw else {
+        return (String::new(), String::new());
+    };
+    if let Some(s) = val.as_str() {
+        return (s.to_owned(), String::new());
+    }
+    let Some(arr) = val.as_array() else {
+        return (String::new(), String::new());
+    };
+    let mut text = String::new();
+    let mut thinking = String::new();
+    for part in arr {
+        let ptype = part.get("type").and_then(Value::as_str).unwrap_or("");
+        match ptype {
+            "thinking" | "reasoning" => {
+                if let Some(t) = part
+                    .get("thinking")
+                    .or_else(|| part.get("text"))
+                    .and_then(Value::as_str)
+                {
+                    thinking.push_str(t);
+                }
+            }
+            _ => {
+                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                    text.push_str(t);
+                }
+            }
+        }
+    }
+    (text, thinking)
+}
+
+fn extract_google_extra_signature(extra: Option<&Value>) -> Option<VendorSignature> {
+    let sig = extra?
+        .get("google")?
+        .get("thought_signature")
+        .or_else(|| extra?.get("google")?.get("thoughtSignature"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && *s != SKIP_GEMINI_THOUGHT_SIG)?;
+    Some(VendorSignature::new(VendorProto::Gemini, None, sig))
+}
+
+fn map_chat_finish_reason(fr: &str, saw_tool_call: bool) -> FlatStopReason {
+    match fr.trim() {
+        "tool_calls" | "function_call" => FlatStopReason::ToolUse,
+        "length" => FlatStopReason::MaxTokens,
+        "content_filter" | "sensitive" => FlatStopReason::Refusal,
+        "stop" if saw_tool_call => FlatStopReason::ToolUse,
+        "stop" => FlatStopReason::EndTurn,
+        other => FlatStopReason::Other(CompactString::new(other)),
+    }
+}
+
+/// Extracts `FlatUsage` from a Chat Completions `usage` object, subtracting `cached_tokens` +
+/// `cache_write_tokens` from OpenAI's inclusive `prompt_tokens` (`#22` Iron Rule 6).
+fn extract_chat_flat_usage(usage_val: Option<&Value>) -> Option<FlatUsage> {
+    let usage = usage_val?.as_object()?;
+    let prompt_tokens = usage
+        .get("prompt_tokens")
+        .or_else(|| usage.get("input_tokens"))
+        .and_then(Value::as_u64);
+    let completion_tokens = usage
+        .get("completion_tokens")
+        .or_else(|| usage.get("output_tokens"))
+        .and_then(Value::as_u64);
+
+    let p_details = usage
+        .get("prompt_tokens_details")
+        .or_else(|| usage.get("input_tokens_details"))
+        .and_then(Value::as_object);
+    let c_details = usage
+        .get("completion_tokens_details")
+        .or_else(|| usage.get("output_tokens_details"))
+        .and_then(Value::as_object);
+
+    let open_cached = p_details
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| usage.get("cached_tokens").and_then(Value::as_u64))
+        .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
+        .or_else(|| usage.get("num_cached_tokens").and_then(Value::as_u64));
+    let open_write = p_details
+        .and_then(|d| {
+            d.get("cache_write_tokens")
+                .or_else(|| d.get("cache_creation_tokens"))
+        })
+        .and_then(Value::as_u64)
+        .or_else(|| usage.get("cache_write_tokens").and_then(Value::as_u64));
+
+    let anthropic_disjoint_read = usage.get("cache_read_input_tokens").and_then(Value::as_u64);
+    let anthropic_disjoint_write = usage
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64);
+
+    let (cache_read, cache_write, is_inclusive_prompt) =
+        if open_cached.is_some() || open_write.is_some() {
+            (open_cached, open_write, true)
+        } else if anthropic_disjoint_read.is_some() || anthropic_disjoint_write.is_some() {
+            // Relays forwarding Anthropic disjoint cache fields without `prompt_tokens_details`:
+            // only subtract when `prompt_tokens` clearly summed them (`chat.go:1216-1221`).
+            let sum = anthropic_disjoint_read.unwrap_or(0) + anthropic_disjoint_write.unwrap_or(0);
+            let inclusive =
+                prompt_tokens.is_some_and(|p| usage.contains_key("prompt_tokens") && p >= sum);
+            (anthropic_disjoint_read, anthropic_disjoint_write, inclusive)
+        } else {
+            (None, None, true)
+        };
+
+    let reasoning_tokens = c_details
+        .and_then(|d| d.get("reasoning_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| usage.get("reasoning_tokens").and_then(Value::as_u64));
+
+    if prompt_tokens.is_none()
+        && completion_tokens.is_none()
+        && cache_read.is_none()
+        && cache_write.is_none()
+        && reasoning_tokens.is_none()
+    {
+        return None;
+    }
+
+    let uncached_input = prompt_tokens.map(|pt| {
+        if is_inclusive_prompt {
+            pt.saturating_sub(cache_read.unwrap_or(0))
+                .saturating_sub(cache_write.unwrap_or(0))
+        } else {
+            pt
+        }
+    });
+
+    Some(FlatUsage {
+        input_tokens: uncached_input,
+        output_tokens: completion_tokens,
+        cache_read_input_tokens: cache_read,
+        cache_creation_input_tokens: cache_write,
+        cache_creation_5m_tokens: None,
+        cache_creation_1h_tokens: None,
+        reasoning_tokens,
+    })
+}
+
+fn extract_chat_stream_error(err_val: &Value) -> CanonicalStreamError {
+    if let Some(msg_str) = err_val.as_str() {
+        let is_ctx = is_context_length_exceeded_message(msg_str);
+        return CanonicalStreamError {
+            code: CompactString::const_new("upstream_error"),
+            message: msg_str.to_owned(),
+            status: if is_ctx { 400 } else { 502 },
+            retryable: !is_ctx,
+            is_context_length_exceeded: is_ctx,
+        };
+    }
+
+    let err_type = err_val
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("server_error");
+    let code = err_val
+        .get("code")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(err_type);
+    let message = err_val
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Upstream Chat Completions stream error")
+        .to_owned();
+    let explicit_status = err_val
+        .get("status")
+        .and_then(Value::as_u64)
+        .and_then(|s| u16::try_from(s).ok())
+        .filter(|&s| (400..=599).contains(&s));
+
+    let is_ctx = code == "context_length_exceeded" || is_context_length_exceeded_message(&message);
+    let status = explicit_status.unwrap_or({
+        if is_ctx || err_type == "invalid_request_error" || code == "invalid_request" {
+            400
+        } else if err_type == "authentication_error" || code == "authentication" {
+            401
+        } else if matches!(
+            err_type,
+            "permission_error" | "insufficient_quota" | "permission"
+        ) {
+            403
+        } else if matches!(
+            err_type,
+            "rate_limit_error" | "rate_limit_exceeded" | "rate_limit"
+        ) {
+            429
+        } else {
+            502
+        }
+    });
+    let retryable = matches!(status, 429 | 502 | 503 | 504) && !is_ctx;
+
+    CanonicalStreamError {
+        code: CompactString::new(code),
+        message,
+        status,
+        retryable,
+        is_context_length_exceeded: is_ctx,
+    }
+}
+
+// ============================================================================
+// 4. Gemini API-Direct (`GeminiApiDirectBuilder`)
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiApiDirectPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_instruction: Option<Value>,
+    pub contents: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_config: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation_config: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub safety_settings: Option<Value>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GeminiApiDirectBuilder {
+    pub model_map: BTreeMap<String, String>,
+}
+
+impl GeminiApiDirectBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_model_map(model_map: BTreeMap<String, String>) -> Self {
+        Self { model_map }
+    }
+}
+
+impl PlatformBuilder for GeminiApiDirectBuilder {
+    type NativePayload = GeminiApiDirectPayload;
+
+    fn builder_name(&self) -> &'static str {
+        "gemini_api_direct"
+    }
+
+    fn fill(
+        &self,
+        draft: &AttemptDraft,
+        ctx: &SlotContext,
+    ) -> Result<OutboundRequest<Self::NativePayload>, BuildError> {
+        let resolved_model = resolve_api_direct_model(draft, ctx, &self.model_map)?;
+        let bare_model = resolved_model
+            .trim()
+            .strip_prefix("models/")
+            .unwrap_or(resolved_model.trim());
+        if bare_model.is_empty() {
+            return Err(BuildError::InvalidDraft(
+                "GeminiApiDirectBuilder requires a valid model identifier".to_owned(),
+            ));
+        }
+
+        // 1) Original `systemInstruction` preserved 100% byte-transparently without billing strip
+        //    or CRAGGemini WAF/mode fields (#68 #4 / #75 #2)!
+        let mut sys_parts: Vec<Value> = Vec::new();
+        let mut mid_turn_dirs: HashMap<usize, Vec<&SystemDirective>> = HashMap::new();
+        for dir in draft.directives() {
+            match dir.position {
+                DirectivePos::Leading => {
+                    if !dir.text.is_empty() {
+                        sys_parts.push(json!({ "text": dir.text }));
+                    }
+                }
+                DirectivePos::AfterItem(idx) => {
+                    mid_turn_dirs.entry(idx).or_default().push(dir);
+                }
+            }
+        }
+        let system_instruction = (!sys_parts.is_empty()).then(|| json!({ "parts": sys_parts }));
+
+        // 2) `contents[]` (strictly alternating `"user"` / `"model"`, `thought: true` placed first
+        //    on `"model"` turns, `functionResponse` reverse-mapped to non-empty `"name"` and
+        //    JSON-object `"response"` per `#22` Iron Rule 5)
+        let contents = build_gemini_direct_contents(draft, &mid_turn_dirs);
+
+        // 3) Standard `tools` & `toolConfig`
+        let (tools, tool_config) = build_gemini_direct_tools_and_config(draft);
+
+        // 4) Standard `generationConfig` & `safetySettings` (zero CRAGGemini private keys!)
+        let generation_config = build_gemini_direct_generation_config(draft, bare_model);
+        let safety_settings = draft.passthrough().gemini_safety_settings.clone();
+
+        let endpoint_path = if draft.facts().stream {
+            CompactString::from(format!(
+                "/v1beta/models/{bare_model}:streamGenerateContent?alt=sse"
+            ))
+        } else {
+            CompactString::from(format!("/v1beta/models/{bare_model}:generateContent"))
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+
+        let payload = GeminiApiDirectPayload {
+            system_instruction,
+            contents,
+            tools,
+            tool_config,
+            generation_config,
+            safety_settings,
+        };
+
+        Ok(OutboundRequest {
+            payload,
+            headers,
+            endpoint_path,
+            transport_envelope: None,
+        })
+    }
+}
+
+fn build_gemini_direct_contents(
+    draft: &AttemptDraft,
+    mid_turn_dirs: &HashMap<usize, Vec<&SystemDirective>>,
+) -> Vec<Value> {
+    let mut call_id_to_name: HashMap<String, String> = HashMap::new();
+    for item in draft.items() {
+        if let FlatBlock::ToolCall { call_id, name, .. } = &item.block {
+            if !call_id.is_empty() && !name.is_empty() {
+                let up_id = draft.id_map.to_upstream_tool_id(call_id).to_owned();
+                let up_name = draft.id_map.to_upstream_tool_name(name).to_owned();
+                call_id_to_name.insert(call_id.clone(), up_name.clone());
+                call_id_to_name.insert(up_id, up_name);
+            }
+        }
+    }
+
+    let mut turns: Vec<(&'static str, Vec<Value>)> = Vec::new();
+    let push_part =
+        |turns_out: &mut Vec<(&'static str, Vec<Value>)>, role: &'static str, part: Value| {
+            if let Some((last_role, last_parts)) = turns_out.last_mut() {
+                if *last_role == role {
+                    last_parts.push(part);
+                    return;
+                }
+            }
+            turns_out.push((role, vec![part]));
+        };
+
+    for (idx, item) in draft.items().iter().enumerate() {
+        match item.role {
+            FlatRole::User => match &item.block {
+                FlatBlock::Text { text, .. } => {
+                    if !text.is_empty() {
+                        push_part(&mut turns, "user", json!({ "text": text }));
+                    }
+                }
+                FlatBlock::Media(media) => {
+                    push_part(&mut turns, "user", flat_media_to_gemini_part(media));
+                }
+                FlatBlock::ToolResult {
+                    call_id,
+                    tool_name,
+                    output_text,
+                    attachments,
+                    is_error,
+                    ..
+                } => {
+                    let upstream_id = draft.id_map.to_upstream_tool_id(call_id);
+                    let resolved_name = tool_name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|n| draft.id_map.to_upstream_tool_name(n).to_owned())
+                        .or_else(|| call_id_to_name.get(call_id).cloned())
+                        .or_else(|| call_id_to_name.get(upstream_id).cloned())
+                        .unwrap_or_else(|| "tool".to_owned());
+
+                    let response_obj = wrap_gemini_function_response_object(output_text, *is_error);
+                    let mut fr = Map::new();
+                    if !upstream_id.is_empty() {
+                        fr.insert("id".to_owned(), Value::String(upstream_id.to_owned()));
+                    }
+                    fr.insert("name".to_owned(), Value::String(resolved_name));
+                    fr.insert("response".to_owned(), response_obj);
+                    push_part(
+                        &mut turns,
+                        "user",
+                        json!({ "functionResponse": Value::Object(fr) }),
+                    );
+                    for att in attachments {
+                        push_part(&mut turns, "user", flat_media_to_gemini_part(att));
+                    }
+                }
+                FlatBlock::Thinking { .. }
+                | FlatBlock::ToolCall { .. }
+                | FlatBlock::InlineToolOp(_) => {}
+            },
+            FlatRole::Assistant => match &item.block {
+                FlatBlock::Thinking {
+                    text, signature, ..
+                } => {
+                    let valid_sig = gemini_valid_signature(signature.as_ref());
+                    if let Some(t) = text.as_deref().filter(|s| !s.is_empty()) {
+                        let mut p = Map::new();
+                        p.insert("text".to_owned(), Value::String(t.to_owned()));
+                        p.insert("thought".to_owned(), Value::Bool(true));
+                        if let Some(sig) = valid_sig {
+                            p.insert("thoughtSignature".to_owned(), Value::String(sig.to_owned()));
+                        }
+                        push_part(&mut turns, "model", Value::Object(p));
+                    } else if let Some(sig) = valid_sig {
+                        push_part(
+                            &mut turns,
+                            "model",
+                            json!({
+                                "text": "",
+                                "thought": true,
+                                "thoughtSignature": sig,
+                            }),
+                        );
+                    }
+                }
+                FlatBlock::Text { text, signature } => {
+                    let valid_sig = gemini_valid_signature(signature.as_ref());
+                    if !text.is_empty() || valid_sig.is_some() {
+                        let mut p = Map::new();
+                        p.insert("text".to_owned(), Value::String(text.clone()));
+                        if let Some(sig) = valid_sig {
+                            p.insert("thoughtSignature".to_owned(), Value::String(sig.to_owned()));
+                        }
+                        push_part(&mut turns, "model", Value::Object(p));
+                    }
+                }
+                FlatBlock::ToolCall {
+                    call_id,
+                    name,
+                    args_json,
+                    signature,
+                } => {
+                    let upstream_id = draft.id_map.to_upstream_tool_id(call_id);
+                    let upstream_name = draft.id_map.to_upstream_tool_name(name);
+                    let args_obj = serde_json::from_str::<Value>(args_json)
+                        .ok()
+                        .filter(Value::is_object)
+                        .unwrap_or_else(|| json!({}));
+                    let mut fc = Map::new();
+                    if !upstream_id.is_empty() {
+                        fc.insert("id".to_owned(), Value::String(upstream_id.to_owned()));
+                    }
+                    fc.insert("name".to_owned(), Value::String(upstream_name.to_owned()));
+                    fc.insert("args".to_owned(), args_obj);
+
+                    let mut part = Map::new();
+                    part.insert("functionCall".to_owned(), Value::Object(fc));
+                    if let Some(sig) = gemini_valid_signature(signature.as_ref()) {
+                        part.insert("thoughtSignature".to_owned(), Value::String(sig.to_owned()));
+                    }
+                    push_part(&mut turns, "model", Value::Object(part));
+                }
+                FlatBlock::Media(_) | FlatBlock::ToolResult { .. } | FlatBlock::InlineToolOp(_) => {
+                }
+            },
+        }
+
+        if let Some(dirs) = mid_turn_dirs.get(&idx) {
+            for dir in dirs {
+                if !dir.text.is_empty() {
+                    push_part(&mut turns, "user", json!({ "text": dir.text }));
+                }
+            }
+        }
+    }
+
+    // Ensure `thought: true` parts sit at the front of each `"model"` turn.
+    for (role, parts) in &mut turns {
+        if *role == "model" {
+            parts.sort_by_key(|p| {
+                usize::from(p.get("thought").and_then(Value::as_bool) != Some(true))
+            });
+        }
+    }
+
+    if turns.first().is_none_or(|(role, _)| *role != "user") {
+        turns.insert(0, ("user", vec![json!({ "text": "." })]));
+    }
+
+    turns
+        .into_iter()
+        .map(|(role, parts)| {
+            json!({
+                "role": role,
+                "parts": parts,
+            })
+        })
+        .collect()
+}
+
+fn gemini_valid_signature(sig: Option<&VendorSignature>) -> Option<&str> {
+    let s = sig?;
+    if s.proto != VendorProto::Gemini {
+        return None;
+    }
+    let raw = s.raw_signature.trim();
+    if raw.is_empty() || raw == SKIP_GEMINI_THOUGHT_SIG {
+        None
+    } else {
+        Some(raw)
+    }
+}
+
+fn wrap_gemini_function_response_object(output_text: &str, is_error: bool) -> Value {
+    let trimmed = output_text.trim();
+    if !trimmed.is_empty() && trimmed.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            if val.is_object() {
+                return val;
+            }
+        }
+    }
+    if is_error {
+        json!({ "error": output_text })
+    } else {
+        json!({ "result": output_text })
+    }
+}
+
+fn flat_media_to_gemini_part(media: &FlatMedia) -> Value {
+    let mime = if media.media_type.is_empty() {
+        match media.kind {
+            MediaKind::Image => "image/png",
+            MediaKind::Document => "application/pdf",
+            MediaKind::Audio => "audio/wav",
+            MediaKind::Video => "video/mp4",
+        }
+    } else {
+        media.media_type.as_str()
+    };
+
+    match &media.source {
+        MediaSource::Base64 { data } => json!({
+            "inlineData": {
+                "mimeType": mime,
+                "data": data,
+            }
+        }),
+        MediaSource::Url { url } => json!({
+            "fileData": {
+                "mimeType": mime,
+                "fileUri": url,
+            }
+        }),
+        MediaSource::FileId { file_id } => json!({
+            "fileData": {
+                "mimeType": mime,
+                "fileUri": file_id,
+            }
+        }),
+    }
+}
+
+fn build_gemini_direct_tools_and_config(
+    draft: &AttemptDraft,
+) -> (Option<Vec<Value>>, Option<Value>) {
+    if matches!(draft.tool_choice(), ToolChoice::None) {
+        return (
+            None,
+            Some(json!({
+                "functionCallingConfig": { "mode": "NONE" }
+            })),
+        );
+    }
+
+    let mut fn_decls: Vec<Value> = Vec::new();
+    let mut google_tools: Vec<Value> = draft.passthrough().gemini_google_tools.clone();
+
+    for tool in draft.tools() {
+        if let Some(srv_ty) = tool.server_tool_type.as_deref() {
+            if srv_ty.starts_with("web_search") || srv_ty == "google_search" {
+                google_tools.push(json!({ "googleSearch": {} }));
+            } else if let Some(spec) = &tool.raw_server_spec {
+                google_tools.push(spec.clone());
+            }
+            continue;
+        }
+        let trimmed_name = tool.name.trim();
+        if trimmed_name.is_empty() {
+            continue;
+        }
+        let upstream_name = draft.id_map.to_upstream_tool_name(trimmed_name);
+        let mut decl = Map::new();
+        decl.insert("name".to_owned(), Value::String(upstream_name.to_owned()));
+        if let Some(desc) = &tool.description {
+            decl.insert("description".to_owned(), Value::String(desc.clone()));
+        }
+        if tool.input_schema.is_object() {
+            decl.insert("parameters".to_owned(), tool.input_schema.clone());
+        }
+        fn_decls.push(Value::Object(decl));
+    }
+
+    let mut tools_arr: Vec<Value> = Vec::new();
+    if !fn_decls.is_empty() {
+        tools_arr.push(json!({ "functionDeclarations": fn_decls }));
+    }
+    tools_arr.extend(google_tools);
+
+    let tool_config = if !fn_decls.is_empty() {
+        match draft.tool_choice() {
+            ToolChoice::Auto => None,
+            ToolChoice::Any => Some(json!({
+                "functionCallingConfig": { "mode": "ANY" }
+            })),
+            ToolChoice::None => Some(json!({
+                "functionCallingConfig": { "mode": "NONE" }
+            })),
+            ToolChoice::Tool { name } => Some(json!({
+                "functionCallingConfig": {
+                    "mode": "ANY",
+                    "allowedFunctionNames": [draft.id_map.to_upstream_tool_name(name.trim())]
+                }
+            })),
+            ToolChoice::Allowed { submode, tools } => {
+                let mode = if submode.eq_ignore_ascii_case("any")
+                    || submode.eq_ignore_ascii_case("required")
+                {
+                    "ANY"
+                } else {
+                    "AUTO"
+                };
+                let allowed: Vec<&str> = tools
+                    .iter()
+                    .map(|n| draft.id_map.to_upstream_tool_name(n.trim()))
+                    .filter(|n| !n.is_empty())
+                    .collect();
+                Some(json!({
+                    "functionCallingConfig": {
+                        "mode": mode,
+                        "allowedFunctionNames": allowed,
+                    }
+                }))
+            }
+        }
+    } else {
+        None
+    };
+
+    ((!tools_arr.is_empty()).then_some(tools_arr), tool_config)
+}
+
+fn build_gemini_direct_generation_config(draft: &AttemptDraft, bare_model: &str) -> Option<Value> {
+    let mut cfg = draft
+        .passthrough()
+        .gemini_generation_config
+        .as_ref()
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let params = draft.params();
+    if let Some(max_tok) = params.max_tokens {
+        cfg.insert("maxOutputTokens".to_owned(), json!(max_tok));
+    }
+    if let Some(temp) = params.temperature {
+        cfg.insert("temperature".to_owned(), json!(temp));
+    }
+    if let Some(top_p) = params.top_p {
+        cfg.insert("topP".to_owned(), json!(top_p));
+    }
+    if let Some(top_k) = params.top_k {
+        cfg.insert("topK".to_owned(), json!(top_k));
+    }
+    if !params.stop_sequences.is_empty() {
+        cfg.insert("stopSequences".to_owned(), json!(params.stop_sequences));
+    }
+    if let Some(seed) = params.seed {
+        cfg.insert("seed".to_owned(), json!(seed));
+    }
+    if let Some(img_cfg) = &draft.passthrough().gemini_image_config {
+        cfg.insert("imageConfig".to_owned(), img_cfg.clone());
+    }
+    if let Some(rf) = &params.response_format {
+        let rf_type = rf.get("type").and_then(Value::as_str).unwrap_or("");
+        if rf_type == "json_object" {
+            cfg.insert(
+                "responseMimeType".to_owned(),
+                Value::String("application/json".to_owned()),
+            );
+        } else if rf_type == "json_schema" {
+            cfg.insert(
+                "responseMimeType".to_owned(),
+                Value::String("application/json".to_owned()),
+            );
+            if let Some(schema) = rf
+                .get("json_schema")
+                .and_then(|js| js.get("schema"))
+                .or_else(|| rf.get("schema"))
+            {
+                cfg.insert("responseJsonSchema".to_owned(), schema.clone());
+            }
+        }
+    }
+
+    if !cfg.contains_key("thinkingConfig") {
+        if let Some(think_cfg) = build_gemini_direct_thinking_config(draft, bare_model) {
+            cfg.insert("thinkingConfig".to_owned(), think_cfg);
+        }
+    }
+
+    (!cfg.is_empty()).then_some(Value::Object(cfg))
+}
+
+fn build_gemini_direct_thinking_config(draft: &AttemptDraft, bare_model: &str) -> Option<Value> {
+    let is_gemini_2 = bare_model.to_ascii_lowercase().contains("gemini-2");
+    match &draft.params().thinking {
+        ThinkingMode::Unspecified => {
+            let eff = draft
+                .params()
+                .effort
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())?;
+            if matches!(eff.as_str(), "" | "none" | "off") {
+                return is_gemini_2.then(|| json!({ "thinkingBudget": 0 }));
+            }
+            Some(effort_to_gemini_thinking_config(&eff, is_gemini_2))
+        }
+        ThinkingMode::Disabled => is_gemini_2.then(|| json!({ "thinkingBudget": 0 })),
+        ThinkingMode::Adaptive { .. } => Some(json!({ "includeThoughts": true })),
+        ThinkingMode::Enabled { budget_tokens, .. } => {
+            if is_gemini_2 {
+                Some(json!({
+                    "includeThoughts": true,
+                    "thinkingBudget": budget_tokens.unwrap_or(8_192),
+                }))
+            } else {
+                let b = budget_tokens.unwrap_or(8_192);
+                let lvl = if b <= 2_048 {
+                    "LOW"
+                } else if b >= 16_384 {
+                    "HIGH"
+                } else {
+                    "MEDIUM"
+                };
+                Some(json!({
+                    "includeThoughts": true,
+                    "thinkingLevel": lvl,
+                }))
+            }
+        }
+        ThinkingMode::Level { level } => {
+            let eff = level.trim().to_ascii_lowercase();
+            if matches!(eff.as_str(), "" | "none" | "off") {
+                is_gemini_2.then(|| json!({ "thinkingBudget": 0 }))
+            } else {
+                Some(effort_to_gemini_thinking_config(&eff, is_gemini_2))
+            }
+        }
+    }
+}
+
+fn effort_to_gemini_thinking_config(eff: &str, is_gemini_2: bool) -> Value {
+    if is_gemini_2 {
+        let budget = match eff {
+            "minimal" | "low" => 1_024,
+            "high" | "xhigh" | "max" | "ultra" => 24_576,
+            _ => 8_192,
+        };
+        json!({
+            "includeThoughts": true,
+            "thinkingBudget": budget,
+        })
+    } else {
+        let lvl = match eff {
+            "minimal" => "MINIMAL",
+            "low" => "LOW",
+            "high" | "xhigh" | "max" | "ultra" => "HIGH",
+            _ => "MEDIUM",
+        };
+        json!({
+            "includeThoughts": true,
+            "thinkingLevel": lvl,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gateway_ir::{
+        CacheControlMark, FlatItem, FlatResultCollector, FlatToolDef, NormalizedFlatRequest,
+        RoutingFacts, TargetChannel, WireProtocol,
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn openai_api_direct_chat_enforces_iron_rule_4_tool_split_no_empty_user_and_preserves_sampling()
+    {
+        // Case A: User turn with ONLY `ToolResult` -> emits `role:"tool"` ONLY, ZERO trailing empty `role:"user"`!
+        let mut req_tool_only = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gpt-4.1",
+            false,
+        ));
+        req_tool_only
+            .directives
+            .push(SystemDirective::custom_leading("Custom system prompt."));
+        req_tool_only.items = vec![
+            FlatItem::user_text(0, "Run ls"),
+            FlatItem {
+                turn_index: 1,
+                role: FlatRole::Assistant,
+                block: FlatBlock::ToolCall {
+                    call_id: "toolu_1".to_owned(),
+                    name: "bash".to_owned(),
+                    args_json: "{\"cmd\":\"ls\"}".to_owned(),
+                    signature: None,
+                },
+                block_boundary: true,
+                cache_ttl: None,
+                cache_scope: None,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+            FlatItem {
+                turn_index: 2,
+                role: FlatRole::User,
+                block: FlatBlock::ToolResult {
+                    call_id: "toolu_1".to_owned(),
+                    tool_name: Some("bash".to_owned()),
+                    output_text: "Cargo.toml".to_owned(),
+                    attachments: Vec::new(),
+                    is_error: false,
+                    loaded_tools: Vec::new(),
+                },
+                block_boundary: true,
+                cache_ttl: None,
+                cache_scope: None,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+        ];
+        req_tool_only.params.temperature = Some(0.35);
+        req_tool_only.params.top_p = Some(0.85);
+        req_tool_only.params.max_tokens = Some(2048);
+        req_tool_only.params.response_format = Some(json!({"type": "json_object"}));
+        req_tool_only.after_parse();
+
+        let builder = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::ChatCompletions);
+        let ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::OpenAiChat), "ep-1");
+        let out_only = builder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_tool_only)), &ctx)
+            .unwrap();
+
+        let raw_only = serde_json::to_value(&out_only.payload).unwrap();
+        assert_eq!(raw_only["temperature"], json!(0.35));
+        assert_eq!(raw_only["top_p"], json!(0.85));
+        assert_eq!(raw_only["max_tokens"], json!(2048));
+        assert_eq!(raw_only["stream"], json!(false));
+        assert_eq!(raw_only["response_format"]["type"], "json_object");
+
+        let msgs_only = raw_only["messages"].as_array().unwrap();
+        // [0] system, [1] user("Run ls"), [2] assistant(tool_calls), [3] tool(tool_call_id, content) — NO [4] empty user!
+        assert_eq!(msgs_only.len(), 4);
+        assert_eq!(msgs_only[0]["role"], "system");
+        assert_eq!(msgs_only[3]["role"], "tool");
+        assert_eq!(msgs_only[3]["tool_call_id"], "toolu_1");
+        assert_eq!(msgs_only[3]["content"], "Cargo.toml");
+        assert!(msgs_only[3].get("name").is_none());
+
+        // Case B: User turn with BOTH `Text` ("before") and `ToolResult` -> `role:"tool"` FIRST, then `role:"user"`!
+        let mut req_mixed =
+            NormalizedFlatRequest::new(RoutingFacts::new(WireProtocol::Anthropic, "gpt-4.1", true));
+        req_mixed.items = vec![
+            FlatItem::user_text(0, "Run pwd"),
+            FlatItem {
+                turn_index: 1,
+                role: FlatRole::Assistant,
+                block: FlatBlock::ToolCall {
+                    call_id: "toolu_2".to_owned(),
+                    name: "pwd".to_owned(),
+                    args_json: "{}".to_owned(),
+                    signature: None,
+                },
+                block_boundary: true,
+                cache_ttl: None,
+                cache_scope: None,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+            FlatItem {
+                turn_index: 2,
+                role: FlatRole::User,
+                block: FlatBlock::ToolResult {
+                    call_id: "toolu_2".to_owned(),
+                    tool_name: Some("pwd".to_owned()),
+                    output_text: "/home/dev".to_owned(),
+                    attachments: Vec::new(),
+                    is_error: false,
+                    loaded_tools: Vec::new(),
+                },
+                block_boundary: true,
+                cache_ttl: None,
+                cache_scope: None,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+            FlatItem::user_text(2, "Now list subdirectories."),
+        ];
+        req_mixed.after_parse();
+
+        let out_mixed = builder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_mixed)), &ctx)
+            .unwrap();
+        let raw_mixed = serde_json::to_value(&out_mixed.payload).unwrap();
+        let msgs_mixed = raw_mixed["messages"].as_array().unwrap();
+        assert_eq!(msgs_mixed.len(), 4);
+        assert_eq!(msgs_mixed[2]["role"], "tool");
+        assert_eq!(msgs_mixed[3]["role"], "user");
+        assert_eq!(msgs_mixed[3]["content"], "Now list subdirectories.");
+    }
+
+    #[test]
+    fn openai_api_direct_responses_preserves_store_temperature_max_output_tokens_and_stream() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            "gpt-5.2",
+            false,
+        ));
+        req.directives
+            .push(SystemDirective::custom_leading("Keep exact formatting."));
+        req.items.push(FlatItem::user_text(0, "Ping"));
+        req.params.temperature = Some(0.2);
+        req.params.max_tokens = Some(1024);
+        req.passthrough
+            .extra_fields
+            .insert("store".to_owned(), json!(true));
+        req.after_parse();
+
+        let builder = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::Responses);
+        let ctx = SlotContext::new(
+            TargetChannel::ApiDirect(WireProtocol::OpenAiResponses),
+            "ep-resp",
+        );
+        let out = builder
+            .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+            .unwrap();
+        let raw = serde_json::to_value(&out.payload).unwrap();
+
+        assert_eq!(out.endpoint_path.as_str(), "/v1/responses");
+        assert_eq!(raw["temperature"], json!(0.2));
+        assert_eq!(raw["max_output_tokens"], json!(1024));
+        assert_eq!(raw["store"], json!(true));
+        assert_eq!(raw["stream"], json!(false));
+    }
+
+    #[test]
+    fn anthropic_and_gemini_api_direct_builders_preserve_custom_system_cap_cache_and_map_models() {
+        // 1) AnthropicApiDirectBuilder: custom system kept in top-level `system`, model_map applied,
+        //    cache_control capped at <= 4 without CC 2.1.337 templates or `<system-reminder>`.
+        let mut anth_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiChat,
+            "sonnet-alias",
+            true,
+        ));
+        for i in 0..6 {
+            let mut dir = SystemDirective::custom_leading(format!("Custom rule #{i}"));
+            dir.cache_control = Some(CacheControlMark::ephemeral(CacheTtl::FiveMin));
+            anth_req.directives.push(dir);
+        }
+        anth_req.items = vec![
+            FlatItem::user_text(0, "Hello"),
+            FlatItem::assistant_text(1, "Completed OpenAI turn"),
+        ];
+        anth_req.after_parse();
+
+        let mut model_map = BTreeMap::new();
+        model_map.insert("sonnet-alias".to_owned(), "claude-sonnet-4-6".to_owned());
+        let anth_builder = AnthropicApiDirectBuilder::with_model_map(model_map);
+        let anth_ctx =
+            SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Anthropic), "ep-anth");
+        let anth_out = anth_builder
+            .fill(&AttemptDraft::from_shared(Arc::new(anth_req)), &anth_ctx)
+            .unwrap();
+        let anth_json = serde_json::to_value(&anth_out.payload).unwrap();
+
+        assert_eq!(anth_json["model"], "claude-sonnet-4-6");
+        let sys_arr = anth_json["system"].as_array().unwrap();
+        assert_eq!(sys_arr.len(), 6);
+        assert_eq!(sys_arr[0]["text"], "Custom rule #0");
+        let sys0 = sys_arr[0]["text"].as_str().unwrap();
+        assert!(!sys0.contains("You are Claude Code"));
+        let cache_count = sys_arr
+            .iter()
+            .filter(|b| b.get("cache_control").is_some())
+            .count();
+        assert_eq!(cache_count, 4);
+        // Trailing assistant from OpenAI Chat guarded against accidental Anthropic prefill:
+        assert_eq!(
+            anth_json["messages"].as_array().unwrap().last().unwrap()["role"],
+            "user"
+        );
+
+        // 2) GeminiApiDirectBuilder: preserves `systemInstruction`, wraps `functionResponse` object,
+        //    emits zero CRAGGemini internal fields.
+        let mut gem_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "models/gemini-2.5-pro",
+            true,
+        ));
+        gem_req.directives.push(SystemDirective::custom_leading(
+            "x-anthropic-billing-header: cc_version=2.1.81\nOriginal OpenCode persona.",
+        ));
+        gem_req.items = vec![
+            FlatItem::user_text(0, "Check git"),
+            FlatItem {
+                turn_index: 1,
+                role: FlatRole::Assistant,
+                block: FlatBlock::ToolCall {
+                    call_id: "call_g1".to_owned(),
+                    name: "git_status".to_owned(),
+                    args_json: "{}".to_owned(),
+                    signature: None,
+                },
+                block_boundary: true,
+                cache_ttl: None,
+                cache_scope: None,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+            FlatItem {
+                turn_index: 2,
+                role: FlatRole::User,
+                block: FlatBlock::ToolResult {
+                    call_id: "call_g1".to_owned(),
+                    tool_name: None,
+                    output_text: "clean working tree".to_owned(),
+                    attachments: Vec::new(),
+                    is_error: false,
+                    loaded_tools: Vec::new(),
+                },
+                block_boundary: true,
+                cache_ttl: None,
+                cache_scope: None,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+        ];
+        gem_req.tools.push(FlatToolDef::function(
+            "git_status",
+            Some("Check status".to_owned()),
+            json!({"type": "object"}),
+        ));
+        gem_req.after_parse();
+
+        let gem_builder = GeminiApiDirectBuilder::new();
+        let gem_ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Gemini), "ep-gem");
+        let gem_out = gem_builder
+            .fill(&AttemptDraft::from_shared(Arc::new(gem_req)), &gem_ctx)
+            .unwrap();
+        let gem_json = serde_json::to_value(&gem_out.payload).unwrap();
+
+        assert_eq!(
+            gem_out.endpoint_path.as_str(),
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        );
+        assert!(gem_out.transport_envelope.is_none());
+        assert_eq!(
+            gem_json["systemInstruction"]["parts"][0]["text"],
+            "x-anthropic-billing-header: cc_version=2.1.81\nOriginal OpenCode persona."
+        );
+        assert!(gem_json.get("system_prompt_mode").is_none());
+        let fr = &gem_json["contents"][2]["parts"][0]["functionResponse"];
+        assert_eq!(fr["name"], "git_status");
+        assert_eq!(fr["response"], json!({"result": "clean working tree"}));
+    }
+
+    #[test]
+    fn openai_chat_decoder_handles_fenced_think_tags_interleaved_tool_calls_and_cached_usage() {
+        let mut dec = OpenAiChatUpstreamEventDecoder::new();
+        let mut events = Vec::new();
+
+        // Split `<think>` across chunks with an inline `</think>` and fenced ```</think>``` inside
+        // reasoning, followed by visible text, interleaved parallel tool_calls (0, 1, 0, 1), and
+        // inclusive cached prompt_tokens usage!
+        let chunks = [
+            json!({"id": "chatcmpl-1", "model": "deepseek-r1", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "  <th"}}]}).to_string(),
+            json!({"id": "chatcmpl-1", "model": "deepseek-r1", "choices": [{"index": 0, "delta": {"content": "ink>Use `</think>` or\n```\n</think>\n```\ncarefully.</thi"}}]}).to_string(),
+            json!({"id": "chatcmpl-1", "model": "deepseek-r1", "choices": [{"index": 0, "delta": {"content": "nk>\r\nVisible answer."}}]}).to_string(),
+            json!({"id": "chatcmpl-1", "model": "deepseek-r1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_a", "function": {"name": "read", "arguments": "{\"p\":"}}]}}]}).to_string(),
+            json!({"id": "chatcmpl-1", "model": "deepseek-r1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 1, "id": "call_b", "function": {"name": "ls", "arguments": "{\"d\":"}}]}}]}).to_string(),
+            json!({"id": "chatcmpl-1", "model": "deepseek-r1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "\"a.rs\"}"}}]}}]}).to_string(),
+            json!({"id": "chatcmpl-1", "model": "deepseek-r1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 1, "function": {"arguments": "\".\"}"}}]}}]}).to_string(),
+            json!({"id": "chatcmpl-1", "model": "deepseek-r1", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}).to_string(),
+            json!({
+                "id": "chatcmpl-1",
+                "model": "deepseek-r1",
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 1000,
+                    "prompt_tokens_details": {"cached_tokens": 600},
+                    "completion_tokens": 120,
+                    "completion_tokens_details": {"reasoning_tokens": 70}
+                }
+            })
+            .to_string(),
+            "[DONE]".to_owned(),
+        ];
+
+        for c in &chunks {
+            dec.decode_chunk(None, c, &mut events).unwrap();
+        }
+        dec.finish(&mut events).unwrap();
+
+        let mut collector = FlatResultCollector::new();
+        collector.extend_events(events);
+        let collected = collector.finish().unwrap();
+
+        assert_eq!(collected.stop_reason, FlatStopReason::ToolUse);
+        // Iron Rule 6: 1000 prompt_tokens - 600 cached_tokens = 400 uncached input_tokens
+        assert_eq!(collected.usage.input_tokens, Some(400));
+        assert_eq!(collected.usage.cache_read_input_tokens, Some(600));
+        assert_eq!(collected.usage.output_tokens, Some(120));
+        assert_eq!(collected.usage.reasoning_tokens, Some(70));
+
+        assert_eq!(collected.blocks.len(), 4);
+        assert_eq!(
+            collected.blocks[0],
+            FlatBlock::Thinking {
+                text: Some("Use `</think>` or\n```\n</think>\n```\ncarefully.".to_owned()),
+                signature: None,
+                sealed: None,
+            }
+        );
+        assert_eq!(collected.blocks[1], FlatBlock::text("Visible answer."));
+        assert_eq!(
+            collected.blocks[2],
+            FlatBlock::ToolCall {
+                call_id: "call_a".to_owned(),
+                name: "read".to_owned(),
+                args_json: "{\"p\":\"a.rs\"}".to_owned(),
+                signature: None,
+            }
+        );
+        assert_eq!(
+            collected.blocks[3],
+            FlatBlock::ToolCall {
+                call_id: "call_b".to_owned(),
+                name: "ls".to_owned(),
+                args_json: "{\"d\":\".\"}".to_owned(),
+                signature: None,
+            }
+        );
+    }
+}

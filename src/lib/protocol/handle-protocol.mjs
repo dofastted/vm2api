@@ -31,6 +31,7 @@ import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
 import { makeApiKeyGateError } from '../admin/api-keys.mjs'
 import {
   invalidateRiskBanCache,
+  mergeLogErrorDetails,
   observeUpstreamRisk,
   recordGeminiUpstream429Risk,
   recordUpstream400SessionBlock,
@@ -814,11 +815,11 @@ export function createHandleProtocol(deps) {
     if (explicitCode === 'scheduler_unavailable') {
       logBag.error_code = 'scheduler_unavailable'
       logBag.error_message = originalMessage || 'Rust scheduler sidecar is unavailable'
-      logBag.error_details = {
+      mergeLogErrorDetails(logBag, {
         sub_category: 'scheduler_unavailable',
         root_cause: logBag.error_message,
         source: 'local_scheduler',
-      }
+      })
       return rewriteClient503To429(
         {
           status: 503,
@@ -943,7 +944,7 @@ export function createHandleProtocol(deps) {
       subCategory: error_details?.sub_category,
     })
     logBag.upstream_type = upstream_type
-    logBag.error_details = error_details
+    mergeLogErrorDetails(logBag, error_details)
     if (mappedCode === ErrorCode.REFUSAL_GUARD || mappedCode === ErrorCode.THIRD_PARTY_CLIENT) {
       // The kernel often names an AUP refusal upstream_invalid_request, and a
       // third-party extra-usage 400 upstream_error. Keep the mapped code so the
@@ -1032,9 +1033,7 @@ export function createHandleProtocol(deps) {
     logBag.final_state = decision.final_state
     logBag.error_code = decision.error_code || decision.error?.body?.error?.code || null
     logBag.error_message = decision.message || decision.error?.body?.error?.message || null
-    if (decision.error_details) {
-      logBag.error_details = { ...(logBag.error_details || {}), ...decision.error_details }
-    }
+    mergeLogErrorDetails(logBag, decision.error_details)
     logBag.intercept = decision.intercept || null
     logBag.jev_state = decision.jev_state || null
     const clientErr = clientBlockErrorOf(decision)
@@ -2138,8 +2137,8 @@ export function createHandleProtocol(deps) {
         }
       }
     }
-    let inferenceBackend = rawBackend === 'api' ? 'api' : 'oauth'
-    let apiScope = rawBackend === 'api' ? apiScheduleScope(req, keyScope.group_type, apiKeyStore?.users) : null
+    let inferenceBackend = rawBackend === 'api' && !pinVmId ? 'api' : 'oauth'
+    let apiScope = inferenceBackend === 'api' ? apiScheduleScope(req, keyScope.group_type, apiKeyStore?.users) : null
     if (afoBuyerScope && apiScope) {
       apiScope = {
         ...apiScope,
@@ -2154,7 +2153,7 @@ export function createHandleProtocol(deps) {
       }
     }
     const apiOwnerScope = afoBuyerScope ? afoBuyerScope.endpointOwnerScope : reqOwnerScope
-    if (rawBackend === 'api') {
+    if (inferenceBackend === 'api') {
       if (apiOwnerScope.type !== 'platform' && !apiScheduler?.hasOwnedEndpoints?.(apiOwnerScope, apiScope)) {
         stats.errors++
         const errorResult = makeError({
@@ -2167,7 +2166,7 @@ export function createHandleProtocol(deps) {
         logBag.error_message = errorResult.body?.error?.message || null
         return json(res, 403, errorResult.body)
       }
-    } else if (rawBackend === 'all') {
+    } else if (rawBackend === 'all' && !pinVmId) {
       let candidateApiScope = apiScheduleScope(req, keyScope.group_type, apiKeyStore?.users)
       if (afoBuyerScope) {
         candidateApiScope = {
@@ -3446,11 +3445,11 @@ export function createHandleProtocol(deps) {
         if (err instanceof SchedulerUnavailableError || err?.code === 'scheduler_unavailable') {
           logBag.error_code = 'scheduler_unavailable'
           logBag.error_message = err?.message || 'Rust scheduler sidecar is unavailable'
-          logBag.error_details = {
+          mergeLogErrorDetails(logBag, {
             sub_category: 'scheduler_unavailable',
             root_cause: logBag.error_message,
             source: 'local_scheduler',
-          }
+          })
           logBag.final_state = 'scheduler_unavailable'
           return sendClientOrDiagnostic503(
             res,
@@ -3770,6 +3769,7 @@ export function createHandleProtocol(deps) {
       const rawApiUsage = result?.usage || result?.body?.usage || null
       const billedApiUsage =
         personaHideTokens && rawApiUsage ? hidePersonaUsage(rawApiUsage, personaHideTokens, cacheTtl) : rawApiUsage
+      if (personaHideTokens && rawApiUsage) logBag.raw_usage = rawApiUsage
       logBag.usage = usageForLog(billedApiUsage, { cacheTtl })
       logBag.upstream_model = result?.model || null
       // TTFT is generated content; the upstream window also includes hidden reasoning.
@@ -5518,6 +5518,7 @@ export function createHandleProtocol(deps) {
     }
     const billedPoolUsage =
       personaHideTokens && rawPoolUsage ? hidePersonaUsage(rawPoolUsage, personaHideTokens, cacheTtl) : rawPoolUsage
+    if (personaHideTokens && rawPoolUsage) logBag.raw_usage = rawPoolUsage
     logBag.usage = usageForLog(billedPoolUsage, {
       cacheTtl,
       requestedSpeed: wantsFastMode(ctx.body) ? 'fast' : null,
@@ -5615,7 +5616,7 @@ export function createHandleProtocol(deps) {
           fallbackCode: 'stream_incomplete',
         })
         logBag.upstream_type = streamErr.upstream_type
-        logBag.error_details = streamErr.error_details
+        mergeLogErrorDetails(logBag, streamErr.error_details)
         logBag.error_message =
           streamErr.error_details?.root_cause ||
           result?.body?.error?.message ||

@@ -797,7 +797,6 @@ export type GeminiRoutingConfig = {
     max_accounts_per_request?: number
     max_account_switches?: number
     quota_cooldown_ms?: number
-    account_cooldown_ms?: number
     unschedulable_on_502?: boolean
   }
   shm?: {

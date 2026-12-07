@@ -1,5 +1,5 @@
 /**
- * Synchronous DatabaseSync-compatible PostgreSQL client (`PgSyncDb`).
+ * Synchronous PostgreSQL client (`PgSyncDb`) for legacy sync repo callers.
  *
  * Allows all existing repositories and synchronous callers (settings, users,
  * api_keys, accounts, crag-shop, vm-rename, sticky-sessions, etc.) to run
@@ -519,7 +519,7 @@ export class PgSyncDb {
     this._recordMutation(text)
   }
 
-  /** Compatible with better-sqlite3 / node:sqlite style db.transaction(fn) helper. */
+  /** Compatible synchronous db.transaction(fn) helper. */
   transaction(fn) {
     return (...args) => {
       if (this._inTransaction) {

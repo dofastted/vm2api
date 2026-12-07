@@ -89,6 +89,8 @@ pub struct VmRuntimeRecord {
     pub owner_id: Option<CompactString>,
     pub schedulable: bool,
     pub fingerprint_machine_id: Option<CompactString>,
+    #[serde(default)]
+    pub virtual_cwd: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

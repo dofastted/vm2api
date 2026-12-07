@@ -9,6 +9,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { StickyRouter } from '../../src/lib/pool/sticky-router.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { resolveOutboundSessionId } from '../../src/lib/identity/identity-rewrite.mjs'
 import { prepareCragPrintBody } from '../../src/lib/protocol/crag-print-prompt.mjs'
 
@@ -619,13 +620,22 @@ test('account1 quota exhausted rotates to account2 and commits final sticky', as
   assert.equal(attempts.items[1].terminalState, 'verified')
 })
 
-test('slot_busy spill serves the turn elsewhere but keeps the session pinned', async (t) => {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-slot-busy-'))
-  const sticky = new StickyRouter({ dataDir, config: { sticky: { enabled: true } } })
-  t.after(() => {
-    sticky.db.close()
-    fs.rmSync(dataDir, { recursive: true, force: true })
+async function createTestStickyRouter(t, prefix) {
+  const testDb = await openTestDatabase({ prefix })
+  const sticky = new StickyRouter({
+    db: testDb.db,
+    pgPool: testDb.pgPool,
+    config: { sticky: { enabled: true } },
   })
+  t.after(async () => {
+    await sticky.flushPendingWrites()
+    await testDb.close()
+  })
+  return sticky
+}
+
+test('slot_busy spill serves the turn elsewhere but keeps the session pinned', async (t) => {
+  const sticky = await createTestStickyRouter(t, 'failover_slot_busy')
   const callerSession = 'slot-busy-caller'
   const stickyKey = sticky.canonicalSessionKey(callerSession)
   sticky.bind(stickyKey, { accountId: 'account-1', vmId: 'vm-01', sessionId: 'stored-home' }, { countHit: false })
@@ -684,12 +694,7 @@ test('slot_busy spill serves the turn elsewhere but keeps the session pinned', a
 })
 
 test('a late device-affinity hop does not overwrite a newer cross-account session pin', async (t) => {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-device-move-race-'))
-  const sticky = new StickyRouter({ dataDir, config: { sticky: { enabled: true } } })
-  t.after(() => {
-    sticky.db.close()
-    fs.rmSync(dataDir, { recursive: true, force: true })
-  })
+  const sticky = await createTestStickyRouter(t, 'failover_device_move')
   const callerSession = 'device-move-race'
   const stickyKey = sticky.canonicalSessionKey(callerSession)
   sticky.bind(stickyKey, { accountId: 'account-1', vmId: 'vm-01', sessionId: 'old-outbound' }, { countHit: false })
@@ -2949,6 +2954,49 @@ test('a slot that cannot refresh its credential hops and cools down', async () =
   assert.equal(scheduler.cooldowns[0].update.status, 'cooldown')
 })
 
+test('credential_ensure_failed 400 reports auth_error (not client4xx) with 600s retry_after_sec to switchNode (#3123)', async () => {
+  const scheduler = new Scheduler([candidate(1), candidate(2)])
+  const switches = []
+  const baseRt = makeMockFailoverRuntime({ scheduler })
+  const rt = {
+    ...baseRt,
+    async switchNode(req, opts) {
+      switches.push(req)
+      return baseRt.switchNode(req, opts)
+    },
+  }
+  const runner = new FailoverRunner({ scheduler, schedulerRuntime: rt })
+  const result = await runner.run({
+    requestId: 'req-credential-ensure-rust-report',
+    canonicalBody: { model: 'claude-opus-test' },
+    model: 'claude-opus-test',
+    callAttempt: ({ candidate: selected }) => {
+      if (selected.accountId === 'account-1') {
+        return {
+          ok: false,
+          status: 400,
+          credential_ensure_failed: true,
+          terminalState: 'rejected',
+          body: {
+            type: 'error',
+            error: { type: 'worker_error', code: 'refresh_failed', message: 'OAuth refresh failed' },
+          },
+        }
+      }
+      return success()
+    },
+  })
+  assert.equal(result.ok, true)
+  assert.equal(result.accountId, 'account-2')
+  assert.equal(switches.length, 1)
+  assert.equal(switches[0].failure.http_status, 400)
+  assert.equal(switches[0].failure.error_class, 'auth_error')
+  assert.ok(
+    switches[0].failure.retry_after_sec >= 595 && switches[0].failure.retry_after_sec <= 605,
+    `expected ~600s retry_after_sec, got ${switches[0].failure.retry_after_sec}`,
+  )
+})
+
 test('signature 400 on a hop that replayed foreign thinking is stripped and retried with the switch off', async () => {
   const scheduler = new Scheduler([candidate(1)])
   const runner = new FailoverRunner({ scheduler })
@@ -3328,12 +3376,7 @@ test('successes that pass through the runner raise the floor, so an incident can
 })
 
 test('#1562: CRAG pre-first-frame SOCKS5/transport_error 502 fails over across sticky/affinity slots without ping-pong', async (t) => {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-1562-socks5-'))
-  const sticky = new StickyRouter({ dataDir, config: { sticky: { enabled: true } } })
-  t.after(() => {
-    sticky.db.close()
-    fs.rmSync(dataDir, { recursive: true, force: true })
-  })
+  const sticky = await createTestStickyRouter(t, 'failover_1562_socks5')
 
   const createAffinityScheduler = () => {
     const cooled = new Map()
@@ -3910,7 +3953,6 @@ test('Requirement 4: 503 continuation_storage_error and WAL overloaded_error rec
 })
 
 test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.json cooldowns and leaves current node clean', async (t) => {
-  const { createDatabase } = await import('../../src/lib/db/database.mjs')
   const { AccountRuntimeRepo } = await import('../../src/lib/db/repos/account-runtime-repo.mjs')
   const { PoolScheduler } = await import('../../src/lib/pool/pool-scheduler.mjs')
   const { createSchedulerRuntime, formatNodeKey } = await import('../../src/lib/scheduler/scheduler-runtime.mjs')
@@ -3927,7 +3969,8 @@ test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-l2-15a-'))
   const schedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-l2-15a-sched-'))
   fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
-  const db = createDatabase({ dbPath: path.join(schedDir, 'app.db') })
+  const testDb = await openTestDatabase({ prefix: 'failover_l2_15a' })
+  const db = testDb.db
   const runtimeRepo = new AccountRuntimeRepo(db)
 
   const writeSlot = (id, accId, priority) => {
@@ -3977,7 +4020,7 @@ test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.
       await rt.shutdown({ drain: false, stopProcess: true })
     } catch {}
     try {
-      db.close()
+      await testDb.close()
     } catch {}
     fs.rmSync(root, { recursive: true, force: true })
     fs.rmSync(schedDir, { recursive: true, force: true })

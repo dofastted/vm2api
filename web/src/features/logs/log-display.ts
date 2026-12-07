@@ -348,6 +348,53 @@ export function actualCacheRate(row: UsageLogRow): number | null {
   return total > 0 ? row.cacheReadInputTokens / total : null
 }
 
+/**
+ * 面板展示用「实际输入 Token」：包含未缓存输入、缓存写入、缓存读取，
+ * 以及后端从上游原始 usage 还原的注入提示词 token（仅展示，不动计费）。
+ */
+export function displayInputTokens(
+  row: Pick<
+    UsageLogRow,
+    | 'inputTokens'
+    | 'cacheCreationInputTokens'
+    | 'cacheReadInputTokens'
+    | 'actualInputTokens'
+  >
+): number {
+  const fromBilled =
+    (row.inputTokens || 0) +
+    (row.cacheCreationInputTokens ?? 0) +
+    (row.cacheReadInputTokens || 0)
+  const fromUpstream =
+    typeof row.actualInputTokens === 'number' &&
+    Number.isFinite(row.actualInputTokens)
+      ? Math.max(0, row.actualInputTokens)
+      : 0
+  return Math.max(fromBilled, fromUpstream)
+}
+
+/** 面板展示用「总令牌数」：在计费 totalTokens 与实际加载总输入 + 输出之间取大值。 */
+export function displayTotalTokens(
+  row: Pick<
+    UsageLogRow,
+    | 'totalTokens'
+    | 'inputTokens'
+    | 'outputTokens'
+    | 'cacheCreationInputTokens'
+    | 'cacheReadInputTokens'
+    | 'actualInputTokens'
+  >
+): number {
+  const billedTotal =
+    typeof row.totalTokens === 'number' && Number.isFinite(row.totalTokens)
+      ? Math.max(0, row.totalTokens)
+      : 0
+  return Math.max(
+    billedTotal,
+    displayInputTokens(row) + (row.outputTokens || 0)
+  )
+}
+
 // ---------- 倍率 / 特殊开关 ----------
 
 /** 分组倍率 ≠ 1 才显示；返回有限数或 null。 */

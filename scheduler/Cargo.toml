@@ -6,7 +6,10 @@ members = [
     "crates/scheduler-daemon",
     "crates/gateway-store",
     "crates/gateway-risk",
+    "crates/gateway-ir",
     "crates/gateway-proto",
+    "crates/gateway-sanitize",
+    "crates/gateway-platform",
     "crates/gateway-upstream",
     "crates/gateway-bin",
 ]
@@ -25,7 +28,10 @@ scheduler-core = { path = "crates/scheduler-core" }
 scheduler-daemon = { path = "crates/scheduler-daemon" }
 gateway-store = { path = "crates/gateway-store" }
 gateway-risk = { path = "crates/gateway-risk" }
+gateway-ir = { path = "crates/gateway-ir" }
 gateway-proto = { path = "crates/gateway-proto" }
+gateway-sanitize = { path = "crates/gateway-sanitize" }
+gateway-platform = { path = "crates/gateway-platform" }
 gateway-upstream = { path = "crates/gateway-upstream" }
 
 # Existing shared dependencies
@@ -55,9 +61,11 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["e
 aes-gcm = "0.10"
 async-trait = "0.1"
 base64 = "0.22"
+brotli = "9.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 deadpool-postgres = "0.14"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+flate2 = "1.1"
 hkdf = "0.12"
 hmac = "0.12"
 libc = "0.2"
@@ -71,6 +79,7 @@ tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
 uuid = { version = "1", features = ["v4"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = "1.8"
+zstd = "0.14"
 
 [profile.release]
 opt-level = 3

@@ -5,9 +5,9 @@
  * Codex/GPT slots loopback POST /v1/responses.
  * Pin with master-only x-kin-vm. Does not call the Go worker directly.
  *
- * Full OAuth Claude slots mimic official Claude Code (UA + 4-block rewrite).
- * Setup Token / Console Key use inference-style inbound: unofficial test UA, no
- * official four-gate inbound (context-1m / CC session scope would 401).
+ * All Claude slot probes use plain gateway inbound (`kin-console-test/1.0`, no
+ * forged `claude-cli` headers or pre-injected `system[]`) so `/v1/messages`
+ * always enforces the system/pool/slot prompt configuration end-to-end.
  */
 import http from 'node:http'
 import fs from 'node:fs'
@@ -1034,6 +1034,62 @@ async function postV1Loopback({
   }
 }
 
+export async function runVmCountTokensLoopback({ baseUrl, apiKey, vmId, body, timeoutMs = 45000 } = {}) {
+  const cleanBaseUrl = String(baseUrl || '').replace(/\/$/, '')
+  const cleanApiKey = String(apiKey || '').trim()
+  const cleanVmId = String(vmId || '').trim()
+  if (!cleanBaseUrl || !cleanApiKey || !cleanVmId) {
+    return {
+      ok: false,
+      status: 503,
+      body: { error: { code: 'missing_api_key', message: 'gateway loopback unavailable' } },
+      via: 'v1-loopback',
+    }
+  }
+  const ac = new AbortController()
+  const timer = setTimeout(() => ac.abort(), Math.min(Math.max(Number(timeoutMs) || 45000, 5000), 120000))
+  try {
+    const res = await freshLoopbackRequest(`${cleanBaseUrl}/v1/messages/count_tokens`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${cleanApiKey}`,
+        'x-api-key': cleanApiKey,
+        'x-kin-pin-vm': cleanVmId,
+        'x-kin-vm': cleanVmId,
+        'user-agent': 'kin-console-test/1.0',
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify(body || {}),
+      signal: ac.signal,
+    })
+    const status = Number(res.status) || 502
+    let parsed = null
+    try {
+      parsed = await res.json()
+    } catch {
+      const txt = await res.text().catch(() => '')
+      parsed = txt ? { error: { message: txt.slice(0, 500) } } : null
+    }
+    return { ok: status >= 200 && status < 300, status, body: parsed, via: 'v1-loopback' }
+  } catch (e) {
+    const aborted = ac.signal.aborted
+    return {
+      ok: false,
+      status: 502,
+      body: {
+        error: {
+          code: aborted ? 'aborted' : e?.cause?.code || e?.code || 'loopback_error',
+          message: aborted ? 'loopback /v1/messages/count_tokens timed out' : String(e?.message || e).slice(0, 300),
+        },
+      },
+      via: 'v1-loopback',
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 async function postV1Messages(opts) {
   return postV1Loopback({ ...opts, path: '/v1/messages' })
 }
@@ -1123,14 +1179,9 @@ export async function runVmTestChat(opts = {}) {
       duration_ms: Date.now() - started,
     })
   }
-  const unofficial =
-    !codex &&
-    (cliHop ||
-      opts.unofficial === true ||
-      credMode === 'setup-token' ||
-      credMode === 'official-setup-token' ||
-      credMode === 'apikey')
-
+  // Every Anthropic slot probe enters `/v1/messages` as plain gateway inbound (never spoofing
+  // `claude-cli` official headers or hardcoded `rewrite` system blocks) so the gateway always
+  // enforces the configured system/pool/slot prompt policy.
   const cliLayout = !codex && cliHop ? resolveCliSystemLayout(vm, routing) : null
   push(
     'info',
@@ -1143,9 +1194,7 @@ export async function runVmTestChat(opts = {}) {
               ? cliLayout === 'zero'
                 ? ' · cli-hop · 0注入'
                 : ' · cli-hop · CLI 官方提示词'
-              : unofficial
-                ? ' · 非官方 inference 入站'
-                : ' · 官方 Claude Code 入站'
+              : ' · 网关统一提示词入站'
         }`,
   )
 
@@ -1277,35 +1326,19 @@ export async function runVmTestChat(opts = {}) {
   } else {
     const slot = slotTestIdentity(projectRoot, vm)
     identitySource = slot.identity_source || 'slot'
-    if (unofficial) {
-      inbound = {
-        model,
-        max_tokens: maxTokens,
-        stream: true,
-        temperature: 1,
-        thinking:
-          caps.requires_adaptive || caps.thinking_mode === 'adaptive_only'
-            ? { type: 'adaptive' }
-            : { type: 'disabled' },
-        messages: [{ role: 'user', content: prompt }],
-      }
-      headers = {
-        'user-agent': String(opts.userAgent || 'kin-console-test/1.0'),
-        'anthropic-version': '2023-06-01',
-        accept: 'text/event-stream',
-      }
-    } else {
-      ;({ inbound, headers } = buildVmTestInbound({
-        model,
-        prompt,
-        maxTokens,
-        sessionId: slot.sessionId,
-        deviceId: slot.deviceId,
-        accountUuid: slot.accountUuid,
-        identity: slot.identity,
-        rewrite: true,
-        personaMode: opts.personaMode || 'rewrite',
-      }))
+    inbound = {
+      model,
+      max_tokens: maxTokens,
+      stream: true,
+      temperature: 1,
+      thinking:
+        caps.requires_adaptive || caps.thinking_mode === 'adaptive_only' ? { type: 'adaptive' } : { type: 'disabled' },
+      messages: [{ role: 'user', content: prompt }],
+    }
+    headers = {
+      'user-agent': String(opts.userAgent || 'kin-console-test/1.0'),
+      'anthropic-version': '2023-06-01',
+      accept: 'text/event-stream',
     }
   }
 
@@ -1477,11 +1510,11 @@ export async function runVmTestChat(opts = {}) {
         ? 'openai_responses'
         : cliHop
           ? 'cli_hop_passthrough'
-          : unofficial
-            ? credMode === 'apikey'
-              ? 'unofficial_apikey'
-              : 'unofficial_setup_token'
-            : 'claude_code_official',
+          : credMode === 'apikey'
+            ? 'unofficial_apikey'
+            : credMode === 'setup-token' || credMode === 'official-setup-token'
+              ? 'unofficial_setup_token'
+              : 'unofficial_oauth',
       rewritten: Array.isArray(inbound?.system) && inbound.system.length >= 4,
       thinking: inbound?.thinking?.type || null,
       hit_vm: result?.vm_id || null,

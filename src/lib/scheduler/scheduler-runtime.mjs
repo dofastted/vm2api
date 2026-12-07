@@ -377,7 +377,13 @@ export function classifyErrorClass({
   }
   if (/quota_exhausted|account_quota_exhausted|insufficient_quota|usage_limit/.test(sig)) return 'quota_exhausted'
   if (st === 429 || /rate_limit/.test(sig)) return 'rate_limit429'
-  if (st === 401 || st === 403 || /auth_error|authentication|unauthorized|permission_denied|oauth_required/.test(sig)) {
+  if (
+    st === 401 ||
+    st === 403 ||
+    /auth_error|authentication|unauthorized|permission_denied|oauth_required|credential_refresh_failed|oauth_refresh_failed|refresh_failed|invalid_refresh_token|credential_required/.test(
+      sig,
+    )
+  ) {
     return 'auth_error'
   }
   if (/principal_identity_drift|drifted from locked principal/.test(sig)) return 'server5xx'

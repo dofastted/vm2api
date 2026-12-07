@@ -5,6 +5,7 @@
  */
 
 import { getDb } from '../database.mjs'
+import { notifyPrimaryTablesMutated, resolveRepoPgPool } from '../pg/repo-helper.mjs'
 import { maybeDecrypt, maybeEncrypt } from '../secure.mjs'
 
 const PUBLIC_COLUMNS = [
@@ -28,8 +29,9 @@ function nextUpdatedAt(expectedUpdatedAt) {
 }
 
 export class ClusterNodesRepo {
-  constructor(db = getDb()) {
+  constructor(db = getDb(), { pgPool = null } = {}) {
     this.db = db
+    this._pgPool = pgPool
     this._list = db.prepare(`SELECT ${PUBLIC_COLUMNS.join(', ')} FROM cluster_nodes ORDER BY created_at, id`)
     this._get = db.prepare(`SELECT ${PUBLIC_COLUMNS.join(', ')} FROM cluster_nodes WHERE id = ?`)
     this._secrets = db.prepare('SELECT password, private_key, passphrase FROM cluster_nodes WHERE id = ?')
@@ -184,5 +186,203 @@ export class ClusterNodesRepo {
 
   clearDirectLink(id) {
     return this._stmt('DELETE FROM cluster_node_direct_links WHERE node_id = ?').run(id).changes > 0
+  }
+
+  _resolvePgPool() {
+    return resolveRepoPgPool(this.db, this._pgPool)
+  }
+
+  async listAsync() {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.list()
+    const { rows } = await pgPool.query(
+      `SELECT ${PUBLIC_COLUMNS.join(', ')} FROM cluster_nodes ORDER BY created_at, id`,
+    )
+    return rows.map((row) => ({ ...row }))
+  }
+
+  async getAsync(id) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.get(id)
+    const { rows } = await pgPool.query(`SELECT ${PUBLIC_COLUMNS.join(', ')} FROM cluster_nodes WHERE id = $1`, [id])
+    return rows[0] ? { ...rows[0] } : null
+  }
+
+  async findByEndpointAsync(host, port, username) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.findByEndpoint(host, port, username)
+    const { rows } = await pgPool.query(
+      'SELECT id FROM cluster_nodes WHERE host = $1 AND port = $2 AND username = $3',
+      [host, port, username],
+    )
+    return rows[0]?.id || null
+  }
+
+  async dependentsOfAsync(id) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.dependentsOf(id)
+    const { rows } = await pgPool.query('SELECT id FROM cluster_nodes WHERE jump_node_id = $1', [id])
+    return rows.map((row) => row.id)
+  }
+
+  async getSecretsAsync(id) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.getSecrets(id)
+    const { rows } = await pgPool.query('SELECT password, private_key, passphrase FROM cluster_nodes WHERE id = $1', [
+      id,
+    ])
+    const row = rows[0]
+    if (!row) return null
+    return {
+      password: maybeDecrypt(row.password),
+      privateKey: maybeDecrypt(row.private_key),
+      passphrase: maybeDecrypt(row.passphrase),
+    }
+  }
+
+  async insertAsync(node, now = new Date().toISOString()) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.insert(node, now)
+    const { rows } = await pgPool.query(
+      `INSERT INTO cluster_nodes (id, label, host, port, username, auth_type, password, private_key, passphrase,
+         host_key_alg, host_key_sha256, jump_node_id, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+       RETURNING ${PUBLIC_COLUMNS.join(', ')}`,
+      [
+        node.id,
+        node.label,
+        node.host,
+        node.port,
+        node.username,
+        node.auth_type,
+        maybeEncrypt(node.password ?? null),
+        maybeEncrypt(node.private_key ?? null),
+        maybeEncrypt(node.passphrase ?? null),
+        node.host_key_alg,
+        node.host_key_sha256,
+        node.jump_node_id ?? null,
+        now,
+        now,
+      ],
+    )
+    notifyPrimaryTablesMutated(this.db, ['cluster_nodes'])
+    return rows[0] ? { ...rows[0] } : null
+  }
+
+  async updateAsync(id, node, expectedUpdatedAt) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.update(id, node, expectedUpdatedAt)
+    const now = nextUpdatedAt(expectedUpdatedAt)
+    if (!now) return null
+    const { rows } = await pgPool.query(
+      `UPDATE cluster_nodes SET label = $1, host = $2, port = $3, username = $4, auth_type = $5,
+         password = $6, private_key = $7, passphrase = $8, updated_at = $9
+       WHERE id = $10 AND updated_at = $11
+       RETURNING ${PUBLIC_COLUMNS.join(', ')}`,
+      [
+        node.label,
+        node.host,
+        node.port,
+        node.username,
+        node.auth_type,
+        maybeEncrypt(node.password ?? null),
+        maybeEncrypt(node.private_key ?? null),
+        maybeEncrypt(node.passphrase ?? null),
+        now,
+        id,
+        expectedUpdatedAt,
+      ],
+    )
+    if (rows[0]) notifyPrimaryTablesMutated(this.db, ['cluster_nodes'])
+    return rows[0] ? { ...rows[0] } : null
+  }
+
+  async updateLabelAsync(id, label, expectedUpdatedAt) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.updateLabel(id, label, expectedUpdatedAt)
+    const now = nextUpdatedAt(expectedUpdatedAt)
+    if (!now) return null
+    const { rows } = await pgPool.query(
+      `UPDATE cluster_nodes SET label = $1, updated_at = $2
+       WHERE id = $3 AND updated_at = $4
+       RETURNING ${PUBLIC_COLUMNS.join(', ')}`,
+      [label, now, id, expectedUpdatedAt],
+    )
+    if (rows[0]) notifyPrimaryTablesMutated(this.db, ['cluster_nodes'])
+    return rows[0] ? { ...rows[0] } : null
+  }
+
+  async removeAsync(id) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.remove(id)
+    const res = await pgPool.query('DELETE FROM cluster_nodes WHERE id = $1', [id])
+    const removed = (res.rowCount || 0) > 0
+    if (removed) notifyPrimaryTablesMutated(this.db, ['cluster_nodes'])
+    return removed
+  }
+
+  async platformAsync(id) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.platform(id)
+    const { rows } = await pgPool.query('SELECT platform FROM cluster_nodes WHERE id = $1', [id])
+    return rows[0]?.platform ?? null
+  }
+
+  async setPlatformAsync(id, platform) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.setPlatform(id, platform)
+    const res = await pgPool.query('UPDATE cluster_nodes SET platform = $1 WHERE id = $2', [platform, id])
+    const changed = (res.rowCount || 0) > 0
+    if (changed) notifyPrimaryTablesMutated(this.db, ['cluster_nodes'])
+    return changed
+  }
+
+  async directLinksAsync() {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.directLinks()
+    const { rows } = await pgPool.query('SELECT node_id, address, port FROM cluster_node_direct_links')
+    return new Map(rows.map((row) => [row.node_id, { address: row.address, port: row.port }]))
+  }
+
+  async getDirectLinkAsync(id) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.getDirectLink(id)
+    const { rows } = await pgPool.query(
+      'SELECT address, port, token, cert_sha256 FROM cluster_node_direct_links WHERE node_id = $1',
+      [id],
+    )
+    const row = rows[0]
+    return row
+      ? { address: row.address, port: row.port, token: maybeDecrypt(row.token), certSha256: row.cert_sha256 || null }
+      : null
+  }
+
+  async setDirectLinkAsync(id, { address, port, token }, now = new Date().toISOString()) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.setDirectLink(id, { address, port, token }, now)
+    await pgPool.query(
+      `INSERT INTO cluster_node_direct_links (node_id, address, port, token, updated_at)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT(node_id) DO UPDATE SET address = excluded.address, port = excluded.port,
+         token = excluded.token, updated_at = excluded.updated_at`,
+      [id, address, port, maybeEncrypt(token), now],
+    )
+    notifyPrimaryTablesMutated(this.db, ['cluster_node_direct_links'])
+  }
+
+  async setDirectLinkCertAsync(id, certSha256) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.setDirectLinkCert(id, certSha256)
+    await pgPool.query('UPDATE cluster_node_direct_links SET cert_sha256 = $1 WHERE node_id = $2', [certSha256, id])
+    notifyPrimaryTablesMutated(this.db, ['cluster_node_direct_links'])
+  }
+
+  async clearDirectLinkAsync(id) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.clearDirectLink(id)
+    const res = await pgPool.query('DELETE FROM cluster_node_direct_links WHERE node_id = $1', [id])
+    const removed = (res.rowCount || 0) > 0
+    if (removed) notifyPrimaryTablesMutated(this.db, ['cluster_node_direct_links'])
+    return removed
   }
 }

@@ -299,6 +299,136 @@ impl ApiDirectClient {
             upstream_model,
         })
     }
+
+    /// Generic multi-protocol HTTP/2 + SOCKS5 dispatch for Anthropic, OpenAI (Chat & Responses),
+    /// and Google Gemini API-Direct endpoints, as well as local `cli-replay serve` HTTP mocks.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dispatch_typed_http(
+        &self,
+        endpoint: &ApiEndpointRecord,
+        endpoint_path: &str,
+        upstream_model: String,
+        body_bytes: Bytes,
+        builder_headers: HeaderMap,
+        tls_mode: UpstreamTlsMode,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+    ) -> Result<ApiDirectResponse, UpstreamStreamError> {
+        let client = self
+            .client_for_proxy_with_tls(endpoint.proxy_url.as_deref(), tls_mode)
+            .map_err(|e| UpstreamStreamError::new(UpstreamTransportKind::Proxy, e.to_string()))?;
+
+        let base = trim_base_url(&endpoint.base_url);
+        let rel = if endpoint_path.starts_with('/') {
+            endpoint_path.to_owned()
+        } else {
+            format!("/{endpoint_path}")
+        };
+        let url = format!("{base}{rel}");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+
+        for (k, v) in &builder_headers {
+            headers.insert(k.clone(), v.clone());
+        }
+
+        let mut auth_scheme = String::new();
+        for (raw_k, raw_v) in &endpoint.headers {
+            let key_lower = raw_k.trim().to_ascii_lowercase();
+            let val_trimmed = raw_v.trim();
+            if val_trimmed.is_empty() || val_trimmed.contains('\r') || val_trimmed.contains('\n') {
+                continue;
+            }
+            if matches!(
+                key_lower.as_str(),
+                "auth_scheme" | "authscheme" | "anthropic_apikey_auth_scheme"
+            ) {
+                auth_scheme = val_trimmed.to_ascii_lowercase().replace('-', "_");
+                continue;
+            }
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(key_lower.as_bytes()),
+                HeaderValue::from_str(val_trimmed),
+            ) {
+                headers.insert(hn, hv);
+            }
+        }
+
+        let api_key = endpoint.api_key.trim();
+        if !api_key.is_empty() {
+            let proto_lower = endpoint.protocol.to_ascii_lowercase();
+            if proto_lower.contains("gemini") || proto_lower.contains("google") {
+                if matches!(
+                    auth_scheme.as_str(),
+                    "authorization_bearer" | "bearer" | "authorization"
+                ) {
+                    if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {api_key}")) {
+                        headers.insert(AUTHORIZATION, hv);
+                    }
+                } else if let Ok(hv) = HeaderValue::from_str(api_key) {
+                    headers.insert(HeaderName::from_static("x-goog-api-key"), hv);
+                }
+            } else if proto_lower.contains("anthropic") {
+                if !headers.contains_key("anthropic-version") {
+                    headers.insert(
+                        HeaderName::from_static("anthropic-version"),
+                        HeaderValue::from_static(DEFAULT_ANTHROPIC_VERSION),
+                    );
+                }
+                if matches!(
+                    auth_scheme.as_str(),
+                    "authorization_bearer" | "bearer" | "authorization"
+                ) {
+                    if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {api_key}")) {
+                        headers.insert(AUTHORIZATION, hv);
+                    }
+                } else if let Ok(hv) = HeaderValue::from_str(api_key) {
+                    headers.insert(HeaderName::from_static("x-api-key"), hv);
+                }
+            } else if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {api_key}")) {
+                headers.insert(AUTHORIZATION, hv);
+            }
+        }
+
+        let send_fut = client.post(&url).headers(headers).body(body_bytes).send();
+        let resp = if first_byte_timeout.is_zero() {
+            send_fut.await.map_err(|e| classify_reqwest_error(&e))?
+        } else {
+            match tokio::time::timeout(first_byte_timeout, send_fut).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(err)) => return Err(classify_reqwest_error(&err)),
+                Err(_) => {
+                    return Err(UpstreamStreamError::new(
+                        UpstreamTransportKind::Timeout,
+                        format!(
+                            "api-direct first-byte timeout after {}ms",
+                            first_byte_timeout.as_millis()
+                        ),
+                    ));
+                }
+            }
+        };
+
+        let status = resp.status();
+        let mut resp_headers = HeaderMap::new();
+        for (k, v) in resp.headers() {
+            resp_headers.insert(k.clone(), v.clone());
+        }
+        let stream = Box::pin(resp.bytes_stream());
+
+        Ok(ApiDirectResponse {
+            status,
+            headers: resp_headers,
+            body: ApiDirectBodyStream {
+                inner: stream,
+                idle_timeout: stream_idle_timeout,
+                finished: false,
+            },
+            upstream_url: url,
+            upstream_model,
+        })
+    }
 }
 
 /// Normalize an endpoint base URL (matching `src/lib/pool/api-presets.mjs:trimBaseUrl`).

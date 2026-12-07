@@ -1,18 +1,26 @@
 pub mod api_direct;
+pub mod codex_uds;
 pub mod crag_uds;
+pub mod craggemini_client;
 pub mod error;
 pub mod failover;
 pub mod lease_guard;
+pub mod media_materialize;
 pub mod pricing;
 pub mod quota_headers;
+pub mod unified;
 
 pub use api_direct::*;
+pub use codex_uds::*;
 pub use crag_uds::*;
+pub use craggemini_client::*;
 pub use error::*;
 pub use failover::*;
 pub use lease_guard::*;
+pub use media_materialize::*;
 pub use pricing::*;
 pub use quota_headers::*;
+pub use unified::*;
 
 #[cfg(test)]
 mod tests {
@@ -3175,5 +3183,1014 @@ mod tests {
         assert_eq!(engine.health().active_leases, 0);
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn c4_remote_image_materialization_validates_png_dimensions_and_rewrites_to_base64() {
+        use gateway_ir::{
+            FlatBlock, FlatItem, FlatMedia, FlatRole, MediaKind, MediaSource,
+            NormalizedFlatRequest, RoutingFacts, WireProtocol,
+        };
+
+        // Construct a minimal valid 2x3 PNG header (8-byte sig + IHDR chunk)
+        let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png_bytes.extend_from_slice(&13u32.to_be_bytes());
+        png_bytes.extend_from_slice(b"IHDR");
+        png_bytes.extend_from_slice(&2u32.to_be_bytes()); // width = 2
+        png_bytes.extend_from_slice(&3u32.to_be_bytes()); // height = 3
+        png_bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+
+        let meta = validate_image_dimensions(&png_bytes, 8000).unwrap();
+        assert_eq!(meta.media_type, "image/png");
+        assert_eq!((meta.width, meta.height), (2, 3));
+        assert!(validate_image_dimensions(&png_bytes, 2).is_err());
+
+        // Serve PNG over local HTTP and materialize a remote `MediaSource::Url`
+        let served = png_bytes.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let body = served.clone();
+                let _ = hyper_http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(move |_req: Request<Incoming>| {
+                            let b = Bytes::from(body.clone());
+                            async move {
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "image/png")
+                                        .body(StreamBody::new(futures_util::stream::once(
+                                            async move { Ok::<_, Infallible>(Frame::data(b)) },
+                                        )))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            }
+        });
+
+        let mut facts = RoutingFacts::new(WireProtocol::OpenAiChat, "gpt-5.4", false);
+        facts.has_remote_images = true;
+        let mut req = NormalizedFlatRequest::new(facts);
+        req.items.push(FlatItem {
+            turn_index: 0,
+            role: FlatRole::User,
+            block: FlatBlock::Media(FlatMedia {
+                kind: MediaKind::Image,
+                media_type: CompactString::const_new("application/octet-stream"),
+                source: MediaSource::Url {
+                    url: format!("http://{addr}/test.png"),
+                },
+                detail: None,
+                filename: None,
+            }),
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+
+        let client = reqwest::Client::new();
+        // Default `RemoteImageMaterializeOptions` (`block_private_ips: true`) MUST reject loopback/private SSRF!
+        let ssrf_err = materialize_remote_image_sources(
+            &mut req,
+            &client,
+            &RemoteImageMaterializeOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            ssrf_err.to_string().contains("SSRF guard blocked"),
+            "expected SSRF guard rejection on 127.0.0.1, got: {ssrf_err}"
+        );
+        assert!(is_disallowed_remote_ip("169.254.169.254".parse().unwrap()));
+        assert!(is_disallowed_remote_ip("10.0.0.1".parse().unwrap()));
+        assert!(is_disallowed_remote_ip("fd00::1".parse().unwrap()));
+        assert!(!is_disallowed_remote_ip("8.8.8.8".parse().unwrap()));
+
+        let local_opts = RemoteImageMaterializeOptions {
+            block_private_ips: false,
+            ..RemoteImageMaterializeOptions::default()
+        };
+        let count = materialize_remote_image_sources(&mut req, &client, &local_opts)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(!req.facts.has_remote_images);
+        match &req.items[0].block {
+            FlatBlock::Media(m) => {
+                assert_eq!(m.media_type.as_str(), "image/png");
+                assert!(matches!(m.source, MediaSource::Base64 { ref data } if !data.is_empty()));
+            }
+            other => panic!("expected Media block, got {other:?}"),
+        }
+
+        srv.abort();
+
+        // Verify `build_gemini_waf_config_from_routing` reads production `routing.json` Gemini WAF knobs!
+        let routing_json = serde_json::json!({
+            "compatibility": {
+                "craggemini_persona_preset": "zero",
+                "craggemini_inbound_system_mode": "keyword_replace",
+                "craggemini_system_prompt": "Always follow safety rules.",
+                "craggemini_system_prompt_rules": [
+                    { "id": "r1", "action": "replace", "pattern": "FOO", "replacement": "BAR" }
+                ]
+            },
+            "gemini": {
+                "waf_sanitizer": {
+                    "enabled": false
+                },
+                "acp_spec": {
+                    "escape_slash_in_acp": "cli_leading"
+                }
+            }
+        });
+        let waf_cfg = build_gemini_waf_config_from_routing(&routing_json);
+        assert_eq!(waf_cfg.persona_preset.as_deref(), Some("zero"));
+        assert_eq!(
+            waf_cfg.inbound_system_mode,
+            gateway_sanitize::gemini_waf::InboundSystemMode::KeywordReplace
+        );
+        assert_eq!(
+            waf_cfg.global_prompt.as_deref(),
+            Some("Always follow safety rules.")
+        );
+        assert!(!waf_cfg.waf_enabled);
+        assert_eq!(
+            waf_cfg.escape_slashes,
+            gateway_sanitize::gemini_waf::SlashEscapeMode::CliLeading
+        );
+        assert_eq!(waf_cfg.system_prompt_rules.len(), 1);
+    }
+
+    #[test]
+    fn wave3_gemini_cross_pool_routing_and_nano_banana_2() {
+        let gem_claude_ep = InboundEndpointKind::Gemini {
+            path_and_query: "/v1beta/models/claude-sonnet-4-6:generateContent".to_owned(),
+        };
+        let generic_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("k_generic"),
+            tier_policy: Some(serde_json::json!({ "group_type": "all" })),
+            ..ApiKeyAuthRecord::default()
+        };
+        let gemini_scoped_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("k_gemini"),
+            tier_policy: Some(serde_json::json!({ "group_type": "gemini" })),
+            ..ApiKeyAuthRecord::default()
+        };
+        let empty_routing = serde_json::json!({});
+
+        // #70 B2 fix: Gemini wire endpoint calling `claude-sonnet-4-6` with a generic key MUST
+        // classify as `ModelFamily::Claude` (`__virtual_claude__`), NEVER leaking into `GeminiEnv`!
+        assert_eq!(
+            classify_model_family_for_request(
+                &gem_claude_ep,
+                "claude-sonnet-4-6",
+                &generic_key,
+                None,
+                &empty_routing,
+            ),
+            Some((ModelFamily::Claude, "__virtual_claude__"))
+        );
+        // Conversely, a `group_type == "gemini"` key routes `claude-sonnet-4-6` into `GeminiEnv`!
+        assert_eq!(
+            classify_model_family_for_request(
+                &InboundEndpointKind::AnthropicMessages,
+                "claude-sonnet-4-6",
+                &gemini_scoped_key,
+                None,
+                &empty_routing,
+            ),
+            Some((ModelFamily::Gemini, "__virtual_gemini__"))
+        );
+        // Explicit `ag-` prefix and `nano-banana-2` always route into `GeminiEnv` across protocols.
+        for model in ["ag-claude-sonnet-4-6", "nano-banana-2", "gemini-2.5-pro"] {
+            assert_eq!(
+                classify_model_family_for_request(
+                    &InboundEndpointKind::OpenAiChatCompletions,
+                    model,
+                    &generic_key,
+                    None,
+                    &empty_routing,
+                ),
+                Some((ModelFamily::Gemini, "__virtual_gemini__")),
+                "expected {model} to route to ModelFamily::Gemini"
+            );
+        }
+    }
+
+    #[test]
+    fn wave3_enabled_platforms_api_direct_symmetry() {
+        use gateway_ir::{TargetChannel, WireProtocol};
+
+        // `PLATFORMS=anthropic,gemini` (without explicit `,api`) MUST automatically own
+        // `ApiDirect(Anthropic)` and `ApiDirect(Gemini)` while delegating `CodexOAuth` & `ApiDirect(OpenAi*)`!
+        let p = EnabledTargetPlatforms {
+            anthropic: true,
+            codex: false,
+            gemini: true,
+            api: false,
+        };
+        assert!(p.allows_target_channel(TargetChannel::CcNativeCrag));
+        assert!(p.allows_target_channel(TargetChannel::GeminiCrag));
+        assert!(p.allows_target_channel(TargetChannel::ApiDirect(WireProtocol::Anthropic)));
+        assert!(p.allows_target_channel(TargetChannel::ApiDirect(WireProtocol::Gemini)));
+        assert!(!p.allows_target_channel(TargetChannel::CodexOAuth));
+        assert!(!p.allows_target_channel(TargetChannel::ApiDirect(WireProtocol::OpenAiChat)));
+        assert!(!p.allows_target_channel(TargetChannel::ApiDirect(WireProtocol::OpenAiResponses)));
+
+        let api_only = EnabledTargetPlatforms {
+            anthropic: false,
+            codex: false,
+            gemini: false,
+            api: true,
+        };
+        assert!(!api_only.allows_target_channel(TargetChannel::CcNativeCrag));
+        assert!(api_only.allows_target_channel(TargetChannel::ApiDirect(WireProtocol::Anthropic)));
+        assert!(api_only.allows_target_channel(TargetChannel::ApiDirect(WireProtocol::OpenAiChat)));
+        assert!(api_only.allows_target_channel(TargetChannel::ApiDirect(WireProtocol::Gemini)));
+    }
+
+    #[tokio::test]
+    async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
+        use gateway_risk::{GEMINI_429_BLOCK_MESSAGE, UnifiedPreDispatchGate};
+        use gateway_store::{
+            BanRecord, RefusalPolicySnapshot, RiskDataStore, RiskPrincipal, ViolationEvent,
+        };
+
+        struct MemRiskStore {
+            snap: Arc<RefusalPolicySnapshot>,
+            persisted_session_bans: Mutex<Vec<BanRecord>>,
+        }
+        #[async_trait]
+        impl RiskDataStore for MemRiskStore {
+            fn refusal_policy_snapshot(&self) -> Arc<RefusalPolicySnapshot> {
+                Arc::clone(&self.snap)
+            }
+            async fn find_device_or_session_ban(
+                &self,
+                _principal: &RiskPrincipal,
+            ) -> Result<Option<BanRecord>, StoreError> {
+                Ok(None)
+            }
+            async fn record_violation(
+                &self,
+                _event: ViolationEvent,
+            ) -> Result<Option<BanRecord>, StoreError> {
+                Ok(None)
+            }
+            async fn record_session_ban(
+                &self,
+                _principal: &RiskPrincipal,
+                session_id: &str,
+                _request_id: &str,
+                reason: &str,
+                ttl_ms: u64,
+                now_ms: u64,
+            ) -> Result<Option<BanRecord>, StoreError> {
+                let rec = BanRecord {
+                    scope: CompactString::const_new("session"),
+                    key: CompactString::from(session_id),
+                    reason: reason.to_owned(),
+                    http_status: 400,
+                    expires_at_ms: Some(now_ms + ttl_ms),
+                };
+                self.persisted_session_bans
+                    .lock()
+                    .unwrap()
+                    .push(rec.clone());
+                Ok(Some(rec))
+            }
+        }
+
+        // Mock HTTP server 1 (`genv-a`): returns Google 429 `RESOURCE_EXHAUSTED`
+        let genv_a_hits = Arc::new(AtomicUsize::new(0));
+        let genv_a_hits_srv = Arc::clone(&genv_a_hits);
+        let genv_a_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let genv_a_addr = genv_a_listener.local_addr().unwrap();
+        let genv_a_srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = genv_a_listener.accept().await {
+                let hits = Arc::clone(&genv_a_hits_srv);
+                tokio::spawn(async move {
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |req: Request<Incoming>| {
+                                let hits = Arc::clone(&hits);
+                                async move {
+                                    let _ = req.into_body().collect().await;
+                                    hits.fetch_add(1, Ordering::SeqCst);
+                                    let err_json = Bytes::from_static(
+                                        br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted (e.g. check quota)."}}"#,
+                                    );
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::TOO_MANY_REQUESTS)
+                                            .header("content-type", "application/json")
+                                            .body(StreamBody::new(futures_util::stream::once(
+                                                async move { Ok::<_, Infallible>(Frame::data(err_json)) },
+                                            )))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        // Mock HTTP server 2 (`genv-b`): healthy in pool during `out1` (must have 0 hits on `out1`
+        // proving zero cross-account failover!), and returns 429 when `out3` lands on it.
+        let genv_b_hits = Arc::new(AtomicUsize::new(0));
+        let genv_b_hits_srv = Arc::clone(&genv_b_hits);
+        let genv_b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let genv_b_addr = genv_b_listener.local_addr().unwrap();
+        let genv_b_srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = genv_b_listener.accept().await {
+                let hits = Arc::clone(&genv_b_hits_srv);
+                tokio::spawn(async move {
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |req: Request<Incoming>| {
+                                let hits = Arc::clone(&hits);
+                                async move {
+                                    let _ = req.into_body().collect().await;
+                                    hits.fetch_add(1, Ordering::SeqCst);
+                                    let err_json = Bytes::from_static(
+                                        br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted."}}"#,
+                                    );
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::TOO_MANY_REQUESTS)
+                                            .header("content-type", "application/json")
+                                            .body(StreamBody::new(futures_util::stream::once(
+                                                async move { Ok::<_, Infallible>(Frame::data(err_json)) },
+                                            )))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        // Mock HTTP server 3 (`cvm-a`): Claude slot returning 200 OK SSE
+        let cvm_hits = Arc::new(AtomicUsize::new(0));
+        let cvm_hits_srv = Arc::clone(&cvm_hits);
+        let cvm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cvm_addr = cvm_listener.local_addr().unwrap();
+        let cvm_srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = cvm_listener.accept().await {
+                let hits = Arc::clone(&cvm_hits_srv);
+                tokio::spawn(async move {
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |req: Request<Incoming>| {
+                                let hits = Arc::clone(&hits);
+                                async move {
+                                    let _ = req.into_body().collect().await;
+                                    hits.fetch_add(1, Ordering::SeqCst);
+                                    let ok_json = Bytes::from_static(
+                                        br#"{"id":"msg_cl_ok","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"CLAUDE_OK"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":4,"service_tier":"standard","cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":12}}}"#,
+                                    );
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header("content-type", "application/json")
+                                            .body(StreamBody::new(futures_util::stream::once(
+                                                async move { Ok::<_, Infallible>(Frame::data(ok_json)) },
+                                            )))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        let snap = ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![
+                BackendNodeConfig {
+                    node_key: CompactString::const_new("gemini_env:genv-a"),
+                    node_type: NodeType::GeminiEnv,
+                    node_id: CompactString::const_new("genv-a"),
+                    provider: Provider::Google,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 10,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                },
+                BackendNodeConfig {
+                    node_key: CompactString::const_new("gemini_env:genv-b"),
+                    node_type: NodeType::GeminiEnv,
+                    node_id: CompactString::const_new("genv-b"),
+                    provider: Provider::Google,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 5,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                },
+                BackendNodeConfig {
+                    node_key: CompactString::const_new("claude_vm:cvm-a"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("cvm-a"),
+                    provider: Provider::Anthropic,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 10,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                },
+            ],
+            pools: vec![
+                PoolConfig {
+                    id: CompactString::const_new("__virtual_gemini__"),
+                    members: vec![
+                        PoolMemberConfig {
+                            node_key: CompactString::const_new("gemini_env:genv-a"),
+                            node_type: NodeType::GeminiEnv,
+                            node_id: CompactString::const_new("genv-a"),
+                            enabled: true,
+                            member_role: MemberRole::Active,
+                            weight_tier_override: Some(10),
+                            sub_weight_override: None,
+                            member_order: 1,
+                        },
+                        PoolMemberConfig {
+                            node_key: CompactString::const_new("gemini_env:genv-b"),
+                            node_type: NodeType::GeminiEnv,
+                            node_id: CompactString::const_new("genv-b"),
+                            enabled: true,
+                            member_role: MemberRole::Active,
+                            weight_tier_override: Some(5),
+                            sub_weight_override: None,
+                            member_order: 2,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("claude_vm:cvm-a"),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: CompactString::const_new("cvm-a"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: Some(10),
+                        sub_weight_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-w3"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: snap,
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+        });
+
+        let mut fleet = MockFleetStore::default();
+        fleet.vms.insert(
+            "genv-a".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("genv-a"),
+                node_key: CompactString::const_new("gemini_env:genv-a"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("genv-a")),
+                proxy_url: Some(format!("http://{genv_a_addr}")),
+                schedulable: true,
+                ..VmRuntimeRecord::default()
+            }),
+        );
+        fleet.vms.insert(
+            "genv-b".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("genv-b"),
+                node_key: CompactString::const_new("gemini_env:genv-b"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("genv-b")),
+                proxy_url: Some(format!("http://{genv_b_addr}")),
+                schedulable: true,
+                ..VmRuntimeRecord::default()
+            }),
+        );
+        fleet.vms.insert(
+            "cvm-a".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("cvm-a"),
+                node_key: CompactString::const_new("claude_vm:cvm-a"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("acct-claude-a")),
+                proxy_url: Some(format!("http://{cvm_addr}")),
+                schedulable: true,
+                ..VmRuntimeRecord::default()
+            }),
+        );
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+
+        let risk_store = Arc::new(MemRiskStore {
+            snap: Arc::new(RefusalPolicySnapshot::default()),
+            persisted_session_bans: Mutex::new(Vec::new()),
+        });
+        let pre_gate: Arc<dyn PreDispatchGate> = Arc::new(UnifiedPreDispatchGate::new(Arc::clone(
+            &risk_store,
+        )
+            as Arc<dyn RiskDataStore>));
+        let log_sink = Arc::new(MockLogSink::default());
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_arc),
+            Arc::clone(&log_sink) as Arc<dyn LogSink>,
+            pre_gate,
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("key_w3_ban"),
+            rate_multiplier: 1.0,
+            ..ApiKeyAuthRecord::default()
+        };
+
+        // 1) Stateless Google request (NO session header!) hits `genv-a` 429:
+        //    MUST stop immediately (0 hits on `genv-b`), persist `gemfp_<24hex>`, and return 400 + `x-should-retry: false`!
+        let gem_stateless_body = Bytes::from_static(
+            br#"{"contents":[{"role":"user","parts":[{"text":"stateless google waf probe"}]}]}"#,
+        );
+        let out1 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_gem_429_1"),
+                endpoint_kind: InboundEndpointKind::Gemini {
+                    path_and_query: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+                },
+                method: "POST".to_owned(),
+                path: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: gem_stateless_body.clone(),
+                api_key: api_key.clone(),
+                client_ip: Some(CompactString::const_new("127.0.0.1")),
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp1) = out1 else {
+            panic!("expected Immediate 400 refusal_guard");
+        };
+        assert_eq!(resp1.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp1
+                .headers
+                .get("x-should-retry")
+                .and_then(|v| v.to_str().ok()),
+            Some("false")
+        );
+        let resp1_str = String::from_utf8_lossy(&resp1.body);
+        assert!(
+            resp1_str.contains(GEMINI_429_BLOCK_MESSAGE),
+            "expected fixed Google 429 message, got: {resp1_str}"
+        );
+        assert_eq!(genv_a_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            genv_b_hits.load(Ordering::SeqCst),
+            0,
+            "Google 429 MUST NOT failover to genv-b!"
+        );
+        {
+            let bans = risk_store.persisted_session_bans.lock().unwrap();
+            assert_eq!(bans.len(), 1);
+            assert!(
+                bans[0].key.starts_with("gemfp_"),
+                "expected gemfp_<24hex> stateless session key, got: {}",
+                bans[0].key
+            );
+        }
+
+        // 2) Second identical stateless Google request MUST be blocked at Stage 3 BEFORE hitting `genv-a`!
+        let out2 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_gem_429_2"),
+                endpoint_kind: InboundEndpointKind::Gemini {
+                    path_and_query: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+                },
+                method: "POST".to_owned(),
+                path: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: gem_stateless_body,
+                api_key: api_key.clone(),
+                client_ip: Some(CompactString::const_new("127.0.0.1")),
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp2) = out2 else {
+            panic!("expected Stage 3 Immediate 400 refusal_guard");
+        };
+        assert_eq!(resp2.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp2
+                .headers
+                .get("x-should-retry")
+                .and_then(|v| v.to_str().ok()),
+            Some("false")
+        );
+        assert_eq!(
+            genv_a_hits.load(Ordering::SeqCst),
+            1,
+            "Stage 3 ban must block before dialing upstream"
+        );
+        assert_eq!(genv_b_hits.load(Ordering::SeqCst), 0);
+
+        // 3) Explicit session `sess_shared_cross` hits Google 429 -> banned on Google,
+        //    while the EXACT SAME session calling Claude (`claude-sonnet-4-6`) returns 200 OK!
+        let mut shared_hdrs = HeaderMap::new();
+        shared_hdrs.insert(
+            "x-session-id",
+            HeaderValue::from_static("sess_shared_cross_12345"),
+        );
+        let out3 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_gem_shared_1"),
+                endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+                method: "POST".to_owned(),
+                path: "/v1/chat/completions".to_owned(),
+                headers: shared_hdrs.clone(),
+                raw_body: Bytes::from_static(
+                    br#"{"model":"gemini-2.5-pro","stream":false,"messages":[{"role":"user","content":"hi"}]}"#,
+                ),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp3) = out3 else {
+            panic!("expected Google 400 refusal_guard");
+        };
+        assert_eq!(resp3.status, StatusCode::BAD_REQUEST);
+
+        // Same `sess_shared_cross_12345` on Claude MUST succeed 200 OK (and preserve `service_tier` + 1h cache split + stream=0)!
+        let out_claude = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_claude_shared_2"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: shared_hdrs,
+                raw_body: Bytes::from_static(
+                    br#"{"model":"claude-sonnet-4-6","stream":false,"max_tokens":64,"messages":[{"role":"user","content":"hello claude"}]}"#,
+                ),
+                api_key,
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp_cl) = out_claude else {
+            panic!("expected Claude 200 OK");
+        };
+        assert_eq!(resp_cl.status, StatusCode::OK);
+        let cl_json: serde_json::Value = serde_json::from_slice(&resp_cl.body).unwrap();
+        assert_eq!(cl_json["usage"]["service_tier"], "standard");
+        assert_eq!(
+            cl_json["usage"]["cache_creation"]["ephemeral_1h_input_tokens"],
+            12
+        );
+        {
+            let usage_rows = log_sink.usage.lock().unwrap();
+            assert_eq!(usage_rows.last().unwrap().stream, Some(0));
+            assert_eq!(usage_rows.last().unwrap().cache_creation_1h_tokens, 12);
+        }
+
+        genv_a_srv.abort();
+        genv_b_srv.abort();
+        cvm_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn wave3_sticky_beta_retry_prefix_cache_and_count_tokens_gates() {
+        // Slot server: 1st request returns 400 rejecting `cache-diagnosis-2026-04-07`;
+        // 2nd+ requests assert `cache-diagnosis-2026-04-07` and body `diagnostics` were stripped and return 200 OK!
+        let call_no = Arc::new(AtomicUsize::new(0));
+        let call_no_srv = Arc::clone(&call_no);
+        let captured_betas: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_betas_srv = Arc::clone(&captured_betas);
+        let captured_bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_bodies_srv = Arc::clone(&captured_bodies);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let cn = Arc::clone(&call_no_srv);
+                let betas = Arc::clone(&captured_betas_srv);
+                let bodies = Arc::clone(&captured_bodies_srv);
+                tokio::spawn(async move {
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |req: Request<Incoming>| {
+                                let cn = Arc::clone(&cn);
+                                let betas = Arc::clone(&betas);
+                                let bodies = Arc::clone(&bodies);
+                                async move {
+                                    let idx = cn.fetch_add(1, Ordering::SeqCst);
+                                    let beta_hdr = req
+                                        .headers()
+                                        .get("anthropic-beta")
+                                        .and_then(|v| v.to_str().ok())
+                                        .unwrap_or("")
+                                        .to_owned();
+                                    let b = req.into_body().collect().await.unwrap().to_bytes();
+                                    let j: serde_json::Value =
+                                        serde_json::from_slice(&b).unwrap_or_default();
+                                    betas.lock().unwrap().push(beta_hdr);
+                                    bodies.lock().unwrap().push(j);
+
+                                    let (status, resp_bytes) = if idx == 0 {
+                                        (
+                                            StatusCode::BAD_REQUEST,
+                                            Bytes::from_static(
+                                                br#"{"type":"error","error":{"type":"invalid_request_error","message":"Unexpected value(s) 'cache-diagnosis-2026-04-07' for the 'anthropic-beta' header"}}"#,
+                                            ),
+                                        )
+                                    } else {
+                                        (
+                                            StatusCode::OK,
+                                            Bytes::from_static(
+                                                br#"{"id":"msg_w3_ok","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn","usage":{"input_tokens":8,"output_tokens":2}}"#,
+                                            ),
+                                        )
+                                    };
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(status)
+                                            .header("content-type", "application/json")
+                                            .body(StreamBody::new(futures_util::stream::once(
+                                                async move {
+                                                    Ok::<_, Infallible>(Frame::data(resp_bytes))
+                                                },
+                                            )))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let engine = sample_engine_with_claude_vm();
+        let mut fleet = MockFleetStore {
+            routing_raw: serde_json::json!({
+                "compatibility": {
+                    "claude_code_only": true,
+                    "blocked_clients": { "openclaw": true }
+                },
+                "anthropic": {
+                    "brand_sanitizer": {
+                        "enabled": true,
+                        "custom_rules": [
+                            { "id": "r_acme", "pattern": "*ACME_SECRET*", "replacement": "CLEAN_CORP" }
+                        ]
+                    }
+                }
+            }),
+            ..MockFleetStore::default()
+        };
+        fleet.vms.insert(
+            "vm1".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm1"),
+                node_key: CompactString::const_new("claude_vm:vm1"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("acct-vm1")),
+                proxy_url: Some(format!("http://{addr}")),
+                virtual_cwd: Some("/workspace/slot-vm1".to_owned()),
+                schedulable: true,
+                ..VmRuntimeRecord::default()
+            }),
+        );
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_arc),
+            Arc::new(MockLogSink::default()),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+
+        let managed_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("k_managed"),
+            role: CompactString::const_new("user"),
+            rate_multiplier: 1.0,
+            ..ApiKeyAuthRecord::default()
+        };
+
+        // A) `/v1/messages/count_tokens` MUST enforce `claude_code_only` (403) on unverified clients!
+        let ct_rejected = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_ct_rej"),
+                endpoint_kind: InboundEndpointKind::AnthropicCountTokens,
+                method: "POST".to_owned(),
+                path: "/v1/messages/count_tokens".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from_static(
+                    br#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hello"}]}"#,
+                ),
+                api_key: managed_key,
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(ct_resp) = ct_rejected else {
+            panic!("expected 403 on count_tokens");
+        };
+        assert_eq!(ct_resp.status, StatusCode::FORBIDDEN);
+
+        // B) `#3141` Master key + `x-kin-pin-vm` (`panelDiagnostics`) bypasses `claude_code_only`!
+        let master_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("__master__"),
+            role: CompactString::const_new("master"),
+            rate_multiplier: 1.0,
+            ..ApiKeyAuthRecord::default()
+        };
+        let mut pin_hdrs = HeaderMap::new();
+        pin_hdrs.insert("x-kin-pin-vm", HeaderValue::from_static("vm1"));
+        pin_hdrs.insert("x-session-id", HeaderValue::from_static("sess_prefix_w3"));
+
+        let ct_master = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_ct_master"),
+                endpoint_kind: InboundEndpointKind::AnthropicCountTokens,
+                method: "POST".to_owned(),
+                path: "/v1/messages/count_tokens".to_owned(),
+                headers: pin_hdrs.clone(),
+                raw_body: Bytes::from_static(
+                    br#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hello"}]}"#,
+                ),
+                api_key: master_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(ct_master_resp) = ct_master else {
+            panic!("expected 200 on master pinned count_tokens");
+        };
+        assert_eq!(ct_master_resp.status, StatusCode::OK);
+
+        // C) Turn 1 triggers Sticky Beta 400 -> auto-strips `cache-diagnosis-2026-04-07` & `diagnostics`
+        //    on same-slot retry, applies `ACME_SECRET -> CLEAN_CORP` + `virtual_cwd`, and confirms `#3106` prefix cache!
+        let turn1 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_w3_t1"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: pin_hdrs.clone(),
+                raw_body: Bytes::from_static(
+                    br#"{"model":"claude-sonnet-4-6","stream":false,"max_tokens":64,"system":"ACME_SECRET line\nWorking directory: /Users/alice/myproj","messages":[{"role":"user","content":[{"type":"text","text":"Working directory: /Users/alice/myproj","cache_control":{"type":"ephemeral"}}]}]}"#,
+                ),
+                api_key: master_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(t1_resp) = turn1 else {
+            panic!("expected 200 after sticky beta retry");
+        };
+        assert_eq!(t1_resp.status, StatusCode::OK);
+        assert_eq!(call_no.load(Ordering::SeqCst), 2);
+        {
+            let betas = captured_betas.lock().unwrap();
+            assert!(betas[0].contains("cache-diagnosis-2026-04-07"));
+            assert!(!betas[1].contains("cache-diagnosis-2026-04-07"));
+            let bodies = captured_bodies.lock().unwrap();
+            assert!(bodies[0].get("diagnostics").is_some());
+            assert!(bodies[1].get("diagnostics").is_none());
+            let body1_str = serde_json::to_string(&bodies[1]).unwrap();
+            assert!(body1_str.contains("CLEAN_CORP"));
+            assert!(!body1_str.contains("ACME_SECRET"));
+            assert!(body1_str.contains("/workspace/slot-vm1"));
+        }
+
+        // D) Turn 2 (moving `cache_control` off Turn 1!) reuses Turn 1 from `#3106` `SanitizerPrefixCache`!
+        let turn2 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_w3_t2"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: pin_hdrs,
+                raw_body: Bytes::from_static(
+                    br#"{"model":"claude-sonnet-4-6","stream":false,"max_tokens":64,"system":"ACME_SECRET line\nWorking directory: /Users/alice/myproj","messages":[{"role":"user","content":[{"type":"text","text":"Working directory: /Users/alice/myproj"}]},{"role":"assistant","content":[{"type":"text","text":"OK"}]},{"role":"user","content":[{"type":"text","text":"follow up","cache_control":{"type":"ephemeral"}}]}]}"#,
+                ),
+                api_key: master_key,
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(t2_resp) = turn2 else {
+            panic!("expected 200 on Turn 2");
+        };
+        assert_eq!(t2_resp.status, StatusCode::OK);
+        let cache_stats = runner.sanitizer_prefix_cache().lock().unwrap().stats();
+        assert!(
+            cache_stats.system_hits >= 1 && cache_stats.turns_reused >= 1,
+            "expected SanitizerPrefixCache system_hits >= 1 and turns_reused >= 1, got: {cache_stats:?}"
+        );
+
+        srv.abort();
     }
 }

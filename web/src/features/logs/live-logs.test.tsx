@@ -1036,5 +1036,41 @@ describe('request log detail parallel fetch, log stats key, and batch-only reset
     expect(html).toContain('写</span>0</span>')
     expect(html).toContain('写</span>1.5K</span>')
     expect(html).not.toContain('写</span>-</span>')
+    // Tokens column displays actual total loaded input tokens (uncached + cache write + cache read).
+    expect(html).toContain('↑</span>240.95K</span>')
+    expect(html).toContain('↑</span>2.5K</span>')
+  })
+
+  it('displays actualInputTokens in Tokens column when persona prompt tokens are hidden from billed inputTokens', () => {
+    const hiddenPromptRow = makeLogRow({
+      id: 'log_hidden_prompt',
+      requestId: 'req_hidden_prompt',
+      model: 'claude-sonnet-5-5',
+      inputTokens: 13,
+      actualInputTokens: 12413,
+      outputTokens: 25,
+      cacheCreationInputTokens: 0,
+      cacheReadInputTokens: 0,
+    })
+    mockState.infiniteResult = {
+      data: {
+        pages: [{ logs: [hiddenPromptRow], nextCursor: null, hasMore: false }],
+      },
+      error: null,
+      isLoading: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+
+    const html = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled={false}
+        onOpenDetail={() => {}}
+      />
+    )
+    expect(html).toContain('↑</span>12.41K</span>')
+    expect(html).toContain('注入提示词(不计费): 12.4K')
   })
 })

@@ -62,6 +62,13 @@ def main() -> int:
         "VM2API_ADMIN_PASSWORD": secrets.token_urlsafe(24),
         "VM2API_API_KEY": secrets.token_hex(32),
         "VM2API_DB_SECRET": secrets.token_hex(32),
+        "VM2API_DB_DRIVER": "postgres",
+        "POSTGRES_USER": "vm2api",
+        "POSTGRES_PASSWORD": secrets.token_hex(24),
+        "POSTGRES_DB": "vm2api",
+        "VM2API_PG_PORT": "5432",
+        "REDIS_PASSWORD": secrets.token_hex(24),
+        "VM2API_REDIS_PORT": "6379",
         "VM2API_CONTAINER_NAME": args.container_name,
         "VM2API_BIND_HOST": args.bind_host,
         "PORT": str(args.port),
@@ -72,10 +79,15 @@ def main() -> int:
         fd = os.open(env_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         print("Existing .env preserved. Review it locally before starting this deployment.")
-        missing = [key for key in ("COMPOSE_FILE", "VM2API_HOST_ROOT") if not env_has(env_path, key)]
+        missing = [
+            key
+            for key in ("COMPOSE_FILE", "VM2API_HOST_ROOT", "VM2API_DB_DRIVER", "POSTGRES_PASSWORD", "REDIS_PASSWORD")
+            if not env_has(env_path, key)
+        ]
         if missing:
-            print(f"Add to .env: COMPOSE_FILE={COMPOSE_FILE} and VM2API_HOST_ROOT={root} "
-                  f"(missing: {', '.join(missing)}).")
+            print(f"Review .env — recommended keys missing ({', '.join(missing)}). "
+                  f"Ensure COMPOSE_FILE={COMPOSE_FILE}, VM2API_HOST_ROOT={root}, "
+                  "and strong POSTGRES_PASSWORD / REDIS_PASSWORD are configured.")
         return 0
     except OSError as exc:
         print(f"Could not create .env: {exc}", file=sys.stderr)

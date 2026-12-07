@@ -4,7 +4,9 @@
 import argparse
 import json
 from pathlib import Path
+import secrets
 import subprocess
+import time
 import uuid
 
 
@@ -72,8 +74,9 @@ for name in ('cli-node', 'cc-node'):
     # Do not restore the call without a support-matrix change.
     print(name + ': x86 ELF ok, --version skipped (outside the ARM64 support matrix)')
 
+api_key = os.environ.get('VM2API_API_KEY') or secrets.token_hex(32)
 env = {**os.environ, 'HOST': '127.0.0.1', 'PORT': '18787', 'KIN_AUTO_SYNC_WRAP': '0',
-       'VM2API_ADMIN_PASSWORD': secrets.token_hex(24), 'VM2API_API_KEY': secrets.token_hex(32),
+       'VM2API_ADMIN_PASSWORD': secrets.token_hex(24), 'VM2API_API_KEY': api_key,
        'VM2API_DB_SECRET': secrets.token_hex(32)}
 server = subprocess.Popen(['/usr/local/bin/vm2api-entrypoint'], env=env,
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -90,6 +93,20 @@ try:
             time.sleep(0.5)
     with urllib.request.urlopen('http://127.0.0.1:18787/console', timeout=5) as response:
         assert response.status == 200
+    if expected.get('db_mode') == 'postgres':
+        req = urllib.request.Request(
+            'http://127.0.0.1:18787/api/panel/database/metrics',
+            headers={'Authorization': f'Bearer {api_key}'},
+        )
+        with urllib.request.urlopen(req, timeout=5) as response:
+            assert response.status == 200
+            payload = json.loads(response.read().decode('utf-8'))
+        data = payload.get('data') or {}
+        db_info = data.get('database') or {}
+        cache_info = data.get('cache') or {}
+        assert db_info.get('engine') == 'postgres', f'expected postgres engine, got {db_info}'
+        assert db_info.get('ok') is True, f'expected healthy postgres, got {db_info}'
+        assert 'redis' in str(cache_info.get('mode') or '').lower(), f'expected redis cache mode, got {cache_info}'
     for name in ('kin-worker', 'kin-egress', 'kin-api-kernel'):
         elf(root / 'bin' / name, 183, static=True)
         assert (root / 'bin' / name).read_bytes() == (root / 'image-bin' / name).read_bytes()
@@ -127,24 +144,85 @@ print('PASS: native control plane, amd64 cluster helpers, x86 payload deps, QEMU
 '''
 
 
+def cleanup_container(name):
+    result = subprocess.run(["docker", "inspect", "--format", "{{.Id}} {{.State.Running}}", name],
+                            capture_output=True, text=True)
+    if result.returncode == 0:
+        container_id, running = result.stdout.strip().split()
+        if running == "true":
+            subprocess.run(["docker", "stop", "--time", "5", container_id], check=False)
+        subprocess.run(["docker", "container", "rm", "-f", container_id], check=False)
+
+
+def wait_container_cmd(name, cmd, timeout_s=40):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        res = subprocess.run(["docker", "exec", name, *cmd], capture_output=True, text=True)
+        if res.returncode == 0:
+            return
+        time.sleep(0.5)
+    raise RuntimeError(f"container {name} failed readiness check: {' '.join(cmd)}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image")
+    parser.add_argument("--db-mode", choices=("postgres", "sqlite"), default="postgres")
     args = parser.parse_args()
-    expected = {"version": (ROOT / "VERSION").read_text().strip()}
-    name = "vm2api-arm64-smoke-" + uuid.uuid4().hex[:12]
+    expected = {"version": (ROOT / "VERSION").read_text().strip(), "db_mode": args.db_mode}
+    uid = uuid.uuid4().hex[:12]
+    name = f"vm2api-arm64-smoke-{uid}"
+    net_name = f"vm2api-arm64-smoke-net-{uid}"
+    pg_name = f"vm2api-arm64-smoke-pg-{uid}"
+    redis_name = f"vm2api-arm64-smoke-redis-{uid}"
+    created_net = False
     try:
-        subprocess.run(["docker", "run", "--name", name, "--platform", "linux/arm64",
-                        "--network", "none", "-i", "--entrypoint", "python3", args.image,
-                        "-", json.dumps(expected)], input=PROGRAM, text=True, check=True, timeout=210)
+        docker_cmd = ["docker", "run", "--name", name, "--platform", "linux/arm64"]
+        if args.db_mode == "postgres":
+            pg_pass = secrets.token_hex(16)
+            redis_pass = secrets.token_hex(16)
+            subprocess.run(["docker", "network", "create", "--internal", net_name], check=True)
+            created_net = True
+            subprocess.run(
+                [
+                    "docker", "run", "-d", "--name", pg_name, "--platform", "linux/arm64",
+                    "--network", net_name, "--network-alias", "postgres",
+                    "-e", "POSTGRES_USER=vm2api",
+                    "-e", f"POSTGRES_PASSWORD={pg_pass}",
+                    "-e", "POSTGRES_DB=vm2api",
+                    "-e", "PGDATA=/var/lib/postgresql/data",
+                    "postgres:18-alpine",
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "docker", "run", "-d", "--name", redis_name, "--platform", "linux/arm64",
+                    "--network", net_name, "--network-alias", "redis",
+                    "redis:8-alpine", "redis-server", "--save", "", "--appendonly", "no",
+                    "--requirepass", redis_pass,
+                ],
+                check=True,
+            )
+            wait_container_cmd(pg_name, ["pg_isready", "-U", "vm2api", "-d", "vm2api"])
+            wait_container_cmd(redis_name, ["redis-cli", "-a", redis_pass, "--no-auth-warning", "ping"])
+            docker_cmd.extend([
+                "--network", net_name,
+                "-e", "VM2API_DB_DRIVER=postgres",
+                "-e", f"DATABASE_URL=postgresql://vm2api:{pg_pass}@postgres:5432/vm2api?sslmode=disable",
+                "-e", f"REDIS_URL=redis://:{redis_pass}@redis:6379/0",
+            ])
+        else:
+            docker_cmd.extend(["--network", "none"])
+        docker_cmd.extend(["-i", "--entrypoint", "python3", args.image, "-", json.dumps(expected)])
+        subprocess.run(docker_cmd, input=PROGRAM, text=True, check=True, timeout=210)
     finally:
-        result = subprocess.run(["docker", "inspect", "--format", "{{.Id}} {{.State.Running}}", name],
-                                capture_output=True, text=True)
-        if result.returncode == 0:
-            container_id, running = result.stdout.strip().split()
-            if running == "true":
-                subprocess.run(["docker", "stop", "--time", "5", container_id], check=True)
-            subprocess.run(["docker", "container", "rm", container_id], check=True)
+        cleanup_container(name)
+        if args.db_mode == "postgres":
+            cleanup_container(pg_name)
+            cleanup_container(redis_name)
+        if created_net:
+            subprocess.run(["docker", "network", "rm", net_name], check=False)
 
 
 if __name__ == "__main__":

@@ -280,7 +280,7 @@ test('credentials/lifecycles GET is allowed for all roles and filters by slot_id
   }
 
   const os = await import('node:os')
-  const { createDatabase } = await import('../../src/lib/db/database.mjs')
+  const { openTestDatabase } = await import('../lib/pg-test-db.mjs')
   const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
   const { createCredentialLifecycleTracker } = await import('../../src/lib/stats/credential-lifecycle-tracker.mjs')
 
@@ -300,12 +300,13 @@ test('credentials/lifecycles GET is allowed for all roles and filters by slot_id
       codex: { chatgpt_account_id: 'acc-b' },
     }),
   )
-  const db = createDatabase({ dbPath: path.join(tmpDir, 'test.sqlite') })
+  const testDb = await openTestDatabase({ dbPath: path.join(tmpDir, 'test.sqlite'), prefix: 'panel_acl_lc' })
+  const db = testDb.db
   const slotRegistry = createSlotIdentityRegistry({ db })
   const lifecycleTracker = createCredentialLifecycleTracker({ db, slotRegistry, flushIntervalMs: 0 })
   t.after(async () => {
     await lifecycleTracker.stop()
-    db.close()
+    await testDb.close()
     fs.rmSync(tmpDir, { recursive: true, force: true })
   })
 
@@ -432,7 +433,7 @@ test('lifecycle events and auto-stop cancel ACL + SQL tenant isolation (includin
   assert.equal(authorizePanelRoute('GET', '/api/panel/gemini/environments/gem-01/auto-stop/cancel', 'user').ok, false)
 
   const os = await import('node:os')
-  const { createDatabase } = await import('../../src/lib/db/database.mjs')
+  const { openTestDatabase } = await import('../lib/pg-test-db.mjs')
   const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
   const { createCredentialLifecycleTracker } = await import('../../src/lib/stats/credential-lifecycle-tracker.mjs')
   const { createDeadSlotReaper, applyAutoStopPending } = await import('../../src/lib/vm/dead-slot-reaper.mjs')
@@ -477,7 +478,8 @@ test('lifecycle events and auto-stop cancel ACL + SQL tenant isolation (includin
     }),
   )
 
-  const db = createDatabase({ dbPath: path.join(tmpDir, 'test.sqlite') })
+  const testDb = await openTestDatabase({ dbPath: path.join(tmpDir, 'test.sqlite'), prefix: 'panel_acl_ev' })
+  const db = testDb.db
   const slotRegistry = createSlotIdentityRegistry({ db })
   const lifecycleTracker = createCredentialLifecycleTracker({ db, slotRegistry, flushIntervalMs: 0 })
   const settingsMap = new Map()
@@ -510,7 +512,7 @@ test('lifecycle events and auto-stop cancel ACL + SQL tenant isolation (includin
   t.after(async () => {
     deadSlotReaper.stop()
     await lifecycleTracker.stop()
-    db.close()
+    await testDb.close()
     fs.rmSync(tmpDir, { recursive: true, force: true })
   })
 
