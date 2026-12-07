@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.41 — 2026-12-08 · Gemini 图片重试切换租约时重置上游状态避免跨账号 529 误判（#3314）
+
+这一版只含 1 个 Gemini 图片调度器租约状态隔离修复合并（#3314）。
+
+- **Gemini 图片重试切号重置上游状态（2 文件）**（#3314）：
+  - `src/lib/gemini/scheduler.mjs`：`images()` 在获取新 `acquired` 租约并处理 `!item` 之前即刻重置 `lastAccountId`、`lastUpstreamModel` 与 `lastUpstreamStatus = null`，避免首个账号返回 529 后次账号在直连目标解析失败（503）时遗留前次 529 状态并误触过载冷却。
+  - `test/unit/scheduler-release-error-class.test.mjs`：在既有 `geminiScheduler.images releases failed leases...` 用例末尾补充双账号 `[529, 503]` 回归断言与活跃租约归零校验（0 新增测试文件）。
+- **载荷与数据库**：本版无新增数据库迁移，无 `deploy/payload.json` 变更（继续钉选 `payload-2026.12.07-cli-node-2.1.337-ssot`、CRAG `payload-2026.12.07-crag-6.0.6` 与 `crag-debian13 1.1.0`），无 Rust、Web 或 Go 改动。
+- **验证**：
+  - `#3314` GitHub Actions `ci`（`changes` / `backend` / `ci`）全绿；在合并最新 `origin/dev` 后完成 `node --check`、`biome check`、`npm run test:ci`（13/13）、`scheduler-release-error-class`（3/3）、`gemini-quota-admission`（12/12）、`gemini-routing-config`（11/11）及 `src/lib/gemini/scheduler.mjs` Broken-by-hand 验证。
+
 ## 2.0.40 — 2026-12-08 · Rust `gateway-proto` 增量 SSE 解码器零回扫性能优化（#3312）
 
 这一版只含 1 个 Rust SSE 流式解码器性能优化合并（#3312）。

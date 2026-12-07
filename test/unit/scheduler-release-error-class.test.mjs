@@ -112,6 +112,7 @@ test('geminiScheduler.images releases failed leases with valid Rust ErrorClass a
   const activeLeases = new Set()
   const releaseLog = []
   let nextOutcome = null
+  let unavailableTarget = null
 
   const strictRt = {
     async ensureNodes() {},
@@ -179,6 +180,7 @@ test('geminiScheduler.images releases failed leases with valid Rust ErrorClass a
     },
     directClient: {
       async resolveTarget({ id }) {
+        if (id === unavailableTarget) return null
         return { id, socketPath: `/tmp/${id}.sock` }
       },
       async submitDirectImages({ target }) {
@@ -260,4 +262,32 @@ test('geminiScheduler.images releases failed leases with valid Rust ErrorClass a
   assert.equal(activeLeases.size, 0)
   assert.equal(releaseLog.length, 1)
   assert.deepEqual(releaseLog[0].payload, { outcome: 'aborted' })
+
+  // The first account's 529 must not impose an overload cooldown on a second account
+  // whose direct target cannot be resolved and therefore never returned an HTTP status.
+  releaseLog.length = 0
+  unavailableTarget = 'env-2'
+  nextOutcome = () => ({
+    ok: false,
+    status: 529,
+    error: Object.assign(new Error('Provider overloaded'), { status: 529, code: 'gemini_upstream_unavailable' }),
+  })
+  let unavailableError
+  await assert.rejects(
+    scheduler.images({
+      model: 'gemini-3.1-flash-image',
+      body: { model: 'gemini-3.1-flash-image', prompt: 'draw a tree' },
+    }),
+    (err) => {
+      unavailableError = err
+      return err?.code === 'gemini_host_unavailable' && err.accountId === 'env-2'
+    },
+  )
+  assert.equal(activeLeases.size, 0)
+  assert.deepEqual(
+    releaseLog.map(({ payload }) => payload.http_status),
+    [529, 503],
+  )
+  assert.notEqual(releaseLog[1].payload.error_class, 'overloaded529')
+  assert.equal(unavailableError.upstreamStatus, undefined)
 })
