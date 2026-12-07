@@ -242,6 +242,48 @@ describe('kindFromModel / slotAccountLabel', () => {
         email: 'pro@example.com',
       })
     ).toBe('主号-Pro')
+    // #2987: 显式保存与非自动槽位 ID 相同的自定义名称（如 `gpt-demo`）在列表与标题中必须保留，不得被当成自动编号隐藏
+    expect(
+      slotCustomName({
+        id: 'gpt-demo',
+        slot_code: 'vm-c-01',
+        slot_seq: 1,
+        name: 'gpt-demo',
+      })
+    ).toBe('gpt-demo')
+    expect(
+      slotCustomName({
+        id: 'gpt-demo',
+        slot_code: 'vm-c-01',
+        slot_seq: 1,
+        name: 'gpt-demo',
+        email: 'demo@openai.example',
+      })
+    ).toBe('gpt-demo')
+    expect(
+      slotDisplayTitle({
+        id: 'gpt-demo',
+        slot_code: 'vm-c-01',
+        slot_seq: 1,
+        name: 'gpt-demo',
+      })
+    ).toBe('gpt-demo')
+    expect(
+      slotCustomName({
+        id: 'gpt-demo',
+        slot_code: 'vm-c-01',
+        slot_seq: 1,
+        name: 'vm-c-01',
+      })
+    ).toBe('')
+    expect(
+      slotCustomName({
+        id: 'gemini-aaaaaaaaaaaaaaaaaaaaaaaa',
+        slot_code: 'g-01',
+        slot_seq: 1,
+        name: 'gemini-aaaaaaaaaaaaaaaaaaaaaaaa',
+      })
+    ).toBe('')
     expect(slotCodeOf({ id: 'vm-31', name: 'vm-c-01' })).toBe('vm-c-01')
     expect(
       slotDisplayTitle({

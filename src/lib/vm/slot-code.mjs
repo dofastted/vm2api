@@ -133,10 +133,14 @@ export function rawIdFromSlotId(slotId) {
   return s.startsWith('gemini:') ? s.slice('gemini:'.length) : s
 }
 
+const LEGACY_AUTO_VM_ID_RE =
+  /^(?:0*\d+|vm-(?:[ac]-|codex-)?0*\d+|(?:gemini:)?(?:g|gemini)-0*\d+|(?:gemini:)?gemini-[0-9a-f]{12,})$/i
+
 /**
  * Return true when `name` is an empty/legacy auto-generated VM name
- * (`""`, `"01"`, `"31"`, `"vm-01"`, or matching `vmId` case-insensitively).
- * Genuine user custom names (e.g. `"主号-Pro"`, `"team-us"`) return false.
+ * (`""`, `"01"`, `"31"`, `"vm-01"`, or matching an auto-generated `vmId` case-insensitively).
+ * Genuine user custom names — including names explicitly matching a non-auto slot ID
+ * such as `"gpt-demo"` (#2987) — return false.
  * @param {string|null|undefined} name
  * @param {string|null|undefined} vmId
  * @returns {boolean}
@@ -144,10 +148,10 @@ export function rawIdFromSlotId(slotId) {
 export function isLegacyDefaultVmName(name, vmId = null) {
   const trimmed = String(name ?? '').trim()
   if (!trimmed) return true
-  const id = String(vmId ?? '').trim()
-  if (id && trimmed.toLowerCase() === id.toLowerCase()) return true
   if (/^vm-\d+$/i.test(trimmed)) return true
   if (/^\d+$/.test(trimmed)) return true
+  const id = String(vmId ?? '').trim()
+  if (id && LEGACY_AUTO_VM_ID_RE.test(id) && trimmed.toLowerCase() === id.toLowerCase()) return true
   return false
 }
 
