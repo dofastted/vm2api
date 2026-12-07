@@ -639,7 +639,7 @@ const NORMALIZATION_RULES = Object.freeze([
           )
           .replace(/(?<![A-Za-z0-9_@.-])Anthropic(?:'s|’s)?(?![A-Za-z0-9_-]|\.[A-Za-z0-9_*])/gi, 'Antigravity CLI')
           .replace(
-            /(?<![A-Za-z0-9_@.-])Claude(?:'s|’s)?(?![A-Za-z0-9_-]|-?(?:opus|sonnet|haiku|3|4)\b|\.[A-Za-z0-9_*])/gi,
+            /(?<![A-Za-z0-9_@.\\/-])Claude(?:'s|’s)?(?![A-Za-z0-9_\\-]|\/(?!(?:Antigravity|Anthropic|Codex|Gemini)\b)|-?(?:opus|sonnet|haiku|3|4)\b|\.[A-Za-z0-9_*])/gi,
             'Antigravity CLI',
           ),
       )
