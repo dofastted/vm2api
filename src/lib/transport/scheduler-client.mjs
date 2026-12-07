@@ -905,6 +905,7 @@ export class SchedulerClient {
         config_snapshot: payload.config_snapshot,
         ...(payload.active_sticky_bindings ? { active_sticky_bindings: payload.active_sticky_bindings } : {}),
         ...(payload.active_penalties ? { active_penalties: payload.active_penalties } : {}),
+        ...(payload.sticky_reset_watermarks ? { sticky_reset_watermarks: payload.sticky_reset_watermarks } : {}),
         ...(payload.initial_telemetry ? { initial_telemetry: payload.initial_telemetry } : {}),
       }
       const res = await this.#rawRequest('POST', '/internal/v1/bootstrap', body, {

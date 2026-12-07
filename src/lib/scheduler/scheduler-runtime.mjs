@@ -2204,6 +2204,9 @@ export class SchedulerRuntime {
       })
     }
     if (!updates.length) return
+    for (const u of updates) {
+      if (u?.node_key) this.#lastPushedTelemetryByKey.delete(u.node_key)
+    }
     if (typeof this.#client?.enqueueTelemetry === 'function') {
       try {
         this.#client.enqueueTelemetry(updates)
@@ -3724,6 +3727,7 @@ export class SchedulerRuntime {
         const ack = Number(res?.config_version)
         const committed = Number.isFinite(ack) && ack > 0 ? ack : nextVersion
         this.#configVersion = Math.max(this.#configVersion, committed)
+        this.#resetTelemetryTracking()
       },
     }
   }
@@ -4146,22 +4150,24 @@ export class SchedulerRuntime {
 
     const payload = process.env.KIN_GATEWAY_EMBEDDED === '1' ? { source: 'control_plane', nodes: toPush } : toPush
     const res = await this.#client.pushTelemetry(payload)
-    if (isExplicitArray) {
-      for (const u of toPush) {
-        if (u?.node_key) this.#lastPushedTelemetryByKey.delete(u.node_key)
+    if (res?.ok !== false) {
+      if (isExplicitArray) {
+        for (const u of toPush) {
+          if (u?.node_key) this.#lastPushedTelemetryByKey.delete(u.node_key)
+        }
+      } else if (isFullPush) {
+        this.#lastPushedTelemetryByKey.clear()
+        for (const [key, json] of serialized) {
+          this.#lastPushedTelemetryByKey.set(key, json)
+        }
+        this.#lastFullTelemetryPushAt = now
+      } else {
+        for (const [key, json] of serialized) {
+          this.#lastPushedTelemetryByKey.set(key, json)
+        }
       }
-    } else if (isFullPush) {
-      this.#lastPushedTelemetryByKey.clear()
-      for (const [key, json] of serialized) {
-        this.#lastPushedTelemetryByKey.set(key, json)
-      }
-      this.#lastFullTelemetryPushAt = now
-    } else {
-      for (const [key, json] of serialized) {
-        this.#lastPushedTelemetryByKey.set(key, json)
-      }
+      this.invalidateLiveSnapshot()
     }
-    this.invalidateLiveSnapshot()
     return res
   }
 
