@@ -149,9 +149,10 @@ pub struct FsmConfig {
 impl Default for FsmConfig {
     fn default() -> Self {
         Self {
-            boot_grace_ms: 5 * 60 * 1000,
+            // Aligned with panel `DEFAULT_CONFIG` (`boot_grace_min=10`, `max_failures=2`).
+            boot_grace_ms: 10 * 60 * 1000,
             degraded_threshold: 1,
-            cooldown_threshold: 3,
+            cooldown_threshold: 2,
             quarantine_threshold: 6,
             cooldown_base_ms: 15_000,
             cooldown_max_ms: 5 * 60 * 1000,
@@ -177,9 +178,11 @@ pub struct ProbeConfig {
 impl Default for ProbeConfig {
     fn default() -> Self {
         Self {
+            // Disabled by default to avoid double-probe storms alongside control-plane probing.
             enabled: false,
-            interval_ms: 60_000,
-            timeout_ms: 10_000,
+            // Aligned with panel `DEFAULT_CONFIG` (`probe_interval_min=10`, `probe_timeout_ms=8000`).
+            interval_ms: 600_000,
+            timeout_ms: 8_000,
             concurrency: 32,
             jitter_pct: 20,
             default_target: "1.1.1.1:443".to_owned(),
@@ -207,6 +210,14 @@ pub struct Route {
     pub pin_mode: PinMode,
     pub policy_blocked: bool,
     pub manually_disabled: bool,
+    /// Optional per-route override for `Config::domain_forward`.
+    /// When `None`, falls back to top-level `Config::domain_forward`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_forward: Option<bool>,
+    /// Optional per-route override for `Config::dns_empty_types` (evaluated BEFORE DNS cache lookup).
+    /// `Some(vec![])` explicitly disables top-level `Config::dns_empty_types` for this route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_empty_types: Option<Vec<u16>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route_key: Option<String>,
     /// Optional per-route password for explicit SOCKS5 / HTTP CONNECT listeners;
@@ -231,6 +242,8 @@ impl fmt::Debug for Route {
             .field("pin_mode", &self.pin_mode)
             .field("policy_blocked", &self.policy_blocked)
             .field("manually_disabled", &self.manually_disabled)
+            .field("domain_forward", &self.domain_forward)
+            .field("dns_empty_types", &self.dns_empty_types)
             .field("route_key", &self.route_key)
             .field(
                 "explicit_password",
@@ -280,6 +293,10 @@ pub struct Config {
     pub route_rev: u64,
     pub lease_epoch: u64,
     pub tls_probe_required: bool,
+    pub policy_blocked: bool,
+    pub manually_disabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
     pub pin_mode: PinMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bind_source_ip: Option<String>,
@@ -345,6 +362,9 @@ impl Default for Config {
             route_rev: 0,
             lease_epoch: 0,
             tls_probe_required: false,
+            policy_blocked: false,
+            manually_disabled: false,
+            tenant_id: None,
             pin_mode: PinMode::Strict,
             bind_source_ip: None,
             dial_timeout_ms: DEFAULT_DIAL_TIMEOUT_MS,
