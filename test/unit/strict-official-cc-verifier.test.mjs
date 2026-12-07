@@ -1390,3 +1390,74 @@ test('claude-desktop-3p multi-block messages[0] fp3 verification preserves spoof
   assert.equal(cliRes.tier, 'spoofed_cc')
   assert.ok(cliRes.failReasons.includes('fp3_mismatch'))
 })
+
+test('Windows PowerShell mode satisfies shell core-tool requirement alongside Bash while keeping Read/Edit/spoofed_cc boundaries (#3203)', () => {
+  const pwshCoreTools = [
+    { name: 'PowerShell', input_schema: { type: 'object' } },
+    { name: 'Read', input_schema: { type: 'object' } },
+    { name: 'Edit', input_schema: { type: 'object' } },
+  ]
+  assert.equal(hasStandardOfficialCoreTools(pwshCoreTools), true)
+  assert.equal(hasStandardOfficialCoreTools([{ name: 'powershell' }, { name: 'Read' }, { name: 'Edit' }]), false)
+  assert.equal(
+    hasStandardOfficialCoreTools([
+      { type: 'custom_nonstandard', name: 'PowerShell' },
+      { name: 'Read' },
+      { name: 'Edit' },
+    ]),
+    false,
+  )
+
+  const userPrompt = 'run Get-ChildItem on Windows'
+  const desktopHeaders = makeDirectHeaders({
+    'user-agent': 'claude-cli/2.1.334 (external, claude-desktop-3p, agent-sdk/0.3.334)',
+    'x-stainless-os': 'Windows',
+  })
+  const desktopBody = {
+    model: 'claude-sonnet-4-6',
+    max_tokens: 4096,
+    system: [
+      { type: 'text', text: billingLine('2.1.334', userPrompt, 'claude-desktop-3p') },
+      { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+    ],
+    tools: pwshCoreTools,
+    metadata: { user_id: VALID_USER_ID },
+    messages: [{ role: 'user', content: userPrompt }],
+  }
+
+  const directOk = verifyOfficialClaudeCode(desktopHeaders, desktopBody)
+  assert.equal(directOk.official, true, JSON.stringify(directOk))
+  assert.equal(directOk.tier, 'official_direct')
+  assert.equal(directOk.allowPassthrough, true)
+
+  const proxiedOk = verifyOfficialClaudeCode(
+    { 'user-agent': 'Go-http-client/2.0', 'anthropic-version': '2023-06-01' },
+    desktopBody,
+    { detectProxiedOfficialCc: true },
+  )
+  assert.equal(proxiedOk.official, true, JSON.stringify(proxiedOk))
+  assert.equal(proxiedOk.tier, 'official_proxied')
+
+  // Boundary 1: Read and Edit are still individually required even with PowerShell
+  for (const [label, tools] of [
+    ['pwsh_no_read', [{ name: 'PowerShell' }, { name: 'Edit' }, { name: 'Glob' }]],
+    ['pwsh_no_edit', [{ name: 'PowerShell' }, { name: 'Read' }, { name: 'Glob' }]],
+  ]) {
+    assert.equal(hasStandardOfficialCoreTools(tools), false, label)
+    const res = verifyOfficialClaudeCode(desktopHeaders, { ...desktopBody, tools })
+    assert.equal(res.official, false, label)
+    assert.ok(res.failReasons.includes('missing_standard_tools'), label)
+  }
+
+  // Boundary 2: spoofed_cc boundary (bad fp3) still fails even when PowerShell core tools are present
+  const spoofedRes = verifyOfficialClaudeCode(desktopHeaders, {
+    ...desktopBody,
+    system: [
+      { type: 'text', text: billingLine('2.1.334', 'different prompt', 'claude-desktop-3p') },
+      { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+    ],
+  })
+  assert.equal(spoofedRes.official, false)
+  assert.equal(spoofedRes.tier, 'spoofed_cc')
+  assert.ok(spoofedRes.failReasons.includes('fp3_mismatch'))
+})
