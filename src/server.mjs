@@ -51,6 +51,7 @@ import {
   googleModelEntry,
   callGeminiHost,
   isGeminiPublicPath,
+  isGeminiResponsesCompactPath,
   isGeminiSharedPath,
   parseGeminiGeneratePath,
   parseGeminiModelGetPath,
@@ -3016,6 +3017,10 @@ const server = http.createServer(async (req, res) => {
     if (isGeminiSharedPath(p)) {
       if (!(await requireAuthAsync(req, res))) return
       if (keyScopeFromRequest(req).group_type === 'gemini') return handleGeminiPublic(req, res)
+    }
+    if (req.method === 'POST' && isGeminiResponsesCompactPath(p)) {
+      if (!(await requireAuthAsync(req, res))) return
+      return handleGeminiPublic(req, res)
     }
 
     if (req.method === 'POST' && (p === '/v1/chat/completions' || p === '/chat/completions')) {

@@ -836,6 +836,7 @@ dependencies = [
 name = "gateway-proto"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "compact_str",
  "gateway-ir",

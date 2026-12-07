@@ -1063,6 +1063,15 @@ fn extract_chat_text_parts(content: Option<&Value>) -> Result<Vec<String>, WireE
                             }
                         }
                     }
+                    "compaction" | "compaction_summary" | "compactionSummary" => {
+                        if let Some(txt) =
+                            crate::wire::openai_responses::extract_compaction_item_text(pobj)
+                        {
+                            if !txt.trim().is_empty() {
+                                out.push(txt);
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1254,6 +1263,23 @@ fn parse_chat_user_content(
                                 is_system_context: false,
                                 readonly_protected: true,
                             });
+                        }
+                    }
+                    "compaction" | "compaction_summary" | "compactionSummary" => {
+                        if let Some(txt) =
+                            crate::wire::openai_responses::extract_compaction_item_text(pobj)
+                        {
+                            if !txt.trim().is_empty() {
+                                preview.push_tail(&txt);
+                                push_anthropic_text_segments(
+                                    FlatRole::User,
+                                    &txt,
+                                    None,
+                                    None,
+                                    seen_assistant,
+                                    req,
+                                );
+                            }
                         }
                     }
                     _ => {}

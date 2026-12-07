@@ -598,6 +598,9 @@ fn classify_inbound_http_route(method: &Method, uri: &Uri) -> Option<InboundEndp
             Some(InboundEndpointKind::OpenAiChatCompletions)
         }
         "/v1/responses" | "/responses" => Some(InboundEndpointKind::OpenAiResponsesHttp),
+        "/v1/responses/compact" | "/responses/compact" => {
+            Some(InboundEndpointKind::OpenAiResponsesCompact)
+        }
         "/v1/responses/input_tokens" | "/responses/input_tokens" => {
             Some(InboundEndpointKind::OpenAiResponsesInputTokens)
         }

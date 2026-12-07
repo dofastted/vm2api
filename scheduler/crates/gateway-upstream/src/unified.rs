@@ -71,6 +71,7 @@ use gateway_proto::wire::openai_chat::{
 };
 use gateway_proto::wire::openai_responses::{
     OpenAiResponsesResponseRenderer, OpenAiResponsesStreamEncoder, OpenAiResponsesWireParser,
+    has_compact_header, is_compact_flat_request, render_responses_compaction,
     render_responses_input_tokens,
 };
 use gateway_proto::wire::{
@@ -178,6 +179,7 @@ pub enum InboundEndpointKind {
     AnthropicCountTokens,
     OpenAiChatCompletions,
     OpenAiResponsesHttp,
+    OpenAiResponsesCompact,
     OpenAiResponsesWs,
     OpenAiResponsesInputTokens,
     Gemini { path_and_query: String },
@@ -189,6 +191,7 @@ impl InboundEndpointKind {
             Self::AnthropicMessages | Self::AnthropicCountTokens => WireProtocol::Anthropic,
             Self::OpenAiChatCompletions => WireProtocol::OpenAiChat,
             Self::OpenAiResponsesHttp
+            | Self::OpenAiResponsesCompact
             | Self::OpenAiResponsesWs
             | Self::OpenAiResponsesInputTokens => WireProtocol::OpenAiResponses,
             Self::Gemini { .. } => WireProtocol::Gemini,
@@ -1055,6 +1058,7 @@ fn extract_facts_for_endpoint(
             OpenAiChatWireParser.extract_facts(raw, headers)
         }
         InboundEndpointKind::OpenAiResponsesHttp
+        | InboundEndpointKind::OpenAiResponsesCompact
         | InboundEndpointKind::OpenAiResponsesWs
         | InboundEndpointKind::OpenAiResponsesInputTokens => {
             OpenAiResponsesWireParser.extract_facts(raw, headers)
@@ -1082,6 +1086,7 @@ fn parse_normalized_for_endpoint(
             OpenAiChatWireParser.parse_normalized(raw, headers)
         }
         InboundEndpointKind::OpenAiResponsesHttp
+        | InboundEndpointKind::OpenAiResponsesCompact
         | InboundEndpointKind::OpenAiResponsesWs
         | InboundEndpointKind::OpenAiResponsesInputTokens => {
             OpenAiResponsesWireParser.parse_normalized(raw, headers)
@@ -1100,6 +1105,7 @@ fn make_client_stream_encoder(kind: &InboundEndpointKind) -> Box<dyn ClientStrea
         }
         InboundEndpointKind::OpenAiChatCompletions => Box::new(OpenAiChatStreamEncoder::default()),
         InboundEndpointKind::OpenAiResponsesHttp
+        | InboundEndpointKind::OpenAiResponsesCompact
         | InboundEndpointKind::OpenAiResponsesInputTokens => {
             Box::new(OpenAiResponsesStreamEncoder::new_sse())
         }
@@ -1123,6 +1129,7 @@ fn render_nonstream_for_endpoint(
             AnthropicResponseRenderer.render_with_service_tier(collected, service_tier)
         }
         InboundEndpointKind::OpenAiChatCompletions => OpenAiChatResponseRenderer.render(collected),
+        InboundEndpointKind::OpenAiResponsesCompact => render_responses_compaction(collected),
         InboundEndpointKind::OpenAiResponsesHttp
         | InboundEndpointKind::OpenAiResponsesWs
         | InboundEndpointKind::OpenAiResponsesInputTokens => {
@@ -1705,6 +1712,27 @@ impl FailoverRunner {
             return Ok(UnifiedExecutionOutcome::FallbackToNode);
         }
 
+        // Step 1c0: `/v1/responses/compact` & `/responses/compact` are strictly Gemini-only.
+        // Reject non-Gemini models (`claude-*`, `gpt-*`, etc.) even on `group_type == "gemini"` keys.
+        if ctx.endpoint_kind == InboundEndpointKind::OpenAiResponsesCompact
+            && !matches!(
+                classify_model_family_and_virtual_pool(&ctx.endpoint_kind, &facts.requested_model),
+                Some((ModelFamily::Gemini, _))
+            )
+        {
+            let err = CanonicalStreamError {
+                code: CompactString::const_new("unsupported_endpoint"),
+                message: format!("{} is only supported for Gemini models", ctx.path),
+                status: 404,
+                retryable: false,
+                is_context_length_exceeded: false,
+            };
+            return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                inbound_proto,
+                &err,
+            )));
+        }
+
         // Step 1c1: Anthropic `/v1/messages/count_tokens` feature gate (`src/server.mjs:2946`).
         // Off by default unless `routing.compatibility.count_tokens === true`.
         if ctx.endpoint_kind == InboundEndpointKind::AnthropicCountTokens
@@ -2190,6 +2218,25 @@ impl FailoverRunner {
                 drop(active_lease);
                 return Ok(UnifiedExecutionOutcome::FallbackToNode);
             }
+            if ctx.endpoint_kind == InboundEndpointKind::OpenAiResponsesCompact
+                && target_channel != TargetChannel::GeminiCrag
+            {
+                drop(active_lease);
+                let err = CanonicalStreamError {
+                    code: CompactString::const_new("unsupported_endpoint"),
+                    message: format!(
+                        "{} is only supported for Gemini models routed to craggemini",
+                        ctx.path
+                    ),
+                    status: 404,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                };
+                return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                    inbound_proto,
+                    &err,
+                )));
+            }
 
             distinct_nodes.insert(node.node_key.clone());
             if !exclude_nodes.contains(&node.node_key) {
@@ -2394,11 +2441,36 @@ impl FailoverRunner {
                     );
                 }
 
-                let prefix_session_seed = facts
-                    .session_key
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .or(effective_pre_session_id.as_deref());
+                let is_responses_compact_route =
+                    ctx.endpoint_kind == InboundEndpointKind::OpenAiResponsesCompact;
+                let body_is_compact = if target_channel == TargetChannel::GeminiCrag {
+                    is_compact_flat_request(&shared_flat.directives, &shared_flat.items)
+                } else {
+                    false
+                };
+                let is_gemini_compact = target_channel == TargetChannel::GeminiCrag
+                    && (is_responses_compact_route
+                        || has_compact_header(&ctx.headers)
+                        || body_is_compact);
+                if is_gemini_compact {
+                    let extra = &mut draft.passthrough_mut().extra_fields;
+                    extra.insert("is_compact".to_owned(), Value::Bool(true));
+                    extra.insert(
+                        "is_responses_compact_route".to_owned(),
+                        Value::Bool(is_responses_compact_route),
+                    );
+                    extra.insert("body_is_compact".to_owned(), Value::Bool(body_is_compact));
+                }
+
+                let prefix_session_seed = if is_gemini_compact {
+                    None
+                } else {
+                    facts
+                        .session_key
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or(effective_pre_session_id.as_deref())
+                };
                 let mut pending_sanitizer_commit = match run_sanitizer_with_prefix_cache(
                     self.sanitizer_prefix_cache(),
                     target_channel,
@@ -2769,7 +2841,9 @@ impl FailoverRunner {
                                 let _ = guard.release_ok(None, None, quota_hdrs);
                             }
 
-                            if inbound_proto == WireProtocol::OpenAiResponses {
+                            if inbound_proto == WireProtocol::OpenAiResponses
+                                && ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesCompact
+                            {
                                 let mut full_items = shared_flat.items.clone();
                                 append_collected_blocks_to_items(
                                     &mut full_items,
@@ -3220,7 +3294,8 @@ impl FailoverRunner {
                     let (tx, rx) = mpsc::channel::<Bytes>(self.config().stream_channel_capacity);
                     let id_map = draft.id_map.clone();
                     let prev_store = Arc::clone(self.previous_responses());
-                    let record_prev = inbound_proto == WireProtocol::OpenAiResponses;
+                    let record_prev = inbound_proto == WireProtocol::OpenAiResponses
+                        && ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesCompact;
                     let base_dirs = shared_flat.directives.clone();
                     let base_items = shared_flat.items.clone();
                     let auth_store = Arc::clone(self.auth_store());
@@ -3719,10 +3794,26 @@ impl FailoverRunner {
                     .model
                     .clone()
                     .unwrap_or_else(|| draft.effective_model().to_owned());
-                let resp = self
+                let mut resp = self
                     .gemini_client()
                     .dispatch_gemini(vm_rec, &outbound, fb_timeout, idle_timeout)
                     .await?;
+                if resp.status == StatusCode::NOT_FOUND
+                    && outbound.endpoint_path.ends_with("/responses/compact")
+                {
+                    // Rolling-upgrade fallback for older craggemini kernels lacking `/responses/compact`:
+                    // `outbound` already carries `x-craggemini-compact: 1`, `x-craggemini-session-ephemeral: 1`,
+                    // cleared tools, and the default compaction prompt.
+                    let mut fallback = outbound;
+                    let prefix = fallback
+                        .endpoint_path
+                        .trim_end_matches("/responses/compact");
+                    fallback.endpoint_path = CompactString::new(format!("{prefix}/messages"));
+                    resp = self
+                        .gemini_client()
+                        .dispatch_gemini(vm_rec, &fallback, fb_timeout, idle_timeout)
+                        .await?;
+                }
                 let dec = GeminiUpstreamEventDecoder::new(
                     Some(slot_ctx.account_id.clone()),
                     upstream_model.clone(),
