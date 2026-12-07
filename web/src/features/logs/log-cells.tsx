@@ -170,7 +170,7 @@ export function ModelDisplayWithRedirect({
       {audit.secondaryActualModel ? (
         <Tooltip>
           <TooltipTrigger asChild>
-            <div className='flex cursor-help items-center gap-1 truncate text-xs text-muted-foreground'>
+            <div className='logs-text-meta flex cursor-help items-center gap-1 truncate text-muted-foreground'>
               ↳ {audit.secondaryActualModel}
             </div>
           </TooltipTrigger>

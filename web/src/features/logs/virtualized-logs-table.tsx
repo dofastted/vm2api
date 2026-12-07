@@ -5,6 +5,10 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
 } from 'react'
 import { QueryClientContext, useInfiniteQuery } from '@tanstack/react-query'
 import type { UsageLogFilters, UsageLogRow } from '@/types/panel-usage-logs'
@@ -36,8 +40,9 @@ import {
   ThinkingEffortDisplay,
 } from './log-cells'
 import {
-  clientSessionLabel,
+  cacheReadTokenStyle,
   cacheWriteSplit,
+  clientSessionLabel,
   copyText,
   dedupeUsageLogs,
   displayInputTokens,
@@ -48,6 +53,19 @@ import {
   resolveLiveMeta,
   resolveModelAuditDisplay,
 } from './log-display'
+import {
+  DEFAULT_LOGS_APPEARANCE,
+  LOGS_COLUMN_ORDER,
+  LOGS_COLUMN_SPECS,
+  clampColumnWidth,
+  computeTableMinWidth,
+  getColumnLayoutStyle,
+  getLogsRowHeights,
+  getLogsThemeClass,
+  type LogsAppearancePrefs,
+  type LogsColumnId,
+  type LogsColumnWidths,
+} from './logs-display-prefs'
 import { ProviderCell } from './provider-chain-popover'
 import {
   fetchUsageLogsPage,
@@ -56,8 +74,6 @@ import {
 } from './queries'
 import { RelativeTime } from './relative-time'
 
-const ROW_HEIGHT = 52
-const MOBILE_ROW_HEIGHT = 88
 const SCROLL_TOP_THRESHOLD = 500
 const TIME_MODE_STORAGE_KEY = 'kin.logs.time-mode'
 
@@ -134,17 +150,60 @@ const TTL_BADGE =
   'text-[10px] leading-tight px-1 bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/30 dark:text-blue-300 dark:border-blue-800'
 
 function HeadCell({
+  col,
+  style,
   className,
   title,
+  isResizing,
+  onResizePointerDown,
+  onResizeDoubleClick,
+  onResizeKeyDown,
   children,
 }: {
-  className: string
+  col: LogsColumnId
+  style: CSSProperties
+  className?: string
   title?: string
-  children: string
+  isResizing: boolean
+  onResizePointerDown: (
+    col: LogsColumnId,
+    event: ReactPointerEvent<HTMLDivElement>
+  ) => void
+  onResizeDoubleClick: (col: LogsColumnId) => void
+  onResizeKeyDown: (
+    col: LogsColumnId,
+    event: ReactKeyboardEvent<HTMLDivElement>
+  ) => void
+  children: ReactNode
 }) {
   return (
-    <div className={cn('truncate px-1.5', className)} title={title ?? children}>
-      {children}
+    <div
+      data-col={col}
+      style={style}
+      className={cn('relative flex h-full items-center px-1.5', className)}
+    >
+      <span
+        className='block min-w-0 flex-1 truncate'
+        title={title ?? (typeof children === 'string' ? children : undefined)}
+      >
+        {children}
+      </span>
+      <div
+        data-logs-resize-handle=''
+        data-col={col}
+        data-resizing={isResizing ? 'true' : undefined}
+        role='separator'
+        aria-orientation='vertical'
+        aria-label={`调整${LOGS_COLUMN_SPECS[col].label}列宽`}
+        title='拖动调整列宽，双击复原'
+        tabIndex={0}
+        onPointerDown={(event) => onResizePointerDown(col, event)}
+        onDoubleClick={(event) => {
+          event.stopPropagation()
+          onResizeDoubleClick(col)
+        }}
+        onKeyDown={(event) => onResizeKeyDown(col, event)}
+      />
     </div>
   )
 }
@@ -195,11 +254,13 @@ function LogRow({
   row,
   hidden,
   timeMode,
+  columnStyles,
   onOpenDetail,
 }: {
   row: UsageLogRow
   hidden: (column: LogsTableColumn) => boolean
   timeMode: 'relative' | 'absolute'
+  columnStyles: Record<LogsColumnId, CSSProperties>
   onOpenDetail: OpenDetail
 }) {
   const inFlight = isInFlightLog(row)
@@ -212,6 +273,7 @@ function LogRow({
     oneH: row.cacheCreation1hInputTokens,
     ttl: row.cacheTtlApplied,
   })
+  const cacheReadStyle = cacheReadTokenStyle(row.cacheReadInputTokens)
   const rate = calculateOutputRate(row.outputTokens, row.generationMs)
   const showRate = rate != null
   const effectiveTtftMs = live?.ttftMs ?? row.ttftMs
@@ -245,12 +307,18 @@ function LogRow({
 
   return (
     <>
-      <div className='min-w-[68px] flex-[0.65] truncate pr-1.5 pl-3 font-mono text-xs'>
+      <div
+        data-col='time'
+        style={columnStyles.time}
+        className='logs-text-mono truncate pr-1.5 pl-3 font-mono'
+      >
         <RelativeTime date={row.createdAt} mode={timeMode} fallback='-' />
       </div>
       {hidden('user') ? null : (
         <div
-          className='min-w-[50px] flex-[0.8] truncate px-1.5 text-sm'
+          data-col='user'
+          style={columnStyles.user}
+          className='logs-text-body truncate px-1.5'
           title={row.userName ?? undefined}
         >
           {row.userName || '-'}
@@ -258,20 +326,26 @@ function LogRow({
       )}
       {hidden('key') ? null : (
         <div
-          className='min-w-[50px] flex-[0.6] truncate px-1.5 font-mono text-xs'
+          data-col='key'
+          style={columnStyles.key}
+          className='logs-text-mono truncate px-1.5 font-mono'
           title={row.keyName ?? undefined}
         >
           {row.keyName || '-'}
         </div>
       )}
       {hidden('sessionId') ? null : (
-        <div className='min-w-[80px] flex-[0.8] px-1.5'>
+        <div
+          data-col='sessionId'
+          style={columnStyles.sessionId}
+          className='px-1.5'
+        >
           {row.sessionId ? (
             <Tooltip delayDuration={300}>
               <TooltipTrigger asChild>
                 <button
                   type='button'
-                  className='w-full cursor-pointer truncate text-left font-mono text-xs hover:underline'
+                  className='logs-text-mono w-full cursor-pointer truncate text-left font-mono hover:underline'
                   onClick={() => row.sessionId && void copyText(row.sessionId)}
                 >
                   {row.sessionId}
@@ -289,30 +363,40 @@ function LogRow({
               </TooltipContent>
             </Tooltip>
           ) : (
-            <span className='font-mono text-xs text-muted-foreground'>-</span>
+            <span className='logs-text-mono font-mono text-muted-foreground'>
+              -
+            </span>
           )}
         </div>
       )}
       {hidden('ip') ? null : (
-        <div className='min-w-[90px] flex-[0.8] overflow-hidden px-1.5'>
+        <div
+          data-col='ip'
+          style={columnStyles.ip}
+          className='overflow-hidden px-1.5'
+        >
           {row.clientIp ? (
             <button
               type='button'
               title='点击复制'
-              className='block w-full max-w-full min-w-0 cursor-pointer truncate text-left font-mono text-xs hover:underline'
+              className='logs-text-mono block w-full max-w-full min-w-0 cursor-pointer truncate text-left font-mono hover:underline'
               onClick={() => row.clientIp && void copyText(row.clientIp)}
             >
               {row.clientIp}
             </button>
           ) : (
-            <span className='block font-mono text-xs text-muted-foreground'>
+            <span className='logs-text-mono block font-mono text-muted-foreground'>
               —
             </span>
           )}
         </div>
       )}
       {hidden('provider') ? null : (
-        <div className='min-w-[100px] flex-[1.5] px-1.5'>
+        <div
+          data-col='provider'
+          style={columnStyles.provider}
+          className='logs-text-body px-1.5'
+        >
           <ProviderCell
             row={row}
             onChainItemClick={(chainIndex) =>
@@ -321,7 +405,11 @@ function LogRow({
           />
         </div>
       )}
-      <div className='min-w-[100px] flex-[1.3] px-1.5 font-mono text-xs'>
+      <div
+        data-col='model'
+        style={columnStyles.model}
+        className='logs-text-mono px-1.5 font-mono'
+      >
         <Tooltip>
           <TooltipTrigger asChild>
             <div className='flex min-w-0 cursor-help items-center gap-1 truncate'>
@@ -339,12 +427,20 @@ function LogRow({
         </Tooltip>
       </div>
       {hidden('reasoningEffort') ? null : (
-        <div className='relative z-20 min-w-[64px] flex-[0.6] overflow-visible px-1.5 font-mono text-xs'>
+        <div
+          data-col='reasoningEffort'
+          style={columnStyles.reasoningEffort}
+          className='logs-text-mono relative z-20 overflow-visible px-1.5 font-mono'
+        >
           <ThinkingEffortDisplay effort={row.reasoningEffort} />
         </div>
       )}
       {hidden('tokens') ? null : (
-        <div className='min-w-[74px] flex-[0.7] px-1.5 text-right font-mono text-xs'>
+        <div
+          data-col='tokens'
+          style={columnStyles.tokens}
+          className='logs-text-mono px-1.5 text-right font-mono'
+        >
           {hidePendingTokens ? (
             <span className='text-muted-foreground'>-</span>
           ) : (
@@ -352,13 +448,13 @@ function LogRow({
               <TooltipTrigger asChild>
                 <div className='flex cursor-help flex-col items-end leading-tight tabular-nums'>
                   <span>
-                    <span className='mr-0.5 text-[10px] text-muted-foreground/75'>
+                    <span className='logs-text-meta mr-0.5 text-muted-foreground/75'>
                       ↑
                     </span>
                     {formatTokenAmount(effectiveInputTokens)}
                   </span>
                   <span className='text-muted-foreground'>
-                    <span className='mr-0.5 text-[10px] opacity-75'>↓</span>
+                    <span className='logs-text-meta mr-0.5 opacity-75'>↓</span>
                     {formatTokenAmount(row.outputTokens)}
                   </span>
                 </div>
@@ -396,7 +492,11 @@ function LogRow({
         </div>
       )}
       {hidden('cache') ? null : (
-        <div className='min-w-[78px] flex-[0.8] px-1.5 text-right font-mono text-xs'>
+        <div
+          data-col='cache'
+          style={columnStyles.cache}
+          className='logs-text-mono px-1.5 text-right font-mono'
+        >
           {hidePendingCache ? (
             <span className='text-muted-foreground'>-</span>
           ) : (
@@ -410,14 +510,17 @@ function LogRow({
                       </Badge>
                     ) : null}
                     <span className='ml-auto'>
-                      <span className='mr-0.5 font-sans text-[10px] text-muted-foreground/75'>
+                      <span className='logs-text-meta mr-0.5 font-sans text-muted-foreground/75'>
                         写
                       </span>
                       {formatTokenAmount(row.cacheCreationInputTokens ?? 0)}
                     </span>
                   </div>
-                  <span className='text-muted-foreground'>
-                    <span className='mr-0.5 font-sans text-[10px] opacity-75'>
+                  <span
+                    data-cache-read-tier={cacheReadStyle.tier}
+                    className={cacheReadStyle.className}
+                  >
+                    <span className='logs-text-meta mr-0.5 font-sans opacity-75'>
                       读
                     </span>
                     {formatTokenAmount(row.cacheReadInputTokens)}
@@ -431,6 +534,11 @@ function LogRow({
                 <div className='mt-1 font-medium'>缓存读取</div>
                 <div className='pl-2'>
                   {formatTokenAmount(row.cacheReadInputTokens)}
+                  {cacheReadStyle.tier !== 'none' ? (
+                    <span className='ml-1 text-muted-foreground'>
+                      ({cacheReadStyle.label})
+                    </span>
+                  ) : null}
                 </div>
               </TooltipContent>
             </Tooltip>
@@ -438,7 +546,11 @@ function LogRow({
         </div>
       )}
       {hidden('cost') ? null : (
-        <div className='min-w-[50px] flex-[0.6] px-1.5 text-right font-mono text-xs'>
+        <div
+          data-col='cost'
+          style={columnStyles.cost}
+          className='logs-text-mono px-1.5 text-right font-mono'
+        >
           {nonBilling || row.costUsd == null ? (
             '-'
           ) : (
@@ -457,7 +569,11 @@ function LogRow({
         </div>
       )}
       {hidden('performance') ? null : (
-        <div className='min-w-[92px] flex-[0.85] px-1.5 text-right font-mono text-xs'>
+        <div
+          data-col='performance'
+          style={columnStyles.performance}
+          className='logs-text-mono px-1.5 text-right font-mono'
+        >
           <Tooltip delayDuration={250}>
             <TooltipTrigger asChild>
               <div className='flex cursor-help flex-col items-end leading-tight tabular-nums'>
@@ -471,7 +587,7 @@ function LogRow({
                 )}
                 {(effectiveTtftMs != null && effectiveTtftMs > 0) ||
                 showRate ? (
-                  <span className='truncate text-[11px] text-muted-foreground'>
+                  <span className='logs-text-meta truncate text-muted-foreground'>
                     {[
                       effectiveTtftMs != null && effectiveTtftMs > 0
                         ? `TTFT ${formatDuration(effectiveTtftMs)}`
@@ -514,7 +630,11 @@ function LogRow({
           </Tooltip>
         </div>
       )}
-      <div className='min-w-[96px] flex-[0.95] truncate pr-3 pl-1.5'>
+      <div
+        data-col='status'
+        style={columnStyles.status}
+        className='logs-text-body truncate pr-3 pl-1.5'
+      >
         <Button
           type='button'
           variant='ghost'
@@ -533,7 +653,7 @@ function LogRow({
             />
             {inlineError ? (
               <span
-                className='min-w-0 truncate text-[11px] font-medium text-muted-foreground'
+                className='logs-text-meta min-w-0 truncate font-medium text-muted-foreground'
                 title={inlineError}
               >
                 {inlineError}
@@ -603,6 +723,9 @@ function MobileLogRow({
   const effectiveInputTokens = displayInputTokens(row)
   const hidePendingTokens =
     inFlight && !effectiveInputTokens && !row.outputTokens
+  const hidePendingCache =
+    inFlight && !row.cacheCreationInputTokens && !row.cacheReadInputTokens
+  const cacheReadStyle = cacheReadTokenStyle(row.cacheReadInputTokens)
   const committedFail = isCommittedFailure(row.statusCode, row.finalState)
   const isErrorRow =
     !inFlight &&
@@ -628,7 +751,7 @@ function MobileLogRow({
           />
           {inlineError ? (
             <span
-              className='min-w-0 truncate text-[11px] font-medium text-muted-foreground'
+              className='logs-text-meta min-w-0 truncate font-medium text-muted-foreground'
               title={inlineError}
             >
               {inlineError}
@@ -646,17 +769,17 @@ function MobileLogRow({
               工具续接 ×{toolContinuations.length}
             </Badge>
           ) : row.userName ? (
-            <span className='min-w-0 truncate text-xs text-muted-foreground'>
+            <span className='logs-text-body min-w-0 truncate text-muted-foreground'>
               {row.userName}
             </span>
           ) : null}
         </div>
-        <span className='shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums'>
+        <span className='logs-text-meta shrink-0 font-mono text-muted-foreground tabular-nums'>
           <RelativeTime date={row.createdAt} mode={timeMode} fallback='-' />
         </span>
       </div>
       <div className='flex min-w-0 items-center justify-between gap-2'>
-        <div className='flex min-w-0 flex-1 items-center gap-1.5 font-mono text-xs'>
+        <div className='logs-text-mono flex min-w-0 flex-1 items-center gap-1.5 font-mono'>
           {model ? <ModelVendorIcon modelId={model} /> : null}
           <span className='min-w-0 truncate font-medium text-foreground'>
             {model || endpointLabel || '-'}
@@ -684,7 +807,7 @@ function MobileLogRow({
           </div>
         )}
       </div>
-      <div className='flex min-w-0 items-center gap-2 font-mono text-[11px] text-muted-foreground tabular-nums'>
+      <div className='logs-text-meta flex min-w-0 items-center gap-2 font-mono text-muted-foreground tabular-nums'>
         <span className='shrink-0'>
           {inFlight && live?.startedAtMs != null ? (
             <LiveElapsedDuration
@@ -706,6 +829,22 @@ function MobileLogRow({
             {formatTokenAmount(row.outputTokens)}
           </span>
         )}
+        {!hidden('cache') &&
+        !hidePendingCache &&
+        row.cacheReadInputTokens > 0 ? (
+          <span
+            data-cache-read-tier={cacheReadStyle.tier}
+            className={cn('shrink-0', cacheReadStyle.className)}
+            title={
+              cacheReadStyle.tier !== 'none'
+                ? `缓存读取: ${formatTokenAmount(row.cacheReadInputTokens)} (${cacheReadStyle.label})`
+                : `缓存读取: ${formatTokenAmount(row.cacheReadInputTokens)}`
+            }
+          >
+            <span className='mr-0.5 font-sans opacity-75'>读</span>
+            {formatTokenAmount(row.cacheReadInputTokens)}
+          </span>
+        ) : null}
         {nonBilling || row.costUsd == null ? null : (
           <span className='ml-auto inline-flex shrink-0 items-center gap-1 text-foreground/90'>
             {formatCurrency(row.actualCostUsd ?? row.costUsd, 4)}
@@ -726,6 +865,10 @@ export function VirtualizedLogsTable({
   autoRefreshEnabled,
   autoRefreshIntervalMs = 5000,
   hiddenColumns,
+  columnWidths,
+  onColumnWidthChange,
+  onResetColumnWidth,
+  appearance = DEFAULT_LOGS_APPEARANCE,
   hideStatusBar = false,
   hideScrollToTop = false,
   bodyClassName,
@@ -735,14 +878,26 @@ export function VirtualizedLogsTable({
   autoRefreshEnabled: boolean
   autoRefreshIntervalMs?: number
   hiddenColumns?: readonly LogsTableColumn[]
+  columnWidths?: LogsColumnWidths
+  onColumnWidthChange?: (col: LogsColumnId, width: number) => void
+  onResetColumnWidth?: (col: LogsColumnId) => void
+  appearance?: LogsAppearancePrefs
   hideStatusBar?: boolean
   hideScrollToTop?: boolean
   bodyClassName?: string
   onOpenDetail: OpenDetail
 }) {
   const isMobile = useIsMobile()
-  const rowHeight = isMobile ? MOBILE_ROW_HEIGHT : ROW_HEIGHT
+  const rowHeights = getLogsRowHeights(appearance.fontSize)
+  const rowHeight = isMobile ? rowHeights.mobile : rowHeights.desktop
   const scrolledDownRef = useRef(false)
+  const [resizingCol, setResizingCol] = useState<LogsColumnId | null>(null)
+  const resizeCleanupRef = useRef<(() => void) | null>(null)
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.()
+    }
+  }, [])
   const [timeMode, setTimeMode] = useState<'relative' | 'absolute'>(
     readTimeMode
   )
@@ -801,7 +956,7 @@ export function VirtualizedLogsTable({
   virtualizerRef.current = rowVirtualizer
   useEffect(() => {
     virtualizerRef.current.measure?.()
-  }, [isMobile])
+  }, [isMobile, rowHeight])
 
   // 后端在屏蔽类 / 错误类的 JS 后过滤扫到上限时会回一页空数据但 hasMore=true：
   // 这时虚拟列表里没有新行可触发「接近末尾」，需要主动接着拉。
@@ -880,6 +1035,114 @@ export function VirtualizedLogsTable({
     [hiddenColumns]
   )
 
+  const visibleCols = useMemo(
+    () =>
+      LOGS_COLUMN_ORDER.filter(
+        (col) =>
+          col === 'time' ||
+          col === 'model' ||
+          col === 'status' ||
+          !isHidden(col)
+      ),
+    [isHidden]
+  )
+
+  const tableMinWidth = useMemo(
+    () => computeTableMinWidth(visibleCols, columnWidths),
+    [visibleCols, columnWidths]
+  )
+
+  const columnStyles = useMemo(() => {
+    const styles = {} as Record<LogsColumnId, CSSProperties>
+    for (const col of LOGS_COLUMN_ORDER) {
+      styles[col] = getColumnLayoutStyle(col, columnWidths)
+    }
+    return styles
+  }, [columnWidths])
+
+  const handleResizePointerDown = useCallback(
+    (col: LogsColumnId, event: ReactPointerEvent<HTMLDivElement>) => {
+      if (event.button !== 0) return
+      event.preventDefault()
+      event.stopPropagation()
+      resizeCleanupRef.current?.()
+
+      const target = event.currentTarget
+      const startWidth =
+        target.parentElement?.getBoundingClientRect().width ||
+        columnWidths?.[col] ||
+        LOGS_COLUMN_SPECS[col].defaultWidth
+      const startX = event.clientX
+      const pointerId = event.pointerId
+
+      try {
+        target.setPointerCapture?.(pointerId)
+      } catch {
+        // 某些测试或旧环境不支持 pointer capture。
+      }
+      setResizingCol(col)
+
+      const onPointerMove = (moveEvent: PointerEvent) => {
+        const nextWidth = clampColumnWidth(
+          col,
+          startWidth + (moveEvent.clientX - startX)
+        )
+        onColumnWidthChange?.(col, nextWidth)
+      }
+
+      const cleanup = () => {
+        window.removeEventListener('pointermove', onPointerMove)
+        window.removeEventListener('pointerup', cleanup)
+        window.removeEventListener('pointercancel', cleanup)
+        try {
+          if (target.hasPointerCapture?.(pointerId)) {
+            target.releasePointerCapture?.(pointerId)
+          }
+        } catch {
+          // ignore
+        }
+        setResizingCol(null)
+        resizeCleanupRef.current = null
+      }
+
+      resizeCleanupRef.current = cleanup
+      window.addEventListener('pointermove', onPointerMove)
+      window.addEventListener('pointerup', cleanup)
+      window.addEventListener('pointercancel', cleanup)
+    },
+    [columnWidths, onColumnWidthChange]
+  )
+
+  const handleResizeDoubleClick = useCallback(
+    (col: LogsColumnId) => {
+      onResetColumnWidth?.(col)
+    },
+    [onResetColumnWidth]
+  )
+
+  const handleResizeKeyDown = useCallback(
+    (col: LogsColumnId, event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        event.preventDefault()
+        event.stopPropagation()
+        const measured =
+          event.currentTarget.parentElement?.getBoundingClientRect().width || 0
+        const currentWidth =
+          columnWidths?.[col] ??
+          (measured > 0 ? measured : LOGS_COLUMN_SPECS[col].defaultWidth)
+        const delta = event.key === 'ArrowLeft' ? -16 : 16
+        onColumnWidthChange?.(col, clampColumnWidth(col, currentWidth + delta))
+        return
+      }
+      if (event.key === 'Backspace' || event.key === 'Enter') {
+        event.preventDefault()
+        event.stopPropagation()
+        onResetColumnWidth?.(col)
+      }
+    },
+    [columnWidths, onColumnWidthChange, onResetColumnWidth]
+  )
+
   if (query.isLoading) {
     return (
       <div className='flex items-center justify-center py-12'>
@@ -920,8 +1183,14 @@ export function VirtualizedLogsTable({
 
   return (
     <div
+      data-logs-table=''
+      data-logs-font-size={appearance.fontSize}
+      data-resizing={resizingCol ? 'true' : undefined}
       data-layout={isMobile ? 'mobile-cards' : 'table'}
-      className='space-y-2 md:space-y-4'
+      className={cn(
+        'space-y-2 md:space-y-4',
+        getLogsThemeClass(appearance.colorTheme)
+      )}
     >
       {hideStatusBar ? null : (
         <div className='flex flex-wrap items-center justify-between gap-2 px-3 pt-2 text-xs text-muted-foreground/70'>
@@ -952,12 +1221,28 @@ export function VirtualizedLogsTable({
         </div>
       )}
       <div className={cn(!isMobile && 'overflow-x-auto overscroll-y-auto')}>
-        <div className={cn(!isMobile && 'min-w-[900px]')}>
+        <div style={isMobile ? undefined : { minWidth: `${tableMinWidth}px` }}>
           {/* Same scrollbar gutter as the body below so flex columns resolve to the same widths. */}
           {isMobile ? null : (
-            <div className='sticky top-0 z-10 [scrollbar-gutter:stable] overflow-y-hidden border-b bg-muted/30'>
-              <div className='flex h-8 items-center text-[11px] font-medium tracking-wide text-muted-foreground/80'>
-                <div className='min-w-[68px] flex-[0.65] truncate pr-1.5 pl-3'>
+            <div
+              data-logs-header=''
+              className='sticky top-0 z-10 [scrollbar-gutter:stable] overflow-y-hidden border-b'
+            >
+              <div className='logs-text-meta flex h-8 items-center font-medium tracking-wide'>
+                <HeadCell
+                  col='time'
+                  style={columnStyles.time}
+                  className='pr-1.5 pl-3'
+                  title={
+                    timeMode === 'relative'
+                      ? '当前相对时间，点击切换为精确时刻 (HH:mm:ss)'
+                      : '当前精确时刻，点击切换为相对时间'
+                  }
+                  isResizing={resizingCol === 'time'}
+                  onResizePointerDown={handleResizePointerDown}
+                  onResizeDoubleClick={handleResizeDoubleClick}
+                  onResizeKeyDown={handleResizeKeyDown}
+                >
                   <button
                     type='button'
                     onClick={toggleTimeMode}
@@ -970,61 +1255,152 @@ export function VirtualizedLogsTable({
                   >
                     {timeMode === 'absolute' ? '时刻' : '时间'}
                   </button>
-                </div>
+                </HeadCell>
                 {isHidden('user') ? null : (
-                  <HeadCell className='min-w-[50px] flex-[0.8]'>用户</HeadCell>
+                  <HeadCell
+                    col='user'
+                    style={columnStyles.user}
+                    isResizing={resizingCol === 'user'}
+                    onResizePointerDown={handleResizePointerDown}
+                    onResizeDoubleClick={handleResizeDoubleClick}
+                    onResizeKeyDown={handleResizeKeyDown}
+                  >
+                    用户
+                  </HeadCell>
                 )}
                 {isHidden('key') ? null : (
-                  <HeadCell className='min-w-[50px] flex-[0.6]'>密钥</HeadCell>
+                  <HeadCell
+                    col='key'
+                    style={columnStyles.key}
+                    isResizing={resizingCol === 'key'}
+                    onResizePointerDown={handleResizePointerDown}
+                    onResizeDoubleClick={handleResizeDoubleClick}
+                    onResizeKeyDown={handleResizeKeyDown}
+                  >
+                    密钥
+                  </HeadCell>
                 )}
                 {isHidden('sessionId') ? null : (
                   <HeadCell
-                    className='min-w-[80px] flex-[0.8]'
+                    col='sessionId'
+                    style={columnStyles.sessionId}
                     title='实际发往上游的会话 id'
+                    isResizing={resizingCol === 'sessionId'}
+                    onResizePointerDown={handleResizePointerDown}
+                    onResizeDoubleClick={handleResizeDoubleClick}
+                    onResizeKeyDown={handleResizeKeyDown}
                   >
                     出站 Session
                   </HeadCell>
                 )}
                 {isHidden('ip') ? null : (
-                  <HeadCell className='min-w-[90px] flex-[0.8]'>IP</HeadCell>
+                  <HeadCell
+                    col='ip'
+                    style={columnStyles.ip}
+                    isResizing={resizingCol === 'ip'}
+                    onResizePointerDown={handleResizePointerDown}
+                    onResizeDoubleClick={handleResizeDoubleClick}
+                    onResizeKeyDown={handleResizeKeyDown}
+                  >
+                    IP
+                  </HeadCell>
                 )}
                 {isHidden('provider') ? null : (
-                  <HeadCell className='min-w-[100px] flex-[1.5]'>
+                  <HeadCell
+                    col='provider'
+                    style={columnStyles.provider}
+                    isResizing={resizingCol === 'provider'}
+                    onResizePointerDown={handleResizePointerDown}
+                    onResizeDoubleClick={handleResizeDoubleClick}
+                    onResizeKeyDown={handleResizeKeyDown}
+                  >
                     虚拟机
                   </HeadCell>
                 )}
-                <HeadCell className='min-w-[100px] flex-[1.3]'>
+                <HeadCell
+                  col='model'
+                  style={columnStyles.model}
+                  isResizing={resizingCol === 'model'}
+                  onResizePointerDown={handleResizePointerDown}
+                  onResizeDoubleClick={handleResizeDoubleClick}
+                  onResizeKeyDown={handleResizeKeyDown}
+                >
                   计费模型
                 </HeadCell>
                 {isHidden('reasoningEffort') ? null : (
                   <HeadCell
-                    className='min-w-[64px] flex-[0.6]'
+                    col='reasoningEffort'
+                    style={columnStyles.reasoningEffort}
                     title='发往槽位的思考强度，含模型缺省'
+                    isResizing={resizingCol === 'reasoningEffort'}
+                    onResizePointerDown={handleResizePointerDown}
+                    onResizeDoubleClick={handleResizeDoubleClick}
+                    onResizeKeyDown={handleResizeKeyDown}
                   >
                     思考强度
                   </HeadCell>
                 )}
                 {isHidden('tokens') ? null : (
-                  <HeadCell className='min-w-[74px] flex-[0.7] text-right'>
+                  <HeadCell
+                    col='tokens'
+                    style={columnStyles.tokens}
+                    className='text-right'
+                    isResizing={resizingCol === 'tokens'}
+                    onResizePointerDown={handleResizePointerDown}
+                    onResizeDoubleClick={handleResizeDoubleClick}
+                    onResizeKeyDown={handleResizeKeyDown}
+                  >
                     Tokens
                   </HeadCell>
                 )}
                 {isHidden('cache') ? null : (
-                  <HeadCell className='min-w-[78px] flex-[0.8] text-right'>
+                  <HeadCell
+                    col='cache'
+                    style={columnStyles.cache}
+                    className='text-right'
+                    isResizing={resizingCol === 'cache'}
+                    onResizePointerDown={handleResizePointerDown}
+                    onResizeDoubleClick={handleResizeDoubleClick}
+                    onResizeKeyDown={handleResizeKeyDown}
+                  >
                     缓存
                   </HeadCell>
                 )}
                 {isHidden('cost') ? null : (
-                  <HeadCell className='min-w-[50px] flex-[0.6] text-right'>
+                  <HeadCell
+                    col='cost'
+                    style={columnStyles.cost}
+                    className='text-right'
+                    isResizing={resizingCol === 'cost'}
+                    onResizePointerDown={handleResizePointerDown}
+                    onResizeDoubleClick={handleResizeDoubleClick}
+                    onResizeKeyDown={handleResizeKeyDown}
+                  >
                     成本
                   </HeadCell>
                 )}
                 {isHidden('performance') ? null : (
-                  <HeadCell className='min-w-[92px] flex-[0.85] text-right'>
+                  <HeadCell
+                    col='performance'
+                    style={columnStyles.performance}
+                    className='text-right'
+                    isResizing={resizingCol === 'performance'}
+                    onResizePointerDown={handleResizePointerDown}
+                    onResizeDoubleClick={handleResizeDoubleClick}
+                    onResizeKeyDown={handleResizeKeyDown}
+                  >
                     性能
                   </HeadCell>
                 )}
-                <HeadCell className='min-w-[96px] flex-[0.95] pr-3 pl-1.5'>
+                <HeadCell
+                  col='status'
+                  style={columnStyles.status}
+                  className='pr-3 pl-1.5'
+                  isResizing={resizingCol === 'status'}
+                  onResizePointerDown={handleResizePointerDown}
+                  onResizeDoubleClick={handleResizeDoubleClick}
+                  onResizeKeyDown={handleResizeKeyDown}
+                >
                   状态
                 </HeadCell>
               </div>
@@ -1081,25 +1457,32 @@ export function VirtualizedLogsTable({
                   !isFatalError &&
                   ((row.statusCode != null && row.statusCode >= 400) ||
                     committedFail)
+                const isNonBilling = isNonBillingEndpoint(row.endpoint)
                 return (
                   <div
                     key={rowKey}
                     style={style}
                     role='button'
                     tabIndex={0}
+                    data-logs-row=''
+                    data-row-even={
+                      virtualRow.index % 2 === 1 && !isNonBilling
+                        ? 'true'
+                        : undefined
+                    }
                     data-in-flight={inFlight ? 'true' : undefined}
                     data-error-row={
                       isFatalError ? '5xx' : isWarnError ? 'warn' : undefined
                     }
                     className={cn(
-                      'flex cursor-pointer items-center border-b border-border/40 text-sm transition-colors outline-none hover:bg-accent/50 focus-visible:bg-accent/50',
+                      'logs-text-body flex cursor-pointer items-center border-b transition-colors outline-none',
                       inFlight && 'bg-sky-50/40 dark:bg-sky-950/20',
                       isFatalError && 'bg-[color:var(--status-bad-bg)]/35',
                       isWarnError && 'bg-[color:var(--status-warn-bg)]/35',
                       !inFlight &&
                         !isFatalError &&
                         !isWarnError &&
-                        isNonBillingEndpoint(row.endpoint) &&
+                        isNonBilling &&
                         'bg-muted/30 text-muted-foreground dark:bg-muted/15'
                     )}
                     onClick={(event) => {
@@ -1129,6 +1512,7 @@ export function VirtualizedLogsTable({
                         row={row}
                         hidden={isHidden}
                         timeMode={timeMode}
+                        columnStyles={columnStyles}
                         onOpenDetail={onOpenDetail}
                       />
                     )}
