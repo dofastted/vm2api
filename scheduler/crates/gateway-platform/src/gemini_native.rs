@@ -34,6 +34,27 @@ use std::collections::HashMap;
 /// Default single-request prompt text byte ceiling on CRAGGemini ACP (`src/config/agy-acp-spec.json`).
 pub const DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES: usize = 190_000;
 
+/// Hard per-turn OOM text byte ceiling (`4 MiB`) enforced even under `AcpPromptOverflowPolicy::Truncate`.
+pub const DEFAULT_MAX_ACP_OOM_TEXT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Overflow policy for CRAGGemini ACP prompt text (`src/config/agy-acp-spec.json`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpPromptOverflowPolicy {
+    /// Delegates `> 190KB` prompts to CRAGGemini layered truncation and enforces only the `4 MiB` OOM ceiling.
+    #[default]
+    Truncate,
+    /// Hard-rejects single-turn / prompt text exceeding `max_acp_prompt_text_bytes`.
+    Reject,
+}
+
+const VALID_CRAG_ASPECT_RATIOS: &[&str] = &[
+    "1:1", "1:4", "4:1", "1:8", "8:1", "3:4", "4:3", "9:16", "16:9", "2:3", "3:2", "4:5", "5:4",
+    "21:9",
+];
+
+const VALID_CRAG_IMAGE_SIZES: &[&str] = &["1K", "2K", "4K"];
+
 /// Dummy placeholder signature used by third-party shims that MUST be stripped before upstream send.
 pub const DUMMY_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
 
@@ -91,12 +112,16 @@ pub struct GeminiNativePayload {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GeminiNativeBuilderConfig {
     pub max_acp_prompt_text_bytes: usize,
+    pub max_oom_text_bytes: usize,
+    pub prompt_overflow_policy: AcpPromptOverflowPolicy,
 }
 
 impl Default for GeminiNativeBuilderConfig {
     fn default() -> Self {
         Self {
             max_acp_prompt_text_bytes: DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES,
+            max_oom_text_bytes: DEFAULT_MAX_ACP_OOM_TEXT_BYTES,
+            prompt_overflow_policy: AcpPromptOverflowPolicy::Truncate,
         }
     }
 }
@@ -111,23 +136,61 @@ impl GeminiNativeBuilder {
         Self { config }
     }
 
+    /// Creates a builder with an explicit byte ceiling enforced under [`AcpPromptOverflowPolicy::Reject`].
     pub fn with_max_acp_prompt_text_bytes(max_bytes: usize) -> Self {
         Self {
             config: GeminiNativeBuilderConfig {
                 max_acp_prompt_text_bytes: max_bytes,
+                max_oom_text_bytes: DEFAULT_MAX_ACP_OOM_TEXT_BYTES.max(max_bytes),
+                prompt_overflow_policy: AcpPromptOverflowPolicy::Reject,
             },
         }
     }
 
-    fn effective_max_acp_bytes(&self, draft: &AttemptDraft) -> usize {
-        draft
-            .passthrough()
-            .extra_fields
+    pub fn with_acp_overflow_policy(max_bytes: usize, policy: AcpPromptOverflowPolicy) -> Self {
+        Self {
+            config: GeminiNativeBuilderConfig {
+                max_acp_prompt_text_bytes: max_bytes,
+                max_oom_text_bytes: DEFAULT_MAX_ACP_OOM_TEXT_BYTES.max(max_bytes),
+                prompt_overflow_policy: policy,
+            },
+        }
+    }
+
+    fn effective_acp_limits(
+        &self,
+        draft: &AttemptDraft,
+    ) -> (usize, usize, AcpPromptOverflowPolicy) {
+        let extra = &draft.passthrough().extra_fields;
+        let acp_obj = extra
+            .get("acp_policy")
+            .or_else(|| extra.get("gateway_policy"))
+            .and_then(Value::as_object);
+        let max_acp = extra
             .get("max_acp_prompt_text_bytes")
+            .or_else(|| acp_obj.and_then(|o| o.get("max_acp_prompt_text_bytes")))
             .and_then(Value::as_u64)
             .map(|v| v as usize)
             .filter(|&v| v > 0)
-            .unwrap_or(self.config.max_acp_prompt_text_bytes)
+            .unwrap_or(self.config.max_acp_prompt_text_bytes);
+        let max_oom = extra
+            .get("max_acp_system_prompt_append_bytes")
+            .or_else(|| acp_obj.and_then(|o| o.get("max_acp_system_prompt_append_bytes")))
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .filter(|&v| v > 0)
+            .unwrap_or(self.config.max_oom_text_bytes);
+        let policy = extra
+            .get("prompt_overflow_policy")
+            .or_else(|| acp_obj.and_then(|o| o.get("prompt_overflow_policy")))
+            .and_then(Value::as_str)
+            .map(|s| match s.trim().to_ascii_lowercase().as_str() {
+                "reject" => AcpPromptOverflowPolicy::Reject,
+                "truncate" => AcpPromptOverflowPolicy::Truncate,
+                _ => self.config.prompt_overflow_policy,
+            })
+            .unwrap_or(self.config.prompt_overflow_policy);
+        (max_acp, max_oom, policy)
     }
 }
 
@@ -464,13 +527,22 @@ impl PlatformBuilder for GeminiNativeBuilder {
             cached_content,
         };
 
-        // 6. Enforce `max_acp_prompt_text_bytes` guard on CRAGGemini channel
+        // 6. Enforce ACP prompt byte guard on CRAGGemini channel (`truncate` default vs `reject` configurable)
         if is_crag {
-            let prompt_bytes = measure_acp_prompt_text_bytes(&payload);
-            let limit = self.effective_max_acp_bytes(draft);
-            if prompt_bytes > limit {
+            let (max_acp, max_oom, overflow_policy) = self.effective_acp_limits(draft);
+            let effective_limit = match overflow_policy {
+                AcpPromptOverflowPolicy::Reject => max_acp.min(max_oom),
+                AcpPromptOverflowPolicy::Truncate => max_oom,
+            };
+            let max_turn_bytes = measure_max_user_turn_text_bytes(&payload);
+            let total_bytes = measure_acp_prompt_text_bytes(&payload);
+            let checked_bytes = match overflow_policy {
+                AcpPromptOverflowPolicy::Reject => total_bytes.max(max_turn_bytes),
+                AcpPromptOverflowPolicy::Truncate => max_turn_bytes,
+            };
+            if checked_bytes > effective_limit {
                 return Err(BuildError::InvalidDraft(format!(
-                    "Gemini ACP prompt text bytes ({prompt_bytes}) exceed max_acp_prompt_text_bytes ({limit})"
+                    "Gemini ACP prompt text bytes ({checked_bytes}) exceed limit ({effective_limit}, policy={overflow_policy:?})"
                 )));
             }
         }
@@ -492,33 +564,61 @@ impl PlatformBuilder for GeminiNativeBuilder {
             } else {
                 CompactString::new(format!("/internal/v1/accounts/{}/messages", ctx.account_id))
             };
-            let request_id = draft
-                .passthrough()
-                .extra_fields
+            let extra = &draft.passthrough().extra_fields;
+            let request_id = extra
                 .get("request_id")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("req_gemini_flat");
+            let supports_acp_admission_v1 = extra
+                .get("acp_admission_v1")
+                .and_then(Value::as_bool)
+                .or_else(|| {
+                    extra
+                        .get("target_protocol_capabilities")
+                        .and_then(|c| c.get("acp_admission_v1"))
+                        .and_then(Value::as_bool)
+                })
+                .unwrap_or(false);
+
             let mut env_obj = Map::new();
             env_obj.insert(
                 "request_id".to_owned(),
                 Value::String(request_id.to_owned()),
             );
             env_obj.insert("stream".to_owned(), Value::Bool(true));
-            env_obj.insert(
-                "system_prompt_mode".to_owned(),
-                Value::String(system_prompt_mode.to_owned()),
-            );
-            if let Some(conv_id) = draft
+            // Align `direct-client.mjs:393`: only emit `system_prompt_mode` when `"zero"` (and not deprecated by `acp_admission_v1`).
+            if system_prompt_mode == "zero" && !supports_acp_admission_v1 {
+                env_obj.insert(
+                    "system_prompt_mode".to_owned(),
+                    Value::String("zero".to_owned()),
+                );
+            }
+            if let Some(session_seed) = draft
                 .facts()
                 .session_key
                 .as_deref()
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                env_obj.insert(
-                    "conversation_id".to_owned(),
-                    Value::String(conv_id.to_owned()),
+                let owner_scope = extra.get("owner_scope").and_then(Value::as_str);
+                let pool_id = extra.get("pool_id").and_then(Value::as_str);
+                let api_key_id = extra.get("api_key_id").and_then(Value::as_str);
+                let scoped_conv_id = derive_scoped_gemini_conversation_id(
+                    owner_scope,
+                    pool_id,
+                    api_key_id,
+                    ctx.account_id.as_str(),
+                    session_seed,
                 );
+                env_obj.insert("conversation_id".to_owned(), Value::String(scoped_conv_id));
+            }
+            if let Some(gp_obj) = extra
+                .get("gateway_policy")
+                .and_then(Value::as_object)
+                .filter(|o| !o.is_empty())
+            {
+                env_obj.insert("gateway_policy".to_owned(), Value::Object(gp_obj.clone()));
             }
             env_obj.insert("body".to_owned(), filtered_body);
             (path, Some(Value::Object(env_obj)))
@@ -1087,9 +1187,13 @@ fn build_gemini_generation_config(
     }
 
     if let Some(img_cfg) = &draft.passthrough().gemini_image_config {
-        if !is_crag {
+        if !is_crag || !cfg.contains_key("imageConfig") {
             cfg.insert("imageConfig".to_owned(), img_cfg.clone());
         }
+    }
+
+    if is_crag {
+        sanitize_crag_image_generation_fields(&mut cfg);
     }
 
     // Model-generation thinking config (`thinkingBudget` on 2.5 vs `thinkingLevel` on 3.x/4.x)
@@ -1270,6 +1374,220 @@ fn effort_to_gemini25_budget(raw: &str) -> u32 {
         "xhigh" | "max" => 24_576,
         _ => 8_192,
     }
+}
+
+fn sanitize_crag_image_generation_fields(cfg: &mut Map<String, Value>) {
+    // 1. `responseModalities`: preserve `TEXT`/`IMAGE` array when `"IMAGE"` is present (`direct-client.mjs:262-269`).
+    let raw_mods = cfg
+        .remove("responseModalities")
+        .or_else(|| cfg.remove("response_modalities"));
+    let mut has_image_mod = false;
+    if let Some(Value::Array(arr)) = raw_mods {
+        let mods: Vec<Value> = arr
+            .into_iter()
+            .filter_map(|v| v.as_str().map(|s| s.trim().to_ascii_uppercase()))
+            .filter(|m| m == "TEXT" || m == "IMAGE")
+            .map(|m| {
+                if m == "IMAGE" {
+                    has_image_mod = true;
+                }
+                Value::String(m)
+            })
+            .collect();
+        if has_image_mod {
+            cfg.insert("responseModalities".to_owned(), Value::Array(mods));
+        }
+    }
+
+    // 2. `imageConfig`: allowlist `aspectRatio` and `imageSize` (`direct-client.mjs:270-282`).
+    let raw_img = cfg
+        .remove("imageConfig")
+        .or_else(|| cfg.remove("image_config"));
+    let mut has_image_cfg = false;
+    if let Some(Value::Object(img_map)) = raw_img {
+        let mut clean_img = Map::new();
+        if let Some(ratio) = img_map
+            .get("aspectRatio")
+            .or_else(|| img_map.get("aspect_ratio"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|r| VALID_CRAG_ASPECT_RATIOS.contains(r))
+        {
+            clean_img.insert("aspectRatio".to_owned(), Value::String(ratio.to_owned()));
+        }
+        if let Some(size) = img_map
+            .get("imageSize")
+            .or_else(|| img_map.get("image_size"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| VALID_CRAG_IMAGE_SIZES.contains(&s.as_str()))
+        {
+            clean_img.insert("imageSize".to_owned(), Value::String(size));
+        }
+        if !clean_img.is_empty() {
+            has_image_cfg = true;
+            cfg.insert("imageConfig".to_owned(), Value::Object(clean_img));
+        }
+    }
+
+    // 3. `candidateCount`: preserve `1..=8` iff `responseModalities` or `imageConfig` is present (`direct-client.mjs:283-291`).
+    let raw_cand = cfg
+        .remove("candidateCount")
+        .or_else(|| cfg.remove("candidate_count"));
+    if let Some(cnt) = (has_image_mod || has_image_cfg)
+        .then_some(raw_cand)
+        .flatten()
+        .as_ref()
+        .and_then(Value::as_u64)
+        .filter(|&c| (1..=8).contains(&c))
+    {
+        cfg.insert("candidateCount".to_owned(), Value::from(cnt));
+    }
+}
+
+/// Deterministic per-account CRAGGemini `conversation_id` (`cs_<24hex>`) matching
+/// `src/lib/gemini/scheduler.mjs::scopedConversationId` (`#75 #2`).
+/// Includes `|acct:<account_id>|` so cross-account failover never collides on the same session ID!
+pub fn derive_scoped_gemini_conversation_id(
+    owner_scope: Option<&str>,
+    pool_id: Option<&str>,
+    api_key_id: Option<&str>,
+    account_id: &str,
+    session_seed: &str,
+) -> String {
+    let owner = owner_scope
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("platform");
+    let pool = pool_id.unwrap_or("");
+    let key = api_key_id.unwrap_or("");
+    let acct = account_id.trim();
+    let seed = session_seed.trim();
+    let scope_input = if acct.is_empty() {
+        format!("{owner}|{pool}|{key}|{seed}")
+    } else {
+        format!("{owner}|{pool}|{key}|acct:{acct}|{seed}")
+    };
+    let digest_hex = sha256_hex_string(scope_input.as_bytes());
+    format!("cs_{}", &digest_hex[..24])
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 hex digest (zero external crate dependency).
+fn sha256_hex_string(input: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let rem = (input.len() + 9) % 64;
+    let pad_zeros = if rem == 0 { 0 } else { 64 - rem };
+    let mut padded = Vec::with_capacity(input.len() + 9 + pad_zeros);
+    padded.extend_from_slice(input);
+    padded.push(0x80);
+    padded.resize(input.len() + 1 + pad_zeros, 0);
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let off = i * 4;
+            *word =
+                u32::from_be_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    let mut hex = String::with_capacity(64);
+    for word in state {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{word:08x}");
+    }
+    hex
+}
+
+fn measure_max_user_turn_text_bytes(payload: &GeminiNativePayload) -> usize {
+    let mut max_turn = 0usize;
+    for turn in &payload.contents {
+        let is_user = turn
+            .get("role")
+            .and_then(Value::as_str)
+            .is_none_or(|r| r == "user");
+        if !is_user {
+            continue;
+        }
+        let mut turn_bytes = 0usize;
+        let mut text_count = 0usize;
+        if let Some(parts) = turn.get("parts").and_then(Value::as_array) {
+            for p in parts {
+                if p.get("thought").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                if let Some(t) = p.get("text").and_then(Value::as_str) {
+                    if !t.is_empty() {
+                        if text_count > 0 {
+                            turn_bytes += 1; // `\n` separator in `mergedUserTextPieces.join('\n')`
+                        }
+                        turn_bytes += t.len();
+                        text_count += 1;
+                    }
+                }
+            }
+        }
+        max_turn = max_turn.max(turn_bytes);
+    }
+    max_turn
 }
 
 fn measure_acp_prompt_text_bytes(payload: &GeminiNativePayload) -> usize {
@@ -2113,7 +2431,14 @@ mod tests {
         let env = out.transport_envelope.unwrap();
         assert_eq!(env["stream"], true);
         assert_eq!(env["system_prompt_mode"], "zero");
-        assert_eq!(env["conversation_id"], "sess_42");
+        let expected_cs_acct1 =
+            derive_scoped_gemini_conversation_id(None, None, None, "acct-1", "sess_42");
+        let expected_cs_acct2 =
+            derive_scoped_gemini_conversation_id(None, None, None, "acct-2", "sess_42");
+        assert!(expected_cs_acct1.starts_with("cs_"));
+        assert_eq!(expected_cs_acct1.len(), 27);
+        assert_ne!(expected_cs_acct1, expected_cs_acct2);
+        assert_eq!(env["conversation_id"], expected_cs_acct1);
         assert_eq!(env["body"]["model"], "gemini-2.5-pro");
 
         // Gemini 2.5 maps implied `(high)` to `thinkingBudget: 16384` (not `thinkingLevel`)
@@ -2175,11 +2500,48 @@ mod tests {
         assert_eq!(tc["thinkingLevel"], "low");
         assert!(tc.get("thinkingBudget").is_none());
 
-        // Enforce `max_acp_prompt_text_bytes` ceiling
+        // Enforce `max_acp_prompt_text_bytes` ceiling in `Reject` policy, while default `Truncate`
+        // policy allows `> 190KB` prompts (`<= 4 MiB` OOM ceiling), omits `system_prompt_mode` when
+        // `official_full`, and preserves sanitized CRAG image generation fields!
         let err = GeminiNativeBuilder::with_max_acp_prompt_text_bytes(512)
             .fill(&draft, &ctx)
             .unwrap_err();
         assert!(matches!(err, BuildError::InvalidDraft(_)));
+
+        // Verify SHA-256 NIST vector ("abc")
+        assert_eq!(
+            sha256_hex_string(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let mut large_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-2.5-flash-image",
+            true,
+        ));
+        large_req
+            .items
+            .push(FlatItem::user_text(0, "x".repeat(220_000)));
+        large_req.passthrough.gemini_generation_config = Some(json!({
+            "responseModalities": ["text", "image", "audio"],
+            "imageConfig": { "aspectRatio": "16:9", "imageSize": "2k", "evil": 1 },
+            "candidateCount": 4
+        }));
+        large_req.after_parse();
+        let large_draft = AttemptDraft::from_shared(Arc::new(large_req));
+        let crag_out = GeminiNativeBuilder::default()
+            .fill(&large_draft, &ctx)
+            .unwrap();
+        let crag_env = crag_out.transport_envelope.unwrap();
+        // `official_full` omits `system_prompt_mode` in envelope (`direct-client.mjs:393`)
+        assert!(crag_env.get("system_prompt_mode").is_none());
+        let gcfg = &crag_env["body"]["generationConfig"];
+        assert_eq!(gcfg["responseModalities"], json!(["TEXT", "IMAGE"]));
+        assert_eq!(
+            gcfg["imageConfig"],
+            json!({ "aspectRatio": "16:9", "imageSize": "2K" })
+        );
+        assert_eq!(gcfg["candidateCount"], 4);
     }
 
     #[test]

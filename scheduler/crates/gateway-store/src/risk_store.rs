@@ -551,6 +551,138 @@ impl RiskDataStore for RiskSnapshotStore {
 
         Ok(None)
     }
+
+    async fn record_session_ban(
+        &self,
+        principal: &RiskPrincipal,
+        session_id: &str,
+        request_id: &str,
+        reason: &str,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<Option<BanRecord>, StoreError> {
+        let sess = session_id.trim();
+        if sess.is_empty() || ttl_ms == 0 {
+            return Ok(None);
+        }
+        let ts_ms = if now_ms > 0 {
+            now_ms
+        } else {
+            current_time_ms()
+        };
+        let p_id = principal_id(principal);
+        let Some(subject_key) = risk_subject_key(p_id, "session", sess) else {
+            return Ok(None);
+        };
+        let now_iso_str = ms_to_iso(ts_ms);
+        let expires_at_ms = ts_ms.saturating_add(ttl_ms);
+        let exp_iso_str = ms_to_iso(expires_at_ms);
+        let clipped_reason: String = reason.trim().chars().take(160).collect();
+        let req_id_str = request_id.trim().to_owned();
+        let sess_owned = sess.to_owned();
+
+        match &self.db {
+            StoreDatabase::Sqlite(sqlite) => {
+                let dk = subject_key.clone();
+                let at = now_iso_str.clone();
+                let exp = exp_iso_str.clone();
+                let why = clipped_reason.clone();
+                let rid = req_id_str.clone();
+                let sv = sess_owned.clone();
+                sqlite
+                    .write(move |conn| {
+                        conn.execute(
+                            "INSERT INTO refusal_device_blocks (
+                                device_id, first_seen_at, last_seen_at, hit_count,
+                                source_request_id, fingerprint, reason,
+                                subject_kind, identity_value, session_id, violations, expires_at
+                             ) VALUES (?1, ?2, ?2, 0, ?3, NULL, ?4, 'session', ?5, ?5, 1, ?6)
+                             ON CONFLICT(device_id) DO UPDATE SET
+                                last_seen_at = CASE
+                                  WHEN refusal_device_blocks.expires_at IS NULL THEN refusal_device_blocks.last_seen_at
+                                  ELSE excluded.last_seen_at
+                                END,
+                                source_request_id = CASE
+                                  WHEN refusal_device_blocks.expires_at IS NULL THEN refusal_device_blocks.source_request_id
+                                  ELSE excluded.source_request_id
+                                END,
+                                reason = CASE
+                                  WHEN refusal_device_blocks.expires_at IS NULL THEN refusal_device_blocks.reason
+                                  ELSE excluded.reason
+                                END,
+                                expires_at = CASE
+                                  WHEN refusal_device_blocks.expires_at IS NULL THEN NULL
+                                  ELSE excluded.expires_at
+                                END",
+                            rusqlite::params![dk, at, rid, why, sv, exp],
+                        )
+                        .map_err(|e| StoreError::Database(e.to_string()))?;
+                        Ok(())
+                    })
+                    .await?;
+            }
+            StoreDatabase::Postgres(pool) => {
+                let client = pool
+                    .get()
+                    .await
+                    .map_err(|e| StoreError::Database(e.to_string()))?;
+                client
+                    .execute(
+                        "INSERT INTO refusal_device_blocks (
+                            device_id, first_seen_at, last_seen_at, hit_count,
+                            source_request_id, fingerprint, reason,
+                            subject_kind, identity_value, session_id, violations, expires_at
+                         ) VALUES ($1, $2, $2, 0, $3, NULL, $4, 'session', $5, $5, 1, $6)
+                         ON CONFLICT(device_id) DO UPDATE SET
+                            last_seen_at = CASE
+                              WHEN refusal_device_blocks.expires_at IS NULL THEN refusal_device_blocks.last_seen_at
+                              ELSE EXCLUDED.last_seen_at
+                            END,
+                            source_request_id = CASE
+                              WHEN refusal_device_blocks.expires_at IS NULL THEN refusal_device_blocks.source_request_id
+                              ELSE EXCLUDED.source_request_id
+                            END,
+                            reason = CASE
+                              WHEN refusal_device_blocks.expires_at IS NULL THEN refusal_device_blocks.reason
+                              ELSE EXCLUDED.reason
+                            END,
+                            expires_at = CASE
+                              WHEN refusal_device_blocks.expires_at IS NULL THEN NULL
+                              ELSE EXCLUDED.expires_at
+                            END",
+                        &[
+                            &subject_key,
+                            &now_iso_str,
+                            &req_id_str,
+                            &clipped_reason,
+                            &sess_owned,
+                            &exp_iso_str,
+                        ],
+                    )
+                    .await
+                    .map_err(|e| StoreError::Database(e.to_string()))?;
+            }
+        }
+
+        let ban = BanRecord {
+            scope: CompactString::const_new("session"),
+            key: CompactString::from(subject_key.as_str()),
+            reason: clipped_reason,
+            http_status: 400,
+            expires_at_ms: Some(expires_at_ms),
+        };
+        self.device_bans.insert(subject_key, ban.clone());
+        self.bans_warm.store(true, Ordering::Release);
+        let prefixes = vec!["risk:bans:device:".to_string()];
+        let _ = self
+            .cache
+            .invalidate_prefixes_async(&prefixes, Some("self_record_violation"))
+            .await;
+        self.cache
+            .publish_invalidation(&prefixes, Some(&self.db))
+            .await;
+        Ok(Some(ban))
+    }
 }
 
 struct LoadedRiskState {
