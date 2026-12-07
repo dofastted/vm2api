@@ -282,6 +282,37 @@ export function parseCgroupEvents(text) {
   return out
 }
 
+const CGROUP_STAT_FILES = [
+  ['memEvents', '/sys/fs/cgroup/memory.events'],
+  ['pidsEvents', '/sys/fs/cgroup/pids.events'],
+  ['pidsMax', '/sys/fs/cgroup/pids.max'],
+  ['memMax', '/sys/fs/cgroup/memory.max'],
+  ['memCurrent', '/sys/fs/cgroup/memory.current'],
+]
+const CGROUP_STAT_MARK = '===KIN_CG:'
+const CGROUP_STAT_MISSING = '__KIN_CG_MISSING__'
+const CGROUP_STAT_SCRIPT = CGROUP_STAT_FILES.map(
+  ([key, file]) =>
+    `printf '\\n${CGROUP_STAT_MARK}${key}===\\n'; cat ${file} 2>/dev/null || printf '${CGROUP_STAT_MISSING}\\n'`,
+).join('; ')
+
+function parseBundledCgroupStats(stdout) {
+  const sections = Object.create(null)
+  const text = String(stdout || '')
+  const re = new RegExp(`(?:^|\\r?\\n)${CGROUP_STAT_MARK}([a-zA-Z0-9_]+)===(?:\\r?\\n|$)`, 'g')
+  const hits = []
+  for (const m of text.matchAll(re)) {
+    hits.push({ key: m[1], bodyStart: m.index + m[0].length, matchStart: m.index })
+  }
+  for (let i = 0; i < hits.length; i += 1) {
+    const start = hits[i].bodyStart
+    const end = i + 1 < hits.length ? hits[i + 1].matchStart : text.length
+    const body = text.slice(start, end)
+    sections[hits[i].key] = body.trim() === CGROUP_STAT_MISSING ? null : body
+  }
+  return sections
+}
+
 /**
  * Live cgroup counters of a running slot: OOM kills and pids-limit hits since
  * the container started, the effective limits and current memory use.
@@ -290,16 +321,15 @@ export function parseCgroupEvents(text) {
 export async function readSlotCgroupStats(vm, { connect, id = containerName(vm?.id) } = {}) {
   try {
     connect ||= slotHost(vm).dockerApi()
-    const read = async (file) => {
-      const r = await execCapture(connect, id, ['cat', file])
-      return r.exitCode === 0 ? String(r.stdout || '') : null
-    }
-    const memEvents = await read('/sys/fs/cgroup/memory.events')
-    const pidsEvents = await read('/sys/fs/cgroup/pids.events')
+    const r = await execCapture(connect, id, ['/bin/sh', '-c', CGROUP_STAT_SCRIPT])
+    if (r.exitCode !== 0) return null
+    const sections = parseBundledCgroupStats(r.stdout)
+    const memEvents = sections.memEvents ?? null
+    const pidsEvents = sections.pidsEvents ?? null
     if (memEvents == null && pidsEvents == null) return null
-    const pidsMax = await read('/sys/fs/cgroup/pids.max')
-    const memMax = await read('/sys/fs/cgroup/memory.max')
-    const memCurrent = await read('/sys/fs/cgroup/memory.current')
+    const pidsMax = sections.pidsMax ?? null
+    const memMax = sections.memMax ?? null
+    const memCurrent = sections.memCurrent ?? null
     const mem = parseCgroupMemoryLimit(memMax)
     const current = String(memCurrent || '').trim()
     return {
