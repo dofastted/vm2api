@@ -6,7 +6,6 @@
  * Byte-level contract aligned with `web/src/features/pools/api.ts`,
  * `web/src/types/panel-pools.ts`, and PRD v4 (§4.2, §6.3, §7.3 D1-D4).
  */
-import { computeEtag, matchesEtag } from '../cache/cache-client.mjs'
 import { getCacheRuntime, notifyDbTablesMutated } from '../cache/index.mjs'
 import { DB_INSTANCE_ID, getDb as getPrimaryDb, isDbOpen } from '../db/database.mjs'
 import {
@@ -17,7 +16,7 @@ import {
   normalizeProviderScope,
   slugifyPoolName,
 } from '../db/repos/scheduler-pools-repo.mjs'
-import { corsHeadersForRequest } from '../http/cors.mjs'
+import { createSendCachedJson, deriveEtag } from '../http/respond.mjs'
 import { normalizeGeminiRouting } from '../gemini/routing-config.mjs'
 import { DEFAULT_GEMINI_WEIGHT } from '../gemini/slot-prefs.mjs'
 import { resolveCredentialScheduleLevel } from '../pool/credential-weight.mjs'
@@ -1161,6 +1160,7 @@ export function createSchedulerPoolsHandler({
   schedulerRuntime = null,
   writeSSEHeaders = null,
   json,
+  sendCachedJson: injectedSendCachedJson = null,
   readBody,
 }) {
   const resolveDb = () => (typeof getDb === 'function' ? getDb() : apiKeyStore?.db)
@@ -1172,34 +1172,55 @@ export function createSchedulerPoolsHandler({
     }
     return db?.[DB_INSTANCE_ID] || 'isolated'
   }
+  const FILTER_OPTIONS_TABLES = new Set([
+    'api_keys',
+    'users',
+    'groups',
+    'account_groups',
+    'vms',
+    'vm_pools',
+    'vm_pool_members',
+    'accounts',
+    'slot_identities',
+  ])
   const invalidatePoolsCache = (tables = ['scheduler_pools']) => {
-    notifyDbTablesMutated(tables)
+    notifyDbTablesMutated(tables, { skipDashboard: true })
     const cache = getCacheRuntime()
-    cache.dashboard.invalidateNamespace('panel').catch(() => {})
+    const list = Array.isArray(tables) ? tables : tables ? [tables] : []
+    const namespaces = list.some((t) => FILTER_OPTIONS_TABLES.has(String(t || '').toLowerCase()))
+      ? ['panel', 'filter-options']
+      : ['panel']
+    cache.dashboard.invalidateNamespaces(namespaces).catch(() => {})
     cache.entity.invalidatePoolAccess().catch(() => {})
   }
-  const sendCachedJson = (req, res, status, payload, { etag = null, cacheStatus = null } = {}) => {
-    const tag = etag || computeEtag(payload)
-    if (typeof res?.setHeader === 'function') {
-      res.setHeader('ETag', tag)
-      res.setHeader('Cache-Control', 'private, no-cache')
-      if (cacheStatus) res.setHeader('X-Snapshot-Cache', cacheStatus)
-    }
-    const inm = req?.headers?.['if-none-match']
-    if (inm && matchesEtag(inm, tag) && typeof res?.writeHead === 'function' && typeof res?.end === 'function') {
-      res.writeHead(
-        304,
-        corsHeadersForRequest(req, {
-          ETag: tag,
-          'Cache-Control': 'private, no-cache',
-          ...(cacheStatus ? { 'X-Snapshot-Cache': cacheStatus } : {}),
-        }),
-      )
-      res.end()
-      return true
-    }
-    return json(res, status, payload)
-  }
+  const sendCachedJson =
+    typeof injectedSendCachedJson === 'function' ? injectedSendCachedJson : createSendCachedJson({ json })
+  const loadPoolsBaseline = (repo, db, { bypass = false } = {}) =>
+    getCacheRuntime().dashboard.getOrSetSWRWithMeta(
+      'panel',
+      {
+        ep: 'pools',
+        scope: cacheScopeOf(db),
+        project: cfg?.paths?.project || null,
+      },
+      () => {
+        const liveCtx = buildLiveContext(repo)
+        const allBound = repo.listAllBoundKeySummaries()
+        const boundByPool = new Map()
+        for (const b of allBound) {
+          const list = boundByPool.get(b.pool_id) || []
+          list.push(b)
+          boundByPool.set(b.pool_id, list)
+        }
+        const pools = repo.list().map((pool) => enrichPoolView(pool, boundByPool.get(pool.id) || [], liveCtx))
+        const mainPools = liveCtx.liveSnap?.main_pools || liveCtx.poolSnap?.main_pools || null
+        return panel.ok({
+          pools,
+          ...(mainPools ? { main_pools: mainPools } : {}),
+        })
+      },
+      { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
+    )
   const syncRuntimeConfig = async (reason) => {
     const rt = resolveRuntime()
     if (!rt || typeof rt.syncConfigNow !== 'function') return
@@ -1292,68 +1313,49 @@ export function createSchedulerPoolsHandler({
     const db = resolveDb()
     const repo = new SchedulerPoolsRepo(db)
 
-    // GET /api/panel/pools
+    // GET /api/panel/pools — single shared unfiltered baseline SWR, filtered in JS to eliminate key fragmentation.
     if (req.method === 'GET' && p === '/api/panel/pools') {
-      const ident = panelIdentity(req)
       const filterScope = url?.searchParams?.get('provider_scope') || null
       const filterRole = url?.searchParams?.get('pool_role') || null
       const filterPrompt = url?.searchParams?.get('system_prompt_mode') || null
       const filterTag = url?.searchParams?.get('plan_tag') || null
       const filterEnabled = url?.searchParams?.get('enabled') || null
       const bypass = url?.searchParams?.get('refresh') === '1'
-      const payload = await getCacheRuntime().dashboard.getOrSetSWR(
-        'panel',
-        {
-          ep: 'pools',
-          scope: cacheScopeOf(db),
-          project: cfg?.paths?.project || null,
-          role: ident.role,
-          provider_scope: filterScope ? normalizeProviderScope(filterScope) : null,
-          pool_role: filterRole,
-          system_prompt_mode: filterPrompt,
-          plan_tag: filterTag,
-          enabled: filterEnabled,
-        },
-        () => {
-          const liveCtx = buildLiveContext(repo)
-          const allBound = repo.listAllBoundKeySummaries()
-          const boundByPool = new Map()
-          for (const b of allBound) {
-            const list = boundByPool.get(b.pool_id) || []
-            list.push(b)
-            boundByPool.set(b.pool_id, list)
-          }
-
-          let pools = repo.list().map((pool) => enrichPoolView(pool, boundByPool.get(pool.id) || [], liveCtx))
-
-          if (filterScope) {
-            const norm = normalizeProviderScope(filterScope)
-            pools = pools.filter((item) => item.provider_scope === norm)
-          }
-          if (filterRole) {
-            pools = pools.filter((item) => item.pool_role === filterRole)
-          }
-          if (filterPrompt) {
-            pools = pools.filter((item) => item.system_prompt_mode === filterPrompt)
-          }
-          if (filterTag) {
-            pools = pools.filter((item) => (item.plan_tags || []).includes(filterTag))
-          }
-          if (filterEnabled === '1' || filterEnabled === 'true') {
-            pools = pools.filter((item) => item.enabled)
-          } else if (filterEnabled === '0' || filterEnabled === 'false') {
-            pools = pools.filter((item) => !item.enabled)
-          }
-
-          const mainPools = liveCtx.liveSnap?.main_pools || liveCtx.poolSnap?.main_pools || null
-          return panel.ok({
-            pools,
-            ...(mainPools ? { main_pools: mainPools } : {}),
-          })
-        },
-        { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
-      )
-      return sendCachedJson(req, res, 200, payload)
+      const baseline = await loadPoolsBaseline(repo, db, { bypass })
+      const normScope = filterScope ? normalizeProviderScope(filterScope) : null
+      const hasFilter = Boolean(normScope || filterRole || filterPrompt || filterTag || filterEnabled)
+      if (!hasFilter) {
+        return sendCachedJson(req, res, 200, baseline.value, {
+          etag: baseline.etag,
+          cacheStatus: baseline.cacheStatus,
+        })
+      }
+      let pools = Array.isArray(baseline.value?.data?.pools) ? baseline.value.data.pools : []
+      if (normScope) pools = pools.filter((item) => item.provider_scope === normScope)
+      if (filterRole) pools = pools.filter((item) => item.pool_role === filterRole)
+      if (filterPrompt) pools = pools.filter((item) => item.system_prompt_mode === filterPrompt)
+      if (filterTag) pools = pools.filter((item) => (item.plan_tags || []).includes(filterTag))
+      if (filterEnabled === '1' || filterEnabled === 'true') {
+        pools = pools.filter((item) => item.enabled)
+      } else if (filterEnabled === '0' || filterEnabled === 'false') {
+        pools = pools.filter((item) => !item.enabled)
+      }
+      const mainPools = baseline.value?.data?.main_pools || null
+      const filteredPayload = panel.ok({
+        pools,
+        ...(mainPools ? { main_pools: mainPools } : {}),
+      })
+      const derivedEtag = deriveEtag(baseline.etag, 'f', [
+        normScope || '',
+        filterRole || '',
+        filterPrompt || '',
+        filterTag || '',
+        filterEnabled || '',
+      ])
+      return sendCachedJson(req, res, 200, filteredPayload, {
+        etag: derivedEtag,
+        cacheStatus: baseline.cacheStatus,
+      })
     }
 
     // POST /api/panel/pools
@@ -1412,15 +1414,30 @@ export function createSchedulerPoolsHandler({
       }
     }
 
-    // GET /api/panel/pools/:id
+    // GET /api/panel/pools/:id — reuse shared baseline SWR + conditional ETag.
     const singleMatch = p.match(/^\/api\/panel\/pools\/([^/]+)$/)
     if (req.method === 'GET' && singleMatch) {
       const id = decodeURIComponent(singleMatch[1])
-      const pool = repo.get(id)
-      if (!pool) return json(res, 404, { ok: false, error: { code: 'pool_not_found', message: '分组池不存在' } })
-      const liveCtx = buildLiveContext(repo)
-      const enriched = enrichPoolView(pool, repo.listBoundKeySummariesByPool(id), liveCtx)
-      return json(res, 200, panel.ok({ pool: enriched }))
+      const bypass = url?.searchParams?.get('refresh') === '1'
+      const baseline = await loadPoolsBaseline(repo, db, { bypass })
+      const allPools = Array.isArray(baseline.value?.data?.pools) ? baseline.value.data.pools : []
+      const cachedPool = allPools.find((item) => item.id === id)
+      if (cachedPool) {
+        const derivedEtag = deriveEtag(baseline.etag, 'id', id)
+        return sendCachedJson(req, res, 200, panel.ok({ pool: cachedPool }), {
+          etag: derivedEtag,
+          cacheStatus: baseline.cacheStatus,
+        })
+      }
+      if (baseline.cacheStatus !== 'miss' && baseline.cacheStatus !== 'bypass') {
+        const pool = repo.get(id)
+        if (pool) {
+          const liveCtx = buildLiveContext(repo)
+          const enriched = enrichPoolView(pool, repo.listBoundKeySummariesByPool(id), liveCtx)
+          return sendCachedJson(req, res, 200, panel.ok({ pool: enriched }))
+        }
+      }
+      return json(res, 404, { ok: false, error: { code: 'pool_not_found', message: '分组池不存在' } })
     }
 
     // PATCH /api/panel/pools/:id

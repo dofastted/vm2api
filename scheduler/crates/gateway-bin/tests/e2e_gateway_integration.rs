@@ -4801,6 +4801,7 @@ async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observability() {
     );
     sync_runtime_vm_telemetry(wired.store.runtime_view.as_ref(), &engine);
 
+    let live_recent_before_503 = wired.store.logs.live_recent_enqueued_count();
     let err_resp = app
         .oneshot(
             Request::builder()
@@ -4824,11 +4825,11 @@ async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observability() {
     let err_json: Value = serde_json::from_slice(&err_body_bytes).unwrap();
     assert_eq!(err_json["error"]["code"], "pool_exhausted");
 
-    // `live:recent` sideband queue must have recorded the 503 rejection entry before flush!
-    let (_, _, pending_live_recent) = wired.store.observability.pending_counts();
+    // `GatewayLogSink` (single writer for `live:recent`) must have enqueued the 503 rejection entry!
+    let live_recent_after_503 = wired.store.logs.live_recent_enqueued_count();
     assert!(
-        pending_live_recent >= 1,
-        "expected live:recent sideband entry on 503 scheduler rejection, got {pending_live_recent}"
+        live_recent_after_503 > live_recent_before_503,
+        "expected live:recent entry in GatewayLogSink on 503 scheduler rejection (before={live_recent_before_503}, after={live_recent_after_503})"
     );
 
     wired.flush_scheduler_and_observability().await;

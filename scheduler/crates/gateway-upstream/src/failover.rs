@@ -33,8 +33,7 @@ use gateway_store::{
     ApiKeyAuthRecord, AuthStore, BillingDelta, CredentialLifecycleDelta, EVIDENCE_KIND_AUTH_EVENT,
     EVIDENCE_KIND_REFUSAL, EVIDENCE_KIND_SESSION_SNAPSHOT, EvidenceCaptureInput,
     FleetSnapshotStore, InflightMeta, LogSink, RequestAttemptRow, SidebandObservabilitySink,
-    UsageLogRow, format_live_recent_from_usage_log, is_account_auth_event_evidence,
-    is_upstream_refusal_evidence,
+    UsageLogRow, is_account_auth_event_evidence, is_upstream_refusal_evidence,
 };
 use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, StatusCode};
@@ -2512,16 +2511,15 @@ struct UsageLogParams<'a> {
     now_ms: u64,
 }
 
-/// Emit all 3 sideband observability streams (`live:recent`, `credential_lifecycles`,
-/// and problem/snapshot `evidence_files`) from a completed `UsageLogRow` (SSOT helper).
+/// Emit sideband observability streams (`credential_lifecycles` and problem/snapshot
+/// `evidence_files`) from a completed `UsageLogRow` (SSOT helper).
+/// Redis `live:recent` + `live:recent:req:{id}` is written exclusively by `GatewayLogSink`.
 pub fn emit_sideband_observability(
     obs: &Arc<dyn SidebandObservabilitySink>,
     row: &UsageLogRow,
-    now_ms: u64,
+    _now_ms: u64,
     inbound_body_json: Option<&serde_json::Value>,
 ) {
-    obs.record_live_recent(format_live_recent_from_usage_log(row, now_ms));
-
     if let Some(delta) = CredentialLifecycleDelta::from_usage_log(row) {
         obs.record_lifecycle_delta(delta);
     }

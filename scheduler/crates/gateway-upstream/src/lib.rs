@@ -249,6 +249,7 @@ mod tests {
     #[derive(Default)]
     struct MockLogSink {
         usage: Mutex<Vec<UsageLogRow>>,
+        recent: Mutex<Vec<(UsageLogRow, u64)>>,
         attempts: Mutex<Vec<RequestAttemptRow>>,
         inflight: Mutex<HashMap<String, InflightMeta>>,
     }
@@ -257,6 +258,12 @@ mod tests {
     impl LogSink for MockLogSink {
         fn enqueue_usage(&self, row: UsageLogRow) {
             self.usage.lock().unwrap().push(row);
+        }
+        fn record_live_recent(&self, row: &UsageLogRow, completed_at_ms: u64) {
+            self.recent
+                .lock()
+                .unwrap()
+                .push((row.clone(), completed_at_ms));
         }
         fn enqueue_attempt(&self, row: RequestAttemptRow) {
             self.attempts.lock().unwrap().push(row);
@@ -4509,9 +4516,8 @@ mod tests {
     async fn gemini_non_ban_429_http_and_sse_failover_without_session_ban() {
         use gateway_risk::{GEMINI_429_BLOCK_MESSAGE, UnifiedPreDispatchGate};
         use gateway_store::{
-            BanRecord, CredentialLifecycleDelta, EvidenceCaptureInput, LiveRecentEntry,
-            RefusalPolicySnapshot, RiskDataStore, RiskPrincipal, SidebandObservabilitySink,
-            ViolationEvent,
+            BanRecord, CredentialLifecycleDelta, EvidenceCaptureInput, RefusalPolicySnapshot,
+            RiskDataStore, RiskPrincipal, SidebandObservabilitySink, ViolationEvent,
         };
 
         #[derive(Default)]
@@ -4526,7 +4532,6 @@ mod tests {
                 }
             }
             fn record_evidence_capture(&self, _input: EvidenceCaptureInput) {}
-            fn record_live_recent(&self, _entry: LiveRecentEntry) {}
             async fn flush(&self) -> Result<usize, StoreError> {
                 Ok(0)
             }
@@ -4994,5 +4999,189 @@ mod tests {
             a_srv.abort();
             b_srv.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn unified_non_retryable_error_bridges_live_recent_via_log_sink_without_observability() {
+        use http::{HeaderMap, StatusCode};
+        use serde_json::json;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |req: Request<Incoming>| async move {
+                                let _ = req.into_body().collect().await;
+                                let body = Bytes::from_static(
+                                    br#"{"error":{"type":"invalid_request_error","message":"bad prompt parameter"}}"#,
+                                );
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::BAD_REQUEST)
+                                        .header("content-type", "application/json")
+                                        .body(StreamBody::new(futures_util::stream::once(
+                                            async move { Ok::<_, Infallible>(Frame::data(body)) },
+                                        )))
+                                        .unwrap(),
+                                )
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        let snap = ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: CompactString::const_new("gemini_env:genv-err400"),
+                node_type: NodeType::GeminiEnv,
+                node_id: CompactString::const_new("genv-err400"),
+                provider: Provider::Google,
+                protocol: None,
+                owner_id: Some(CompactString::const_new("user_err400")),
+                plan_tier: None,
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 10,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 4,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_gemini__"),
+                members: vec![PoolMemberConfig {
+                    node_key: CompactString::const_new("gemini_env:genv-err400"),
+                    node_type: NodeType::GeminiEnv,
+                    node_id: CompactString::const_new("genv-err400"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: Some(10),
+                    sub_weight_override: None,
+                    member_order: 1,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-err400"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: snap,
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+        });
+
+        let mut fleet = MockFleetStore::default();
+        fleet.vms.insert(
+            "genv-err400".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("genv-err400"),
+                node_key: CompactString::const_new("gemini_env:genv-err400"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("genv-err400")),
+                proxy_url: Some(format!("http://{addr}")),
+                schedulable: true,
+                ..VmRuntimeRecord::default()
+            }),
+        );
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let log_sink = Arc::new(MockLogSink::default());
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_arc),
+            Arc::clone(&log_sink) as Arc<dyn LogSink>,
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+        assert!(runner.observability().is_none());
+
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("key_err400"),
+            owner_id: Some(CompactString::const_new("user_err400")),
+            tier_policy: Some(json!({ "group_type": "gemini" })),
+            rate_multiplier: 1.0,
+            ..ApiKeyAuthRecord::default()
+        };
+        let out = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_unified_400_live"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "gemini-2.5-pro",
+                        "max_tokens": 32,
+                        "stream": false,
+                        "messages": [{ "role": "user", "content": "hi" }]
+                    }))
+                    .unwrap(),
+                ),
+                api_key,
+                client_ip: Some(CompactString::const_new("203.0.113.42")),
+                device_id: Some(CompactString::const_new("dev-u400")),
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("expected Immediate 400 error response");
+        };
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+        assert!(
+            log_sink.usage.lock().unwrap().is_empty(),
+            "non-persisted terminal error must not enqueue DB usage_logs row"
+        );
+        let recent = log_sink.recent.lock().unwrap();
+        assert_eq!(
+            recent.len(),
+            1,
+            "non-retryable unified error must emit exactly one record_live_recent even without observability"
+        );
+        let (row, ts_ms) = &recent[0];
+        assert!(*ts_ms > 0);
+        assert_eq!(row.request_id, "req_unified_400_live");
+        assert_eq!(row.user_id.as_deref(), Some("user_err400"));
+        assert_eq!(row.status, Some(400));
+        assert_eq!(row.upstream_status, Some(400));
+        assert_eq!(row.ip_address.as_deref(), Some("203.0.113.42"));
+        assert_eq!(row.inbound_device_id.as_deref(), Some("dev-u400"));
+
+        let projected = gateway_store::format_live_recent_from_usage_log(row, *ts_ms);
+        let parsed: serde_json::Value = serde_json::from_str(&projected.payload_json).unwrap();
+        assert_eq!(parsed["owner_user_id"], "user_err400");
+        assert_eq!(parsed["ip_address"], "203.0.113.42");
+        assert_eq!(parsed["ip"], "203.0.113.42");
+        assert_eq!(parsed["client_ip"], "203.0.113.42");
+        assert_eq!(parsed["inbound_device_id"], "dev-u400");
+        assert_eq!(parsed["in_flight"], false);
+
+        srv.abort();
     }
 }
