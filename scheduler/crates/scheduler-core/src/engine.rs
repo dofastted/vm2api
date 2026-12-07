@@ -3059,6 +3059,7 @@ impl SchedulerEngine {
                 retry_after_sec: req.retry_after_sec,
                 quota_headers: req.quota_headers,
                 cooldown_scope: req.cooldown_scope,
+                exit_id: req.exit_id,
             })
         } else {
             if let Some(qh) = req.quota_headers {

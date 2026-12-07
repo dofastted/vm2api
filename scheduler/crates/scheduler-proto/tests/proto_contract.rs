@@ -294,6 +294,7 @@ fn switch_heartbeat_commit_release_roundtrip() {
             retry_after_sec: Some(15),
             quota_headers: None,
             cooldown_scope: None,
+            exit_id: None,
         },
         next_attempt: AcquireRequest {
             request_id: CompactString::const_new("req_1"),
@@ -343,6 +344,30 @@ fn kernel_busy_failure_report_roundtrip() {
     assert_eq!(wire["error_class"], "kernel_busy");
     assert!(
         serde_json::from_str::<FailureReport>(r#"{"error_class":"future_error_class"}"#).is_err()
+    );
+    assert_eq!(report.exit_id, None);
+    assert!(
+        wire.get("exit_id").is_none(),
+        "None exit_id must be omitted on wire"
+    );
+
+    let with_exit: FailureReport = serde_json::from_str(
+        r#"{"http_status":403,"error_class":"transport","exit_id":"px-shared-1"}"#,
+    )
+    .unwrap();
+    assert_eq!(with_exit.exit_id.as_deref(), Some("px-shared-1"));
+    assert_eq!(
+        serde_json::to_value(&with_exit).unwrap()["exit_id"],
+        "px-shared-1"
+    );
+
+    let legacy_rel: ReleaseRequest = serde_json::from_str(r#"{"lease_id":"ls_legacy"}"#).unwrap();
+    assert_eq!(legacy_rel.exit_id, None);
+    assert!(
+        serde_json::to_value(&legacy_rel)
+            .unwrap()
+            .get("exit_id")
+            .is_none()
     );
 }
 

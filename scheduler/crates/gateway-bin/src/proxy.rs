@@ -1777,7 +1777,7 @@ async fn handle_agent_sessions_http(
         }
     };
 
-    let guard = LeaseGuard::with_node(
+    let mut guard = LeaseGuard::with_node(
         Arc::clone(&dp.engine),
         acquired.lease_id.clone(),
         acquired.selected_node.node_key.clone(),
@@ -1796,6 +1796,8 @@ async fn handle_agent_sessions_http(
         );
     };
 
+    let vm_exit_id = vm.exit_id();
+    guard.set_exit_id(vm_exit_id.clone());
     let client_ip = extract_client_ip(&parts.headers).map(|s| s.to_string());
     let user_agent = parts
         .headers
@@ -1858,6 +1860,7 @@ async fn handle_agent_sessions_http(
                         retry_after_sec: None,
                         quota_headers: None,
                         cooldown_scope: None,
+                        exit_id: vm_exit_id.clone(),
                     },
                     Some(ttft_ms),
                 );
@@ -1908,6 +1911,7 @@ async fn handle_agent_sessions_http(
             struct AgentStreamState {
                 rx: tokio::sync::mpsc::Receiver<AgentSessionStreamEvent>,
                 guard: Option<LeaseGuard>,
+                exit_id: Option<String>,
                 _inflight: InflightGuard,
                 _conc_permit: gateway_store::ConcurrencyPermit,
                 billing: AgentSessionBillingCtx,
@@ -1919,6 +1923,7 @@ async fn handle_agent_sessions_http(
             let init_state = AgentStreamState {
                 rx: stream_resp.rx,
                 guard: Some(guard),
+                exit_id: vm_exit_id.clone(),
                 _inflight: inflight,
                 _conc_permit: conc_permit,
                 billing: billing_ctx,
@@ -1954,6 +1959,7 @@ async fn handle_agent_sessions_http(
                                                 retry_after_sec: None,
                                                 quota_headers: None,
                                                 cooldown_scope: None,
+                                                exit_id: st.exit_id.clone(),
                                             },
                                             Some(ttft_ms),
                                         );
@@ -1994,6 +2000,7 @@ async fn handle_agent_sessions_http(
                                             retry_after_sec: None,
                                             quota_headers: None,
                                             cooldown_scope: None,
+                                            exit_id: st.exit_id.clone(),
                                         },
                                         None,
                                     );
@@ -2073,6 +2080,7 @@ async fn handle_agent_sessions_http(
                     retry_after_sec: None,
                     quota_headers: None,
                     cooldown_scope: None,
+                    exit_id: vm_exit_id.clone(),
                 },
                 None,
             );
@@ -2105,6 +2113,7 @@ async fn handle_agent_sessions_http(
                     retry_after_sec: None,
                     quota_headers: None,
                     cooldown_scope: None,
+                    exit_id: vm_exit_id,
                 },
                 None,
             );

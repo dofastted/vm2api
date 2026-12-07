@@ -468,6 +468,8 @@ pub struct VmRuntimeRecord {
     pub credentials_file: Option<PathBuf>,
     pub account_id: Option<CompactString>,
     pub plan_tier: Option<CompactString>,
+    #[serde(default)]
+    pub proxy_id: Option<CompactString>,
     pub proxy_url: Option<String>,
     pub proxy_ready: bool,
     pub owner_id: Option<CompactString>,
@@ -489,6 +491,51 @@ pub struct ApiEndpointRecord {
     pub body_policy: Option<serde_json::Value>,
     pub model_map: BTreeMap<String, String>,
     pub enabled: bool,
+}
+
+/// Resolve a credential-free egress exit identity for shared-IP `poison_tracker`.
+/// Prefers managed `proxy_id`; otherwise normalizes `proxy_url` to `scheme://host[:port]`
+/// with any `userinfo@`, path, query, and fragment stripped so credentials never leak.
+pub fn sanitize_exit_id(proxy_id: Option<&str>, proxy_url: Option<&str>) -> Option<String> {
+    if let Some(id) = proxy_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(id.to_owned());
+    }
+    let raw = proxy_url.map(str::trim).filter(|s| !s.is_empty())?;
+    let (scheme, rest) = if let Some((s, r)) = raw.split_once("://") {
+        (s.trim().to_ascii_lowercase(), r)
+    } else {
+        ("socks5".to_owned(), raw)
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority)
+        .trim();
+    if host_port.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{}", host_port.to_ascii_lowercase()))
+}
+
+impl VmRuntimeRecord {
+    /// Credential-free egress exit identity (`proxy_id` preferred over sanitized `proxy_url`).
+    /// `http_mock` VMs overload `proxy_url` as their mock target URL, so only `proxy_id` applies there.
+    pub fn exit_id(&self) -> Option<String> {
+        let url = if self.dataplane.eq_ignore_ascii_case("http_mock") {
+            None
+        } else {
+            self.proxy_url.as_deref()
+        };
+        sanitize_exit_id(self.proxy_id.as_deref(), url)
+    }
+}
+
+impl ApiEndpointRecord {
+    /// Credential-free egress exit identity derived from sanitized `proxy_url`.
+    pub fn exit_id(&self) -> Option<String> {
+        sanitize_exit_id(None, self.proxy_url.as_deref())
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

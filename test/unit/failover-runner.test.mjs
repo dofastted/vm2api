@@ -5054,3 +5054,60 @@ test('P0-2: recoverCredential respects AbortSignal (releases lease immediately) 
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('FailoverRunner wires credential-free exit_id on switchNode and releaseLease for shared proxy slots', async () => {
+  const c1 = {
+    ...candidate(1),
+    vm: { id: 'vm-1', proxy: { id: 'px-shared', url: 'socks5://alice:topsecret@10.0.0.1:1080' } },
+  }
+  const c2 = {
+    ...candidate(2),
+    vm: { id: 'vm-2', proxy: { id: 'px-shared', url: 'socks5://alice:topsecret@10.0.0.1:1080' } },
+  }
+  const c3 = {
+    ...candidate(3),
+    vm: { id: 'vm-3', proxy: { url: 'http://bob:p@ssword@10.0.0.9:8080/path?token=xyz' } },
+  }
+  const scheduler = new Scheduler([c1, c2, c3])
+  const switches = []
+  const releases = []
+  const baseRt = makeMockFailoverRuntime({ scheduler })
+  const rt = {
+    ...baseRt,
+    async switchNode(req, opts) {
+      switches.push(req)
+      return baseRt.switchNode(req, opts)
+    },
+    async releaseLease(leaseId, payload) {
+      releases.push({ leaseId, payload })
+      return baseRt.releaseLease(leaseId, payload)
+    },
+  }
+  const runner = new FailoverRunner({
+    scheduler,
+    schedulerRuntime: rt,
+    config: { max_accounts_per_request: 3, max_account_switches: 3, max_same_account_retries: 0 },
+  })
+  const res = await runner.run({
+    requestId: 'req-exit-id-wiring',
+    model: 'claude-sonnet-4-6',
+    callAttempt: () => ({
+      ok: false,
+      status: 500,
+      terminalState: 'rejected',
+      body: { error: { type: 'api_error', message: 'upstream transient failure' } },
+    }),
+  })
+  assert.equal(res.ok, false)
+  assert.equal(switches.length, 2)
+  assert.equal(switches[0].failure.exit_id, 'px-shared')
+  assert.equal(switches[1].failure.exit_id, 'px-shared')
+  assert.equal(releases.length, 1)
+  assert.equal(
+    releases[0].payload.exit_id,
+    'http://10.0.0.9:8080',
+    'proxy_url fallback must strip userinfo, path, and query',
+  )
+  assert.equal(JSON.stringify({ switches, releases }).includes('topsecret'), false)
+  assert.equal(JSON.stringify({ switches, releases }).includes('p@ssword'), false)
+})

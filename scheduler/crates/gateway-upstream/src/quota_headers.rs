@@ -151,6 +151,10 @@ fn is_proxy_edge_403(text_lower: &str) -> bool {
         || text_lower.contains("cloudflare")
         || text_lower.contains("cf-ray")
         || text_lower.contains("just a moment")
+        || text_lower.contains("proxy")
+        || text_lower.contains("captcha")
+        || text_lower.contains("turnstile")
+        || text_lower.contains("challenge-platform")
 }
 
 fn is_org_disabled(text_lower: &str) -> bool {
@@ -270,6 +274,7 @@ pub fn parse_passive_upstream_signals(
                 (true, Some(CompactString::const_new("auth_dead")))
             }
         } else if code == 403
+            && !text_lower.trim().is_empty()
             && !is_proxy_edge_403(&text_lower)
             && !is_license_error_text(&text_lower)
             && (is_grant_revoked(&text_lower)
@@ -277,8 +282,7 @@ pub fn parse_passive_upstream_signals(
                 || text_lower.contains("permission_error")
                 || text_lower.contains("forbidden")
                 || text_lower.contains("invalid x-api-key")
-                || text_lower.contains("invalid api key")
-                || text_lower.is_empty())
+                || text_lower.contains("invalid api key"))
         {
             (true, Some(CompactString::const_new("auth_dead")))
         } else {
@@ -388,15 +392,22 @@ pub fn classify_upstream_http_response(
             reason: CompactString::const_new("proxy_edge_403"),
             retry_after_sec: signals.retry_after_sec,
         },
-        403 => UpstreamHttpClassification {
-            error_class: ErrorClass::AuthError,
-            retryable: true,
-            retry_same_account: false,
-            auth_dead: true,
-            refusal: false,
-            reason: CompactString::const_new("upstream_403"),
-            retry_after_sec: signals.retry_after_sec,
-        },
+        403 => {
+            let empty_body = text_lower.trim().is_empty();
+            UpstreamHttpClassification {
+                error_class: ErrorClass::AuthError,
+                retryable: true,
+                retry_same_account: false,
+                auth_dead: !empty_body,
+                refusal: false,
+                reason: CompactString::const_new(if empty_body {
+                    "upstream_403_empty"
+                } else {
+                    "upstream_403"
+                }),
+                retry_after_sec: signals.retry_after_sec,
+            }
+        }
         408 | 504 => UpstreamHttpClassification {
             error_class: ErrorClass::Timeout,
             retryable: true,

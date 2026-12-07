@@ -164,8 +164,8 @@ export function chainName(proxyId) {
   return (`KEG${hex}` || 'KEG').slice(0, 28)
 }
 
-/** 8000 slots, two ports each, starting at 20000. */
-const PORT_SLOTS = 8000
+/** 6000 slots, two ports each, 20000..31999 (below Linux default ephemeral range 32768..60999). */
+const PORT_SLOTS = 6000
 const PORT_BASE = 20000
 
 function portPairAt(slot) {
@@ -2016,6 +2016,43 @@ export async function startSharedEgress(
  */
 export async function ensureSharedEgress(projectRoot, opts = {}) {
   return runExclusiveProxyEgress(projectRoot, sharedEgressId(opts?.nodeId), () => startSharedEgress(projectRoot, opts))
+}
+
+/**
+ * Reload or restart a node's shared helper from its on-disk `egress.json` route
+ * table inside a single acquisition of `runExclusiveProxyEgress`.
+ *
+ * Reading `persistedEgressRoutes` under the lock ensures a concurrent slot boot
+ * cannot have its newly merged route overwritten by a stale snapshot, and avoids
+ * claiming/leaking `shared-claims.json` entries when healing a stopped helper.
+ */
+export async function reloadSharedEgress(
+  projectRoot,
+  {
+    nodeId = '',
+    dnsUpstream,
+    dnsEmptyTypes,
+    resolveDnsEmptyTypes = null,
+    readRoutes = persistedEgressRoutes,
+    start = startSharedEgress,
+    ...opts
+  } = {},
+) {
+  const sharedId = sharedEgressId(nodeId)
+  return runExclusiveProxyEgress(projectRoot, sharedId, async () => {
+    const routes = readRoutes(projectRoot, sharedId)
+    if (!routes.length) return { ok: true, proxy_id: sharedId, skipped: true, routes: 0 }
+    const members = routesAsMembers(routes)
+    const emptyTypes =
+      typeof resolveDnsEmptyTypes === 'function' ? resolveDnsEmptyTypes(members, routes) : dnsEmptyTypes
+    return start(projectRoot, {
+      ...opts,
+      nodeId,
+      members,
+      ...(dnsUpstream !== undefined ? { dnsUpstream } : {}),
+      ...(emptyTypes !== undefined ? { dnsEmptyTypes: emptyTypes } : {}),
+    })
+  })
 }
 
 /** The route table the helper is currently configured with, as written on disk. */
