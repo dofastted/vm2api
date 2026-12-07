@@ -192,6 +192,55 @@ export function extractOfficialResponseHeaders(upstreamHeaders = null) {
   return out
 }
 
+/**
+ * HTTP/1.1 keep-alive timeout must stay strictly above upstream reverse proxies
+ * (HAProxy 120s-130s, Nginx/Caddy 60s-75s) so the proxy closes idle pooled sockets
+ * first instead of reusing a socket right as Node sends FIN (-> ECONNRESET).
+ */
+export const HTTP_KEEP_ALIVE_TIMEOUT_MS = 150_000
+export const HTTP_HEADERS_TIMEOUT_MS = 155_000
+
+export function applyHttpServerTimeouts(server) {
+  if (!server) return server
+  server.keepAliveTimeout = HTTP_KEEP_ALIVE_TIMEOUT_MS
+  server.headersTimeout = HTTP_HEADERS_TIMEOUT_MS
+  server.timeout = 0
+  return server
+}
+
+/**
+ * Canonical Node.js http.Server `clientError` handler.
+ * Idle keep-alive pool sweeps from reverse proxies or HTTP clients emit ECONNRESET
+ * with no malformed request; destroy quietly instead of spamming stderr or writing
+ * a 400 response onto a reset socket. Real HTTP parse errors still log and get 400.
+ */
+export function handleHttpClientError(err, socket, logger = console.error) {
+  if (err?.code === 'ECONNRESET') {
+    try {
+      socket?.destroy?.()
+    } catch {}
+    return
+  }
+  try {
+    logger(
+      JSON.stringify({
+        event: 'http_client_error',
+        code: err?.code || null,
+        message: String(err?.message || err).slice(0, 200),
+      }),
+    )
+  } catch {}
+  if (!socket || !socket.writable) {
+    try {
+      socket?.destroy?.()
+    } catch {}
+    return
+  }
+  socket.end(
+    'HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{"error":{"type":"invalid_request_error","message":"malformed request"}}\n',
+  )
+}
+
 export function createRespond(cfg, options = {}) {
   const resolveNodelay = () => {
     if (typeof options.tcpNodelay === 'function') return options.tcpNodelay() !== false

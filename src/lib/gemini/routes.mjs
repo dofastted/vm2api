@@ -1042,12 +1042,20 @@ function geminiPeriodView(row) {
   }
 }
 
-function indexGeminiBillingAccounts(requestLog) {
+async function indexGeminiBillingAccountsAsync(requestLog) {
   const byEnvId = new Map()
-  if (!requestLog?.billingStats) return byEnvId
+  if (!requestLog) return byEnvId
   let billing = null
   try {
-    billing = requestLog.billingStats()
+    if (typeof requestLog.billingStatsAsync === 'function') {
+      billing = await requestLog.billingStatsAsync()
+    } else if (typeof requestLog.repo?.billingStatsAsync === 'function') {
+      billing = await requestLog.repo.billingStatsAsync()
+    } else if (typeof requestLog.billingStats === 'function') {
+      billing = requestLog.billingStats()
+    } else {
+      return byEnvId
+    }
   } catch {
     return byEnvId
   }
@@ -3732,7 +3740,7 @@ export function createGeminiPanelHandler({
             (env) => supplierTagStore?.get?.('gemini', env.id)?.supplier_id === filterSupplier,
           )
         }
-        const billingByEnvId = indexGeminiBillingAccounts(requestLog)
+        const billingByEnvId = await indexGeminiBillingAccountsAsync(requestLog)
         const envsWithSlotPrefs = mergeGeminiSlotPrefsIntoEnvs(view.environments, slotPrefs)
         try {
           slotRegistry?.backfillSlots?.({ geminiEnvs: envsWithSlotPrefs })
@@ -4009,7 +4017,7 @@ export function createGeminiPanelHandler({
       if (!action && runId === undefined && req.method === 'GET') {
         const hostEnv = await callHost('get', { id })
         syncGeminiSlotAndLifecycle(hostEnv, { loaded: false })
-        const billingByEnvId = indexGeminiBillingAccounts(requestLog)
+        const billingByEnvId = await indexGeminiBillingAccountsAsync(requestLog)
         const lcDetail = lifecycleTracker
           ? await lifecycleTracker.getSlotLifecycleDetailAsync?.(canonicalSlotId(id, 'gemini'))
           : null
@@ -4876,7 +4884,7 @@ export function createGeminiPanelHandler({
         if (runId !== undefined || req.method !== 'GET') return fail(404, 'not_found')
         if (!requestLog) return fail(503, 'request_log_unavailable', 'request log unavailable')
         const vmId = `gemini:${id}`
-        const cost = indexGeminiBillingAccounts(requestLog).get(id) || null
+        const cost = (await indexGeminiBillingAccountsAsync(requestLog)).get(id) || null
         let byModel = []
         let usageStats = null
         try {

@@ -1259,9 +1259,27 @@ export async function buildVmDetail({
     credentialHistory: lcDetail ? lcDetail.credential_history : lifecycleTracker ? [] : undefined,
   })
   const acc = findAccount(accountQuota, summary, snap)
+  const billingVms = (() => {
+    try {
+      const fleet = listVms(cfg.paths.project, routingConfig)
+      if (!Array.isArray(fleet) || fleet.length === 0) return [summary]
+      let replaced = false
+      const mapped = fleet.map((item) => {
+        if (item.id === summary.id) {
+          replaced = true
+          return summary
+        }
+        return item
+      })
+      if (!replaced) mapped.push(summary)
+      return mapped
+    } catch {
+      return [summary]
+    }
+  })()
   const billing = await (async () => {
     try {
-      return await panelBillingStatsAsync(requestLog, accountQuota, [summary], snap, { bypass })
+      return await panelBillingStatsAsync(requestLog, accountQuota, billingVms, snap, { bypass })
     } catch {
       return null
     }

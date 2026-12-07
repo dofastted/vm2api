@@ -4,6 +4,13 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { buildUsage, buildVmList, indexBillingAccounts, lookupBilling } from '../../src/lib/admin/panel-api.mjs'
+import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
+import {
+  HTTP_HEADERS_TIMEOUT_MS,
+  HTTP_KEEP_ALIVE_TIMEOUT_MS,
+  applyHttpServerTimeouts,
+  handleHttpClientError,
+} from '../../src/lib/http/respond.mjs'
 
 test('billing index keeps UUID row when leftover vm-id account is empty', () => {
   const leftover = {
@@ -162,4 +169,84 @@ test('GPT usage row without pool email takes slot email', (t) => {
   const row = usage.data.accounts.find((a) => a.vm_id === 'vm-codex-01')
   assert.equal(row?.email, 'lemeryvorhees@gmail.com')
   assert.equal(row?.total_cost, 139.87)
+})
+
+test('HTTP server keep-alive timeouts stay strictly above HAProxy http-keep-alive and clientError silences idle ECONNRESET', () => {
+  const haproxyCfg = fs.readFileSync(
+    path.resolve(import.meta.dirname, '../../deploy/bluegreen/haproxy.cfg.example'),
+    'utf8',
+  )
+  const match = haproxyCfg.match(/timeout\s+http-keep-alive\s+(\d+)s/i)
+  assert.ok(match, 'haproxy.cfg.example must declare timeout http-keep-alive')
+  const haproxyKeepAliveMs = Number(match[1]) * 1000
+
+  const fakeServer = { keepAliveTimeout: 0, headersTimeout: 0, timeout: 123 }
+  applyHttpServerTimeouts(fakeServer)
+  assert.equal(fakeServer.keepAliveTimeout, HTTP_KEEP_ALIVE_TIMEOUT_MS)
+  assert.equal(fakeServer.headersTimeout, HTTP_HEADERS_TIMEOUT_MS)
+  assert.equal(fakeServer.timeout, 0)
+  assert.ok(
+    fakeServer.keepAliveTimeout > haproxyKeepAliveMs,
+    `backend keepAliveTimeout (${fakeServer.keepAliveTimeout}ms) must exceed haproxy.cfg.example (${haproxyKeepAliveMs}ms)`,
+  )
+  assert.ok(
+    fakeServer.keepAliveTimeout > 130_000,
+    'backend keepAliveTimeout must also exceed existing 130s HAProxy deployments',
+  )
+  assert.ok(
+    fakeServer.headersTimeout > fakeServer.keepAliveTimeout,
+    'headersTimeout must stay strictly above keepAliveTimeout',
+  )
+
+  // Idle keep-alive ECONNRESET must destroy quietly with zero error logs and zero 400 writes.
+  const logs = []
+  let ended = 0
+  let destroyed = 0
+  handleHttpClientError(
+    Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }),
+    {
+      writable: true,
+      end() {
+        ended += 1
+      },
+      destroy() {
+        destroyed += 1
+      },
+    },
+    (line) => logs.push(line),
+  )
+  assert.equal(logs.length, 0)
+  assert.equal(ended, 0)
+  assert.equal(destroyed, 1)
+
+  // Real malformed HTTP request must still log http_client_error and send 400 Bad Request.
+  let payload = ''
+  handleHttpClientError(
+    Object.assign(new Error('Invalid method'), { code: 'HPE_INVALID_METHOD' }),
+    {
+      writable: true,
+      end(chunk) {
+        payload += String(chunk)
+      },
+      destroy() {},
+    },
+    (line) => logs.push(line),
+  )
+  assert.equal(logs.length, 1)
+  assert.equal(JSON.parse(logs[0]).code, 'HPE_INVALID_METHOD')
+  assert.match(payload, /^HTTP\/1\.1 400 Bad Request\r\n/)
+})
+
+test('RequestLogStore.billingStatsAsync delegates cleanly to repo.billingStatsAsync', async () => {
+  const seen = []
+  const store = Object.create(RequestLogStore.prototype)
+  store.repo = {
+    async billingStatsAsync(opts) {
+      seen.push(opts)
+      return { accounts: [], total: { requests: 0 } }
+    },
+  }
+  const out = await store.billingStatsAsync({ bypass: true })
+  assert.deepEqual(seen, [{ bypass: true }])
+  assert.equal(out.total.requests, 0)
 })
