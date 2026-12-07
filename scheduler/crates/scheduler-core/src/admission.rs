@@ -1383,11 +1383,11 @@ pub fn filter_members_detailed<'a>(
 
         // Tenant isolation
         if let Some(req_owner) = req.api_key_scope.owner_id.as_deref() {
-            let mismatch = match node.owner_id.as_deref() {
-                Some(node_owner) => node_owner != req_owner,
-                None => req.api_key_scope.strict_tenant_only,
-            };
-            if mismatch {
+            if tenant_owner_mismatch(
+                Some(req_owner),
+                req.api_key_scope.strict_tenant_only,
+                node.owner_id.as_deref(),
+            ) {
                 if collect_explain {
                     excluded.push(ExcludedEntry {
                         pool_id: pool.id.clone(),
@@ -1593,14 +1593,12 @@ pub fn request_matches_static_node(
     {
         return false;
     }
-    if let Some(req_owner) = req.api_key_scope.owner_id.as_deref() {
-        let mismatch = match node.owner_id.as_deref() {
-            Some(node_owner) => node_owner != req_owner,
-            None => req.api_key_scope.strict_tenant_only,
-        };
-        if mismatch {
-            return false;
-        }
+    if tenant_owner_mismatch(
+        req.api_key_scope.owner_id.as_deref(),
+        req.api_key_scope.strict_tenant_only,
+        node.owner_id.as_deref(),
+    ) {
+        return false;
     }
     if !req.api_key_scope.allowed_models.is_empty()
         && !model_matches(&req.api_key_scope.allowed_models, &req.model)
@@ -1612,6 +1610,23 @@ pub fn request_matches_static_node(
     }
     let _ = pool;
     true
+}
+
+pub const PLATFORM_OWNER_SENTINEL: &str = "__platform__";
+
+#[inline]
+fn tenant_owner_mismatch(
+    req_owner: Option<&str>,
+    strict_tenant_only: bool,
+    node_owner: Option<&str>,
+) -> bool {
+    let Some(req_owner) = req_owner.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    match node_owner.filter(|s| !s.is_empty()) {
+        Some(no) => no != req_owner,
+        None => req_owner != PLATFORM_OWNER_SENTINEL && strict_tenant_only,
+    }
 }
 
 pub fn model_matches(allowed: &[CompactString], model: &str) -> bool {

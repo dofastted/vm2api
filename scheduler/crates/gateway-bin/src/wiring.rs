@@ -462,8 +462,14 @@ pub async fn refresh_cluster_direct_links_from_db(
 
 /// Sync operational VM readiness facts from `RuntimeViewStore` (`vms/*.json`) into
 /// `SchedulerEngine` using `TelemetrySource::ControlPlane` so Rust dataplane-owned
-/// quota/busy/auth_dead telemetry is never clobbered while still removing dependence on
-/// Node's 2s telemetry push loop.
+/// quota/busy/auth_dead telemetry is never clobbered.
+///
+/// Once `SchedulerEngine` is bootstrapped by hosted Node (`engine.health().bootstrapped`),
+/// hosted Node's `SchedulerRuntime` (`claudeNodeGate`, `proxyBlockedReason`, `account-quota.json`)
+/// owns live `schedulable=true` and `plan_tier` evaluation: disk sync only enforces explicit
+/// hard-down states (`!vm.schedulable`, stopped/error/dead/disabled/creating, or explicit
+/// `proxy_ready=false`) and never resurrects a Node-gated unschedulable VM or clobbers
+/// `proxy_ready=true` on VMs using managed `proxy_id` egress.
 pub fn sync_runtime_vm_telemetry(
     fleet: &dyn FleetSnapshotStore,
     engine: &SchedulerEngine,
@@ -472,21 +478,50 @@ pub fn sync_runtime_vm_telemetry(
     if vms.is_empty() {
         return 0;
     }
+    let bootstrapped = engine.health().bootstrapped;
     let updates: Vec<NodeTelemetryUpdate> = vms
         .into_iter()
-        .map(|vm| {
-            let status_stopped = vm.status.eq_ignore_ascii_case("stopped")
+        .filter_map(|vm| {
+            let status_hard_down = vm.status.eq_ignore_ascii_case("stopped")
                 || vm.status.eq_ignore_ascii_case("error")
+                || vm.status.eq_ignore_ascii_case("dead")
+                || vm.status.eq_ignore_ascii_case("disabled")
                 || vm.status.eq_ignore_ascii_case("creating");
-            NodeTelemetryUpdate {
-                node_key: vm.node_key.clone(),
-                schedulable: Some(vm.schedulable && !status_stopped),
-                proxy_ready: Some(vm.proxy_ready),
-                plan_tier: vm.plan_tier.clone().map(Some),
-                ..NodeTelemetryUpdate::default()
+            let disk_schedulable = vm.schedulable && !status_hard_down;
+            let schedulable = if !disk_schedulable {
+                Some(false)
+            } else if !bootstrapped {
+                Some(true)
+            } else {
+                None
+            };
+            let proxy_ready = if !vm.proxy_ready {
+                Some(false)
+            } else if !bootstrapped {
+                Some(true)
+            } else {
+                None
+            };
+            let plan_tier = if !bootstrapped {
+                vm.plan_tier.clone().map(Some)
+            } else {
+                None
+            };
+            if schedulable.is_none() && proxy_ready.is_none() && plan_tier.is_none() {
+                return None;
             }
+            Some(NodeTelemetryUpdate {
+                node_key: vm.node_key.clone(),
+                schedulable,
+                proxy_ready,
+                plan_tier,
+                ..NodeTelemetryUpdate::default()
+            })
         })
         .collect();
+    if updates.is_empty() {
+        return 0;
+    }
     engine
         .update_telemetry_from(
             TelemetrySource::ControlPlane,
