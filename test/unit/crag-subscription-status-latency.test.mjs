@@ -166,3 +166,41 @@ test('the async target probe keeps the event loop free and matches the sync chec
     { code: 'crag_subscription_target_unready' },
   )
 })
+
+test('refreshExpiredEntitlement caches verified local rights until entitlement files change or disappear', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const { root, service } = redeemedHost(t, async () => true)
+  await service.redeem(voucher())
+  const entitlementFile = path.join(cragSubscriptionPublicDirectory(root), 'entitlement.code')
+
+  const origOpenSync = fs.openSync
+  let entitlementOpens = 0
+  t.mock.method(fs, 'openSync', (...args) => {
+    if (args[0] === entitlementFile) entitlementOpens += 1
+    return origOpenSync.apply(fs, args)
+  })
+
+  // First call ensures the stat-keyed cache is populated; repeated ticks with unchanged files skip re-reading/re-verifying.
+  await service.refreshExpiredEntitlement()
+  const baselineOpens = entitlementOpens
+  assert.ok(baselineOpens <= 1, 'initial tick may open entitlement.code at most once')
+  await service.refreshExpiredEntitlement()
+  await service.refreshExpiredEntitlement()
+  assert.equal(entitlementOpens, baselineOpens, 'unchanged entitlement.code must not be re-opened on repeated ticks')
+
+  // Replacing entitlement.code atomically (new inode/mtime) invalidates the stat signature and triggers a fresh read.
+  const currentCode = fs.readFileSync(entitlementFile, 'utf8')
+  const tmpFile = `${entitlementFile}.reissue`
+  fs.writeFileSync(tmpFile, currentCode, { mode: 0o644 })
+  fs.renameSync(tmpFile, entitlementFile)
+  await service.refreshExpiredEntitlement()
+  assert.equal(entitlementOpens, baselineOpens + 1, 'replaced entitlement.code must invalidate cached rights')
+  await service.refreshExpiredEntitlement()
+  assert.equal(entitlementOpens, baselineOpens + 1, 'subsequent tick after reload must reuse refreshed cache')
+
+  // Deleting entitlement.code immediately short-circuits without returning stale cached claims.
+  fs.rmSync(entitlementFile)
+  await service.refreshExpiredEntitlement()
+  assert.equal(entitlementOpens, baselineOpens + 1)
+})

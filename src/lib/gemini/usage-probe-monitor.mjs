@@ -21,16 +21,21 @@ const BACKOFF_BASE_MS = 30_000
 const BACKOFF_MAX_MS = 30 * 60_000
 const HARD_DOWN_STATES = new Set(['stopped', 'dead', 'error', 'disabled'])
 
-function withTimeout(promise, ms) {
+function runWithAbortTimeout(taskFn, ms) {
+  const controller = new AbortController()
   let timer
   const expired = new Promise((_, reject) => {
-    timer = setTimeout(
-      () => reject(Object.assign(new Error('gemini usage probe timed out'), { code: 'gemini_usage_probe_timeout' })),
-      ms,
-    )
+    timer = setTimeout(() => {
+      const err = Object.assign(new Error('gemini usage probe timed out'), { code: 'gemini_usage_probe_timeout' })
+      controller.abort(err)
+      reject(err)
+    }, ms)
     timer.unref?.()
   })
-  return Promise.race([promise, expired]).finally(() => clearTimeout(timer))
+  const task = Promise.resolve().then(() => taskFn(controller.signal))
+  // Swallow late rejections (e.g. ABORT_ERR) after timeout has already won the race.
+  task.catch(() => {})
+  return Promise.race([task, expired]).finally(() => clearTimeout(timer))
 }
 
 function readUsageProbePolicy(getPolicy) {
@@ -175,9 +180,9 @@ export function createGeminiUsageProbeMonitor(deps = {}) {
     return null
   }
 
-  const executeProbe = async (env, { timeoutMs, manual, reason }) => {
+  const executeProbe = async (env, { timeoutMs, manual, reason, signal }) => {
     if (typeof deps.probeOne === 'function') {
-      return await deps.probeOne(env, { timeoutMs, manual, reason })
+      return await deps.probeOne(env, { timeoutMs, manual, reason, signal })
     }
     if (typeof deps.hostClient?.usageProbe === 'function') {
       let proxyUrl
@@ -195,6 +200,7 @@ export function createGeminiUsageProbeMonitor(deps = {}) {
         ...(proxyUrl ? { proxyUrl } : {}),
         ...(egressOptions ? { egressOptions } : {}),
         timeoutMs,
+        ...(signal ? { signal } : {}),
       })
     }
     throw Object.assign(new Error('no usage prober configured'), { code: 'gemini_usage_prober_missing' })
@@ -247,8 +253,8 @@ export function createGeminiUsageProbeMonitor(deps = {}) {
       await acquireWorker()
       const startedAt = nowFn()
       try {
-        const raw = await withTimeout(
-          Promise.resolve(executeProbe(env, { timeoutMs: effectiveTimeoutMs, manual, reason })),
+        const raw = await runWithAbortTimeout(
+          (signal) => executeProbe(env, { timeoutMs: effectiveTimeoutMs, manual, reason, signal }),
           effectiveTimeoutMs,
         )
         const ok = raw?.ok !== false
@@ -454,8 +460,8 @@ export function createGeminiUsageProbeMonitor(deps = {}) {
       await acquireWorker()
       const startedAt = nowFn()
       try {
-        const raw = await withTimeout(
-          Promise.resolve(executeProbe(env, { timeoutMs: effectiveTimeoutMs, manual, reason })),
+        const raw = await runWithAbortTimeout(
+          (signal) => executeProbe(env, { timeoutMs: effectiveTimeoutMs, manual, reason, signal }),
           effectiveTimeoutMs,
         )
         const ok = raw?.ok !== false

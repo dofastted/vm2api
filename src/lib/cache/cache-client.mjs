@@ -20,6 +20,7 @@ const NOTIFY_CHANNEL = 'vm2api_cache_invalidate'
 const MAX_AUTO_PREFIX_DEPTH = 3
 const EPOCH_SYNC_TTL_MS = 30_000
 const DISTRIBUTED_LOCK_PREFIX = 'lock:'
+const LOCAL_LOCKS_PRUNE_THRESHOLD = 256
 const RECONNECT_INVALIDATE_PREFIXES = ['apikey:', 'billing:', 'sched:', 'dash:', 'entity:', 'risk:', 'live:']
 
 const RELEASE_LOCK_LUA = `
@@ -1251,14 +1252,30 @@ export class MultiTierCacheClient {
     }
   }
 
+  _pruneExpiredLocalLocks(now = Date.now()) {
+    for (const [key, entry] of this._localLocks) {
+      if (!entry || entry.expiresAt <= now) {
+        this._localLocks.delete(key)
+      }
+    }
+  }
+
+  _setLocalLock(fullKey, token, expiresAt, now = Date.now()) {
+    if (this._localLocks.size >= LOCAL_LOCKS_PRUNE_THRESHOLD) {
+      this._pruneExpiredLocalLocks(now)
+    }
+    this._localLocks.set(fullKey, { token, expiresAt })
+  }
+
   _acquireLocalDistributedLock(fullKey, ttlMs) {
     const now = Date.now()
     const existing = this._localLocks.get(fullKey)
     if (existing && existing.expiresAt > now) {
       return { acquired: false, token: null, key: fullKey, backend: 'local' }
     }
+    if (existing) this._localLocks.delete(fullKey)
     const token = `${this.instanceId}:${crypto.randomBytes(8).toString('hex')}`
-    this._localLocks.set(fullKey, { token, expiresAt: now + ttlMs })
+    this._setLocalLock(fullKey, token, now + ttlMs, now)
     return { acquired: true, token, key: fullKey, backend: 'local' }
   }
 
@@ -1289,7 +1306,8 @@ export class MultiTierCacheClient {
           const rKey = this._redisKey(fullKey)
           const res = await this.redis.set(rKey, token, 'PX', ttl, 'NX')
           if (res === 'OK') {
-            this._localLocks.set(fullKey, { token, expiresAt: Date.now() + ttl })
+            const now = Date.now()
+            this._setLocalLock(fullKey, token, now + ttl, now)
             return { acquired: true, token, key: fullKey, backend: 'redis' }
           }
           sawContention = true
@@ -1350,15 +1368,22 @@ export class MultiTierCacheClient {
       const res = await this.evalLua(RENEW_LOCK_LUA, [fullKey], [String(token), String(ttl)])
       if (res != null) {
         const ok = Number(res) === 1
-        if (ok) this._localLocks.set(fullKey, { token, expiresAt: Date.now() + ttl })
+        if (ok) {
+          const now = Date.now()
+          this._setLocalLock(fullKey, token, now + ttl, now)
+        }
         return ok
       }
     }
 
+    const now = Date.now()
     const local = this._localLocks.get(fullKey)
-    if (local && local.token === token && local.expiresAt > Date.now()) {
-      local.expiresAt = Date.now() + ttl
+    if (local && local.token === token && local.expiresAt > now) {
+      local.expiresAt = now + ttl
       return true
+    }
+    if (local && local.expiresAt <= now) {
+      this._localLocks.delete(fullKey)
     }
     return false
   }
@@ -1423,6 +1448,7 @@ export class MultiTierCacheClient {
     this.inflight.clear()
     this.swrRefreshing.clear()
     this._epochs.clear()
+    this._localLocks.clear()
     if (this.redisSub) {
       try {
         await this.redisSub.quit()

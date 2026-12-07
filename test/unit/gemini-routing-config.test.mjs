@@ -763,3 +763,50 @@ test('gemini.waf_sanitizer defaults, fail-closed validation, non-clobbering merg
   assert.equal(badRule.statusCode, 400)
   assert.equal(badRule.body.error.code, 'invalid_gemini_waf_sanitizer')
 })
+
+test('Gemini usage probe monitor aborts underlying hostClient request on timeout and stays compatible with signal-ignoring mocks', async () => {
+  const envs = [
+    {
+      id: 'gem-abort',
+      auth_method: 'oauth',
+      auth_state: 'authorized',
+      proxy_id: 'px-1',
+      status: 'running',
+    },
+  ]
+
+  // 1) hostClient.usageProbe receives AbortSignal and is aborted when timeout elapses
+  let receivedSignal = null
+  const hostMonitor = createGeminiUsageProbeMonitor({
+    getPolicy: () => normalizeGeminiRouting({ pool: { usage_probe_interval_secs: 0, usage_probe_timeout_ms: 5_000 } }),
+    listEnvironments: async () => envs,
+    hostClient: {
+      usageProbe: (_id, opts) => {
+        receivedSignal = opts.signal
+        return new Promise((_resolve, reject) => {
+          opts.signal?.addEventListener(
+            'abort',
+            () => reject(Object.assign(new Error('aborted'), { code: 'ABORT_ERR' })),
+            { once: true },
+          )
+        })
+      },
+    },
+  })
+  const abortedRes = await hostMonitor.probeAccount('gem-abort', { timeoutMs: 40 })
+  assert.equal(abortedRes.ok, false)
+  assert.equal(abortedRes.error, 'gemini_usage_probe_timeout')
+  assert.ok(receivedSignal instanceof AbortSignal, 'hostClient.usageProbe must receive an AbortSignal')
+  assert.equal(receivedSignal.aborted, true, 'signal must be aborted once probe times out')
+  assert.equal(receivedSignal.reason?.code, 'gemini_usage_probe_timeout')
+
+  // 2) Legacy probeOne mock that ignores signal still times out cleanly
+  const legacyMonitor = createGeminiUsageProbeMonitor({
+    getPolicy: () => normalizeGeminiRouting({ pool: { usage_probe_interval_secs: 0, usage_probe_timeout_ms: 5_000 } }),
+    listEnvironments: async () => envs,
+    probeOne: () => new Promise(() => {}),
+  })
+  const legacyRes = await legacyMonitor.probeAccount('gem-abort', { timeoutMs: 40 })
+  assert.equal(legacyRes.ok, false)
+  assert.equal(legacyRes.error, 'gemini_usage_probe_timeout')
+})

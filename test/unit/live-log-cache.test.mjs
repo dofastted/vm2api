@@ -768,3 +768,33 @@ test('LiveLogCache L1/L2/L6/L9: omits sess:active, early-breaks inflight prune, 
   live.clearLocal()
   await client.close()
 })
+
+test('MultiTierCacheClient prunes expired entries from _localLocks once over threshold', async () => {
+  const client = new MultiTierCacheClient({ redisConfig: null })
+  const origDateNow = Date.now
+  let fakeNow = 1_700_000_000_000
+  Date.now = () => fakeNow
+  try {
+    // Acquire 260 short-lived locks without releasing them, then advance clock past TTL.
+    for (let i = 0; i < 260; i += 1) {
+      const res = await client.acquireDistributedLock(`stale-${i}`, { ttlMs: 1_000 })
+      assert.equal(res.acquired, true)
+    }
+    assert.equal(client._localLocks.size, 260)
+
+    // Keep one live lock with a longer TTL, advance past the 260 stale locks, then trigger prune on next acquire.
+    const liveLock = await client.acquireDistributedLock('live-lock', { ttlMs: 60_000 })
+    assert.equal(liveLock.acquired, true)
+    fakeNow += 2_000
+
+    const next = await client.acquireDistributedLock('fresh-lock', { ttlMs: 10_000 })
+    assert.equal(next.acquired, true)
+    assert.equal(client._localLocks.size, 2, 'all 260 expired local locks pruned while live locks remain')
+    assert.equal(client._localLocks.has('lock:live-lock'), true)
+    assert.equal(client._localLocks.has('lock:fresh-lock'), true)
+  } finally {
+    Date.now = origDateNow
+    await client.close()
+  }
+  assert.equal(client._localLocks.size, 0, 'close() clears _localLocks')
+})

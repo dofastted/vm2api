@@ -5170,23 +5170,26 @@ export function createPanelHandler(ctx) {
       if (req.method === 'GET' && p === '/api/panel/pool/stream') {
         const ident = panelIdentity(req)
         const ownerUserId = ident.role === 'user' ? req.panelUserId : null
+        const isTenant = ident.role === 'user'
         return servePoolSeatStream({
           req,
           res,
+          hubKey: ctx,
           getScheduler: () => ctx.poolScheduler,
           getSchedulerRuntime: resolveSchedulerRuntime,
           proxyPool,
           writeSSEHeaders: ctx.writeSSEHeaders,
-          visibleVmIds:
-            ident.role === 'user'
-              ? () =>
-                  new Set(
-                    filterVmsForPanel(listVms(cfg.paths.project, ctx.routingConfig), {
-                      role: ident.role,
-                      userId: ownerUserId,
-                    }).map((vm) => vm.id),
-                  )
-              : null,
+          visibleVmIds: isTenant
+            ? () =>
+                new Set(
+                  filterVmsForPanel(listVms(cfg.paths.project, ctx.routingConfig), {
+                    role: ident.role,
+                    userId: ownerUserId,
+                  }).map((vm) => vm.id),
+                )
+            : null,
+          visibleVmIdsCacheKey: isTenant ? `user:${ownerUserId || ''}` : null,
+          visibleVmIdsCacheTtlMs: isTenant ? 5_000 : 0,
         })
       }
       // GET /api/panel/vms/fleet-status — must be before /vms/:id

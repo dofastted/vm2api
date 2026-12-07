@@ -36,6 +36,11 @@ const MAX_SESSIONS = 8
 const SESSION_ENV = 'KIN_PANEL_SHELL'
 const RC_ENV = 'KIN_PANEL_RC'
 const CREDENTIAL_SYNC_INTERVAL_MS = 60_000
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000
+// Terminal output can outrun a slow viewer; pause the exec stream above HIGH
+// and resume once ws send buffers drain below LOW (aligned with slot-desktop).
+const WS_HIGH_WATER = 8 << 20
+const WS_LOW_WATER = 1 << 20
 /**
  * Native login post-processing (read credentials + import) runs over the node
  * SSH link; a stalled link must not wedge the panel dialog in "waiting for
@@ -310,7 +315,7 @@ export function createSlotShell({
   checkClaude = assertAuthLoginReady,
   logger = console,
   importOauth = null,
-  heartbeatIntervalMs = 5_000,
+  heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
 } = {}) {
   if (!Number.isFinite(heartbeatIntervalMs) || heartbeatIntervalMs <= 0) {
     throw new RangeError('invalid shell heartbeat interval')
@@ -486,28 +491,28 @@ export function createSlotShell({
     const onPong = () => {
       missedPongs = 0
     }
-    const heartbeat = size.login
-      ? setInterval(() => {
-          if (ws.readyState !== ws.OPEN) return
-          if (missedPongs >= 3) {
-            ws.terminate()
-            return
-          }
-          missedPongs += 1
-          ws.ping((err) => {
-            if (err) ws.terminate()
-          })
-        }, heartbeatIntervalMs)
-      : undefined
-    heartbeat?.unref()
-    if (size.login) {
-      // Browsers reply to protocol ping even while the authorization tab is active.
-      ws.on('pong', onPong)
-      ws.on('error', () => ws.terminate())
-    }
-    ws.on('close', () => {
+    const heartbeat = setInterval(() => {
+      if (ws.readyState !== ws.OPEN) return
+      if (missedPongs >= 3) {
+        ws.terminate()
+        return
+      }
+      missedPongs += 1
+      ws.ping((err) => {
+        if (err) ws.terminate()
+      })
+    }, heartbeatIntervalMs)
+    heartbeat.unref?.()
+    const clearHeartbeat = () => {
       clearInterval(heartbeat)
       ws.removeListener('pong', onPong)
+    }
+    // Browsers reply to protocol ping even while the tab is open; detect dead peers
+    // on both login and interactive shells so exec TTYs and sync timers are reaped.
+    ws.on('pong', onPong)
+    ws.on('error', () => ws.terminate())
+    ws.on('close', () => {
+      clearHeartbeat()
       closed = true
       clearInterval(syncTimer)
       if (!session || ended) return
@@ -566,6 +571,7 @@ export function createSlotShell({
         rows: size.rows,
       })
     } catch (err) {
+      clearHeartbeat()
       sendError(`打开终端失败：${err.message}`)
       if (size.login && connect) void closeExec()
       else release()
@@ -586,6 +592,7 @@ export function createSlotShell({
     const onEnd = async () => {
       if (ended) return
       ended = true
+      clearHeartbeat()
       clearInterval(syncTimer)
       // One deadline budget covers every node-link hop of the login commit:
       // inspectExec, readNativeLoginOauth and importOauth. A stalled link at
@@ -647,7 +654,21 @@ export function createSlotShell({
       send(JSON.stringify({ t: 'exit', code: info?.ExitCode ?? null }))
       ws.close(1000)
     }
-    session.stream.on('data', (chunk) => send(chunk))
+    let paused = false
+    const onSent = () => {
+      if (paused && ws.bufferedAmount < WS_LOW_WATER && session?.stream && !session.stream.destroyed) {
+        paused = false
+        session.stream.resume()
+      }
+    }
+    session.stream.on('data', (chunk) => {
+      if (ws.readyState !== ws.OPEN) return
+      ws.send(chunk, onSent)
+      if (!paused && ws.bufferedAmount > WS_HIGH_WATER && session?.stream && !session.stream.destroyed) {
+        paused = true
+        session.stream.pause()
+      }
+    })
     session.stream.on('end', onEnd)
     session.stream.on('close', onEnd)
     session.stream.on('error', () => onEnd())

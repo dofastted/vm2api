@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { ApiKeyStore, maskApiKey, publicKeyView } from '../../src/lib/admin/api-keys.mjs'
+import { maybeEncrypt } from '../../src/lib/db/secure.mjs'
 import {
   applyVmPool,
   assertVmScope,
@@ -245,4 +247,91 @@ test('keyAllowsAgentSessions is default-open for Claude-eligible callers and hon
     ).allowed,
     false,
   )
+})
+
+test('publicKeyView reveal=false skips AES decrypt while preserving masked parity and legacy fallback', () => {
+  const prev = process.env.KIN_DB_SECRET
+  process.env.KIN_DB_SECRET = 'unit-test-secret-p1-5'
+  try {
+    const plain = `sk-vm-${'ab'.repeat(32)}`
+    const row = {
+      id: 'key_enc_1',
+      name: 'fast-list',
+      key: 'hmac:deadbeef',
+      key_hash: 'deadbeef',
+      key_prefix: plain.slice(0, 10),
+      key_suffix: plain.slice(-4),
+      key_secret: maybeEncrypt(plain),
+    }
+
+    // Masked view matches maskApiKey(plain) byte-for-byte.
+    const maskedView = publicKeyView(row, { reveal: false })
+    assert.equal(maskedView.key, maskApiKey(plain))
+    assert.equal(maskedView.revealable, true)
+    assert.equal(maskedView.key_secret, undefined)
+
+    // Corrupting the ciphertext proves reveal=false never invokes AES-GCM decrypt when prefix/suffix exist.
+    const corruptEncRow = { ...row, key_secret: 'enc:v1:AAAA:BBBB:CCCC' }
+    const noDecryptView = publicKeyView(corruptEncRow, { reveal: false })
+    assert.equal(noDecryptView.key, maskApiKey(plain))
+    assert.equal(noDecryptView.revealable, true)
+
+    // reveal=true still decrypts and returns plaintext.
+    const revealedView = publicKeyView(row, { reveal: true })
+    assert.equal(revealedView.key, plain)
+    assert.equal(revealedView.revealable, true)
+
+    // Hash-only row (key_secret=null) preserves full key_prefix…key_suffix fallback & revealable=false.
+    const hashOnly = publicKeyView({ ...row, key_secret: null }, { reveal: false })
+    assert.equal(hashOnly.key, `${row.key_prefix}…${row.key_suffix}`)
+    assert.equal(hashOnly.revealable, false)
+
+    // Legacy row missing key_prefix/key_suffix falls back to decrypting key_secret.
+    const legacyNoPrefix = publicKeyView({ ...row, key_prefix: '', key_suffix: '' }, { reveal: false })
+    assert.equal(legacyNoPrefix.key, maskApiKey(plain))
+    assert.equal(legacyNoPrefix.revealable, true)
+  } finally {
+    if (prev === undefined) delete process.env.KIN_DB_SECRET
+    else process.env.KIN_DB_SECRET = prev
+  }
+})
+
+test('ApiKeyStore bounds _keySnapshots LRU and deletes empty rpmBuckets after expiry', () => {
+  const stubDb = {
+    prepare() {
+      return {
+        get() {
+          return null
+        },
+        all() {
+          return []
+        },
+        run() {
+          return { changes: 0 }
+        },
+      }
+    },
+  }
+  const store = new ApiKeyStore({ db: stubDb, maxKeySnapshots: 3 })
+
+  for (const id of ['k1', 'k2', 'k3', 'k4', 'k5']) {
+    store._setKeySnapshot(id, { id, name: id })
+  }
+  assert.equal(store._keySnapshots.size, 3)
+  assert.equal(store._keySnapshots.has('k1'), false, 'oldest snapshot evicted')
+  assert.equal(store._keySnapshots.has('k2'), false)
+  assert.deepEqual([...store._keySnapshots.keys()], ['k3', 'k4', 'k5'])
+
+  // Touching k3 promotes it to MRU so k4 is evicted next.
+  store._setKeySnapshot('k3', { id: 'k3', name: 'k3-hot' })
+  store._setKeySnapshot('k6', { id: 'k6', name: 'k6' })
+  assert.deepEqual([...store._keySnapshots.keys()], ['k5', 'k3', 'k6'])
+
+  // rpmBuckets deletes empty buckets once timestamps expire instead of retaining empty arrays.
+  const t0 = 1_700_000_000_000
+  store._recordRpmTimestamp('k3', t0)
+  assert.equal(store.rpmBuckets.has('k3'), true)
+  const state = store._rpmState('k3', t0 + 61_000)
+  assert.equal(state.count, 0)
+  assert.equal(store.rpmBuckets.has('k3'), false, 'expired empty RPM bucket deleted from Map')
 })

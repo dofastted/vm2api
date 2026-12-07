@@ -200,6 +200,7 @@ export class ClusterManager {
     this._directTimer = null
     this.directProbes.clear()
     this.directState.clear()
+    this.repo.invalidateDirectLinksCache?.()
     for (const link of this.links.values()) link.stop()
     for (const link of this.prewarmed.values()) link.stop()
     this.prewarmed.clear()
@@ -576,6 +577,7 @@ export class ClusterManager {
       if (result.deferred) deferUntilExclusive(`gate:${id}`, () => this._ensureGate(id))
       if (result.certSha256 !== cfg.certSha256) {
         this.repo.setDirectLinkCert(id, result.certSha256)
+        this.repo.invalidateDirectLinksCache?.()
         this.directProbes.delete(id)
         this.directState.delete(id)
         this.logger.log(`[cluster] slot gate on ${id}: pinned certificate ${result.certSha256.slice(0, 16)}…`)
@@ -596,6 +598,7 @@ export class ClusterManager {
     const { address, port } = parseDirectLinkInput(body)
     const token = this.repo.getDirectLink(id)?.token || newGateToken()
     this.repo.setDirectLink(id, { address, port, token })
+    this.repo.invalidateDirectLinksCache?.()
     this.directProbes.delete(id)
     this.directState.delete(id)
     await this._ensureGate(id).catch(() => {})
@@ -611,6 +614,7 @@ export class ClusterManager {
   async clearDirectLink(id) {
     if (!this.repo.get(id)) throw new ClusterError(404, 'node_not_found', '节点不存在')
     this.repo.clearDirectLink(id)
+    this.repo.invalidateDirectLinksCache?.()
     this.directProbes.delete(id)
     this.directState.delete(id)
     const link = this.links.get(id)
@@ -894,6 +898,7 @@ export class ClusterManager {
     this.hostFacts.delete(id)
     for (const [ticket, entry] of this.tickets) if (entry.nodeId === id) this.tickets.delete(ticket)
     this.repo.remove(id)
+    this.repo.invalidateDirectLinksCache?.()
     this._nodesChanged()
   }
 
