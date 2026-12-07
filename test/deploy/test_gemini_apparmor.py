@@ -631,6 +631,81 @@ class MaintenanceAppArmorAndSandboxTests(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "gemini_maintenance_apparmor_unavailable")
             self.assertFalse(self.unit.exists())
 
+    def test_operate_allows_benign_dropins_and_rejects_conflicting_dropins(self):
+        dropin_dir = self.host_root / "etc/systemd/system/vm2api-gemini.service.d"
+        dropin_dir.mkdir(parents=True, exist_ok=True)
+        nofile = dropin_dir / "nofile.conf"
+        nofile_content = "[Service]\nLimitNOFILE=65535:524288\nMemoryMax=4G\nEnvironment=HTTP_PROXY=http://127.0.0.1:8080\n"
+        nofile.write_text(nofile_content, encoding="utf-8")
+        apparmor_managed = dropin_dir / "20-apparmor.conf"
+        apparmor_managed.write_text(
+            "[Service]\nAppArmorProfile=vm2api-gemini\n", encoding="utf-8"
+        )
+        benign_paths = (
+            "/etc/systemd/system/vm2api-gemini.service.d/nofile.conf "
+            "/etc/systemd/system/vm2api-gemini.service.d/20-apparmor.conf"
+        )
+        # Benign drop-ins pass DropInPaths check and reach downstream operate() checks
+        # without touching or deleting the drop-in files.
+        with (
+            self._mock_root_trust(),
+            patch.object(self.m, "prepare_dependencies"),
+            patch.object(self.mod.shutil, "which", return_value=None),
+        ):
+            with self.assertRaises(self.mod.Failure) as ctx:
+                self.m.operate(
+                    "repair",
+                    None,
+                    {**self.service_info, "DropInPaths": benign_paths},
+                )
+            self.assertEqual(ctx.exception.code, "gemini_maintenance_apparmor_unavailable")
+            self.assertEqual(nofile.read_text(encoding="utf-8"), nofile_content)
+
+        # Conflicting drop-in directives must still be rejected fail-closed.
+        bad_cases = [
+            ("execstart_reset", "[Service]\nExecStart=\n"),
+            ("execstart_override", "[Service]\nExecStart = /usr/bin/true\n"),
+            ("root_dir", "[Service]\nRootDirectory=/srv/chroot\n"),
+            ("root_image", "[Service]\nRootImage=/srv/root.img\n"),
+            ("apparmor_custom", "[Service]\nAppArmorProfile=operator-custom\n"),
+            ("apparmor_reset", "[Service]\nAppArmorProfile=\n"),
+            ("apparmor_wrong_section", "[Unit]\nAppArmorProfile=vm2api-gemini\n"),
+        ]
+        with self._mock_root_trust():
+            for name, content in bad_cases:
+                with self.subTest(case=name):
+                    bad = dropin_dir / f"99-{name}.conf"
+                    bad.write_text(content, encoding="utf-8")
+                    paths = f"/etc/systemd/system/vm2api-gemini.service.d/nofile.conf /etc/systemd/system/vm2api-gemini.service.d/{bad.name}"
+                    with self.assertRaises(self.mod.Failure) as ctx:
+                        self.m.operate(
+                            "repair",
+                            None,
+                            {**self.service_info, "DropInPaths": paths},
+                        )
+                    self.assertEqual(
+                        ctx.exception.code,
+                        "gemini_maintenance_unsupported_service_config",
+                    )
+                    bad.unlink()
+
+            # Non-UTF-8 drop-in fails closed.
+            non_utf8 = dropin_dir / "99-bad.conf"
+            non_utf8.write_bytes(b"[Service]\n#\xff\n")
+            with self.assertRaises(self.mod.Failure) as ctx:
+                self.m.operate(
+                    "repair",
+                    None,
+                    {
+                        **self.service_info,
+                        "DropInPaths": "/etc/systemd/system/vm2api-gemini.service.d/99-bad.conf",
+                    },
+                )
+            self.assertEqual(
+                ctx.exception.code, "gemini_maintenance_unsupported_service_config"
+            )
+            non_utf8.unlink()
+
     def test_stopped_service_static_sandbox_inspection_without_subprocess(self):
         with (
             patch.object(self.mod.subprocess, "run", side_effect=AssertionError("no subprocess allowed")),
