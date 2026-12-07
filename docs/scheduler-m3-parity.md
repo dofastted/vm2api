@@ -225,6 +225,7 @@ Claude 遥测使用 `listQuotaFromHeaders` 的有效被动窗口，不以保留�
 ### 6.3 Rust 原生业务门禁接管（消除 Node 双脑）
 
 - **Anthropic**：`ConfigSnapshot.anthropic_quota` 同步 `tiers.{default,pro,max}`、`block_on_5h/7d`、`exhaustion_guard`、`guard_large_cold`、`weekly_split`、`daily_session_gate`；Rust 原生执行 5h/7d 闸线、续聊豁免、Fable `fable_requires_max` 429、`large_cold` 临界保护、原子 `daily_session_gate` 与 `model_allowlist`，移除 Node 侧重试循环。
+  启用 `weekly_split` 后，`fable_share` 为 `[0, 1]` 内的周额度份额（默认 `0.5`），常规模型占 `1 - fable_share`。`0` 不允许 Fable，`1` 只允许 Fable；其他准入闸线仍适用。
 - **OpenAI (Codex)**：Node 仅同步原始 5h/7d 额度与重置时间，不再把软额度写成 `schedulable=false`；Rust 原生按 `CodexQuotaPolicy` 标记 `available + restricted(quota_gate_reached)`。
 - **Google (Gemini)**：`NodeTelemetryUpdate.model_group_quotas` 同步各模型组剩余额度/耗尽/重置时间；Rust 原生按 `req.model_group` 执行隔离与 `bypass_model_group_quota`（3P 豁免），保持 Gemini `quota_exhausted` 禁止 `probeOne`，移除 Node 侧三层 JS 额度夹层与切换循环。
 

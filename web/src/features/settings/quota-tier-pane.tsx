@@ -351,7 +351,7 @@ function ClaudeGates({
           <span>
             <span className='block text-sm font-medium'>实验：周仓拆分</span>
             <span className='block text-xs text-muted-foreground'>
-              保留当前固定份额行为，仅 Claude 可用。
+              在 Fable 和常规模型之间分配周额度，仅 Claude 可用。
             </span>
           </span>
           {weeklyExpanded ? (
@@ -366,7 +366,8 @@ function ClaudeGates({
               <div>
                 <Label>启用周仓拆分</Label>
                 <p className='text-xs text-muted-foreground'>
-                  7d 余量按固定比例留给 Max/Fable。
+                  Fable 占周额度的 x，常规模型占 1−x；0% 表示不允许 Fable，100%
+                  表示只允许 Fable。
                 </p>
               </div>
               <Switch
