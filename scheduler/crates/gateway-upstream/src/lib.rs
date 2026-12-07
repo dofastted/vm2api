@@ -10,6 +10,7 @@ pub mod lease_guard;
 pub mod media_materialize;
 pub mod pricing;
 pub mod quota_headers;
+pub mod routing_gates;
 pub mod unified;
 
 pub use agent_sessions::*;
@@ -24,6 +25,7 @@ pub use lease_guard::*;
 pub use media_materialize::*;
 pub use pricing::*;
 pub use quota_headers::*;
+pub use routing_gates::*;
 pub use unified::*;
 
 #[cfg(test)]

@@ -2193,6 +2193,24 @@ impl FailoverRunner {
             }
         }
 
+        // Step 1c1c: Enforce live `routing.codex.{enabled, protocols, convert, clients}` and
+        // `routing.gemini.{enabled, protocols}` policy gates (`handle-codex.mjs:860-904`,
+        // `codex-restriction.mjs:11-44`, `gemini/routes.mjs:7054`).
+        if let Err(err) = crate::routing_gates::evaluate_platform_routing_gates(
+            model_family,
+            &ctx.endpoint_kind,
+            origin_pool_id.as_str(),
+            panel_diagnostics,
+            &ctx.headers,
+            &ctx.raw_body,
+            &routing_snap.raw,
+        ) {
+            return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                inbound_proto,
+                &err,
+            )));
+        }
+
         // Step 1c2: Inbound dual-gates (`BlockedClient`, `ClaudeDesktopProbe`, `claude_code_only`)
         // across BOTH `/v1/messages` AND `/v1/messages/count_tokens` (+ cross-protocol checks),
         // honoring `#3141` `panelDiagnostics` master-pin bypass and Gemini-scoped key delegation!
