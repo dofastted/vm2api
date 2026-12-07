@@ -1606,10 +1606,14 @@ test('Gemini-compatible routes convert requests and results across supported pro
 })
 
 test('Gemini keys allow supported protocol adapters and deny other inference surfaces', () => {
-  for (const route of ['/v1/responses/compact', '/v1/completions', '/v1/images/edits', '/admin/models/refresh']) {
+  for (const route of ['/v1/completions', '/v1/images/edits', '/admin/models/refresh']) {
     assert.equal(geminiKeyAllowsPath(route, 'POST'), false)
     assert.equal(geminiKeyAllowsPath(route, 'GET'), false)
   }
+  assert.equal(geminiKeyAllowsPath('/v1/responses/compact', 'POST'), true)
+  assert.equal(geminiKeyAllowsPath('/responses/compact', 'POST'), true)
+  assert.equal(geminiKeyAllowsPath('/v1/responses/compact', 'GET'), false)
+  assert.equal(geminiKeyAllowsPath('/responses/compact', 'GET'), false)
   assert.equal(geminiKeyAllowsPath('/v1/responses', 'POST'), true)
   assert.equal(geminiKeyAllowsPath('/responses', 'POST'), true)
   assert.equal(geminiKeyAllowsPath('/v1/chat/completions', 'POST'), true)
@@ -3485,4 +3489,184 @@ test('#2912: a stage-only host failure keeps its stage through host-client and t
   assert.equal(res.body.error.code, 'gemini_egress_setup_failed')
   assert.equal(res.body.error.stage, 'proxy_probe')
   assert.match(res.body.error.message, /隔离出口无法连通绑定代理/)
+})
+
+test('Gemini-only /responses/compact enforces model gating, round-trips cmp_v1 summaries, and parses CC/Codex/OMP compact inputs', async () => {
+  const {
+    SELF_COMPACTION_PREFIX,
+    decodeCompactionSummary,
+    encodeCompactionSummary,
+    hasCompactHeader,
+    isCompactInboundBody,
+    isGeminiCompactModel,
+    parseInboundToGemini,
+    renderGeminiResponsesCompaction,
+  } = await import('../../src/lib/protocol/gemini-convert.mjs')
+  const { isGeminiResponsesCompactPath } = await import('../../src/lib/gemini/routes.mjs')
+
+  assert.equal(isGeminiResponsesCompactPath('/v1/responses/compact'), true)
+  assert.equal(isGeminiResponsesCompactPath('/responses/compact'), true)
+  assert.equal(isGeminiResponsesCompactPath('/v1/responses'), false)
+
+  for (const okModel of [
+    'gemini-2.5-pro',
+    'google/gemini-3.1-pro[1m]',
+    'ag-gemini-3',
+    'antigravity-pro',
+    'nano-banana-2',
+  ]) {
+    assert.equal(isGeminiCompactModel(okModel), true, okModel)
+  }
+  for (const badModel of ['claude-sonnet-4-6', 'gpt-5.4', 'codex-mini', 'o3', '']) {
+    assert.equal(isGeminiCompactModel(badModel), false, badModel)
+  }
+
+  const encoded = encodeCompactionSummary('Node handoff summary')
+  assert.ok(encoded.startsWith(SELF_COMPACTION_PREFIX))
+  assert.equal(decodeCompactionSummary(encoded), 'Node handoff summary')
+  assert.equal(decodeCompactionSummary('opaque_blob'), '')
+
+  // Round-trip top-level `compaction` (`cmp_v1:`) + message-nested `compactionSummary` (OMP) across protocols.
+  const respIr = parseInboundToGemini('openai-responses', {
+    model: 'gemini-2.5-pro',
+    input: [
+      { type: 'compaction', encrypted_content: encoded },
+      { role: 'assistant', content: [{ type: 'compactionSummary', shortSummary: 'OMP short note' }] },
+      { role: 'user', content: 'continue' },
+    ],
+  })
+  assert.equal(respIr.messages[0].parts[0].text, 'Node handoff summary')
+  assert.equal(respIr.messages[1].parts[0].text, 'OMP short note')
+
+  const chatIr = parseInboundToGemini('openai-chat', {
+    model: 'gemini-2.5-pro',
+    messages: [
+      {
+        role: 'assistant',
+        content: [{ type: 'compaction_summary', summary: [{ type: 'summary_text', text: 'Chat summary' }] }],
+      },
+      { role: 'user', content: 'next' },
+    ],
+  })
+  assert.equal(chatIr.messages[0].parts[0].text, 'Chat summary')
+
+  const anthIr = parseInboundToGemini('anthropic', {
+    model: 'gemini-2.5-pro',
+    max_tokens: 64,
+    messages: [
+      { role: 'assistant', content: [{ type: 'compactionSummary', encrypted_content: encoded }] },
+      { role: 'user', content: 'next' },
+    ],
+  })
+  assert.equal(anthIr.messages[0].parts[0].text, 'Node handoff summary')
+
+  // Header & prompt detection (CC / Codex / OMP).
+  assert.equal(hasCompactHeader({ 'X-Stainless-Helper': 'beta.messages.compaction' }), true)
+  assert.equal(hasCompactHeader({ 'x-claude-code-request-class': 'compaction' }), true)
+  assert.equal(hasCompactHeader({ 'user-agent': 'codex_cli_rs/1.0' }), false)
+  assert.equal(
+    isCompactInboundBody({
+      system: 'You are a context summarization assistant.',
+      messages: [{ role: 'user', content: '<conversation>x</conversation>\nSummarize this.' }],
+    }),
+    true,
+  )
+  assert.equal(
+    isCompactInboundBody({
+      messages: [
+        {
+          role: 'user',
+          content: '## Goal\na\n## Constraints & Preferences\nb\n## Next Steps\nc\n## Critical Context\nd',
+        },
+      ],
+    }),
+    true,
+  )
+  assert.equal(isCompactInboundBody({ input: [{ role: 'user', content: 'Normal coding request' }] }), false)
+
+  // Non-streaming rendering converts passthrough `object: 'response'` to `object: 'response.compaction'`.
+  const renderedFromPass = renderGeminiResponsesCompaction(
+    { text: '' },
+    {
+      passthroughJson: {
+        id: 'resp_node_1',
+        object: 'response',
+        created_at: 1_700_000_000,
+        output: [{ type: 'message', content: [{ type: 'output_text', text: '  Compacted OK  ' }] }],
+        usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+      },
+    },
+  )
+  assert.equal(renderedFromPass.ok, true)
+  assert.equal(renderedFromPass.body.object, 'response.compaction')
+  assert.equal(decodeCompactionSummary(renderedFromPass.body.output[0].encrypted_content), 'Compacted OK')
+  assert.equal(renderGeminiResponsesCompaction({ text: '   ' }).status, 502)
+
+  // Public handler: rejects non-Gemini model with 404, isolates & forwards Gemini `/v1/responses/compact`.
+  const streamCalls = []
+  const handle = createGeminiPublicHandler({
+    json: (_res, status, body) => ({ status, body }),
+    readBody: async (req) => req.body,
+    scheduler: {
+      async catalog() {
+        return { models: [{ id: 'gemini-2.5-pro', object: 'model', owned_by: 'google' }] }
+      },
+      async stream(opts) {
+        streamCalls.push(opts)
+        return {
+          text: 'Gateway compact summary',
+          sawFinish: true,
+          responseId: 'resp_gw_cmp_1',
+          usage: { input_tokens: 18, output_tokens: 6, total_tokens: 24 },
+          account_id: 'gemini-a',
+          model: opts.model,
+        }
+      },
+    },
+  })
+  const makeRes = () => ({ setHeader() {}, once() {} })
+  const bad = await handle(
+    {
+      method: 'POST',
+      url: '/v1/responses/compact',
+      headers: {},
+      body: { model: 'claude-sonnet-4-6', input: [{ role: 'user', content: 'hi' }] },
+      apiKeyKind: 'managed',
+      apiKeyRecord: { group_type: 'gemini' },
+      once() {},
+    },
+    makeRes(),
+  )
+  assert.equal(bad.status, 404)
+  assert.equal(bad.body.error.code, 'unsupported_endpoint')
+  assert.equal(streamCalls.length, 0)
+
+  const ok = await handle(
+    {
+      method: 'POST',
+      url: '/v1/responses/compact',
+      headers: { 'x-session-id': 'sess_live_1' },
+      body: {
+        model: 'gemini-2.5-pro',
+        tools: [{ type: 'function', name: 'bash', parameters: { type: 'object' } }],
+        previous_response_id: 'resp_prev_1',
+        input: [{ role: 'user', content: 'Raw turn to compact' }],
+      },
+      apiKeyKind: 'managed',
+      apiKeyRecord: { group_type: 'gemini' },
+      once() {},
+    },
+    makeRes(),
+  )
+  assert.equal(ok.status, 200)
+  assert.equal(ok.body.object, 'response.compaction')
+  assert.equal(decodeCompactionSummary(ok.body.output[0].encrypted_content), 'Gateway compact summary')
+  assert.equal(streamCalls.length, 1)
+  assert.equal(streamCalls[0].isCompact, true)
+  assert.equal(streamCalls[0].isResponsesCompact, true)
+  assert.equal(streamCalls[0].sessionEphemeral, true)
+  assert.equal(streamCalls[0].previousResponseId, null)
+  assert.equal(streamCalls[0].rawInboundBody.tools, undefined)
+  assert.equal(streamCalls[0].parsedIr.tools.length, 0)
+  assert.match(streamCalls[0].parsedIr.messages.at(-1).parts[0].text, /context checkpoint compaction/)
 })

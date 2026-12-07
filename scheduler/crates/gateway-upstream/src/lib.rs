@@ -4212,4 +4212,296 @@ mod tests {
 
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn unified_responses_compact_is_gemini_only_routes_to_craggemini_and_falls_back_on_404() {
+        use gateway_proto::wire::openai_responses::decode_compaction_summary;
+        use http::{HeaderMap, StatusCode};
+        use serde_json::{Value, json};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        type CapturedReq = (String, Option<String>, Option<String>, Value);
+        let captured: Arc<Mutex<Vec<CapturedReq>>> = Arc::new(Mutex::new(Vec::new()));
+        let return_404_on_compact = Arc::new(AtomicBool::new(false));
+        let cap_srv = Arc::clone(&captured);
+        let r404_srv = Arc::clone(&return_404_on_compact);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let cap_c = Arc::clone(&cap_srv);
+                let r404_c = Arc::clone(&r404_srv);
+                tokio::spawn(async move {
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |req: Request<Incoming>| {
+                                let cap = Arc::clone(&cap_c);
+                                let r404 = Arc::clone(&r404_c);
+                                async move {
+                                    let path = req.uri().path().to_owned();
+                                    let compact_hdr = req
+                                        .headers()
+                                        .get("x-craggemini-compact")
+                                        .and_then(|v| v.to_str().ok())
+                                        .map(str::to_owned);
+                                    let eph_hdr = req
+                                        .headers()
+                                        .get("x-craggemini-session-ephemeral")
+                                        .and_then(|v| v.to_str().ok())
+                                        .map(str::to_owned);
+                                    let raw = req
+                                        .into_body()
+                                        .collect()
+                                        .await
+                                        .map(|b| b.to_bytes())
+                                        .unwrap_or_default();
+                                    let val: Value =
+                                        serde_json::from_slice(&raw).unwrap_or(Value::Null);
+                                    cap.lock()
+                                        .unwrap()
+                                        .push((path.clone(), compact_hdr, eph_hdr, val));
+                                    let (status, content_type, resp_body) = if path
+                                        .ends_with("/responses/compact")
+                                        && r404.load(Ordering::SeqCst)
+                                    {
+                                        (
+                                            StatusCode::NOT_FOUND,
+                                            "application/json",
+                                            Bytes::from_static(
+                                                br#"{"error":{"code":"not_found","message":"route not found"}}"#,
+                                            ),
+                                        )
+                                    } else {
+                                        (
+                                            StatusCode::OK,
+                                            "text/event-stream",
+                                            Bytes::from_static(
+                                                b"data: {\"responseId\":\"resp_gem_cmp\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Handoff summary OK.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":7,\"totalTokenCount\":27}}\n\n",
+                                            ),
+                                        )
+                                    };
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(status)
+                                            .header("content-type", content_type)
+                                            .body(StreamBody::new(futures_util::stream::once(
+                                                async move {
+                                                    Ok::<_, Infallible>(Frame::data(resp_body))
+                                                },
+                                            )))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        let snap = ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: CompactString::const_new("gemini_env:genv-cmp"),
+                node_type: NodeType::GeminiEnv,
+                node_id: CompactString::const_new("genv-cmp"),
+                provider: Provider::Google,
+                protocol: None,
+                owner_id: None,
+                plan_tier: None,
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 10,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 4,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_gemini__"),
+                members: vec![PoolMemberConfig {
+                    node_key: CompactString::const_new("gemini_env:genv-cmp"),
+                    node_type: NodeType::GeminiEnv,
+                    node_id: CompactString::const_new("genv-cmp"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: Some(10),
+                    sub_weight_override: None,
+                    member_order: 1,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-cmp"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: snap,
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+        });
+
+        let mut fleet = MockFleetStore::default();
+        fleet.vms.insert(
+            "genv-cmp".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("genv-cmp"),
+                node_key: CompactString::const_new("gemini_env:genv-cmp"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("genv-cmp")),
+                proxy_url: Some(format!("http://{addr}")),
+                schedulable: true,
+                ..VmRuntimeRecord::default()
+            }),
+        );
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_arc),
+            Arc::new(MockLogSink::default()),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+
+        let gemini_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("key_gem_cmp"),
+            tier_policy: Some(json!({ "group_type": "gemini" })),
+            rate_multiplier: 1.0,
+            ..ApiKeyAuthRecord::default()
+        };
+
+        // 1) Non-Gemini models MUST be rejected with 404 `unsupported_endpoint` even on a `gemini` key.
+        for bad_model in ["claude-sonnet-4-6", "gpt-5.4"] {
+            let out = runner
+                .execute_unified(UnifiedRequestContext {
+                    request_id: CompactString::new(format!("req_reject_{bad_model}")),
+                    endpoint_kind: InboundEndpointKind::OpenAiResponsesCompact,
+                    method: "POST".to_owned(),
+                    path: "/v1/responses/compact".to_owned(),
+                    headers: HeaderMap::new(),
+                    raw_body: Bytes::from(
+                        serde_json::to_vec(&json!({
+                            "model": bad_model,
+                            "input": [{ "role": "user", "content": "hi" }]
+                        }))
+                        .unwrap(),
+                    ),
+                    api_key: gemini_key.clone(),
+                    client_ip: None,
+                    device_id: None,
+                    enabled_platforms: EnabledTargetPlatforms::all(),
+                })
+                .await
+                .unwrap();
+            let UnifiedExecutionOutcome::Immediate(resp) = out else {
+                panic!("expected 404 Immediate for {bad_model}");
+            };
+            assert_eq!(resp.status, StatusCode::NOT_FOUND);
+            let err_val: Value = serde_json::from_slice(&resp.body).unwrap();
+            assert_eq!(err_val["error"]["code"], "unsupported_endpoint");
+        }
+        assert!(captured.lock().unwrap().is_empty());
+
+        // 2) Gemini model routes to `/internal/v1/accounts/genv-cmp/responses/compact` and emits `response.compaction`.
+        let ok_out = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_gem_cmp_ok"),
+                endpoint_kind: InboundEndpointKind::OpenAiResponsesCompact,
+                method: "POST".to_owned(),
+                path: "/v1/responses/compact".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "gemini-2.5-pro",
+                        "tools": [{ "type": "function", "name": "bash", "parameters": { "type": "object" } }],
+                        "input": [{ "role": "user", "content": "Summarize our progress." }]
+                    }))
+                    .unwrap(),
+                ),
+                api_key: gemini_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(ok_resp) = ok_out else {
+            panic!("expected Immediate 200 compaction response");
+        };
+        assert_eq!(ok_resp.status, StatusCode::OK);
+        let ok_val: Value = serde_json::from_slice(&ok_resp.body).unwrap();
+        assert_eq!(ok_val["object"], "response.compaction");
+        assert_eq!(
+            decode_compaction_summary(ok_val["output"][0]["encrypted_content"].as_str().unwrap())
+                .as_deref(),
+            Some("Handoff summary OK.")
+        );
+        {
+            let cap = captured.lock().unwrap();
+            assert_eq!(cap.len(), 1);
+            assert_eq!(cap[0].0, "/internal/v1/accounts/genv-cmp/responses/compact");
+            assert_eq!(cap[0].1.as_deref(), Some("1"));
+            assert_eq!(cap[0].2.as_deref(), Some("1"));
+            assert!(cap[0].3["body"].get("tools").is_none());
+            assert!(cap[0].3.get("conversation_id").is_none());
+        }
+
+        // 3) Legacy craggemini returning 404 on `/responses/compact` transparently falls back to `/messages`.
+        return_404_on_compact.store(true, Ordering::SeqCst);
+        let fb_out = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_gem_cmp_fb"),
+                endpoint_kind: InboundEndpointKind::OpenAiResponsesCompact,
+                method: "POST".to_owned(),
+                path: "/responses/compact".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "gemini-2.5-pro",
+                        "input": [{ "role": "user", "content": "Fallback turn." }]
+                    }))
+                    .unwrap(),
+                ),
+                api_key: gemini_key,
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(fb_resp) = fb_out else {
+            panic!("expected Immediate 200 fallback compaction response");
+        };
+        assert_eq!(fb_resp.status, StatusCode::OK);
+        {
+            let cap = captured.lock().unwrap();
+            assert_eq!(cap.len(), 3);
+            assert_eq!(cap[1].0, "/internal/v1/accounts/genv-cmp/responses/compact");
+            assert_eq!(cap[2].0, "/internal/v1/accounts/genv-cmp/messages");
+            assert_eq!(cap[2].1.as_deref(), Some("1"));
+        }
+
+        srv.abort();
+    }
 }

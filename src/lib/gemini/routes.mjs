@@ -24,13 +24,18 @@ import {
   summarizeAutoStop,
 } from '../vm/dead-slot-reaper.mjs'
 import {
+  DEFAULT_RESPONSES_COMPACT_PROMPT,
   buildGeminiRequest,
   buildThinkingConfig,
   createGeminiProtocolStreamEncoder,
   formatGeminiProtocolError,
   formatGeminiProtocolStreamError,
+  hasCompactHeader,
+  isCompactInboundBody,
+  isGeminiCompactModel,
   parseInboundToGemini,
   renderGeminiProtocolResponse,
+  renderGeminiResponsesCompaction,
 } from '../protocol/gemini-convert.mjs'
 import {
   DEFAULT_GEMINI_EFFORT,
@@ -488,12 +493,17 @@ export function isGeminiSharedPath(value) {
   )
 }
 
+export function isGeminiResponsesCompactPath(value) {
+  return value === '/v1/responses/compact' || value === '/responses/compact'
+}
+
 export function geminiKeyAllowsPath(pathname, method) {
   return (
     isGeminiPublicPath(pathname) ||
     // A Gemini key still reaches the shared OpenAI paths; only the dispatch
     // for other callers is path-independent.
     isGeminiSharedPath(pathname) ||
+    (method === 'POST' && isGeminiResponsesCompactPath(pathname)) ||
     (method === 'POST' && (pathname === '/v1/messages' || pathname === '/messages')) ||
     (method === 'GET' &&
       (['/models', '/v1/models', '/v1beta/models', '/v1/usage', '/v1/me/quota', '/v1/me/usage'].includes(pathname) ||
@@ -6315,7 +6325,15 @@ function logProtocolName(protocol) {
   }
 }
 
-const CODEX_PASSTHROUGH_HEADER_KEYS = Object.freeze(['x-codex-turn-metadata', 'x-codex-exclude-stream-fields'])
+const CODEX_PASSTHROUGH_HEADER_KEYS = Object.freeze([
+  'x-codex-turn-metadata',
+  'x-codex-exclude-stream-fields',
+  'x-craggemini-compact',
+  'x-claude-code-compaction',
+  'x-claude-code-request-class',
+  'x-stainless-helper',
+  'x-stainless-helper-method',
+])
 
 function extractCodexPassthroughHeaders(rawHeaders) {
   if (!rawHeaders || typeof rawHeaders !== 'object') return null
@@ -6471,7 +6489,20 @@ export function createGeminiPublicHandler({
       Boolean(req._poolAccess?.ok) &&
       req._poolAccess.legacy === false &&
       (req._poolAccess.allowedGeminiEnvIds?.length || 0) > 0
+    const reqPath = String(req.url || '/').split('?')[0]
     if (keyGroupType !== 'gemini' && keyGroupType !== 'all' && !poolGrantsGeminiKey) {
+      if (isGeminiResponsesCompactPath(reqPath)) {
+        return json(
+          res,
+          404,
+          protocolErrorBody(
+            'openai-responses',
+            404,
+            'unsupported_endpoint',
+            `${reqPath} is only supported for Gemini models`,
+          ),
+        )
+      }
       return json(res, 403, {
         error: {
           type: 'permission_error',
@@ -6548,7 +6579,8 @@ export function createGeminiPublicHandler({
     const session = /^\/v1\/gemini\/sessions\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})$/.exec(url.pathname)
     const messages = url.pathname === '/v1/messages' || url.pathname === '/messages'
     const chat = url.pathname === '/v1/chat/completions' || url.pathname === '/chat/completions'
-    const responses = url.pathname === '/v1/responses' || url.pathname === '/responses'
+    const isResponsesCompact = isGeminiResponsesCompactPath(url.pathname)
+    const responses = url.pathname === '/v1/responses' || url.pathname === '/responses' || isResponsesCompact
     const google = parseGeminiGeneratePath(url.pathname)
     if (req.method !== 'POST' || !(session || messages || chat || responses || google)) {
       return json(res, 404, { error: { code: 'not_found', message: 'not found' } })
@@ -6698,6 +6730,13 @@ export function createGeminiPublicHandler({
     }
 
     const targetModel = supportsStream ? parsed.model : requested.model
+    if (isResponsesCompact && !isGeminiCompactModel(targetModel)) {
+      const msg = `${url.pathname} is only supported for Gemini models`
+      logBag.error_code = 'unsupported_endpoint'
+      logBag.error_message = msg
+      logBag.final_state = 'failed'
+      return respondJson(404, protocolErrorBody('openai-responses', 404, 'unsupported_endpoint', msg))
+    }
     const wantStream =
       protocol === 'gemini-session' ? false : (supportsStream ? parsed.stream : requested.stream) === true
     const stickyHeader = extractGeminiSessionId(req, body, session?.[1])
@@ -7556,9 +7595,51 @@ export function createGeminiPublicHandler({
       }
       return ''
     }
+    const bodyIsCompact = isCompactInboundBody(body)
+    const isCompactTurn = isResponsesCompact || hasCompactHeader(req.headers) || bodyIsCompact
+    const effectiveRawBody = (() => {
+      if (!isCompactTurn || !body || typeof body !== 'object' || Array.isArray(body)) return body
+      const cloned = { ...body }
+      delete cloned.tools
+      delete cloned.tool_choice
+      delete cloned.toolConfig
+      delete cloned.tool_config
+      delete cloned.previous_response_id
+      delete cloned.conversation_id
+      delete cloned.conversationId
+      if (isResponsesCompact && !bodyIsCompact) {
+        if (typeof cloned.input === 'string') {
+          cloned.input = [
+            { role: 'user', content: cloned.input },
+            { role: 'user', content: DEFAULT_RESPONSES_COMPACT_PROMPT },
+          ]
+        } else if (Array.isArray(cloned.input)) {
+          cloned.input = [...cloned.input, { role: 'user', content: DEFAULT_RESPONSES_COMPACT_PROMPT }]
+        }
+      }
+      return cloned
+    })()
+    if (isCompactTurn && parsed && typeof parsed === 'object') {
+      parsed = {
+        ...parsed,
+        tools: [],
+        webSearch: false,
+        googleTools: [],
+        toolChoice: '',
+        allowedToolNames: null,
+        conversationId: null,
+        messages:
+          isResponsesCompact && !bodyIsCompact && Array.isArray(parsed.messages)
+            ? [
+                ...parsed.messages,
+                { role: 'user', parts: [{ kind: 'text', text: DEFAULT_RESPONSES_COMPACT_PROMPT, signature: '' }] },
+              ]
+            : parsed.messages,
+      }
+    }
     const codexStyleKey = stickyRouter?.extractPoolKey?.(req, body, { platform: 'gemini' }) || null
     const previousResponseId =
-      typeof body?.previous_response_id === 'string' && body.previous_response_id.trim()
+      !isCompactTurn && typeof body?.previous_response_id === 'string' && body.previous_response_id.trim()
         ? body.previous_response_id.trim()
         : null
     const passthroughHeaders = extractCodexPassthroughHeaders(req.headers)
@@ -7576,16 +7657,17 @@ export function createGeminiPublicHandler({
       parsed?.tools?.length > 0 ||
         parsed?.webSearch ||
         parsed?.googleTools?.length > 0 ||
-        continuationCallIds.length > 0,
+        (!isCompactTurn && continuationCallIds.length > 0),
     )
     const isSingleUserTurn =
       Array.isArray(parsed?.messages) && parsed.messages.length === 1 && parsed.messages[0]?.role === 'user'
     const isStatefulResponsesStore = protocol === 'openai-responses' && body?.store !== false
     const isMasterDiagnosticProbe = req.apiKeyKind === 'master' && (panelDiagnostics || isHealthRealBypass(req.headers))
     const sessionEphemeral =
-      !hasExplicitSessionSeed &&
-      (Boolean(inboundIdentity?.isEphemeralProbe) ||
-        (isSingleUserTurn && !isStatefulResponsesStore && (!hasClientTools || isMasterDiagnosticProbe)))
+      isCompactTurn ||
+      (!hasExplicitSessionSeed &&
+        (Boolean(inboundIdentity?.isEphemeralProbe) ||
+          (isSingleUserTurn && !isStatefulResponsesStore && (!hasClientTools || isMasterDiagnosticProbe))))
 
     try {
       const promptPolicy = resolveCragGeminiPromptPolicy(
@@ -7598,10 +7680,12 @@ export function createGeminiPublicHandler({
         requestedEffort,
         thinkingDisabled,
         inboundProtocol: protocol,
-        rawInboundBody: body,
+        rawInboundBody: effectiveRawBody,
         parsedIr: parsed,
         inboundHeaders: req.headers,
         sessionEphemeral,
+        isCompact: isCompactTurn,
+        isResponsesCompact,
         promptPolicy,
         wantStream,
         ...(activeLogCtx?.request_id ? { requestId: activeLogCtx.request_id } : {}),
@@ -7682,8 +7766,8 @@ export function createGeminiPublicHandler({
           return finalBody
         },
         restoreContext: parsed.restoreContext,
-        continuationCallIds,
-        inboundConversationId: parsed.conversationId || null,
+        continuationCallIds: isCompactTurn ? [] : continuationCallIds,
+        inboundConversationId: isCompactTurn ? null : parsed.conversationId || null,
         previousResponseId,
         fallbackResponseId: () => encoder?.responseId || null,
         passthroughHeaders,
@@ -7816,6 +7900,19 @@ export function createGeminiPublicHandler({
       if (res.destroyed || res.closed || res.writableEnded) {
         if (ownLogCtx) finishOwnLog(200)
         return
+      }
+      if (isResponsesCompact) {
+        const compacted = renderGeminiResponsesCompaction(turn, { passthroughJson: turn.passthroughJson })
+        if (!compacted.ok) {
+          logBag.error_code = compacted.code
+          logBag.error_message = compacted.message
+          logBag.final_state = 'failed'
+          return respondJson(
+            compacted.status,
+            protocolErrorBody('openai-responses', compacted.status, compacted.code, compacted.message),
+          )
+        }
+        return respondJson(200, compacted.body)
       }
       if (turn.passthroughJson) {
         return respondJson(200, turn.passthroughJson)
