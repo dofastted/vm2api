@@ -69,6 +69,8 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
     let dataplane = wired.as_ref().map(|w| w.dataplane.clone());
     let log_sink = wired.as_ref().map(|w| Arc::clone(&w.dataplane.log_sink));
     let billing_auth = wired.as_ref().map(|w| Arc::clone(&w.store.auth));
+    let scheduler_store = wired.as_ref().map(|w| Arc::clone(&w.store.scheduler_store));
+    let observability = wired.as_ref().map(|w| Arc::clone(&w.store.observability));
     let bg_tasks = wired
         .as_ref()
         .map(|w| w.background_task_names())
@@ -203,11 +205,13 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
                         }
                     }
                     handover
-                        .handle_sigusr1(
+                        .handle_sigusr1_with_persistence(
                             node_supervisor.as_ref(),
                             log_sink.as_ref(),
                             billing_auth.as_ref(),
                             Some(&engine),
+                            scheduler_store.as_ref(),
+                            observability.as_ref(),
                         )
                         .await;
                 }
@@ -232,11 +236,13 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
                         w.stop_background_jobs_graceful(Duration::from_secs(3)).await;
                     }
                     handover
-                        .finalize_sigterm(
+                        .finalize_sigterm_with_persistence(
                             node_supervisor,
                             log_sink.as_ref(),
                             billing_auth.as_ref(),
                             Some(&engine),
+                            scheduler_store.as_ref(),
+                            observability.as_ref(),
                         )
                         .await;
                     break;
@@ -256,11 +262,13 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
                         w.stop_background_jobs_graceful(Duration::from_secs(3)).await;
                     }
                     handover
-                        .finalize_sigterm(
+                        .finalize_sigterm_with_persistence(
                             node_supervisor,
                             log_sink.as_ref(),
                             billing_auth.as_ref(),
                             Some(&engine),
+                            scheduler_store.as_ref(),
+                            observability.as_ref(),
                         )
                         .await;
                     break;
@@ -283,11 +291,13 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
                 .await;
         }
         handover
-            .finalize_sigterm(
+            .finalize_sigterm_with_persistence(
                 node_supervisor,
                 log_sink.as_ref(),
                 billing_auth.as_ref(),
                 Some(&engine),
+                scheduler_store.as_ref(),
+                observability.as_ref(),
             )
             .await;
     }

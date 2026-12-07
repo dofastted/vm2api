@@ -2416,13 +2416,49 @@ class Maintenance:
         if not all(shutil.which(tool, path=SYSTEM_ENV["PATH"]) for tool in tools):
             raise fail("dependencies_missing")
 
+    def check_service_dropins(self, service_info):
+        raw_dropins = (service_info or {}).get("DropInPaths") or ""
+        for raw_path in raw_dropins.split():
+            try:
+                canonical(raw_path)
+                path = self._host_path(raw_path)
+                info = require_root(path, stat.S_ISREG)
+                raw = (
+                    b""
+                    if (info is not None and info.st_size == 0)
+                    else read_root(path, 65536)
+                )
+                text = raw.decode("utf-8")
+            except (OSError, ValueError, UnicodeDecodeError):
+                raise fail("unsupported_service_config") from None
+            section = ""
+            continuing = False
+            for raw_line in text.splitlines():
+                trimmed = raw_line.strip()
+                if not trimmed or trimmed.startswith(("#", ";")):
+                    continue
+                if continuing:
+                    continuing = raw_line.rstrip().endswith("\\")
+                    continue
+                if trimmed.startswith("[") and trimmed.endswith("]"):
+                    section = trimmed
+                    continue
+                if "=" not in trimmed:
+                    continue
+                key, value = (part.strip() for part in trimmed.split("=", 1))
+                continuing = raw_line.rstrip().endswith("\\")
+                if key in {"ExecStart", "RootDirectory", "RootImage"}:
+                    raise fail("unsupported_service_config")
+                if key == "AppArmorProfile" and (
+                    section != "[Service]" or value != APPARMOR_PROFILE_NAME
+                ):
+                    raise fail("unsupported_service_config")
+
     def operate(self, action, release_id, service_info):
-        if service_info.get("DropInPaths") or (
-            service_info.get("FragmentPath") or str(self.unit)
-        ) != str(self.unit):
-            # Do not restart or reinterpret a manually overridden unit using a
-            # different trust or payload policy. An operator must reconcile it.
+        if (service_info.get("FragmentPath") or str(self.unit)) != str(self.unit):
+            # Do not restart or reinterpret a unit loaded from another path.
             raise fail("unsupported_service_config")
+        self.check_service_dropins(service_info)
         if action in {"install", "repair", "recover"}:
             self.prepare_dependencies()
         before = self.unit_bytes()

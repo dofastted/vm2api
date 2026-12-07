@@ -9,8 +9,8 @@ use crate::craggemini_client::CragGeminiClient;
 use crate::error::{GatewayError, UpstreamStreamError, format_utc_rfc3339_ms};
 use crate::lease_guard::LeaseGuard;
 use crate::pricing::{
-    AnthropicCostBreakdown, AnthropicPricingInput, calculate_anthropic_cost,
-    should_force_sync_flush,
+    ImageUsageInput, PriceCatalog, PricingChannelContext, UnifiedCostBreakdown,
+    UnifiedPricingInput, advisor_usage_from_iterations_json, should_force_sync_flush,
 };
 use crate::quota_headers::{
     apply_upstream_response_telemetry, classify_upstream_http_response, to_scheduler_quota_headers,
@@ -30,8 +30,11 @@ use gateway_proto::{
 };
 use gateway_risk::{PreDispatchDecision, PreDispatchGate, PreDispatchInput};
 use gateway_store::{
-    ApiKeyAuthRecord, AuthStore, BillingDelta, FleetSnapshotStore, InflightMeta, LogSink,
-    RequestAttemptRow, UsageLogRow,
+    ApiKeyAuthRecord, AuthStore, BillingDelta, CredentialLifecycleDelta, EVIDENCE_KIND_AUTH_EVENT,
+    EVIDENCE_KIND_REFUSAL, EVIDENCE_KIND_SESSION_SNAPSHOT, EvidenceCaptureInput,
+    FleetSnapshotStore, InflightMeta, LogSink, RequestAttemptRow, SidebandObservabilitySink,
+    UsageLogRow, format_live_recent_from_usage_log, is_account_auth_event_evidence,
+    is_upstream_refusal_evidence,
 };
 use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, StatusCode};
@@ -310,6 +313,7 @@ struct PumpMetadata {
     selection_reason: Option<String>,
     resolved_cache_ttl: CacheTtl,
     fast_mode: bool,
+    inbound_body_json: Option<serde_json::Value>,
 }
 
 pub struct FailoverRunner {
@@ -323,6 +327,8 @@ pub struct FailoverRunner {
     gemini_client: Arc<CragGeminiClient>,
     api_direct_client: Arc<ApiDirectClient>,
     spec_registry: Arc<SpecRegistry>,
+    price_catalog: Arc<PriceCatalog>,
+    observability: Option<Arc<dyn SidebandObservabilitySink>>,
     sticky_rejected_betas: DashMap<CompactString, HashSet<String>>,
     unfit_cache: Arc<gateway_platform::UnfitFeatureCache>,
     sanitizer_prefix_cache: Arc<std::sync::Mutex<gateway_proto::SanitizerPrefixCache>>,
@@ -390,6 +396,8 @@ impl FailoverRunner {
             gemini_client,
             api_direct_client,
             spec_registry: Arc::clone(global_spec_registry()),
+            price_catalog: Arc::new(PriceCatalog::new()),
+            observability: None,
             sticky_rejected_betas: DashMap::new(),
             unfit_cache: Arc::new(gateway_platform::UnfitFeatureCache::default()),
             sanitizer_prefix_cache: Arc::new(std::sync::Mutex::new(
@@ -439,6 +447,24 @@ impl FailoverRunner {
 
     pub fn spec_registry(&self) -> &Arc<SpecRegistry> {
         &self.spec_registry
+    }
+
+    pub fn with_price_catalog(mut self, price_catalog: Arc<PriceCatalog>) -> Self {
+        self.price_catalog = price_catalog;
+        self
+    }
+
+    pub fn price_catalog(&self) -> &Arc<PriceCatalog> {
+        &self.price_catalog
+    }
+
+    pub fn with_observability(mut self, observability: Arc<dyn SidebandObservabilitySink>) -> Self {
+        self.observability = Some(observability);
+        self
+    }
+
+    pub fn observability(&self) -> Option<&Arc<dyn SidebandObservabilitySink>> {
+        self.observability.as_ref()
     }
 
     pub fn record_sticky_rejected_beta(
@@ -595,6 +621,8 @@ impl FailoverRunner {
                         jev_state: Some("blocked"),
                         usage: None,
                         cost: None,
+                        advisor_usage_json: None,
+                        inbound_body_json: None,
                         now_ms: self.engine.now_ms(),
                     });
                     return Err(GatewayError::Blocked {
@@ -665,6 +693,8 @@ impl FailoverRunner {
                     jev_state: jev_state.as_deref(),
                     usage: None,
                     cost: None,
+                    advisor_usage_json: None,
+                    inbound_body_json: None,
                     now_ms: self.engine.now_ms(),
                 });
                 return Err(GatewayError::Schedule(err));
@@ -793,6 +823,8 @@ impl FailoverRunner {
                         jev_state: jev_state.as_deref(),
                         usage: None,
                         cost: None,
+                        advisor_usage_json: None,
+                        inbound_body_json: None,
                         now_ms,
                     });
                     return Err(err);
@@ -1026,6 +1058,8 @@ impl FailoverRunner {
                         jev_state: jev_state.as_deref(),
                         usage: None,
                         cost: None,
+                        advisor_usage_json: None,
+                        inbound_body_json: Some(&req.body_json),
                         now_ms,
                     });
                     inflight_guard.clear_now();
@@ -1133,16 +1167,18 @@ impl FailoverRunner {
                             &full_body,
                             upstream.prepared.resolved_cache_ttl,
                             request_fast_mode,
+                            upstream.via,
                         );
                         let billing_model = meta
                             .response_model
                             .as_deref()
                             .filter(|s| !s.is_empty())
                             .unwrap_or(upstream.upstream_model.as_str());
-                        let cost = calculate_anthropic_cost(
+                        let cost = self.price_catalog.calculate_cost(
                             billing_model,
                             &meta.pricing_input,
                             ctx.api_key.rate_multiplier,
+                            now_ms as i64,
                         );
                         let force_sync_flush =
                             should_force_sync_flush(&ctx.api_key, cost.actual_cost, now_ms);
@@ -1204,6 +1240,8 @@ impl FailoverRunner {
                             jev_state: jev_state.as_deref(),
                             usage: Some(&meta.usage),
                             cost: Some(&cost),
+                            advisor_usage_json: meta.advisor_usage_json.as_deref(),
+                            inbound_body_json: Some(&req.body_json),
                             now_ms,
                         });
                         let _ = self
@@ -1449,11 +1487,14 @@ impl FailoverRunner {
                     selection_reason,
                     resolved_cache_ttl: upstream.prepared.resolved_cache_ttl,
                     fast_mode: request_fast_mode,
+                    inbound_body_json: self.observability.as_ref().map(|_| req.body_json.clone()),
                 };
 
                 let engine = Arc::clone(&self.engine);
                 let log_sink = Arc::clone(&self.log_sink);
                 let auth_store = Arc::clone(&self.auth_store);
+                let price_catalog = Arc::clone(&self.price_catalog);
+                let observability = self.observability.clone();
                 let upstream_body = upstream.body;
 
                 tokio::spawn(async move {
@@ -1461,6 +1502,8 @@ impl FailoverRunner {
                         engine,
                         log_sink,
                         auth_store,
+                        price_catalog,
+                        observability,
                         guard,
                         inflight_guard,
                         processor,
@@ -1575,15 +1618,24 @@ impl FailoverRunner {
             // Completed Verified / single-shot stream cleanly.
             let now_ms = self.engine.now_ms();
             let ttft_ms = attempt_started_at.elapsed().as_millis() as u64;
-            let pricing_in = AnthropicPricingInput::from_token_usage(
-                &outcome.usage,
-                Some(upstream.prepared.resolved_cache_ttl),
-                request_fast_mode,
-            );
-            let cost = calculate_anthropic_cost(
+            let pricing_in = UnifiedPricingInput {
+                input_tokens: outcome.usage.input_tokens,
+                output_tokens: outcome.usage.output_tokens,
+                cache_read_tokens: outcome.usage.cache_read_input_tokens,
+                cache_creation_tokens: outcome.usage.cache_creation_input_tokens,
+                cache_ttl: Some(upstream.prepared.resolved_cache_ttl),
+                speed: request_fast_mode.then(|| "fast".to_owned()),
+                channel: PricingChannelContext {
+                    via: Some(upstream.via.to_owned()),
+                    auth_method: None,
+                },
+                ..UnifiedPricingInput::default()
+            };
+            let cost = self.price_catalog.calculate_cost(
                 &upstream.upstream_model,
                 &pricing_in,
                 ctx.api_key.rate_multiplier,
+                now_ms as i64,
             );
             let force_sync_flush = should_force_sync_flush(&ctx.api_key, cost.actual_cost, now_ms);
             let total_tokens = usage_total_tokens(&outcome.usage);
@@ -1650,6 +1702,8 @@ impl FailoverRunner {
                 jev_state: jev_state.as_deref(),
                 usage: Some(&outcome.usage),
                 cost: Some(&cost),
+                advisor_usage_json: None,
+                inbound_body_json: Some(&req.body_json),
                 now_ms,
             });
             let _ = self
@@ -2270,6 +2324,8 @@ impl FailoverRunner {
                 jev_state,
                 usage: None,
                 cost: None,
+                advisor_usage_json: None,
+                inbound_body_json: Some(&req.body_json),
                 now_ms,
             });
             return Ok(single_chunk_response(
@@ -2307,12 +2363,31 @@ impl FailoverRunner {
             jev_state,
             usage: None,
             cost: None,
+            advisor_usage_json: None,
+            inbound_body_json: None,
             now_ms,
         });
         Err(fallback_err)
     }
 
     fn emit_attempt_log(&self, row: RequestAttemptRow) {
+        if let Some(ref obs) = self.observability {
+            let is_failed = row.action.as_deref() != Some("complete")
+                && (row.error_code.is_some() || row.upstream_status.is_some_and(|s| s >= 400));
+            if is_failed {
+                if let Some(vm_id) = row.vm_id.as_deref() {
+                    let status = row.upstream_status.unwrap_or(0).clamp(0, u16::MAX as i32) as u16;
+                    if let Some(delta) = CredentialLifecycleDelta::attempt_error(
+                        vm_id,
+                        "anthropic",
+                        status,
+                        row.completed_at.clone(),
+                    ) {
+                        obs.record_lifecycle_delta(delta);
+                    }
+                }
+            }
+        }
         self.log_sink.enqueue_attempt(row);
     }
 
@@ -2328,7 +2403,7 @@ impl FailoverRunner {
                     1.0
                 }
             });
-        self.log_sink.enqueue_usage(UsageLogRow {
+        let row = UsageLogRow {
             id: Uuid::new_v4().to_string(),
             request_id: p.request_id.to_string(),
             created_at: format_utc_rfc3339_ms(p.now_ms),
@@ -2368,14 +2443,24 @@ impl FailoverRunner {
             output_cost: cost.filter(|c| c.known).map(|c| c.output_cost),
             cache_read_cost: cost.filter(|c| c.known).map(|c| c.cache_read_cost),
             cache_creation_cost: cost.filter(|c| c.known).map(|c| c.cache_creation_cost),
+            web_search_requests: cost.map(|c| c.web_search_requests as i32).unwrap_or(0),
+            web_search_cost: cost.filter(|c| c.known).map(|c| c.web_search_cost),
+            image_cost: cost.filter(|c| c.known).and_then(|c| c.image_cost),
+            advisor_usage: p.advisor_usage_json.map(str::to_owned),
+            advisor_cost: cost.filter(|c| c.known).and_then(|c| c.advisor_cost),
             total_cost: cost.filter(|c| c.known).map(|c| c.total_cost),
-            pricing_model: cost.and_then(|c| c.pricing_model).map(str::to_owned),
-            price_source: cost.and_then(|c| c.price_source).map(str::to_owned),
-            price_version: cost.and_then(|c| c.price_version).map(str::to_owned),
+            pricing_model: cost.map(|c| c.db_pricing_model().to_owned()),
+            price_source: cost
+                .filter(|c| c.known)
+                .and_then(|c| c.price_source.clone()),
+            price_version: cost
+                .filter(|c| c.known)
+                .and_then(|c| c.price_version.clone()),
             user_id: p.api_key.owner_id.as_ref().map(|s| s.to_string()),
             actual_cost: cost.filter(|c| c.known).map(|c| c.actual_cost),
             rate_multiplier: Some(effective_mult),
-            speed: cost.map(|c| c.speed.to_owned()),
+            service_tier: cost.and_then(|c| c.service_tier.clone()),
+            speed: cost.map(|c| c.speed.clone()),
             long_context: cost.map(|c| i32::from(c.long_context)),
             session_id: p.session_id.map(str::to_owned),
             scheduler_session_id: p.session_id.map(str::to_owned),
@@ -2385,7 +2470,11 @@ impl FailoverRunner {
             jev_state: p.jev_state.map(str::to_owned),
             upstream_type: Some(p.via.to_owned()),
             ..Default::default()
-        });
+        };
+        if let Some(ref obs) = self.observability {
+            emit_sideband_observability(obs, &row, p.now_ms, p.inbound_body_json);
+        }
+        self.log_sink.enqueue_usage(row);
     }
 }
 
@@ -2427,8 +2516,86 @@ struct UsageLogParams<'a> {
     intercept: Option<&'a str>,
     jev_state: Option<&'a str>,
     usage: Option<&'a TokenUsage>,
-    cost: Option<&'a AnthropicCostBreakdown>,
+    cost: Option<&'a UnifiedCostBreakdown>,
+    advisor_usage_json: Option<&'a str>,
+    inbound_body_json: Option<&'a serde_json::Value>,
     now_ms: u64,
+}
+
+/// Emit all 3 sideband observability streams (`live:recent`, `credential_lifecycles`,
+/// and problem/snapshot `evidence_files`) from a completed `UsageLogRow` (SSOT helper).
+pub fn emit_sideband_observability(
+    obs: &Arc<dyn SidebandObservabilitySink>,
+    row: &UsageLogRow,
+    now_ms: u64,
+    inbound_body_json: Option<&serde_json::Value>,
+) {
+    obs.record_live_recent(format_live_recent_from_usage_log(row, now_ms));
+
+    if let Some(delta) = CredentialLifecycleDelta::from_usage_log(row) {
+        obs.record_lifecycle_delta(delta);
+    }
+
+    let status_u16 = row.status.unwrap_or(0).clamp(0, u16::MAX as i32) as u16;
+    let error_class = if row.final_state.as_deref() == Some("refusal")
+        || row.stop_reason.as_deref() == Some("refusal")
+    {
+        Some("refusal")
+    } else {
+        None
+    };
+    let account_id = row
+        .final_account_id
+        .as_deref()
+        .or(row.account_id.as_deref());
+    let session_key = row
+        .session_id
+        .as_deref()
+        .or(row.outbound_session_id.as_deref());
+
+    let capture_kind = if is_upstream_refusal_evidence(
+        row.status,
+        row.error_code.as_deref(),
+        error_class,
+        row.error_details.as_deref(),
+    ) {
+        Some(EVIDENCE_KIND_REFUSAL)
+    } else if is_account_auth_event_evidence(
+        account_id,
+        row.status,
+        row.error_code.as_deref(),
+        row.upstream_type.as_deref(),
+        row.error_message.as_deref(),
+    ) {
+        Some(EVIDENCE_KIND_AUTH_EVENT)
+    } else if (200..300).contains(&status_u16)
+        && row.error_code.is_none()
+        && session_key.is_some()
+        && inbound_body_json.is_some()
+    {
+        Some(EVIDENCE_KIND_SESSION_SNAPSHOT)
+    } else {
+        None
+    };
+
+    if let Some(kind) = capture_kind {
+        if let Some(body) = inbound_body_json {
+            let summary_json = serde_json::to_value(row).unwrap_or_else(|_| serde_json::json!({}));
+            obs.record_evidence_capture(EvidenceCaptureInput {
+                kind: kind.to_owned(),
+                request_id: row.request_id.clone(),
+                account_id: account_id.map(str::to_owned),
+                vm_id: row.vm_id.clone(),
+                session_key: session_key.map(str::to_owned),
+                status: row.status,
+                error_code: row.error_code.clone(),
+                error_class: error_class.map(str::to_owned),
+                summary_json,
+                inbound_body_json: body.clone(),
+                created_at: row.created_at.clone(),
+            });
+        }
+    }
 }
 
 /// Post-commit background streaming pump.
@@ -2445,6 +2612,8 @@ async fn run_committed_stream_pump(
     engine: Arc<SchedulerEngine>,
     log_sink: Arc<dyn LogSink>,
     auth_store: Arc<dyn AuthStore>,
+    price_catalog: Arc<PriceCatalog>,
+    observability: Option<Arc<dyn SidebandObservabilitySink>>,
     guard: LeaseGuard,
     mut inflight_guard: InflightGuard,
     mut processor: SseStreamProcessor,
@@ -2510,15 +2679,24 @@ async fn run_committed_stream_pump(
     let latency_ms = meta.attempt_started_at.elapsed().as_millis() as i64;
     let total_duration_ms = meta.request_started_at.elapsed().as_millis() as i64;
     let total_tokens = usage_total_tokens(&outcome.usage);
-    let pricing_in = AnthropicPricingInput::from_token_usage(
-        &outcome.usage,
-        Some(meta.resolved_cache_ttl),
-        meta.fast_mode,
-    );
-    let cost = calculate_anthropic_cost(
+    let pricing_in = UnifiedPricingInput {
+        input_tokens: outcome.usage.input_tokens,
+        output_tokens: outcome.usage.output_tokens,
+        cache_read_tokens: outcome.usage.cache_read_input_tokens,
+        cache_creation_tokens: outcome.usage.cache_creation_input_tokens,
+        cache_ttl: Some(meta.resolved_cache_ttl),
+        speed: meta.fast_mode.then(|| "fast".to_owned()),
+        channel: PricingChannelContext {
+            via: Some(meta.via.to_owned()),
+            auth_method: None,
+        },
+        ..UnifiedPricingInput::default()
+    };
+    let cost = price_catalog.calculate_cost(
         &meta.upstream_model,
         &pricing_in,
         meta.api_key.rate_multiplier,
+        now_ms as i64,
     );
     let force_sync_flush = should_force_sync_flush(&meta.api_key, cost.actual_cost, now_ms);
 
@@ -2606,7 +2784,7 @@ async fn run_committed_stream_pump(
         ..Default::default()
     });
 
-    log_sink.enqueue_usage(UsageLogRow {
+    let usage_row = UsageLogRow {
         id: Uuid::new_v4().to_string(),
         request_id: meta.request_id.to_string(),
         created_at: format_utc_rfc3339_ms(now_ms),
@@ -2646,14 +2824,19 @@ async fn run_committed_stream_pump(
         output_cost: cost.known.then_some(cost.output_cost),
         cache_read_cost: cost.known.then_some(cost.cache_read_cost),
         cache_creation_cost: cost.known.then_some(cost.cache_creation_cost),
+        web_search_requests: cost.web_search_requests as i32,
+        web_search_cost: cost.known.then_some(cost.web_search_cost),
+        image_cost: cost.known.then_some(cost.image_cost).flatten(),
+        advisor_cost: cost.known.then_some(cost.advisor_cost).flatten(),
         total_cost: cost.known.then_some(cost.total_cost),
-        pricing_model: cost.pricing_model.map(str::to_owned),
-        price_source: cost.price_source.map(str::to_owned),
-        price_version: cost.price_version.map(str::to_owned),
+        pricing_model: Some(cost.db_pricing_model().to_owned()),
+        price_source: cost.known.then_some(cost.price_source).flatten(),
+        price_version: cost.known.then_some(cost.price_version).flatten(),
         user_id: meta.api_key.owner_id.as_ref().map(|s| s.to_string()),
         actual_cost: cost.known.then_some(cost.actual_cost),
         rate_multiplier: Some(cost.effective_rate_multiplier),
-        speed: Some(cost.speed.to_owned()),
+        service_tier: cost.service_tier.clone(),
+        speed: Some(cost.speed.clone()),
         long_context: Some(i32::from(cost.long_context)),
         session_id: meta.session_id.clone(),
         scheduler_session_id: meta.session_id,
@@ -2662,7 +2845,11 @@ async fn run_committed_stream_pump(
         jev_state: meta.jev_state,
         upstream_type: Some(meta.via.to_owned()),
         ..Default::default()
-    });
+    };
+    if let Some(ref obs) = observability {
+        emit_sideband_observability(obs, &usage_row, now_ms, meta.inbound_body_json.as_ref());
+    }
+    log_sink.enqueue_usage(usage_row);
 
     if !downstream_aborted || total_tokens > 0 {
         let _ = auth_store
@@ -2737,7 +2924,8 @@ fn usage_total_tokens(usage: &TokenUsage) -> u64 {
 
 struct NonStreamJsonMeta {
     usage: TokenUsage,
-    pricing_input: AnthropicPricingInput,
+    pricing_input: UnifiedPricingInput,
+    advisor_usage_json: Option<String>,
     stop_reason: Option<String>,
     response_model: Option<String>,
 }
@@ -2746,16 +2934,19 @@ fn parse_non_stream_json_meta(
     body: &[u8],
     resolved_cache_ttl: CacheTtl,
     request_fast_mode: bool,
+    via: &str,
 ) -> NonStreamJsonMeta {
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
         return NonStreamJsonMeta {
             usage: TokenUsage::default(),
-            pricing_input: AnthropicPricingInput::default(),
+            pricing_input: UnifiedPricingInput::default(),
+            advisor_usage_json: None,
             stop_reason: None,
             response_model: None,
         };
     };
-    let usage_obj = val.get("usage").and_then(|u| u.as_object());
+    let usage_val = val.get("usage");
+    let usage_obj = usage_val.and_then(|u| u.as_object());
     let input_tokens = usage_obj
         .and_then(|u| u.get("input_tokens"))
         .and_then(|v| v.as_u64())
@@ -2790,11 +2981,36 @@ fn parse_non_stream_json_meta(
         })
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
+    let web_search_requests = usage_obj
+        .and_then(|u| {
+            u.get("server_tool_use")
+                .and_then(|s| s.get("web_search_requests"))
+                .or_else(|| u.get("web_search_requests"))
+        })
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
     let resp_fast = usage_obj
         .and_then(|u| u.get("speed"))
         .and_then(|v| v.as_str())
         .map(|s| s.eq_ignore_ascii_case("fast"))
         .unwrap_or(request_fast_mode);
+    let service_tier = usage_obj
+        .and_then(|u| u.get("service_tier"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let advisor_usage = usage_val
+        .map(advisor_usage_from_iterations_json)
+        .unwrap_or_default();
+    let advisor_usage_json = if advisor_usage.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&advisor_usage).ok()
+    };
+    let image = val
+        .get("tool_usage")
+        .and_then(|t| t.get("image_gen"))
+        .map(|ig| ImageUsageInput::from_usage_json(ig, None, false));
 
     let usage = TokenUsage {
         input_tokens,
@@ -2802,7 +3018,7 @@ fn parse_non_stream_json_meta(
         cache_read_input_tokens: cache_read,
         cache_creation_input_tokens: cache_create.max(cache_5m.saturating_add(cache_1h)),
     };
-    let pricing_input = AnthropicPricingInput {
+    let pricing_input = UnifiedPricingInput {
         input_tokens,
         output_tokens,
         cache_read_tokens: cache_read,
@@ -2810,7 +3026,15 @@ fn parse_non_stream_json_meta(
         cache_creation_5m_tokens: cache_5m,
         cache_creation_1h_tokens: cache_1h,
         cache_ttl: Some(resolved_cache_ttl),
-        fast_mode: resp_fast,
+        web_search_requests,
+        speed: resp_fast.then(|| "fast".to_owned()),
+        service_tier,
+        advisor_usage,
+        image,
+        channel: PricingChannelContext {
+            via: Some(via.to_owned()),
+            auth_method: None,
+        },
     };
     let stop_reason = val
         .get("stop_reason")
@@ -2821,6 +3045,7 @@ fn parse_non_stream_json_meta(
     NonStreamJsonMeta {
         usage,
         pricing_input,
+        advisor_usage_json,
         stop_reason,
         response_model,
     }

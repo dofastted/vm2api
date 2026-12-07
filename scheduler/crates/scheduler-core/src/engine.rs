@@ -35,12 +35,13 @@ use scheduler_proto::{
     HealthResponse, HeartbeatRequest, HeartbeatResponse, IntraTierStrategy, LeaseId,
     LiveModelCooldownEntry, LiveNodeSnapshot, LivePoolRankEntry, LivePoolSnapshot,
     LiveSessionEntry, LiveSnapshotResponse, MainPoolKind, MainPoolLiveSummary, MemberRole,
-    ModelFamily, NodeKey, NodeType, PoolAvailabilityState, PoolConfig, PoolId, PoolMemberConfig,
-    Provider, ReleaseOutcome, ReleaseRequest, ReleaseResponse, RequestId, Role, ScheduleError,
-    SchedulerEvent, SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, SelectedNodeInfo,
-    SessionOverflowPolicy, StickyBindingDto, StickyDeleteKeyDto, StickyDeleteResponse,
-    StickyListResponse, StickyQuery, StickyResetWatermarkDto, StickyScopeKind, SwitchRequest,
-    TelemetryBatchRequest, TelemetryBatchResponse, TelemetrySource, UnrestRequest, UnrestResponse,
+    ModelFamily, NodeKey, NodePenaltyDto, NodeType, PoolAvailabilityState, PoolConfig, PoolId,
+    PoolMemberConfig, Provider, ReleaseOutcome, ReleaseRequest, ReleaseResponse, RequestId, Role,
+    ScheduleError, SchedulerEvent, SchedulerEventKind, ScopedMachineKey, ScopedSessionKey,
+    SelectedNodeInfo, SessionOverflowPolicy, StickyBindingDto, StickyDeleteKeyDto,
+    StickyDeleteResponse, StickyListResponse, StickyQuery, StickyResetWatermarkDto,
+    StickyScopeKind, SwitchRequest, TelemetryBatchRequest, TelemetryBatchResponse, TelemetrySource,
+    UnrestRequest, UnrestResponse,
 };
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
@@ -522,6 +523,109 @@ impl SchedulerEngine {
             penalties_loaded,
             telemetry_loaded,
         }
+    }
+
+    /// Hydrate persisted sticky bindings, active penalties, and reset watermarks directly from
+    /// DB at gateway startup (without marking dirty in `DirtyDeltaRing` or overriding bootstrap
+    /// state, so a subsequent Node `/internal/v1/bootstrap` remains 100% compatible).
+    pub fn hydrate_persisted_state(
+        &self,
+        active_sticky_bindings: &[StickyBindingDto],
+        active_penalties: &[NodePenaltyDto],
+        sticky_reset_watermarks: &[StickyResetWatermarkDto],
+    ) -> (usize, usize) {
+        let now = self.now_ms();
+        let mut sticky_loaded = 0usize;
+        for binding in active_sticky_bindings {
+            if binding.expires_at_ms < now {
+                continue;
+            }
+            match binding.scope_kind {
+                StickyScopeKind::Session => {
+                    let key = ScopedSessionKey::new(
+                        &binding.pool_id,
+                        binding.model_family,
+                        &binding.identity_id,
+                    );
+                    let stick = SessionStick::from_dto(binding);
+                    self.record_latest_session_stick(
+                        binding.model_family,
+                        &binding.identity_id,
+                        &binding.pool_id,
+                        &binding.node_key,
+                        stick.generation,
+                        stick.last_seen_ms,
+                        stick.expires_at_ms,
+                    );
+                    self.record_node_recent_session(
+                        &binding.node_key,
+                        &binding.identity_id,
+                        stick.last_seen_ms,
+                        stick.expires_at_ms,
+                    );
+                    self.session_sticks.insert(key, stick);
+                    sticky_loaded += 1;
+                }
+                StickyScopeKind::Machine => {
+                    let key = ScopedMachineKey::new(
+                        &binding.pool_id,
+                        binding.model_family,
+                        &binding.identity_id,
+                    );
+                    self.machine_sticks
+                        .insert(key, MachineStick::from_dto(binding));
+                    sticky_loaded += 1;
+                }
+            }
+        }
+
+        for wm in sticky_reset_watermarks {
+            if wm.scope_key.is_empty()
+                || wm.reset_generation == 0
+                || now.saturating_sub(wm.updated_at_ms) > RESET_WATERMARK_TTL_MS
+            {
+                continue;
+            }
+            self.reset_watermarks
+                .entry(wm.scope_key.clone())
+                .and_modify(|cur| {
+                    if wm.reset_generation > cur.reset_generation {
+                        cur.reset_generation = wm.reset_generation;
+                    }
+                    cur.updated_at_ms = cur.updated_at_ms.max(wm.updated_at_ms);
+                })
+                .or_insert_with(|| wm.clone());
+        }
+        self.prune_reset_watermarks(now);
+
+        let mut penalties_loaded = 0usize;
+        for p in active_penalties {
+            if !p.permanent && p.cooldown_until_ms <= now {
+                continue;
+            }
+            let rt = self.get_or_ensure_node_state(&p.node_key);
+            let mut st = rt.inner.lock();
+            if p.permanent {
+                st.permanent_unschedulable = true;
+                st.permanent_reason = Some(p.reason.clone());
+            } else if p.model_scope.as_str() == "*" {
+                st.node_cooldown_until_ms = st.node_cooldown_until_ms.max(p.cooldown_until_ms);
+                st.node_cooldown_reason = Some(p.reason.clone());
+                st.node_cooldown_step = p.ladder_step;
+            } else {
+                st.model_cooldowns.insert(
+                    p.model_scope.clone(),
+                    ModelCooldownEntry {
+                        until_ms: p.cooldown_until_ms,
+                        reason: p.reason.clone(),
+                        ladder_step: p.ladder_step,
+                    },
+                );
+            }
+            st.sync_fast(&rt.fast);
+            penalties_loaded += 1;
+        }
+        (sticky_loaded, penalties_loaded)
     }
 
     /// `/internal/v1/config/sync`: Atomic higher-version snapshot replacement via `ArcSwap`.
