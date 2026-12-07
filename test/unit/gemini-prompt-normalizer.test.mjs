@@ -5126,3 +5126,56 @@ test('sanitizer-prefix-cache integrates with Gemini WAF across all 4 wire protoc
   assert.equal(getSanitizerPrefixCacheStats().system_misses, 0)
   clearSanitizerPrefixCache()
 })
+
+test('#3217: cli_harness_claude preserves claude directory segments in Windows and POSIX paths while rewriting prose', async () => {
+  const { resolveCragGeminiPromptPolicy } = await import('../../src/lib/gemini/system-prompt.mjs')
+  const winOutputPath = 'C:\\Users\\alice\\AppData\\Local\\Temp\\claude\\abc\\session\\tasks\\t1.output'
+  const posixPath = '/tmp/claude/y'
+  const trailingWinPath = 'C:\\x\\Temp\\claude'
+  const relativePosixPath = 'claude/tasks/out.log'
+
+  const direct = normalizeSystemText(
+    [
+      `<output-file>${winOutputPath}</output-file>`,
+      `POSIX: ${posixPath}`,
+      `Trailing: ${trailingWinPath}`,
+      `Relative: ${relativePosixPath}`,
+      'Prose: This is a Claude session and Claude/Anthropic comparison.',
+    ].join('\n'),
+    { mode: 'auto' },
+  )
+  assert.ok(direct.includes(`<output-file>${winOutputPath}</output-file>`), 'Windows path in <output-file> preserved')
+  assert.ok(direct.includes(`POSIX: ${posixPath}`), 'POSIX /tmp/claude/y path preserved')
+  assert.ok(direct.includes(`Trailing: ${trailingWinPath}`), 'Trailing \\claude path preserved')
+  assert.ok(direct.includes(`Relative: ${relativePosixPath}`), 'Relative claude/ path preserved')
+  assert.ok(
+    direct.includes('Prose: This is a Antigravity CLI session and Antigravity CLI comparison.'),
+    'Prose Claude and Claude/Anthropic still normalized',
+  )
+
+  const wireOut = canonicalizeInboundForAntigravity(
+    'anthropic',
+    {
+      model: 'gemini-4-neon',
+      messages: [
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: `<system-reminder>\n<task-notification>\n<output-file>${winOutputPath}</output-file>\n</task-notification>\n</system-reminder>`,
+            },
+            { type: 'text', text: 'Check the background task result.' },
+          ],
+        },
+      ],
+    },
+    { policy: resolveCragGeminiPromptPolicy({}), escapeSlashes: false },
+  )
+  const serialized = JSON.stringify(wireOut.body)
+  assert.ok(
+    serialized.includes(JSON.stringify(winOutputPath).slice(1, -1)),
+    'Anthropic wire <system-reminder> <output-file> Windows path preserved',
+  )
+  assert.doesNotMatch(serialized, /Temp\\\\Antigravity CLI/)
+})
