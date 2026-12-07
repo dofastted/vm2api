@@ -1726,3 +1726,41 @@ test('CRAG 409 principal_identity_drift fails over as worker error and is not cl
   assert.equal(other409.action, 'stop')
   assert.equal(other409.scope, 'request')
 })
+
+test('classifyErrorClass maps 400 credential refresh failures to auth_error without breaking client4xx (#3123)', () => {
+  for (const [errorCode, reason] of [
+    ['refresh_failed', 'credential_refresh_failed'],
+    ['credential_refresh_failed', 'credential_refresh_failed'],
+    ['oauth_refresh_failed', 'oauth_refresh_failed'],
+    ['invalid_refresh_token', ''],
+    ['credential_required', ''],
+  ]) {
+    assert.equal(
+      classifyErrorClass({
+        status: 400,
+        errorCode,
+        reason,
+        upstreamType: 'worker_error',
+      }),
+      'auth_error',
+      `expected auth_error for errorCode=${errorCode} reason=${reason}`,
+    )
+  }
+
+  for (const [errorCode, reason, upstreamType] of [
+    ['invalid_request_error', '', 'invalid_request_error'],
+    ['bad_request', 'bad_request', ''],
+    ['', '', ''],
+  ]) {
+    assert.equal(
+      classifyErrorClass({
+        status: 400,
+        errorCode,
+        reason,
+        upstreamType,
+      }),
+      'client4xx',
+      `expected client4xx for errorCode=${errorCode} reason=${reason}`,
+    )
+  }
+})
