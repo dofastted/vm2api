@@ -45,7 +45,21 @@ import {
 import { vmNodeId } from '../cluster/placement.mjs'
 
 export const SLOT_CAPACITY_INTERVAL_MS = 30_000
+export const DEFAULT_SLOT_STATS_CONCURRENCY = 5
 const MiB = 1024 ** 2
+
+async function runBoundedPool(items, concurrency, fn) {
+  if (!items.length) return
+  let cursor = 0
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (true) {
+      const idx = cursor++
+      if (idx >= items.length) return
+      await fn(items[idx], idx)
+    }
+  })
+  await Promise.all(workers)
+}
 
 /** This host's RAM: total and available (page cache counts as available). */
 export function readLocalHostMemory() {
@@ -98,6 +112,7 @@ export function createSlotCapacityReconciler({
   listTargets,
   getRouting = () => ({}),
   intervalMs = SLOT_CAPACITY_INTERVAL_MS,
+  concurrency = DEFAULT_SLOT_STATS_CONCURRENCY,
   readStats = readSlotCgroupStats,
   raiseMemory = raiseDockerSlotMemory,
   raisePids = raiseDockerSlotPids,
@@ -111,6 +126,7 @@ export function createSlotCapacityReconciler({
 } = {}) {
   const counters = new Map()
   const lastEvent = new Map()
+  const statsConcurrency = Math.max(1, Math.floor(Number(concurrency) || DEFAULT_SLOT_STATS_CONCURRENCY))
   let timer = null
   let running = false
 
@@ -236,10 +252,13 @@ export function createSlotCapacityReconciler({
       // Every running Docker slot's cgroup, Claude or not: their live use is
       // what separates slot memory from the rest of the host.
       const stats = new Map()
-      for (const vm of all) {
-        if (vm.status && vm.status !== 'running') continue
-        stats.set(vm.id, await Promise.resolve(readStats(vm)).catch(() => null))
-      }
+      const runningTargets = all.filter((vm) => !vm.status || vm.status === 'running')
+      await runBoundedPool(runningTargets, statsConcurrency, async (vm) => {
+        const res = await Promise.resolve()
+          .then(() => readStats(vm))
+          .catch(() => null)
+        stats.set(vm.id, res)
+      })
       const hosts = new Map()
       for (const vm of all) {
         const key = hostKey(vm)

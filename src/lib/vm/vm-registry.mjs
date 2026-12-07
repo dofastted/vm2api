@@ -5,7 +5,13 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { atomicWriteJson, invalidateReadCache, listVmRecordFiles, readJsonCached } from './vm-file.mjs'
+import {
+  atomicWriteJson,
+  invalidateReadCache,
+  listVmRecordFiles,
+  readJsonCached,
+  readJsonParsedCached,
+} from './vm-file.mjs'
 import {
   hasAccessPresence,
   hasCredentialPresence,
@@ -115,7 +121,7 @@ export function listVms(projectRoot, routing = null) {
   return files
     .map((f) => {
       try {
-        const raw = readJsonCached(path.join(dir, f))
+        const raw = readJsonParsedCached(path.join(dir, f))
         if (!raw?.id) return null
         return summarizeVm(raw, projectRoot, routing)
       } catch {
@@ -196,7 +202,7 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
     kernel: vm.kernel || null,
     runtime_type: runtimeKind(vm),
     migration_pending: ['running', 'needs_attention'].includes(vm.slot_migration?.status),
-    machine: vm.machine || null,
+    machine: vm.machine && typeof vm.machine === 'object' ? { ...vm.machine } : null,
     inference_engine: vm.inference_engine || null,
     persona_preset: vm.persona_preset || null,
     dataplane: vm.dataplane || null,
@@ -219,7 +225,7 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
           installed_at: vm.kernel_installation.installed_at,
         }
       : null,
-    seed_policy: vm.seed_policy || null,
+    seed_policy: vm.seed_policy && typeof vm.seed_policy === 'object' ? { ...vm.seed_policy } : null,
     region: vm.region || vm.zone || null,
     node_id: vm.node_id || null,
     note: vm.note || null,
@@ -294,8 +300,8 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
     locale: vm.locale || null,
     proxy: vm.proxy ? { ...vm.proxy, password: vm.proxy.password ? '***' : (vm.proxy.password ?? null) } : null,
     claude_code_version: vm.claude_code_version || null,
-    stats: vm.stats || {},
-    fingerprint: vm.fingerprint || null,
+    stats: vm.stats && typeof vm.stats === 'object' ? { ...vm.stats } : {},
+    fingerprint: vm.fingerprint && typeof vm.fingerprint === 'object' ? { ...vm.fingerprint } : null,
     ...(kind.kind !== 'codex' && vm.machine_profile
       ? { machine_profile: toPublicSlotMachineProfile(vm.machine_profile) }
       : {}),
@@ -303,8 +309,10 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
     schedule_manual: vm.schedule_manual === true,
     schedule_disabled_reason: vm.schedule_disabled_reason || null,
     schedule_off: vm.schedule_off === true,
-    unschedulable: vm.unschedulable || null,
-    schedule_hold: vm.schedule_hold || null,
+    unschedulable:
+      vm.unschedulable && typeof vm.unschedulable === 'object' ? { ...vm.unschedulable } : vm.unschedulable || null,
+    schedule_hold:
+      vm.schedule_hold && typeof vm.schedule_hold === 'object' ? { ...vm.schedule_hold } : vm.schedule_hold || null,
     auto_stop: summarizeAutoStop(vm.auto_stop),
     temp_unschedulable_until: tempPark.until,
     temp_unschedulable_reason: tempPark.reason,
@@ -313,7 +321,7 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
     proxy_id: vm.proxy?.id || null,
     proxy_cli_enabled: !!vm.proxy_cli_enabled,
     created_at: vm.created_at || null,
-    runtime: vm.runtime || null,
+    runtime: vm.runtime && typeof vm.runtime === 'object' ? { ...vm.runtime } : null,
     ip: vm.runtime?.ip || null,
     pid: vm.runtime?.pid || null,
     container: vm.runtime?.container || null,
@@ -333,14 +341,22 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
             restricted_until: quotaGate?.until || null,
           }
         : null,
-    reset_credits: codex?.reset_credits || null,
-    codex_credits: codex?.credits || null,
+    reset_credits:
+      codex?.reset_credits && typeof codex.reset_credits === 'object'
+        ? { ...codex.reset_credits }
+        : codex?.reset_credits || null,
+    codex_credits: codex?.credits && typeof codex.credits === 'object' ? { ...codex.credits } : codex?.credits || null,
     plan_type: codex?.plan_type || null,
     chatgpt_subscription_active_until: oauthSubscriptionUntil,
     subscription_expires_at: effectiveSubscription.subscription_expires_at,
     subscription_expires_source: effectiveSubscription.subscription_expires_source,
     chatgpt_plan_type: kind.kind === 'codex' ? codex?.chatgpt_plan_type || null : null,
-    claude_reset_credits: kind.kind === 'codex' ? null : vm.claude_reset_credits || null,
+    claude_reset_credits:
+      kind.kind === 'codex'
+        ? null
+        : vm.claude_reset_credits && typeof vm.claude_reset_credits === 'object'
+          ? { ...vm.claude_reset_credits }
+          : vm.claude_reset_credits || null,
   }
 }
 

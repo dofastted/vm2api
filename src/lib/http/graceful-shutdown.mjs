@@ -12,9 +12,130 @@
  * 8. Exit process.
  */
 
+const DEFAULT_DRAIN_TIMEOUT_MS = 25_000
+// Rust NodeSupervisor::shutdown() waits 10s between SIGTERM and SIGKILL (handover.rs).
+// Default embedded drain to 5s so two-phase afterDrain cleanup always finishes before SIGKILL.
+const EMBEDDED_DRAIN_TIMEOUT_MS = 5_000
+const DEFAULT_SHUTDOWN_TASK_TIMEOUT_MS = 2_500
+
+export function resolveDrainTimeoutMs(env = process.env) {
+  const raw = env?.KIN_SHUTDOWN_DRAIN_TIMEOUT_MS
+  if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+    const parsed = Number(raw)
+    if (Number.isFinite(parsed) && parsed > 0) return parsed
+  }
+  return env?.KIN_GATEWAY_EMBEDDED === '1' ? EMBEDDED_DRAIN_TIMEOUT_MS : DEFAULT_DRAIN_TIMEOUT_MS
+}
+
+function parseRustDataplanePlatforms(env = process.env) {
+  const mode = String(env?.KIN_RUST_DATAPLANE_MODE || '')
+    .trim()
+    .toLowerCase()
+  const platformsRaw = String(env?.KIN_RUST_DATAPLANE_PLATFORMS || '')
+    .trim()
+    .toLowerCase()
+
+  if (!platformsRaw) {
+    if (mode === 'all' || mode === '*') {
+      return { anthropic: true, codex: true, gemini: true, api: true }
+    }
+    if (mode === 'anthropic') {
+      return { anthropic: true, codex: false, gemini: false, api: true }
+    }
+    return { anthropic: false, codex: false, gemini: false, api: false }
+  }
+
+  if (platformsRaw === 'off' || platformsRaw === 'none' || platformsRaw === '0' || platformsRaw === 'false') {
+    return { anthropic: false, codex: false, gemini: false, api: false }
+  }
+  if (platformsRaw === 'all' || platformsRaw === '*') {
+    return { anthropic: true, codex: true, gemini: true, api: true }
+  }
+
+  const out = { anthropic: false, codex: false, gemini: false, api: false }
+  for (const tok of platformsRaw.split(',')) {
+    switch (tok.trim()) {
+      case 'all':
+      case '*':
+        return { anthropic: true, codex: true, gemini: true, api: true }
+      case 'anthropic':
+      case 'claude':
+      case 'cc':
+        out.anthropic = true
+        break
+      case 'codex':
+      case 'openai':
+        out.codex = true
+        break
+      case 'gemini':
+      case 'google':
+        out.gemini = true
+        break
+      case 'api':
+      case 'api_direct':
+      case 'direct':
+        out.api = true
+        break
+      default:
+        break
+    }
+  }
+  return out
+}
+
+export function resolveEmbeddedControlPlanePolicy(env = process.env) {
+  const embedded = env?.KIN_GATEWAY_EMBEDDED === '1'
+  const rustPlatforms = parseRustDataplanePlatforms(env)
+  const allPlatformsOwned = rustPlatforms.anthropic && rustPlatforms.codex && rustPlatforms.gemini && rustPlatforms.api
+  const forceApiKernel =
+    env?.KIN_FORCE_API_KERNEL === '1' || env?.KIN_API_KERNEL_FORCE === '1' || env?.KIN_API_KERNEL_ENABLED === '1'
+  const forceRedactionPrewarm = env?.KIN_FORCE_REDACTION_PREWARM === '1' || env?.KIN_REDACT_FORCE === '1'
+  return {
+    embedded,
+    rustPlatforms,
+    skipApiKernelBoot: embedded && rustPlatforms.api && !forceApiKernel,
+    skipRedactionPrewarm: embedded && allPlatformsOwned && !forceRedactionPrewarm,
+  }
+}
+
+export async function runBoundedShutdownPhase(
+  tasks,
+  { timeoutMs = DEFAULT_SHUTDOWN_TASK_TIMEOUT_MS, logger = console, phase = 'shutdown' } = {},
+) {
+  const list = Array.isArray(tasks) ? tasks.filter((t) => t && typeof t.fn === 'function') : []
+  const settled = await Promise.allSettled(
+    list.map(async (task) => {
+      const name = String(task.name || 'task')
+      const rawLimit = task.timeoutMs ?? timeoutMs
+      const limit = Number.isFinite(Number(rawLimit)) && Number(rawLimit) > 0 ? Number(rawLimit) : timeoutMs
+      let timer
+      let timedOut = false
+      try {
+        await Promise.race([
+          Promise.resolve().then(() => task.fn()),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              timedOut = true
+              reject(new Error(`timed out after ${limit}ms`))
+            }, limit)
+          }),
+        ])
+        return { name, status: 'ok' }
+      } catch (err) {
+        const msg = err?.message || String(err)
+        logger.warn(`[${phase}] ${name} ${timedOut ? 'timed out' : 'failed'}:`, msg)
+        return { name, status: timedOut ? 'timeout' : 'error', error: msg }
+      } finally {
+        clearTimeout(timer)
+      }
+    }),
+  )
+  return settled.map((r) => (r.status === 'fulfilled' ? r.value : { name: 'unknown', status: 'error' }))
+}
+
 export function createGracefulShutdown({
   server: initialServer = null,
-  drainTimeoutMs = Number(process.env.KIN_SHUTDOWN_DRAIN_TIMEOUT_MS) || 25_000,
+  drainTimeoutMs = resolveDrainTimeoutMs(),
   logger = console,
   exit = (code) => process.exit(code),
   beforeDrain,

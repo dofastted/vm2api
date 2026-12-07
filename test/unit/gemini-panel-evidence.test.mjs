@@ -1,5 +1,13 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
+import {
+  EvidenceStore,
+  isRustDataplaneEvidenceOwned,
+  normalizeEvidenceConfig,
+} from '../../src/lib/admin/evidence-store.mjs'
 import {
   createGeminiInferenceEvidence,
   inferenceEvidenceBinding,
@@ -397,4 +405,89 @@ test('Gemini panel /usage and /usage-probe endpoints: single-flight, accountView
   assert.equal(errRes.body.ok, false)
   assert.equal(errRes.body.error.code, 'gemini_oauth_required')
   assert.doesNotMatch(JSON.stringify(errRes.body), /secret-user|secret-pass/)
+})
+
+test('P1-1: EvidenceStore defaults max_pending_mb to 128 and skips Node capture/timer when embedded Rust owns all dataplanes', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-ev-p1-1-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+
+  // Default max_pending_mb lowered 512 -> 128; explicit config still wins.
+  assert.equal(normalizeEvidenceConfig({}, {}).max_pending_mb, 128)
+  assert.equal(normalizeEvidenceConfig({ max_pending_mb: 320 }, {}).max_pending_mb, 320)
+
+  // Ownership detection matches Rust DataplaneMode / DataplanePlatforms semantics.
+  assert.equal(isRustDataplaneEvidenceOwned({}), false)
+  assert.equal(isRustDataplaneEvidenceOwned({ KIN_GATEWAY_EMBEDDED: '1', KIN_RUST_DATAPLANE_MODE: 'off' }), false)
+  assert.equal(isRustDataplaneEvidenceOwned({ KIN_GATEWAY_EMBEDDED: '1', KIN_RUST_DATAPLANE_MODE: 'anthropic' }), false)
+  assert.equal(isRustDataplaneEvidenceOwned({ KIN_GATEWAY_EMBEDDED: '1', KIN_RUST_DATAPLANE_MODE: 'all' }), true)
+  assert.equal(isRustDataplaneEvidenceOwned({ KIN_GATEWAY_EMBEDDED: '1', KIN_RUST_DATAPLANE_MODE: '*' }), true)
+  assert.equal(
+    isRustDataplaneEvidenceOwned({
+      KIN_GATEWAY_EMBEDDED: '1',
+      KIN_RUST_DATAPLANE_MODE: 'all',
+      KIN_RUST_DATAPLANE_PLATFORMS: 'anthropic',
+    }),
+    false,
+  )
+  assert.equal(
+    isRustDataplaneEvidenceOwned({
+      KIN_GATEWAY_EMBEDDED: '1',
+      KIN_RUST_DATAPLANE_PLATFORMS: 'anthropic,codex,gemini,api',
+    }),
+    true,
+  )
+  assert.equal(
+    isRustDataplaneEvidenceOwned({
+      KIN_GATEWAY_EMBEDDED: '1',
+      KIN_RUST_DATAPLANE_MODE: 'all',
+      KIN_EVIDENCE_NODE_CAPTURE: '1',
+    }),
+    false,
+  )
+
+  const sampleReq = {
+    summary: { request_id: 'req-1', status: 200, account_id: 'a1', vm_id: 'vm-1', session_id: 's1', input_tokens: 10 },
+    inboundBody: { model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'hi' }] },
+  }
+
+  // Embedded + Rust full dataplane: capture disabled, no pending staging, start()/setConfig() spawn no timer.
+  const delegatedStore = new EvidenceStore({
+    dataDir: dir,
+    config: { enabled: true },
+    env: { KIN_GATEWAY_EMBEDDED: '1', KIN_RUST_DATAPLANE_MODE: 'all' },
+  })
+  t.after(() => delegatedStore.stop())
+  assert.equal(delegatedStore.config.max_pending_mb, 128)
+  assert.equal(delegatedStore.captureEnabled(), false)
+  delegatedStore.start()
+  assert.equal(delegatedStore._timer, null, 'must not start flush timer when Rust owns all dataplanes')
+  delegatedStore.setConfig({ enabled: true, max_pending_mb: 256 })
+  assert.equal(delegatedStore._timer, null, 'setConfig must not start flush timer when Rust owns all dataplanes')
+  assert.equal(delegatedStore.onRequestFinished(sampleReq), null)
+  assert.equal(delegatedStore.stats().pending_sessions, 0)
+
+  // Non-embedded or partial Rust dataplane keeps normal Node capture + timer.
+  const partialStore = new EvidenceStore({
+    dataDir: dir,
+    config: { enabled: true },
+    env: { KIN_GATEWAY_EMBEDDED: '1', KIN_RUST_DATAPLANE_MODE: 'anthropic' },
+  })
+  t.after(() => partialStore.stop())
+  assert.equal(partialStore.captureEnabled(), true)
+  partialStore.start()
+  assert.notEqual(partialStore._timer, null, 'partial Rust dataplane still runs Node evidence timer')
+  partialStore.onRequestFinished(sampleReq)
+  assert.equal(partialStore.stats().pending_sessions, 1)
+  partialStore.stop()
+
+  // Explicit KIN_EVIDENCE_NODE_CAPTURE=1 overrides embedded skip.
+  const forcedStore = new EvidenceStore({
+    dataDir: dir,
+    config: { enabled: true },
+    env: { KIN_GATEWAY_EMBEDDED: '1', KIN_RUST_DATAPLANE_MODE: 'all', KIN_EVIDENCE_NODE_CAPTURE: '1' },
+  })
+  t.after(() => forcedStore.stop())
+  assert.equal(forcedStore.captureEnabled(), true)
+  forcedStore.onRequestFinished(sampleReq)
+  assert.equal(forcedStore.stats().pending_sessions, 1)
 })

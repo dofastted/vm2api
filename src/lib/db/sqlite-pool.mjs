@@ -10,7 +10,20 @@ import { Worker } from 'node:worker_threads'
 import { sanitizePgParams, translateSqliteToPg } from './pg/sql-compat.mjs'
 
 const pgReadWorkerUrl = new URL('./pg/pg-read-worker.mjs', import.meta.url)
-const READERS = Math.max(1, Math.min(4, availableParallelism() - 1))
+const MAX_READERS = 4
+const EMBEDDED_DEFAULT_READERS = 1
+
+export function resolveReadPoolWorkers({ env = process.env, parallelism = availableParallelism() } = {}) {
+  const raw = env?.VM2API_PG_READ_WORKERS ?? env?.VM2API_DB_READ_WORKERS
+  if (raw != null && String(raw).trim() !== '') {
+    const n = Number.parseInt(String(raw).trim(), 10)
+    if (Number.isFinite(n)) return Math.max(1, Math.min(MAX_READERS, n))
+  }
+  if (String(env?.KIN_GATEWAY_EMBEDDED || '').trim() === '1') {
+    return EMBEDDED_DEFAULT_READERS
+  }
+  return Math.max(1, Math.min(MAX_READERS, Math.max(1, Number(parallelism) || 1) - 1))
+}
 
 let mode = null // 'postgres' | null
 let pgPoolRef = null
@@ -31,7 +44,8 @@ export function startPgReadPool(pgSyncDb, pgPool) {
   stopSqlitePool()
   mode = 'postgres'
   pgPoolRef = pgPool || null
-  readers = Array.from({ length: READERS }, () => spawnPgReadWorker(pgSyncDb.createChannel()))
+  const workerCount = resolveReadPoolWorkers()
+  readers = Array.from({ length: workerCount }, () => spawnPgReadWorker(pgSyncDb.createChannel()))
   ready = Promise.all(readers.map((worker) => worker.opened))
   ready.catch((err) => console.warn('[pg-read-pool]', err?.message || err))
   return ready

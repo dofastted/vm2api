@@ -51,7 +51,7 @@ const DEFAULTS = Object.freeze({
   max_body_mb: 64,
   max_total_mb: 10240,
   snapshot_flush_ms: 60_000,
-  max_pending_mb: 512,
+  max_pending_mb: 128,
 })
 
 // Refusals replayed by the gateway itself never reached the model; only the
@@ -73,9 +73,41 @@ function clampInt(value, min, max, fallback) {
   return Math.min(max, Math.max(min, Math.trunc(n)))
 }
 
-export function normalizeEvidenceConfig(raw = {}) {
+export function isRustDataplaneEvidenceOwned(env = process.env) {
+  if (String(env?.KIN_GATEWAY_EMBEDDED || '').trim() !== '1') return false
+  const forceNode = String(env?.KIN_EVIDENCE_NODE_CAPTURE || '')
+    .trim()
+    .toLowerCase()
+  if (forceNode === '1' || forceNode === 'true') return false
+  const rawPlatforms = String(env?.KIN_RUST_DATAPLANE_PLATFORMS || '')
+    .trim()
+    .toLowerCase()
+  if (rawPlatforms) {
+    if (rawPlatforms === 'all' || rawPlatforms === '*') return true
+    if (['off', 'none', '0', 'false'].includes(rawPlatforms)) return false
+    let anthropic = false
+    let codex = false
+    let gemini = false
+    let api = false
+    for (const tok of rawPlatforms.split(',')) {
+      const t = tok.trim()
+      if (t === 'all' || t === '*') return true
+      if (t === 'anthropic' || t === 'claude' || t === 'cc') anthropic = true
+      else if (t === 'codex' || t === 'openai') codex = true
+      else if (t === 'gemini' || t === 'google') gemini = true
+      else if (t === 'api' || t === 'api_direct' || t === 'direct') api = true
+    }
+    return anthropic && codex && gemini && api
+  }
+  const mode = String(env?.KIN_RUST_DATAPLANE_MODE || '')
+    .trim()
+    .toLowerCase()
+  return mode === 'all' || mode === '*'
+}
+
+export function normalizeEvidenceConfig(raw = {}, env = process.env) {
   const src = raw && typeof raw === 'object' ? raw : {}
-  const envEnabled = process.env.KIN_EVIDENCE_ENABLED
+  const envEnabled = env?.KIN_EVIDENCE_ENABLED
   let enabled = src.enabled ?? DEFAULTS.enabled
   if (envEnabled === '0' || envEnabled === 'false') enabled = false
   if (envEnabled === '1' || envEnabled === 'true') enabled = true
@@ -184,13 +216,23 @@ export function serializeEvidenceBody(body, maxChars) {
 }
 
 export class EvidenceStore {
-  constructor({ dataDir, db = null, pgPool = null, config = {}, now = () => Date.now() } = {}) {
+  constructor({
+    dataDir,
+    db = null,
+    pgPool = null,
+    config = {},
+    now = () => Date.now(),
+    env = process.env,
+    forceNodeCapture = false,
+  } = {}) {
     this.root = path.join(dataDir || path.join(process.cwd(), 'data'), 'evidence')
     this._db = db
     this._pgPool = pgPool
     this._repo = null
     this._now = now
-    this.config = normalizeEvidenceConfig(config)
+    this._env = env
+    this._forceNodeCapture = Boolean(forceNodeCapture)
+    this.config = normalizeEvidenceConfig(config, this._env)
     /** @type {Map<string, {summary: object, body: object, chars: number}>} */
     this._pending = new Map()
     this._pendingChars = 0
@@ -205,8 +247,8 @@ export class EvidenceStore {
   }
 
   setConfig(raw = {}) {
-    this.config = normalizeEvidenceConfig({ ...this.config, ...raw })
-    if (this.config.enabled) {
+    this.config = normalizeEvidenceConfig({ ...this.config, ...raw }, this._env)
+    if (this.captureEnabled()) {
       this.start()
     } else {
       this.stop()
@@ -215,7 +257,9 @@ export class EvidenceStore {
   }
 
   captureEnabled() {
-    return this.config.enabled === true
+    if (this.config.enabled !== true) return false
+    if (!this._forceNodeCapture && isRustDataplaneEvidenceOwned(this._env)) return false
+    return true
   }
 
   stats() {
@@ -224,6 +268,7 @@ export class EvidenceStore {
 
   start() {
     this.stop()
+    if (!this.captureEnabled()) return
     this._timer = setInterval(() => {
       this.flushPending().catch(() => {})
     }, this.config.snapshot_flush_ms)
