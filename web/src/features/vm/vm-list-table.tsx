@@ -84,6 +84,7 @@ import {
   vmTodayStats,
   vmWeekOutcome,
 } from '@/lib/vm-usage'
+import { useIsMobile } from '@/hooks/use-mobile'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -143,6 +144,7 @@ export const FIRST_COL_MIN_WIDTH = 200
 export const FIRST_COL_MAX_WIDTH = 960
 export const FIRST_COL_STEP = 16
 export const FIRST_COL_DEFAULT_MIN = 240
+export const FIRST_COL_MOBILE_WIDTH = 156
 
 const SELECTION_COL_WIDTH = 34
 
@@ -366,10 +368,12 @@ export function buildVmTableGridTemplate(
   firstColWidth: number | null,
   colWidths: Readonly<Record<string, number>> = {},
   accountCol = false,
-  order: readonly string[] = DEFAULT_COL_ORDER
+  order: readonly string[] = DEFAULT_COL_ORDER,
+  mobile = false
 ): string {
-  const firstTrack =
-    firstColWidth == null
+  const firstTrack = mobile
+    ? `${FIRST_COL_MOBILE_WIDTH}px`
+    : firstColWidth == null
       ? `minmax(${FIRST_COL_DEFAULT_MIN}px,max-content)`
       : `${clampFirstColWidth(firstColWidth)}px`
   const prefix = selection ? '34px 34px' : '34px'
@@ -384,10 +388,12 @@ export function buildVmTableMinWidth(
   firstColWidth: number | null,
   colWidths: Readonly<Record<string, number>> = {},
   accountCol = false,
-  order: readonly string[] = DEFAULT_COL_ORDER
+  order: readonly string[] = DEFAULT_COL_ORDER,
+  mobile = false
 ): number {
-  const firstMin =
-    firstColWidth == null
+  const firstMin = mobile
+    ? FIRST_COL_MOBILE_WIDTH
+    : firstColWidth == null
       ? FIRST_COL_DEFAULT_MIN
       : clampFirstColWidth(firstColWidth)
   const columnsMin = visibleColOrder(order, accountCol).reduce(
@@ -1225,6 +1231,7 @@ function ProdCell({
   vm,
   now,
   customWidth,
+  mobile = false,
   split = false,
   showSlotCode = true,
   theme = 'default',
@@ -1232,11 +1239,13 @@ function ProdCell({
   vm: Vm
   now: number
   customWidth: boolean
+  mobile?: boolean
   /** 账号、出口在单独的列里时（次要信息常显），这里只留槽位本身。 */
   split?: boolean
   showSlotCode?: boolean
   theme?: VmPageTheme
 }) {
+  const truncatePrimary = customWidth || mobile
   const email = slotRawEmail(vm)
   const code = slotCodeOf(vm)
   const customName = slotCustomName(vm)
@@ -1261,7 +1270,7 @@ function ProdCell({
     <>
       <PlatformMark vm={vm} />
       {showSlotCode && code ? <SlotCodeBadge code={code} /> : null}
-      {plan && plan !== '—' ? (
+      {!mobile && plan && plan !== '—' ? (
         <span
           className={cn(
             'shrink-0 rounded-[3px] px-1 font-mono text-[10px] leading-[1.5] font-semibold',
@@ -1277,13 +1286,13 @@ function ProdCell({
           <span
             className={cn(
               'font-semibold',
-              customWidth ? 'min-w-0 flex-1 truncate' : 'shrink-0'
+              truncatePrimary ? 'min-w-0 flex-1 truncate' : 'shrink-0'
             )}
             title={vm.gemini ? primaryTitle || vm.id : primaryTitle}
           >
             {email}
           </span>
-          {customName ? (
+          {!mobile && customName ? (
             <span
               className={cn(
                 'text-[11px] text-muted-foreground',
@@ -1301,8 +1310,8 @@ function ProdCell({
             isUnboundPrimary
               ? 'font-medium text-muted-foreground'
               : 'font-semibold',
-            customWidth
-              ? cn('min-w-0 truncate', vm.gemini && 'flex-1')
+            truncatePrimary
+              ? cn('min-w-0 truncate', (mobile || vm.gemini) && 'flex-1')
               : 'shrink-0'
           )}
           title={vm.gemini ? primaryTitle || vm.id : primaryTitle}
@@ -1310,8 +1319,8 @@ function ProdCell({
           {fallbackPrimary}
         </span>
       )}
-      {/* 多枚次要徽章在浮层内横滚，避免被槽位格裁掉或撑宽首列。 */}
-      {!split ? (
+      {/* 多枚次要徽章在浮层内横滚，避免被槽位格裁掉或撑宽首列；窄屏（<md）走展开明细或「次要信息常显」。 */}
+      {!split && !mobile ? (
         <span
           data-unpinned-exit-overlay
           className={cn(
@@ -1928,6 +1937,7 @@ export function VmTable({
   selection?: VmBatchSelection
 }) {
   const isOps = theme === 'ops'
+  const isMobile = useIsMobile()
   const actions = useVmActions()
   const now = useNow()
   const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 } | null>(null)
@@ -2190,14 +2200,16 @@ export function VmTable({
     firstColWidth,
     dataColWidths,
     accountCol,
-    colOrder
+    colOrder,
+    isMobile
   )
   const tableMinWidth = buildVmTableMinWidth(
     Boolean(selection),
     firstColWidth,
     dataColWidths,
     accountCol,
-    colOrder
+    colOrder,
+    isMobile
   )
   const allRowIds = rows.map((r) => r.vm.id)
   const selectedRowCount = selection
@@ -2206,7 +2218,7 @@ export function VmTable({
   const allSelected =
     allRowIds.length > 0 && selectedRowCount === allRowIds.length
   const someSelected = selectedRowCount > 0 && !allSelected
-  const customWidth = firstColWidth != null
+  const customWidth = !isMobile && firstColWidth != null
 
   return (
     <div className='space-y-2'>
@@ -2284,7 +2296,9 @@ export function VmTable({
         data-vm-table
         data-vm-theme={theme}
         data-pin={pinSec}
-        data-first-col-mode={customWidth ? 'custom' : 'auto'}
+        data-first-col-mode={
+          isMobile ? 'mobile' : customWidth ? 'custom' : 'auto'
+        }
         className={cn(
           'group/tbl overflow-x-auto overscroll-y-auto border bg-card text-[12.5px]',
           isOps ? 'rounded-[6px] border-border' : 'rounded-lg border-border/60'
@@ -2347,38 +2361,41 @@ export function VmTable({
               className={cn(
                 stickyLeft,
                 selection ? 'md:left-[68px]' : 'md:left-[34px]',
-                'flex items-center justify-between border-r border-[color:var(--hairline)] pr-3 pl-2'
+                'flex items-center justify-between border-r border-[color:var(--hairline)]',
+                isMobile ? 'px-1.5' : 'pr-3 pl-2'
               )}
             >
               <span className='truncate'>槽位</span>
-              <div
-                role='separator'
-                aria-orientation='vertical'
-                aria-label='拖拽调整首列宽度，双击或按 Home 键恢复完整显示'
-                aria-valuemin={FIRST_COL_MIN_WIDTH}
-                aria-valuemax={FIRST_COL_MAX_WIDTH}
-                aria-valuenow={firstColWidth ?? undefined}
-                tabIndex={0}
-                data-col-resizer='first'
-                title='拖拽调整首列宽度；双击或按 Home 恢复完整显示'
-                onPointerDown={onResizePointerDown}
-                onDoubleClick={onResizeDoubleClick}
-                onKeyDown={onResizeKeyDown}
-                onClick={(e) => e.stopPropagation()}
-                className='group/resizer absolute top-0 right-0 z-[3] flex h-full w-2.5 cursor-col-resize touch-none items-center justify-center outline-none select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring'
-              >
-                <span
-                  aria-hidden
-                  className={cn(
-                    'h-4 w-[2px] rounded-full transition-colors duration-150 motion-reduce:transition-none',
-                    resizing
-                      ? 'h-full bg-primary'
-                      : customWidth
-                        ? 'bg-primary/60 group-hover/resizer:h-full group-hover/resizer:bg-primary group-focus-visible/resizer:h-full group-focus-visible/resizer:bg-primary'
-                        : 'bg-border/70 group-hover/resizer:h-full group-hover/resizer:bg-primary group-focus-visible/resizer:h-full group-focus-visible/resizer:bg-primary'
-                  )}
-                />
-              </div>
+              {!isMobile ? (
+                <div
+                  role='separator'
+                  aria-orientation='vertical'
+                  aria-label='拖拽调整首列宽度，双击或按 Home 键恢复完整显示'
+                  aria-valuemin={FIRST_COL_MIN_WIDTH}
+                  aria-valuemax={FIRST_COL_MAX_WIDTH}
+                  aria-valuenow={firstColWidth ?? undefined}
+                  tabIndex={0}
+                  data-col-resizer='first'
+                  title='拖拽调整首列宽度；双击或按 Home 恢复完整显示'
+                  onPointerDown={onResizePointerDown}
+                  onDoubleClick={onResizeDoubleClick}
+                  onKeyDown={onResizeKeyDown}
+                  onClick={(e) => e.stopPropagation()}
+                  className='group/resizer absolute top-0 right-0 z-[3] flex h-full w-2.5 cursor-col-resize touch-none items-center justify-center outline-none select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring'
+                >
+                  <span
+                    aria-hidden
+                    className={cn(
+                      'h-4 w-[2px] rounded-full transition-colors duration-150 motion-reduce:transition-none',
+                      resizing
+                        ? 'h-full bg-primary'
+                        : customWidth
+                          ? 'bg-primary/60 group-hover/resizer:h-full group-hover/resizer:bg-primary group-focus-visible/resizer:h-full group-focus-visible/resizer:bg-primary'
+                          : 'bg-border/70 group-hover/resizer:h-full group-hover/resizer:bg-primary group-focus-visible/resizer:h-full group-focus-visible/resizer:bg-primary'
+                    )}
+                  />
+                </div>
+              ) : null}
             </div>
             {visibleCols.map((c) => {
               const active = sort && c.sort === sort.key
@@ -2710,7 +2727,8 @@ export function VmTable({
                               className={cn(
                                 stickyLeft,
                                 selection ? 'md:left-[68px]' : 'md:left-[34px]',
-                                'flex min-w-0 items-center gap-1.5 overflow-hidden border-r border-[color:var(--hairline)] px-2 whitespace-nowrap',
+                                'flex min-w-0 items-center overflow-hidden border-r border-[color:var(--hairline)] whitespace-nowrap',
+                                isMobile ? 'gap-1 px-1.5' : 'gap-1.5 px-2',
                                 dim && 'opacity-50'
                               )}
                             >
@@ -2718,6 +2736,7 @@ export function VmTable({
                                 vm={vm}
                                 now={now}
                                 customWidth={customWidth}
+                                mobile={isMobile}
                                 split={accountCol}
                                 showSlotCode={showSlotCode}
                                 theme={theme}
