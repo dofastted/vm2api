@@ -1682,3 +1682,135 @@ test('Gemini panel GET uses canonical gemini: slotId (0 raw-id misses), guards S
     'GET /environments/:id must return backfilled lifecycle detail on first read',
   )
 })
+
+test('Gemini panel inventoryCache re-projects live slotPrefs (#3245), owner, and supplier mutations without extra UDS list hops or false 304s', async () => {
+  const root = '/api/panel/gemini'
+  const { createGeminiSlotPrefs } = await import('../../src/lib/gemini/slot-prefs.mjs')
+  const slotPrefs = createGeminiSlotPrefs()
+  const owners = new Map()
+  const suppliers = new Map()
+  let listCalls = 0
+  const handler = createGeminiPanelHandler({
+    json: (res, status, body) => {
+      res.statusCode = status
+      res.body = body
+      return true
+    },
+    readBody: async () => ({}),
+    inventorySwrMs: 10_000,
+    geminiSlotPrefs: slotPrefs,
+    geminiOwnersRepo: {
+      getOwner: (id) => owners.get(id) ?? null,
+      setOwner: (id, owner) => (owner ? owners.set(id, owner) : owners.delete(id)),
+      remove: (id) => owners.delete(id),
+    },
+    supplierTagStore: {
+      get: (_kind, id) => suppliers.get(id) ?? null,
+      set: (_kind, id, tag) => suppliers.set(id, tag),
+    },
+    callHost: async (op) => {
+      if (op === 'list') {
+        listCalls += 1
+        return {
+          payload_state: 'installed',
+          environments: [
+            {
+              id: 'env-live-1',
+              name: 'Live1',
+              proxy_id: 'px-1',
+              auth_state: 'authorized',
+              auth_method: 'oauth',
+              runtime_ready: true,
+              models_discovered: true,
+              models: ['gemini-2.5-pro'],
+              account: { state: 'ok', email: 'live1@gmail.com', quotas: [], quota_groups: [] },
+            },
+          ],
+        }
+      }
+      return {}
+    },
+  })
+  const mkRes = () => ({
+    statusCode: null,
+    body: null,
+    headers: {},
+    setHeader(k, v) {
+      this.headers[k] = v
+    },
+    writeHead(code, hdrs = {}) {
+      this.statusCode = code
+      Object.assign(this.headers, hdrs)
+    },
+    end() {},
+  })
+
+  // 1. Prime cache + filtered empty query ETag
+  const rBase = mkRes()
+  await handler({ method: 'GET', url: root, headers: {} }, rBase, root)
+  assert.equal(rBase.statusCode, 200)
+  assert.equal(listCalls, 1)
+  assert.equal(rBase.body.data.environments[0].google_account_status, 'online')
+
+  const rFilteredBefore = mkRes()
+  await handler(
+    { method: 'GET', url: `${root}?owner_user_id=u-9&supplier_id=sup-9`, headers: {} },
+    rFilteredBefore,
+    root,
+  )
+  assert.equal(rFilteredBefore.statusCode, 200)
+  assert.equal(rFilteredBefore.body.data.environments.length, 0)
+  assert.equal(listCalls, 1, 'filtered read must hit SWR cache without UDS list hop')
+
+  // 2. Runtime #3245 inference marks slot verification_required via slotPrefs:
+  //    conditional GET with prior ETag MUST return 200 (never false 304) and still 0 extra UDS list hops!
+  slotPrefs.markUnschedulable('env-live-1', 'verification_required', 'Verify your account', {
+    upstream_reason: 'VALIDATION_REQUIRED',
+    validation_url: 'https://accounts.google.com/signin/continue',
+  })
+  const rAfterVerify = mkRes()
+  await handler({ method: 'GET', url: root, headers: { 'if-none-match': rBase.headers.ETag } }, rAfterVerify, root)
+  assert.equal(rAfterVerify.statusCode, 200, 'runtime slotPrefs change must bust ETag instead of returning false 304')
+  assert.equal(rAfterVerify.body.data.environments[0].google_account_status, 'verification_required')
+  assert.equal(rAfterVerify.body.data.environments[0].validation_url, 'https://accounts.google.com/signin/continue')
+  assert.equal(listCalls, 1, 'overlay re-projection must not trigger extra callHost(list)')
+
+  // 3. External owner + supplier assignment: conditional filtered GET with prior ETag MUST return 200
+  //    with updated owner_user_id & supplier fields embedded on the environment object!
+  owners.set('env-live-1', 'u-9')
+  suppliers.set('env-live-1', {
+    supplier_id: 'sup-9',
+    supplier_name: 'Supplier Nine',
+    external_source: 'manual',
+  })
+  const rFilteredAfter = mkRes()
+  await handler(
+    {
+      method: 'GET',
+      url: `${root}?owner_user_id=u-9&supplier_id=sup-9`,
+      headers: { 'if-none-match': rFilteredBefore.headers.ETag },
+    },
+    rFilteredAfter,
+    root,
+  )
+  assert.equal(rFilteredAfter.statusCode, 200, 'filtered GET must not return false 304 after owner/supplier mutation')
+  assert.equal(rFilteredAfter.body.data.environments.length, 1)
+  assert.equal(rFilteredAfter.body.data.environments[0].owner_user_id, 'u-9')
+  assert.equal(rFilteredAfter.body.data.environments[0].supplier_id, 'sup-9')
+  assert.equal(rFilteredAfter.body.data.environments[0].supplier_name, 'Supplier Nine')
+  assert.equal(listCalls, 1)
+
+  // 4. Subsequent steady-state poll with the new ETag returns 304 Not Modified
+  const rSteady304 = mkRes()
+  await handler(
+    {
+      method: 'GET',
+      url: `${root}?owner_user_id=u-9&supplier_id=sup-9`,
+      headers: { 'if-none-match': rFilteredAfter.headers.ETag },
+    },
+    rSteady304,
+    root,
+  )
+  assert.equal(rSteady304.statusCode, 304)
+  assert.equal(listCalls, 1)
+})
