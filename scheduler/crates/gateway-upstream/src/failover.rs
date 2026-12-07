@@ -325,6 +325,7 @@ pub struct FailoverRunner {
     spec_registry: Arc<SpecRegistry>,
     sticky_rejected_betas: DashMap<CompactString, HashSet<String>>,
     unfit_cache: Arc<gateway_platform::UnfitFeatureCache>,
+    sanitizer_prefix_cache: Arc<std::sync::Mutex<gateway_proto::SanitizerPrefixCache>>,
     previous_responses: Arc<crate::unified::PreviousResponseStore>,
     config: FailoverConfig,
 }
@@ -391,6 +392,9 @@ impl FailoverRunner {
             spec_registry: Arc::clone(global_spec_registry()),
             sticky_rejected_betas: DashMap::new(),
             unfit_cache: Arc::new(gateway_platform::UnfitFeatureCache::default()),
+            sanitizer_prefix_cache: Arc::new(std::sync::Mutex::new(
+                gateway_proto::SanitizerPrefixCache::new(),
+            )),
             previous_responses: Arc::new(crate::unified::PreviousResponseStore::new()),
             config,
         }
@@ -416,6 +420,12 @@ impl FailoverRunner {
 
     pub fn unfit_cache(&self) -> &Arc<gateway_platform::UnfitFeatureCache> {
         &self.unfit_cache
+    }
+
+    pub fn sanitizer_prefix_cache(
+        &self,
+    ) -> &Arc<std::sync::Mutex<gateway_proto::SanitizerPrefixCache>> {
+        &self.sanitizer_prefix_cache
     }
 
     pub fn previous_responses(&self) -> &Arc<crate::unified::PreviousResponseStore> {
@@ -3164,7 +3174,10 @@ fn restore_non_stream_tool_ids_in_place(val: &mut serde_json::Value, seed: &str)
     changed
 }
 
-fn extract_rejected_betas_from_error_body(body_text: &str, spec: &ClaudeCodeSpec) -> Vec<String> {
+pub(crate) fn extract_rejected_betas_from_error_body(
+    body_text: &str,
+    spec: &ClaudeCodeSpec,
+) -> Vec<String> {
     let lower = body_text.to_ascii_lowercase();
     if !(lower.contains("anthropic-beta")
         || (lower.contains("beta")
@@ -3186,6 +3199,22 @@ fn extract_rejected_betas_from_error_body(body_text: &str, spec: &ClaudeCodeSpec
         let b = beta.trim();
         if !b.is_empty() && body_text.contains(b) && seen.insert(b.to_owned()) {
             found.push(b.to_owned());
+        }
+    }
+    // Also catch date-stamped 2.1.337 beta tokens (`<feature>-20YY-MM-DD`) in case a newer
+    // beta token is rejected before appearing in `spec.wire_defaults.known_betas`.
+    for tok in body_text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
+        if tok.len() >= 14 {
+            let suffix = &tok[tok.len() - 11..];
+            let looks_dated = suffix.starts_with("-20")
+                && suffix.as_bytes()[5] == b'-'
+                && suffix.as_bytes()[8] == b'-'
+                && suffix[1..5].bytes().all(|b| b.is_ascii_digit())
+                && suffix[6..8].bytes().all(|b| b.is_ascii_digit())
+                && suffix[9..11].bytes().all(|b| b.is_ascii_digit());
+            if looks_dated && seen.insert(tok.to_owned()) {
+                found.push(tok.to_owned());
+            }
         }
     }
     found

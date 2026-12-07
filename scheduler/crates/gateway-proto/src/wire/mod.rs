@@ -82,6 +82,8 @@ pub trait ClientStreamEncoder: Send {
         "text/event-stream; charset=utf-8"
     }
 
+    fn set_service_tier(&mut self, _tier: Option<compact_str::CompactString>) {}
+
     fn encode(&mut self, ev: FlatStreamEvent, out: &mut BytesMut) -> Result<(), WireError>;
 
     fn finish(&mut self, out: &mut BytesMut) -> Result<(), WireError>;

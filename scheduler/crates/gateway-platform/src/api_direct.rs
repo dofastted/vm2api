@@ -2551,24 +2551,15 @@ impl PlatformBuilder for GeminiApiDirectBuilder {
             ));
         }
 
-        // 1) Original `systemInstruction` preserved verbatim without CRAGGemini WAF/mode fields!
+        // 1) Original `systemInstruction` preserved 100% byte-transparently without billing strip
+        //    or CRAGGemini WAF/mode fields (#68 #4 / #75 #2)!
         let mut sys_parts: Vec<Value> = Vec::new();
         let mut mid_turn_dirs: HashMap<usize, Vec<&SystemDirective>> = HashMap::new();
         for dir in draft.directives() {
-            if dir.origin
-                == DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate)
-                && dir
-                    .text
-                    .trim_start()
-                    .starts_with("x-anthropic-billing-header:")
-            {
-                continue;
-            }
             match dir.position {
                 DirectivePos::Leading => {
-                    let cleaned = strip_billing_header_lines(&dir.text);
-                    if !cleaned.trim().is_empty() {
-                        sys_parts.push(json!({ "text": cleaned }));
+                    if !dir.text.is_empty() {
+                        sys_parts.push(json!({ "text": dir.text }));
                     }
                 }
                 DirectivePos::AfterItem(idx) => {
@@ -2767,9 +2758,8 @@ fn build_gemini_direct_contents(
 
         if let Some(dirs) = mid_turn_dirs.get(&idx) {
             for dir in dirs {
-                let cleaned = strip_billing_header_lines(&dir.text);
-                if !cleaned.trim().is_empty() {
-                    push_part(&mut turns, "user", json!({ "text": cleaned.trim() }));
+                if !dir.text.is_empty() {
+                    push_part(&mut turns, "user", json!({ "text": dir.text }));
                 }
             }
         }
@@ -3311,7 +3301,7 @@ mod tests {
             true,
         ));
         gem_req.directives.push(SystemDirective::custom_leading(
-            "Original OpenCode persona.",
+            "x-anthropic-billing-header: cc_version=2.1.81\nOriginal OpenCode persona.",
         ));
         gem_req.items = vec![
             FlatItem::user_text(0, "Check git"),
@@ -3369,7 +3359,7 @@ mod tests {
         assert!(gem_out.transport_envelope.is_none());
         assert_eq!(
             gem_json["systemInstruction"]["parts"][0]["text"],
-            "Original OpenCode persona."
+            "x-anthropic-billing-header: cc_version=2.1.81\nOriginal OpenCode persona."
         );
         assert!(gem_json.get("system_prompt_mode").is_none());
         let fr = &gem_json["contents"][2]["parts"][0]["functionResponse"];

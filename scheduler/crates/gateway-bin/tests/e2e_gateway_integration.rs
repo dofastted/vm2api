@@ -2211,10 +2211,32 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
         );
     }
 
-    // Also send >190KB prompt to `gemini_env` (triggers `PlatformBuilder` `InvalidDraft` post-acquire)
-    // and verify it returns 400 AND does NOT cool down `gemini_env:genv1`!
-    let huge_gem = json!({
+    // Under Wave 2 `#75` (`src/config/agy-acp-spec.json` parity), `prompt_overflow_policy` defaults
+    // to `"truncate"`, so a 200KB prompt (>190KB `max_acp`, <4MiB `max_oom`) passes `PlatformBuilder`
+    // (`200 OK`, delegated to CRAGGemini layered truncation), whereas >4MiB (`4_300_000` bytes)
+    // triggers `PlatformBuilder` `InvalidDraft` post-acquire (`400 BAD_REQUEST`) WITHOUT cooling
+    // down `gemini_env:genv1`!
+    let truncatable_gem = json!({
         "contents": [{ "role": "user", "parts": [{ "text": "x".repeat(200_000) }] }]
+    })
+    .to_string();
+    let truncatable_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1beta/models/gemini-2.5-pro:generateContent")
+                .header("x-goog-api-key", raw_key)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(truncatable_gem))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(truncatable_resp.status(), StatusCode::OK);
+
+    let oom_gem = json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "x".repeat(4_300_000) }] }]
     })
     .to_string();
     let huge_resp = app
@@ -2225,7 +2247,7 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
                 .uri("/v1beta/models/gemini-2.5-pro:generateContent")
                 .header("x-goog-api-key", raw_key)
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(huge_gem))
+                .body(Body::from(oom_gem))
                 .unwrap(),
         )
         .await
