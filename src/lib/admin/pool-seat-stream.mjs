@@ -21,8 +21,11 @@ function buildSeatFrame(snap, visible, ts) {
   return {
     seats: scopeByVisible(snap.seats || {}, visible),
     codex_seats: scopeByVisible(snap.codex_seats || {}, visible),
-    ...(snap.main_pools ? { main_pools: snap.main_pools } : {}),
+    ...(snap.main_pools && !visible ? { main_pools: snap.main_pools } : {}),
     global_queue_depth: Number(snap.global_queue_depth) || 0,
+    ...(snap.claude_queue_depth != null && !visible
+      ? { claude_queue_depth: Number(snap.claude_queue_depth) || 0 }
+      : {}),
     queue_max: Number(snap.queue_max) || 0,
     ts,
   }
