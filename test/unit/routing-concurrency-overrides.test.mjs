@@ -6,6 +6,10 @@ import path from 'node:path'
 import { AccountQuota } from '../../src/lib/pool/account-quota.mjs'
 import { createRoutingRuntime } from '../../src/lib/admin/routing-runtime.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
 function fixture(t, cap, { override = true, tier = 'default' } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'routing-concurrency-'))
   const accountId = 'test-account'
@@ -161,6 +165,12 @@ test('startup keeps a legacy unflagged pin until an explicit routing save releas
   assert.equal(fs.readFileSync(f.vmPath, 'utf8'), before)
   assert.equal(f.account().max_concurrency, 1)
   assert.equal(f.quota.limitFor(f.account()), 1)
+  for (const patch of [{ quota: { block_on_5h: true } }, { tiers: { default: { max_rpm: 10 } } }]) {
+    const saved = await f.runtime.persistRoutingPatch(patch)
+    assert.deepEqual(saved.concurrency, { default: 0, pro: 0, max: 0, skipped: 0 })
+    assert.equal(f.policy().maxConcurrency, 1)
+    assert.equal(f.account().max_concurrency, 1)
+  }
   await f.runtime.persistRoutingPatch({ tiers: { default: { max_concurrency: 6 } } })
   assert.equal(f.policy().maxConcurrency, 6)
   assert.equal(f.policy().concurrencyOverride, false)

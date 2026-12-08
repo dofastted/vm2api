@@ -6,8 +6,11 @@
  * transparently against PostgreSQL while heavy scans and write-behind flushes
  * run asynchronously off the main thread.
  */
+import { randomUUID } from 'node:crypto'
 import { MessageChannel, Worker, receiveMessageOnPort } from 'node:worker_threads'
 import { detectMutatedTables } from './sql-compat.mjs'
+
+export const DB_INSTANCE_ID = Symbol('vm2api.dbInstanceId')
 
 const syncWorkerUrl = new URL('./pg-sync-worker.mjs', import.meta.url)
 const SIGNAL_REPLY_INDEX = 0
@@ -243,6 +246,8 @@ export class PgSyncDb {
    */
   constructor({ worker = null, port, ownsWorker = false, onMutation = null, rpcTimeoutMs = 90_000 }) {
     this.engine = 'postgres'
+    // Detached handles must never share a repository cache namespace, even across processes.
+    this[DB_INSTANCE_ID] = `postgres:${randomUUID()}`
     this._worker = worker
     this._port = port
     this._ownsWorker = ownsWorker

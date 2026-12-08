@@ -5,42 +5,15 @@ import { EntityCache } from '../../src/lib/cache/entity-cache.mjs'
 import { loadDistillRulesFromSettings, loadDistillRulesFromSettingsSync } from '../../src/lib/core/distill-detect.mjs'
 import { readCachedSettingAsync, readCachedSettingSync } from '../../src/lib/protocol/unified-pre-dispatch.mjs'
 
-function makeFakePgDb(rowsMap) {
-  return {
-    engine: 'postgres',
-    prepare(sql) {
-      return {
-        get(key) {
-          if (sql.includes('SELECT value FROM settings')) {
-            return rowsMap.has(key) ? { value: JSON.stringify(rowsMap.get(key)) } : undefined
-          }
-          return undefined
-        },
-        run() {
-          return { changes: 1 }
-        },
-        all() {
-          return []
-        },
-      }
-    },
-    pgPool: {
-      async query(_sql, params) {
-        const key = params?.[0]
-        if (rowsMap.has(key)) {
-          return { rows: [{ value: JSON.stringify(rowsMap.get(key)) }] }
-        }
-        return { rows: [] }
-      },
-    },
-  }
-}
+import { openCaseDatabase } from '../lib/pg-test-db.mjs'
+import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 
-test('readCachedSettingAsync writes { found, value } shape compatible with SettingsRepo on PG EntityCache', async () => {
+test('readCachedSettingAsync writes { found, value } shape compatible with SettingsRepo on PG EntityCache', async (t) => {
   const client = new MultiTierCacheClient({ enabled: true })
   const entity = new EntityCache(client)
   const jevCfg = { enabled: true, base_url: 'https://api.typesafe.ai', api_keys: ['k1'], model: 'jev-latest' }
-  const db = makeFakePgDb(new Map([['jev_intercept', jevCfg]]))
+  const db = await openCaseDatabase(t, { global: true })
+  new SettingsRepo(db).set('jev_intercept', jevCfg)
 
   // 1. Proxy path populates EntityCache under key "setting:jev_intercept"
   const loaded = await readCachedSettingAsync('jev_intercept', null, { db, cache: { client, entity } })
@@ -59,19 +32,20 @@ test('readCachedSettingAsync writes { found, value } shape compatible with Setti
   assert.equal(missingEntry?.value, null)
 
   // 4. Sync reader also writes { found: true, value }
-  const db2 = makeFakePgDb(new Map([['risk_audit_policy', { ban_steps: [10, 10, 0] }]]))
-  const syncVal = readCachedSettingSync('risk_audit_policy', null, { db: db2, cache: { client, entity } })
+  new SettingsRepo(db).set('risk_audit_policy', { ban_steps: [10, 10, 0] })
+  const syncVal = readCachedSettingSync('risk_audit_policy', null, { db, cache: { client, entity } })
   assert.deepEqual(syncVal, { ban_steps: [10, 10, 0] })
   const syncEntry = entity.getSettingSync('risk_audit_policy', () => ({ found: false, value: null }))
   assert.equal(syncEntry?.found, true)
   assert.deepEqual(syncEntry?.value, { ban_steps: [10, 10, 0] })
 })
 
-test('loadDistillRulesFromSettings writes { found, value } shape compatible with SettingsRepo', async () => {
+test('loadDistillRulesFromSettings writes { found, value } shape compatible with SettingsRepo', async (t) => {
   const client = new MultiTierCacheClient({ enabled: true })
   const entity = new EntityCache(client)
   const customDistill = { enabled: false, rules: [] }
-  const db = makeFakePgDb(new Map([['distill_rules', customDistill]]))
+  const db = await openCaseDatabase(t, { global: true })
+  new SettingsRepo(db).set('distill_rules', customDistill)
 
   const rules = await loadDistillRulesFromSettings(db, { client, entity })
   assert.equal(rules.enabled, false)
@@ -85,10 +59,10 @@ test('loadDistillRulesFromSettings writes { found, value } shape compatible with
   assert.equal(syncRules.enabled, false)
 })
 
-test('readCachedSettingAsync/Sync remain backward-compatible with legacy { value } and { __missing: true } Redis entries', async () => {
+test('readCachedSettingAsync/Sync remain backward-compatible with legacy { value } and { __missing: true } Redis entries', async (t) => {
   const client = new MultiTierCacheClient({ enabled: true })
   const entity = new EntityCache(client)
-  const db = makeFakePgDb(new Map())
+  const db = await openCaseDatabase(t, { global: true })
 
   // Pre-seed legacy Redis/L1 shapes without `found`
   entity.getSettingSync('legacy_present', () => ({ value: { enabled: true } }))
@@ -99,4 +73,26 @@ test('readCachedSettingAsync/Sync remain backward-compatible with legacy { value
 
   const missing = await readCachedSettingAsync('legacy_missing', 'FALLBACK', { db, cache: { client, entity } })
   assert.equal(missing, 'FALLBACK')
+})
+
+test('detached PostgreSQL settings readers never use the primary pool or its cache entries', async (t) => {
+  const primary = await openCaseDatabase(t, { global: true })
+  const detached = await openCaseDatabase(t)
+  const client = new MultiTierCacheClient({ enabled: true })
+  const cache = { client, entity: new EntityCache(client) }
+  for (const [db, enabled] of [
+    [primary, true],
+    [detached, false],
+  ]) {
+    const repo = new SettingsRepo(db)
+    repo.set('test_flag', enabled)
+    repo.set('distill_rules', { enabled })
+  }
+  // Cold detached reads exercise pool selection; alternating warm reads exercise cache keys.
+  for (const db of [detached, primary, detached]) {
+    assert.equal(await readCachedSettingAsync('test_flag', null, { db, cache }), db === primary)
+    assert.equal(readCachedSettingSync('test_flag', null, { db, cache }), db === primary)
+    assert.equal((await loadDistillRulesFromSettings(db, cache)).enabled, db === primary)
+    assert.equal(loadDistillRulesFromSettingsSync(db, cache).enabled, db === primary)
+  }
 })

@@ -28,7 +28,7 @@ import {
   streamIdleTimeoutMs,
 } from '../core/config.mjs'
 
-import { accountTierKey, mergeTierMaps, normalizeTiers } from '../pool/quota-tiers.mjs'
+import { TIER_KEYS, accountTierKey, mergeTierMaps, normalizeTiers } from '../pool/quota-tiers.mjs'
 import { mergeBatchGroupConfig } from '../pool/batch-group.mjs'
 import { vmQuotaOverrideOf } from '../pool/vm-quota-override.mjs'
 import { mergeDailySessionGate, normalizeDailySessionGate } from '../pool/daily-session-gate.mjs'
@@ -850,8 +850,15 @@ export function createRoutingRuntime(ctx) {
       await ensureRedaction(draft, { projectRoot: ctx.cfg.paths.project })
     }
 
-    fs.mkdirSync(path.dirname(ctx.routingConfigPath), { recursive: true })
-    atomicWriteJson(ctx.routingConfigPath, draft, { mode: 0o600 })
+    try {
+      fs.mkdirSync(path.dirname(ctx.routingConfigPath), { recursive: true })
+      atomicWriteJson(ctx.routingConfigPath, draft, { mode: 0o600 })
+    } catch (cause) {
+      throw Object.assign(new Error('Failed to persist routing configuration', { cause }), {
+        code: 'routing_persist_failed',
+        status: 503,
+      })
+    }
 
     // Disk write succeeded: atomically publish new config and apply live monitor configs.
     const routingConfig = commitRoutingSnapshot(draft)
@@ -937,10 +944,15 @@ export function createRoutingRuntime(ctx) {
         }
       }
     }
+    const includesTierField = (field) => TIER_KEYS.some((tier) => Object.hasOwn(body.tiers?.[tier] ?? {}, field))
     try {
       return {
-        concurrency: applyRoutingTierConcurrency(routingConfig.tiers),
-        rpm: applyRoutingTierRpm(routingConfig.tiers),
+        concurrency: includesTierField('max_concurrency')
+          ? applyRoutingTierConcurrency(routingConfig.tiers)
+          : { default: 0, pro: 0, max: 0, skipped: 0 },
+        rpm: includesTierField('max_rpm')
+          ? applyRoutingTierRpm(routingConfig.tiers)
+          : { default: 0, pro: 0, max: 0, skipped: 0 },
         session_slots: sessionSlotsApplied,
         openai_quota: hasCodexQuota
           ? applyRoutingOpenAIQuota(routingConfig.codex.quota)

@@ -1659,7 +1659,7 @@ async function callGoWorkerRaw({
     )
     const rejection = await beforeInferencePost?.()
     if (rejection) return rejection
-    writeCrsTrace({ body: outboundBody, headers, stream: false })
+    writeCrsTrace({ body: outboundBody, headers, promptSpec: cleanPromptSpec, stream: false })
     const mock = mockCrsPayload({ scenario: mockScenario(exec) })
     return {
       ...mock,
@@ -1973,7 +1973,7 @@ async function streamGoWorkerRaw({
     )
     const rejection = await beforeInferencePost?.()
     if (rejection) return rejection
-    writeCrsTrace({ body: outboundBody, headers, stream: true })
+    writeCrsTrace({ body: outboundBody, headers, promptSpec: cleanPromptSpec, stream: true })
     const scenario = mockScenario(exec)
     const mockStartedAt = Date.now()
     if (scenario === 'incomplete_stream') {

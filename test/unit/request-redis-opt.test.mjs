@@ -6,7 +6,8 @@ import path from 'node:path'
 import { EventEmitter } from 'node:events'
 import pg from 'pg'
 
-import { closeDatabaseAsync, createDatabase, getPgPool, openDatabaseAsync } from '../../src/lib/db/database.mjs'
+import { openCaseDatabase } from '../lib/pg-test-db.mjs'
+import { closeDatabaseAsync, getPgPool, openDatabaseAsync } from '../../src/lib/db/database.mjs'
 import { armWriteBehind, flushWrites, pendingWrites } from '../../src/lib/db/write-behind.mjs'
 import {
   LiveLogCache,
@@ -42,9 +43,9 @@ import { RateLimitService } from '../../src/lib/pool/rate-limit-service.mjs'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
 
-function makeTmpDb(prefix = 'kin-req-opt-') {
+async function makeTmpDb(t, prefix = 'kin-req-opt-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
-  const db = createDatabase({ dataDir: dir })
+  const db = await openCaseDatabase(t)
   return { dir, db }
 }
 
@@ -258,7 +259,7 @@ async function withMockRedis(fn) {
 }
 
 test('ApiKeyStore.authenticateAsync caches L1+L2, bounded L1 negCache (never writes Redis), projects owner/group, and _userInflight is O(1)', async (t) => {
-  const { dir, db } = makeTmpDb('kin-auth-opt-')
+  const { dir, db } = await makeTmpDb(t, 'kin-auth-opt-')
   t.after(() => {
     try {
       db.close()
@@ -345,7 +346,7 @@ test('ApiKeyStore.authenticateAsync caches L1+L2, bounded L1 negCache (never wri
 })
 
 test('ApiKeyStore Dirty-Set Write-Behind batches usage, enforces Safety Floor on quota hit, and supports PG VALUES batch + re-add on failure', async (t) => {
-  const { dir, db } = makeTmpDb('kin-billing-wb-')
+  const { dir, db } = await makeTmpDb(t, 'kin-billing-wb-')
   t.after(async () => {
     await closeCacheRuntime()
     try {
@@ -442,7 +443,7 @@ test('ApiKeyStore Dirty-Set Write-Behind batches usage, enforces Safety Floor on
 })
 
 test('ApiKeyStore usage flusher drains multiple batches per tick, logs throttled errors on failure, and persists cleanly on real PG 18', async (t) => {
-  const { dir, db } = makeTmpDb('kin-billing-tick-')
+  const { dir, db } = await makeTmpDb(t, 'kin-billing-tick-')
   t.after(async () => {
     await closeCacheRuntime()
     try {
@@ -618,7 +619,7 @@ test('ApiKeyStore usage flusher drains multiple batches per tick, logs throttled
 })
 
 test('GroupsRepo caches rateMultiplier including 0 and invalidates on update; resource-owner reuses _authProjection and EntityCache', async (t) => {
-  const { dir, db } = makeTmpDb('kin-grp-owner-')
+  const { dir, db } = await makeTmpDb(t, 'kin-grp-owner-')
   t.after(async () => {
     await closeCacheRuntime()
     try {
@@ -712,7 +713,7 @@ test('GroupsRepo caches rateMultiplier including 0 and invalidates on update; re
 })
 
 test('resolvePoolAccessForKey caches bindings and pool records via EntityCache and honors invalidation', async (t) => {
-  const { dir, db } = makeTmpDb('kin-pool-access-')
+  const { dir, db } = await makeTmpDb(t, 'kin-pool-access-')
   t.after(async () => {
     await closeCacheRuntime()
     try {
@@ -757,7 +758,7 @@ test('resolvePoolAccessForKey caches bindings and pool records via EntityCache a
 })
 
 test('RefusalGuardsRepo snapshot eliminates nearest() DB full scans and intercept-gate caches session/device bans with write invalidation', async (t) => {
-  const { dir, db } = makeTmpDb('kin-risk-opt-')
+  const { dir, db } = await makeTmpDb(t, 'kin-risk-opt-')
   t.after(async () => {
     await closeCacheRuntime()
     try {
@@ -878,7 +879,7 @@ test('RefusalGuardsRepo snapshot eliminates nearest() DB full scans and intercep
 })
 
 test('ThinkingOwnerStore caches owners in L1 and batches record() asynchronously via enqueueWrite', async (t) => {
-  const { dir, db } = makeTmpDb('kin-think-opt-')
+  const { dir, db } = await makeTmpDb(t, 'kin-think-opt-')
   t.after(async () => {
     armWriteBehind(null)
     await closeCacheRuntime()
@@ -919,7 +920,7 @@ test('ThinkingOwnerStore caches owners in L1 and batches record() asynchronously
 })
 
 test('StickyRouter uses Redis-first getSticky/setSticky/delSticky, enqueueWrite, and indexed latestParentPoolKey', async (t) => {
-  const { dir, db } = makeTmpDb('kin-sticky-opt-')
+  const { dir, db } = await makeTmpDb(t, 'kin-sticky-opt-')
   t.after(() => {
     armWriteBehind(null)
     try {
@@ -972,8 +973,8 @@ test('StickyRouter uses Redis-first getSticky/setSticky/delSticky, enqueueWrite,
   })
 })
 
-test('AccountQuota eliminates snapshot() N+1 queries, throttles resetGenerations(), and deduplicates steady-state window writes', (t) => {
-  const { dir, db } = makeTmpDb('kin-quota-opt-')
+test('AccountQuota eliminates snapshot() N+1 queries, throttles resetGenerations(), and deduplicates steady-state window writes', async (t) => {
+  const { dir, db } = await makeTmpDb(t, 'kin-quota-opt-')
   t.after(() => {
     try {
       db.close()
@@ -1051,7 +1052,7 @@ test('AccountQuota eliminates snapshot() N+1 queries, throttles resetGenerations
 })
 
 test('RateLimitService integrates Redis checkAndIncrRpm with local Fail-Open fallback and skips redundant session window writes', async (t) => {
-  const { dir, db } = makeTmpDb('kin-rl-opt-')
+  const { dir, db } = await makeTmpDb(t, 'kin-rl-opt-')
   t.after(() => {
     try {
       db.close()
@@ -1378,7 +1379,7 @@ test('PoolScheduler PG mode offloads heartbeats, clearExpired, schedulingSnapsho
 })
 
 test('Stage 2B 100K-context CPU/GC offload: tail-window intercept, normal-mode zero serialization, high-concurrency debug guard, and thinking ownersOfAsync prewarm', async (t) => {
-  const { dir, db } = makeTmpDb('kin-stage2b-100k-')
+  const { dir, db } = await makeTmpDb(t, 'kin-stage2b-100k-')
   t.after(() => {
     try {
       db.close()

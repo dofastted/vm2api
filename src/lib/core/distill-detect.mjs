@@ -8,7 +8,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { getCacheRuntime } from '../cache/index.mjs'
-import { DB_INSTANCE_ID, getDb, getPgPool, isDbOpen } from '../db/database.mjs'
+import { getDb, isDbOpen } from '../db/database.mjs'
+import { isPrimaryDb, repoSettingCacheKey, resolveRepoPgPool } from '../db/pg/repo-helper.mjs'
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { detectInboundPlatform } from '../protocol/platform-detect.mjs'
 import { atomicWriteJson } from '../vm/vm-file.mjs'
@@ -529,13 +530,8 @@ function resolveDistillEntityCache(cache = null) {
   }
 }
 
-function distillSettingCacheKey(targetDb) {
-  if (!targetDb || targetDb.engine === 'postgres') return DISTILL_RULES_SETTING
-  return `${targetDb?.[DB_INSTANCE_ID] || 'sqlite'}:${DISTILL_RULES_SETTING}`
-}
-
 async function readDistillSettingFromDbAsync(targetDb, repo) {
-  const pool = targetDb?.pgPool || (targetDb?.engine === 'postgres' ? getPgPool() : null)
+  const pool = resolveRepoPgPool(targetDb, targetDb?.pgPool)
   if (pool && typeof pool.query === 'function') {
     try {
       const res = await pool.query('SELECT value FROM settings WHERE key = $1', [DISTILL_RULES_SETTING])
@@ -582,11 +578,11 @@ export async function loadDistillRulesFromSettings(db = null, cache = null, { fi
     const { targetDb, repo, isDirectRepo } = resolveDistillSettingsTarget(db)
     if (repo) {
       let wrapped
-      const ec = isDirectRepo && !cache ? null : resolveDistillEntityCache(cache)
+      const cacheKey = repoSettingCacheKey(targetDb, DISTILL_RULES_SETTING)
+      const ec =
+        cacheKey && (cache || (!isDirectRepo && isPrimaryDb(targetDb))) ? resolveDistillEntityCache(cache) : null
       if (ec && ec.enabled && typeof ec.entity.getSetting === 'function') {
-        wrapped = await ec.entity.getSetting(distillSettingCacheKey(targetDb), () =>
-          readDistillSettingFromDbAsync(targetDb, repo),
-        )
+        wrapped = await ec.entity.getSetting(cacheKey, () => readDistillSettingFromDbAsync(targetDb, repo))
       } else {
         wrapped = await readDistillSettingFromDbAsync(targetDb, repo)
       }
@@ -612,9 +608,11 @@ export function loadDistillRulesFromSettingsSync(db = null, cache = null, { file
     const { targetDb, repo, isDirectRepo } = resolveDistillSettingsTarget(db)
     if (repo) {
       let wrapped
-      const ec = isDirectRepo && !cache ? null : resolveDistillEntityCache(cache)
+      const cacheKey = repoSettingCacheKey(targetDb, DISTILL_RULES_SETTING)
+      const ec =
+        cacheKey && (cache || (!isDirectRepo && isPrimaryDb(targetDb))) ? resolveDistillEntityCache(cache) : null
       if (ec && ec.enabled && typeof ec.entity.getSettingSync === 'function') {
-        wrapped = ec.entity.getSettingSync(distillSettingCacheKey(targetDb), () => {
+        wrapped = ec.entity.getSettingSync(cacheKey, () => {
           const val = repo.get(DISTILL_RULES_SETTING, DISTILL_SETTING_MISSING)
           return val === DISTILL_SETTING_MISSING ? { found: false, value: null } : { found: true, value: val }
         })
@@ -649,10 +647,11 @@ export async function saveDistillRulesToSettings(db = null, rules = {}, cache = 
   const { targetDb, repo } = resolveDistillSettingsTarget(db)
   if (repo && typeof repo.set === 'function') {
     repo.set(DISTILL_RULES_SETTING, next)
-    const ec = resolveDistillEntityCache(cache)
+    const cacheKey = repoSettingCacheKey(targetDb, DISTILL_RULES_SETTING)
+    const ec = cacheKey && (cache || isPrimaryDb(targetDb)) ? resolveDistillEntityCache(cache) : null
     if (ec && typeof ec.entity.invalidateSetting === 'function') {
       try {
-        await ec.entity.invalidateSetting(distillSettingCacheKey(targetDb))
+        await ec.entity.invalidateSetting(cacheKey)
       } catch {}
     }
   }

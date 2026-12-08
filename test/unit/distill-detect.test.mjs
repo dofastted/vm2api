@@ -18,7 +18,7 @@ import {
 } from '../../src/lib/core/distill-detect.mjs'
 import { MultiTierCacheClient } from '../../src/lib/cache/cache-client.mjs'
 import { EntityCache } from '../../src/lib/cache/entity-cache.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openCaseDatabase } from '../lib/pg-test-db.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { ErrorCode } from '../../src/lib/core/errors.mjs'
 import { evaluateProtocolIntercept } from '../../src/lib/protocol/intercept-gate.mjs'
@@ -671,7 +671,7 @@ test('normalize keeps default fingerprints when omitted', () => {
 test('loadDistillRulesFromSettings and saveDistillRulesToSettings use DB settings SSOT with EntityCache and local fallback', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-distill-db-'))
   const file = path.join(dir, 'distill-rules.json')
-  const db = createDatabase({ dbPath: path.join(dir, 'kin.db') })
+  const db = await openCaseDatabase(t)
   const client = new MultiTierCacheClient({ redisConfig: null, cacheConfig: { disabled: false } })
   const entity = new EntityCache(client)
   t.after(() => {
@@ -722,7 +722,7 @@ test('loadDistillRulesFromSettings and saveDistillRulesToSettings use DB setting
 test('persisted legacy default 403/permission_error/distill_blocked upgrades to 400/policy_blocked while preserving explicit custom overrides', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-distill-legacy-403-'))
   const file = path.join(dir, 'distill-rules.json')
-  const db = createDatabase({ dbPath: path.join(dir, 'kin.db') })
+  const db = await openCaseDatabase(t)
   const settings = new SettingsRepo(db)
   t.after(() => {
     db.close()

@@ -1,7 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
-import { DatabaseSync } from 'node:sqlite'
+import { openCaseDatabase } from '../lib/pg-test-db.mjs'
 import { ClusterNodesRepo } from '../../src/lib/db/repos/cluster-nodes-repo.mjs'
 
 const NODE = {
@@ -19,7 +18,7 @@ const NODE = {
   jump_node_id: null,
 }
 
-function setup(t, secret) {
+async function setup(t, secret) {
   const env = { VM2API_DB_SECRET: process.env.VM2API_DB_SECRET, KIN_DB_SECRET: process.env.KIN_DB_SECRET }
   delete process.env.VM2API_DB_SECRET
   delete process.env.KIN_DB_SECRET
@@ -30,9 +29,7 @@ function setup(t, secret) {
       else process.env[key] = value
     }
   })
-  const db = new DatabaseSync(':memory:')
-  db.exec(fs.readFileSync(new URL('../../src/lib/db/migrations/026_cluster_nodes.sql', import.meta.url), 'utf8'))
-  t.after(() => db.close())
+  const db = await openCaseDatabase(t)
   return { db, repo: new ClusterNodesRepo(db) }
 }
 
@@ -42,8 +39,8 @@ function assertPublic(node) {
   }
 }
 
-test('node rename preserves identity, pinned host key, jump node and credentials without exposing secrets', (t) => {
-  const { repo } = setup(t)
+test('node rename preserves identity, pinned host key, jump node and credentials without exposing secrets', async (t) => {
+  const { repo } = await setup(t)
   repo.insert({ ...NODE, id: 'node-jump', host: 'jump.example.test' })
   const spec = { ...NODE, jump_node_id: 'node-jump' }
   const original = repo.insert(spec, '2020-01-01T00:00:00.000Z')
@@ -75,8 +72,8 @@ test('node rename preserves identity, pinned host key, jump node and credentials
   for (const node of repo.list()) assertPublic(node)
 })
 
-test('label-only edits preserve encrypted credential bytes even when the current database key cannot decrypt them', (t) => {
-  const { db, repo } = setup(t, 'original-test-database-key')
+test('label-only edits preserve encrypted credential bytes even when the current database key cannot decrypt them', async (t) => {
+  const { db, repo } = await setup(t, 'original-test-database-key')
   const original = repo.insert({ ...NODE, private_key: 'saved-private-key', passphrase: 'saved-passphrase' })
   const credentials = db.prepare('SELECT password, private_key, passphrase FROM cluster_nodes WHERE id = ?')
   const stored = credentials.get(NODE.id)
@@ -92,8 +89,8 @@ test('label-only edits preserve encrypted credential bytes even when the current
   assert.throws(() => repo.getSecrets(NODE.id))
 })
 
-test('label-only updates enforce CAS and advance versions when the clock moves backwards', (t) => {
-  const { repo } = setup(t)
+test('label-only updates enforce CAS and advance versions when the clock moves backwards', async (t) => {
+  const { repo } = await setup(t)
   const timestamp = '2026-10-18T00:00:00.000Z'
   const initialMs = Date.parse(timestamp)
   const original = repo.insert(NODE, timestamp)
@@ -110,8 +107,8 @@ test('label-only updates enforce CAS and advance versions when the clock moves b
   assert.equal(repo.getSecrets(NODE.id).password, NODE.password)
 })
 
-test('stale and missing node updates return null without overwriting a successful credential change', (t) => {
-  const { repo } = setup(t)
+test('stale and missing node updates return null without overwriting a successful credential change', async (t) => {
+  const { repo } = await setup(t)
   const original = repo.insert(NODE)
   const saved = repo.update(original.id, { ...NODE, password: 'new-password' }, original.updated_at)
   assert.ok(saved)
@@ -122,8 +119,8 @@ test('stale and missing node updates return null without overwriting a successfu
   assert.equal(repo.getSecrets(original.id).password, 'new-password')
 })
 
-test('each successful update advances its version even when the clock has not advanced or moves backwards', (t) => {
-  const { repo } = setup(t)
+test('each successful update advances its version even when the clock has not advanced or moves backwards', async (t) => {
+  const { repo } = await setup(t)
   const timestamp = '2026-10-18T00:00:00.000Z'
   const initialMs = Date.parse(timestamp)
   const original = repo.insert(NODE, timestamp)
@@ -138,8 +135,8 @@ test('each successful update advances its version even when the clock has not ad
   assert.equal(Date.parse(third.updated_at), initialMs + 10_000)
 })
 
-test('switching to key authentication encrypts new secrets and removes the old password', (t) => {
-  const { db, repo } = setup(t, 'test-only-database-secret')
+test('switching to key authentication encrypts new secrets and removes the old password', async (t) => {
+  const { db, repo } = await setup(t, 'test-only-database-secret')
   const original = repo.insert(NODE)
   const saved = repo.update(
     original.id,
@@ -159,8 +156,8 @@ test('switching to key authentication encrypts new secrets and removes the old p
   })
 })
 
-test('switching to password authentication clears old key secrets without requiring database encryption', (t) => {
-  const { db, repo } = setup(t)
+test('switching to password authentication clears old key secrets without requiring database encryption', async (t) => {
+  const { db, repo } = await setup(t)
   const original = repo.insert({
     ...NODE,
     auth_type: 'key',
@@ -182,8 +179,8 @@ test('switching to password authentication clears old key secrets without requir
   assert.deepEqual({ ...stored }, { password: 'new-password', private_key: null, passphrase: null })
 })
 
-test('a duplicate endpoint rejects the whole update and preserves the previous version and credentials', (t) => {
-  const { repo } = setup(t)
+test('a duplicate endpoint rejects the whole update and preserves the previous version and credentials', async (t) => {
+  const { repo } = await setup(t)
   const original = repo.insert(NODE)
   repo.insert({ ...NODE, id: 'node-b', host: 'node-b.example.test' })
   assert.throws(
@@ -193,7 +190,7 @@ test('a duplicate endpoint rejects the whole update and preserves the previous v
         { ...NODE, host: 'node-b.example.test', label: 'Conflict', password: 'uncommitted-password' },
         original.updated_at,
       ),
-    /UNIQUE constraint failed/,
+    { code: '23505' },
   )
   assert.deepEqual(repo.get(NODE.id), original)
   assert.equal(repo.getSecrets(NODE.id).password, NODE.password)

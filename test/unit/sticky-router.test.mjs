@@ -13,6 +13,15 @@ import {
 } from '../../src/lib/pool/sticky-router.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
+async function persistedSessions(router) {
+  await router.flushPendingWrites()
+  return (await router.statsAsync({ includeSessions: true, bypass: true })).sessions
+}
+
 function tmpDir(prefix = 'kin-sticky-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
 }
@@ -57,7 +66,7 @@ test('a declared child without parent or root is rejected as a relation', () => 
   assert.equal(childDeclaredWithoutParent({ metadata: { user_id: { device_id: 'dev' } } }, {}), false)
 })
 
-test('bind + resolve + hits increment', () => {
+test('bind + resolve + hits increment', async () => {
   const r = new StickyRouter({ dataDir: tmpDir(), config: { sticky: { enabled: true, ttl_seconds: 60 } } })
   r.bind('conv-1', { accountId: 'acc-1', vmId: 'vm-1', sessionId: 'sess-9' })
   const hit = r.resolve('conv-1')
@@ -65,9 +74,54 @@ test('bind + resolve + hits increment', () => {
   assert.equal(hit.vmId, 'vm-1')
   assert.equal(hit.sessionId, 'sess-9')
   r.bind('conv-1', { accountId: 'acc-1', vmId: 'vm-1' })
-  assert.equal(r.stats().sessions['conv-1'].hits, 2)
+  assert.equal((await persistedSessions(r))['conv-1'].hits, 2)
   // session_id preserved from previous bind
-  assert.equal(r.stats().sessions['conv-1'].session_id, 'sess-9')
+  assert.equal((await persistedSessions(r))['conv-1'].session_id, 'sess-9')
+})
+
+test('a delayed sticky write cannot overwrite a later bind or resurrect an unbound session', async () => {
+  let unblock
+  const gate = new Promise((resolve) => {
+    unblock = resolve
+  })
+  let firstStarted
+  const started = new Promise((resolve) => {
+    firstStarted = resolve
+  })
+  const writes = []
+  const pool = {
+    async query(sql, values) {
+      if (sql.includes('INSERT INTO sticky_sessions')) {
+        if (values[0] === 'pending' && values[7] === 1) {
+          firstStarted()
+          await gate
+        }
+        writes.push([values[0], values[7]])
+      } else if (sql.includes('DELETE FROM sticky_sessions WHERE key = $1')) {
+        writes.push([values[0], 'deleted'])
+      }
+      return { rows: [] }
+    },
+  }
+  const router = new StickyRouter({ dataDir: tmpDir(), pgPool: pool, config: { sticky: { enabled: true } } })
+  router.bind('pending', { vmId: 'vm-1', accountId: 'one' })
+  await started
+  try {
+    router.bind('pending', { vmId: 'vm-1', accountId: 'one' })
+    router.unbind('pending')
+    router.bind('other', { vmId: 'vm-2', accountId: 'two' })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(writes, [['other', 1]])
+  } finally {
+    unblock()
+    await router.flushPendingWrites()
+  }
+  assert.deepEqual(writes, [
+    ['other', 1],
+    ['pending', 1],
+    ['pending', 2],
+    ['pending', 'deleted'],
+  ])
 })
 
 test('bind keeps outbound session on the same VM and overwrites after a VM change', () => {
@@ -121,14 +175,15 @@ test('disabled sticky returns null and binds nothing', () => {
   assert.equal(r.resolve('conv-3'), null)
 })
 
-test('sticky sessions persist across re-open', () => {
+test('sticky sessions persist across re-open', async () => {
   const dir = tmpDir()
   const cfg = { sticky: { enabled: true, ttl_seconds: 3600 } }
   const r1 = new StickyRouter({ dataDir: dir, config: cfg })
   r1.bind('conv-4', { accountId: 'acc-4', vmId: 'vm-4' })
 
+  await r1.flushPendingWrites()
   const r2 = new StickyRouter({ dataDir: dir, config: cfg })
-  const hit = r2.resolve('conv-4')
+  const hit = await r2.resolveAsync('conv-4')
   assert.ok(hit)
   assert.equal(hit.accountId, 'acc-4')
 })
@@ -461,7 +516,7 @@ test('companion haiku sessions stay independent without an explicit parent', () 
   assert.doesNotMatch(String(b), /fam:/)
 })
 
-test('a stale parent and a real haiku chat do not absorb the companion rule', () => {
+test('a stale parent and a real haiku chat do not absorb the companion rule', async () => {
   const r = new StickyRouter({ dataDir: tmpDir(), config: { sticky: { enabled: true, ttl_seconds: 3600 } } })
   const device = 'dev-old'
   const req = { apiKeyRecord: { id: 'key_stale' }, headers: {} }
@@ -472,7 +527,7 @@ test('a stale parent and a real haiku chat do not absorb the companion rule', ()
   }
   const parentKey = r.extractPoolKey(req, parentBody, { platform: 'anthropic' })
   r.bind(parentKey, { accountId: 'acc-old', vmId: 'vm-old', sessionId: 'out-old', deviceId: device })
-  const prev = r.stats().sessions[parentKey]
+  const prev = (await persistedSessions(r))[parentKey]
   r.repo.upsert(parentKey, {
     account_id: prev.account_id,
     vm_id: prev.vm_id,
@@ -547,12 +602,12 @@ test('explicit session is the stable lock when concurrent turns have different f
   assert.deepEqual(r.collectPoolKeys(req, second), ['kkey_lock:shared-session'])
 })
 
-test('provisional bind does not increment hits', () => {
+test('provisional bind does not increment hits', async () => {
   const r = new StickyRouter({ dataDir: tmpDir(), config: { sticky: { enabled: true, ttl_seconds: 60 } } })
   r.bind('conv-p', { accountId: 'acc', vmId: 'vm-1' }, { countHit: false })
-  assert.equal(r.stats().sessions['conv-p'].hits, 0)
+  assert.equal((await persistedSessions(r))['conv-p'].hits, 0)
   r.bind('conv-p', { accountId: 'acc', vmId: 'vm-1' })
-  assert.equal(r.stats().sessions['conv-p'].hits, 1)
+  assert.equal((await persistedSessions(r))['conv-p'].hits, 1)
 })
 
 test('extractKey isolates the same session per API key', () => {
@@ -590,7 +645,7 @@ test('canonical identity keys ignore account_uuid changes', () => {
   assert.equal(r.canonicalDeviceKey(first.device_id), r.canonicalDeviceKey(second.device_id))
 })
 
-test('device affinity bind carries no session seat and can move to another VM', () => {
+test('device affinity bind carries no session seat and can move to another VM', async () => {
   const r = new StickyRouter({ dataDir: tmpDir(), config: { sticky: { enabled: true, ttl_seconds: 60 } } })
   const key = r.canonicalDeviceKey('device-affinity')
   const first = r.bindDeviceAffinity(key, { accountId: 'acc-1', vmId: 'vm-01' })
@@ -600,7 +655,7 @@ test('device affinity bind carries no session seat and can move to another VM', 
   assert.equal(hit.vmId, 'vm-01')
   assert.equal(hit.sessionId, null)
   assert.equal(hit.slotIndex, null)
-  assert.equal(r.stats().sessions[key].hits, 0)
+  assert.equal((await persistedSessions(r))[key].hits, 0)
 
   const moved = r.bindDeviceAffinity(key, { accountId: 'acc-2', vmId: 'vm-02' })
   assert.equal(moved.generation, 2)
@@ -739,7 +794,7 @@ test('unbind and unbindByAccount drop dead bindings', () => {
   assert.equal(r.resolve('conv-other').vmId, 'vm-04')
 })
 
-test('proxy pool import/bind/config persist across re-open', () => {
+test('proxy pool import/bind/config persist across re-open', async () => {
   const dir = tmpDir('kin-proxy-')
   const pool = new ProxyPool({ dataDir: dir })
   const res = pool.importLines('socks5://user:pass@10.0.0.1:1080\n10.0.0.2:1080\nbadline:xx\n10.0.0.1:1080:user:pass')
@@ -749,6 +804,7 @@ test('proxy pool import/bind/config persist across re-open', () => {
   pool.updateConfig({ probe_interval_min: 30, max_failures: 3 })
   pool.stopScheduler()
 
+  await pool.flush()
   const pool2 = new ProxyPool({ dataDir: dir })
   const snap = pool2.snapshot()
   assert.equal(snap.totals.total, 2)
@@ -760,7 +816,7 @@ test('proxy pool import/bind/config persist across re-open', () => {
   pool2.stopScheduler()
 })
 
-test('proxy remove + unbindVm persist', () => {
+test('proxy remove + unbindVm persist', async () => {
   const dir = tmpDir('kin-proxy-')
   const pool = new ProxyPool({ dataDir: dir })
   pool.importLines('10.1.1.1:1080\n10.1.1.2:1080')
@@ -770,6 +826,7 @@ test('proxy remove + unbindVm persist', () => {
   pool.remove(b)
   pool.stopScheduler()
 
+  await pool.flush()
   const pool2 = new ProxyPool({ dataDir: dir })
   const snap = pool2.snapshot()
   assert.equal(snap.totals.total, 1)
@@ -777,7 +834,7 @@ test('proxy remove + unbindVm persist', () => {
   pool2.stopScheduler()
 })
 
-test('disconnect_on_error config persists and runtime failure disables slot', () => {
+test('disconnect_on_error config persists and runtime failure disables slot', async () => {
   const dir = tmpDir('kin-proxy-')
   const disabled = []
   const disconnected = []
@@ -799,6 +856,7 @@ test('disconnect_on_error config persists and runtime failure disables slot', ()
   assert.equal(updated.config.disconnect_on_error, true)
   pool.stopScheduler()
 
+  await pool.flush()
   const pool2 = new ProxyPool({
     dataDir: dir,
     onDisableVm: (vmId, reason, proxyId) => disabled.push({ vmId, reason, proxyId }),
@@ -1032,15 +1090,17 @@ test('replaceSession remints the outbound session on the same VM', () => {
   r.db?.close?.()
 })
 
-test('clearing a finished dialog slot keeps the VM and the original sticky expiry', () => {
+test('clearing a finished dialog slot keeps the VM and the original sticky expiry', async () => {
   const r = new StickyRouter({ dataDir: tmpDir(), config: { sticky: { enabled: true, ttl_seconds: 60 } } })
   r.bind('sess:a', { accountId: 'acc', vmId: 'vm-05', sessionId: 'live', deviceId: 'dev-1', slotIndex: 2 })
+  await r.flushPendingWrites()
   const before = r.repo.get('sess:a')
   r.bind(
     'sess:a',
     { accountId: before.account_id, vmId: before.vm_id, sessionId: before.session_id },
     { countHit: false, ifGeneration: before.generation, clearSlot: true, keepExpiry: true },
   )
+  await r.flushPendingWrites()
   const after = r.repo.get('sess:a')
   assert.equal(after.vm_id, 'vm-05')
   assert.equal(after.account_id, 'acc')
@@ -1182,6 +1242,72 @@ test('StickyRouter PG mode runs resolve/bind/clear/purgeExpired via Redis + asyn
   assert.equal(pgRows.has('sess:old'), false)
   assert.equal(syncRepoCalls, 0, 'PG purgeExpiredAsync must never call sync StickyRepo')
   router.db?.close?.()
+})
+
+test('a late PG lookup cannot revive an unbound session or replace a newer binding', async (t) => {
+  const dir = tmpDir()
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  for (const batch of [false, true]) {
+    const key = batch ? 'sess:batch-backfill' : 'sess:single-backfill'
+    const started = Promise.withResolvers()
+    const response = Promise.withResolvers()
+    const r = new StickyRouter({
+      dataDir: dir,
+      config: { sticky: { enabled: true } },
+      pgPool: {
+        async query(sql) {
+          if (/^SELECT \* FROM sticky_sessions/i.test(sql)) {
+            started.resolve()
+            return response.promise
+          }
+          return { rows: [] }
+        },
+      },
+    })
+    const pending = batch ? r.prewarmKeys([key]) : r.resolveAsync(key)
+    await started.promise
+    r.unbind(key)
+    if (batch) r.bind(key, { accountId: 'new-account', vmId: 'new-vm' })
+    response.resolve({ rows: [{ key, account_id: 'old-account', vm_id: 'old-vm', expires_at: Date.now() + 60000 }] })
+    if (batch) {
+      await pending
+      assert.equal(r.resolve(key)?.vmId, 'new-vm')
+    } else {
+      assert.equal(await pending, null)
+      assert.equal(await r.resolveAsync(key), null)
+    }
+    await r.flushPendingWrites()
+  }
+})
+
+test('filtered PG deletion does not reset a session rebound while DELETE is in flight', async (t) => {
+  const dir = tmpDir()
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const key = 'sess:concurrent-reset'
+  const started = Promise.withResolvers()
+  const reply = Promise.withResolvers()
+  const r = new StickyRouter({
+    dataDir: dir,
+    config: { sticky: { enabled: true } },
+    pgPool: {
+      async query(sql) {
+        if (sql.startsWith('DELETE FROM sticky_sessions') && sql.includes('RETURNING key')) {
+          started.resolve()
+          return reply.promise
+        }
+        return { rows: [] }
+      },
+    },
+  })
+  r.bind(key, { accountId: 'old', vmId: 'vm1' })
+  const deletion = r.deleteByFilter({ session_id: 'concurrent-reset' })
+  await started.promise
+  r.bind(key, { accountId: 'new', vmId: 'vm2' })
+  reply.resolve({ rows: [{ key }], rowCount: 1 })
+  assert.equal(await deletion, 1)
+  await r.flushPendingWrites()
+  assert.equal(r.resolve(key)?.vmId, 'vm2')
+  assert.equal(r.peekResetMarker(key), false)
 })
 
 test('StickyRouter PG mode statsAsync() & cached stats() eliminate sync DELETE and full-table repo.all()', async () => {

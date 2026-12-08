@@ -336,7 +336,10 @@ test('createSendCachedJson weakens ETag on compressed 200 and returns 304 across
     assert.equal(hit.status, 304, `304 expected for accept-encoding="${ae}"`)
     assert.equal(hit.body.byteLength, 0)
     assert.match(String(hit.headers.vary), /Accept-Encoding/i)
-    assert.ok(hit.headers.etag)
+    assert.equal(hit.headers.etag, first.headers.etag)
   }
-  assert.deepEqual(seenSymbols, [null, 304, 304, 304])
+  const identity = await request({})
+  assert.equal(identity.headers['content-encoding'], undefined)
+  assert.equal(identity.headers.etag, first.headers.etag)
+  assert.deepEqual(seenSymbols, [null, 304, 304, 304, null])
 })

@@ -130,7 +130,8 @@ export function deriveEtag(baseEtag, tag, parts) {
  */
 export function createSendCachedJson({ json, statusSymbol = PANEL_STATUS_SYM }) {
   return function sendCachedJson(req, res, status, payload, { etag = null, cacheStatus = null } = {}) {
-    const tag = etag || computeEtag(payload)
+    // The same snapshot can be sent with different content codings.
+    const tag = weakenEtag(etag || computeEtag(payload))
     if (typeof res?.setHeader === 'function') {
       res.setHeader('ETag', tag)
       res.setHeader('Cache-Control', 'private, no-cache')

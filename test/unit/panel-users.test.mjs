@@ -557,3 +557,13 @@ test('create and createAsync translate concurrent unique constraint violations i
     (err) => err?.code === 'username_exists',
   )
 })
+
+test('separate PostgreSQL handles do not share cached usernames', async (t) => {
+  const first = await ownedStore(t)
+  const second = await ownedStore(t)
+  const a = first.store.create({ username: 'same-name', password: 'first-password', role: 'admin' })
+  const b = second.store.create({ username: 'same-name', password: 'second-password', role: 'user' })
+  assert.notEqual(a.id, b.id)
+  assert.equal(first.store.authenticate('same-name', 'second-password'), null)
+  assert.equal(second.store.authenticate('same-name', 'second-password').id, b.id)
+})
