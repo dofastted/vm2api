@@ -114,9 +114,21 @@ fn is_disallowed_ipv6(v6: Ipv6Addr) -> bool {
     if segs[0] == 0x2002 {
         return is_disallowed_ipv4(embedded_ipv4(segs[1], segs[2]));
     }
+    // 2001:0000::/32 (RFC 4380 Teredo: server IPv4 in segments 2..=3, XOR-obfuscated client IPv4 in !segments 6..=7)
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        let server_v4 = embedded_ipv4(segs[2], segs[3]);
+        let client_v4 = embedded_ipv4(!segs[6], !segs[7]);
+        if is_disallowed_ipv4(server_v4) || is_disallowed_ipv4(client_v4) {
+            return true;
+        }
+    }
     v6.is_loopback()
         || v6.is_unspecified()
         || v6.is_multicast()
+        // 100::/64 (RFC 6666 Discard-Only Address Block)
+        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+        // 2001:2::/48 (RFC 5180 Benchmarking)
+        || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0)
         // fc00::/7 (Unique Local Address)
         || (segs[0] & 0xFE00) == 0xFC00
         // fe80::/10 (Link-Local Unicast)
@@ -1063,5 +1075,29 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[test]
+    fn ipv6_ssrf_guard_blocks_teredo_private_targets_and_rfc6666_rfc5180_blocks() {
+        // Teredo XOR-obfuscated client IPv4 = 127.0.0.1 (~0x7f00 = 0x80ff, ~0x0001 = 0xfffe)
+        let teredo_loopback: Ipv6Addr = "2001:0000:4136:e378:8000:63bf:80ff:fffe".parse().unwrap();
+        assert!(is_disallowed_ipv6(teredo_loopback));
+
+        // Teredo XOR-obfuscated client IPv4 = 169.254.169.254 (~0xa9fe = 0x5601)
+        let teredo_imds: Ipv6Addr = "2001:0000:4136:e378:8000:63bf:5601:5601".parse().unwrap();
+        assert!(is_disallowed_ipv6(teredo_imds));
+
+        // Teredo server IPv4 = 10.0.0.1 (0x0a00:0x0001) with public XOR client 8.8.8.8 (~0x0808 = 0xf7f7)
+        let teredo_priv_srv: Ipv6Addr = "2001:0000:0a00:0001:8000:63bf:f7f7:f7f7".parse().unwrap();
+        assert!(is_disallowed_ipv6(teredo_priv_srv));
+
+        // Teredo with public server 65.54.227.120 and public XOR client 8.8.8.8 remains allowed
+        let teredo_public: Ipv6Addr = "2001:0000:4136:e378:8000:63bf:f7f7:f7f7".parse().unwrap();
+        assert!(!is_disallowed_ipv6(teredo_public));
+
+        // RFC 6666 discard-only (100::/64) & RFC 5180 benchmarking (2001:2::/48)
+        assert!(is_disallowed_ipv6("100::1".parse().unwrap()));
+        assert!(is_disallowed_ipv6("2001:2::1".parse().unwrap()));
+        assert!(!is_disallowed_ipv6("2606:4700:4700::1111".parse().unwrap()));
     }
 }
