@@ -34,6 +34,7 @@ export const POOL_LOCKED_DEFAULTS = {
   session_ttl_seconds: 86400, // 24 小时
   session_overflow_policy: 'spill_immediately' as SessionOverflowPolicy, // D2: 满了就换
   session_busy_wait_ms: 0, // D2: 零干等
+  unbound_idle_first_window_seconds: null as number | null,
   system_prompt_mode: 'inherit_global' as SystemPromptMode,
   system_prompt_preset: 'official_full' as SystemPromptPreset,
   system_prompt_text: '',
@@ -55,6 +56,22 @@ export const POOL_QUEUE_WAIT_MAX_MS = 600000
 export const POOL_QUEUE_MAX_MIN = 1
 export const POOL_QUEUE_MAX_LIMIT = 999
 export const SESSION_BUSY_WAIT_MAX_MS = 30000
+export const UNBOUND_IDLE_FIRST_WINDOW_DEFAULT_SECONDS = 3600
+export const UNBOUND_IDLE_FIRST_WINDOW_MIN_SECONDS = 0
+export const UNBOUND_IDLE_FIRST_WINDOW_MAX_SECONDS = 86400
+
+export function normalizeOptionalIdleFirstWindowSeconds(
+  raw: unknown
+): number | null {
+  if (raw === undefined || raw === null || raw === '') return null
+  if (typeof raw === 'string' && raw.trim() === '') return null
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return null
+  return Math.min(
+    UNBOUND_IDLE_FIRST_WINDOW_MAX_SECONDS,
+    Math.max(UNBOUND_IDLE_FIRST_WINDOW_MIN_SECONDS, Math.trunc(n))
+  )
+}
 export const MAX_FALLBACK_DEPTH = 3
 
 export const PRESET_PLAN_TAGS = [
@@ -227,6 +244,8 @@ export function createDefaultPoolDraft(
     session_ttl_seconds: POOL_LOCKED_DEFAULTS.session_ttl_seconds,
     session_busy_wait_ms: POOL_LOCKED_DEFAULTS.session_busy_wait_ms,
     session_overflow_policy: POOL_LOCKED_DEFAULTS.session_overflow_policy,
+    unbound_idle_first_window_seconds:
+      POOL_LOCKED_DEFAULTS.unbound_idle_first_window_seconds,
     system_prompt_mode: defaultSystemPromptModeForProvider(provider_scope),
     system_prompt_preset: POOL_LOCKED_DEFAULTS.system_prompt_preset,
     system_prompt_text: '',
@@ -289,6 +308,9 @@ export function poolToDraft(pool: SchedulerPool): SchedulerPoolDraft {
     session_overflow_policy:
       pool.session_overflow_policy ||
       POOL_LOCKED_DEFAULTS.session_overflow_policy,
+    unbound_idle_first_window_seconds: normalizeOptionalIdleFirstWindowSeconds(
+      pool.unbound_idle_first_window_seconds
+    ),
     system_prompt_mode: locked
       ? 'passthrough'
       : pool.system_prompt_mode || defaultSystemPromptModeForProvider(scope),
@@ -451,6 +473,9 @@ export function buildPoolPayload(
     session_ttl_seconds: sessionTtl,
     session_overflow_policy: draft.session_overflow_policy,
     session_busy_wait_ms: sessionBusyWait,
+    unbound_idle_first_window_seconds: normalizeOptionalIdleFirstWindowSeconds(
+      draft.unbound_idle_first_window_seconds
+    ),
     system_prompt_mode: mode,
     system_prompt_preset: normalizePoolPromptPreset(draft.system_prompt_preset),
     system_prompt_text: text,

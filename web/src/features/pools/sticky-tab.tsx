@@ -123,6 +123,12 @@ export function PoolStickyTab({
   const [strategy, setStrategy] = useState<IntraTierStrategy>(
     pool.intra_tier_strategy
   )
+  const [idleFirstWindowInput, setIdleFirstWindowInput] = useState<string>(
+    () =>
+      pool.unbound_idle_first_window_seconds == null
+        ? ''
+        : String(pool.unbound_idle_first_window_seconds)
+  )
   const [fallbackPoolId, setFallbackPoolId] = useState<string>(
     pool.fallback_pool_id || ''
   )
@@ -146,6 +152,11 @@ export function PoolStickyTab({
     setQueueWaitMs(pool.queue_wait_ms)
     setQueueMax(pool.queue_max)
     setStrategy(pool.intra_tier_strategy)
+    setIdleFirstWindowInput(
+      pool.unbound_idle_first_window_seconds == null
+        ? ''
+        : String(pool.unbound_idle_first_window_seconds)
+    )
     setFallbackPoolId(pool.fallback_pool_id || '')
     setAllowCrossPrompt(pool.allow_cross_prompt_fallback)
   }, [pool])
@@ -186,6 +197,13 @@ export function PoolStickyTab({
         queue_wait_ms: queueWaitMs,
         queue_max: queueMax,
         intra_tier_strategy: strategy,
+        unbound_idle_first_window_seconds:
+          idleFirstWindowInput.trim() === ''
+            ? null
+            : Math.min(
+                86400,
+                Math.max(0, Math.trunc(Number(idleFirstWindowInput) || 0))
+              ),
         fallback_pool_id: fallbackPoolId || null,
         allow_cross_prompt_fallback: isPromptLockedProvider(pool.provider_scope)
           ? false
@@ -250,6 +268,12 @@ export function PoolStickyTab({
     queueWaitMs !== pool.queue_wait_ms ||
     queueMax !== pool.queue_max ||
     strategy !== pool.intra_tier_strategy ||
+    (idleFirstWindowInput.trim() === ''
+      ? null
+      : Math.min(
+          86400,
+          Math.max(0, Math.trunc(Number(idleFirstWindowInput) || 0))
+        )) !== (pool.unbound_idle_first_window_seconds ?? null) ||
     (fallbackPoolId || null) !== (pool.fallback_pool_id || null) ||
     allowCrossPrompt !== pool.allow_cross_prompt_fallback
 
@@ -578,6 +602,38 @@ export function PoolStickyTab({
             />
           </div>
         </div>
+        {strategy === 'cache_first' ? (
+          <div className='space-y-1.5 rounded-lg border bg-muted/20 p-3'>
+            <Label htmlFor='pool-idle-first-window' className='text-xs'>
+              无绑定会话空闲优先窗口 unbound_idle_first_window_seconds（0–86400
+              秒，留空跟随全局默认 3600，0 关闭）
+            </Label>
+            <div className='flex flex-wrap items-center gap-2'>
+              <Input
+                id='pool-idle-first-window'
+                type='number'
+                min={0}
+                max={86400}
+                step={60}
+                placeholder='留空跟随全局（默认 3600）'
+                value={idleFirstWindowInput}
+                onChange={(e) => setIdleFirstWindowInput(e.target.value)}
+                className='h-8 max-w-60 font-mono text-xs tabular-nums'
+              />
+              {idleFirstWindowInput !== '' ? (
+                <Button
+                  type='button'
+                  variant='ghost'
+                  size='sm'
+                  className='h-8 text-xs'
+                  onClick={() => setIdleFirstWindowInput('')}
+                >
+                  恢复跟随全局
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
 
         <div className='space-y-2 border-t pt-3'>
           <div className='grid gap-3 sm:grid-cols-2'>

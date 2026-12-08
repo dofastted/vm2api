@@ -106,6 +106,24 @@ describe('v4 locked defaults & provider prompt lock', () => {
         intra_tier_strategy: 'cache_first',
       }).intra_tier_strategy
     ).toBe('cache_first')
+    expect(
+      buildPoolPayload({
+        ...draft,
+        name: 'Cache Pool Zero Idle',
+        slug: 'cache-pool-zero-idle',
+        intra_tier_strategy: 'cache_first',
+        unbound_idle_first_window_seconds: 0,
+      }).unbound_idle_first_window_seconds
+    ).toBe(0)
+    expect(
+      buildPoolPayload({
+        ...draft,
+        name: 'Cache Pool Inherit Idle',
+        slug: 'cache-pool-inherit-idle',
+        intra_tier_strategy: 'cache_first',
+        unbound_idle_first_window_seconds: null,
+      }).unbound_idle_first_window_seconds
+    ).toBeNull()
     expect(defaultSystemPromptModeForProvider('google')).toBe('passthrough')
     expect(defaultSystemPromptModeForProvider('gemini')).toBe('passthrough')
 

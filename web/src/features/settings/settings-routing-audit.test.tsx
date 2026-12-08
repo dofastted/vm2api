@@ -1192,6 +1192,33 @@ describe('3-pool scheduling strategies (balanced | fill | cache_first) & live ma
     expect(openaiHtml).toContain('缓存优先')
   })
 
+  it('tracks and normalizes pool.unbound_idle_first_window_seconds (0..86400 or null default)', () => {
+    const server = {
+      pool: { strategy: 'cache_first', reset_priority: true },
+    }
+    const draftZero = {
+      pool: {
+        strategy: 'cache_first',
+        reset_priority: true,
+        unbound_idle_first_window_seconds: 0,
+      },
+    }
+    expect(computePendingCards(draftZero, server).pool.strategy).toBe(true)
+    const { body } = buildRoutingSavePayload(draftZero, server)
+    expect(
+      (body.pool as Record<string, unknown>).unbound_idle_first_window_seconds
+    ).toBe(0)
+
+    const draftDefault = {
+      pool: {
+        strategy: 'cache_first',
+        reset_priority: true,
+        unbound_idle_first_window_seconds: 3600,
+      },
+    }
+    expect(computePendingCards(draftDefault, server).pool.strategy).toBe(false)
+  })
+
   it('wires strategy and main_pools 3-pool 2-state summary into PoolLivePanel', () => {
     const qc = new QueryClient()
     qc.setQueryData(['panel', 'vms'], {
