@@ -60,11 +60,17 @@ function sleep(ms) {
 async function connectWithRetry(pool, { maxAttempts = 10, baseDelayMs = 300 } = {}) {
   let lastErr = null
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    let client = null
     try {
-      const client = await pool.connect()
+      client = await pool.connect()
       await client.query('SELECT 1')
       return client
     } catch (err) {
+      if (client) {
+        try {
+          client.release(true)
+        } catch {}
+      }
       lastErr = err
       if (!isTransientConnectError(err) || attempt === maxAttempts) {
         throw err
@@ -155,6 +161,25 @@ async function queryIndexValidity(client, { schema, name }) {
   return { supported: true, exists: true, valid: Boolean(row.indisvalid) }
 }
 
+export function listPgMigrationFiles(migrationsDir = PG_MIGRATIONS_DIR) {
+  if (!fs.existsSync(migrationsDir)) return []
+  const files = fs
+    .readdirSync(migrationsDir)
+    .filter((f) => /^\d+.*\.sql$/.test(f))
+    .sort()
+  const seenVersions = new Map()
+  for (const file of files) {
+    const version = file.split('_')[0]
+    if (seenVersions.has(version)) {
+      throw new Error(
+        `duplicate pg migration version prefix "${version}" in ${migrationsDir}: ${seenVersions.get(version)} vs ${file}`,
+      )
+    }
+    seenVersions.set(version, file)
+  }
+  return files
+}
+
 /**
  * Apply all pending PostgreSQL migrations in filename order.
  * Files ending with `_notx.sql` execute statement-by-statement outside a transaction
@@ -165,16 +190,19 @@ export async function applyPgMigrations(
   {
     migrationsDir = PG_MIGRATIONS_DIR,
     maxAttempts = 10,
+    baseDelayMs = 300,
     lockTimeoutMs,
     maxLockRetries = DEFAULT_MAX_LOCK_RETRIES,
     lockRetryDelayMs = DEFAULT_LOCK_RETRY_DELAY_MS,
   } = {},
 ) {
+  const files = listPgMigrationFiles(migrationsDir)
   const effectiveLockTimeoutMs = resolveLockTimeoutMs(lockTimeoutMs)
   const effectiveMaxLockRetries = Math.max(0, Number.isFinite(maxLockRetries) ? Math.trunc(maxLockRetries) : 0)
-  const client = await connectWithRetry(pool, { maxAttempts })
+  const client = await connectWithRetry(pool, { maxAttempts, baseDelayMs })
+  let advisoryLocked = false
   try {
-    await acquireAdvisoryLock(client)
+    advisoryLocked = await acquireAdvisoryLock(client)
     await client.query(`
       CREATE TABLE IF NOT EXISTS schema_migrations (
         version TEXT PRIMARY KEY,
@@ -183,14 +211,6 @@ export async function applyPgMigrations(
         applied_at TEXT
       )
     `)
-
-    const files = fs.existsSync(migrationsDir)
-      ? fs
-          .readdirSync(migrationsDir)
-          .filter((f) => /^\d+.*\.sql$/.test(f))
-          .sort()
-      : []
-
     const existingRes = await client.query('SELECT version, checksum FROM schema_migrations')
     const applied = new Map(existingRes.rows.map((r) => [String(r.version), String(r.checksum || '')]))
 
@@ -309,7 +329,9 @@ export async function applyPgMigrations(
 
     return results
   } finally {
-    await releaseAdvisoryLock(client)
+    if (advisoryLocked) {
+      await releaseAdvisoryLock(client)
+    }
     client.release()
   }
 }
