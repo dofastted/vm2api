@@ -932,6 +932,19 @@ pub fn parse_vm_runtime_record(
             .or_else(|| obj.get("policy").and_then(|p| p.get("allowed_models"))),
     );
     let (quota_group, model_group, bypass_model_group_quota) = parse_gemini_group_fields(val);
+    let session_id_seed = obj
+        .get("machine_profile")
+        .and_then(|m| m.get("session_id_seed"))
+        .or_else(|| {
+            obj.get("slot_profile")
+                .and_then(|m| m.get("session_id_seed"))
+        })
+        .or_else(|| obj.get("session_id_seed"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CompactString::from);
+    let slot_epoch = obj.get("slot_epoch").and_then(|v| v.as_u64()).unwrap_or(0);
 
     Some(VmRuntimeRecord {
         vm_id: CompactString::from(id),
@@ -960,6 +973,8 @@ pub fn parse_vm_runtime_record(
         quota_group,
         model_group,
         bypass_model_group_quota,
+        session_id_seed,
+        slot_epoch,
     })
 }
 

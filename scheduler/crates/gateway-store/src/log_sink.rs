@@ -25,6 +25,38 @@ use tokio_postgres::types::ToSql;
 pub const DEFAULT_LOG_BATCH_SIZE: usize = 256;
 pub const DEFAULT_LOG_MAX_PENDING: usize = 20_000;
 pub const DEFAULT_PG_FLUSH_INTERVAL_MS: u64 = 200;
+/// Hard upper bound (50 MiB) for `VM2API_PG_LOG_MAX_DEBUG_BYTES`, matching `PgLogWriter` (`#3233`).
+pub const MAX_CONFIGURABLE_DEBUG_RECORD_BYTES: usize = 50 * 1024 * 1024;
+
+/// Parse and clamp an optional `VM2API_PG_LOG_MAX_DEBUG_BYTES` override (`0..=50 MiB`),
+/// falling back to `MAX_DEBUG_RECORD_BYTES` (`4 MiB`) when unset, empty, or non-numeric.
+pub fn resolve_max_debug_record_bytes_from_str(raw: Option<&str>) -> usize {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return MAX_DEBUG_RECORD_BYTES;
+    };
+    let Ok(parsed) = trimmed.parse::<f64>() else {
+        return MAX_DEBUG_RECORD_BYTES;
+    };
+    if !parsed.is_finite() {
+        return MAX_DEBUG_RECORD_BYTES;
+    }
+    let truncated = parsed.trunc();
+    if truncated <= 0.0 {
+        0
+    } else if truncated >= MAX_CONFIGURABLE_DEBUG_RECORD_BYTES as f64 {
+        MAX_CONFIGURABLE_DEBUG_RECORD_BYTES
+    } else {
+        truncated as usize
+    }
+}
+
+pub fn resolve_max_debug_record_bytes() -> usize {
+    resolve_max_debug_record_bytes_from_str(
+        std::env::var("VM2API_PG_LOG_MAX_DEBUG_BYTES")
+            .ok()
+            .as_deref(),
+    )
+}
 
 const LIVE_INFLIGHT_ZSET_KEY: &str = "live:inflight";
 const LIVE_REQ_KEY_PREFIX: &str = "live:req:";
@@ -586,7 +618,7 @@ impl Default for LogSinkConfig {
             max_pending: DEFAULT_LOG_MAX_PENDING,
             flush_interval: Duration::from_millis(DEFAULT_PG_FLUSH_INTERVAL_MS),
             synchronous_commit: false,
-            max_debug_bytes: MAX_DEBUG_RECORD_BYTES,
+            max_debug_bytes: resolve_max_debug_record_bytes(),
             auto_spawn_worker: true,
         }
     }
@@ -684,28 +716,51 @@ fn format_live_inflight_json(req_id: &str, meta: &InflightMeta, started_at_ms: u
     } else {
         meta.phase.as_str()
     };
+    let owner_user_id = meta
+        .owner_id
+        .as_deref()
+        .or(meta.vm_owner_user_id.as_deref());
+    let session_key = meta
+        .session_id
+        .as_deref()
+        .or(meta.outbound_session_id.as_deref());
     serde_json::json!({
         "request_id": req_id,
+        "log_mode": meta.log_mode.as_deref().unwrap_or("normal"),
+        "method": meta.method.as_deref(),
+        "path": meta.path.as_deref(),
+        "endpoint": meta.path.as_deref(),
         "api_key_id": meta.api_key_id.as_deref(),
         "user_id": meta.owner_id.as_deref(),
-        "owner_user_id": meta.owner_id.as_deref(),
+        "owner_user_id": owner_user_id,
+        "vm_owner_user_id": meta.vm_owner_user_id.as_deref(),
         "protocol": meta.protocol.as_str(),
         "model": meta.model.as_str(),
+        "requested_model": meta.model.as_str(),
+        "stream": meta.stream,
+        "has_tools": meta.has_tools,
+        "session_key": session_key,
         "session_id": meta.session_id.as_deref(),
+        "outbound_session_id": meta.outbound_session_id.as_deref(),
+        "client_ip": meta.client_ip.as_deref(),
+        "ip_address": meta.client_ip.as_deref(),
+        "user_agent": meta.user_agent.as_deref(),
         "vm_id": meta.vm_id.as_deref(),
+        "account_id": meta.account_id.as_deref(),
         "started_at": started_at_ms,
         "created_at": created_at,
         "phase": phase,
-        "attempt_count": 0,
+        "attempt_count": meta.attempt_count,
+        "ttft_ms": meta.ttft_ms,
         "status": serde_json::Value::Null,
         "in_flight": true,
         "_live": {
             "phase": phase,
-            "attempt_count": 0,
+            "attempt_count": meta.attempt_count,
             "started_at": started_at_ms,
-            "ttft_ms": serde_json::Value::Null,
+            "ttft_ms": meta.ttft_ms,
             "vm_id": meta.vm_id.as_deref(),
-            "account_id": serde_json::Value::Null,
+            "account_id": meta.account_id.as_deref(),
             "active_provider": serde_json::Value::Null,
         }
     })
@@ -2830,5 +2885,97 @@ mod tests {
             let state = sink.live_sync.lock();
             assert!(!state.pending.contains_key("req-never-seen"));
         }
+    }
+
+    #[test]
+    fn format_live_inflight_json_includes_full_streaming_telemetry_fields() {
+        let meta = InflightMeta {
+            request_id: CompactString::from("gw_live_1"),
+            api_key_id: Some(CompactString::from("key_9")),
+            owner_id: Some(CompactString::from("usr_7")),
+            protocol: CompactString::from("anthropic.messages"),
+            model: CompactString::from("claude-sonnet-4-6"),
+            session_id: Some(CompactString::from("sess_in_1")),
+            vm_id: Some(CompactString::from("vm_42")),
+            started_at_ms: 1_796_612_400_000,
+            phase: CompactString::from("streaming"),
+            attempt_count: 2,
+            ttft_ms: Some(412),
+            account_id: Some(CompactString::from("acct_42")),
+            outbound_session_id: Some(CompactString::from("sess_out_1")),
+            vm_owner_user_id: Some(CompactString::from("usr_vm_owner")),
+            stream: Some(true),
+            has_tools: Some(true),
+            method: Some(CompactString::from("POST")),
+            path: Some(CompactString::from("/v1/messages")),
+            user_agent: Some("claude-cli/2.1.337".to_owned()),
+            client_ip: Some(CompactString::from("203.0.113.5")),
+            log_mode: Some(CompactString::from("debug")),
+        };
+        let raw = format_live_inflight_json("gw_live_1", &meta, meta.started_at_ms);
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["request_id"], "gw_live_1");
+        assert_eq!(v["log_mode"], "debug");
+        assert_eq!(v["in_flight"], true);
+        assert_eq!(v["phase"], "streaming");
+        assert_eq!(v["attempt_count"], 2);
+        assert_eq!(v["ttft_ms"], 412);
+        assert_eq!(v["account_id"], "acct_42");
+        assert_eq!(v["outbound_session_id"], "sess_out_1");
+        assert_eq!(v["vm_owner_user_id"], "usr_vm_owner");
+        assert_eq!(v["stream"], true);
+        assert_eq!(v["has_tools"], true);
+        assert_eq!(v["method"], "POST");
+        assert_eq!(v["path"], "/v1/messages");
+        assert_eq!(v["user_agent"], "claude-cli/2.1.337");
+        assert_eq!(v["ip_address"], "203.0.113.5");
+        assert_eq!(v["_live"]["phase"], "streaming");
+        assert_eq!(v["_live"]["attempt_count"], 2);
+        assert_eq!(v["_live"]["ttft_ms"], 412);
+        assert_eq!(v["_live"]["vm_id"], "vm_42");
+        assert_eq!(v["_live"]["account_id"], "acct_42");
+    }
+
+    #[test]
+    fn max_debug_record_bytes_defaults_to_4mib_and_clamps_env_override() {
+        assert_eq!(MAX_DEBUG_RECORD_BYTES, 4 * 1024 * 1024);
+        assert_eq!(
+            resolve_max_debug_record_bytes_from_str(None),
+            4 * 1024 * 1024
+        );
+        assert_eq!(
+            resolve_max_debug_record_bytes_from_str(Some("  ")),
+            4 * 1024 * 1024
+        );
+        assert_eq!(
+            resolve_max_debug_record_bytes_from_str(Some("not-a-number")),
+            4 * 1024 * 1024
+        );
+        assert_eq!(
+            resolve_max_debug_record_bytes_from_str(Some("8388608")),
+            8 * 1024 * 1024
+        );
+        assert_eq!(resolve_max_debug_record_bytes_from_str(Some("0")), 0);
+        assert_eq!(resolve_max_debug_record_bytes_from_str(Some("-100")), 0);
+        assert_eq!(
+            resolve_max_debug_record_bytes_from_str(Some("999999999")),
+            50 * 1024 * 1024
+        );
+
+        // 600 KiB multi-turn payload must stay intact (untruncated) under the 4 MiB default cap.
+        let medium = serde_json::json!({
+            "id": "log_medium",
+            "request_id": "req-medium",
+            "ts": "2026-12-07T08:00:00.000Z",
+            "inbound_body": { "text": "a".repeat(600 * 1024) },
+        })
+        .to_string();
+        let kept = truncate_debug_record_json(&medium, MAX_DEBUG_RECORD_BYTES);
+        let kept_parsed: serde_json::Value = serde_json::from_str(&kept).unwrap();
+        assert!(kept_parsed.get("_truncated").is_none());
+        assert_eq!(
+            kept_parsed["inbound_body"]["text"].as_str().unwrap().len(),
+            600 * 1024
+        );
     }
 }

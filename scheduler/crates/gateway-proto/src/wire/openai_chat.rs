@@ -375,14 +375,6 @@ fn extract_chat_facts_streaming(
                             }
                         }
                     }
-                    "user" => {
-                        if let Some(s) = map.next_value::<Option<String>>()? {
-                            let trimmed = s.trim();
-                            if !trimmed.is_empty() && out.session_key.is_none() {
-                                out.session_key = Some(trimmed.to_owned());
-                            }
-                        }
-                    }
                     "metadata" => {
                         if let Some(meta) = map.next_value::<Option<Value>>()? {
                             if out.session_key.is_none() {
@@ -645,7 +637,6 @@ fn parse_chat_full(raw: &[u8], headers: &HeaderMap) -> Result<NormalizedFlatRequ
         "conversation_id",
         "session_id",
         "thread_id",
-        "user",
     ]
     .iter()
     .find_map(|k| {
@@ -691,7 +682,8 @@ fn parse_chat_full(raw: &[u8], headers: &HeaderMap) -> Result<NormalizedFlatRequ
                 | "seed"
                 | "prompt_cache_key"
                 | "stream"
-        ) {
+        ) || super::is_reserved_internal_extra_key(k.as_str())
+        {
             continue;
         }
         req.passthrough.extra_fields.insert(k.clone(), v.clone());
@@ -2596,5 +2588,48 @@ mod tests {
             .map(|d| d.text.as_str())
             .collect();
         assert_eq!(custom, vec!["Always use Rust 2024."]);
+    }
+
+    #[test]
+    fn openai_chat_body_user_does_not_poison_session_key() {
+        let raw = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "user": "tenant-shared-user-42",
+            "messages": [
+                {"role": "user", "content": "Summarize the quarterly report."}
+            ]
+        }))
+        .unwrap();
+        let headers = HeaderMap::new();
+        let facts = OpenAiChatWireParser.extract_facts(&raw, &headers).unwrap();
+        assert_eq!(
+            facts.session_key, None,
+            "shared OpenAI `user` field must not become facts.session_key"
+        );
+        let parsed = OpenAiChatWireParser
+            .parse_normalized(&raw, &headers)
+            .unwrap();
+        assert_eq!(parsed.facts.session_key, None);
+        assert_eq!(
+            parsed.passthrough.extra_fields.get("user"),
+            Some(&json!("tenant-shared-user-42"))
+        );
+
+        // Explicit `session_id` still populates `facts.session_key`.
+        let raw_explicit = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "user": "tenant-shared-user-42",
+            "session_id": "conv-explicit-9",
+            "messages": [{"role": "user", "content": "Hello"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            OpenAiChatWireParser
+                .extract_facts(&raw_explicit, &headers)
+                .unwrap()
+                .session_key
+                .as_deref(),
+            Some("conv-explicit-9")
+        );
     }
 }

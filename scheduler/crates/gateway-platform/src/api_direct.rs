@@ -30,11 +30,44 @@ use http::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const ANTHROPIC_MAX_CACHE_BREAKPOINTS: usize = 4;
 const DEFAULT_ANTHROPIC_DIRECT_MAX_TOKENS: u32 = 8_192;
 const SKIP_GEMINI_THOUGHT_SIG: &str = "skip_thought_signature_validator";
+const BETA_EXTENDED_CACHE_TTL: &str = "extended-cache-ttl-2025-04-11";
+const BETA_CONTEXT_MANAGEMENT: &str = "context-management-2025-06-27";
+const BETA_COMPACT_20260112: &str = "compact-2026-01-12";
+const BETA_COMPACT_20260904: &str = "compact-2026-09-04";
+const BETA_ADVISOR_TOOL: &str = "advisor-tool-2026-03-01";
+const BETA_STRUCTURED_OUTPUTS: &str = "structured-outputs-2025-12-15";
+
+/// Resolve Anthropic sampling parameters (`temperature`, `top_p`, `top_k`) aligned with
+/// `gateway_proto::body_prep::align_sampling_with_thinking_in_place` (SSOT):
+/// extended thinking (`enabled` / `adaptive` / `between_tools`) rejects custom `temperature`,
+/// `top_p < 0.95`, and `top_k`, so all three are stripped (`None`) when `thinking_active`.
+pub(crate) fn resolve_anthropic_sampling(
+    params: &gateway_ir::GenerationParams,
+    thinking_active: bool,
+) -> (Option<f64>, Option<f64>, Option<u32>) {
+    if thinking_active {
+        (None, None, None)
+    } else {
+        (params.temperature, params.top_p, params.top_k)
+    }
+}
+
+pub(crate) fn is_anthropic_thinking_active(thinking: Option<&Value>) -> bool {
+    thinking
+        .and_then(|t| t.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|ty| {
+            matches!(
+                ty.to_ascii_lowercase().as_str(),
+                "enabled" | "adaptive" | "between_tools"
+            )
+        })
+}
 
 /// Resolves the target upstream model using `SlotContext::model_override`, builder `model_map`,
 /// or `passthrough.extra_fields["model_map"]` (supporting exact, case-insensitive, bare-slug, and
@@ -247,28 +280,18 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
 
         // 4) Thinking & generation parameters
         let (thinking, mut max_tokens) = resolve_anthropic_direct_thinking_and_max_tokens(draft);
-        let thinking_active = thinking
-            .as_ref()
-            .and_then(|t| t.get("type"))
-            .and_then(Value::as_str)
-            .is_some_and(|ty| matches!(ty, "enabled" | "adaptive"));
+        let thinking_active = is_anthropic_thinking_active(thinking.as_ref());
 
         let tool_choice = build_anthropic_direct_tool_choice(draft, has_tools, thinking_active);
 
-        // Anthropic API rejects `temperature != 1.0` / `top_k` when extended thinking is active.
-        let (temperature, top_p, top_k) = if thinking_active {
-            (None, draft.params().top_p, None)
-        } else {
-            (
-                draft.params().temperature,
-                draft.params().top_p,
-                draft.params().top_k,
-            )
-        };
+        // Anthropic API rejects custom `temperature`, `top_p < 0.95`, and `top_k` when thinking is active.
+        let (temperature, top_p, top_k) =
+            resolve_anthropic_sampling(draft.params(), thinking_active);
         if max_tokens == 0 {
             max_tokens = DEFAULT_ANTHROPIC_DIRECT_MAX_TOKENS;
         }
 
+        let has_1h_cache = has_1h_cache_breakpoints(system.as_deref(), tools.as_deref(), &messages);
         let output_config = build_anthropic_direct_output_config(draft);
         let context_management = draft.passthrough().anthropic_context_management.clone();
 
@@ -295,7 +318,8 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
-        let direct_betas = build_anthropic_direct_betas(draft, context_management.as_ref());
+        let direct_betas =
+            build_anthropic_direct_betas(draft, ctx, context_management.as_ref(), has_1h_cache);
         if !direct_betas.is_empty() {
             if let Ok(val) = HeaderValue::from_str(&direct_betas.join(",")) {
                 headers.insert("anthropic-beta", val);
@@ -318,16 +342,119 @@ fn ephemeral_cache_json(ttl: CacheTtl) -> Value {
     })
 }
 
+fn block_has_1h_cache_control(block: &Value) -> bool {
+    block
+        .get("cache_control")
+        .and_then(|cc| cc.get("ttl"))
+        .and_then(Value::as_str)
+        .is_some_and(|ttl| ttl.trim().eq_ignore_ascii_case("1h"))
+}
+
+fn has_1h_cache_breakpoints(
+    system: Option<&[Value]>,
+    tools: Option<&[Value]>,
+    messages: &[Value],
+) -> bool {
+    if system.is_some_and(|blocks| blocks.iter().any(block_has_1h_cache_control)) {
+        return true;
+    }
+    if tools.is_some_and(|list| list.iter().any(block_has_1h_cache_control)) {
+        return true;
+    }
+    messages.iter().any(|msg| {
+        block_has_1h_cache_control(msg)
+            || msg
+                .get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|parts| parts.iter().any(block_has_1h_cache_control))
+    })
+}
+
+fn is_valid_beta_token(tok: &str) -> bool {
+    !tok.is_empty()
+        && !tok
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == ',')
+        && HeaderValue::from_str(tok).is_ok()
+}
+
+fn push_beta_token(
+    betas: &mut Vec<String>,
+    seen_lower: &mut HashSet<String>,
+    rejected_lower: &HashSet<String>,
+    raw: &str,
+) {
+    let tok = raw.trim();
+    if !is_valid_beta_token(tok) {
+        return;
+    }
+    let lower = tok.to_ascii_lowercase();
+    if rejected_lower.contains(&lower) {
+        return;
+    }
+    if seen_lower.insert(lower) {
+        betas.push(tok.to_owned());
+    }
+}
+
 fn build_anthropic_direct_betas(
     draft: &AttemptDraft,
+    ctx: &SlotContext,
     context_management: Option<&Value>,
-) -> Vec<&'static str> {
-    let mut betas: Vec<&'static str> = Vec::new();
+    has_1h_cache: bool,
+) -> Vec<String> {
+    let rejected_lower: HashSet<String> = ctx
+        .sticky_rejected_betas
+        .iter()
+        .map(|b| b.trim().to_ascii_lowercase())
+        .filter(|b| !b.is_empty())
+        .collect();
+    let mut betas: Vec<String> = Vec::new();
+    let mut seen_lower: HashSet<String> = HashSet::new();
+
+    if let Some(inbound_val) = draft
+        .passthrough()
+        .extra_fields
+        .get("inbound_anthropic_betas")
+    {
+        match inbound_val {
+            Value::Array(arr) => {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        for tok in s.split(',') {
+                            push_beta_token(&mut betas, &mut seen_lower, &rejected_lower, tok);
+                        }
+                    }
+                }
+            }
+            Value::String(s) => {
+                for tok in s.split(',') {
+                    push_beta_token(&mut betas, &mut seen_lower, &rejected_lower, tok);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if has_1h_cache {
+        push_beta_token(
+            &mut betas,
+            &mut seen_lower,
+            &rejected_lower,
+            BETA_EXTENDED_CACHE_TTL,
+        );
+    }
+
     let mut wants_compact_20260112 = false;
-    let mut wants_compact_20260904 = false;
+    let mut wants_compact_20260904 = seen_lower.contains(BETA_COMPACT_20260904);
 
     if let Some(cm) = context_management {
-        betas.push("context-management-2025-06-27");
+        push_beta_token(
+            &mut betas,
+            &mut seen_lower,
+            &rejected_lower,
+            BETA_CONTEXT_MANAGEMENT,
+        );
         if let Some(edits) = cm.get("edits").and_then(Value::as_array) {
             for edit in edits {
                 if let Some(ty) = edit.get("type").and_then(Value::as_str) {
@@ -369,9 +496,19 @@ fn build_anthropic_direct_betas(
     }
 
     if wants_compact_20260904 {
-        betas.push("compact-2026-09-04");
+        push_beta_token(
+            &mut betas,
+            &mut seen_lower,
+            &rejected_lower,
+            BETA_COMPACT_20260904,
+        );
     } else if wants_compact_20260112 || has_compaction_history {
-        betas.push("compact-2026-01-12");
+        push_beta_token(
+            &mut betas,
+            &mut seen_lower,
+            &rejected_lower,
+            BETA_COMPACT_20260112,
+        );
     }
 
     let has_advisor_tool = has_advisor_history
@@ -381,13 +518,23 @@ fn build_anthropic_direct_betas(
                 .is_some_and(|st| st.starts_with("advisor_"))
         });
     if has_advisor_tool {
-        betas.push("advisor-tool-2026-03-01");
+        push_beta_token(
+            &mut betas,
+            &mut seen_lower,
+            &rejected_lower,
+            BETA_ADVISOR_TOOL,
+        );
     }
 
     let wants_structured_outputs = draft.params().response_format.is_some()
         || draft.tools().iter().any(|t| t.strict == Some(true));
     if wants_structured_outputs {
-        betas.push("structured-outputs-2025-12-15");
+        push_beta_token(
+            &mut betas,
+            &mut seen_lower,
+            &rejected_lower,
+            BETA_STRUCTURED_OUTPUTS,
+        );
     }
 
     betas
@@ -3994,5 +4141,156 @@ mod tests {
                 .any(|e| matches!(e, FlatStreamEvent::Stop { .. })),
             "truncated Chat stream without finish_reason or [DONE] must not emit Stop"
         );
+    }
+
+    #[test]
+    fn anthropic_api_direct_preserves_valid_caller_betas_dedups_and_adds_1h_cache_beta() {
+        // 1. Caller betas preserved + deduplicated + invalid CR/LF token rejected + sticky rejected filtered + 1h cache beta added.
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        let mut sys = SystemDirective::custom_leading("System with 1h cache");
+        sys.cache_control = Some(CacheControlMark::ephemeral(CacheTtl::OneHour));
+        req.directives.push(sys);
+        req.items.push(FlatItem::user_text(0, "Hello"));
+        req.passthrough.extra_fields.insert(
+            "inbound_anthropic_betas".to_owned(),
+            json!([
+                "interleaved-thinking-2025-05-14",
+                "interleaved-thinking-2025-05-14",
+                "prompt-caching-2024-07-31",
+                "bad\r\nheader",
+                "sticky-drop-beta"
+            ]),
+        );
+        req.after_parse();
+
+        let mut ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Anthropic), "ep-1");
+        ctx.sticky_rejected_betas = vec!["STICKY-DROP-BETA".to_owned()];
+        let out = AnthropicApiDirectBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+            .unwrap();
+        let beta_hdr = out
+            .headers
+            .get("anthropic-beta")
+            .expect("anthropic-beta header must be present")
+            .to_str()
+            .unwrap();
+        let tokens: Vec<&str> = beta_hdr.split(',').collect();
+        assert_eq!(
+            tokens
+                .iter()
+                .filter(|&&t| t == "interleaved-thinking-2025-05-14")
+                .count(),
+            1,
+            "duplicate caller beta must be deduplicated: {beta_hdr}"
+        );
+        assert!(tokens.contains(&"prompt-caching-2024-07-31"));
+        assert!(tokens.contains(&"extended-cache-ttl-2025-04-11"));
+        assert!(!tokens.contains(&"sticky-drop-beta"));
+        assert!(!beta_hdr.contains('\r') && !beta_hdr.contains('\n'));
+
+        // 2. Without inbound betas, a 1h cache breakpoint on a message item still auto-adds `extended-cache-ttl-2025-04-11`.
+        let mut msg_1h_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        let mut user_item = FlatItem::user_text(0, "Cached user turn");
+        user_item.cache_ttl = Some(CacheTtl::OneHour);
+        msg_1h_req.items.push(user_item);
+        msg_1h_req.after_parse();
+
+        let out_1h = AnthropicApiDirectBuilder::default()
+            .fill(
+                &AttemptDraft::from_shared(Arc::new(msg_1h_req)),
+                &SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Anthropic), "ep-1"),
+            )
+            .unwrap();
+        let beta_1h = out_1h
+            .headers
+            .get("anthropic-beta")
+            .expect("1h cache must auto-emit extended-cache-ttl-2025-04-11")
+            .to_str()
+            .unwrap();
+        assert_eq!(beta_1h, "extended-cache-ttl-2025-04-11");
+
+        // 3. Negative control: 5m cache breakpoint without caller betas does NOT emit extended-cache-ttl.
+        let mut msg_5m_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        let mut user_5m = FlatItem::user_text(0, "5m cached user turn");
+        user_5m.cache_ttl = Some(CacheTtl::FiveMin);
+        msg_5m_req.items.push(user_5m);
+        msg_5m_req.after_parse();
+
+        let out_5m = AnthropicApiDirectBuilder::default()
+            .fill(
+                &AttemptDraft::from_shared(Arc::new(msg_5m_req)),
+                &SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Anthropic), "ep-1"),
+            )
+            .unwrap();
+        assert!(out_5m.headers.get("anthropic-beta").is_none());
+    }
+
+    #[test]
+    fn anthropic_api_direct_strips_top_p_temperature_top_k_when_thinking_active() {
+        for proto in [
+            WireProtocol::Anthropic,
+            WireProtocol::Gemini,
+            WireProtocol::OpenAiResponses,
+        ] {
+            let mut req =
+                NormalizedFlatRequest::new(RoutingFacts::new(proto, "claude-sonnet-4-6", false));
+            req.items.push(FlatItem::user_text(0, "Solve step by step"));
+            req.params.thinking = ThinkingMode::Enabled {
+                budget_tokens: Some(4096),
+                display: None,
+            };
+            req.params.temperature = Some(0.4);
+            req.params.top_p = Some(0.7);
+            req.params.top_k = Some(40);
+            req.after_parse();
+
+            let ctx =
+                SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Anthropic), "ep-anth");
+            let out = AnthropicApiDirectBuilder::default()
+                .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+                .unwrap();
+            let body = serde_json::to_value(&out.payload).unwrap();
+            assert_eq!(body["thinking"]["type"], "enabled");
+            assert!(
+                body.get("top_p").is_none(),
+                "top_p must be stripped when thinking is active for {proto:?}: {body}"
+            );
+            assert!(body.get("temperature").is_none());
+            assert!(body.get("top_k").is_none());
+        }
+
+        // Negative control: disabled thinking retains caller temperature / top_p / top_k.
+        let mut off_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        off_req.items.push(FlatItem::user_text(0, "Fast answer"));
+        off_req.params.thinking = ThinkingMode::Disabled;
+        off_req.params.temperature = Some(0.3);
+        off_req.params.top_p = Some(0.7);
+        off_req.params.top_k = Some(16);
+        off_req.after_parse();
+
+        let ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Anthropic), "ep-anth");
+        let off_out = AnthropicApiDirectBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(off_req)), &ctx)
+            .unwrap();
+        let off_body = serde_json::to_value(&off_out.payload).unwrap();
+        assert_eq!(off_body["temperature"], json!(0.3));
+        assert_eq!(off_body["top_p"], json!(0.7));
+        assert_eq!(off_body["top_k"], json!(16));
     }
 }

@@ -264,11 +264,18 @@ impl PlatformBuilder for GeminiNativeBuilder {
         let system_instruction = (!sys_parts.is_empty()).then(|| json!({ "parts": sys_parts }));
 
         // 2. Pre-index `call_id -> wire_tool_name` across all `ToolCall` items for `functionResponse`
+        let wire_tool_name_limit = if is_crag {
+            gateway_proto::wire::gemini::MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN
+        } else {
+            gateway_proto::wire::gemini::MAX_DIRECT_GEMINI_WIRE_TOOL_NAME_LEN
+        };
         let mut call_id_to_name: HashMap<String, String> = HashMap::new();
         for item in draft.items() {
             if let FlatBlock::ToolCall { call_id, name, .. } = &item.block {
-                let wire_name =
-                    gemini_wire_func_name(draft.id_map.to_upstream_tool_name(name.trim()));
+                let wire_name = gemini_wire_func_name_with_limit(
+                    draft.id_map.to_upstream_tool_name(name.trim()),
+                    wire_tool_name_limit,
+                );
                 if !call_id.trim().is_empty() && !wire_name.is_empty() {
                     call_id_to_name.insert(call_id.clone(), wire_name);
                 }
@@ -381,15 +388,21 @@ impl PlatformBuilder for GeminiNativeBuilder {
                     signature,
                 } => {
                     let mapped_name = draft.id_map.to_upstream_tool_name(name.trim());
-                    let wire_name = gemini_wire_func_name(mapped_name);
+                    let wire_name =
+                        gemini_wire_func_name_with_limit(mapped_name, wire_tool_name_limit);
                     if !wire_name.is_empty() {
                         let args_obj = parse_tool_call_args_object(args_json, name, &draft.id_map);
                         let mut fc = Map::new();
                         fc.insert("name".to_owned(), Value::String(wire_name.clone()));
                         fc.insert("args".to_owned(), Value::Object(args_obj));
-                        if !call_id.trim().is_empty() {
-                            let up_id = draft.id_map.to_upstream_tool_id(call_id);
-                            fc.insert("id".to_owned(), Value::String(up_id.to_owned()));
+                        let clean_call_id = call_id.trim();
+                        if !clean_call_id.is_empty() {
+                            if !gateway_proto::wire::gemini::is_synthetic_auto_call_id(
+                                clean_call_id,
+                            ) {
+                                let up_id = draft.id_map.to_upstream_tool_id(clean_call_id);
+                                fc.insert("id".to_owned(), Value::String(up_id.to_owned()));
+                            }
                             call_id_to_name.insert(call_id.clone(), wire_name);
                         }
                         let mut part = Map::new();
@@ -418,7 +431,10 @@ impl PlatformBuilder for GeminiNativeBuilder {
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                                 .map(|n| {
-                                    gemini_wire_func_name(draft.id_map.to_upstream_tool_name(n))
+                                    gemini_wire_func_name_with_limit(
+                                        draft.id_map.to_upstream_tool_name(n),
+                                        wire_tool_name_limit,
+                                    )
                                 })
                                 .filter(|s| !s.is_empty())
                         })
@@ -432,8 +448,11 @@ impl PlatformBuilder for GeminiNativeBuilder {
                     let mut fr = Map::new();
                     fr.insert("name".to_owned(), Value::String(resolved_name));
                     fr.insert("response".to_owned(), Value::Object(response_obj));
-                    if !call_id.trim().is_empty() {
-                        let up_id = draft.id_map.to_upstream_tool_id(call_id);
+                    let clean_call_id = call_id.trim();
+                    if !clean_call_id.is_empty()
+                        && !gateway_proto::wire::gemini::is_synthetic_auto_call_id(clean_call_id)
+                    {
+                        let up_id = draft.id_map.to_upstream_tool_id(clean_call_id);
                         fr.insert("id".to_owned(), Value::String(up_id.to_owned()));
                     }
                     push_part(
@@ -562,8 +581,9 @@ impl PlatformBuilder for GeminiNativeBuilder {
             };
             (None, tc)
         } else {
-            let built_tools = build_gemini_tools(draft);
-            let built_tc = build_gemini_tool_config(draft, built_tools.is_some());
+            let built_tools = build_gemini_tools(draft, wire_tool_name_limit);
+            let built_tc =
+                build_gemini_tool_config(draft, built_tools.is_some(), wire_tool_name_limit);
             (built_tools, built_tc)
         };
 
@@ -638,6 +658,11 @@ impl PlatformBuilder for GeminiNativeBuilder {
                     "x-craggemini-session-ephemeral",
                     HeaderValue::from_static("1"),
                 );
+            } else {
+                headers.insert(
+                    "x-craggemini-provider-result",
+                    HeaderValue::from_static("1"),
+                );
             }
             let path = if is_responses_compact_route {
                 if ctx.account_id.is_empty() {
@@ -675,12 +700,26 @@ impl PlatformBuilder for GeminiNativeBuilder {
                 );
             }
             if !is_compact {
-                if let Some(session_seed) = draft
+                let is_ephemeral_probe =
+                    extra.get("is_ephemeral_probe").and_then(Value::as_bool) == Some(true);
+                if is_ephemeral_probe {
+                    headers.insert(
+                        "x-craggemini-session-ephemeral",
+                        HeaderValue::from_static("1"),
+                    );
+                } else if let Some(session_seed) = draft
                     .facts()
                     .session_key
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        extra
+                            .get("scheduler_session_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
                 {
                     let owner_scope = extra.get("owner_scope").and_then(Value::as_str);
                     let pool_id = extra.get("pool_id").and_then(Value::as_str);
@@ -692,6 +731,9 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         ctx.account_id.as_str(),
                         session_seed,
                     );
+                    if let Ok(hv) = HeaderValue::from_str(&scoped_conv_id) {
+                        headers.insert("x-craggemini-conversation-id", hv);
+                    }
                     env_obj.insert("conversation_id".to_owned(), Value::String(scoped_conv_id));
                 }
             }
@@ -889,29 +931,14 @@ fn normalize_gemini_model_and_effort(raw: &str) -> (String, Option<String>) {
 }
 
 pub fn gemini_wire_func_name(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let mut sanitized = String::with_capacity(trimmed.len().min(64));
-    for ch in trimmed.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | ':' | '-') {
-            sanitized.push(ch);
-        } else {
-            sanitized.push('_');
-        }
-    }
-    if !sanitized
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-    {
-        sanitized.insert_str(0, "_x_");
-    }
-    if sanitized.len() > 64 {
-        sanitized.truncate(64);
-    }
-    sanitized
+    gemini_wire_func_name_with_limit(
+        raw,
+        gateway_proto::wire::gemini::MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN,
+    )
+}
+
+fn gemini_wire_func_name_with_limit(raw: &str, max_len: usize) -> String {
+    gateway_proto::wire::gemini::make_gemini_wire_tool_name(raw, max_len, None)
 }
 
 fn valid_gemini_signature_str(sig: Option<&VendorSignature>, ctx: &SlotContext) -> Option<String> {
@@ -1258,7 +1285,7 @@ fn sanitize_gemini_parameters_schema(schema: &Value, depth: usize) -> Value {
     Value::Object(out)
 }
 
-fn build_gemini_tools(draft: &AttemptDraft) -> Option<Vec<Value>> {
+fn build_gemini_tools(draft: &AttemptDraft, wire_tool_name_limit: usize) -> Option<Vec<Value>> {
     let mut func_decls: Vec<Value> = Vec::new();
     let mut extra_google_tools: Vec<Value> = Vec::new();
 
@@ -1275,7 +1302,7 @@ fn build_gemini_tools(draft: &AttemptDraft) -> Option<Vec<Value>> {
             continue;
         }
         let mapped_name = draft.id_map.to_upstream_tool_name(tool.name.trim());
-        let wire_name = gemini_wire_func_name(mapped_name);
+        let wire_name = gemini_wire_func_name_with_limit(mapped_name, wire_tool_name_limit);
         if wire_name.is_empty() {
             continue;
         }
@@ -1304,7 +1331,11 @@ fn build_gemini_tools(draft: &AttemptDraft) -> Option<Vec<Value>> {
     (!tools_out.is_empty()).then_some(tools_out)
 }
 
-fn build_gemini_tool_config(draft: &AttemptDraft, has_tools: bool) -> Option<Value> {
+fn build_gemini_tool_config(
+    draft: &AttemptDraft,
+    has_tools: bool,
+    wire_tool_name_limit: usize,
+) -> Option<Value> {
     if !has_tools {
         return None;
     }
@@ -1315,7 +1346,10 @@ fn build_gemini_tool_config(draft: &AttemptDraft, has_tools: bool) -> Option<Val
             "functionCallingConfig": { "mode": "ANY" }
         })),
         ToolChoice::Tool { name } => {
-            let wire_name = gemini_wire_func_name(draft.id_map.to_upstream_tool_name(name.trim()));
+            let wire_name = gemini_wire_func_name_with_limit(
+                draft.id_map.to_upstream_tool_name(name.trim()),
+                wire_tool_name_limit,
+            );
             Some(json!({
                 "functionCallingConfig": {
                     "mode": "ANY",
@@ -1331,7 +1365,12 @@ fn build_gemini_tool_config(draft: &AttemptDraft, has_tools: bool) -> Option<Val
             };
             let names: Vec<String> = tools
                 .iter()
-                .map(|n| gemini_wire_func_name(draft.id_map.to_upstream_tool_name(n.trim())))
+                .map(|n| {
+                    gemini_wire_func_name_with_limit(
+                        draft.id_map.to_upstream_tool_name(n.trim()),
+                        wire_tool_name_limit,
+                    )
+                })
                 .filter(|n| !n.is_empty())
                 .collect();
             Some(json!({
@@ -2152,10 +2191,7 @@ impl GeminiUpstreamEventDecoder {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            let mut clean_name = clean_inbound_gemini_tool_name(raw_name);
-            if let Some(ref map) = self.id_map {
-                clean_name = map.to_client_tool_name(&clean_name).to_owned();
-            }
+            let clean_name = restore_inbound_gemini_tool_name(raw_name, self.id_map.as_ref());
             if clean_name.trim().is_empty() {
                 return;
             }
@@ -2540,17 +2576,22 @@ impl UpstreamEventDecoder for GeminiUpstreamEventDecoder {
     }
 }
 
-fn clean_inbound_gemini_tool_name(raw: &str) -> String {
-    let mut s = raw.trim();
-    for prefix in ["mcp__craggemini__", "mcp_crag_", "default_api:", "_x_"] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            if !rest.is_empty() {
-                s = rest;
-                break;
-            }
+fn restore_inbound_gemini_tool_name(raw: &str, id_map: Option<&AttemptIdMap>) -> String {
+    let stripped = gateway_proto::wire::gemini::strip_gemini_tool_transport_prefixes(raw);
+    if let Some(map) = id_map {
+        let mapped = map.to_client_tool_name(stripped);
+        if mapped != stripped {
+            return mapped.to_owned();
         }
     }
-    s.to_owned()
+    let without_lead = stripped
+        .strip_prefix(gateway_proto::wire::gemini::GEMINI_WIRE_TOOL_NAME_LEAD)
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(stripped);
+    if let Some(map) = id_map {
+        return map.to_client_tool_name(without_lead).to_owned();
+    }
+    without_lead.to_owned()
 }
 
 fn restore_tool_call_args(
@@ -3320,6 +3361,101 @@ mod tests {
     }
 
     #[test]
+    fn craggemini_emits_conversation_id_and_header_for_stateless_scheduler_session() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-2.5-pro",
+            true,
+        ));
+        req.items.push(FlatItem::user_text(
+            0,
+            "Analyze the Rust scheduler sticky routing state machine in detail.",
+        ));
+        req.passthrough.extra_fields.insert(
+            "scheduler_session_id".to_owned(),
+            Value::String("99999999-8888-4777-8666-555555555555".to_owned()),
+        );
+        req.passthrough.extra_fields.insert(
+            "pool_id".to_owned(),
+            Value::String("__virtual_gemini__".to_owned()),
+        );
+        req.passthrough
+            .extra_fields
+            .insert("api_key_id".to_owned(), Value::String("key_abc".to_owned()));
+        req.passthrough.extra_fields.insert(
+            "owner_scope".to_owned(),
+            Value::String("user:u_1".to_owned()),
+        );
+        req.after_parse();
+
+        let draft = AttemptDraft::from_shared(Arc::new(req.clone()));
+        let mut ctx = SlotContext::new(TargetChannel::GeminiCrag, "gemini-slot-1");
+        ctx.account_id = CompactString::const_new("acct-gem-1");
+
+        let out = GeminiNativeBuilder::default().fill(&draft, &ctx).unwrap();
+        let expected_conv_id = derive_scoped_gemini_conversation_id(
+            Some("user:u_1"),
+            Some("__virtual_gemini__"),
+            Some("key_abc"),
+            "acct-gem-1",
+            "99999999-8888-4777-8666-555555555555",
+        );
+        assert!(expected_conv_id.starts_with("cs_"));
+        assert_eq!(expected_conv_id.len(), 27);
+        assert_eq!(
+            out.transport_envelope
+                .as_ref()
+                .and_then(|e| e.get("conversation_id"))
+                .and_then(Value::as_str),
+            Some(expected_conv_id.as_str()),
+            "stateless Gemini must transmit conversation_id in envelope"
+        );
+        assert_eq!(
+            out.headers
+                .get("x-craggemini-conversation-id")
+                .and_then(|v| v.to_str().ok()),
+            Some(expected_conv_id.as_str()),
+            "stateless Gemini must transmit matching X-Craggemini-Conversation-Id header"
+        );
+        assert_eq!(
+            out.headers
+                .get("x-craggemini-provider-result")
+                .and_then(|v| v.to_str().ok()),
+            Some("1"),
+        );
+
+        // Ephemeral short probe must set `X-Craggemini-Session-Ephemeral: 1` and omit conversation_id.
+        let mut probe_draft = AttemptDraft::from_shared(Arc::new(req));
+        probe_draft
+            .passthrough_mut()
+            .extra_fields
+            .insert("is_ephemeral_probe".to_owned(), Value::Bool(true));
+        let out_probe = GeminiNativeBuilder::default()
+            .fill(&probe_draft, &ctx)
+            .unwrap();
+        assert_eq!(
+            out_probe
+                .headers
+                .get("x-craggemini-session-ephemeral")
+                .and_then(|v| v.to_str().ok()),
+            Some("1"),
+        );
+        assert!(
+            out_probe
+                .headers
+                .get("x-craggemini-conversation-id")
+                .is_none()
+        );
+        assert!(
+            out_probe
+                .transport_envelope
+                .as_ref()
+                .and_then(|e| e.get("conversation_id"))
+                .is_none()
+        );
+    }
+
+    #[test]
     fn builder_preserves_downgraded_custom_system_from_mixed_agy_while_dropping_pure_official_harness()
      {
         let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
@@ -3357,5 +3493,218 @@ mod tests {
             .unwrap();
         assert_eq!(sys_parts.len(), 1);
         assert_eq!(sys_parts[0]["text"], "CUSTOM_KEEP_JSON_RULE");
+    }
+
+    #[test]
+    fn crag_builder_omits_synthetic_auto_call_ids_but_preserves_explicit_call_ids() {
+        // 1. Inbound Gemini SDK omitting `functionCall.id` / `functionResponse.id`:
+        //    `after_parse()` pairs internally via `call_auto_1`, which MUST NOT leak onto wire
+        //    so CRAGGemini `resume.rs` takes the `!has_any_call_id` name-match `ToolContinuation` path!
+        let mut req_no_id = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-4-hydrogen",
+            true,
+        ));
+        req_no_id.tools.push(FlatToolDef::function(
+            "exec_command",
+            Some("Run command".to_owned()),
+            json!({"type": "object", "properties": {"cmd": {"type": "string"}}}),
+        ));
+        req_no_id
+            .items
+            .push(FlatItem::user_text(0, "Fix CLIXML stderr decoding"));
+        req_no_id.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolCall {
+                call_id: String::new(),
+                name: "exec_command".to_owned(),
+                args_json: r#"{"cmd":"ls"}"#.to_owned(),
+                signature: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req_no_id.items.push(FlatItem {
+            turn_index: 2,
+            role: FlatRole::User,
+            block: FlatBlock::ToolResult {
+                call_id: String::new(),
+                tool_name: Some("exec_command".to_owned()),
+                output_text: "src/main.rs".to_owned(),
+                attachments: Vec::new(),
+                is_error: false,
+                loaded_tools: Vec::new(),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req_no_id.after_parse();
+        assert!(
+            matches!(&req_no_id.items[1].block, FlatBlock::ToolCall { call_id, .. } if call_id == "call_auto_1")
+        );
+
+        let draft = AttemptDraft::from_shared(Arc::new(req_no_id));
+        let mut ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-1");
+        ctx.account_id = CompactString::const_new("acct-1");
+        let out = GeminiNativeBuilder::default().fill(&draft, &ctx).unwrap();
+
+        let fc = &out.payload.contents[1]["parts"][0]["functionCall"];
+        let fr = &out.payload.contents[2]["parts"][0]["functionResponse"];
+        assert_eq!(fc["name"], "exec_command");
+        assert!(
+            fc.get("id").is_none(),
+            "synthetic call_auto_1 MUST NOT be emitted on functionCall.id: {fc}"
+        );
+        assert_eq!(fr["name"], "exec_command");
+        assert!(
+            fr.get("id").is_none(),
+            "synthetic call_auto_1 MUST NOT be emitted on functionResponse.id: {fr}"
+        );
+
+        // 2. Explicit upstream `call_<uuid32>` ID MUST be preserved verbatim for exact-ID ToolContinuation.
+        let mut req_with_id = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-4-hydrogen",
+            true,
+        ));
+        req_with_id
+            .items
+            .push(FlatItem::user_text(0, "Inspect repo"));
+        req_with_id.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolCall {
+                call_id: "call_0123456789abcdef0123456789abcdef".to_owned(),
+                name: "exec_command".to_owned(),
+                args_json: r#"{"cmd":"pwd"}"#.to_owned(),
+                signature: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req_with_id.items.push(FlatItem {
+            turn_index: 2,
+            role: FlatRole::User,
+            block: FlatBlock::ToolResult {
+                call_id: "call_0123456789abcdef0123456789abcdef".to_owned(),
+                tool_name: Some("exec_command".to_owned()),
+                output_text: "/app".to_owned(),
+                attachments: Vec::new(),
+                is_error: false,
+                loaded_tools: Vec::new(),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req_with_id.after_parse();
+        let draft_id = AttemptDraft::from_shared(Arc::new(req_with_id));
+        let out_id = GeminiNativeBuilder::default()
+            .fill(&draft_id, &ctx)
+            .unwrap();
+        assert_eq!(
+            out_id.payload.contents[1]["parts"][0]["functionCall"]["id"],
+            "call_0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(
+            out_id.payload.contents[2]["parts"][0]["functionResponse"]["id"],
+            "call_0123456789abcdef0123456789abcdef"
+        );
+    }
+
+    #[test]
+    fn crag_long_tools_and_special_char_names_round_trip_without_collision() {
+        let long_a =
+            "mcp__very_long_enterprise_server_name__execute_complex_database_migration_alpha";
+        let long_b =
+            "mcp__very_long_enterprise_server_name__execute_complex_database_migration_beta";
+        let dotted = "ns.tool:v1";
+        let digit_lead = "123_runner";
+
+        let mut used = std::collections::HashSet::new();
+        let wire_a = gateway_proto::wire::gemini::make_gemini_wire_tool_name(
+            long_a,
+            gateway_proto::wire::gemini::MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN,
+            Some(&mut used),
+        );
+        let wire_b = gateway_proto::wire::gemini::make_gemini_wire_tool_name(
+            long_b,
+            gateway_proto::wire::gemini::MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN,
+            Some(&mut used),
+        );
+        let wire_dot = gateway_proto::wire::gemini::make_gemini_wire_tool_name(
+            dotted,
+            gateway_proto::wire::gemini::MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN,
+            Some(&mut used),
+        );
+        let wire_num = gateway_proto::wire::gemini::make_gemini_wire_tool_name(
+            digit_lead,
+            gateway_proto::wire::gemini::MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN,
+            Some(&mut used),
+        );
+
+        for w in [&wire_a, &wire_b, &wire_dot, &wire_num] {
+            assert!(w.len() <= 55, "wire name exceeds 55B CRAGGemini limit: {w}");
+            assert!(
+                w.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+                "wire name must match agy ^[A-Za-z_][A-Za-z0-9_-]*$: {w}"
+            );
+        }
+        assert_ne!(
+            wire_a, wire_b,
+            "long tools sharing 60B prefix must hash-disambiguate"
+        );
+        assert_eq!(wire_dot, "ns_tool_v1");
+        assert_eq!(wire_num, "_x_123_runner");
+
+        let mut id_map = AttemptIdMap::new();
+        id_map.record_tool_name(long_a, &wire_a);
+        id_map.record_tool_name(long_b, &wire_b);
+        id_map.record_tool_name(dotted, &wire_dot);
+        id_map.record_tool_name(digit_lead, &wire_num);
+
+        // Upstream decoder must strip all CRAG MCP/namespace prefixes and restore exact original names.
+        for (upstream_wire, expected_client) in [
+            (format!("mcp_crag_{wire_a}"), long_a),
+            (format!("mcp__crag__{wire_b}"), long_b),
+            (format!("mcp_craggemini_{wire_dot}"), dotted),
+            (
+                format!("mcp__craggemini__default_api:{wire_num}"),
+                digit_lead,
+            ),
+        ] {
+            let mut dec = GeminiUpstreamEventDecoder::new(
+                Some(CompactString::const_new("acct-1")),
+                "gemini-4-hydrogen",
+            )
+            .with_id_map(id_map.clone());
+            let sse = format!(
+                "data: {{\"candidates\":[{{\"content\":{{\"role\":\"model\",\"parts\":[{{\"functionCall\":{{\"id\":\"call_abc\",\"name\":\"{upstream_wire}\",\"args\":{{}}}}}}]}},\"finishReason\":\"STOP\"}}]}}\n\n"
+            );
+            let mut events = Vec::new();
+            dec.decode_chunk(None, &sse, &mut events).unwrap();
+            dec.finish(&mut events).unwrap();
+            let called_name = events
+                .iter()
+                .find_map(|e| match e {
+                    FlatStreamEvent::ToolCallStart { name, .. } => Some(name.as_str()),
+                    _ => None,
+                })
+                .expect("expected ToolCallStart");
+            assert_eq!(called_name, expected_client);
+        }
     }
 }

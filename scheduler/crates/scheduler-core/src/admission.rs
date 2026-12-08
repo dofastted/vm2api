@@ -15,7 +15,7 @@ use compact_str::CompactString;
 use dashmap::DashMap;
 use scheduler_proto::{
     AcquireRequest, ActiveHoursWindow, AnthropicQuotaPolicy, BackendNodeConfig, CodexQuotaPolicy,
-    ExcludeReason, ExcludedEntry, MemberRole, NodeKey, NodeQuotaOverride, NodeType,
+    ExcludeReason, ExcludedEntry, MemberRole, ModelFamily, NodeKey, NodeQuotaOverride, NodeType,
     PoolAvailabilityState, PoolConfig, PoolMemberConfig, Provider, RestrictReason,
     UnavailableReason,
 };
@@ -354,6 +354,41 @@ fn is_hard_non_quota_park_reason(reason: Option<&str>) -> bool {
         || lower.contains("auth")
         || lower.contains("oauth_revoked")
         || lower.contains("offline")
+}
+
+/// Returns `true` when runtime node state is hard-unavailable for scheduling
+/// (permanent ban, `schedulable=false`, `proxy_ready=false`, `crag_license_ok=false`,
+/// `auth_error` cooldown, or a hard non-quota `temp_unschedulable` park).
+/// Excludes transient capacity saturation, active-hours rest, 429/529, and quota gates.
+pub(crate) fn is_node_state_hard_unavailable(
+    st: &NodeMutable,
+    node_cfg: Option<&BackendNodeConfig>,
+    now_ms: u64,
+) -> bool {
+    if st.permanent_unschedulable || !st.schedulable || !st.proxy_ready || !st.crag_license_ok {
+        return true;
+    }
+    if st.node_cooldown_until_ms > now_ms
+        && st.node_cooldown_reason.as_deref() == Some("auth_error")
+    {
+        return true;
+    }
+    let (park_until, park_reason) = if st.temp_park_live_authoritative {
+        (
+            st.temp_unschedulable_until_ms,
+            st.temp_unschedulable_reason.as_deref(),
+        )
+    } else {
+        (
+            st.temp_unschedulable_until_ms
+                .or_else(|| node_cfg.and_then(|n| n.temp_unschedulable_until_ms)),
+            st.temp_unschedulable_reason
+                .as_deref()
+                .or_else(|| node_cfg.and_then(|n| n.temp_unschedulable_reason.as_deref())),
+        )
+    };
+    temp_park_detail_live(park_until, park_reason, now_ms).is_some()
+        && is_hard_non_quota_park_reason(park_reason)
 }
 
 #[inline]
@@ -909,7 +944,7 @@ pub fn classify_node_with_state(
             cls.live_reason = Some("permanent_ban");
             return (cls, metrics);
         }
-        if !st.schedulable {
+        if !st.schedulable && !is_timed_all_api_keys_cooling(st) {
             cls.push_unavailable(classify_unschedulable_reason(
                 st.unschedulable_reason.as_deref(),
             ));
@@ -1009,9 +1044,11 @@ pub fn classify_node_with_state(
                 cls.exclude_reason = Some(ExcludeReason::NodeCooldown);
                 cls.exclude_detail = Some(format!("cooldown_left_ms={left}"));
                 cls.live_reason = Some("cooldown");
-                cls.probe_eligible_until_ms = Some(st.node_cooldown_until_ms);
-                cls.probe_in_flight = st.probe_in_flight;
-                cls.last_probe_at_ms = st.last_probe_at_ms;
+                if unavail != UnavailableReason::AuthDead {
+                    cls.probe_eligible_until_ms = Some(st.node_cooldown_until_ms);
+                    cls.probe_in_flight = st.probe_in_flight;
+                    cls.last_probe_at_ms = st.last_probe_at_ms;
+                }
                 return (cls, metrics);
             }
         }
@@ -1067,7 +1104,11 @@ pub fn classify_node_with_state(
             cls.live_reason = Some("unschedulable");
             return (cls, metrics);
         }
-        cls.push_restrict(RestrictReason::QuotaGateReached);
+        if park_reason == Some("all_api_keys_cooling") {
+            cls.push_restrict(RestrictReason::RateLimited429);
+        } else {
+            cls.push_restrict(RestrictReason::QuotaGateReached);
+        }
         cls.restricted_band = cls.restricted_band.max(2);
         cls.dispatchable_now = false;
         if let Some(until) = park_until {
@@ -1106,7 +1147,11 @@ pub fn classify_node_with_state(
             if quota_soft_exhausted_with_state(node, st_opt, &metrics, &snap.raw.codex_quota) {
                 let (lim5, lim7, block5, block7) =
                     effective_codex_limits(node, st_opt, &snap.raw.codex_quota);
-                cls.push_restrict(RestrictReason::QuotaGateReached);
+                if park_reason == Some("all_api_keys_cooling") {
+                    cls.push_restrict(RestrictReason::RateLimited429);
+                } else {
+                    cls.push_restrict(RestrictReason::QuotaGateReached);
+                }
                 cls.restricted_band = cls.restricted_band.max(2);
                 cls.dispatchable_now = false;
                 if let Some(st) = st_opt {
@@ -1177,7 +1222,11 @@ pub fn classify_node_with_state(
                     let strict_no_probe =
                         node.node_type == NodeType::GeminiEnv && active.has_quota_exhausted;
                     if active.has_quota_exhausted {
-                        cls.push_restrict(RestrictReason::QuotaGateReached);
+                        if park_reason == Some("all_api_keys_cooling") {
+                            cls.push_restrict(RestrictReason::RateLimited429);
+                        } else {
+                            cls.push_restrict(RestrictReason::QuotaGateReached);
+                        }
                     } else {
                         cls.push_restrict(RestrictReason::RateLimited429);
                     }
@@ -1222,16 +1271,18 @@ pub fn classify_node_with_state(
 
     // 2f. Per-node model allowlist (request-level filter; never marks node restricted in `/live`)
     if let Some(req) = req_opt {
-        let allowlist: &[CompactString] = match st_opt {
-            Some(st) if st.model_allowlist_live_authoritative => &st.model_allowlist_live,
-            _ => &node.model_allowlist,
-        };
-        if !allowlist.is_empty() && !model_matches_allowlist(allowlist, &req.model) {
-            cls.dispatchable_now = false;
-            if cls.exclude_reason.is_none() {
-                cls.exclude_reason = Some(ExcludeReason::ModelUnsupported);
-                cls.exclude_detail =
-                    Some(format!("model '{}' not in node model_allowlist", req.model));
+        if !skip_model_allowlist_for_wildcard_probe(req) {
+            let allowlist: &[CompactString] = match st_opt {
+                Some(st) if st.model_allowlist_live_authoritative => &st.model_allowlist_live,
+                _ => &node.model_allowlist,
+            };
+            if !allowlist.is_empty() && !model_matches_allowlist(allowlist, &req.model) {
+                cls.dispatchable_now = false;
+                if cls.exclude_reason.is_none() {
+                    cls.exclude_reason = Some(ExcludeReason::ModelUnsupported);
+                    cls.exclude_detail =
+                        Some(format!("model '{}' not in node model_allowlist", req.model));
+                }
             }
         }
     }
@@ -1523,8 +1574,11 @@ pub fn filter_members_detailed<'a>(
             }
         }
 
+        let wildcard_probe = skip_model_allowlist_for_wildcard_probe(req);
+
         // Model allowlist on API key
-        if !req.api_key_scope.allowed_models.is_empty()
+        if !wildcard_probe
+            && !req.api_key_scope.allowed_models.is_empty()
             && !model_matches(&req.api_key_scope.allowed_models, &req.model)
         {
             if collect_explain {
@@ -1538,8 +1592,24 @@ pub fn filter_members_detailed<'a>(
             continue;
         }
 
+        // Protocol compatibility on ApiEndpoint nodes (fail-closed on mismatch)
+        if let Err(detail) = api_endpoint_matches_request(node, req) {
+            if collect_explain {
+                excluded.push(ExcludedEntry {
+                    pool_id: pool.id.clone(),
+                    node: node.node_key.clone(),
+                    reason: ExcludeReason::CapabilityMismatch,
+                    detail,
+                });
+            }
+            continue;
+        }
+
         // Model support on node
-        if !node.supported_models.is_empty() && !model_matches(&node.supported_models, &req.model) {
+        if !wildcard_probe
+            && !node.supported_models.is_empty()
+            && !model_matches(&node.supported_models, &req.model)
+        {
             if collect_explain {
                 excluded.push(ExcludedEntry {
                     pool_id: pool.id.clone(),
@@ -1732,12 +1802,20 @@ pub fn request_matches_static_node(
     ) {
         return false;
     }
-    if !req.api_key_scope.allowed_models.is_empty()
+    let wildcard_probe = skip_model_allowlist_for_wildcard_probe(req);
+    if !wildcard_probe
+        && !req.api_key_scope.allowed_models.is_empty()
         && !model_matches(&req.api_key_scope.allowed_models, &req.model)
     {
         return false;
     }
-    if !node.supported_models.is_empty() && !model_matches(&node.supported_models, &req.model) {
+    if api_endpoint_matches_request(node, req).is_err() {
+        return false;
+    }
+    if !wildcard_probe
+        && !node.supported_models.is_empty()
+        && !model_matches(&node.supported_models, &req.model)
+    {
         return false;
     }
     let _ = pool;
@@ -1758,6 +1836,93 @@ fn tenant_owner_mismatch(
     match node_owner.filter(|s| !s.is_empty()) {
         Some(no) => no != req_owner,
         None => req_owner != PLATFORM_OWNER_SENTINEL && strict_tenant_only,
+    }
+}
+
+#[inline]
+fn skip_model_allowlist_for_wildcard_probe(req: &AcquireRequest) -> bool {
+    req.is_ephemeral_probe && req.no_queue && req.model.trim().is_empty()
+}
+
+#[inline]
+fn is_timed_all_api_keys_cooling(st: &NodeMutable) -> bool {
+    st.unschedulable_reason.as_deref() == Some("no_ready_api_key")
+        && st.temp_unschedulable_reason.as_deref() == Some("all_api_keys_cooling")
+        && st.temp_unschedulable_until_ms.is_some_and(|u| u > 0)
+}
+
+fn protocol_str_to_model_family(raw: &str) -> Option<ModelFamily> {
+    let p = raw.trim().to_ascii_lowercase();
+    if p.is_empty() {
+        return None;
+    }
+    if p.contains("anthropic") || p.contains("claude") {
+        Some(ModelFamily::Claude)
+    } else if p.contains("openai")
+        || p.contains("responses")
+        || p.contains("chat")
+        || p.contains("codex")
+    {
+        Some(ModelFamily::Openai)
+    } else if p.contains("google") || p.contains("gemini") {
+        Some(ModelFamily::Gemini)
+    } else {
+        None
+    }
+}
+
+fn api_endpoint_protocol_family(node: &BackendNodeConfig) -> Option<ModelFamily> {
+    if let Some(proto) = node
+        .protocol
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return protocol_str_to_model_family(proto);
+    }
+    match node.provider {
+        Provider::Anthropic => Some(ModelFamily::Claude),
+        Provider::Openai => Some(ModelFamily::Openai),
+        Provider::Google => Some(ModelFamily::Gemini),
+        Provider::ApiCustom => None,
+    }
+}
+
+fn request_target_family(req: &AcquireRequest) -> Option<ModelFamily> {
+    if req.model_family != ModelFamily::Other {
+        Some(req.model_family)
+    } else {
+        protocol_str_to_model_family(&req.protocol)
+    }
+}
+
+fn api_endpoint_matches_request(
+    node: &BackendNodeConfig,
+    req: &AcquireRequest,
+) -> Result<(), String> {
+    if node.node_type != NodeType::ApiEndpoint {
+        return Ok(());
+    }
+    let ep_fam = api_endpoint_protocol_family(node);
+    let req_fam = request_target_family(req);
+    match (ep_fam, req_fam) {
+        (Some(ef), Some(rf)) if ef == rf => Ok(()),
+        (Some(ef), Some(rf)) => Err(format!(
+            "api_endpoint protocol '{}' ({}) incompatible with target {}",
+            node.protocol.as_deref().unwrap_or(""),
+            ef.as_str(),
+            rf.as_str(),
+        )),
+        (None, Some(rf)) => Err(format!(
+            "api_endpoint protocol '{}' unknown/missing for target {}",
+            node.protocol.as_deref().unwrap_or(""),
+            rf.as_str(),
+        )),
+        (Some(_), None) => Ok(()),
+        (None, None) => Err(format!(
+            "api_endpoint protocol '{}' unknown/missing",
+            node.protocol.as_deref().unwrap_or(""),
+        )),
     }
 }
 
@@ -1990,4 +2155,298 @@ pub(crate) fn evaluate_pool_member_live<'a>(
         continuing_known_session: false,
         continuing_own_session: false,
     })
+}
+
+#[cfg(test)]
+mod api_endpoint_protocol_tests {
+    use super::*;
+    use scheduler_proto::{ConfigSnapshot, NodeCapacityConfig, WeightTierMode};
+
+    fn api_node(
+        id: &str,
+        provider: Provider,
+        protocol: Option<&str>,
+        supported_models: Vec<&str>,
+    ) -> BackendNodeConfig {
+        BackendNodeConfig {
+            node_key: CompactString::from(format!("api_endpoint:{id}")),
+            node_type: NodeType::ApiEndpoint,
+            node_id: CompactString::from(id),
+            provider,
+            protocol: protocol.map(CompactString::from),
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 5,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: supported_models
+                .into_iter()
+                .map(CompactString::from)
+                .collect(),
+            capacity: NodeCapacityConfig::default(),
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+        }
+    }
+
+    fn acq_req(model: &str, model_family: ModelFamily, protocol: &str) -> AcquireRequest {
+        AcquireRequest {
+            request_id: CompactString::const_new("req-1"),
+            attempt_no: 1,
+            controller_epoch: CompactString::const_new("ep1"),
+            min_config_version: 0,
+            origin_pool_id: CompactString::const_new("pool_1"),
+            jev_downgrade_pool_id: None,
+            api_key_scope: Default::default(),
+            model: CompactString::from(model),
+            model_family,
+            protocol: CompactString::from(protocol),
+            machine_id: None,
+            session_id: CompactString::const_new("sess-1"),
+            session_id_source: None,
+            parent_session_id: None,
+            is_ephemeral_probe: false,
+            no_queue: false,
+            is_admin_diagnostic: false,
+            pin_node_key: None,
+            exclude_nodes: vec![],
+            keep_pin_on_model_gate: false,
+            model_gated_node_keys: vec![],
+            skip_session_gate: false,
+            session_affinity_first: true,
+            continuing_node_keys: vec![],
+            quota_group: None,
+            is_large_cold: false,
+            estimated_uncached_tokens: None,
+            is_fable_model: false,
+            model_group: None,
+            bypass_model_group_quota: false,
+        }
+    }
+
+    #[test]
+    fn api_endpoint_rejects_cross_protocol_and_enforces_supported_models() {
+        let gem_ep = api_node("goog-1", Provider::Google, Some("gemini"), vec![]);
+        let ant_ep = api_node(
+            "anth-1",
+            Provider::Anthropic,
+            Some("anthropic"),
+            vec!["claude-sonnet-4-6"],
+        );
+        let unknown_ep = api_node("unk-1", Provider::ApiCustom, None, vec![]);
+
+        let pool = PoolConfig {
+            id: CompactString::const_new("pool_1"),
+            members: vec![
+                PoolMemberConfig {
+                    node_key: gem_ep.node_key.clone(),
+                    node_type: NodeType::ApiEndpoint,
+                    node_id: gem_ep.node_id.clone(),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    member_order: 0,
+                },
+                PoolMemberConfig {
+                    node_key: ant_ep.node_key.clone(),
+                    node_type: NodeType::ApiEndpoint,
+                    node_id: ant_ep.node_id.clone(),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    member_order: 1,
+                },
+                PoolMemberConfig {
+                    node_key: unknown_ep.node_key.clone(),
+                    node_type: NodeType::ApiEndpoint,
+                    node_id: unknown_ep.node_id.clone(),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    member_order: 2,
+                },
+            ],
+            ..Default::default()
+        };
+        let snap = IndexedSnapshot::from_config(ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool.clone()],
+            nodes: vec![gem_ep.clone(), ant_ep.clone(), unknown_ep.clone()],
+            ..Default::default()
+        });
+        let nodes = DashMap::new();
+
+        // 1. Native Anthropic request -> admits ant_ep, rejects gem_ep & unknown_ep (fail-closed)
+        let req_claude = acq_req("claude-sonnet-4-6", ModelFamily::Claude, "anthropic");
+        let (adm, excl) = filter_members(&snap, &snap.raw.pools[0], &req_claude, &nodes, 1_000);
+        assert_eq!(adm.len(), 1);
+        assert_eq!(adm[0].node_key, "api_endpoint:anth-1");
+        assert!(
+            excl.iter().any(|e| e.node == "api_endpoint:goog-1"
+                && e.reason == ExcludeReason::CapabilityMismatch)
+        );
+        assert!(excl.iter().any(
+            |e| e.node == "api_endpoint:unk-1" && e.reason == ExcludeReason::CapabilityMismatch
+        ));
+        assert!(!request_matches_static_node(
+            &pool,
+            &pool.members[0],
+            &gem_ep,
+            &req_claude
+        ));
+        assert!(request_matches_static_node(
+            &pool,
+            &pool.members[1],
+            &ant_ep,
+            &req_claude
+        ));
+
+        // 2. Cross-protocol Anthropic -> Gemini (inbound_proto="anthropic", model_family=Gemini)
+        //    must admit gem_ep (empty supported_models = wildcard for protocol) and reject ant_ep!
+        let req_cross_gem = acq_req("gemini-2.5-pro", ModelFamily::Gemini, "anthropic");
+        let (adm2, _) = filter_members(&snap, &snap.raw.pools[0], &req_cross_gem, &nodes, 1_000);
+        assert_eq!(adm2.len(), 1);
+        assert_eq!(adm2[0].node_key, "api_endpoint:goog-1");
+
+        // 3. Same protocol ("anthropic") with unsupported model -> rejected by supported_models
+        let req_other_claude = acq_req("claude-opus-4-6", ModelFamily::Claude, "anthropic");
+        let (adm3, excl3) =
+            filter_members(&snap, &snap.raw.pools[0], &req_other_claude, &nodes, 1_000);
+        assert!(adm3.is_empty());
+        assert!(excl3.iter().any(
+            |e| e.node == "api_endpoint:anth-1" && e.reason == ExcludeReason::ModelUnsupported
+        ));
+
+        // 4. Custom model (`ModelFamily::Other`) arriving on dotted `anthropic.messages`
+        //    must still enforce inbound protocol compatibility and reject `goog-1`.
+        let ant_wild = api_node("anth-wild", Provider::Anthropic, Some("anthropic"), vec![]);
+        let snap_custom = IndexedSnapshot::from_config(ConfigSnapshot {
+            config_version: 2,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_custom"),
+                members: vec![
+                    PoolMemberConfig {
+                        node_key: gem_ep.node_key.clone(),
+                        node_type: NodeType::ApiEndpoint,
+                        node_id: gem_ep.node_id.clone(),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 0,
+                    },
+                    PoolMemberConfig {
+                        node_key: ant_wild.node_key.clone(),
+                        node_type: NodeType::ApiEndpoint,
+                        node_id: ant_wild.node_id.clone(),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 1,
+                    },
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![gem_ep, ant_wild],
+            ..Default::default()
+        });
+        let req_custom = acq_req("custom-model", ModelFamily::Other, "anthropic.messages");
+        let (adm4, excl4) = filter_members(
+            &snap_custom,
+            &snap_custom.raw.pools[0],
+            &req_custom,
+            &nodes,
+            1_000,
+        );
+        assert_eq!(adm4.len(), 1);
+        assert_eq!(adm4[0].node_key, "api_endpoint:anth-wild");
+        assert!(excl4.iter().any(|e| {
+            e.node == "api_endpoint:goog-1" && e.reason == ExcludeReason::CapabilityMismatch
+        }));
+
+        // 5. Wildcard ephemeral explain probe (`is_ephemeral_probe: true, no_queue: true, model: ""`,
+        //    e.g. GET /v1/usage) must admit matching-protocol nodes even when supported_models,
+        //    allowed_models, and per-node model_allowlist are non-empty, while stateless
+        //    `is_ephemeral_probe: true, no_queue: false, model: ""` stays fail-closed.
+        let mut ant_allowlist = api_node(
+            "anth-allow",
+            Provider::Anthropic,
+            Some("anthropic"),
+            vec!["claude-sonnet-4-6"],
+        );
+        ant_allowlist.model_allowlist = vec![CompactString::const_new("claude-sonnet-4-6")];
+        let snap_probe = IndexedSnapshot::from_config(ConfigSnapshot {
+            config_version: 3,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_probe"),
+                members: vec![
+                    PoolMemberConfig {
+                        node_key: CompactString::const_new("api_endpoint:goog-1"),
+                        node_type: NodeType::ApiEndpoint,
+                        node_id: CompactString::const_new("goog-1"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 0,
+                    },
+                    PoolMemberConfig {
+                        node_key: ant_allowlist.node_key.clone(),
+                        node_type: NodeType::ApiEndpoint,
+                        node_id: ant_allowlist.node_id.clone(),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 1,
+                    },
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![
+                api_node("goog-1", Provider::Google, Some("gemini"), vec![]),
+                ant_allowlist,
+            ],
+            ..Default::default()
+        });
+        let mut req_usage_probe = acq_req("", ModelFamily::Claude, "anthropic");
+        req_usage_probe.is_ephemeral_probe = true;
+        req_usage_probe.no_queue = true;
+        req_usage_probe.api_key_scope.allowed_models =
+            vec![CompactString::const_new("claude-sonnet-4-6")];
+        let (adm5, excl5) = filter_members(
+            &snap_probe,
+            &snap_probe.raw.pools[0],
+            &req_usage_probe,
+            &nodes,
+            1_000,
+        );
+        assert_eq!(adm5.len(), 1);
+        assert_eq!(adm5[0].node_key, "api_endpoint:anth-allow");
+        assert!(excl5.iter().any(|e| {
+            e.node == "api_endpoint:goog-1" && e.reason == ExcludeReason::CapabilityMismatch
+        }));
+
+        let mut req_stateless_empty = acq_req("", ModelFamily::Claude, "anthropic");
+        req_stateless_empty.is_ephemeral_probe = true;
+        req_stateless_empty.no_queue = false;
+        let (adm6, _) = filter_members(
+            &snap_probe,
+            &snap_probe.raw.pools[0],
+            &req_stateless_empty,
+            &nodes,
+            1_000,
+        );
+        assert!(adm6.is_empty());
+    }
 }

@@ -2527,6 +2527,10 @@ function parseOpenAIResponsesInbound(body, { headers }) {
         if (compactionText.trim() && !isPlaceholderText(compactionText)) {
           out.push({ kind: 'text', text: compactionText.trim(), signature: '' })
         }
+      } else if (part.type === 'encrypted_content') {
+        // Opaque ciphertext that clients replay inside messages from another provider's turn. Gemini can neither read
+        // nor verify it, so skip it like unreadable compaction state; a message left empty is dropped by the caller.
+        continue
       } else {
         throw makeProtocolError(400, 'gemini_invalid_request', `Unsupported Responses part type: ${String(part.type)}`)
       }
@@ -2761,8 +2765,14 @@ function parseOpenAIResponsesInbound(body, { headers }) {
         })
       } else if (item.type === 'reasoning') {
         // Ignore unsigned foreign reasoning blocks; preserve encrypted_content thoughtSignature when present.
-        if (typeof item.encrypted_content === 'string' && item.encrypted_content.trim()) {
-          pendingEncryptedSig = item.encrypted_content.trim()
+        // A Gemini signature is base64. Cross-provider history also replays OpenAI ciphertext, a Fernet token (0x80
+        // version byte plus a zero-led timestamp, always `gAAAAA`, which no protobuf signature starts with), and
+        // non-base64 envelopes such as `anthropic-thinking-v1:`; Gemini rejects either as a thoughtSignature.
+        // Foreign ciphertext also clears an earlier signature: the next call belongs to the foreign turn.
+        const encrypted = typeof item.encrypted_content === 'string' ? item.encrypted_content.trim() : ''
+        if (encrypted) {
+          const geminiSig = /^[A-Za-z0-9+/_-]+={0,2}$/.test(encrypted) && !encrypted.startsWith('gAAAAA')
+          pendingEncryptedSig = geminiSig ? encrypted : ''
         }
       } else if (isCompactionBlockType(item.type)) {
         // OpenAI Responses / OMP compaction items carry opaque encrypted state, gateway `cmp_v1:`

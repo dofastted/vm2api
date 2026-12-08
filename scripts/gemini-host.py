@@ -514,6 +514,29 @@ DEFAULT_RUNTIME_POLICY = {
     "shm_response_mb": 16,
 }
 
+# `agy models` lists text/agent models only; image-output models such as
+# gemini-3.1-flash-image are known from the upstream model catalog.
+_IMAGE_OUTPUT_MODEL_RE = re.compile(r"^gemini-[a-z0-9._-]*-image(?:-[a-z0-9._-]+)?\Z", re.I)
+
+
+def _is_image_output_model(model):
+    return (
+        isinstance(model, str)
+        and MODEL.fullmatch(model) is not None
+        and _IMAGE_OUTPUT_MODEL_RE.fullmatch(model) is not None
+        and _BLOCKED_UPSTREAM_MODEL_RE.search(model) is None
+    )
+
+
+def _upstream_image_models(account):
+    """Image-output models that an upstream catalog read lists in `models` or `quotas`."""
+    if not isinstance(account, dict):
+        return []
+    listed = account.get("models") if isinstance(account.get("models"), list) else []
+    quotas = account.get("quotas") if isinstance(account.get("quotas"), list) else []
+    listed = [*listed, *(quota.get("model") for quota in quotas if isinstance(quota, dict))]
+    return sorted({model for model in listed if _is_image_output_model(model)})
+
 
 def _clamp_policy_int(value, lo, hi, fallback):
     if type(value) is bool or not isinstance(value, (int, float)):
@@ -9230,6 +9253,14 @@ class Host:
         if not models:
             raise Failure(502, "gemini_models_empty")
         with self.lock:
+            if fetched_data is not None:
+                # Keep the image models the upstream catalog lists for this account.
+                image_models = [
+                    m for m in _upstream_image_models(env.get("account")) if m not in models
+                ]
+                if image_models:
+                    models = [*models, *image_models]
+                    fetched_data["model_catalog"] = mod.model_catalog_from_slugs(models)
             updated = {**env, "call_models": list(models), "updated_at": now()}
             if fetched_data is not None:
                 updated_account = dict(env.get("account") or {})
@@ -10956,6 +10987,12 @@ class Host:
             else:
                 prev_account = env.get("account") if isinstance(env.get("account"), dict) else {}
                 if prev_account.get("models_source") == "agy_models" and env.get("call_models"):
+                    if isinstance(account.get("models"), list):
+                        # `agy models` stays authoritative for text models; image-output
+                        # models follow this upstream catalog read.
+                        env["call_models"] = [
+                            m for m in env["call_models"] if not _is_image_output_model(m)
+                        ] + _upstream_image_models(account)
                     account["models"] = list(env["call_models"])
                     account["models_source"] = "agy_models"
                     if (

@@ -12,7 +12,8 @@ use gateway_store::{ApiEndpointKeyRecord, ApiEndpointRecord, RuntimeViewStore};
 use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use reqwest::redirect::Policy;
-use scheduler_proto::{NodeKey, NodeTelemetryUpdate};
+use scheduler_core::SchedulerEngine;
+use scheduler_proto::{NodeKey, NodeTelemetryUpdate, TelemetryBatchRequest, TelemetrySource};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -379,6 +380,59 @@ impl ApiDirectClient {
         now_ms: u64,
     ) -> NodeTelemetryUpdate {
         build_api_endpoint_telemetry_update(endpoint, now_ms, Some(&self.sub_key_cooldowns))
+    }
+
+    /// Build a DataPlane telemetry update without pinning `schedulable = false` when
+    /// all enabled sub-keys are merely in a bounded cooldown window (`all_api_keys_cooling`).
+    /// Keeps the endpoint `Restricted` during cooldown so it recovers automatically once
+    /// `Retry-After` expires instead of staying permanently `Unavailable` ("offline").
+    pub fn build_dataplane_endpoint_telemetry_update(
+        &self,
+        endpoint: &ApiEndpointRecord,
+        now_ms: u64,
+    ) -> NodeTelemetryUpdate {
+        let mut upd = self.build_endpoint_telemetry_update(endpoint, now_ms);
+        if endpoint.enabled
+            && upd.unschedulable_reason.as_ref().and_then(|r| r.as_deref())
+                == Some("no_ready_api_key")
+            && upd
+                .temp_unschedulable_until_ms
+                .flatten()
+                .is_some_and(|until| until > now_ms)
+        {
+            upd.schedulable = Some(true);
+            upd.unschedulable_reason = Some(None);
+        }
+        upd
+    }
+
+    /// Cool down `key_id` and sync bounded `DataPlane` telemetry into `engine` when
+    /// all enabled sub-keys of `endpoint` enter cooldown.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn mark_sub_key_cooldown_and_sync(
+        &self,
+        engine: &SchedulerEngine,
+        endpoint: &ApiEndpointRecord,
+        key_id: Option<&str>,
+        status: StatusCode,
+        retry_after_sec: Option<u64>,
+        body_text: Option<&str>,
+        now_ms: u64,
+    ) -> Option<u64> {
+        let cooled_until = self
+            .mark_sub_key_cooldown(endpoint, key_id, status, retry_after_sec, body_text, now_ms)
+            .await;
+        if cooled_until.is_some() && !self.has_ready_sub_key(endpoint, &HashSet::new(), now_ms) {
+            let upd = self.build_dataplane_endpoint_telemetry_update(endpoint, now_ms);
+            let _ = engine.update_telemetry_from(
+                TelemetrySource::DataPlane,
+                TelemetryBatchRequest {
+                    source: TelemetrySource::DataPlane,
+                    nodes: vec![upd],
+                },
+            );
+        }
+        cooled_until
     }
 
     pub fn spec_registry(&self) -> &Arc<SpecRegistry> {
@@ -1425,6 +1479,14 @@ mod tests {
                 )
                 .await,
             Some(now + 15_000)
+        );
+        let dp_tel = client.build_dataplane_endpoint_telemetry_update(&ep, now);
+        assert_eq!(dp_tel.schedulable, Some(true));
+        assert_eq!(dp_tel.unschedulable_reason, Some(None));
+        assert_eq!(dp_tel.temp_unschedulable_until_ms, Some(Some(now + 15_000)));
+        assert_eq!(
+            dp_tel.temp_unschedulable_reason,
+            Some(Some(CompactString::const_new("all_api_keys_cooling")))
         );
         assert!(
             client
