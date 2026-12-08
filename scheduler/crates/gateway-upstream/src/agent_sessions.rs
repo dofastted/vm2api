@@ -595,9 +595,9 @@ impl AgentSessionClient {
                 .get(HEADER_CLAUDE_CODE_SESSION_ID)
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(kernel_sid.as_str())
-                .to_owned()
+                .filter(|s| !s.is_empty() && !s.starts_with("ks_"))
+                .map(str::to_owned)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
         };
 
         // 7. Non-streaming OR upstream non-2xx: buffer bounded body with per-chunk `idle_timeout`.
@@ -1111,7 +1111,18 @@ fn resolve_effective_session_ids(
     let explicit_public = req.public_session_id.trim();
     let explicit_kernel = req.kernel_session_id.trim();
     if !explicit_kernel.is_empty() {
-        return (explicit_public.to_owned(), explicit_kernel.to_owned());
+        let public_sid = if !explicit_public.is_empty() {
+            explicit_public.to_owned()
+        } else {
+            caller_obj
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with("ks_"))
+                .map(str::to_owned)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+        };
+        return (public_sid, explicit_kernel.to_owned());
     }
     if !explicit_public.is_empty() {
         let ksid = derive_scoped_kernel_session_id(&req.tenant_principal, explicit_public);
@@ -2565,5 +2576,49 @@ mod tests {
             gen_ksid,
             derive_scoped_kernel_session_id("managed:ak_attacker", &gen_pub)
         );
+    }
+
+    #[test]
+    fn explicit_kernel_session_id_with_empty_public_never_leaks_internal_ks_id() {
+        let ksid = derive_scoped_kernel_session_id("managed:ak_tenant_1", "pub-123");
+        assert!(ksid.starts_with("ks_"));
+
+        // 1. Caller body supplies a non-`ks_` public session_id: preserve it as public_sid.
+        let body_with_pub = serde_json::json!({
+            "prompt": "hi",
+            "session_id": "client-sess-42",
+        });
+        let req_with_body_sid = AgentSessionDispatchRequest {
+            request_id: CompactString::const_new("req-explicit-ks-1"),
+            public_session_id: String::new(),
+            kernel_session_id: ksid.clone(),
+            tenant_principal: "managed:ak_tenant_1".to_owned(),
+            model: None,
+            stream: false,
+            accept_header: None,
+            body: body_with_pub.clone(),
+            timeout_ms: 5_000,
+            max_request_bytes: 1024 * 1024,
+        };
+        let (pub1, kern1) =
+            resolve_effective_session_ids(&req_with_body_sid, body_with_pub.as_object().unwrap());
+        assert_eq!(pub1, "client-sess-42");
+        assert_eq!(kern1, ksid);
+
+        // 2. Caller body has no session_id (or a `ks_` string): generate a fresh UUIDv4 public_sid
+        //    so `ks_<48-hex>` never leaks into response headers or rewritten frames.
+        let body_with_ks = serde_json::json!({
+            "prompt": "hi",
+            "session_id": ksid,
+        });
+        let req_no_pub = AgentSessionDispatchRequest {
+            body: body_with_ks.clone(),
+            ..req_with_body_sid
+        };
+        let (pub2, kern2) =
+            resolve_effective_session_ids(&req_no_pub, body_with_ks.as_object().unwrap());
+        assert!(!pub2.is_empty() && !pub2.starts_with("ks_"));
+        assert!(uuid::Uuid::parse_str(&pub2).is_ok());
+        assert_eq!(kern2, ksid);
     }
 }
