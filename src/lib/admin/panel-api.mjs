@@ -8,6 +8,7 @@
 
 import { isBlockableClientId } from '../identity/blocked-clients.mjs'
 import { hostMemoryPressureOf, LOCAL_HOST_KEY } from '../cluster/host-memory-pressure.mjs'
+import { localDisks, readLocalHostStats } from '../cluster/local-status.mjs'
 import { THINKING_DISPLAY_MODES } from '../protocol/thinking.mjs'
 import { normalizeRedaction } from '../redaction/policy.mjs'
 import { redactionStatus } from '../redaction/runtime.mjs'
@@ -2350,23 +2351,12 @@ export async function snapshotAccountPool({
 }
 
 export function hostStats() {
-  const cpus = os.cpus() || []
-  const n = cpus.length || 1
-  const [load1, load5, load15] = os.loadavg()
-  const total = os.totalmem()
-  const free = os.freemem()
-  const used = Math.max(0, total - free)
+  const host = readLocalHostStats()
   const mem = process.memoryUsage()
+  const disks = localDisks()
   return {
-    cpu_count: n,
-    load1,
-    load5,
-    load15,
-    cpu_pct: Math.round(Math.min(1000, (load1 / n) * 1000)) / 10,
-    mem_total: total,
-    mem_free: free,
-    mem_used: used,
-    mem_pct: total ? Math.round((used / total) * 1000) / 10 : 0,
+    ...host,
+    ...(disks.length ? { disks } : {}),
     rss: mem.rss,
     heap_used: mem.heapUsed,
     heap_total: mem.heapTotal,
@@ -3001,7 +2991,22 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     reset_credits: isCodex ? v.reset_credits || v.codex?.reset_credits || null : null,
     codex_credits: isCodex ? v.codex_credits || v.codex?.credits || null : null,
     claude_reset_credits: isCodex ? null : v.claude_reset_credits || null,
-    plan_type: isCodex ? v.plan_type || null : null,
+    plan_type: isCodex
+      ? v.plan_type ||
+        v.chatgpt_plan_type ||
+        v.codex?.plan_type ||
+        v.codex?.chatgpt_plan_type ||
+        v.codex_usage?.plan_type ||
+        null
+      : null,
+    chatgpt_plan_type: isCodex
+      ? v.chatgpt_plan_type ||
+        v.plan_type ||
+        v.codex?.chatgpt_plan_type ||
+        v.codex?.plan_type ||
+        v.codex_usage?.plan_type ||
+        null
+      : null,
     chatgpt_subscription_active_until: isCodex ? v.chatgpt_subscription_active_until || null : null,
     subscription_expires_at: v.subscription_expires_at || null,
     subscription_expires_source: v.subscription_expires_source || null,
@@ -3080,6 +3085,9 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     // Claude unit circuit (Codex has its own failover set and never trips it).
     circuit,
     refresh_error: v.refresh_error || v.claude?.refresh_error || runtime?.refresh_error || null,
+    refresh_error_at:
+      v.refresh_error_at || v.claude?.refresh_error_at || runtime?.refresh_error_at || workerCred?.observed_at || null,
+    revoked_at: v.revoked_at || v.invalid_at || null,
     ...(isCodex
       ? {
           sessions: codexSessions,

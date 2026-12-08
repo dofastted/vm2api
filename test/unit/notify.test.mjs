@@ -570,20 +570,31 @@ test('account down only when enabled', () => {
   assert.equal(ev[0].id, 'vm-01')
 })
 
-test('format message stays Chinese and includes console url', () => {
+test('format message stays Chinese, omits slot prefixes, shows platform+plan+timestamp+pools and console url', () => {
   const now = Date.parse('2026-08-24T12:00:00+08:00')
   const snap = summarizePoolAvailability(
     [
-      { id: 'vm-03', email: 'c@x', has_token: true, cred_status: { key: 'bad', text: '不可用' } },
+      {
+        id: 'vm-03',
+        email: 'c@x',
+        platform: 'anthropic',
+        subscription_type: 'pro',
+        has_token: true,
+        cred_status: { key: 'bad', text: '不可用' },
+      },
       {
         id: 'vm-04',
         email: 'd@x',
+        platform: 'openai',
+        plan_type: 'plus',
         has_token: true,
         cred_status: { key: 'bad', text: '无效凭证' },
         availability: { usable: false, probed_at: '2026-08-24T03:10:00.000Z' },
       },
       {
         id: 'vm-05',
+        platform: 'anthropic',
+        verified_subscription: { subscription_type: 'max' },
         has_token: true,
         cred_status: { key: 'bad', text: '已吊销' },
         availability: { usable: false, reason: 'invalid_grant', probed_at: '2026-08-24T04:00:00.000Z' },
@@ -591,6 +602,7 @@ test('format message stays Chinese and includes console url', () => {
     ],
     now,
   )
+  snap.pools = [{ id: 'p1', name: '主力池', member_ids: ['vm-04', 'vm-05'] }]
   const msg = formatNotifyMessage(
     { type: 'pool_empty', title: '账号池无可用账号' },
     snap,
@@ -603,10 +615,12 @@ test('format message stays Chinese and includes console url', () => {
   assert.match(msg.text, /吊销 1 · 今日吊销 1 · 失效 2 · 今日失效 1/)
   assert.match(msg.text, /今日/)
   assert.match(msg.text, /错误 0 · 429 0/)
+  assert.match(msg.text, /入池账号/)
+  assert.match(msg.text, /主力池 \(2\): OpenAI · Plus · d@x、Anthropic · Max/)
   assert.match(msg.text, /今日不可用 \/ 失效/)
-  assert.match(msg.text, /vm-05 已吊销/)
-  assert.match(msg.text, /vm-04 d@x 无效凭证/)
-  assert.doesNotMatch(msg.text, /vm-03 c@x/)
+  assert.match(msg.text, /Anthropic · Max · 已吊销 · 2026-08-24 12:00:00/)
+  assert.match(msg.text, /OpenAI · Plus · d@x · 无效凭证 · 2026-08-24 11:10:00/)
+  assert.doesNotMatch(msg.text, /vm-05|vm-04|vm-03|c@x/)
   assert.doesNotMatch(msg.text, /^不可用$/m)
   assert.match(msg.text, /http:\/\/127\.0\.0\.1:8787\/cc#\/cluster/)
   const custom = formatNotifyMessage(
@@ -624,6 +638,8 @@ test('format lists only first 5 today issues and a leftover count', () => {
   const now = Date.parse('2026-08-24T12:00:00+08:00')
   const vms = Array.from({ length: 7 }, (_, i) => ({
     id: `vm-0${i + 1}`,
+    platform: 'openai',
+    chatgpt_plan_type: 'team',
     has_token: true,
     cred_status: { key: 'bad', text: '无效凭证' },
     availability: { usable: false, probed_at: '2026-08-24T03:00:00.000Z' },
@@ -631,10 +647,8 @@ test('format lists only first 5 today issues and a leftover count', () => {
   const snap = summarizePoolAvailability(vms, now)
   const msg = formatNotifyMessage({ type: 'digest', title: '账号池汇报', ids: vms.map((v) => v.id), count: 7 }, snap)
   assert.match(msg.text, /新增 7 个/)
-  assert.doesNotMatch(msg.text, /新增 vm-01 · vm-02/)
-  assert.match(msg.text, /· vm-01 无效凭证/)
-  assert.match(msg.text, /· vm-05 无效凭证/)
-  assert.doesNotMatch(msg.text, /· vm-06 无效凭证/)
+  assert.doesNotMatch(msg.text, /vm-01|vm-05|vm-06/)
+  assert.match(msg.text, /· OpenAI · Team · 无效凭证 · 2026-08-24 11:00:00/)
   assert.match(msg.text, /另有 2 个/)
 })
 
@@ -2241,4 +2255,273 @@ test('group pool quota cooldown and audit fingerprints are isolated per pool_id'
     closeDatabase()
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
+})
+
+test('30s credential revocation confirmation cancels if recovered and broadcasts once when persistent', async () => {
+  let now = Date.parse('2026-12-08T10:00:00Z')
+  let accountState = {
+    id: 'codex-01',
+    email: 'oai@example.com',
+    platform: 'openai',
+    chatgpt_plan_type: 'pro',
+    has_token: true,
+    availability: { key: 'ok', usable: true, text: '可用' },
+  }
+  let confirmCalls = 0
+  const sentMessages = []
+
+  const monitor = createNotifyMonitor({
+    now: () => now,
+    confirmWaitMs: 30_000,
+    confirmCredential: async () => {
+      confirmCalls += 1
+      return { usable: accountState.availability.usable }
+    },
+    config: {
+      enabled: true,
+      cooldown_sec: 300,
+      events: {
+        digest: false,
+        pool_empty: false,
+        pool_low: false,
+        revoked: true,
+        invalid: true,
+      },
+    },
+    snapshot: () => summarizePoolAvailability([accountState], now),
+    send: async (msg, ev) => {
+      sentMessages.push({ msg, ev })
+      return { ok: true, results: [{ ok: true, channel: 'telegram' }] }
+    },
+  })
+
+  // Baseline ok
+  await monitor.runOnce()
+  assert.equal(sentMessages.length, 0)
+
+  // t=0: transient revocation -> enters 30s confirmation window, must NOT send yet
+  now += 1_000
+  accountState = {
+    ...accountState,
+    availability: { key: 'bad', usable: false, reason: 'invalid_grant', probed_at: new Date(now).toISOString() },
+    cred_status: { key: 'bad', text: '已吊销' },
+  }
+  await monitor.runOnce()
+  assert.equal(sentMessages.length, 0)
+
+  // t=15s: still revoked during intermediate re-check -> wait until 30s
+  now += 15_000
+  await monitor.runOnce()
+  assert.equal(sentMessages.length, 0)
+
+  // t=22s: recovers inside 30s window -> confirmation cancelled, 0 broadcasts
+  now += 7_000
+  accountState = {
+    id: 'codex-01',
+    email: 'oai@example.com',
+    platform: 'openai',
+    chatgpt_plan_type: 'pro',
+    has_token: true,
+    availability: { key: 'ok', usable: true, text: '可用' },
+  }
+  await monitor.runOnce()
+  assert.equal(sentMessages.length, 0)
+
+  // t=40s: real revocation stays bad across t=40s, t=55s, t=71s (>30s) -> confirmed and sent ONCE without slot prefix
+  now += 18_000
+  const revokedAtIso = new Date(now).toISOString()
+  accountState = {
+    id: 'codex-01',
+    email: 'oai@example.com',
+    platform: 'openai',
+    chatgpt_plan_type: 'pro',
+    has_token: true,
+    availability: { key: 'bad', usable: false, reason: 'invalid_grant', probed_at: revokedAtIso },
+    cred_status: { key: 'bad', text: '已吊销' },
+  }
+  await monitor.runOnce()
+  assert.equal(sentMessages.length, 0)
+
+  now += 15_000
+  await monitor.runOnce()
+  assert.equal(sentMessages.length, 0)
+
+  now += 16_000
+  await monitor.runOnce()
+  assert.equal(sentMessages.length, 1)
+  assert.ok(confirmCalls >= 1)
+  assert.doesNotMatch(sentMessages[0].msg.text, /codex-01/)
+  assert.match(sentMessages[0].msg.text, /OpenAI · Pro · oai@example\.com/)
+  assert.match(sentMessages[0].msg.text, /已吊销/)
+
+  // Further checks while still revoked must NOT repeat
+  now += 600_000
+  await monitor.runOnce()
+  assert.equal(sentMessages.length, 1)
+})
+
+test('operational mode avoids duplicate pipelines, P0 cooldown spam, and includes multi-disk + pools + timestamps', async () => {
+  const { collectOperationalSnapshot, collectServerSnapshot } = await import('../../src/lib/admin/notify/snapshot.mjs')
+  const { renderIncidentMessage, renderReportMessage } = await import('../../src/lib/admin/notify/templates.mjs')
+  let now = Date.parse('2026-12-08T12:00:00Z')
+  const sent = []
+
+  // Verify localDisk_pct fix (uses disk_pct and multi-disk max)
+  const servers = collectServerSnapshot({
+    hostStatsFn: () => ({ cpu_pct: 12.3, mem_pct: 41.2 }),
+    localDiskFn: () => ({ disk_total: 1000, disk_used: 320, disk_pct: 32.0 }),
+    localDisksFn: () => [
+      { mount: '/', total: 1000, used: 320, pct: 32.0 },
+      { mount: '/mnt/data', total: 2000, used: 1840, pct: 92.0 },
+    ],
+  })
+  assert.equal(servers.nodes[0].disk_pct, 92)
+  assert.equal(servers.nodes[0].disks.length, 2)
+
+  // In-memory incident state store to prove persistent dedup across P0 & digest restart
+  const stateMap = new Map()
+  const repo = {
+    getIncidentState: (fp) => stateMap.get(fp) || null,
+    listIncidentStates: ({ state } = {}) => [...stateMap.values()].filter((r) => (!state ? true : r.state === state)),
+    upsertIncidentState: (r) => {
+      stateMap.set(r.fingerprint, { ...r })
+      return r
+    },
+    recordDelivery: () => {},
+    getSummary: () => ({ total_evaluated: 0, sent: 0, noise_reduced: 0, noise_reduction_rate: 0 }),
+    pruneDeliveries: () => {},
+  }
+
+  const vms = [
+    {
+      id: 'claude-slot-1',
+      email: 'a@x.com',
+      platform: 'anthropic',
+      verified_subscription: { subscription_type: 'max' },
+      has_token: true,
+      availability: { key: 'bad', usable: false, reason: 'invalid_grant', probed_at: '2026-12-08T11:30:00Z' },
+    },
+    {
+      id: 'codex-slot-9',
+      email: 'oai@x.com',
+      codex_kernel: true,
+      chatgpt_plan_type: 'plus',
+      has_token: true,
+      availability: { key: 'ok', usable: true },
+    },
+  ]
+  const pools = [
+    {
+      id: 'pool-main',
+      name: '主力调度池',
+      slug: 'main',
+      member_ids: ['claude-slot-1', 'codex-slot-9'],
+    },
+  ]
+  Object.defineProperty(pools[0], 'all_members', {
+    value: [
+      { id: 'claude-slot-1', node_type: 'claude_vm' },
+      { id: 'codex-slot-9', node_type: 'codex_vm' },
+      { id: 'gem-slot-3', node_type: 'gemini_env' },
+    ],
+    enumerable: false,
+  })
+
+  const buildOpSnap = (base) =>
+    collectOperationalSnapshot({
+      baseSnapshot: base,
+      geminiScheduler: {
+        listEnvironments: () => [{ id: 'gem-slot-3', email: 'gem@x.com', auth_state: 'authorized', plan: 'ultra' }],
+      },
+      hostStatsFn: () => ({ cpu_pct: 12.3, mem_pct: 41.2 }),
+      localDiskFn: () => ({ disk_total: 1000, disk_used: 320, disk_pct: 32.0 }),
+      localDisksFn: () => [
+        { mount: '/', total: 1000, used: 320, pct: 32.0 },
+        { mount: '/mnt/data', total: 2000, used: 1840, pct: 92.0 },
+      ],
+      now,
+    })
+
+  const opSnap = await buildOpSnap({
+    ...summarizePoolAvailability(vms, now),
+    pools,
+    ...(() => {
+      const o = {}
+      return o
+    })(),
+  })
+  // Verify renderReportMessage output (no prefix names, platform+plan+email, timestamp, pooled accounts, multi-disk)
+  const report = renderReportMessage('daily', opSnap, { timezone: 'Asia/Shanghai' }, { now })
+  assert.match(
+    report.text,
+    /主力调度池（3）: Anthropic · Max · a@x.com、OpenAI · Plus · oai@x.com、Google · Ultra · gem@x.com/,
+  )
+  assert.match(report.text, /Anthropic · Max · a@x.com · 已吊销 · 2026-12-08 19:30:00/)
+  assert.match(report.text, /DISK \/ 32% · \/mnt\/data 92%/)
+  assert.doesNotMatch(report.text, /claude-slot-1|codex-slot-9|gem-slot-3/)
+
+  // Verify operational monitor emits P0 pool_empty at most ONCE (no duplicate pipeline, no cooldown repeat)
+  const makeMonitor = () =>
+    createNotifyMonitor({
+      now: () => now,
+      auditRepo: repo,
+      confirmWaitMs: 30_000,
+      poolSnapshot: () => pools,
+      operationalSnapshot: ({ baseSnapshot, cfg }) =>
+        collectOperationalSnapshot({
+          baseSnapshot,
+          cfg,
+          hostStatsFn: () => ({ cpu_pct: 10, mem_pct: 40 }),
+          localDiskFn: () => ({ disk_pct: 30 }),
+          now,
+        }),
+      config: {
+        enabled: true,
+        cooldown_sec: 300,
+        digest_sec: 21600,
+        events: { digest: true, pool_empty: true, pool_low: true, server_resource_high: false },
+      },
+      snapshot: () => {
+        const s = summarizePoolAvailability([vms[0]], now)
+        Object.defineProperty(s, 'raw_vms', { value: [vms[0]], enumerable: false })
+        return s
+      },
+      send: async (msg) => {
+        sent.push(msg)
+        return { ok: true, results: [{ ok: true, channel: 'telegram' }] }
+      },
+    })
+
+  const m1 = makeMonitor()
+  await m1.runOnce()
+  // Boot digest sent once (anomalies exist via operational pool), pool_empty still in 30s debounce
+  assert.equal(sent.length, 1)
+
+  // +31s: operational pool_empty fires ONCE (never fires Pipeline A's legacy pool_empty)
+  now += 31_000
+  await m1.runOnce()
+  assert.equal(sent.length, 2)
+  assert.doesNotMatch(sent[1].text, /claude-slot-1/)
+  assert.match(sent[1].text, /Anthropic/)
+
+  // +1000s (> cooldown_sec 300s): P0 must NOT repeat on cooldown!
+  now += 1_000_000
+  await m1.runOnce()
+  assert.equal(sent.length, 2)
+
+  // Simulated restart inside digest_sec (21600s): hydrated state prevents boot digest or P0 duplicate!
+  const m2 = makeMonitor()
+  now += 10_000
+  await m2.runOnce()
+  assert.equal(sent.length, 2)
+
+  // Incident render smoke check
+  const inc = renderIncidentMessage(
+    [{ event_type: 'platform_pool_empty', severity: 'p0', title: 'OpenAI 无可用账号', details: ['有效账号 0'] }],
+    opSnap,
+  )
+  assert.match(
+    inc.text,
+    /主力调度池（3）: Anthropic · Max · a@x\.com、OpenAI · Plus · oai@x\.com、Google · Ultra · gem@x\.com/,
+  )
 })
