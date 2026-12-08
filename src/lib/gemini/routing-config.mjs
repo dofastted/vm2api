@@ -416,6 +416,7 @@ export function normalizeGeminiRouting(raw = {}) {
   return {
     enabled: src.enabled !== false,
     official_passthrough: src.official_passthrough !== false,
+    ...(src.gate_derived_sessions === true ? { gate_derived_sessions: true } : {}),
     protocols,
     pool,
     sticky,

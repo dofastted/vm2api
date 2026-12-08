@@ -347,6 +347,7 @@ async fn bootstrap_hydrates_reset_watermarks_without_dirtying_and_drains_on_dele
             protocol: CompactString::const_new("anthropic"),
             machine_id: None,
             session_id: CompactString::const_new("s_hyd"),
+            legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,
             is_ephemeral_probe: false,

@@ -1195,6 +1195,7 @@ export class FailoverRunner {
       protocol: protocol || 'anthropic.messages',
       machineId: resolvedMachineId,
       sessionId: resolvedSessionId,
+      legacySessionId: inboundIdentity?.legacySessionId || null,
       sessionIdSource: inboundIdentity?.sessionSource || null,
       parentSessionId: inboundIdentity?.parentSessionId || rootSessionId || null,
       // 238 batchMember: sticky to its member key and counted as a session,

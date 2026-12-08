@@ -1,5 +1,7 @@
+import fs from 'node:fs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { isSessionSideCall } from '../../src/lib/pool/sticky-router.mjs'
 import {
   applyCrsIdentityReplace,
   buildStableSessionSeed,
@@ -801,4 +803,51 @@ test('extractCallerSession & resolveSchedulerIdentity honor client_metadata keys
   })
   assert.equal(wsShortProbeIdent.sessionId, 'ws-chain-uuid-2')
   assert.equal(wsShortProbeIdent.isEphemeralProbe, false)
+})
+
+test('shared session-identity-golden.json fixture parity with Rust SSOT', () => {
+  const fixturePath = new URL('../fixtures/session-identity-golden.json', import.meta.url)
+  const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8'))
+  assert.equal(fixture.schema_version, 1)
+  assert.ok(Array.isArray(fixture.vectors) && fixture.vectors.length >= 25)
+
+  const resolvedSids = new Map()
+  for (const entry of fixture.vectors) {
+    const { id, input, expected } = entry
+    const res = resolveSchedulerIdentity({
+      inbound: input.body,
+      headers: input.headers,
+      poolId: input.pool_id,
+      apiKeyId: input.api_key_id,
+      requestedModel: input.requested_model || '',
+    })
+    assert.equal(res.sessionSource, expected.session_id_source, `${id}: sessionSource`)
+    if (expected.session_id_source === 'generated_random') {
+      assert.equal(expected.session_id, null, `${id}: expected null sid for generated_random`)
+      assert.match(res.sessionId, /^[0-9a-f-]{36}$/i, `${id}: random UUIDv4`)
+    } else {
+      assert.equal(res.sessionId, expected.session_id, `${id}: sessionId`)
+      resolvedSids.set(id, res.sessionId)
+    }
+    assert.equal(res.legacySessionId, expected.legacy_session_id, `${id}: legacySessionId`)
+    assert.equal(res.auditSessionId, expected.audit_session_id, `${id}: auditSessionId`)
+    assert.equal(res.parentSessionId, expected.parent_session_id, `${id}: parentSessionId`)
+    assert.equal(res.generated, expected.generated, `${id}: generated`)
+    assert.equal(res.isEphemeralProbe, expected.is_ephemeral_probe, `${id}: isEphemeralProbe`)
+    assert.equal(isSessionSideCall(input.body), expected.is_session_side_call, `${id}: isSessionSideCall`)
+    assert.equal(res.staticSystemFingerprint, expected.static_system_fingerprint, `${id}: staticSystemFingerprint`)
+    assert.equal(res.toolsFingerprint, expected.tools_fingerprint, `${id}: toolsFingerprint`)
+    assert.equal(res.canonicalModel, expected.canonical_model, `${id}: canonicalModel`)
+    assert.equal(res.firstUserAnchor, expected.first_user_anchor, `${id}: firstUserAnchor`)
+  }
+
+  for (const grp of fixture.same_session_groups) {
+    const first = resolvedSids.get(grp[0])
+    for (const other of grp.slice(1)) {
+      assert.equal(first, resolvedSids.get(other), `same_session_groups mismatch: ${grp[0]} vs ${other}`)
+    }
+  }
+  for (const [a, b] of fixture.distinct_session_pairs) {
+    assert.notEqual(resolvedSids.get(a), resolvedSids.get(b), `distinct_session_pairs collided: ${a} vs ${b}`)
+  }
 })

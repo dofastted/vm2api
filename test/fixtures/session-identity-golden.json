@@ -1,0 +1,1937 @@
+{
+  "schema_version": 1,
+  "description": "Cross-language Rust (gateway-proto) & Node (identity-rewrite / sticky-router) stateless session identity SSOT golden vectors.",
+  "same_session_groups": [
+    [
+      "gemini_newapi_stripped_t1",
+      "gemini_newapi_stripped_t2_snake_and_thinking_suffix",
+      "gemini_newapi_stripped_nothinking_suffix"
+    ],
+    [
+      "gemini_cli_priv_user_and_tmp_hash_posix",
+      "gemini_cli_priv_user_and_tmp_hash_windows"
+    ],
+    [
+      "codebuddy_memory_task_a_t1",
+      "codebuddy_memory_task_a_t2_updated"
+    ],
+    [
+      "anthropic_nested_and_hex_id_reminders_and_cache_control",
+      "anthropic_moved_cache_control_and_mutated_task_memory"
+    ],
+    [
+      "openai_chat_leading_system_window_t1",
+      "openai_chat_mid_conversation_system_ignored_t2"
+    ],
+    [
+      "openai_responses_ws_envelope_and_leading_developer",
+      "openai_responses_plain_matches_ws_envelope"
+    ],
+    [
+      "nontext_gemini_inline_data_with_tools_a1",
+      "nontext_gemini_inline_data_with_tools_a2_turn2"
+    ],
+    [
+      "nontext_gemini_function_response_with_id",
+      "nontext_gemini_function_response_without_id"
+    ]
+  ],
+  "distinct_session_pairs": [
+    [
+      "gemini_newapi_stripped_t1",
+      "gemini_distinct_model_same_prompt"
+    ],
+    [
+      "gemini_newapi_stripped_t1",
+      "gemini_distinct_tools_same_prompt"
+    ],
+    [
+      "gemini_cli_priv_user_and_tmp_hash_posix",
+      "gemini_cli_stripped_header_tmp_hash_only"
+    ],
+    [
+      "gemini_cli_stripped_header_tmp_hash_only",
+      "gemini_cli_distinct_tmp_hash"
+    ],
+    [
+      "codebuddy_memory_task_a_t1",
+      "codebuddy_memory_task_b_t1"
+    ],
+    [
+      "nontext_gemini_inline_data_with_tools_a1",
+      "nontext_gemini_inline_data_with_tools_b_diff_tail"
+    ]
+  ],
+  "vectors": [
+    {
+      "id": "gemini_newapi_stripped_t1",
+      "desc": "new-api stripped Gemini with URL requested_model, camelCase systemInstruction & functionDeclarations",
+      "input": {
+        "pool_id": "__virtual_gemini__",
+        "api_key_id": "ak_gem_1",
+        "machine_id": null,
+        "requested_model": "gemini-4-hydrogen",
+        "headers": {
+          "user-agent": "Go-http-client/1.1"
+        },
+        "body": {
+          "systemInstruction": {
+            "parts": [
+              {
+                "text": "You are a Gemini coding agent.\nToday's date is 2026-12-08."
+              }
+            ]
+          },
+          "tools": [
+            {
+              "functionDeclarations": [
+                {
+                  "name": "read_file",
+                  "parameters": {
+                    "type": "object",
+                    "properties": {
+                      "path": {
+                        "type": "string"
+                      },
+                      "line": {
+                        "type": "integer"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          ],
+          "contents": [
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "text": "Refactor the Rust session identity parser for stateless Gemini caching."
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "4f3a091a-e04a-4a08-94c2-66fd4a1cc34d",
+        "legacy_session_id": "e818eabf-b688-4d16-9628-8d8941de5fbc",
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_first_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "da167ce01b436aabbc37758bdfc9ec2a",
+        "tools_fingerprint": "376dd4d5394599c5",
+        "canonical_model": "gemini-4-hydrogen",
+        "first_user_anchor": "Refactor the Rust session identity parser for stateless Gemini caching."
+      }
+    },
+    {
+      "id": "gemini_newapi_stripped_t2_snake_and_thinking_suffix",
+      "desc": "Gemini turn 2 with snake_case system_instruction & function_declarations, reordered JSON keys, -thinking-8192 suffix, and updated date",
+      "input": {
+        "pool_id": "__virtual_gemini__",
+        "api_key_id": "ak_gem_1",
+        "machine_id": null,
+        "requested_model": "gemini-4-hydrogen-thinking-8192",
+        "headers": {
+          "user-agent": "Go-http-client/1.1"
+        },
+        "body": {
+          "system_instruction": {
+            "parts": [
+              {
+                "text": "You are a Gemini coding agent.\nToday's date is 2026-12-09."
+              }
+            ]
+          },
+          "tools": [
+            {
+              "function_declarations": [
+                {
+                  "parameters": {
+                    "properties": {
+                      "line": {
+                        "type": "integer"
+                      },
+                      "path": {
+                        "type": "string"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "name": "read_file"
+                }
+              ]
+            }
+          ],
+          "contents": [
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "text": "Refactor the Rust session identity parser for stateless Gemini caching."
+                }
+              ]
+            },
+            {
+              "role": "model",
+              "parts": [
+                {
+                  "text": "Inspecting session_identity.rs now."
+                }
+              ]
+            },
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "text": "Add a golden fixture too."
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "4f3a091a-e04a-4a08-94c2-66fd4a1cc34d",
+        "legacy_session_id": "e818eabf-b688-4d16-9628-8d8941de5fbc",
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_multi_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "da167ce01b436aabbc37758bdfc9ec2a",
+        "tools_fingerprint": "376dd4d5394599c5",
+        "canonical_model": "gemini-4-hydrogen",
+        "first_user_anchor": "Refactor the Rust session identity parser for stateless Gemini caching."
+      }
+    },
+    {
+      "id": "gemini_newapi_stripped_nothinking_suffix",
+      "desc": "Gemini turn 1 with -nothinking suffix normalizes to same canonical model & session",
+      "input": {
+        "pool_id": "__virtual_gemini__",
+        "api_key_id": "ak_gem_1",
+        "machine_id": null,
+        "requested_model": "GEMINI-4-HYDROGEN-nothinking",
+        "headers": {},
+        "body": {
+          "systemInstruction": {
+            "parts": [
+              {
+                "text": "You are a Gemini coding agent.\nToday's date is 2026-12-09."
+              }
+            ]
+          },
+          "tools": [
+            {
+              "functionDeclarations": [
+                {
+                  "name": "read_file",
+                  "parameters": {
+                    "type": "object",
+                    "properties": {
+                      "path": {
+                        "type": "string"
+                      },
+                      "line": {
+                        "type": "integer"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          ],
+          "contents": [
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "text": "Refactor the Rust session identity parser for stateless Gemini caching."
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "4f3a091a-e04a-4a08-94c2-66fd4a1cc34d",
+        "legacy_session_id": "e818eabf-b688-4d16-9628-8d8941de5fbc",
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_first_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "da167ce01b436aabbc37758bdfc9ec2a",
+        "tools_fingerprint": "376dd4d5394599c5",
+        "canonical_model": "gemini-4-hydrogen",
+        "first_user_anchor": "Refactor the Rust session identity parser for stateless Gemini caching."
+      }
+    },
+    {
+      "id": "gemini_distinct_model_same_prompt",
+      "desc": "Different Gemini URL model with identical system/tools/prompt produces distinct session_id",
+      "input": {
+        "pool_id": "__virtual_gemini__",
+        "api_key_id": "ak_gem_1",
+        "machine_id": null,
+        "requested_model": "gemini-2.5-pro",
+        "headers": {},
+        "body": {
+          "systemInstruction": {
+            "parts": [
+              {
+                "text": "You are a Gemini coding agent.\nToday's date is 2026-12-08."
+              }
+            ]
+          },
+          "tools": [
+            {
+              "functionDeclarations": [
+                {
+                  "name": "read_file",
+                  "parameters": {
+                    "type": "object",
+                    "properties": {
+                      "path": {
+                        "type": "string"
+                      },
+                      "line": {
+                        "type": "integer"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          ],
+          "contents": [
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "text": "Refactor the Rust session identity parser for stateless Gemini caching."
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "e5af5a7d-67b5-409f-86aa-dbfc1d25b7fb",
+        "legacy_session_id": "e818eabf-b688-4d16-9628-8d8941de5fbc",
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_first_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "da167ce01b436aabbc37758bdfc9ec2a",
+        "tools_fingerprint": "376dd4d5394599c5",
+        "canonical_model": "gemini-2.5-pro",
+        "first_user_anchor": "Refactor the Rust session identity parser for stateless Gemini caching."
+      }
+    },
+    {
+      "id": "gemini_distinct_tools_same_prompt",
+      "desc": "Different toolset with identical model/system/prompt produces distinct session_id",
+      "input": {
+        "pool_id": "__virtual_gemini__",
+        "api_key_id": "ak_gem_1",
+        "machine_id": null,
+        "requested_model": "gemini-4-hydrogen",
+        "headers": {},
+        "body": {
+          "systemInstruction": {
+            "parts": [
+              {
+                "text": "You are a Gemini coding agent.\nToday's date is 2026-12-08."
+              }
+            ]
+          },
+          "tools": [
+            {
+              "functionDeclarations": [
+                {
+                  "name": "write_file",
+                  "parameters": {
+                    "type": "object"
+                  }
+                }
+              ]
+            }
+          ],
+          "contents": [
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "text": "Refactor the Rust session identity parser for stateless Gemini caching."
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "d3ac1e3a-6241-496d-8470-a040c224f3f5",
+        "legacy_session_id": "e818eabf-b688-4d16-9628-8d8941de5fbc",
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_first_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "da167ce01b436aabbc37758bdfc9ec2a",
+        "tools_fingerprint": "98fe8d13d37e85e8",
+        "canonical_model": "gemini-4-hydrogen",
+        "first_user_anchor": "Refactor the Rust session identity parser for stateless Gemini caching."
+      }
+    },
+    {
+      "id": "gemini_tier0_cached_content_with_audit_header",
+      "desc": "Tier 0 cachedContent produces explicit_cache gcache:<16hex>, preserves audit_session_id, never ephemeral",
+      "input": {
+        "pool_id": "__virtual_gemini__",
+        "api_key_id": "ak_gem_1",
+        "machine_id": null,
+        "requested_model": "gemini-2.5-pro",
+        "headers": {
+          "x-session-id": "caller-audit-42"
+        },
+        "body": {
+          "cachedContent": "cachedContents/abc123def456",
+          "contents": [
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "text": "hi"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "gcache:5298dc226579a432",
+        "legacy_session_id": null,
+        "audit_session_id": "caller-audit-42",
+        "parent_session_id": null,
+        "session_id_source": "explicit_cache",
+        "generated": false,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "",
+        "canonical_model": "gemini-2.5-pro",
+        "first_user_anchor": "hi"
+      }
+    },
+    {
+      "id": "gemini_cli_priv_user_and_tmp_hash_posix",
+      "desc": "Gemini CLI privileged user header + POSIX .gemini/tmp/<64hex> yields gcli:<24hex>",
+      "input": {
+        "pool_id": "__virtual_gemini__",
+        "api_key_id": "ak_gem_1",
+        "machine_id": null,
+        "requested_model": "gemini-2.5-pro",
+        "headers": {
+          "x-gemini-api-privileged-user-id": "priv-user-99"
+        },
+        "body": {
+          "contents": [
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "text": "Check /home/dev/.gemini/tmp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/out.log please."
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "gcli:0d1d5ada8e3a84bd25ca012b",
+        "legacy_session_id": null,
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "explicit",
+        "generated": false,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "",
+        "canonical_model": "gemini-2.5-pro",
+        "first_user_anchor": "Check /home/dev/.gemini/tmp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/out.log please."
+      }
+    },
+    {
+      "id": "gemini_cli_priv_user_and_tmp_hash_windows",
+      "desc": "Gemini CLI privileged user header + Windows \\.gemini\\tmp\\<64hex> yields identical gcli:<24hex>",
+      "input": {
+        "pool_id": "__virtual_gemini__",
+        "api_key_id": "ak_gem_1",
+        "machine_id": null,
+        "requested_model": "gemini-2.5-pro",
+        "headers": {
+          "x-gemini-api-privileged-user-id": "priv-user-99"
+        },
+        "body": {
+          "contents": [
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "text": "Check C:\\Users\\dev\\.gemini\\tmp\\aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\out.log please."
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "gcli:0d1d5ada8e3a84bd25ca012b",
+        "legacy_session_id": null,
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "explicit",
+        "generated": false,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "",
+        "canonical_model": "gemini-2.5-pro",
+        "first_user_anchor": "Check C:\\Users\\dev\\.gemini\\tmp\\aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\out.log please."
+      }
+    },
+    {
+      "id": "gemini_cli_stripped_header_tmp_hash_only",
+      "desc": "new-api stripped x-gemini-api-privileged-user-id still detects .gemini/tmp/<64hex> as gcli:<24hex> distinct from headered",
+      "input": {
+        "pool_id": "__virtual_gemini__",
+        "api_key_id": "ak_gem_1",
+        "machine_id": null,
+        "requested_model": "gemini-2.5-pro",
+        "headers": {},
+        "body": {
+          "contents": [
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "text": "Check /home/dev/.gemini/tmp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/out.log please."
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "gcli:aaaaaaaaaaaaaaaaaaaaaaaa",
+        "legacy_session_id": null,
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "explicit",
+        "generated": false,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "",
+        "canonical_model": "gemini-2.5-pro",
+        "first_user_anchor": "Check /home/dev/.gemini/tmp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/out.log please."
+      }
+    },
+    {
+      "id": "gemini_cli_distinct_tmp_hash",
+      "desc": "Distinct .gemini/tmp/<64hex> yields distinct gcli:<24hex>",
+      "input": {
+        "pool_id": "__virtual_gemini__",
+        "api_key_id": "ak_gem_1",
+        "machine_id": null,
+        "requested_model": "gemini-2.5-pro",
+        "headers": {},
+        "body": {
+          "contents": [
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "text": "Check /home/dev/.gemini/tmp/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/out.log please."
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "gcli:bbbbbbbbbbbbbbbbbbbbbbbb",
+        "legacy_session_id": null,
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "explicit",
+        "generated": false,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "",
+        "canonical_model": "gemini-2.5-pro",
+        "first_user_anchor": "Check /home/dev/.gemini/tmp/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/out.log please."
+      }
+    },
+    {
+      "id": "codebuddy_memory_task_a_t1",
+      "desc": "CodeBuddy attributed <system-reminder data-role=\"memory\"> skipped so task A resolves to user_query",
+      "input": {
+        "pool_id": "__virtual_gemini__",
+        "api_key_id": "ak_cb",
+        "machine_id": null,
+        "requested_model": "gemini-2.5-pro",
+        "headers": {},
+        "body": {
+          "contents": [
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "text": "<system-reminder data-role=\"memory\">shared host memory v1</system-reminder>"
+                },
+                {
+                  "text": "<user_query>Task A: debug ACP cache miss</user_query>"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "4f4e92e5-efc9-4300-9f70-5f9f4a4d44a0",
+        "legacy_session_id": "72f908e4-9197-4e37-8eb6-3a2dbb1294d3",
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_first_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "",
+        "canonical_model": "gemini-2.5-pro",
+        "first_user_anchor": "<user_query>Task A: debug ACP cache miss</user_query>"
+      }
+    },
+    {
+      "id": "codebuddy_memory_task_a_t2_updated",
+      "desc": "CodeBuddy task A turn 2 with mutated memory block keeps identical session_id",
+      "input": {
+        "pool_id": "__virtual_gemini__",
+        "api_key_id": "ak_cb",
+        "machine_id": null,
+        "requested_model": "gemini-2.5-pro",
+        "headers": {},
+        "body": {
+          "contents": [
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "text": "<system-reminder data-role=\"memory\">shared host memory v2 mutated</system-reminder>"
+                },
+                {
+                  "text": "<user_query>Task A: debug ACP cache miss</user_query>"
+                }
+              ]
+            },
+            {
+              "role": "model",
+              "parts": [
+                {
+                  "text": "Checking logs."
+                }
+              ]
+            },
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "text": "Apply fix."
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "4f4e92e5-efc9-4300-9f70-5f9f4a4d44a0",
+        "legacy_session_id": "72f908e4-9197-4e37-8eb6-3a2dbb1294d3",
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_multi_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "",
+        "canonical_model": "gemini-2.5-pro",
+        "first_user_anchor": "<user_query>Task A: debug ACP cache miss</user_query>"
+      }
+    },
+    {
+      "id": "codebuddy_memory_task_b_t1",
+      "desc": "CodeBuddy task B with identical memory block stays distinct from task A",
+      "input": {
+        "pool_id": "__virtual_gemini__",
+        "api_key_id": "ak_cb",
+        "machine_id": null,
+        "requested_model": "gemini-2.5-pro",
+        "headers": {},
+        "body": {
+          "contents": [
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "text": "<system-reminder data-role=\"memory\">shared host memory v1</system-reminder>"
+                },
+                {
+                  "text": "<user_query>Task B: refactor session gate fairness</user_query>"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "2eaff7bb-a51e-43fd-ae8b-4c779b5da531",
+        "legacy_session_id": "d8efaaff-870f-4803-b1b3-9f2918f0d2b1",
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_first_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "",
+        "canonical_model": "gemini-2.5-pro",
+        "first_user_anchor": "<user_query>Task B: refactor session gate fairness</user_query>"
+      }
+    },
+    {
+      "id": "anthropic_nested_and_hex_id_reminders_and_cache_control",
+      "desc": "CC 2.1.337 paired hex-id reminder + nested bare reminder + <task-memory> + cache_control on tools",
+      "input": {
+        "pool_id": "__virtual_claude__",
+        "api_key_id": "ak_cc",
+        "machine_id": null,
+        "requested_model": null,
+        "headers": {},
+        "body": {
+          "model": "claude-sonnet-4-6",
+          "system": [
+            {
+              "type": "text",
+              "text": "You are a coding assistant.",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ],
+          "tools": [
+            {
+              "name": "Bash",
+              "input_schema": {
+                "type": "object"
+              },
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ],
+          "messages": [
+            {
+              "role": "user",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "<system-reminder id=\"0123456789abcdef0123\">outer <system-reminder>inner</system-reminder> tail</system-reminder id=\"0123456789abcdef0123\">"
+                },
+                {
+                  "type": "text",
+                  "text": "<system-reminder>outer <system-reminder>nested</system-reminder> end</system-reminder>\n<task-memory>step=1</task-memory>\nImplement bounded sticky migration cleanly."
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "c2658fba-d983-47c6-856a-d1263f8fade6",
+        "legacy_session_id": "e81514ba-d9a1-47f5-bfae-4a377926a999",
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_first_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "dc8f3c1a0b2fcf6ef2b5e86189ddaea3",
+        "tools_fingerprint": "8c4c63a754fada25",
+        "canonical_model": "claude-sonnet-4-6",
+        "first_user_anchor": "Implement bounded sticky migration cleanly."
+      }
+    },
+    {
+      "id": "anthropic_moved_cache_control_and_mutated_task_memory",
+      "desc": "Anthropic turn 2 with moved cache_control and mutated <task-memory> keeps same tools_fingerprint & session_id",
+      "input": {
+        "pool_id": "__virtual_claude__",
+        "api_key_id": "ak_cc",
+        "machine_id": null,
+        "requested_model": null,
+        "headers": {},
+        "body": {
+          "model": "claude-sonnet-4-6",
+          "system": "You are a coding assistant.",
+          "tools": [
+            {
+              "input_schema": {
+                "type": "object"
+              },
+              "name": "Bash"
+            }
+          ],
+          "messages": [
+            {
+              "role": "user",
+              "content": "<task-memory>step=9 files=engine.rs</task-memory>\nImplement bounded sticky migration cleanly."
+            },
+            {
+              "role": "assistant",
+              "content": "Done."
+            },
+            {
+              "role": "user",
+              "content": "Run tests."
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "c2658fba-d983-47c6-856a-d1263f8fade6",
+        "legacy_session_id": "e81514ba-d9a1-47f5-bfae-4a377926a999",
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_multi_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "dc8f3c1a0b2fcf6ef2b5e86189ddaea3",
+        "tools_fingerprint": "8c4c63a754fada25",
+        "canonical_model": "claude-sonnet-4-6",
+        "first_user_anchor": "Implement bounded sticky migration cleanly."
+      }
+    },
+    {
+      "id": "anthropic_unclosed_system_reminder_preserved",
+      "desc": "Unclosed <system-reminder> does not swallow real user prompt text after fallback",
+      "input": {
+        "pool_id": "__virtual_claude__",
+        "api_key_id": "ak_cc",
+        "machine_id": null,
+        "requested_model": null,
+        "headers": {},
+        "body": {
+          "model": "claude-sonnet-4-6",
+          "tools": [
+            {
+              "name": "Read",
+              "input_schema": {
+                "type": "object"
+              }
+            }
+          ],
+          "messages": [
+            {
+              "role": "user",
+              "content": "Explain why <system-reminder> without a closing tag stays intact."
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "530b31c4-564a-46c7-9eff-1351afaaf83c",
+        "legacy_session_id": "4e809e9f-12c5-4a72-8d1d-09adb93fe653",
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_first_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "1bb412af43e9f629",
+        "canonical_model": "claude-sonnet-4-6",
+        "first_user_anchor": "Explain why <system-reminder> without a closing tag stays intact."
+      }
+    },
+    {
+      "id": "anthropic_headerless_cc_subagent_with_reminder",
+      "desc": "CC headerless subagent (cc_is_subagent=true) derives deterministic body agent id using cleaned anchor",
+      "input": {
+        "pool_id": "__virtual_claude__",
+        "api_key_id": "ak_cc",
+        "machine_id": null,
+        "requested_model": null,
+        "headers": {},
+        "body": {
+          "model": "claude-sonnet-4-6",
+          "metadata": {
+            "user_id": "user_cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc_account_11111111-2222-4333-8444-555555555555_session_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+          },
+          "system": [
+            {
+              "type": "text",
+              "text": "x-anthropic-billing-header: cc_version=2.1.337; cc_entrypoint=cli; cc_is_subagent=true;"
+            },
+            {
+              "type": "text",
+              "text": "You are Claude Code."
+            }
+          ],
+          "tools": [
+            {
+              "name": "Read",
+              "input_schema": {
+                "type": "object"
+              }
+            }
+          ],
+          "messages": [
+            {
+              "role": "user",
+              "content": "<system-reminder id=\"abcdef0123456789abcd\">ephemeral ctx</system-reminder id=\"abcdef0123456789abcd\">\nAudit scheduler engine.rs for race conditions."
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "22e56bb4-f87e-450b-bde0-9e7685bf7584",
+        "legacy_session_id": null,
+        "audit_session_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        "parent_session_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        "session_id_source": "subagent",
+        "generated": false,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "4d923525e9b8ac3eb32891f72045f27f",
+        "tools_fingerprint": "1bb412af43e9f629",
+        "canonical_model": "claude-sonnet-4-6",
+        "first_user_anchor": "Audit scheduler engine.rs for race conditions."
+      }
+    },
+    {
+      "id": "openai_chat_leading_system_window_t1",
+      "desc": "OpenAI Chat extracts contiguous leading system+developer messages into static_system_fingerprint",
+      "input": {
+        "pool_id": "__virtual_codex__",
+        "api_key_id": "ak_oai",
+        "machine_id": null,
+        "requested_model": null,
+        "headers": {},
+        "body": {
+          "model": "gpt-5.4",
+          "functions": [
+            {
+              "name": "shell",
+              "parameters": {
+                "type": "object"
+              }
+            }
+          ],
+          "messages": [
+            {
+              "role": "system",
+              "content": "Org safety policy."
+            },
+            {
+              "role": "developer",
+              "content": "Workspace Helios rules."
+            },
+            {
+              "role": "user",
+              "content": "Trace why prompt_cache_key was dropped by new-api."
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "cd5d703a-c06a-4a62-b42b-553b6927b034",
+        "legacy_session_id": "304a3627-27ff-4ec9-876b-6f69c99d1063",
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_multi_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "eff54fa9e91df12f0bf05d8cc4aa3a00",
+        "tools_fingerprint": "6adae8900f9866b3",
+        "canonical_model": "gpt-5.4",
+        "first_user_anchor": "Trace why prompt_cache_key was dropped by new-api."
+      }
+    },
+    {
+      "id": "openai_chat_mid_conversation_system_ignored_t2",
+      "desc": "Mid-conversation system/developer message MUST NOT mutate static_system_fingerprint or session_id",
+      "input": {
+        "pool_id": "__virtual_codex__",
+        "api_key_id": "ak_oai",
+        "machine_id": null,
+        "requested_model": null,
+        "headers": {},
+        "body": {
+          "model": "gpt-5.4",
+          "functions": [
+            {
+              "name": "shell",
+              "parameters": {
+                "type": "object"
+              }
+            }
+          ],
+          "messages": [
+            {
+              "role": "system",
+              "content": "Org safety policy."
+            },
+            {
+              "role": "developer",
+              "content": "Workspace Helios rules."
+            },
+            {
+              "role": "user",
+              "content": "Trace why prompt_cache_key was dropped by new-api."
+            },
+            {
+              "role": "assistant",
+              "content": "Checking chat_to_responses.go."
+            },
+            {
+              "role": "system",
+              "content": "DYNAMIC TURN REMINDER: step 3 timestamp 1796612400"
+            },
+            {
+              "role": "user",
+              "content": "Confirm backfill logic."
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "cd5d703a-c06a-4a62-b42b-553b6927b034",
+        "legacy_session_id": "304a3627-27ff-4ec9-876b-6f69c99d1063",
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_multi_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "eff54fa9e91df12f0bf05d8cc4aa3a00",
+        "tools_fingerprint": "6adae8900f9866b3",
+        "canonical_model": "gpt-5.4",
+        "first_user_anchor": "Trace why prompt_cache_key was dropped by new-api."
+      }
+    },
+    {
+      "id": "openai_responses_ws_envelope_and_leading_developer",
+      "desc": "OpenAI Responses WS envelope unwraps response.* wrapper and collects instructions + leading developer",
+      "input": {
+        "pool_id": "__virtual_codex__",
+        "api_key_id": "ak_oai",
+        "machine_id": null,
+        "requested_model": null,
+        "headers": {},
+        "body": {
+          "type": "response.create",
+          "response": {
+            "model": "gpt-5.2-codex",
+            "instructions": "Codex system instructions.",
+            "tools": [
+              {
+                "type": "function",
+                "name": "exec"
+              }
+            ],
+            "input": [
+              {
+                "role": "developer",
+                "content": "Repo guardrails."
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "input_text",
+                    "text": "Patch unified.rs outbound Codex isolation."
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "session_id": "b4c3191b-d17c-4d1d-9e28-85f9fcdc1b64",
+        "legacy_session_id": "d2954366-1d44-44bc-a96c-6fe12c4cb80d",
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_multi_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "371d1207ab96db1a8858d3ee3dea4810",
+        "tools_fingerprint": "363b6c3212df4b8f",
+        "canonical_model": "gpt-5.2-codex",
+        "first_user_anchor": "Patch unified.rs outbound Codex isolation."
+      }
+    },
+    {
+      "id": "openai_responses_plain_matches_ws_envelope",
+      "desc": "Plain OpenAI Responses body matches WS response.create envelope identically",
+      "input": {
+        "pool_id": "__virtual_codex__",
+        "api_key_id": "ak_oai",
+        "machine_id": null,
+        "requested_model": null,
+        "headers": {},
+        "body": {
+          "model": "gpt-5.2-codex",
+          "instructions": "Codex system instructions.",
+          "tools": [
+            {
+              "type": "function",
+              "name": "exec"
+            }
+          ],
+          "input": [
+            {
+              "role": "developer",
+              "content": "Repo guardrails."
+            },
+            {
+              "role": "user",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "Patch unified.rs outbound Codex isolation."
+                }
+              ]
+            },
+            {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "output_text",
+                  "text": "Ready."
+                }
+              ]
+            },
+            {
+              "role": "developer",
+              "content": "Mid-turn dynamic developer note ignored."
+            },
+            {
+              "role": "user",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "Run cargo test."
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "b4c3191b-d17c-4d1d-9e28-85f9fcdc1b64",
+        "legacy_session_id": "d2954366-1d44-44bc-a96c-6fe12c4cb80d",
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_multi_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "371d1207ab96db1a8858d3ee3dea4810",
+        "tools_fingerprint": "363b6c3212df4b8f",
+        "canonical_model": "gpt-5.2-codex",
+        "first_user_anchor": "Patch unified.rs outbound Codex isolation."
+      }
+    },
+    {
+      "id": "openai_responses_conversation_object",
+      "desc": "OpenAI Responses conversation object {id} extracts explicit session without [object Object]",
+      "input": {
+        "pool_id": "__virtual_codex__",
+        "api_key_id": "ak_oai",
+        "machine_id": null,
+        "requested_model": null,
+        "headers": {},
+        "body": {
+          "model": "gpt-5.2-codex",
+          "conversation": {
+            "id": "conv_obj_998877"
+          },
+          "input": "continue"
+        }
+      },
+      "expected": {
+        "session_id": "conv_obj_998877",
+        "legacy_session_id": null,
+        "audit_session_id": "conv_obj_998877",
+        "parent_session_id": null,
+        "session_id_source": "explicit",
+        "generated": false,
+        "is_ephemeral_probe": true,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "",
+        "canonical_model": "gpt-5.2-codex",
+        "first_user_anchor": "continue"
+      }
+    },
+    {
+      "id": "openai_responses_conversation_empty_object_falls_back",
+      "desc": "Empty conversation {} must be ignored and derive from non-probe string input",
+      "input": {
+        "pool_id": "__virtual_codex__",
+        "api_key_id": "ak_oai",
+        "machine_id": null,
+        "requested_model": null,
+        "headers": {},
+        "body": {
+          "model": "gpt-5.2-codex",
+          "conversation": {},
+          "input": "Please analyze the full memory layout of our bounded sticky cache in scheduler-core."
+        }
+      },
+      "expected": {
+        "session_id": "f170042e-4af7-4877-8451-1521fa62671e",
+        "legacy_session_id": "18baa8d7-2a3d-4316-b7f3-554dbbcdff4d",
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_first_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "",
+        "canonical_model": "gpt-5.2-codex",
+        "first_user_anchor": "Please analyze the full memory layout of our bounded sticky cache in scheduler-core."
+      }
+    },
+    {
+      "id": "openai_responses_valid_previous_response_id",
+      "desc": "Valid previous_response_id resp_* promotes to explicit session when no direct caller session exists",
+      "input": {
+        "pool_id": "__virtual_codex__",
+        "api_key_id": "ak_oai",
+        "machine_id": null,
+        "requested_model": null,
+        "headers": {},
+        "body": {
+          "model": "gpt-5.2-codex",
+          "previous_response_id": "resp_01abcDEF_99",
+          "input": "next step"
+        }
+      },
+      "expected": {
+        "session_id": "resp_01abcDEF_99",
+        "legacy_session_id": null,
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "explicit",
+        "generated": false,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "",
+        "canonical_model": "gpt-5.2-codex",
+        "first_user_anchor": "next step"
+      }
+    },
+    {
+      "id": "openai_responses_invalid_previous_response_id_ignored",
+      "desc": "Invalid previous_response_id (msg_... / too short resp_x) is rejected and falls back to derived",
+      "input": {
+        "pool_id": "__virtual_codex__",
+        "api_key_id": "ak_oai",
+        "machine_id": null,
+        "requested_model": null,
+        "headers": {},
+        "body": {
+          "model": "gpt-5.2-codex",
+          "previous_response_id": "msg_123456",
+          "input": "Please inspect invalid previous_response_id handling across Rust and Node."
+        }
+      },
+      "expected": {
+        "session_id": "fb469146-74d7-4a1d-9c51-3d31f9f88b67",
+        "legacy_session_id": "46d778a9-2b74-44cc-a982-a3eb26f2de90",
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_first_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "",
+        "canonical_model": "gpt-5.2-codex",
+        "first_user_anchor": "Please inspect invalid previous_response_id handling across Rust and Node."
+      }
+    },
+    {
+      "id": "nontext_gemini_inline_data_with_tools_a1",
+      "desc": "Gemini inlineData > 8KB with tools uses O(1) edge-hash nontext anchor (no legacy_session_id)",
+      "input": {
+        "pool_id": "__virtual_gemini__",
+        "api_key_id": "ak_gem_1",
+        "machine_id": null,
+        "requested_model": "gemini-2.5-pro",
+        "headers": {},
+        "body": {
+          "tools": [
+            {
+              "functionDeclarations": [
+                {
+                  "name": "ocr_annotate"
+                }
+              ]
+            }
+          ],
+          "contents": [
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "inlineData": {
+                    "mimeType": "image/png",
+                    "data": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMIDDLE_AZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "5c192a08-e73c-4f39-91d9-477b52574f7a",
+        "legacy_session_id": null,
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_first_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "4f3ddd96cabe69f3",
+        "canonical_model": "gemini-2.5-pro",
+        "first_user_anchor": "nontext:inline_data:ba7ed52698ced56d"
+      }
+    },
+    {
+      "id": "nontext_gemini_inline_data_with_tools_a2_turn2",
+      "desc": "Gemini inlineData same mime/head/tail (len check catches diff length, same len+edges matches)",
+      "input": {
+        "pool_id": "__virtual_gemini__",
+        "api_key_id": "ak_gem_1",
+        "machine_id": null,
+        "requested_model": "gemini-2.5-pro",
+        "headers": {},
+        "body": {
+          "tools": [
+            {
+              "functionDeclarations": [
+                {
+                  "name": "ocr_annotate"
+                }
+              ]
+            }
+          ],
+          "contents": [
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "inline_data": {
+                    "mime_type": "image/png",
+                    "data": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMIDDLE_AZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"
+                  }
+                }
+              ]
+            },
+            {
+              "role": "model",
+              "parts": [
+                {
+                  "text": "Annotated."
+                }
+              ]
+            },
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "text": "Export JSON."
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "5c192a08-e73c-4f39-91d9-477b52574f7a",
+        "legacy_session_id": null,
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_multi_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "4f3ddd96cabe69f3",
+        "canonical_model": "gemini-2.5-pro",
+        "first_user_anchor": "nontext:inline_data:ba7ed52698ced56d"
+      }
+    },
+    {
+      "id": "nontext_gemini_inline_data_with_tools_b_diff_tail",
+      "desc": "Gemini inlineData with different tail byte derives distinct nontext anchor & session",
+      "input": {
+        "pool_id": "__virtual_gemini__",
+        "api_key_id": "ak_gem_1",
+        "machine_id": null,
+        "requested_model": "gemini-2.5-pro",
+        "headers": {},
+        "body": {
+          "tools": [
+            {
+              "functionDeclarations": [
+                {
+                  "name": "ocr_annotate"
+                }
+              ]
+            }
+          ],
+          "contents": [
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "inlineData": {
+                    "mimeType": "image/png",
+                    "data": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMIDDLE_AYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "1e6b6ca3-8472-4e5c-bdb3-ec7fd503e0ac",
+        "legacy_session_id": null,
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_first_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "4f3ddd96cabe69f3",
+        "canonical_model": "gemini-2.5-pro",
+        "first_user_anchor": "nontext:inline_data:bcdf1ead7e45ffcd"
+      }
+    },
+    {
+      "id": "nontext_gemini_function_response_with_id",
+      "desc": "Gemini functionResponse anchor strips id field recursively (matches new-api RemoveGeminiDisabledFields)",
+      "input": {
+        "pool_id": "__virtual_gemini__",
+        "api_key_id": "ak_gem_1",
+        "machine_id": null,
+        "requested_model": "gemini-2.5-pro",
+        "headers": {},
+        "body": {
+          "tools": [
+            {
+              "functionDeclarations": [
+                {
+                  "name": "lookup"
+                }
+              ]
+            }
+          ],
+          "contents": [
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "functionResponse": {
+                    "id": "call_xyz_1",
+                    "name": "lookup",
+                    "response": {
+                      "ok": true,
+                      "id": "nested_9"
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "b1e54f71-cb02-4dbc-a496-03c144520c0b",
+        "legacy_session_id": null,
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_first_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "7b00553a814c1cb9",
+        "canonical_model": "gemini-2.5-pro",
+        "first_user_anchor": "nontext:function_response:8350222c821363ce"
+      }
+    },
+    {
+      "id": "nontext_gemini_function_response_without_id",
+      "desc": "Gemini function_response without id matches functionResponse with id byte-for-byte",
+      "input": {
+        "pool_id": "__virtual_gemini__",
+        "api_key_id": "ak_gem_1",
+        "machine_id": null,
+        "requested_model": "gemini-2.5-pro",
+        "headers": {},
+        "body": {
+          "tools": [
+            {
+              "function_declarations": [
+                {
+                  "name": "lookup"
+                }
+              ]
+            }
+          ],
+          "contents": [
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "function_response": {
+                    "name": "lookup",
+                    "response": {
+                      "ok": true
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "b1e54f71-cb02-4dbc-a496-03c144520c0b",
+        "legacy_session_id": null,
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_first_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "7b00553a814c1cb9",
+        "canonical_model": "gemini-2.5-pro",
+        "first_user_anchor": "nontext:function_response:8350222c821363ce"
+      }
+    },
+    {
+      "id": "nontext_anthropic_single_turn_toolless_ocr_isolated",
+      "desc": "Single-turn toolless image-only OCR request stays isolated (generated_random / None source)",
+      "input": {
+        "pool_id": "__virtual_claude__",
+        "api_key_id": "ak_cc",
+        "machine_id": null,
+        "requested_model": null,
+        "headers": {},
+        "body": {
+          "model": "claude-sonnet-4-6",
+          "system": "You are a vision OCR assistant.",
+          "messages": [
+            {
+              "role": "user",
+              "content": [
+                {
+                  "type": "image",
+                  "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": "AA=="
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": null,
+        "legacy_session_id": null,
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "generated_random",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "f904bf30eb6358b6f40c5769e8240679",
+        "tools_fingerprint": "",
+        "canonical_model": "claude-sonnet-4-6",
+        "first_user_anchor": ""
+      }
+    },
+    {
+      "id": "nontext_openai_responses_input_image_multiturn",
+      "desc": "Toolless multi-turn OpenAI Responses starting with input_image derives nontext anchor",
+      "input": {
+        "pool_id": "__virtual_codex__",
+        "api_key_id": "ak_oai",
+        "machine_id": null,
+        "requested_model": null,
+        "headers": {},
+        "body": {
+          "model": "gpt-5.4",
+          "input": [
+            {
+              "role": "user",
+              "content": [
+                {
+                  "type": "input_image",
+                  "image_url": "data:image/png;base64,iVBORw0KGgo="
+                }
+              ]
+            },
+            {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "output_text",
+                  "text": "I see a diagram."
+                }
+              ]
+            },
+            {
+              "role": "user",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "List its nodes."
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "5df81073-2161-4ab6-89b0-de413fdd2bca",
+        "legacy_session_id": null,
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_multi_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "",
+        "canonical_model": "gpt-5.4",
+        "first_user_anchor": "nontext:input_image:9fbd0c31319cef5b"
+      }
+    },
+    {
+      "id": "short_probe_gemini",
+      "desc": "Single-turn short Gemini probe without tools is ephemeral and generated_random",
+      "input": {
+        "pool_id": "__virtual_gemini__",
+        "api_key_id": "ak_gem_1",
+        "machine_id": null,
+        "requested_model": "gemini-2.5-pro",
+        "headers": {},
+        "body": {
+          "contents": [
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "text": "hi"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": null,
+        "legacy_session_id": null,
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "generated_random",
+        "generated": true,
+        "is_ephemeral_probe": true,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "",
+        "canonical_model": "gemini-2.5-pro",
+        "first_user_anchor": "hi"
+      }
+    },
+    {
+      "id": "short_probe_openai_responses_string",
+      "desc": "Short OpenAI Responses string input \"ping\" is ephemeral",
+      "input": {
+        "pool_id": "__virtual_codex__",
+        "api_key_id": "ak_oai",
+        "machine_id": null,
+        "requested_model": null,
+        "headers": {},
+        "body": {
+          "model": "gpt-5.2-codex",
+          "input": "ping"
+        }
+      },
+      "expected": {
+        "session_id": null,
+        "legacy_session_id": null,
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "generated_random",
+        "generated": true,
+        "is_ephemeral_probe": true,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "",
+        "canonical_model": "gpt-5.2-codex",
+        "first_user_anchor": "ping"
+      }
+    },
+    {
+      "id": "side_call_gemini_title_generator",
+      "desc": "Single-turn toolless Gemini title generator triggers is_session_side_call",
+      "input": {
+        "pool_id": "__virtual_gemini__",
+        "api_key_id": "ak_gem_1",
+        "machine_id": null,
+        "requested_model": "gemini-2.5-flash",
+        "headers": {},
+        "body": {
+          "systemInstruction": {
+            "parts": [
+              {
+                "text": "You are a title generator. Return a short 5-word title."
+              }
+            ]
+          },
+          "contents": [
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "text": "Summarize this entire refactoring discussion about Rust gateway session affinity and prompt caching across three vendors."
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "980a7e2f-5a53-47e1-9949-9ae88c9919b0",
+        "legacy_session_id": "398752ed-89b9-4607-b961-e8dea0e500ef",
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_first_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": true,
+        "static_system_fingerprint": "672dced14d6ba1a5bed8e51b1f09f59c",
+        "tools_fingerprint": "",
+        "canonical_model": "gemini-2.5-flash",
+        "first_user_anchor": "Summarize this entire refactoring discussion about Rust gateway session affinity and prompt caching across three vendors."
+      }
+    },
+    {
+      "id": "transient_headers_and_client_metadata_blocked",
+      "desc": "Ephemeral trace/request headers (x-heyroute-ref, traceparent, x-request-id, x-client-request-id) are ignored",
+      "input": {
+        "pool_id": "__virtual_gemini__",
+        "api_key_id": "ak_gem_1",
+        "machine_id": null,
+        "requested_model": "gemini-2.5-pro",
+        "headers": {
+          "x-request-id": "req-ephem-1",
+          "x-client-request-id": "creq-ephem-2",
+          "x-heyroute-ref": "hr-ephem-3",
+          "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        },
+        "body": {
+          "client_metadata": {
+            "x-request-id": "cm-ephem-1",
+            "traceparent": "00-abc"
+          },
+          "contents": [
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "text": "hi"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": null,
+        "legacy_session_id": null,
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "generated_random",
+        "generated": true,
+        "is_ephemeral_probe": true,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "",
+        "canonical_model": "gemini-2.5-pro",
+        "first_user_anchor": "hi"
+      }
+    },
+    {
+      "id": "header_precedence_cc_beats_others",
+      "desc": "x-claude-code-session-id takes priority over x-session-id, x-opencode-session, body.prompt_cache_key, x-codex-window-id",
+      "input": {
+        "pool_id": "__virtual_claude__",
+        "api_key_id": "ak_cc",
+        "machine_id": null,
+        "requested_model": null,
+        "headers": {
+          "x-claude-code-session-id": "cc-sess-top",
+          "x-session-id": "generic-sess-2",
+          "x-opencode-session": "oc-sess-3",
+          "x-session-affinity": "aff-sess-4",
+          "x-codex-window-id": "win-sess-5"
+        },
+        "body": {
+          "model": "claude-sonnet-4-6",
+          "prompt_cache_key": "pck-sess-6",
+          "conversation": {
+            "id": "conv-sess-7"
+          },
+          "messages": [
+            {
+              "role": "user",
+              "content": "hello"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "cc-sess-top",
+        "legacy_session_id": null,
+        "audit_session_id": "cc-sess-top",
+        "parent_session_id": null,
+        "session_id_source": "explicit",
+        "generated": false,
+        "is_ephemeral_probe": true,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "",
+        "canonical_model": "claude-sonnet-4-6",
+        "first_user_anchor": "hello"
+      }
+    },
+    {
+      "id": "header_precedence_opencode_and_sanitize_bad_cc",
+      "desc": "Control chars & >255-char explicit headers are rejected and fall through to next valid header",
+      "input": {
+        "pool_id": "__virtual_codex__",
+        "api_key_id": "ak_oai",
+        "machine_id": null,
+        "requested_model": null,
+        "headers": {
+          "x-claude-code-session-id": "bad\nnewline",
+          "x-session-id": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+          "x-opencode-session": "oc-valid-77"
+        },
+        "body": {
+          "model": "gpt-5.2-codex",
+          "input": "hi"
+        }
+      },
+      "expected": {
+        "session_id": "oc-valid-77",
+        "legacy_session_id": null,
+        "audit_session_id": "oc-valid-77",
+        "parent_session_id": null,
+        "session_id_source": "explicit",
+        "generated": false,
+        "is_ephemeral_probe": true,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "",
+        "canonical_model": "gpt-5.2-codex",
+        "first_user_anchor": "hi"
+      }
+    },
+    {
+      "id": "machine_id_header_and_empty_tools_ignored",
+      "desc": "Empty tools [{}] yields empty tools_fingerprint and machine_id from x-machine-id enters seed",
+      "input": {
+        "pool_id": "__virtual_claude__",
+        "api_key_id": "ak_cc",
+        "machine_id": "mach-abc-1",
+        "requested_model": null,
+        "headers": {
+          "x-machine-id": "mach-abc-1"
+        },
+        "body": {
+          "model": "claude-sonnet-4-6",
+          "tools": [
+            {}
+          ],
+          "messages": [
+            {
+              "role": "user",
+              "content": "Verify that empty tool objects do not produce a non-empty tools fingerprint."
+            }
+          ]
+        }
+      },
+      "expected": {
+        "session_id": "ecfdb9e5-70fa-4154-9679-9cb4c090818a",
+        "legacy_session_id": "bbe7bbc8-eeec-4485-82de-b4315b143046",
+        "audit_session_id": null,
+        "parent_session_id": null,
+        "session_id_source": "derived_first_turn",
+        "generated": true,
+        "is_ephemeral_probe": false,
+        "is_session_side_call": false,
+        "static_system_fingerprint": "",
+        "tools_fingerprint": "",
+        "canonical_model": "claude-sonnet-4-6",
+        "first_user_anchor": "Verify that empty tool objects do not produce a non-empty tools fingerprint."
+      }
+    }
+  ]
+}

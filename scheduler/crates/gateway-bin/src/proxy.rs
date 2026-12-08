@@ -2360,6 +2360,7 @@ async fn handle_agent_sessions_http(
         protocol: CompactString::const_new("anthropic.agent_sessions"),
         machine_id: extract_device_id(&parts.headers, None),
         session_id: CompactString::from(kernel_session_id.as_str()),
+        legacy_session_id: None,
         session_id_source: Some(CompactString::const_new("agent_sessions")),
         parent_session_id: parent_session_id.clone(),
         is_ephemeral_probe: false,

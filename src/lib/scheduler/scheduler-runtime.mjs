@@ -4758,6 +4758,9 @@ export class SchedulerRuntime {
       protocol: resolvedProtocol,
       machine_id: params.machineId !== undefined ? params.machineId : (params.machine_id ?? null),
       session_id: sessionId,
+      ...(params.legacySessionId || params.legacy_session_id
+        ? { legacy_session_id: String(params.legacySessionId ?? params.legacy_session_id).trim() }
+        : {}),
       session_id_source: params.sessionIdSource ?? params.session_id_source ?? null,
       parent_session_id: params.parentSessionId ?? params.parent_session_id ?? null,
       is_ephemeral_probe: Boolean(params.isEphemeralProbe ?? params.is_ephemeral_probe ?? false),

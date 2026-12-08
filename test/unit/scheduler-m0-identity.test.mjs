@@ -505,8 +505,8 @@ test('missing session_id: a reminder-only first user message takes its anchor fr
   assert.equal(new Set(ids).size, 1)
 })
 
-test('missing session_id: derived keys of conversations whose first user message has real text never move', () => {
-  // Golden values: a change here re-homes every live session without an explicit session id.
+test('missing session_id: derived keys of conversations whose first user message has real text preserve v2 SSOT and v1 legacy fallback', () => {
+  // Golden values: v2 incorporates model/system/tools while legacySessionId keeps the exact v1 UUID for read-only fallback.
   const opts = { headers: { 'x-machine-id': 'mac-1' }, poolId: 'pool_1', apiKeyId: 'key_1' }
   const reminder = '<system-reminder>cwd: /work/app</system-reminder>'
   for (const inbound of [
@@ -519,15 +519,17 @@ test('missing session_id: derived keys of conversations whose first user message
     { input: [{ role: 'user', content: [{ type: 'input_text', text: 'Explain the scheduler.' }] }, 'later'] },
     { contents: [{ role: 'user', parts: [{ text: reminder }, { text: 'Explain the scheduler.' }] }, 'later'] },
   ]) {
-    assert.equal(resolveSchedulerIdentity({ inbound, ...opts }).sessionId, '3c91b82f-c7c3-44be-a616-20f0ce9ee587')
+    const resolved = resolveSchedulerIdentity({ inbound, ...opts })
+    assert.equal(resolved.sessionId, '0d4ed887-4ef7-46b0-8c80-054061bc9028')
+    assert.equal(resolved.legacySessionId, '3c91b82f-c7c3-44be-a616-20f0ce9ee587')
   }
-  assert.equal(
-    resolveSchedulerIdentity({
-      inbound: { messages: [{ role: 'user', content: `${reminder}\nExplain the scheduler.` }] },
-      ...opts,
-    }).sessionId,
-    '871f26cc-126d-4603-b646-9694bdfe8acd',
-  )
+  // Inline `<system-reminder>` prefix is stripped consistently with Rust SSOT so dynamic cwd/date never shifts the key.
+  const inlineResolved = resolveSchedulerIdentity({
+    inbound: { messages: [{ role: 'user', content: `${reminder}\nExplain the scheduler.` }] },
+    ...opts,
+  })
+  assert.equal(inlineResolved.sessionId, '0d4ed887-4ef7-46b0-8c80-054061bc9028')
+  assert.equal(inlineResolved.legacySessionId, '3c91b82f-c7c3-44be-a616-20f0ce9ee587')
 })
 
 test('isEphemeralProbe flags short tool-less probes and clears normal/multi-turn/tool requests', () => {
