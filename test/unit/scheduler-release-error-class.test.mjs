@@ -3,6 +3,8 @@ import test from 'node:test'
 
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import {
+  buildApiKeyScope,
+  createSchedulerRuntime,
   normalizeSchedulerErrorClass,
   SchedulerRuntime,
   VALID_SCHEDULER_ERROR_CLASSES,
@@ -290,4 +292,137 @@ test('geminiScheduler.images releases failed leases with valid Rust ErrorClass a
   )
   assert.notEqual(releaseLog[1].payload.error_class, 'overloaded529')
   assert.equal(unavailableError.upstreamStatus, undefined)
+})
+
+function makeLegacyPoolRuntime({ vms, dbPools }) {
+  const captured = []
+  const client = {
+    stopped: false,
+    async syncConfig(payload) {
+      return { ok: true, applied: true, config_version: payload.config_version }
+    },
+    async explain(req) {
+      captured.push(req)
+      return { ok: true, selected_node: { node_key: 'claude_vm:vm-a', node_id: 'vm-a', node_type: 'claude_vm' } }
+    },
+    async acquire(req) {
+      captured.push(req)
+      return {
+        lease_id: 'lease-1',
+        resolved_pool_id: req.origin_pool_id,
+        selected_node: { node_key: 'claude_vm:vm-a', node_id: 'vm-a', node_type: 'claude_vm' },
+      }
+    },
+    enqueueTelemetry() {},
+  }
+  const runtime = createSchedulerRuntime({
+    client,
+    getDb: () => null,
+    getVms: () => vms,
+    getRoutingConfig: () => ({}),
+    telemetryIntervalMs: 0,
+  })
+  runtime.buildConfigSnapshot({ configVersion: 1, dbPools })
+  return { runtime, captured }
+}
+
+test('buildApiKeyScope promotes legacy 8-hex vm_pool_id to default_pool_id and allowed_pool_ids except for gemini keys', () => {
+  const anthropicScope = buildApiKeyScope({
+    apiKeyKind: 'managed',
+    apiKeyRecord: {
+      id: 'k-claude',
+      group_type: 'all',
+      vm_pool_id: 'pool_a1b2c3d4',
+    },
+  })
+  assert.equal(anthropicScope.default_pool_id, 'pool_a1b2c3d4')
+  assert.deepEqual(anthropicScope.allowed_pool_ids, ['pool_a1b2c3d4'])
+
+  const geminiScope = buildApiKeyScope({
+    apiKeyKind: 'managed',
+    apiKeyRecord: {
+      id: 'k-gemini',
+      group_type: 'gemini',
+      vm_pool_id: 'pool_a1b2c3d4',
+    },
+  })
+  assert.equal(geminiScope.default_pool_id, null)
+  assert.deepEqual(geminiScope.allowed_pool_ids, [])
+})
+
+test('SchedulerRuntime expands legacy vm_pool_id from synced pools (including fallback chain) when poolAccess is omitted', async () => {
+  const vms = [
+    { id: 'vm-a', status: 'running', schedulable: true, claude: { account_uuid: 'acc-a', has_access: true } },
+    { id: 'vm-b', status: 'running', schedulable: true, claude: { account_uuid: 'acc-b', has_access: true } },
+    { id: 'vm-outside', status: 'running', schedulable: true, claude: { account_uuid: 'acc-c', has_access: true } },
+  ]
+  const dbPools = [
+    {
+      id: 'pool_1111aaaa',
+      name: 'Pool A',
+      enabled: true,
+      provider_scope: 'anthropic',
+      fallback_pool_id: 'pool_2222bbbb',
+      members: [{ node_type: 'claude_vm', node_id: 'vm-a', enabled: true, weight: 10, priority: 0 }],
+    },
+    {
+      id: 'pool_2222bbbb',
+      name: 'Pool B',
+      enabled: true,
+      provider_scope: 'anthropic',
+      fallback_pool_id: null,
+      members: [{ node_type: 'claude_vm', node_id: 'vm-b', enabled: true, weight: 10, priority: 0 }],
+    },
+    {
+      id: 'pool_3333cccc',
+      name: 'Disabled Pool',
+      enabled: false,
+      provider_scope: 'anthropic',
+      fallback_pool_id: null,
+      members: [{ node_type: 'claude_vm', node_id: 'vm-a', enabled: true, weight: 10, priority: 0 }],
+    },
+    {
+      id: 'pool_4444dddd',
+      name: 'Empty Pool',
+      enabled: true,
+      provider_scope: 'anthropic',
+      fallback_pool_id: null,
+      members: [],
+    },
+  ]
+
+  const { runtime, captured } = makeLegacyPoolRuntime({ vms, dbPools })
+
+  await runtime.explainDispatch({
+    apiKeyKind: 'managed',
+    apiKeyRecord: {
+      id: 'k-legacy-pool',
+      group_type: 'all',
+      vm_pool_id: 'pool_1111aaaa',
+    },
+    nodeTypes: ['claude_vm'],
+    protocol: 'anthropic.messages',
+  })
+  assert.equal(captured.length, 1)
+  assert.equal(captured[0].origin_pool_id, 'pool_1111aaaa')
+  assert.equal(captured[0].api_key_scope.default_pool_id, 'pool_1111aaaa')
+  assert.deepEqual(captured[0].api_key_scope.allowed_pool_ids, ['pool_1111aaaa', 'pool_2222bbbb'])
+  assert.deepEqual(captured[0].api_key_scope.allowed_node_keys, ['claude_vm:vm-a', 'claude_vm:vm-b'])
+
+  for (const badPoolId of ['pool_9999ffff', 'pool_3333cccc', 'pool_4444dddd']) {
+    captured.length = 0
+    await runtime.explainDispatch({
+      apiKeyKind: 'managed',
+      apiKeyRecord: {
+        id: `k-${badPoolId}`,
+        group_type: 'all',
+        vm_pool_id: badPoolId,
+      },
+      nodeTypes: ['claude_vm'],
+      protocol: 'anthropic.messages',
+    })
+    assert.equal(captured.length, 1)
+    assert.equal(captured[0].origin_pool_id, badPoolId)
+    assert.deepEqual(captured[0].api_key_scope.allowed_node_keys, ['__no_eligible_node__'])
+  }
 })
