@@ -638,6 +638,11 @@ impl PlatformBuilder for GeminiNativeBuilder {
                     "x-craggemini-session-ephemeral",
                     HeaderValue::from_static("1"),
                 );
+            } else {
+                headers.insert(
+                    "x-craggemini-provider-result",
+                    HeaderValue::from_static("1"),
+                );
             }
             let path = if is_responses_compact_route {
                 if ctx.account_id.is_empty() {
@@ -675,12 +680,26 @@ impl PlatformBuilder for GeminiNativeBuilder {
                 );
             }
             if !is_compact {
-                if let Some(session_seed) = draft
+                let is_ephemeral_probe =
+                    extra.get("is_ephemeral_probe").and_then(Value::as_bool) == Some(true);
+                if is_ephemeral_probe {
+                    headers.insert(
+                        "x-craggemini-session-ephemeral",
+                        HeaderValue::from_static("1"),
+                    );
+                } else if let Some(session_seed) = draft
                     .facts()
                     .session_key
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        extra
+                            .get("scheduler_session_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
                 {
                     let owner_scope = extra.get("owner_scope").and_then(Value::as_str);
                     let pool_id = extra.get("pool_id").and_then(Value::as_str);
@@ -692,6 +711,9 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         ctx.account_id.as_str(),
                         session_seed,
                     );
+                    if let Ok(hv) = HeaderValue::from_str(&scoped_conv_id) {
+                        headers.insert("x-craggemini-conversation-id", hv);
+                    }
                     env_obj.insert("conversation_id".to_owned(), Value::String(scoped_conv_id));
                 }
             }
@@ -3315,6 +3337,101 @@ mod tests {
                 .transport_envelope
                 .unwrap()
                 .get("system_prompt_mode")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn craggemini_emits_conversation_id_and_header_for_stateless_scheduler_session() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-2.5-pro",
+            true,
+        ));
+        req.items.push(FlatItem::user_text(
+            0,
+            "Analyze the Rust scheduler sticky routing state machine in detail.",
+        ));
+        req.passthrough.extra_fields.insert(
+            "scheduler_session_id".to_owned(),
+            Value::String("99999999-8888-4777-8666-555555555555".to_owned()),
+        );
+        req.passthrough.extra_fields.insert(
+            "pool_id".to_owned(),
+            Value::String("__virtual_gemini__".to_owned()),
+        );
+        req.passthrough
+            .extra_fields
+            .insert("api_key_id".to_owned(), Value::String("key_abc".to_owned()));
+        req.passthrough.extra_fields.insert(
+            "owner_scope".to_owned(),
+            Value::String("user:u_1".to_owned()),
+        );
+        req.after_parse();
+
+        let draft = AttemptDraft::from_shared(Arc::new(req.clone()));
+        let mut ctx = SlotContext::new(TargetChannel::GeminiCrag, "gemini-slot-1");
+        ctx.account_id = CompactString::const_new("acct-gem-1");
+
+        let out = GeminiNativeBuilder::default().fill(&draft, &ctx).unwrap();
+        let expected_conv_id = derive_scoped_gemini_conversation_id(
+            Some("user:u_1"),
+            Some("__virtual_gemini__"),
+            Some("key_abc"),
+            "acct-gem-1",
+            "99999999-8888-4777-8666-555555555555",
+        );
+        assert!(expected_conv_id.starts_with("cs_"));
+        assert_eq!(expected_conv_id.len(), 27);
+        assert_eq!(
+            out.transport_envelope
+                .as_ref()
+                .and_then(|e| e.get("conversation_id"))
+                .and_then(Value::as_str),
+            Some(expected_conv_id.as_str()),
+            "stateless Gemini must transmit conversation_id in envelope"
+        );
+        assert_eq!(
+            out.headers
+                .get("x-craggemini-conversation-id")
+                .and_then(|v| v.to_str().ok()),
+            Some(expected_conv_id.as_str()),
+            "stateless Gemini must transmit matching X-Craggemini-Conversation-Id header"
+        );
+        assert_eq!(
+            out.headers
+                .get("x-craggemini-provider-result")
+                .and_then(|v| v.to_str().ok()),
+            Some("1"),
+        );
+
+        // Ephemeral short probe must set `X-Craggemini-Session-Ephemeral: 1` and omit conversation_id.
+        let mut probe_draft = AttemptDraft::from_shared(Arc::new(req));
+        probe_draft
+            .passthrough_mut()
+            .extra_fields
+            .insert("is_ephemeral_probe".to_owned(), Value::Bool(true));
+        let out_probe = GeminiNativeBuilder::default()
+            .fill(&probe_draft, &ctx)
+            .unwrap();
+        assert_eq!(
+            out_probe
+                .headers
+                .get("x-craggemini-session-ephemeral")
+                .and_then(|v| v.to_str().ok()),
+            Some("1"),
+        );
+        assert!(
+            out_probe
+                .headers
+                .get("x-craggemini-conversation-id")
+                .is_none()
+        );
+        assert!(
+            out_probe
+                .transport_envelope
+                .as_ref()
+                .and_then(|e| e.get("conversation_id"))
                 .is_none()
         );
     }
