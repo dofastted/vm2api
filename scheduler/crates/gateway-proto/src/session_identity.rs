@@ -9,16 +9,33 @@
 //! share the same opening prompt (e.g. `"What did we do so far?"`), while keeping multi-turn L1
 //! sticky affinity and prompt-cache hits 100% stable within each project.
 
-use crate::crypto_util::sha256;
+use crate::crypto_util::{hex_encode_lower, hmac_sha256, sha256};
+use crate::tool_id::seed_to_key;
 use compact_str::CompactString;
 use http::HeaderMap;
 use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static RANDOM_UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn fresh_random_uuid_v4() -> CompactString {
+    let seq = RANDOM_UUID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    uuid_from_seed(&format!("kin-rand-uuid-v4:{pid}:{nanos}:{seq}"))
+}
 
 pub const SCHEDULER_SESSION_SEED: &str = "kin-scheduler-session:";
 pub const AGENT_SESSION_SEED: &str = "kin-claude-code-agent:";
 pub const STABLE_SESSION_SEED: &str = "kin-stable-session:";
+pub const REBUILD_SESSION_SEED: &str = "kin-rebuild-session:";
+pub const UNOFFICIAL_SESSION_SEED: &str = "kin-unofficial-session:";
 pub const BODY_AGENT_ID_PREFIX: &str = "body:";
 
 const SHORT_PROBE_MAX_CHARS: usize = 64;
@@ -241,25 +258,25 @@ pub fn is_system_reminder_only(text: &str) -> bool {
     strip_system_reminders(trimmed, "").trim().is_empty()
 }
 
-/// Extract `(is_multi_turn, first_user_anchor)` from an Anthropic `messages` payload.
-///
-/// Picks the first non-empty text block in the first `role: "user"` message that is not
-/// pure `<system-reminder>` (falling back to the first text block if all are reminders).
-pub fn extract_first_user_anchor(body: &Value) -> (bool, String) {
-    let Some(msgs) = body.get("messages").and_then(Value::as_array) else {
-        return (false, String::new());
-    };
-    let is_multi_turn = msgs.len() > 1;
-    let Some(first_user) = msgs.iter().find(|m| {
-        m.get("role")
-            .and_then(Value::as_str)
-            .is_some_and(|r| r.eq_ignore_ascii_case("user"))
-    }) else {
-        return (is_multi_turn, String::new());
-    };
+fn first_user_identity_text<'a>(blocks: &[&'a str]) -> &'a str {
+    blocks
+        .iter()
+        .copied()
+        .find(|t| !t.trim().is_empty() && !is_system_reminder_only(t))
+        .or_else(|| blocks.iter().copied().find(|t| !t.trim().is_empty()))
+        .unwrap_or("")
+}
 
-    let Some(content) = first_user.get("content") else {
-        return (is_multi_turn, String::new());
+fn extract_user_text_from_message(msg: &Value) -> String {
+    if !msg
+        .get("role")
+        .and_then(Value::as_str)
+        .is_some_and(|r| r.eq_ignore_ascii_case("user"))
+    {
+        return String::new();
+    }
+    let Some(content) = msg.get("content") else {
+        return String::new();
     };
     let mut blocks: Vec<&str> = Vec::new();
     match content {
@@ -289,14 +306,144 @@ pub fn extract_first_user_anchor(body: &Value) -> (bool, String) {
         }
         _ => {}
     }
+    first_user_identity_text(&blocks).to_owned()
+}
 
-    let chosen = blocks
-        .iter()
-        .copied()
-        .find(|t| !is_system_reminder_only(t))
-        .or_else(|| blocks.first().copied())
+fn extract_user_text_from_responses_item(item: &Value) -> String {
+    if let Some(s) = item.as_str() {
+        return first_user_identity_text(&[s]).to_owned();
+    }
+    if !item
+        .get("role")
+        .and_then(Value::as_str)
+        .is_some_and(|r| r.eq_ignore_ascii_case("user"))
+    {
+        return String::new();
+    }
+    let content = item.get("content").or_else(|| item.get("text"));
+    let Some(content) = content else {
+        return String::new();
+    };
+    let mut blocks: Vec<&str> = Vec::new();
+    match content {
+        Value::String(s) => {
+            if !s.trim().is_empty() {
+                blocks.push(s.as_str());
+            }
+        }
+        Value::Array(arr) => {
+            for part in arr {
+                if let Some(s) = part.as_str() {
+                    if !s.trim().is_empty() {
+                        blocks.push(s);
+                    }
+                } else if part
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t == "text" || t == "input_text")
+                {
+                    if let Some(s) = part.get("text").and_then(Value::as_str) {
+                        if !s.trim().is_empty() {
+                            blocks.push(s);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    first_user_identity_text(&blocks).to_owned()
+}
+
+fn extract_user_text_from_gemini_item(item: &Value) -> String {
+    if let Some(s) = item.as_str() {
+        return first_user_identity_text(&[s]).to_owned();
+    }
+    let Some(obj) = item.as_object() else {
+        return String::new();
+    };
+    let role = obj
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::trim)
         .unwrap_or("");
-    (is_multi_turn, chosen.to_owned())
+    if !role.is_empty() && !role.eq_ignore_ascii_case("user") {
+        return String::new();
+    }
+    if let Some(parts) = obj.get("parts").and_then(Value::as_array) {
+        let mut blocks: Vec<&str> = Vec::new();
+        for part in parts {
+            if let Some(s) = part.as_str() {
+                if !s.trim().is_empty() {
+                    blocks.push(s);
+                }
+            } else if let Some(s) = part.get("text").and_then(Value::as_str) {
+                if !s.trim().is_empty() {
+                    blocks.push(s);
+                }
+            }
+        }
+        return first_user_identity_text(&blocks).to_owned();
+    }
+    if let Some(s) = obj.get("text").and_then(Value::as_str) {
+        return first_user_identity_text(&[s]).to_owned();
+    }
+    String::new()
+}
+
+fn extract_first_user_anchor_from_items(
+    items: &[Value],
+    extractor: fn(&Value) -> String,
+) -> (bool, String) {
+    let is_multi_turn = items.len() >= 2;
+    let first = items
+        .iter()
+        .map(extractor)
+        .find(|t| !t.trim().is_empty())
+        .unwrap_or_default();
+    let first_trimmed = first.trim();
+    if !is_system_reminder_only(first_trimmed) {
+        return (is_multi_turn, first_trimmed.to_owned());
+    }
+    for item in items {
+        let candidate = extractor(item);
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() && !is_system_reminder_only(trimmed) {
+            return (is_multi_turn, trimmed.to_owned());
+        }
+    }
+    (is_multi_turn, String::new())
+}
+
+/// Extract `(is_multi_turn, first_user_anchor)` across ALL inbound protocols:
+/// Anthropic/OpenAI Chat (`messages`), OpenAI Responses (`input`), and Gemini (`contents`),
+/// matching Node `src/lib/identity/identity-rewrite.mjs::extractFirstUserAnchor`.
+///
+/// Picks the first non-empty text block in the first user message that is not pure
+/// `<system-reminder>`, scanning subsequent user messages if the opener is reminder-only.
+pub fn extract_first_user_anchor(body: &Value) -> (bool, String) {
+    if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+        if !msgs.is_empty() {
+            return extract_first_user_anchor_from_items(msgs, extract_user_text_from_message);
+        }
+    }
+    if let Some(input) = body.get("input").and_then(Value::as_array) {
+        if !input.is_empty() {
+            return extract_first_user_anchor_from_items(
+                input,
+                extract_user_text_from_responses_item,
+            );
+        }
+    }
+    if let Some(contents) = body.get("contents").and_then(Value::as_array) {
+        if !contents.is_empty() {
+            return extract_first_user_anchor_from_items(
+                contents,
+                extract_user_text_from_gemini_item,
+            );
+        }
+    }
+    (false, String::new())
 }
 
 /// Extract raw concatenated text from Anthropic `system` (string or array of text blocks).
@@ -363,7 +510,8 @@ pub fn static_system_fingerprint(body: &Value) -> CompactString {
 }
 
 /// Detect one-shot short probe requests (no tools, single short user text turn <= 64 chars)
-/// matching `src/lib/pool/sticky-router.mjs::isShortProbeRequest`.
+/// across Anthropic/OpenAI `messages` and Gemini `contents`, matching
+/// `src/lib/pool/sticky-router.mjs::isShortProbeRequest`.
 pub fn is_short_probe_request(body: &Value) -> bool {
     if let Some(tools) = body.get("tools") {
         let has_tools = match tools {
@@ -375,46 +523,108 @@ pub fn is_short_probe_request(body: &Value) -> bool {
             return false;
         }
     }
-    let Some(msgs) = body.get("messages").and_then(Value::as_array) else {
-        return false;
-    };
-    if msgs.len() != 1 {
-        return false;
-    }
-    let first = &msgs[0];
-    if !first
-        .get("role")
-        .and_then(Value::as_str)
-        .is_some_and(|r| r.eq_ignore_ascii_case("user"))
-    {
-        return false;
-    }
-    let mut text = String::new();
-    match first.get("content") {
-        Some(Value::String(s)) => text.push_str(s),
-        Some(Value::Array(arr)) => {
-            for part in arr {
-                if let Some(s) = part.as_str() {
-                    text.push_str(s);
-                } else if part
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| t == "text")
-                {
-                    if let Some(s) = part.get("text").and_then(Value::as_str) {
+    if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+        if msgs.len() != 1 {
+            return false;
+        }
+        let first = &msgs[0];
+        if !first
+            .get("role")
+            .and_then(Value::as_str)
+            .is_some_and(|r| r.eq_ignore_ascii_case("user"))
+        {
+            return false;
+        }
+        let mut text = String::new();
+        match first.get("content") {
+            Some(Value::String(s)) => text.push_str(s),
+            Some(Value::Array(arr)) => {
+                for part in arr {
+                    if let Some(s) = part.as_str() {
                         text.push_str(s);
+                    } else if part
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t == "text")
+                    {
+                        if let Some(s) = part.get("text").and_then(Value::as_str) {
+                            text.push_str(s);
+                        } else {
+                            return false;
+                        }
                     } else {
                         return false;
                     }
+                }
+            }
+            _ => return false,
+        }
+        let len = text.trim().encode_utf16().count();
+        return len > 0 && len <= SHORT_PROBE_MAX_CHARS;
+    }
+    if let Some(contents) = body.get("contents").and_then(Value::as_array) {
+        if contents.len() != 1 {
+            return false;
+        }
+        let first = &contents[0];
+        if let Some(s) = first.as_str() {
+            let len = s.trim().encode_utf16().count();
+            return len > 0 && len <= SHORT_PROBE_MAX_CHARS;
+        }
+        let Some(obj) = first.as_object() else {
+            return false;
+        };
+        let role = obj
+            .get("role")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("user");
+        if !role.eq_ignore_ascii_case("user") {
+            return false;
+        }
+        let Some(parts) = obj.get("parts").and_then(Value::as_array) else {
+            return false;
+        };
+        if parts.is_empty() {
+            return false;
+        }
+        let mut text = String::new();
+        for part in parts {
+            if let Some(s) = part.as_str() {
+                text.push_str(s);
+            } else if let Some(pobj) = part.as_object() {
+                let has_non_text_payload = [
+                    "functionCall",
+                    "function_call",
+                    "functionResponse",
+                    "function_response",
+                    "inlineData",
+                    "inline_data",
+                    "fileData",
+                    "file_data",
+                ]
+                .iter()
+                .any(|k| {
+                    pobj.get(*k)
+                        .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
+                });
+                if has_non_text_payload {
+                    return false;
+                }
+                if let Some(s) = pobj.get("text").and_then(Value::as_str) {
+                    text.push_str(s);
                 } else {
                     return false;
                 }
+            } else {
+                return false;
             }
         }
-        _ => return false,
+        let len = text.trim().encode_utf16().count();
+        return len > 0 && len <= SHORT_PROBE_MAX_CHARS;
     }
-    let len = text.trim().chars().count();
-    len > 0 && len <= SHORT_PROBE_MAX_CHARS
+    false
 }
 
 fn header_non_empty<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
@@ -524,6 +734,12 @@ fn extract_explicit_caller_session(
     if let Some(v) = header_non_empty(headers, CODEX_WINDOW_HEADER_KEY) {
         return Some(CompactString::from(v));
     }
+    if let Some(v) = body.get("previous_response_id").and_then(Value::as_str) {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(CompactString::from(trimmed));
+        }
+    }
     None
 }
 
@@ -570,16 +786,29 @@ pub fn resolve_scheduler_session_identity(
         };
     }
 
-    // No explicit caller session_id -> Solution A deterministic derivation including static system fingerprint.
+    // No explicit caller session_id -> deterministic derivation across all protocols.
+    // When `static_system_fingerprint` is empty (e.g. Gemini / OpenAI without Anthropic `system`),
+    // matches Node `identity-rewrite.mjs::resolveSchedulerIdentity` byte-for-byte; when present,
+    // mixes `static_system_fingerprint` (Solution A) so distinct workspaces never collide.
     if !is_ephemeral_probe && (!first_user_anchor.is_empty() || !system_fp.is_empty()) {
-        let seed = format!(
-            "{SCHEDULER_SESSION_SEED}\0{}\0{}\0{}\0{}\0{}",
-            input.pool_id.trim(),
-            input.api_key_id.trim(),
-            input.machine_id.unwrap_or("").trim(),
-            first_user_anchor,
-            system_fp,
-        );
+        let seed = if system_fp.is_empty() {
+            format!(
+                "{SCHEDULER_SESSION_SEED}\0{}\0{}\0{}\0{}",
+                input.pool_id.trim(),
+                input.api_key_id.trim(),
+                input.machine_id.unwrap_or("").trim(),
+                first_user_anchor,
+            )
+        } else {
+            format!(
+                "{SCHEDULER_SESSION_SEED}\0{}\0{}\0{}\0{}\0{}",
+                input.pool_id.trim(),
+                input.api_key_id.trim(),
+                input.machine_id.unwrap_or("").trim(),
+                first_user_anchor,
+                system_fp,
+            )
+        };
         let base_session = uuid_from_seed(&seed);
         if let Some(aid) = agent_id {
             return ResolvedSessionIdentity {
@@ -636,6 +865,247 @@ pub fn derive_stable_outbound_session_id(
         static_system_fp.trim(),
     );
     uuid_from_seed(&seed)
+}
+
+/// Resolve `routing.sticky.outbound_session` (`"passthrough"` vs default `"rebuild"`),
+/// matching `src/lib/identity/identity-rewrite.mjs::outboundSessionMode`.
+pub fn outbound_session_mode_from_routing(routing: &Value) -> &'static str {
+    let raw = routing
+        .get("sticky")
+        .and_then(|s| s.get("outbound_session"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if raw.eq_ignore_ascii_case("passthrough") {
+        "passthrough"
+    } else {
+        "rebuild"
+    }
+}
+
+/// Deterministic outbound session for one identity + bind-generation epoch,
+/// matching `src/lib/identity/identity-rewrite.mjs::rebuildOutboundSession`.
+pub fn rebuild_outbound_session(identity: &str, epoch: &str) -> CompactString {
+    let seed = format!("{REBUILD_SESSION_SEED}{identity}#{epoch}");
+    uuid_from_seed(&seed)
+}
+
+/// Deterministically derive an account-and-slot-isolated lowercase RFC 4122 UUIDv4
+/// matching `src/lib/identity/tool-id-mapping.mjs::deriveAccountSlotSessionId`.
+pub fn derive_account_slot_session_id(
+    session_id_seed: &str,
+    client_session_id: &str,
+    vm_id: &str,
+    slot_epoch: u64,
+) -> CompactString {
+    let seed_str = if session_id_seed.trim().is_empty() {
+        "kin-default-session-seed"
+    } else {
+        session_id_seed.trim()
+    };
+    let key = seed_to_key(seed_str).unwrap_or_else(|| sha256(seed_str.as_bytes()));
+    let clean_client = {
+        let t = client_session_id.trim();
+        if t.is_empty() { "anonymous-session" } else { t }
+    };
+    let clean_vm = {
+        let t = vm_id.trim();
+        if t.is_empty() { "default-vm" } else { t }
+    };
+    let msg =
+        format!("account-slot-session-v1|vm={clean_vm}|epoch={slot_epoch}|client={clean_client}");
+    let digest = hmac_sha256(&key, msg.as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex = hex_encode_lower(&bytes);
+    CompactString::from(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
+}
+
+static SESSION_UA_PRODUCT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"([A-Za-z0-9._-]+)/[A-Za-z0-9._-]+").unwrap());
+static SESSION_UA_VERSION_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bv?\d+(?:\.\d+){1,3}\b").unwrap());
+
+/// Product names only, sorted, matching `identity-rewrite.mjs::normalizeSessionUserAgent`.
+pub fn normalize_session_user_agent(raw: &str) -> String {
+    let text = raw.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut products: Vec<String> = Vec::new();
+    for cap in SESSION_UA_PRODUCT_RE.captures_iter(text) {
+        if let Some(m) = cap.get(1) {
+            let p = m.as_str().trim().to_ascii_lowercase();
+            if !p.is_empty() && !products.iter().any(|x| x == &p) {
+                products.push(p);
+            }
+        }
+    }
+    if products.is_empty() {
+        let lower = text.to_ascii_lowercase();
+        let stripped = SESSION_UA_VERSION_RE.replace_all(&lower, "");
+        return MULTI_WS_RE.replace_all(&stripped, " ").trim().to_owned();
+    }
+    products.sort();
+    products.join("+")
+}
+
+/// IP + normalized UA + API key discriminator matching `identity-rewrite.mjs::sessionContextDiscriminator`.
+pub fn session_context_discriminator(
+    client_ip: Option<&str>,
+    user_agent: Option<&str>,
+    api_key_id: Option<&str>,
+) -> String {
+    let ip = client_ip.map(str::trim).unwrap_or("");
+    let ua = normalize_session_user_agent(user_agent.unwrap_or(""));
+    let key = api_key_id.map(str::trim).unwrap_or("");
+    format!("{ip}:{ua}:{key}")
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct OutboundSessionInput<'a> {
+    pub caller_session: &'a str,
+    pub mode: &'a str,
+    pub strict_passthrough: bool,
+    pub official_client: bool,
+    pub slot_switched: bool,
+    pub session_purified: bool,
+    pub account_id: &'a str,
+    pub vm_id: &'a str,
+    pub bound_session_id: Option<&'a str>,
+    pub bound_vm_id: Option<&'a str>,
+    pub bound_account_id: Option<&'a str>,
+    pub session_id_seed: Option<&'a str>,
+    pub slot_epoch: u64,
+    pub epoch: Option<&'a str>,
+    pub client_discriminator: Option<&'a str>,
+    pub first_user_identity: Option<&'a str>,
+}
+
+fn stable_session_material(account_id: &str, discriminator: &str, first_user: &str) -> bool {
+    if !account_id.trim().is_empty() || !first_user.trim().is_empty() {
+        return true;
+    }
+    !discriminator.replace(':', "").trim().is_empty()
+}
+
+fn build_stable_session_seed(account_id: &str, discriminator: &str, first_user: &str) -> String {
+    format!("{}::{}::{}", account_id.trim(), discriminator, first_user)
+}
+
+fn resolve_passthrough_outbound_session_id(
+    caller: &str,
+    input: &OutboundSessionInput<'_>,
+) -> CompactString {
+    if input.official_client && !caller.is_empty() {
+        return CompactString::from(caller);
+    }
+    if !input.official_client && !caller.is_empty() {
+        return uuid_from_seed(&format!("{UNOFFICIAL_SESSION_SEED}{caller}"));
+    }
+    let account_id = input.account_id.trim();
+    let bound_account_id = input.bound_account_id.map(str::trim).unwrap_or("");
+    let bound_session_id = input.bound_session_id.map(str::trim).unwrap_or("");
+    let same_account =
+        bound_account_id.is_empty() || account_id.is_empty() || bound_account_id == account_id;
+    if !bound_session_id.is_empty() && same_account {
+        return CompactString::from(bound_session_id);
+    }
+    let discriminator = input.client_discriminator.unwrap_or("");
+    let first_user = input.first_user_identity.unwrap_or("");
+    if stable_session_material(account_id, discriminator, first_user) {
+        let stable = build_stable_session_seed(account_id, discriminator, first_user);
+        return uuid_from_seed(&format!("{STABLE_SESSION_SEED}{stable}"));
+    }
+    fresh_random_uuid_v4()
+}
+
+/// 1:1 port of `src/lib/identity/identity-rewrite.mjs::resolveOutboundSessionId`.
+///
+/// - `rebuild` (default): mints deterministic outbound UUID from caller/scheduler session + epoch
+///   (or per-slot `session_id_seed` via HMAC-SHA256 when configured).
+/// - `passthrough`: preserves official caller session (or hashes unofficial caller session),
+///   except when `slot_switched` is true or `session_id_seed` is active (bypassed only under
+///   `strict_passthrough`).
+pub fn resolve_outbound_session_id(input: &OutboundSessionInput<'_>) -> CompactString {
+    let caller = input.caller_session.trim();
+    if input.strict_passthrough {
+        return resolve_passthrough_outbound_session_id(caller, input);
+    }
+
+    let mode = if input.mode.trim().eq_ignore_ascii_case("passthrough") {
+        "passthrough"
+    } else {
+        "rebuild"
+    };
+    let bound_session_id = input.bound_session_id.map(str::trim).unwrap_or("");
+    let bound_vm_id = input.bound_vm_id.map(str::trim).unwrap_or("");
+    let vm_id = input.vm_id.trim();
+    let bound_account_id = input.bound_account_id.map(str::trim).unwrap_or("");
+    let account_id = input.account_id.trim();
+    let same_vm = !bound_vm_id.is_empty() && !vm_id.is_empty() && bound_vm_id == vm_id;
+    let same_account =
+        bound_account_id.is_empty() || account_id.is_empty() || bound_account_id == account_id;
+    let session_purified = input.session_purified || input.slot_switched;
+
+    if !bound_session_id.is_empty()
+        && same_vm
+        && same_account
+        && !input.slot_switched
+        && (mode != "passthrough" || session_purified)
+    {
+        return CompactString::from(bound_session_id);
+    }
+
+    let clean_seed = input.session_id_seed.map(str::trim).unwrap_or("");
+    if mode == "passthrough" && !input.slot_switched && clean_seed.is_empty() {
+        return resolve_passthrough_outbound_session_id(caller, input);
+    }
+
+    let discriminator = input.client_discriminator.unwrap_or("");
+    let first_user = input.first_user_identity.unwrap_or("");
+    let base_identity = if !caller.is_empty() {
+        caller.to_owned()
+    } else {
+        build_stable_session_seed(account_id, discriminator, first_user)
+    };
+
+    if !clean_seed.is_empty() {
+        let client_id = if base_identity.is_empty() {
+            fresh_random_uuid_v4().to_string()
+        } else {
+            base_identity
+        };
+        return derive_account_slot_session_id(clean_seed, &client_id, vm_id, input.slot_epoch);
+    }
+
+    let epoch = input
+        .epoch
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("pending");
+    if input.slot_switched && mode == "passthrough" {
+        let client_part = if base_identity.is_empty() {
+            fresh_random_uuid_v4().to_string()
+        } else {
+            base_identity
+        };
+        let purified_seed = format!("{account_id}|{vm_id}|{client_part}");
+        return rebuild_outbound_session(&purified_seed, epoch);
+    }
+    if !caller.is_empty() || stable_session_material(account_id, discriminator, first_user) {
+        return rebuild_outbound_session(&base_identity, epoch);
+    }
+    fresh_random_uuid_v4()
 }
 
 #[cfg(test)]
@@ -923,5 +1393,192 @@ mod tests {
             Some("sess-main-shared")
         );
         assert_ne!(sub_res.session_id, "sess-main-shared");
+    }
+
+    #[test]
+    fn cross_protocol_scheduler_identity_and_outbound_session_parity() {
+        let headers = HeaderMap::new();
+
+        // 1. Gemini multi-turn `contents` without explicit session -> deterministic UUIDv4, NOT ephemeral probe.
+        let gem_t1 = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "Explain how prompt caching works in detail for multi-turn agentic coding workflows."}]}
+            ]
+        });
+        let gem_t2 = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "Explain how prompt caching works in detail for multi-turn agentic coding workflows."}]},
+                {"role": "model", "parts": [{"text": "Prompt caching reuses KV state."}]},
+                {"role": "user", "parts": [{"text": "Now give an example."}]}
+            ]
+        });
+        let g1 = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-g1",
+            pool_id: "__virtual_gemini__",
+            api_key_id: "key_1",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &gem_t1,
+        });
+        let g2 = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-g2",
+            pool_id: "__virtual_gemini__",
+            api_key_id: "key_1",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &gem_t2,
+        });
+        assert!(!g1.is_ephemeral_probe);
+        assert!(!g2.is_ephemeral_probe);
+        assert_eq!(g1.session_id_source.as_deref(), Some("derived_first_turn"));
+        assert_eq!(g2.session_id_source.as_deref(), Some("derived_multi_turn"));
+        assert_eq!(g1.session_id, g2.session_id);
+        let expected_node_uuid = uuid_from_seed(
+            "kin-scheduler-session:\0__virtual_gemini__\0key_1\0\0Explain how prompt caching works in detail for multi-turn agentic coding workflows.",
+        );
+        assert_eq!(g1.session_id, expected_node_uuid);
+
+        // 2. Gemini short one-shot probe without tools -> `is_ephemeral_probe == true`.
+        let gem_probe = json!({
+            "contents": [{"role": "user", "parts": [{"text": "ping"}]}]
+        });
+        assert!(is_short_probe_request(&gem_probe));
+        let gp = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-gp",
+            pool_id: "__virtual_gemini__",
+            api_key_id: "key_1",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &gem_probe,
+        });
+        assert!(gp.is_ephemeral_probe);
+
+        // 3. OpenAI Responses `input` multi-turn -> deterministic derived session, and `previous_response_id` -> explicit.
+        let resp_t1 = json!({
+            "model": "gpt-5.2-codex",
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "Refactor the scheduler queue to eliminate lock contention."}]}]
+        });
+        let resp_t2 = json!({
+            "model": "gpt-5.2-codex",
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "Refactor the scheduler queue to eliminate lock contention."}]},
+                {"role": "assistant", "content": [{"type": "output_text", "text": "Sure."}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "Add benchmarks."}]}
+            ]
+        });
+        let o1 = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-o1",
+            pool_id: "__virtual_codex__",
+            api_key_id: "key_2",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &resp_t1,
+        });
+        let o2 = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-o2",
+            pool_id: "__virtual_codex__",
+            api_key_id: "key_2",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &resp_t2,
+        });
+        assert!(!o1.is_ephemeral_probe);
+        assert_eq!(o1.session_id, o2.session_id);
+        assert_eq!(o2.session_id_source.as_deref(), Some("derived_multi_turn"));
+
+        let resp_prev = json!({
+            "model": "gpt-5.2-codex",
+            "previous_response_id": "resp_abc123",
+            "input": "continue"
+        });
+        let op = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-op",
+            pool_id: "__virtual_codex__",
+            api_key_id: "key_2",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &resp_prev,
+        });
+        assert_eq!(op.session_id, "resp_abc123");
+        assert_eq!(op.session_id_source.as_deref(), Some("explicit"));
+
+        // 4. `resolve_outbound_session_id`: rebuild vs passthrough, slot_switched, and session_id_seed.
+        let caller_uuid = "11111111-2222-4333-8444-555555555555";
+        let rebuilt = resolve_outbound_session_id(&OutboundSessionInput {
+            caller_session: caller_uuid,
+            mode: "rebuild",
+            official_client: true,
+            account_id: "acct-a",
+            vm_id: "vm-1",
+            epoch: Some("vm:vm-1:acct-a"),
+            ..OutboundSessionInput::default()
+        });
+        assert_ne!(rebuilt.as_str(), caller_uuid);
+        assert_eq!(
+            rebuilt,
+            rebuild_outbound_session(caller_uuid, "vm:vm-1:acct-a")
+        );
+
+        let passthrough_same = resolve_outbound_session_id(&OutboundSessionInput {
+            caller_session: caller_uuid,
+            mode: "passthrough",
+            official_client: true,
+            slot_switched: false,
+            account_id: "acct-a",
+            vm_id: "vm-1",
+            epoch: Some("vm:vm-1:acct-a"),
+            ..OutboundSessionInput::default()
+        });
+        assert_eq!(passthrough_same.as_str(), caller_uuid);
+
+        let passthrough_switched = resolve_outbound_session_id(&OutboundSessionInput {
+            caller_session: caller_uuid,
+            mode: "passthrough",
+            official_client: true,
+            slot_switched: true,
+            account_id: "acct-b",
+            vm_id: "vm-2",
+            epoch: Some("vm:vm-2:acct-b"),
+            ..OutboundSessionInput::default()
+        });
+        assert_ne!(passthrough_switched.as_str(), caller_uuid);
+
+        let seed = "a".repeat(64);
+        let seeded_e0 = resolve_outbound_session_id(&OutboundSessionInput {
+            caller_session: caller_uuid,
+            mode: "rebuild",
+            account_id: "acct-a",
+            vm_id: "vm-1",
+            session_id_seed: Some(&seed),
+            slot_epoch: 0,
+            ..OutboundSessionInput::default()
+        });
+        let seeded_e1 = resolve_outbound_session_id(&OutboundSessionInput {
+            caller_session: caller_uuid,
+            mode: "rebuild",
+            account_id: "acct-a",
+            vm_id: "vm-1",
+            session_id_seed: Some(&seed),
+            slot_epoch: 1,
+            ..OutboundSessionInput::default()
+        });
+        assert_ne!(seeded_e0.as_str(), caller_uuid);
+        assert_ne!(seeded_e0, seeded_e1);
+        assert_eq!(
+            seeded_e0,
+            derive_account_slot_session_id(&seed, caller_uuid, "vm-1", 0)
+        );
     }
 }

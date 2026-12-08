@@ -497,6 +497,20 @@ pub struct CcNativeBuildOptions {
     pub prompt_sections: Option<CcPromptSectionsConfig>,
     /// Optional zero-injection billing config (`angle` / `bare`, NEVER `kv`).
     pub zero_billing: Option<CcZeroBillingConfig>,
+    /// Outbound session policy from `routing.sticky.outbound_session` (`"rebuild"` default vs `"passthrough"`).
+    pub outbound_session_mode: Option<String>,
+    /// Optional per-slot 64-hex HMAC seed (`vm.machine_profile.session_id_seed`).
+    pub session_id_seed: Option<String>,
+    /// Effective per-slot epoch (`vm.slot_epoch + reset_generation`).
+    pub slot_epoch: u64,
+    /// Deterministic outbound epoch (`"{standin|vm}:{slot_id}:{account_id}"` + optional `":rg{reset_generation}"`).
+    pub outbound_epoch: Option<String>,
+    /// Resolved scheduler session ID (`resolveSchedulerIdentity`) used when explicit `facts.session_key` is absent.
+    pub scheduler_session_id: Option<String>,
+    /// True under strict official CC passthrough (bypasses rebuild/seed rewrites).
+    pub strict_passthrough: bool,
+    /// Optional client context discriminator (`ip:ua:api_key_id`) when caller & scheduler sessions are absent.
+    pub client_discriminator: Option<String>,
 }
 
 /// Configured wrapper around [`CcNativeBuilder`].
@@ -817,7 +831,7 @@ impl CcNativeBuilder {
         );
 
         // 13. Resolve deterministic session / prompt / request UUIDs & `metadata`.
-        let session_uuid = resolve_cc_session_uuid(draft, ctx);
+        let session_uuid = resolve_cc_session_uuid(draft, ctx, opts);
         let prompt_uuid = uuid_from_seed(&format!(
             "cc-prompt-2.1.337:{}:{}",
             session_uuid,
@@ -3831,21 +3845,66 @@ fn ensure_additional_properties_false(node: &mut Value, depth: usize) {
     }
 }
 
-fn resolve_cc_session_uuid(draft: &AttemptDraft, ctx: &SlotContext) -> String {
-    if let Some(ref key) = draft.facts().session_key {
-        let trimmed = key.trim();
-        if is_uuid_v4_lower(trimmed) {
-            return trimmed.to_owned();
-        }
-        if !trimmed.is_empty() {
-            return uuid_from_seed(&format!("cc-session:{trimmed}")).to_string();
-        }
-    }
-    uuid_from_seed(&format!(
-        "cc-session-fallback:{}:{}",
-        ctx.slot_id,
-        first_real_user_text_from_draft(draft).unwrap_or("")
-    ))
+fn resolve_cc_session_uuid(
+    draft: &AttemptDraft,
+    ctx: &SlotContext,
+    opts: &CcNativeBuildOptions,
+) -> String {
+    let extra = &draft.passthrough().extra_fields;
+    let caller_session = draft
+        .facts()
+        .session_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            opts.scheduler_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            extra
+                .get("scheduler_session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("");
+    let default_epoch = format!("vm:{}:{}", ctx.slot_id, ctx.account_id);
+    let epoch = opts
+        .outbound_epoch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_epoch.as_str());
+    let mode = opts
+        .outbound_session_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("rebuild");
+    let official_client =
+        draft.facts().client_origin.is_verified_official_cc() || ctx.official_passthrough;
+    let first_user = first_real_user_text_from_draft(draft);
+    gateway_proto::resolve_outbound_session_id(&gateway_proto::OutboundSessionInput {
+        caller_session,
+        mode,
+        strict_passthrough: opts.strict_passthrough,
+        official_client,
+        slot_switched: ctx.slot_switched,
+        session_purified: ctx.slot_switched,
+        account_id: ctx.account_id.as_str(),
+        vm_id: ctx.slot_id.as_str(),
+        bound_session_id: None,
+        bound_vm_id: None,
+        bound_account_id: None,
+        session_id_seed: opts.session_id_seed.as_deref(),
+        slot_epoch: opts.slot_epoch,
+        epoch: Some(epoch),
+        client_discriminator: opts.client_discriminator.as_deref(),
+        first_user_identity: first_user,
+    })
     .to_string()
 }
 
@@ -6848,5 +6907,167 @@ mod tests {
             .is_some()
         );
         assert!(find_pasted_content_close("body </pasted_content 中—文🎉>", "deadbeef").is_none());
+    }
+
+    #[test]
+    fn cc_native_outbound_session_honors_rebuild_passthrough_seed_and_stateless_isolation() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        let client_uuid = "12345678-9abc-4def-8012-3456789abcde";
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::HeaderName::from_static("x-claude-code-session-id"),
+            HeaderValue::from_static(client_uuid),
+        );
+        let raw = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "metadata": {
+                "user_id": format!(
+                    r#"{{"device_id":"{}","account_uuid":"","session_id":"{}"}}"#,
+                    "d".repeat(64),
+                    client_uuid
+                )
+            },
+            "messages": [{"role": "user", "content": "Explain cache hits."}]
+        }))
+        .unwrap();
+        let mut parsed = AnthropicWireParser.parse(&raw, &headers).unwrap();
+        parsed.facts.client_origin = ClientOrigin::OfficialClaudeCode {
+            tier: OfficialCcOriginTier::OfficialDirect,
+            version: None,
+        };
+        parsed.after_parse();
+        let draft = AttemptDraft::from_shared(Arc::new(parsed));
+
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-10");
+        ctx.account_id = CompactString::const_new("acct-10");
+
+        // 1. Default `rebuild` mode: rewrites raw UUIDv4 to deterministic rebuilt UUID (`session_id != outbound_session_id`).
+        let rebuild_opts = CcNativeBuildOptions {
+            outbound_session_mode: Some("rebuild".to_owned()),
+            outbound_epoch: Some("vm:vm-10:acct-10".to_owned()),
+            ..CcNativeBuildOptions::default()
+        };
+        let out_rebuild = CcNativeBuilder
+            .fill_with_options(&draft, &ctx, &rebuild_opts)
+            .unwrap();
+        let rebuilt_sid = out_rebuild
+            .headers
+            .get("x-claude-code-session-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_owned();
+        assert_ne!(
+            rebuilt_sid, client_uuid,
+            "rebuild mode must not leak raw client UUIDv4 verbatim"
+        );
+        assert!(is_uuid_v4_lower(&rebuilt_sid));
+        let meta_uid = out_rebuild
+            .payload
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("user_id"))
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(meta_uid.contains(&rebuilt_sid));
+
+        // 2. `passthrough` mode on same slot preserves official client UUID; `slot_switched` purifies it.
+        let pt_opts = CcNativeBuildOptions {
+            outbound_session_mode: Some("passthrough".to_owned()),
+            outbound_epoch: Some("vm:vm-10:acct-10".to_owned()),
+            ..CcNativeBuildOptions::default()
+        };
+        let out_pt = CcNativeBuilder
+            .fill_with_options(&draft, &ctx, &pt_opts)
+            .unwrap();
+        assert_eq!(
+            out_pt
+                .headers
+                .get("x-claude-code-session-id")
+                .and_then(|v| v.to_str().ok()),
+            Some(client_uuid),
+        );
+        let mut switched_ctx = ctx.clone();
+        switched_ctx.slot_switched = true;
+        let out_pt_switched = CcNativeBuilder
+            .fill_with_options(&draft, &switched_ctx, &pt_opts)
+            .unwrap();
+        assert_ne!(
+            out_pt_switched
+                .headers
+                .get("x-claude-code-session-id")
+                .and_then(|v| v.to_str().ok()),
+            Some(client_uuid),
+        );
+
+        // 3. Per-slot `session_id_seed` derives slot-isolated HMAC UUIDv4 distinct across epochs.
+        let seed_opts = CcNativeBuildOptions {
+            outbound_session_mode: Some("rebuild".to_owned()),
+            session_id_seed: Some("f".repeat(64)),
+            slot_epoch: 2,
+            ..CcNativeBuildOptions::default()
+        };
+        let out_seeded = CcNativeBuilder
+            .fill_with_options(&draft, &ctx, &seed_opts)
+            .unwrap();
+        let seeded_sid = out_seeded
+            .headers
+            .get("x-claude-code-session-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_owned();
+        assert_ne!(seeded_sid, client_uuid);
+        assert_ne!(seeded_sid, rebuilt_sid);
+        assert!(is_uuid_v4_lower(&seeded_sid));
+
+        // 4. Two stateless requests with empty first user text but distinct `scheduler_session_id`
+        //    must NEVER collide onto the same outbound session ID on the same slot!
+        let raw_empty = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": ""}]}]
+        }))
+        .unwrap();
+        let mut parsed_empty = AnthropicWireParser
+            .parse(&raw_empty, &HeaderMap::new())
+            .unwrap();
+        parsed_empty.after_parse();
+        let empty_draft = AttemptDraft::from_shared(Arc::new(parsed_empty));
+        let out_a = CcNativeBuilder
+            .fill_with_options(
+                &empty_draft,
+                &ctx,
+                &CcNativeBuildOptions {
+                    outbound_session_mode: Some("rebuild".to_owned()),
+                    outbound_epoch: Some("vm:vm-10:acct-10".to_owned()),
+                    scheduler_session_id: Some("aaaaaaaa-1111-4222-8333-444444444444".to_owned()),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        let out_b = CcNativeBuilder
+            .fill_with_options(
+                &empty_draft,
+                &ctx,
+                &CcNativeBuildOptions {
+                    outbound_session_mode: Some("rebuild".to_owned()),
+                    outbound_epoch: Some("vm:vm-10:acct-10".to_owned()),
+                    scheduler_session_id: Some("bbbbbbbb-1111-4222-8333-444444444444".to_owned()),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        assert_ne!(
+            out_a
+                .headers
+                .get("x-claude-code-session-id")
+                .and_then(|v| v.to_str().ok()),
+            out_b
+                .headers
+                .get("x-claude-code-session-id")
+                .and_then(|v| v.to_str().ok()),
+            "distinct stateless scheduler sessions must never collide even when first user text is empty"
+        );
     }
 }
