@@ -14,6 +14,7 @@
  *   by `vm-db-sync.mjs`).
  * - Gemini: `auto_stop` in `gemini_slot_prefs` (`settings` table).
  */
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { callGeminiHostOp } from '../gemini/host-client.mjs'
 import { deriveScheduleFields, migrateScheduleRecord } from '../pool/schedule-state.mjs'
@@ -910,10 +911,11 @@ export function createDeadSlotReaper({
         return { id, status: 'deferred', reason: 'maintenance_or_migration' }
       }
 
+      const holdOwner = `dead-slot-reaper:${randomUUID()}`
       let held = false
       try {
         if (typeof kernelWatchdog?.hold === 'function') {
-          await kernelWatchdog.hold(id)
+          await kernelWatchdog.hold(id, holdOwner)
           held = true
         }
         const drained = await drainFn(poolScheduler, [id], { timeoutMs: drainTimeoutMs })
@@ -1027,7 +1029,7 @@ export function createDeadSlotReaper({
       } finally {
         if (held) {
           try {
-            kernelWatchdog?.release?.(id)
+            kernelWatchdog?.release?.(id, holdOwner)
           } catch {}
         }
       }

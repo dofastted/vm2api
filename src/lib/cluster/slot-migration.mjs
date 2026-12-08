@@ -241,7 +241,7 @@ async function runMigration(args, job) {
       return { slot_migration: { ...job.public, rollback: original } }
     })
     held = true
-    await watchdog?.hold?.(id)
+    await watchdog?.hold?.(id, `migration:${job.public.id}`)
     await drain(poolScheduler, id, { wait, now: ops.now || Date.now })
     update({ phase: 'stopping' })
     // A persistent marker also excludes the slot from watchdog/revive after a process restart.
@@ -328,6 +328,6 @@ async function runMigration(args, job) {
     if (held && job.public.status !== 'needs_attention') {
       clearScheduleHold(projectRoot, id, 'maintenance', { tag: `migration:${job.public.id}` })
     }
-    if (held) watchdog?.release?.(id)
+    if (held) watchdog?.release?.(id, `migration:${job.public.id}`)
   }
 }

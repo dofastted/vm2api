@@ -1808,3 +1808,85 @@ test('batch cancel aborts remaining queued targets without touching subsequent V
   assert.deepEqual(touched, [vm1.id])
   assert.deepEqual(cancelAllKernelInstalls(), [])
 })
+
+test('unpersisted-stop installer safety hold on real kernelWatchdog survives overlapping maintenance and reviveDownSlots', async (t) => {
+  const { createKernelWatchdog } = await import('../../src/lib/transport/kernel-watchdog.mjs')
+  const { withSlotMaintenance } = await import('../../src/lib/vm/slot-maintenance.mjs')
+  const { reviveDownSlots } = await import('../../src/lib/vm/slot-recovery.mjs')
+  const { root, vm } = fixture(t, { runtime: { type: 'kvm' } })
+  const file = path.join(root, 'vms', `${vm.id}.json`)
+  let physicallyRunning = true
+  const ensured = []
+  const revivedCalls = []
+  const wd = createKernelWatchdog({
+    observeRuntime: async () => ({ state: physicallyRunning ? 'running' : 'stopped' }),
+    listTargets: () => [JSON.parse(fs.readFileSync(file, 'utf8'))],
+    homeDirFor: (id) => path.join(root, 'vms', id, 'cli-home'),
+    health: async () => ({ ok: false, healthy: false, error: 'stopped' }),
+    ensure: async (exec) => {
+      ensured.push(exec.vmId)
+      return { ok: true }
+    },
+    revive: async (targetVm) => {
+      revivedCalls.push(targetVm.id)
+      return { ok: true }
+    },
+  })
+
+  const origRename = fs.renameSync
+  fs.renameSync = (from, to) => {
+    if (to === file && !physicallyRunning) {
+      throw Object.assign(new Error('disk full persisting stopped state'), { code: 'ENOSPC' })
+    }
+    return origRename(from, to)
+  }
+  try {
+    const res = await installKernelTargets({
+      projectRoot: root,
+      targets: [{ id: vm.id, kernel: 'cli-node' }],
+      watchdog: wd,
+      ops: {
+        stopSlot() {
+          physicallyRunning = false
+          return { ok: true }
+        },
+      },
+    })
+    assert.equal(res.ok, false)
+    assert.equal(res.items[0].code, 'kernel_stop_persist_failed')
+    assert.equal(wd.isHeld(vm.id), true)
+  } finally {
+    fs.renameSync = origRename
+  }
+
+  // Overlapping withSlotMaintenance draining timeout calls watchdog.hold + watchdog.release in finally.
+  const maint = await withSlotMaintenance({
+    projectRoot: root,
+    id: vm.id,
+    watchdog: wd,
+    poolScheduler: null,
+    operation: async () => ({ ok: true }),
+  })
+  assert.equal(maint.ok, true)
+  assert.equal(wd.isHeld(vm.id), true, 'maintenance release must not clear installer safety hold')
+
+  // Boot-time reviveDownSlots must also respect active watchdog holds on unpersisted-stop slots.
+  const revived = await reviveDownSlots({
+    vms: [JSON.parse(fs.readFileSync(file, 'utf8'))],
+    watchdog: wd,
+    inspect: async () => ({ exists: true, running: false, status: 'exited' }),
+    powerOn: async (id) => {
+      revivedCalls.push(id)
+      return { ok: true }
+    },
+  })
+  assert.deepEqual(revived, [])
+  assert.deepEqual(revivedCalls, [])
+
+  await wd.tick()
+  assert.deepEqual(ensured, [])
+  assert.deepEqual(revivedCalls, [])
+
+  assert.equal(releaseKernelInstallSafetyHold(root, vm.id, wd), true)
+  assert.equal(wd.isHeld(vm.id), false)
+})

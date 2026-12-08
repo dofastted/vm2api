@@ -57,13 +57,19 @@ const INTERRUPTED_COMMAND =
 const safetyHolds = new Map()
 
 export function hasKernelInstallSafetyHold(projectRoot, id, watchdog) {
-  return !!watchdog && safetyHolds.get(path.join(projectRoot, 'vms', `${id}.json`)) === watchdog
+  return !!watchdog && safetyHolds.get(path.join(projectRoot, 'vms', `${id}.json`))?.watchdog === watchdog
 }
 
 /** Preserve an existing watchdog hold after a confirmed stop could not be persisted. */
 export function retainKernelInstallSafetyHold(projectRoot, id, watchdog) {
   if (typeof watchdog?.hold !== 'function') return false
-  safetyHolds.set(path.join(projectRoot, 'vms', `${id}.json`), watchdog)
+  const file = path.join(projectRoot, 'vms', `${id}.json`)
+  const existing = safetyHolds.get(file)
+  const owner = existing?.watchdog === watchdog ? existing.owner : `kernel-safety:${randomUUID()}`
+  if (watchdog.ownerKeyedHolds === true) {
+    void Promise.resolve(watchdog.hold(id, owner)).catch(() => {})
+  }
+  safetyHolds.set(file, { watchdog, owner })
   return true
 }
 
@@ -80,11 +86,12 @@ function clearInstallHold(record) {
 /** Caller holds this VM's lifecycle lock and has completed an explicit start. */
 export function releaseKernelInstallSafetyHold(projectRoot, id, watchdog) {
   const file = path.join(projectRoot, 'vms', `${id}.json`)
-  if (safetyHolds.has(file) && safetyHolds.get(file) !== watchdog) return false
+  const safety = safetyHolds.get(file)
+  if (safety && safety.watchdog !== watchdog) return false
   if (getVm(projectRoot, id)?.kernel_operation) patchVmRecord(projectRoot, id, clearInstallHold)
-  if (!watchdog || safetyHolds.get(file) !== watchdog) return false
+  if (!watchdog || safety?.watchdog !== watchdog) return false
   safetyHolds.delete(file)
-  watchdog.release?.(id)
+  watchdog.release?.(id, safety.owner)
   return true
 }
 const failure = (target, code, error, stopped = false) => ({
@@ -428,7 +435,9 @@ export async function installKernelTargets({
         let clusterVm = false
         let rollback
         let releaseCache
-        const inheritedSafetyHold = !!watchdog && safetyHolds.get(file) === watchdog
+        const inheritedSafety = safetyHolds.get(file)
+        const inheritedSafetyHold = !!watchdog && inheritedSafety?.watchdog === watchdog
+        const watchdogOwner = inheritedSafetyHold ? inheritedSafety.owner : `kernel-install:${randomUUID()}`
         let phase = 'kernel_preflight_failed'
         const control = { cancelled: false }
         const active = {
@@ -445,7 +454,7 @@ export async function installKernelTargets({
           // Hold inside the VM lock: another installer cannot release this hold early.
           // Drain a watchdog restart already past admission before touching the slot.
           held = true
-          await watchdog?.hold?.(target.id)
+          await watchdog?.hold?.(target.id, watchdogOwner)
           const vm = getVm(projectRoot, target.id)
           if (!vm || vm.id !== target.id) return failure(target, 'vm_not_found', '所选虚拟机不存在')
           clusterVm = !!vm.node_id
@@ -964,10 +973,10 @@ export async function installKernelTargets({
           }
           // Do not clear an inherited installer safety hold on an unsuccessful retry.
           if (held && ((stopped && !stoppedPersisted) || (inheritedSafetyHold && !installed))) {
-            if (typeof watchdog?.hold === 'function') safetyHolds.set(file, watchdog)
+            if (typeof watchdog?.hold === 'function') safetyHolds.set(file, { watchdog, owner: watchdogOwner })
           } else if (held) {
             safetyHolds.delete(file)
-            watchdog?.release?.(target.id)
+            watchdog?.release?.(target.id, watchdogOwner)
           }
         }
       }),
