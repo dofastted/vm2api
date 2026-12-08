@@ -238,6 +238,11 @@ pub struct NodeMutable {
     /// `hard_fault_cooldown`; non-`DataPlane` telemetry cannot flip `schedulable` back to `true`
     /// (only `DataPlane` or `/internal/v1/admin/unrest` may clear it).
     pub dataplane_locked_unschedulable: bool,
+    /// The current `unschedulable_reason` was written by control-plane telemetry (Node gate,
+    /// e.g. `no_credential` before an OAuth import). Such a reason is the control plane's own
+    /// verdict, so a later control-plane `schedulable=true` must be able to lift it even when
+    /// the reason text looks like a dataplane hard fault (`credential`, `oauth`, `token`...).
+    pub unschedulable_reason_from_control_plane: bool,
     pub active_hours_ok: bool,
     pub quota_util_5h_pct: f32,
     pub quota_util_7d_pct: f32,
@@ -304,6 +309,7 @@ impl Default for NodeMutable {
             schedulable: true,
             unschedulable_reason: None,
             dataplane_locked_unschedulable: false,
+            unschedulable_reason_from_control_plane: false,
             active_hours_ok: true,
             quota_util_5h_pct: 0.0,
             quota_util_7d_pct: 0.0,
@@ -554,6 +560,7 @@ impl NodeMutable {
         if control_plane_only {
             let dp_locked = self.dataplane_locked_unschedulable
                 || (!self.schedulable
+                    && !self.unschedulable_reason_from_control_plane
                     && is_dataplane_hard_unschedulable_reason(
                         self.unschedulable_reason.as_deref(),
                     ));
@@ -570,6 +577,7 @@ impl NodeMutable {
             if !dp_locked {
                 if let Some(reason) = &upd.unschedulable_reason {
                     self.unschedulable_reason = reason.clone();
+                    self.unschedulable_reason_from_control_plane = reason.is_some();
                 }
             }
         } else {
@@ -581,6 +589,7 @@ impl NodeMutable {
             }
             if let Some(reason) = &upd.unschedulable_reason {
                 self.unschedulable_reason = reason.clone();
+                self.unschedulable_reason_from_control_plane = false;
             }
             if source == TelemetrySource::DataPlane {
                 if upd.schedulable == Some(false)
