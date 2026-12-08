@@ -467,7 +467,8 @@ describe('VM row interaction and health', () => {
         <VmSchedulingEditor vm={vm} />
       </QueryClientProvider>
     )
-    expect(editor).toContain('默认控制同时占用的物理执行位数')
+    expect(editor).toContain('控制每台 VM 的物理执行位数')
+    expect(editor).toContain('已成功对话在空闲窗口内保持粘性占座')
     expect(editor).toContain('跟随 · 6')
     expect(editor).toMatch(/<select[^>]*aria-label="每会话子代理上限"/)
     expect(editor).toContain('<option value="20">20</option>')
