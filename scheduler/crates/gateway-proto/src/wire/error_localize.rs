@@ -29,6 +29,18 @@ pub fn write_error_as(
     inbound_proto: WireProtocol,
     err: &CanonicalStreamError,
 ) -> RenderedClientResponse {
+    write_error_as_with_request_id(inbound_proto, err, None)
+}
+
+/// Renders a [`CanonicalStreamError`] into the inbound client's native error envelope,
+/// attaching `error.request_id` (Anthropic/OpenAI/Responses) and the `x-request-id`
+/// HTTP response header when `request_id` is supplied (matching Node `makeError` + `respond.mjs` SSOT).
+pub fn write_error_as_with_request_id(
+    inbound_proto: WireProtocol,
+    err: &CanonicalStreamError,
+    request_id: Option<&str>,
+) -> RenderedClientResponse {
+    let req_id = request_id.map(str::trim).filter(|s| !s.is_empty());
     let is_ctx = err.is_context_length_exceeded || is_context_length_exceeded_message(&err.message);
     let raw_status = if is_ctx {
         StatusCode::BAD_REQUEST
@@ -89,24 +101,28 @@ pub fn write_error_as(
             } else {
                 err.message.clone()
             };
-            if err.code.is_empty() {
-                json!({
-                    "type": "error",
-                    "error": {
-                        "type": err_type,
-                        "message": msg,
-                    }
-                })
-            } else {
-                json!({
-                    "type": "error",
-                    "error": {
-                        "type": err_type,
-                        "code": err.code.as_str(),
-                        "message": msg,
-                    }
-                })
+            let mut err_obj = serde_json::Map::with_capacity(4);
+            err_obj.insert(
+                "type".to_owned(),
+                serde_json::Value::String(err_type.to_owned()),
+            );
+            if !err.code.is_empty() {
+                err_obj.insert(
+                    "code".to_owned(),
+                    serde_json::Value::String(err.code.to_string()),
+                );
             }
+            err_obj.insert("message".to_owned(), serde_json::Value::String(msg));
+            if let Some(rid) = req_id {
+                err_obj.insert(
+                    "request_id".to_owned(),
+                    serde_json::Value::String(rid.to_owned()),
+                );
+            }
+            json!({
+                "type": "error",
+                "error": serde_json::Value::Object(err_obj),
+            })
         }
         WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses => {
             let err_type = if is_ctx
@@ -151,13 +167,25 @@ pub fn write_error_as(
             } else {
                 serde_json::Value::String(err.code.to_string())
             };
+            let mut err_obj = serde_json::Map::with_capacity(5);
+            err_obj.insert(
+                "message".to_owned(),
+                serde_json::Value::String(err.message.clone()),
+            );
+            err_obj.insert(
+                "type".to_owned(),
+                serde_json::Value::String(err_type.to_owned()),
+            );
+            err_obj.insert("param".to_owned(), serde_json::Value::Null);
+            err_obj.insert("code".to_owned(), code_val);
+            if let Some(rid) = req_id {
+                err_obj.insert(
+                    "request_id".to_owned(),
+                    serde_json::Value::String(rid.to_owned()),
+                );
+            }
             json!({
-                "error": {
-                    "message": err.message,
-                    "type": err_type,
-                    "param": serde_json::Value::Null,
-                    "code": code_val,
-                }
+                "error": serde_json::Value::Object(err_obj),
             })
         }
         WireProtocol::Gemini => {
@@ -215,7 +243,15 @@ pub fn write_error_as(
     };
 
     let bytes = Bytes::from(serde_json::to_vec(&body_val).unwrap_or_default());
-    RenderedClientResponse::json(raw_status, bytes)
+    let mut rendered = RenderedClientResponse::json(raw_status, bytes);
+    if let Some(rid) = req_id {
+        if let Ok(hv) = http::HeaderValue::from_str(rid) {
+            rendered
+                .headers
+                .insert(http::header::HeaderName::from_static("x-request-id"), hv);
+        }
+    }
+    rendered
 }
 
 #[cfg(test)]
@@ -277,5 +313,69 @@ mod tests {
         assert_eq!(v_gem_503["error"]["status"], "UNAVAILABLE");
         let (_, v_ant_503) = parse_body(write_error_as(WireProtocol::Anthropic, &overloaded_503));
         assert_eq!(v_ant_503["error"]["type"], "overloaded_error");
+    }
+
+    #[test]
+    fn write_error_as_with_request_id_stamps_anthropic_openai_and_header_preserving_gemini_schema()
+    {
+        let blocked = make_err(
+            403,
+            "claude_code_only",
+            "Only official Claude Code is permitted",
+        );
+        let req_id = "0194f0e8-7b2a-4c3d-9e1f-2a3b4c5d6e7f";
+
+        let ant_resp =
+            write_error_as_with_request_id(WireProtocol::Anthropic, &blocked, Some(req_id));
+        assert_eq!(
+            ant_resp
+                .headers
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok()),
+            Some(req_id)
+        );
+        let (st_ant, v_ant) = parse_body(ant_resp);
+        assert_eq!(st_ant, StatusCode::FORBIDDEN);
+        let root_keys: Vec<&str> = v_ant
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(root_keys.len(), 2);
+        assert!(root_keys.contains(&"type") && root_keys.contains(&"error"));
+        assert_eq!(v_ant["type"], "error");
+        assert_eq!(v_ant["error"]["type"], "permission_error");
+        assert_eq!(v_ant["error"]["code"], "claude_code_only");
+        assert_eq!(v_ant["error"]["request_id"], req_id);
+
+        for proto in [WireProtocol::OpenAiChat, WireProtocol::OpenAiResponses] {
+            let oai_resp = write_error_as_with_request_id(proto, &blocked, Some(req_id));
+            assert_eq!(
+                oai_resp
+                    .headers
+                    .get("x-request-id")
+                    .and_then(|v| v.to_str().ok()),
+                Some(req_id)
+            );
+            let (st_oai, v_oai) = parse_body(oai_resp);
+            assert_eq!(st_oai, StatusCode::FORBIDDEN);
+            assert_eq!(v_oai["error"]["type"], "permission_error");
+            assert_eq!(v_oai["error"]["code"], "claude_code_only");
+            assert_eq!(v_oai["error"]["request_id"], req_id);
+        }
+
+        let gem_resp = write_error_as_with_request_id(WireProtocol::Gemini, &blocked, Some(req_id));
+        assert_eq!(
+            gem_resp
+                .headers
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok()),
+            Some(req_id)
+        );
+        let (st_gem, v_gem) = parse_body(gem_resp);
+        assert_eq!(st_gem, StatusCode::FORBIDDEN);
+        assert_eq!(v_gem["error"]["status"], "PERMISSION_DENIED");
+        assert!(v_gem["error"].get("request_id").is_none());
     }
 }
