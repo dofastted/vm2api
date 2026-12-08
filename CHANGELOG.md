@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.79 — 2026-12-08 · PG18 逻辑备份/恢复修复：JSONB/BYTEA 往返、按在线表列恢复、`--single-transaction`、BackupService 全异步（#3333）
+
+- **PG18 逻辑备份/恢复多处缺陷修复**（#3333）：
+  - 改前：①恢复时 JSONB 数组/标量与 BYTEA 往返类型不对；②`TRUNCATE` 只清备份清单里的表，备份之后新建的表残留；③旧备份里已被删除的表/列在恢复时无条件 `INSERT` 而报错；④`readline` 流在异步 DB 操作之前创建；⑤`pg_restore` 未用 `--single-transaction`；⑥`BackupService` 仍走同步 `repo.insert/get/list`，retention 清理同步。
+  - 改后：`coercePgRestoreValue` 按列类型还原 JSON/BYTEA；dump 与 restore 都读在线表/列清单（排除 `schema_migrations`），恢复只写入在线存在的表与列；`readline` 流改在异步准备完成后创建；`pg_restore` 加 `--single-transaction`；`BackupService` 全部改走 `*Async`，retention 先删文件再删记录；备份引擎非 `postgres` 时拒绝恢复；恢复时拒绝并发备份。
+  - **行为变化（请注意）**：恢复现在会 `TRUNCATE` **全部**在线表（`RESTART IDENTITY CASCADE`），包括备份清单里没有的表；旧行为只清备份里出现的表。这是“恢复 = 回到备份时刻”的语义，但与旧版不同；上线后请先在非生产库演练一次恢复。
+  - 已知缺口：手破 10 项拦下 6 项（JSONB、BYTEA、`--single-transaction`、引擎不匹配拒绝、retention 删文件与删记录）；存活 4 项——两项为等价变异（流式路径与 `insertPgRestoreRows` 各有一道在线表过滤；dump 是否含 `schema_migrations` 在恢复端本就被跳过），**两项为真缺口：已删除的“列”无用例**（用例只注入了已删除的表）、**恢复时拒绝并发备份无用例**。
+- **验证**：
+  - 在 `origin/dev` `d70e42fdf` 合并树上：`node --check` / `biome format`、`npm run test:ci`（13 文件）、`backup-service.test.mjs` 15/15（真实 PG18 往返，0 跳过）、关联 2 个测试文件通过。
+  - 未验证：本机没有 `pg_dump` / `pg_restore`，`--single-transaction` 路径只验了参数，没有真实调用工具恢复 `.pgdump`；生产规模数据恢复演练；`ph24`。
+
 ## 2.0.78 — 2026-12-08 · Rust 数据面 UTF-8 切片防护收口与 observability_flusher panic 隔离（#3469）
 
 - **补齐剩余 UTF-8 多字节切片边界防护并为 `observability_flusher` 加上 `catch_unwind`**（#3469）：
