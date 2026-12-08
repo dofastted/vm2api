@@ -10996,4 +10996,99 @@ mod tests {
         let oai_json: Value = serde_json::from_slice(&resp_oai.body).unwrap();
         assert_eq!(oai_json["input_tokens"], est);
     }
+
+    #[test]
+    fn gemini_crag_e2e_tool_turn_without_id_and_long_tool_names_match_node_ssot() {
+        use gateway_platform::PlatformBuilder;
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::gemini::GeminiWireParser;
+        use gateway_sanitize::PlatformPreSanitizer;
+        use gateway_sanitize::gemini_waf::{GeminiWafConfig, GeminiWafPreSanitizer};
+
+        let long_tool_a =
+            "mcp__very_long_enterprise_server_name__execute_complex_database_migration_alpha";
+        let long_tool_b =
+            "mcp__very_long_enterprise_server_name__execute_complex_database_migration_beta";
+
+        let raw_turn2 = serde_json::to_vec(&json!({
+            "systemInstruction": {"parts": [{"text": "You are a coding agent."}]},
+            "tools": [{
+                "functionDeclarations": [
+                    {"name": long_tool_a, "description": "Alpha", "parameters": {"type": "object", "properties": {"sql": {"type": "string"}}}},
+                    {"name": long_tool_b, "description": "Beta", "parameters": {"type": "object", "properties": {"sql": {"type": "string"}}}}
+                ]
+            }],
+            "contents": [
+                {"role": "user", "parts": [
+                    {"text": "<environment_context>\n  <cwd>/app</cwd>\n</environment_context>"},
+                    {"text": "Run the alpha migration."}
+                ]},
+                {"role": "model", "parts": [
+                    {"functionCall": {"name": long_tool_a, "args": {"sql": "SELECT 1"}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"name": long_tool_a, "response": {"result": "1"}}}
+                ]}
+            ]
+        }))
+        .unwrap();
+
+        let headers = http::HeaderMap::new();
+        let parser = GeminiWireParser::new(Some("gemini-4-hydrogen".to_owned()), true);
+        let mut parsed = parser.parse(&raw_turn2, &headers).unwrap();
+        parsed.after_parse();
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(parsed));
+        let mut slot_ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-gem-1");
+        slot_ctx.account_id = CompactString::const_new("gemini-acct-1");
+
+        let waf = GeminiWafPreSanitizer::new(GeminiWafConfig::default());
+        waf.sanitize(&mut draft, &slot_ctx).unwrap();
+
+        let out = GeminiNativeBuilder::default()
+            .fill(&draft, &slot_ctx)
+            .unwrap();
+        let env = out
+            .transport_envelope
+            .as_ref()
+            .expect("craggemini envelope");
+        let body = &env["body"];
+
+        let decls = body["tools"][0]["functionDeclarations"].as_array().unwrap();
+        let wire_a = decls[0]["name"].as_str().unwrap();
+        let wire_b = decls[1]["name"].as_str().unwrap();
+        assert!(wire_a.len() <= 55 && wire_b.len() <= 55);
+        assert_ne!(wire_a, wire_b);
+
+        // Both functionCall and functionResponse must use the identical 55B wire name AND omit synthetic `call_auto_1`!
+        let fc = &body["contents"][1]["parts"][0]["functionCall"];
+        let fr = &body["contents"][2]["parts"][0]["functionResponse"];
+        assert_eq!(fc["name"], wire_a);
+        assert_eq!(fr["name"], wire_a);
+        assert!(fc.get("id").is_none());
+        assert!(fr.get("id").is_none());
+
+        // Upstream decoder using `draft.id_map` restores the full 79-char original client name.
+        let mut dec = GeminiUpstreamEventDecoder::new(
+            Some(CompactString::const_new("gemini-acct-1")),
+            "gemini-4-hydrogen",
+        )
+        .with_id_map(draft.id_map.clone());
+        let sse = format!(
+            "data: {{\"candidates\":[{{\"content\":{{\"role\":\"model\",\"parts\":[{{\"functionCall\":{{\"id\":\"call_deadbeef0123456789abcdef012345\",\"name\":\"mcp_crag_{wire_b}\",\"args\":{{\"sql\":\"SELECT 2\"}}}}}}]}},\"finishReason\":\"STOP\"}}]}}\n\n"
+        );
+        let mut events = Vec::new();
+        dec.decode_chunk(None, &sse, &mut events).unwrap();
+        dec.finish(&mut events).unwrap();
+        let restored = events.iter().find_map(|e| match e {
+            FlatStreamEvent::ToolCallStart { call_id, name, .. } => {
+                Some((call_id.as_str(), name.as_str()))
+            }
+            _ => None,
+        });
+        assert_eq!(
+            restored,
+            Some(("call_deadbeef0123456789abcdef012345", long_tool_b))
+        );
+    }
 }
