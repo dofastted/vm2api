@@ -382,6 +382,13 @@ export function triggerGeminiCredentialJsonDownload(
   return filename
 }
 
+export function fetchGeminiPackage(id: string) {
+  return api<Record<string, unknown>>(`${geminiResource(id)}/package`, {
+    method: 'GET',
+    cache: 'no-store',
+  })
+}
+
 export function reauthorizeGeminiWithRt(
   id: string,
   oauthAccount: GeminiOAuthImportPayload

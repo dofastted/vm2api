@@ -55,7 +55,10 @@ const ALLOWED_OAUTH_AUTH_METHODS = new Set([
 ])
 const WIF_PROVIDER_RE = /^[A-Za-z0-9._:/-]{1,512}$/
 const OAUTH_CLIENT_KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/
+const OAUTH_CLIENT_ID_RE = /^[A-Za-z0-9._:/-]{1,256}$/
 const PROJECT_ID_RE = /^[A-Za-z0-9._:/-]{1,128}$/
+const EMAIL_RE = /^[^\s\x00-\x1f\x7f@]{1,64}@[^\s\x00-\x1f\x7f@]{1,189}$/
+const FIREBASE_ID_TOKEN_RE = /^[A-Za-z0-9._~+/-]{16,8192}={0,2}$/
 const MAX_RECURSION_DEPTH = 16
 
 export type GeminiImportFormat =
@@ -76,7 +79,11 @@ export type GeminiOAuthImportPayload =
       auth_method?: string
       wif_provider?: string
       oauth_client_key?: string
+      oauth_client_id?: string
       is_gcp_tos?: boolean
+      tos_accepted?: boolean
+      principal_email?: string
+      firebase_id_token?: string
       project_id?: string
     }
   | {
@@ -85,7 +92,11 @@ export type GeminiOAuthImportPayload =
       auth_method?: string
       wif_provider?: string
       oauth_client_key?: string
+      oauth_client_id?: string
       is_gcp_tos?: boolean
+      tos_accepted?: boolean
+      principal_email?: string
+      firebase_id_token?: string
       project_id?: string
     }
 
@@ -274,7 +285,11 @@ type OptionalAuthMeta = {
   auth_method?: string
   wif_provider?: string
   oauth_client_key?: string
+  oauth_client_id?: string
   is_gcp_tos?: boolean
+  tos_accepted?: boolean
+  principal_email?: string
+  firebase_id_token?: string
   project_id?: string
 }
 
@@ -303,7 +318,11 @@ function extractOptionalAuthMeta(
   let authMethod: string | undefined
   let wifProvider: string | undefined
   let oauthClientKey: string | undefined
+  let oauthClientId: string | undefined
   let isGcpTos: boolean | undefined
+  let tosAccepted: boolean | undefined
+  let principalEmail: string | undefined
+  let firebaseIdToken: string | undefined
   let projectId: string | undefined
   for (const src of sources) {
     if (!src) continue
@@ -331,10 +350,54 @@ function extractOptionalAuthMeta(
         }
       }
     }
+    if (!oauthClientId) {
+      const raw =
+        src.oauth_client_id ??
+        src.oauthClientId ??
+        src.client_id ??
+        src.clientId
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim()
+        if (trimmed && OAUTH_CLIENT_ID_RE.test(trimmed)) {
+          oauthClientId = trimmed
+        }
+      }
+    }
     if (isGcpTos === undefined) {
       const raw = src.is_gcp_tos !== undefined ? src.is_gcp_tos : src.isGcpTos
       if (typeof raw === 'boolean') {
         isGcpTos = raw
+      }
+    }
+    if (tosAccepted === undefined) {
+      const raw =
+        src.tos_accepted !== undefined ? src.tos_accepted : src.tosAccepted
+      if (typeof raw === 'boolean') {
+        tosAccepted = raw
+      }
+    }
+    if (!principalEmail) {
+      const raw =
+        src.principal_email ??
+        src.principalEmail ??
+        src.id_token_email ??
+        src.email ??
+        src.account_email ??
+        src.email_address
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim()
+        if (trimmed && trimmed.length <= 254 && EMAIL_RE.test(trimmed)) {
+          principalEmail = trimmed
+        }
+      }
+    }
+    if (!firebaseIdToken) {
+      const raw = src.firebase_id_token ?? src.firebaseIdToken
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim()
+        if (trimmed && FIREBASE_ID_TOKEN_RE.test(trimmed)) {
+          firebaseIdToken = trimmed
+        }
       }
     }
     if (!projectId) {
@@ -354,7 +417,11 @@ function extractOptionalAuthMeta(
     ...(authMethod ? { auth_method: authMethod } : {}),
     ...(wifProvider ? { wif_provider: wifProvider } : {}),
     ...(oauthClientKey ? { oauth_client_key: oauthClientKey } : {}),
+    ...(oauthClientId ? { oauth_client_id: oauthClientId } : {}),
     ...(typeof isGcpTos === 'boolean' ? { is_gcp_tos: isGcpTos } : {}),
+    ...(typeof tosAccepted === 'boolean' ? { tos_accepted: tosAccepted } : {}),
+    ...(principalEmail ? { principal_email: principalEmail } : {}),
+    ...(firebaseIdToken ? { firebase_id_token: firebaseIdToken } : {}),
     ...(projectId ? { project_id: projectId } : {}),
   }
 }

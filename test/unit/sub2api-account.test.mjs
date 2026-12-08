@@ -104,3 +104,120 @@ test('console API key export round-trips as apikey', () => {
   assert.equal(parsed.mode, 'apikey')
   assert.equal(parsed.api_key, 'sk-ant-api03-TEST')
 })
+
+test('parses latest claudeAiOauth, anthropicApiKey, and subscription metadata without leaking device_id', () => {
+  const nativeOauth = parseCredentialEdit({
+    type: 'oauth',
+    authScheme: 'authorization_bearer',
+    claudeAiOauth: {
+      accessToken: 'sk-ant-oat01-NATIVE',
+      refreshToken: 'sk-ant-ort01-NATIVE',
+      expiresAt: 1_900_000_000_000,
+      accountUuid: 'acct-native',
+      orgUuid: 'org-native',
+      scopes: ['user:inference', 'user:profile'],
+      subscriptionType: 'max',
+      rateLimitTier: 'default_claude_max_20x',
+    },
+    machineProfile: { device_id: 'a'.repeat(64) },
+  })
+  assert.equal(nativeOauth.access_token, 'sk-ant-oat01-NATIVE')
+  assert.equal(nativeOauth.refresh_token, 'sk-ant-ort01-NATIVE')
+  assert.equal(nativeOauth.expires_at, 1_900_000_000)
+  assert.equal(nativeOauth.account_uuid, 'acct-native')
+  assert.equal(nativeOauth.subscription_type, 'max')
+  assert.equal(nativeOauth.rate_limit_tier, 'default_claude_max_20x')
+  assert.equal(nativeOauth.device_id, undefined)
+
+  const nativeApiKey = parseCredentialEdit({
+    type: 'apikey',
+    authScheme: 'x_api_key',
+    anthropicApiKey: {
+      apiKey: 'sk-ant-api03-NATIVE',
+      baseUrl: 'https://proxy.anthropic.example',
+    },
+  })
+  assert.equal(nativeApiKey.mode, 'apikey')
+  assert.equal(nativeApiKey.api_key, 'sk-ant-api03-NATIVE')
+  assert.equal(nativeApiKey.base_url, 'https://proxy.anthropic.example')
+  assert.equal(nativeApiKey.auth_scheme, 'x_api_key')
+
+  const exported = oauthToSub2apiExport(
+    {
+      id: 'vm-02',
+      name: 'max-slot',
+      claude: {
+        email: 'max@example.com',
+        account_uuid: 'acct-max',
+        org_uuid: 'org-max',
+        subscription_type: 'max',
+        rate_limit_tier: 'default_claude_max_5x',
+        account_tier: 'max',
+        account_tier_source: 'profile',
+        oauth_registration: 'oauth',
+        subscription_profile: { plan: 'max', seats: 1 },
+        subscription_expires_at: '2027-01-01T00:00:00Z',
+      },
+    },
+    {
+      access_token: 'sk-ant-oat01-MAX',
+      refresh_token: 'sk-ant-ort01-MAX',
+      expires_at: 1_900_000_000,
+    },
+    { accountName: 'max@example.com' },
+  )
+  assert.equal(exported.accounts[0].name, 'max@example.com')
+  const roundTripped = parseCredentialEdit(exported)
+  assert.equal(roundTripped.email, 'max@example.com')
+  assert.equal(roundTripped.subscription_type, 'max')
+  assert.equal(roundTripped.rate_limit_tier, 'default_claude_max_5x')
+  assert.equal(roundTripped.account_tier, 'max')
+  assert.equal(roundTripped.account_tier_source, 'profile')
+  assert.equal(roundTripped.oauth_registration, 'oauth')
+  assert.deepEqual(roundTripped.subscription_profile, { plan: 'max', seats: 1 })
+  assert.equal(roundTripped.subscription_expires_at, '2027-01-01T00:00:00Z')
+  assert.equal(roundTripped.device_id, undefined)
+
+  const fromPkg = parseCredentialEdit({
+    type: 'vm2api-vm-package',
+    version: 2,
+    stateless: true,
+    vm: { platform: 'anthropic' },
+    account: { email: 'pkg@example.com', account_tier: 'max' },
+    credential: { platform: 'anthropic', export: exported },
+  })
+  assert.equal(fromPkg.access_token, 'sk-ant-oat01-MAX')
+  assert.equal(fromPkg.email, 'max@example.com')
+
+  // Top-level email and oauthAccount fallback alongside claudeAiOauth
+  const withOauthAccount = sub2apiAccountToOauth({
+    claudeAiOauth: { accessToken: 'sk-ant-oat01-OA', refreshToken: 'sk-ant-ort01-OA' },
+    email: 'top@example.com',
+    oauthAccount: { accountUuid: 'acct-oa', emailAddress: 'oa@example.com', organizationUuid: 'org-oa' },
+  })
+  assert.equal(withOauthAccount.email, 'top@example.com')
+  assert.equal(withOauthAccount.account_uuid, 'acct-oa')
+  assert.equal(withOauthAccount.org_uuid, 'org-oa')
+
+  // Empty explicit accountName must not leak vm.id/vm.name
+  const anonExport = oauthToSub2apiExport(
+    { id: 'vm-99', name: 'vm-99' },
+    { access_token: 'sk-ant-oat01-ANON' },
+    { accountName: '' },
+  )
+  assert.equal(anonExport.accounts[0].name, 'claude-oauth')
+
+  // Deeply nested wrappers/profiles stay bounded without stack overflow
+  let deepPkg = { type: 'vm2api-vm-package', credential: { platform: 'anthropic', access_token: 'x' } }
+  let deepProf = { leaf: 1 }
+  for (let i = 0; i < 2000; i++) {
+    deepPkg = { type: 'vm2api-vm-package', credential: deepPkg }
+    deepProf = { next: deepProf }
+  }
+  assert.equal(isSub2apiAccountExport(deepPkg), false)
+  const bounded = sub2apiAccountToOauth({
+    credentials: { access_token: 'sk-ant-oat01-DEEP' },
+    extra: { subscription_profile: deepProf },
+  })
+  assert.equal(bounded.access_token, 'sk-ant-oat01-DEEP')
+})
