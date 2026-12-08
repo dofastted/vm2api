@@ -458,6 +458,19 @@ function classifyGeminiFailureRaw(
     }
   }
 
+  // A parsed schema diagnostic is request-scoped even when the worker wraps it in a 502.
+  if (failure?.requestSchemaError === true) {
+    return {
+      scope: 'request',
+      action: 'stop',
+      reason: 'request_schema_invalid',
+      cooldownUntil: null,
+      retrySameAccount: false,
+      circuit: false,
+      schedulerErrorClass: 'request_protocol',
+    }
+  }
+
   // 2. License / subscription sync failures: stop without failover or circuit trip
   if (code.startsWith('license_') || code === 'gemini_subscription_sync_pending') {
     return {

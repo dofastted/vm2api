@@ -1108,6 +1108,24 @@ export function mapCragWorkerError(httpStatus, payload) {
     return markLocalError(makeErr(code === 'gemini_host_unavailable' ? 503 : 502, code, message))
   }
   const effectiveStatus = upstream ?? httpStatus
+  // Parse the known downstream JSON-schema diagnostic, never trust a caller-supplied
+  // code such as request_protocol to exempt a failure from account health penalties.
+  if (
+    (effectiveStatus == null || effectiveStatus === 502 || effectiveStatus === 400) &&
+    typeof message === 'string' &&
+    message.length <= MAX_ERROR_BODY_BYTES &&
+    /invalid parameter schema/i.test(message) &&
+    /(?:draft.?2020.?12|metaschema)/i.test(message) &&
+    /\/required\s*:/i.test(message) &&
+    /items at\s*\d+\s+and\s*\d+\s+are equal/i.test(message)
+  ) {
+    const err = makeErr(400, 'gemini_invalid_request', message)
+    err.requestSchemaError = true
+    err.retryable = false
+    err.failoverable = false
+    err.tripCircuit = false
+    return err
+  }
   if (isGeminiContextOverflowPayload(extracted, message)) {
     // Request-side context overflow (legacy agy maxMessageTokens or craggemini 0.6.12
     // HTTP 400 context_length_exceeded); worker retry/failover hints do not apply.

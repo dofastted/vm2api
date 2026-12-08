@@ -520,6 +520,8 @@ function resolveInferFailureCode(errBody, statusCode) {
   const extracted = extractCragErrorFields(errBody)
   const rawCode = extracted.code
   const effectiveStatus = extracted.upstreamStatus ?? statusCode
+  const mapped = mapCragWorkerError(effectiveStatus, errBody)
+  if (mapped.requestSchemaError) return mapped.code
   if (rawCode && Object.hasOwn(FAILURES, rawCode)) {
     if (
       rawCode === 'gemini_quota_exhausted' &&
@@ -529,7 +531,6 @@ function resolveInferFailureCode(errBody, statusCode) {
     }
     return rawCode
   }
-  const mapped = mapCragWorkerError(effectiveStatus, errBody)
   if (mapped.code === 'gemini_quota_exhausted' && parseUpstreamQuotaMeta(errBody).contentRejected) {
     return 'gemini_content_rejected'
   }
@@ -573,6 +574,7 @@ function buildMappedInferFailure(errBody, statusCode, headers = null) {
   if (typeof mapped.retryable === 'boolean') err.retryable = mapped.retryable
   if (typeof mapped.failoverable === 'boolean') err.failoverable = mapped.failoverable
   if (mapped.tripCircuit === false) err.tripCircuit = false
+  if (mapped.requestSchemaError === true) err.requestSchemaError = true
   if (mapped.proxyEdgeForbidden || (errCode === 'gemini_proxy_error' && effectiveErrStatus === 403)) {
     err.proxyEdgeForbidden = true
   }
@@ -846,6 +848,7 @@ function known(error) {
     if (typeof error.appealUrl === 'string' && error.appealUrl) out.appealUrl = error.appealUrl
     if (error.explain) out.explain = error.explain
     if (error.localError === true) out.localError = true
+    if (error.requestSchemaError === true) out.requestSchemaError = true
     if (error.cooldownFastFail === true) out.cooldownFastFail = true
     if (error.contentRejected === true) out.contentRejected = true
     if (typeof error.workerCode === 'string' && error.workerCode) out.workerCode = error.workerCode
