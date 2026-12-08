@@ -649,6 +649,10 @@ pub fn parse_vm_runtime_record(
                 .and_then(|v| v.as_str())
                 .map(|s| s.eq_ignore_ascii_case("codex"))
                 .unwrap_or(false)
+            || obj
+                .get("codex_kernel")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
             || obj.get("codex").is_some());
 
     let node_key = if is_gemini_env {
@@ -678,13 +682,43 @@ pub fn parse_vm_runtime_record(
     let kernel_socket = obj
         .get("kernel_socket")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .or_else(|| Some(vm_dir.join("run").join("kernel.sock")));
+        .or_else(|| {
+            if is_codex {
+                obj.get("runtime")
+                    .and_then(|r| r.get("codex_kernel_socket"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            if is_codex {
+                Some(vm_dir.join("run").join("codex-kernel.sock"))
+            } else {
+                Some(vm_dir.join("run").join("kernel.sock"))
+            }
+        });
 
     let worker_token_file = obj
         .get("worker_token_file")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+        .or_else(|| {
+            obj.get("runtime")
+                .and_then(|r| r.get("worker_token_file"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
         .or_else(|| {
             let cfg = vm_dir.join("worker").join("config.json");
             let tok = vm_dir.join("run").join("worker.token");
@@ -1077,17 +1111,24 @@ fn synthesize_vm_record_from_overlay(
     overlay: &VmDbRuntimeOverlay,
 ) -> VmRuntimeRecord {
     let platform = overlay.platform.as_deref().unwrap_or("claude");
+    let is_codex_platform =
+        platform.eq_ignore_ascii_case("openai") || platform.eq_ignore_ascii_case("codex");
     let node_key = if platform.eq_ignore_ascii_case("gemini")
         || platform.eq_ignore_ascii_case("google")
         || platform.eq_ignore_ascii_case("gemini_env")
     {
         CompactString::from(format!("gemini_env:{vm_id}"))
-    } else if platform.eq_ignore_ascii_case("openai") || platform.eq_ignore_ascii_case("codex") {
+    } else if is_codex_platform {
         CompactString::from(format!("codex_vm:{vm_id}"))
     } else {
         CompactString::from(format!("claude_vm:{vm_id}"))
     };
     let vm_dir = project_root.join("vms").join(vm_id);
+    let default_sock = if is_codex_platform {
+        vm_dir.join("run").join("codex-kernel.sock")
+    } else {
+        vm_dir.join("run").join("kernel.sock")
+    };
     let mut rec = VmRuntimeRecord {
         vm_id: CompactString::from(vm_id),
         node_key,
@@ -1096,7 +1137,7 @@ fn synthesize_vm_record_from_overlay(
             .clone()
             .unwrap_or_else(|| CompactString::const_new("active")),
         dataplane: CompactString::const_new("crag"),
-        kernel_socket: Some(vm_dir.join("run").join("kernel.sock")),
+        kernel_socket: Some(default_sock),
         account_id: overlay.account_id.clone(),
         proxy_ready: true,
         schedulable: overlay.schedulable.unwrap_or(true),
@@ -1445,5 +1486,36 @@ mod tests {
         let rec2 = parse_vm_runtime_record(Path::new("/tmp/vms/vm-default.json"), &without_preset)
             .expect("vm record");
         assert_eq!(rec2.persona_preset, None);
+    }
+
+    #[test]
+    fn parse_and_synthesize_codex_vm_defaults_to_codex_kernel_socket() {
+        let root = Path::new("/opt/vm2api");
+        let raw = serde_json::json!({
+            "id": "vm-codex-01",
+            "status": "running",
+            "codex_kernel": true
+        });
+        let rec = parse_vm_runtime_record(root, &raw).expect("codex vm record");
+        assert_eq!(rec.node_key.as_str(), "codex_vm:vm-codex-01");
+        assert_eq!(
+            rec.kernel_socket.as_deref(),
+            Some(Path::new(
+                "/opt/vm2api/vms/vm-codex-01/run/codex-kernel.sock"
+            ))
+        );
+
+        let ov = VmDbRuntimeOverlay {
+            platform: Some(CompactString::const_new("openai")),
+            ..Default::default()
+        };
+        let synth = synthesize_vm_record_from_overlay(root, "vm-codex-02", &ov);
+        assert_eq!(synth.node_key.as_str(), "codex_vm:vm-codex-02");
+        assert_eq!(
+            synth.kernel_socket.as_deref(),
+            Some(Path::new(
+                "/opt/vm2api/vms/vm-codex-02/run/codex-kernel.sock"
+            ))
+        );
     }
 }
