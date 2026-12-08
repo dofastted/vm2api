@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0.85 — 2026-12-08 · Rust `kin-gateway` 修复 Gemini 0% 缓存、跨协议会话对齐与实时流式日志加载（#3511）
+
+- **修复 Rust 统一数据面三项线上回归，与 Node SSOT 1:1 对齐**（#3511）：
+  - **P0 #1 — Google/Gemini 0% Prompt Cache 与粘性跳机修复**：在 `UnifiedGatewayRunner` 将派生 `scheduler_session_id` 与 `is_ephemeral_probe` 传入 `AttemptDraft`，`GeminiNativeBuilder::fill` 同时在信封 `conversation_id` 与请求头 `X-Craggemini-Conversation-Id` 透传 `cs_<24hex>`（并附带 `X-Craggemini-Provider-Result: 1`；短探针仅发 `X-Craggemini-Session-Ephemeral: 1`）；移除 `unified.rs` 仅写日志的虚假 `outbound_session_id` 回退；停止把无显式 session 的派生会话标为 `is_ephemeral_probe: true` / `skip_session_gate: true`，恢复粘性亲和与多轮缓存命中。
+  - **P0 #2 — 跨协议 `session_id` / `scheduler_session_id` / `outbound_session_id` 对齐**：在 `gateway-proto/src/session_identity.rs` 扩展 `extract_first_user_anchor`、`is_short_probe_request` 与 `previous_response_id` 支持全协议（Anthropic `messages` / OpenAI Responses `input` / Gemini `contents`），接入 `UnifiedGatewayRunner::execute_unified` 替代 `ephem_*` / `NULL`（`gemfp_<24hex>` 严格仅保留用于 Gemini refusal-guard ban key）；在 `cc_native.rs` 与 `gateway-store` 移植 `resolveOutboundSessionId` 与 `deriveAccountSlotSessionId`，遵守 `routing.sticky.outbound_session`（默认 `rebuild` / `passthrough`）、`slot_switched`、每槽 `session_id_seed` / `slot_epoch`，并消除无状态 Anthropic 空首条消息碰撞。
+  - **P1 #3 — 恢复管理面板实时流式日志（`vm2api:live:inflight`）**：扩展 `InflightMeta` 与 `format_live_inflight_json`（补充 `attempt_count`、`ttft_ms`、`account_id`、`outbound_session_id`、`vm_owner_user_id`、`stream`、`has_tools`、`method`、`path`、`user_agent`、`client_ip`），在 `UnifiedGatewayRunner::execute_unified` 接入 RAII `UnifiedInflightGuard`，覆盖 `routing` → `acquiring` → `streaming`（记录 `ttft_ms`）并在两条流式 pump 任务结束或异常 drop 时自动 `clear_inflight`。
+- **验证**：
+  - 本地 WSL 与 GitHub Actions CI 全绿：`cargo +1.86.0 fmt --check`、`cargo +1.86.0 clippy --workspace --all-targets -- -D warnings`、`cargo +1.86.0 test -p gateway-proto -p gateway-store -p gateway-platform -p gateway-upstream -p gateway-bin --lib --locked`（含 3 项修复新增单元测试）。
+
 ## 2.0.84 — 2026-12-08 · Gemini system 策略安全加固、SSOT 管线统一与 `contents` 落位模式（#3508）
 
 - **Node & Rust 数据面加固 Gemini `systemInstruction` 策略并新增 `routing.compatibility.craggemini_system_placement`（`system_prompt_append` / `contents`）**（#3508）：
