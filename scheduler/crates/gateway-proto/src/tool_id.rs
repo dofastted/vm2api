@@ -655,6 +655,14 @@ pub fn restore_tool_ids_in_event(
                 }
             }
         }
+        "message" => {
+            if let Some(blocks) = obj.get_mut("content").and_then(Value::as_array_mut) {
+                changed |= restore_blocks_slice(blocks, &decode, key.as_ref());
+            }
+            if let Some(ref k) = key {
+                changed |= rewrite_safeguard_tool_ids_in_place(obj, k, false);
+            }
+        }
         _ => {}
     }
     changed

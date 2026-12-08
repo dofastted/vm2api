@@ -1229,6 +1229,11 @@ export function applyClaudeSSELineToMessage(line, state) {
       block._inputJson = (block._inputJson || '') + (evt.delta.partial_json || '')
     } else if (evt.delta.type === 'refusal_delta') {
       block.refusal = (block.refusal || '') + (evt.delta.refusal || evt.delta.text || '')
+    } else if (evt.delta.type === 'citations_delta' && evt.delta.citation != null) {
+      if (!Array.isArray(block.citations)) block.citations = []
+      block.citations.push(evt.delta.citation)
+    } else if (evt.delta.type === 'compaction_delta') {
+      block.content = (block.content || '') + (evt.delta.content || '')
     }
     return message
   }
@@ -1264,6 +1269,12 @@ export function applyClaudeSSELineToMessage(line, state) {
     }
     if (evt.delta && Object.prototype.hasOwnProperty.call(evt.delta, 'diagnostics')) {
       message.diagnostics = evt.delta.diagnostics
+    }
+    if (evt.delta && Object.prototype.hasOwnProperty.call(evt.delta, 'container')) {
+      message.container = evt.delta.container
+    }
+    if (Object.prototype.hasOwnProperty.call(evt, 'context_management')) {
+      message.context_management = evt.context_management
     }
     if (evt.usage) message.usage = mergeUsage(message.usage, evt.usage)
   }

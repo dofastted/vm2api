@@ -3288,6 +3288,8 @@ fn extract_or_fold_user_data_urls<'a>(
                     },
                     detail: None,
                     filename: None,
+                    context: None,
+                    citations: None,
                 });
                 buf.push_str(&format!(
                     "[inline {mime} data attached as media #{media_num}]"
