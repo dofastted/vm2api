@@ -3724,5 +3724,20 @@ mod inbound_waf_parity_tests {
                 .iter()
                 .any(|r| r == "missing_standard_tools")
         );
+
+        // 6. Single-rule counterexample: local-agent UA/billing and an official-only tool set stay
+        // valid; only the Desktop `anthropic-client-platform` header is missing.
+        let mut no_platform_headers = headers.clone();
+        no_platform_headers.remove("anthropic-client-platform");
+        let no_platform = verify_official_claude_code_detailed(
+            &no_platform_headers,
+            &body,
+            OfficialCcVerifyOptions {
+                raw_body_bytes: Some(&sealed_raw),
+                ..Default::default()
+            },
+        );
+        assert!(!no_platform.official, "{:?}", no_platform.fail_reasons);
+        assert_ne!(no_platform.tier, OfficialCcTier::OfficialDirect);
     }
 }
