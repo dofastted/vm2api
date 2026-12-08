@@ -1,3 +1,4 @@
+pub mod afo;
 pub mod auth;
 pub mod cache;
 pub mod config;
@@ -13,6 +14,7 @@ pub mod runtime_view;
 pub mod scheduler_persistence;
 pub mod traits;
 
+pub use afo::*;
 pub use auth::*;
 pub use cache::*;
 pub use config::*;
@@ -120,6 +122,7 @@ impl GatewayStore {
         // Best-effort initial async warmups (empty DBs in tests succeed cleanly).
         let _ = runtime_view.refresh_api_endpoints_from_db().await;
         let _ = runtime_view.refresh_vm_runtime_states_from_db().await;
+        let _ = runtime_view.refresh_afo_runtime_from_db().await;
         let _ = risk.refresh_all().await;
 
         Ok(Self {

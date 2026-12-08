@@ -1899,17 +1899,36 @@ impl FailoverRunner {
         let (pool_binding_mode, default_pool_id, allowed_pool_ids) = ctx
             .api_key
             .resolve_scheduler_pool_scope(&ctx.origin_pool_id);
-        let allowed_node_keys: Vec<NodeKey> =
-            if pool_binding_mode == PoolBindingMode::StrictPool || !allowed_pool_ids.is_empty() {
-                Vec::new()
-            } else {
-                crate::unified::resolve_legacy_allowed_node_keys(
-                    &ctx.api_key,
-                    ModelFamily::Claude,
-                    self.fleet_store.as_ref(),
-                )
-            };
-        let (sched_owner_id, strict_tenant_only) = ctx.api_key.resolve_scheduler_owner_scope(false);
+        let afo_snap = self.fleet_store.afo_runtime();
+        let afo_buyer_scope = afo_snap.resolve_buyer_scope(
+            &ctx.api_key,
+            &self.fleet_store.list_vms(),
+            &self.fleet_store.list_api_endpoints(),
+        );
+        let (allowed_node_keys, sched_owner_id, strict_tenant_only) = if let Some(ref scope) =
+            afo_buyer_scope
+        {
+            let (owner, strict) = scope.resolve_scheduler_owner_scope(ModelFamily::Claude);
+            (
+                scope.resolve_allowed_node_keys(ModelFamily::Claude),
+                owner,
+                strict,
+            )
+        } else {
+            let allowed_node_keys: Vec<NodeKey> =
+                if pool_binding_mode == PoolBindingMode::StrictPool || !allowed_pool_ids.is_empty()
+                {
+                    Vec::new()
+                } else {
+                    crate::unified::resolve_legacy_allowed_node_keys(
+                        &ctx.api_key,
+                        ModelFamily::Claude,
+                        self.fleet_store.as_ref(),
+                    )
+                };
+            let (owner, strict) = ctx.api_key.resolve_scheduler_owner_scope(false);
+            (allowed_node_keys, owner, strict)
+        };
         let allowed_models = ctx
             .api_key
             .effective_scheduler_allowed_models(req.model.as_str());

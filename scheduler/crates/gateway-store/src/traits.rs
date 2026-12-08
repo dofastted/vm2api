@@ -1,3 +1,4 @@
+use crate::afo::AfoRuntimeSnapshot;
 use crate::error::StoreError;
 use crate::models::{
     ApiEndpointRecord, ApiKeyAuthRecord, BanRecord, BillingDelta, ConcurrencyPermit, DrainStats,
@@ -112,6 +113,9 @@ pub trait FleetSnapshotStore: Send + Sync {
         Vec::new()
     }
     fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError>;
+    fn afo_runtime(&self) -> Arc<AfoRuntimeSnapshot> {
+        Arc::new(AfoRuntimeSnapshot::default())
+    }
 }
 
 #[async_trait]

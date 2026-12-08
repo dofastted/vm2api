@@ -1,3 +1,7 @@
+use crate::afo::{
+    AFO_BACKEND_MODE_SETTING_KEY, AFO_KEY_META_SETTING_KEY, AFO_SUPPLIER_TAGS_SETTING_KEY,
+    AfoRuntimeSnapshot,
+};
 use crate::auth::{current_time_ms, ms_to_iso, parse_iso_to_ms};
 use crate::cache::GatewayCache;
 use crate::config::StoreConfig;
@@ -97,6 +101,7 @@ struct RuntimeViewInner {
     vm_db_states: DashMap<CompactString, VmDbRuntimeOverlay>,
     vm_sigs: DashMap<PathBuf, FileStatSig>,
     api_endpoints: DashMap<CompactString, Arc<ApiEndpointRecord>>,
+    afo_runtime: ArcSwap<AfoRuntimeSnapshot>,
     file_cache: DashMap<PathBuf, CachedFileEntry>,
     watched_dirs: Mutex<HashSet<PathBuf>>,
     watcher: Mutex<Option<RecommendedWatcher>>,
@@ -135,6 +140,9 @@ impl RuntimeViewStore {
             vm_db_states: DashMap::new(),
             vm_sigs: DashMap::new(),
             api_endpoints: DashMap::new(),
+            afo_runtime: ArcSwap::from_pointee(AfoRuntimeSnapshot::from_settings_with_process_env(
+                None, None, None,
+            )),
             file_cache: DashMap::new(),
             watched_dirs: Mutex::new(HashSet::new()),
             watcher: Mutex::new(None),
@@ -179,7 +187,7 @@ impl RuntimeViewStore {
             });
         }
 
-        // Wire cache invalidation listener (`sched:` / `entity:` / `vm:` / `account:`).
+        // Wire cache invalidation listener (`sched:` / `entity:` / `vm:` / `account:` / `settings` / `afo:`).
         if let Some(cache) = cache {
             let store_weak = Arc::downgrade(&store);
             cache.register_listener(move |prefixes, _reason| {
@@ -192,7 +200,14 @@ impl RuntimeViewStore {
                         || p.starts_with("vm:")
                         || p.starts_with("account:")
                 });
-                if !hit_ep && !hit_vm {
+                let hit_afo = prefixes.iter().any(|p| {
+                    p.starts_with("settings")
+                        || p.starts_with("entity:settings")
+                        || p.starts_with("afo:")
+                        || p.starts_with("entity:")
+                        || p.starts_with("sched:")
+                });
+                if !hit_ep && !hit_vm && !hit_afo {
                     return;
                 }
                 if let Some(s) = store_weak.upgrade() {
@@ -203,6 +218,9 @@ impl RuntimeViewStore {
                             }
                             if hit_vm {
                                 let _ = s.refresh_vm_runtime_states_from_db().await;
+                            }
+                            if hit_afo {
+                                let _ = s.refresh_afo_runtime_from_db().await;
                             }
                         });
                     }
@@ -385,6 +403,25 @@ impl RuntimeViewStore {
         Ok(count)
     }
 
+    /// Manually replace the in-memory `AfoRuntimeSnapshot` (useful for deterministic tests).
+    pub fn set_afo_runtime_snapshot(&self, snapshot: AfoRuntimeSnapshot) {
+        self.inner.afo_runtime.store(Arc::new(snapshot));
+    }
+
+    /// Load `settings['afo_backend_mode']`, `settings['afo_key_meta']`, and
+    /// `settings['afo_supplier_tags']` from PostgreSQL and atomically swap the in-memory snapshot.
+    pub async fn refresh_afo_runtime_from_db(&self) -> Result<bool, StoreError> {
+        let Some(ref db) = self.db else {
+            return Ok(false);
+        };
+        let snap = match db {
+            StoreDatabase::Postgres(pool) => load_afo_runtime_pg(pool).await?,
+        };
+        let enabled = snap.enabled;
+        self.inner.afo_runtime.store(Arc::new(snap));
+        Ok(enabled)
+    }
+
     /// Read any cached file (e.g. `cli-home/credentials.json` or `worker/config.json`) without
     /// per-request disk syscalls once cached.
     pub fn read_file_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
@@ -457,6 +494,10 @@ impl FleetSnapshotStore for RuntimeViewStore {
 
     fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
         self.read_file_cached(path)
+    }
+
+    fn afo_runtime(&self) -> Arc<AfoRuntimeSnapshot> {
+        self.inner.afo_runtime.load_full()
     }
 }
 
@@ -1420,6 +1461,57 @@ async fn load_api_endpoints_pg(
         });
     }
     Ok(out)
+}
+
+async fn load_afo_runtime_pg(
+    pool: &deadpool_postgres::Pool,
+) -> Result<AfoRuntimeSnapshot, StoreError> {
+    let client = pool
+        .get()
+        .await
+        .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+    let rows = match client
+        .query(
+            "SELECT key, value FROM settings WHERE key = ANY($1::text[])",
+            &[&vec![
+                AFO_BACKEND_MODE_SETTING_KEY,
+                AFO_KEY_META_SETTING_KEY,
+                AFO_SUPPLIER_TAGS_SETTING_KEY,
+            ]],
+        )
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) if e.code().map(|c| c.code() == "42P01").unwrap_or(false) => {
+            return Ok(AfoRuntimeSnapshot::from_settings_with_process_env(
+                None, None, None,
+            ));
+        }
+        Err(e) => return Err(StoreError::Database(e.to_string())),
+    };
+
+    let mut backend_mode_val: Option<serde_json::Value> = None;
+    let mut key_meta_val: Option<serde_json::Value> = None;
+    let mut supplier_tags_val: Option<serde_json::Value> = None;
+    for r in rows {
+        let k: String = r.get(0);
+        let raw_val: Option<String> = r.try_get::<_, Option<String>>(1).unwrap_or(None);
+        let parsed = raw_val
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+        match k.as_str() {
+            AFO_BACKEND_MODE_SETTING_KEY => backend_mode_val = parsed,
+            AFO_KEY_META_SETTING_KEY => key_meta_val = parsed,
+            AFO_SUPPLIER_TAGS_SETTING_KEY => supplier_tags_val = parsed,
+            _ => {}
+        }
+    }
+
+    Ok(AfoRuntimeSnapshot::from_settings_with_process_env(
+        backend_mode_val.as_ref(),
+        key_meta_val.as_ref(),
+        supplier_tags_val.as_ref(),
+    ))
 }
 
 #[cfg(test)]

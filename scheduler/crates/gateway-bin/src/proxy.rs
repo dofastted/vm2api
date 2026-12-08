@@ -522,15 +522,17 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
                 if let Some((models_route, single_model)) =
                     crate::p2_routes::parse_models_route(&path)
                 {
-                    return crate::p2_routes::handle_models_route(
-                        &state,
-                        dp,
-                        models_route,
-                        single_model,
-                        req.headers(),
-                        req.uri(),
-                    )
-                    .await;
+                    if !dp.fleet_store.afo_runtime().gemini_mock {
+                        return crate::p2_routes::handle_models_route(
+                            &state,
+                            dp,
+                            models_route,
+                            single_model,
+                            req.headers(),
+                            req.uri(),
+                        )
+                        .await;
+                    }
                 }
             }
         }
@@ -2156,10 +2158,25 @@ async fn handle_agent_sessions_http(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
 
-    // Filter eligible CRAG v2 slots (respecting api_key.allowed_vms when set).
-    let eligible_crag_nodes: Vec<NodeKey> = dp
-        .fleet_store
-        .list_vms()
+    // Filter eligible CRAG v2 slots (respecting AFO buyer scope or api_key.allowed_vms).
+    let fleet_vms = dp.fleet_store.list_vms();
+    let afo_buyer_scope = dp.fleet_store.afo_runtime().resolve_buyer_scope(
+        &api_key,
+        &fleet_vms,
+        &dp.fleet_store.list_api_endpoints(),
+    );
+    if afo_buyer_scope
+        .as_ref()
+        .is_some_and(|scope| scope.category == "api")
+    {
+        return localized_error_response(
+            proto,
+            403,
+            "agent_sessions_forbidden",
+            "API-only key is not authorized for CRAG agent sessions",
+        );
+    }
+    let eligible_crag_nodes: Vec<NodeKey> = fleet_vms
         .into_iter()
         .filter(|vm| {
             let is_crag = vm.dataplane.eq_ignore_ascii_case("crag")
@@ -2167,6 +2184,9 @@ async fn handle_agent_sessions_http(
                 || vm.kernel_socket.is_some();
             if !is_crag {
                 return false;
+            }
+            if let Some(ref scope) = afo_buyer_scope {
+                return scope.allows_vm(vm.vm_id.as_str(), vm.node_key.as_str());
             }
             if api_key.has_pool_binding() {
                 true
@@ -2192,7 +2212,11 @@ async fn handle_agent_sessions_http(
     let origin_pool_id = resolve_origin_pool_id(&parts.headers, &api_key);
     let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
         api_key.resolve_scheduler_pool_scope(&origin_pool_id);
-    let (sched_owner_id, strict_tenant_only) = api_key.resolve_scheduler_owner_scope(false);
+    let (sched_owner_id, strict_tenant_only) = if let Some(ref scope) = afo_buyer_scope {
+        scope.resolve_scheduler_owner_scope(ModelFamily::Claude)
+    } else {
+        api_key.resolve_scheduler_owner_scope(false)
+    };
     let sched_model = if requested_model.is_empty() {
         CompactString::const_new("claude-sonnet-4-6")
     } else {
