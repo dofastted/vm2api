@@ -2861,3 +2861,40 @@ test('normalizeGeminiOutboundPrompt and gemini wire drop billing-only <attached_
     assert.deepEqual(wireRes.body.contents[0].parts, [{ text: 'Ping.' }])
   }
 })
+
+test('canonicalizeInboundForAntigravity places openai-responses instructions into array input under default contents placement without ReferenceError', () => {
+  // 1. Standard array `input` with first user message -> attaches `<attached_system_prompt>` ahead of user `input_text`
+  const resUser = canonicalizeInboundForAntigravity('openai-responses', {
+    model: 'gemini-4-hydrogen-high',
+    stream: true,
+    instructions: 'Follow project coding conventions.',
+    input: [
+      {
+        role: 'user',
+        content: [{ type: 'input_text', text: 'Inspect the failing test.' }],
+      },
+    ],
+  })
+  assert.equal(resUser.report.system_placement_effective, 'contents')
+  assert.equal(resUser.body.instructions, undefined)
+  assert.equal(resUser.body.input.length, 1)
+  assert.match(resUser.body.input[0].content[0]?.text || '', /<attached_system_prompt>/)
+  assert.match(resUser.body.input[0].content[0]?.text || '', /Follow project coding conventions\./)
+  assert.equal(resUser.body.input[0].content[1]?.text, 'Inspect the failing test.')
+
+  // 2. Multi-turn Responses array `input` with `function_call` + `function_call_output` -> attaches to turn 1 without touching tool pair
+  const resTool = canonicalizeInboundForAntigravity('openai-responses', {
+    model: 'gemini-4-hydrogen-high',
+    instructions: 'Keep edits minimal.',
+    input: [
+      { role: 'user', content: [{ type: 'input_text', text: 'Run check.' }] },
+      { type: 'function_call', call_id: 'call_1', name: 'check', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'call_1', output: 'ok' },
+    ],
+  })
+  assert.equal(resTool.report.system_placement_effective, 'contents')
+  assert.equal(resTool.body.instructions, undefined)
+  assert.match(resTool.body.input[0].content[0]?.text || '', /<attached_system_prompt>/)
+  assert.equal(resTool.body.input[1].type, 'function_call')
+  assert.equal(resTool.body.input[2].type, 'function_call_output')
+})

@@ -3298,6 +3298,30 @@ function collectTurn1UserTextPartsFromContent(content, out) {
   }
 }
 
+function isRespCallType(t) {
+  return (
+    t === 'function_call' ||
+    t === 'custom_tool_call' ||
+    t === 'local_shell_call' ||
+    t === 'shell_call' ||
+    t === 'apply_patch_call' ||
+    t === 'computer_call' ||
+    t === 'tool_search_call'
+  )
+}
+
+function isRespOutputType(t) {
+  return (
+    t === 'function_call_output' ||
+    t === 'custom_tool_call_output' ||
+    t === 'local_shell_call_output' ||
+    t === 'shell_call_output' ||
+    t === 'apply_patch_call_output' ||
+    t === 'computer_call_output' ||
+    t === 'tool_search_output'
+  )
+}
+
 function extractTurn1UserTextForAttachmentBudget(protocol, body) {
   const parts = []
   if (protocol === 'anthropic' || protocol === 'openai-chat') {
@@ -3317,15 +3341,7 @@ function extractTurn1UserTextForAttachmentBudget(protocol, body) {
         if (!isPlainObj(it)) continue
         const r = typeof it.role === 'string' ? it.role.toLowerCase() : ''
         if (r === 'system' || r === 'developer') continue
-        if (
-          r === 'assistant' ||
-          r === 'model' ||
-          it.type === 'reasoning' ||
-          it.type === 'function_call' ||
-          it.type === 'custom_tool_call' ||
-          it.type === 'computer_call' ||
-          it.type === 'local_shell_call'
-        ) {
+        if (r === 'assistant' || r === 'model' || it.type === 'reasoning' || isRespCallType(it.type)) {
           break
         }
         if (it.type === 'input_text' && typeof it.text === 'string') {
@@ -3564,15 +3580,7 @@ function insertAttachedPromptIntoTurn1(protocol, out, wrapped) {
           insertSynthAt = i + 1
           continue
         }
-        if (
-          r === 'assistant' ||
-          r === 'model' ||
-          it?.type === 'reasoning' ||
-          it?.type === 'function_call' ||
-          it?.type === 'custom_tool_call' ||
-          it?.type === 'computer_call' ||
-          it?.type === 'local_shell_call'
-        ) {
+        if (r === 'assistant' || r === 'model' || it?.type === 'reasoning' || isRespCallType(it?.type)) {
           stopIdx = i
           break
         }
@@ -8276,23 +8284,6 @@ export function canonicalizeInboundForAntigravity(
         }
         pendingReminders = []
       }
-
-      const isRespCallType = (t) =>
-        t === 'function_call' ||
-        t === 'custom_tool_call' ||
-        t === 'local_shell_call' ||
-        t === 'shell_call' ||
-        t === 'apply_patch_call' ||
-        t === 'computer_call' ||
-        t === 'tool_search_call'
-      const isRespOutputType = (t) =>
-        t === 'function_call_output' ||
-        t === 'custom_tool_call_output' ||
-        t === 'local_shell_call_output' ||
-        t === 'shell_call_output' ||
-        t === 'apply_patch_call_output' ||
-        t === 'computer_call_output' ||
-        t === 'tool_search_output'
 
       const hasLaterNonOutput = new Array(foldedItems.length).fill(false)
       let seenNonOutputFromRight = false
