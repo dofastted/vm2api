@@ -5581,6 +5581,7 @@ export function createGeminiScheduler({
               resolvedRef?.upstreamModel || resolvedRef?.publicId || resolvedDispatchModel,
               resolvedRef?.provider,
             )
+        const gateDerivedGeminiSessions = Boolean(policy?.gate_derived_sessions === true)
         const baseAcquireParams = {
           requestId: schedulerRequestId,
           originPoolId: resolvedOriginPoolId,
@@ -5600,9 +5601,13 @@ export function createGeminiScheduler({
           protocol: 'google.gemini',
           machineId: inboundIdentity?.machineId || null,
           sessionId: resolvedSessionId,
+          legacySessionId: inboundIdentity?.legacySessionId || null,
           sessionIdSource: inboundIdentity?.sessionSource || null,
           parentSessionId: inboundIdentity?.parentSessionId || null,
           isEphemeralProbe: Boolean(inboundIdentity?.isEphemeralProbe || sessionEphemeral || adminPinNodeKey),
+          ...(isDerivedSession && !gateDerivedGeminiSessions && !effectivePreviousResponseId
+            ? { skipSessionGate: true }
+            : {}),
           noQueue: noQueue === true,
         }
 

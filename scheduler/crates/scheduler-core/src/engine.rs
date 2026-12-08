@@ -1617,11 +1617,36 @@ impl SchedulerEngine {
             explain.resolved_pool_id = cur_pool.id.clone();
 
             let s_key = ScopedSessionKey::new(&cur_pool.id, req.model_family, &req.session_id);
-            let own_stick = if cur_pool.session_sticky_enabled {
-                affinity::get_live_session_stick(&self.session_sticks, &s_key, now)
+            let legacy_key_opt = req
+                .legacy_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != req.session_id.as_str())
+                .map(|lid| ScopedSessionKey::new(&cur_pool.id, req.model_family, lid));
+            let (own_stick, hit_legacy_stick) = if cur_pool.session_sticky_enabled {
+                match affinity::get_live_session_stick_with_legacy(
+                    &self.session_sticks,
+                    &cur_pool.id,
+                    req.model_family,
+                    &req.session_id,
+                    req.legacy_session_id.as_ref(),
+                    now,
+                ) {
+                    Some((stick, is_legacy)) => (Some(stick), is_legacy),
+                    None => (None, false),
+                }
             } else {
-                None
+                (None, false)
             };
+            if hit_legacy_stick {
+                tracing::debug!(
+                    request_id = %req.request_id,
+                    pool_id = %cur_pool.id,
+                    session_id = %req.session_id,
+                    legacy_session_id = %req.legacy_session_id.as_deref().unwrap_or(""),
+                    "sticky lookup hit legacy v1 session binding; migrating on commit"
+                );
+            }
             let own_continuing_node = own_stick.as_ref().map(|s| s.pinned_node.clone());
             let continuing_node = own_continuing_node.clone().or_else(|| {
                 if !cur_pool.session_sticky_enabled {
@@ -1662,6 +1687,13 @@ impl SchedulerEngine {
                                     .held_seats
                                     .get(&s_key)
                                     .is_some_and(|h| h.held_until_ms > now))
+                                || legacy_key_opt.as_ref().is_some_and(|lk| {
+                                    !st.active_sessions.contains_key(lk)
+                                        && st
+                                            .held_seats
+                                            .get(lk)
+                                            .is_some_and(|h| h.held_until_ms > now)
+                                })
                                 || parent_key_opt.as_ref().is_some_and(|pk| {
                                     !st.active_sessions.contains_key(pk)
                                         && st
@@ -1696,12 +1728,19 @@ impl SchedulerEngine {
                 let mut machine_home_node_key: Option<NodeKey> = None;
                 let mut borrow_session_pin = false;
 
+                // Derived stateless sessions (`derived_*`) may skip FIFO `SessionGate` queuing
+                // without sacrificing Stage 1 L1 prompt-cache stickiness under `CacheFirst`.
+                let skip_gate_is_batch_like = req.skip_session_gate
+                    && !matches!(
+                        req.session_id_source.as_deref(),
+                        Some("derived_first_turn" | "derived_multi_turn" | "derived_digest")
+                    );
                 // O(1) occupancy check ONLY for `CacheFirst` intra-tier idle preference!
                 // Never hijacks `Balanced` weight ratios or `Fill` packing, and never inverts priority tiers.
                 let occupancy = if !req.is_ephemeral_probe
                     && strategy == IntraTierStrategy::CacheFirst
                     && cur_pool.unbound_idle_first_window_seconds > 0
-                    && (own_stick.is_none() || req.skip_session_gate)
+                    && (own_stick.is_none() || skip_gate_is_batch_like)
                 {
                     let parent_key = req
                         .parent_session_id
@@ -1755,7 +1794,7 @@ impl SchedulerEngine {
                 if cur_pool.session_sticky_enabled && !req.is_ephemeral_probe {
                     let stage1_stick = match own_stick.clone() {
                         Some(stick)
-                            if req.skip_session_gate
+                            if skip_gate_is_batch_like
                                 && strategy == IntraTierStrategy::CacheFirst
                                 && occupancy.is_occupied(&stick.pinned_node) =>
                         {
@@ -3314,8 +3353,21 @@ impl SchedulerEngine {
         event_kind: SchedulerEventKind,
     ) -> AcquireResponse {
         let now = self.now_ms();
-        let prior_info =
-            self.resolve_prior_session_stick(&slot.session_key, &req.origin_pool_id, now);
+        let prior_info = self
+            .resolve_prior_session_stick(&slot.session_key, &req.origin_pool_id, now)
+            .or_else(|| {
+                let lid = req
+                    .legacy_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != slot.session_key.session_id.as_str())?;
+                let legacy_key = ScopedSessionKey::new(
+                    &slot.session_key.pool_id,
+                    slot.session_key.model_family,
+                    lid,
+                );
+                self.resolve_prior_session_stick(&legacy_key, &req.origin_pool_id, now)
+            });
         let prior_node_key = prior_info.as_ref().map(|(nk, _)| nk.clone());
         let prior_generation = prior_info.as_ref().map(|(_, g)| *g).unwrap_or(0);
         let parent_node_key = self.resolve_parent_node_key(

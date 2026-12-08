@@ -100,13 +100,14 @@ use gateway_proto::wire::{
 };
 use gateway_proto::{
     BuildSegmentRecordInput, CacheTtl as ProtoCacheTtl, InboundGateOutcome, OfficialCcTier,
-    PreparePrefixRequest, PreparedSanitizerPrefix, RawSseGateInput, SanitizerChannel,
-    SanitizerPrefixCommit, SessionIdentityInput, SseMode, SseProcessorConfig, SseStreamProcessor,
-    SseTransformOptions, SseTransformPlan, blocked_client_for, claude_code_only_from_routing,
-    compute_policy_digest, compute_segment_digest, evaluate_inbound_gates,
-    evaluate_raw_sse_fast_path_parity, is_official_auxiliary_request, is_session_side_call,
-    materialize_cached_segment, outbound_session_mode_from_routing, parse_anthropic_inbound,
-    resolve_scheduler_session_identity, session_context_discriminator, uuid_from_seed,
+    OutboundSessionInput, PreparePrefixRequest, PreparedSanitizerPrefix, RawSseGateInput,
+    SanitizerChannel, SanitizerPrefixCommit, SessionIdentityInput, SseMode, SseProcessorConfig,
+    SseStreamProcessor, SseTransformOptions, SseTransformPlan, blocked_client_for,
+    claude_code_only_from_routing, compute_policy_digest, compute_segment_digest,
+    evaluate_inbound_gates, evaluate_raw_sse_fast_path_parity, is_official_auxiliary_request,
+    is_session_side_call, is_valid_previous_response_id, materialize_cached_segment,
+    outbound_session_mode_from_routing, parse_anthropic_inbound, resolve_outbound_session_id,
+    resolve_scheduler_session_identity_with_model, session_context_discriminator, uuid_from_seed,
 };
 use gateway_risk::{
     GEMINI_429_BLOCK_MESSAGE, PreDispatchDecision, PreDispatchInput,
@@ -194,6 +195,8 @@ pub(crate) fn stream_lease_heartbeat_interval(lease_ttl_ms: u64) -> Duration {
 #[derive(Clone, Debug)]
 struct UnifiedSchedulerIdentityResolution {
     effective_pre_session_id: Option<CompactString>,
+    legacy_session_id: Option<CompactString>,
+    audit_session_id: Option<CompactString>,
     session_id_source: Option<CompactString>,
     parent_session_id: Option<CompactString>,
     is_ephemeral_probe: bool,
@@ -209,20 +212,25 @@ fn resolve_unified_scheduler_identity(
     inbound_parent_session_id: Option<&CompactString>,
     is_anthropic_count_tokens: bool,
 ) -> UnifiedSchedulerIdentityResolution {
-    let resolved = resolve_scheduler_session_identity(&SessionIdentityInput {
-        request_id: ctx.request_id.as_str(),
-        pool_id: origin_pool_id.as_str(),
-        api_key_id: ctx.api_key.id.as_str(),
-        machine_id: effective_device_id.map(CompactString::as_str),
-        explicit_metadata_session_id: facts.session_key.as_deref().unwrap_or(""),
-        explicit_parent_session_id: inbound_parent_session_id.map(CompactString::as_str),
-        headers: &ctx.headers,
-        body_json: inbound_body_json,
-    });
+    let resolved = resolve_scheduler_session_identity_with_model(
+        &SessionIdentityInput {
+            request_id: ctx.request_id.as_str(),
+            pool_id: origin_pool_id.as_str(),
+            api_key_id: ctx.api_key.id.as_str(),
+            machine_id: effective_device_id.map(CompactString::as_str),
+            explicit_metadata_session_id: facts.session_key.as_deref().unwrap_or(""),
+            explicit_parent_session_id: inbound_parent_session_id.map(CompactString::as_str),
+            headers: &ctx.headers,
+            body_json: inbound_body_json,
+        },
+        (!facts.requested_model.trim().is_empty()).then_some(facts.requested_model.as_str()),
+    );
     // Exempt Claude Code `OfficialAuxiliary` / `summary_fork` / mid-turn side-calls from
     // `SessionGate` FIFO serialization (matching Node `handle-protocol.mjs` / `sticky-router.mjs`)
     // so concurrent title/compaction/WebFetch/summary calls never time out behind a long main turn.
-    let is_auxiliary_or_side_call = ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesWs
+    let is_explicit_cache = resolved.session_id_source.as_deref() == Some("explicit_cache");
+    let is_auxiliary_or_side_call = !is_explicit_cache
+        && ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesWs
         && (matches!(
             facts.client_origin,
             ClientOrigin::OfficialClaudeCode {
@@ -238,12 +246,23 @@ fn resolve_unified_scheduler_identity(
             && resolved.is_ephemeral_probe);
     let has_stable_session = matches!(
         resolved.session_id_source.as_deref(),
-        Some("explicit" | "subagent" | "derived_multi_turn" | "derived_first_turn")
+        Some(
+            "explicit_cache"
+                | "explicit"
+                | "subagent"
+                | "derived_multi_turn"
+                | "derived_first_turn"
+        )
     );
     let effective_pre_session_id = if has_stable_session {
         Some(resolved.session_id)
     } else {
         Some(CompactString::from(uuid::Uuid::new_v4().to_string()))
+    };
+    let legacy_session_id = if has_stable_session {
+        resolved.legacy_session_id
+    } else {
+        None
     };
     let session_id_source = resolved
         .session_id_source
@@ -253,6 +272,8 @@ fn resolve_unified_scheduler_identity(
         .or_else(|| inbound_parent_session_id.cloned());
     UnifiedSchedulerIdentityResolution {
         effective_pre_session_id,
+        legacy_session_id,
+        audit_session_id: resolved.audit_session_id,
         session_id_source,
         parent_session_id,
         is_ephemeral_probe,
@@ -425,6 +446,7 @@ pub enum UnifiedExecutionOutcome {
 struct StoredResponseTurn {
     directives: Vec<SystemDirective>,
     items: Vec<FlatItem>,
+    root_session_id: Option<CompactString>,
     stored_at: Instant,
 }
 
@@ -443,6 +465,16 @@ impl PreviousResponseStore {
         response_id: impl Into<String>,
         directives: Vec<SystemDirective>,
         items: Vec<FlatItem>,
+    ) {
+        self.record_with_session(response_id, directives, items, None);
+    }
+
+    pub fn record_with_session(
+        &self,
+        response_id: impl Into<String>,
+        directives: Vec<SystemDirective>,
+        items: Vec<FlatItem>,
+        root_session_id: Option<CompactString>,
     ) {
         let id = response_id.into();
         if id.trim().is_empty() {
@@ -467,9 +499,28 @@ impl PreviousResponseStore {
             StoredResponseTurn {
                 directives,
                 items,
+                root_session_id: root_session_id.filter(|s| !s.trim().is_empty()),
                 stored_at: now,
             },
         );
+    }
+
+    pub fn lookup_session_root(&self, response_id: &str) -> Option<CompactString> {
+        let trimmed = response_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return None;
+        };
+        let now = Instant::now();
+        if let Some(entry) = guard.0.get(trimmed) {
+            if now.duration_since(entry.stored_at) <= PREV_RESPONSE_TTL {
+                return entry.root_session_id.clone();
+            }
+        }
+        guard.0.remove(trimmed);
+        None
     }
 
     pub fn lookup(&self, response_id: &str) -> Option<(Vec<SystemDirective>, Vec<FlatItem>)> {
@@ -3716,11 +3767,28 @@ impl FailoverRunner {
             inbound_parent_session_id.as_ref(),
             is_anthropic_count_tokens,
         );
-        let effective_pre_session_id = sched_identity.effective_pre_session_id;
+        let mut effective_pre_session_id = sched_identity.effective_pre_session_id;
+        let effective_legacy_session_id = sched_identity.legacy_session_id;
+        let effective_client_session_id: Option<String> = sched_identity
+            .audit_session_id
+            .as_ref()
+            .map(|s| s.to_string())
+            .or_else(|| facts.session_key.clone());
         let effective_session_id_source = sched_identity.session_id_source;
         let effective_parent_session_id = sched_identity.parent_session_id;
         let is_ephemeral_probe = sched_identity.is_ephemeral_probe;
         let has_stable_scheduler_session = sched_identity.has_stable_session;
+        // Collapse `resp_1 -> resp_2 -> resp_3` `previous_response_id` chains back to the root session.
+        if effective_session_id_source.as_deref() == Some("explicit") {
+            if let Some(prev_id) = effective_pre_session_id
+                .as_deref()
+                .filter(|s| is_valid_previous_response_id(s))
+            {
+                if let Some(root_sid) = self.previous_responses().lookup_session_root(prev_id) {
+                    effective_pre_session_id = Some(root_sid);
+                }
+            }
+        }
 
         let gemini_prefix_seed = if model_family == ModelFamily::Gemini {
             derive_gemini_prefix_seed_from_json(&ctx.raw_body)
@@ -3938,6 +4006,10 @@ impl FailoverRunner {
         let can_switch_next = |distinct_count: usize| -> bool {
             distinct_count < effective_node_cap && Instant::now() < deadline
         };
+        let has_previous_response_id = inbound_body_json
+            .get("previous_response_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
         let codex_skip_session_gate = model_family == ModelFamily::Openai
             && routing_snap
                 .raw
@@ -3945,13 +4017,35 @@ impl FailoverRunner {
                 .and_then(|c| c.get("skip_session_gate"))
                 .and_then(Value::as_bool)
                 == Some(true)
-            && serde_json::from_slice::<Value>(&ctx.raw_body)
-                .ok()
-                .is_some_and(|v| {
-                    v.get("previous_response_id").is_none_or(|p| {
-                        p.is_null() || p.as_str().is_some_and(|s| s.trim().is_empty())
-                    })
-                });
+            && !has_previous_response_id;
+        let is_derived_session = matches!(
+            effective_session_id_source.as_deref(),
+            Some("derived_first_turn" | "derived_multi_turn" | "derived_digest")
+        );
+        // Decouple derived stateless cache affinity from strict concurrency-1 FIFO serialization
+        // on Gemini & OpenAI-Codex (unless `routing.<platform>.gate_derived_sessions` opts back in
+        // or the turn carries a stateful `previous_response_id`). Claude retains FIFO by default.
+        let gate_derived_sessions = match model_family {
+            ModelFamily::Gemini => {
+                routing_snap
+                    .raw
+                    .get("gemini")
+                    .and_then(|g| g.get("gate_derived_sessions"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            }
+            ModelFamily::Openai => {
+                routing_snap
+                    .raw
+                    .get("codex")
+                    .and_then(|c| c.get("gate_derived_sessions"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            }
+            ModelFamily::Claude | ModelFamily::Other => true,
+        };
+        let derived_skip_session_gate =
+            is_derived_session && !gate_derived_sessions && !has_previous_response_id;
         let mut distinct_nodes: HashSet<NodeKey> = HashSet::new();
         let mut exclude_nodes: Vec<NodeKey> = Vec::new();
         let mut active_lease: Option<(LeaseGuard, scheduler_proto::AcquireResponse)> = None;
@@ -4038,7 +4132,8 @@ impl FailoverRunner {
                 || panel_diagnostics
                 || is_ephemeral_probe
                 || !has_stable_scheduler_session
-                || codex_skip_session_gate;
+                || codex_skip_session_gate
+                || derived_skip_session_gate;
             let continuing_node_keys = if has_stable_scheduler_session
                 && model_family == ModelFamily::Claude
                 && !session_id.is_empty()
@@ -4076,6 +4171,7 @@ impl FailoverRunner {
                     effective_device_id.clone()
                 },
                 session_id: session_id.clone(),
+                legacy_session_id: effective_legacy_session_id.clone(),
                 session_id_source: effective_session_id_source.clone(),
                 parent_session_id: effective_parent_session_id.clone(),
                 is_ephemeral_probe,
@@ -5490,7 +5586,7 @@ impl FailoverRunner {
                                     total_ms,
                                     jev_state.as_deref(),
                                     UnifiedUsageLogMeta {
-                                        client_session_id: facts.session_key.clone(),
+                                        client_session_id: effective_client_session_id.clone(),
                                         scheduler_session_id: effective_pre_session_id
                                             .as_ref()
                                             .map(|s| s.to_string()),
@@ -5601,10 +5697,11 @@ impl FailoverRunner {
                                     &mut full_items,
                                     &collected.blocks,
                                 );
-                                self.previous_responses().record(
+                                self.previous_responses().record_with_session(
                                     collected.message_id.clone(),
                                     shared_flat.directives.clone(),
                                     full_items,
+                                    effective_pre_session_id.clone(),
                                 );
                             }
 
@@ -6020,7 +6117,7 @@ impl FailoverRunner {
                         let slot_id_str = node.node_id.to_string();
                         let acct_id_str = slot_ctx.account_id.to_string();
                         let jev_state_clone = jev_state.clone();
-                        let client_session_clone = facts.session_key.clone();
+                        let client_session_clone = effective_client_session_id.clone();
                         let scheduler_session_clone =
                             effective_pre_session_id.as_ref().map(|s| s.to_string());
                         let outbound_session_clone = attempt_outbound_session_id.clone();
@@ -7242,34 +7339,99 @@ impl FailoverRunner {
                 ))
             }
             TargetChannel::CodexOAuth => {
-                let codex_session_id = draft
+                let outbound_session_mode = outbound_session_mode_from_routing(routing_raw);
+                let base_epoch = format!(
+                    "{}:{}",
+                    if stood_in { "standin" } else { "vm" },
+                    slot_ctx.slot_id
+                );
+                let acct_epoch = format!("{base_epoch}:{}", slot_ctx.account_id);
+                let outbound_epoch = if reset_generation > 0 {
+                    format!("{acct_epoch}:rg{reset_generation}")
+                } else {
+                    acct_epoch
+                };
+                let slot_epoch = vm_rec
+                    .map_or(0, |v| v.slot_epoch)
+                    .saturating_add(reset_generation);
+                let raw_codex_caller = draft
                     .facts()
                     .session_key
-                    .clone()
-                    .or_else(|| draft.passthrough().prompt_cache_key.clone())
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        draft
+                            .passthrough()
+                            .prompt_cache_key
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
                     .or_else(|| {
                         fallback_session_seed
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
                     })
-                    .unwrap_or_else(|| {
-                        uuid_from_seed(&format!(
-                            "codex-outbound:{}:{}:{}",
-                            slot_ctx.account_id, slot_ctx.slot_id, ctx.request_id
-                        ))
-                        .to_string()
-                    });
+                    .unwrap_or("");
+                let user_agent = ctx
+                    .headers
+                    .get(http::header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok());
+                let client_discriminator = session_context_discriminator(
+                    ctx.client_ip.as_deref(),
+                    user_agent,
+                    Some(ctx.api_key.id.as_str()),
+                );
+                let codex_session_id = if raw_codex_caller.is_empty() {
+                    uuid_from_seed(&format!(
+                        "codex-outbound:{}:{}:{}",
+                        slot_ctx.account_id, slot_ctx.slot_id, ctx.request_id
+                    ))
+                    .to_string()
+                } else {
+                    resolve_outbound_session_id(&OutboundSessionInput {
+                        caller_session: raw_codex_caller,
+                        mode: outbound_session_mode,
+                        official_client: matches!(
+                            draft.facts().client_origin,
+                            ClientOrigin::OfficialCodex { .. }
+                        ),
+                        slot_switched: slot_ctx.slot_switched,
+                        session_purified: slot_ctx.slot_switched,
+                        account_id: slot_ctx.account_id.as_str(),
+                        vm_id: slot_ctx.slot_id.as_str(),
+                        session_id_seed: vm_rec.and_then(|v| v.session_id_seed.as_deref()),
+                        slot_epoch,
+                        epoch: Some(&outbound_epoch),
+                        client_discriminator: Some(&client_discriminator),
+                        ..OutboundSessionInput::default()
+                    })
+                    .to_string()
+                };
                 let builder = CodexOAuthBuilder::new()
                     .with_unfit_cache(Arc::clone(self.unfit_cache()))
                     .with_envelope_config(CodexKernelEnvelopeConfig {
                         inbound_headers: ctx.headers.clone(),
-                        session_id: Some(codex_session_id),
+                        session_id: Some(codex_session_id.clone()),
                         ..CodexKernelEnvelopeConfig::default()
                     });
-                let outbound = builder.fill(draft, slot_ctx).map_err(|e| {
+                let mut outbound = builder.fill(draft, slot_ctx).map_err(|e| {
                     GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(e.to_string()))
                 })?;
+                // Align Node `applyCodexRebuildBody` (`handle-codex.mjs:292`): ensure Codex always
+                // sends a slot-isolated `prompt_cache_key` under `rebuild`, after slot failover, or
+                // when upstream relays (e.g. `new-api` Chat->Responses) stripped `prompt_cache_key`.
+                if outbound_session_mode == "rebuild"
+                    || slot_ctx.slot_switched
+                    || outbound
+                        .payload
+                        .prompt_cache_key
+                        .as_deref()
+                        .is_none_or(|s| s.trim().is_empty())
+                {
+                    outbound.payload.prompt_cache_key = Some(codex_session_id);
+                }
                 let upstream_model = outbound.payload.model.clone();
                 let envelope = builder.build_kernel_envelope(draft, slot_ctx, outbound.payload);
                 let outbound_session_id = session_id_for_log(
@@ -11712,5 +11874,180 @@ mod tests {
         );
         assert!(!main_res.is_ephemeral_probe);
         assert!(main_res.has_stable_session);
+    }
+
+    #[test]
+    fn previous_response_store_chains_root_session_and_unified_identity_handles_gemini_variants() {
+        // 1. PreviousResponseStore root-session collapse: resp_1 -> resp_2 -> resp_3 all map to root.
+        let store = PreviousResponseStore::new();
+        let root = CompactString::const_new("root-sess-codex-1");
+        store.record_with_session("resp_turn_1", vec![], vec![], Some(root.clone()));
+        let r1_root = store.lookup_session_root("resp_turn_1");
+        assert_eq!(r1_root.as_deref(), Some("root-sess-codex-1"));
+        store.record_with_session("resp_turn_2", vec![], vec![], r1_root);
+        assert_eq!(
+            store.lookup_session_root("resp_turn_2").as_deref(),
+            Some("root-sess-codex-1")
+        );
+        assert_eq!(store.lookup_session_root("resp_unknown"), None);
+
+        // 2. Gemini URL `requested_model` participates in v2 seed and strips -thinking suffix.
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("key_gem_u1"),
+            ..ApiKeyAuthRecord::default()
+        };
+        let gem_body = json!({
+            "tools": [{"functionDeclarations": [{"name": "read_file"}]}],
+            "contents": [{"role": "user", "parts": [{"text": "Explain how Gemini implicit prompt cache matches prefixes."}]}]
+        });
+        let make_ctx = |headers: HeaderMap| UnifiedRequestContext {
+            request_id: CompactString::const_new("gw_gem_u"),
+            endpoint_kind: InboundEndpointKind::Gemini {
+                path_and_query: "/v1beta/models/gemini-4-hydrogen:streamGenerateContent".to_owned(),
+            },
+            method: "POST".to_owned(),
+            path: "/v1beta/models/gemini-4-hydrogen:streamGenerateContent".to_owned(),
+            headers,
+            raw_body: Bytes::from(serde_json::to_vec(&gem_body).unwrap()),
+            api_key: api_key.clone(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+        let ctx_empty = make_ctx(HeaderMap::new());
+        let f_h = gateway_ir::RoutingFacts::new(WireProtocol::Gemini, "gemini-4-hydrogen", true);
+        let f_ht = gateway_ir::RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-4-hydrogen-thinking-8192",
+            true,
+        );
+        let f_p = gateway_ir::RoutingFacts::new(WireProtocol::Gemini, "gemini-2.5-pro", true);
+        let res_h = resolve_unified_scheduler_identity(
+            &ctx_empty,
+            &f_h,
+            &PoolId::const_new("__virtual_gemini__"),
+            None,
+            &gem_body,
+            None,
+            false,
+        );
+        let res_ht = resolve_unified_scheduler_identity(
+            &ctx_empty,
+            &f_ht,
+            &PoolId::const_new("__virtual_gemini__"),
+            None,
+            &gem_body,
+            None,
+            false,
+        );
+        let res_p = resolve_unified_scheduler_identity(
+            &ctx_empty,
+            &f_p,
+            &PoolId::const_new("__virtual_gemini__"),
+            None,
+            &gem_body,
+            None,
+            false,
+        );
+        assert_eq!(
+            res_h.effective_pre_session_id,
+            res_ht.effective_pre_session_id
+        );
+        assert_ne!(
+            res_h.effective_pre_session_id,
+            res_p.effective_pre_session_id
+        );
+        assert!(res_h.legacy_session_id.is_some());
+        assert_eq!(res_h.audit_session_id, None);
+
+        // 3. Tier 0 `cachedContent` -> `explicit_cache`, `has_stable_session = true`, never ephemeral,
+        //    even on short prompt, while preserving `audit_session_id` from header.
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            HeaderName::from_static("x-session-id"),
+            HeaderValue::from_static("caller-audit-99"),
+        );
+        let cache_body = json!({
+            "cachedContent": "cachedContents/ctx_001",
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+        });
+        let res_cache = resolve_unified_scheduler_identity(
+            &make_ctx(hdrs),
+            &f_p,
+            &PoolId::const_new("__virtual_gemini__"),
+            None,
+            &cache_body,
+            None,
+            false,
+        );
+        assert_eq!(
+            res_cache.session_id_source.as_deref(),
+            Some("explicit_cache")
+        );
+        assert!(res_cache.has_stable_session);
+        assert!(!res_cache.is_ephemeral_probe);
+        assert!(
+            res_cache
+                .effective_pre_session_id
+                .as_deref()
+                .is_some_and(|s| s.starts_with("gcache:"))
+        );
+        assert_eq!(
+            res_cache.audit_session_id.as_deref(),
+            Some("caller-audit-99")
+        );
+
+        // 4. Gemini single-turn toolless title generator -> flagged as ephemeral side-call.
+        let title_body = json!({
+            "systemInstruction": {"parts": [{"text": "You are a title generator. Output 5 words."}]},
+            "contents": [{"role": "user", "parts": [{"text": "Summarize this long technical conversation about Rust gateway scheduler caching."}]}]
+        });
+        let res_title = resolve_unified_scheduler_identity(
+            &ctx_empty,
+            &f_p,
+            &PoolId::const_new("__virtual_gemini__"),
+            None,
+            &title_body,
+            None,
+            false,
+        );
+        assert!(res_title.is_ephemeral_probe);
+
+        // 5. Codex outbound session isolation: distinct slots / epochs derive distinct UUIDs.
+        let s_slot1 = resolve_outbound_session_id(&OutboundSessionInput {
+            caller_session: "raw-codex-sess-1",
+            mode: "rebuild",
+            official_client: true,
+            account_id: "acct-a",
+            vm_id: "vm-1",
+            session_id_seed: Some("seed-a"),
+            slot_epoch: 1,
+            ..OutboundSessionInput::default()
+        });
+        let s_slot1_again = resolve_outbound_session_id(&OutboundSessionInput {
+            caller_session: "raw-codex-sess-1",
+            mode: "rebuild",
+            official_client: true,
+            account_id: "acct-a",
+            vm_id: "vm-1",
+            session_id_seed: Some("seed-a"),
+            slot_epoch: 1,
+            ..OutboundSessionInput::default()
+        });
+        let s_slot2 = resolve_outbound_session_id(&OutboundSessionInput {
+            caller_session: "raw-codex-sess-1",
+            mode: "rebuild",
+            official_client: true,
+            account_id: "acct-b",
+            vm_id: "vm-2",
+            session_id_seed: Some("seed-b"),
+            slot_epoch: 1,
+            slot_switched: true,
+            session_purified: true,
+            ..OutboundSessionInput::default()
+        });
+        assert_eq!(s_slot1, s_slot1_again);
+        assert_ne!(s_slot1.as_str(), "raw-codex-sess-1");
+        assert_ne!(s_slot1, s_slot2);
     }
 }

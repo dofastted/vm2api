@@ -158,7 +158,14 @@ import {
   resolveRiskReposAsync,
   runUnifiedPreDispatch,
 } from '../protocol/unified-pre-dispatch.mjs'
-import { firstUserIdentityText, parseUserId, resolveSchedulerIdentity } from '../identity/identity-rewrite.mjs'
+import {
+  extractCallerSession,
+  firstUserIdentityText,
+  isValidPreviousResponseId,
+  parseUserId,
+  resolveSchedulerIdentity,
+  sanitizeExplicitSessionId,
+} from '../identity/identity-rewrite.mjs'
 import { queueAllowedByHeaders } from '../protocol/queue-hint.mjs'
 import { DEFAULT_STREAM_KEEPALIVE_MS, createDownstreamKeepalive } from '../protocol/stream-keepalive.mjs'
 import { SchedulerApiError, SchedulerUnavailableError, formatSchedulerError } from '../scheduler/scheduler-runtime.mjs'
@@ -7093,39 +7100,19 @@ function extractCodexPassthroughHeaders(rawHeaders) {
 }
 
 function extractGeminiSessionId(req, body, sessionPathId = '') {
-  const fromMeta = parseUserId(body?.metadata?.user_id)?.session_id
-  if (typeof fromMeta === 'string' && fromMeta.trim()) return fromMeta.trim()
-  const rawHeaders = req?.headers || {}
-  const headers = {}
-  for (const [k, v] of Object.entries(rawHeaders)) {
-    const rawVal = Array.isArray(v) ? v[0] : v
-    if (typeof rawVal === 'string' && rawVal.trim()) headers[String(k).toLowerCase()] = rawVal.trim()
+  const fromSsot = extractCallerSession({ inbound: body, body, headers: req?.headers || {} })
+  if (fromSsot) return fromSsot
+  if (typeof body?.previous_response_id === 'string' && isValidPreviousResponseId(body.previous_response_id)) {
+    return sanitizeExplicitSessionId(body.previous_response_id)
   }
-  for (const key of [
-    'x-claude-code-session-id',
-    'x-session-id',
-    'x-conversation-id',
-    'x-opencode-session',
-    'x-opencode-session-id',
-    'session-id',
-    'session_id',
-    'thread-id',
-  ]) {
-    if (headers[key]) return headers[key]
+  if (typeof body?.metadata?.user_id === 'string') {
+    const rawUser = sanitizeExplicitSessionId(body.metadata.user_id)
+    if (rawUser) {
+      const match = /_session_([A-Za-z0-9._-]+)$/.exec(rawUser)
+      return match ? match[1] : rawUser
+    }
   }
-  for (const field of ['conversation_id', 'conversationId', 'session_id', 'thread_id', 'prompt_cache_key']) {
-    if (typeof body?.[field] === 'string' && body[field].trim()) return body[field].trim()
-  }
-  if (headers['x-codex-window-id']) return headers['x-codex-window-id']
-  if (typeof body?.previous_response_id === 'string' && body.previous_response_id.trim()) {
-    return body.previous_response_id.trim()
-  }
-  if (typeof body?.metadata?.user_id === 'string' && body.metadata.user_id.trim()) {
-    const rawUser = body.metadata.user_id.trim()
-    const match = /_session_([A-Za-z0-9._-]+)$/.exec(rawUser)
-    return match ? match[1] : rawUser
-  }
-  return typeof sessionPathId === 'string' ? sessionPathId.trim() : ''
+  return typeof sessionPathId === 'string' ? sanitizeExplicitSessionId(sessionPathId) : ''
 }
 
 export function createGeminiPublicHandler({
@@ -8109,6 +8096,7 @@ export function createGeminiPublicHandler({
       headers: req.headers,
       poolId: poolAccess.effectivePool?.id || '',
       apiKeyId: req.apiKeyRecord?.id || '',
+      requestedModel: requested?.model || '',
     })
     // Requests rejected before dispatch keep the inbound identity; dispatch replaces it
     // when a tool continuation resumes another scheduler session.
