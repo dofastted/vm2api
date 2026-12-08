@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0.84 — 2026-12-08 · Gemini system 策略安全加固、SSOT 管线统一与 `contents` 落位模式（#3508）
+
+- **Node & Rust 数据面加固 Gemini `systemInstruction` 策略并新增 `routing.compatibility.craggemini_system_placement`（`system_prompt_append` / `contents`）**（#3508）：
+  - 改前：①`preserve_third_party_system` 模式下仅靠 `normalizeCraggeminiSystemPolicy` 把未显式写出的配置落成默认值，存在绕过或与 WAF 身份清洗次序不一致的风险；②CRAGGemini 仅支持通过 `.systemPrompt.append` 拼接系统提示词，无法在保留 `.systemPrompt.append` 的同时按配置把用户 `systemInstruction` 落位进 `contents`（参考 Anthropic 行为）且缺乏跨 Node/Rust 的统一管线与 24 向量黄金夹具。
+  - 改后：在 Node 与 Rust (`gateway-sanitize` / `gateway-proto` / `gateway-upstream` / `gateway-bin`) 统一 `Classify → Policy → WAF → Place` 四步管线并确保 WAF 先行剥离第三方身份字段；新增 SSOT 配置项 `routing.compatibility.craggemini_system_placement`（默认 `system_prompt_append`，可选 `contents`）及对应管理端 API 与 Web UI 配置项；新增先分类后 WAF 与先 WAF 后分类对比单测（A/B/C）及 24 向量跨语言黄金夹具，Node 与 Rust 语义 1:1 对齐。
+- **验证**：
+  - 在 `origin/dev` rebase 后头 `c43dda758`（合入提交 `262c46ee6`）上全绿：`cargo +1.86.0 fmt --check`、`cargo +1.86.0 clippy --workspace --all-targets -- -D warnings`、`cargo +1.86.0 test --workspace --locked`、`npm run build:scheduler`、`node --check`、8 组针对性单测（242/242）、`npm run test:ci`（13/13）、`pnpm -C web test:ci`（9/9 = 143）、`features/system/`（4/4 = 66）、`pnpm -C web typecheck` 与 `pnpm -C web build`。
+  - 未验证：上线前真实线上 Gemini 上游流量回放（随 `v2.0.84` 发布至 `claudeify` 与 `ph24` 后做健康与配置核验）。
+
 ## 2.0.83 — 2026-12-08 · Responses→Gemini 转换：跨提供方历史里的外来密文不再让请求失败（#3409）
 
 - **OpenAI Responses 历史转 Gemini 时，容忍另一提供方回合留下的密文**（#3409）：
