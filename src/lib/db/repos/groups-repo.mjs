@@ -14,16 +14,19 @@ const EDITABLE = ['description', 'rate_multiplier', 'is_exclusive', 'rpm_limit',
 
 function rowToRec(row) {
   if (!row) return null
+  const numId = Number(row.id)
   const rateMultiplier = Number(row.rate_multiplier)
+  const rpmLimit = Number(row.rpm_limit)
+  const sortOrder = Number(row.sort_order)
   return {
-    id: row.id,
+    id: Number.isFinite(numId) ? Math.trunc(numId) : row.id,
     name: row.name,
     description: row.description,
-    rate_multiplier: Number.isFinite(rateMultiplier) ? rateMultiplier : 1,
+    rate_multiplier: Number.isFinite(rateMultiplier) && rateMultiplier >= 0 ? rateMultiplier : 1,
     is_exclusive: !!row.is_exclusive,
     platform: row.platform,
-    rpm_limit: Number(row.rpm_limit) || 0,
-    sort_order: Number(row.sort_order) || 0,
+    rpm_limit: Number.isFinite(rpmLimit) && rpmLimit > 0 ? Math.trunc(rpmLimit) : 0,
+    sort_order: Number.isFinite(sortOrder) ? Math.trunc(sortOrder) : 0,
     status: row.status,
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -93,12 +96,11 @@ export class GroupsRepo {
     return `${this.db?.[DB_INSTANCE_ID] || 'isolated'}:${gid}`
   }
 
-  _invalidateGroup(id) {
+  _invalidateGroupEntity(id) {
     const cacheKey = this._groupCacheKey(id)
     getCacheRuntime()
-      .entity.invalidateGroup(cacheKey)
-      .catch(() => {})
-    notifyPrimaryTablesMutated(this.db, ['groups'])
+      ?.entity?.invalidateGroup(cacheKey)
+      ?.catch?.(() => {})
   }
 
   /** Patch editable attributes only (name/platform/id are fixed). */
@@ -114,7 +116,7 @@ export class GroupsRepo {
       new Date().toISOString(),
       id,
     )
-    this._invalidateGroup(id)
+    this._invalidateGroupEntity(id)
     return this.getById(id)
   }
 
@@ -133,7 +135,8 @@ export class GroupsRepo {
       id,
     ]
     const res = await pgPool.query(sql, params)
-    this._invalidateGroup(id)
+    this._invalidateGroupEntity(id)
+    if (res?.rows?.[0]) notifyPrimaryTablesMutated(this.db, ['groups'])
     return rowToRec(res?.rows?.[0] || null)
   }
 

@@ -6,6 +6,7 @@ import path from 'node:path'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { ApiKeyStore, generateApiKey, maskApiKey, makeApiKeyGateError } from '../../src/lib/admin/api-keys.mjs'
 import { ApiKeysRepo } from '../../src/lib/db/repos/api-keys-repo.mjs'
+import { DEFAULT_GROUP_ID, GroupsRepo } from '../../src/lib/db/repos/groups-repo.mjs'
 
 async function tmpStore(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-keys-'))
@@ -813,4 +814,46 @@ test('write-behind and batch flush evict cache.apiKeys on USD, request-count, an
     invalidations.some((e) => e.ck === flushCk && e.reason === 'quota_cap_flushed'),
     'flushPendingUsage reaching cap must emit quota_cap_flushed invalidation',
   )
+})
+
+test('GroupsRepo normalizes PG18 BIGSERIAL id, clamps invalid rate_multiplier/rpm_limit, and invalidates cached multiplier on updateAsync', async (t) => {
+  const testDb = await openTestDatabase({ prefix: 'groups_repo_pg18', global: false })
+  t.after(async () => {
+    await testDb.close()
+  })
+  const repo = new GroupsRepo(testDb.db, { pgPool: testDb.pgPool })
+
+  // 1. BIGSERIAL id from native async pgPool returns JS number matching DEFAULT_GROUP_ID strictly.
+  const allAsync = await repo.listAsync()
+  assert.ok(allAsync.length >= 2)
+  for (const g of allAsync) {
+    assert.equal(typeof g.id, 'number')
+  }
+  const defAsync = await repo.getDefaultAsync()
+  assert.strictEqual(defAsync.id, DEFAULT_GROUP_ID)
+
+  // 2. Single-rule counterexamples for negative rate_multiplier (-> 1), negative rpm_limit (-> 0), and explicit 0 rate_multiplier (-> 0).
+  const negMult = await repo.updateAsync(DEFAULT_GROUP_ID, {
+    rate_multiplier: -0.5,
+    rpm_limit: -10,
+    sort_order: 3,
+  })
+  assert.strictEqual(negMult.id, DEFAULT_GROUP_ID)
+  assert.strictEqual(negMult.rate_multiplier, 1)
+  assert.strictEqual(negMult.rpm_limit, 0)
+  assert.strictEqual(negMult.sort_order, 3)
+
+  const zeroMult = await repo.updateAsync(DEFAULT_GROUP_ID, {
+    rate_multiplier: 0,
+    rpm_limit: 250,
+    is_exclusive: true,
+  })
+  assert.strictEqual(zeroMult.rate_multiplier, 0)
+  assert.strictEqual(zeroMult.rpm_limit, 250)
+  assert.strictEqual(zeroMult.is_exclusive, true)
+  assert.strictEqual(await repo.rateMultiplierAsync(DEFAULT_GROUP_ID), 0)
+
+  const updated = await repo.updateAsync(DEFAULT_GROUP_ID, { rate_multiplier: 0.75 })
+  assert.strictEqual(updated.rate_multiplier, 0.75)
+  assert.strictEqual(await repo.rateMultiplierAsync(DEFAULT_GROUP_ID), 0.75)
 })
