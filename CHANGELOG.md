@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.74 — 2026-12-08 · 池故障转移：CRAG 本地运行时队列满/超时下 `keep_session_home` 等待与 504 签名保留（#3402）
+
+- **CRAG 本地运行时队列拒绝（503 `runtime_queue_full` / 504 `runtime_queue_timeout`）不再让 `keep_session_home` 会话首跳终败或外溢，504 队列超时签名正确上报**（#3402）：
+  - 改前：`failover-runner.mjs` 的 `keep_session_home` 仅在 `policy.reason === 'slot_busy'` 时“等待本机内核而不外溢”；运行时队列拒绝的两个原因不被识别，会话被判终败或把转录外溢到别的节点；504 队列超时签名只在 503 路径提取子分类，上报 Rust 时降级为 `slot_busy`。
+  - 改后：新增 `isZeroExecutionSlotBusyReason`（`slot_busy` / `runtime_queue_full` / `runtime_queue_timeout`）用于等待判定与 `budget.noteSwitch` 的 `spill` 判定；失败报告对 504 也做子类判定，但仅在来源为 `local_kernel_queue`（或 503）时采用，普通上游 504 保持原有 timeout 语义；`attemptDiagnostics` 在 `runtime_queue_timeout` 时取策略原因作回退码。
+  - 已知缺口：手破 7 项拦下 4 项（等待判定与 504 签名均被守住），存活 3 项为次要路径——诊断回退码、`local_kernel_queue` 来源守卫、`spill` 预算判定，目前无专用用例。
+- **验证**：
+  - 在最新 `dev`（`3130bc044`）合并树上：`node --check` / `biome format`、`npm run test:ci`（13 文件）、`failover-runner.test.mjs` 136/136、关联 34 个测试文件全部通过。
+  - 未验证：真实 CRAG 内核制造运行时队列满/超时；Node 22 容器复跑；`ph24` 金丝雀。上线后观察 CRAG 本地队列满时 `keep_session_home` 会话不再首跳终败或外溢。
+
 ## 2.0.73 — 2026-12-08 · Rust 网关只读/计数路由 RPM 探查与统一路由回落 Node 的 RPM 回滚（#3442）
 
 - **Rust `kin-gateway` 在 `/v1/models`、`/v1/usage`、`count_tokens` 上不再消耗推理 RPM 名额，统一路由回落 Node 时回滚预扣**（#3442）：
