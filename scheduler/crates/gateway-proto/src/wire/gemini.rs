@@ -1012,7 +1012,8 @@ fn parse_gemini_full(
                 | "image_config"
                 | "safetySettings"
                 | "safety_settings"
-        ) {
+        ) || super::is_reserved_internal_extra_key(k.as_str())
+        {
             continue;
         }
         req.passthrough.extra_fields.insert(k.clone(), v.clone());
