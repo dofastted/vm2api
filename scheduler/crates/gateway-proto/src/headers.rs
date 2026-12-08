@@ -2,7 +2,7 @@
 //! sourced from `ClaudeCodeSpec` (`wire_defaults.headers` and `wire_defaults.static_headers`).
 
 use crate::spec::{ClaudeCodeSpec, FORBIDDEN_INBOUND_FORWARD_HEADERS, current_spec};
-use http::HeaderMap;
+use http::{HeaderMap, HeaderName};
 use std::collections::{BTreeMap, HashSet};
 
 const FIRST_PARTY_HEADER_PREFIX: &str = "x-claude-1p-";
@@ -24,6 +24,10 @@ const RESERVED_GATEWAY_HEADERS: &[&str] = &[
 
 fn is_safe_header_value(val: &str) -> bool {
     !val.is_empty() && !val.contains('\r') && !val.contains('\n')
+}
+
+fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty() && HeaderName::from_bytes(name.as_bytes()).is_ok()
 }
 
 fn is_safe_spec_stripped_token(token: &str) -> bool {
@@ -191,12 +195,21 @@ pub fn order_headers_by_wire_order(
     headers: &BTreeMap<String, String>,
     spec: &ClaudeCodeSpec,
 ) -> Vec<(String, String)> {
-    let mut lower_lookup: BTreeMap<String, (&str, &str)> = BTreeMap::new();
+    let mut lower_lookup: BTreeMap<String, (&str, String)> = BTreeMap::new();
     for (k, v) in headers {
-        let lower = k.trim().to_ascii_lowercase();
-        if !lower.is_empty() && is_safe_header_value(v) {
-            lower_lookup.insert(lower, (k.as_str(), v.as_str()));
+        let trimmed_k = k.trim();
+        let trimmed_v = v.trim();
+        if !is_valid_header_name(trimmed_k) || !is_safe_header_value(trimmed_v) {
+            continue;
         }
+        let lower = trimmed_k.to_ascii_lowercase();
+        lower_lookup
+            .entry(lower)
+            .and_modify(|(_, existing)| {
+                existing.push_str(", ");
+                existing.push_str(trimmed_v);
+            })
+            .or_insert_with(|| (trimmed_k, trimmed_v.to_owned()));
     }
 
     let mut out = Vec::with_capacity(lower_lookup.len());
@@ -206,14 +219,14 @@ pub fn order_headers_by_wire_order(
         let lower = canonical.trim().to_ascii_lowercase();
         if let Some((_, val)) = lower_lookup.get(&lower) {
             if emitted.insert(lower) {
-                out.push((canonical.clone(), (*val).to_owned()));
+                out.push((canonical.clone(), val.clone()));
             }
         }
     }
 
     for (lower, (orig_k, val)) in lower_lookup {
         if emitted.insert(lower) {
-            out.push((orig_k.to_owned(), val.to_owned()));
+            out.push((orig_k.to_owned(), val));
         }
     }
 
@@ -279,35 +292,90 @@ pub fn extract_official_response_headers_from_json_with_spec(
     headers: &serde_json::Map<String, serde_json::Value>,
     spec: &ClaudeCodeSpec,
 ) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
+    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (raw_key, raw_val) in headers {
         let key = raw_key.trim().to_ascii_lowercase();
         if !is_allowed_upstream_response_header_with_spec(&key, spec) {
             continue;
         }
-        let value = match raw_val {
-            serde_json::Value::String(s) => s.trim().to_owned(),
-            serde_json::Value::Array(arr) => arr
-                .iter()
-                .filter_map(|item| match item {
-                    serde_json::Value::String(s) => {
-                        let t = s.trim();
-                        (!t.is_empty()).then(|| t.to_owned())
+        match raw_val {
+            serde_json::Value::String(s) => {
+                let trimmed = s.trim();
+                if is_safe_header_value(trimmed) {
+                    grouped.entry(key).or_default().push(trimmed.to_owned());
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    let part = match item {
+                        serde_json::Value::String(s) => s.trim().to_owned(),
+                        serde_json::Value::Number(n) => n.to_string(),
+                        serde_json::Value::Bool(b) => b.to_string(),
+                        _ => continue,
+                    };
+                    if is_safe_header_value(&part) {
+                        grouped.entry(key.clone()).or_default().push(part);
                     }
-                    serde_json::Value::Number(n) => Some(n.to_string()),
-                    serde_json::Value::Bool(b) => Some(b.to_string()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join(", "),
-            serde_json::Value::Number(n) => n.to_string(),
-            serde_json::Value::Bool(b) => b.to_string(),
+                }
+            }
+            serde_json::Value::Number(n) => {
+                grouped.entry(key).or_default().push(n.to_string());
+            }
+            serde_json::Value::Bool(b) => {
+                grouped.entry(key).or_default().push(b.to_string());
+            }
             _ => continue,
-        };
-        if !is_safe_header_value(&value) {
-            continue;
         }
-        out.insert(key, value);
     }
-    out
+    grouped
+        .into_iter()
+        .filter_map(|(k, vals)| {
+            let joined = vals.join(", ");
+            is_safe_header_value(&joined).then_some((k, joined))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn order_headers_rejects_invalid_names_and_trims_unlisted_keys() {
+        let spec = current_spec();
+        let mut map = BTreeMap::new();
+        map.insert("  X-Custom-Trace  ".to_owned(), " trace-1 ".to_owned());
+        map.insert("Bad Header\r\nInjected".to_owned(), "evil".to_owned());
+        map.insert("Bad:Colon".to_owned(), "evil".to_owned());
+        let ordered = order_headers_by_wire_order(&map, &spec);
+        assert_eq!(
+            ordered,
+            vec![("X-Custom-Trace".to_owned(), "trace-1".to_owned())]
+        );
+    }
+
+    #[test]
+    fn extract_official_response_headers_from_json_merges_case_variants_and_filters_crlf() {
+        let spec = current_spec();
+        let raw = json!({
+            "Anthropic-Ratelimit-Requests-Limit": "100",
+            "anthropic-ratelimit-requests-limit": "200",
+            "request-id": ["req_a", "bad\r\nheader", "req_b"],
+            "x-request-id": "must-not-forward-reserved"
+        });
+        let extracted =
+            extract_official_response_headers_from_json_with_spec(raw.as_object().unwrap(), &spec);
+        assert_eq!(
+            extracted
+                .get("anthropic-ratelimit-requests-limit")
+                .map(String::as_str),
+            Some("100, 200")
+        );
+        assert_eq!(
+            extracted.get("request-id").map(String::as_str),
+            Some("req_a, req_b")
+        );
+        assert!(!extracted.contains_key("x-request-id"));
+    }
 }

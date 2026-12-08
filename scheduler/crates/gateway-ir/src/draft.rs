@@ -21,6 +21,12 @@ impl BidirectionalMap {
         let c = client_val.into();
         let u = upstream_val.into();
         if c == u {
+            if let Some(prev_u) = self.client_to_upstream.remove(&c) {
+                self.upstream_to_client.remove(&prev_u);
+            }
+            if let Some(prev_c) = self.upstream_to_client.remove(&u) {
+                self.client_to_upstream.remove(&prev_c);
+            }
             return;
         }
         if let Some(prev_u) = self.client_to_upstream.insert(c.clone(), u.clone()) {
@@ -149,16 +155,36 @@ impl AttemptIdMap {
         let c = client_param.into();
         let u = upstream_param.into();
         if c == u {
+            if let Some(prev_u) = self.tool_params_to_upstream.remove(&(t.clone(), c)) {
+                self.tool_params_to_client.remove(&(t.clone(), prev_u));
+            }
+            if let Some(prev_c) = self.tool_params_to_client.remove(&(t.clone(), u)) {
+                self.tool_params_to_upstream.remove(&(t, prev_c));
+            }
             return;
         }
-        self.tool_params_to_upstream
-            .insert((t.clone(), c.clone()), u.clone());
-        self.tool_params_to_client.insert((t, u), c);
+        if let Some(prev_u) = self
+            .tool_params_to_upstream
+            .insert((t.clone(), c.clone()), u.clone())
+        {
+            if prev_u != u {
+                self.tool_params_to_client.remove(&(t.clone(), prev_u));
+            }
+        }
+        if let Some(prev_c) = self.tool_params_to_client.insert((t.clone(), u), c.clone()) {
+            if prev_c != c {
+                self.tool_params_to_upstream.remove(&(t, prev_c));
+            }
+        }
     }
 
     pub fn to_upstream_tool_param<'a>(&'a self, tool_name: &str, client_param: &'a str) -> &'a str {
         self.tool_params_to_upstream
             .get(&(tool_name.to_owned(), client_param.to_owned()))
+            .or_else(|| {
+                self.tool_params_to_upstream
+                    .get(&("*".to_owned(), client_param.to_owned()))
+            })
             .map(String::as_str)
             .unwrap_or(client_param)
     }
@@ -166,6 +192,10 @@ impl AttemptIdMap {
     pub fn to_client_tool_param<'a>(&'a self, tool_name: &str, upstream_param: &'a str) -> &'a str {
         self.tool_params_to_client
             .get(&(tool_name.to_owned(), upstream_param.to_owned()))
+            .or_else(|| {
+                self.tool_params_to_client
+                    .get(&("*".to_owned(), upstream_param.to_owned()))
+            })
             .map(String::as_str)
             .unwrap_or(upstream_param)
     }
@@ -190,20 +220,7 @@ impl AttemptIdMap {
 
     /// Replaces any slot virtual path occurrences in `text` back to client paths.
     pub fn restore_virtual_paths_in_text(&self, text: &str) -> String {
-        if self.virtual_paths.is_empty() || text.is_empty() {
-            return text.to_owned();
-        }
-        let mut out = text.to_owned();
-        // Replace longer virtual paths first to avoid prefix-shadowing.
-        let mut pairs: Vec<(&String, &String)> =
-            self.virtual_paths.upstream_to_client.iter().collect();
-        pairs.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        for (slot_p, client_p) in pairs {
-            if out.contains(slot_p.as_str()) {
-                out = out.replace(slot_p.as_str(), client_p.as_str());
-            }
-        }
-        out
+        replace_pairs_single_pass(text, &self.virtual_paths.upstream_to_client, false)
     }
 
     // --- Git SHA Mappings ---
@@ -228,18 +245,7 @@ impl AttemptIdMap {
     /// sorted longest-first and guarded by strict hex word boundaries so short `7..=12` SHAs
     /// never match inside longer 16/40/64-char hex strings.
     pub fn restore_git_shas_in_text(&self, text: &str) -> String {
-        if self.git_shas.is_empty() || text.is_empty() {
-            return text.to_owned();
-        }
-        let mut out = text.to_owned();
-        let mut pairs: Vec<(&String, &String)> = self.git_shas.upstream_to_client.iter().collect();
-        pairs.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        for (slot_sha, client_sha) in pairs {
-            if out.contains(slot_sha.as_str()) {
-                out = replace_hex_word_bounded(&out, slot_sha.as_str(), client_sha.as_str());
-            }
-        }
-        out
+        replace_pairs_single_pass(text, &self.git_shas.upstream_to_client, true)
     }
 
     /// Maximum byte length of any recorded slot-side `virtual_path` token.
@@ -327,12 +333,31 @@ impl AttemptIdMap {
     ) {
         let p = placeholder.into();
         let s = raw_secret.into();
-        if p.is_empty() || p == s {
+        if p.is_empty() {
             return;
         }
-        self.redaction_placeholder_to_secret
-            .insert(p.clone(), s.clone());
-        self.redaction_secret_to_placeholder.insert(s, p);
+        if p == s {
+            if let Some(prev_s) = self.redaction_placeholder_to_secret.remove(&p) {
+                self.redaction_secret_to_placeholder.remove(&prev_s);
+            }
+            if let Some(prev_p) = self.redaction_secret_to_placeholder.remove(&s) {
+                self.redaction_placeholder_to_secret.remove(&prev_p);
+            }
+            return;
+        }
+        if let Some(prev_s) = self
+            .redaction_placeholder_to_secret
+            .insert(p.clone(), s.clone())
+        {
+            if prev_s != s {
+                self.redaction_secret_to_placeholder.remove(&prev_s);
+            }
+        }
+        if let Some(prev_p) = self.redaction_secret_to_placeholder.insert(s, p.clone()) {
+            if prev_p != p {
+                self.redaction_placeholder_to_secret.remove(&prev_p);
+            }
+        }
     }
 
     pub fn placeholder_for_secret<'a>(&'a self, raw_secret: &'a str) -> Option<&'a str> {
@@ -353,46 +378,94 @@ impl AttemptIdMap {
 
     /// Restores all recorded redaction placeholders inside a completed text chunk.
     pub fn unmask_redacted_text(&self, text: &str) -> String {
-        if self.redaction_placeholder_to_secret.is_empty() || text.is_empty() {
-            return text.to_owned();
-        }
-        let mut out = text.to_owned();
-        let mut pairs: Vec<(&String, &String)> =
-            self.redaction_placeholder_to_secret.iter().collect();
-        pairs.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        for (placeholder, secret) in pairs {
-            if out.contains(placeholder.as_str()) {
-                out = out.replace(placeholder.as_str(), secret.as_str());
-            }
-        }
-        out
+        replace_pairs_single_pass(text, &self.redaction_placeholder_to_secret, false)
     }
 }
 
-fn replace_hex_word_bounded(haystack: &str, needle: &str, replacement: &str) -> String {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return haystack.to_owned();
+fn find_next_needle(
+    haystack: &str,
+    from: usize,
+    needle: &str,
+    hex_word_bounded: bool,
+) -> Option<usize> {
+    if !hex_word_bounded {
+        return haystack[from..].find(needle).map(|rel| from + rel);
     }
     let bytes = haystack.as_bytes();
-    let mut out = String::with_capacity(haystack.len());
-    let mut cursor = 0usize;
-    while let Some(rel) = haystack[cursor..].find(needle) {
-        let start = cursor + rel;
+    let mut pos = from;
+    while pos + needle.len() <= haystack.len() {
+        let rel = haystack[pos..].find(needle)?;
+        let start = pos + rel;
         let end = start + needle.len();
         let prev_is_hex = start > 0 && bytes[start - 1].is_ascii_hexdigit();
         let next_is_hex = end < bytes.len() && bytes[end].is_ascii_hexdigit();
         if !prev_is_hex && !next_is_hex {
-            out.push_str(&haystack[cursor..start]);
-            out.push_str(replacement);
-            cursor = end;
-        } else {
-            // Advance safely to the next UTF-8 char boundary past `start`.
-            let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
-            out.push_str(&haystack[cursor..start + step]);
-            cursor = start + step;
+            return Some(start);
         }
+        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+        pos = start + step;
     }
-    out.push_str(&haystack[cursor..]);
+    None
+}
+
+/// Single-pass leftmost-longest replacement over `haystack`.
+///
+/// Never re-scans emitted replacement bytes, preventing cyclic or cascading double-rewrites
+/// when one entry's client value collides with another entry's upstream token or placeholder.
+fn replace_pairs_single_pass(
+    haystack: &str,
+    map: &HashMap<String, String>,
+    hex_word_bounded: bool,
+) -> String {
+    if map.is_empty() || haystack.is_empty() {
+        return haystack.to_owned();
+    }
+    let mut pairs: Vec<(&str, &str)> = map
+        .iter()
+        .filter(|(k, _)| {
+            !k.is_empty() && k.len() <= haystack.len() && haystack.contains(k.as_str())
+        })
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    if pairs.is_empty() {
+        return haystack.to_owned();
+    }
+    // Longest needle first so ties at the exact same byte offset always pick the longest prefix.
+    pairs.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+    let mut out = String::with_capacity(haystack.len());
+    let mut cursor = 0usize;
+    let mut last_emit = 0usize;
+
+    while cursor < haystack.len() {
+        let mut best: Option<(usize, usize, &str)> = None;
+        for &(needle, replacement) in &pairs {
+            if cursor + needle.len() > haystack.len() {
+                continue;
+            }
+            if let Some(start) = find_next_needle(haystack, cursor, needle, hex_word_bounded) {
+                match best {
+                    None => best = Some((start, needle.len(), replacement)),
+                    Some((best_start, _, _)) if start < best_start => {
+                        best = Some((start, needle.len(), replacement));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let Some((start, len, replacement)) = best else {
+            break;
+        };
+        out.push_str(&haystack[last_emit..start]);
+        out.push_str(replacement);
+        cursor = start + len;
+        last_emit = cursor;
+    }
+
+    if last_emit == 0 {
+        return haystack.to_owned();
+    }
+    out.push_str(&haystack[last_emit..]);
     out
 }
 
