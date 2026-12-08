@@ -2,6 +2,8 @@ import type { BillingItem } from '@/types/panel-billing'
 import type { Vm } from '@/types/panel-vm'
 import { type VmKind, vmKindOf } from '@/lib/vm-kind'
 
+export type BillingPlatform = VmKind | 'gemini'
+
 export function emptyTotals(): BillingItem {
   return {
     requests: 0,
@@ -24,9 +26,22 @@ function addItem(acc: BillingItem, row: BillingItem): BillingItem {
   }
 }
 
+function lookupBillingVm(
+  vmId: string | null | undefined,
+  vms: Map<string, Vm> | undefined
+): Vm | undefined {
+  if (!vmId || !(vms instanceof Map)) return undefined
+  const direct = vms.get(vmId)
+  if (direct) return direct
+  if (vmId.startsWith('gemini:')) {
+    return vms.get(vmId.slice('gemini:'.length))
+  }
+  return vms.get(`gemini:${vmId}`)
+}
+
 /**
- * 按槽位种类拆 Claude / GPT。查不到槽位（还没加载、已删除）时不猜：
- * vmKindOf(undefined) 会默认 Claude，把 GPT 费用算进 Claude。
+ * 按槽位种类拆 Claude / GPT / Gemini。查不到槽位（还没加载、已删除）时不猜：
+ * `gemini:*` 明确归入 Gemini；其余未知槽位不默认 Claude，避免把 GPT 费用算进 Claude。
  */
 export function splitBilling(
   items: BillingItem[],
@@ -34,15 +49,24 @@ export function splitBilling(
   vms: Map<string, Vm>
 ) {
   const rows = items.map((row) => {
-    const vm = row.vm_id ? vms.get(row.vm_id) : undefined
-    const kind: VmKind | null = groupBy === 'vm' && vm ? vmKindOf(vm) : null
+    const vm = lookupBillingVm(row.vm_id, vms)
+    const kind: BillingPlatform | null =
+      groupBy !== 'vm'
+        ? null
+        : vm?.gemini || row.vm_id?.startsWith('gemini:')
+          ? 'gemini'
+          : vm
+            ? vmKindOf(vm)
+            : null
     return { row, vm, kind }
   })
   let claude = emptyTotals()
   let gpt = emptyTotals()
+  let gemini = emptyTotals()
   for (const item of rows) {
     if (item.kind === 'codex') gpt = addItem(gpt, item.row)
+    else if (item.kind === 'gemini') gemini = addItem(gemini, item.row)
     else if (item.kind === 'claude') claude = addItem(claude, item.row)
   }
-  return { rows, claude, gpt }
+  return { rows, claude, gpt, gemini }
 }

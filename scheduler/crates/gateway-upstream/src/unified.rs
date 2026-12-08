@@ -4290,9 +4290,15 @@ impl FailoverRunner {
                 .as_ref()
                 .and_then(|v| v.account_id.clone())
                 .unwrap_or_else(|| node.node_id.clone());
+            let logged_vm_id = canonical_logged_vm_id(target_channel, node.node_id.as_str());
+            let logged_usage_account_id = canonical_logged_usage_account_id(
+                target_channel,
+                node.node_id.as_str(),
+                account_id.as_str(),
+            );
             inflight_guard.update_phase(|m| {
                 m.phase = CompactString::const_new("acquiring");
-                m.vm_id = Some(node.node_id.clone());
+                m.vm_id = Some(CompactString::from(logged_vm_id.as_str()));
                 m.account_id = Some(account_id.clone());
                 m.vm_owner_user_id = vm_rec.as_ref().and_then(|v| v.owner_id.clone());
                 m.attempt_count = attempt_idx as u32;
@@ -4711,10 +4717,10 @@ impl FailoverRunner {
                                     user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
                                     group_id: Some(1),
                                     rate_multiplier: Some(ctx.api_key.rate_multiplier),
-                                    vm_id: Some(node.node_id.to_string()),
+                                    vm_id: Some(logged_vm_id.clone()),
                                     account_id: Some(slot_ctx.account_id.to_string()),
                                     final_account_id: Some(slot_ctx.account_id.to_string()),
-                                    usage_account_id: Some(slot_ctx.account_id.to_string()),
+                                    usage_account_id: Some(logged_usage_account_id.clone()),
                                     attempt_count: Some(attempt_idx as i32),
                                     via: Some(via_str.to_owned()),
                                     upstream_type: None,
@@ -5175,10 +5181,10 @@ impl FailoverRunner {
                             api_key_id: Some(ctx.api_key.id.to_string()),
                             user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
                             group_id: Some(1),
-                            vm_id: Some(node.node_id.to_string()),
+                            vm_id: Some(logged_vm_id.clone()),
                             account_id: Some(slot_ctx.account_id.to_string()),
                             final_account_id: Some(slot_ctx.account_id.to_string()),
-                            usage_account_id: Some(slot_ctx.account_id.to_string()),
+                            usage_account_id: Some(logged_usage_account_id.clone()),
                             attempt_count: Some(attempt_idx as i32),
                             via: Some(via_str.to_owned()),
                             upstream_type: extract_upstream_error_type(&err_text),
@@ -8224,6 +8230,22 @@ fn target_channel_auth_method(ch: TargetChannel) -> Option<&'static str> {
     }
 }
 
+fn canonical_logged_vm_id(ch: TargetChannel, slot_id: &str) -> String {
+    if ch == TargetChannel::GeminiCrag {
+        gateway_store::canonical_gemini_vm_id(slot_id)
+    } else {
+        slot_id.trim().to_owned()
+    }
+}
+
+fn canonical_logged_usage_account_id(ch: TargetChannel, slot_id: &str, account_id: &str) -> String {
+    if ch == TargetChannel::GeminiCrag {
+        gateway_store::canonical_gemini_usage_account_id(slot_id, account_id)
+    } else {
+        account_id.trim().to_owned()
+    }
+}
+
 fn header_map_to_btree(headers: &HeaderMap) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (k, v) in headers {
@@ -8343,12 +8365,23 @@ async fn record_usage_and_billing_standalone(
             auth_method: target_channel_auth_method(target_channel).map(str::to_owned),
         },
     };
-    let cost = price_catalog.calculate_cost(
+    let mut cost = price_catalog.calculate_cost(
         up_model,
         &pricing_in,
         ctx.api_key.rate_multiplier,
         now_ms as i64,
     );
+    if !cost.known && !req_model.is_empty() && req_model != up_model {
+        let fallback_cost = price_catalog.calculate_cost(
+            req_model,
+            &pricing_in,
+            ctx.api_key.rate_multiplier,
+            now_ms as i64,
+        );
+        if fallback_cost.known {
+            cost = fallback_cost;
+        }
+    }
 
     if cost.actual_cost > 0.0
         || in_tok > 0
@@ -8386,6 +8419,9 @@ async fn record_usage_and_billing_standalone(
     } else {
         meta.final_state
     };
+    let logged_vm_id = canonical_logged_vm_id(target_channel, slot_id);
+    let logged_usage_account_id =
+        canonical_logged_usage_account_id(target_channel, slot_id, account_id);
     let usage_row = UsageLogRow {
         id: uuid::Uuid::new_v4().to_string(),
         request_id: ctx.request_id.to_string(),
@@ -8412,10 +8448,10 @@ async fn record_usage_and_billing_standalone(
         api_key_id: Some(ctx.api_key.id.to_string()),
         user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
         group_id: Some(1),
-        vm_id: Some(slot_id.to_owned()),
+        vm_id: (!logged_vm_id.is_empty()).then_some(logged_vm_id),
         account_id: Some(account_id.to_owned()),
         final_account_id: Some(account_id.to_owned()),
-        usage_account_id: Some(account_id.to_owned()),
+        usage_account_id: (!logged_usage_account_id.is_empty()).then_some(logged_usage_account_id),
         via: Some(via_str.to_owned()),
         upstream_type: None,
         final_state: Some(final_state.to_owned()),
@@ -9530,6 +9566,11 @@ mod tests {
         assert_eq!(r_codex.api_key_kind.as_deref(), Some("master"));
 
         let r_gem = &rows[2];
+        assert_eq!(r_gem.vm_id.as_deref(), Some("gemini:gemini-1"));
+        assert_eq!(
+            r_gem.usage_account_id.as_deref(),
+            Some("gemini:sub:acct-gem-1")
+        );
         assert_eq!(r_gem.upstream_type, None);
         assert_eq!(r_gem.via.as_deref(), Some("craggemini"));
         assert_eq!(r_gem.final_state.as_deref(), Some("verified"));
@@ -9545,6 +9586,76 @@ mod tests {
         );
         assert_eq!(r_gem.reasoning_effort.as_deref(), Some("medium"));
         assert_eq!(r_gem.model_mismatch, Some(0));
+
+        // 4. Raw custom Gemini env ID (production `node.node_id` shape without `gemini:` prefix,
+        //    e.g. `celly131417`) MUST be canonicalized to `gemini:<id>` and `gemini:slot:<id>` /
+        //    `gemini:email:<lower>`, and fallback to `req_model` pricing if `up_model` is unknown.
+        let gem_usage = gateway_ir::FlatUsage {
+            input_tokens: Some(1_000),
+            output_tokens: Some(500),
+            ..Default::default()
+        };
+        record_usage_and_billing_standalone(
+            &auth_store,
+            &log_sink_dyn,
+            &price_catalog,
+            None,
+            &gemini_ctx,
+            "gemini-3.1-pro",
+            "MODEL_PLACEHOLDER_UNKNOWN",
+            "celly131417",
+            "celly131417",
+            TargetChannel::GeminiCrag,
+            &gem_usage,
+            &ExtraBillingUsage::default(),
+            true,
+            None,
+            false,
+            None,
+            800,
+            None,
+            UnifiedUsageLogMeta::default(),
+        )
+        .await;
+        record_usage_and_billing_standalone(
+            &auth_store,
+            &log_sink_dyn,
+            &price_catalog,
+            None,
+            &gemini_ctx,
+            "gemini-3.1-pro",
+            "gemini-3.1-pro-high",
+            "celly131417",
+            "Celly131417@Gmail.com",
+            TargetChannel::GeminiCrag,
+            &gem_usage,
+            &ExtraBillingUsage::default(),
+            false,
+            None,
+            false,
+            None,
+            600,
+            None,
+            UnifiedUsageLogMeta::default(),
+        )
+        .await;
+        let extra_rows = log_sink.take_usage_rows();
+        assert_eq!(extra_rows.len(), 2);
+        assert_eq!(extra_rows[0].vm_id.as_deref(), Some("gemini:celly131417"));
+        assert_eq!(extra_rows[0].account_id.as_deref(), Some("celly131417"));
+        assert_eq!(
+            extra_rows[0].usage_account_id.as_deref(),
+            Some("gemini:slot:celly131417")
+        );
+        assert!(
+            extra_rows[0].total_cost.unwrap_or(0.0) > 0.0,
+            "fallback to req_model pricing must produce positive total_cost"
+        );
+        assert_eq!(extra_rows[1].vm_id.as_deref(), Some("gemini:celly131417"));
+        assert_eq!(
+            extra_rows[1].usage_account_id.as_deref(),
+            Some("gemini:email:celly131417@gmail.com")
+        );
     }
 
     #[test]

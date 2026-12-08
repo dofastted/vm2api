@@ -3,7 +3,6 @@ import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
 import { fmtNum, fmtUsd } from '@/lib/format'
-import type { VmKind } from '@/lib/vm-kind'
 import { useVmIndex } from '@/hooks/use-vm-index'
 import { Button } from '@/components/ui/button'
 import {
@@ -20,18 +19,42 @@ import { TableSkeleton } from '@/components/page-skeletons'
 import { SlotIdentity } from '@/components/platform-chip'
 import { QueryGate } from '@/components/query-gate'
 import { StatCard } from '@/components/stat-card'
+import { meQueryOptions } from '@/features/auth/queries'
 import { billingQueryOptions } from '@/features/billing/queries'
+import { geminiInventoryOptions } from '@/features/import/gemini-environments'
 import { CragShopLink } from '@/features/vm/crag-license-editor'
-import { emptyTotals, splitBilling } from './split'
+import { geminiSlot } from '@/features/vm/gemini-slot'
+import { type BillingPlatform, emptyTotals, splitBilling } from './split'
 
-type PlatformFilter = 'all' | VmKind
+type PlatformFilter = 'all' | BillingPlatform
 
 export function BillingPage() {
   const [groupBy, setGroupBy] = useState<'vm' | 'key'>('vm')
   const [platform, setPlatform] = useState<PlatformFilter>('all')
   const q = useQuery(billingQueryOptions(groupBy))
-  const { vms } = useVmIndex()
-  const items = q.data?.items || []
+  const me = useQuery(meQueryOptions())
+  const isAdmin = me.data?.role === 'admin' || me.data?.role === 'super'
+  const gemini = useQuery({
+    ...geminiInventoryOptions(),
+    enabled: isAdmin,
+    retry: false,
+  })
+  const { vms: baseVms } = useVmIndex()
+  const vms = useMemo(() => {
+    const envs =
+      gemini.data?.available && Array.isArray(gemini.data?.environments)
+        ? gemini.data.environments
+        : []
+    if (!envs.length) return baseVms
+    const map = new Map(baseVms instanceof Map ? baseVms : [])
+    for (const env of envs) {
+      const slot = geminiSlot(env, gemini.data)
+      map.set(slot.id, slot)
+      map.set(`gemini:${slot.id}`, slot)
+    }
+    return map
+  }, [baseVms, gemini.data])
+  const items = useMemo(() => q.data?.items || [], [q.data?.items])
 
   const split = useMemo(
     () => splitBilling(items, groupBy, vms),
@@ -46,7 +69,9 @@ export function BillingPage() {
     groupBy === 'vm' && platform !== 'all'
       ? platform === 'codex'
         ? split.gpt
-        : split.claude
+        : platform === 'gemini'
+          ? split.gemini
+          : split.claude
       : q.data?.totals || emptyTotals()
 
   return (
@@ -96,6 +121,13 @@ export function BillingPage() {
               >
                 GPT
               </Button>
+              <Button
+                size='sm'
+                variant={platform === 'gemini' ? 'default' : 'outline'}
+                onClick={() => setPlatform('gemini')}
+              >
+                Gemini
+              </Button>
             </>
           ) : null}
         </div>
@@ -120,7 +152,7 @@ export function BillingPage() {
             <h2 className='mb-2 text-sm font-medium'>
               平台费用对比（不受平台筛选影响）
             </h2>
-            <div className='grid gap-3 sm:grid-cols-2'>
+            <div className='grid gap-3 sm:grid-cols-3'>
               <StatCard
                 label='Claude 费用'
                 value={fmtUsd(split.claude.cost_usd)}
@@ -130,6 +162,11 @@ export function BillingPage() {
                 label='GPT 费用'
                 value={fmtUsd(split.gpt.cost_usd)}
                 hint={`${fmtNum(split.gpt.requests)} 请求`}
+              />
+              <StatCard
+                label='Gemini 费用'
+                value={fmtUsd(split.gemini.cost_usd)}
+                hint={`${fmtNum(split.gemini.requests)} 请求`}
               />
             </div>
           </section>
@@ -163,13 +200,22 @@ export function BillingPage() {
                   <TableRow key={id || 'none'}>
                     <TableCell>
                       {groupBy === 'vm' && id ? (
-                        <Link
-                          to='/vm/$id'
-                          params={{ id }}
-                          className='inline-flex min-w-0 hover:underline'
-                        >
-                          <SlotIdentity vm={item.vm} vmId={id} />
-                        </Link>
+                        item.kind === 'gemini' || id.startsWith('gemini:') ? (
+                          <Link
+                            to='/vm'
+                            className='inline-flex min-w-0 hover:underline'
+                          >
+                            <SlotIdentity vm={item.vm} vmId={id} />
+                          </Link>
+                        ) : (
+                          <Link
+                            to='/vm/$id'
+                            params={{ id }}
+                            className='inline-flex min-w-0 hover:underline'
+                          >
+                            <SlotIdentity vm={item.vm} vmId={id} />
+                          </Link>
+                        )
                       ) : (
                         id || '—'
                       )}
