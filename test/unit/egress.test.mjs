@@ -1193,6 +1193,8 @@ test('Dockerfiles, entrypoint, and release workflow package static musl kin-prox
   const release = fs.readFileSync(path.join(repoRoot, '.github/workflows/release.yml'), 'utf8')
   assert.match(amd64, /x86_64-unknown-linux-musl/)
   assert.match(amd64, /CC_x86_64_unknown_linux_musl=musl-gcc/)
+  assert.doesNotMatch(amd64, /CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc/)
+  assert.match(amd64, /\/out\/kin-proxy --version/)
   assert.match(amd64, /COPY --from=scheduler \/out\/kin-proxy \/opt\/vm2api\/image-bin\/kin-proxy/)
   assert.doesNotMatch(amd64, /KIN_EGRESS_BIN=\/opt\/vm2api\/bin\/kin-egress/)
   assert.doesNotMatch(compose, /KIN_EGRESS_BIN:\s*\/opt\/vm2api\/bin\/kin-egress/)

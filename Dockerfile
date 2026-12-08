@@ -32,14 +32,14 @@ COPY scheduler/ ./
 COPY src/config/claude-code-spec.json /src/src/config/claude-code-spec.json
 RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-scheduler --bin kin-gateway \
   && CC_x86_64_unknown_linux_musl=musl-gcc \
-     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
      RUSTFLAGS="-C target-feature=+crt-static" \
      RUSTUP_TOOLCHAIN="${RUST_VERSION}" \
      cargo build --release --locked --target x86_64-unknown-linux-musl --bin kin-proxy \
   && mkdir -p /out \
   && cp target/release/kin-scheduler /out/kin-scheduler \
   && cp target/release/kin-gateway /out/kin-gateway \
-  && cp target/x86_64-unknown-linux-musl/release/kin-proxy /out/kin-proxy
+  && cp target/x86_64-unknown-linux-musl/release/kin-proxy /out/kin-proxy \
+  && /out/kin-proxy --version >/dev/null
 
 FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS payload
 WORKDIR /src
