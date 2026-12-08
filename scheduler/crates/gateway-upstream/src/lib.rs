@@ -7201,4 +7201,372 @@ mod tests {
 
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn bug_q4_q5_q7_auxiliary_side_call_user_id_isolation_disconnect_and_heartbeat() {
+        use scheduler_proto::{
+            BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+            NodeType, PoolConfig, PoolMemberConfig, Provider, Role, SystemPromptMode,
+            WeightTierMode,
+        };
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Start a mock Anthropic HTTP server supporting both immediate JSON responses and gated SSE streams.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream_txs: Arc<Mutex<Vec<mpsc::Sender<Bytes>>>> = Arc::new(Mutex::new(Vec::new()));
+        let stream_txs_srv = Arc::clone(&stream_txs);
+        let req_counter = Arc::new(AtomicUsize::new(0));
+        let req_counter_srv = Arc::clone(&req_counter);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let txs = Arc::clone(&stream_txs_srv);
+                let cnt = Arc::clone(&req_counter_srv);
+                tokio::spawn(async move {
+                    let service = service_fn(move |req: Request<Incoming>| {
+                        let txs = Arc::clone(&txs);
+                        let cnt = Arc::clone(&cnt);
+                        async move {
+                            let body_bytes = req.into_body().collect().await.unwrap().to_bytes();
+                            let body_val: serde_json::Value =
+                                serde_json::from_slice(&body_bytes).unwrap_or_default();
+                            let is_stream = body_val
+                                .get("stream")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false);
+                            cnt.fetch_add(1, Ordering::SeqCst);
+                            let (tx, rx) = mpsc::channel::<Bytes>(8);
+                            let content_type = if is_stream {
+                                let first_chunk = Bytes::from_static(
+                                    b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_q7\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+                                );
+                                let _ = tx.send(first_chunk).await;
+                                txs.lock().unwrap().push(tx);
+                                "text/event-stream"
+                            } else {
+                                let resp_json = serde_json::json!({
+                                    "id": "msg_ok",
+                                    "type": "message",
+                                    "role": "assistant",
+                                    "model": "claude-haiku-4-5",
+                                    "content": [{"type": "text", "text": "Title"}],
+                                    "stop_reason": "end_turn",
+                                    "usage": {"input_tokens": 5, "output_tokens": 2}
+                                });
+                                let _ = tx
+                                    .send(Bytes::from(serde_json::to_vec(&resp_json).unwrap()))
+                                    .await;
+                                drop(tx);
+                                "application/json"
+                            };
+                            let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                                rx.recv()
+                                    .await
+                                    .map(|chunk| (Ok::<_, Infallible>(Frame::data(chunk)), rx))
+                            });
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .header("content-type", content_type)
+                                    .body(StreamBody::new(stream))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(TokioIo::new(tcp), service)
+                        .await;
+                });
+            }
+        });
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions {
+            lease_ttl_ms: 140,
+            ..Default::default()
+        }));
+        engine.set_dataplane_owned_node_types(&[NodeType::ApiEndpoint]);
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-q47"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: CompactString::const_new("api_endpoint:ep1"),
+                    node_type: NodeType::ApiEndpoint,
+                    node_id: CompactString::const_new("ep1"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 1,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 8,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    session_queue_max: 16,
+                    session_queue_timeout_ms: 80,
+                    system_prompt_mode: SystemPromptMode::Passthrough,
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("api_endpoint:ep1"),
+                        node_type: NodeType::ApiEndpoint,
+                        node_id: CompactString::const_new("ep1"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            ..Default::default()
+        });
+
+        let mut fleet = MockFleetStore {
+            routing_raw: serde_json::json!({"compatibility": {"claude_code_only": false}}),
+            ..Default::default()
+        };
+        fleet.endpoints.insert(
+            "ep1".to_owned(),
+            Arc::new(ApiEndpointRecord {
+                id: CompactString::const_new("ep1"),
+                node_key: CompactString::const_new("api_endpoint:ep1"),
+                base_url: format!("http://{addr}"),
+                api_key: "sk-test".to_owned(),
+                protocol: CompactString::const_new("anthropic"),
+                enabled: true,
+                ..Default::default()
+            }),
+        );
+        let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let runner = FailoverRunner::with_config(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet),
+            Arc::new(MockLogSink::default()),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+            FailoverConfig {
+                delivery_mode: SseMode::Realtime,
+                stream_channel_capacity: 8,
+                max_accounts_per_request: 1,
+                max_same_account_retries: 0,
+                ..Default::default()
+            },
+        );
+
+        let main_sid = "11111111-2222-4333-8444-555555555555";
+        let cc_uid = format!(
+            "user_{}_account_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee_session_{main_sid}",
+            "a".repeat(64)
+        );
+
+        // 1. Start a main streaming Claude Code turn (holds SessionGate on `main_sid`).
+        let main_body = serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "stream": true,
+            "max_tokens": 128,
+            "metadata": { "user_id": cc_uid },
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.337; cc_entrypoint=cli;"},
+                {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}
+            ],
+            "tools": [{"name": "Bash", "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "Run full test suite and analyze failures."}]
+        });
+        let main_out = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-main-stream"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(serde_json::to_vec(&main_body).unwrap()),
+                api_key: sample_api_key(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(mut main_stream) = main_out else {
+            panic!("expected main stream");
+        };
+        let _ = main_stream.body_rx.recv().await.unwrap();
+        assert_eq!(engine.health().active_session_gates, 1);
+
+        // 2. [BUG-Q4] Concurrent CC side-call carrying the SAME `main_sid` MUST complete immediately
+        //    without blocking on SessionGate (which has only 80ms timeout!).
+        let side_body = serde_json::json!({
+            "model": "claude-haiku-4-5",
+            "stream": false,
+            "max_tokens": 64,
+            "metadata": { "user_id": cc_uid },
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.337; cc_entrypoint=cli;"},
+                {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}
+            ],
+            "messages": [{"role": "user", "content": "Generate a concise 4-word title for this active session now."}]
+        });
+        let side_out = tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-side-call"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(serde_json::to_vec(&side_body).unwrap()),
+                api_key: sample_api_key(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            }),
+        )
+        .await
+        .expect("side-call must not time out")
+        .expect("side-call must bypass SessionGate and succeed");
+        assert!(matches!(side_out, UnifiedExecutionOutcome::Immediate(_)));
+
+        // 3. [BUG-Q7 Heartbeat] Active stream survives well past `lease_ttl_ms` (140ms) while
+        //    `reap_expired()` runs repeatedly because the pump renews the lease every 35ms!
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            assert_eq!(
+                engine.reap_expired(),
+                0,
+                "active stream lease must be kept alive by periodic heartbeat"
+            );
+            assert_eq!(engine.health().active_leases, 1);
+            assert_eq!(engine.health().active_session_gates, 1);
+        }
+
+        // 4. [BUG-Q7 Disconnect] Dropping `main_stream.body_rx` while upstream is STILL silent
+        //    (upstream tx NOT dropped!) MUST immediately release `LeaseGuard` & `SessionGate`
+        //    via `tx.closed()` in <500ms (NOT waiting 15s keepalive or 140ms TTL).
+        drop(main_stream.body_rx);
+        wait_until_zero_leases(&engine, 500).await;
+        assert_eq!(engine.health().active_session_gates, 0);
+
+        // 5. [BUG-Q7 Generic stream pump disconnect] Cross-protocol OpenAI Chat -> Anthropic
+        //    takes the generic stream pump (`unified.rs:5574`). Dropping `body_rx` while upstream
+        //    is silent MUST immediately release lease & SessionGate in <500ms.
+        let chat_body = serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "stream": true,
+            "user": "shared-tenant-user-99",
+            "tools": [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}],
+            "messages": [
+                {"role": "system", "content": "Workspace Alpha."},
+                {"role": "user", "content": "Analyze the queue wait timeout issue in detail."}
+            ]
+        });
+        let chat_out = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-chat-generic-1"),
+                endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+                method: "POST".to_owned(),
+                path: "/v1/chat/completions".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(serde_json::to_vec(&chat_body).unwrap()),
+                api_key: sample_api_key(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(mut chat_stream) = chat_out else {
+            panic!("expected generic stream");
+        };
+        let _ = chat_stream.body_rx.recv().await.unwrap();
+        assert_eq!(engine.health().active_session_gates, 1);
+
+        // 6. [BUG-Q5 + Q6] A second concurrent OpenAI Chat request sharing the SAME `"user"`
+        //    field (`shared-tenant-user-99`) AND same opening prompt, but DIFFERENT system prompt,
+        //    MUST NOT collide on SessionGate and MUST succeed concurrently!
+        let chat_body_2 = serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "user": "shared-tenant-user-99",
+            "tools": [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}],
+            "messages": [
+                {"role": "system", "content": "Workspace Beta."},
+                {"role": "user", "content": "Analyze the queue wait timeout issue in detail."}
+            ]
+        });
+        let chat_out_2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-chat-generic-2"),
+                endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+                method: "POST".to_owned(),
+                path: "/v1/chat/completions".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(serde_json::to_vec(&chat_body_2).unwrap()),
+                api_key: sample_api_key(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            }),
+        )
+        .await
+        .expect("second workspace with same body.user must not block")
+        .expect("second workspace must succeed");
+        assert!(matches!(chat_out_2, UnifiedExecutionOutcome::Immediate(_)));
+
+        // Drop generic stream client -> immediate release via `tx.closed()`.
+        drop(chat_stream.body_rx);
+        wait_until_zero_leases(&engine, 500).await;
+        assert_eq!(engine.health().active_session_gates, 0);
+
+        // 7. [BUG-Q4 in failover.rs] Legacy `build_acquire_request_with_context` also exempts
+        //    OfficialAuxiliary / CC side-calls from SessionGate.
+        let aux_inbound = gateway_proto::parse_anthropic_inbound(Bytes::from(
+            serde_json::to_vec(&side_body).unwrap(),
+        ))
+        .unwrap();
+        let aux_ctx = AnthropicRequestContext {
+            request_id: CompactString::const_new("req-failover-aux"),
+            origin_pool_id: CompactString::const_new("__virtual_claude__"),
+            api_key: sample_api_key(),
+            headers: HeaderMap::new(),
+            ..AnthropicRequestContext::default()
+        };
+        let acq_aux = runner.build_acquire_request(&aux_ctx, &aux_inbound, None, 1, vec![]);
+        assert!(acq_aux.is_ephemeral_probe);
+        assert!(acq_aux.skip_session_gate);
+
+        drop(stream_txs);
+        server.abort();
+    }
 }

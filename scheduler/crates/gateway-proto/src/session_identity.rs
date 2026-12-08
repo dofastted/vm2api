@@ -39,6 +39,7 @@ pub const UNOFFICIAL_SESSION_SEED: &str = "kin-unofficial-session:";
 pub const BODY_AGENT_ID_PREFIX: &str = "body:";
 
 const SHORT_PROBE_MAX_CHARS: usize = 64;
+const SIDE_CALL_MAX_CHARS: usize = 120;
 const CODEX_WINDOW_HEADER_KEY: &str = "x-codex-window-id";
 const CALLER_SESSION_HEADER_KEYS: &[&str] = &[
     "x-session-id",
@@ -154,23 +155,38 @@ fn match_system_reminder_open(s: &str) -> Option<(usize, Option<&str>)> {
     if !first.is_ascii_whitespace() {
         return None;
     }
-    let trimmed = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    if trimmed.len() < 4 || !trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"id=\"") {
-        return None;
+    // Single-line attributes only: reject newlines or nested `<` before `>`.
+    let mut gt_pos = None;
+    for (i, &b) in rest.as_bytes().iter().enumerate() {
+        match b {
+            b'>' => {
+                gt_pos = Some(i);
+                break;
+            }
+            b'<' | b'\n' | b'\r' => return None,
+            _ => {}
+        }
     }
-    let after_id = &trimmed[4..];
-    let quote_pos = after_id.find('"')?;
-    let id = &after_id[..quote_pos];
-    if !(16..=32).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
+    let gt_pos = gt_pos?;
+    let consumed = PREFIX.len() + gt_pos + 1;
+    let attrs = rest[..gt_pos].trim();
+    // Preserve exact paired hex `id="..."` closing for CC 2.1.337+ reminders so
+    // nested bare `<system-reminder>` blocks cannot close the outer reminder early.
+    if attrs.len() >= 5 && attrs.as_bytes()[..4].eq_ignore_ascii_case(b"id=\"") {
+        if let Some(quote_pos) = attrs[4..].find('"') {
+            let id = &attrs[4..4 + quote_pos];
+            let trailing = attrs[4 + quote_pos + 1..].trim();
+            if trailing.is_empty()
+                && (16..=32).contains(&id.len())
+                && id.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Some((consumed, Some(id)));
+            }
+        }
     }
-    let after_quote =
-        after_id[quote_pos + 1..].trim_start_matches(|c: char| c.is_ascii_whitespace());
-    if !after_quote.starts_with('>') {
-        return None;
-    }
-    let consumed = s.len() - after_quote.len() + 1;
-    Some((consumed, Some(id)))
+    // Any other single-line attributes (e.g. `.codebuddy` `data-role="memory"`,
+    // `data-role="compact-summary"`) close on bare `</system-reminder>`.
+    Some((consumed, None))
 }
 
 fn find_system_reminder_close(s: &str, expected_id: Option<&str>) -> Option<(usize, usize)> {
@@ -190,8 +206,12 @@ fn find_system_reminder_close(s: &str, expected_id: Option<&str>) -> Option<(usi
             continue;
         }
         let rest = &s[pos + CLOSE_PREFIX.len()..];
-        if expected_id.is_none() && rest.starts_with('>') {
-            return Some((pos, pos + CLOSE_PREFIX.len() + 1));
+        if expected_id.is_none() {
+            let trimmed = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            if trimmed.starts_with('>') {
+                let end = s.len() - trimmed.len() + 1;
+                return Some((pos, end));
+            }
         }
         if let Some(want_id) = expected_id {
             if rest.as_bytes()[0].is_ascii_whitespace() {
@@ -531,48 +551,38 @@ pub fn extract_first_user_anchor(body: &Value) -> (bool, String) {
     (false, String::new())
 }
 
-/// Extract raw concatenated text from Anthropic `system` or Gemini `systemInstruction` /
-/// `system_instruction` (string, object with `parts[]`, or array of text/part blocks).
-pub fn extract_system_text(body: &Value) -> String {
-    if let Some(sys) = body.get("system") {
-        match sys {
-            Value::String(s) => return s.clone(),
-            Value::Array(arr) => {
-                let mut parts: Vec<&str> = Vec::new();
-                for item in arr {
-                    if let Some(s) = item.as_str() {
+fn push_text_blocks<'a>(val: &'a Value, parts: &mut Vec<&'a str>, allow_input_text: bool) {
+    match val {
+        Value::String(s) => {
+            if !s.is_empty() {
+                parts.push(s.as_str());
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if !s.is_empty() {
+                        parts.push(s);
+                    }
+                } else if item
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t == "text" || (allow_input_text && t == "input_text"))
+                {
+                    if let Some(s) = item.get("text").and_then(Value::as_str) {
                         if !s.is_empty() {
                             parts.push(s);
                         }
-                    } else if item
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .is_some_and(|t| t == "text")
-                    {
-                        if let Some(s) = item.get("text").and_then(Value::as_str) {
-                            if !s.is_empty() {
-                                parts.push(s);
-                            }
-                        }
                     }
                 }
-                return parts.join("\n");
             }
-            _ => {}
         }
+        _ => {}
     }
-    if let Some(sys_inst) = body
-        .get("systemInstruction")
-        .or_else(|| body.get("system_instruction"))
-    {
-        return extract_gemini_system_instruction_text(sys_inst);
-    }
-    String::new()
 }
 
-fn extract_gemini_system_instruction_text(sys_inst: &Value) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    match sys_inst {
+fn push_gemini_system_parts<'a>(val: &'a Value, parts: &mut Vec<&'a str>) {
+    match val {
         Value::String(s) => {
             if !s.is_empty() {
                 parts.push(s.as_str());
@@ -595,30 +605,42 @@ fn extract_gemini_system_instruction_text(sys_inst: &Value) -> String {
         }
         Value::Array(arr) => {
             for item in arr {
-                if let Some(s) = item.as_str() {
-                    if !s.is_empty() {
-                        parts.push(s);
-                    }
-                } else if let Some(obj) = item.as_object() {
-                    if let Some(s) = obj.get("text").and_then(Value::as_str) {
-                        if !s.is_empty() {
-                            parts.push(s);
-                        }
-                    } else if let Some(sub_parts) = obj.get("parts").and_then(Value::as_array) {
-                        for p in sub_parts {
-                            if let Some(s) =
-                                p.as_str().or_else(|| p.get("text").and_then(Value::as_str))
-                            {
-                                if !s.is_empty() {
-                                    parts.push(s);
-                                }
-                            }
-                        }
-                    }
-                }
+                push_gemini_system_parts(item, parts);
             }
         }
         _ => {}
+    }
+}
+
+/// Extract raw concatenated system text across all 4 inbound protocols:
+/// - Anthropic `system`
+/// - OpenAI Responses `instructions`
+/// - Gemini `systemInstruction` / `system_instruction`
+/// - OpenAI Chat `messages[]` items with `role == "system" | "developer"`
+pub fn extract_system_text(body: &Value) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(sys) = body.get("system") {
+        push_text_blocks(sys, &mut parts, false);
+    }
+    if let Some(inst) = body.get("instructions") {
+        push_text_blocks(inst, &mut parts, true);
+    }
+    if let Some(si) = body
+        .get("systemInstruction")
+        .or_else(|| body.get("system_instruction"))
+    {
+        push_gemini_system_parts(si, &mut parts);
+    }
+    if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+        for msg in msgs {
+            if msg.get("role").and_then(Value::as_str).is_some_and(|r| {
+                r.eq_ignore_ascii_case("system") || r.eq_ignore_ascii_case("developer")
+            }) {
+                if let Some(content) = msg.get("content") {
+                    push_text_blocks(content, &mut parts, false);
+                }
+            }
+        }
     }
     parts.join("\n")
 }
@@ -655,58 +677,130 @@ pub fn static_system_fingerprint(body: &Value) -> CompactString {
     CompactString::from(hex)
 }
 
-/// Detect one-shot short probe requests (no tools, single short user text turn <= 64 chars)
-/// across Anthropic/OpenAI `messages` and Gemini `contents`, matching
-/// `src/lib/pool/sticky-router.mjs::isShortProbeRequest`.
-pub fn is_short_probe_request(body: &Value) -> bool {
-    if let Some(tools) = body.get("tools") {
-        let has_tools = match tools {
-            Value::Array(arr) => !arr.is_empty(),
-            Value::Null | Value::Bool(false) => false,
-            _ => true,
-        };
-        if has_tools {
-            return false;
-        }
+fn body_has_tools(body: &Value) -> bool {
+    let Some(tools) = body.get("tools") else {
+        return false;
+    };
+    match tools {
+        Value::Array(arr) => !arr.is_empty(),
+        Value::Null | Value::Bool(false) => false,
+        _ => true,
     }
-    if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
-        if msgs.len() != 1 {
-            return false;
-        }
-        let first = &msgs[0];
-        if !first
-            .get("role")
-            .and_then(Value::as_str)
-            .is_some_and(|r| r.eq_ignore_ascii_case("user"))
-        {
-            return false;
-        }
-        let mut text = String::new();
-        match first.get("content") {
-            Some(Value::String(s)) => text.push_str(s),
-            Some(Value::Array(arr)) => {
-                for part in arr {
-                    if let Some(s) = part.as_str() {
+}
+
+fn extract_strict_text_only_content(content: &Value, allow_input_text: bool) -> Option<String> {
+    let mut text = String::new();
+    match content {
+        Value::String(s) => text.push_str(s),
+        Value::Array(arr) => {
+            for part in arr {
+                if let Some(s) = part.as_str() {
+                    text.push_str(s);
+                } else if part
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t == "text" || (allow_input_text && t == "input_text"))
+                {
+                    if let Some(s) = part.get("text").and_then(Value::as_str) {
                         text.push_str(s);
-                    } else if part
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .is_some_and(|t| t == "text")
-                    {
-                        if let Some(s) = part.get("text").and_then(Value::as_str) {
-                            text.push_str(s);
-                        } else {
-                            return false;
-                        }
                     } else {
-                        return false;
+                        return None;
                     }
+                } else {
+                    return None;
                 }
             }
-            _ => return false,
         }
+        _ => return None,
+    }
+    Some(text)
+}
+
+/// Detect one-shot short probe requests (no tools, single short user text turn <= 64 chars)
+/// across Anthropic/OpenAI Chat `messages` (including `[system/developer, user]`),
+/// OpenAI Responses `input` (string or array), and Gemini `contents`, matching
+/// `src/lib/pool/sticky-router.mjs::isShortProbeRequest`.
+pub fn is_short_probe_request(body: &Value) -> bool {
+    if body_has_tools(body) {
+        return false;
+    }
+    // `previous_response_id` continuations are stateful multi-turn hops, never ephemeral probes.
+    if body
+        .get("previous_response_id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return false;
+    }
+    if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+        let mut user_msg: Option<&Value> = None;
+        for msg in msgs {
+            let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+            if role.eq_ignore_ascii_case("system") || role.eq_ignore_ascii_case("developer") {
+                continue;
+            }
+            if !role.eq_ignore_ascii_case("user") || user_msg.is_some() {
+                return false;
+            }
+            user_msg = Some(msg);
+        }
+        let Some(first) = user_msg else {
+            return false;
+        };
+        let Some(content) = first.get("content") else {
+            return false;
+        };
+        let Some(text) = extract_strict_text_only_content(content, false) else {
+            return false;
+        };
         let len = text.trim().encode_utf16().count();
         return len > 0 && len <= SHORT_PROBE_MAX_CHARS;
+    }
+    if let Some(input) = body.get("input") {
+        match input {
+            Value::String(s) => {
+                let len = s.trim().encode_utf16().count();
+                return len > 0 && len <= SHORT_PROBE_MAX_CHARS;
+            }
+            Value::Array(items) => {
+                let mut user_item: Option<&Value> = None;
+                for item in items {
+                    if item.is_string() {
+                        if user_item.is_some() {
+                            return false;
+                        }
+                        user_item = Some(item);
+                        continue;
+                    }
+                    let role = item.get("role").and_then(Value::as_str).unwrap_or("");
+                    if role.eq_ignore_ascii_case("system") || role.eq_ignore_ascii_case("developer")
+                    {
+                        continue;
+                    }
+                    if !role.eq_ignore_ascii_case("user") || user_item.is_some() {
+                        return false;
+                    }
+                    user_item = Some(item);
+                }
+                let Some(first) = user_item else {
+                    return false;
+                };
+                let text = if let Some(s) = first.as_str() {
+                    s.to_owned()
+                } else {
+                    let Some(content) = first.get("content").or_else(|| first.get("text")) else {
+                        return false;
+                    };
+                    let Some(t) = extract_strict_text_only_content(content, true) else {
+                        return false;
+                    };
+                    t
+                };
+                let len = text.trim().encode_utf16().count();
+                return len > 0 && len <= SHORT_PROBE_MAX_CHARS;
+            }
+            _ => {}
+        }
     }
     if let Some(contents) = body.get("contents").and_then(Value::as_array) {
         if contents.len() != 1 {
@@ -771,6 +865,194 @@ pub fn is_short_probe_request(body: &Value) -> bool {
         return len > 0 && len <= SHORT_PROBE_MAX_CHARS;
     }
     false
+}
+
+const SESSION_TITLE_SYSTEM: &str =
+    "You write short session titles. Reply with only the tagged fields the prompt asks for.";
+const CLI_SESSION_TITLE_SYSTEM_PREFIX: &str =
+    "You are naming a coding session so the user can pick it out of a long list of sessions.";
+const CLI_IDENTITY_LINE: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+const SDK_IDENTITY_LINE: &str = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
+const CLI_SESSION_TITLE_SUFFIX: &str = "\n</session>\n\nWrite the title in the predominant language of the session — a stray word or code token in another language doesn't change it, and neither does the English of these instructions.";
+const CODING_TITLE_PREFIX: &str = "You are coming up with a succinct title and git branch name for a coding session based on the provided description, so the user can recognize it in a sidebar list.\n\nHere is the session description:\n<description>";
+const CODING_TITLE_PREFIX_SINGLE_NL: &str = "You are coming up with a succinct title and git branch name for a coding session based on the provided description, so the user can recognize it in a sidebar list.\nHere is the session description:\n<description>";
+const CODING_TITLE_SUFFIX: &str = "</description>\nPlease generate a title and branch name for this session. Write the title in the predominant language of the description.";
+const AGENT_CHAT_TITLE_PREFIX: &str = "You are coming up with a succinct title for an agent chat session based on the provided description, so the user can recognize it in a sidebar list.";
+const AGENT_CHAT_TITLE_SUFFIX: &str = "</description>\nPlease generate a title for this session, in the predominant language of the description (a stray word or code token in another language doesn't change it).";
+
+static TITLE_BILLING_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^x-anthropic-billing-header: cc_version=\d+\.\d+\.\d+(?:\.[0-9a-f]+)?; cc_entrypoint=[a-z0-9-]+;?\n").unwrap()
+});
+static TITLE_ENV_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^# Environment\nYou have been invoked in the following environment: ?\n - Platform: (?:win32|darwin|linux)\n\n").unwrap()
+});
+
+fn strict_system_text_only(value: Option<&Value>) -> Option<String> {
+    let val = value?;
+    match val {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(arr) => {
+            let mut parts = Vec::with_capacity(arr.len());
+            for item in arr {
+                if item.get("type").and_then(Value::as_str) != Some("text") {
+                    return None;
+                }
+                let text = item.get("text").and_then(Value::as_str)?;
+                parts.push(text);
+            }
+            Some(parts.join("\n"))
+        }
+        _ => None,
+    }
+}
+
+fn is_recognized_session_title_side_call(body: &Value, user_parts: &[&str]) -> bool {
+    if ["instructions", "developer", "prompt", "suffix"]
+        .iter()
+        .any(|k| body.get(*k).is_some_and(|v| !v.is_null()))
+    {
+        return false;
+    }
+    let Some(raw_system) = strict_system_text_only(body.get("system")) else {
+        return false;
+    };
+    let after_billing = TITLE_BILLING_LINE_RE.replace(&raw_system, "");
+    let core_system = after_billing
+        .strip_prefix(&format!("{CLI_IDENTITY_LINE}\n"))
+        .or_else(|| after_billing.strip_prefix(&format!("{SDK_IDENTITY_LINE}\n")))
+        .unwrap_or(after_billing.as_ref());
+    let raw_text = user_parts.join("\n");
+    let raw_text = raw_text.trim_end();
+
+    if core_system.starts_with(CLI_SESSION_TITLE_SYSTEM_PREFIX)
+        && core_system.contains("Return JSON with a single \"title\" field.")
+    {
+        let Some(rest) = raw_text.strip_prefix("<session>\n") else {
+            return false;
+        };
+        let Some(inner) = rest.strip_suffix(CLI_SESSION_TITLE_SUFFIX) else {
+            return false;
+        };
+        let inner_lower = inner.to_ascii_lowercase();
+        return !inner.trim().is_empty()
+            && !inner_lower.contains("<session")
+            && !inner_lower.contains("</session");
+    }
+
+    if core_system == SESSION_TITLE_SYSTEM {
+        let stripped = TITLE_ENV_HEADER_RE.replace(raw_text, "");
+        for (prefix, suffix) in [
+            (CODING_TITLE_PREFIX, CODING_TITLE_SUFFIX),
+            (CODING_TITLE_PREFIX_SINGLE_NL, CODING_TITLE_SUFFIX),
+        ] {
+            if let Some(inner) = stripped
+                .strip_prefix(prefix)
+                .and_then(|s| s.strip_suffix(suffix))
+            {
+                let inner_lower = inner.to_ascii_lowercase();
+                if !inner.trim().is_empty()
+                    && !inner_lower.contains("<description")
+                    && !inner_lower.contains("</description")
+                {
+                    return true;
+                }
+            }
+        }
+        if stripped.starts_with(AGENT_CHAT_TITLE_PREFIX) {
+            if let Some((_, after_desc)) =
+                stripped.split_once("Here is the session description:\n<description>")
+            {
+                if let Some(inner) = after_desc.strip_suffix(AGENT_CHAT_TITLE_SUFFIX) {
+                    let inner_lower = inner.to_ascii_lowercase();
+                    if !inner.trim().is_empty()
+                        && !inner_lower.contains("<description")
+                        && !inner_lower.contains("</description")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Detect independent Claude Code mid-turn side-calls (title generation, compaction triggers,
+/// heartbeats) that reuse the main session_id without tools or tool_result blocks, matching
+/// `src/lib/pool/sticky-router.mjs::isSessionSideCall`.
+///
+/// Bypassing `SessionGate` for these calls prevents them from queueing behind an active
+/// long-running main turn and hitting `session FIFO queue wait timed out`.
+pub fn is_session_side_call(body: &Value) -> bool {
+    if body_has_tools(body) {
+        return false;
+    }
+    let items = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .or_else(|| body.get("input").and_then(Value::as_array));
+    let Some(items) = items else {
+        return false;
+    };
+    if items.len() != 1 {
+        return false;
+    }
+    let first = &items[0];
+    let role = first
+        .get("role")
+        .or_else(|| first.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !role.eq_ignore_ascii_case("user") {
+        return false;
+    }
+    let Some(content) = first.get("content").or_else(|| first.get("input")) else {
+        return false;
+    };
+    let mut text = String::new();
+    let mut user_parts: Vec<&str> = Vec::new();
+    match content {
+        Value::String(s) => {
+            text.push_str(s);
+            user_parts.push(s.as_str());
+        }
+        Value::Array(arr) => {
+            for part in arr {
+                if let Some(s) = part.as_str() {
+                    text.push_str(s);
+                    user_parts.push(s);
+                } else if part
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t == "text" || t == "input_text")
+                {
+                    if let Some(s) = part.get("text").and_then(Value::as_str) {
+                        text.push_str(s);
+                        user_parts.push(s);
+                    } else {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+        }
+        _ => return false,
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if is_recognized_session_title_side_call(body, &user_parts) {
+        return true;
+    }
+    if trimmed.encode_utf16().count() > SIDE_CALL_MAX_CHARS {
+        return false;
+    }
+    let system_lower = extract_system_text(body).to_ascii_lowercase();
+    !system_lower.is_empty()
+        && system_lower.contains("x-anthropic-billing-header")
+        && system_lower.contains("you are claude code")
 }
 
 fn header_non_empty<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
@@ -933,10 +1215,11 @@ pub fn resolve_scheduler_session_identity(
     }
 
     // No explicit caller session_id -> deterministic derivation across all protocols.
-    // When `static_system_fingerprint` is empty (e.g. Gemini / OpenAI without Anthropic `system`),
-    // matches Node `identity-rewrite.mjs::resolveSchedulerIdentity` byte-for-byte; when present,
-    // mixes `static_system_fingerprint` (Solution A) so distinct workspaces never collide.
-    if !is_ephemeral_probe && (!first_user_anchor.is_empty() || !system_fp.is_empty()) {
+    // Requires a non-empty `first_user_anchor` (matching Node `identity-rewrite.mjs::resolveSchedulerIdentity`):
+    // anchorless payloads (e.g. image/document/reminder-only) must NEVER collapse onto a shared system-only gate.
+    // When `static_system_fingerprint` is present (Anthropic `system`, OpenAI Chat `system`/`developer`,
+    // OpenAI Responses `instructions`, Gemini `systemInstruction`), mixes it (Solution A) so distinct workspaces never collide.
+    if !is_ephemeral_probe && !first_user_anchor.is_empty() {
         let seed = if system_fp.is_empty() {
             format!(
                 "{SCHEDULER_SESSION_SEED}\0{}\0{}\0{}\0{}",
@@ -1608,12 +1891,12 @@ mod tests {
         // 3. OpenAI Responses `input` multi-turn -> deterministic derived session, and `previous_response_id` -> explicit.
         let resp_t1 = json!({
             "model": "gpt-5.2-codex",
-            "input": [{"role": "user", "content": [{"type": "input_text", "text": "Refactor the scheduler queue to eliminate lock contention."}]}]
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "Refactor the scheduler queue to eliminate lock contention across concurrent workers."}]}]
         });
         let resp_t2 = json!({
             "model": "gpt-5.2-codex",
             "input": [
-                {"role": "user", "content": [{"type": "input_text", "text": "Refactor the scheduler queue to eliminate lock contention."}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "Refactor the scheduler queue to eliminate lock contention across concurrent workers."}]},
                 {"role": "assistant", "content": [{"type": "output_text", "text": "Sure."}]},
                 {"role": "user", "content": [{"type": "input_text", "text": "Add benchmarks."}]}
             ]
@@ -1659,6 +1942,7 @@ mod tests {
         });
         assert_eq!(op.session_id, "resp_abc123");
         assert_eq!(op.session_id_source.as_deref(), Some("explicit"));
+        assert!(!op.is_ephemeral_probe);
 
         // 4. `resolve_outbound_session_id`: rebuild vs passthrough, slot_switched, and session_id_seed.
         let caller_uuid = "11111111-2222-4333-8444-555555555555";
@@ -1846,5 +2130,420 @@ mod tests {
             e1.first_user_anchor,
             "Fix the Windows CLIXML stderr parser."
         );
+    }
+
+    #[test]
+    fn bug_q6_anchorless_system_prompt_never_collides_and_all_protocols_isolate_by_system_and_short_probes()
+     {
+        let headers = HeaderMap::new();
+
+        // 1. Anchorless request (image-only user message) with shared `system` prompt must NOT
+        //    derive a shared deterministic session_id (must fall back to per-request id / None source).
+        let img_only = json!({
+            "model": "claude-sonnet-4-6",
+            "system": "You are a vision OCR assistant.",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+                    ]
+                }
+            ]
+        });
+        let r_img1 = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-img-1",
+            pool_id: "__virtual_claude__",
+            api_key_id: "ak_1",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &img_only,
+        });
+        let r_img2 = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-img-2",
+            pool_id: "__virtual_claude__",
+            api_key_id: "ak_1",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &img_only,
+        });
+        assert_eq!(r_img1.session_id_source, None);
+        assert_eq!(r_img2.session_id_source, None);
+        assert_ne!(r_img1.session_id, r_img2.session_id);
+
+        // 2. OpenAI Chat, OpenAI Responses, and Gemini differentiate distinct workspaces via
+        //    `static_system_fingerprint` even when the opening user prompt is identical.
+        let chat_a = json!({
+            "model": "gpt-5.4",
+            "tools": [{"type": "function", "function": {"name": "read_file"}}],
+            "messages": [
+                {"role": "system", "content": "Workspace Alpha rules."},
+                {"role": "user", "content": "Continue from where we left off."}
+            ]
+        });
+        let chat_b = json!({
+            "model": "gpt-5.4",
+            "tools": [{"type": "function", "function": {"name": "read_file"}}],
+            "messages": [
+                {"role": "developer", "content": "Workspace Beta rules."},
+                {"role": "user", "content": "Continue from where we left off."}
+            ]
+        });
+        let id_chat_a = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-ca",
+            pool_id: "__virtual_codex__",
+            api_key_id: "ak_1",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &chat_a,
+        });
+        let id_chat_b = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-cb",
+            pool_id: "__virtual_codex__",
+            api_key_id: "ak_1",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &chat_b,
+        });
+        assert!(!id_chat_a.static_system_fingerprint.is_empty());
+        assert_ne!(
+            id_chat_a.static_system_fingerprint,
+            id_chat_b.static_system_fingerprint
+        );
+        assert_ne!(id_chat_a.session_id, id_chat_b.session_id);
+
+        let resp_a = json!({
+            "model": "gpt-5.2-codex",
+            "instructions": "Project Alpha Codex instructions.",
+            "tools": [{"type": "function", "name": "shell"}],
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "Fix the build"}]}]
+        });
+        let resp_b = json!({
+            "model": "gpt-5.2-codex",
+            "instructions": "Project Beta Codex instructions.",
+            "tools": [{"type": "function", "name": "shell"}],
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "Fix the build"}]}]
+        });
+        let id_resp_a = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-ra",
+            pool_id: "__virtual_codex__",
+            api_key_id: "ak_1",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &resp_a,
+        });
+        let id_resp_b = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-rb",
+            pool_id: "__virtual_codex__",
+            api_key_id: "ak_1",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &resp_b,
+        });
+        assert_ne!(id_resp_a.session_id, id_resp_b.session_id);
+
+        let gem_a = json!({
+            "systemInstruction": {"parts": [{"text": "Gemini Workspace Alpha"}]},
+            "tools": [{"functionDeclarations": [{"name": "search"}]}],
+            "contents": [{"role": "user", "parts": [{"text": "Continue"}]}]
+        });
+        let gem_b = json!({
+            "system_instruction": {"parts": [{"text": "Gemini Workspace Beta"}]},
+            "tools": [{"functionDeclarations": [{"name": "search"}]}],
+            "contents": [{"role": "user", "parts": [{"text": "Continue"}]}]
+        });
+        let id_gem_a = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-ga",
+            pool_id: "__virtual_gemini__",
+            api_key_id: "ak_1",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &gem_a,
+        });
+        let id_gem_b = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-gb",
+            pool_id: "__virtual_gemini__",
+            api_key_id: "ak_1",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &gem_b,
+        });
+        assert_ne!(id_gem_a.session_id, id_gem_b.session_id);
+
+        // 3. Short probes for OpenAI Responses `input` (string & array) and OpenAI Chat `[system, user]`.
+        assert!(is_short_probe_request(&json!({
+            "model": "gpt-5.2-codex",
+            "input": "ping"
+        })));
+        assert!(is_short_probe_request(&json!({
+            "model": "gpt-5.2-codex",
+            "input": [
+                {"role": "developer", "content": "Be brief."},
+                {"role": "user", "content": [{"type": "input_text", "text": "hello"}]}
+            ]
+        })));
+        assert!(is_short_probe_request(&json!({
+            "model": "gpt-5.4",
+            "messages": [
+                {"role": "system", "content": "Be brief."},
+                {"role": "user", "content": "hi"}
+            ]
+        })));
+        // Multi-turn `[system, user, assistant, user]` is NOT a short probe.
+        assert!(!is_short_probe_request(&json!({
+            "model": "gpt-5.4",
+            "messages": [
+                {"role": "system", "content": "Be brief."},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": "ok"}
+            ]
+        })));
+        // Responses short probe resolves as ephemeral (never collides on derived_first_turn).
+        let resp_probe = json!({
+            "model": "gpt-5.2-codex",
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "ping"}]}]
+        });
+        let rp = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-rp",
+            pool_id: "__virtual_codex__",
+            api_key_id: "ak_1",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &resp_probe,
+        });
+        assert!(rp.is_ephemeral_probe);
+        assert_eq!(rp.session_id_source, None);
+    }
+
+    #[test]
+    fn bug_q4_session_side_call_detects_cc_mid_turn_side_calls_without_false_positives() {
+        let cc_side = json!({
+            "model": "claude-haiku-4-5",
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.337; cc_entrypoint=cli; cch=abcde;"},
+                {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}
+            ],
+            "messages": [
+                {"role": "user", "content": "Generate a concise 3-word title for this coding session."}
+            ]
+        });
+        assert!(is_session_side_call(&cc_side));
+
+        let cc_title_long = json!({
+            "model": "claude-haiku-4-5",
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.337; cc_entrypoint=cli;"},
+                {"type": "text", "text": "You write short session titles. Reply with only the tagged fields the prompt asks for."}
+            ],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": format!(
+                        "{}Investigate why Rust scheduler SessionGate hits FIFO timeout on long Opus turns and concurrent Haiku title calls.{}",
+                        CODING_TITLE_PREFIX, CODING_TITLE_SUFFIX
+                    )
+                }
+            ]
+        });
+        assert!(is_session_side_call(&cc_title_long));
+
+        // Real main turn with tools is NEVER a side call.
+        let main_with_tools = json!({
+            "model": "claude-opus-4-6",
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.337; cc_entrypoint=cli;"},
+                {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}
+            ],
+            "tools": [{"name": "Bash", "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "Run cargo test"}]
+        });
+        assert!(!is_session_side_call(&main_with_tools));
+
+        // Non-CC plain short turn without billing header is NOT a side call (handled by is_short_probe_request <= 64).
+        let plain_user = json!({
+            "model": "claude-sonnet-4-6",
+            "system": "You are a helpful assistant.",
+            "messages": [{"role": "user", "content": "Explain why FIFO queues can suffer head-of-line blocking in concurrent systems."}]
+        });
+        assert!(!is_session_side_call(&plain_user));
+    }
+
+    #[test]
+    fn codebuddy_gemini_attributed_system_reminders_derive_distinct_sessions() {
+        let headers = HeaderMap::new();
+        let shared_memory = "<system-reminder data-role=\"memory\"><memory>\n# Long-term memory\n- Repo uses Rust 1.86\n</memory></system-reminder>";
+        let shared_compact = "<system-reminder data-role=\"compact-summary\">Summary of prior compacted context</system-reminder>";
+
+        // 1. Two `.codebuddy` Gemini tasks sharing identical `data-role="memory"` in parts[0]
+        //    with different `<user_query>` in parts[1] MUST derive distinct scheduler_session_ids.
+        let task_a = json!({
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": shared_memory},
+                        {"text": "<user_query>Task A: investigate ACP cache miss on Gemini</user_query>"}
+                    ]
+                }
+            ]
+        });
+        let task_b = json!({
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": shared_memory},
+                        {"text": "<user_query>Task B: refactor session gate fairness</user_query>"}
+                    ]
+                }
+            ]
+        });
+
+        let id_a = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-cb-a1",
+            pool_id: "__virtual_gemini__",
+            api_key_id: "ak_cb",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &task_a,
+        });
+        let id_b = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-cb-b1",
+            pool_id: "__virtual_gemini__",
+            api_key_id: "ak_cb",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &task_b,
+        });
+
+        assert_eq!(
+            id_a.first_user_anchor,
+            "<user_query>Task A: investigate ACP cache miss on Gemini</user_query>"
+        );
+        assert_eq!(
+            id_b.first_user_anchor,
+            "<user_query>Task B: refactor session gate fairness</user_query>"
+        );
+        assert_ne!(
+            id_a.session_id, id_b.session_id,
+            "distinct .codebuddy Gemini tasks sharing data-role=\"memory\" must never collide"
+        );
+
+        // 2. Multi-turn stability: if `data-role="memory"` updates on turn 2 while parts[1]
+        //    `<user_query>` stays the same, scheduler_session_id stays identical.
+        let task_a_turn2 = json!({
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": "<system-reminder data-role=\"memory\"><memory>\n# Updated memory entry\n</memory></system-reminder>"},
+                        {"text": "<user_query>Task A: investigate ACP cache miss on Gemini</user_query>"}
+                    ]
+                },
+                {"role": "model", "parts": [{"text": "Checking logs."}]},
+                {"role": "user", "parts": [{"text": "Now apply the fix."}]}
+            ]
+        });
+        let id_a_t2 = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-cb-a2",
+            pool_id: "__virtual_gemini__",
+            api_key_id: "ak_cb",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &task_a_turn2,
+        });
+        assert_eq!(id_a.session_id, id_a_t2.session_id);
+        assert_eq!(
+            id_a_t2.session_id_source.as_deref(),
+            Some("derived_multi_turn")
+        );
+
+        // 3. `data-role="compact-summary"` also skipped so two compacted tasks stay distinct.
+        let compact_a = json!({
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": shared_compact},
+                        {"text": "<user_query>Task A</user_query>"}
+                    ]
+                }
+            ]
+        });
+        let compact_b = json!({
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": shared_compact},
+                        {"text": "<user_query>Task B</user_query>"}
+                    ]
+                }
+            ]
+        });
+        let cid_a = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-cb-ca",
+            pool_id: "__virtual_gemini__",
+            api_key_id: "ak_cb",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &compact_a,
+        });
+        let cid_b = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-cb-cb",
+            pool_id: "__virtual_gemini__",
+            api_key_id: "ak_cb",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &compact_b,
+        });
+        assert_eq!(cid_a.first_user_anchor, "<user_query>Task A</user_query>");
+        assert_eq!(cid_b.first_user_anchor, "<user_query>Task B</user_query>");
+        assert_ne!(cid_a.session_id, cid_b.session_id);
+
+        // 4. Bare, attributed, and paired hex-id reminders all recognized; non-reminder tags rejected.
+        assert!(is_system_reminder_only(
+            "<system-reminder>bare</system-reminder>"
+        ));
+        assert!(is_system_reminder_only(shared_memory));
+        assert!(is_system_reminder_only(shared_compact));
+        assert!(is_system_reminder_only(
+            "<system-reminder id=\"0123456789abcdef0123\">outer\n<system-reminder>inner</system-reminder>\n</system-reminder id=\"0123456789abcdef0123\">"
+        ));
+        assert!(!is_system_reminder_only(
+            "<system-reminder-extra>not a reminder</system-reminder-extra>"
+        ));
+        assert!(!is_system_reminder_only(
+            "<system-reminder data-role=\"memory\"\nmultiline>broken</system-reminder>"
+        ));
     }
 }
