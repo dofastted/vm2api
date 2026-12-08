@@ -1,7 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
-import { loadModelPolicy, resetModelPolicy, saveModelPolicy, seedDefaultPolicy } from '../../src/lib/protocol/model-policy.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import {
+  loadModelPolicy,
+  resetModelPolicy,
+  saveModelPolicy,
+  seedDefaultPolicy,
+} from '../../src/lib/protocol/model-policy.mjs'
 import { prepareAnthropicRequest } from '../../src/lib/protocol/anthropic-policy.mjs'
 import { officialMessagesBody } from '../../src/lib/protocol/anthropic-messages.mjs'
 import { BETA_EFFORT, withRequestProtocolBetas } from '../../src/lib/protocol/claude-code-betas.mjs'
@@ -23,8 +28,8 @@ import {
 
 const EMPTY_EFFORTS = ['', '   ', '\t\n', null, undefined]
 
-test('empty output_config.effort is treated as omitted and filled with model default on unofficial path', () => {
-  openDatabase({ dbPath: ':memory:' })
+test('empty output_config.effort is treated as omitted and filled with model default on unofficial path', async () => {
+  const fixture = await openTestDatabase({ global: true, prefix: 'empty_effort' })
   try {
     saveModelPolicy(seedDefaultPolicy())
     loadModelPolicy({ force: true })
@@ -98,7 +103,7 @@ test('empty output_config.effort is treated as omitted and filled with model def
     assert.deepEqual(offWithFormat.output_config, { format: { type: 'json_schema', schema: { type: 'object' } } })
   } finally {
     resetModelPolicy()
-    closeDatabase()
+    await fixture.close()
   }
 })
 
@@ -181,8 +186,8 @@ test('sanitize, official, cli-hop, and CRAG boundaries strip empty effort so dow
   assert.equal(sanitizeAnthropicBody(clean, { reuseCanonicalHistory: true }).messages, clean.messages)
 })
 
-test('OpenAI Responses and Chat treat empty effort as omitted and fall through to model default', () => {
-  openDatabase({ dbPath: ':memory:' })
+test('OpenAI Responses and Chat treat empty effort as omitted and fall through to model default', async () => {
+  const fixture = await openTestDatabase({ global: true, prefix: 'empty_effort' })
   try {
     saveModelPolicy(seedDefaultPolicy())
     loadModelPolicy({ force: true })
@@ -219,6 +224,17 @@ test('OpenAI Responses and Chat treat empty effort as omitted and fall through t
       assert.equal(chatFilled.output_config.effort, 'high')
     }
 
+    assert.deepEqual(openaiReasoningToClaudeThinking({ reasoning_effort: 'ultra' }), {
+      type: 'enabled',
+      budget_tokens: 32768,
+    })
+    const ultraClaude = toClaudeMessages('openai.chat', {
+      model: 'claude-sonnet-5',
+      messages: [{ role: 'user', content: 'hello' }],
+      reasoning_effort: 'ultra',
+    })
+    assert.equal(ultraClaude.claude.output_config.effort, 'xhigh')
+
     // Empty primary field falls back to non-empty secondary field; invalid non-empty still rejects.
     const fallback = toClaudeMessages('openai.responses', {
       model: 'claude-sonnet-5-5',
@@ -239,12 +255,12 @@ test('OpenAI Responses and Chat treat empty effort as omitted and fall through t
     )
   } finally {
     resetModelPolicy()
-    closeDatabase()
+    await fixture.close()
   }
 })
 
-test('Codex, Gemini, betas, classifier, and effort logging treat empty effort as omitted', () => {
-  openDatabase({ dbPath: ':memory:' })
+test('Codex, Gemini, betas, classifier, and effort logging treat empty effort as omitted', async () => {
+  const fixture = await openTestDatabase({ global: true, prefix: 'empty_effort' })
   try {
     saveModelPolicy(seedDefaultPolicy())
     loadModelPolicy({ force: true })
@@ -314,6 +330,6 @@ test('Codex, Gemini, betas, classifier, and effort logging treat empty effort as
     assert.equal(classifier.output_config, undefined)
   } finally {
     resetModelPolicy()
-    closeDatabase()
+    await fixture.close()
   }
 })

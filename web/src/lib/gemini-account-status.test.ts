@@ -16,6 +16,7 @@ import {
   geminiQuotaLabel,
   geminiUnschedulableLabel,
   groupGeminiModels,
+  sortGeminiEfforts,
 } from './gemini-account-status'
 import {
   accountStatus,
@@ -1024,6 +1025,27 @@ it('does not mark account unavailable on retryable proxy/timeout inference error
   expect(geminiUnschedulableLabel('quota_exhausted_paused')).toContain(
     '配额耗尽'
   )
+})
+
+it('normalizes ultra effort tier aliases to xhigh in Gemini model grouping and effort sorting', () => {
+  expect(sortGeminiEfforts(['ultra', 'low', 'medium', 'max'])).toEqual([
+    'low',
+    'medium',
+    'xhigh',
+  ])
+  const grouped = groupGeminiModels([
+    'gemini-4-neon-low',
+    'gemini-4-neon-ultra',
+    'gemini-4-hydrogen(ultra)',
+  ])
+  const googleModels =
+    grouped.find((g) => g.provider === 'google')?.models ?? []
+  expect(
+    googleModels.find((m) => m.publicId === 'gemini-4-neon')?.efforts
+  ).toEqual(['low', 'xhigh'])
+  expect(
+    googleModels.find((m) => m.publicId === 'gemini-4-hydrogen')?.efforts
+  ).toEqual(['xhigh'])
 })
 
 describe('geminiGoogleAccountBadge and verification/ban blocking', () => {

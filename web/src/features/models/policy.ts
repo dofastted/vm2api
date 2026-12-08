@@ -29,6 +29,7 @@ export type EffortCapabilities = {
   high?: { supported?: boolean }
   xhigh?: { supported?: boolean }
   max?: { supported?: boolean }
+  ultra?: { supported?: boolean }
 }
 
 export type ModelCaps = {
@@ -436,7 +437,8 @@ function normalizeGeminiEffortToken(raw: string | undefined | null): string {
   const s = String(raw || '')
     .trim()
     .toLowerCase()
-  if (s === 'max' || s === 'extra-high' || s === 'extra_high') return 'xhigh'
+  if (s === 'max' || s === 'extra-high' || s === 'extra_high' || s === 'ultra')
+    return 'xhigh'
   return GEMINI_EFFORT_RANK.has(s) ? s : ''
 }
 
@@ -483,7 +485,11 @@ export function geminiSupportedEfforts(m: ModelEntry): string[] {
     for (const tier of GEMINI_EFFORT_ORDER) {
       if (caps.effort[tier]?.supported === true) fromMap.push(tier)
     }
-    if (caps.effort.max?.supported === true && !fromMap.includes('xhigh')) {
+    if (
+      (caps.effort.max?.supported === true ||
+        caps.effort.ultra?.supported === true) &&
+      !fromMap.includes('xhigh')
+    ) {
       fromMap.push('xhigh')
     }
     if (fromMap.length) return sortGeminiEfforts(fromMap)
