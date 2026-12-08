@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -6,6 +7,15 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import { ensureSchedulerToken, SchedulerClient, schedulerPaths } from '../../src/lib/transport/scheduler-client.mjs'
+import {
+  ensureRedaction,
+  maskJson,
+  publishRedactionForTests,
+  redactionPaths,
+  redactionStatus,
+  restoreJsonValue,
+  stopRedaction,
+} from '../../src/lib/redaction/runtime.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const COMPOSE_BG = path.join(ROOT, 'deploy/bluegreen/compose.bluegreen.yml')
@@ -77,6 +87,11 @@ function withEnv(overrides, fn) {
     'KIN_SCHEDULER_TOKEN',
     'KIN_SCHEDULER_TOKEN_FILE',
     'KIN_SCHEDULER_CAP_FILE',
+    'KIN_GATEWAY_BIN',
+    'KIN_REDACT_BIN',
+    'KIN_REDACT_SOCK',
+    'KIN_REDACT_CAP_FILE',
+    'KIN_REDACT_KEY_FILE',
     'KIN_STANDBY',
     'KIN_STANDBY_ACTIVE_FILE',
   ]
@@ -110,6 +125,10 @@ test('compose.bluegreen.yml isolates KIN_SCHEDULER_* paths and image-bin per col
   assert.equal(rawEnv.KIN_SCHEDULER_CAP_FILE, '/opt/vm2api/data/run/scheduler-${BG_COLOR}.cap.json')
   // KIN_SCHEDULER_TOKEN overrides the literal secret (not a file path); compose must use *_TOKEN_FILE.
   assert.equal(rawEnv.KIN_SCHEDULER_TOKEN, undefined)
+  assert.equal(rawEnv.KIN_GATEWAY_BIN, '/opt/vm2api/image-bin/kin-gateway')
+  assert.equal(rawEnv.KIN_REDACT_BIN, '/opt/vm2api/image-bin/kin-redact')
+  assert.equal(rawEnv.KIN_REDACT_SOCK, '/opt/vm2api/data/redact/kin-redact-${BG_COLOR}.sock')
+  assert.equal(rawEnv.KIN_REDACT_CAP_FILE, '/opt/vm2api/data/redact/capability-${BG_COLOR}')
 
   const blueEnv = renderColorEnv(rawEnv, 'blue', 8788)
   const greenEnv = renderColorEnv(rawEnv, 'green', 8789)
@@ -151,6 +170,28 @@ test('compose.bluegreen.yml isolates KIN_SCHEDULER_* paths and image-bin per col
     assert.deepEqual(blueDerived, bluePaths)
     assert.deepEqual(greenDerived, greenPaths)
   }
+
+  const blueRedact = withEnv(blueEnv, () => redactionPaths(containerCfg))
+  const greenRedact = withEnv(greenEnv, () => redactionPaths(containerCfg))
+  assert.equal(blueRedact.binPath, '/opt/vm2api/image-bin/kin-redact')
+  assert.equal(greenRedact.binPath, '/opt/vm2api/image-bin/kin-redact')
+  assert.equal(blueRedact.socketPath, '/opt/vm2api/data/redact/kin-redact-blue.sock')
+  assert.equal(greenRedact.socketPath, '/opt/vm2api/data/redact/kin-redact-green.sock')
+  assert.equal(blueRedact.capabilityFile, '/opt/vm2api/data/redact/capability-blue')
+  assert.equal(greenRedact.capabilityFile, '/opt/vm2api/data/redact/capability-green')
+  assert.equal(blueRedact.keyFile, '/opt/vm2api/data/redact/redact.key')
+  assert.equal(greenRedact.keyFile, '/opt/vm2api/data/redact/redact.key')
+
+  const blueRedactDerived = withEnv(
+    { KIN_BG_COLOR: blueEnv.KIN_BG_COLOR, KIN_REDACT_BIN: blueEnv.KIN_REDACT_BIN },
+    () => redactionPaths(containerCfg),
+  )
+  const greenRedactDerived = withEnv(
+    { KIN_BG_COLOR: greenEnv.KIN_BG_COLOR, KIN_REDACT_BIN: greenEnv.KIN_REDACT_BIN },
+    () => redactionPaths(containerCfg),
+  )
+  assert.deepEqual(blueRedactDerived, blueRedact)
+  assert.deepEqual(greenRedactDerived, greenRedact)
 })
 
 test('standby green SchedulerClient never shares or unlinks active blue leader socket/token/cap files', () => {
@@ -197,6 +238,176 @@ test('standby green SchedulerClient never shares or unlinks active blue leader s
     assert.equal(fs.readFileSync(blueEnv.KIN_SCHEDULER_TOKEN_FILE, 'utf8').trim(), blueToken)
     assert.equal(fs.readFileSync(blueEnv.KIN_SCHEDULER_CAP_FILE, 'utf8'), '{"pid":1001}')
   } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('standby redactionPaths prefers image-bin/kin-redact when Dockerfile default points at unsynced bin/', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bg-r-'))
+  try {
+    fs.mkdirSync(path.join(tmpRoot, 'bin'), { recursive: true })
+    fs.mkdirSync(path.join(tmpRoot, 'image-bin'), { recursive: true })
+    const staleBin = path.join(tmpRoot, 'bin', 'kin-redact')
+    const freshImageBin = path.join(tmpRoot, 'image-bin', 'kin-redact')
+    fs.writeFileSync(staleBin, 'old-release', { mode: 0o755 })
+    fs.writeFileSync(freshImageBin, 'new-image', { mode: 0o755 })
+
+    const standbyResolved = withEnv(
+      {
+        KIN_STANDBY: '1',
+        KIN_BG_COLOR: 'green',
+        KIN_REDACT_BIN: staleBin,
+      },
+      () => redactionPaths({ projectRoot: tmpRoot }),
+    )
+    assert.equal(standbyResolved.binPath, freshImageBin)
+    assert.equal(standbyResolved.socketPath, path.join(tmpRoot, 'data', 'redact', 'kin-redact-green.sock'))
+    assert.equal(standbyResolved.capabilityFile, path.join(tmpRoot, 'data', 'redact', 'capability-green'))
+
+    const deepRoot = path.join(tmpRoot, 'deep'.repeat(25))
+    const deepResolved = withEnv({ KIN_BG_COLOR: 'green' }, () => redactionPaths({ projectRoot: deepRoot }))
+    assert.ok(Buffer.byteLength(deepResolved.socketPath) <= (process.platform === 'darwin' ? 103 : 107))
+    assert.ok(deepResolved.socketPath.endsWith('-green.sock'))
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('blue/green redaction helpers share redact.key without unlinking each other during overlap or drain exit', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bg-rh-'))
+  const bin = path.join(tmpRoot, 'image-bin', 'kin-redact')
+  fs.mkdirSync(path.dirname(bin), { recursive: true })
+  fs.writeFileSync(
+    bin,
+    `#!${process.execPath}
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import http from 'node:http'
+import path from 'node:path'
+const arg = (flag) => process.argv[process.argv.indexOf(flag) + 1]
+const sock = arg('-sock')
+const keyPath = arg('-key')
+const capPath = arg('-capability')
+fs.mkdirSync(path.dirname(keyPath), { recursive: true, mode: 0o700 })
+if (!fs.existsSync(keyPath)) fs.writeFileSync(keyPath, crypto.randomBytes(32), { mode: 0o600 })
+const cap = crypto.randomBytes(16).toString('hex')
+const map = new Map()
+let seq = 0
+const srv = http.createServer((req, res) => {
+  if (req.headers['x-kin-redact-capability'] !== cap) {
+    res.writeHead(401).end('unauthorized')
+    return
+  }
+  const chunks = []
+  req.on('data', (c) => chunks.push(c))
+  req.on('end', () => {
+    const raw = Buffer.concat(chunks).toString('utf8')
+    if (req.url === '/health') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ protocol: 1, request_body_limit: true }))
+      return
+    }
+    if (req.url === '/v1/validate') {
+      res.writeHead(204).end()
+      return
+    }
+    if (req.url === '/v1/mask') {
+      const tag = '{{R_WORD_' + (++seq) + '}}'
+      const out = raw.replace(/SECRET_[A-Z]+/g, (m) => {
+        map.set(tag, m)
+        return tag
+      })
+      res.writeHead(200).end(out)
+      return
+    }
+    if (req.url === '/v1/restore') {
+      let out = raw
+      for (const [k, v] of map.entries()) out = out.split(k).join(v)
+      res.writeHead(200).end(out)
+      return
+    }
+    res.writeHead(404).end()
+  })
+})
+const cleanup = () => {
+  srv.close(() => {
+    try { fs.rmSync(capPath, { force: true }) } catch {}
+    try { fs.rmSync(sock, { force: true }) } catch {}
+    process.exit(0)
+  })
+}
+process.on('SIGTERM', cleanup)
+process.on('SIGINT', cleanup)
+fs.mkdirSync(path.dirname(sock), { recursive: true, mode: 0o700 })
+try { fs.rmSync(sock, { force: true }) } catch {}
+srv.listen(sock, () => fs.writeFileSync(capPath, cap, { mode: 0o600 }))
+`,
+    { mode: 0o755 },
+  )
+
+  const policy = { enabled: true, secrets: true, personal: false, words: [], rules: [] }
+  let blueChild = null
+  try {
+    publishRedactionForTests(null)
+    const bluePaths = redactionPaths({ projectRoot: tmpRoot, color: 'blue' })
+    const greenPaths = redactionPaths({ projectRoot: tmpRoot, color: 'green' })
+    assert.notEqual(bluePaths.socketPath, greenPaths.socketPath)
+    assert.notEqual(bluePaths.capabilityFile, greenPaths.capabilityFile)
+    assert.equal(bluePaths.keyFile, greenPaths.keyFile)
+
+    const blueState = await ensureRedaction({ redaction: policy }, { projectRoot: tmpRoot, color: 'blue' })
+    blueChild = blueState.child
+    const blueClient = blueState.client
+    const blueMasked = await blueClient.mask({
+      principal: 'key-bg',
+      session: 'draining-stream',
+      policy,
+      body: JSON.stringify({ text: 'hello SECRET_BLUE' }),
+    })
+    assert.ok(!blueMasked.body.includes('SECRET_BLUE'))
+
+    // Green boots in a separate controller container sharing data/redact while blue drains.
+    publishRedactionForTests(null)
+    await ensureRedaction({ redaction: policy }, { projectRoot: tmpRoot, color: 'green' })
+
+    assert.equal(fs.existsSync(bluePaths.socketPath), true, 'green boot must not unlink blue socket')
+    assert.equal(fs.existsSync(bluePaths.capabilityFile), true, 'green boot must not unlink blue capability')
+    assert.equal(fs.readFileSync(bluePaths.keyFile).length, 32)
+
+    const blueRestored = await blueClient.restore({
+      principal: 'key-bg',
+      session: 'draining-stream',
+      policy,
+      body: blueMasked.body,
+    })
+    assert.equal(JSON.parse(blueRestored.body).text, 'hello SECRET_BLUE')
+
+    // Blue finishes draining and its kin-redact exits on SIGTERM (unlinking its own sock/cap).
+    const blueClosed = once(blueChild, 'close')
+    blueChild.kill('SIGTERM')
+    await blueClosed
+
+    assert.equal(fs.existsSync(bluePaths.socketPath), false)
+    assert.equal(fs.existsSync(bluePaths.capabilityFile), false)
+    assert.equal(fs.existsSync(greenPaths.socketPath), true, 'blue exit must not unlink green socket')
+
+    const liveCtx = { principal: 'key-bg', session: 'live-stream' }
+    const greenMasked = await maskJson({ text: 'hello SECRET_GREEN' }, liveCtx)
+    assert.ok(!JSON.stringify(greenMasked).includes('SECRET_GREEN'))
+    const greenRestored = await restoreJsonValue(greenMasked, liveCtx)
+    assert.equal(greenRestored.text, 'hello SECRET_GREEN')
+
+    await stopRedaction()
+    assert.equal(fs.existsSync(greenPaths.socketPath), false)
+    assert.deepEqual(redactionStatus(), { enabled: false, ready: true, error: null })
+  } finally {
+    await stopRedaction().catch(() => {})
+    if (blueChild && blueChild.exitCode === null && blueChild.signalCode === null) {
+      const closed = once(blueChild, 'close')
+      blueChild.kill('SIGKILL')
+      await closed
+    }
+    publishRedactionForTests(null)
     fs.rmSync(tmpRoot, { recursive: true, force: true })
   }
 })
