@@ -1045,6 +1045,7 @@ export async function handleCodexProtocol({
       apiKeyId: req.apiKeyRecord?.id || '',
       wsChainSessionId,
       isResponsesWs,
+      requestedModel: converted.body?.model || body?.model || '',
     })
   const resolvedAcquireSessionId =
     (effectiveIdentity?.generated ? callerSession || effectiveIdentity.sessionId : effectiveIdentity?.sessionId) ||
@@ -1061,6 +1062,16 @@ export async function handleCodexProtocol({
     !isManagedPool && Array.isArray(preCheck.scope?.allowed_vms) && preCheck.scope.allowed_vms.length > 0
       ? preCheck.scope.allowed_vms.map((id) => formatNodeKey('codex_vm', id))
       : undefined
+  const resolvedSessionIdSource =
+    effectiveIdentity?.generated && callerSession ? 'explicit' : effectiveIdentity?.sessionSource || null
+  const isDerivedCodexSession =
+    resolvedSessionIdSource === 'derived_first_turn' ||
+    resolvedSessionIdSource === 'derived_multi_turn' ||
+    resolvedSessionIdSource === 'derived_digest'
+  const hasPreviousResponseId = Boolean(
+    body?.previous_response_id || inboundSession.previous_response_id || req?._responsesWsReplay?.previous_response_id,
+  )
+  const gateDerivedCodexSessions = codex?.gate_derived_sessions === true
   const baseAcquireParams = {
     requestId: crypto.randomUUID(),
     originPoolId: resolvedOriginPoolId,
@@ -1076,15 +1087,14 @@ export async function handleCodexProtocol({
     protocol: protocol || 'openai.responses',
     machineId: effectiveIdentity?.machineId || null,
     sessionId: resolvedAcquireSessionId,
-    sessionIdSource:
-      effectiveIdentity?.generated && callerSession ? 'explicit' : effectiveIdentity?.sessionSource || null,
+    legacySessionId: !callerSession && effectiveIdentity?.legacySessionId ? effectiveIdentity.legacySessionId : null,
+    sessionIdSource: resolvedSessionIdSource,
     parentSessionId: effectiveIdentity?.parentSessionId || null,
     isEphemeralProbe: isResponsesWs ? false : Boolean(effectiveIdentity?.isEphemeralProbe),
     // Previous-response continuations must retain FIFO ordering on every attempt.
-    ...(codex.skip_session_gate &&
-    !body?.previous_response_id &&
-    !inboundSession.previous_response_id &&
-    !req?._responsesWsReplay?.previous_response_id
+    // Derived stateless sessions skip FIFO queuing by default (preserving L1 stickiness)
+    // unless `routing.codex.gate_derived_sessions` is explicitly enabled.
+    ...((codex.skip_session_gate || (isDerivedCodexSession && !gateDerivedCodexSessions)) && !hasPreviousResponseId
       ? { skipSessionGate: true }
       : {}),
     noQueue: allowQueue === false || !queueAllowedByHeaders(req.headers),

@@ -81,6 +81,7 @@ fn base_req(
         protocol: CompactString::const_new("anthropic"),
         machine_id: mid.map(CompactString::from),
         session_id: CompactString::from(sid),
+        legacy_session_id: None,
         session_id_source: Some(CompactString::const_new("caller")),
         parent_session_id: None,
         is_ephemeral_probe: false,
@@ -5399,4 +5400,174 @@ async fn sticky_session_disconnects_when_node_becomes_unschedulable_disabled_or_
     assert_eq!(l_fb2.resolved_pool_id, "pool_primary");
     assert_eq!(l_fb2.selected_node.node_key, "claude_vm:vm1");
     release_ok(&eng, &l_fb2.lease_id);
+}
+
+#[tokio::test]
+async fn legacy_session_id_dual_read_migrates_sticky_to_v2_and_derived_skip_gate_keeps_cache_first_l1()
+ {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    let pool = PoolConfig {
+        id: CompactString::const_new("pool_gem"),
+        intra_tier_strategy: IntraTierStrategy::CacheFirst,
+        session_sticky_enabled: true,
+        unbound_idle_first_window_seconds: 60,
+        members: vec![
+            member_cfg("gemini_env:g1", NodeType::GeminiEnv, "g1", 1),
+            member_cfg("gemini_env:g2", NodeType::GeminiEnv, "g2", 2),
+        ],
+        ..Default::default()
+    };
+    let nodes = vec![
+        node_cfg(
+            "gemini_env:g1",
+            NodeType::GeminiEnv,
+            "g1",
+            Provider::Google,
+            8,
+            4,
+            8,
+        ),
+        node_cfg(
+            "gemini_env:g2",
+            NodeType::GeminiEnv,
+            "g2",
+            Provider::Google,
+            8,
+            4,
+            8,
+        ),
+    ];
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes,
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+    });
+
+    // 1. Seed a v1 sticky binding on g2 (order 2, whereas g1 is order 1).
+    let mut r_v1 = base_req(
+        "req-v1",
+        "pool_gem",
+        "gemini-2.5-pro",
+        ModelFamily::Gemini,
+        "sess-v1-legacy",
+        None,
+    );
+    r_v1.protocol = CompactString::const_new("gemini");
+    r_v1.exclude_nodes = vec![CompactString::const_new("gemini_env:g1")];
+    r_v1.session_id_source = Some(CompactString::const_new("derived_multi_turn"));
+    let l_v1 = eng.acquire(r_v1).await.unwrap();
+    assert_eq!(l_v1.selected_node.node_key, "gemini_env:g2");
+    eng.commit(CommitRequest {
+        lease_id: l_v1.lease_id.clone(),
+    });
+    release_ok(&eng, &l_v1.lease_id);
+
+    // 2. Upgraded v2 request passes `legacy_session_id = Some("sess-v1-legacy")` without pin:
+    //    must read-fallback onto g2 (not cold-start on g1) and migrate sticky to `sess-v2-new`.
+    let mut r_v2 = base_req(
+        "req-v2",
+        "pool_gem",
+        "gemini-2.5-pro",
+        ModelFamily::Gemini,
+        "sess-v2-new",
+        None,
+    );
+    r_v2.protocol = CompactString::const_new("gemini");
+    r_v2.legacy_session_id = Some(CompactString::const_new("sess-v1-legacy"));
+    r_v2.session_id_source = Some(CompactString::const_new("derived_multi_turn"));
+    r_v2.skip_session_gate = true;
+    let l_v2 = eng.acquire(r_v2).await.unwrap();
+    assert_eq!(
+        l_v2.selected_node.node_key, "gemini_env:g2",
+        "v2 request must inherit existing v1 sticky node via legacy_session_id fallback"
+    );
+    assert_eq!(
+        l_v2.prior_node_key.as_deref(),
+        Some("gemini_env:g2"),
+        "v1->v2 migration must preserve prior_node_key"
+    );
+    assert!(!l_v2.stood_in);
+    assert!(l_v2.sticky_generation >= l_v1.sticky_generation);
+    eng.commit(CommitRequest {
+        lease_id: l_v2.lease_id.clone(),
+    });
+    release_ok(&eng, &l_v2.lease_id);
+
+    let v2_sticks = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        session_id: Some(CompactString::const_new("sess-v2-new")),
+        record_reset: Some(false),
+        ..Default::default()
+    });
+    assert_eq!(v2_sticks.bindings.len(), 1);
+    assert_eq!(v2_sticks.bindings[0].node_key, "gemini_env:g2");
+
+    // 3. Occupy g2 with a foreign session within `unbound_idle_first_window_seconds` while g1 stays idle.
+    let mut r_foreign = base_req(
+        "req-foreign",
+        "pool_gem",
+        "gemini-2.5-pro",
+        ModelFamily::Gemini,
+        "sess-foreign-other",
+        None,
+    );
+    r_foreign.protocol = CompactString::const_new("gemini");
+    r_foreign.exclude_nodes = vec![CompactString::const_new("gemini_env:g1")];
+    let l_foreign = eng.acquire(r_foreign).await.unwrap();
+    assert_eq!(l_foreign.selected_node.node_key, "gemini_env:g2");
+    eng.commit(CommitRequest {
+        lease_id: l_foreign.lease_id.clone(),
+    });
+
+    // 4. Two concurrent `derived_multi_turn` requests for `sess-v2-new` with `skip_session_gate = true`
+    //    must BOTH hit Stage 1 L1 sticky on g2 (NOT UnboundSkipOccupied to idle g1) AND run concurrently
+    //    without blocking on SessionGate FIFO.
+    let mut r_conc_a = base_req(
+        "req-conc-a",
+        "pool_gem",
+        "gemini-2.5-pro",
+        ModelFamily::Gemini,
+        "sess-v2-new",
+        None,
+    );
+    r_conc_a.protocol = CompactString::const_new("gemini");
+    r_conc_a.session_id_source = Some(CompactString::const_new("derived_multi_turn"));
+    r_conc_a.skip_session_gate = true;
+    let l_conc_a = eng.acquire(r_conc_a).await.unwrap();
+    assert_eq!(
+        l_conc_a.selected_node.node_key, "gemini_env:g2",
+        "derived skip_session_gate must preserve Stage 1 L1 sticky under CacheFirst occupancy"
+    );
+
+    let mut r_conc_b = base_req(
+        "req-conc-b",
+        "pool_gem",
+        "gemini-2.5-pro",
+        ModelFamily::Gemini,
+        "sess-v2-new",
+        None,
+    );
+    r_conc_b.protocol = CompactString::const_new("gemini");
+    r_conc_b.session_id_source = Some(CompactString::const_new("derived_multi_turn"));
+    r_conc_b.skip_session_gate = true;
+    let l_conc_b = tokio::time::timeout(Duration::from_millis(500), eng.acquire(r_conc_b))
+        .await
+        .expect("derived skip_session_gate must not block behind FIFO SessionGate")
+        .unwrap();
+    assert_eq!(l_conc_b.selected_node.node_key, "gemini_env:g2");
+
+    release_ok(&eng, &l_conc_b.lease_id);
+    release_ok(&eng, &l_conc_a.lease_id);
+    release_ok(&eng, &l_foreign.lease_id);
 }

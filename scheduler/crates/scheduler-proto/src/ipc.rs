@@ -336,6 +336,10 @@ pub struct AcquireRequest {
     #[serde(default)]
     pub machine_id: Option<CompactString>,
     pub session_id: CompactString,
+    /// Optional previous v1 derived session ID for read-only sticky lookup fallback
+    /// during rolling upgrades from v1 to v2 session derivation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_session_id: Option<CompactString>,
     #[serde(default)]
     pub session_id_source: Option<CompactString>,
     #[serde(default)]

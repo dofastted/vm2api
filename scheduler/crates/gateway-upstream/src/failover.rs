@@ -2198,7 +2198,7 @@ impl FailoverRunner {
             .effective_scheduler_allowed_models(req.model.as_str());
         let lower_model = req.model.to_ascii_lowercase();
 
-        let resolved_session = gateway_proto::resolve_scheduler_session_identity(
+        let resolved_session = gateway_proto::resolve_scheduler_session_identity_with_model(
             &gateway_proto::SessionIdentityInput {
                 request_id: ctx.request_id.as_str(),
                 pool_id: ctx.origin_pool_id.as_str(),
@@ -2209,6 +2209,7 @@ impl FailoverRunner {
                 headers: &ctx.headers,
                 body_json: &req.body_json,
             },
+            Some(req.model.as_str()),
         );
         let parent_session_id = resolved_session
             .parent_session_id
@@ -2274,6 +2275,7 @@ impl FailoverRunner {
             protocol: CompactString::const_new("anthropic.messages"),
             machine_id: ctx.device_id.clone(),
             session_id: resolved_session.session_id,
+            legacy_session_id: resolved_session.legacy_session_id,
             session_id_source: resolved_session.session_id_source,
             parent_session_id,
             is_ephemeral_probe,
@@ -4604,6 +4606,7 @@ mod keep_session_home_tests {
                 protocol: CompactString::const_new("anthropic"),
                 machine_id: None,
                 session_id: CompactString::const_new("sess-home-1"),
+                legacy_session_id: None,
                 session_id_source: None,
                 parent_session_id: None,
                 is_ephemeral_probe: false,
