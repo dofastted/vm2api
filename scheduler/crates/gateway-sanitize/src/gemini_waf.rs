@@ -191,9 +191,9 @@ pub const DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES: usize = 190_000;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum SystemPlacementMode {
     /// Keep leading directives in `systemInstruction` (`directives`, canonical `"system_prompt_append"`).
-    #[default]
     System,
-    /// Relocate caller leading directives into `<attached_system_prompt>` on the first `User` turn (`"contents"`).
+    /// Relocate caller leading directives into `<attached_system_prompt>` on the first `User` turn (`"contents"`, default).
+    #[default]
     UserAttachment,
     /// Strip caller leading directives completely (retaining optional `global_prompt`, `"strip"`).
     Strip,
@@ -217,7 +217,7 @@ impl SystemPlacementMode {
             }
             "strip" | "stripped" | "drop" | "none" | "strict_pure" if allow_strip => Self::Strip,
             "system_prompt_append" | "system" | "append" | "system_instruction" => Self::System,
-            _ => Self::System,
+            _ => Self::UserAttachment,
         }
     }
 }
@@ -239,7 +239,7 @@ impl<'de> Deserialize<'de> for SystemPlacementMode {
         let raw = Option::<String>::deserialize(deserializer)?;
         Ok(match raw.as_deref() {
             Some(s) => Self::from_policy_str(s, true),
-            None => Self::System,
+            None => Self::UserAttachment,
         })
     }
 }
@@ -352,7 +352,7 @@ const fn default_min_data_url_bytes() -> usize {
 impl Default for GeminiWafConfig {
     fn default() -> Self {
         Self {
-            system_placement: SystemPlacementMode::System,
+            system_placement: SystemPlacementMode::UserAttachment,
             inbound_system_mode: InboundSystemMode::Default,
             system_prompt_rules: Vec::new(),
             global_prompt: None,
@@ -535,7 +535,7 @@ impl GeminiWafConfig {
                     self.system_placement = SystemPlacementMode::from_policy_str(s, false);
                 }
                 Value::Null => {
-                    self.system_placement = SystemPlacementMode::System;
+                    self.system_placement = SystemPlacementMode::UserAttachment;
                 }
                 _ => {}
             }
@@ -5903,9 +5903,12 @@ mod tests {
         req.after_parse();
 
         let mut draft = AttemptDraft::from_shared(Arc::new(req));
-        GeminiWafPreSanitizer::default()
-            .sanitize(&mut draft, &make_gemini_ctx())
-            .unwrap();
+        GeminiWafPreSanitizer::new(GeminiWafConfig {
+            system_placement: SystemPlacementMode::System,
+            ..GeminiWafConfig::default()
+        })
+        .sanitize(&mut draft, &make_gemini_ctx())
+        .unwrap();
 
         assert!(draft.directives().is_empty());
         let FlatBlock::Text { text, .. } = &draft.items()[0].block else {
@@ -5940,9 +5943,12 @@ mod tests {
         req.after_parse();
 
         let mut draft = AttemptDraft::from_shared(Arc::new(req));
-        GeminiWafPreSanitizer::default()
-            .sanitize(&mut draft, &make_gemini_ctx())
-            .unwrap();
+        GeminiWafPreSanitizer::new(GeminiWafConfig {
+            system_placement: SystemPlacementMode::System,
+            ..GeminiWafConfig::default()
+        })
+        .sanitize(&mut draft, &make_gemini_ctx())
+        .unwrap();
 
         assert_eq!(draft.items().len(), 2);
         assert_eq!(
@@ -5996,9 +6002,12 @@ mod tests {
             }
             req.after_parse();
             let mut draft = AttemptDraft::from_shared(Arc::new(req));
-            GeminiWafPreSanitizer::default()
-                .sanitize(&mut draft, &make_gemini_ctx())
-                .unwrap();
+            GeminiWafPreSanitizer::new(GeminiWafConfig {
+                system_placement: SystemPlacementMode::System,
+                ..GeminiWafConfig::default()
+            })
+            .sanitize(&mut draft, &make_gemini_ctx())
+            .unwrap();
             draft
         };
 
@@ -6045,6 +6054,7 @@ mod tests {
             "compatibility": {
                 "craggemini_persona_preset": "official_full",
                 "craggemini_inbound_system_mode": "keyword_replace",
+                "craggemini_system_placement": "system_prompt_append",
                 "craggemini_system_prompt": "Follow team guidelines.",
                 "craggemini_prompt_normalization": "auto",
                 "craggemini_system_prompt_rules": [
@@ -6226,6 +6236,7 @@ mod tests {
         let mut draft_off = AttemptDraft::from_shared(Arc::new(req_off));
         let off_sanitizer =
             GeminiWafPreSanitizer::new(GeminiWafConfig::from_routing_json(&json!({
+                "compatibility": { "craggemini_system_placement": "system_prompt_append" },
                 "gemini": { "waf_sanitizer": { "enabled": false } }
             })));
         off_sanitizer
@@ -6288,9 +6299,12 @@ mod tests {
         let mut ctx = make_gemini_ctx();
         ctx.persona_preset = Some(CompactString::const_new("official_full"));
 
-        GeminiWafPreSanitizer::default()
-            .sanitize(&mut draft, &ctx)
-            .unwrap();
+        GeminiWafPreSanitizer::new(GeminiWafConfig {
+            system_placement: SystemPlacementMode::System,
+            ..GeminiWafConfig::default()
+        })
+        .sanitize(&mut draft, &ctx)
+        .unwrap();
 
         // Host tags deconflicted in `official_full`
         assert_eq!(
@@ -6394,9 +6408,12 @@ mod tests {
         req_mixed.after_parse();
 
         let mut draft_mixed = AttemptDraft::from_shared(Arc::new(req_mixed));
-        GeminiWafPreSanitizer::default()
-            .sanitize(&mut draft_mixed, &make_gemini_ctx())
-            .unwrap();
+        GeminiWafPreSanitizer::new(GeminiWafConfig {
+            system_placement: SystemPlacementMode::System,
+            ..GeminiWafConfig::default()
+        })
+        .sanitize(&mut draft_mixed, &make_gemini_ctx())
+        .unwrap();
         assert_eq!(draft_mixed.directives().len(), 1);
         assert_eq!(
             draft_mixed.directives()[0].text,
@@ -6469,9 +6486,12 @@ mod tests {
             // 1. Default mode: strips all official prompts across Leading, AfterItem, and user `<system-reminder>`,
             //    while preserving custom text, `# Environment Variables`, and fenced code blocks.
             let mut draft_def = AttemptDraft::from_shared(Arc::new(req.clone()));
-            GeminiWafPreSanitizer::default()
-                .sanitize(&mut draft_def, &make_gemini_ctx())
-                .unwrap();
+            GeminiWafPreSanitizer::new(GeminiWafConfig {
+                system_placement: SystemPlacementMode::System,
+                ..GeminiWafConfig::default()
+            })
+            .sanitize(&mut draft_def, &make_gemini_ctx())
+            .unwrap();
 
             assert_eq!(draft_def.directives().len(), 2, "proto={proto:?}");
             assert_eq!(draft_def.directives()[0].position, DirectivePos::Leading);
@@ -6553,9 +6573,12 @@ mod tests {
         let mut draft_legacy_zero = AttemptDraft::from_shared(Arc::new(make_req()));
         let mut ctx_zero = make_gemini_ctx();
         ctx_zero.persona_preset = Some(CompactString::const_new("zero"));
-        GeminiWafPreSanitizer::default()
-            .sanitize(&mut draft_legacy_zero, &ctx_zero)
-            .unwrap();
+        GeminiWafPreSanitizer::new(GeminiWafConfig {
+            system_placement: SystemPlacementMode::System,
+            ..GeminiWafConfig::default()
+        })
+        .sanitize(&mut draft_legacy_zero, &ctx_zero)
+        .unwrap();
         assert_eq!(
             draft_legacy_zero.directives()[0].text,
             "<identity>Custom role</identity>\n<USER_REQUEST>Rules</USER_REQUEST>"
@@ -6568,9 +6591,12 @@ mod tests {
             json!({ "acp_admission_v1": true }),
         );
         let mut draft_acp_zero = AttemptDraft::from_shared(Arc::new(req_acp));
-        GeminiWafPreSanitizer::default()
-            .sanitize(&mut draft_acp_zero, &ctx_zero)
-            .unwrap();
+        GeminiWafPreSanitizer::new(GeminiWafConfig {
+            system_placement: SystemPlacementMode::System,
+            ..GeminiWafConfig::default()
+        })
+        .sanitize(&mut draft_acp_zero, &ctx_zero)
+        .unwrap();
         assert_eq!(
             draft_acp_zero.directives()[0].text,
             "<caller_identity>Custom role</caller_identity>\n<caller_request>Rules</caller_request>"
@@ -6699,9 +6725,12 @@ mod tests {
         req.after_parse();
 
         let mut draft = AttemptDraft::from_shared(Arc::new(req));
-        GeminiWafPreSanitizer::default()
-            .sanitize(&mut draft, &make_gemini_ctx())
-            .unwrap();
+        GeminiWafPreSanitizer::new(GeminiWafConfig {
+            system_placement: SystemPlacementMode::System,
+            ..GeminiWafConfig::default()
+        })
+        .sanitize(&mut draft, &make_gemini_ctx())
+        .unwrap();
 
         assert_eq!(draft.directives().len(), 3);
         assert_eq!(draft.directives()[0].origin, DirectiveOrigin::CustomSystem);
@@ -6743,14 +6772,20 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(cfg.inbound_system_mode, InboundSystemMode::Default);
-        assert_eq!(cfg.system_placement, SystemPlacementMode::System);
+        assert_eq!(cfg.system_placement, SystemPlacementMode::UserAttachment);
 
         let mut draft = AttemptDraft::from_shared(Arc::new(req));
         GeminiWafPreSanitizer::new(cfg)
             .sanitize(&mut draft, &make_gemini_ctx())
             .unwrap();
-        assert_eq!(draft.directives().len(), 1);
-        assert_eq!(draft.directives()[0].text, "Keep after downgrade.");
+        assert!(draft.directives().is_empty());
+        let FlatBlock::Text { text, .. } = &draft.items()[0].block else {
+            panic!("expected attached system prompt block in turn 0");
+        };
+        assert_eq!(
+            text,
+            "<attached_system_prompt>\nKeep after downgrade.\n</attached_system_prompt>"
+        );
     }
 
     fn run_naive_place_then_waf_for_order_test(
@@ -6821,6 +6856,7 @@ mod tests {
             "userattachment",
             "attach",
             "user_contents",
+            "",
         ] {
             let cfg = GeminiWafConfig::from_routing_json(&json!({
                 "compatibility": { "craggemini_system_placement": alias }
@@ -6839,7 +6875,6 @@ mod tests {
             "system",
             "append",
             "system_instruction",
-            "",
         ] {
             let cfg = GeminiWafConfig::from_routing_json(&json!({
                 "compatibility": { "craggemini_system_placement": alias }

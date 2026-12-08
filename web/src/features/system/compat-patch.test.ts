@@ -54,13 +54,21 @@ describe('system prompt save body', () => {
       persona_preset: 'official_full',
       craggemini_persona_preset: 'zero',
     })
-    expect(googleZero).toBe('已保存 · Google · 0注入')
+    expect(googleZero).toBe('已保存 · Google · 0注入 · 首条用户消息内嵌')
     expect(googleZero).not.toMatch(/crag|antigravity|agy/i)
 
     const googleOfficial = systemPromptSaveToast('google', {
       craggemini_persona_preset: 'official_full',
     })
-    expect(googleOfficial).toBe('已保存 · Google · 官方提示词')
+    expect(googleOfficial).toBe(
+      '已保存 · Google · 官方提示词 · 首条用户消息内嵌'
+    )
+
+    const googleAppend = systemPromptSaveToast('google', {
+      craggemini_persona_preset: 'official_full',
+      craggemini_system_placement: 'system_prompt_append',
+    })
+    expect(googleAppend).toBe('已保存 · Google · 官方提示词')
 
     const anthropicSynced = systemPromptSaveToast(
       'anthropic',
@@ -126,7 +134,7 @@ describe('system prompt save body', () => {
       systemPromptSaveToast('google', {
         craggemini_persona_preset: 'zero_inject',
       })
-    ).toBe('已保存 · Google · 0注入')
+    ).toBe('已保存 · Google · 0注入 · 首条用户消息内嵌')
   })
 
   it('round-trips usage_passthrough_presets ON -> OFF cleanly with compatibilityPatch', () => {
@@ -236,14 +244,14 @@ describe('system prompt save body', () => {
       craggemini_persona_preset: 'zero',
       craggemini_inbound_system_mode: 'keyword_replace',
     })
-    expect(keywordToast).toBe('已保存 · Google · 0注入 · 关键字过滤')
+    expect(keywordToast).toBe(
+      '已保存 · Google · 0注入 · 关键字过滤 · 首条用户消息内嵌'
+    )
     expect(keywordToast).not.toMatch(/crag|antigravity|agy/i)
   })
 
   it('serializes craggemini_system_placement diff-only in compatibilityPatch, preserves it under strict_pure, and formats Google toast cleanly', () => {
-    expect(cragGeminiSystemPlacementFromCompat(undefined)).toBe(
-      'system_prompt_append'
-    )
+    expect(cragGeminiSystemPlacementFromCompat(undefined)).toBe('contents')
     expect(
       cragGeminiSystemPlacementFromCompat({
         craggemini_system_placement: 'user_attachment',

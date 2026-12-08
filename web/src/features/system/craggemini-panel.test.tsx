@@ -125,10 +125,15 @@ describe('Google system prompt panel', () => {
     expect(payload).toEqual({
       provider: 'google',
       mode: 'official_full',
+      system_placement: 'contents',
       system_prompt: {
         official_base: '<Google 官方系统提示词与工作区规则（锁定原样）>',
         global_prompt: 'Be terse.',
-        caller_system: '‹调用方 system›',
+      },
+      contents_attachment: {
+        placement: 'first_user_message',
+        wrapper: '<attached_system_prompt>',
+        text: '<attached_system_prompt>\n‹调用方 system›\n</attached_system_prompt>',
       },
     })
     expect(JSON.stringify(payload)).not.toMatch(/crag|antigravity|\bagy\b/i)
@@ -353,6 +358,8 @@ describe('Google system prompt panel', () => {
       provider: 'google',
       mode: 'official_full',
       inbound_system_mode: 'strict_pure',
+      system_placement: 'contents',
+      effective_placement: 'stripped',
       system_prompt: {
         official_base: '<Google 官方系统提示词与工作区规则（锁定原样）>',
       },
@@ -360,9 +367,7 @@ describe('Google system prompt panel', () => {
   })
 
   it('normalizes, validates, switches, and previews craggemini_system_placement separately from inbound content mode', () => {
-    expect(cragGeminiSystemPlacementFromCompat(undefined)).toBe(
-      'system_prompt_append'
-    )
+    expect(cragGeminiSystemPlacementFromCompat(undefined)).toBe('contents')
     expect(
       cragGeminiSystemPlacementFromCompat({
         craggemini_system_placement: 'system_prompt_append',
@@ -401,19 +406,19 @@ describe('Google system prompt panel', () => {
       '系统提示词落位通道'
     )
 
-    // Default panel separates 内容策略 and 落位通道 with system_prompt_append active
+    // Default panel separates 内容策略 and 落位通道 with contents active by default
     const defaultHtml = renderToStaticMarkup(
       <CragGeminiPanel compat={{}} onChange={() => {}} />
     )
     expect(defaultHtml).toContain('入站系统提示词模式（内容策略）')
     expect(defaultHtml).toContain('入站系统提示词落位通道')
     expect(defaultHtml).toMatch(
-      /<button(?=[^>]*data-testid="google-system-placement-system_prompt_append")(?=[^>]*aria-checked="true")/
+      /<button(?=[^>]*data-testid="google-system-placement-contents")(?=[^>]*aria-checked="true")/
     )
     expect(defaultHtml).toMatch(
-      /<button(?=[^>]*data-testid="google-system-placement-contents")(?=[^>]*aria-checked="false")/
+      /<button(?=[^>]*data-testid="google-system-placement-system_prompt_append")(?=[^>]*aria-checked="false")/
     )
-    expect(defaultHtml).not.toContain('google-contents-placement-callout')
+    expect(defaultHtml).toContain('google-contents-placement-callout')
     expect(defaultHtml).not.toMatch(
       /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
     )

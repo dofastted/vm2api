@@ -25,8 +25,8 @@ export const CRAGGEMINI_INBOUND_SYSTEM_MODES = [
   'keyword_replace',
 ] as const
 export const CRAGGEMINI_SYSTEM_PLACEMENTS = [
-  'system_prompt_append',
   'contents',
+  'system_prompt_append',
 ] as const
 export const CRAGGEMINI_RULE_MAX_COUNT = 64
 export const CRAGGEMINI_RULE_ID_MAX = 64
@@ -80,15 +80,14 @@ export function cragGeminiSystemPlacementFromCompat(
     .trim()
     .toLowerCase()
   if (
-    raw === 'contents' ||
-    raw === 'user_attachment' ||
-    raw === 'userattachment' ||
-    raw === 'attach' ||
-    raw === 'user_contents'
+    raw === 'system_prompt_append' ||
+    raw === 'system' ||
+    raw === 'append' ||
+    raw === 'system_instruction'
   ) {
-    return 'contents'
+    return 'system_prompt_append'
   }
-  return 'system_prompt_append'
+  return 'contents'
 }
 
 export function normalizeCragGeminiRule(
@@ -288,7 +287,7 @@ export function buildGoogleRawJsonPayload(
   withCaller: boolean,
   inboundMode: CragGeminiInboundSystemMode = 'default',
   rules: readonly CragGeminiSystemPromptRule[] = [],
-  placement: CragGeminiSystemPlacement = 'system_prompt_append'
+  placement: CragGeminiSystemPlacement = 'contents'
 ) {
   const trimmedGlobal = globalPrompt.trim()
   let callerSystem: string | undefined
