@@ -3362,7 +3362,9 @@ fn stamp_last_cacheable_block(msg: &mut Value, ttl: CacheTtl) {
 // ============================================================================
 
 fn strip_1m_model_suffix(raw_model: &str) -> (String, bool) {
-    if raw_model.len() > 4 && raw_model[raw_model.len() - 4..].eq_ignore_ascii_case("[1m]") {
+    if raw_model.len() > 4
+        && raw_model.as_bytes()[raw_model.len() - 4..].eq_ignore_ascii_case(b"[1m]")
+    {
         (raw_model[..raw_model.len() - 4].to_owned(), true)
     } else {
         (raw_model.to_owned(), false)
@@ -3371,8 +3373,8 @@ fn strip_1m_model_suffix(raw_model: &str) -> (String, bool) {
 
 fn match_leading_pasted_open(s: &str) -> Option<(usize, &str)> {
     const OPEN_PREFIX: &str = "<pasted_content";
-    if !s.is_char_boundary(OPEN_PREFIX.len())
-        || !s[..OPEN_PREFIX.len()].eq_ignore_ascii_case(OPEN_PREFIX)
+    if s.len() < OPEN_PREFIX.len()
+        || !s.as_bytes()[..OPEN_PREFIX.len()].eq_ignore_ascii_case(OPEN_PREFIX.as_bytes())
     {
         return None;
     }
@@ -3384,7 +3386,7 @@ fn match_leading_pasted_open(s: &str) -> Option<(usize, &str)> {
     if ws_trimmed.len() == after_tag.len() {
         return None;
     }
-    if !ws_trimmed.is_char_boundary(4) || !ws_trimmed[..4].eq_ignore_ascii_case("id=\"") {
+    if ws_trimmed.len() < 4 || !ws_trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"id=\"") {
         return None;
     }
     let id_and_rest = &ws_trimmed[4..];
@@ -3418,8 +3420,8 @@ fn find_pasted_content_close(haystack: &str, open_id: &str) -> Option<(usize, us
                 return Some((tag_start, tag_end));
             }
             if !open_id.is_empty()
-                && attr.is_char_boundary(4)
-                && attr[..4].eq_ignore_ascii_case("id=\"")
+                && attr.len() >= 4
+                && attr.as_bytes()[..4].eq_ignore_ascii_case(b"id=\"")
             {
                 if let Some(val) = attr[4..].strip_suffix('"') {
                     if val.eq_ignore_ascii_case(open_id) {
@@ -6819,5 +6821,32 @@ mod tests {
             out48.payload.context_management.is_some(),
             "opus-4-8 with adaptive thinking may include clear_thinking_20251015"
         );
+    }
+
+    #[test]
+    fn strip_1m_model_suffix_handles_multibyte_utf8_without_panicking() {
+        // `'型'` spans bytes 10..13 in `"claude-模型ab"` (len = 15 -> 15 - 4 = 11 mid-codepoint).
+        assert_eq!(
+            strip_1m_model_suffix("claude-模型ab"),
+            ("claude-模型ab".to_owned(), false)
+        );
+        assert_eq!(
+            strip_1m_model_suffix("claude-模型[1M]"),
+            ("claude-模型".to_owned(), true)
+        );
+    }
+
+    #[test]
+    fn pasted_content_helpers_handle_multibyte_utf8() {
+        assert!(match_leading_pasted_open("DE.md — 全局配置（公共层）").is_none());
+        assert!(match_leading_pasted_open("<pasted_content 中—文🎉>").is_none());
+        assert!(
+            find_pasted_content_close(
+                "body </pasted_content a—全局> rest </pasted_content id=\"deadbeef\">",
+                "deadbeef"
+            )
+            .is_some()
+        );
+        assert!(find_pasted_content_close("body </pasted_content 中—文🎉>", "deadbeef").is_none());
     }
 }

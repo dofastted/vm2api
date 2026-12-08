@@ -1360,6 +1360,31 @@ pub(crate) async fn authenticate_and_check_quota(
     uri: &Uri,
     proto: WireProtocol,
 ) -> Result<ApiKeyAuthRecord, Response> {
+    authenticate_and_gate_quota(dp, rate_limiter, headers, uri, proto, true)
+        .await
+        .map(|(rec, _)| rec)
+}
+
+pub(crate) async fn authenticate_and_peek_quota(
+    dp: &GatewayDataPlane,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    headers: &http::HeaderMap,
+    uri: &Uri,
+    proto: WireProtocol,
+) -> Result<ApiKeyAuthRecord, Response> {
+    authenticate_and_gate_quota(dp, rate_limiter, headers, uri, proto, false)
+        .await
+        .map(|(rec, _)| rec)
+}
+
+async fn authenticate_and_gate_quota(
+    dp: &GatewayDataPlane,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    headers: &http::HeaderMap,
+    uri: &Uri,
+    proto: WireProtocol,
+    consume_rpm: bool,
+) -> Result<(ApiKeyAuthRecord, Option<u64>), Response> {
     let Some(raw_key) = extract_api_key_token_with_uri(headers, Some(uri)) else {
         return Err(localized_error_response(
             proto,
@@ -1460,13 +1485,23 @@ pub(crate) async fn authenticate_and_check_quota(
     }
 
     let rpm_limit = api_key.effective_rpm();
+    let mut rpm_reset_at_ms = None;
     if rpm_limit > 0 {
-        match dp
-            .auth_store
-            .check_and_incr_rpm(api_key.id.as_str(), rpm_limit, now_ms)
-            .await
-        {
-            Ok(res) if res.allowed => {}
+        let rpm_check = if consume_rpm {
+            dp.auth_store
+                .check_and_incr_rpm(api_key.id.as_str(), rpm_limit, now_ms)
+                .await
+        } else {
+            dp.auth_store
+                .check_rpm_peek(api_key.id.as_str(), rpm_limit, now_ms)
+                .await
+        };
+        match rpm_check {
+            Ok(res) if res.allowed => {
+                if consume_rpm {
+                    rpm_reset_at_ms = Some(res.reset_at_ms);
+                }
+            }
             Ok(res) => {
                 let retry_after = res.retry_after_sec.max(1);
                 let mut resp = localized_error_response(
@@ -1492,7 +1527,7 @@ pub(crate) async fn authenticate_and_check_quota(
         }
     }
 
-    Ok(api_key)
+    Ok((api_key, rpm_reset_at_ms))
 }
 
 pub(crate) async fn acquire_key_and_user_conc_or_429(
@@ -1675,16 +1710,18 @@ async fn handle_unified_http(
         }
     }
 
-    let api_key = match authenticate_and_check_quota(
+    let consume_rpm = !endpoint_kind.is_count_tokens();
+    let (api_key, rpm_reset_at_ms) = match authenticate_and_gate_quota(
         dp,
         state.rate_limiter.as_ref(),
         &parts.headers,
         &parts.uri,
         proto,
+        consume_rpm,
     )
     .await
     {
-        Ok(rec) => rec,
+        Ok(res) => res,
         Err(resp) => return resp,
     };
 
@@ -1710,9 +1747,17 @@ async fn handle_unified_http(
     // Enforce API key & user concurrency limit; hold RAII permit until streaming response completes.
     let conc_permit = match acquire_key_and_user_conc_or_429(dp, &api_key, proto).await {
         Ok(permit) => permit,
-        Err(resp) => return resp,
+        Err(resp) => {
+            if let Some(reset_ms) = rpm_reset_at_ms {
+                dp.auth_store
+                    .rollback_rpm(api_key.id.as_str(), reset_ms)
+                    .await;
+            }
+            return resp;
+        }
     };
 
+    let api_key_id = api_key.id.clone();
     let client_ip = extract_client_ip(&parts.headers);
     let u_ctx = UnifiedRequestContext {
         request_id: req_id,
@@ -1730,6 +1775,11 @@ async fn handle_unified_http(
     match dp.failover.execute_unified(u_ctx).await {
         Ok(UnifiedExecutionOutcome::FallbackToNode) => {
             drop(conc_permit);
+            if let Some(reset_ms) = rpm_reset_at_ms {
+                dp.auth_store
+                    .rollback_rpm(api_key_id.as_str(), reset_ms)
+                    .await;
+            }
             let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
             proxy_http_streaming(state, rebuilt, inflight).await
         }

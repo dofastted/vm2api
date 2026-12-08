@@ -145,7 +145,8 @@ pub(crate) fn parse_rfc3339_ms(input: &str) -> Option<u64> {
         return None;
     }
     let bytes = s.as_bytes();
-    if bytes[4] != b'-'
+    if !bytes[..19].is_ascii()
+        || bytes[4] != b'-'
         || bytes[7] != b'-'
         || (bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ')
         || bytes[13] != b':'
@@ -188,6 +189,7 @@ pub(crate) fn parse_rfc3339_ms(input: &str) -> Option<u64> {
     let offset_secs: i64 = if rest.eq_ignore_ascii_case("Z") {
         0
     } else if rest.len() == 6
+        && rest.is_ascii()
         && (rest.starts_with('+') || rest.starts_with('-'))
         && rest.as_bytes()[3] == b':'
     {
@@ -220,4 +222,17 @@ pub(crate) fn parse_rfc3339_ms(input: &str) -> Option<u64> {
         return None;
     }
     (secs as u64).checked_mul(1000)?.checked_add(millis)
+}
+
+#[cfg(test)]
+mod utf8_timestamp_tests {
+    use super::*;
+
+    #[test]
+    fn parse_rfc3339_ms_handles_multibyte_utf8_at_seconds_and_offset_without_panicking() {
+        // `'中'` spans bytes 17..20 (`s.len() == 23 >= 20` and all delimiter checks pass).
+        assert_eq!(parse_rfc3339_ms("2026-12-08T10:42:中文"), None);
+        assert_eq!(parse_rfc3339_ms("2026-12-08T10:42:00+08:é"), None);
+        assert!(parse_rfc3339_ms("2026-12-08T10:42:00.250Z").is_some());
+    }
 }

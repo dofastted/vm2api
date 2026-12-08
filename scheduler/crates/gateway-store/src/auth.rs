@@ -2094,6 +2094,117 @@ impl AuthStore for GatewayAuthStore {
             .unwrap_or(0)
     }
 
+    async fn check_rpm_peek(
+        &self,
+        key_id: &str,
+        limit: u32,
+        now_ms: u64,
+    ) -> Result<RpmCheckResult, StoreError> {
+        if limit == 0 || key_id.is_empty() {
+            return Ok(RpmCheckResult::allowed_unlimited(now_ms));
+        }
+        const WIN_SEC: u64 = 60;
+        if let Some(now_sec) = self.redis_now_sec().await {
+            if let Some(mut conn) = self.cache.state_redis_connection() {
+                let bucket = now_sec / WIN_SEC;
+                let reset_sec = (bucket + 1) * WIN_SEC;
+                let retry_after_sec = reset_sec.saturating_sub(now_sec).max(1);
+                let rkey = self
+                    .cache
+                    .redis_key(&format!("{RPM_KEY_PREFIX}key:{key_id}:{bucket}"));
+                let val: Option<Option<String>> = self
+                    .cache
+                    .state_redis_op(async {
+                        redis::cmd("GET").arg(&rkey).query_async(&mut conn).await
+                    })
+                    .await;
+                if let Some(raw_opt) = val {
+                    let count = raw_opt
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0)
+                        .max(0) as u32;
+                    if count >= limit {
+                        return Ok(RpmCheckResult {
+                            allowed: false,
+                            current: count,
+                            limit,
+                            retry_after_sec,
+                            reset_at_ms: reset_sec * 1_000,
+                        });
+                    }
+                    return Ok(RpmCheckResult {
+                        allowed: true,
+                        current: count,
+                        limit,
+                        retry_after_sec: 0,
+                        reset_at_ms: reset_sec * 1_000,
+                    });
+                }
+            }
+        }
+
+        let now_sec = now_ms / 1_000;
+        let bucket = now_sec / WIN_SEC;
+        let reset_sec = (bucket + 1) * WIN_SEC;
+        let retry_after_sec = reset_sec.saturating_sub(now_sec).max(1);
+        let local_key = format!("key:{key_id}:{bucket}");
+        let count = self
+            .local_rpm
+            .get(&local_key)
+            .filter(|e| e.1 > now_ms)
+            .map(|e| e.0)
+            .unwrap_or(0);
+        if count >= limit {
+            return Ok(RpmCheckResult {
+                allowed: false,
+                current: count,
+                limit,
+                retry_after_sec,
+                reset_at_ms: reset_sec * 1_000,
+            });
+        }
+        Ok(RpmCheckResult {
+            allowed: true,
+            current: count,
+            limit,
+            retry_after_sec: 0,
+            reset_at_ms: reset_sec * 1_000,
+        })
+    }
+
+    async fn rollback_rpm(&self, key_id: &str, reset_at_ms: u64) {
+        const WIN_SEC: u64 = 60;
+        if key_id.is_empty() || reset_at_ms < WIN_SEC * 1_000 {
+            return;
+        }
+        let bucket = (reset_at_ms / 1_000 / WIN_SEC).saturating_sub(1);
+        if let Some(mut conn) = self.cache.state_redis_connection() {
+            let rkey = self
+                .cache
+                .redis_key(&format!("{RPM_KEY_PREFIX}key:{key_id}:{bucket}"));
+            let rolled: Option<i64> = self
+                .cache
+                .state_redis_op(async {
+                    redis::Script::new(
+                        "local v = tonumber(redis.call('GET', KEYS[1]) or '0') or 0; \
+                         if v > 0 then return redis.call('DECR', KEYS[1]) end; \
+                         return 0",
+                    )
+                    .key(&rkey)
+                    .invoke_async(&mut conn)
+                    .await
+                })
+                .await;
+            if rolled.is_some() {
+                return;
+            }
+        }
+        let local_key = format!("key:{key_id}:{bucket}");
+        if let Some(mut entry) = self.local_rpm.get_mut(&local_key) {
+            entry.0 = entry.0.saturating_sub(1);
+        }
+    }
+
     async fn active_concurrency_counts(
         &self,
         key_id: &str,
@@ -3558,6 +3669,18 @@ mod atomic_window_tests {
             .unwrap();
         assert!(!r3.allowed && r3.current == 2 && r3.retry_after_sec >= 1);
         assert_eq!(auth.peek_rpm_count("ak_req", base_ms + 2_000).await, 2);
+        let peek_full = auth
+            .check_rpm_peek("ak_req", 2, base_ms + 2_000)
+            .await
+            .unwrap();
+        assert!(!peek_full.allowed && peek_full.current == 2 && peek_full.retry_after_sec >= 1);
+        auth.rollback_rpm("ak_req", r2.reset_at_ms).await;
+        let peek_after_rb = auth
+            .check_rpm_peek("ak_req", 2, base_ms + 2_000)
+            .await
+            .unwrap();
+        assert!(peek_after_rb.allowed && peek_after_rb.current == 1);
+        assert_eq!(auth.peek_rpm_count("ak_req", base_ms + 2_000).await, 1);
         let r4 = auth
             .check_and_incr_rpm("ak_req", 2, base_ms + 60_000)
             .await
@@ -3666,6 +3789,47 @@ mod atomic_window_tests {
         assert_eq!(page2.items[0].id, "log-1");
 
         pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn local_rpm_peek_does_not_burn_slots_and_rollback_restores_exact_bucket() {
+        let pool = build_pg_pool("postgresql://vm2api:test@127.0.0.1:1/vm2api", 2).unwrap();
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let auth = GatewayAuthStore::new(
+            crate::db::StoreDatabase::Postgres(pool),
+            cache,
+            AuthStoreConfig::default(),
+        );
+        let base_ms: u64 = 1_800_000_000_000;
+
+        for offset in [0_u64, 1_000, 2_000] {
+            let peek = auth
+                .check_rpm_peek("ak_local_1", 1, base_ms + offset)
+                .await
+                .unwrap();
+            assert!(peek.allowed && peek.current == 0);
+        }
+        assert_eq!(auth.peek_rpm_count("ak_local_1", base_ms + 2_000).await, 0);
+
+        let acq = auth
+            .check_and_incr_rpm("ak_local_1", 1, base_ms + 59_000)
+            .await
+            .unwrap();
+        assert!(acq.allowed && acq.current == 1);
+        let blocked = auth
+            .check_rpm_peek("ak_local_1", 1, base_ms + 59_500)
+            .await
+            .unwrap();
+        assert!(!blocked.allowed && blocked.current == 1 && blocked.retry_after_sec >= 1);
+
+        // Rollback via `reset_at_ms` targets the exact bucket even if called after minute rollover.
+        auth.rollback_rpm("ak_local_1", acq.reset_at_ms).await;
+        assert_eq!(auth.peek_rpm_count("ak_local_1", base_ms + 59_500).await, 0);
+        let re_peek = auth
+            .check_rpm_peek("ak_local_1", 1, base_ms + 59_500)
+            .await
+            .unwrap();
+        assert!(re_peek.allowed && re_peek.current == 0);
     }
 }
 

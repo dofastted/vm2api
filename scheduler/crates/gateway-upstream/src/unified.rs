@@ -7408,6 +7408,24 @@ mod tests {
             resolve_gemini_model_group(&fleet, "models/gemini-2.5-pro", Some("high")).as_deref(),
             Some("gemini-2.5-pro-high")
         );
+
+        // Multi-byte UTF-8 / CJK / emoji crossing byte offsets 3 and 7 must never panic.
+        for utf8_model in [
+            "DE.md — 全局配置（公共层）",
+            "ab—模型",
+            "a🎉模型",
+            "中文模型名称",
+        ] {
+            assert_eq!(quota_group_for_model(utf8_model).as_deref(), Some("gemini"));
+            assert_eq!(
+                resolve_gemini_model_group(&fleet, utf8_model, None).as_deref(),
+                Some("gemini")
+            );
+            assert_eq!(
+                resolve_gemini_model_group(&fleet, utf8_model, Some("high")).as_deref(),
+                Some(format!("{}-high", utf8_model.to_ascii_lowercase()).as_str())
+            );
+        }
     }
 
     #[test]
