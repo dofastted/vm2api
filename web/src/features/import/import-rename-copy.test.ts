@@ -70,3 +70,130 @@ describe('Codex package import host mode', () => {
     expect(done?.detail).toBe('')
   })
 })
+
+describe('Stateless v2 and Gemini package facts & progress', () => {
+  it('parses stateless v2 Anthropic package with email, fingerprint and http proxy', () => {
+    const facts = readPackageFacts(
+      JSON.stringify({
+        type: 'vm2api-vm-package',
+        version: 2,
+        stateless: true,
+        vm: {
+          name: null,
+          platform: 'anthropic',
+          family: 'claude',
+          runtime_type: 'kvm',
+          kernel: 'ubuntu-24.04',
+        },
+        account: { email: 'alice@example.com' },
+        proxy: { kind: 'http', host: '198.51.100.1', port: 8080 },
+        environment: {
+          machine_profile: { os_family: 'darwin', hostname: 'alice-mac.local' },
+          computer_files: { 'identity.json': '{}' },
+          machine: { mac: '52:54:00:11:22:33' },
+        },
+        credential: {
+          platform: 'anthropic',
+          export: { accounts: [{ type: 'oauth' }] },
+        },
+      })
+    )
+    expect(facts?.ok).toBe(true)
+    if (facts?.ok) {
+      expect(facts.stateless).toBe(true)
+      expect(facts.id).toBe('自动顺延（无状态）')
+      expect(facts.email).toBe('alice@example.com')
+      expect(facts.proxy).toBe('http://198.51.100.1:8080')
+      expect(facts.hasFingerprint).toBe(true)
+      expect(facts.credential).toBe('Claude OAuth')
+    }
+  })
+
+  it('parses Gemini package inside envelope and renders Gemini progress', () => {
+    const facts = readPackageFacts(
+      JSON.stringify({
+        package: {
+          type: 'vm2api-vm-package',
+          version: 2,
+          stateless: true,
+          vm: { platform: 'gemini', family: 'gemini', auth_method: 'api_key' },
+          account: { email: 'gem@example.com' },
+          proxy: { kind: 'socks5', host: '203.0.113.8', port: 1080 },
+          environment: {
+            computer_profile: {
+              device: {
+                hostname: 'DESKTOP-GEM',
+                installation_id: '11111111-2222-4333-8444-555555555555',
+              },
+            },
+          },
+          credential: {
+            platform: 'gemini',
+            auth_method: 'api_key',
+            api_key: 'AIzaSyTest1234567890',
+          },
+        },
+      })
+    )
+    expect(facts?.ok).toBe(true)
+    if (facts?.ok) {
+      expect(facts.isGemini).toBe(true)
+      expect(facts.credential).toBe('Gemini API Key')
+      expect(facts.email).toBe('gem@example.com')
+      expect(facts.hasFingerprint).toBe(true)
+    }
+
+    const done = progressOf(
+      {
+        platform: 'gemini',
+        environment: { id: 'gemini-abc', slot_code: 'g-03' },
+        fingerprint_preserved: true,
+      },
+      false,
+      0
+    )
+    expect(done?.value).toBe(100)
+    expect(done?.label).toBe('g-03 已创建')
+    expect(done?.detail).toContain('已保留原环境指纹')
+  })
+
+  it('applies Codex runtime override inside { package } envelope and reads claudeAiOauth email', () => {
+    const envDoc = {
+      proxy_id: 'px-1',
+      package: {
+        type: 'vm2api-vm-package',
+        version: 2,
+        stateless: true,
+        vm: { platform: 'openai', family: 'codex', runtime_type: 'host' },
+      },
+    }
+    const updated = applyPackageRuntimeOverride(envDoc, 'docker') as {
+      proxy_id?: string
+      runtime_type?: string
+      package?: { runtime_type?: string; vm?: { runtime_type?: string } }
+    }
+    expect(updated.proxy_id).toBe('px-1')
+    expect(updated.runtime_type).toBeUndefined()
+    expect(updated.package?.runtime_type).toBe('docker')
+    expect(updated.package?.vm?.runtime_type).toBe('docker')
+
+    const facts = readPackageFacts(
+      JSON.stringify({
+        type: 'vm2api-vm-package',
+        version: 2,
+        vm: { platform: 'anthropic', family: 'claude' },
+        credential: {
+          platform: 'anthropic',
+          claudeAiOauth: {
+            accessToken: 'sk-ant-oat01-X',
+            email: 'inner@example.com',
+          },
+        },
+      })
+    )
+    expect(facts?.ok).toBe(true)
+    if (facts?.ok) {
+      expect(facts.email).toBe('inner@example.com')
+    }
+  })
+})

@@ -13,14 +13,16 @@ import {
 } from '@/components/ui/dialog'
 import { Textarea } from '@/components/ui/textarea'
 import { meQueryOptions } from '@/features/auth/queries'
+import { fetchGeminiPackage } from '@/features/import/gemini-operations'
 import { vmQueryOptions } from '@/features/vm/queries'
 import { PackageFacts } from '@/features/vm/vm-package-view'
 
-function packageFilename(id: string) {
+function packageFilename(id: string, kind: 'vm' | 'gemini' = 'vm') {
   const d = new Date()
   const p = (n: number) => String(n).padStart(2, '0')
   const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
-  return `vm-package-${id || 'slot'}-${stamp}.json`
+  const prefix = kind === 'gemini' ? 'gemini-package' : 'vm-package'
+  return `${prefix}-${id || 'slot'}-${stamp}.json`
 }
 
 function downloadJson(name: string, text: string) {
@@ -61,31 +63,42 @@ export function VmPackageButton({
 
 export function VmPackageDialog({
   vmId,
+  kind = 'vm',
   open,
   onOpenChange,
 }: {
   vmId: string
+  kind?: 'vm' | 'gemini'
   open: boolean
   onOpenChange: (v: boolean) => void
 }) {
+  const isGemini = kind === 'gemini'
   const qc = useQueryClient()
   const fileRef = useRef<HTMLInputElement>(null)
   const [text, setText] = useState('')
   const [parseError, setParseError] = useState('')
+  const queryKey = [
+    'panel',
+    isGemini ? 'gemini-package' : 'vm-package',
+    vmId,
+  ] as const
   const pack = useQuery({
-    queryKey: ['panel', 'vm-package', vmId] as const,
+    queryKey,
     queryFn: () =>
-      api<Record<string, unknown>>(
-        `/api/panel/vms/${encodeURIComponent(vmId)}/package`
-      ),
-    enabled: open,
+      isGemini
+        ? fetchGeminiPackage(vmId)
+        : api<Record<string, unknown>>(
+            `/api/panel/vms/${encodeURIComponent(vmId)}/package`,
+            { cache: 'no-store' }
+          ),
+    enabled: open && Boolean(vmId),
     gcTime: 0,
   })
 
   useEffect(() => {
-    if (!pack.data) return
+    if (!open || !pack.data) return
     setText(JSON.stringify(pack.data, null, 2))
-  }, [pack.data])
+  }, [open, pack.data])
 
   const save = useMutation({
     mutationFn: (body: unknown) =>
@@ -96,7 +109,7 @@ export function VmPackageDialog({
     onSuccess: async () => {
       toast.success('已覆写此槽')
       await qc.invalidateQueries({ queryKey: vmQueryOptions(vmId).queryKey })
-      qc.removeQueries({ queryKey: ['panel', 'vm-package', vmId] })
+      qc.removeQueries({ queryKey })
       onOpenChange(false)
     },
     onError: (e: Error) => toast.error(e.message || '覆写失败'),
@@ -129,11 +142,12 @@ export function VmPackageDialog({
       <DialogContent className='max-h-[90dvh] gap-4 overflow-y-auto p-4 sm:max-w-4xl sm:gap-5 sm:p-6'>
         <DialogHeader>
           <DialogTitle className='text-xl tracking-tight'>
-            完整虚拟机信息
+            {isGemini ? '导出 Gemini 完整环境包' : '完整虚拟机信息'}
           </DialogTitle>
           <DialogDescription className='max-w-[68ch]'>
-            {vmId} 的完成体。下载带走这份
-            JSON。导入只填入窗口，覆写才替换这一台的特征、出口和凭证，不改 id。
+            {isGemini
+              ? '无状态 v2 完整包，包含当前环境指纹、代理与凭据（不含槽位编号），可在任意节点通过 JSON 包导入按顺序新建环境。'
+              : `${vmId} 的无状态 v2 完整包，含环境指纹、代理、邮箱与凭据（不含槽位编号）。导入只填入窗口，覆写才替换这一台。`}
           </DialogDescription>
         </DialogHeader>
         {pack.isLoading ? (
@@ -158,9 +172,11 @@ export function VmPackageDialog({
                 className='h-56 font-mono text-[13px] leading-relaxed sm:h-80'
                 spellCheck={false}
                 value={text}
+                readOnly={isGemini}
                 disabled={busy}
-                aria-label='虚拟机包 JSON'
+                aria-label={isGemini ? 'Gemini 环境包 JSON' : '虚拟机包 JSON'}
                 onChange={(e) => {
+                  if (isGemini) return
                   setText(e.target.value)
                   if (parseError) setParseError('')
                 }}
@@ -195,18 +211,20 @@ export function VmPackageDialog({
               size='sm'
               variant='ghost'
               disabled={!text || busy}
-              onClick={() => downloadJson(packageFilename(vmId), text)}
+              onClick={() => downloadJson(packageFilename(vmId, kind), text)}
             >
               下载
             </Button>
-            <Button
-              size='sm'
-              variant='ghost'
-              disabled={busy || !!pack.error}
-              onClick={() => fileRef.current?.click()}
-            >
-              导入
-            </Button>
+            {!isGemini ? (
+              <Button
+                size='sm'
+                variant='ghost'
+                disabled={busy || !!pack.error}
+                onClick={() => fileRef.current?.click()}
+              >
+                导入
+              </Button>
+            ) : null}
             <Button
               size='sm'
               variant='ghost'
@@ -228,11 +246,13 @@ export function VmPackageDialog({
               disabled={busy}
               onClick={() => onOpenChange(false)}
             >
-              取消
+              {isGemini ? '关闭' : '取消'}
             </Button>
-            <Button size='sm' disabled={!text || busy} onClick={submit}>
-              {busy ? '覆写中…' : '覆写此槽'}
-            </Button>
+            {!isGemini ? (
+              <Button size='sm' disabled={!text || busy} onClick={submit}>
+                {busy ? '覆写中…' : '覆写此槽'}
+              </Button>
+            ) : null}
           </div>
         </DialogFooter>
       </DialogContent>

@@ -33,6 +33,51 @@ export const INTEGRATION_TOKEN_ID = Symbol.for('vm2api.integrationTokenId')
 
 const MAX_JSON_BODY = 2 * 1024 * 1024
 const ID_PART = '([^/]+)'
+const PACKAGE_RESPONSE_SECRET_KEYS = new Set([
+  'password',
+  'pass',
+  'access_token',
+  'accessToken',
+  'refresh_token',
+  'refreshToken',
+  'api_key',
+  'apiKey',
+  'id_token',
+  'idToken',
+  'session_key',
+  'sessionKey',
+  'firebase_id_token',
+  'client_secret',
+])
+
+function stripPackageResponseSecrets(value, depth = 0) {
+  if (depth > 8 || value == null || typeof value !== 'object') return value
+  if (Array.isArray(value)) return value.map((item) => stripPackageResponseSecrets(item, depth + 1))
+  const out = {}
+  for (const [key, val] of Object.entries(value)) {
+    if (PACKAGE_RESPONSE_SECRET_KEYS.has(key)) continue
+    out[key] = stripPackageResponseSecrets(val, depth + 1)
+  }
+  return out
+}
+
+function packageBodyHasInlineProxy(rawBody) {
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) return false
+  const isEnvelope = Boolean(rawBody.package && typeof rawBody.package === 'object' && !Array.isArray(rawBody.package))
+  if (isEnvelope) {
+    if (typeof rawBody.proxy_id === 'string' && rawBody.proxy_id.trim()) return false
+    if (rawBody.auto_allocate_proxy === true) return false
+  }
+  const pkg = isEnvelope ? rawBody.package : rawBody
+  const proxy = pkg?.proxy
+  if (!proxy || typeof proxy !== 'object' || Array.isArray(proxy)) return false
+  const kind = String(proxy.kind || proxy.scheme || proxy.protocol || '')
+    .trim()
+    .toLowerCase()
+  const host = String(proxy.host || '').trim()
+  if (!host || kind === 'local' || host.toLowerCase() === 'local') return false
+  return true
+}
 
 function errBody(code, message, extra = null) {
   const error = { code, message }
@@ -376,6 +421,15 @@ export function matchIntegrationRoute(method, pathname) {
   if (m === 'POST' && sub === '/vms/import') {
     return { kind: 'delegate', scope: 'credentials:write', panelPath: '/api/panel/vms/import' }
   }
+  if (m === 'POST' && sub === '/vms/package') {
+    return {
+      kind: 'delegate',
+      scopes: ['vms:write', 'credentials:write'],
+      requireProxyWriteWhenInline: true,
+      panelPath: '/api/panel/vms/package',
+      project: stripPackageResponseSecrets,
+    }
+  }
   let match = new RegExp(`^/vms/${ID_PART}$`).exec(sub)
   if (match) {
     const id = match[1]
@@ -405,7 +459,16 @@ export function matchIntegrationRoute(method, pathname) {
     }
   }
 
-  // Gemini environments & OAuth
+  // Gemini environments & OAuth (import-only package endpoint; GET .../package is intentionally unexposed)
+  if (m === 'POST' && sub === '/gemini/package') {
+    return {
+      kind: 'delegate',
+      scopes: ['vms:write', 'credentials:write'],
+      requireProxyWriteWhenInline: true,
+      panelPath: '/api/panel/gemini/package',
+      project: stripPackageResponseSecrets,
+    }
+  }
   if (sub === '/gemini/environments') {
     if (m === 'GET') return { kind: 'delegate', scope: 'vms:read', panelPath: '/api/panel/gemini' }
     if (m === 'POST') return { kind: 'delegate', scope: 'vms:write', panelPath: '/api/panel/gemini/environments' }
@@ -582,15 +645,18 @@ export function createIntegrationHandler({ tokenStore, backendModeStore = null, 
       return true
     }
 
-    if (route.scope && !hasIntegrationScope(auth.token, route.scope)) {
-      json(
-        res,
-        403,
-        errBody('scope_denied', `Integration token lacks required scope '${route.scope}'`, {
-          required_scope: route.scope,
-        }),
-      )
-      return true
+    const requiredScopes = Array.isArray(route.scopes) ? route.scopes : route.scope ? [route.scope] : []
+    for (const scope of requiredScopes) {
+      if (!hasIntegrationScope(auth.token, scope)) {
+        json(
+          res,
+          403,
+          errBody('scope_denied', `Integration token lacks required scope '${scope}'`, {
+            required_scope: scope,
+          }),
+        )
+        return true
+      }
     }
 
     if (route.kind === 'ping') {
@@ -614,10 +680,10 @@ export function createIntegrationHandler({ tokenStore, backendModeStore = null, 
       return true
     }
 
-    // Pre-parse and sanitize body when the route requires write-boundary filtering.
+    // Pre-parse and sanitize body when the route requires write-boundary filtering or inline-proxy scope checks.
     let sanitizedBody = null
     let hasSanitizedBody = false
-    if (typeof route.sanitizeBody === 'function') {
+    if (typeof route.sanitizeBody === 'function' || route.requireProxyWriteWhenInline) {
       let rawBody
       try {
         rawBody = await readBody(req, MAX_JSON_BODY)
@@ -625,12 +691,29 @@ export function createIntegrationHandler({ tokenStore, backendModeStore = null, 
         json(res, err?.status || 400, errBody(err?.code || 'invalid_json', err?.message || 'Invalid JSON body'))
         return true
       }
-      try {
-        sanitizedBody = route.sanitizeBody(rawBody || {}, auth.token)
+      if (route.requireProxyWriteWhenInline && packageBodyHasInlineProxy(rawBody)) {
+        if (!hasIntegrationScope(auth.token, 'proxies:write')) {
+          json(
+            res,
+            403,
+            errBody('scope_denied', "Integration token lacks required scope 'proxies:write'", {
+              required_scope: 'proxies:write',
+            }),
+          )
+          return true
+        }
+      }
+      if (typeof route.sanitizeBody === 'function') {
+        try {
+          sanitizedBody = route.sanitizeBody(rawBody || {}, auth.token)
+          hasSanitizedBody = true
+        } catch (err) {
+          json(res, err?.status || 400, errBody(err?.code || 'invalid_request', err?.message || 'Invalid request body'))
+          return true
+        }
+      } else {
+        sanitizedBody = rawBody
         hasSanitizedBody = true
-      } catch (err) {
-        json(res, err?.status || 400, errBody(err?.code || 'invalid_request', err?.message || 'Invalid request body'))
-        return true
       }
     }
 

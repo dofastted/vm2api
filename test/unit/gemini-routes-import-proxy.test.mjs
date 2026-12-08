@@ -2438,3 +2438,359 @@ test('PUT /:id/authorization proxy switch does not mutate on-disk computerDir on
     fs.rmSync(realComputersDir, { recursive: true, force: true })
   }
 })
+
+test('GET /environments/:id/package exports stateless v2 for OAuth, API Key, and unverified envs (admin only)', async (t) => {
+  const cDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-pkg-exp-'))
+  t.after(() => fs.rmSync(cDir, { recursive: true, force: true }))
+  const envId = 'gemini-aabbccddeeff001122334455'
+  const envComp = path.join(cDir, envId)
+  fs.mkdirSync(path.join(envComp, 'system', 'etc'), { recursive: true })
+  fs.mkdirSync(path.join(envComp, 'system', 'dmi', 'id'), { recursive: true })
+  fs.writeFileSync(
+    path.join(envComp, 'computer-profile.json'),
+    JSON.stringify({
+      schema_version: 1,
+      provider: 'gemini',
+      platform: 'windows',
+      env_id: envId,
+      seed_id: `${envId}:198.51.100.9:v1`,
+      egress: { bound_ip: '198.51.100.9', request_ip_address: '198.51.100.9', geo: { timezone: 'America/New_York' } },
+      device: {
+        hostname: 'DESKTOP-GEM01',
+        installation_id: '11111111-2222-4333-8444-555555555555',
+        machine_id: 'a'.repeat(32),
+      },
+    }),
+  )
+  fs.writeFileSync(path.join(envComp, 'identity.json'), JSON.stringify({ vm_id: envId, hostname: 'DESKTOP-GEM01' }))
+  fs.writeFileSync(path.join(envComp, 'system', 'etc', 'hostname'), 'DESKTOP-GEM01\n')
+  fs.writeFileSync(path.join(envComp, 'system', 'dmi', 'id', 'product_name'), 'ThinkPad X1\n')
+
+  const headers = {}
+  const makeRes = () => ({
+    setHeader(k, v) {
+      headers[k.toLowerCase()] = v
+    },
+  })
+  let mode = 'oauth'
+  const panel = createGeminiPanelHandler({
+    json: (_res, status, body) => ({ status, body }),
+    readBody: async (req) => req.body,
+    computersDir: cDir,
+    proxyPool: () => ({
+      snapshot: () => ({ proxies: [] }),
+      getProxyByIdWithAuth: () => ({
+        id: 'px-gem-1',
+        scheme: 'http',
+        host: '198.51.100.9',
+        port: 8080,
+        username: 'gu',
+        password: 'gp',
+        label: 'gem-exit',
+        domain_forward: true,
+        dns_disable_svcb_https: true,
+      }),
+      labelOf: () => 'gem-exit',
+    }),
+    callHost: (op) => {
+      if (op === 'get') {
+        return {
+          id: envId,
+          name: 'g-01',
+          proxy_id: 'px-gem-1',
+          auth_method: mode === 'api_key' ? 'api_key' : 'oauth',
+          auth_state: mode === 'unverified' ? 'unverified' : 'authorized',
+          max_concurrency: 5,
+          account: { email: 'gem@example.com', project_id: 'proj-gem' },
+        }
+      }
+      if (op === 'credential-json') {
+        if (mode === 'unverified') {
+          const err = new Error('not found')
+          err.code = 'gemini_credential_not_found'
+          throw err
+        }
+        if (mode === 'api_key') {
+          return { id: envId, auth_method: 'api_key', format: 'api_key', api_key: 'AIzaSyExportedKey123456789' }
+        }
+        return {
+          id: envId,
+          auth_method: 'oauth',
+          format: 'oauth_import',
+          has_refresh_token: true,
+          credential: {
+            email: 'gem@example.com',
+            refresh_token: '1//06ExportedRefreshToken_abc',
+            project_id: 'proj-gem',
+            oauth_client_id: 'client-123.apps.googleusercontent.com',
+            tos_accepted: true,
+          },
+        }
+      }
+      return {}
+    },
+  })
+
+  // Non-admin rejected with 403
+  const denied = await panel({ method: 'GET', panelRole: 'user' }, makeRes(), `${root}/environments/${envId}/package`)
+  assert.equal(denied.status, 403)
+
+  // OAuth export
+  const rOauth = await panel({ method: 'GET', panelRole: 'admin' }, makeRes(), `${root}/environments/${envId}/package`)
+  assert.equal(rOauth.status, 200)
+  assert.equal(headers['cache-control'], 'no-store')
+  assert.equal(headers['x-content-type-options'], 'nosniff')
+  const pkg = rOauth.body.data
+  assert.equal(pkg.type, 'vm2api-vm-package')
+  assert.equal(pkg.version, 2)
+  assert.equal(pkg.stateless, true)
+  assert.equal(pkg.vm.id, undefined)
+  assert.equal(pkg.vm.name, null) // auto slot code g-01 stripped
+  assert.equal(pkg.vm.platform, 'gemini')
+  assert.equal(pkg.proxy.id, undefined)
+  assert.equal(pkg.proxy.kind, 'http')
+  assert.equal(pkg.proxy.password, 'gp')
+  assert.equal(pkg.proxy.domain_forward, true)
+  assert.equal(pkg.environment.computer_profile.env_id, undefined)
+  assert.equal(pkg.environment.computer_profile.seed_id, undefined)
+  assert.equal(pkg.environment.computer_profile.device.installation_id, '11111111-2222-4333-8444-555555555555')
+  assert.equal(pkg.environment.identity_json.vm_id, undefined)
+  assert.equal(pkg.environment.system_files.dmi.product_name, 'ThinkPad X1')
+  assert.equal(pkg.credential.auth_method, 'oauth')
+  assert.equal(pkg.credential.data.refresh_token, '1//06ExportedRefreshToken_abc')
+
+  // API Key export
+  mode = 'api_key'
+  const rKey = await panel({ method: 'GET', panelRole: 'admin' }, makeRes(), `${root}/environments/${envId}/package`)
+  assert.equal(rKey.status, 200)
+  assert.equal(rKey.body.data.credential.auth_method, 'api_key')
+  assert.equal(rKey.body.data.credential.api_key, 'AIzaSyExportedKey123456789')
+
+  // Unverified export tolerates missing credential
+  mode = 'unverified'
+  const rUnv = await panel({ method: 'GET', panelRole: 'admin' }, makeRes(), `${root}/environments/${envId}/package`)
+  assert.equal(rUnv.status, 200)
+  assert.equal(rUnv.body.data.credential, null)
+})
+
+test('POST /package restores Gemini fingerprint, inline proxy, sequential g-01/g-02, overrides, and rolls back on failure', async (t) => {
+  const cDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-pkg-imp-'))
+  t.after(() => fs.rmSync(cDir, { recursive: true, force: true }))
+  const { db, close } = await openTestDatabase({ prefix: 'gem_pkg_imp' })
+  const pool = new ProxyPool({ db })
+  pool.detectGeo = async (pid) => {
+    const row = pool.getProxyByIdWithAuth(pid)
+    return {
+      ok: true,
+      geo: {
+        ip: row?.host || '198.51.100.21',
+        timezone: 'America/Los_Angeles',
+        country: 'US',
+        country_code: 'US',
+      },
+    }
+  }
+  t.after(async () => {
+    pool.stopScheduler()
+    await close()
+  })
+
+  let seq = 0
+  const slots = new Map()
+  const slotRegistry = {
+    ensureSlot({ rawId }) {
+      if (!slots.has(rawId)) {
+        seq += 1
+        slots.set(rawId, { slot_code: `g-${String(seq).padStart(2, '0')}`, slot_seq: seq })
+      }
+      return slots.get(rawId)
+    },
+    resolveSlotIdentity: (rawId) => slots.get(rawId) || null,
+    syncSlotMetadata() {},
+  }
+
+  const hostCreates = []
+  let failCreate = false
+  const envs = []
+  const panel = createGeminiPanelHandler({
+    json: (_res, status, body) => ({ status, body }),
+    readBody: async (req) => req.body,
+    computersDir: cDir,
+    proxyPool: () => pool,
+    slotRegistry,
+    callHost: (op, payload) => {
+      if (op === 'list') return { environments: envs }
+      if (op === 'create') {
+        if (failCreate) {
+          const err = new Error('boom')
+          err.code = 'gemini_egress_setup_failed'
+          err.status = 503
+          throw err
+        }
+        hostCreates.push(payload)
+        const env = {
+          id: payload.id,
+          name: payload.name,
+          proxy_id: payload.proxy_id,
+          auth_method: payload.auth_method || 'oauth',
+          auth_state: payload.oauth_account || payload.api_key ? 'authorized' : 'unverified',
+          computer_profile: payload.computer_profile,
+          account: { email: payload.oauth_account?.principal_email || null },
+        }
+        envs.push(env)
+        return env
+      }
+      return {}
+    },
+  })
+
+  const makeGemPkg = (hostIp) => ({
+    type: 'vm2api-vm-package',
+    version: 2,
+    stateless: true,
+    vm: {
+      name: null,
+      platform: 'gemini',
+      family: 'gemini',
+      auth_method: 'oauth',
+      max_concurrency: 4,
+      schedulable: true,
+      policy: { weight: 3, schedule_level: 2 },
+    },
+    account: {
+      email: 'import@gmail.com',
+      principal_email: 'import@gmail.com',
+      oauth_client_id: 'cid-1.apps.googleusercontent.com',
+      tos_accepted: true,
+    },
+    proxy: {
+      kind: 'socks5',
+      host: hostIp,
+      port: 1080,
+      username: 'u',
+      password: 'p',
+      label: 'inline-gem',
+      domain_forward: true,
+      dns_disable_svcb_https: true,
+    },
+    environment: {
+      runtime_type: 'host',
+      computer_profile: {
+        schema_version: 1,
+        provider: 'gemini',
+        platform: 'windows',
+        egress: { bound_ip: '203.0.113.5', geo: { timezone: 'America/Los_Angeles', locale: 'en-US' } },
+        device: {
+          hostname: 'DESKTOP-ORIG',
+          installation_id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+          machine_id: 'f'.repeat(32),
+        },
+      },
+      system_files: {
+        hostname: 'DESKTOP-ORIG',
+        machine_id: 'f'.repeat(32),
+        dmi: { product_name: 'XPS 15' },
+      },
+    },
+    credential: {
+      platform: 'gemini',
+      auth_method: 'oauth',
+      data: {
+        email: 'import@gmail.com',
+        refresh_token: '1//06ImportGemToken_12345',
+      },
+    },
+  })
+
+  const r1 = await panel(
+    { method: 'POST', panelRole: 'admin', body: makeGemPkg('198.51.100.21') },
+    { setHeader() {} },
+    `${root}/package`,
+  )
+  assert.equal(r1.status, 201, JSON.stringify(r1.body))
+  assert.equal(r1.body.data.platform, 'gemini')
+  assert.equal(r1.body.data.fingerprint_preserved, true)
+  assert.equal(r1.body.data.proxy_created, true)
+  assert.equal(r1.body.data.environment.slot_code, 'g-01')
+  assert.equal(hostCreates[0].computer_profile.device.installation_id, 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee')
+  assert.equal(hostCreates[0].system_files.dmi.product_name, 'XPS 15')
+  assert.equal(hostCreates[0].oauth_account.oauth_client_id, 'cid-1.apps.googleusercontent.com')
+  assert.equal(hostCreates[0].oauth_account.tos_accepted, true)
+  assert.deepEqual(hostCreates[0].egress_options, { domain_forward: true, dns_empty_types: [64, 65] })
+
+  // Second import with proxy_id override assigns sequential g-02
+  const overridePx = pool.ensureSocks({ scheme: 'http', host: '198.51.100.22', port: 8080 })
+  const r2 = await panel(
+    {
+      method: 'POST',
+      panelRole: 'admin',
+      body: { package: { ...makeGemPkg('198.51.100.21'), proxy: null }, proxy_id: overridePx.proxy.id },
+    },
+    { setHeader() {} },
+    `${root}/package`,
+  )
+  assert.equal(r2.status, 201, JSON.stringify(r2.body))
+  assert.equal(r2.body.data.environment.slot_code, 'g-02')
+  assert.equal(r2.body.data.proxy_created, false)
+
+  // Anti-cases: loopback & local proxy rejected without leaking proxy rows
+  const countBefore = pool.snapshot().proxies.length
+  const rLoop = await panel(
+    { method: 'POST', panelRole: 'admin', body: makeGemPkg('127.0.0.1') },
+    { setHeader() {} },
+    `${root}/package`,
+  )
+  assert.equal(rLoop.status, 400)
+  assert.equal(pool.snapshot().proxies.length, countBefore)
+
+  const rLocal = await panel(
+    { method: 'POST', panelRole: 'admin', body: { ...makeGemPkg('198.51.100.23'), proxy: { kind: 'local' } } },
+    { setHeader() {} },
+    `${root}/package`,
+  )
+  assert.equal(rLocal.status, 400)
+
+  // Rollback computerDir & created proxy when callHost('create') fails
+  const dirsBefore = fs.readdirSync(cDir)
+  failCreate = true
+  const rFail = await panel(
+    { method: 'POST', panelRole: 'admin', body: makeGemPkg('198.51.100.29') },
+    { setHeader() {} },
+    `${root}/package`,
+  )
+  assert.equal(rFail.status, 503)
+  assert.deepEqual(fs.readdirSync(cDir), dirsBefore)
+  assert.equal(pool.snapshot().proxies.length, countBefore)
+
+  // auto_allocate_proxy: true overrides inline proxy and picks a free pool row (sequential g-03)
+  failCreate = false
+  const autoPx = pool.ensureSocks({ scheme: 'socks5', host: '198.51.100.44', port: 1080 })
+  pool.update(autoPx.proxy.id, {
+    geo_ip: '198.51.100.44',
+    geo_timezone: 'America/New_York',
+    geo_country: 'US',
+    geo_country_code: 'US',
+  })
+  const countBeforeAuto = pool.snapshot().proxies.length
+  const rAuto = await panel(
+    {
+      method: 'POST',
+      panelRole: 'admin',
+      body: {
+        package: {
+          ...makeGemPkg('198.51.100.99'),
+          vm: { ...makeGemPkg('198.51.100.99').vm, name: 'gemini-bbbbbbbbbbbbbbbbbbbbbbbb' },
+        },
+        auto_allocate_proxy: true,
+      },
+    },
+    { setHeader() {} },
+    `${root}/package`,
+  )
+  assert.equal(rAuto.status, 201, JSON.stringify(rAuto.body))
+  assert.equal(rAuto.body.data.proxy_created, false)
+  assert.equal(rAuto.body.data.environment.proxy_id, autoPx.proxy.id)
+  assert.equal(rAuto.body.data.environment.slot_code, 'g-03')
+  assert.equal(rAuto.body.data.environment.name, 'g-03')
+  assert.equal(pool.snapshot().proxies.length, countBeforeAuto)
+})

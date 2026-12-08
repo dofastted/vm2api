@@ -5,13 +5,36 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
+import {
+  createIntegrationHandler,
+  INTEGRATION_DELEGATED,
+  INTEGRATION_TOKEN_ID,
+} from '../../src/lib/admin/integration-routes.mjs'
+import { IntegrationTokenStore } from '../../src/lib/admin/integration-tokens.mjs'
+import { SupplierTagStore } from '../../src/lib/afo/supplier-tags.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
-import { readWorkerCredentialFile } from '../../src/lib/oauth/oauth-credentials.mjs'
+import { readWorkerCredentialFile, writeWorkerCredentialFile } from '../../src/lib/oauth/oauth-credentials.mjs'
 import { readCodexAccounts } from '../../src/lib/vm/codex-slot.mjs'
 import { isLocalEgressProxy } from '../../src/lib/vm/egress.mjs'
 import { stopSharedCodexKernel } from '../../src/lib/transport/codex-kernel-supervisor.mjs'
-import { buildVmPackage, parseVmPackage } from '../../src/lib/vm/vm-package.mjs'
+import {
+  buildGeminiPackage,
+  buildVmPackage,
+  collectSlotComputerFiles,
+  commitVmPackage,
+  exportVmPackage,
+  isGeminiPackageDoc,
+  parseVmPackage,
+  restoreSlotComputerFiles,
+  VM_PACKAGE_VERSION,
+} from '../../src/lib/vm/vm-package.mjs'
+import {
+  deriveSlotMachineProfile,
+  ensureVmSlotMachineProfile,
+  exportPortableSlotMachineProfile,
+  restoreSlotMachineProfile,
+} from '../../src/lib/identity/slot-machine-profile.mjs'
 
 function claudePackage(id, token = 'sk-ant-oat01-PACKAGE') {
   return buildVmPackage({
@@ -292,7 +315,10 @@ test('admin export returns the SOCKS password', async (t) => {
   assert.equal(got.response.status, 200, got.response.body?.error?.message)
   assert.equal(got.response.body.data.proxy.password, 's3cret')
   assert.equal(got.response.body.data.credential.export.accounts[0].credentials.access_token, 'sk-ant-oat01-PACKAGE')
-  assert.equal(got.response.body.data.vm.id, 'vm-pkg')
+  assert.equal(got.response.body.data.version, 2)
+  assert.equal(got.response.body.data.stateless, true)
+  assert.equal(got.response.body.data.vm.id, undefined)
+  assert.equal(got.response.body.data.account?.email, 'slot@example.com')
 })
 
 test('Claude family session limits round-trip through package export, import, and unpinned write-back', async (t) => {
@@ -702,4 +728,858 @@ test('codex package create and online PUT write-back use ABI 2 shared credential
   const updatedVm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
   assert.equal(updatedVm.codex?.email, 'updated@openai.example')
   assert.equal(updatedVm.codex?.has_access, true)
+})
+
+test('stateless v2 Docker/KVM Anthropic round-trip preserves email, subscription, HTTP proxy flags, fingerprint & sequential IDs', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-v2-round-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const pool = await makePool(t)
+
+  const srcId = 'vm-07'
+  const fpDir = path.join(root, 'vms', srcId, 'kvm', 'fingerprint')
+  fs.mkdirSync(path.join(fpDir, 'system', 'etc', 'claude-code', 'managed-settings.d'), { recursive: true })
+  fs.mkdirSync(path.join(fpDir, 'system', 'hardware'), { recursive: true })
+  fs.mkdirSync(path.join(fpDir, 'runtime-etc'), { recursive: true })
+  fs.writeFileSync(path.join(fpDir, 'identity.json'), JSON.stringify({ vm_id: srcId, hostname: 'ws-kvm-07' }))
+  fs.writeFileSync(path.join(fpDir, 'hardware.json'), JSON.stringify({ mac: '52:54:00:aa:bb:07', cpu: 'EPYC' }))
+  fs.writeFileSync(path.join(fpDir, 'qemu-smbios.args'), '-smbios type=1,serial=KVM-SER-07\n')
+  fs.writeFileSync(path.join(fpDir, 'system', 'etc', 'os-release'), 'ID=debian\nVERSION_ID="13"\n')
+  fs.writeFileSync(path.join(fpDir, 'system', 'etc', 'localtime'), Buffer.from([0x54, 0x5a, 0x69, 0x66, 0x00]))
+  fs.writeFileSync(path.join(fpDir, 'runtime-etc', 'passwd'), 'kincli:x:10007:987::/home/kincli:/bin/bash\n')
+  fs.writeFileSync(path.join(fpDir, 'stale.tmp'), 'skip-me')
+  fs.writeFileSync(path.join(root, 'vms', srcId, 'machine-id'), '0123456789abcdef0123456789abcdef\n')
+
+  const srcHome = path.join(root, 'vms', srcId, 'cli-home')
+  fs.mkdirSync(path.join(srcHome, '.claude'), { recursive: true })
+  fs.writeFileSync(
+    path.join(srcHome, '.claude', 'credentials.json'),
+    JSON.stringify({
+      type: 'oauth',
+      authScheme: 'authorization_bearer',
+      claudeAiOauth: {
+        accessToken: 'sk-ant-oat01-KVM-SRC',
+        refreshToken: 'sk-ant-ort01-KVM-SRC',
+        expiresAt: 1_900_000_000_000,
+        accountUuid: 'acct-kvm-7',
+        orgUuid: 'org-kvm-7',
+        scopes: ['user:inference', 'user:profile'],
+        subscriptionType: 'max',
+        rateLimitTier: 'default_claude_max_20x',
+      },
+    }),
+  )
+  fs.writeFileSync(
+    path.join(srcHome, '.claude.json'),
+    JSON.stringify({
+      userID: 'c'.repeat(64),
+      hasCompletedOnboarding: true,
+      firstStartTime: '2026-01-02T03:04:05.000Z',
+      email: 'leak@example.com',
+    }),
+  )
+
+  const ensuredProxy = pool.ensureSocks({
+    scheme: 'http',
+    host: '198.51.100.77',
+    port: 8080,
+    username: 'httpu',
+    password: 'httpp',
+  })
+  assert.equal(ensuredProxy.ok, true)
+  pool.update(ensuredProxy.proxy.id, { domain_forward: true, dns_disable_svcb_https: true })
+
+  const srcMp = deriveSlotMachineProfile({
+    accountUuid: 'acct-kvm-7',
+    email: 'kvm7@example.com',
+    osFamily: 'darwin',
+    pepper: 'host-a-secret-pepper',
+  })
+
+  fs.writeFileSync(
+    path.join(root, 'vms', `${srcId}.json`),
+    JSON.stringify({
+      id: srcId,
+      name: 'vm-a-07',
+      slot_code: 'vm-a-07',
+      slot_seq: 7,
+      platform: 'anthropic',
+      family: 'claude',
+      runtime: { type: 'kvm' },
+      kernel: 'ubuntu-24.04',
+      timezone: 'America/New_York',
+      locale: 'en_US.UTF-8',
+      status: 'stopped',
+      schedulable: true,
+      machine: { disk_serial: 'DSK-77', vcpus: 4, memory: 4096 },
+      fingerprint: { username: 'kincli', guest_machine_id: '0123456789abcdef0123456789abcdef' },
+      machine_profile_opt_in: true,
+      machine_profile: srcMp,
+      proxy: { id: ensuredProxy.proxy.id, scheme: 'http', host: '198.51.100.77', port: 8080 },
+      claude: {
+        email: 'kvm7@example.com',
+        account_uuid: 'acct-kvm-7',
+        org_uuid: 'org-kvm-7',
+        mode: 'oauth',
+        auth_scheme: 'authorization_bearer',
+        subscription_type: 'max',
+        rate_limit_tier: 'default_claude_max_20x',
+        account_tier: 'max',
+        account_tier_source: 'profile',
+        oauth_registration: 'oauth',
+        subscription_profile: { tier: 'max_20x' },
+        subscription_expires_at: '2027-06-01T00:00:00Z',
+      },
+    }),
+  )
+
+  const exported = exportVmPackage(root, srcId, pool)
+  assert.equal(exported.ok, true)
+  const pkg = exported.package
+  assert.equal(pkg.version, VM_PACKAGE_VERSION)
+  assert.equal(pkg.stateless, true)
+  assert.equal(pkg.vm.id, undefined)
+  assert.equal(pkg.vm.slot_code, undefined)
+  assert.equal(pkg.vm.name, null) // auto slot-code name stripped
+  assert.equal(pkg.proxy.id, undefined)
+  assert.equal(pkg.proxy.kind, 'http')
+  assert.equal(pkg.proxy.domain_forward, true)
+  assert.equal(pkg.proxy.dns_disable_svcb_https, true)
+  assert.equal(pkg.account.email, 'kvm7@example.com')
+  assert.equal(pkg.account.account_tier, 'max')
+  assert.equal(pkg.credential.export.accounts[0].name, 'kvm7@example.com')
+  assert.equal(pkg.environment.machine.mac, '52:54:00:aa:bb:07') // backfilled from hardware.json
+  assert.equal(pkg.environment.machine_profile.account_key, undefined) // stripped!
+  assert.equal(pkg.environment.machine_profile.device_id, srcMp.device_id)
+  assert.equal(pkg.environment.computer_files['runtime-etc/passwd'], undefined)
+  assert.equal(pkg.environment.computer_files['system/etc/localtime'], undefined)
+  assert.equal(pkg.environment.computer_files['stale.tmp'], undefined)
+  assert.equal(JSON.parse(pkg.environment.computer_files['identity.json']).vm_id, undefined)
+  assert.equal(pkg.environment.claude_profile.email, undefined)
+  assert.equal(pkg.environment.claude_profile.firstStartTime, '2026-01-02T03:04:05.000Z')
+
+  // Import into a brand-new host root + fresh proxy pool with sequential IDs vm-01, vm-02
+  const destRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-v2-dest-'))
+  t.after(() => fs.rmSync(destRoot, { recursive: true, force: true }))
+  const destPool = await makePool(t)
+
+  const h1 = makeHandler(destRoot, pkg, { pool: destPool })
+  await h1.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
+  assert.equal(h1.response.status, 201, JSON.stringify(h1.response.body))
+  assert.equal(h1.response.body.data.vm.id, 'vm-01')
+  assert.equal(h1.response.body.data.fingerprint_preserved, true)
+  assert.equal(h1.response.body.data.proxy_created, true)
+
+  const vm01 = JSON.parse(fs.readFileSync(path.join(destRoot, 'vms', 'vm-01.json'), 'utf8'))
+  assert.equal(vm01.runtime.type, 'kvm')
+  assert.equal(vm01.claude.email, 'kvm7@example.com')
+  assert.equal(vm01.claude.subscription_type, 'max')
+  assert.equal(vm01.claude.rate_limit_tier, 'default_claude_max_20x')
+  assert.equal(vm01.claude.account_tier, 'max')
+  assert.equal(vm01.claude.account_tier_source, 'profile')
+  assert.deepEqual(vm01.claude.subscription_profile, { tier: 'max_20x' })
+  assert.equal(vm01.claude.subscription_expires_at, '2027-06-01T00:00:00Z')
+  assert.equal(vm01.machine.mac, '52:54:00:aa:bb:07')
+  assert.equal(vm01.machine.disk_serial, 'DSK-77')
+  assert.equal(vm01.machine_profile.device_id, srcMp.device_id)
+  assert.equal(vm01.machine_profile.cwd_seed, srcMp.cwd_seed)
+  assert.equal(vm01.machine_profile.os_family, 'darwin')
+  assert.equal(vm01.fingerprint.username, 'kincli')
+  assert.equal(
+    fs.readFileSync(path.join(destRoot, 'vms', 'vm-01', 'kvm', 'fingerprint', 'qemu-smbios.args'), 'utf8'),
+    '-smbios type=1,serial=KVM-SER-07\n',
+  )
+  assert.equal(
+    fs.readFileSync(path.join(destRoot, 'vms', 'vm-01', 'machine-id'), 'utf8').trim(),
+    '0123456789abcdef0123456789abcdef',
+  )
+  // Email MUST remain stripped inside VM's on-disk credentials.json
+  const diskCred = JSON.parse(
+    fs.readFileSync(path.join(destRoot, 'vms', 'vm-01', 'cli-home', '.claude', 'credentials.json'), 'utf8'),
+  )
+  assert.equal(diskCred.claudeAiOauth.email, undefined)
+  assert.equal(diskCred.claudeAiOauth.emailAddress, undefined)
+  // HTTP proxy flags preserved
+  const destPx = destPool.getProxyByIdWithAuth(vm01.proxy.id)
+  assert.equal(destPx.scheme, 'http')
+  assert.equal(destPx.domain_forward, true)
+  assert.equal(destPx.dns_disable_svcb_https, true)
+
+  // Importing the same stateless package again allocates sequential vm-02
+  const h2 = makeHandler(destRoot, pkg, { pool: destPool })
+  await h2.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
+  assert.equal(h2.response.status, 201, JSON.stringify(h2.response.body))
+  assert.equal(h2.response.body.data.vm.id, 'vm-02')
+  assert.equal(h2.response.body.data.renamed_from, null)
+})
+
+test('cross-host machine_profile re-binds account_key to target pepper and still detects account swap', () => {
+  const hostAProfile = deriveSlotMachineProfile({
+    accountUuid: 'acct-cross-1',
+    email: 'alice@example.com',
+    osFamily: 'win32',
+    pepper: 'pepper-host-A',
+  })
+  const portable = exportPortableSlotMachineProfile(hostAProfile)
+  assert.equal(portable.account_key, undefined)
+
+  const restored = restoreSlotMachineProfile(
+    portable,
+    { accountUuid: 'acct-cross-1', email: 'alice@example.com' },
+    { pepper: 'pepper-host-B' },
+  )
+  assert.ok(restored)
+  assert.equal(restored.device_id, hostAProfile.device_id)
+  assert.equal(restored.cwd_seed, hostAProfile.cwd_seed)
+  assert.equal(restored.git_persona.feistel_seed, hostAProfile.git_persona.feistel_seed)
+  assert.notEqual(restored.account_key, hostAProfile.account_key)
+
+  const vm = { id: 'vm-01', machine_profile_opt_in: true, machine_profile: restored, fingerprint: {} }
+  const sameAccount = ensureVmSlotMachineProfile(
+    vm,
+    { accountUuid: 'acct-cross-1', email: 'alice@example.com' },
+    { pepper: 'pepper-host-B' },
+  )
+  assert.equal(sameAccount.changed, false)
+  assert.equal(sameAccount.accountChanged, false)
+  assert.equal(sameAccount.profile.device_id, hostAProfile.device_id)
+
+  const swapped = ensureVmSlotMachineProfile(
+    vm,
+    { accountUuid: 'acct-cross-2', email: 'bob@example.com' },
+    { pepper: 'pepper-host-B' },
+  )
+  assert.equal(swapped.changed, true)
+  assert.equal(swapped.accountChanged, true)
+  assert.notEqual(swapped.profile.device_id, hostAProfile.device_id)
+})
+
+test('host Codex stateless v2 round-trip preserves installation_id & system_files without env_id/seed_id', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-codex-v2-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const pool = await makePool(t)
+  const prevMock = process.env.KIN_CRS_MOCK
+  process.env.KIN_CRS_MOCK = '1'
+  t.after(() => {
+    if (prevMock === undefined) delete process.env.KIN_CRS_MOCK
+    else process.env.KIN_CRS_MOCK = prevMock
+  })
+
+  const v1 = buildVmPackage({
+    vm: {
+      id: 'vm-c-src',
+      name: 'My Codex',
+      platform: 'openai',
+      family: 'codex',
+      runtime: { type: 'host' },
+      kernel: null,
+    },
+    proxy: { kind: 'local' },
+    codexAccounts: [{ access_token: 'oa-1', refresh_token: 'or-1', email: 'codex@example.com' }],
+  })
+  const c1 = makeHandler(root, v1, { pool })
+  await c1.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
+  assert.equal(c1.response.status, 201, JSON.stringify(c1.response.body))
+  const srcVm = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-c-src.json'), 'utf8'))
+  const srcInstallId = srcVm.device_id
+  assert.ok(srcInstallId)
+
+  const exp = exportVmPackage(root, 'vm-c-src', pool)
+  assert.equal(exp.ok, true)
+  assert.equal(exp.package.version, 2)
+  assert.equal(exp.package.stateless, true)
+  assert.equal(exp.package.vm.id, undefined)
+  assert.equal(exp.package.vm.name, 'My Codex')
+  assert.equal(exp.package.environment.computer_profile.env_id, undefined)
+  assert.equal(exp.package.environment.computer_profile.seed_id, undefined)
+  assert.equal(exp.package.environment.computer_profile.device.installation_id, srcInstallId)
+
+  const c2 = makeHandler(root, exp.package, { pool })
+  await c2.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
+  assert.equal(c2.response.status, 201, JSON.stringify(c2.response.body))
+  assert.equal(c2.response.body.data.fingerprint_preserved, true)
+  const dstId = c2.response.body.data.vm.id
+  assert.notEqual(dstId, 'vm-c-src')
+  const dstVm = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${dstId}.json`), 'utf8'))
+  assert.equal(dstVm.device_id, srcInstallId)
+  const dstProfile = JSON.parse(
+    fs.readFileSync(path.join(root, 'data', 'computers', dstId, 'computer-profile.json'), 'utf8'),
+  )
+  assert.equal(dstProfile.env_id, dstId)
+  assert.equal(dstProfile.seed_id, undefined)
+  assert.equal(dstProfile.device.installation_id, srcInstallId)
+})
+
+test('parseVmPackage security anti-cases reject single-rule violations fail-closed', (t) => {
+  const baseV2 = () => ({
+    type: 'vm2api-vm-package',
+    version: 2,
+    stateless: true,
+    vm: { platform: 'anthropic', family: 'claude', runtime_type: 'docker', kernel: 'ubuntu-24.04' },
+    proxy: { kind: 'local' },
+    credential: {
+      platform: 'anthropic',
+      claudeAiOauth: { accessToken: 'sk-ant-oat01-OK', refreshToken: 'sk-ant-ort01-OK' },
+    },
+  })
+  assert.equal(parseVmPackage(baseV2()).ok, true)
+
+  // Path traversal
+  const pTrav = { ...baseV2(), environment: { computer_files: { '../escape': 'x' } } }
+  assert.equal(parseVmPackage(pTrav).ok, false)
+
+  // Absolute path
+  const pAbs = { ...baseV2(), environment: { computer_files: { '/etc/passwd': 'x' } } }
+  assert.equal(parseVmPackage(pAbs).ok, false)
+
+  // Protected runtime-etc path
+  const pProt = { ...baseV2(), environment: { computer_files: { 'runtime-etc/passwd': 'x' } } }
+  assert.equal(parseVmPackage(pProt).ok, false)
+
+  // Oversized file (> 64 KiB)
+  const pBig = { ...baseV2(), environment: { computer_files: { 'big.txt': 'a'.repeat(65 * 1024) } } }
+  assert.equal(parseVmPackage(pBig).ok, false)
+
+  // Invalid base64
+  const pB64 = {
+    ...baseV2(),
+    environment: { computer_files: { 'bin.dat': { encoding: 'base64', data: '!!!not-b64!!' } } },
+  }
+  assert.equal(parseVmPackage(pB64).ok, false)
+
+  // Invalid os_family
+  const pOs = {
+    ...baseV2(),
+    environment: { machine_profile: { os_family: 'solaris', device_id: 'a'.repeat(64), machine_home: '/home/u' } },
+  }
+  assert.equal(parseVmPackage(pOs).ok, false)
+
+  // Invalid device_id
+  const pDev = {
+    ...baseV2(),
+    environment: { machine_profile: { os_family: 'linux', device_id: 'short', machine_home: '/home/u' } },
+  }
+  assert.equal(parseVmPackage(pDev).ok, false)
+
+  // Gemini local proxy rejected
+  const pGemLocal = {
+    type: 'vm2api-vm-package',
+    version: 2,
+    stateless: true,
+    vm: { platform: 'gemini', family: 'gemini', auth_method: 'oauth' },
+    proxy: { kind: 'local' },
+    credential: null,
+  }
+  assert.equal(parseVmPackage(pGemLocal).ok, false)
+
+  // Cross-platform mismatch
+  const pCross = {
+    ...baseV2(),
+    credential: { platform: 'gemini', auth_method: 'api_key', api_key: 'AIzaSyTestKey1234567890' },
+  }
+  assert.equal(parseVmPackage(pCross).error.code, 'credential_kind_mismatch')
+
+  // Symlink skipped on collect & rejected on restore
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-sym-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const target = path.join(tmp, 'secret.txt')
+  fs.writeFileSync(target, 'top-secret')
+  const fpSrc = path.join(tmp, 'src', 'kvm', 'fingerprint')
+  fs.mkdirSync(fpSrc, { recursive: true })
+  fs.writeFileSync(path.join(fpSrc, 'ok.txt'), 'hello')
+  try {
+    fs.symlinkSync(target, path.join(fpSrc, 'link.txt'))
+    const collected = collectSlotComputerFiles(fpSrc)
+    assert.deepEqual(collected, { 'ok.txt': 'hello' })
+
+    const fpDst = path.join(tmp, 'dst', 'kvm', 'fingerprint')
+    fs.mkdirSync(fpDst, { recursive: true })
+    fs.symlinkSync(target, path.join(fpDst, 'evil.txt'))
+    assert.throws(() => restoreSlotComputerFiles(fpDst, { 'evil.txt': 'overwrite' }), /symlink/i)
+  } catch (err) {
+    if (err?.code !== 'EPERM') throw err
+  }
+})
+
+test('PUT /api/panel/vms/:id/package rejects Gemini package with 409', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-put-gem-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const pool = await makePool(t)
+  const created = makeHandler(root, claudePackage('vm-claude'), { pool })
+  await created.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
+  assert.equal(created.response.status, 201)
+
+  const gemPkg = {
+    type: 'vm2api-vm-package',
+    version: 2,
+    stateless: true,
+    vm: { platform: 'gemini', family: 'gemini', auth_method: 'oauth' },
+    proxy: { kind: 'socks5', host: '203.0.113.10', port: 1080 },
+    credential: null,
+  }
+  const putRes = makeHandler(root, gemPkg, { pool })
+  await putRes.handlePanel({ method: 'PUT' }, {}, new URL('http://localhost/api/panel/vms/vm-claude/package'))
+  assert.equal(putRes.response.status, 409)
+  assert.equal(putRes.response.body.error.code, 'credential_kind_mismatch')
+})
+
+test('external integration POST /vms/package forces stateless sequential IDs and stamps integration_token_id', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-int-seq-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const pool = await makePool(t)
+
+  const v1WithId = claudePackage('vm-99')
+  const h1 = makeHandler(root, v1WithId, { pool })
+  await h1.handlePanel(
+    { method: 'POST', [INTEGRATION_DELEGATED]: true, [INTEGRATION_TOKEN_ID]: 'tok_ext_1' },
+    {},
+    new URL('http://localhost/api/panel/vms/package'),
+  )
+  assert.equal(h1.response.status, 201, JSON.stringify(h1.response.body))
+  assert.equal(h1.response.body.data.vm.id, 'vm-01')
+  assert.equal(fs.existsSync(path.join(root, 'vms', 'vm-99.json')), false)
+  const disk1 = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-01.json'), 'utf8'))
+  assert.equal(disk1.integration_token_id, 'tok_ext_1')
+
+  const h2 = makeHandler(root, v1WithId, { pool })
+  await h2.handlePanel(
+    { method: 'POST', [INTEGRATION_DELEGATED]: true, [INTEGRATION_TOKEN_ID]: 'tok_ext_2' },
+    {},
+    new URL('http://localhost/api/panel/vms/package'),
+  )
+  assert.equal(h2.response.status, 201, JSON.stringify(h2.response.body))
+  assert.equal(h2.response.body.data.vm.id, 'vm-02')
+  const disk2 = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-02.json'), 'utf8'))
+  assert.equal(disk2.integration_token_id, 'tok_ext_2')
+})
+
+test('POST /api/panel/vms/package rejects Gemini package for non-admin with 403', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-gem-acl-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const pool = await makePool(t)
+  const gemPkg = {
+    type: 'vm2api-vm-package',
+    version: 2,
+    stateless: true,
+    vm: { platform: 'gemini', family: 'gemini', auth_method: 'oauth' },
+    proxy: { kind: 'socks5', host: '203.0.113.10', port: 1080 },
+    credential: null,
+  }
+  const userH = makeHandler(root, gemPkg, { pool, role: 'user' })
+  await userH.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
+  assert.equal(userH.response.status, 403)
+})
+
+test('regression: apikey base_url, claudeAiOauth build, base64 vm_id strip, 32-hex machine-id, custom pepper, PUT swap/404, immutability & partial env', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-reg-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const pool = await makePool(t)
+
+  // 1. Custom Anthropic apikey base_url round-trips through readWorkerCredentialFile & exportVmPackage
+  const keyHome = path.join(root, 'vms', 'vm-key', 'cli-home')
+  writeWorkerCredentialFile(keyHome, {
+    type: 'apikey',
+    api_key: 'sk-ant-api03-CUSTOMURL12345',
+    base_url: 'https://relay.example.com/v1',
+  })
+  assert.equal(readWorkerCredentialFile(keyHome)?.base_url, 'https://relay.example.com/v1')
+  fs.writeFileSync(
+    path.join(root, 'vms', 'vm-key.json'),
+    JSON.stringify({
+      id: 'vm-key',
+      platform: 'anthropic',
+      family: 'claude',
+      claude: { mode: 'apikey', email: 'k@example.com' },
+    }),
+  )
+  const expKey = exportVmPackage(root, 'vm-key', pool)
+  assert.equal(expKey.ok, true)
+  assert.equal(expKey.package.account.base_url, 'https://relay.example.com/v1')
+  assert.equal(expKey.package.credential.export.accounts[0].credentials.base_url, 'https://relay.example.com/v1')
+
+  // 2. buildVmPackage unwraps direct claudeAiOauth shape
+  const directPkg = buildVmPackage({
+    vm: { platform: 'anthropic', family: 'claude' },
+    claudeCred: {
+      claudeAiOauth: {
+        accessToken: 'sk-ant-oat01-DIRECT',
+        refreshToken: 'sk-ant-ort01-DIRECT',
+        subscriptionType: 'max',
+      },
+      email: 'direct@example.com',
+    },
+    stateless: true,
+  })
+  assert.equal(directPkg.credential?.export?.accounts?.[0]?.credentials?.access_token, 'sk-ant-oat01-DIRECT')
+  assert.equal(directPkg.account?.email, 'direct@example.com')
+
+  // 3. Base64-encoded identity.json strips vm_id; 64-hex guest_machine_id & Gemini concurrency > 64 rejected
+  const b64Id = Buffer.from(JSON.stringify({ vm_id: 'vm-99', hostname: 'ws-b64' }), 'utf8').toString('base64')
+  const parsedB64 = parseVmPackage({
+    type: 'vm2api-vm-package',
+    version: 2,
+    stateless: true,
+    vm: { platform: 'anthropic', family: 'claude' },
+    environment: { computer_files: { 'identity.json': { encoding: 'base64', data: b64Id } } },
+  })
+  assert.equal(parsedB64.ok, true)
+  const b64FpDir = path.join(root, 'tmp-b64', 'kvm', 'fingerprint')
+  restoreSlotComputerFiles(b64FpDir, parsedB64.value.environment.computer_files)
+  assert.equal(JSON.parse(fs.readFileSync(path.join(b64FpDir, 'identity.json'), 'utf8')).vm_id, undefined)
+
+  assert.equal(
+    parseVmPackage({
+      type: 'vm2api-vm-package',
+      version: 2,
+      vm: { platform: 'anthropic', family: 'claude' },
+      environment: { guest_machine_id: 'a'.repeat(64) },
+    }).ok,
+    false,
+  )
+  assert.equal(
+    parseVmPackage({
+      type: 'vm2api-vm-package',
+      version: 2,
+      vm: { platform: 'gemini', family: 'gemini', auth_method: 'oauth', max_concurrency: 100 },
+    }).ok,
+    false,
+  )
+  const gemAutoName = buildGeminiPackage({
+    env: { id: 'gemini-aaaaaaaaaaaaaaaaaaaaaaaa', name: 'gemini-bbbbbbbbbbbbbbbbbbbbbbbb' },
+  })
+  assert.equal(gemAutoName.vm.name, null)
+
+  // Cross-platform Anthropic package carrying Gemini cred is NOT misrouted as a Gemini package
+  const badCross = {
+    type: 'vm2api-vm-package',
+    version: 2,
+    vm: { platform: 'anthropic', family: 'claude' },
+    credential: { platform: 'gemini', auth_method: 'api_key', api_key: 'AIzaSyTestKey1234567890' },
+  }
+  assert.equal(isGeminiPackageDoc(badCross), false)
+  const crossCommit = await commitVmPackage({
+    projectRoot: root,
+    parsed: parseVmPackage(badCross),
+    mode: 'create',
+    proxyPool: pool,
+  })
+  assert.equal(crossCommit.status, 409)
+
+  // 4. Custom machineProfileOptions.pepper preserved through persistOauthToVm
+  const srcMp = deriveSlotMachineProfile({
+    accountUuid: 'acct-pep',
+    email: 'pep@example.com',
+    osFamily: 'darwin',
+    pepper: 'pepper-host-A',
+  })
+  const portableMp = { ...srcMp }
+  delete portableMp.account_key
+  const pepParsed = parseVmPackage({
+    type: 'vm2api-vm-package',
+    version: 2,
+    stateless: true,
+    vm: { platform: 'anthropic', family: 'claude', runtime_type: 'docker' },
+    account: {
+      email: 'pep@example.com',
+      account_uuid: 'acct-pep',
+      account_tier: 'max',
+      account_tier_source: 'profile',
+    },
+    proxy: { kind: 'local' },
+    environment: { machine_profile: portableMp },
+    credential: {
+      platform: 'anthropic',
+      claudeAiOauth: {
+        accessToken: 'sk-ant-oat01-PEP',
+        refreshToken: 'sk-ant-ort01-PEP',
+        accountUuid: 'acct-pep',
+        orgUuid: 'org-old',
+        subscriptionType: 'max',
+      },
+    },
+  })
+  const pepRes = await commitVmPackage({
+    projectRoot: root,
+    parsed: pepParsed,
+    mode: 'create',
+    proxyPool: pool,
+    machineProfileOptions: { pepper: 'pepper-host-B' },
+  })
+  assert.equal(pepRes.ok, true)
+  assert.equal(pepRes.vm.machine_profile.device_id, srcMp.device_id)
+  assert.equal(pepRes.vm.machine_profile.os_family, 'darwin')
+
+  // 5. PUT with nonexistent proxy_id returns 404 WITHOUT mutating existing vm.json
+  const vmPath = path.join(root, 'vms', `${pepRes.vm.id}.json`)
+  const beforeDisk = fs.readFileSync(vmPath, 'utf8')
+  const missProxy = await commitVmPackage({
+    projectRoot: root,
+    parsed: parseVmPackage({
+      type: 'vm2api-vm-package',
+      version: 2,
+      vm: { platform: 'anthropic', family: 'claude', note: 'should-not-write' },
+    }),
+    mode: 'update',
+    targetId: pepRes.vm.id,
+    proxyPool: pool,
+    proxyIdOverride: 'px-does-not-exist',
+  })
+  assert.equal(missProxy.status, 404)
+  assert.equal(fs.readFileSync(vmPath, 'utf8'), beforeDisk)
+
+  // 6. PUT account swap to new email without uuid clears stale account_uuid/org_uuid/max tier
+  const swapRes = await commitVmPackage({
+    projectRoot: root,
+    parsed: parseVmPackage({
+      type: 'vm2api-vm-package',
+      version: 2,
+      vm: { platform: 'anthropic', family: 'claude' },
+      account: { email: 'new@example.com' },
+      proxy: { kind: 'local' },
+      credential: {
+        platform: 'anthropic',
+        claudeAiOauth: { accessToken: 'sk-ant-oat01-NEW', refreshToken: 'sk-ant-ort01-NEW' },
+      },
+    }),
+    mode: 'update',
+    targetId: pepRes.vm.id,
+    proxyPool: pool,
+  })
+  assert.equal(swapRes.ok, true)
+  assert.equal(swapRes.vm.claude.email, 'new@example.com')
+  assert.equal(swapRes.vm.claude.account_uuid, undefined)
+  assert.equal(swapRes.vm.claude.org_uuid, undefined)
+  assert.notEqual(swapRes.vm.claude.account_tier, 'max')
+
+  // 7. Partial environment (only machine spec) still generates base fingerprint; parsed.value not mutated
+  const partialParsed = parseVmPackage({
+    type: 'vm2api-vm-package',
+    version: 2,
+    stateless: true,
+    vm: { platform: 'anthropic', family: 'claude', runtime_type: 'docker', seed_policy: { enabled: true } },
+    proxy: { kind: 'local' },
+    environment: { machine: { vcpus: 4, memory: 4096 } },
+  })
+  const snapshotBefore = JSON.stringify(partialParsed.value)
+  const partialRes = await commitVmPackage({
+    projectRoot: root,
+    parsed: partialParsed,
+    mode: 'create',
+    proxyPool: pool,
+    owner: { role: 'user', userId: 'u1' },
+  })
+  assert.equal(JSON.stringify(partialParsed.value), snapshotBefore)
+  assert.equal(partialRes.status, 403) // user cannot bind local proxy
+  const partialAdmin = await commitVmPackage({
+    projectRoot: root,
+    parsed: partialParsed,
+    mode: 'create',
+    proxyPool: pool,
+  })
+  assert.equal(partialAdmin.ok, true)
+  assert.ok(partialAdmin.vm.fingerprint?.hostname)
+  assert.equal(partialAdmin.vm.machine_profile_opt_in, true)
+})
+
+test('regression: POST /vms/package forwards Gemini via integration, handles flat supplier fields, auto_allocate_proxy, concurrency & 413', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-fwd-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const { db, close } = await openTestDatabase({ prefix: 'vm_pkg_fwd' })
+  const pool = new ProxyPool({ db })
+  pool.detectGeo = async () => ({
+    ok: true,
+    geo: { ip: '198.51.100.40', timezone: 'America/Los_Angeles', country: 'US', country_code: 'US' },
+  })
+  t.after(async () => {
+    pool.stopScheduler()
+    await close()
+  })
+
+  const px = pool.ensureSocks({ scheme: 'socks5', host: '198.51.100.40', port: 1080 })
+  let seq = 0
+  const slots = new Map()
+  const slotRegistry = {
+    ensureSlot({ rawId, provider }) {
+      if (!slots.has(rawId)) {
+        seq += 1
+        const prefix = provider === 'gemini' ? 'g-' : 'vm-a-'
+        slots.set(rawId, { slot_code: `${prefix}${String(seq).padStart(2, '0')}`, slot_seq: seq })
+      }
+      return slots.get(rawId)
+    },
+    resolveSlotIdentity: (id) => slots.get(id) || null,
+    syncSlotMetadata() {},
+  }
+  const envs = []
+  const notified = []
+  const supplierTagStore = new SupplierTagStore({ db })
+  const panelHandler = createPanelHandler({
+    cfg: { paths: { project: root }, base_url: 'http://127.0.0.1' },
+    routingConfig: {},
+    proxyPool: pool,
+    slotRegistry,
+    supplierTagStore,
+    packageImportBringUp: false,
+    apiKeyStore: { db },
+    schedulerRuntime: {
+      syncConfigNow: async (reason) => {
+        notified.push(reason)
+      },
+    },
+    callGeminiHost: async (op, payload) => {
+      if (op === 'list') return { environments: envs }
+      if (op === 'create') {
+        const e = {
+          id: payload.id,
+          name: payload.name,
+          proxy_id: payload.proxy_id,
+          auth_method: payload.auth_method || 'oauth',
+          auth_state: 'authorized',
+          computer_profile: payload.computer_profile,
+          account: { email: payload.oauth_account?.principal_email || null },
+        }
+        envs.push(e)
+        return e
+      }
+      return {}
+    },
+    requireAuth: async () => true,
+    json: (res, status, body) => {
+      res._out = { status, body }
+    },
+    readBody: async (req) => {
+      if (req._tooLarge) throw Object.assign(new Error('too large'), { status: 413, code: 'payload_too_large' })
+      return req.body
+    },
+  })
+
+  const settingsMap = new Map()
+  const tokenStore = new IntegrationTokenStore({
+    settings: { get: (k) => settingsMap.get(k) ?? null, set: (k, v) => settingsMap.set(k, v) },
+    hashSecret: 'fwd-secret',
+    env: {},
+  })
+  const noProxyTok = tokenStore.createToken({ name: 'np', scopes: ['vms:write', 'credentials:write'] })
+  const results = []
+  const intHandler = createIntegrationHandler({
+    tokenStore,
+    handlePanel: panelHandler,
+    json: (_r, status, body) => results.push({ status, body }),
+    readBody: async (req) => req.body,
+  })
+
+  // Integration POST /vms/package forwards Gemini with proxy_id override (no proxies:write needed)
+  const gemPkg = {
+    type: 'vm2api-vm-package',
+    version: 2,
+    stateless: true,
+    vm: { platform: 'gemini', family: 'gemini', auth_method: 'oauth' },
+    account: { email: 'gem-fwd@gmail.com' },
+    proxy: { kind: 'socks5', host: '198.51.100.99', port: 1080, username: 'u', password: 'secret' },
+    environment: {
+      runtime_type: 'host',
+      computer_profile: {
+        schema_version: 1,
+        provider: 'gemini',
+        platform: 'windows',
+        device: {
+          hostname: 'WIN-FWD',
+          installation_id: '11111111-2222-4333-8444-555555555555',
+          machine_id: 'b'.repeat(32),
+        },
+      },
+    },
+    credential: { platform: 'gemini', auth_method: 'oauth', data: { refresh_token: '1//06TestGemFwd_123' } },
+  }
+  const gemReq = {
+    method: 'POST',
+    socket: { remoteAddress: '127.0.0.1' },
+    headers: { authorization: `Bearer ${noProxyTok.token}` },
+    body: { package: gemPkg, proxy_id: px.proxy.id },
+  }
+  await intHandler(gemReq, { setHeader() {} }, new URL('http://127.0.0.1/api/integration/v1/vms/package'))
+  assert.equal(results.at(-1).status, 201, JSON.stringify(results.at(-1).body))
+  assert.equal(results.at(-1).body.data.platform, 'gemini')
+  assert.equal(results.at(-1).body.data.environment.slot_code, 'g-01')
+  assert.equal(gemReq._integrationReadBody, undefined)
+  assert.ok(notified.includes('gemini:POST:/api/panel/gemini/package'))
+
+  // Flat supplier_email/supplier_tier validated on Anthropic import (requires supplier_id or owner fallback)
+  const anthPkg = {
+    type: 'vm2api-vm-package',
+    version: 2,
+    stateless: true,
+    vm: { platform: 'anthropic', family: 'claude', runtime_type: 'docker' },
+    proxy: null,
+  }
+  const supBadRes = { setHeader() {} }
+  await panelHandler(
+    {
+      method: 'POST',
+      panelRole: 'admin',
+      panelUser: 'admin',
+      apiKeyKind: 'master',
+      body: { package: anthPkg, supplier_email: { invalid: true } },
+    },
+    supBadRes,
+    new URL('http://127.0.0.1/api/panel/vms/package'),
+  )
+  assert.equal(supBadRes._out.status, 400)
+
+  // Anthropic auto_allocate_proxy: true allocates pool proxy and saves flat supplier_id/supplier_email
+  const supOkRes = { setHeader() {} }
+  await panelHandler(
+    {
+      method: 'POST',
+      panelRole: 'admin',
+      panelUser: 'admin',
+      apiKeyKind: 'master',
+      body: { package: anthPkg, auto_allocate_proxy: true, supplier_id: 'sup-1', supplier_email: 'sup@example.com' },
+    },
+    supOkRes,
+    new URL('http://127.0.0.1/api/panel/vms/package'),
+  )
+  assert.equal(supOkRes._out.status, 201)
+  const createdId = supOkRes._out.body.data.vm.id
+  assert.equal(supOkRes._out.body.data.vm.proxy?.id, px.proxy.id)
+  assert.equal(supplierTagStore.get('vm', createdId)?.supplier_email, 'sup@example.com')
+
+  // Concurrent integration imports allocate distinct sequential VM IDs
+  const concStart = results.length
+  const localAnth = { ...anthPkg, proxy: { kind: 'local' } }
+  await Promise.all([
+    intHandler(
+      {
+        method: 'POST',
+        socket: { remoteAddress: '127.0.0.1' },
+        headers: { authorization: `Bearer ${noProxyTok.token}` },
+        body: localAnth,
+      },
+      { setHeader() {} },
+      new URL('http://127.0.0.1/api/integration/v1/vms/package'),
+    ),
+    intHandler(
+      {
+        method: 'POST',
+        socket: { remoteAddress: '127.0.0.1' },
+        headers: { authorization: `Bearer ${noProxyTok.token}` },
+        body: localAnth,
+      },
+      { setHeader() {} },
+      new URL('http://127.0.0.1/api/integration/v1/vms/package'),
+    ),
+  ])
+  const concOuts = results.slice(concStart)
+  assert.equal(concOuts.length, 2)
+  assert.equal(concOuts[0].status, 201)
+  assert.equal(concOuts[1].status, 201)
+  assert.notEqual(concOuts[0].body.data.vm.id, concOuts[1].body.data.vm.id)
+
+  // 413 payload_too_large is preserved instead of flattened to 400
+  const bigRes = { setHeader() {} }
+  await panelHandler(
+    { method: 'POST', panelRole: 'admin', panelUser: 'admin', apiKeyKind: 'master', _tooLarge: true },
+    bigRes,
+    new URL('http://127.0.0.1/api/panel/vms/package'),
+  )
+  assert.equal(bigRes._out.status, 413)
 })
