@@ -4497,6 +4497,16 @@ test('Responses replay only carries Gemini-compatible reasoning encrypted_conten
   assert.equal(partWhere(mixedDirect, isCall).thoughtSignature, SKIP_THOUGHT_SIGNATURE)
   assert.equal(Object.hasOwn(partWhere(mixedAgy, isCall), 'thoughtSignature'), false)
 
+  // Empty or absent ciphertext does not replace a pending native signature.
+  for (const encrypted of ['', undefined]) {
+    for (const tail of [toolTail, compactionTail]) {
+      const emptyAfterNative = [{ type: 'reasoning', encrypted_content: encrypted, summary: [] }, ...tail]
+      for (const body of build(replay(nativeSig, emptyAfterNative))) {
+        assert.equal(partWhere(body, tail === toolTail ? isCall : isSummary).thoughtSignature, nativeSig)
+      }
+    }
+  }
+
   for (const sig of [nativeSig, 'sig_enc_123']) {
     for (const body of build(replay(sig, toolTail))) assert.equal(partWhere(body, isCall).thoughtSignature, sig)
     for (const body of build(replay(sig, compactionTail)))
