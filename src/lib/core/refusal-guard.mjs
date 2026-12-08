@@ -1957,7 +1957,12 @@ function flagOn(value) {
   return !(value === false || value === 0 || value === '0' || value === 'false')
 }
 
-/** Panel policy. Missing settings stay on, with similarity at 90. */
+/** Opt-in flag: only an explicit true turns it on; missing, null or junk is off. */
+function flagExplicitlyOn(value) {
+  return value === true || value === 1 || value === '1' || value === 'true'
+}
+
+/** Panel policy. Missing settings stay on, with similarity at 90; device block stays off. */
 export function refusalGuardPolicy(readSetting) {
   const read = typeof readSetting === 'function' ? readSetting : () => undefined
   const raw = read(REFUSAL_SIMILARITY_VALUE_SETTING, 90)
@@ -1971,7 +1976,7 @@ export function refusalGuardPolicy(readSetting) {
     enabled: isRefusalGuardEnabled(readSetting),
     similarity_enabled: flagOn(read(REFUSAL_SIMILARITY_SETTING, true)),
     similarity,
-    device_block_enabled: flagOn(read(REFUSAL_DEVICE_BLOCK_SETTING, true)),
+    device_block_enabled: flagExplicitlyOn(read(REFUSAL_DEVICE_BLOCK_SETTING, false)),
     risk_audit: validAudit ? audit : { ...DEFAULT_RISK_POLICY },
     // Independent of `enabled`: a refused session stops even with the prompt cache off.
     session_block_enabled: flagOn(read(REFUSAL_SESSION_BLOCK_SETTING, true)),
@@ -2118,7 +2123,7 @@ export function matchStoredRefusal({
   devices,
   similarityEnabled = true,
   similarity = 0.9,
-  deviceBlockEnabled = true,
+  deviceBlockEnabled = false,
 } = {}) {
   const deviceId = inboundRefusalDeviceId({ inbound, body, headers })
   if (deviceBlockEnabled && deviceId && typeof devices?.get === 'function') {
