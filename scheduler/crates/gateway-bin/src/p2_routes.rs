@@ -4037,6 +4037,11 @@ pub async fn handle_images(
             if let Ok(hv) = HeaderValue::from_str(req_id.as_str()) {
                 fwd_hdrs.insert(header::HeaderName::from_static("x-request-id"), hv);
             }
+            if !acct_id.is_empty() {
+                if let Ok(hv) = HeaderValue::from_str(acct_id.as_str()) {
+                    fwd_hdrs.insert(header::HeaderName::from_static("x-account-id"), hv);
+                }
+            }
             match dp
                 .failover
                 .gemini_client()
