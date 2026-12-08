@@ -1,5 +1,6 @@
 const AUTH_URL =
   /https:\/\/(?:claude\.com\/cai|claude\.ai)\/oauth\/authorize\?[^\s\p{Cc}<>"']+/gu
+const SHORT_AUTH_TOKEN = /^z-[A-Za-z0-9_-]{16,}$/
 const CALLBACK_ORIGINS: Record<string, true> = {
   'https://platform.claude.com': true,
   'https://console.anthropic.com': true,
@@ -16,7 +17,12 @@ export function loginAuthUrl(raw = '', complete = true): string {
     if (!complete && (match.index ?? 0) + match[0].length === text.length)
       continue
     const candidate = match[0].replace(/[)\]}>.,]+$/, '')
-    if (!new URL(candidate).searchParams.get('state')) continue
+    const parsed = new URL(candidate)
+    if (
+      !parsed.searchParams.get('state') &&
+      !SHORT_AUTH_TOKEN.test(parsed.search.slice(1))
+    )
+      continue
     url = candidate
   }
   return url

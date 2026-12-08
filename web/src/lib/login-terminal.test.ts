@@ -7,6 +7,8 @@ import {
 } from './login-terminal'
 
 const url = 'https://claude.com/cai/oauth/authorize?code=true&state=abc'
+const shortUrl =
+  'https://claude.ai/oauth/authorize?z-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde'
 
 describe('login terminal shortcuts', () => {
   it('extracts the authorize URL from terminal text', () => {
@@ -41,6 +43,30 @@ describe('login terminal shortcuts', () => {
         'https://claude.com/cai/oauth/authorize?code=true&\r\n'
       ).url
     ).toBe('')
+  })
+
+  it('extracts short claude.ai authorize URLs without state, including OSC 8 wrapping', () => {
+    expect(
+      loginAuthUrl(`If the browser didn't open, visit:\n${shortUrl}`)
+    ).toBe(shortUrl)
+    expect(
+      captureLoginAuthUrl(
+        '',
+        `\x1b]8;;${shortUrl}\x07\x1b[94m${shortUrl}\x1b[39m\x1b]8;;\x07\r\nPaste code here if prompted >`
+      ).url
+    ).toBe(shortUrl)
+
+    const cut = shortUrl.indexOf('z-') + 10
+    const first = captureLoginAuthUrl('', `\x1b]8;;${shortUrl.slice(0, cut)}`)
+    expect(first.url).toBe('')
+    const second = captureLoginAuthUrl(
+      first.pending,
+      `${shortUrl.slice(cut)}\x07`
+    )
+    expect(second.url).toBe(shortUrl)
+
+    expect(loginAuthUrl('https://claude.ai/oauth/authorize?z-short')).toBe('')
+    expect(loginAuthUrl('https://claude.ai/oauth/authorize?code=true')).toBe('')
   })
 
   it('accepts only a code and its state', () => {
