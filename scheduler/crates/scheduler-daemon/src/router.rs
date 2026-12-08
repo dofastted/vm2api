@@ -1,5 +1,5 @@
 use crate::auth::require_internal_token;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware;
@@ -13,10 +13,10 @@ use scheduler_proto::{
     AcquireRequest, AcquireResponse, BootstrapRequest, BootstrapResponse, CacheInvalidateRequest,
     CacheInvalidateResponse, CommitRequest, CommitResponse, ConfigSyncRequest, ConfigSyncResponse,
     ContinuingNodesQuery, ContinuingNodesResponse, DrainRequest, DrainResponse, ExplainResponse,
-    HealthResponse, HeartbeatRequest, HeartbeatResponse, LiveSnapshotResponse, ReleaseRequest,
-    ReleaseResponse, ScheduleError, SchedulerEvent, StickyDeleteResponse, StickyListResponse,
-    StickyQuery, SwitchRequest, TelemetryBatchRequest, TelemetryBatchResponse, UnrestRequest,
-    UnrestResponse,
+    HealthResponse, HeartbeatRequest, HeartbeatResponse, LeaseId, LiveSnapshotResponse,
+    ReleaseOutcome, ReleaseRequest, ReleaseResponse, ScheduleError, SchedulerEvent,
+    StickyDeleteResponse, StickyListResponse, StickyQuery, SwitchRequest, TelemetryBatchRequest,
+    TelemetryBatchResponse, UnrestRequest, UnrestResponse,
 };
 use serde::Deserialize;
 use std::convert::Infallible;
@@ -145,15 +145,153 @@ async fn handle_telemetry(
 async fn handle_acquire(
     State(state): State<AppState>,
     Json(req): Json<AcquireRequest>,
-) -> Result<Json<AcquireResponse>, ApiError> {
-    state.engine.acquire(req).await.map(Json).map_err(ApiError)
+) -> Result<Response, ApiError> {
+    let resp = state.engine.acquire(req).await.map_err(ApiError)?;
+    lease_guarded_json_response(Arc::clone(&state.engine), resp)
 }
 
 async fn handle_switch(
     State(state): State<AppState>,
     Json(req): Json<SwitchRequest>,
-) -> Result<Json<AcquireResponse>, ApiError> {
-    state.engine.switch(req).await.map(Json).map_err(ApiError)
+) -> Result<Response, ApiError> {
+    let resp = state.engine.switch(req).await.map_err(ApiError)?;
+    lease_guarded_json_response(Arc::clone(&state.engine), resp)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum LeaseDeliveryPhase {
+    Payload,
+    FlushPayload,
+    TrailerNewline,
+    FlushTrailer,
+    Eof,
+}
+
+/// Response body guard for `/internal/v1/schedule/{acquire,switch}`.
+///
+/// Prevents post-`finalize_reserved_slot` orphan leases when the HTTP/UDS peer disconnects
+/// or times out right as a lease is minted:
+/// 1. Yields the serialized JSON payload (`Payload -> FlushPayload`), then yields `Poll::Pending`
+///    once (`FlushPayload -> TrailerNewline`) so Hyper flushes chunk #1 to the kernel socket
+///    (immediately catching UDS `EPIPE` or TCP `RST`).
+/// 2. Yields a single JSON whitespace byte `b"\n"` (`TrailerNewline -> FlushTrailer`) and flushes
+///    again (`FlushTrailer -> Eof`) so TCP half-closed peers that `RST` in response to chunk #1
+///    surface `ECONNRESET`/`EPIPE` before EOF.
+/// 3. Marks `delivered = true` only when Hyper polls `Eof` after both writes succeeded. If Hyper
+///    drops the response earlier (response abandoned or socket write error), `Drop` immediately
+///    releases the lease, freeing both the VM slot and `SessionGate`.
+struct LeaseDeliveryStream {
+    engine: Arc<SchedulerEngine>,
+    lease_id: LeaseId,
+    payload: Option<Bytes>,
+    phase: LeaseDeliveryPhase,
+    delivered: bool,
+}
+
+impl LeaseDeliveryStream {
+    fn new(engine: Arc<SchedulerEngine>, lease_id: LeaseId, payload: Bytes) -> Self {
+        Self {
+            engine,
+            lease_id,
+            payload: Some(payload),
+            phase: LeaseDeliveryPhase::Payload,
+            delivered: false,
+        }
+    }
+}
+
+impl Stream for LeaseDeliveryStream {
+    type Item = Result<Bytes, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.phase {
+            LeaseDeliveryPhase::Payload => {
+                self.phase = LeaseDeliveryPhase::FlushPayload;
+                if let Some(bytes) = self.payload.take() {
+                    Poll::Ready(Some(Ok(bytes)))
+                } else {
+                    self.delivered = true;
+                    Poll::Ready(None)
+                }
+            }
+            LeaseDeliveryPhase::FlushPayload => {
+                self.phase = LeaseDeliveryPhase::TrailerNewline;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            LeaseDeliveryPhase::TrailerNewline => {
+                self.phase = LeaseDeliveryPhase::FlushTrailer;
+                Poll::Ready(Some(Ok(Bytes::from_static(b"\n"))))
+            }
+            LeaseDeliveryPhase::FlushTrailer => {
+                self.phase = LeaseDeliveryPhase::Eof;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            LeaseDeliveryPhase::Eof => {
+                self.delivered = true;
+                Poll::Ready(None)
+            }
+        }
+    }
+}
+
+impl Drop for LeaseDeliveryStream {
+    fn drop(&mut self) {
+        if !self.delivered {
+            self.engine.release(ReleaseRequest {
+                lease_id: self.lease_id.clone(),
+                outcome: ReleaseOutcome::Aborted,
+                http_status: None,
+                error_class: None,
+                error_signature: None,
+                error_message: Some("http_acquire_response_dropped".to_owned()),
+                retry_after_sec: None,
+                ttft_ms: None,
+                tokens_used: None,
+                quota_headers: None,
+                cooldown_scope: None,
+                exit_id: None,
+            });
+        }
+    }
+}
+
+fn lease_guarded_json_response(
+    engine: Arc<SchedulerEngine>,
+    resp: AcquireResponse,
+) -> Result<Response, ApiError> {
+    let lease_id = resp.lease_id.clone();
+    let payload = match serde_json::to_vec(&resp) {
+        Ok(bytes) => Bytes::from(bytes),
+        Err(err) => {
+            engine.release(ReleaseRequest {
+                lease_id,
+                outcome: ReleaseOutcome::Aborted,
+                http_status: None,
+                error_class: None,
+                error_signature: None,
+                error_message: Some(format!("acquire_response_serialize_failed: {err}")),
+                retry_after_sec: None,
+                ttft_ms: None,
+                tokens_used: None,
+                quota_headers: None,
+                cooldown_scope: None,
+                exit_id: None,
+            });
+            return Err(ApiError(ScheduleError::BadRequest(format!(
+                "failed to serialize acquire response: {err}"
+            ))));
+        }
+    };
+    let stream = LeaseDeliveryStream::new(engine, lease_id, payload);
+    let mut response = Response::new(Body::from_stream(stream));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Ok(response)
 }
 
 async fn handle_heartbeat(

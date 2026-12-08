@@ -3330,6 +3330,24 @@ struct ActionAcquireSpec<'a> {
     session_id_override: Option<CompactString>,
 }
 
+fn resolve_action_session_identity(
+    headers: &HeaderMap,
+    session_id_override: Option<CompactString>,
+    request_id: &CompactString,
+) -> (CompactString, bool) {
+    let image_turn_id = header_trimmed(headers, "x-codex-image-turn-id");
+    let session_id = session_id_override
+        .or_else(|| {
+            image_turn_id
+                .as_deref()
+                .map(|tid| gateway_proto::uuid_from_seed(&format!("codex-image-turn:{tid}")))
+        })
+        .or_else(|| header_trimmed(headers, "x-session-id").map(CompactString::from))
+        .unwrap_or_else(|| request_id.clone());
+    let is_ephemeral_probe = image_turn_id.is_none();
+    (session_id, is_ephemeral_probe)
+}
+
 fn build_action_acquire_request(
     dp: &GatewayDataPlane,
     api_key: &ApiKeyAuthRecord,
@@ -3398,10 +3416,8 @@ fn build_action_acquire_request(
     let no_queue = !header_trimmed(headers, "x-vm2api-queue")
         .or_else(|| header_trimmed(headers, "x-allow-queue"))
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let session_id = session_id_override
-        .or_else(|| header_trimmed(headers, "x-session-id").map(CompactString::from))
-        .unwrap_or_else(|| request_id.clone());
-    let is_ephemeral_probe = headers.get("x-codex-image-turn-id").is_none();
+    let (session_id, is_ephemeral_probe) =
+        resolve_action_session_identity(headers, session_id_override, &request_id);
 
     AcquireRequest {
         request_id,
@@ -3831,8 +3847,8 @@ async fn execute_codex_account_op_with_failover(
     let (fb_timeout, idle_timeout, max_switches) = action_timeouts_for_codex(dp);
     let max_attempts = max_switches.saturating_add(1).min(8);
     let session_override = header_trimmed(headers, "x-codex-image-turn-id")
-        .or_else(|| header_trimmed(headers, "x-session-id"))
-        .map(CompactString::from);
+        .map(|tid| gateway_proto::uuid_from_seed(&format!("codex-image-turn:{tid}")))
+        .or_else(|| header_trimmed(headers, "x-session-id").map(CompactString::from));
 
     let mut op_headers = BTreeMap::new();
     if let Some(v) = header_trimmed(headers, "x-codex-turn-metadata") {
@@ -5747,5 +5763,48 @@ mod tests {
             .expect("pool_gemini_api must select goog-001");
         assert_eq!(p_sel.node_key.as_str(), "api_endpoint:goog-001");
         assert_eq!(p_exp.resolved_pool_id.as_deref(), Some("pool_gemini_api"));
+    }
+
+    #[test]
+    fn bug_q7_codex_image_turn_id_isolates_action_session_id() {
+        let mut h1 = HeaderMap::new();
+        h1.insert("x-session-id", HeaderValue::from_static("shared-session-1"));
+        h1.insert(
+            "x-codex-image-turn-id",
+            HeaderValue::from_static("turn-alpha"),
+        );
+
+        let mut h2 = HeaderMap::new();
+        h2.insert("x-session-id", HeaderValue::from_static("shared-session-1"));
+        h2.insert(
+            "x-codex-image-turn-id",
+            HeaderValue::from_static("turn-beta"),
+        );
+
+        let (sid1, ephem1) =
+            resolve_action_session_identity(&h1, None, &CompactString::const_new("req-1"));
+        let (sid2, ephem2) =
+            resolve_action_session_identity(&h2, None, &CompactString::const_new("req-2"));
+        assert!(!ephem1);
+        assert!(!ephem2);
+        assert_eq!(
+            sid1,
+            gateway_proto::uuid_from_seed("codex-image-turn:turn-alpha")
+        );
+        assert_eq!(
+            sid2,
+            gateway_proto::uuid_from_seed("codex-image-turn:turn-beta")
+        );
+        assert_ne!(sid1, sid2);
+        assert_ne!(sid1.as_str(), "shared-session-1");
+
+        // Absent or whitespace-only `x-codex-image-turn-id` remains ephemeral.
+        let mut h_blank = HeaderMap::new();
+        h_blank.insert("x-session-id", HeaderValue::from_static("shared-session-1"));
+        h_blank.insert("x-codex-image-turn-id", HeaderValue::from_static("   "));
+        let (sid_blank, ephem_blank) =
+            resolve_action_session_identity(&h_blank, None, &CompactString::const_new("req-3"));
+        assert!(ephem_blank);
+        assert_eq!(sid_blank.as_str(), "shared-session-1");
     }
 }
