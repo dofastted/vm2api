@@ -297,6 +297,83 @@ pub fn derive_host_id_from_raw(raw_machine_id: &str) -> Option<String> {
     Some(hex::encode(h.finalize()))
 }
 
+/// Format a 32-lowercase-hex raw device ID as canonical hyphenated UUID (`8-4-4-4-12`),
+/// matching `formatDeviceUuid` in `src/lib/vm/crag-subscription.mjs`.
+pub fn format_device_uuid(raw_32_hex: &str) -> Option<String> {
+    if raw_32_hex.len() != 32
+        || !raw_32_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        || raw_32_hex.bytes().all(|b| b == b'0')
+        || raw_32_hex.bytes().all(|b| b == b'f')
+    {
+        return None;
+    }
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &raw_32_hex[0..8],
+        &raw_32_hex[8..12],
+        &raw_32_hex[12..16],
+        &raw_32_hex[16..20],
+        &raw_32_hex[20..32],
+    ))
+}
+
+/// Normalize any-case, dashed or undashed device UUID to canonical lowercase `8-4-4-4-12`,
+/// rejecting all-0 or all-f placeholders (`normalizeDeviceUuid` in `crag-subscription.mjs`).
+pub fn normalize_device_uuid(input: &str) -> Option<String> {
+    let flat = input.trim().to_ascii_lowercase().replace('-', "");
+    format_device_uuid(&flat)
+}
+
+/// Derive host subscription fingerprint `sha256("crag-host-v1:" || raw32hex)` from a device UUID,
+/// matching `uuidToHostId` in `src/lib/vm/crag-subscription.mjs`.
+pub fn uuid_to_host_id(uuid: &str) -> Option<String> {
+    let normalized = normalize_device_uuid(uuid)?;
+    derive_host_id_from_raw(&normalized)
+}
+
+/// Read `data/crag-subscription/public/device_uuid` (if present) without following symlinks
+/// and derive its `host_id = sha256("crag-host-v1:" || flat32hex)`.
+///
+/// Matches `readStoredUuid` in `src/lib/vm/crag-subscription.mjs`:
+/// - Returns `Ok(None)` when `device_uuid` does not exist (legacy pre-v1.4.175 install).
+/// - Returns `Ok(Some(host_id))` when `device_uuid` is a regular non-symlink file containing
+///   a canonical lowercase `8-4-4-4-12` UUID (optional trailing newline).
+/// - Returns `Err(license_binding_mismatch)` when `device_uuid` exists but is a symlink,
+///   non-regular file, hardlinked, oversized, non-canonical, or invalid/placeholder UUID.
+pub fn read_host_id_from_device_uuid_file(
+    path: &Path,
+) -> Result<Option<String>, CragLicenseVerdict> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(CragLicenseVerdict::denied("license_binding_mismatch")),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() < 36 || meta.len() > 37 {
+        return Err(CragLicenseVerdict::denied("license_binding_mismatch"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(CragLicenseVerdict::denied("license_binding_mismatch"));
+        }
+    }
+    let text = fs::read_to_string(path)
+        .map_err(|_| CragLicenseVerdict::denied("license_binding_mismatch"))?;
+    let trimmed = text.strip_suffix('\n').unwrap_or(&text);
+    let Some(normalized) = normalize_device_uuid(trimmed) else {
+        return Err(CragLicenseVerdict::denied("license_binding_mismatch"));
+    };
+    if normalized != trimmed {
+        return Err(CragLicenseVerdict::denied("license_binding_mismatch"));
+    }
+    let derived = derive_host_id_from_raw(&normalized)
+        .ok_or_else(|| CragLicenseVerdict::denied("license_binding_mismatch"))?;
+    Ok(Some(derived))
+}
+
 /// Read `/run/crag-host-machine-id` (or custom path) without following symlinks and derive host ID.
 pub fn read_host_id_from_machine_id_file(path: &Path) -> Option<String> {
     let meta = fs::symlink_metadata(path).ok()?;
@@ -305,6 +382,33 @@ pub fn read_host_id_from_machine_id_file(path: &Path) -> Option<String> {
     }
     let text = fs::read_to_string(path).ok()?;
     derive_host_id_from_raw(&text)
+}
+
+/// Verify `public/host_id` binding against `public/device_uuid` (primary, v1.4.175+) or
+/// legacy `host_machine_id_file` (`/run/crag-host-machine-id`), matching Node SSOT
+/// (`src/lib/vm/crag-subscription.mjs`).
+fn verify_host_identity_binding(
+    pub_dir: &Path,
+    host_id: &str,
+    host_machine_id_file: Option<&Path>,
+) -> Result<(), CragLicenseVerdict> {
+    let uuid_file = pub_dir.join("device_uuid");
+    if let Some(derived_from_uuid) = read_host_id_from_device_uuid_file(&uuid_file)? {
+        if derived_from_uuid != host_id {
+            return Err(CragLicenseVerdict::denied("license_binding_mismatch"));
+        }
+        return Ok(());
+    }
+    // Legacy pre-v1.4.175 path (no `public/device_uuid`): cross-check against
+    // `/run/crag-host-machine-id` (or configured override) when configured.
+    if let Some(mid_file) = host_machine_id_file {
+        let derived = read_host_id_from_machine_id_file(mid_file)
+            .ok_or_else(|| CragLicenseVerdict::denied("license_binding_mismatch"))?;
+        if derived != host_id {
+            return Err(CragLicenseVerdict::denied("license_binding_mismatch"));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -1253,14 +1357,7 @@ impl LocalCragLicenseVerifier {
             if !is_lower_hex_64(&host_id) {
                 return Err(CragLicenseVerdict::denied("license_invalid"));
             }
-            // Cross-check against `/run/crag-host-machine-id` (or configured override) if present.
-            if let Some(ref mid_file) = self.host_machine_id_file {
-                let derived = read_host_id_from_machine_id_file(mid_file)
-                    .ok_or_else(|| CragLicenseVerdict::denied("license_binding_mismatch"))?;
-                if derived != host_id {
-                    return Err(CragLicenseVerdict::denied("license_binding_mismatch"));
-                }
-            }
+            verify_host_identity_binding(&pub_dir, &host_id, self.host_machine_id_file.as_deref())?;
             let entitlement_code = read_regular_text(
                 &pub_dir.join("entitlement.code"),
                 MAX_CRAG_HOST_ENTITLEMENT_BYTES as u64 + 1,
@@ -1471,6 +1568,22 @@ fn try_shared_universal(
     Ok(Some(verdict))
 }
 
+fn read_slot_guest_machine_id(project_root: &Path, vm_id: &str) -> Option<String> {
+    let vm_json = project_root.join("vms").join(format!("{vm_id}.json"));
+    let meta = fs::symlink_metadata(&vm_json).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 512 * 1024 {
+        return None;
+    }
+    let text = fs::read_to_string(&vm_json).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&text).ok()?;
+    val.get("fingerprint")
+        .and_then(|f| f.get("guest_machine_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('-', "").to_ascii_lowercase())
+}
+
 fn load_verified_device(
     project_root: &Path,
     vm: &VmRuntimeRecord,
@@ -1486,9 +1599,21 @@ fn load_verified_device(
     if machine.len() != 32 || !machine.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(CragLicenseVerdict::denied("license_unconfigured"));
     }
-    if let Some(ref fp_mid) = vm.fingerprint_machine_id {
+    if let Some(guest_mid) = read_slot_guest_machine_id(project_root, vm.vm_id.as_str()) {
+        if guest_mid != machine.to_ascii_lowercase() {
+            return Err(CragLicenseVerdict::denied("license_binding_mismatch"));
+        }
+    } else if let Some(ref fp_mid) = vm.fingerprint_machine_id {
         let norm_fp = fp_mid.trim().replace('-', "").to_ascii_lowercase();
-        if !norm_fp.is_empty() && norm_fp != machine.to_ascii_lowercase() {
+        // `VmRuntimeRecord.fingerprint_machine_id` is populated from `fingerprint.machine_id` /
+        // `machine_profile.machine_id`, which on 3-OS persona / official-CC slots is a 64-hex
+        // HMAC/SHA-256 identity distinct from the 32-hex Linux guest `/etc/machine-id`
+        // (`fingerprint.guest_machine_id`, see `src/lib/vm/crag-license.mjs:212-261`).
+        // Only cross-check when `fp_mid` is itself a 32-hex Linux machine-id.
+        if norm_fp.len() == 32
+            && norm_fp.bytes().all(|b| b.is_ascii_hexdigit())
+            && norm_fp != machine.to_ascii_lowercase()
+        {
             return Err(CragLicenseVerdict::denied("license_binding_mismatch"));
         }
     }
@@ -2370,5 +2495,309 @@ mod tests {
             .code(),
             Some("license_binding_mismatch")
         );
+    }
+
+    #[test]
+    fn device_uuid_normalization_and_host_id_derivation_match_node_ssot() {
+        // Matches `formatDeviceUuid`, `normalizeDeviceUuid`, `uuidToHostId` in `crag-subscription.mjs`.
+        let expected_uuid = "11223344-5566-7788-9900-aabbccddeeff";
+        assert_eq!(
+            format_device_uuid(VEC_HOST_RAW).as_deref(),
+            Some(expected_uuid)
+        );
+        assert_eq!(
+            normalize_device_uuid(" 11223344-5566-7788-9900-AABBCCDDEEFF ").as_deref(),
+            Some(expected_uuid)
+        );
+        assert_eq!(
+            normalize_device_uuid(VEC_HOST_RAW).as_deref(),
+            Some(expected_uuid)
+        );
+        assert_eq!(uuid_to_host_id(expected_uuid).as_deref(), Some(VEC_HOST_ID));
+
+        // Real production vectors verified against Node `crag-subscription.mjs` (`ph24` & `claudeify`).
+        assert_eq!(
+            uuid_to_host_id("6b86919e-a1ad-435b-9c08-a069b0ef8185").as_deref(),
+            Some("d098635bbe7e1904dfb6429e9a14486d46d85173e1c57f008473c9101a7a72c4")
+        );
+        assert_eq!(
+            uuid_to_host_id("00b1f83b-0b35-4184-a86a-2895b0a9033b").as_deref(),
+            Some("d78b247d903795b3d3c56f68ffc13b2c621fc458c6616f5697d74c6af1b731cc")
+        );
+
+        // Placeholders and malformed inputs rejected.
+        assert_eq!(
+            normalize_device_uuid("00000000-0000-0000-0000-000000000000"),
+            None
+        );
+        assert_eq!(
+            normalize_device_uuid("ffffffff-ffff-ffff-ffff-ffffffffffff"),
+            None
+        );
+        assert_eq!(normalize_device_uuid("not-a-uuid"), None);
+    }
+
+    #[test]
+    fn host_subscription_device_uuid_overrides_differing_machine_id_and_rejects_tampering() {
+        let tmp = std::env::temp_dir().join(format!(
+            "gateway-risk-crag-device-uuid-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let vm_dir = tmp.join("vms").join("vm-13");
+        let lic_dir = vm_dir.join("run").join("crag-license");
+        let pub_dir = tmp
+            .join("src")
+            .join("data")
+            .join("crag-subscription")
+            .join("public");
+        fs::create_dir_all(&lic_dir).unwrap();
+        fs::create_dir_all(&pub_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&lic_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::write(
+            vm_dir.join("machine-id"),
+            "a1b2c3d4e5f60718293a4b5c6d7e8f90\n",
+        )
+        .unwrap();
+        let dev_path = lic_dir.join("device.json");
+        let reg_path = lic_dir.join("registration.code");
+        fs::write(&dev_path, serde_json::to_string(&vec_device()).unwrap()).unwrap();
+        fs::write(&reg_path, format!("{VEC_CRAGS1}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dev_path, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&reg_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let host_id_path = pub_dir.join("host_id");
+        let uuid_path = pub_dir.join("device_uuid");
+        let ent_path = pub_dir.join("entitlement.code");
+        let host_mid_file = tmp.join("crag-host-machine-id");
+
+        let canonical_uuid = format_device_uuid(VEC_HOST_RAW).unwrap();
+        fs::write(&host_id_path, VEC_HOST_ID).unwrap();
+        fs::write(&ent_path, format!("{VEC_CRAGH2}\n")).unwrap();
+        // Simulate a migrated / MAC-derived host (like `ph24` and `claudeify`) where
+        // `/run/crag-host-machine-id` differs from `public/device_uuid`.
+        fs::write(&host_mid_file, "5b1980e1749540b99bb4b0c8030bccbc\n").unwrap();
+
+        let vm = VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-13"),
+            dataplane: CompactString::const_new("crag"),
+            ..VmRuntimeRecord::default()
+        };
+        let sub_verifier = LocalCragLicenseVerifier::with_fixed_authority(vec_authority())
+            .with_host_machine_id_file(host_mid_file.clone());
+        let plain_verifier = LocalCragLicenseVerifier::with_fixed_authority(vec_authority());
+
+        // (a) Legacy path (no `public/device_uuid`) with mismatched `/run/crag-host-machine-id` -> rejected.
+        assert_eq!(
+            sub_verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT).code(),
+            Some("license_binding_mismatch")
+        );
+
+        // (a2) Legacy path (no `public/device_uuid`) with matching `/run/crag-host-machine-id` -> Allowed.
+        fs::write(&host_mid_file, format!("{VEC_HOST_RAW}\n")).unwrap();
+        assert_eq!(
+            sub_verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT),
+            CragLicenseVerdict::Allowed
+        );
+
+        // (b) Modern path (v1.4.175+ `public/device_uuid` present): matches `public/host_id`
+        // even when `/run/crag-host-machine-id` differs -> Allowed!
+        fs::write(&host_mid_file, "5b1980e1749540b99bb4b0c8030bccbc\n").unwrap();
+        fs::write(&uuid_path, &canonical_uuid).unwrap();
+        assert_eq!(
+            sub_verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT),
+            CragLicenseVerdict::Allowed
+        );
+        assert_eq!(
+            plain_verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT),
+            CragLicenseVerdict::Allowed
+        );
+
+        // (b2) Trailing newline in `public/device_uuid` is tolerated.
+        fs::write(&uuid_path, format!("{canonical_uuid}\n")).unwrap();
+        assert_eq!(
+            sub_verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT),
+            CragLicenseVerdict::Allowed
+        );
+
+        // (b3) Missing `/run/crag-host-machine-id` still succeeds when `public/device_uuid` matches `public/host_id`.
+        fs::remove_file(&host_mid_file).unwrap();
+        assert_eq!(
+            sub_verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT),
+            CragLicenseVerdict::Allowed
+        );
+        fs::write(&host_mid_file, "5b1980e1749540b99bb4b0c8030bccbc\n").unwrap();
+
+        // (c1) Tampered `public/device_uuid` (valid UUID deriving different host_id) -> rejected even without `host_machine_id_file`.
+        fs::write(&uuid_path, "00112233-4455-6677-8899-aabbccddeeff").unwrap();
+        assert_eq!(
+            sub_verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT).code(),
+            Some("license_binding_mismatch")
+        );
+        assert_eq!(
+            plain_verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT).code(),
+            Some("license_binding_mismatch")
+        );
+
+        // (c2) Non-canonical `public/device_uuid` (uppercase / undashed / placeholder) -> rejected.
+        fs::write(&uuid_path, canonical_uuid.to_ascii_uppercase()).unwrap();
+        assert_eq!(
+            sub_verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT).code(),
+            Some("license_binding_mismatch")
+        );
+        fs::write(&uuid_path, "00000000-0000-0000-0000-000000000000").unwrap();
+        assert_eq!(
+            sub_verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT).code(),
+            Some("license_binding_mismatch")
+        );
+
+        // (c3) Symlink `public/device_uuid` -> rejected.
+        #[cfg(unix)]
+        {
+            let target_uuid = tmp.join("symlink-uuid-target");
+            fs::write(&target_uuid, &canonical_uuid).unwrap();
+            fs::remove_file(&uuid_path).unwrap();
+            std::os::unix::fs::symlink(&target_uuid, &uuid_path).unwrap();
+            assert_eq!(
+                sub_verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT).code(),
+                Some("license_binding_mismatch")
+            );
+            fs::remove_file(&uuid_path).unwrap();
+        }
+
+        // (c4) Tampered `public/host_id` with original `public/device_uuid` -> rejected.
+        fs::write(&uuid_path, &canonical_uuid).unwrap();
+        let other_uuid = "ffeeddcc-bbaa-0099-8877-665544332211";
+        let other_host_id = uuid_to_host_id(other_uuid).unwrap();
+        fs::write(&host_id_path, &other_host_id).unwrap();
+        assert_eq!(
+            sub_verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT).code(),
+            Some("license_binding_mismatch")
+        );
+
+        // (c5) Forged matching (`public/host_id`, `public/device_uuid`) pair still rejected
+        // against Authority-signed `entitlement.code` and `CRAGS1`.
+        fs::write(&uuid_path, other_uuid).unwrap();
+        assert_eq!(
+            sub_verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT).code(),
+            Some("license_binding_mismatch")
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_verified_device_allows_64_hex_persona_machine_id_and_enforces_guest_machine_id() {
+        let tmp = std::env::temp_dir().join(format!(
+            "gateway-risk-crag-guest-mid-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let vm_dir = tmp.join("vms").join("vm-13");
+        let lic_dir = vm_dir.join("run").join("crag-license");
+        let pub_dir = tmp
+            .join("src")
+            .join("data")
+            .join("crag-subscription")
+            .join("public");
+        fs::create_dir_all(&lic_dir).unwrap();
+        fs::create_dir_all(&pub_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&lic_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let guest_mid = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        fs::write(vm_dir.join("machine-id"), format!("{guest_mid}\n")).unwrap();
+        let dev_path = lic_dir.join("device.json");
+        let reg_path = lic_dir.join("registration.code");
+        fs::write(&dev_path, serde_json::to_string(&vec_device()).unwrap()).unwrap();
+        fs::write(&reg_path, format!("{VEC_CRAGS1}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dev_path, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&reg_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        fs::write(pub_dir.join("host_id"), VEC_HOST_ID).unwrap();
+        fs::write(
+            pub_dir.join("device_uuid"),
+            format_device_uuid(VEC_HOST_RAW).unwrap(),
+        )
+        .unwrap();
+        fs::write(pub_dir.join("entitlement.code"), format!("{VEC_CRAGH2}\n")).unwrap();
+
+        let verifier = LocalCragLicenseVerifier::with_fixed_authority(vec_authority());
+        let mut vm = VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-13"),
+            dataplane: CompactString::const_new("crag"),
+            // 64-hex persona/official machine_id (like `ph24/vm-10` & `claudeify/cf-*`)
+            fingerprint_machine_id: Some(CompactString::const_new(
+                "86a3d36488091877a1ea46a9cc91d4d6148cd35727dbee34ddfcde766152bd08",
+            )),
+            ..VmRuntimeRecord::default()
+        };
+
+        // Without `vms/vm-13.json`: 64-hex persona machine_id must not falsely fail against 32-hex guest machine-id.
+        assert_eq!(
+            verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT),
+            CragLicenseVerdict::Allowed
+        );
+
+        // With `vms/vm-13.json` carrying matching 32-hex `fingerprint.guest_machine_id` AND 64-hex `fingerprint.machine_id` -> Allowed.
+        let vm_json = tmp.join("vms").join("vm-13.json");
+        fs::write(
+            &vm_json,
+            serde_json::json!({
+                "id": "vm-13",
+                "fingerprint": {
+                    "guest_machine_id": guest_mid,
+                    "machine_id": "86a3d36488091877a1ea46a9cc91d4d6148cd35727dbee34ddfcde766152bd08"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT),
+            CragLicenseVerdict::Allowed
+        );
+
+        // Tampered `fingerprint.guest_machine_id` in `vms/vm-13.json` -> license_binding_mismatch.
+        fs::write(
+            &vm_json,
+            serde_json::json!({
+                "id": "vm-13",
+                "fingerprint": {
+                    "guest_machine_id": "11111111111111111111111111111111",
+                    "machine_id": "86a3d36488091877a1ea46a9cc91d4d6148cd35727dbee34ddfcde766152bd08"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT).code(),
+            Some("license_binding_mismatch")
+        );
+
+        // Legacy slot (no `vms/vm-13.json`) with mismatched 32-hex `fingerprint_machine_id` -> still rejected.
+        fs::remove_file(&vm_json).unwrap();
+        vm.fingerprint_machine_id =
+            Some(CompactString::const_new("11111111111111111111111111111111"));
+        assert_eq!(
+            verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT).code(),
+            Some("license_binding_mismatch")
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
