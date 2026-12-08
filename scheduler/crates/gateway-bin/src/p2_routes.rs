@@ -31,10 +31,12 @@ use gateway_store::{
     UsageLogRow, VmRuntimeRecord, WINDOW_1D_MS, WINDOW_5H_MS, WINDOW_7D_MS, check_api_key_quota,
 };
 use gateway_upstream::{
-    ImageUsageInput, InboundEndpointKind, LeaseGuard, PricingChannelContext, UnifiedPricingInput,
-    build_redactor_from_routing, classify_model_family_and_virtual_pool, compute_model_mismatch,
-    emit_sideband_observability, extract_upstream_error_type, format_utc_rfc3339_ms,
-    should_force_sync_flush_for_request, summarize_schedule_error,
+    DebugOutboundCapture, DebugRecordInput, DebugResponseCapture, ImageUsageInput,
+    InboundEndpointKind, LeaseGuard, PricingChannelContext, UnifiedPricingInput,
+    build_redactor_from_routing, build_request_debug_row, classify_model_family_and_virtual_pool,
+    compute_model_mismatch, emit_sideband_observability, extract_upstream_error_type,
+    format_utc_rfc3339_ms, resolve_request_log, should_force_sync_flush_for_request,
+    summarize_schedule_error,
 };
 use scheduler_proto::{
     AcquireRequest, ApiKeyScope, BackendNodeConfig, ErrorClass, FailureReport, ModelFamily,
@@ -3526,6 +3528,9 @@ struct ActionBillingLogSpec<'a> {
     usage_json: Option<&'a Value>,
     is_images: bool,
     inbound_val: Option<&'a Value>,
+    outbound_val: Option<&'a Value>,
+    response_val: Option<&'a Value>,
+    response_headers: Option<&'a HeaderMap>,
     error_code: Option<String>,
     error_message: Option<String>,
 }
@@ -3552,6 +3557,9 @@ async fn record_action_billing_and_log(
         usage_json,
         is_images,
         inbound_val,
+        outbound_val,
+        response_val,
+        response_headers,
         error_code,
         error_message,
     } = spec;
@@ -3599,6 +3607,11 @@ async fn record_action_billing_and_log(
             .await;
     }
 
+    let log_cfg = resolve_request_log(&dp.fleet_store.routing(), headers);
+    if log_cfg.is_off() {
+        return;
+    }
+
     let upstream_type = if status < 300 {
         None
     } else {
@@ -3610,7 +3623,7 @@ async fn record_action_billing_and_log(
         id: format!("{request_id}_{}", P2_SEQ.fetch_add(1, Ordering::Relaxed)),
         request_id: request_id.to_string(),
         created_at: format_utc_rfc3339_ms(now_ms),
-        log_mode: Some("normal".to_owned()),
+        log_mode: Some(log_cfg.as_str().to_owned()),
         method: Some(method.to_owned()),
         path: Some(path.to_owned()),
         protocol: Some(protocol.to_owned()),
@@ -3662,6 +3675,37 @@ async fn record_action_billing_and_log(
         error_message,
         ..UsageLogRow::default()
     };
+    if log_cfg.is_debug() {
+        let outbound =
+            (log_cfg.capture_outbound && outbound_val.is_some()).then(|| DebugOutboundCapture {
+                body: outbound_val.cloned(),
+                body_source: Some("gateway"),
+                headers: None,
+                cli_final_headers: None,
+            });
+        let response = response_val.map(|val| {
+            let empty_hdrs = HeaderMap::new();
+            let resp_hdrs = response_headers.unwrap_or(&empty_hdrs);
+            let body_bytes = serde_json::to_vec(val).unwrap_or_default();
+            DebugResponseCapture::from_bytes(
+                status,
+                resp_hdrs,
+                &body_bytes,
+                log_cfg.max_debug_body_chars,
+            )
+        });
+        dp.log_sink.enqueue_debug(build_request_debug_row(
+            &row,
+            DebugRecordInput {
+                log_cfg,
+                inbound_headers: headers,
+                inbound_body: inbound_val,
+                outbound,
+                response,
+                hop_meta: None,
+            },
+        ));
+    }
     if let Some(obs) = dp.observability.as_ref() {
         emit_sideband_observability(obs, &row, now_ms, inbound_val);
     }
@@ -4136,6 +4180,9 @@ pub async fn handle_alpha_search(
             usage_json: None,
             is_images: false,
             inbound_val: Some(&body),
+            outbound_val: Some(&outbound),
+            response_val: Some(&payload),
+            response_headers: Some(&up_headers),
             error_code: err_code,
             error_message: err_msg,
         },
@@ -4591,6 +4638,9 @@ pub async fn handle_images(
                 usage_json: usage_val.as_ref(),
                 is_images: true,
                 inbound_val: Some(&body),
+                outbound_val: None,
+                response_val: Some(&payload),
+                response_headers: Some(&up_headers),
                 error_code: err_code,
                 error_message: err_msg,
             },
@@ -4782,6 +4832,9 @@ pub async fn handle_images(
             usage_json: usage_val.as_ref(),
             is_images: true,
             inbound_val: Some(&body),
+            outbound_val: Some(&outbound),
+            response_val: Some(&payload),
+            response_headers: Some(&up_headers),
             error_code: err_code,
             error_message: err_msg,
         },

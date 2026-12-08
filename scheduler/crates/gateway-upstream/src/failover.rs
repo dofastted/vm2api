@@ -9,6 +9,10 @@ use crate::crag_uds::{
     CragPromptSpecMode, CragUdsClient, DEFAULT_CRAG_MESSAGES_PATH,
 };
 use crate::craggemini_client::CragGeminiClient;
+use crate::debug_log::{
+    DebugOutboundCapture, DebugRecordInput, DebugResponseCapture, ResolvedRequestLog,
+    build_request_debug_row, resolve_request_log,
+};
 use crate::error::{GatewayError, UpstreamStreamError, format_utc_rfc3339_ms};
 use crate::lease_guard::LeaseGuard;
 use crate::log_fields::{
@@ -384,11 +388,14 @@ struct InflightGuard {
 
 impl InflightGuard {
     fn new(log_sink: Arc<dyn LogSink>, request_id: CompactString, meta: &InflightMeta) -> Self {
-        log_sink.mark_inflight(request_id.as_str(), meta);
+        let skipped = meta.log_mode.as_deref() == Some("off");
+        if !skipped {
+            log_sink.mark_inflight(request_id.as_str(), meta);
+        }
         Self {
             log_sink,
             request_id,
-            cleared: false,
+            cleared: skipped,
         }
     }
 
@@ -448,6 +455,10 @@ struct PumpMetadata {
     resolved_cache_ttl: CacheTtl,
     fast_mode: bool,
     inbound_body_json: Option<serde_json::Value>,
+    log_cfg: ResolvedRequestLog,
+    inbound_headers: HeaderMap,
+    response_headers: HeaderMap,
+    outbound_capture: Option<DebugOutboundCapture>,
 }
 
 pub struct FailoverRunner {
@@ -687,6 +698,7 @@ impl FailoverRunner {
     ) -> Result<GatewayStreamResponse, GatewayError> {
         let request_started_at = Instant::now();
         let request_started_ms = self.engine.now_ms();
+        let log_cfg = resolve_request_log(&self.fleet_store.routing(), &ctx.headers);
         let flat_headers = flatten_headers(&ctx.headers);
         let user_agent = ctx
             .headers
@@ -776,7 +788,11 @@ impl FailoverRunner {
                         usage: None,
                         cost: None,
                         advisor_usage_json: None,
-                        inbound_body_json: None,
+                        inbound_body_json: Some(&req.body_json),
+                        inbound_headers: &ctx.headers,
+                        log_cfg,
+                        outbound_capture: None,
+                        response_capture: None,
                         now_ms: self.engine.now_ms(),
                     });
                     return Err(GatewayError::Blocked {
@@ -805,6 +821,7 @@ impl FailoverRunner {
                 vm_id: None,
                 started_at_ms: request_started_ms,
                 phase: CompactString::const_new("acquiring"),
+                log_mode: Some(CompactString::const_new(log_cfg.as_str())),
                 ..InflightMeta::default()
             },
         );
@@ -861,7 +878,11 @@ impl FailoverRunner {
                     usage: None,
                     cost: None,
                     advisor_usage_json: None,
-                    inbound_body_json: None,
+                    inbound_body_json: Some(&req.body_json),
+                    inbound_headers: &ctx.headers,
+                    log_cfg,
+                    outbound_capture: None,
+                    response_capture: None,
                     now_ms: self.engine.now_ms(),
                 });
                 return Err(GatewayError::Schedule(err));
@@ -1003,7 +1024,11 @@ impl FailoverRunner {
                         usage: None,
                         cost: None,
                         advisor_usage_json: None,
-                        inbound_body_json: None,
+                        inbound_body_json: Some(&req.body_json),
+                        inbound_headers: &ctx.headers,
+                        log_cfg,
+                        outbound_capture: None,
+                        response_capture: None,
                         now_ms,
                     });
                     return Err(err);
@@ -1274,6 +1299,22 @@ impl FailoverRunner {
                         cost: None,
                         advisor_usage_json: None,
                         inbound_body_json: Some(&req.body_json),
+                        inbound_headers: &ctx.headers,
+                        log_cfg,
+                        outbound_capture: log_cfg.capture_outbound.then(|| DebugOutboundCapture {
+                            body: serde_json::from_slice(&upstream.prepared.body_bytes).ok(),
+                            body_source: Some("gateway"),
+                            headers: None,
+                            cli_final_headers: None,
+                        }),
+                        response_capture: log_cfg.is_debug().then(|| {
+                            DebugResponseCapture::from_bytes(
+                                err_resp.status.as_u16(),
+                                &err_resp.headers,
+                                &err_resp.body,
+                                log_cfg.max_debug_body_chars,
+                            )
+                        }),
                         now_ms,
                     });
                     inflight_guard.clear_now();
@@ -1486,6 +1527,25 @@ impl FailoverRunner {
                             cost: Some(&cost),
                             advisor_usage_json: meta.advisor_usage_json.as_deref(),
                             inbound_body_json: Some(&req.body_json),
+                            inbound_headers: &ctx.headers,
+                            log_cfg,
+                            outbound_capture: log_cfg.capture_outbound.then(|| {
+                                DebugOutboundCapture {
+                                    body: serde_json::from_slice(&upstream.prepared.body_bytes)
+                                        .ok(),
+                                    body_source: Some("gateway"),
+                                    headers: None,
+                                    cli_final_headers: None,
+                                }
+                            }),
+                            response_capture: log_cfg.is_debug().then(|| {
+                                DebugResponseCapture::from_bytes(
+                                    upstream.status.as_u16(),
+                                    &upstream.headers,
+                                    &full_body,
+                                    log_cfg.max_debug_body_chars,
+                                )
+                            }),
                             now_ms,
                         });
                         let _ = self
@@ -1599,8 +1659,11 @@ impl FailoverRunner {
             let channel_cap = self.config.stream_channel_capacity.max(8);
             let (body_tx, body_rx) = mpsc::channel::<Bytes>(channel_cap);
             let tx_watch = body_tx.clone();
-            let (transform_plan, sse_config) =
+            let (transform_plan, mut sse_config) =
                 self.build_sse_pipeline_config(&ctx, &req, &upstream);
+            if log_cfg.is_debug() {
+                sse_config.max_response_capture_bytes = log_cfg.max_debug_body_chars;
+            }
             let mut processor = SseStreamProcessor::with_config(
                 eff_cfg.delivery_mode,
                 transform_plan,
@@ -1784,7 +1847,17 @@ impl FailoverRunner {
                     selection_reason,
                     resolved_cache_ttl: upstream.prepared.resolved_cache_ttl,
                     fast_mode: request_fast_mode,
-                    inbound_body_json: self.observability.as_ref().map(|_| req.body_json.clone()),
+                    inbound_body_json: (log_cfg.is_debug() || self.observability.is_some())
+                        .then(|| req.body_json.clone()),
+                    log_cfg,
+                    inbound_headers: ctx.headers.clone(),
+                    response_headers: upstream.headers.clone(),
+                    outbound_capture: log_cfg.capture_outbound.then(|| DebugOutboundCapture {
+                        body: serde_json::from_slice(&upstream.prepared.body_bytes).ok(),
+                        body_source: Some("gateway"),
+                        headers: None,
+                        cli_final_headers: None,
+                    }),
                 };
 
                 let engine = Arc::clone(&self.engine);
@@ -2032,6 +2105,21 @@ impl FailoverRunner {
                 cost: Some(&cost),
                 advisor_usage_json: None,
                 inbound_body_json: Some(&req.body_json),
+                inbound_headers: &ctx.headers,
+                log_cfg,
+                outbound_capture: log_cfg.capture_outbound.then(|| DebugOutboundCapture {
+                    body: serde_json::from_slice(&upstream.prepared.body_bytes).ok(),
+                    body_source: Some("gateway"),
+                    headers: None,
+                    cli_final_headers: outcome.outbound_headers.clone(),
+                }),
+                response_capture: outcome.captured_response.map(|cap| {
+                    DebugResponseCapture::from_captured_sse(
+                        upstream.status.as_u16(),
+                        &upstream.headers,
+                        cap,
+                    )
+                }),
                 now_ms,
             });
             let _ = self
@@ -2856,6 +2944,7 @@ impl FailoverRunner {
         attempt_no: u32,
     ) -> Result<GatewayStreamResponse, GatewayError> {
         let now_ms = self.engine.now_ms();
+        let log_cfg = resolve_request_log(&self.fleet_store.routing(), &ctx.headers);
         if let Some(last) = last_error {
             self.emit_usage_log(UsageLogParams {
                 request_id: &ctx.request_id,
@@ -2889,6 +2978,17 @@ impl FailoverRunner {
                 cost: None,
                 advisor_usage_json: None,
                 inbound_body_json: Some(&req.body_json),
+                inbound_headers: &ctx.headers,
+                log_cfg,
+                outbound_capture: None,
+                response_capture: log_cfg.is_debug().then(|| {
+                    DebugResponseCapture::from_bytes(
+                        last.status.as_u16(),
+                        &last.headers,
+                        &last.body,
+                        log_cfg.max_debug_body_chars,
+                    )
+                }),
                 now_ms,
             });
             return Ok(single_chunk_response(
@@ -2930,7 +3030,11 @@ impl FailoverRunner {
             usage: None,
             cost: None,
             advisor_usage_json: None,
-            inbound_body_json: None,
+            inbound_body_json: Some(&req.body_json),
+            inbound_headers: &ctx.headers,
+            log_cfg,
+            outbound_capture: None,
+            response_capture: None,
             now_ms,
         });
         Err(fallback_err)
@@ -2958,6 +3062,9 @@ impl FailoverRunner {
     }
 
     fn emit_usage_log(&self, p: UsageLogParams<'_>) {
+        if p.log_cfg.is_off() {
+            return;
+        }
         let usage = p.usage.cloned().unwrap_or_default();
         let cost = p.cost;
         let effective_mult = cost
@@ -2973,7 +3080,7 @@ impl FailoverRunner {
             id: Uuid::new_v4().to_string(),
             request_id: p.request_id.to_string(),
             created_at: format_utc_rfc3339_ms(p.now_ms),
-            log_mode: Some("normal".to_owned()),
+            log_mode: Some(p.log_cfg.as_str().to_owned()),
             method: Some("POST".to_owned()),
             path: Some("/v1/messages".to_owned()),
             protocol: Some("anthropic.messages".to_owned()),
@@ -3048,6 +3155,19 @@ impl FailoverRunner {
             upstream_type: p.upstream_type.map(str::to_owned),
             ..Default::default()
         };
+        if p.log_cfg.is_debug() {
+            self.log_sink.enqueue_debug(build_request_debug_row(
+                &row,
+                DebugRecordInput {
+                    log_cfg: p.log_cfg,
+                    inbound_headers: p.inbound_headers,
+                    inbound_body: p.inbound_body_json,
+                    outbound: p.outbound_capture,
+                    response: p.response_capture,
+                    hop_meta: None,
+                },
+            ));
+        }
         if let Some(ref obs) = self.observability {
             emit_sideband_observability(obs, &row, p.now_ms, p.inbound_body_json);
         }
@@ -3171,6 +3291,10 @@ struct UsageLogParams<'a> {
     cost: Option<&'a UnifiedCostBreakdown>,
     advisor_usage_json: Option<&'a str>,
     inbound_body_json: Option<&'a serde_json::Value>,
+    inbound_headers: &'a HeaderMap,
+    log_cfg: ResolvedRequestLog,
+    outbound_capture: Option<DebugOutboundCapture>,
+    response_capture: Option<DebugResponseCapture>,
     now_ms: u64,
 }
 
@@ -3317,6 +3441,8 @@ async fn run_committed_stream_pump(
     let outcome: StreamOutcome = if downstream_aborted {
         StreamOutcome {
             committed: true,
+            outbound_headers: processor.outbound_headers().cloned(),
+            captured_response: processor.take_captured_response(),
             ..Default::default()
         }
     } else {
@@ -3436,79 +3562,110 @@ async fn run_committed_stream_pump(
         ..Default::default()
     });
 
-    let model_mismatch = compute_model_mismatch(meta.model.as_str(), meta.upstream_model.as_str());
-    let usage_row = UsageLogRow {
-        id: Uuid::new_v4().to_string(),
-        request_id: meta.request_id.to_string(),
-        created_at: format_utc_rfc3339_ms(now_ms),
-        log_mode: Some("normal".to_owned()),
-        method: Some("POST".to_owned()),
-        path: Some("/v1/messages".to_owned()),
-        protocol: Some("anthropic.messages".to_owned()),
-        model: Some(meta.model.to_string()),
-        stream: Some(i32::from(meta.stream)),
-        status: Some(meta.status.as_u16() as i32),
-        duration_ms: Some(total_duration_ms),
-        api_key_kind: Some(api_key_kind_for_log(&meta.api_key).to_owned()),
-        api_key_id: Some(meta.api_key.id.to_string()),
-        vm_id: meta.vm_id.clone(),
-        account_id: meta.account_id.clone(),
-        input_tokens: outcome.usage.input_tokens as i64,
-        output_tokens: outcome.usage.output_tokens as i64,
-        error_code: err_code,
-        error_message: err_msg,
-        user_agent: meta.user_agent,
-        ip_address: meta.client_ip,
-        has_tools: Some(i32::from(meta.has_tools)),
-        via: Some(meta.via.to_owned()),
-        cache_read_tokens: outcome.usage.cache_read_input_tokens as i64,
-        cache_creation_tokens: Some(outcome.usage.cache_creation_input_tokens as i64),
-        cache_creation_5m_tokens: cost.cache_creation_5m_tokens as i64,
-        cache_creation_1h_tokens: cost.cache_creation_1h_tokens as i64,
-        requested_model: Some(meta.model.to_string()),
-        upstream_model: Some(meta.upstream_model),
-        model_mismatch,
-        first_token_ms: Some(meta.ttft_ms as i64),
-        first_byte_ms: Some(meta.ttft_ms as i64),
-        generation_ms: Some(latency_ms.saturating_sub(meta.ttft_ms as i64)),
-        stop_reason: outcome.stop_reason.map(|s| s.to_string()),
-        attempt_count: Some(meta.attempt_no as i32),
-        final_state: Some(final_state.to_owned()),
-        final_account_id: meta.account_id.clone(),
-        usage_account_id: meta.account_id,
-        input_cost: cost.known.then_some(cost.input_cost),
-        output_cost: cost.known.then_some(cost.output_cost),
-        cache_read_cost: cost.known.then_some(cost.cache_read_cost),
-        cache_creation_cost: cost.known.then_some(cost.cache_creation_cost),
-        web_search_requests: cost.web_search_requests as i32,
-        web_search_cost: cost.known.then_some(cost.web_search_cost),
-        image_cost: cost.known.then_some(cost.image_cost).flatten(),
-        advisor_cost: cost.known.then_some(cost.advisor_cost).flatten(),
-        total_cost: cost.known.then_some(cost.total_cost),
-        pricing_model: Some(cost.db_pricing_model().to_owned()),
-        price_source: cost.known.then_some(cost.price_source).flatten(),
-        price_version: cost.known.then_some(cost.price_version).flatten(),
-        user_id: meta.api_key.owner_id.as_ref().map(|s| s.to_string()),
-        actual_cost: cost.known.then_some(cost.actual_cost),
-        rate_multiplier: Some(cost.effective_rate_multiplier),
-        service_tier: cost.service_tier.clone(),
-        speed: Some(cost.speed.clone()),
-        long_context: Some(i32::from(cost.long_context)),
-        session_id: session_id_for_log(meta.session_id.as_deref()),
-        outbound_session_id: meta.outbound_session_id,
-        scheduler_session_id: meta.session_id,
-        reasoning_effort: meta.reasoning_effort,
-        inbound_device_id: meta.device_id,
-        group_id: Some(1),
-        upstream_status: Some(meta.status.as_u16() as i32),
-        jev_state: meta.jev_state,
-        upstream_type: None,
-        ..Default::default()
-    };
-    if let Some(ref obs) = observability {
-        emit_sideband_observability(obs, &usage_row, now_ms, meta.inbound_body_json.as_ref());
+    if !meta.log_cfg.is_off() {
+        let model_mismatch =
+            compute_model_mismatch(meta.model.as_str(), meta.upstream_model.as_str());
+        let usage_row = UsageLogRow {
+            id: Uuid::new_v4().to_string(),
+            request_id: meta.request_id.to_string(),
+            created_at: format_utc_rfc3339_ms(now_ms),
+            log_mode: Some(meta.log_cfg.as_str().to_owned()),
+            method: Some("POST".to_owned()),
+            path: Some("/v1/messages".to_owned()),
+            protocol: Some("anthropic.messages".to_owned()),
+            model: Some(meta.model.to_string()),
+            stream: Some(i32::from(meta.stream)),
+            status: Some(meta.status.as_u16() as i32),
+            duration_ms: Some(total_duration_ms),
+            api_key_kind: Some(api_key_kind_for_log(&meta.api_key).to_owned()),
+            api_key_id: Some(meta.api_key.id.to_string()),
+            vm_id: meta.vm_id.clone(),
+            account_id: meta.account_id.clone(),
+            input_tokens: outcome.usage.input_tokens as i64,
+            output_tokens: outcome.usage.output_tokens as i64,
+            error_code: err_code,
+            error_message: err_msg,
+            user_agent: meta.user_agent,
+            ip_address: meta.client_ip,
+            has_tools: Some(i32::from(meta.has_tools)),
+            via: Some(meta.via.to_owned()),
+            cache_read_tokens: outcome.usage.cache_read_input_tokens as i64,
+            cache_creation_tokens: Some(outcome.usage.cache_creation_input_tokens as i64),
+            cache_creation_5m_tokens: cost.cache_creation_5m_tokens as i64,
+            cache_creation_1h_tokens: cost.cache_creation_1h_tokens as i64,
+            requested_model: Some(meta.model.to_string()),
+            upstream_model: Some(meta.upstream_model),
+            model_mismatch,
+            first_token_ms: Some(meta.ttft_ms as i64),
+            first_byte_ms: Some(meta.ttft_ms as i64),
+            generation_ms: Some(latency_ms.saturating_sub(meta.ttft_ms as i64)),
+            stop_reason: outcome.stop_reason.map(|s| s.to_string()),
+            attempt_count: Some(meta.attempt_no as i32),
+            final_state: Some(final_state.to_owned()),
+            final_account_id: meta.account_id.clone(),
+            usage_account_id: meta.account_id,
+            input_cost: cost.known.then_some(cost.input_cost),
+            output_cost: cost.known.then_some(cost.output_cost),
+            cache_read_cost: cost.known.then_some(cost.cache_read_cost),
+            cache_creation_cost: cost.known.then_some(cost.cache_creation_cost),
+            web_search_requests: cost.web_search_requests as i32,
+            web_search_cost: cost.known.then_some(cost.web_search_cost),
+            image_cost: cost.known.then_some(cost.image_cost).flatten(),
+            advisor_cost: cost.known.then_some(cost.advisor_cost).flatten(),
+            total_cost: cost.known.then_some(cost.total_cost),
+            pricing_model: Some(cost.db_pricing_model().to_owned()),
+            price_source: cost.known.then_some(cost.price_source).flatten(),
+            price_version: cost.known.then_some(cost.price_version).flatten(),
+            user_id: meta.api_key.owner_id.as_ref().map(|s| s.to_string()),
+            actual_cost: cost.known.then_some(cost.actual_cost),
+            rate_multiplier: Some(cost.effective_rate_multiplier),
+            service_tier: cost.service_tier.clone(),
+            speed: Some(cost.speed.clone()),
+            long_context: Some(i32::from(cost.long_context)),
+            session_id: session_id_for_log(meta.session_id.as_deref()),
+            outbound_session_id: meta.outbound_session_id,
+            scheduler_session_id: meta.session_id,
+            reasoning_effort: meta.reasoning_effort,
+            inbound_device_id: meta.device_id,
+            group_id: Some(1),
+            upstream_status: Some(meta.status.as_u16() as i32),
+            jev_state: meta.jev_state,
+            upstream_type: None,
+            ..Default::default()
+        };
+        if meta.log_cfg.is_debug() {
+            let mut outbound = meta.outbound_capture;
+            if meta.log_cfg.capture_outbound {
+                if let Some(cli_hdrs) = outcome.outbound_headers {
+                    outbound
+                        .get_or_insert_with(DebugOutboundCapture::default)
+                        .cli_final_headers = Some(cli_hdrs);
+                }
+            }
+            let response_capture = outcome.captured_response.map(|cap| {
+                DebugResponseCapture::from_captured_sse(
+                    meta.status.as_u16(),
+                    &meta.response_headers,
+                    cap,
+                )
+            });
+            log_sink.enqueue_debug(build_request_debug_row(
+                &usage_row,
+                DebugRecordInput {
+                    log_cfg: meta.log_cfg,
+                    inbound_headers: &meta.inbound_headers,
+                    inbound_body: meta.inbound_body_json.as_ref(),
+                    outbound,
+                    response: response_capture,
+                    hop_meta: None,
+                },
+            ));
+        }
+        if let Some(ref obs) = observability {
+            emit_sideband_observability(obs, &usage_row, now_ms, meta.inbound_body_json.as_ref());
+        }
+        log_sink.enqueue_usage(usage_row);
     }
-    log_sink.enqueue_usage(usage_row);
 
     if !downstream_aborted || total_tokens > 0 {
         let _ = auth_store
