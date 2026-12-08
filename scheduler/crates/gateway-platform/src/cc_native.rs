@@ -859,7 +859,7 @@ impl CcNativeBuilder {
                 }
             }
             (!existing.is_null()).then_some(existing)
-        } else if !is_official_cc_inbound {
+        } else if !is_official_cc_inbound && thinking_active {
             Some(json!({
                 "edits": [
                     {
@@ -3496,6 +3496,35 @@ fn first_real_user_text_from_draft(draft: &AttemptDraft) -> Option<&str> {
     draft.shared_base().first_real_user_text_for_fp3()
 }
 
+fn is_claude_5_plus(model_lower: &str) -> bool {
+    // Match Claude 5.x+ major versions (`claude-sonnet-5`, `claude-haiku-5-5`, `claude-opus-5.0`)
+    // without falsely matching `4-5` (`claude-haiku-4-5-20251001`, `claude-sonnet-4-5`, `claude-opus-4-5`)
+    // or `3-5` (`claude-3-5-sonnet`, `claude-3-5-haiku`).
+    let mut prev_was_digit = false;
+    for part in model_lower.split('-') {
+        let starts_5_to_9 = part
+            .as_bytes()
+            .first()
+            .is_some_and(|b| matches!(b, b'5'..=b'9'));
+        if starts_5_to_9 && !prev_was_digit {
+            return true;
+        }
+        prev_was_digit = !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+fn is_claude_4_6_to_4_9(model_lower: &str) -> bool {
+    model_lower.contains("4-6")
+        || model_lower.contains("4.6")
+        || model_lower.contains("4-7")
+        || model_lower.contains("4.7")
+        || model_lower.contains("4-8")
+        || model_lower.contains("4.8")
+        || model_lower.contains("4-9")
+        || model_lower.contains("4.9")
+}
+
 fn resolve_cc_max_tokens(
     model_lower: &str,
     requested: Option<u32>,
@@ -3503,12 +3532,12 @@ fn resolve_cc_max_tokens(
 ) -> u32 {
     let model_upper = if model_lower == "auto" {
         32_000
-    } else if model_lower.contains("-5")
+    } else if is_claude_5_plus(model_lower)
         || model_lower.contains("fable")
         || model_lower.contains("mythos")
     {
         128_000
-    } else if model_lower.contains("4-6") || model_lower.contains("4.6") {
+    } else if is_claude_4_6_to_4_9(model_lower) {
         64_000
     } else {
         32_000
@@ -3602,12 +3631,10 @@ fn has_assistant_without_signed_thinking_in_open_loop(draft: &AttemptDraft) -> b
 
 fn supports_adaptive_thinking(model_lower: &str) -> bool {
     model_lower == "auto"
-        || model_lower.contains("-5")
+        || is_claude_5_plus(model_lower)
         || model_lower.contains("fable")
         || model_lower.contains("mythos")
-        || model_lower.contains("4-6")
-        || model_lower.contains("4.6")
-        || model_lower.contains("4-7")
+        || is_claude_4_6_to_4_9(model_lower)
 }
 
 fn supports_effort_by_default(model_lower: &str) -> bool {
@@ -6703,5 +6730,94 @@ mod tests {
             .count();
         assert_eq!(msg_cc_count, 3, "all 3 caller breakpoints must survive");
         assert!(pdf_blk.get("cache_control").is_some());
+    }
+
+    #[test]
+    fn claude_4_5_does_not_inject_adaptive_thinking_or_clear_thinking_while_4_8_and_5_x_do() {
+        // 1. Version classification guards: 4-5 / 3-5 must NEVER match Claude 5.x+.
+        for non_adaptive in [
+            "claude-haiku-4-5-20251001",
+            "claude-sonnet-4-5-20250929",
+            "claude-opus-4-5-20251101",
+            "claude-3-5-sonnet-20241022",
+            "claude-3-5-haiku-20241022",
+        ] {
+            assert!(
+                !supports_adaptive_thinking(non_adaptive),
+                "{non_adaptive} must not support adaptive thinking"
+            );
+            assert_eq!(
+                resolve_cc_max_tokens(non_adaptive, None, &ThinkingMode::Unspecified),
+                32_000,
+                "{non_adaptive} max_tokens must stay 32_000"
+            );
+        }
+
+        for adaptive in [
+            "claude-opus-4-6",
+            "claude-opus-4-8",
+            "claude-sonnet-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-opus-5",
+            "claude-fable-5-2",
+        ] {
+            assert!(
+                supports_adaptive_thinking(adaptive),
+                "{adaptive} must support adaptive thinking"
+            );
+        }
+
+        // 2. End-to-end CcNativeBuilder on claude-haiku-4-5-20251001 (no thinking requested):
+        //    must omit BOTH `thinking` AND `context_management` (`clear_thinking_20251015`).
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+        let headers = HeaderMap::new();
+        let raw_haiku = serde_json::to_vec(&json!({
+            "model": "claude-haiku-4-5-20251001",
+            "max_tokens": 16,
+            "messages": [{ "role": "user", "content": "Reply OK" }]
+        }))
+        .unwrap();
+        let mut parsed_haiku = AnthropicWireParser.parse(&raw_haiku, &headers).unwrap();
+        parsed_haiku.after_parse();
+        let draft = AttemptDraft::from_shared(Arc::new(parsed_haiku));
+        let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-33");
+        let out = CcNativeBuilder.fill(&draft, &ctx).unwrap();
+        assert!(
+            out.payload.thinking.is_none(),
+            "haiku-4-5 must not inject adaptive thinking: {:?}",
+            out.payload.thinking
+        );
+        assert!(
+            out.payload.context_management.is_none(),
+            "haiku-4-5 without thinking must not inject clear_thinking_20251015: {:?}",
+            out.payload.context_management
+        );
+
+        // 3. End-to-end CcNativeBuilder on claude-opus-4-8: injects adaptive thinking + clear_thinking_20251015.
+        let raw_48 = serde_json::to_vec(&json!({
+            "model": "claude-opus-4-8",
+            "max_tokens": 16,
+            "messages": [{ "role": "user", "content": "Reply OK" }]
+        }))
+        .unwrap();
+        let mut parsed_48 = AnthropicWireParser.parse(&raw_48, &headers).unwrap();
+        parsed_48.after_parse();
+        let draft48 = AttemptDraft::from_shared(Arc::new(parsed_48));
+        let out48 = CcNativeBuilder.fill(&draft48, &ctx).unwrap();
+        assert_eq!(
+            out48
+                .payload
+                .thinking
+                .as_ref()
+                .and_then(|v| v.get("type"))
+                .and_then(Value::as_str),
+            Some("adaptive"),
+            "opus-4-8 must inject adaptive thinking"
+        );
+        assert!(
+            out48.payload.context_management.is_some(),
+            "opus-4-8 with adaptive thinking may include clear_thinking_20251015"
+        );
     }
 }
