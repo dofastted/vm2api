@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { startGateway, api, takeTrace } from '../harness.mjs'
+import { startGateway, api, waitForSummaryLogs, takeTrace } from '../harness.mjs'
 
 const MODEL = 'claude-haiku-4-5-20251001'
 
@@ -44,9 +44,9 @@ test('POST /v1/chat/completions non-stream logs first_token_ms from forced upstr
     const rid = res.headers.get('x-request-id')
     const json = await res.json()
     assert.equal(json.choices[0].message.content, 'ttft')
-    await new Promise((r) => setTimeout(r, 80))
-    const logs = await api(gw, 'GET', '/api/panel/request-logs?mode=normal&limit=10')
-    const hit = logs.json.items.find((x) => x.request_id === rid) || logs.json.items[0]
+    const logs = await waitForSummaryLogs(gw, [rid])
+    assert.equal(logs.status, 200, logs.text)
+    const hit = logs.json.items.find((x) => x.request_id === rid)
     assert.equal(hit.protocol, 'openai.chat')
     assert.equal(hit.stream, false)
     assert.ok(hit.first_token_ms != null && hit.first_token_ms >= 0, `first_token_ms=${hit.first_token_ms}`)

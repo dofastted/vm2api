@@ -7,7 +7,7 @@ import test from 'node:test'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { DashboardCache, EntityCache, LiveLogCache, MultiTierCacheClient } from '../../src/lib/cache/index.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openCaseDatabase } from '../lib/pg-test-db.mjs'
 import { PgLogWriter, getPgLogWriter, setPgLogWriter } from '../../src/lib/db/pg/pg-log-writer.mjs'
 import { RequestAttemptsRepo } from '../../src/lib/db/repos/request-attempts-repo.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
@@ -23,9 +23,9 @@ function createIsolatedCache() {
   }
 }
 
-function createFixtureDb(t) {
+async function createFixtureDb(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-rt-merge-'))
-  const db = createDatabase({ dbPath: path.join(dir, 'logs.db') })
+  const db = await openCaseDatabase(t)
   db.exec(`
     INSERT INTO users (id, email, username, password_hash) VALUES
       ('u1', 'a@x', 'alice', 'x'),
@@ -105,7 +105,7 @@ function createSpyPgPool() {
 }
 
 test('RequestLogStore start -> updatePhase -> finish bridges live in-flight, 15s recent, and PG dedup seamlessly', async (t) => {
-  const { dir, db } = createFixtureDb(t)
+  const { dir, db } = await createFixtureDb(t)
   const cache = createIsolatedCache()
   const pool = createSpyPgPool()
   const pgWriter = new PgLogWriter(pool, { batchSize: 64, flushIntervalMs: 60_000 })
@@ -241,7 +241,7 @@ test('RequestLogStore start -> updatePhase -> finish bridges live in-flight, 15s
 })
 
 test('skip_log, merge_into_request_id, and mode=off never leak orphan in-flight entries', async (t) => {
-  const { dir, db } = createFixtureDb(t)
+  const { dir, db } = await createFixtureDb(t)
   const cache = createIsolatedCache()
   const store = new RequestLogStore({ dataDir: dir, db, mode: 'normal', cache })
 
@@ -275,7 +275,7 @@ test('skip_log, merge_into_request_id, and mode=off never leak orphan in-flight 
 })
 
 test('EntityCache getVmOwnerSync eliminates repeated vmOwner lookups and PG snapshot/cleanup stay non-blocking', async (t) => {
-  const { dir, db } = createFixtureDb(t)
+  const { dir, db } = await createFixtureDb(t)
   const cache = createIsolatedCache()
   const pool = createSpyPgPool()
   const pgWriter = new PgLogWriter(pool, { batchSize: 64, flushIntervalMs: 60_000 })
@@ -283,18 +283,9 @@ test('EntityCache getVmOwnerSync eliminates repeated vmOwner lookups and PG snap
     await pgWriter.close()
   })
 
-  // Create a PG-tagged wrapper around SQLite db to exercise PG branches deterministically.
-  const pgDb = new Proxy(db, {
-    get(target, prop) {
-      if (prop === 'engine') return 'postgres'
-      const v = Reflect.get(target, prop)
-      return typeof v === 'function' ? v.bind(target) : v
-    },
-  })
-
   const store = new RequestLogStore({
     dataDir: dir,
-    db: pgDb,
+    db,
     mode: 'debug',
     cache,
     pgLogWriter: pgWriter,
@@ -370,8 +361,8 @@ test('EntityCache getVmOwnerSync eliminates repeated vmOwner lookups and PG snap
   assert.equal(reloadedOverview, true, 'PG cleanup must invalidate DashboardCache namespaces')
 })
 
-test('RequestAttemptsRepo routes PG writes to PgLogWriter and keeps SQLite direct writes unchanged', async (t) => {
-  const { db } = createFixtureDb(t)
+test('RequestAttemptsRepo keeps detached writes in their schema and batches writes through an explicitly bound writer', async (t) => {
+  const { db } = await createFixtureDb(t)
   const pool = createSpyPgPool()
   const pgWriter = new PgLogWriter(pool, { batchSize: 64, flushIntervalMs: 60_000 })
   const prevWriter = getPgLogWriter()
@@ -381,10 +372,10 @@ test('RequestAttemptsRepo routes PG writes to PgLogWriter and keeps SQLite direc
     await pgWriter.close()
   })
 
-  // 1. SQLite repo ignores singleton PgLogWriter and writes synchronously to SQLite.
-  const sqliteAttempts = new RequestAttemptsRepo(db)
-  sqliteAttempts.begin({
-    requestId: 'req-sqlite-att',
+  // A detached PostgreSQL handle must not write into the primary database.
+  const detachedAttempts = new RequestAttemptsRepo(db)
+  detachedAttempts.begin({
+    requestId: 'req-detached-att',
     attemptNo: 1,
     vmId: 'vm-a',
     accountId: 'acc-a',
@@ -392,7 +383,7 @@ test('RequestAttemptsRepo routes PG writes to PgLogWriter and keeps SQLite direc
     selectionReason: 'sticky',
     selectionNotes: [{ why: 'session_node_unavailable', node: 'claude_vm:vm-b', reason: 'quota_exhausted' }],
   })
-  sqliteAttempts.complete('req-sqlite-att', 1, {
+  detachedAttempts.complete('req-detached-att', 1, {
     upstreamStatus: 200,
     downstreamCommitted: true,
     terminalState: 'verified',
@@ -400,21 +391,14 @@ test('RequestAttemptsRepo routes PG writes to PgLogWriter and keeps SQLite direc
     latencyMs: 200,
   })
   assert.equal(pgWriter.pending(), 0)
-  assert.equal(sqliteAttempts.list('req-sqlite-att').length, 1)
-  assert.equal(sqliteAttempts.list('req-sqlite-att')[0].terminal_state, 'verified')
+  assert.equal(detachedAttempts.list('req-detached-att').length, 1)
+  assert.equal(detachedAttempts.list('req-detached-att')[0].terminal_state, 'verified')
   const { selection_notes_json: notes } = db.prepare('SELECT selection_notes_json FROM request_attempts').get()
   assert.equal(JSON.parse(notes)[0].reason, 'quota_exhausted')
-  assert.doesNotMatch(JSON.stringify(sqliteAttempts.list('req-sqlite-att')), /vm-b/)
+  assert.doesNotMatch(JSON.stringify(detachedAttempts.list('req-detached-att')), /vm-b/)
 
   // 2. PG repo routes begin/complete/record into PgLogWriter and merges same-batch begin+complete.
-  const pgDb = new Proxy(db, {
-    get(target, prop) {
-      if (prop === 'engine') return 'postgres'
-      const v = Reflect.get(target, prop)
-      return typeof v === 'function' ? v.bind(target) : v
-    },
-  })
-  const pgAttempts = new RequestAttemptsRepo(pgDb)
+  const pgAttempts = new RequestAttemptsRepo(db, { pgLogWriter: pgWriter })
   pgAttempts.begin({
     requestId: 'req-pg-att',
     attemptNo: 1,
@@ -440,8 +424,8 @@ test('RequestAttemptsRepo routes PG writes to PgLogWriter and keeps SQLite direc
     upstreamStatus: 503,
     terminalState: 'rejected',
   })
-  // Nothing written synchronously to SQLite table
-  assert.equal(sqliteAttempts.list('req-pg-att').length, 0)
+  // The bound writer queues these separately from the detached schema.
+  assert.equal(detachedAttempts.list('req-pg-att').length, 0)
   assert.equal(pgWriter.stats().queues.attempts, 3)
 
   await pgWriter.flush()
@@ -458,7 +442,7 @@ test('RequestAttemptsRepo routes PG writes to PgLogWriter and keeps SQLite direc
 })
 
 test('listBatchAsync enforces strict tenant isolation, filter matching, and page 1 -> page 2 cursor continuity', async (t) => {
-  const { db } = createFixtureDb(t)
+  const { db } = await createFixtureDb(t)
   const cache = createIsolatedCache()
   const now = Date.now()
 
@@ -635,7 +619,7 @@ test('listBatchAsync enforces strict tenant isolation, filter matching, and page
 })
 
 test('EntityCache lookupNamesAsync eliminates repeat entity SQL queries on 5s polling', async (t) => {
-  const { db } = createFixtureDb(t)
+  const { db } = await createFixtureDb(t)
   const cache = createIsolatedCache()
   seedUsageRows(db, [{ request_id: 'req-name-1', user_id: 'u1', api_key_id: 'k1', vm_id: 'vm-a', account_id: 'acc-a' }])
 
@@ -670,7 +654,7 @@ test('EntityCache lookupNamesAsync eliminates repeat entity SQL queries on 5s po
 })
 
 test('activeSessionsAsync, overviewAsync, and filterOptionsAsync combine SWR cache with live real-time overlay and tenant isolation', async (t) => {
-  const { db } = createFixtureDb(t)
+  const { db } = await createFixtureDb(t)
   const cache = createIsolatedCache()
   const now = Date.now()
 
@@ -833,7 +817,7 @@ test('activeSessionsAsync, overviewAsync, and filterOptionsAsync combine SWR cac
 })
 
 test('Fail-Open: broken LiveLogCache never breaks listBatchAsync, activeSessionsAsync, or overviewAsync', async (t) => {
-  const { db } = createFixtureDb(t)
+  const { db } = await createFixtureDb(t)
   seedUsageRows(db, [{ request_id: 'req-db-ok', session_id: 's-ok', outbound_session_id: 'out-ok' }])
 
   const brokenCache = {
@@ -871,7 +855,7 @@ test('Fail-Open: broken LiveLogCache never breaks listBatchAsync, activeSessions
 })
 
 test('listBatchAsync advances cleanly to page 2 without infinite loop when live entries fill page 1 (>= limit)', async (t) => {
-  const { db } = createFixtureDb(t)
+  const { db } = await createFixtureDb(t)
   const cache = createIsolatedCache()
   const now = Date.now()
 
@@ -937,7 +921,7 @@ test('listBatchAsync advances cleanly to page 2 without infinite loop when live 
 })
 
 test('tenant VM-owner and API-key-owner live logs stay visible while other tenants remain strictly isolated', async (t) => {
-  const { dir, db } = createFixtureDb(t)
+  const { dir, db } = await createFixtureDb(t)
   const cache = createIsolatedCache()
   const now = Date.now()
   const store = new RequestLogStore({ dataDir: dir, db, mode: 'normal', cache })
@@ -1004,7 +988,7 @@ test('tenant VM-owner and API-key-owner live logs stay visible while other tenan
 })
 
 test('merge_into_request_id merges in-memory in PgLogWriter queue when parent is pending and falls back to flush+DB merge when flushed', async (t) => {
-  const { dir, db } = createFixtureDb(t)
+  const { dir, db } = await createFixtureDb(t)
   const cache = createIsolatedCache()
   const events = []
   const pool = {
@@ -1078,7 +1062,7 @@ test('merge_into_request_id merges in-memory in PgLogWriter queue when parent is
 })
 
 test('client disconnect, premature close, and handler errors clean up live:inflight and sess:conc with zero orphans', async (t) => {
-  const { dir, db } = createFixtureDb(t)
+  const { dir, db } = await createFixtureDb(t)
   const cache = createIsolatedCache()
   const store = new RequestLogStore({ dataDir: dir, db, mode: 'normal', cache })
 
@@ -1237,7 +1221,7 @@ test('client disconnect, premature close, and handler errors clean up live:infli
 })
 
 test('Stage 2B tenant active-sessions: loadOwnerKeyIdsAsync caches + invalidates on api_keys mutation & UNION SQL preserves 4-way isolation', async (t) => {
-  const { db } = createFixtureDb(t)
+  const { db } = await createFixtureDb(t)
   const cache = createIsolatedCache()
   const now = Date.now()
 

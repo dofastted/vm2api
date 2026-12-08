@@ -28,6 +28,10 @@ import { createSlotCapacityReconciler } from '../../src/lib/vm/slot-capacity-rec
 import { summarizeVm } from '../../src/lib/vm/vm-registry.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
 const HEADLESS_CAPS = Object.freeze([
   'generation_controls_v3',
   'headless_claude_bridge_v1',

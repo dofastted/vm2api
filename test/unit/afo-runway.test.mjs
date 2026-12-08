@@ -20,6 +20,10 @@ import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 import { patchVmRecord } from '../../src/lib/vm/vm-registry.mjs'
 import { seedEncryptedPackage } from '../fixtures/crag-license.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
 function memorySettings() {
   const map = new Map()
   return {

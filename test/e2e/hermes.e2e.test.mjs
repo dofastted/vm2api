@@ -1,7 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { startGateway, api, readTrace } from '../harness.mjs'
-import { CRS_OFFICIAL_SYSTEM } from '../../src/lib/identity/crs-persona.mjs'
+import { startGateway, api, callerReminder, readTrace } from '../harness.mjs'
 
 const MODEL = 'claude-haiku-4-5-20251001'
 const HERMES_SYS = [
@@ -41,9 +40,10 @@ test('Hermes unofficial: Go relay keeps persona/tools and never launches CLI', a
 
     const tr = readTrace(gw)
     assert.equal(tr?.via, 'go-worker')
-    assert.equal(tr?.system?.[1]?.text, CRS_OFFICIAL_SYSTEM)
-    assert.match(JSON.stringify(tr?.system || []), /You are Hermes/)
-    assert.ok(tr?.tools.includes('read_file'))
+    assert.equal(tr.prompt_spec.mode, 'official_full')
+    assert.ok(callerReminder(tr)?.includes(HERMES_SYS.replace('Nous Research', 'Anthropic')))
+    assert.deepEqual(tr.tools, ['mcp__read_file'])
+    assert.equal(tr.body.tools[0].input_schema.properties.path.type, 'string')
     assert.ok(!tr?.argv)
   } finally {
     await gw.stop()
@@ -64,8 +64,8 @@ test('Hermes system blob without UA still classifies as hermes', async () => {
     assert.equal(r.status, 200, r.text)
     const tr = readTrace(gw)
     assert.equal(tr?.via, 'go-worker')
-    assert.equal(tr?.system?.[1]?.text, CRS_OFFICIAL_SYSTEM)
-    assert.match(JSON.stringify(tr?.system || []), /You are Hermes/)
+    assert.equal(tr.prompt_spec.mode, 'official_full')
+    assert.ok(callerReminder(tr)?.includes('You are Hermes\nSOUL.md\nAnthropic'))
   } finally {
     await gw.stop()
   }

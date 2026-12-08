@@ -86,7 +86,7 @@ export function seedVm({ project, id = 'vm-sim-01', oauth = true } = {}) {
   return rec
 }
 
-export async function startGateway(opts = {}) {
+export async function startGateway(opts = {}, portRetries = 2) {
   const project = opts.project || fs.mkdtempSync(path.join(os.tmpdir(), 'kin-sim-'))
   const captures = path.join(project, 'captures')
   const dataDir = path.join(project, 'data')
@@ -137,6 +137,7 @@ export async function startGateway(opts = {}) {
     KIN_MOCK_SCENARIO: opts.scenario || 'text',
     KIN_MOCK_TRACE_FILE: traceFile,
     KIN_MOCK_TEXT: opts.mockText || 'pong',
+    KIN_KERNEL_BIN: process.env.KIN_KERNEL_BIN || path.join(REPO_ROOT, 'bin', 'kin-kernel'),
     KIN_CRS_MOCK: '1',
     // No Gemini host runs beside a test gateway: fail its calls at once instead of retrying ~2s each.
     KIN_GEMINI_HOST_CONNECT_RETRY_MS: 'none',
@@ -172,9 +173,13 @@ export async function startGateway(opts = {}) {
 
   const baseUrl = `http://127.0.0.1:${port}`
   const deadline = Date.now() + (opts.readyMs || (pgTest ? 20000 : 8000))
+  const portCollision = () => stderr.includes(`listen EADDRINUSE: address already in use 127.0.0.1:${port}`)
   let ready = false
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 50))
+    if (portCollision() || child.exitCode != null || child.signalCode != null) break
+    // A different server can answer /health if the port was claimed between selection and bind.
+    if (!stdout.includes('"event":"vm2api-started"')) continue
     try {
       const r = await fetch(`${baseUrl}/health`)
       if (r.ok) {
@@ -182,13 +187,16 @@ export async function startGateway(opts = {}) {
         break
       }
     } catch {}
-    if (child.exitCode != null) break
   }
   if (!ready) {
-    try {
-      child.kill('SIGKILL')
-    } catch {}
-    if (pgTest) await dropPgTestSchema(pgTest.schema).catch(() => {})
+    if (child.exitCode == null && child.signalCode == null) {
+      const exited = new Promise((resolve) => child.once('exit', resolve))
+      if (child.kill('SIGKILL')) await exited
+    }
+    if (!opts.port && opts.env?.PORT == null && portRetries > 0 && portCollision()) {
+      return startGateway({ ...opts, project }, portRetries - 1)
+    }
+    // A running gateway may still own this project's schema. The project cleanup hook drops it.
     throw new Error(`gateway failed to start\nstdout:\n${stdout}\nstderr:\n${stderr}`)
   }
 
@@ -240,12 +248,42 @@ export async function api(gw, method, urlPath, { body, headers, stream } = {}) {
   return { status: res.status, headers: res.headers, text, json }
 }
 
+// The response can finish before the PostgreSQL write-behind queue is flushed.
+// Retry only a read with a known pending result; surface other failures immediately.
+export async function waitForPanelRead(gw, urlPath, pending, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const result = await api(gw, 'GET', urlPath)
+    if (!pending(result) || Date.now() >= deadline) return result
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+}
+
+export function waitForSummaryLogs(gw, ids, limit = 10) {
+  return waitForPanelRead(
+    gw,
+    `/api/panel/request-logs?mode=normal&limit=${limit}`,
+    ({ status, json }) =>
+      status === 200 &&
+      Array.isArray(json?.items) &&
+      ids.some((id) => !json.items.some((row) => row.request_id === id)),
+  )
+}
+
 export function readTrace(gw) {
   try {
     return JSON.parse(fs.readFileSync(gw.traceFile, 'utf8'))
   } catch {
     return null
   }
+}
+
+// The mock records the worker input. The kernel renders the official system
+// from prompt_spec; caller instructions already travel in the first user turn.
+export function callerReminder(trace) {
+  const blocks = trace?.body?.messages?.[0]?.content
+  if (!Array.isArray(blocks)) return null
+  return blocks.find((b) => b?.type === 'text' && b.text.startsWith('<system-reminder>'))?.text ?? null
 }
 
 /** Snapshot then unlink so the next hop writes a fresh trace. */

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { startGateway, api } from '../harness.mjs'
+import { startGateway, api, readTrace } from '../harness.mjs'
 import { callAnthropicMessages, streamAnthropicMessages } from '../../src/lib/protocol/anthropic-messages.mjs'
 
 const MODEL = 'claude-haiku-4-5-20251001'
@@ -21,7 +21,8 @@ test('VM without credentials is excluded and pool fails closed', async () => {
     assert.equal(r.status, 429, r.text)
     const blob = JSON.stringify(r.json)
     assert.match(blob, /负载过高稍后重试/)
-    assert.equal(r.json?.error?.code, 'pool_unavailable')
+    assert.equal(r.json?.error?.code, 'kernel_unavailable')
+    assert.equal(readTrace(gw), null)
     assert.doesNotMatch(blob, /eligible|no ready api|account_pool_exhausted/i)
   } finally {
     await gw.stop()
@@ -32,10 +33,11 @@ test('unknown model is rejected without hop', async () => {
   const gw = await startGateway()
   try {
     const r = await api(gw, 'POST', '/v1/messages', {
-      body: { model: 'gpt-4o', max_tokens: 8, messages: [{ role: 'user', content: 'x' }] },
+      body: { model: 'unknown-provider-model', max_tokens: 8, messages: [{ role: 'user', content: 'x' }] },
     })
-    assert.ok(r.status >= 400, r.text)
-    assert.match(JSON.stringify(r.json), /model/i)
+    assert.equal(r.status, 400, r.text)
+    assert.equal(r.json.error.code, 'model_not_supported')
+    assert.equal(readTrace(gw), null)
   } finally {
     await gw.stop()
   }

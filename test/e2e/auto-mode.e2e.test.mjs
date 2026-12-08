@@ -8,9 +8,14 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { classifierFixture, parseClassifierXmlBlock } from '../fixtures/auto-mode.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
+import { createClaudeMessageAssembler, applyClaudeSSELineToMessage } from '../../src/lib/protocol/convert.mjs'
 import { createRespond, readBody } from '../../src/lib/http/respond.mjs'
-import { prepareClassifierBody } from '../../src/lib/protocol/request-purpose.mjs'
-import { rememberRustHealth, clearRustHealthCache } from '../../src/lib/transport/kernel-router.mjs'
+import { classifyClaudeRequestPurpose, prepareClassifierBody } from '../../src/lib/protocol/request-purpose.mjs'
+import {
+  dispatchCallInference,
+  rememberRustHealth,
+  clearRustHealthCache,
+} from '../../src/lib/transport/kernel-router.mjs'
 
 const root = path.resolve(import.meta.dirname, '../..')
 const cli = process.env.KIN_AUTOMODE_CLI || path.join(root, 'share/wrap-cli/cli-node')
@@ -376,6 +381,30 @@ async function harness(t, layout = 'zero', cliPath = cli) {
     capturedHeaders,
     health,
     send,
+    // Synthetic fixtures are not authenticated CLI traffic. Exercise the post-verification
+    // contract on the authenticated worker socket, and test real ingress separately below.
+    async classified(body) {
+      const requestContext = classifyClaudeRequestPurpose(body, { officialTraffic: true })
+      assert.ok(requestContext)
+      const result = await unixRequest(socketPath, token, '/internal/v1/messages', {
+        body: prepareClassifierBody(body),
+        request_context: requestContext,
+        stream: true,
+      })
+      if (body.stream || result.status !== 200) return result
+      const state = createClaudeMessageAssembler()
+      for (const line of result.text.split('\n')) applyClaudeSSELineToMessage(line, state)
+      return { ...result, text: JSON.stringify(state.message) }
+    },
+    dispatchClassifier(body) {
+      return dispatchCallInference({
+        exec,
+        routing,
+        body: prepareClassifierBody(body),
+        cliHop: true,
+        requestContext: classifyClaudeRequestPurpose(body, { officialTraffic: true }),
+      })
+    },
     logs,
     scheduled: () => scheduled,
     getHealth: async () => JSON.parse((await unixRequest(socketPath, token, '/internal/health')).text),
@@ -386,7 +415,9 @@ async function harness(t, layout = 'zero', cliPath = cli) {
 }
 
 for (const layout of ['zero', 'identity'])
-  test(`actual Node → kernel → CLI classifier wire and responses (${layout})`, { timeout: 30000 }, async (t) => {
+  test(`post-verification Node → kernel → CLI classifier wire and responses (${layout})`, {
+    timeout: 30000,
+  }, async (t) => {
     const h = await harness(t, layout)
     assert.equal(h.health.classifier_request_context, true)
     for (const [verdict, text] of [
@@ -395,7 +426,7 @@ for (const layout of ['zero', 'identity'])
     ])
       for (const stage of ['xml_s1', 'fast', 'xml_s2']) {
         const input = classifierFixture({ stage, verdict })
-        const result = await h.send(input)
+        const result = await h.classified(input)
         assert.equal(result.status, 200, result.text)
         const response = JSON.parse(result.text)
         assert.equal(response.id, 'msg_classifier_fixture')
@@ -403,7 +434,7 @@ for (const layout of ['zero', 'identity'])
         assert.equal(response.stop_sequence, stage === 'xml_s1' ? input.stop_sequences[0] : null)
         const wire = h.captured.at(-1)
         assert.deepEqual(wire.thinking, { type: 'disabled' })
-        assert.equal(wire.temperature, 0)
+        assert.equal(wire.temperature, input.temperature)
         assert.equal(wire.max_tokens, input.max_tokens)
         assert.deepEqual(wire.stop_sequences, input.stop_sequences)
         assert.equal(wire.output_config, undefined)
@@ -416,11 +447,11 @@ for (const layout of ['zero', 'identity'])
         assert.equal(wire.request_context, undefined)
         assert.equal(response.usage.cache_read_input_tokens, 7)
       }
-    const stream = await h.send({ ...classifierFixture(), stream: true })
+    const stream = await h.classified({ ...classifierFixture(), stream: true })
     assert.equal(stream.status, 200, stream.text)
     assert.match(stream.text, /"stop_sequence":"<\/block>"/)
     assert.match(stream.text, /message_stop/)
-    const legacy = await h.send(classifierFixture({ format: 'tool' }))
+    const legacy = await h.classified(classifierFixture({ format: 'tool' }))
     assert.equal(legacy.status, 200, legacy.text)
     assert.deepEqual(JSON.parse(legacy.text).content[0].input, {
       thinking: 'checked',
@@ -429,11 +460,12 @@ for (const layout of ['zero', 'identity'])
     })
     assert.deepEqual(h.captured.at(-1).tool_choice, { type: 'tool', name: 'classify_result' })
     const count = h.captured.length
-    const incompatible = await h.send(classifierFixture({ model: 'claude-opus-5-5', format: 'tool' }))
-    assert.equal(incompatible.status, 400, incompatible.text)
-    assert.equal(JSON.parse(incompatible.text).error.code, 'classifier_model_incompatible')
+    await assert.rejects(
+      () => h.classified(classifierFixture({ model: 'claude-opus-5-5', format: 'tool' })),
+      (error) => error.status === 400 && error.body?.error?.code === 'classifier_model_incompatible',
+    )
     assert.equal(h.captured.length, count)
-    const adaptive = await h.send(classifierFixture({ model: 'claude-sonnet-5-5' }))
+    const adaptive = await h.classified(classifierFixture({ model: 'claude-sonnet-5-5' }))
     assert.equal(adaptive.status, 200, adaptive.text)
     assert.equal(h.captured.at(-1).max_tokens, 2112)
     assert.equal(h.captured.at(-1).model, 'claude-sonnet-5-5')
@@ -453,39 +485,17 @@ for (const layout of ['zero', 'identity'])
     })
     assert.equal(invalid.status, 400, invalid.text)
     assert.equal(JSON.parse(invalid.text).error.code, 'invalid_request_context')
-    assert.ok(h.logs.some((log) => log.classifier?.layer === 'node_object' && log.classifier?.before.max_tokens === 64))
-    for (const [format, verdict] of [
-      ['xml', 'block'],
-      ['xml', 'severity'],
-      ['tool', 'block'],
+    // Synthetic direct and forwarded inputs are outside the verified CLI path.
+    for (const options of [
+      {},
+      { billing: false },
+      { billing: false, headers: { 'user-agent': 'Go-http-client/1.1' } },
     ]) {
-      const relayed = classifierFixture({ format, verdict })
-      const result = await h.send(relayed, {
-        billing: false,
-        headers: { 'user-agent': 'Go-http-client/1.1', 'anthropic-beta': 'claude-code-20250219' },
-      })
-      assert.equal(result.status, 200, result.text)
-      assert.equal(h.captured.at(-1).max_tokens, relayed.max_tokens)
-      assert.deepEqual(
-        h.captured.at(-1).system.filter((b) => !b.text.startsWith('x-anthropic-billing-header:')),
-        relayed.system,
-      )
+      const relayed = await h.send(classifierFixture(), options)
+      assert.equal(relayed.status, 200, relayed.text)
+      assert.equal(h.captured.at(-1).max_tokens, 128)
+      assert.equal(h.logs.at(-1)?.classifier?.layer, undefined)
     }
-    // #220: 2.1.283 CLI sends severity classifiers without a billing line.
-    const severity = classifierFixture({ verdict: 'severity' })
-    severity.system.push({ type: 'text', text: '## Session Context\nCWD: /work' })
-    const direct220 = await h.send(severity, {
-      billing: false,
-      headers: { 'user-agent': 'claude-cli/2.1.283 (external, cli)' },
-    })
-    assert.equal(direct220.status, 200, direct220.text)
-    assert.equal(JSON.parse(direct220.text).stop_sequence, '</severity>')
-    assert.equal(h.captured.at(-1).max_tokens, 64)
-    assert.deepEqual(h.captured.at(-1).stop_sequences, ['</severity>'])
-    assert.deepEqual(
-      h.captured.at(-1).system.filter((b) => !b.text.startsWith('x-anthropic-billing-header:')),
-      severity.system,
-    )
   })
 
 function withCase(body, marker) {
@@ -499,7 +509,7 @@ test('classifier terminal/error/cancel/concurrency boundaries through actual ELF
   const context = { purpose: 'auto_mode_classifier', format: 'xml', stage: 'xml_s1' }
   for (const marker of ['CASE_BLOCK', 'CASE_EMPTY', 'CASE_MAX']) {
     const count = h.captured.length
-    const result = await h.send(withCase(classifierFixture(), marker))
+    const result = await h.classified(withCase(classifierFixture(), marker))
     assert.equal(result.status, 200, result.text)
     const body = JSON.parse(result.text)
     assert.equal(
@@ -541,7 +551,7 @@ test('classifier terminal/error/cancel/concurrency boundaries through actual ELF
   })
   assert.equal(interrupted.status, 502, interrupted.text)
   assert.equal(JSON.parse(interrupted.text).error.code, 'upstream_stream_interrupted')
-  const thinking = await h.send(
+  const thinking = await h.classified(
     withCase(classifierFixture({ stage: 'xml_s2', model: 'claude-sonnet-5-5' }), 'CASE_THINKING'),
   )
   assert.equal(thinking.status, 200, thinking.text)
@@ -555,7 +565,7 @@ test('classifier terminal/error/cancel/concurrency boundaries through actual ELF
   first.system[0].cache_control.ttl = '5m'
   first.messages[0].content[2].cache_control.ttl = '5m'
   const second = withCase(classifierFixture({ model: 'claude-sonnet-5-5' }), 'CASE_CONCURRENT_B')
-  const results = await Promise.all([h.send(first), h.send(second)])
+  const results = await Promise.all([h.classified(first), h.classified(second)])
   for (const result of results) assert.equal(result.status, 200, result.text)
   const a = h.captured.find((b) => JSON.stringify(b.messages).includes('CASE_CONCURRENT_A'))
   const b = h.captured.find((b) => JSON.stringify(b.messages).includes('CASE_CONCURRENT_B'))
@@ -579,10 +589,10 @@ test('classifier terminal/error/cancel/concurrency boundaries through actual ELF
     await new Promise((resolve) => setTimeout(resolve, 20))
   }
   assert.equal((await h.getHealth()).ready_slots, 2)
-  const reused = await h.send(classifierFixture())
+  const reused = await h.classified(classifierFixture())
   assert.equal(reused.status, 200, reused.text)
   const mixed = await Promise.all([
-    h.send(withCase(classifierFixture(), 'CASE_CONCURRENT_CLASSIFIER')),
+    h.classified(withCase(classifierFixture(), 'CASE_CONCURRENT_CLASSIFIER')),
     h.send({
       model: 'claude-sonnet-5-5',
       max_tokens: 64,
@@ -605,15 +615,17 @@ test('classifier terminal/error/cancel/concurrency boundaries through actual ELF
   assert.equal(ordinary.status, 200, ordinary.text)
   const wire = h.captured.at(-1)
   assert.equal(wire.max_tokens, 128)
-  assert.deepEqual(wire.thinking, { type: 'adaptive', display: 'summarized' })
+  assert.equal(wire.thinking.type, 'adaptive')
+  assert.equal(wire.thinking.display, 'updates')
+  assert.match(h.capturedHeaders.at(-1)['anthropic-beta'] || (wire.betas || []).join(','), /thinking-display-updates/)
   assert.equal(wire.request_context, undefined)
-  assert.equal(wire.system.at(-1).text, 'Ordinary caller prompt')
+  assert.match(JSON.stringify([wire.system, wire.messages]), /Ordinary caller prompt/)
   assert.equal(wire.messages.at(-1).role, 'user')
   h.setHealth({ ...h.health, classifier_request_context: false })
   const count = h.captured.length
-  const unsupported = await h.send(classifierFixture())
+  const unsupported = await h.dispatchClassifier(classifierFixture())
   assert.equal(unsupported.status, 400, unsupported.text)
-  assert.equal(JSON.parse(unsupported.text).error.code, 'classifier_runtime_unsupported')
+  assert.equal(unsupported.body.error.code, 'classifier_runtime_unsupported')
   assert.equal(h.captured.length, count)
 })
 

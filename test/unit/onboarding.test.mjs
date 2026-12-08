@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openCaseDatabase } from '../lib/pg-test-db.mjs'
 import { hashPassword } from '../../src/lib/admin/panel-users.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
@@ -102,9 +102,9 @@ test('guide pops until skip or finish, even when setup steps are already done', 
   assert.equal(legacy.guide_used, false)
 })
 
-test('PUT complete / dismiss / reset round-trip through settings; invalid action rejected', () => {
+test('PUT complete / dismiss / reset round-trip through settings; invalid action rejected', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-onboarding-'))
-  const db = createDatabase({ dataDir: dir })
+  const db = await openCaseDatabase(t)
   const settings = new SettingsRepo(db)
   assert.equal(recordOf(loadOnboardingState(settings), 'admin').status, 'pending')
 
@@ -159,9 +159,9 @@ test('only VMs visible to the user drive slot and schedulable steps', () => {
   assert.equal(steps('u2').find((s) => s.id === 'schedulable').done, true)
 })
 
-test('first_request EXISTS uses the same ownerPred as request-log stats', () => {
+test('first_request EXISTS uses the same ownerPred as request-log stats', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-onboarding-logs-'))
-  const db = createDatabase({ dbPath: path.join(dir, 'logs.db') })
+  const db = await openCaseDatabase(t)
   db.exec(`
     INSERT INTO users (id, email, username, password_hash) VALUES ('u1', 'a@x', 'alice', 'x'), ('u2', 'b@x', 'bob', 'x');
     INSERT INTO api_keys (id, name, key, user_id) VALUES ('k1', 'alice-key', 'sk-1', 'u1'), ('k2', 'bob-key', 'sk-2', 'u2');

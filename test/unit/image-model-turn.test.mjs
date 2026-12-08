@@ -7,7 +7,7 @@ import path from 'node:path'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { createRespond } from '../../src/lib/http/respond.mjs'
 import { CODEX_IMAGE_EDITS_URL, CODEX_IMAGE_GENERATIONS_URL } from '../../src/lib/protocol/codex-models.mjs'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { loadGptModelPolicy, saveGptModelPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
@@ -21,8 +21,9 @@ const IMAGE = { created: 1700000000, output_format: 'png', data: [{ b64_json: 'a
 
 let root
 
-beforeEach(() => {
-  openDatabase({ dbPath: ':memory:' })
+let databaseFixture
+beforeEach(async () => {
+  databaseFixture = await openTestDatabase({ global: true })
   loadGptModelPolicy({ force: true })
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-image-model-'))
   const dir = path.join(root, 'vms', 'vm-a')
@@ -44,8 +45,8 @@ beforeEach(() => {
   )
 })
 
-afterEach(() => {
-  closeDatabase()
+afterEach(async () => {
+  await databaseFixture.close()
   loadGptModelPolicy({ force: true })
   fs.rmSync(root, { recursive: true, force: true })
 })

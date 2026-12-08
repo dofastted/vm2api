@@ -8,7 +8,7 @@ import http from 'node:http'
 import { createImportCommit } from '../../src/lib/oauth/import-commit.mjs'
 import { slotHasBoundProxy, evaluateSlotGate } from '../../src/lib/pool/schedule-eligibility.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openCaseDatabase } from '../lib/pg-test-db.mjs'
 import { buildVmPackage, parseVmPackage, commitVmPackage } from '../../src/lib/vm/vm-package.mjs'
 import {
   adoptVmProxyBinding,
@@ -199,7 +199,7 @@ test('OAuth commit reuses native readiness without legacy worker.sock or changin
 test('package import with a proxy keeps proxy_cli_enabled even if the spec says false', async (t) => {
   const root = tmpRoot()
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const db = createDatabase({ dbPath: ':memory:' })
+  const db = await openCaseDatabase(t)
   const pool = new ProxyPool({ db })
   t.after(() => {
     pool.stopScheduler()
@@ -243,7 +243,7 @@ test('package import with a proxy keeps proxy_cli_enabled even if the spec says 
 test('package import with default telemetry on ignores a packaged opt-out', async (t) => {
   const root = tmpRoot()
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const db = createDatabase({ dbPath: ':memory:' })
+  const db = await openCaseDatabase(t)
   const pool = new ProxyPool({ db })
   t.after(() => {
     pool.stopScheduler()

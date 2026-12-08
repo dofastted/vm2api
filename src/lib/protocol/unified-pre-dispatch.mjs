@@ -28,7 +28,8 @@ import {
   resolveAuditSessionIdentity,
   riskPrincipal,
 } from '../core/refusal-guard.mjs'
-import { DB_INSTANCE_ID, getDb, getPgPool, isDbOpen } from '../db/database.mjs'
+import { getDb, isDbOpen } from '../db/database.mjs'
+import { isPrimaryDb, repoSettingCacheKey, resolveRepoPgPool } from '../db/pg/repo-helper.mjs'
 import { RefusalDeviceBlocksRepo } from '../db/repos/refusal-device-blocks-repo.mjs'
 import { RefusalGuardsRepo } from '../db/repos/refusal-guards-repo.mjs'
 import { RefusalSessionBlocksRepo } from '../db/repos/refusal-session-blocks-repo.mjs'
@@ -109,10 +110,6 @@ function resolveEntityCache(cache = null) {
   }
 }
 
-function settingCacheKey(db, key) {
-  return db?.engine === 'postgres' ? String(key) : `${db?.[DB_INSTANCE_ID] || 'sqlite'}:${key}`
-}
-
 function isCachedSettingFound(wrapped) {
   if (!wrapped || typeof wrapped !== 'object') return false
   if (wrapped.__missing || wrapped.found === false) return false
@@ -120,7 +117,7 @@ function isCachedSettingFound(wrapped) {
 }
 
 async function loadSettingWrappedAsync(targetDb, repo, key) {
-  const pool = targetDb?.pgPool || (targetDb?.engine === 'postgres' ? getPgPool() : null)
+  const pool = resolveRepoPgPool(targetDb, targetDb?.pgPool)
   if (pool && typeof pool.query === 'function') {
     try {
       const res = await pool.query('SELECT value FROM settings WHERE key = $1', [key])
@@ -149,11 +146,12 @@ export function readCachedSettingSync(key, fallback = null, { settings = null, d
   if (!targetDb) return fallback
   const repo = getCachedSettingsRepo(targetDb)
   if (!repo) return fallback
-  const ec = resolveEntityCache(cache)
+  const cacheKey = repoSettingCacheKey(targetDb, key)
+  const ec = cacheKey && (cache || isPrimaryDb(targetDb)) ? resolveEntityCache(cache) : null
   if (!ec || !ec.enabled || typeof ec.entity.getSettingSync !== 'function') {
     return repo.get(key, fallback)
   }
-  const wrapped = ec.entity.getSettingSync(settingCacheKey(targetDb, key), () => {
+  const wrapped = ec.entity.getSettingSync(cacheKey, () => {
     const val = repo.get(key, SETTING_MISSING)
     return val === SETTING_MISSING ? { found: false, value: null } : { found: true, value: val }
   })
@@ -171,14 +169,13 @@ export async function readCachedSettingAsync(key, fallback = null, { settings = 
   if (!targetDb) return fallback
   const repo = getCachedSettingsRepo(targetDb)
   if (!repo) return fallback
-  const ec = resolveEntityCache(cache)
+  const cacheKey = repoSettingCacheKey(targetDb, key)
+  const ec = cacheKey && (cache || isPrimaryDb(targetDb)) ? resolveEntityCache(cache) : null
   if (!ec || !ec.enabled || typeof ec.entity.getSetting !== 'function') {
     const wrapped = await loadSettingWrappedAsync(targetDb, repo, key)
     return !isCachedSettingFound(wrapped) ? fallback : wrapped.value
   }
-  const wrapped = await ec.entity.getSetting(settingCacheKey(targetDb, key), () =>
-    loadSettingWrappedAsync(targetDb, repo, key),
-  )
+  const wrapped = await ec.entity.getSetting(cacheKey, () => loadSettingWrappedAsync(targetDb, repo, key))
   if (!isCachedSettingFound(wrapped)) return fallback
   return wrapped.value
 }

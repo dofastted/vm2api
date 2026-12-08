@@ -111,7 +111,11 @@ function effectiveCodexInFlight(vmId) {
 
 // The kernel exits only through config.proxy_url; inherited proxy variables would give it a second, unseen exit.
 function kernelEnv(env = process.env) {
-  return Object.fromEntries(Object.entries(env).filter(([key]) => !/^(https?|all|no)_proxy$/i.test(key)))
+  return Object.fromEntries(
+    Object.entries(env).filter(
+      ([key]) => !/^(?:(?:https?|all|no)_proxy|npm_config_(?:proxy|https?_proxy|noproxy|no_proxy))$/i.test(key),
+    ),
+  )
 }
 
 function existingBin(candidate) {
@@ -1280,9 +1284,7 @@ export async function reconcileSharedCodexAccounts(vms = [], opts = {}) {
 /** Refs from `expectedRefs` that the shared kernel's live registry is missing. */
 export function missingSharedAccountRefs(expectedRefs, listedAccounts) {
   const live = new Set(
-    (Array.isArray(listedAccounts) ? listedAccounts : [])
-      .map((row) => String(row?.ref || '').trim())
-      .filter(Boolean),
+    (Array.isArray(listedAccounts) ? listedAccounts : []).map((row) => String(row?.ref || '').trim()).filter(Boolean),
   )
   return (Array.isArray(expectedRefs) ? expectedRefs : [])
     .map((ref) => String(ref || '').trim())
@@ -1302,9 +1304,7 @@ export function missingSharedAccountRefs(expectedRefs, listedAccounts) {
 export async function reconcileSharedCodexAccountsVerified(vms = [], opts = {}) {
   const maxAttempts = Math.max(1, Number(opts.verifyAttempts ?? 3) || 1)
   const retryDelayMs = Math.max(0, Number(opts.verifyRetryDelayMs ?? 1_500) || 0)
-  const expectedRefs = (Array.isArray(vms) ? vms : [])
-    .map((vm) => String(vm?.id || '').trim())
-    .filter(Boolean)
+  const expectedRefs = (Array.isArray(vms) ? vms : []).map((vm) => String(vm?.id || '').trim()).filter(Boolean)
   let last = null
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     last = await reconcileSharedCodexAccounts(vms, opts)

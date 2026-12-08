@@ -7,12 +7,11 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
-import { DatabaseSync } from 'node:sqlite'
 import { setImmediate as immediate } from 'node:timers/promises'
 import test from 'node:test'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { sanitizeErrorDetailsForLog } from '../../src/lib/core/errors.mjs'
-import { applyMigrations } from '../../src/lib/db/database.mjs'
+import { openCaseDatabase } from '../lib/pg-test-db.mjs'
 import { RequestAttemptsRepo } from '../../src/lib/db/repos/request-attempts-repo.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
@@ -1377,13 +1376,11 @@ test('local tool validation is request-scoped for release and failover without t
   }
 })
 
-function switchAttemptFixture(
+async function switchAttemptFixture(
   t,
   { switchError, reacquireError, transient = false, abortWait = false, abortSwitch = false } = {},
 ) {
-  const db = new DatabaseSync(':memory:')
-  applyMigrations(db)
-  t.after(() => db.close())
+  const db = await openCaseDatabase(t)
   const attemptsRepo = new RequestAttemptsRepo(db)
   const snapshots = []
   const complete = attemptsRepo.complete.bind(attemptsRepo)
@@ -1482,7 +1479,7 @@ for (const [label, makeError, specificCode] of [
 ]) {
   test(`switch failure persists final attempt: ${label}`, async (t) => {
     const switchError = makeError()
-    const f = switchAttemptFixture(t, { switchError })
+    const f = await switchAttemptFixture(t, { switchError })
     const response = await f.run()
     if (label === 'nonterminal') {
       assert.equal(response.status, 502)
@@ -1537,7 +1534,7 @@ for (const [label, makeError, specificCode] of [
 }
 
 test('switch recovery retains failover attempt when cross-account switch succeeds', async (t) => {
-  const f = switchAttemptFixture(t, { transient: false })
+  const f = await switchAttemptFixture(t, { transient: false })
   const response = await f.run()
   assert.equal(response.status, 200, response.text)
   const rows = f.rows()
@@ -1555,7 +1552,7 @@ test('switch recovery retains failover attempt when cross-account switch succeed
 })
 
 test('switchNode failure on transient error stops cleanly without legacy Node reacquire bypass', async (t) => {
-  const f = switchAttemptFixture(t, {
+  const f = await switchAttemptFixture(t, {
     transient: true,
     switchError: switchApiError(429, 'pool_exhausted'),
   })
@@ -1572,7 +1569,7 @@ test('switchNode failure on transient error stops cleanly without legacy Node re
 })
 
 test('switch cancellation retains failover attempt when switchNode throws AbortError', async (t) => {
-  const f = switchAttemptFixture(t, { abortSwitch: true })
+  const f = await switchAttemptFixture(t, { abortSwitch: true })
   await f.run()
   assert.equal(f.thrown(), f.aborted)
   assert.equal(f.rows().length, 1)
@@ -4503,7 +4500,7 @@ test('passthrough undeclared tool call includes diagnostic rawName and cleanName
   }
 })
 
-test('503 queue_full with omitted retryable defaults to retryable=false and skips same_account_retry (#2286)', async () => {
+test('503 queue_full with omitted retryable defaults to retryable=false and skips same_account_retry (#2286)', async (t) => {
   const queueFullBody = { code: 'queue_full', message: 'slot queue saturated' }
   const mapped = mapCragWorkerError(503, queueFullBody)
   assert.equal(mapped.code, 'gemini_operation_busy')
@@ -4517,8 +4514,7 @@ test('503 queue_full with omitted retryable defaults to retryable=false and skip
   assert.equal(unavailableMapped.failoverable, true)
 
   for (const native of [true, false]) {
-    const db = new DatabaseSync(':memory:')
-    applyMigrations(db)
+    const db = await openCaseDatabase(t)
     const attemptsRepo = new RequestAttemptsRepo(db)
     const f = fixture({
       native,
@@ -4856,7 +4852,7 @@ for (const scenario of [
 ]) {
   test(scenario.name, async (t) => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gem-tail-close-'))
-    const store = new RequestLogStore({ dataDir, mode: 'normal' })
+    const store = new RequestLogStore({ db: await openCaseDatabase(t), dataDir, mode: 'normal' })
     t.after(() => {
       store.close()
       fs.rmSync(dataDir, { recursive: true, force: true })
@@ -4962,7 +4958,7 @@ for (const scenario of [
 
 test('Gemini public handler persists one 200 verified row on post-res.end() close-before-finish without abort wipe (#2370)', async (t) => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gem-post-end-close-'))
-  const store = new RequestLogStore({ dataDir, mode: 'normal' })
+  const store = new RequestLogStore({ db: await openCaseDatabase(t), dataDir, mode: 'normal' })
   t.after(() => {
     store.close()
     fs.rmSync(dataDir, { recursive: true, force: true })

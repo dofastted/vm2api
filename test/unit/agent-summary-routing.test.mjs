@@ -17,6 +17,10 @@ import {
 } from '../../src/lib/identity/official-cc-verifier.mjs'
 import { agentBody as rawAgentBody } from '../fixtures/agent-summary.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
 const OFFICIAL_AGENT_DEVICE = 'a'.repeat(64)
 const OFFICIAL_AGENT_SESSION = '11111111-2222-4333-8444-555555555555'
 const agentBody = (opts) => ({
@@ -760,7 +764,7 @@ test('CRAG print turns thinking off when the open loop tool_result turn also car
   }
 })
 
-test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark, and strictPassthrough zero-mutation)', async (t) => {
+test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark, and unverified input with strict passthrough configured)', async (t) => {
   const http = await import('node:http')
   const { resetSlotSessionState } = await import('../../src/lib/protocol/issued-tool-replay.mjs')
   const { activateFixture, seedEncryptedPackage } = await import('../fixtures/crag-license.mjs')
@@ -1190,7 +1194,7 @@ test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark
       'reset_generation bump must rotate session ID on same VM',
     )
 
-    // Turn 5: crag_strict_passthrough: true disables all body/header/thinking/purify/machine-profile rewrites
+    // Turn 5: enabling strict passthrough cannot give an unverified caller the prior slot identity.
     routing.compatibility.crag_strict_passthrough = true
     fs.writeFileSync(routingFile, JSON.stringify(routing))
     nextAcquirePlan = {
@@ -1218,19 +1222,11 @@ test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark
     assert.equal(turn5.statusCode, 200)
     const hopStrict = capturedAttempts[4]
     const envStrict = capturedEnvelopes[4]
-    assert.equal(
-      envStrict.headers['x-claude-code-session-id'],
-      OFFICIAL_AGENT_SESSION,
-      'strictPassthrough must keep caller session verbatim',
-    )
-    assert.equal(hopStrict.meta.slotSwitched, false)
-    assert.equal(hopStrict.meta.sessionPurified, false)
-    assert.equal(JSON.stringify(envStrict.body).includes(SIG_A), true, 'strictPassthrough must not strip thinking')
-    assert.equal(
-      JSON.stringify(envStrict.body).includes(publicToolA),
-      true,
-      'strictPassthrough must not rewrite toolu_*',
-    )
+    assert.notEqual(envStrict.headers['x-claude-code-session-id'], OFFICIAL_AGENT_SESSION)
+    assert.equal(hopStrict.meta.slotSwitched, true)
+    assert.equal(hopStrict.meta.sessionPurified, true)
+    assert.equal(JSON.stringify(envStrict.body).includes(SIG_A), false)
+    assert.equal(JSON.stringify(envStrict.body).includes(publicToolA), false)
 
     // Production shape: legacy slots + `rebuild`. The outbound session shown in the request log must come
     // from (caller session, slot) only — never from the attempt's wall clock or number — so repeated

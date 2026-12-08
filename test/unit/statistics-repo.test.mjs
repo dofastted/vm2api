@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { closeDatabase, createDatabase, openDatabase } from '../../src/lib/db/database.mjs'
+import { openCaseDatabase, openTestDatabase } from '../lib/pg-test-db.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { StatisticsRepo, resolveWindow } from '../../src/lib/db/repos/statistics-repo.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
@@ -19,9 +19,9 @@ function seedUsers(db) {
   `)
 }
 
-function freshDb() {
+async function freshDb(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-stats-'))
-  const db = createDatabase({ dbPath: path.join(dir, 'stats.db') })
+  const db = await openCaseDatabase(t)
   seedUsers(db)
   return db
 }
@@ -43,7 +43,7 @@ function seed(db, rows) {
   }
 }
 
-test('day buckets follow local midnights across a DST change', () => {
+test('day buckets follow local midnights across a DST change', async (t) => {
   const tz = 'America/New_York'
   const now = Date.parse('2026-03-09T15:00:00Z') // 11:00 EDT, the day after spring-forward
   const { buckets, resolution } = resolveWindow('7days', tz, now)
@@ -53,7 +53,7 @@ test('day buckets follow local midnights across a DST change', () => {
   assert.equal(new Date(buckets[5]).toISOString(), '2026-03-08T05:00:00.000Z')
   assert.equal(new Date(buckets[6]).toISOString(), '2026-03-09T04:00:00.000Z')
 
-  const db = freshDb()
+  const db = await freshDb(t)
   seed(db, [
     { created_at: '2026-03-09T03:30:00.000Z', total_cost: 1 }, // 23:30 EDT on Mar 8
     { created_at: '2026-03-09T04:30:00.000Z', total_cost: 2 }, // 00:30 EDT on Mar 9
@@ -67,8 +67,8 @@ test('day buckets follow local midnights across a DST change', () => {
   assert.equal(data.since, '2026-03-03T05:00:00.000Z')
 })
 
-test('hourly buckets start at local midnight in half-hour zones; bad tz falls back to UTC', () => {
-  const db = freshDb()
+test('hourly buckets start at local midnight in half-hour zones; bad tz falls back to UTC', async (t) => {
+  const db = await freshDb(t)
   const now = Date.parse('2026-05-01T00:00:00Z') // 05:30 in Kolkata
   seed(db, [
     { created_at: '2026-04-30T18:29:59.000Z', total_cost: 100 }, // previous local day
@@ -88,8 +88,8 @@ test('hourly buckets start at local midnight in half-hour zones; bad tz falls ba
   assert.equal(utc.since, '2026-05-01T00:00:00.000Z')
 })
 
-test('series keep the top 8 by cost, fold the rest into __others__, and name empty values', () => {
-  const db = freshDb()
+test('series keep the top 8 by cost, fold the rest into __others__, and name empty values', async (t) => {
+  const db = await freshDb(t)
   const now = Date.parse('2026-05-01T12:00:00Z')
   const at = '2026-05-01T10:00:00.000Z'
   const rows = []
@@ -114,8 +114,8 @@ test('series keep the top 8 by cost, fold the rest into __others__, and name emp
   assert.equal(data.totals.requests, 11)
 })
 
-test('deltas compare with the previous equal-length window', () => {
-  const db = freshDb()
+test('deltas compare with the previous equal-length window', async (t) => {
+  const db = await freshDb(t)
   const now = Date.parse('2026-05-08T12:00:00Z')
   // 7days window = [2026-05-02, now); previous = same span ending 2026-05-02.
   seed(db, [
@@ -131,8 +131,8 @@ test('deltas compare with the previous equal-length window', () => {
   assert.equal(empty.deltas.requests, null)
 })
 
-test('leaderboard sorts by official cost, names entities, and caps the limit', () => {
-  const db = freshDb()
+test('leaderboard sorts by official cost, names entities, and caps the limit', async (t) => {
+  const db = await freshDb(t)
   const now = Date.parse('2026-05-01T12:00:00Z')
   const at = '2026-05-01T09:00:00.000Z'
   seed(db, [
@@ -170,7 +170,7 @@ test('leaderboard sorts by official cost, names entities, and caps the limit', (
   assert.equal(repo.leaderboard({ range: 'today', scope: 'key', limit: 500, tz: 'UTC', now }).entries.length, 3)
 })
 
-test('cache hit rate uses disjoint input plus cache buckets for every route', () => {
+test('cache hit rate uses disjoint input plus cache buckets for every route', async (t) => {
   const now = Date.parse('2026-05-01T12:00:00Z')
   const at = '2026-05-01T09:00:00.000Z'
   const disjoint = { input_tokens: 10, cache_read_tokens: 80, cache_creation_tokens: 10 }
@@ -197,7 +197,7 @@ test('cache hit rate uses disjoint input plus cache buckets for every route', ()
     { name: 'missing input counts', row: { input_tokens: null, output_tokens: 50 }, rate: 0 },
   ]
   for (const { name, row, rate, display } of cases) {
-    const db = freshDb()
+    const db = await freshDb(t)
     try {
       seed(db, [{ created_at: at, user_id: 'u1', ...row }])
       const repo = new StatisticsRepo(db)
@@ -212,10 +212,10 @@ test('cache hit rate uses disjoint input plus cache buckets for every route', ()
   }
 })
 
-test('Codex 100k input / 80k cached / 2k out stores 20k input and totals 102k tokens', () => {
+test('Codex 100k input / 80k cached / 2k out stores 20k input and totals 102k tokens', async (t) => {
   const now = Date.parse('2026-05-01T12:00:00Z')
   const at = '2026-05-01T09:00:00.000Z'
-  const db = freshDb()
+  const db = await freshDb(t)
   try {
     seed(db, [
       {
@@ -238,11 +238,11 @@ test('Codex 100k input / 80k cached / 2k out stores 20k input and totals 102k to
   }
 })
 
-test('API OpenAI replies converted to non-streaming Anthropic retain disjoint historical cache counts', () => {
+test('API OpenAI replies converted to non-streaming Anthropic retain disjoint historical cache counts', async (t) => {
   const now = Date.parse('2026-05-01T12:00:00Z')
   const at = '2026-05-01T09:00:00.000Z'
   for (const cacheWrite of [0, 10]) {
-    const db = freshDb()
+    const db = await freshDb(t)
     try {
       const upstream = {
         model: 'gpt-5.4',
@@ -315,8 +315,8 @@ test('API OpenAI replies converted to non-streaming Anthropic retain disjoint hi
   }
 })
 
-test('mixed-provider cache rates weight each row by prompt tokens for every scope and owner', () => {
-  const db = freshDb()
+test('mixed-provider cache rates weight each row by prompt tokens for every scope and owner', async (t) => {
+  const db = await freshDb(t)
   try {
     const now = Date.parse('2026-05-01T12:00:00Z')
     const at = '2026-05-01T09:00:00.000Z'
@@ -353,7 +353,8 @@ test('mixed-provider cache rates weight each row by prompt tokens for every scop
 
 test('panel routes owner-scope statistics for users and reject the user grouping', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-stats-route-'))
-  const db = openDatabase({ dbPath: path.join(dir, 'panel.db') })
+  const fixture = await openTestDatabase({ global: true })
+  const { db } = fixture
   try {
     seedUsers(db)
     const at = new Date(Date.now() - 1000).toISOString()
@@ -396,13 +397,14 @@ test('panel routes owner-scope statistics for users and reject the user grouping
     assert.equal(all.status, 200)
     assert.equal(all.body.data.totals.cost, 8)
   } finally {
-    closeDatabase()
+    await fixture.close()
   }
 })
 
 test('tenant vm scope lists each owned slot and hides pool slots', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-stats-owned-'))
-  const db = openDatabase({ dbPath: path.join(dir, 'panel.db') })
+  const fixture = await openTestDatabase({ global: true })
+  const { db } = fixture
   try {
     seedUsers(db)
     db.exec(`
@@ -462,12 +464,12 @@ test('tenant vm scope lists each owned slot and hides pool slots', async () => {
     assert.equal(chart.totals.inputTokens, 110)
     assert.equal(chart.totals.cacheCreation5mTokens, 1)
   } finally {
-    closeDatabase()
+    await fixture.close()
   }
 })
 
-test('VM-dimension statistics and leaderboard hydrate vm_code, email, and tenant-owned Gemini slots', () => {
-  const db = freshDb()
+test('VM-dimension statistics and leaderboard hydrate vm_code, email, and tenant-owned Gemini slots', async (t) => {
+  const db = await freshDb(t)
   try {
     const now = Date.parse('2026-05-01T12:00:00Z')
     const at = '2026-05-01T09:00:00.000Z'

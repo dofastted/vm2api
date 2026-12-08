@@ -9,6 +9,10 @@ import { createGeminiPanelHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
 function makeReq(method, url) {
   const req = new EventEmitter()
   req.method = method

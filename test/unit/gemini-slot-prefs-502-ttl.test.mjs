@@ -104,7 +104,7 @@ test('slot_code and slot_seq persist in gemini_slot_prefs, sync idempotently, an
   const fs = await import('node:fs')
   const os = await import('node:os')
   const path = await import('node:path')
-  const { createDatabase } = await import('../../src/lib/db/database.mjs')
+  const { openCaseDatabase } = await import('../lib/pg-test-db.mjs')
   const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gem-slot-prefs-'))
@@ -128,7 +128,7 @@ test('slot_code and slot_seq persist in gemini_slot_prefs, sync idempotently, an
   assert.equal(prefs.resolved('gemini-bbbbbbbbbbbbbbbbbbbbbbbb').slot_seq, 3)
 
   // Rebuild slot_identities from scratch: Pass 1 must preserve g-03 for env B and assign g-04 to env A.
-  const db = createDatabase({ dbPath: path.join(root, 'rebuild.sqlite') })
+  const db = await openCaseDatabase(t)
   t.after(() => db.close())
   const slotRegistry = createSlotIdentityRegistry({ db })
   const hostEnvs = [

@@ -11,6 +11,10 @@ import { createSchedulerPoolsHandler } from '../../src/lib/admin/scheduler-pools
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
 function makeRequest(method, urlPath, body = null, { role = 'admin', user = 'admin', userId = 'u-admin' } = {}) {
   const chunks = body == null ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))]
   const req = Readable.from(chunks)

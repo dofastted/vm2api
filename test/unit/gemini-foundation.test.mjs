@@ -787,9 +787,8 @@ test('error handling: failure reporting, pre-stream vs mid-stream errors, and di
     }),
     res429,
   )
-  assert.equal(res429.statusCode, 400)
-  assert.equal(res429.jsonBody().error.code, 'refusal_guard')
-  assert.equal(res429.jsonBody().error.message, '此会话不符合google规范,请更换更为标准的请求格式.封禁10分钟')
+  assert.equal(res429.statusCode, 429)
+  assert.equal(res429.jsonBody().error.code, 'gemini_quota_exhausted', res429.bodyText())
   assert.equal(tracker.calls.failure.length, 0)
   assert.equal(tracker.calls.probe.length, 0)
   assert.deepEqual(reportedFailures(scheduler).map(reportShape), [[429, 'rate_limit429']])
@@ -811,7 +810,7 @@ test('error handling: failure reporting, pre-stream vs mid-stream errors, and di
     [502, 'server5xx'],
   ])
 
-  // 3. Pre-stream SSE 429 RESOURCE_EXHAUSTED before any text is treated as refusal guard (HTTP 400 non-retryable JSON, not HTTP 200 SSE!)
+  // 3. Pre-stream SSE RESOURCE_EXHAUSTED returns an HTTP 429 before any content is committed.
   mode = 'preStreamSseError'
   const resPre = makeRes()
   await handler(
@@ -821,8 +820,8 @@ test('error handling: failure reporting, pre-stream vs mid-stream errors, and di
     }),
     resPre,
   )
-  assert.equal(resPre.statusCode, 400)
-  assert.equal(resPre.headers['x-should-retry'], 'false')
+  assert.equal(resPre.statusCode, 429)
+  assert.equal(resPre.jsonBody().error.status, 'RESOURCE_EXHAUSTED', resPre.bodyText())
 
   // 4. Mid-stream SSE error after headers sent emits SSE error frame ONCE (never duplicated)
   mode = 'midStreamSseError'
@@ -2452,7 +2451,7 @@ test('Gemini scheduler fails over pre-output 502/504, falls back to reactive-coo
   assert.equal(t4.attempts[1].selection_reason, 'cooldown_fallback')
 })
 
-test('429 failover: pre-content SSE meta/start error switches accounts, preserves earliest-expiry order in all_cooled_probe, honors retry_after_ms, and scopes cooldown per model', async () => {
+test('429 failover: pre-content SSE meta/start error stops at the first account, preserves earliest-expiry order in all_cooled_probe, honors retry_after_ms, and scopes cooldown per model', async () => {
   let clock = 1_750_000_000_000
   const envs = [
     {
@@ -2563,7 +2562,7 @@ test('429 failover: pre-content SSE meta/start error switches accounts, preserve
   })
 
   // 1. Streaming /v1beta/...:streamGenerateContent where env-a emits start+meta then SSE 429 RESOURCE_EXHAUSTED
-  //    MUST stop on attempt 1 (no failover to env-b) and treat as refusal guard!
+  //    MUST stop on attempt 1 (no failover to env-b) and surface the upstream rate limit.
   const res1 = makeRes()
   await handler(
     makeReq({
@@ -2572,8 +2571,8 @@ test('429 failover: pre-content SSE meta/start error switches accounts, preserve
     }),
     res1,
   )
-  assert.equal(res1.statusCode, 400)
-  assert.equal(res1.headers['x-should-retry'], 'false')
+  assert.equal(res1.statusCode, 429)
+  assert.equal(res1.jsonBody().error.status, 'RESOURCE_EXHAUSTED', res1.bodyText())
   assert.deepEqual(
     calls.map((c) => c.id),
     ['env-a'],

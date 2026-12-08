@@ -13,7 +13,7 @@ test('harness /health 200 and honest capabilities', async () => {
     assert.equal(r.json.capabilities.multi_turn_native, true)
     assert.equal(r.json.capabilities.worker, 'go-slot-worker')
     assert.equal(r.json.capabilities.forward_default, 'relay')
-    assert.match(r.json.limitations.forward, /Go worker/i)
+    assert.match(r.json.limitations.forward, /Rust kernel.*slot egress/i)
     assert.match(r.json.limitations.oauth, /sole refresh (owner|manager)/i)
     assert.equal(r.json.active_vm, 'vm-sim-01')
   } finally {

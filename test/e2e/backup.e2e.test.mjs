@@ -9,8 +9,8 @@ import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import { spawnSync } from 'node:child_process'
-import { DatabaseSync } from 'node:sqlite'
-import { startGateway, api } from '../harness.mjs'
+import pg from 'pg'
+import { startGateway, api, waitForSummaryLogs } from '../harness.mjs'
 
 test('manual backup → download → mutate → restore rolls back', async () => {
   // disable auto backup so record counts stay deterministic
@@ -51,10 +51,13 @@ test('manual backup → download → mutate → restore rolls back', async () =>
     fs.writeFileSync(path.join(tmp, 'a.tar.gz'), buf)
     const tar = spawnSync('tar', ['-xzf', path.join(tmp, 'a.tar.gz'), '-C', tmp])
     assert.equal(tar.status, 0)
-    assert.ok(fs.existsSync(path.join(tmp, 'db', 'kin.db')))
     assert.ok(fs.existsSync(path.join(tmp, 'manifest.json')))
     const manifest = JSON.parse(fs.readFileSync(path.join(tmp, 'manifest.json'), 'utf8'))
-    assert.equal(manifest.version, 1)
+    assert.equal(manifest.version, 2)
+    assert.equal(manifest.engine, 'postgres')
+    const dbFile = { pg_dump_custom: 'kin.pgdump', pg_logical_ndjson_gz: 'kin.pg.ndjson.gz' }[manifest.format]
+    assert.ok(dbFile, `unexpected backup format: ${manifest.format}`)
+    assert.ok(fs.statSync(path.join(tmp, 'db', dbFile)).size > 0)
     fs.rmSync(tmp, { recursive: true, force: true })
 
     // 4. mutate state after the backup
@@ -86,9 +89,6 @@ test('manual backup → download → mutate → restore rolls back', async () =>
       },
     })
     assert.equal(m.status, 200, m.text)
-
-    // old db kept on disk as a safety net
-    assert.ok(fs.existsSync(path.join(gw.project, 'data', 'kin.db.pre-restore')))
 
     // ledger after restore still shows the pre_restore snapshot (undo path)
     const after = await api(gw, 'GET', '/api/panel/backups')
@@ -129,18 +129,23 @@ test('restore rebinds billing, API scheduler, and routing config without restart
     assert.equal(keyResponse.status, 201, keyResponse.text)
     const apiKey = keyResponse.json.item.key
 
-    const dbPath = path.join(gw.project, 'data', 'kin.db')
-    const beforeDb = new DatabaseSync(dbPath)
-    beforeDb.prepare('UPDATE groups SET rate_multiplier = 0 WHERE id = 1').run()
-    beforeDb.close()
+    const setRate = async (rate) => {
+      const client = new pg.Client({ connectionString: gw.pgUrl })
+      await client.connect()
+      try {
+        const updated = await client.query('UPDATE groups SET rate_multiplier = $1 WHERE id = 1', [rate])
+        assert.equal(updated.rowCount, 1)
+      } finally {
+        await client.end()
+      }
+    }
+    await setRate(0)
 
     const backup = await api(gw, 'POST', '/api/panel/backups')
     assert.equal(backup.status, 201, backup.text)
     const backupId = backup.json.item.id
 
-    const afterDb = new DatabaseSync(dbPath)
-    afterDb.prepare('UPDATE groups SET rate_multiplier = 2 WHERE id = 1').run()
-    afterDb.close()
+    await setRate(2)
     assert.equal((await api(gw, 'DELETE', `/api/panel/api-endpoints/${endpointBeforeId}`)).status, 200)
     const endpointAfter = await api(gw, 'POST', '/api/panel/api-endpoints', {
       body: {
@@ -187,7 +192,7 @@ test('restore rebinds billing, API scheduler, and routing config without restart
       },
     })
     assert.equal(inference.status, 200, inference.text)
-    const logs = await api(gw, 'GET', `/api/panel/request-logs?q=${requestId}&limit=10`)
+    const logs = await waitForSummaryLogs(gw, [requestId])
     assert.equal(logs.status, 200, logs.text)
     const row = (logs.json.items || []).find((item) => item.request_id === requestId)
     assert.ok(row, 'request after restore must persist through the rebound log store')

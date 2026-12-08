@@ -342,7 +342,7 @@ import {
   validateKernelTargets,
 } from '../vm/kernel-install.mjs'
 import { withSlotMaintenance } from '../vm/slot-maintenance.mjs'
-import { clearActiveVmFromDb, removeVmFromDb } from '../vm/vm-db-sync.mjs'
+import { clearActiveVmFromDb, removeVmFromDbAsync } from '../vm/vm-db-sync.mjs'
 import { renameVmIdAsync } from '../vm/vm-rename.mjs'
 import { normalizeCredentialMode } from '../oauth/credential-mode.mjs'
 import { DEFAULT_MAX_REQUEST_BYTES, reloadActiveVm } from '../core/config.mjs'
@@ -1769,11 +1769,13 @@ export function createPanelHandler(ctx) {
     }
   }
 
-  function deactivateVmSlot(id) {
+  async function deactivateVmSlot(id) {
     if (getActiveVmId(cfg.paths.project) === id) {
-      clearActiveVmFromDb()
-      clearActiveVm(cfg.paths.project)
-      reloadActiveVm(cfg)
+      await clearActiveVmFromDb()
+      if (getActiveVmId(cfg.paths.project) === id) {
+        clearActiveVm(cfg.paths.project)
+        reloadActiveVm(cfg)
+      }
     }
     return { ok: true, active_vm: getActiveVmId(cfg.paths.project) }
   }
@@ -2744,7 +2746,7 @@ export function createPanelHandler(ctx) {
       if (!(await requireAuthAsync(req, res))) return
       const id = p.split('/')[3]
       if (!getVm(cfg.paths.project, id)) return json(res, 404, { error: { message: 'vm not found' } })
-      return json(res, 200, deactivateVmSlot(id))
+      return json(res, 200, await deactivateVmSlot(id))
     }
     if (req.method === 'POST' && /^\/admin\/vms\/[^/]+\/probe$/.test(p)) {
       if (!(await requireAuthAsync(req, res))) return
@@ -7224,7 +7226,7 @@ export function createPanelHandler(ctx) {
           })
           return json(res, e.status, { ok: false, error: e.body.error })
         }
-        return json(res, 200, panel.ok(deactivateVmSlot(id)))
+        return json(res, 200, panel.ok(await deactivateVmSlot(id)))
       }
 
       // POST /api/panel/vms/:id/update-claude-code — Claude CLI runtime was removed
@@ -7321,22 +7323,28 @@ export function createPanelHandler(ctx) {
           try {
             vmTestSchedule.remove(id)
           } catch {}
-          if (active === id) {
+          let clearActive = Promise.resolve()
+          if (getActiveVmId(cfg.paths.project) === id) {
             clearActiveVm(cfg.paths.project)
-            try {
-              clearActiveVmFromDb()
-            } catch {}
             try {
               reloadActiveVm(cfg)
             } catch {}
+            clearActive = clearActiveVmFromDb()
           }
-          try {
-            removeVmFromDb(id)
-          } catch {}
           try {
             const chat = path.join(cfg.paths.project, 'vms', `${id}-chat.json`)
             if (fs.existsSync(chat)) fs.unlinkSync(chat)
           } catch {}
+          const persisted = await Promise.allSettled([clearActive, removeVmFromDbAsync(id)])
+          if (persisted.some((result) => result.status === 'rejected')) {
+            return json(res, 503, {
+              ok: false,
+              error: {
+                code: 'vm_mirror_unavailable',
+                message: 'Slot removed locally; database cleanup could not be confirmed',
+              },
+            })
+          }
           return json(
             res,
             200,

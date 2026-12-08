@@ -9,7 +9,7 @@ export function isCrsMock() {
   return process.env.KIN_CRS_MOCK === '1'
 }
 
-export function writeCrsTrace({ body, headers, stream = false }) {
+export function writeCrsTrace({ body, headers, promptSpec = null, stream = false }) {
   const dest = process.env.KIN_CRS_TRACE_FILE || process.env.KIN_MOCK_TRACE_FILE
   if (!dest) return
   try {
@@ -22,6 +22,7 @@ export function writeCrsTrace({ body, headers, stream = false }) {
         via: 'go-worker',
         stream: !!stream,
         body,
+        prompt_spec: promptSpec,
         headers: redact(headers),
         system: body?.system ?? null,
         thinking: body?.thinking ?? null,

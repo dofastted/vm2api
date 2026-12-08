@@ -14,6 +14,10 @@ import { readBody } from '../../src/lib/http/respond.mjs'
 // back to OPENAI_QUOTA_DEFAULTS and every inheriting Codex member showed
 // max_concurrency 2 regardless of the configured global policy.
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
 const SAMPLE_VMS = [
   {
     id: 'vm-codex-inherit',

@@ -6,6 +6,10 @@ import path from 'node:path'
 import { lastClosedWindow, rollWindowHistory } from '../../src/lib/pool/window-history.mjs'
 import { AccountQuota } from '../../src/lib/pool/account-quota.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
 const H = 3600_000
 const now = Date.parse('2026-10-26T12:00:00Z')
 const iso = (ms) => new Date(ms).toISOString()
@@ -63,7 +67,7 @@ test('once the current reset passes it reads as the closed window', () => {
   })
 })
 
-test('AccountQuota archives the 5h window across header readings and persists it', () => {
+test('AccountQuota archives the 5h window across header readings and persists it', async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-winhist-'))
   const q = new AccountQuota({ dataDir, config: {} })
   const sec = (ms) => String(Math.floor(ms / 1000))
@@ -78,6 +82,7 @@ test('AccountQuota archives the 5h window across header readings and persists it
     'anthropic-ratelimit-unified-5h-reset': sec(t + 5 * H),
     'anthropic-ratelimit-unified-5h-status': 'allowed',
   })
+  await q.flushQuota()
   const hist = q.repo.get('a-hist').window_history
   assert.equal(hist['5h'].prev.used_ratio, 0.6)
   assert.equal(hist['5h'].current.used_ratio, 0.01)

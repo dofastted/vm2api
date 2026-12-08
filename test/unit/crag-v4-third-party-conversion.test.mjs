@@ -1,3 +1,4 @@
+import { OFFICIAL_CLI_VERSION } from '../../src/lib/identity/vm-identity.mjs'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -22,6 +23,10 @@ import { dedupAndRelocateSystemForFixedOfficial } from '../../src/lib/protocol/t
 import { prepareWorkerPayload } from '../../src/lib/transport/go-worker-client.mjs'
 import { clearRustHealthCache, rememberRustHealth } from '../../src/lib/transport/kernel-router.mjs'
 import { createFailoverMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
+
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
 
 const HEADLESS_V4_CAPS = [
   'generation_controls_v3',
@@ -1749,7 +1754,7 @@ test('L1-08: cli-node 0-inject preserves third-party mid-conversation role=syste
   assert.equal(forcedFold.logBag?.hop_meta?.cli_zero_role_system, 'folded')
 })
 
-test('E2E CC system dedup & fixed 2.1.321: multi-version Official CC (2.1.241/2.1.296/2.1.321/2.1.332) ignores passthrough switches across CRAG V4, cli-hop, HTTP OAuth, and relocates appended/auxiliary blocks into <system-reminder>', async (t) => {
+test('E2E CC system dedup & current outbound version: multi-version Official CC (2.1.241/2.1.296/2.1.321/2.1.332) ignores passthrough switches across CRAG V4, cli-hop, HTTP OAuth, and relocates appended/auxiliary blocks into <system-reminder>', async (t) => {
   const sessionId = '44444444-4444-4444-8444-444444444444'
   const userId = JSON.stringify({
     device_id: 'b'.repeat(64),
@@ -1959,7 +1964,7 @@ test('E2E CC system dedup & fixed 2.1.321: multi-version Official CC (2.1.241/2.
       '<system-reminder>\nCLI_HOP_USER_APPEND\n</system-reminder>',
     )
 
-    // 3. HTTP OAuth direct / API body rendering: top-level system[] strictly fixed 2.1.321,
+    // 3. HTTP OAuth direct / API body rendering: top-level system[] pinned to the configured CLI version,
     //    zero old prompt / zero caller text / zero double-wrap
     const httpRawInbound = {
       model: 'claude-opus-5-5',
@@ -2011,7 +2016,7 @@ test('E2E CC system dedup & fixed 2.1.321: multi-version Official CC (2.1.241/2.
     })
     const httpBody = httpPrepared.body
     assert.ok(Array.isArray(httpBody.system) && httpBody.system.length >= 2)
-    assert.match(httpBody.system[0].text, /^x-anthropic-billing-header:.*cc_version=2\.1\.321/)
+    assert.ok(httpBody.system[0].text.startsWith(`x-anthropic-billing-header: cc_version=${OFFICIAL_CLI_VERSION}.`))
     assert.equal(httpBody.system[1].text, CRS_OFFICIAL_CLI_SYSTEM)
     assert.equal(JSON.stringify(httpBody.system).includes('HTTP_USER_APPEND'), false)
     assert.equal(JSON.stringify(httpBody.system).includes('2.1.241'), false)

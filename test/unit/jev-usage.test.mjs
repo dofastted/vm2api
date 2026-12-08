@@ -3,7 +3,9 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createDatabase, openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { Pool } from 'pg'
+import { openCaseDatabase, withPgTestSchema } from '../lib/pg-test-db.mjs'
+import { PG_MIGRATIONS_DIR, applyPgMigrations } from '../../src/lib/db/pg/migrations-runner.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { JevUsageRepo } from '../../src/lib/db/repos/jev-usage-repo.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
@@ -34,16 +36,10 @@ const value = (extra = {}) => ({
   official_typesafe: true,
   ...extra,
 })
-function fixture(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jev-usage-'))
-  let db
-  t.after(() => {
-    db?.close()
-    fs.rmSync(dir, { recursive: true, force: true })
-  })
-  db = createDatabase({ dbPath: path.join(dir, 'kin.db') })
-  return new JevUsageRepo(db, { now: () => NOW })
+async function fixture(t) {
+  return new JevUsageRepo(await openCaseDatabase(t), { now: () => NOW })
 }
+
 test('attempt normalization strips all secret and content fields', () => {
   const raw = value({
     api_key: 'NEVER_STORE_THIS',
@@ -57,8 +53,8 @@ test('attempt normalization strips all secret and content fields', () => {
   assert.equal(event.estimated_cost_nano_usd, 42000)
   assert.equal(event.output_nano_usd_per_token, 0)
 })
-test('failed responses without usage remain unknown, not free', (t) => {
-  const repo = fixture(t)
+test('failed responses without usage remain unknown, not free', async (t) => {
+  const repo = await fixture(t)
   repo.record(normalizeJevUsage(value({ http_status: 402, outcome: 'http_error', usage: null })))
   const overview = repo.overview(),
     event = repo.list().rows[0]
@@ -69,8 +65,8 @@ test('failed responses without usage remain unknown, not free', (t) => {
   assert.equal(overview.total.unknown_usage_requests, 1)
   assert.equal(overview.total.unknown_cost_requests, 1)
 })
-test('lifetime and Shanghai-day totals both count every actual call', (t) => {
-  const repo = fixture(t)
+test('lifetime and Shanghai-day totals both count every actual call', async (t) => {
+  const repo = await fixture(t)
   repo.record(normalizeJevUsage(value()))
   repo.record(normalizeJevUsage(value({ created_at: '2026-10-24T12:00:00.000Z' })))
   const s = repo.overview()
@@ -83,8 +79,8 @@ test('Shanghai daily boundary is used rather than host timezone', () => {
   assert.equal(shanghaiUsageDay('2026-10-24T15:59:59.000Z'), '2026-10-24')
   assert.equal(shanghaiUsageDay('2026-10-24T16:00:00.000Z'), '2026-10-25')
 })
-test('same-time pagination is stable and does not double count', (t) => {
-  const repo = fixture(t)
+test('same-time pagination is stable and does not double count', async (t) => {
+  const repo = await fixture(t)
   for (let i = 0; i < 7; i++) repo.record(normalizeJevUsage(value()))
   const first = repo.list({ limit: 3 }),
     next = repo.list({
@@ -96,22 +92,22 @@ test('same-time pagination is stable and does not double count', (t) => {
   assert.equal(new Set([...first.rows, ...next.rows].map((x) => x.id)).size, 6)
   assert.equal(repo.overview().total.requests, 7)
 })
-test('fingerprint filters and malformed cursors are bounded and validated', (t) => {
-  const repo = fixture(t)
+test('fingerprint filters and malformed cursors are bounded and validated', async (t) => {
+  const repo = await fixture(t)
   repo.record(normalizeJevUsage(value()))
   assert.equal(repo.list({ key_fingerprint: '000000000000' }).rows.length, 0)
   assert.throws(() => repo.list({ cursor_id: 'wrong' }), TypeError)
   assert.throws(() => repo.list({ key_fingerprint: 'not-an-id' }), TypeError)
 })
-test('detail retention does not erase lifetime accounting', (t) => {
-  const repo = fixture(t)
+test('detail retention does not erase lifetime accounting', async (t) => {
+  const repo = await fixture(t)
   repo.record(normalizeJevUsage(value({ created_at: new Date(NOW - 31 * 86400000).toISOString() })))
   assert.equal(repo.list().rows.length, 0)
   assert.equal(repo.overview().total.requests, 1)
   assert.equal(repo.overview().today.requests, 0)
 })
-test('duplicate persistence rolls back without doubling aggregates', (t) => {
-  const repo = fixture(t),
+test('duplicate persistence rolls back without doubling aggregates', async (t) => {
+  const repo = await fixture(t),
     event = normalizeJevUsage(value())
   repo.record(event)
   assert.throws(() => repo.record(event))
@@ -134,55 +130,44 @@ test('telemetry storage errors are visible but cannot change classification flow
   assert.equal(jevUsageStorageErrors(), before + 1)
 })
 
-test('the additive migration preserves old schema/data and permits old-version reopening', (t) => {
+test('the PostgreSQL JEV migration preserves existing settings, usage metadata and migration history', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jev-upgrade-'))
-  const migrationDir = path.join(dir, 'baseline-migrations')
-  fs.mkdirSync(migrationDir)
-  const original = path.resolve(import.meta.dirname, '../../src/lib/db/migrations')
-  for (const name of fs.readdirSync(original))
-    if (name.endsWith('.sql') && name !== '045_jev_usage.sql')
-      fs.copyFileSync(path.join(original, name), path.join(migrationDir, name))
-  const file = path.join(dir, 'kin.db')
-  let db
-  t.after(() => {
-    db?.close()
-    fs.rmSync(dir, { recursive: true, force: true })
-  })
-  db = createDatabase({ dbPath: file, migrationsDir: migrationDir })
-  db.prepare('INSERT INTO settings(key,value,updated_at) VALUES (?,?,?)').run(
-    'jev_intercept',
-    JSON.stringify({ enabled: true, api_keys: ['isolated-synthetic-key'] }),
-    '2026-10-24T00:00:00.000Z',
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const migration = '017_optimize_risk_and_jev_indexes.sql'
+  for (const name of fs.readdirSync(PG_MIGRATIONS_DIR)) {
+    if (name.endsWith('.sql') && name < migration)
+      fs.copyFileSync(path.join(PG_MIGRATIONS_DIR, name), path.join(dir, name))
+  }
+  await withPgTestSchema(
+    async (connectionString) => {
+      const pool = new Pool({ connectionString })
+      try {
+        await applyPgMigrations(pool, { migrationsDir: dir })
+        await pool.query("INSERT INTO settings (key, value, updated_at) VALUES ('jev_intercept', 'true', '2026-10-24')")
+        const read = async (sql) => (await pool.query(sql)).rows
+        const snapshot = async () => ({
+          settings: await read("SELECT * FROM settings WHERE key = 'jev_intercept'"),
+          meta: await read('SELECT * FROM jev_usage_meta'),
+          migrations: await read("SELECT * FROM schema_migrations WHERE version < '017' ORDER BY version"),
+        })
+        const before = await snapshot()
+        fs.copyFileSync(path.join(PG_MIGRATIONS_DIR, migration), path.join(dir, migration))
+        await applyPgMigrations(pool, { migrationsDir: dir })
+        assert.equal((await read("SELECT name FROM schema_migrations WHERE version = '017'"))[0].name, migration)
+        assert.deepEqual(await snapshot(), before)
+        fs.unlinkSync(path.join(dir, migration))
+        await applyPgMigrations(pool, { migrationsDir: dir })
+        assert.deepEqual(await snapshot(), before)
+      } finally {
+        await pool.end()
+      }
+    },
+    { closeGlobalDb: false },
   )
-  const beforeSchema = db
-    .prepare("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name")
-    .all()
-  const beforeSettings = db.prepare('SELECT * FROM settings').all()
-  const beforeMigrations = db.prepare('SELECT * FROM schema_migrations ORDER BY name').all()
-  db.close()
-  db = null
-  db = createDatabase({ dbPath: file })
-  const afterSchema = db
-    .prepare(
-      "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND tbl_name NOT IN ('jev_usage_events','jev_usage_meta','jev_usage_totals') ORDER BY type,name",
-    )
-    .all()
-  assert.deepEqual(afterSchema, beforeSchema)
-  assert.deepEqual(db.prepare('SELECT * FROM settings').all(), beforeSettings)
-  assert.deepEqual(
-    db.prepare("SELECT * FROM schema_migrations WHERE name <> '045_jev_usage.sql' ORDER BY name").all(),
-    beforeMigrations,
-  )
-  const started = db.prepare('SELECT started_at FROM jev_usage_meta').get().started_at
-  db.close()
-  db = null
-  db = createDatabase({ dbPath: file, migrationsDir: migrationDir })
-  assert.deepEqual(db.prepare('SELECT * FROM settings').all(), beforeSettings)
-  assert.equal(db.prepare('SELECT started_at FROM jev_usage_meta').get().started_at, started)
 })
 
-test('configured keys aggregate separately, include unused keys, and distinguish quota from throttling', (t) => {
-  const repo = fixture(t)
+test('configured keys aggregate separately, include unused keys, and distinguish quota from throttling', async (t) => {
+  const repo = await fixture(t)
   const a = jevKeyFingerprint('synthetic-a'),
     b = jevKeyFingerprint('synthetic-b')
   repo.record(normalizeJevUsage(value({ key_fingerprint: a })))
@@ -221,8 +206,8 @@ test('configured keys aggregate separately, include unused keys, and distinguish
   assert.equal(keys[2].last_request_at, null)
 })
 
-test('key statuses come from the latest event alone, without the usage aggregate (#1043)', (t) => {
-  const repo = fixture(t)
+test('key statuses come from the latest event alone, without the usage aggregate (#1043)', async (t) => {
+  const repo = await fixture(t)
   const a = jevKeyFingerprint('status-insufficient')
   const b = jevKeyFingerprint('status-throttled')
   for (const [fingerprint, http_status] of [
@@ -371,13 +356,12 @@ test('an unavailable response followed by a successful attempt records both actu
 test('JEV actual panel route enforces roles, sanitization and pagination', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'jev-usage-panel-'))
   t.after(() => {
-    closeDatabase()
     fs.rmSync(tmp, { recursive: true, force: true })
   })
   const dataDir = path.join(tmp, 'data')
   fs.mkdirSync(dataDir)
   const passed = []
-  openDatabase({ dataDir })
+  await openCaseDatabase(t, { global: true })
   new SettingsRepo().set('jev_intercept', {
     provider: 'jev',
     base_url: 'https://api.typesafe.ai',
@@ -401,6 +385,7 @@ test('JEV actual panel route enforces roles, sanitization and pagination', async
       }),
     )
   }
+  await repo.flush()
   async function request(identity, suffix = '') {
     const response = {}
     const handler = createPanelHandler({
@@ -493,12 +478,11 @@ test('paused/cooling status overrides latest success and resume route enforces a
   const { readBody } = await import('../../src/lib/http/respond.mjs')
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'jev-pause-panel-'))
   t.after(() => {
-    closeDatabase()
     fs.rmSync(tmp, { recursive: true, force: true })
   })
   const dataDir = path.join(tmp, 'data')
   fs.mkdirSync(dataDir)
-  openDatabase({ dataDir })
+  await openCaseDatabase(t, { global: true })
   const cfg = {
     enabled: true,
     provider: 'jev',
@@ -525,6 +509,7 @@ test('paused/cooling status overrides latest success and resume route enforces a
       }),
     )
   }
+  await repo.flush()
 
   // Pause key 1 permanently (401) and key 2 in cooldown (529).
   await classifyJev('panel-p1', { ...cfg, api_keys: ['sk-panel-auth-0001'] }, async () => ({ ok: false, status: 401 }))
@@ -801,11 +786,11 @@ test('configuredKeysAsync uses async pgPool with short-TTL cache in PG mode and 
   ])
   assert.equal(poolCalls, 4)
 
-  // SQLite fallback matches configuredKeys()
-  const sqliteRepo = fixture(t)
-  sqliteRepo.record(normalizeJevUsage(value({ key_fingerprint: fpA })))
-  const sqliteAsync = await sqliteRepo.configuredKeysAsync([{ number: 1, key_fingerprint: fpA, retired: false }])
-  assert.deepEqual(sqliteAsync, sqliteRepo.configuredKeys([{ number: 1, key_fingerprint: fpA, retired: false }]))
+  // Without a bound async pool the isolated handle falls back to configuredKeys().
+  const syncRepo = await fixture(t)
+  syncRepo.record(normalizeJevUsage(value({ key_fingerprint: fpA })))
+  const syncResult = await syncRepo.configuredKeysAsync([{ number: 1, key_fingerprint: fpA, retired: false }])
+  assert.deepEqual(syncResult, syncRepo.configuredKeys([{ number: 1, key_fingerprint: fpA, retired: false }]))
 })
 
 test('the provider usage endpoint is not exposed to non-admin panel roles', () => {

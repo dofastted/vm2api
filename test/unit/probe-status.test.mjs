@@ -11,7 +11,9 @@ import {
 const { buildProbeOne, buildVmDetail } = await import('../../src/lib/admin/panel-api.mjs')
 const { createPanelHandler } = await import('../../src/lib/admin/panel-routes.mjs')
 const { AccountQuota } = await import('../../src/lib/pool/account-quota.mjs')
-const { createDatabase } = await import('../../src/lib/db/database.mjs')
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { createPgSyncDb } from '../../src/lib/db/pg/pg-sync-db.mjs'
+import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
 
 function usageCache(probe) {
   return {
@@ -23,7 +25,7 @@ function usageCache(probe) {
 }
 
 test('official Pro profile repairs a stale Max plan in DB, VM, credential and panel views', async (t) => {
-  const f = fixture(t, { mode: 'oauth' })
+  const f = await fixture(t, { mode: 'oauth' })
   const root = f.args.cfg.paths.project
   const home = path.join(root, 'vms/vm-02/cli-home')
   writeWorkerCredentialFile(home, { access_token: 'at-test', refresh_token: 'rt-test', subscription_type: 'max' })
@@ -54,13 +56,13 @@ test('official Pro profile repairs a stale Max plan in DB, VM, credential and pa
   assert.equal(f.quota.repo.get('account-test').unified.account_tier_source, 'profile')
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'vms/vm-02.json'))).claude.account_tier, 'pro')
   assert.equal(readWorkerCredentialFile(home).subscription_type, 'pro')
-  const detail = await f.detail(f.reopen())
+  const detail = await f.detail(await f.reopen())
   assert.equal(detail.vm.account_tier, 'pro')
 })
 
 for (const explicitTier of [false, true]) {
   test(`Pro rate veto survives ${explicitTier ? 'explicit usage tier' : 'inferred usage'} probe and DB reopen`, async (t) => {
-    const f = fixture(t, { mode: 'oauth' })
+    const f = await fixture(t, { mode: 'oauth' })
     const root = f.args.cfg.paths.project
     const vmFile = path.join(root, 'vms/vm-02.json')
     const vm = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
@@ -98,7 +100,7 @@ for (const explicitTier of [false, true]) {
     assert.equal(f.quota.repo.get('account-test').unified.account_tier, 'pro')
     assert.equal(JSON.parse(fs.readFileSync(vmFile, 'utf8')).claude.account_tier, 'pro')
     assert.equal(readWorkerCredentialFile(home).subscription_type, 'pro')
-    const detail = await f.detail(f.reopen())
+    const detail = await f.detail(await f.reopen())
     assert.equal(detail.vm.account_tier, 'pro')
     assert.equal(detail.vm.usage_has_fable, true)
   })
@@ -106,7 +108,7 @@ for (const explicitTier of [false, true]) {
 
 for (const tier of ['pro', 'max']) {
   test(`usage cannot replace a verified ${tier} profile when the next profile is unavailable`, async (t) => {
-    const f = fixture(t, { mode: 'oauth' })
+    const f = await fixture(t, { mode: 'oauth' })
     const root = f.args.cfg.paths.project
     const vmFile = path.join(root, 'vms/vm-02.json')
     const vm = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
@@ -142,14 +144,14 @@ for (const tier of ['pro', 'max']) {
     assert.equal(result.quota.account_tier, tier)
     assert.equal(f.quota.repo.get('account-test').unified.account_tier_source, 'profile')
     assert.equal(readWorkerCredentialFile(home).subscription_type, tier)
-    const detail = await f.detail(f.reopen())
+    const detail = await f.detail(await f.reopen())
     assert.equal(detail.vm.account_tier, tier)
     assert.equal(detail.vm.account_tier_source, 'profile')
   })
 }
 
 test('panel serializes quota-only profile provenance ahead of stale VM usage and subscription', async (t) => {
-  const f = fixture(t, { mode: 'oauth' })
+  const f = await fixture(t, { mode: 'oauth' })
   const root = f.args.cfg.paths.project
   const vmFile = path.join(root, 'vms/vm-02.json')
   const vm = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
@@ -168,7 +170,7 @@ test('panel serializes quota-only profile provenance ahead of stale VM usage and
   assert.equal(detail.vm.subscription_type, 'max', 'subscription metadata stays separate from scheduling inference')
 })
 
-function fixture(t, { mode = 'setup-token', headers = true, failed = false } = {}) {
+async function fixture(t, { mode = 'setup-token', headers = true, failed = false } = {}) {
   const project = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-card-'))
   fs.mkdirSync(path.join(project, 'vms'))
   fs.writeFileSync(
@@ -180,8 +182,9 @@ function fixture(t, { mode = 'setup-token', headers = true, failed = false } = {
       policy: { maxConcurrency: 20, sessionSlots: 20 },
     }),
   )
-  const dataDir = path.join(project, 'data')
-  let db = createDatabase({ dataDir })
+  const fixtureDb = await openTestDatabase()
+  t.after(() => fixtureDb.close())
+  let db = fixtureDb.db
   let quota = new AccountQuota({ db })
   const acc = quota.ensure({ account_id: 'account-test', vm_id: 'vm-02', max_concurrency: 20 })
   acc.unified.headers = headers
@@ -205,9 +208,9 @@ function fixture(t, { mode = 'setup-token', headers = true, failed = false } = {
   return {
     quota,
     args,
-    reopen() {
+    async reopen() {
       db.close()
-      db = createDatabase({ dataDir })
+      db = await createPgSyncDb(resolvePgConfig({ connectionString: fixtureDb.schemaUrl }))
       quota = new AccountQuota({ db })
       return quota
     },
@@ -218,7 +221,7 @@ function fixture(t, { mode = 'setup-token', headers = true, failed = false } = {
 }
 
 test('Setup Token probe persists the card check time/source across DB reopen and detail reload', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const probe = {
     ok: true,
     source: 'official-cc-usage',
@@ -229,7 +232,7 @@ test('Setup Token probe persists the card check time/source across DB reopen and
   const result = (await buildProbeOne({ ...f.args, accountQuota: f.quota, usageCache: usageCache(probe) })).data
   assert.equal(result.ok, true)
   assert.equal(result.source, 'official-cc-usage')
-  const detail = await f.detail(f.reopen())
+  const detail = await f.detail(await f.reopen())
   assert.equal(detail.account.last_probe_check?.at, result.probed_at)
   assert.equal(detail.account.last_probe_check.source, result.source)
   assert.equal(detail.account.last_probe_check.via, 'worker')
@@ -238,7 +241,7 @@ test('Setup Token probe persists the card check time/source across DB reopen and
 })
 
 test('cached-header check preserves active-probe failures, backoff, quota and counters', async (t) => {
-  const f = fixture(t, { failed: true })
+  const f = await fixture(t, { failed: true })
   const before = f.quota.repo.get('account-test')
   await buildProbeOne({
     ...f.args,
@@ -261,7 +264,7 @@ test('cached-header check preserves active-probe failures, backoff, quota and co
 })
 
 test('no header samples reports unavailable and persists the attempt without fake success', async (t) => {
-  const f = fixture(t, { headers: false })
+  const f = await fixture(t, { headers: false })
   const probe = {
     ok: false,
     source: 'official-cc-usage',
@@ -277,13 +280,13 @@ test('no header samples reports unavailable and persists the attempt without fak
   assert.equal(check.ok, false)
   assert.equal(check.data_at, result.probed_at)
   assert.equal(f.quota.repo.get('account-test').unified.last_probe?.ok, false)
-  const detail = await f.detail(f.reopen())
+  const detail = await f.detail(await f.reopen())
   assert.equal(detail.vm.account_tier, 'pro')
   assert.equal(detail.vm.usage_has_fable, null)
 })
 
 test('Setup Token Fable hop does not classify the plan without complete official usage', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   f.quota.setAccountTier('account-test', 'pro')
   const result = (
     await buildProbeOne({
@@ -300,12 +303,12 @@ test('Setup Token Fable hop does not classify the plan without complete official
   assert.equal(f.quota.repo.get('account-test').unified.usage_has_fable, undefined)
   assert.equal(f.quota.repo.get('account-test').unified.fable.ok, false)
   assert.equal(f.quota.repo.get('account-test').unified.fable.plan_denied, false)
-  const detail = await f.detail(f.reopen())
+  const detail = await f.detail(await f.reopen())
   assert.equal(detail.vm.account_tier, 'pro')
 })
 
 test('Setup Token usage scope failure reports auth scope and preserves history', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   f.quota.setAccountTier('account-test', 'max', { source: 'usage' })
   let fableCalled = false
   const result = (
@@ -341,7 +344,7 @@ test('Setup Token usage scope failure reports auth scope and preserves history',
 })
 
 test('official OAuth probe still ingests real usage and exposes its actual result to the card', async (t) => {
-  const f = fixture(t, { mode: 'oauth' })
+  const f = await fixture(t, { mode: 'oauth' })
   const probe = {
     ok: false,
     source: 'official-cc-usage',
@@ -362,7 +365,7 @@ test('official OAuth probe still ingests real usage and exposes its actual resul
     })
   ).data
   assert.equal(result.ok, false)
-  const detail = await f.detail(f.reopen())
+  const detail = await f.detail(await f.reopen())
   assert.equal(detail.account.last_probe_check?.at, probe.probed_at)
   assert.equal(detail.account.last_probe_check.ok, false)
   assert.equal(detail.account.last_probe_check.error, 'probe_failed')
@@ -379,7 +382,7 @@ test('probe errors remain text across the response, persisted checks and detail 
   ]
   for (const { expected, ...errors } of cases) {
     await t.test(JSON.stringify(errors), async (t) => {
-      const f = fixture(t, { mode: 'oauth' })
+      const f = await fixture(t, { mode: 'oauth' })
       const result = (
         await buildProbeOne({
           ...f.args,
@@ -396,7 +399,7 @@ test('probe errors remain text across the response, persisted checks and detail 
       ).data
       assert.equal(result.ok, false)
       assert.equal(result.error, expected)
-      const detail = await f.detail(f.reopen())
+      const detail = await f.detail(await f.reopen())
       for (const record of [detail.vm, detail.account]) {
         assert.equal(record.last_probe.ok, false)
         assert.equal(record.last_probe.error, expected)
@@ -408,7 +411,7 @@ test('probe errors remain text across the response, persisted checks and detail 
 })
 
 test('confirmed usage revoke parks the VM and reports revoked status', async (t) => {
-  const f = fixture(t, { mode: 'oauth' })
+  const f = await fixture(t, { mode: 'oauth' })
   const result = (
     await buildProbeOne({
       ...f.args,
@@ -427,13 +430,13 @@ test('confirmed usage revoke parks the VM and reports revoked status', async (t)
   const vm = JSON.parse(fs.readFileSync(path.join(f.args.cfg.paths.project, 'vms/vm-02.json'), 'utf8'))
   assert.equal(vm.schedulable, false)
   assert.equal(vm.schedule_disabled_reason, 'oauth_revoked')
-  const detail = await f.detail(f.reopen())
+  const detail = await f.detail(await f.reopen())
   assert.equal(detail.vm.cred_status.key, 'bad')
   assert.equal(detail.vm.cred_status.text, 'revoke')
 })
 
 test('complete Pro usage replaces stale Max windows in persisted panel data', async (t) => {
-  const f = fixture(t, { mode: 'oauth' })
+  const f = await fixture(t, { mode: 'oauth' })
   f.quota.ingestOAuthUsage('account-test', {
     ok: true,
     usage_status: 200,
@@ -459,14 +462,14 @@ test('complete Pro usage replaces stale Max windows in persisted panel data', as
   ).data
   assert.equal(result.account_tier, 'pro')
   assert.equal(result.quota.account_tier, 'pro')
-  const detail = await f.detail(f.reopen())
+  const detail = await f.detail(await f.reopen())
   assert.equal(detail.vm.account_tier, 'pro')
   assert.equal(detail.vm.usage_has_fable, false)
   assert.equal(detail.vm.utilization_7d_oi, null)
 })
 
 test('buildProbeOne syncs non-overridden tier concurrency on Max upgrade and respects concurrencyOverride (#3067)', async (t) => {
-  const f = fixture(t, { mode: 'setup-token' })
+  const f = await fixture(t, { mode: 'setup-token' })
   const root = f.args.cfg.paths.project
   const vmFile = path.join(root, 'vms/vm-02.json')
   const routingConfig = {
@@ -545,7 +548,7 @@ test('buildProbeOne syncs non-overridden tier concurrency on Max upgrade and res
 })
 
 test('POST /api/panel/probe wires routingConfig and applyVmConcurrency to sync non-overridden tier concurrency (#3067)', async (t) => {
-  const f = fixture(t, { mode: 'setup-token' })
+  const f = await fixture(t, { mode: 'setup-token' })
   const root = f.args.cfg.paths.project
   const vmFile = path.join(root, 'vms/vm-02.json')
   const vmPinnedFile = path.join(root, 'vms/vm-03.json')

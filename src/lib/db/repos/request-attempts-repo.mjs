@@ -3,7 +3,7 @@ import {
   archiveReferencedRefusalEvidence,
   archiveReferencedRefusalEvidencePgAsync,
 } from './refusal-evidence-logs-repo.mjs'
-import { resolveRepoPgPool } from '../pg/repo-helper.mjs'
+import { isPrimaryDb, resolveRepoPgPool } from '../pg/repo-helper.mjs'
 import { enqueueWrite, writeBehindArmed } from '../write-behind.mjs'
 import { getPgLogWriter } from '../pg/pg-log-writer.mjs'
 import { sanitizeErrorDetailsForLog, sanitizeErrorToken } from '../../core/errors.mjs'
@@ -129,7 +129,7 @@ export class RequestAttemptsRepo {
     if (this._pgLogWriter) {
       return this._pgLogWriter.stats?.().closed ? null : this._pgLogWriter
     }
-    if (this.db?.engine !== 'postgres') return null
+    if (!isPrimaryDb(this.db)) return null
     const writer = getPgLogWriter()
     return writer && !writer.stats?.().closed ? writer : null
   }

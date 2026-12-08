@@ -12,7 +12,7 @@ import { runtimePatch } from '../../src/lib/vm/vm-runtime.mjs'
 import { getVm, listVms, patchVmRecord, persistCodexUsage, summarizeVm } from '../../src/lib/vm/vm-registry.mjs'
 import { persistCodexCredentialState, persistCodexQuotaSnapshot } from '../../src/lib/vm/codex-slot.mjs'
 import { CodexRuntimeStore, setActiveCodexRuntimeStore } from '../../src/lib/pool/codex-runtime-store.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openCaseDatabase } from '../lib/pg-test-db.mjs'
 import {
   AccountRuntimeRepo,
   listAllSnapshotsAsync,
@@ -189,14 +189,7 @@ test('power-on preserves a verified memory raise made while boot readiness is pe
 })
 
 test('AccountRuntimeRepo.schedulingSnapshot uses PK-indexed subqueries (no COALESCE/json_each) and matches async PG loaders', async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'runtime-snap-idx-'))
-  const db = createDatabase({ dbPath: path.join(dir, 'app.db') })
-  t.after(() => {
-    try {
-      db.close()
-    } catch {}
-    fs.rmSync(dir, { recursive: true, force: true })
-  })
+  const db = await openCaseDatabase(t)
 
   const executedSql = []
   const origPrepare = db.prepare.bind(db)
@@ -281,6 +274,13 @@ test('AccountRuntimeRepo.schedulingSnapshot uses PK-indexed subqueries (no COALE
   assert.equal(multi.get('rt-only').state.vm_id, 'vm-3')
   assert.equal(multi.has('missing'), false)
 
+  // Two rows fit on one heap page; use representative cardinality to check the planner.
+  origPrepare("INSERT INTO accounts (id) SELECT 'plan-' || i FROM generate_series(1, 2048) AS i").run()
+  origPrepare(`INSERT INTO account_runtime (account_id, vm_id, updated_at)
+    SELECT 'plan-' || i, 'vm-plan-' || i, ? FROM generate_series(1, 2048) AS i`).run(nowIso)
+  origPrepare('ANALYZE accounts').run()
+  origPrepare('ANALYZE account_runtime').run()
+
   // Every schedulingSnapshot query must avoid COALESCE/json_each full-table scan patterns and omit credentials
   assert.equal(executedSql.length, 2)
   for (const sql of executedSql) {
@@ -290,14 +290,17 @@ test('AccountRuntimeRepo.schedulingSnapshot uses PK-indexed subqueries (no COALE
     assert.match(sql, /FROM accounts WHERE id\b/i)
     assert.match(sql, /FROM account_runtime WHERE account_id\b/i)
     const qCount = (sql.match(/\?/g) || []).length
-    const plan = origPrepare(`EXPLAIN QUERY PLAN ${sql}`).all(...Array(qCount).fill('acc-both'))
-    const planText = plan.map((r) => r.detail || '').join('\n')
+    const plan = origPrepare(`EXPLAIN ${sql}`).all(...Array(qCount).fill('acc-both'))
+    const planText = plan.map((r) => r['QUERY PLAN']).join('\n')
     assert.equal(
-      /SCAN accounts\b|SCAN account_runtime\b/i.test(planText),
+      /Seq Scan on (?:accounts|account_runtime)\b/i.test(planText),
       false,
       `unexpected full table scan: ${planText}`,
     )
   }
+
+  origPrepare("DELETE FROM account_runtime WHERE account_id LIKE 'plan-%'").run()
+  origPrepare("DELETE FROM accounts WHERE id LIKE 'plan-%'").run()
 
   // listAllSnapshotsAsync & listAllVmsAsync run directly via async pgPool (0 sync db.prepare calls)
   const rawSnapRows = origPrepare(
@@ -577,20 +580,24 @@ test('SchedulerRuntime 200-VM hot path: 0 Atomics.wait / 0 N+1 DB calls, shared 
     2,
     '10 requests across 200 VMs must trigger only 1 cold async snapshot load (accounts+vms)',
   )
-  // Fable requests must exclude all 198 Pro VMs AND vm-000 (fable cooldown), leaving ONLY vm-001!
-  assert.deepEqual(acquiredReqs[0].api_key_scope.allowed_node_keys, ['claude_vm:vm-001'])
+  // Node excludes the live per-account cooldown; the Rust scheduler enforces the Max plan.
+  assert.deepEqual(
+    acquiredReqs[0].api_key_scope.allowed_node_keys,
+    vms.slice(1).map((vm) => `claude_vm:${vm.id}`),
+  )
   // Sonnet requests allow all 200 VMs (compact [] representation)
   assert.deepEqual(acquiredReqs[1].api_key_scope.allowed_node_keys, [])
 
-  // 2. pushTelemetryNow reuses warm L1 snapshot with 0 sync DB calls and evaluates account_disabled & quota_guard_stop!
+  // 2. pushTelemetryNow reuses warm L1 snapshot with 0 sync DB calls and reports hard faults and raw quota for native admission!
   await runtime.pushTelemetryNow()
   assert.equal(syncDbCalls, 0, 'pushTelemetryNow must execute 0 sync PgSyncDb calls')
   assert.equal(pgQueries.length, 2, 'pushTelemetryNow reuses fresh L1 snapshot with 0 extra PG queries')
   const teleByKey = new Map(pushedTelemetries[0].map((u) => [u.node_key, u]))
   assert.equal(teleByKey.get('claude_vm:vm-002').schedulable, false)
   assert.equal(teleByKey.get('claude_vm:vm-002').unschedulable_reason, 'account_disabled')
-  assert.equal(teleByKey.get('claude_vm:vm-003').schedulable, false)
-  assert.equal(teleByKey.get('claude_vm:vm-003').unschedulable_reason, 'quota_guard_stop')
+  assert.equal(teleByKey.get('claude_vm:vm-003').schedulable, true)
+  assert.equal(teleByKey.get('claude_vm:vm-003').unschedulable_reason, null)
+  assert.equal(teleByKey.get('claude_vm:vm-003').quota_util_5h_pct, 98)
 
   // 3. drainPersistenceNow executes batched UNNEST queries asynchronously on pgPool with 0 sync DB calls
   pgQueries.length = 0
@@ -1046,7 +1053,7 @@ test('Phase B: CodexRuntimeStore PG async write-behind eliminates hot vm.json wr
   assert.equal(afterUsage.codex.usage.quota.utilization_5h, 0.42)
   assert.equal(afterUsage.codex.usage.quota.utilization_7d, 0.65)
 
-  // Trigger a 95% 5h usage -> local quota restriction (critical transition bumps scheduler rev & flushes immediately)
+  // Report 95% 5h usage to the native quota gate without creating a legacy local hard park.
   persistCodexUsage(root, 'codex-01', {
     headers: {
       'x-codex-primary-used-percent': '95',
@@ -1075,7 +1082,7 @@ test('Phase B: CodexRuntimeStore PG async write-behind eliminates hot vm.json wr
   assert.equal(listed.plan_type, 'pro')
   assert.equal(listed.codex_credits?.balance, '25.00')
   assert.equal(listed.refresh_error, null, 'live quota snapshot clears refresh_error in CodexRuntimeStore')
-  assert.ok(summarizeVm(getVm(root, 'codex-01'), root).temp_unschedulable_until > now)
+  assert.equal(summarizeVm(getVm(root, 'codex-01'), root).temp_unschedulable_until, null)
 
   // 3. SchedulerRuntime PG async syncConfigNow, pushTelemetryNow, deleteSticky execute 0 sync PgSyncDb calls
   const synced = []
@@ -1112,9 +1119,9 @@ test('Phase B: CodexRuntimeStore PG async write-behind eliminates hot vm.json wr
   assert.equal(delRes.db_deleted, 1)
   const codexNode = synced.at(-1).config_snapshot.nodes.find((n) => n.node_key === 'codex_vm:codex-01')
   assert.equal(codexNode?.plan_tier, 'pro')
-  assert.ok(codexNode?.temp_unschedulable_until_ms > now)
+  assert.equal(codexNode.temp_unschedulable_until_ms ?? null, null)
   const codexTele = telemetries.at(-1).find((u) => u.node_key === 'codex_vm:codex-01')
-  assert.equal(codexTele?.schedulable, false)
+  assert.equal(codexTele?.schedulable, true)
   assert.equal(codexTele?.quota_util_5h_pct, 95)
-  assert.equal(codexTele?.temp_unschedulable_reason, 'quota_5h_local')
+  assert.equal(codexTele?.temp_unschedulable_reason, null)
 })

@@ -29,6 +29,10 @@ import {
   mergeAssembledAssistantHop,
 } from '../../src/lib/core/errors.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
 const unixTest = process.platform === 'win32' ? test.skip : test
 const MODEL = 'claude-sonnet-5'
 const USAGE = { input_tokens: 47, output_tokens: 4096, cache_read_input_tokens: 100, cache_creation_input_tokens: 12 }

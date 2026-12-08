@@ -23,6 +23,10 @@ import {
   responseInterruptAcceptedFrame,
 } from '../../src/lib/protocol/responses-ws.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '../..')
 

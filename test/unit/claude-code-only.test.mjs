@@ -404,10 +404,24 @@ for (const [name, texts, expectOfficial, relocated] of [
       },
     })
     assert.equal(result.reached, true)
-    // Ingress strips caller billing before failoverRunner; persona renders billing per attempt.
-    assert.deepEqual(outbound.system, relocated ? [identity] : body.system.slice(1))
-    const expectedContent = relocated ? [...contentBlocks, ...body.messages[0].content] : body.messages[0].content
-    assert.deepEqual(outbound.messages, [{ role: 'user', content: expectedContent }])
+    // Fixed official mode replaces the caller's billing and identity. Additional instructions
+    // belong in the user turn, without duplicating the configured persona.
+    assert.equal(outbound.system, undefined)
+    const user = outbound.messages[0]
+    assert.equal(user.role, 'user')
+    assert.deepEqual(user.content.at(-1), body.messages[0].content[0])
+    const beforeUserText = user.content
+      .slice(0, -1)
+      .map((block) => block.text)
+      .join('\n')
+    assert.equal(beforeUserText.includes(BILLING), false)
+    assert.equal(beforeUserText.includes(identity.text), false)
+    // The new section of a recognized harness is replaced along with that harness.
+    assert.equal(
+      beforeUserText.includes('Verify the result before replying.'),
+      !expectOfficial && texts.some((text) => text.includes('Verify the result before replying.')),
+    )
+    assert.equal(beforeUserText.includes('Use the configured workspace.'), relocated)
   })
 }
 

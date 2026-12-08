@@ -25,6 +25,10 @@ import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { createRoutingRuntime } from '../../src/lib/admin/routing-runtime.mjs'
 import { createGeminiPublicHandler, runGeminiLoopbackTestChat } from '../../src/lib/gemini/routes.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
 const unofficial = { 'user-agent': 'curl/8.5.0' }
 
 function makeRes() {

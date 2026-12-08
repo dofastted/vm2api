@@ -414,6 +414,16 @@ export function removeVmFromDb(id) {
   return removed
 }
 
+/** A successful panel delete must survive an immediate startup reconciliation. */
+export async function removeVmFromDbAsync(id) {
+  const removed = removeVmFromDb(id)
+  if (removed && resolvePgPool()) {
+    await flushVmDbSyncAsync()
+    if (_pgPendingDeletes.has(String(id))) throw new Error('VM mirror deletion is pending')
+  }
+  return removed
+}
+
 function pruneVmPools(knownIds) {
   if (!isDbOpen()) return []
   try {
@@ -424,7 +434,7 @@ function pruneVmPools(knownIds) {
 }
 
 /** Forget settings.active_vm so startup reconcile does not rewrite active.json. */
-export function clearActiveVmFromDb() {
+export async function clearActiveVmFromDb() {
   _lastActiveVmId = null
   _pgPendingActive = undefined
   const pgPool = resolvePgPool()
@@ -432,12 +442,15 @@ export function clearActiveVmFromDb() {
     const del = _pgFlushChain.then(async () => {
       try {
         await pgPool.query('DELETE FROM settings WHERE key = $1', [ACTIVE_VM_KEY])
+        _lastActiveVmId = null
         notifyDbTablesMutated(['settings'])
       } catch (err) {
         recordVmDbSyncFailure('active.json', 'pg-clear-active', err)
+        throw err
       }
     })
     _pgFlushChain = del.catch(() => {})
+    await del
     return true
   }
   const r = repo()
@@ -635,6 +648,8 @@ function syncChangedVmFilesPgAsync(pgPool, dir, candidates) {
       }
       let queued = false
       for (const c of candidates) {
+        // The slot may have been removed or rewritten while the SELECT was in flight.
+        if (fs.statSync(c.file, { throwIfNoEntry: false })?.mtimeMs !== c.mtimeMs) continue
         const prevMtime = existingMtime.get(String(c.vm.id)) ?? -1
         if (prevMtime < c.mtimeFloor) {
           _pgPendingVms.set(String(c.vm.id), { vm: c.vm, mtimeMs: c.mtimeMs })

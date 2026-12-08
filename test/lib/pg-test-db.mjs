@@ -12,6 +12,7 @@
  * `openTestDatabase()` always targets PostgreSQL 18 and fails closed if
  * `VM2API_TEST_PG_URL` is unset (SQLite runtime was removed in v2.0.0).
  */
+import { beforeEach, afterEach } from 'node:test'
 import crypto from 'node:crypto'
 import pg from 'pg'
 import { closeDatabaseAsync, getPgPool, openDatabaseAsync } from '../../src/lib/db/database.mjs'
@@ -162,4 +163,27 @@ export async function openTestDatabase({
       await dropPgTestSchema(schema, { baseUrl }).catch(() => {})
     },
   }
+}
+
+/** Give each serial node:test case its own migrated global database. */
+export function useGlobalTestDatabase() {
+  let fixture
+  beforeEach(async () => {
+    fixture = await openTestDatabase({ global: true })
+  })
+  afterEach(async () => {
+    await fixture?.close()
+    fixture = undefined
+  })
+  return async function reopen() {
+    await closeDatabaseAsync()
+    return openDatabaseAsync({ connectionString: fixture.schemaUrl, enableAggregator: false })
+  }
+}
+
+/** Register schema and connection cleanup immediately, even if setup or assertions fail. */
+export async function openCaseDatabase(t, options) {
+  const fixture = await openTestDatabase(options)
+  t.after(() => fixture.close())
+  return fixture.db
 }

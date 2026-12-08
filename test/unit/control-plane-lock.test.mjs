@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
@@ -50,4 +51,12 @@ test('two control planes sharing egress state cannot run, even on different port
   await stopGateway(host)
   replacement = await startContainerRuntime()
   assert.equal((await fetch(`${replacement.baseUrl}/health`)).status, 200)
+})
+
+test('an occupied explicit gateway port cannot pass readiness through a different healthy server', async (t) => {
+  const server = http.createServer((_req, res) => res.end('healthy'))
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  await assert.rejects(startGateway({ port: server.address().port }), /listen EADDRINUSE/)
 })

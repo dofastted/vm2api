@@ -4,21 +4,24 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
 import { VmsRepo } from '../../src/lib/db/repos/vms-repo.mjs'
-import { initVmDbSync, reconcileVms } from '../../src/lib/vm/vm-db-sync.mjs'
+import { flushVmDbSyncAsync, initVmDbSync, reconcileVms, resetVmDbSyncState } from '../../src/lib/vm/vm-db-sync.mjs'
 import { setVmWriteHook } from '../../src/lib/vm/vm-file.mjs'
 import { getActiveVmId, setActiveVm } from '../../src/lib/vm/vm-registry.mjs'
 import { reloadActiveVm } from '../../src/lib/core/config.mjs'
 import { renameVmId } from '../../src/lib/vm/vm-rename.mjs'
 import { handleAfoPanelRoute } from '../../src/lib/afo/integration-ext.mjs'
 
+useGlobalTestDatabase()
+
 let project
 let cfg
 let response
 let handle
 
-beforeEach(() => {
+beforeEach(async () => {
+  resetVmDbSyncState()
   project = fs.mkdtempSync(path.join(os.tmpdir(), 'vm-deactivate-'))
   fs.mkdirSync(path.join(project, 'vms'))
   for (const id of ['vm-01', 'vm-02']) {
@@ -33,9 +36,9 @@ beforeEach(() => {
       }),
     )
   }
-  openDatabase({ dataDir: path.join(project, 'data') })
   initVmDbSync(project, { watch: false })
   setActiveVm(project, 'vm-01')
+  await flushVmDbSyncAsync()
   cfg = { paths: { project }, vm: { id: null } }
   reloadActiveVm(cfg)
   response = {}
@@ -56,7 +59,7 @@ beforeEach(() => {
 
 afterEach(() => {
   setVmWriteHook(null)
-  closeDatabase()
+
   // Keep test cleanup recoverable, matching the workspace deletion policy.
   // The OS owns the temporary directory's eventual cleanup.
 })

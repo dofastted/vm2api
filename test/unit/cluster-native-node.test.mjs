@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { openCaseDatabase } from '../lib/pg-test-db.mjs'
 import {
   describeNativePayload,
   isDarwinArm64MachO,
@@ -189,11 +189,8 @@ test('node platform comes from uname -s and the darwin host stats parse like /pr
   assert.equal(stats.containers_mem, 1048576)
 })
 
-test('platform is stored per node without touching the edit version', () => {
-  const db = new DatabaseSync(':memory:')
-  for (const name of ['026_cluster_nodes.sql', '040_cluster_node_platform.sql']) {
-    db.exec(fs.readFileSync(new URL(`../../src/lib/db/migrations/${name}`, import.meta.url), 'utf8'))
-  }
+test('platform is stored per node without touching the edit version', async (t) => {
+  const db = await openCaseDatabase(t)
   const repo = new ClusterNodesRepo(db)
   const node = repo.insert({
     id: 'node-m',
@@ -211,7 +208,6 @@ test('platform is stored per node without touching the edit version', () => {
   assert.equal(repo.platform('node-m'), 'darwin')
   assert.equal(repo.get('node-m').updated_at, node.updated_at)
   assert.equal(repo.platform('node-gone'), null)
-  db.close()
 })
 
 function bindMac(t, { ready = true, root = '/Users/kin/.vm2api', projectRoot = '/unused' } = {}) {

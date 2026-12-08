@@ -1,9 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
-import { DatabaseSync } from 'node:sqlite'
+import { openCaseDatabase } from '../lib/pg-test-db.mjs'
 import ssh2 from 'ssh2'
 import { ClusterManager } from '../../src/lib/cluster/cluster-manager.mjs'
 import { ClusterError, connectSsh, hostKeyDigest, SshLink } from '../../src/lib/cluster/ssh-link.mjs'
@@ -11,9 +10,6 @@ import { dockerPing, sshDocker } from '../../src/lib/cluster/docker-remote.mjs'
 import { ClusterNodesRepo } from '../../src/lib/db/repos/cluster-nodes-repo.mjs'
 
 const { Server, utils } = ssh2
-const schema = ['026_cluster_nodes.sql', '039_cluster_node_direct_links.sql']
-  .map((name) => fs.readFileSync(new URL(`../../src/lib/db/migrations/${name}`, import.meta.url), 'utf8'))
-  .join('\n')
 const key = () => utils.generateKeyPairSync('ecdsa', { bits: 256 })
 const defer = () => {
   let resolve
@@ -109,8 +105,7 @@ async function sshHost(t, options = {}) {
 
 async function fixture(t, opts = {}) {
   const remote = await sshHost(t)
-  const db = new DatabaseSync(':memory:')
-  db.exec(schema)
+  const db = await openCaseDatabase(t)
   const repo = new ClusterNodesRepo(db)
   repo.insert(
     {
@@ -139,7 +134,6 @@ async function fixture(t, opts = {}) {
   if (opts.ready !== false) link.adopt(await connectSsh(await manager._targetFor('node-a')))
   t.after(async () => {
     await manager.stop()
-    db.close()
   })
   return {
     ...remote,
@@ -391,6 +385,37 @@ test('connection updates reject jump dependents, duplicate endpoints and busy in
   f.manager.installs.set('node-a', { status: 'running' })
   await assert.rejects(f.manager.update('node-a', f.patch({ password: 'new-password' })), { code: 'node_busy' })
   assert.equal(f.state.auth.length, count)
+})
+
+test('an endpoint claimed after the add precheck returns 409 without attaching a second link', async (t) => {
+  const f = await fixture(t)
+  t.mock.method(f.repo, 'findByEndpoint', () => null)
+  assert.throws(() => f.manager.add({ ...f.repo.get('node-a'), password: 'other-password' }), {
+    status: 409,
+    code: 'node_exists',
+  })
+  assert.equal(f.manager.links.size, 1)
+  assert.equal(f.repo.getSecrets('node-a').password, 'old-password')
+})
+
+test('an endpoint claimed between the edit check and commit returns 409 and keeps the live link', async (t) => {
+  const f = await fixture(t)
+  const before = f.repo.get('node-a')
+  const client = f.link.client
+  f.state.username = 'other-user'
+  const update = f.repo.update.bind(f.repo)
+  t.mock.method(f.repo, 'update', (id, spec, version) => {
+    // Simulate a second writer claiming the endpoint after the candidate was probed.
+    f.repo.insert({ ...spec, id: 'competing-node' })
+    return update(id, spec, version)
+  })
+  await assert.rejects(f.manager.update('node-a', f.patch({ username: 'other-user', password: 'new-password' })), {
+    status: 409,
+    code: 'node_exists',
+  })
+  assert.deepEqual(f.repo.get('node-a'), before)
+  assert.equal(f.repo.getSecrets('node-a').password, 'old-password')
+  assert.equal(f.link.client, client)
 })
 
 test('stale edits and database failures do not replace a working link', async (t) => {

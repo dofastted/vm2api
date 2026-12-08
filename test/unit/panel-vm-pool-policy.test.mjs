@@ -107,14 +107,14 @@ test('PATCH weight pins the Codex slot weight', async () => {
   }
 })
 
-test('PATCH weight null drops back to the default 1', async () => {
+test('PATCH weight null drops back to the default 10', async () => {
   const root = tmpProject()
   try {
     seed(root, 'vm-01', { weight: 9 })
     const { handlePanel, response } = handler(root, { weight: null })
     await patchVm(handlePanel)
     assert.equal(response.status, 200, JSON.stringify(response.body).slice(0, 400))
-    assert.equal(policyOf(root, 'vm-01').weight, 1)
+    assert.equal(policyOf(root, 'vm-01').weight, 10)
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
@@ -174,7 +174,7 @@ test('pool-policy all=true unpins every slot', async () => {
     assert.equal(response.status, 200, JSON.stringify(response.body).slice(0, 400))
     assert.equal(response.body.data.updated, 2)
     for (const id of ['vm-01', 'vm-02']) {
-      assert.equal(policyOf(root, id).weight, 1, id)
+      assert.equal(policyOf(root, id).weight, 10, id)
       assert.equal(policyOf(root, id).priority, undefined, id)
     }
     assert.deepEqual([...new Set(response.body.data.items.map((item) => item.schedule_level))], ['auto'])

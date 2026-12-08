@@ -280,7 +280,12 @@ test('codex kernel starts without inherited proxy variables', async (t) => {
   const out = path.join(root, 'env.txt')
   const bin = path.join(root, 'fake-kernel')
   fs.writeFileSync(bin, `#!/bin/sh\nenv > "${out}.tmp" && mv "${out}.tmp" "${out}"\n`, { mode: 0o755 })
-  setEnv(t, { HTTPS_PROXY: 'http://proxy.test:8443', no_proxy: 'chatgpt.com', KIN_CODEX_KERNEL_BIN: bin })
+  setEnv(t, {
+    HTTPS_PROXY: 'http://proxy.test:8443',
+    no_proxy: 'chatgpt.com',
+    npm_config_proxy: 'http://proxy.test:8080',
+    KIN_CODEX_KERNEL_BIN: bin,
+  })
   const exec = {
     vmId: 'vm-codex',
     homeDir: path.join(root, 'vm-codex', 'cli-home'),

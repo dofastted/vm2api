@@ -130,12 +130,19 @@ test('Gemini keys persist, remain isolated and fail closed without the host serv
     assert.equal(wrongCategory.json.error.code, 'invalid_gemini_key_scope')
     const headers = { authorization: `Bearer ${key}` }
 
-    const wrongKey = await api(gw, 'POST', '/v1/gemini/sessions', { body: {} })
+    const claude = await api(gw, 'POST', '/api/panel/api-keys', {
+      body: { name: 'claude-only', group_type: 'anthropic', allowed_vms: ['vm-sim-01'] },
+    })
+    assert.equal(claude.status, 201, claude.text)
+    const wrongKey = await api(gw, 'POST', '/v1/gemini/sessions/turn-1', {
+      headers: { authorization: `Bearer ${claude.json.item.key}` },
+      body: { model: 'gemini-4-hydrogen', input: 'hello' },
+    })
     assert.equal(wrongKey.status, 403, wrongKey.text)
     assert.equal(wrongKey.json.error.code, 'gemini_key_required')
     const unavailable = await api(gw, 'POST', '/v1/gemini/sessions/turn-1', {
       headers,
-      body: { model: 'gemini-3-pro', input: 'hello' },
+      body: { model: 'gemini-4-hydrogen', input: 'hello' },
     })
     assert.equal(unavailable.status, 429, unavailable.text)
     assert.equal(unavailable.json.error.code, 'gemini_host_unavailable')
@@ -145,7 +152,7 @@ test('Gemini keys persist, remain isolated and fail closed without the host serv
     assert.equal(models.json.error.code, 'gemini_host_unavailable')
     const messages = await api(gw, 'POST', '/v1/messages', {
       headers,
-      body: { model: 'gemini-3-pro', messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }] },
+      body: { model: 'gemini-4-hydrogen', messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }] },
     })
     assert.equal(messages.status, 429, messages.text)
     assert.equal(messages.json.error.code, 'gemini_host_unavailable')

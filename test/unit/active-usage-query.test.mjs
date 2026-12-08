@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openCaseDatabase } from '../lib/pg-test-db.mjs'
 import { createActiveUsageQuery } from '../../src/lib/oauth/active-usage-query.mjs'
 import { AccountQuota } from '../../src/lib/pool/account-quota.mjs'
 
@@ -142,7 +142,7 @@ test('#1776 failed, 429 rate-limited, or partial-window active queries never cle
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'active-usage-1776-'))
   fs.mkdirSync(path.join(root, 'data'), { recursive: true })
   fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
-  const db = createDatabase({ dataDir: path.join(root, 'data') })
+  const db = await openCaseDatabase(t)
   const quota = new AccountQuota({ db, config: {} })
   t.after(() => {
     db.close()

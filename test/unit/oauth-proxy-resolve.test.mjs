@@ -14,6 +14,10 @@ import {
   resetCodexAuthUrlSessions,
 } from '../../src/lib/oauth/codex-oauth.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'kin-oauth-exit-'))
 }

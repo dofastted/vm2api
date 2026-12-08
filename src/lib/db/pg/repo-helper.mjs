@@ -7,12 +7,18 @@
  * cache invalidation signals as `PgSyncDb`'s DML hook.
  */
 
-import { getDb, getPgPool, isDbOpen } from '../database.mjs'
+import { DB_INSTANCE_ID, getDb, getPgPool, isDbOpen } from '../database.mjs'
 import { notifyDbTablesMutated } from '../../cache/index.mjs'
 
 /** True iff `db` is the live process-singleton database opened via `openDatabase*`. */
 export function isPrimaryDb(db) {
   return Boolean(db && isDbOpen() && db === getDb())
+}
+
+/** Only the primary database owns the unqualified, cross-process settings keys. */
+export function repoSettingCacheKey(db, key) {
+  if (isPrimaryDb(db)) return String(key)
+  return db?.[DB_INSTANCE_ID] ? `${db[DB_INSTANCE_ID]}:${key}` : null
 }
 
 /**

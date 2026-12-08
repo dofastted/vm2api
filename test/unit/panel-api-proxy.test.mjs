@@ -16,6 +16,10 @@ import tls from 'node:tls'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
 function tmpDir(prefix = 'kin-panel-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
 }

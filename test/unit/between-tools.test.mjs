@@ -1,6 +1,6 @@
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { classifierFixture } from '../fixtures/auto-mode.mjs'
 import { prepareClassifierBody } from '../../src/lib/protocol/request-purpose.mjs'
 import { prepareAnthropicRequest, stripInvalidThinkingBlocks } from '../../src/lib/protocol/anthropic-policy.mjs'
@@ -14,9 +14,9 @@ import {
   validateToolChoice,
 } from '../../src/lib/protocol/model-policy.mjs'
 
-openDatabase({ dbPath: ':memory:' })
+const databaseFixture = await openTestDatabase({ global: true })
 resetModelPolicy()
-after(() => closeDatabase())
+after(() => databaseFixture.close())
 const fixture = (overrides = {}) => ({
   ...classifierFixture({ model: 'claude-sonnet-5-5' }),
   thinking: { type: 'between_tools' },

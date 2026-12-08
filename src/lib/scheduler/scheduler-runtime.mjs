@@ -41,7 +41,8 @@ import {
 import { HOST_PRESSURE_CRITICAL, hostMemoryLevelForVm } from '../cluster/host-memory-pressure.mjs'
 import { getCacheRuntime, registerLocalCacheClearer } from '../cache/index.mjs'
 import { SchedulerSnapshotCache } from '../cache/scheduler-cache.mjs'
-import { getDb, getPgPool, isDbOpen, withTransaction } from '../db/database.mjs'
+import { getDb, isDbOpen, withTransaction } from '../db/database.mjs'
+import { resolveRepoPgPool } from '../db/pg/repo-helper.mjs'
 import { listAllSnapshotsAsync, listAllVmsAsync } from '../db/repos/account-runtime-repo.mjs'
 import { CodexRuntimeRepo, listAllCodexRuntimeAsync } from '../db/repos/codex-runtime-repo.mjs'
 import {
@@ -2225,8 +2226,7 @@ export class SchedulerRuntime {
 
   #resolvePgPool(db = this.#resolveDb()) {
     if (this.#pgPool) return this.#pgPool
-    if (db?.engine === 'postgres') return getPgPool() || null
-    return null
+    return resolveRepoPgPool(db, db?.pgPool)
   }
 
   #resolveRuntimeRepo() {

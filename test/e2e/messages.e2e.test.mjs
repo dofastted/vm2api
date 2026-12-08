@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { startGateway, api, readTrace } from '../harness.mjs'
+import { startGateway, api, callerReminder, readTrace } from '../harness.mjs'
 
 const MODEL = 'claude-haiku-4-5-20251001'
 
@@ -126,8 +126,8 @@ test('HTTP worker preserves thinking, sampling and max_tokens', async () => {
     })
     assert.equal(r.status, 200, r.text)
     const tr = readTrace(gw)
-    assert.deepEqual(tr.body.thinking, { type: 'enabled', budget_tokens: 1234, display: 'omitted' })
-    assert.equal(tr.body.max_tokens, 99)
+    assert.deepEqual(tr.body.thinking, { type: 'enabled', budget_tokens: 1234, display: 'summarized' })
+    assert.equal(tr.body.max_tokens, 1234 + 128)
     assert.equal(tr.body.temperature, 1)
   } finally {
     await gw.stop()
@@ -200,14 +200,10 @@ test('HTTP path preserves long system without CLI argv truncation', async () => 
       },
     })
     const tr = readTrace(gw)
-    // Haiku cannot park leftover as messages[].role=system. official_full then
-    // keeps billing + identity + agent + env + caller_system (5 blocks).
-    assert.equal(tr.body.system.length, 5)
+    assert.equal(tr.prompt_spec.mode, 'official_full')
     assert.equal(tr.body.messages[0].role, 'user')
     assert.equal(tr.body.messages.length, 1)
-    assert.ok(!String(tr.body.system[2].text || '').includes(sys))
-    assert.ok(!String(tr.body.system[3].text || '').includes(sys))
-    assert.equal(tr.body.system.at(-1).text, sys)
+    assert.equal(callerReminder(tr), `<system-reminder>\n${sys}\n</system-reminder>`)
     assert.ok(msgText(tr.body.messages[0]).endsWith('x'))
     assert.equal(tr.argv, undefined)
   } finally {

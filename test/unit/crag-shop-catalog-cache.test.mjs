@@ -5,7 +5,9 @@ import path from 'node:path'
 import test from 'node:test'
 import { catalogHash, createCragShopHandler, cragShopRoute } from '../../src/lib/admin/crag-shop.mjs'
 import { createShopSupplier } from '../../src/lib/admin/crag-shop-supplier.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openCaseDatabase, openTestDatabase } from '../lib/pg-test-db.mjs'
+import { createPgSyncDb } from '../../src/lib/db/pg/pg-sync-db.mjs'
+import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
 
 const PANEL = 'https://panel.example.test'
 const BASE = '/api/panel/crag-shop'
@@ -81,8 +83,9 @@ test('supplier.fetchPlans sends If-None-Match and short-circuits 304 without bod
 
 test('crag-shop persists catalog canvas in DB, skips pull on matching hash, and survives restart/timeouts', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-canvas-cache-'))
-  const dbPath = path.join(root, 'kin.db')
-  let db = createDatabase({ dbPath })
+  const fixtureDb = await openTestDatabase()
+  t.after(() => fixtureDb.close())
+  let db = fixtureDb.db
   t.after(() => {
     db.close()
     fs.rmSync(root, { recursive: true, force: true })
@@ -185,7 +188,7 @@ test('crag-shop persists catalog canvas in DB, skips pull on matching hash, and 
 
   // 6. Restart simulation: reopen DB & handler while upstream is timing out -> still serves persisted cache immediately!
   db.close()
-  db = createDatabase({ dbPath })
+  db = await createPgSyncDb(resolvePgConfig({ connectionString: fixtureDb.schemaUrl }))
   mode = 'timeout'
   handle = makeHandler()
   const afterRestart = await call('/plans')
@@ -220,7 +223,7 @@ test('crag-shop persists catalog canvas in DB, skips pull on matching hash, and 
 
 test('concurrent cold-start /plans calls coalesce into one singleflight upstream fetch', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-canvas-singleflight-'))
-  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
+  const db = await openCaseDatabase(t)
   t.after(() => {
     db.close()
     fs.rmSync(root, { recursive: true, force: true })

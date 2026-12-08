@@ -18,6 +18,10 @@ import { readBody } from '../../src/lib/http/respond.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { handleUserCountTokens } from '../../src/lib/protocol/user-count-tokens.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
 function tmpStore(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-key-models-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))

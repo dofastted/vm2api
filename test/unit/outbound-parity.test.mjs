@@ -1,3 +1,4 @@
+import { OFFICIAL_CLI_VERSION } from '../../src/lib/identity/vm-identity.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -54,7 +55,8 @@ test('saved entrypoint overrides stale slot and caller UAs on both outbound boun
       const envelope = prepareOutboundEnvelope({ canonicalBody: body, identity: slotIdentity, reqHeaders, routing })
       const worker = finalizeWorkerPayload({ body, identity: slotIdentity, reqHeaders, routing })
       for (const outbound of [envelope, worker]) {
-        assert.equal(outbound.headers['user-agent'], `claude-cli/2.1.321 (external, ${entrypoint})`)
+        const version = slotIdentity.userAgent ? '2.1.321' : OFFICIAL_CLI_VERSION
+        assert.equal(outbound.headers['user-agent'], `claude-cli/${version} (external, ${entrypoint})`)
         assert.equal(outbound.headers['x-stainless-lang'], 'js')
       }
     }

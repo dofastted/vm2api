@@ -4,7 +4,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { getDb } from '../../src/lib/db/database.mjs'
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { ApiEndpointStore } from '../../src/lib/admin/api-endpoints.mjs'
 import { GeminiOwnersRepo } from '../../src/lib/db/repos/gemini-owners-repo.mjs'
@@ -26,6 +27,7 @@ import {
   keyScopeFromRequest,
   keyTierPolicyFromRecord,
 } from '../../src/lib/admin/key-scope.mjs'
+import { FULL_GEMINI_CAPABILITIES } from '../../src/lib/protocol/gemini-convert.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
@@ -34,6 +36,8 @@ import { createIntegrationHandler } from '../../src/lib/admin/integration-routes
 import { DEFAULT_INTEGRATION_SCOPES, IntegrationTokenStore } from '../../src/lib/admin/integration-tokens.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
+
+useGlobalTestDatabase()
 
 function makeReq({ method = 'GET', url = '/', headers = {}, body, remoteAddress = '127.0.0.1' } = {}) {
   const chunks = body !== undefined ? [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))] : []
@@ -66,7 +70,7 @@ function makeRes() {
 test('two-way official API endpoint isolation across platform, tenant, and resource tiers', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-multitier-ep-'))
   try {
-    const db = openDatabase({ dbPath: path.join(tmp, 'vm2api.db') })
+    const db = getDb()
     const epStore = new ApiEndpointStore({ db })
     const keyStore = new ApiKeyStore({ db })
     const scheduler = new ApiScheduler()
@@ -193,8 +197,6 @@ test('two-way official API endpoint isolation across platform, tenant, and resou
     assert.equal(keyAllowsEndpoint(keyTierPolicyFromRecord(supAPinnedKey), epSupA1), true)
     assert.equal(keyAllowsEndpoint(keyTierPolicyFromRecord(supAPinnedKey), epSupA2), false)
     assert.equal(epSupB.owner_user_id, 'supplier-b')
-
-    closeDatabase()
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
@@ -203,7 +205,7 @@ test('two-way official API endpoint isolation across platform, tenant, and resou
 test('two-way Gemini environment isolation across platform, tenant, and resource tiers', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-multitier-gem-'))
   try {
-    const db = openDatabase({ dbPath: path.join(tmp, 'vm2api.db') })
+    const db = getDb()
     const gemOwners = new GeminiOwnersRepo(db)
     gemOwners.setOwner('gem-sup-a-1', 'supplier-a')
     gemOwners.setOwner('gem-sup-a-2', 'supplier-a')
@@ -220,7 +222,7 @@ test('two-way Gemini environment isolation across platform, tenant, and resource
     const inferredEnvs = []
     const scheduler = createGeminiScheduler({
       geminiOwnersRepo: gemOwners,
-      schedulerRuntime: createMockSchedulerRuntime(),
+      schedulerRuntime: createMockSchedulerRuntime({ nodes: envSpecs }),
       callHost: async (op, payload) => {
         if (op === 'list') {
           return {
@@ -232,6 +234,7 @@ test('two-way Gemini environment isolation across platform, tenant, and resource
               auth_method: 'oauth',
               models_discovered: true,
               models: e.models,
+              capabilities: [...FULL_GEMINI_CAPABILITIES],
             })),
           }
         }
@@ -239,14 +242,16 @@ test('two-way Gemini environment isolation across platform, tenant, and resource
           const hit = envSpecs.find((e) => e.id === payload.id)
           return { id: hit.id, proxy_id: hit.proxy_id, auth_method: 'oauth' }
         }
-        if (op === 'test-chat') {
-          inferredEnvs.push(payload.id)
-          return { run_id: 'a'.repeat(32) }
-        }
-        if (op === 'test-chat-status') {
-          return { state: 'completed', text: `ok:${payload.id}`, usage: { input_tokens: 1, output_tokens: 1 } }
-        }
         throw new Error(`unexpected op ${op}`)
+      },
+      callHostStream: async (op, { id }) => {
+        assert.equal(op, 'infer')
+        inferredEnvs.push(id)
+        const data = { candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }] }
+        return Object.assign(Readable.from([`data: ${JSON.stringify(data)}\n\n`]), {
+          statusCode: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        })
       },
       resolveProxy: () => 'socks5h://1.2.3.4:1080',
     })
@@ -329,7 +334,7 @@ test('two-way Gemini environment isolation across platform, tenant, and resource
       },
       pinOkRes,
     )
-    assert.equal(pinOkRes.status, 200)
+    assert.equal(pinOkRes.status, 200, JSON.stringify(pinOkRes.body))
     assert.deepEqual(inferredEnvs, ['gem-sup-a-1'])
 
     const pinDeniedRes = makeRes()
@@ -347,8 +352,7 @@ test('two-way Gemini environment isolation across platform, tenant, and resource
       pinDeniedRes,
     )
     assert.equal(pinDeniedRes.status, 404)
-
-    closeDatabase()
+    assert.deepEqual(inferredEnvs, ['gem-sup-a-1'], 'denied request must not invoke the host')
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
@@ -529,7 +533,7 @@ test('write-side anti-escalation guards block cross-owner binding and integratio
   writeVm('vm-supb-1', 'supplier-b')
 
   try {
-    const db = openDatabase({ dbPath: path.join(root, 'vm2api.db') })
+    const db = getDb()
     const apiKeyStore = new ApiKeyStore({ db })
     const apiEndpointStore = new ApiEndpointStore({ db })
     const apiScheduler = new ApiScheduler()
@@ -681,8 +685,6 @@ test('write-side anti-escalation guards block cross-owner binding and integratio
 
     const delRes = await call('DELETE', `/api/integration/v1/api-keys/${resOk.body.data.id}`)
     assert.equal(delRes.status, 200)
-
-    closeDatabase()
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }

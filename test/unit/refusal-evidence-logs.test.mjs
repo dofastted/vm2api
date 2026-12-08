@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { RefusalDeviceBlocksRepo } from '../../src/lib/db/repos/refusal-device-blocks-repo.mjs'
 import {
   getRefusalEvidence,
@@ -20,12 +20,11 @@ import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 
 async function withTempDb(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-refusal-evidence-'))
-  const dbPath = path.join(dir, 'kin.db')
-  const db = createDatabase({ dbPath })
+  const fixture = await openTestDatabase()
   try {
-    return await fn({ db, dir })
+    return await fn({ db: fixture.db, dir })
   } finally {
-    db.close()
+    await fixture.close()
     fs.rmSync(dir, { recursive: true, force: true })
   }
 }
@@ -290,7 +289,7 @@ test('RequestAttemptsRepo.cleanup archives referenced attempts before deleting a
     insertOldRequest(db, repo, { requestId: 'req_startup_att', ts: oldTs, sessionId: 'sess-startup' })
     db.prepare(
       `UPDATE request_attempts
-       SET error_details_json = ?, usage_json = ?, downstream_committed = 1, provider_attempt_id = 'attempt_1'
+       SET error_details_json = ?, usage_json = ?, downstream_committed = 1, provider_attempt_id = 1
        WHERE request_id = ?`,
     ).run(
       JSON.stringify({ upstream_type: 'policy_refusal', message: 'blocked by policy' }),
@@ -308,6 +307,7 @@ test('RequestAttemptsRepo.cleanup archives referenced attempts before deleting a
     assert.deepEqual(archived[0].error_details, { upstream_type: 'policy_refusal', message: 'blocked by policy' })
     assert.deepEqual(archived[0].usage, { input_tokens: 100, output_tokens: 5 })
     assert.equal(archived[0].downstream_committed, true)
+    assert.equal(archived[0].provider_attempt_id, 1)
     assert.equal(archived[0].upstream_type, 'policy_refusal')
   })
 })

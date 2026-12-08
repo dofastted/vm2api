@@ -8,6 +8,10 @@ import { resolveImportProxy } from '../../src/lib/vm/proxy-resolve.mjs'
 import { hostProxyUrlForVm } from '../../src/lib/vm/slot-host.mjs'
 import { startNodeEgressSocks, stopNodeEgressSocks } from '../../src/lib/cluster/node-egress-socks.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'kin-resolve-'))
 }

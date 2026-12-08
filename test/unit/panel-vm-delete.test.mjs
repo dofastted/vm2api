@@ -1,3 +1,4 @@
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -10,6 +11,8 @@ import { reloadActiveVm } from '../../src/lib/core/config.mjs'
 import { getVm } from '../../src/lib/vm/vm-registry.mjs'
 import { readCodexAccounts, writeCodexAccounts } from '../../src/lib/vm/codex-slot.mjs'
 import { invalidateReadCache } from '../../src/lib/vm/vm-file.mjs'
+
+useGlobalTestDatabase()
 
 function seed(root, id, { active = false, ...extra } = {}) {
   const dir = path.join(root, 'vms')
@@ -94,12 +97,10 @@ test('non-active VM deletes while the active pointer stays', async () => {
 })
 
 test('startup reconcile does not resurrect a deleted sole active VM', async () => {
-  const { openDatabase, closeDatabase } = await import('../../src/lib/db/database.mjs')
   const { initVmDbSync, stopVmWatch, reconcileVms } = await import('../../src/lib/vm/vm-db-sync.mjs')
   const { setVmWriteHook } = await import('../../src/lib/vm/vm-file.mjs')
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-del-db-'))
   try {
-    openDatabase({ dataDir: path.join(root, 'data') })
     seed(root, 'vm-01', { active: true })
     initVmDbSync(root, { watch: false })
     const { handlePanel, response } = handler(root)
@@ -113,19 +114,50 @@ test('startup reconcile does not resurrect a deleted sole active VM', async () =
   } finally {
     stopVmWatch()
     setVmWriteHook(null)
-    closeDatabase()
+
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('delete reports unconfirmed database cleanup without losing the pending retry', async (t) => {
+  const { getPgPool } = await import('../../src/lib/db/database.mjs')
+  const { flushVmDbSyncAsync, initVmDbSync, stopVmWatch } = await import('../../src/lib/vm/vm-db-sync.mjs')
+  const { setVmWriteHook } = await import('../../src/lib/vm/vm-file.mjs')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-del-retry-'))
+  try {
+    seed(root, 'vm-01')
+    initVmDbSync(root, { watch: false })
+    const chat = path.join(root, 'vms', 'vm-01-chat.json')
+    fs.writeFileSync(chat, '[]')
+    const pool = getPgPool()
+    const query = pool.query.bind(pool)
+    const fault = t.mock.method(pool, 'query', (sql, ...args) => {
+      if (typeof sql === 'string' && sql.startsWith('DELETE FROM vms WHERE')) throw new Error('synthetic DB outage')
+      return query(sql, ...args)
+    })
+    const { handlePanel, response } = handler(root)
+    await handlePanel({ method: 'DELETE' }, {}, new URL('http://localhost/api/panel/vms/vm-01'))
+    assert.equal(response.status, 503)
+    assert.equal(response.body.error.code, 'vm_mirror_unavailable')
+    assert.equal(fs.existsSync(chat), false)
+    assert.equal((await query("SELECT id FROM vms WHERE id = 'vm-01'")).rowCount, 1)
+    fault.mock.restore()
+    await flushVmDbSyncAsync()
+    assert.equal((await query("SELECT id FROM vms WHERE id = 'vm-01'")).rowCount, 0)
+  } finally {
+    stopVmWatch()
+    setVmWriteHook(null)
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
 
 test('deleting a slot removes its account-pool membership', async () => {
-  const { openDatabase, closeDatabase, getDb } = await import('../../src/lib/db/database.mjs')
+  const { getDb } = await import('../../src/lib/db/database.mjs')
   const { initVmDbSync, stopVmWatch } = await import('../../src/lib/vm/vm-db-sync.mjs')
   const { setVmWriteHook } = await import('../../src/lib/vm/vm-file.mjs')
   const { VmPoolsRepo } = await import('../../src/lib/db/repos/vm-pools-repo.mjs')
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-del-pool-'))
   try {
-    openDatabase({ dataDir: path.join(root, 'data') })
     seed(root, 'vm-01')
     seed(root, 'vm-02')
     initVmDbSync(root, { watch: false })
@@ -139,7 +171,7 @@ test('deleting a slot removes its account-pool membership', async () => {
   } finally {
     stopVmWatch()
     setVmWriteHook(null)
-    closeDatabase()
+
     fs.rmSync(root, { recursive: true, force: true })
   }
 })

@@ -14,6 +14,10 @@ import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 import { syncVmTimezoneFromProxy } from '../../src/lib/vm/proxy-timezone.mjs'
 import { startNodeEgressSocks, stopNodeEgressSocks } from '../../src/lib/cluster/node-egress-socks.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
 function tmpDir(prefix = 'kin-geo-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
 }

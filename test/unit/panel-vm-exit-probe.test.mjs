@@ -6,6 +6,10 @@ import path from 'node:path'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
 function seed(root, vm) {
   const dir = path.join(root, 'vms')
   fs.mkdirSync(dir, { recursive: true })

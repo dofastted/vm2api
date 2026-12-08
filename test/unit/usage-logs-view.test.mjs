@@ -1,17 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openCaseDatabase } from '../lib/pg-test-db.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
 
 let seq = 0
 
-function freshDb() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-ulview-'))
-  const db = createDatabase({ dbPath: path.join(dir, 'logs.db') })
+async function freshDb(t) {
+  const db = await openCaseDatabase(t)
   db.exec(`
     INSERT INTO users (id, email, username, password_hash) VALUES ('u1', 'a@x', 'alice', 'x'), ('u2', 'b@x', 'bob', 'x');
     INSERT INTO api_keys (id, name, key, user_id) VALUES ('k1', 'alice-key', 'sk-1', 'u1'), ('k2', 'bob-key', 'sk-2', 'u2');
@@ -65,8 +61,8 @@ function pageAll(view, filters) {
   throw new Error('paging did not terminate')
 }
 
-test('keyset paging returns every row once, newest first', () => {
-  const db = freshDb()
+test('keyset paging returns every row once, newest first', async (t) => {
+  const db = await freshDb(t)
   const rows = seed(
     db,
     Array.from({ length: 5 }, () => ({})),
@@ -86,8 +82,8 @@ test('keyset paging returns every row once, newest first', () => {
   )
 })
 
-test('JS-filtered paging hands back the scan cursor instead of ending early', () => {
-  const db = freshDb()
+test('JS-filtered paging hands back the scan cursor instead of ending early', async (t) => {
+  const db = await freshDb(t)
   const old = seed(db, [
     { status: 504, error_code: 'upstream_timeout' },
     { status: 504, error_code: 'upstream_timeout' },
@@ -111,8 +107,8 @@ test('JS-filtered paging hands back the scan cursor instead of ending early', ()
   assert.ok(seen.every((r) => r.errorClass === 'timeout'))
 })
 
-test('user owner scope keeps only own key / own user rows and ignores other tenants', () => {
-  const db = freshDb()
+test('user owner scope keeps only own key / own user rows and ignores other tenants', async (t) => {
+  const db = await freshDb(t)
   seed(db, [
     { user_id: 'u1', api_key_id: 'k1' },
     { user_id: null, api_key_id: 'k1' },
@@ -129,8 +125,8 @@ test('user owner scope keeps only own key / own user rows and ignores other tena
   assert.equal(view.listBatch({ user_id: 'u2' }).logs.length, 1)
 })
 
-test('muting follows RequestLogStore: settings default, explicit list, include_muted, error_class override', () => {
-  const db = freshDb()
+test('muting follows RequestLogStore: settings default, explicit list, include_muted, error_class override', async (t) => {
+  const db = await freshDb(t)
   seed(db, [
     { status: 401, error_code: 'invalid_api_key', vm_id: null },
     { status: 429, error_code: 'quota_5h_safety' },
@@ -151,8 +147,8 @@ test('muting follows RequestLogStore: settings default, explicit list, include_m
   assert.deepEqual(classes(settings, { exclude_error_class: 'quota' }), ['auth', 'ok'])
 })
 
-test('summary cache hit rate counts Claude writes and Codex disjoint input on both summary paths', () => {
-  const db = freshDb()
+test('summary cache hit rate counts Claude writes and Codex disjoint input on both summary paths', async (t) => {
+  const db = await freshDb(t)
   seed(db, [
     { input_tokens: 20, cache_read_tokens: 80_000, cache_creation_tokens: 20_000 },
     { via: 'codex-kernel', model: 'gpt-5.4', input_tokens: 20, cache_read_tokens: 80 },
@@ -166,8 +162,8 @@ test('summary cache hit rate counts Claude writes and Codex disjoint input on bo
   }
 })
 
-test('provider chains for a page come from one request_attempts query, ordered by attempt', () => {
-  const db = freshDb()
+test('provider chains for a page come from one request_attempts query, ordered by attempt', async (t) => {
+  const db = await freshDb(t)
   const [a, b, c] = seed(db, [
     { account_id: 'acc-a' },
     { final_account_id: 'acc-b', vm_id: 'vm-b', duration_ms: 2000 },
@@ -219,8 +215,8 @@ test('provider chains for a page come from one request_attempts query, ordered b
   assert.deepEqual(logs.find((r) => r.requestId === c.request_id).providerChain, [])
 })
 
-test('filters: model/requested_model, status, attempts, session, debug, time, q', () => {
-  const db = freshDb()
+test('filters: model/requested_model, status, attempts, session, debug, time, q', async (t) => {
+  const db = await freshDb(t)
   const rows = seed(db, [
     { model: 'claude-opus-4', requested_model: 'opus-alias', session_id: 's-1', outbound_session_id: 'out-1' },
     { status: 500, error_code: 'upstream_error', attempt_count: 3, session_id: 's-2', outbound_session_id: 'out-2' },
@@ -250,8 +246,8 @@ test('filters: model/requested_model, status, attempts, session, debug, time, q'
   assert.deepEqual(ids({ start_time: rows[1].created_at, end_time: rows[3].created_at }), [rows[1].id, rows[2].id])
 })
 
-test('row badges: via only when non-default, context1m from long_context, fast/priority', () => {
-  const db = freshDb()
+test('row badges: via only when non-default, context1m from long_context, fast/priority', async (t) => {
+  const db = await freshDb(t)
   const [plain, special] = seed(db, [
     { via: 'go-worker-pool', stream: true },
     {
@@ -277,8 +273,8 @@ test('row badges: via only when non-default, context1m from long_context, fast/p
   assert.equal(logs.find((r) => r.id === plain.id).context1mApplied, null)
 })
 
-test('legacy Gemini tier-suffix rows stored with model_mismatch=1 are normalized to match in view and filter', () => {
-  const db = freshDb()
+test('legacy Gemini tier-suffix rows stored with model_mismatch=1 are normalized to match in view and filter', async (t) => {
+  const db = await freshDb(t)
   const [tierBare, tierDowngrade, crossModel] = seed(db, [
     {
       model: 'gemini-4-neon-high',
@@ -320,8 +316,8 @@ test('legacy Gemini tier-suffix rows stored with model_mismatch=1 are normalized
   assert.equal(filteredIds.includes(crossModel.id), true)
 })
 
-test('request settings show sent Priority or Ultrafast and the upstream echo separately', () => {
-  const db = freshDb()
+test('request settings show sent Priority or Ultrafast and the upstream echo separately', async (t) => {
+  const db = await freshDb(t)
   const [ultrafast, priority, unechoed] = seed(db, [
     { protocol: 'openai.responses', service_tier: 'ultrafast', upstream_service_tier: 'default' },
     { protocol: 'openai.responses', service_tier: 'priority', upstream_service_tier: 'priority' },
@@ -338,8 +334,8 @@ test('request settings show sent Priority or Ultrafast and the upstream echo sep
   assert.equal(echo(unechoed.id), undefined)
 })
 
-test('overview splits today/yesterday-same-time in the requested zone', () => {
-  const db = freshDb()
+test('overview splits today/yesterday-same-time in the requested zone', async (t) => {
+  const db = await freshDb(t)
   const now = Date.parse('2026-03-10T04:00:00Z') // 12:00 in Shanghai
   seed(db, [
     { created_at: '2026-03-09T02:00:00.000Z', total_cost: 1 }, // yesterday 10:00 local
@@ -389,8 +385,8 @@ test('overview splits today/yesterday-same-time in the requested zone', () => {
   assert.equal(utc.yesterdayRequests, 1)
 })
 
-test('active sessions group by caller session, owner-scoped, newest first; suggestions stay per outbound session', () => {
-  const db = freshDb()
+test('active sessions group by caller session, owner-scoped, newest first; suggestions stay per outbound session', async (t) => {
+  const db = await freshDb(t)
   const now = Date.now()
   const iso = (ago) => new Date(now - ago).toISOString()
   // One client session that the gateway rebuilt into two upstream sessions (abc-1 / abc-1b).
@@ -432,8 +428,8 @@ test('active sessions group by caller session, owner-scoped, newest first; sugge
   assert.equal(view.overview({ now }).activeSessions, 2)
 })
 
-test('active sessions never resolve the last row from another tenant sharing the session id', () => {
-  const db = freshDb()
+test('active sessions never resolve the last row from another tenant sharing the session id', async (t) => {
+  const db = await freshDb(t)
   const now = Date.now()
   const at = new Date(now - 30_000).toISOString()
   // Same client-chosen session id and completion instant; bob's row sorts later by id.
@@ -462,8 +458,8 @@ test('active sessions never resolve the last row from another tenant sharing the
   assert.equal(s.lastStatus, 200)
 })
 
-test('tenant error collection hides other users and anonymous ingress failures', () => {
-  const db = freshDb()
+test('tenant error collection hides other users and anonymous ingress failures', async (t) => {
+  const db = await freshDb(t)
   seed(db, [
     {
       user_id: 'u2',
@@ -489,8 +485,8 @@ test('tenant error collection hides other users and anonymous ingress failures',
   assert.deepEqual(all.ingress_hits.map((h) => h.ip).sort(), ['198.51.100.7', '203.0.113.9'])
 })
 
-test('active sessions flag one-off (single request, no tools) apart without merging, newest first', () => {
-  const db = freshDb()
+test('active sessions flag one-off (single request, no tools) apart without merging, newest first', async (t) => {
+  const db = await freshDb(t)
   const now = Date.now()
   const iso = (ago) => new Date(now - ago).toISOString()
   seed(db, [
@@ -515,8 +511,8 @@ test('active sessions flag one-off (single request, no tools) apart without merg
   )
 })
 
-test('active sessions: a conversation with turns before the window is not one-off (#1390 follow-up)', async () => {
-  const db = freshDb()
+test('active sessions: a conversation with turns before the window is not one-off (#1390 follow-up)', async (t) => {
+  const db = await freshDb(t)
   const now = Date.now()
   const iso = (ago) => new Date(now - ago).toISOString()
   const min = 60_000
@@ -573,8 +569,8 @@ test('active sessions: a conversation with turns before the window is not one-of
   )
 })
 
-test("active sessions: another tenant's history does not change this tenant's one-off flags", () => {
-  const db = freshDb()
+test("active sessions: another tenant's history does not change this tenant's one-off flags", async (t) => {
+  const db = await freshDb(t)
   const now = Date.now()
   const iso = (ago) => new Date(now - ago).toISOString()
   const min = 60_000
@@ -603,9 +599,9 @@ test("active sessions: another tenant's history does not change this tenant's on
   assert.equal(view.activeSessions({ now }).oneOffTotal, 0)
 })
 
-test('active sessions: scheduler history survives an outbound id change before the window', async () => {
+test('active sessions: scheduler history survives an outbound id change before the window', async (t) => {
   for (const sessionId of [null, '', '第三方']) {
-    const db = freshDb()
+    const db = await freshDb(t)
     const now = Date.now()
     const iso = (ago) => new Date(now - ago).toISOString()
     const conversation = { session_id: sessionId, scheduler_session_id: 'sched-history', api_key_id: 'k1' }
@@ -630,8 +626,8 @@ test('active sessions: scheduler history survives an outbound id change before t
   }
 })
 
-test('active sessions: a scheduler key with no history stays one-off', () => {
-  const db = freshDb()
+test('active sessions: a scheduler key with no history stays one-off', async (t) => {
+  const db = await freshDb(t)
   const now = Date.now()
   seed(db, [
     {
@@ -656,8 +652,8 @@ test('active sessions: a scheduler key with no history stays one-off', () => {
   )
 })
 
-test("active sessions: another tenant's scheduler history does not change this tenant's one-off flag", () => {
-  const db = freshDb()
+test("active sessions: another tenant's scheduler history does not change this tenant's one-off flag", async (t) => {
+  const db = await freshDb(t)
   const now = Date.now()
   const conversation = { scheduler_session_id: 'shared-sched', has_tools: 0 }
   seed(db, [
@@ -687,8 +683,8 @@ test("active sessions: another tenant's scheduler history does not change this t
   assert.equal(view.activeSessions({ now }).oneOffTotal, 0)
 })
 
-test('failed_only filter matches committed HTTP 200 failed terminals without altering exclude_status_200 (#1213)', () => {
-  const db = freshDb()
+test('failed_only filter matches committed HTTP 200 failed terminals without altering exclude_status_200 (#1213)', async (t) => {
+  const db = await freshDb(t)
   const rows = seed(db, [
     { status: 200, final_state: 'verified' },
     { status: 200, final_state: null },
@@ -715,8 +711,8 @@ test('failed_only filter matches committed HTTP 200 failed terminals without alt
   assert.deepEqual(ids({ status_code: '200', failed_only: true }), [rows[2].id, rows[3].id, rows[4].id].sort())
 })
 
-test('account_id and model filters use two-branch UNION ALL without duplicates across keyset pages', () => {
-  const db = freshDb()
+test('account_id and model filters use two-branch UNION ALL without duplicates across keyset pages', async (t) => {
+  const db = await freshDb(t)
   const rows = seed(db, [
     { account_id: 'acc-a', final_account_id: 'acc-a', model: 'claude-opus-4', requested_model: 'claude-opus-4' },
     { account_id: 'acc-b', final_account_id: 'acc-a', model: 'claude-sonnet-4', requested_model: 'opus-alias' },
@@ -754,8 +750,8 @@ test('account_id and model filters use two-branch UNION ALL without duplicates a
   )
 })
 
-test('listBatchAsync deduplicates live entries against PG page before filtering and name lookup', async () => {
-  const db = freshDb()
+test('listBatchAsync deduplicates live entries against PG page before filtering and name lookup', async (t) => {
+  const db = await freshDb(t)
   const [persisted] = seed(db, [{ account_id: 'acc-a', user_id: 'u1', api_key_id: 'k1', status: 200 }])
   const liveLogs = {
     async listLiveAndRecent() {
@@ -807,8 +803,8 @@ test('listBatchAsync deduplicates live entries against PG page before filtering 
   )
 })
 
-test('slot_identities hydrates canonical slot codes (g-01, vm-a-01, vm-c-01) across logs, chains, live rows, active sessions, filterOptions, and export', async () => {
-  const db = freshDb()
+test('slot_identities hydrates canonical slot codes (g-01, vm-a-01, vm-c-01) across logs, chains, live rows, active sessions, filterOptions, and export', async (t) => {
+  const db = await freshDb(t)
   const now = Date.now()
   const gemActiveRaw = 'gemini-a1b2c3d4e5f60718293a4b5c'
   const gemActiveSlot = `gemini:${gemActiveRaw}`
@@ -951,7 +947,7 @@ test('slot_identities hydrates canonical slot codes (g-01, vm-a-01, vm-c-01) acr
 })
 
 test('toolContinuations hydration queries only craggemini rows with tool_continuations in SQL', async (t) => {
-  const db = freshDb()
+  const db = await freshDb(t)
   t.after(() => db.close())
 
   const [claudeToolRow, gemPlainRow, gemFoldedRow] = seed(db, [
@@ -1049,8 +1045,8 @@ test('toolContinuations hydration queries only craggemini rows with tool_continu
   assert.equal(debugQueries.length, 0)
 })
 
-test('conversations without a caller session id group by scheduler session; historical 第三方 rows stay apart', () => {
-  const db = freshDb()
+test('conversations without a caller session id group by scheduler session; historical 第三方 rows stay apart', async (t) => {
+  const db = await freshDb(t)
   const now = Date.now()
   const iso = (ago) => new Date(now - ago).toISOString()
   seed(db, [
@@ -1081,8 +1077,8 @@ test('conversations without a caller session id group by scheduler session; hist
   assert.ok(view.listBatch({ limit: 20 }).logs.every((r) => r.clientSessionId === null))
 })
 
-test('an active session that changed accounts drills down to all of its requests, for its own tenant only', () => {
-  const db = freshDb()
+test('an active session that changed accounts drills down to all of its requests, for its own tenant only', async (t) => {
+  const db = await freshDb(t)
   const now = Date.now()
   const iso = (ago) => new Date(now - ago).toISOString()
   const before = { scheduler_session_id: 'sched-1', outbound_session_id: 'gc_a', vm_id: 'vm-a' }

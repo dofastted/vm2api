@@ -332,9 +332,11 @@ test('search parks explicit 401/403 revocation, handles org disable, and rewrite
     return responses[idx] || upstream(200, { output: 'recovered' })
   }
   const { res } = await search(root, { ops: { fetchImpl } })
-  assert.equal(res.statusCode, 200)
-  assert.equal(res.body.output, 'recovered')
-  assert.equal(seen.length, 4)
+  // The endpoint must stop at the three-account cap even though a fourth slot would succeed.
+  assert.equal(res.statusCode, 403)
+  assert.equal(res.body.error.code, 'account_deactivated')
+  assert.equal(new Set(seen).size, 3)
+  assert.equal(seen.length, 3)
   assert.equal(getVm(root, seen[0]).unschedulable?.reason, 'oauth_revoked')
   assert.equal(getVm(root, seen[1]).unschedulable?.reason, 'oauth_revoked')
   assert.equal(getVm(root, seen[2]).unschedulable?.reason, 'organization_disabled')

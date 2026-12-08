@@ -45,7 +45,7 @@ import { rustKernelPaths, isNeedsRefreshResult } from '../../src/lib/transport/r
 import { OFFICIAL_CLI_VERSION } from '../../src/lib/identity/vm-identity.mjs'
 import { resetModelPolicy, saveModelPolicy } from '../../src/lib/protocol/model-policy.mjs'
 import { slotRuntimeOwner } from '../../src/lib/oauth/oauth-credentials.mjs'
-import { closeDatabase, openDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { socksUidFor } from '../../src/lib/vm/vm-runtime.mjs'
 import { REMOTE_CRAG_ENTRY } from '../../src/lib/vm/slot-engine.mjs'
 import { kvmCragAppArmorCommand } from '../../src/lib/vm/kvm-crag-apparmor.mjs'
@@ -1409,13 +1409,13 @@ test('CRAG session policy follows the panel unless the VM pins its seat limit', 
   }
 })
 
-test('model effort changes rewrite kernel.json without a routing save or restart', () => {
+test('model effort changes rewrite kernel.json without a routing save or restart', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-kernel-effort-'))
   const routing = { compatibility: { persona_preset: 'official' } }
   const vm = { id: 'vm-09' }
   const configPath = path.join(root, 'vms', 'vm-09', 'run', 'kernel.json')
   const read = () => JSON.parse(fs.readFileSync(configPath, 'utf8'))
-  openDatabase({ dbPath: ':memory:' })
+  const databaseFixture = await openTestDatabase({ global: true })
   fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
   fs.writeFileSync(path.join(root, 'vms', 'vm-09.json'), JSON.stringify({ id: 'vm-09', status: 'running' }))
   try {
@@ -1434,7 +1434,7 @@ test('model effort changes rewrite kernel.json without a routing save or restart
     assert.ok(fs.statSync(configPath).mtimeMs >= before)
   } finally {
     resetModelPolicy()
-    closeDatabase()
+    await databaseFixture.close()
     fs.rmSync(root, { recursive: true, force: true })
   }
 })

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { startGateway, api, seedVm } from '../harness.mjs'
+import { startGateway, api, waitForPanelRead, seedVm } from '../harness.mjs'
 
 const MODEL = 'claude-haiku-4-5-20251001'
 
@@ -62,8 +62,8 @@ test('account1 quota exhaustion rotates to account2 and commits sticky final acc
     assert.equal(secondTurn.json.kin.attempts, 1)
 
     const routing = await api(gw, 'GET', '/admin/routing')
-    const sticky = routing.json?.sticky?.sessions?.['pool-conversation-1']
-    assert.equal(sticky.account_id, 'account-2')
+    const sticky = routing.json?.sticky?.sessions?.['claude:pool-conversation-1']
+    assert.equal(sticky.node_key, 'claude_vm:vm-sim-02')
     assert.equal(sticky.vm_id, 'vm-sim-02')
   } finally {
     await gw.stop()
@@ -110,7 +110,14 @@ test('verified stream replays an incomplete account1 hop on free account2 first'
     const body = await response.text()
     assert.match(body, /message_stop/)
     assert.doesNotMatch(body, /partial/)
-    const ledger = await api(gw, 'GET', `/api/panel/request-logs/${requestId}/attempts`)
+    const ledger = await waitForPanelRead(
+      gw,
+      `/api/panel/request-logs/${requestId}/attempts`,
+      ({ status, json }) =>
+        status === 200 &&
+        Array.isArray(json?.data?.attempts) &&
+        (json.data.attempts.length < 2 || json.data.attempts.some((a) => !a.terminal_state)),
+    )
     assert.equal(ledger.status, 200, ledger.text)
     const attempts = ledger.json.data.attempts
     assert.equal(attempts.length, 2, JSON.stringify(attempts))
@@ -165,7 +172,14 @@ test('realtime stream never switches after account1 commits partial output', asy
     const body = await response.text()
     assert.match(body, /partial/)
     assert.match(body, /stream incomplete/)
-    const ledger = await api(gw, 'GET', `/api/panel/request-logs/${requestId}/attempts`)
+    const ledger = await waitForPanelRead(
+      gw,
+      `/api/panel/request-logs/${requestId}/attempts`,
+      ({ status, json }) =>
+        status === 200 &&
+        Array.isArray(json?.data?.attempts) &&
+        (json.data.attempts.length < 1 || json.data.attempts.some((a) => !a.terminal_state)),
+    )
     assert.equal(ledger.status, 200, ledger.text)
     assert.equal(ledger.json.data.attempts.length, 1)
     assert.equal(ledger.json.data.attempts[0].downstream_committed, true)

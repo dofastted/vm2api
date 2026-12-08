@@ -3,13 +3,13 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openCaseDatabase } from '../lib/pg-test-db.mjs'
 import { AccountRuntimeRepo } from '../../src/lib/db/repos/account-runtime-repo.mjs'
 import { RequestAttemptsRepo } from '../../src/lib/db/repos/request-attempts-repo.mjs'
 
-test('account runtime state persists account and model cooldowns', () => {
+test('account runtime state persists account and model cooldowns', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-runtime-repo-'))
-  const db = createDatabase({ dataDir: dir })
+  const db = await openCaseDatabase(t)
   try {
     const repo = new AccountRuntimeRepo(db)
     repo.upsert({
@@ -39,9 +39,9 @@ test('account runtime state persists account and model cooldowns', () => {
   }
 })
 
-test('account cooldown mirrors structured rate-limit columns', () => {
+test('account cooldown mirrors structured rate-limit columns', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-runtime-repo-'))
-  const db = createDatabase({ dataDir: dir })
+  const db = await openCaseDatabase(t)
   try {
     const repo = new AccountRuntimeRepo(db)
     const until = Date.now() + 300_000
@@ -67,9 +67,9 @@ test('account cooldown mirrors structured rate-limit columns', () => {
   }
 })
 
-test('updateWindow persists session window without touching cooldowns', () => {
+test('updateWindow persists session window without touching cooldowns', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-runtime-repo-'))
-  const db = createDatabase({ dataDir: dir })
+  const db = await openCaseDatabase(t)
   try {
     const repo = new AccountRuntimeRepo(db)
     const end = Date.now() + 3600_000
@@ -94,9 +94,9 @@ test('updateWindow persists session window without touching cooldowns', () => {
   }
 })
 
-test('clearAuthCooldown drops 401 leftover and keeps quota cools', () => {
+test('clearAuthCooldown drops 401 leftover and keeps quota cools', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-runtime-auth-'))
-  const db = createDatabase({ dataDir: dir })
+  const db = await openCaseDatabase(t)
   try {
     const repo = new AccountRuntimeRepo(db)
     const until = Date.now() + 600_000
@@ -141,9 +141,9 @@ test('clearAuthCooldown drops 401 leftover and keeps quota cools', () => {
   }
 })
 
-test('request attempt ledger records final state and commit boundary', () => {
+test('request attempt ledger records final state and commit boundary', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-attempt-repo-'))
-  const db = createDatabase({ dataDir: dir })
+  const db = await openCaseDatabase(t)
   try {
     const repo = new RequestAttemptsRepo(db)
     repo.begin({

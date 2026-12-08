@@ -309,7 +309,8 @@ test('without credit headers a successful reply past the cap still parks as befo
   await hop(root, { headers: WEEK_SPENT_HEADERS })
   const vm = getVm(root, 'vm-a')
   assert.ok(Date.parse(vm.codex.extra.codex_limited_until) > Date.now())
-  assert.equal(vm.temp_unschedulable_reason, 'quota_7d_header')
+  assert.equal(codexQuotaWindowReason(vm), 'quota_7d_header')
+  assert.equal(vm.temp_unschedulable_reason, undefined)
 })
 
 test('an upstream 429 drops the credits reading and parks the slot', async (t) => {
@@ -326,7 +327,8 @@ test('an upstream 429 drops the credits reading and parks the slot', async (t) =
   const vm = getVm(root, 'vm-a')
   assert.equal(vm.codex.credits, undefined)
   assert.ok(Date.parse(vm.codex.extra.codex_limited_until) > Date.now() + 86_400_000)
-  assert.equal(vm.temp_unschedulable_reason, 'quota_7d_header')
+  assert.equal(codexQuotaWindowReason(vm), 'quota_7d_header')
+  assert.equal(vm.temp_unschedulable_reason, undefined)
   assert.deepEqual(pickCodexSlots(listVms(root)).parked, ['vm-a'])
 })
 

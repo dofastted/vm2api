@@ -1,7 +1,7 @@
+import { createCragTestRoot } from '../lib/crag-test-root.mjs'
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { createCragSubscription } from '../../src/lib/vm/crag-subscription.mjs'
@@ -187,7 +187,7 @@ test('admission does not wait for settled rights to be re-delivered to every gue
 })
 
 function standaloneHost(t, fetchImpl) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-host-standalone-'))
+  const root = createCragTestRoot('crag-host-standalone-')
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const machineIdFile = path.join(root, 'machine-id')
   fs.writeFileSync(machineIdFile, crypto.randomBytes(16).toString('hex'), { mode: 0o600 })
@@ -1303,7 +1303,7 @@ test('recorded enrollment rejects malformed selectors and a different current is
     assert.equal(fs.readFileSync(intentFile, 'utf8'), raw)
   }
   fs.writeFileSync(intentFile, JSON.stringify(intent))
-  const foreign = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-foreign-recovery-'))
+  const foreign = createCragTestRoot('crag-foreign-recovery-')
   t.after(() => fs.rmSync(foreign, { recursive: true, force: true }))
   const foreignPackage = seedEncryptedPackage(foreign)
   fs.renameSync(packageDir, path.join(root, 'original-package'))
@@ -1737,7 +1737,7 @@ test('an Authority denial is not retried or installed, and only a valid correlat
 })
 
 test('a failed slot probe does not hide signed host rights', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-host-probe-'))
+  const root = createCragTestRoot('crag-host-probe-')
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const source = path.join(root, 'machine-id')
   fs.writeFileSync(source, crypto.randomBytes(16).toString('hex'), { mode: 0o600 })
@@ -1996,7 +1996,7 @@ test('remaining capacity requires confirmed usage or a signed roster, never runt
 })
 
 test('a lost renewal response suspends real control admission until restart replays the original voucher', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-host-contract-'))
+  const root = createCragTestRoot('crag-host-contract-')
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const source = path.join(root, 'host-machine-id')
   fs.writeFileSync(source, crypto.randomBytes(16).toString('hex'), { mode: 0o600 })
@@ -2103,7 +2103,7 @@ test('a lost renewal response suspends real control admission until restart repl
 })
 
 test('runtime quota follows a signed downgrade, unknown observations, and Authority outages', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-host-contract-'))
+  const root = createCragTestRoot('crag-host-contract-')
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const source = path.join(root, 'host-machine-id')
   fs.writeFileSync(source, crypto.randomBytes(16).toString('hex'), { mode: 0o600 })
@@ -2487,7 +2487,7 @@ test('explicit host-seat migration repairs a partial installed tree using the tr
 
 for (const runtime of ['docker', 'kvm']) {
   test(`H2 ${runtime} release requires confirmed teardown and recovers an interrupted cloud response`, async (t) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-roster-contract-'))
+    const root = createCragTestRoot('crag-roster-contract-')
     t.after(() => fs.rmSync(root, { recursive: true, force: true }))
     const source = path.join(root, 'machine-id')
     fs.writeFileSync(source, crypto.randomBytes(16).toString('hex'), { mode: 0o600 })
@@ -3708,7 +3708,7 @@ test('cloud orders and whole-host migration work via host_id or device UUID and 
 })
 
 test('startup recovery with nothing pending takes no lock and republishes no guest', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-recover-idle-'))
+  const root = createCragTestRoot('crag-recover-idle-')
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const source = path.join(root, 'machine-id')
   fs.writeFileSync(source, crypto.randomBytes(16).toString('hex'), { mode: 0o600 })

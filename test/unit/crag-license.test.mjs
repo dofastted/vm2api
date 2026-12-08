@@ -1,3 +1,4 @@
+import { createCragTestRoot } from '../lib/crag-test-root.mjs'
 import test, { after, before } from 'node:test'
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
@@ -57,7 +58,7 @@ after(() => {
   }
 })
 function fixture(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-license-'))
+  const root = createCragTestRoot('crag-license-')
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const vm = { id: 'vm-13', status: 'stopped', dataplane: 'wrap' }
   fs.mkdirSync(path.join(root, 'vms', vm.id), { recursive: true })

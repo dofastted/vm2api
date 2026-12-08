@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openCaseDatabase } from '../lib/pg-test-db.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { translateSqliteToPg } from '../../src/lib/db/pg/sql-compat.mjs'
 import { gateVerdict } from '../../src/lib/protocol/intercept-stats.mjs'
@@ -12,9 +12,9 @@ import { estimateWindow } from '../../src/lib/admin/window-estimate.mjs'
 
 let seq = 0
 
-function freshDb() {
+async function freshDb(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-ulrepo-'))
-  const db = createDatabase({ dbPath: path.join(dir, 'logs.db') })
+  const db = await openCaseDatabase(t)
   db.exec(`
     INSERT INTO users (id, email, username, password_hash) VALUES ('u1', 'a@x', 'alice', 'x'), ('u2', 'b@x', 'bob', 'x');
     INSERT INTO api_keys (id, name, key, user_id) VALUES ('k1', 'alice-key', 'sk-1', 'u1'), ('k2', 'bob-key', 'sk-2', 'u2');
@@ -53,8 +53,8 @@ function assertHit(stats, prompt, read, label) {
   assert.equal(stats.cache_hit_rate, prompt > 0 ? read / prompt : null, `${label} cache_hit_rate`)
 }
 
-test('debugBytes counts stored JSON bytes for empty, ASCII, and UTF-8 records', () => {
-  const { dir, db, repo } = freshDb()
+test('debugBytes counts stored JSON bytes for empty, ASCII, and UTF-8 records', async (t) => {
+  const { dir, db, repo } = await freshDb(t)
   try {
     assert.equal(storedDebugBytes(db), 0)
     assert.equal(repo.debugBytes(), 0)
@@ -73,8 +73,8 @@ test('debugBytes counts stored JSON bytes for empty, ASCII, and UTF-8 records', 
   }
 })
 
-test('trimDebugToMaxBytes removes oldest UTF-8 records until actual bytes fit', () => {
-  const { dir, db, repo } = freshDb()
+test('trimDebugToMaxBytes removes oldest UTF-8 records until actual bytes fit', async (t) => {
+  const { dir, db, repo } = await freshDb(t)
   try {
     const record = { body: '中'.repeat(10) }
     const serialized = JSON.stringify(record)
@@ -108,8 +108,8 @@ test('trimDebugToMaxBytes removes oldest UTF-8 records until actual bytes fit', 
   }
 })
 
-test('mixed Claude/Codex usage keeps a row-wise prompt denominator on totals and windows', () => {
-  const { db, repo } = freshDb()
+test('mixed Claude/Codex usage keeps a row-wise prompt denominator on totals and windows', async (t) => {
+  const { db, repo } = await freshDb(t)
   try {
     seed(repo, [
       {
@@ -148,8 +148,8 @@ test('mixed Claude/Codex usage keeps a row-wise prompt denominator on totals and
   }
 })
 
-test('empty usage windows keep a null cache hit rate', () => {
-  const { db, repo } = freshDb()
+test('empty usage windows keep a null cache hit rate', async (t) => {
+  const { db, repo } = await freshDb(t)
   try {
     assertHit(repo.totals(), 0, 0, 'empty totals')
     assertHit(repo.billingStats().total, 0, 0, 'empty billing')
@@ -161,8 +161,8 @@ test('empty usage windows keep a null cache hit rate', () => {
   }
 })
 
-test('billingStats reuses identical panel snapshots but separates account windows', () => {
-  const { db, repo } = freshDb()
+test('billingStats reuses identical panel snapshots but separates account windows', async (t) => {
+  const { db, repo } = await freshDb(t)
   try {
     let computes = 0
     const compute = repo._computeBillingStats.bind(repo)
@@ -190,8 +190,8 @@ test('billingStats reuses identical panel snapshots but separates account window
   }
 })
 
-test('billingStats TTL starts after a slow aggregation finishes', () => {
-  const { db, repo } = freshDb()
+test('billingStats TTL starts after a slow aggregation finishes', async (t) => {
+  const { db, repo } = await freshDb(t)
   const realNow = Date.now
   try {
     let clock = 1_000_000
@@ -215,8 +215,8 @@ test('billingStats TTL starts after a slow aggregation finishes', () => {
   }
 })
 
-test('billingStats rate-limits maintenance backfill independently of cache keys', () => {
-  const { db, repo } = freshDb()
+test('billingStats rate-limits maintenance backfill independently of cache keys', async (t) => {
+  const { db, repo } = await freshDb(t)
   try {
     let backfills = 0
     repo.backfillMissingCosts = () => {
@@ -232,8 +232,8 @@ test('billingStats rate-limits maintenance backfill independently of cache keys'
   }
 })
 
-test('billingStats derives global totals from account aggregates without duplicate full scans', () => {
-  const { db, repo } = freshDb()
+test('billingStats derives global totals from account aggregates without duplicate full scans', async (t) => {
+  const { db, repo } = await freshDb(t)
   try {
     seed(repo, [
       { account_id: 'acc-1', vm_id: 'vm-a', input_tokens: 20, cache_read_tokens: 80, total_cost: 1 },
@@ -261,8 +261,8 @@ test('billingStats derives global totals from account aggregates without duplica
   }
 })
 
-test('aligned account windows re-sum per-row prompt tokens instead of mixed Anthropic formula', () => {
-  const { db, repo } = freshDb()
+test('aligned account windows re-sum per-row prompt tokens instead of mixed Anthropic formula', async (t) => {
+  const { db, repo } = await freshDb(t)
   try {
     const now = Date.parse('2026-09-26T12:00:00.000Z')
     seed(repo, [
@@ -305,8 +305,8 @@ test('aligned account windows re-sum per-row prompt tokens instead of mixed Anth
   }
 })
 
-test('converted non-streaming Anthropic API usage stays disjoint in UsageLogsRepo totals', () => {
-  const { db, repo } = freshDb()
+test('converted non-streaming Anthropic API usage stays disjoint in UsageLogsRepo totals', async (t) => {
+  const { db, repo } = await freshDb(t)
   try {
     const upstream = {
       model: 'gpt-5.4',
@@ -348,8 +348,8 @@ test('converted non-streaming Anthropic API usage stays disjoint in UsageLogsRep
   }
 })
 
-test('billingStats window tokens are total including cache', () => {
-  const { db, repo } = freshDb()
+test('billingStats window tokens are total including cache', async (t) => {
+  const { db, repo } = await freshDb(t)
   try {
     const now = Date.parse('2026-09-26T12:00:00.000Z')
     seed(repo, [
@@ -371,8 +371,8 @@ test('billingStats window tokens are total including cache', () => {
   }
 })
 
-test('log coverage follows recorded prunes, not the oldest row or the current retention', () => {
-  const { db, repo } = freshDb()
+test('log coverage follows recorded prunes, not the oldest row or the current retention', async (t) => {
+  const { db, repo } = await freshDb(t)
   try {
     const now = Date.now()
     const iso = (msAgo) => new Date(now - msAgo).toISOString()
@@ -404,8 +404,8 @@ test('log coverage follows recorded prunes, not the oldest row or the current re
   }
 })
 
-test('lifetime usage follows the account across slots and survives repeated pruning', () => {
-  const { db, repo } = freshDb()
+test('lifetime usage follows the account across slots and survives repeated pruning', async (t) => {
+  const { db, repo } = await freshDb(t)
   try {
     const old = new Date(Date.now() - 30 * 86400_000).toISOString()
     seed(repo, [
@@ -435,8 +435,8 @@ test('lifetime usage follows the account across slots and survives repeated prun
   }
 })
 
-test('window_fable only counts fable rows since reset_7d_oi', () => {
-  const { db, repo } = freshDb()
+test('window_fable only counts fable rows since reset_7d_oi', async (t) => {
+  const { db, repo } = await freshDb(t)
   try {
     const now = Date.parse('2026-09-26T12:00:00.000Z')
     seed(repo, [
@@ -498,8 +498,8 @@ test('window_fable only counts fable rows since reset_7d_oi', () => {
   }
 })
 
-test('unpricedModels lists unpriced rows', () => {
-  const { db, repo } = freshDb()
+test('unpricedModels lists unpriced rows', async (t) => {
+  const { db, repo } = await freshDb(t)
   try {
     seed(repo, [
       { model: 'mystery', pricing_model: 'unpriced', input_tokens: 10 },
@@ -515,8 +515,8 @@ test('unpricedModels lists unpriced rows', () => {
   }
 })
 
-test('healthBuckets counts SLA success / errors per 30-minute slot and skips idle slots', () => {
-  const { dir, db, repo } = freshDb()
+test('healthBuckets counts SLA success / errors per 30-minute slot and skips idle slots', async (t) => {
+  const { dir, db, repo } = await freshDb(t)
   try {
     const now = Date.parse('2026-11-15T12:00:00.000Z')
     const at = (minAgo) => new Date(now - minAgo * 60_000).toISOString()
@@ -559,8 +559,8 @@ test('healthBuckets counts SLA success / errors per 30-minute slot and skips idl
   }
 })
 
-test('billingStats attaches health_24h per account row', () => {
-  const { dir, db, repo } = freshDb()
+test('billingStats attaches health_24h per account row', async (t) => {
+  const { dir, db, repo } = await freshDb(t)
   try {
     const now = Date.now()
     seed(repo, [{ vm_id: 'vm-a', account_id: 'acc-a', created_at: new Date(now - 60_000).toISOString(), status: 200 }])
@@ -576,8 +576,8 @@ test('billingStats attaches health_24h per account row', () => {
 // Locks the arithmetic of the per-window accumulator (#1497): it sums rows in a
 // single pass instead of building an intermediate row object per event, and the
 // edges below are where a rewrite would silently change a number.
-test('aligned windows keep boundary, sign, unpriced and Fable rules per row', () => {
-  const { dir, db, repo } = freshDb()
+test('aligned windows keep boundary, sign, unpriced and Fable rules per row', async (t) => {
+  const { dir, db, repo } = await freshDb(t)
   try {
     const now = Date.parse('2026-11-20T12:00:00.000Z')
     const H = 3600_000
@@ -663,8 +663,8 @@ test('aligned windows keep boundary, sign, unpriced and Fable rules per row', ()
   }
 })
 
-test('ownerBilling runs a single grouped query and computes totals from items', () => {
-  const { dir, db, repo } = freshDb()
+test('ownerBilling runs a single grouped query and computes totals from items', async (t) => {
+  const { dir, db, repo } = await freshDb(t)
   try {
     seed(repo, [
       {
@@ -723,8 +723,8 @@ test('ownerBilling runs a single grouped query and computes totals from items', 
   }
 })
 
-test('_pruneUsage archives and deletes old rows in bounded batches without losing lifetime totals', () => {
-  const { dir, db, repo } = freshDb()
+test('_pruneUsage archives and deletes old rows in bounded batches without losing lifetime totals', async (t) => {
+  const { dir, db, repo } = await freshDb(t)
   try {
     const oldStart = Date.parse('2026-01-01T00:00:00.000Z')
     db.exec('BEGIN')
@@ -768,8 +768,8 @@ test('_pruneUsage archives and deletes old rows in bounded batches without losin
   }
 })
 
-test('windowStats orders minute buckets ascending and repriceRangeAsync uses composite keyset + id-sorted UNNEST', async () => {
-  const { dir, db, repo } = freshDb()
+test('windowStats orders minute buckets ascending and repriceRangeAsync uses composite keyset + id-sorted UNNEST', async (t) => {
+  const { dir, db, repo } = await freshDb(t)
   try {
     const sqls = []
     const origPrepare = db.prepare.bind(db)
@@ -869,8 +869,8 @@ test('windowStats orders minute buckets ascending and repriceRangeAsync uses com
   }
 })
 
-test('protocolEntryStats uses a single SQL scan without keywords and matches protocolEntryStatsAsync', async () => {
-  const { dir, db, repo } = freshDb()
+test('protocolEntryStats uses a single SQL scan without keywords and matches protocolEntryStatsAsync', async (t) => {
+  const { dir, db, repo } = await freshDb(t)
   try {
     const since = '2026-11-20T00:00:00.000Z'
     const routeVerdict = gateVerdict({

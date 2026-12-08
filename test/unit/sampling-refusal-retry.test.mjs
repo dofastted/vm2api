@@ -1,6 +1,6 @@
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { classifyUpstreamResult, repairAnthropicRequest } from '../../src/lib/pool/upstream-error-policy.mjs'
 import { prepareOutboundEnvelope } from '../../src/lib/protocol/outbound-attempt.mjs'
 import { officialMessagesBody } from '../../src/lib/protocol/anthropic-messages.mjs'
@@ -10,8 +10,8 @@ import { reasoningEffortOf } from '../../src/lib/protocol/log-fields.mjs'
 import { runApiInference } from '../../src/lib/pool/api-protocol.mjs'
 import { finalizeWorkerPayload } from '../../src/lib/transport/go-worker-client.mjs'
 
-openDatabase({ dbPath: ':memory:' })
-after(() => closeDatabase())
+const databaseFixture = await openTestDatabase({ global: true })
+after(() => databaseFixture.close())
 
 const SAMPLING_REFUSALS = [
   'temperature may only be set to 1 when thinking is enabled.',

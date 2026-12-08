@@ -15,17 +15,7 @@ import { createPgSyncDb } from './pg/pg-sync-db.mjs'
 import { startDashboardAggregator, stopDashboardAggregator } from './pg/dashboard-aggregator.mjs'
 import { closeCacheRuntime, initCacheRuntime } from '../cache/index.mjs'
 
-let _instanceSeq = 0
-export const DB_INSTANCE_ID = Symbol('vm2api.dbInstanceId')
-
-function tagDbInstance(db, engine) {
-  if (!db) return db
-  try {
-    if (!db[DB_INSTANCE_ID]) db[DB_INSTANCE_ID] = `${engine}:${++_instanceSeq}`
-    if (!db.engine) db.engine = engine
-  } catch {}
-  return db
-}
+export { DB_INSTANCE_ID } from './pg/pg-sync-db.mjs'
 
 let _db = null
 let _pgPool = null
@@ -89,7 +79,6 @@ export async function openDatabaseAsync({
     const syncDb = await createPgSyncDb(resolvedPg, {
       onMutation: (tables) => cacheRt.onDbTablesMutated(tables),
     })
-    tagDbInstance(syncDb, 'postgres')
     _db = syncDb
     _pgPool = pool
     _pgConfig = resolvedPg

@@ -15,9 +15,10 @@ import {
 } from '../../src/lib/protocol/outbound-shape.mjs'
 import { hasForeignSystemBlock, relocateThirdPartySystem } from '../../src/lib/protocol/third-party-system.mjs'
 import { sealClaudeCodeCch } from '../../src/lib/identity/cch.mjs'
-import { OFFICIAL_303_MAIN_PROMPT } from '../../src/lib/identity/official-profiles.mjs'
+import { OFFICIAL_303_MAIN_PROMPT, OFFICIAL_PROFILES } from '../../src/lib/identity/official-profiles.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+const wireVersion = OFFICIAL_PROFILES['2.1.303'].cliVersion
 const SECRET_BODY = {
   model: 'claude-opus-5-5',
   messages: [
@@ -31,7 +32,10 @@ const SECRET_BODY = {
     { role: 'system', content: '# Environment\n - Primary working directory: /home/alice/project' },
   ],
   system: [
-    { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.321.abc; cc_entrypoint=sdk-cli; cch=00000;' },
+    {
+      type: 'text',
+      text: `x-anthropic-billing-header: cc_version=${wireVersion}.abc; cc_entrypoint=sdk-cli; cch=00000;`,
+    },
     {
       type: 'text',
       text: "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -153,7 +157,7 @@ test('cli: --shape and --against-profile run on a body file without printing tex
   }
 })
 
-function wireOf(body, ua = 'claude-cli/2.1.321 (external, sdk-cli)') {
+function wireOf(body, ua = `claude-cli/${wireVersion} (external, sdk-cli)`) {
   const raw = JSON.stringify(sealClaudeCodeCch(body))
   return { raw, body: JSON.parse(raw), headers: { 'user-agent': ua, 'content-length': String(Buffer.byteLength(raw)) } }
 }
@@ -181,7 +185,7 @@ test('wire rules: internal field, key order, version, UA, tail system, CCH, cont
   assert.deepEqual(extra, [{ id: 'wire.extra_key', key: 'temperature', index: 9, blocking: false }])
 
   const old = structuredClone(SECRET_BODY)
-  old.system[0].text = old.system[0].text.replace('2.1.321', '2.1.296')
+  old.system[0].text = old.system[0].text.replace(wireVersion, '2.1.296')
   assert.deepEqual(ids(checkOfficial303Wire(wireOf(old))), ['wire.billing_version'])
   const noBilling = structuredClone(SECRET_BODY)
   noBilling.system.shift()

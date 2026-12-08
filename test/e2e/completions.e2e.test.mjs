@@ -1,7 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { startGateway, api, readTrace } from '../harness.mjs'
-import { CRS_OFFICIAL_SYSTEM } from '../../src/lib/identity/crs-persona.mjs'
 
 const MODEL = 'claude-haiku-4-5-20251001'
 
@@ -18,8 +17,9 @@ test('POST /v1/completions old OpenAI prompt format', async () => {
     assert.equal(tr.via, 'go-worker')
     assert.match(JSON.stringify(tr.body.messages), /hello/)
     assert.equal(tr.body.stream, true)
-    assert.equal(tr.system.length, 3)
-    assert.equal(tr.system[1].text, CRS_OFFICIAL_SYSTEM)
+    assert.equal(tr.prompt_spec.mode, 'official_full')
+    assert.equal(tr.prompt_spec.sections.core_prompt, true)
+    assert.match(tr.prompt_spec.identity.text, /Claude Code/)
   } finally {
     await gw.stop()
   }

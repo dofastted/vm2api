@@ -8,7 +8,7 @@ import { Readable } from 'node:stream'
 import test from 'node:test'
 import { isErrorRow, isIgnoredClientCancel } from '../../src/lib/admin/error-class.mjs'
 import { RequestLogStore, summarizeBody } from '../../src/lib/admin/request-log.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openCaseDatabase, useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
 import { RefusalDeviceBlocksRepo } from '../../src/lib/db/repos/refusal-device-blocks-repo.mjs'
 import { RefusalGuardsRepo } from '../../src/lib/db/repos/refusal-guards-repo.mjs'
 import { RefusalSessionBlocksRepo } from '../../src/lib/db/repos/refusal-session-blocks-repo.mjs'
@@ -36,9 +36,11 @@ import {
 import { disjointOpenaiUsage } from '../../src/lib/protocol/openai-usage.mjs'
 import { normalizeUsage } from '../../src/lib/admin/pricing.mjs'
 
-function tmpLogStore(mode = 'debug') {
+useGlobalTestDatabase()
+
+function tmpLogStore(mode = 'debug', db = undefined) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-gem-rlog-'))
-  return new RequestLogStore({ dataDir: dir, mode })
+  return new RequestLogStore({ dataDir: dir, db, mode })
 }
 
 function makeRes() {
@@ -160,7 +162,7 @@ test('#2436 Responses context overflow uses a failed SSE terminal only before st
   await t.test('streaming Responses admission overflow returns exactly one response.failed without usage', async () => {
     const store = tmpLogStore('normal')
     t.after(() => {
-      store.db.close()
+      store.close?.()
       fs.rmSync(store.dataDir, { recursive: true, force: true })
     })
     const { res, error } = await run({ dispatchAdmission: true, store })
@@ -336,7 +338,7 @@ function delayedSseResponse(entries, { statusCode = 200, contentType = 'text/eve
 test('Gemini cache + reasoning usage is never double-subtracted in RequestLogStore and UsageLogsView', async (t) => {
   const store = tmpLogStore('debug')
   t.after(() => {
-    store.db.close()
+    store.close?.()
     fs.rmSync(store.dataDir, { recursive: true, force: true })
   })
 
@@ -591,7 +593,7 @@ test('normalizeGeminiUsage and decoder.flush preserve split usageMetadata and mi
 test('delegated handle-protocol path captures inbound/outbound debug bodies, timing, effort, and real attempts/errors', async (t) => {
   const store = tmpLogStore('debug')
   t.after(() => {
-    store.db.close()
+    store.close?.()
     fs.rmSync(store.dataDir, { recursive: true, force: true })
   })
 
@@ -750,7 +752,7 @@ test('delegated handle-protocol path captures inbound/outbound debug bodies, tim
 test('client cancel logs final_state=cancelled and error-class ignores gemini_inference_cancelled', async (t) => {
   const store = tmpLogStore('normal')
   t.after(() => {
-    store.db.close()
+    store.close?.()
     fs.rmSync(store.dataDir, { recursive: true, force: true })
   })
 
@@ -890,7 +892,7 @@ test('API-backend Gemini path records first_byte_ms, first_token_ms, generation_
     else process.env.KIN_API_KERNEL_SOCK = prevSock
     kernel.closeAllConnections?.()
     await new Promise((resolve) => kernel.close(resolve))
-    store.db.close()
+    store.close?.()
     fs.rmSync(store.dataDir, { recursive: true, force: true })
   })
 
@@ -976,7 +978,7 @@ test('API-backend Gemini path records first_byte_ms, first_token_ms, generation_
 test('Gemini multi-attempt failover and all-429 errors populate hop_meta.attempts in debug logs', async (t) => {
   const store = tmpLogStore('debug')
   t.after(() => {
-    store.db.close()
+    store.close?.()
     fs.rmSync(store.dataDir, { recursive: true, force: true })
   })
 
@@ -1053,7 +1055,7 @@ test('Gemini multi-attempt failover and all-429 errors populate hop_meta.attempt
 test('Gemini OAuth preserves upstream-reported modelVersion in logs, model_mismatch, and non-streaming responses (#1728)', async (t) => {
   const store = tmpLogStore('normal')
   t.after(() => {
-    store.db.close()
+    store.close?.()
     fs.rmSync(store.dataDir, { recursive: true, force: true })
   })
 
@@ -1186,7 +1188,7 @@ test('Gemini OAuth preserves upstream-reported modelVersion in logs, model_misma
 
   const rows = store.db
     .prepare(
-      'SELECT path, model, requested_model, upstream_model, model_mismatch, reasoning_effort FROM usage_logs ORDER BY rowid ASC',
+      'SELECT path, model, requested_model, upstream_model, model_mismatch, reasoning_effort FROM usage_logs ORDER BY created_at ASC, id ASC',
     )
     .all()
   assert.equal(rows.length, 4)
@@ -1208,7 +1210,7 @@ test('Gemini OAuth preserves upstream-reported modelVersion in logs, model_misma
 test('Gemini thinking-suffix request with bare upstream modelVersion does not flag model_mismatch', async (t) => {
   const store = tmpLogStore('normal')
   t.after(() => {
-    store.db.close()
+    store.close?.()
     fs.rmSync(store.dataDir, { recursive: true, force: true })
   })
 
@@ -1289,7 +1291,7 @@ test('Gemini thinking-suffix request with bare upstream modelVersion does not fl
 
   const rows = store.db
     .prepare(
-      'SELECT requested_model, upstream_model, model_mismatch, reasoning_effort FROM usage_logs ORDER BY rowid ASC',
+      'SELECT requested_model, upstream_model, model_mismatch, reasoning_effort FROM usage_logs ORDER BY created_at ASC, id ASC',
     )
     .all()
   assert.equal(rows.length, 2)
@@ -1305,7 +1307,7 @@ test('Gemini thinking-suffix request with bare upstream modelVersion does not fl
 test('Gemini OAuth writes callback conversation_id to outbound_session_id, leaves session_id NULL without an inbound session, and groups activeSessions by conversation_id', async (t) => {
   const store = tmpLogStore('debug')
   t.after(() => {
-    store.db.close()
+    store.close?.()
     fs.rmSync(store.dataDir, { recursive: true, force: true })
   })
 
@@ -1370,7 +1372,7 @@ test('Gemini OAuth writes callback conversation_id to outbound_session_id, leave
 
   const rows = store.db
     .prepare(
-      'SELECT request_id, session_id, scheduler_session_id, outbound_session_id FROM usage_logs ORDER BY rowid ASC',
+      'SELECT request_id, session_id, scheduler_session_id, outbound_session_id FROM usage_logs ORDER BY created_at ASC, id ASC',
     )
     .all()
   assert.equal(rows.length, 2)
@@ -1401,7 +1403,7 @@ test('Gemini OAuth writes callback conversation_id to outbound_session_id, leave
 test('a Gemini conversation keeps its scheduler_session_id across an account switch, and when every account is out', async (t) => {
   const store = tmpLogStore('debug')
   t.after(() => {
-    store.db.close()
+    store.close?.()
     fs.rmSync(store.dataDir, { recursive: true, force: true })
   })
   let live = ['env-a']
@@ -1459,7 +1461,7 @@ test('a Gemini conversation keeps its scheduler_session_id across an account swi
   }
   const rows = store.db
     .prepare(
-      'SELECT vm_id, status, session_id, scheduler_session_id, outbound_session_id FROM usage_logs ORDER BY rowid ASC',
+      'SELECT vm_id, status, session_id, scheduler_session_id, outbound_session_id FROM usage_logs ORDER BY created_at ASC, id ASC',
     )
     .all()
   assert.equal(rows.length, 3)
@@ -1480,7 +1482,7 @@ test('Gemini zero-token local MCP tool-drain continuations aggregate into parent
   const { RequestAttemptsRepo } = await import('../../src/lib/db/repos/request-attempts-repo.mjs')
   const attemptsRepo = new RequestAttemptsRepo(store.db)
   t.after(() => {
-    store.db.close()
+    store.close?.()
     fs.rmSync(store.dataDir, { recursive: true, force: true })
   })
 
@@ -1688,7 +1690,7 @@ test('Gemini zero-token local MCP tool-drain continuations aggregate into parent
   // Only the 2 real token-bearing turns exist in usage_logs; zero 0/0 rows!
   const rows = store.db
     .prepare(
-      'SELECT request_id, input_tokens, output_tokens, cache_read_tokens, duration_ms, session_id, outbound_session_id FROM usage_logs ORDER BY rowid ASC',
+      'SELECT request_id, input_tokens, output_tokens, cache_read_tokens, duration_ms, session_id, outbound_session_id FROM usage_logs ORDER BY created_at ASC, id ASC',
     )
     .all()
   assert.equal(rows.length, 2)
@@ -1762,7 +1764,7 @@ for (const [label, frames, expected] of [
   test(`Gemini trailing all-zero usageMetadata does not erase earlier usage: ${label}`, async (t) => {
     const store = tmpLogStore('debug')
     t.after(() => {
-      store.db.close()
+      store.close?.()
       fs.rmSync(store.dataDir, { recursive: true, force: true })
     })
     const meta = { conversation_id: 'gc_abcdef0123456789abcdef01', awaiting_tool_results: true }
@@ -2019,9 +2021,9 @@ for (const spec of [
 ]) {
   test(`passthrough trailing all-zero usage preserves earlier positive tokens (${spec.protocol}, #2323)`, async (t) => {
     const runCase = async (frames, expected) => {
-      const store = tmpLogStore('debug')
+      const store = tmpLogStore('debug', await openCaseDatabase(t))
       t.after(() => {
-        store.db.close()
+        store.close?.()
         fs.rmSync(store.dataDir, { recursive: true, force: true })
       })
       const scheduler = createGeminiScheduler({
@@ -2233,7 +2235,7 @@ test('Gemini public routes persist cache_creation_tokens across Google, Anthropi
   for (const tc of cases) {
     const store = tmpLogStore('normal')
     t.after(() => {
-      store.db.close()
+      store.close?.()
       fs.rmSync(store.dataDir, { recursive: true, force: true })
     })
     let seenWireProtocol = null
@@ -2312,7 +2314,7 @@ test('Gemini public routes persist cache_creation_tokens across Google, Anthropi
 test('Gemini applyErrorLog preserves cache_creation_tokens when an error carries partial usage', async (t) => {
   const store = tmpLogStore('normal')
   t.after(() => {
-    store.db.close()
+    store.close?.()
     fs.rmSync(store.dataDir, { recursive: true, force: true })
   })
   const handler = createGeminiPublicHandler({
@@ -2352,7 +2354,7 @@ test('Gemini applyErrorLog preserves cache_creation_tokens when an error carries
 test('Gemini scheduler populates lastEnvironments metadata, raw request_attempts.account_id, live updatePhase, and lifecycleTracker.recordAttemptError', async (t) => {
   const store = tmpLogStore('normal')
   t.after(() => {
-    store.db.close()
+    store.close?.()
     fs.rmSync(store.dataDir, { recursive: true, force: true })
   })
   const phases = []
@@ -2473,11 +2475,11 @@ test('Gemini scheduler populates lastEnvironments metadata, raw request_attempts
 
 test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支持" on real upstream 400/413/422/404/acp_builtin_tool_denied only', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-gem-unsupported-'))
-  const db = createDatabase({ dataDir: dir })
+  const db = await openCaseDatabase(t)
   const store = tmpLogStore('debug')
   t.after(() => {
     db.close()
-    store.db.close()
+    store.close?.()
     fs.rmSync(dir, { recursive: true, force: true })
     fs.rmSync(store.dataDir, { recursive: true, force: true })
   })
@@ -3426,7 +3428,7 @@ test('Gemini relaxed + explicit local_tool_drain folds 0-token tool continuation
       async () => {
         const store = tmpLogStore('normal')
         t.after(() => {
-          store.db.close()
+          store.close?.()
           fs.rmSync(store.dataDir, { recursive: true, force: true })
         })
         const convId = 'cs_0123456789abcdef01234567'
@@ -3514,7 +3516,7 @@ test('Gemini relaxed + explicit local_tool_drain folds 0-token tool continuation
     async () => {
       const store = tmpLogStore('normal')
       t.after(() => {
-        store.db.close()
+        store.close?.()
         fs.rmSync(store.dataDir, { recursive: true, force: true })
       })
       const convId = 'cs_1e0b4bf6f3bb1df4d6e9b6be'

@@ -9,7 +9,7 @@ import {
   loadDistillRulesFromSettings,
   saveDistillRulesToSettings,
 } from '../../src/lib/core/distill-detect.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openCaseDatabase } from '../lib/pg-test-db.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { MultiTierCacheClient } from '../../src/lib/cache/cache-client.mjs'
 import { EntityCache } from '../../src/lib/cache/entity-cache.mjs'
@@ -169,7 +169,7 @@ test('unknown profile is rejected and a saved profile survives complete', async 
 test('applyUsageProfile persists distill rules to DB SSOT and invalidates EntityCache so refresh cannot revert profile switch', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-profile-db-ssot-'))
   const distillFile = path.join(dir, 'distill-rules.json')
-  const db = createDatabase({ dbPath: path.join(dir, 'kin.db') })
+  const db = await openCaseDatabase(t)
   const settings = new SettingsRepo(db)
   const client = new MultiTierCacheClient({ redisConfig: null, cacheConfig: { disabled: false } })
   const entity = new EntityCache(client)

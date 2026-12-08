@@ -11,7 +11,7 @@ import {
   quotaFromAccount,
 } from '../../src/lib/admin/panel-api.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openCaseDatabase } from '../lib/pg-test-db.mjs'
 import { AccountRuntimeRepo } from '../../src/lib/db/repos/account-runtime-repo.mjs'
 import { createActiveUsageQuery } from '../../src/lib/oauth/active-usage-query.mjs'
 import { ACTIVE_CALIBRATION_SETTLE_MS, AccountQuota } from '../../src/lib/pool/account-quota.mjs'
@@ -24,7 +24,9 @@ const RESET_5H_ELAPSED = String(Math.floor(Date.parse('2026-11-24T09:30:00Z') / 
 const RESET_7D_FUTURE = String(Math.floor(Date.parse('2026-11-26T16:00:00Z') / 1000))
 const RESET_7D_FUTURE_ISO = new Date(Number(RESET_7D_FUTURE) * 1000).toISOString()
 
-function makeEnv(t, { vmId = 'vm-01', accountId = 'acc-1', schedulable = true, scheduleOff = false } = {}) {
+async function makeEnv(t, { vmId = 'vm-01', accountId = 'acc-1', schedulable = true, scheduleOff = false } = {}) {
+  // Panel reads and gateZoneOf use the wall clock to expire quota windows.
+  t.mock.method(Date, 'now', () => T1_NEXT_DAY)
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'issue-1776-reconcile-'))
   const dataDir = path.join(root, 'data')
   const vmsDir = path.join(root, 'vms')
@@ -49,7 +51,7 @@ function makeEnv(t, { vmId = 'vm-01', accountId = 'acc-1', schedulable = true, s
     },
   }
   fs.writeFileSync(path.join(vmsDir, `${vm.id}.json`), JSON.stringify(vm))
-  const db = createDatabase({ dataDir })
+  const db = await openCaseDatabase(t)
   const runtimeRepo = new AccountRuntimeRepo(db)
   const quota = new AccountQuota({
     db,
@@ -88,7 +90,7 @@ function officialZero(probedAtMs, extra = {}) {
 }
 
 test('#1776 explicit active usage query reconciles stale pre-upgrade 7d headers without reset_boundaries', async (t) => {
-  const { root, vm, quota, runtimeRepo, cfg } = makeEnv(t, { schedulable: true })
+  const { root, vm, quota, runtimeRepo, cfg } = await makeEnv(t, { schedulable: true })
   quota.ingestHeaders(
     'acc-1',
     {
@@ -186,7 +188,7 @@ test('#1776 explicit active usage query reconciles stale pre-upgrade 7d headers 
   )
 
   // Operator-disabled vm.schedulable / vm.schedule_off is NEVER modified by active calibration.
-  const disabled = makeEnv(t, { vmId: 'vm-off', accountId: 'acc-off', schedulable: false, scheduleOff: true })
+  const disabled = await makeEnv(t, { vmId: 'vm-off', accountId: 'acc-off', schedulable: false, scheduleOff: true })
   disabled.quota.ingestHeaders(
     'acc-off',
     {
@@ -205,8 +207,8 @@ test('#1776 explicit active usage query reconciles stale pre-upgrade 7d headers 
   assert.equal(diskOff.schedule_off, true)
 })
 
-test('#1776 background/passive official probe still honors low-reading guard (ou<=0.15 && eu>=0.4)', (t) => {
-  const { quota } = makeEnv(t)
+test('#1776 background/passive official probe still honors low-reading guard (ou<=0.15 && eu>=0.4)', async (t) => {
+  const { quota } = await makeEnv(t)
   quota.ingestHeaders(
     'acc-1',
     {
@@ -237,7 +239,7 @@ test('#1776 background/passive official probe still honors low-reading guard (ou
 test('#1776 in-flight or newer inference headers block stale active query from wiping fresh consumption', async (t) => {
   // Subcase A: active query starts at t1, real inference writes 0.55 at t2 (t1 < t2 < t3), active query resolves at t3.
   {
-    const { root, vm, quota } = makeEnv(t, { vmId: 'vm-race-a', accountId: 'acc-race-a' })
+    const { root, vm, quota } = await makeEnv(t, { vmId: 'vm-race-a', accountId: 'acc-race-a' })
     const t0 = T0
     const t1 = T0 + 10 * 60_000
     const t2 = t1 + 2_000
@@ -289,7 +291,7 @@ test('#1776 in-flight or newer inference headers block stale active query from w
 
   // Subcase B: inflight > 0 blocks both normal and forceReconcile active queries.
   {
-    const { root, vm, quota } = makeEnv(t, { vmId: 'vm-race-b', accountId: 'acc-race-b' })
+    const { root, vm, quota } = await makeEnv(t, { vmId: 'vm-race-b', accountId: 'acc-race-b' })
     quota.ingestHeaders(
       'acc-race-b',
       {
@@ -322,7 +324,7 @@ test('#1776 in-flight or newer inference headers block stale active query from w
 })
 
 test('#1776 active query within 5-minute settle window preserves 76% unless explicitly force-reconciled', async (t) => {
-  const { root, vm, quota, cfg } = makeEnv(t)
+  const { root, vm, quota, cfg } = await makeEnv(t)
   quota.ingestHeaders(
     'acc-1',
     {
@@ -401,7 +403,7 @@ test('#1776 active query within 5-minute settle window preserves 76% unless expl
 test('#1776 active calibration respects 529 overload_until and newer 429 cooldowns, and calibrates 7d_oi independently', async (t) => {
   // 1. Active 529 overload_until is never cleared by active calibration.
   {
-    const { root, vm, quota, runtimeRepo } = makeEnv(t, { vmId: 'vm-529', accountId: 'acc-529' })
+    const { root, vm, quota, runtimeRepo } = await makeEnv(t, { vmId: 'vm-529', accountId: 'acc-529' })
     quota.ingestHeaders(
       'acc-529',
       {
@@ -432,7 +434,7 @@ test('#1776 active calibration respects 529 overload_until and newer 429 cooldow
 
   // 2. Newer 429 (rate_limited_at >= probeStartedAt) is never cleared; 7d_oi calibrates when idle > 5m.
   {
-    const { root, vm, quota, runtimeRepo } = makeEnv(t, { vmId: 'vm-oi', accountId: 'acc-oi' })
+    const { root, vm, quota, runtimeRepo } = await makeEnv(t, { vmId: 'vm-oi', accountId: 'acc-oi' })
     quota.ingestHeaders(
       'acc-oi',
       {
@@ -479,7 +481,7 @@ test('#1776 active calibration respects 529 overload_until and newer 429 cooldow
 
 for (const key of ['5h', '7d', '7d_oi']) {
   test(`active calibration uses latest inference activity for ${key} settle time without fresh quota headers`, async (t) => {
-    const { root, vm, quota, runtimeRepo } = makeEnv(t)
+    const { root, vm, quota, runtimeRepo } = await makeEnv(t)
     quota.ingestHeaders(
       'acc-1',
       {

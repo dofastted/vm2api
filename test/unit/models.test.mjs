@@ -209,9 +209,9 @@ test('gatewayModelCatalog filters by key group_type', () => {
 })
 
 test('enabled GPT image models are listed for openai and all keys, never for anthropic keys', async () => {
-  const { openDatabase, closeDatabase } = await import('../../src/lib/db/database.mjs')
+  const { openTestDatabase } = await import('../lib/pg-test-db.mjs')
   const { loadGptModelPolicy, saveGptModelPolicy } = await import('../../src/lib/protocol/gpt-model-policy.mjs')
-  openDatabase({ dbPath: ':memory:' })
+  const databaseFixture = await openTestDatabase({ global: true })
   loadGptModelPolicy({ force: true })
   try {
     saveGptModelPolicy({ image_tools: { 'gpt-image-2.5-sunburst': { enabled: false } } })
@@ -228,7 +228,7 @@ test('enabled GPT image models are listed for openai and all keys, never for ant
     assert.equal(row.owned_by, 'openai')
     assert.equal(row.family, 'gpt-image')
   } finally {
-    closeDatabase()
+    await databaseFixture.close()
     loadGptModelPolicy({ force: true })
     clearModelsCache()
   }

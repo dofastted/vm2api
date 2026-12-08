@@ -27,11 +27,11 @@ const offSlot = {
   proxy_cli_enabled: true,
 }
 
-test('normalize fills defaults', () => {
+test('normalize fills defaults and clamps concurrency to 32', () => {
   const n = normalizeCredentialRefreshConfig({ interval_sec: 3, concurrency: 99 })
   assert.equal(n.enabled, true)
   assert.equal(n.interval_sec, 60)
-  assert.equal(n.concurrency, 8)
+  assert.equal(n.concurrency, 32)
   assert.equal(n.run_on_start, true)
 })
 
@@ -437,6 +437,14 @@ test('credential refresh monitor and markVmRefreshError report lifecycle refresh
   setOauthLifecycleTracker(fakeTracker)
   markVmRefreshError(vmPath, { ok: false, error: { code: 'invalid_grant', message: 'revoked' } })
   assert.deepEqual(events, [
-    { kind: 'ended', slotId: 'vm-77', provider: 'anthropic', status: 'revoked', reason: 'invalid_grant' },
+    {
+      kind: 'ended',
+      slotId: 'vm-77',
+      provider: 'anthropic',
+      status: 'revoked',
+      reason: 'oauth_invalid_grant',
+      endDetail: 'revoked',
+      actor: 'system',
+    },
   ])
 })

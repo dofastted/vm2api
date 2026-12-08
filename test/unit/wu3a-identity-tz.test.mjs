@@ -32,6 +32,10 @@ import { syncVmTimezoneFromProxy } from '../../src/lib/vm/proxy-timezone.mjs'
 import { isValidSlotUsername } from '../../src/lib/vm/slot-identity.mjs'
 import { persistVmTimezone } from '../../src/lib/vm/vm-registry.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
 test('workstation-fingerprint tracks taken usernames and preserves optional username/guest uid/gid', () => {
   const taken = takenFingerprintKeys([
     { id: 'vm-1', fingerprint: { hostname: 'h1', device_id: 'd1', guest_machine_id: 'm1', username: 'mchen84' } },

@@ -7,7 +7,7 @@ import { Readable } from 'node:stream'
 import { FULL_GEMINI_CAPABILITIES } from '../../src/lib/protocol/gemini-convert.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { closeDatabase, createDatabase } from '../../src/lib/db/database.mjs'
+import { openCaseDatabase } from '../lib/pg-test-db.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { buildApiKeyScope, createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
@@ -732,7 +732,7 @@ test('real M3 cools down the whole Google account for 5m (300s) on business 429,
 
 test('real M3 scopes 429 clearSessionStickiness to the failing pool without clearing identical session IDs in another pool', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-429-pool-sticky-'))
-  const db = createDatabase({ dbPath: path.join(dir, 'kin.db') })
+  const db = await openCaseDatabase(t)
   const repo = new SchedulerPoolsRepo(db)
 
   const makeEnv = (id) => ({
@@ -828,7 +828,6 @@ test('real M3 scopes 429 clearSessionStickiness to the failing pool without clea
   scheduler.setSchedulerRuntime(runtime)
   t.after(async () => {
     await runtime.shutdown({ drain: false, stopProcess: true })
-    closeDatabase(db)
     fs.rmSync(dir, { recursive: true, force: true })
   })
   await runtime.start({ waitMs: 5000, startLoops: false })

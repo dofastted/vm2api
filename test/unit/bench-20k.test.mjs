@@ -1716,7 +1716,7 @@ describe('bench-20k verify-closed-loop', () => {
   it('waits for drain and passes on clean closed-loop state', async () => {
     let poll = 0
     const sutServer = await startHttpServer((req, res) => {
-      if (req.url === '/api/panel/request-logs/stats') {
+      if (req.url === '/api/panel/request-logs/stats?refresh=1') {
         const queued = poll < 2 ? 5 : 0
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(

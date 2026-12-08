@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import {
   EvidenceStore,
   isAccountAuthEvent,
@@ -24,9 +24,10 @@ import { createCredentialLifecycleTracker } from '../../src/lib/stats/credential
 const DAY = 86_400_000
 const T0 = Date.parse('2026-12-01T00:00:00.000Z')
 
-function withEnv(fn) {
+async function withEnv(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-evidence-'))
-  const db = createDatabase({ dbPath: path.join(dir, 'kin.db') })
+  const fixture = await openTestDatabase()
+  const { db } = fixture
   const clock = { now: T0 }
   const store = new EvidenceStore({ dataDir: dir, db, now: () => clock.now })
   const run = async () => {
@@ -34,7 +35,7 @@ function withEnv(fn) {
       return await fn({ dir, db, clock, store, repo: new EvidenceFilesRepo(db) })
     } finally {
       store.stop()
-      db.close()
+      await fixture.close()
       fs.rmSync(dir, { recursive: true, force: true })
     }
   }
@@ -340,9 +341,10 @@ test('RequestLogStore in normal mode hands problem-request bodies to the evidenc
   })
 })
 
-test('lifecycle tracker notifies the ended listener with slot and reason', () => {
+test('lifecycle tracker notifies the ended listener with slot and reason', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-evidence-lc-'))
-  const db = createDatabase({ dbPath: path.join(dir, 'kin.db') })
+  const fixture = await openTestDatabase()
+  const { db } = fixture
   try {
     const events = []
     const tracker = createCredentialLifecycleTracker({ db, flushIntervalMs: 0, useWriteBehind: false })
@@ -354,7 +356,7 @@ test('lifecycle tracker notifies the ended listener with slot and reason', () =>
     assert.equal(events[0].reason, 'oauth_revoked')
     assert.equal(events[0].status, 'revoked')
   } finally {
-    db.close()
+    await fixture.close()
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })

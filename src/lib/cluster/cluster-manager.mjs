@@ -54,6 +54,13 @@ import {
   SshLink,
 } from './ssh-link.mjs'
 
+function endpointWriteError(error) {
+  if (error?.code === '23505' && error.constraint === 'idx_cluster_nodes_endpoint') {
+    return new ClusterError(409, 'node_exists', '该主机与用户已接入')
+  }
+  return error
+}
+
 export const HEALTH_INTERVAL_MS = 30_000
 // Two missed cycles: a snapshot this old says nothing about the node right now.
 export const HEALTH_STALE_MS = 2 * HEALTH_INTERVAL_MS
@@ -671,11 +678,16 @@ export class ClusterManager {
     if (this.repo.findByEndpoint(spec.host, spec.port, spec.username)) {
       throw new ClusterError(409, 'node_exists', '该主机与用户已接入')
     }
-    const node = this.repo.insert({
-      ...spec,
-      id: `node-${crypto.randomBytes(4).toString('hex')}`,
-      host_key_alg: spec.host_key_alg || 'unknown',
-    })
+    let node
+    try {
+      node = this.repo.insert({
+        ...spec,
+        id: `node-${crypto.randomBytes(4).toString('hex')}`,
+        host_key_alg: spec.host_key_alg || 'unknown',
+      })
+    } catch (err) {
+      throw endpointWriteError(err)
+    }
     this._attach(node)
     this._nodesChanged()
     return this._view(node)
@@ -833,14 +845,11 @@ export class ClusterManager {
           ? this.repo.updateLabel(id, edit.spec.label, edit.node.updated_at)
           : this.repo.update(id, edit.spec, edit.node.updated_at)
       } catch (err) {
-        if (String(err.message).includes('UNIQUE constraint failed: cluster_nodes.')) {
-          throw new ClusterError(409, 'node_exists', '该主机与用户已接入')
-        }
-        throw err
+        throw endpointWriteError(err)
       }
       if (!saved) throw nodeEditConflict()
       if (candidate) {
-        // No await between the final version check, SQLite CAS and adoption. Existing relay closures retain this link.
+        // No await between the final guard, the conditional database update and adoption. Existing relay closures retain this link.
         candidate.cleanup()
         edit.link.adopt(candidate, edit.generation)
         adopted = true

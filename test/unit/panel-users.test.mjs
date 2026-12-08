@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openCaseDatabase } from '../lib/pg-test-db.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { twoFactorKey } from '../../src/lib/core/panel-2fa.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
@@ -16,11 +16,22 @@ import {
   parseUserVmPage,
 } from '../../src/lib/admin/user-vm-directory.mjs'
 
-function tmpStore() {
+async function tmpStore(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-panel-users-'))
-  const db = createDatabase({ dataDir: dir })
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const db = await openCaseDatabase(t)
   return { dir, db, store: new PanelUserStore({ db, projectRoot: dir }) }
 }
+
+test('separate PostgreSQL handles do not share cached usernames', async (t) => {
+  const first = await tmpStore(t)
+  const second = await tmpStore(t)
+  const a = first.store.create({ username: 'same-name', password: 'first-password', role: 'admin' })
+  const b = second.store.create({ username: 'same-name', password: 'second-password', role: 'user' })
+  assert.notEqual(a.id, b.id)
+  assert.equal(first.store.authenticate('same-name', 'second-password'), null)
+  assert.equal(second.store.authenticate('same-name', 'second-password').id, b.id)
+})
 
 test('scrypt hash verifies and is not reversible', () => {
   const hashed = hashPassword('correct-horse')
@@ -30,8 +41,8 @@ test('scrypt hash verifies and is not reversible', () => {
   assert.doesNotMatch(hashed, /correct-horse/)
 })
 
-test('bootstrap seeds env admin once', () => {
-  const { store } = tmpStore()
+test('bootstrap seeds env admin once', async (t) => {
+  const { store } = await tmpStore(t)
   const first = store.bootstrapFromEnv({ username: 'admin', password: 'testpass1' })
   const second = store.bootstrapFromEnv({ username: 'admin', password: 'otherpass' })
   assert.equal(first.username, 'admin')
@@ -41,8 +52,8 @@ test('bootstrap seeds env admin once', () => {
   assert.equal(store.authenticate('admin', 'otherpass'), null)
 })
 
-test('bootstrap imports legacy env passwords without relaxing user password validation', () => {
-  const { store } = tmpStore()
+test('bootstrap imports legacy env passwords without relaxing user password validation', async (t) => {
+  const { store } = await tmpStore(t)
   for (const [username, password] of [
     ['admin', '123456'],
     ['legacy', 'short'],
@@ -65,8 +76,8 @@ test('bootstrap imports legacy env passwords without relaxing user password vali
   assert.throws(() => store.create({ username: 'reader', password: '123456' }), /密码至少 8 位/)
 })
 
-test('bootstrap preserves disabled admins and validates usernames', () => {
-  const { store } = tmpStore()
+test('bootstrap preserves disabled admins and validates usernames', async (t) => {
+  const { store } = await tmpStore(t)
   store.create({ username: 'owner', password: 'owner-pass', role: 'admin' })
   const admin = store.create({ username: 'admin', password: 'admin-pass', role: 'admin', enabled: false })
   const imported = store.bootstrapFromEnv({ username: 'admin', password: '123456' })
@@ -77,8 +88,8 @@ test('bootstrap preserves disabled admins and validates usernames', () => {
   assert.throws(() => store.bootstrapFromEnv({ username: '1bad', password: '123456' }), /用户名/)
 })
 
-test('create / authenticate / change password / roles', () => {
-  const { store } = tmpStore()
+test('create / authenticate / change password / roles', async (t) => {
+  const { store } = await tmpStore(t)
   store.bootstrapFromEnv({ username: 'admin', password: 'adminpass' })
   const viewer = store.create({ username: 'reader', password: 'reader-pass', role: 'user' })
   const superu = store.create({ username: 'ops', password: 'super-pass', role: 'super' })
@@ -93,23 +104,23 @@ test('create / authenticate / change password / roles', () => {
   assert.equal(publicUserView(updated).password_hash, undefined)
 })
 
-test('cannot remove or demote the last admin', () => {
-  const { store } = tmpStore()
+test('cannot remove or demote the last admin', async (t) => {
+  const { store } = await tmpStore(t)
   const admin = store.create({ username: 'admin', password: 'adminpass', role: 'admin' })
   assert.throws(() => store.update(admin.id, { role: 'user' }), /最后一个管理员/)
   assert.throws(() => store.update(admin.id, { enabled: false }), /最后一个管理员/)
   assert.throws(() => store.remove(admin.id), /最后一个管理员/)
 })
 
-test('rejects bad username / short password / unknown role', () => {
-  const { store } = tmpStore()
+test('rejects bad username / short password / unknown role', async (t) => {
+  const { store } = await tmpStore(t)
   assert.throws(() => store.create({ username: '1bad', password: 'longenough', role: 'user' }), /用户名/)
   assert.throws(() => store.create({ username: 'okuser', password: 'short', role: 'user' }), /密码/)
   assert.throws(() => store.create({ username: 'okuser', password: 'longenough', role: 'root' }), /角色/)
 })
 
-function ownedStore(t) {
-  const fixture = tmpStore()
+async function ownedStore(t) {
+  const fixture = await tmpStore(t)
   t.after(() => {
     fixture.db.close()
     fs.rmSync(fixture.dir, { recursive: true, force: true })
@@ -117,8 +128,8 @@ function ownedStore(t) {
   return fixture
 }
 
-test('user concurrency defaults to 5, is visible, and can be changed', (t) => {
-  const { store } = ownedStore(t)
+test('user concurrency defaults to 5, is visible, and can be changed', async (t) => {
+  const { store } = await ownedStore(t)
   const plain = store.create({ username: 'tenant', password: 'tenant-pass' })
   const heavy = store.create({ username: 'heavy', password: 'heavy-pass', concurrency: 12 })
   assert.equal(publicUserView(plain).concurrency, 5)
@@ -134,8 +145,8 @@ test('user concurrency defaults to 5, is visible, and can be changed', (t) => {
   assert.equal(store.getById(plain.id).concurrency, 1)
 })
 
-test('user concurrency rejects non-integers and values outside 0–1000', (t) => {
-  const { store } = ownedStore(t)
+test('user concurrency rejects non-integers and values outside 0–1000', async (t) => {
+  const { store } = await ownedStore(t)
   const user = store.create({ username: 'tenant', password: 'tenant-pass', concurrency: 7 })
   for (const bad of [-1, 1001, 2.5, '8', 'abc', true, Number.NaN, Number.POSITIVE_INFINITY]) {
     assert.throws(() => store.update(user.id, { concurrency: bad }), { code: 'invalid_concurrency' }, String(bad))
@@ -149,8 +160,8 @@ test('user concurrency rejects non-integers and values outside 0–1000', (t) =>
   assert.equal(store.getByUsername('other'), null)
 })
 
-test('a changed user concurrency applies to the next key request', (t) => {
-  const { db, store } = ownedStore(t)
+test('a changed user concurrency applies to the next key request', async (t) => {
+  const { db, store } = await ownedStore(t)
   const keys = new ApiKeyStore({ db })
   const user = store.create({ username: 'tenant', password: 'tenant-pass' })
   const key = keys.create({ name: 'k', max_concurrency: 0, user_id: user.id })
@@ -189,8 +200,8 @@ function seedOwnedVm(project, id, owner, extra = {}) {
   return vm
 }
 
-test('deleting a user reclaims assigned VMs while preserving private and unrelated slots', (t) => {
-  const { dir, db, store } = tmpStore()
+test('deleting a user reclaims assigned VMs while preserving private and unrelated slots', async (t) => {
+  const { dir, db, store } = await tmpStore(t)
   t.after(() => {
     db.close()
     fs.rmSync(dir, { recursive: true, force: true })
@@ -218,8 +229,8 @@ test('deleting a user reclaims assigned VMs while preserving private and unrelat
   assert.deepEqual(read('public'), publicVm)
 })
 
-test('rejected user deletions leave assigned VMs with their owners', (t) => {
-  const { dir, db, store } = tmpStore()
+test('rejected user deletions leave assigned VMs with their owners', async (t) => {
+  const { dir, db, store } = await tmpStore(t)
   t.after(() => {
     db.close()
     fs.rmSync(dir, { recursive: true, force: true })
@@ -236,8 +247,8 @@ test('rejected user deletions leave assigned VMs with their owners', (t) => {
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'vms', 'admin-vm.json'), 'utf8')), adminVm)
 })
 
-test('a VM write failure does not soft-delete the user', (t) => {
-  const { dir, db, store } = tmpStore()
+test('a VM write failure does not soft-delete the user', async (t) => {
+  const { dir, db, store } = await tmpStore(t)
   t.after(() => {
     db.close()
     fs.rmSync(dir, { recursive: true, force: true })
@@ -253,8 +264,8 @@ test('a VM write failure does not soft-delete the user', (t) => {
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'vms', 'assigned.json'), 'utf8')), assigned)
 })
 
-test('deleting a user clears its 2FA state while rejected deletions preserve it', (t) => {
-  const { dir, db, store } = tmpStore()
+test('deleting a user clears its 2FA state while rejected deletions preserve it', async (t) => {
+  const { dir, db, store } = await tmpStore(t)
   t.after(() => {
     db.close()
     fs.rmSync(dir, { recursive: true, force: true })
@@ -281,8 +292,8 @@ test('deleting a user clears its 2FA state while rejected deletions preserve it'
   assert.ok(settings.get(twoFactorKey(admin.username), null))
 })
 
-test('a failed slot reclaim keeps the user and its 2FA so the deletion can be retried', (t) => {
-  const { dir, db, store } = tmpStore()
+test('a failed slot reclaim keeps the user and its 2FA so the deletion can be retried', async (t) => {
+  const { dir, db, store } = await tmpStore(t)
   t.after(() => {
     db.close()
     fs.rmSync(dir, { recursive: true, force: true })

@@ -6,12 +6,22 @@ import path from 'node:path'
 import { AccountQuota, extraHeadersFromLimitError } from '../../src/lib/pool/account-quota.mjs'
 import { parseResetMs } from '../../src/lib/pool/quota-window.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
+// These repository assertions read immediately after a mutation. The dedicated
+// write-behind cases below supply their own pool and exercise deferred flushing.
+function immediateQuota(options) {
+  return new AccountQuota({ ...options, writeBehindQuota: false })
+}
+
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'kin-quota-'))
 }
 
 test('ensure seeds account and is idempotent', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: {},
     accounts: [{ account_id: 'a1', vm_id: 'vm-1', email: 'a@x' }],
@@ -24,7 +34,7 @@ test('ensure seeds account and is idempotent', () => {
 })
 
 test('a model entitlement rejection is persisted for that account and model', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   q.ensure({ account_id: 'a-denied' })
   q.markModelUnsupported('a-denied', 'claude-fable-5')
   const until = q.repo.get('a-denied').unified.model_denied_until['claude-fable-5']
@@ -35,7 +45,7 @@ test('a model entitlement rejection is persisted for that account and model', ()
 })
 
 test('a Fable usage-credits rejection blocks Fable and leaves a panel marker until a success', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   q.ensure({ account_id: 'a-credits' })
   q.markFableCreditsRequired('a-credits', 'claude-fable-5-2', 60_000)
   const u = q.repo.get('a-credits').unified
@@ -53,7 +63,7 @@ function futureReset(msFromNow) {
 }
 
 test('ingestHeaders updates unified windows + counters + allocations', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   q.ingestHeaders(
     'a2',
     {
@@ -76,7 +86,7 @@ test('ingestHeaders updates unified windows + counters + allocations', () => {
 })
 
 test('ingestHeaders countRequest:false does not overwrite Extra with hello 0%', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   q.ingestHeaders('a-health', {
     'anthropic-ratelimit-unified-5h-utilization': '0.91',
     'anthropic-ratelimit-unified-5h-status': 'rejected',
@@ -101,7 +111,7 @@ test('ingestHeaders countRequest:false does not overwrite Extra with hello 0%', 
 })
 
 test('ingestHeaders accumulates cache tokens and mirrors the session window', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   const windows = []
   q.attachRuntimeRepo({ updateWindow: (accountId, patch) => windows.push({ accountId, ...patch }) })
   q.ingestHeaders(
@@ -130,7 +140,7 @@ test('ingestHeaders accumulates cache tokens and mirrors the session window', ()
 })
 
 test('ingestHeaders reads OpenAI prompt_tokens_details cache fields', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   q.ingestHeaders(
     'a-oa',
     {},
@@ -148,7 +158,7 @@ test('ingestHeaders reads OpenAI prompt_tokens_details cache fields', () => {
 })
 
 test('test-chat last_probe does not overwrite a successful usage probe', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   q.recordLastProbe('a-keep', { ok: true, source: 'vm-oauth-usage' })
   q.recordLastProbe('a-keep', {
     ok: false,
@@ -161,7 +171,7 @@ test('test-chat last_probe does not overwrite a successful usage probe', () => {
 })
 
 test('canAccept blocks at safety ratio and records last_blocked', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: { quota: { safety_ratio: 0.95, block_on_5h: true, block_on_7d: true } },
   })
@@ -174,7 +184,7 @@ test('canAccept blocks at safety ratio and records last_blocked', () => {
 })
 
 test('cli rate_limit_event blocks via status', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   q.ingestCliRateLimit('a4', { rateLimitType: 'five_hour', status: 'rejected', resetsAt: 1893456000 })
   const gate = q.canAccept('a4')
   assert.equal(gate.ok, false)
@@ -182,7 +192,7 @@ test('cli rate_limit_event blocks via status', () => {
 })
 
 test('official 26 percent does not trip the quota gate', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: { quota: { safety_ratio: 0.85, block_on_5h: true, block_on_7d: true } },
   })
@@ -215,7 +225,7 @@ test('extraHeadersFromLimitError fills Extra 5h + reset from the text when wrap 
 })
 
 test('limit error without a fresh reset does not inherit the elapsed reset', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   const elapsed = String(Math.floor((Date.now() - 3_600_000) / 1000))
   q.ingestHeaders('elapsed-5h', {
     'anthropic-ratelimit-unified-5h-status': 'allowed',
@@ -233,7 +243,7 @@ test('limit error without a fresh reset does not inherit the elapsed reset', () 
 })
 
 test('cli rate_limit_event copies unifiedWindows utilization', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   q.ingestCliRateLimit('a4-util', {
     rateLimitType: 'five_hour',
     status: 'allowed',
@@ -246,7 +256,7 @@ test('cli rate_limit_event copies unifiedWindows utilization', () => {
 })
 
 test('tryAcquire enforces and releases the configured concurrency cap', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     accounts: [{ account_id: 'acc-reserve', max_concurrency: 1, concurrency_override: 1 }],
   })
@@ -259,10 +269,10 @@ test('tryAcquire enforces and releases the configured concurrency cap', () => {
 
 test('state persists across re-open (same dataDir)', () => {
   const dir = tmpDir()
-  const q1 = new AccountQuota({ dataDir: dir, config: {} })
+  const q1 = immediateQuota({ dataDir: dir, config: {} })
   q1.ingestHeaders('a5', { 'anthropic-ratelimit-unified-7d-utilization': '0.5' }, { input_tokens: 7, output_tokens: 3 })
 
-  const q2 = new AccountQuota({ dataDir: dir, config: {} })
+  const q2 = immediateQuota({ dataDir: dir, config: {} })
   const acc = q2.snapshot().accounts.find((a) => a.account_id === 'a5')
   assert.ok(acc)
   assert.equal(acc.unified['7d'].utilization, 0.5)
@@ -272,7 +282,7 @@ test('state persists across re-open (same dataDir)', () => {
 })
 
 test('allocations trimmed to 50 per account', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   for (let i = 0; i < 60; i++) {
     q.ingestHeaders('a6', { 'anthropic-ratelimit-unified-5h-utilization': String(i / 100) })
   }
@@ -283,7 +293,7 @@ test('allocations trimmed to 50 per account', () => {
 })
 
 test('max_concurrency 0 blocks instead of treating as unlimited', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: { concurrency: { default_max_per_account: 20 } } })
+  const q = immediateQuota({ dataDir: tmpDir(), config: { concurrency: { default_max_per_account: 20 } } })
   q.ensure({ account_id: 'zero', max_concurrency: 0 })
   q.setMaxConcurrency('zero', 0, { override: true })
   const gate = q.canAccept('zero')
@@ -293,7 +303,7 @@ test('max_concurrency 0 blocks instead of treating as unlimited', () => {
 })
 
 test('rebindToVm moves the UUID row onto the new slot', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   q.ensure({ account_id: '1c5a7a73', vm_id: 'vm-02', email: 'old@x' })
   q.rebindToVm('1c5a7a73', 'vm-04', { email: 'new@x' })
   const acc = q.snapshot().accounts.find((a) => a.account_id === '1c5a7a73')
@@ -302,7 +312,7 @@ test('rebindToVm moves the UUID row onto the new slot', () => {
 })
 
 test('concurrency inflight gate stays in memory', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: { concurrency: { default_max_per_account: 1 } } })
+  const q = immediateQuota({ dataDir: tmpDir(), config: { concurrency: { default_max_per_account: 1 } } })
   q.ensure({ account_id: 'a7' })
   q.setMaxConcurrency('a7', 1, { override: true })
   q.acquire('a7')
@@ -314,7 +324,7 @@ test('concurrency inflight gate stays in memory', () => {
 })
 
 test('rpm window blocks then recovers', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   q.ensure({ account_id: 'rpm-acc', max_concurrency: 8 })
   q.setMaxRpm('rpm-acc', 2, { override: true })
   assert.equal(q.tryAcquire('rpm-acc').ok, true)
@@ -329,7 +339,7 @@ test('rpm window blocks then recovers', () => {
 })
 
 test('max_rpm 0 is unlimited', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   q.ensure({ account_id: 'rpm-off', max_concurrency: 8, max_rpm: 0 })
   for (let i = 0; i < 5; i++) {
     assert.equal(q.tryAcquire('rpm-off').ok, true)
@@ -339,7 +349,7 @@ test('max_rpm 0 is unlimited', () => {
 })
 
 test('quota gate still blocks before RPM wait', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: { quota: { safety_ratio: 0.85, block_on_5h: true, block_on_7d: true } },
   })
@@ -355,7 +365,7 @@ test('quota gate still blocks before RPM wait', () => {
 })
 
 test('ingestOAuthUsage stores 5h/7d and isolated fable limit', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: { quota: { safety_ratio: 0.95, block_on_5h: true, block_on_7d: true } },
   })
@@ -389,7 +399,7 @@ test('ingestOAuthUsage stores 5h/7d and isolated fable limit', () => {
 })
 
 test('official /usage 429 keeps the last successful probe', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: { quota: { safety_ratio: 0.95, block_on_5h: true, block_on_7d: true } },
   })
@@ -419,7 +429,7 @@ test('official /usage 429 keeps the last successful probe', () => {
 })
 
 test('usage ok plus fable 401 does not poison last_probe with revoke text', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: { quota: { safety_ratio: 0.95, block_on_5h: true, block_on_7d: true } },
   })
@@ -451,7 +461,7 @@ test('usage ok plus fable 401 does not poison last_probe with revoke text', () =
 })
 
 test('Fable 403 does not classify Pro when official usage cannot verify the grant', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   q.ingestOAuthUsage('acc-uncertain-403', {
     ok: false,
     usage_status: 500,
@@ -464,7 +474,7 @@ test('Fable 403 does not classify Pro when official usage cannot verify the gran
 })
 
 test('official usage without Fable evidence does not classify an unprobed account as Pro', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   q.ingestOAuthUsage('acc-unprobed', {
     ok: true,
     usage_status: 200,
@@ -478,7 +488,7 @@ test('official usage without Fable evidence does not classify an unprobed accoun
 })
 
 test('complete official usage without Fable classifies Pro', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   q.ingestOAuthUsage('acc-complete-pro', {
     ok: true,
     usage_status: 200,
@@ -494,7 +504,7 @@ test('complete official usage without Fable classifies Pro', () => {
 })
 
 test('complete official usage overrides a stale profile tier', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   q.ensure({ account_id: 'acc-stale-profile' })
   q.setAccountTier('acc-stale-profile', 'max', { source: 'profile' })
   q.ingestOAuthUsage('acc-stale-profile', {
@@ -512,7 +522,7 @@ test('complete official usage overrides a stale profile tier', () => {
 })
 
 test('setup-token usage scope failure preserves historical tier and does not mark grant dead', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   q.ensure({ account_id: 'acc-setup-scope' })
   q.setAccountTier('acc-setup-scope', 'max', { source: 'usage' })
   q.ingestOAuthUsage('acc-setup-scope', {
@@ -530,7 +540,7 @@ test('setup-token usage scope failure preserves historical tier and does not mar
 })
 
 test('incomplete official usage without Fable does not downgrade a stored Max', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   q.ensure({ account_id: 'acc-incomplete-max' })
   q.setAccountTier('acc-incomplete-max', 'max', { source: 'usage' })
   q.ingestOAuthUsage('acc-incomplete-max', {
@@ -546,7 +556,7 @@ test('incomplete official usage without Fable does not downgrade a stored Max', 
 })
 
 test('clearGrantRevokeLeftover drops stale revoke after refresh', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: { quota: { safety_ratio: 0.95, block_on_5h: true, block_on_7d: true } },
   })
@@ -567,7 +577,7 @@ test('clearGrantRevokeLeftover drops stale revoke after refresh', () => {
 })
 
 test('clearGrantRevokeLeftover keeps stored Max off leftover Fable revoke', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: { quota: { safety_ratio: 0.95, block_on_5h: true, block_on_7d: true } },
   })
@@ -598,7 +608,7 @@ test('clearGrantRevokeLeftover keeps stored Max off leftover Fable revoke', () =
 })
 
 test('fable 429 without 7d_oi window does not invent a full Fable quota', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: { quota: { safety_ratio: 0.95, block_on_5h: true, block_on_7d: true } },
   })
@@ -619,7 +629,7 @@ test('fable 429 without 7d_oi window does not invent a full Fable quota', () => 
 })
 
 test('official usage without Fable hop does not turn leftover 429 into Pro', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: { quota: { safety_ratio: 0.95, block_on_5h: true, block_on_7d: true } },
   })
@@ -655,7 +665,7 @@ test('official usage without Fable hop does not turn leftover 429 into Pro', () 
 })
 
 test('Fable hop alone does not classify Pro; complete usage can flip stored Pro to Max', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: { quota: { safety_ratio: 0.95, block_on_5h: true, block_on_7d: true } },
   })
@@ -688,7 +698,7 @@ test('Fable hop alone does not classify Pro; complete usage can flip stored Pro 
 })
 
 test('7d_oi window is Fable-only and does not block the account', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: { quota: { safety_ratio: 0.95, block_on_5h: true, block_on_7d: true } },
   })
@@ -705,7 +715,7 @@ test('7d_oi window is Fable-only and does not block the account', () => {
 })
 
 test('7d_oi rejected with elapsed second-level reset is not Fable-limited', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: { quota: { safety_ratio: 0.95, block_on_5h: true, block_on_7d: true } },
   })
@@ -725,7 +735,7 @@ test('7d_oi rejected with elapsed second-level reset is not Fable-limited', () =
 })
 
 test('7d_oi rejected without reset stays Fable-limited', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   const acc = q.ensure({ account_id: 'acc-oi-no-reset' })
   acc.unified['7d_oi'] = { utilization: 1, status: 'rejected' }
   q.repo.save(acc)
@@ -734,7 +744,7 @@ test('7d_oi rejected without reset stays Fable-limited', () => {
 })
 
 test('7d_oi rejected with future second-level reset stays Fable-limited', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   const now = Date.parse('2026-10-19T09:00:00Z')
   const resetSec = '1792810800'
   const acc = q.ensure({ account_id: 'acc-oi-future' })
@@ -746,7 +756,7 @@ test('7d_oi rejected with future second-level reset stays Fable-limited', () => 
 })
 
 test('persistEffectiveWindows clears elapsed unified 7d_oi', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   const now = Date.parse('2026-10-19T09:00:00Z')
   const acc = q.ensure({ account_id: 'acc-wipe-oi' })
   acc.unified['7d_oi'] = { utilization: 1, reset: '1792206000', status: 'rejected' }
@@ -760,7 +770,7 @@ test('persistEffectiveWindows clears elapsed unified 7d_oi', () => {
 })
 
 test('probe 5h rejected with no last_used stays a hard block until reset', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: { quota: { safety_ratio: 0.95, block_on_5h: true, block_on_7d: true } },
   })
@@ -778,7 +788,7 @@ test('probe 5h rejected with no last_used stays a hard block until reset', () =>
 })
 
 test('official probe fills Extra reset when Extra has usage but no reset', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   q.ingestHeaders('acc-no-reset', {
     'anthropic-ratelimit-unified-5h-utilization': '0.44',
     'anthropic-ratelimit-unified-5h-status': 'allowed',
@@ -798,7 +808,7 @@ test('official probe fills Extra reset when Extra has usage but no reset', () =>
 })
 
 test('official leftover 100% does not overwrite live Extra allowed', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: { quota: { safety_ratio: 0.95, block_on_5h: true, block_on_7d: true } },
   })
@@ -822,7 +832,7 @@ test('official leftover 100% does not overwrite live Extra allowed', () => {
 })
 
 test('successful probe overwrites leftover rejected when official percent is low', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   q.ingestHeaders(
     'acc-stale-status',
     {
@@ -846,7 +856,7 @@ test('successful probe overwrites leftover rejected when official percent is low
 })
 
 test('probe 5h rejected stays blocked when last_used is missing', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: { quota: { safety_ratio: 0.95, block_on_5h: true, block_on_7d: true } },
   })
@@ -867,7 +877,7 @@ test('probe 5h rejected stays blocked when last_used is missing', () => {
 })
 
 test('probe 5h rejected stays blocked when the slot was used in this window', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: { quota: { safety_ratio: 0.95, block_on_5h: true, block_on_7d: true } },
   })
@@ -887,7 +897,7 @@ test('probe 5h rejected stays blocked when the slot was used in this window', ()
 })
 
 test('persistEffectiveWindows writes a cleared 5h after reset elapsed', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   q.ingestOAuthUsage('acc-persist', {
     ok: true,
     source: 'vm-oauth-usage',
@@ -907,7 +917,7 @@ test('persistEffectiveWindows writes a cleared 5h after reset elapsed', () => {
 })
 
 test('elapsed 5h reset is not a hard block even after a live header write', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: { quota: { safety_ratio: 0.95, block_on_5h: true, block_on_7d: true } },
   })
@@ -920,7 +930,7 @@ test('elapsed 5h reset is not a hard block even after a live header write', () =
 })
 
 test('429 unified exhausted marks headers rejected without inventing official 100%', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   q.ingestHeaders(
     'acc-429',
     {
@@ -938,7 +948,7 @@ test('429 unified exhausted marks headers rejected without inventing official 10
 })
 
 test('exhausted 429 with only a seven_day claim rejects 7d, not 5h', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   q.ingestHeaders('acc-claim7', {
     'anthropic-ratelimit-unified-5h-utilization': '0.1',
     'anthropic-ratelimit-unified-5h-status': 'allowed',
@@ -954,7 +964,7 @@ test('exhausted 429 with only a seven_day claim rejects 7d, not 5h', () => {
 })
 
 test('local 429 without quota evidence does not reject the 5h window', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   q.ingestHeaders('acc-local-429', {
     'anthropic-ratelimit-unified-5h-utilization': '0.23',
     'anthropic-ratelimit-unified-5h-status': 'allowed',
@@ -987,7 +997,7 @@ test('local 429 without quota evidence does not reject the 5h window', () => {
 })
 
 test('stuck 5h header with growing tokens does not lift official utilization', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: { quota: { block_on_5h: true }, tiers: { default: { limit_5h: 0.85 } } },
   })
@@ -1016,7 +1026,7 @@ test('stuck 5h header with growing tokens does not lift official utilization', (
 })
 
 test('official /usage 40 percent is 0.40 and stays under the 80 percent gate', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: { quota: { safety_ratio: 0.85, weekly_safety_ratio: 0.8, block_on_5h: true, block_on_7d: true } },
   })
@@ -1037,7 +1047,7 @@ test('official /usage 40 percent is 0.40 and stays under the 80 percent gate', (
 })
 
 test('persistEffectiveWindows clears leftover quota cooldown when official is under the gate', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: { quota: { safety_ratio: 0.85, block_on_5h: true, block_on_7d: true } },
   })
@@ -1074,7 +1084,7 @@ test('persistEffectiveWindows clears leftover quota cooldown when official is un
 })
 
 test('official 0.44 allowed overwrites local 0.9 and clears quota cooldown', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: { quota: { safety_ratio: 0.85, block_on_5h: true, block_on_7d: true } },
   })
@@ -1116,7 +1126,7 @@ test('official 0.44 allowed overwrites local 0.9 and clears quota cooldown', () 
 })
 
 test('/usage 40 writes Extra 0.40; 1 percent writes 0.01 not 1.0', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: { quota: { safety_ratio: 0.85, block_on_5h: true } } })
+  const q = immediateQuota({ dataDir: tmpDir(), config: { quota: { safety_ratio: 0.85, block_on_5h: true } } })
   q.ingestOAuthUsage('acc-scale', {
     ok: true,
     source: 'official-cc-usage',
@@ -1135,7 +1145,7 @@ test('/usage 40 writes Extra 0.40; 1 percent writes 0.01 not 1.0', () => {
 })
 
 test('official 0.90 plus header 0.40 is schedulable', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: { quota: { safety_ratio: 0.85, weekly_safety_ratio: 0.8, block_on_5h: true, block_on_7d: true } },
   })
@@ -1156,7 +1166,7 @@ test('official 0.90 plus header 0.40 is schedulable', () => {
 })
 
 test('header 0.90 plus official 0.40 hits the 5h gate', () => {
-  const q = new AccountQuota({
+  const q = immediateQuota({
     dataDir: tmpDir(),
     config: { quota: { safety_ratio: 0.85, weekly_safety_ratio: 0.8, block_on_5h: true, block_on_7d: true } },
   })
@@ -1175,7 +1185,7 @@ test('header 0.90 plus official 0.40 hits the 5h gate', () => {
 })
 
 test('elapsed Extra is not restored from leftover official 100%', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: { quota: { safety_ratio: 0.85, block_on_5h: true } } })
+  const q = immediateQuota({ dataDir: tmpDir(), config: { quota: { safety_ratio: 0.85, block_on_5h: true } } })
   const nextReset = new Date(Date.now() + 4 * 3600_000).toISOString()
   q.ingestOAuthUsage('acc-restore', {
     ok: true,
@@ -1198,7 +1208,7 @@ test('elapsed Extra is not restored from leftover official 100%', () => {
 })
 
 test('already-wiped Extra stays empty when official leftover is still 100%', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: { quota: { safety_ratio: 0.85, block_on_5h: true } } })
+  const q = immediateQuota({ dataDir: tmpDir(), config: { quota: { safety_ratio: 0.85, block_on_5h: true } } })
   const nextReset = new Date(Date.now() + 4 * 3600_000).toISOString()
   q.ingestOAuthUsage('acc-stale-wipe', {
     ok: true,
@@ -1223,7 +1233,7 @@ test('already-wiped Extra stays empty when official leftover is still 100%', () 
 })
 
 test('persistEffectiveWindows heals Extra overwritten by leftover official 100%', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: { quota: { safety_ratio: 0.85, block_on_5h: true } } })
+  const q = immediateQuota({ dataDir: tmpDir(), config: { quota: { safety_ratio: 0.85, block_on_5h: true } } })
   const reset = futureReset(4 * 3600_000)
   q.ingestHeaders('acc-heal', {
     'anthropic-ratelimit-unified-5h-utilization': '0.36',
@@ -1248,7 +1258,7 @@ test('persistEffectiveWindows heals Extra overwritten by leftover official 100%'
 })
 
 test('elapsed header reset wipes Extra and becomes schedulable', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: { quota: { safety_ratio: 0.85, block_on_5h: true } } })
+  const q = immediateQuota({ dataDir: tmpDir(), config: { quota: { safety_ratio: 0.85, block_on_5h: true } } })
   q.ingestHeaders('acc-wipe', {
     'anthropic-ratelimit-unified-5h-utilization': '0.91',
     'anthropic-ratelimit-unified-5h-status': 'rejected',
@@ -1279,7 +1289,7 @@ function seedEndedFiveHour(q, id, { at, endedAt }) {
 }
 
 test('a probe after a 5h rollover marks the ended Extra window stale and keeps its own sample time', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   const H = 3600_000
   const now = Date.now()
   const lastRead = now - 4.5 * H
@@ -1311,7 +1321,7 @@ test('a probe after a 5h rollover marks the ended Extra window stale and keeps i
 })
 
 test('a response naming only 7d does not refresh the 5h sample time', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   const H = 3600_000
   const now = Date.now()
   const reset5 = String(Math.floor((now + 2 * H) / 1000))
@@ -1335,7 +1345,7 @@ test('a response naming only 7d does not refresh the 5h sample time', () => {
 })
 
 test('a new 5h reading does not inherit utilization from a window that already ended', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   const H = 3600_000
   const now = Date.now()
   seedEndedFiveHour(q, 'acc-carry', { at: now - 4.5 * H, endedAt: now - 4.3 * H })
@@ -1351,7 +1361,7 @@ test('a new 5h reading does not inherit utilization from a window that already e
 })
 
 test('complete usage may replace a profile-sourced tier', async () => {
-  const quota = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const quota = immediateQuota({ dataDir: tmpDir(), config: {} })
   quota.ensure({ account_id: 'acct-profile', vm_id: 'vm-01' })
   quota.setAccountTier('acct-profile', 'pro', { source: 'profile' })
   quota.setAccountTier('acct-profile', 'max')
@@ -1370,7 +1380,7 @@ test('complete usage may replace a profile-sourced tier', async () => {
 })
 
 test('a 限额查询 Fable hop that needs usage credits sets the same mark, and a Fable success lifts it', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = immediateQuota({ dataDir: tmpDir(), config: {} })
   q.ensure({ account_id: 'a-probe-credits' })
   q.ingestOAuthUsage('a-probe-credits', {
     ok: true,
@@ -1399,7 +1409,7 @@ test('a 限额查询 Fable hop that needs usage credits sets the same mark, and 
 
 test('AccountQuota drops ROW_NUMBER full-table scan, maintains bounded 5-entry ring, and caches snapshot() for 200ms', () => {
   const dir = tmpDir()
-  const q = new AccountQuota({ dataDir: dir, config: {} })
+  const q = immediateQuota({ dataDir: dir, config: {} })
   assert.equal(q._batchAllocsStmt, undefined, 'ROW_NUMBER() full-table scan statement must be removed')
 
   for (let i = 1; i <= 8; i += 1) {
@@ -1429,7 +1439,7 @@ test('AccountQuota drops ROW_NUMBER full-table scan, maintains bounded 5-entry r
   assert.equal(s2.accounts.find((a) => a.account_id === 'ring-acc').recent_allocations.length, 5)
 
   // Reopen cold instance -> hydrates once via indexed per-account statement, then serves from ring/cache
-  const q2 = new AccountQuota({ dataDir: dir, config: {} })
+  const q2 = immediateQuota({ dataDir: dir, config: {} })
   const reopened = q2.snapshot().accounts.find((a) => a.account_id === 'ring-acc')
   assert.equal(reopened.recent_allocations.length, 5)
   assert.equal(reopened.recent_allocations[0].util_5h, 0.8)

@@ -20,6 +20,10 @@ import { activeHoursOf, evaluateActiveHours } from '../../src/lib/pool/active-ho
 import { markCodexGrantDead, persistCodexCredentialState } from '../../src/lib/vm/codex-slot.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
 const mockRuntimes = new Map()
 
 function mockCodexRuntimeFor(projectRoot) {
@@ -441,7 +445,7 @@ test('quota 429 hops the next GPT slot and records 5h/7d extra', async () => {
   assert.equal(spent.codex.usage.quota.utilization_5h, 1)
   assert.equal(spent.schedulable, true)
   assert.equal(spent.schedule_disabled_reason ?? null, null)
-  assert.equal(spent.claude?.temp_unschedulable_reason || spent.temp_unschedulable_reason, 'quota_5h_header')
+  assert.equal(spent.claude?.temp_unschedulable_reason ?? spent.temp_unschedulable_reason ?? null, null)
   assert.equal(spent.status, 'running')
   fs.rmSync(root, { recursive: true, force: true })
 })
@@ -478,8 +482,9 @@ test('persistCodexUsage keeps switch on and clears restriction after the 5h wind
     },
   })
   const spent = getVm(root, 'vm-gpt-a')
+  assert.equal(Date.parse(spent.codex.extra.codex_limited_until), now + 60_000)
   assert.equal(spent.schedulable, true)
-  assert.equal(spent.claude?.temp_unschedulable_reason || spent.temp_unschedulable_reason, 'quota_5h_header')
+  assert.equal(spent.claude?.temp_unschedulable_reason ?? spent.temp_unschedulable_reason ?? null, null)
   persistCodexUsage(root, 'vm-gpt-a', {
     now: now + 61_000,
     headers: {
@@ -492,6 +497,7 @@ test('persistCodexUsage keeps switch on and clears restriction after the 5h wind
   assert.equal(restored.schedulable, true)
   assert.equal(restored.schedule_disabled_reason ?? null, null)
   assert.equal(restored.claude?.temp_unschedulable_reason, undefined)
+  assert.equal(restored.codex.extra.codex_limited_until, undefined)
   fs.rmSync(root, { recursive: true, force: true })
 })
 

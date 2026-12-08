@@ -19,9 +19,10 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { redactSecrets } from '../core/security.mjs'
 import { sanitizeErrorDetailsForLog, sanitizeErrorToken } from '../core/errors.mjs'
-import { DB_INSTANCE_ID, getDb, getPgPool, isDbOpen, resolveStoreDb, withSavepoint } from '../db/database.mjs'
+import { DB_INSTANCE_ID, getDb, isDbOpen, resolveStoreDb, withSavepoint } from '../db/database.mjs'
 import { usagePoolEnabled, usageRead } from '../db/sqlite-pool.mjs'
 import { enqueueWrite, writeBehindArmed } from '../db/write-behind.mjs'
+import { isPrimaryDb, resolveRepoPgPool } from '../db/pg/repo-helper.mjs'
 import { getPgLogWriter, runRetentionCleanupAsync } from '../db/pg/pg-log-writer.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
 import { UsageLogsRepo } from '../db/repos/usage-logs-repo.mjs'
@@ -732,6 +733,7 @@ export class RequestLogStore {
 
   _getCache() {
     if (this._cache) return this._cache
+    if (!isPrimaryDb(this.db)) return null
     try {
       return getCacheRuntime()
     } catch {
@@ -744,15 +746,13 @@ export class RequestLogStore {
     if (this._pgLogWriter) {
       return this._pgLogWriter.stats?.().closed ? null : this._pgLogWriter
     }
-    if (this.db?.engine !== 'postgres') return null
+    if (!isPrimaryDb(this.db)) return null
     const writer = getPgLogWriter()
     return writer && !writer.stats?.().closed ? writer : null
   }
 
   _resolvePgPool() {
-    if (this._pgPool) return this._pgPool
-    if (this.db?.engine !== 'postgres') return null
-    return getPgPool()
+    return resolveRepoPgPool(this.db, this._pgPool)
   }
 
   _resolveVmOwner(vmId) {
@@ -885,7 +885,7 @@ export class RequestLogStore {
         this._totalRowsRefreshPromise = (async () => {
           try {
             const est = await pool.query(
-              "SELECT COALESCE(reltuples, -1)::bigint AS est FROM pg_class WHERE relname = 'usage_logs' LIMIT 1",
+              "SELECT COALESCE(reltuples, -1)::bigint AS est FROM pg_class WHERE oid = 'usage_logs'::regclass",
             )
             let count = Number(est?.rows?.[0]?.est ?? -1)
             if (!Number.isFinite(count) || count < 0) {

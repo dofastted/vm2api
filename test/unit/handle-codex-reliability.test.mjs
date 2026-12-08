@@ -11,6 +11,10 @@ import { ownsCodexKernelInFlight } from '../../src/lib/transport/codex-kernel-cl
 import { handleCodexProtocol } from '../../src/lib/protocol/handle-codex.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
 const rejectedToolSchema = {
   ok: false,
   status: 400,

@@ -1,9 +1,11 @@
 import { test, beforeEach, afterEach } from 'node:test'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { openDatabaseAsync, closeDatabaseAsync } from '../../src/lib/db/database.mjs'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { openDatabase, closeDatabase, getDb } from '../../src/lib/db/database.mjs'
+import { getDb } from '../../src/lib/db/database.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { generateCode } from '../../src/lib/core/totp.mjs'
 import {
@@ -24,6 +26,7 @@ import {
 } from '../../src/lib/core/panel-2fa.mjs'
 
 const USER = 'admin'
+let fixture
 let root
 
 /** Enrolls USER and returns the secret plus its recovery codes. */
@@ -33,14 +36,14 @@ function enroll(user = USER) {
   return { secret, recoveryCodes: recovery_codes }
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-2fa-'))
-  openDatabase({ dataDir: path.join(root, 'data') })
+  fixture = await openTestDatabase({ global: true })
   clearAttempts(USER)
 })
 
-afterEach(() => {
-  closeDatabase()
+afterEach(async () => {
+  await fixture.close()
   fs.rmSync(root, { recursive: true, force: true })
   delete process.env.VM2API_DB_SECRET
   clearAttempts(USER)
@@ -338,22 +341,20 @@ test('an expired challenge is refused', () => {
   )
 })
 
-test('the challenge signing key survives a reopen and differs per install', () => {
+test('the challenge signing key survives a reopen and differs per install', async () => {
   const { challenge } = issueTwoFactorChallenge(USER)
-  closeDatabase()
-  openDatabase({ dataDir: path.join(root, 'data') })
+  await closeDatabaseAsync()
+  await openDatabaseAsync({ connectionString: fixture.schemaUrl, enableAggregator: false })
   assert.equal(consumeTwoFactorChallenge(challenge).username, USER, 'the key is persisted, not per-process')
 
   // A different install cannot validate it.
-  const other = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-2fa-other-'))
+  const other = await openTestDatabase({ global: true })
   try {
-    closeDatabase()
-    openDatabase({ dataDir: path.join(other, 'data') })
     assert.throws(
       () => consumeTwoFactorChallenge(challenge),
       (e) => e.code === 'totp_challenge_invalid',
     )
   } finally {
-    fs.rmSync(other, { recursive: true, force: true })
+    await other.close()
   }
 })

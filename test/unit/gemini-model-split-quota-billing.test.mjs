@@ -455,7 +455,7 @@ test('model-catalog SSOT splits Google/Anthropic/OpenAI families and enforces ag
   assert.equal(hitLegacy.upstreamModel, 'claude-sonnet-4-6-high')
 })
 
-test('scheduler isolates 3p 429 cooldown from gemini quota group and automatically fails over across accounts', async () => {
+test('scheduler isolates individual 3p quota cooldown from gemini quota group and automatically fails over across accounts', async () => {
   const store = {}
   setGeminiModelPolicyTestHooks({
     settings: { get: (k, d = null) => (k in store ? store[k] : d), set: (k, v) => (store[k] = v) },
@@ -517,10 +517,19 @@ test('scheduler isolates 3p 429 cooldown from gemini quota group and automatical
         calls.push({ id: payload.id, model: payload.model })
         // env-a returns 429 ONLY for claude-sonnet-4-6-high (3p bucket)
         if (payload.id === 'env-a' && payload.model === 'claude-sonnet-4-6-high') {
-          return sseResponse([JSON.stringify({ code: 'gemini_quota_exhausted', message: '3p quota exhausted' })], {
-            statusCode: 429,
-            contentType: 'application/json',
-          })
+          return sseResponse(
+            [
+              JSON.stringify({
+                code: 'gemini_quota_exhausted',
+                message: 'Individual quota reached. Resets in 1h.',
+                upstream_status: 429,
+              }),
+            ],
+            {
+              statusCode: 429,
+              contentType: 'application/json',
+            },
+          )
         }
         return sseResponse([
           `data: ${JSON.stringify({

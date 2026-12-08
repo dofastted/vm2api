@@ -17,6 +17,10 @@ import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { authorizePanelRoute, canViewPage } from '../../src/lib/admin/panel-acl.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+const reopenDatabase = useGlobalTestDatabase()
+
 const endpoint = {
   id: 'ep_1',
   name: 'third',
@@ -876,7 +880,7 @@ test('panel /api/panel/api-endpoints defaults body_policy to caller and persists
   assert.equal(response.body.item.api_key_entries[0].id, keyId)
   assert.equal(schedulerReloads, 2)
 
-  store.db.close()
+  await reopenDatabase()
   store = new ApiEndpointStore({ dataDir: dir })
   assert.equal(store.getRaw(createdId).body_policy, 'persona')
 
@@ -887,7 +891,7 @@ test('panel /api/panel/api-endpoints defaults body_policy to caller and persists
   assert.equal(response.status, 200)
   assert.equal(response.body.item.body_policy, 'caller')
 
-  store.db.close()
+  await reopenDatabase()
   store = new ApiEndpointStore({ dataDir: dir })
   assert.equal(store.getRaw(createdId).body_policy, 'caller')
   store.db.close()

@@ -5,6 +5,10 @@ import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+import { getDb } from '../../src/lib/db/database.mjs'
+
+useGlobalTestDatabase()
 
 // Panel sessions persist under KIN_DATA_DIR at module load; keep them in an owned temp dir.
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-tenant-guards-data-'))
@@ -24,7 +28,6 @@ const { parseAllowedVms } = await import('../../src/lib/admin/key-scope.mjs')
 const { parseKeyAllowedModels } = await import('../../src/lib/admin/key-models.mjs')
 const { createVmPool } = await import('../../src/lib/admin/vm-pools.mjs')
 const { VmPoolsRepo } = await import('../../src/lib/db/repos/vm-pools-repo.mjs')
-const { openDatabase, closeDatabase } = await import('../../src/lib/db/database.mjs')
 const { createPanelSession, verifyPanelSession } = await import('../../src/lib/core/security.mjs')
 const { beginTwoFactorSetup, clearAttempts, confirmTwoFactorSetup, isTwoFactorEnabled, twoFactorStatus } = await import(
   '../../src/lib/core/panel-2fa.mjs'
@@ -548,9 +551,8 @@ function usersFixture(t) {
   // The user routes read the 2FA flag through a bare `SettingsRepo()`, which
   // resolves the process-wide handle, so a detached `createDatabase()` is not
   // enough here. Close it afterwards so the handle does not outlive the test.
-  const db = openDatabase({ dataDir: dir })
+  const db = getDb()
   t.after(() => {
-    closeDatabase()
     fs.rmSync(dir, { recursive: true, force: true })
   })
   const panelUsers = new PanelUserStore({ db })

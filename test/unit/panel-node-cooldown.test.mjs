@@ -14,6 +14,10 @@ import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
 import { handleCodexSearch } from '../../src/lib/protocol/handle-codex.mjs'
 import { SchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
 const PERMANENT_MS = 8e15
 
 function tmpDir(prefix = 'kin-node-cooldown-') {
@@ -59,7 +63,7 @@ function penalty(repo, over = {}) {
   })
 }
 
-test('activeNodePenalties returns timed node-level cooldowns of Claude slots only', (t) => {
+test('activeNodePenalties returns timed node-level cooldowns of Claude slots when filtered', async (t) => {
   const { runtime, repo } = makeRuntime(t)
   const now = Date.now()
   penalty(repo)
@@ -68,7 +72,8 @@ test('activeNodePenalties returns timed node-level cooldowns of Claude slots onl
   penalty(repo, { node_id: 'vm-expired', cooldown_until_ms: now - 1000 })
   penalty(repo, { node_type: 'gemini_env', node_id: 'gem-1' })
 
-  const found = runtime.activeNodePenalties(now)
+  await runtime.refreshActiveNodePenaltiesAsync(now)
+  const found = runtime.activeNodePenalties(now, { nodeTypes: ['claude_vm'] })
   assert.deepEqual([...found.keys()], ['vm-06'])
   assert.equal(found.get('vm-06').reason, 'content_filter_refusal')
   assert.ok(found.get('vm-06').until > now)
@@ -226,7 +231,7 @@ test('test-chat reports node_cooldown instead of a generic pinned-node-busy over
   assert.match(plain.error.message, /pinned node claude_vm:vm-06 is busy/)
 })
 
-test('activeNodePenalties exposes codex_vm cooldowns (SQLite & async PG) and panel surfaces them', async (t) => {
+test('activeNodePenalties exposes codex_vm cooldowns (PostgreSQL & cached reads) and panel surfaces them', async (t) => {
   const { runtime, repo } = makeRuntime(t)
   const now = Date.now()
   const until = now + 180_000
@@ -234,8 +239,9 @@ test('activeNodePenalties exposes codex_vm cooldowns (SQLite & async PG) and pan
   penalty(repo, { node_type: 'codex_vm', node_id: 'vm-codex-01', reason: 'http_503', cooldown_until_ms: until })
   penalty(repo, { node_type: 'gemini_env', node_id: 'gem-1', cooldown_until_ms: until })
 
+  await runtime.refreshActiveNodePenaltiesAsync(now)
   const found = runtime.activeNodePenalties(now)
-  assert.deepEqual([...found.keys()].sort(), ['vm-c1', 'vm-codex-01'])
+  assert.deepEqual([...found.keys()].sort(), ['gem-1', 'vm-c1', 'vm-codex-01'])
   assert.equal(found.get('vm-codex-01').node_type, 'codex_vm')
   assert.equal(found.get('vm-codex-01').reason, 'http_503')
 

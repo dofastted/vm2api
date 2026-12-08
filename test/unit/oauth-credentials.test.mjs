@@ -1291,7 +1291,7 @@ test('persistOauthToVm and mirrorWorkerCredentialsToVm preserve active quota par
       active: true,
     })
 
-    // Both downstream readers (scheduler-runtime & availability) must still see the active quota park.
+    // Availability displays the park; Rust owns quota gating without a second hard telemetry park.
     const avail = evaluateAccount({ vm, now })
     assert.equal(avail.accept, false)
     assert.equal(avail.key, 'cool')
@@ -1307,9 +1307,9 @@ test('persistOauthToVm and mirrorWorkerCredentialsToVm preserve active quota par
     })
     const tel = schedRuntime.buildTelemetryBatch({ now }).find((u) => u.node_key === 'claude_vm:vm-m1')
     assert.ok(tel)
-    assert.equal(tel.schedulable, false)
-    assert.equal(tel.temp_unschedulable_until_ms, quotaUntil)
-    assert.equal(tel.temp_unschedulable_reason, 'quota_5h')
+    assert.equal(tel.schedulable, true)
+    assert.equal(tel.temp_unschedulable_until_ms, 0)
+    assert.equal(tel.temp_unschedulable_reason, null)
 
     // 2. Legacy skewed record: top-level quota park + claude auth cooldown -> refresh drops auth cooldown & preserves quota park on both mirrors
     vm.temp_unschedulable_until = quotaUntil

@@ -6,7 +6,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { callGeminiHost, createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
+import { callGeminiHost, callGeminiHostStream, createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
@@ -34,6 +34,8 @@ test('per-run CLI eligibility survives native failure, host transport and public
   const runtime = createMockSchedulerRuntime({ poolScheduler: pool })
   const scheduler = createGeminiScheduler({
     callHost: callGeminiHost,
+    callHostStream: callGeminiHostStream,
+    directClient: null,
     resolveProxy: () => 'socks5h://192.0.2.1:1080',
     poolScheduler: pool,
     schedulerRuntime: runtime,
@@ -70,11 +72,11 @@ test('per-run CLI eligibility survives native failure, host transport and public
     const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: 'gemini-3.8-flash', messages: [{ role: 'user', content: 'hello' }] }),
+      body: JSON.stringify({ model: 'gemini-4-neon', messages: [{ role: 'user', content: 'hello' }] }),
       signal: AbortSignal.timeout(10_000),
     })
     const body = await response.json()
-    assert.equal(response.status, 403, diagnostics)
+    assert.equal(response.status, 403, JSON.stringify(body) + diagnostics)
     assert.equal(body.error.code, 'gemini_location_unsupported')
     assert.doesNotMatch(
       JSON.stringify(body),

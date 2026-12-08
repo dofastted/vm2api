@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { loadModelPolicy, getModelPolicy } from '../../src/lib/protocol/model-policy.mjs'
 import {
@@ -27,15 +27,15 @@ function seedClaudeVm(root, id) {
   )
 }
 
-function withDb(t, catalogMode) {
+async function withDb(t, catalogMode) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-catalog-sync-'))
-  openDatabase({ dbPath: ':memory:' })
+  const databaseFixture = await openTestDatabase({ global: true })
   if (catalogMode) new SettingsRepo().set('model_policy', { catalog_mode: catalogMode, models: {} })
   loadModelPolicy({ force: true })
   loadGptModelPolicy({ force: true })
   clearModelsCache()
-  t.after(() => {
-    closeDatabase()
+  t.after(async () => {
+    await databaseFixture.close()
     loadModelPolicy({ force: true })
     loadGptModelPolicy({ force: true })
     clearModelsCache()
@@ -47,7 +47,7 @@ function withDb(t, catalogMode) {
 const upstream = (ids) => async () => ({ ok: true, status: 200, body: { data: ids.map((id) => ({ id })) } })
 
 test('a Claude id new to the policy is added disabled outside worker_only', async (t) => {
-  const root = withDb(t, 'policy_only')
+  const root = await withDb(t, 'policy_only')
   seedClaudeVm(root, 'vm-1')
   const before = getModelPolicy().models['claude-opus-5']
   const status = await syncClaudeCatalog({
@@ -63,14 +63,14 @@ test('a Claude id new to the policy is added disabled outside worker_only', asyn
 })
 
 test('worker_only publishes a new Claude id immediately', async (t) => {
-  const root = withDb(t, 'worker_only')
+  const root = await withDb(t, 'worker_only')
   seedClaudeVm(root, 'vm-1')
   await syncClaudeCatalog({ projectRoot: root, runOauth: upstream(['claude-opus-6-preview']) })
   assert.equal(getModelPolicy().models['claude-opus-6-preview'].enabled, true)
 })
 
 test('Claude sync without a reachable slot records the failure and changes nothing', async (t) => {
-  const root = withDb(t, 'policy_only')
+  const root = await withDb(t, 'policy_only')
   seedClaudeVm(root, 'vm-1')
   const before = structuredClone(getModelPolicy().models)
   const status = await syncClaudeCatalog({
@@ -82,8 +82,8 @@ test('Claude sync without a reachable slot records the failure and changes nothi
   assert.deepEqual(getModelPolicy().models, before)
 })
 
-test('a GPT id new to the policy starts disabled; known ids keep their switch', (t) => {
-  withDb(t)
+test('a GPT id new to the policy starts disabled; known ids keep their switch', async (t) => {
+  await withDb(t)
   new SettingsRepo().set('gpt_model_policy', {
     version: 1,
     models: { 'gpt-5.6': { enabled: true }, 'gpt-known-disabled': { enabled: false } },

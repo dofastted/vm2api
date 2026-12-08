@@ -22,6 +22,10 @@ import { AccountQuota } from '../../src/lib/pool/account-quota.mjs'
  * passed every eligibility gate and re-entered the pool until a request hit
  * the same 403 again.
  */
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
 const ORG_REFUSAL = 'OAuth authentication is currently not allowed for this organization.'
 const ORG_DISABLED_400 = 'This organization has been disabled.'
 
@@ -47,29 +51,14 @@ test('usage result: org refusal is detected on 400/401/403, object or string pay
     true,
   )
   // The 400 wording the runtime classifier parks on must park here too.
-  assert.equal(
-    isOrganizationDisabledUsageResult({ ok: false, usage_status: 400, usage_error: ORG_DISABLED_400 }),
-    true,
-  )
+  assert.equal(isOrganizationDisabledUsageResult({ ok: false, usage_status: 400, usage_error: ORG_DISABLED_400 }), true)
   // A 401 carrying the org wording is an org refusal, not a bare revoked grant.
-  assert.equal(
-    isOrganizationDisabledUsageResult({ ok: false, usage_status: 401, usage_error: ORG_REFUSAL }),
-    true,
-  )
+  assert.equal(isOrganizationDisabledUsageResult({ ok: false, usage_status: 401, usage_error: ORG_REFUSAL }), true)
   // Not org-disabled:
-  assert.equal(
-    isOrganizationDisabledUsageResult({ ok: false, usage_status: 401, usage_error: 'invalid_grant' }),
-    false,
-  )
+  assert.equal(isOrganizationDisabledUsageResult({ ok: false, usage_status: 401, usage_error: 'invalid_grant' }), false)
   assert.equal(isOrganizationDisabledUsageResult({ ok: true, usage_status: 403, usage_error: ORG_REFUSAL }), false)
-  assert.equal(
-    isOrganizationDisabledUsageResult({ ok: false, usage_status: 429, usage_error: 'rate limited' }),
-    false,
-  )
-  assert.equal(
-    isOrganizationDisabledUsageResult({ ok: false, usage_scope_missing: true, usage_status: 403 }),
-    false,
-  )
+  assert.equal(isOrganizationDisabledUsageResult({ ok: false, usage_status: 429, usage_error: 'rate limited' }), false)
+  assert.equal(isOrganizationDisabledUsageResult({ ok: false, usage_scope_missing: true, usage_status: 403 }), false)
 })
 
 test('runtime 403 org refusal still pauses (shared wording, no regression)', () => {

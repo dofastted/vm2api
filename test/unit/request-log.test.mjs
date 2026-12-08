@@ -23,6 +23,10 @@ import { createRespond } from '../../src/lib/http/respond.mjs'
 import { gateVerdict } from '../../src/lib/protocol/intercept-stats.mjs'
 import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+const reopenDatabase = useGlobalTestDatabase()
+
 function tmpStore(mode = 'normal') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-rlog-'))
   return new RequestLogStore({ dataDir: dir, mode })
@@ -855,15 +859,19 @@ function logOne(store, extra = {}) {
   return store.finish(ctx, { status: 200, ...extra })
 }
 
-test('summaries persist in sqlite across store re-open', () => {
+test('summaries persist in PostgreSQL across store and database reopen', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-rlog-'))
   const s1 = new RequestLogStore({ dataDir: dir, mode: 'normal' })
   logOne(s1, { model: 'claude-haiku-4-5', api_key_id: 'key_p' })
 
+  await s1.close()
+  await reopenDatabase()
   const s2 = new RequestLogStore({ dataDir: dir, mode: 'normal' })
   const listed = s2.listNormal({ limit: 10 })
   assert.equal(listed.length, 1)
   assert.equal(listed[0].api_key_id, 'key_p')
+  s2.snapshot()
+  await s2._totalRowsRefreshPromise
   assert.equal(s2.snapshot().total_rows, 1)
 })
 test('a jev block keeps the posted state beside the category', () => {
@@ -1168,7 +1176,7 @@ test('aggregate buckets by day with token sums', () => {
   assert.equal(totals.input_tokens, 30)
 })
 
-test('cleanup removes rows older than retainDays', () => {
+test('cleanup removes rows older than retainDays', async () => {
   const store = tmpStore('normal')
   // one fresh row
   logOne(store, {})
@@ -1180,7 +1188,7 @@ test('cleanup removes rows older than retainDays', () => {
   })
   store.repo.insertDebug('rid-old', new Date(Date.now() - 30 * 86400_000).toISOString(), { old: true })
   assert.equal(store.repo.count(), 2)
-  store.cleanup()
+  await store.cleanup()
   assert.equal(store.repo.count(), 1)
   assert.equal(store.getDebug('rid-old'), null)
 })
@@ -1303,7 +1311,7 @@ test('setConfig hot-updates mode', () => {
   assert.deepEqual(s.snapshot().muted_error_classes, [])
 })
 
-test('cleanup keeps 7-day summaries and drops 3-day-old debug', () => {
+test('cleanup keeps 7-day summaries and drops 3-day-old debug', async () => {
   const store = tmpStore('normal')
   store.setConfig({ retainDays: 7, debugRetainDays: 3, maxMb: 0 })
   const fiveDaysAgo = new Date(Date.now() - 5 * 86400_000).toISOString()
@@ -1313,12 +1321,12 @@ test('cleanup keeps 7-day summaries and drops 3-day-old debug', () => {
     ts: fiveDaysAgo,
   })
   store.repo.insertDebug('rid-mid', fiveDaysAgo, { old: true })
-  store.cleanup()
+  await store.cleanup()
   assert.equal(store.repo.count(), 1)
   assert.equal(store.repo.getDebug('rid-mid'), null)
 })
 
-test('cleanup trims oldest debug rows when over max_mb', () => {
+test('cleanup trims oldest debug rows when over max_mb', async () => {
   const store = tmpStore('debug')
   store.setConfig({ retainDays: 7, debugRetainDays: 7, maxMb: 1 })
   const blob = 'x'.repeat(400_000)
@@ -1326,7 +1334,7 @@ test('cleanup trims oldest debug rows when over max_mb', () => {
     store.repo.insertDebug(`rid-${i}`, new Date(Date.now() - (4 - i) * 1000).toISOString(), { blob })
   }
   assert.ok(store.repo.debugBytes() > 1024 * 1024)
-  store.cleanup()
+  await store.cleanup()
   assert.ok(store.repo.debugBytes() <= 1024 * 1024)
   assert.equal(store.getDebug('rid-0'), null)
   assert.ok(store.getDebug('rid-3'))
@@ -1966,7 +1974,7 @@ test('normal mode persists sanitized #1705 / 410 error_details, upstream_type, a
   assert.doesNotMatch(jsonl, /ABCDEFGH12345678/)
 })
 
-test('PG7/P2/PG2: windowStatsAsync uses 2 array PERCENTILE_CONT calls with owner_user_id, keys ops-window by muted classes, and SQLite cleanup prunes request_attempts', async (t) => {
+test('PG7/P2/PG2: windowStatsAsync uses 2 array PERCENTILE_CONT calls with owner_user_id, keys ops-window by muted classes, and PG cleanup prunes request_attempts', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-rlog-pg7-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const { DashboardCache, MultiTierCacheClient } = await import('../../src/lib/cache/index.mjs')
@@ -2019,10 +2027,6 @@ test('PG7/P2/PG2: windowStatsAsync uses 2 array PERCENTILE_CONT calls with owner
   }
 
   const store = new RequestLogStore({ dataDir: dir, mode: 'normal', cache, pgPool: fakePool })
-  t.after(() => store.db.close())
-  // Simulate PG engine for windowStatsAsync routing while keeping SQLite db for cleanup test below
-  const origEngine = store.db.engine
-  store.db.engine = 'postgres'
   let syncRepoCalled = false
   const origSyncWindow = store.repo.windowStats.bind(store.repo)
   store.repo.windowStats = (...args) => {
@@ -2059,8 +2063,8 @@ test('PG7/P2/PG2: windowStatsAsync uses 2 array PERCENTILE_CONT calls with owner
     'changing mutedErrorClasses must produce a distinct ops-window cache key',
   )
 
-  // PG2 SQLite parity: periodic store.cleanup() also prunes expired request_attempts
-  store.db.engine = origEngine
+  // Stop using the statistics spy; exercise retention on the real schema.
+  store._pgPool = null
   const attempts = new RequestAttemptsRepo(store.db)
   attempts.record({
     requestId: 'req-old-att',
@@ -2072,7 +2076,7 @@ test('PG7/P2/PG2: windowStatsAsync uses 2 array PERCENTILE_CONT calls with owner
     attemptNo: 1,
     startedAt: new Date().toISOString(),
   })
-  const cleanRes = store.cleanup()
+  const cleanRes = await store.cleanup()
   assert.equal(cleanRes.request_attempts, 1)
   assert.equal(attempts.list('req-old-att').length, 0)
   assert.equal(attempts.list('req-fresh-att').length, 1)

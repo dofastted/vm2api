@@ -8,7 +8,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import tls from 'node:tls'
-import { DatabaseSync } from 'node:sqlite'
+import { openCaseDatabase } from '../lib/pg-test-db.mjs'
 import { ClusterManager, DIRECT_LINK_BACKOFF_MS } from '../../src/lib/cluster/cluster-manager.mjs'
 import {
   certSha256,
@@ -230,13 +230,8 @@ test('SocketRelay waits for the gate before forwarding bytes and can fall back t
   assert.deepEqual(sshAsked, ['m.sock', 'f.sock'])
 })
 
-function managerWithRepo(t, options = {}) {
-  const db = new DatabaseSync(':memory:')
-  for (const name of ['026_cluster_nodes.sql', '039_cluster_node_direct_links.sql']) {
-    db.exec(fs.readFileSync(new URL(`../../src/lib/db/migrations/${name}`, import.meta.url), 'utf8'))
-  }
-  db.exec('PRAGMA foreign_keys = ON')
-  t.after(() => db.close())
+async function managerWithRepo(t, options = {}) {
+  const db = await openCaseDatabase(t)
   const repo = new ClusterNodesRepo(db)
   repo.insert({
     id: 'node-a',
@@ -262,7 +257,7 @@ function managerWithRepo(t, options = {}) {
 test('an authenticated gate is still probed without SSH and keeps the original live stream', async (t) => {
   const gate = await fakeGate(t, { extra: 'connected:' })
   const socketDir = shortDir(t)
-  const { repo, manager } = managerWithRepo(t, { socketDir })
+  const { repo, manager } = await managerWithRepo(t, { socketDir })
   repo.setDirectLink('node-a', { address: gate.address, port: gate.port, token: TOKEN })
   repo.setDirectLinkCert('node-a', gate.certSha256)
   const link = { state: 'ready', stop() {} }
@@ -298,7 +293,7 @@ test('an authenticated gate is still probed without SSH and keeps the original l
 })
 
 test('direct link: token and pin survive edits and never leave; failures fall back to SSH with backoff', async (t) => {
-  const { db, repo, manager, warnings } = managerWithRepo(t)
+  const { db, repo, manager, warnings } = await managerWithRepo(t)
   const gate = await fakeGate(t)
 
   await manager.setDirectLink('node-a', { address: '127.0.0.1', port: 1025 })

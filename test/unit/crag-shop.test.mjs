@@ -1,7 +1,7 @@
+import { createCragTestRoot } from '../lib/crag-test-root.mjs'
 import assert from 'node:assert/strict'
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { authorizePanelRoute } from '../../src/lib/admin/panel-acl.mjs'
@@ -265,7 +265,7 @@ test('supplier transport bounds, gateway pairing and response projection', async
 test('pilot credential authorizes checkout operations but is never sent with receipt-only status and claim', {
   skip: process.platform === 'win32',
 }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-pilot-'))
+  const root = createCragTestRoot('crag-shop-pilot-')
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const file = path.join(root, 'pilot.key')
   const token = Buffer.alloc(32, 27).toString('base64url')
@@ -404,10 +404,10 @@ test('pilot credential authorizes checkout operations but is never sent with rec
   for (const secret of [token, PROOF]) assert.ok(!logged.includes(secret), 'no credential may reach the log')
 })
 
-test('SQLite reservation survives restart; owners isolate retries, list, status and explicit claim', {
+test('PostgreSQL reservation survives restart; owners isolate retries, list, status and explicit claim', {
   skip: process.platform !== 'linux',
 }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-'))
+  const root = createCragTestRoot('crag-shop-')
   let { db, reopen } = await openShopTestDb(t, 'crag_shop_res')
   t.after(() => {
     fs.rmSync(root, { recursive: true, force: true })
@@ -561,7 +561,7 @@ test('SQLite reservation survives restart; owners isolate retries, list, status 
 test('cancels an unsent reservation even while price verification is in flight, without reaching checkout', {
   timeout: 5000,
 }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-cancel-'))
+  const root = createCragTestRoot('crag-shop-cancel-')
   const { db } = await openShopTestDb(t, 'crag_shop_cancel')
   t.after(() => {
     fs.rmSync(root, { recursive: true, force: true })
@@ -628,7 +628,7 @@ test('cancels an unsent reservation even while price verification is in flight, 
 })
 
 test('device checkout skips panel login, scopes orders to browser and host, and applies without exposing the code', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-device-shop-'))
+  const root = createCragTestRoot('crag-device-shop-')
   const { db } = await openShopTestDb(t, 'crag_shop_dev')
   t.after(() => {
     fs.rmSync(root, { recursive: true, force: true })
@@ -773,7 +773,7 @@ test('device checkout skips panel login, scopes orders to browser and host, and 
 })
 
 test('a device order outlives its checkout cookie and is recoverable by its order id alone', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-device-reclaim-'))
+  const root = createCragTestRoot('crag-device-reclaim-')
   const { db } = await openShopTestDb(t, 'crag_shop_reclaim')
   t.after(() => {
     fs.rmSync(root, { recursive: true, force: true })
@@ -916,7 +916,7 @@ test('a device order outlives its checkout cookie and is recoverable by its orde
 })
 
 test('device order recovery projects only a matching durable redemption receipt, including after restart', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-device-recovery-'))
+  const root = createCragTestRoot('crag-device-recovery-')
   let { db, reopen } = await openShopTestDb(t, 'crag_shop_rec')
   t.after(() => {
     fs.rmSync(root, { recursive: true, force: true })
@@ -1096,7 +1096,7 @@ test('device order recovery projects only a matching durable redemption receipt,
 test('device order package recovery converges through subscription recovery and a read-only order refresh', {
   skip: process.platform !== 'linux',
 }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-device-integrated-'))
+  const root = createCragTestRoot('crag-device-integrated-')
   const { db } = await openShopTestDb(t, 'crag_shop_pkg')
   t.after(() => {
     fs.rmSync(root, { recursive: true, force: true })
@@ -1186,7 +1186,7 @@ test('device order package recovery converges through subscription recovery and 
 test('pinned fulfillment survives lost redeem and H2 bind replies without reapplying or rebinding another slot', {
   skip: process.platform !== 'linux',
 }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-auto-activation-'))
+  const root = createCragTestRoot('crag-auto-activation-')
   let { db, reopen } = await openShopTestDb(t, 'crag_shop_pin')
   t.after(() => {
     fs.rmSync(root, { recursive: true, force: true })
@@ -1470,7 +1470,7 @@ test('pinned fulfillment survives lost redeem and H2 bind replies without reappl
 })
 
 test('an unpaid checkout link closes once its payment window passes, unless the supplier took the money', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-expiry-'))
+  const root = createCragTestRoot('crag-shop-expiry-')
   const { db } = await openShopTestDb(t, 'crag_shop_exp')
   t.after(() => {
     fs.rmSync(root, { recursive: true, force: true })
@@ -1545,7 +1545,7 @@ test('an unpaid checkout link closes once its payment window passes, unless the 
 test('migration 067 enforces sanitized activation failure columns and pollActivation stops on terminal auth_forbidden without leaking secrets', {
   skip: process.platform !== 'linux',
 }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-auth-forbidden-'))
+  const root = createCragTestRoot('crag-shop-auth-forbidden-')
   const { db } = await openShopTestDb(t, 'crag_shop_forbid')
   t.after(() => {
     fs.rmSync(root, { recursive: true, force: true })
@@ -1830,7 +1830,7 @@ test('migration 067 enforces sanitized activation failure columns and pollActiva
 })
 
 test('direct-credit purchase injects host_id, auto-syncs host rights on fulfillment, and supports locked-price order renewal without renewalProof', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-direct-'))
+  const root = createCragTestRoot('crag-shop-direct-')
   const { db } = await openShopTestDb(t, 'crag_shop_direct')
   t.after(() => {
     fs.rmSync(root, { recursive: true, force: true })
@@ -1984,7 +1984,7 @@ test('direct-credit purchase injects host_id, auto-syncs host rights on fulfillm
 })
 
 test('Gemini shop supplier prefix, ACL, order/cache/expiry isolation, and direct-credit sync({ sync: true })', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-gemini-shop-'))
+  const root = createCragTestRoot('crag-gemini-shop-')
   const { db } = await openShopTestDb(t, 'crag_shop_gem')
   t.after(() => {
     fs.rmSync(root, { recursive: true, force: true })
@@ -2225,7 +2225,7 @@ test('Gemini shop supplier prefix, ACL, order/cache/expiry isolation, and direct
 })
 
 test('reflectOrder tolerates omitted optional fields on resume and rejects conflicting values', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-reflect-'))
+  const root = createCragTestRoot('crag-shop-reflect-')
   const { db } = await openShopTestDb(t, 'crag_shop_reflect')
   t.after(() => {
     fs.rmSync(root, { recursive: true, force: true })
@@ -2311,7 +2311,7 @@ test('reflectOrder tolerates omitted optional fields on resume and rejects confl
 })
 
 test('Gemini access pass catalog, status proxy, combined quote/order forwarding and 403/409 mapping', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-access-pass-'))
+  const root = createCragTestRoot('crag-shop-access-pass-')
   const { db } = await openShopTestDb(t, 'crag_shop_pass')
   t.after(() => {
     fs.rmSync(root, { recursive: true, force: true })

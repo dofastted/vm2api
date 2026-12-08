@@ -1,4 +1,5 @@
-import { getDb, getPgPool, withTransaction } from '../database.mjs'
+import { getDb, withTransaction } from '../database.mjs'
+import { resolveRepoPgPool } from '../pg/repo-helper.mjs'
 import { recordJevUsageDropped, recordJevUsageStorageError, shanghaiUsageDay } from '../../protocol/jev-usage.mjs'
 
 const FIELDS = [
@@ -180,9 +181,7 @@ export class JevUsageRepo {
   }
 
   _resolvePgPool(override = null) {
-    const pool =
-      override || this._explicitPgPool || this.db?.pgPool || (this.db?.engine === 'postgres' ? getPgPool() : null)
-    return pool && typeof pool.query === 'function' ? pool : null
+    return resolveRepoPgPool(this.db, override || this._explicitPgPool || this.db?.pgPool)
   }
 
   _armFlushTimer() {

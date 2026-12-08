@@ -14,6 +14,10 @@ import {
 import { AccountQuota } from '../../src/lib/pool/account-quota.mjs'
 import { buildRouting } from '../../src/lib/admin/panel-api.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'kin-tiers-'))
 }

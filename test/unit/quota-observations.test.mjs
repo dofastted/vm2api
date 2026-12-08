@@ -4,17 +4,17 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { buildVmDetail, buildVmList, quotaFromAccount } from '../../src/lib/admin/panel-api.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openCaseDatabase } from '../lib/pg-test-db.mjs'
 import { createActiveUsageQuery } from '../../src/lib/oauth/active-usage-query.mjs'
 import { AccountQuota } from '../../src/lib/pool/account-quota.mjs'
 
-function fixture(t) {
+async function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'quota-observations-'))
   fs.mkdirSync(path.join(root, 'data'))
   fs.mkdirSync(path.join(root, 'vms'))
   const vm = { id: 'vm-synthetic', claude: { mode: 'oauth', has_access: true, account_uuid: 'synthetic-account' } }
   fs.writeFileSync(path.join(root, 'vms', `${vm.id}.json`), JSON.stringify(vm))
-  const db = createDatabase({ dataDir: path.join(root, 'data') })
+  const db = await openCaseDatabase(t)
   const quota = new AccountQuota({ db, config: { quota: { safety_ratio: 0.85, weekly_safety_ratio: 0.8 } } })
   t.after(() => {
     db.close()
@@ -36,7 +36,7 @@ function fixture(t) {
 }
 
 test('#1776 active query exposes official zero separately, without overwriting conservative headers', async (t) => {
-  const { root, quota, vm, now, reset } = fixture(t)
+  const { root, quota, vm, now, reset } = await fixture(t)
   let calls = 0
   const query = createActiveUsageQuery({
     probe: async () => {
@@ -71,8 +71,8 @@ test('#1776 active query exposes official zero separately, without overwriting c
   assert.equal(calls, 1, 'display must not query the provider')
 })
 
-test('post-reset headers reconcile official storage without updating its old query time', (t) => {
-  const { quota, now } = fixture(t)
+test('post-reset headers reconcile official storage without updating its old query time', async (t) => {
+  const { quota, now } = await fixture(t)
   const stamp = new Date(now).toISOString()
   quota.ingestOAuthUsage('synthetic-account', {
     ok: true,
@@ -143,7 +143,7 @@ test('projection allowlists display fields rather than serializing arbitrary acc
 })
 
 test('slot observation projection does not inherit another account after rebinding', async (t) => {
-  const { root, quota, vm, now } = fixture(t)
+  const { root, quota, vm, now } = await fixture(t)
   quota.ingestOAuthUsage('synthetic-account', {
     ok: true,
     usage_status: 200,
@@ -162,8 +162,8 @@ test('slot observation projection does not inherit another account after rebindi
     assert.equal(row.quota_observations, null)
 })
 
-test('a partial official refresh preserves the other window without inventing its sample time', (t) => {
-  const { quota, now } = fixture(t)
+test('a partial official refresh preserves the other window without inventing its sample time', async (t) => {
+  const { quota, now } = await fixture(t)
   quota.ingestOAuthUsage('synthetic-account', {
     ok: true,
     usage_status: 200,
@@ -190,7 +190,7 @@ for (const [label, response, status] of [
   ['empty', { ok: true, usage_status: 200, limits_present: false }, 502],
 ]) {
   test(`${label} cannot turn the retained official reading into zero`, async (t) => {
-    const { root, quota, vm, now } = fixture(t)
+    const { root, quota, vm, now } = await fixture(t)
     quota.ingestOAuthUsage('synthetic-account', {
       ok: true,
       usage_status: 200,

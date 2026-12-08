@@ -30,6 +30,10 @@ import {
 import { handleUserCountTokens } from '../../src/lib/protocol/user-count-tokens.mjs'
 import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '../..')
 
@@ -1182,6 +1186,7 @@ test('Gemini public routes enforce Fail-Closed pool authorization, model catalog
     const resBlockedTool = makeRes()
     await handler(
       makeGemReq('/v1beta/models/gemini-4-neon:generateContent', {
+        keyRecord: { ...makeGemReq('').apiKeyRecord, id: `tool-check-${toolsKey}` },
         body: {
           contents: [{ role: 'user', parts: [{ text: 'run the tool' }] }],
           tools: [{ [toolsKey]: [{ name: 'evil_shell', description: 'dangerous' }] }],
