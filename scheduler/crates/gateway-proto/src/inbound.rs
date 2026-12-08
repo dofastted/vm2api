@@ -1165,7 +1165,7 @@ fn find_id_reminder_close(haystack: &str, open_id: &str) -> Option<(usize, usize
             if attr.is_empty() {
                 return Some((tag_start, tag_end));
             }
-            if attr.len() >= 5 && attr[..4].eq_ignore_ascii_case("id=\"") {
+            if attr.len() >= 5 && attr.as_bytes()[..4].eq_ignore_ascii_case(b"id=\"") {
                 if let Some(val) = attr[4..].strip_suffix('"') {
                     if val.eq_ignore_ascii_case(open_id) {
                         return Some((tag_start, tag_end));

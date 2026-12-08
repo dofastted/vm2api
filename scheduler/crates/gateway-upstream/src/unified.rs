@@ -1242,10 +1242,10 @@ pub(crate) fn quota_group_for_model(model: &str) -> Option<CompactString> {
     if s.is_empty() {
         return None;
     }
-    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("models/") {
+    if s.len() >= 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"models/") {
         s = &s[7..];
     }
-    if s.len() >= 3 && s[..3].eq_ignore_ascii_case("ag-") {
+    if s.len() >= 3 && s.as_bytes()[..3].eq_ignore_ascii_case(b"ag-") {
         s = &s[3..];
     }
     let lower = s.trim().to_ascii_lowercase();
@@ -1276,10 +1276,10 @@ pub(crate) fn resolve_gemini_model_group(
     requested_effort: Option<&str>,
 ) -> Option<CompactString> {
     let mut s = model.trim();
-    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("models/") {
+    if s.len() >= 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"models/") {
         s = &s[7..];
     }
-    if s.len() >= 3 && s[..3].eq_ignore_ascii_case("ag-") {
+    if s.len() >= 3 && s.as_bytes()[..3].eq_ignore_ascii_case(b"ag-") {
         s = &s[3..];
     }
     let cleaned = s.trim().to_ascii_lowercase();
