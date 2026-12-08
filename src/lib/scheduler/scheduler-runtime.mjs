@@ -526,7 +526,12 @@ export function classifyErrorClass({
     return 'transport'
   }
   if (
-    /permanent_ban|account_banned|organization_disabled|oauth_revoked|invalid_grant|token_revoked|account_ineligible|verification_required|location_unsupported/.test(
+    /^(?:gemini_)?account_ineligible$/i.test(String(errorCode)) &&
+    /^(?:subscription_required|insufficient_tier)$/i.test(String(reason))
+  )
+    return 'auth_error'
+  if (
+    /permanent_ban|account_banned|organization_disabled|oauth_revoked|invalid_grant|token_revoked|account_ineligible/.test(
       sig,
     )
   ) {
@@ -555,7 +560,7 @@ export function classifyErrorClass({
   if (
     st === 401 ||
     st === 403 ||
-    /auth_error|authentication|unauthorized|permission_denied|oauth_required|credential_refresh_failed|oauth_refresh_failed|refresh_failed|invalid_refresh_token|credential_required/.test(
+    /auth_error|authentication|unauthorized|permission_denied|oauth_required|verification_required|location_unsupported|credential_refresh_failed|oauth_refresh_failed|refresh_failed|invalid_refresh_token|credential_required/.test(
       sig,
     )
   ) {
