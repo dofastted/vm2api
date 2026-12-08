@@ -1,6 +1,7 @@
 import { fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { StatusMark } from '@/components/status-mark'
+import { machineCreatorLabel } from '@/features/cluster/creator-filter'
 import {
   capacityTitle,
   gib,
@@ -118,26 +119,39 @@ export function MachineChip({ role }: { role: ClusterMachine['role'] }) {
 
 const GRID =
   'grid-cols-[minmax(150px,1.35fr)_minmax(160px,1.35fr)_minmax(104px,1fr)_minmax(116px,1.15fr)_minmax(108px,1.05fr)_minmax(76px,.8fr)_minmax(76px,.9fr)_minmax(80px,.8fr)]'
+const GRID_WITH_CREATOR =
+  'grid-cols-[minmax(150px,1.35fr)_minmax(100px,.9fr)_minmax(160px,1.35fr)_minmax(104px,1fr)_minmax(116px,1.15fr)_minmax(108px,1.05fr)_minmax(76px,.8fr)_minmax(76px,.9fr)_minmax(80px,.8fr)]'
 
 /** 每台机器一行，本机和节点同一口径；点一行切到下面那台的页签。 */
 export function MachineTable({
   machines,
   selectedId,
   onSelect,
+  showCreator = false,
 }: {
   machines: ClusterMachine[]
   selectedId: string
   onSelect: (id: string) => void
+  showCreator?: boolean
 }) {
   return (
     <div className='overflow-x-auto [contain:inline-size]'>
-      <div className={cn('grid min-w-[980px] gap-x-3', GRID)} role='table'>
+      <div
+        className={cn(
+          'grid gap-x-3',
+          showCreator
+            ? `min-w-[1092px] ${GRID_WITH_CREATOR}`
+            : `min-w-[980px] ${GRID}`
+        )}
+        role='table'
+      >
         <div
           className='col-span-full grid h-8 grid-cols-subgrid items-center border-b bg-muted/30 px-4 text-[11px] font-medium tracking-wide text-muted-foreground/80'
           role='row'
         >
           {[
             '机器',
+            ...(showCreator ? ['添加人'] : []),
             '连接',
             '负载',
             '内存',
@@ -145,11 +159,11 @@ export function MachineTable({
             '槽位',
             '还能放',
             '今日花费 · 北京时间',
-          ].map((h, i) => (
+          ].map((h) => (
             <div
               key={h}
               role='columnheader'
-              className={i === 7 ? 'text-right' : undefined}
+              className={h === '今日花费 · 北京时间' ? 'text-right' : undefined}
             >
               {h}
             </div>
@@ -191,6 +205,14 @@ export function MachineTable({
                   {m.address}
                 </div>
               </div>
+              {showCreator ? (
+                <div
+                  className='min-w-0 truncate text-[13px]'
+                  title={machineCreatorLabel(m)}
+                >
+                  {machineCreatorLabel(m)}
+                </div>
+              ) : null}
               <div className='min-w-0'>
                 <StatusMark tone={m.tone} />
                 <div

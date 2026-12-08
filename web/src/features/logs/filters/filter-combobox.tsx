@@ -23,6 +23,7 @@ export function FilterCombobox({
   allLabel,
   searchPlaceholder,
   emptyLabel,
+  ariaLabel,
   loading,
   onChange,
 }: {
@@ -31,6 +32,7 @@ export function FilterCombobox({
   allLabel: string
   searchPlaceholder: string
   emptyLabel: string
+  ariaLabel?: string
   loading?: boolean
   onChange: (value: string | undefined) => void
 }) {
@@ -49,6 +51,7 @@ export function FilterCombobox({
           type='button'
           variant='outline'
           role='combobox'
+          aria-label={ariaLabel}
           aria-expanded={open}
           disabled={loading}
           className='w-full justify-between'

@@ -22,6 +22,54 @@ const PUBLIC_COLUMNS = [
   'updated_at',
 ]
 
+const CREATOR_COLUMNS = ['created_by_user_id', 'created_by_username', 'created_by_source']
+const INSERT_COLUMNS = [
+  'id',
+  'label',
+  'host',
+  'port',
+  'username',
+  'auth_type',
+  'password',
+  'private_key',
+  'passphrase',
+  'host_key_alg',
+  'host_key_sha256',
+  'jump_node_id',
+  'created_at',
+  'updated_at',
+  ...CREATOR_COLUMNS,
+]
+
+function nodeInsertValues(node, now) {
+  return [
+    node.id,
+    node.label,
+    node.host,
+    node.port,
+    node.username,
+    node.auth_type,
+    maybeEncrypt(node.password ?? null),
+    maybeEncrypt(node.private_key ?? null),
+    maybeEncrypt(node.passphrase ?? null),
+    node.host_key_alg,
+    node.host_key_sha256,
+    node.jump_node_id ?? null,
+    now,
+    now,
+    node.created_by?.user_id ?? null,
+    node.created_by?.username ?? null,
+    node.created_by?.source ?? null,
+  ]
+}
+
+function withCreator({ created_by_user_id, created_by_username, created_by_source, ...node }) {
+  const created_by = created_by_source
+    ? { source: created_by_source, user_id: created_by_user_id, username: created_by_username }
+    : null
+  return { ...node, created_by }
+}
+
 function nextUpdatedAt(expectedUpdatedAt) {
   const previousMs = Date.parse(expectedUpdatedAt)
   if (!Number.isFinite(previousMs)) return null
@@ -38,9 +86,8 @@ export class ClusterNodesRepo {
     this._findEndpoint = db.prepare('SELECT id FROM cluster_nodes WHERE host = ? AND port = ? AND username = ?')
     this._dependents = db.prepare('SELECT id FROM cluster_nodes WHERE jump_node_id = ?')
     this._insert = db.prepare(`
-      INSERT INTO cluster_nodes (id, label, host, port, username, auth_type, password, private_key, passphrase,
-        host_key_alg, host_key_sha256, jump_node_id, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO cluster_nodes (${INSERT_COLUMNS.join(', ')})
+      VALUES (${INSERT_COLUMNS.map(() => '?').join(', ')})
     `)
     this._update = db.prepare(`
       UPDATE cluster_nodes SET label = ?, host = ?, port = ?, username = ?, auth_type = ?,
@@ -101,8 +148,12 @@ export class ClusterNodesRepo {
     return map
   }
 
-  list() {
-    return this._list.all().map((row) => ({ ...row }))
+  list({ includeCreatedBy = false } = {}) {
+    if (!includeCreatedBy) return this._list.all().map((row) => ({ ...row }))
+    const cols = [...PUBLIC_COLUMNS, ...CREATOR_COLUMNS]
+    return this._stmt(`SELECT ${cols.join(', ')} FROM cluster_nodes ORDER BY created_at, id`)
+      .all()
+      .map(withCreator)
   }
 
   get(id) {
@@ -129,22 +180,7 @@ export class ClusterNodesRepo {
   }
 
   insert(node, now = new Date().toISOString()) {
-    this._insert.run(
-      node.id,
-      node.label,
-      node.host,
-      node.port,
-      node.username,
-      node.auth_type,
-      maybeEncrypt(node.password ?? null),
-      maybeEncrypt(node.private_key ?? null),
-      maybeEncrypt(node.passphrase ?? null),
-      node.host_key_alg,
-      node.host_key_sha256,
-      node.jump_node_id ?? null,
-      now,
-      now,
-    )
+    this._insert.run(...nodeInsertValues(node, now))
     return this.get(node.id)
   }
 
@@ -242,10 +278,10 @@ export class ClusterNodesRepo {
     return resolveRepoPgPool(this.db, this._pgPool)
   }
 
-  async listAsync({ includePlatform = false } = {}) {
+  async listAsync({ includePlatform = false, includeCreatedBy = false } = {}) {
     const pgPool = this._resolvePgPool()
     if (!pgPool) {
-      const rows = this.list()
+      const rows = this.list({ includeCreatedBy })
       if (!includePlatform) return rows
       return rows.map((row) => {
         let platform = null
@@ -255,9 +291,15 @@ export class ClusterNodesRepo {
         return { ...row, platform }
       })
     }
-    const cols = includePlatform ? [...PUBLIC_COLUMNS, 'platform'] : PUBLIC_COLUMNS
+    const cols = [...PUBLIC_COLUMNS]
+    if (includePlatform) cols.push('platform')
+    if (includeCreatedBy) cols.push(...CREATOR_COLUMNS)
     const { rows } = await pgPool.query(`SELECT ${cols.join(', ')} FROM cluster_nodes ORDER BY created_at, id`)
-    return rows.map((row) => (includePlatform ? { ...row, platform: row.platform ?? null } : { ...row }))
+    return rows.map((row) => {
+      const node = includeCreatedBy ? withCreator(row) : { ...row }
+      if (includePlatform) node.platform = row.platform ?? null
+      return node
+    })
   }
 
   async getAsync(id) {
@@ -303,26 +345,10 @@ export class ClusterNodesRepo {
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.insert(node, now)
     const { rows } = await pgPool.query(
-      `INSERT INTO cluster_nodes (id, label, host, port, username, auth_type, password, private_key, passphrase,
-         host_key_alg, host_key_sha256, jump_node_id, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+      `INSERT INTO cluster_nodes (${INSERT_COLUMNS.join(', ')})
+       VALUES (${INSERT_COLUMNS.map((_, index) => '$' + (index + 1)).join(', ')})
        RETURNING ${PUBLIC_COLUMNS.join(', ')}`,
-      [
-        node.id,
-        node.label,
-        node.host,
-        node.port,
-        node.username,
-        node.auth_type,
-        maybeEncrypt(node.password ?? null),
-        maybeEncrypt(node.private_key ?? null),
-        maybeEncrypt(node.passphrase ?? null),
-        node.host_key_alg,
-        node.host_key_sha256,
-        node.jump_node_id ?? null,
-        now,
-        now,
-      ],
+      nodeInsertValues(node, now),
     )
     notifyPrimaryTablesMutated(this.db, ['cluster_nodes'])
     return rows[0] ? { ...rows[0] } : null
