@@ -5,7 +5,7 @@ import { createHmac } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { NotifyAuditRepo } from '../../src/lib/db/repos/notify-audit-repo.mjs'
 import {
@@ -570,20 +570,31 @@ test('account down only when enabled', () => {
   assert.equal(ev[0].id, 'vm-01')
 })
 
-test('format message stays Chinese and includes console url', () => {
+test('format message stays Chinese, omits slot prefixes, shows platform+plan+timestamp+pools and console url', () => {
   const now = Date.parse('2026-08-24T12:00:00+08:00')
   const snap = summarizePoolAvailability(
     [
-      { id: 'vm-03', email: 'c@x', has_token: true, cred_status: { key: 'bad', text: '不可用' } },
+      {
+        id: 'vm-03',
+        email: 'c@x',
+        platform: 'anthropic',
+        subscription_type: 'pro',
+        has_token: true,
+        cred_status: { key: 'bad', text: '不可用' },
+      },
       {
         id: 'vm-04',
         email: 'd@x',
+        platform: 'openai',
+        plan_type: 'plus',
         has_token: true,
         cred_status: { key: 'bad', text: '无效凭证' },
         availability: { usable: false, probed_at: '2026-08-24T03:10:00.000Z' },
       },
       {
         id: 'vm-05',
+        platform: 'anthropic',
+        verified_subscription: { subscription_type: 'max' },
         has_token: true,
         cred_status: { key: 'bad', text: '已吊销' },
         availability: { usable: false, reason: 'invalid_grant', probed_at: '2026-08-24T04:00:00.000Z' },
@@ -591,6 +602,7 @@ test('format message stays Chinese and includes console url', () => {
     ],
     now,
   )
+  snap.pools = [{ id: 'p1', name: '主力池', member_ids: ['vm-04', 'vm-05'] }]
   const msg = formatNotifyMessage(
     { type: 'pool_empty', title: '账号池无可用账号' },
     snap,
@@ -603,10 +615,12 @@ test('format message stays Chinese and includes console url', () => {
   assert.match(msg.text, /吊销 1 · 今日吊销 1 · 失效 2 · 今日失效 1/)
   assert.match(msg.text, /今日/)
   assert.match(msg.text, /错误 0 · 429 0/)
+  assert.match(msg.text, /入池账号/)
+  assert.match(msg.text, /主力池 \(2\): OpenAI · Plus · d@x、Anthropic · Max/)
   assert.match(msg.text, /今日不可用 \/ 失效/)
-  assert.match(msg.text, /vm-05 已吊销/)
-  assert.match(msg.text, /vm-04 d@x 无效凭证/)
-  assert.doesNotMatch(msg.text, /vm-03 c@x/)
+  assert.match(msg.text, /Anthropic · Max · 已吊销 · 2026-08-24 12:00:00/)
+  assert.match(msg.text, /OpenAI · Plus · d@x · 无效凭证 · 2026-08-24 11:10:00/)
+  assert.doesNotMatch(msg.text, /vm-05|vm-04|vm-03|c@x/)
   assert.doesNotMatch(msg.text, /^不可用$/m)
   assert.match(msg.text, /http:\/\/127\.0\.0\.1:8787\/cc#\/cluster/)
   const custom = formatNotifyMessage(
@@ -624,6 +638,8 @@ test('format lists only first 5 today issues and a leftover count', () => {
   const now = Date.parse('2026-08-24T12:00:00+08:00')
   const vms = Array.from({ length: 7 }, (_, i) => ({
     id: `vm-0${i + 1}`,
+    platform: 'openai',
+    chatgpt_plan_type: 'team',
     has_token: true,
     cred_status: { key: 'bad', text: '无效凭证' },
     availability: { usable: false, probed_at: '2026-08-24T03:00:00.000Z' },
@@ -631,10 +647,8 @@ test('format lists only first 5 today issues and a leftover count', () => {
   const snap = summarizePoolAvailability(vms, now)
   const msg = formatNotifyMessage({ type: 'digest', title: '账号池汇报', ids: vms.map((v) => v.id), count: 7 }, snap)
   assert.match(msg.text, /新增 7 个/)
-  assert.doesNotMatch(msg.text, /新增 vm-01 · vm-02/)
-  assert.match(msg.text, /· vm-01 无效凭证/)
-  assert.match(msg.text, /· vm-05 无效凭证/)
-  assert.doesNotMatch(msg.text, /· vm-06 无效凭证/)
+  assert.doesNotMatch(msg.text, /vm-01|vm-05|vm-06/)
+  assert.match(msg.text, /· OpenAI · Team · 无效凭证 · 2026-08-24 11:00:00/)
   assert.match(msg.text, /另有 2 个/)
 })
 
@@ -1309,107 +1323,103 @@ test('3-platform snapshot (incl. Gemini), today_revoked SSOT dedup, and Anthropi
   db.close()
 })
 
-test('NotifyAuditRepo SQLite read/write, efficiency KPI math, and cursor pagination', async () => {
-  const { DatabaseSync } = await import('node:sqlite')
-  const fs = await import('node:fs')
+test('NotifyAuditRepo PG18 read/write, efficiency KPI math, and cursor pagination', async () => {
   const { NotifyAuditRepo } = await import('../../src/lib/db/repos/notify-audit-repo.mjs')
+  const { db, pgPool, close } = await openTestDatabase({ prefix: 'notify_audit' })
+  try {
+    const repo = new NotifyAuditRepo(db, { pgPool })
+    const now = Date.parse('2026-12-03T10:00:00Z')
+    await repo.recordDeliveryAsync({
+      created_at: '2026-12-03T09:10:00.000Z',
+      category: 'incident',
+      event_type: 'anthropic_400_burst',
+      severity: 'p1',
+      platform: 'anthropic',
+      fingerprint: 'fp1',
+      decision: 'sent',
+      channel: 'telegram',
+      title: 'Alert 1',
+      latency_ms: 120,
+    })
+    await repo.recordDeliveryAsync({
+      created_at: '2026-12-03T09:15:00.000Z',
+      category: 'incident',
+      event_type: 'anthropic_400_burst',
+      severity: 'p1',
+      platform: 'anthropic',
+      fingerprint: 'fp1',
+      decision: 'suppressed_debounce',
+      channel: 'all',
+      reason: 'debounce',
+    })
+    await repo.recordDeliveryAsync({
+      created_at: '2026-12-03T09:20:00.000Z',
+      category: 'incident',
+      event_type: 'anthropic_400_burst',
+      severity: 'p1',
+      platform: 'anthropic',
+      fingerprint: 'fp1',
+      decision: 'suppressed_dedup',
+      channel: 'all',
+      reason: 'dedup',
+    })
+    await repo.recordDeliveryAsync({
+      created_at: '2026-12-03T09:25:00.000Z',
+      category: 'incident',
+      event_type: 'server_resource_high',
+      severity: 'p2',
+      platform: 'system',
+      fingerprint: 'fp2',
+      decision: 'merged',
+      channel: 'all',
+      merged_count: 2,
+    })
+    await repo.recordDeliveryAsync({
+      created_at: '2026-12-03T09:30:00.000Z',
+      category: 'daily',
+      event_type: 'report_daily',
+      severity: 'info',
+      platform: 'all',
+      fingerprint: 'report:daily',
+      decision: 'failed',
+      channel: 'telegram',
+      error_message: 'timeout',
+    })
 
-  const db = new DatabaseSync(':memory:')
-  const sql = fs.readFileSync(new URL('../../src/lib/db/migrations/080_notify_audit.sql', import.meta.url), 'utf8')
-  db.exec(sql)
+    await repo.upsertIncidentStateAsync({
+      fingerprint: 'fp1',
+      event_type: 'anthropic_400_burst',
+      severity: 'p1',
+      platform: 'anthropic',
+      state: 'firing',
+      first_seen_at: '2026-12-03T09:05:00.000Z',
+      last_seen_at: '2026-12-03T09:20:00.000Z',
+      last_sent_at: '2026-12-03T09:10:00.000Z',
+      last_sent_value: 25,
+      sent_count: 1,
+    })
 
-  const repo = new NotifyAuditRepo(db)
-  const now = Date.parse('2026-12-03T10:00:00Z')
-  repo.recordDelivery({
-    created_at: '2026-12-03T09:10:00.000Z',
-    category: 'incident',
-    event_type: 'anthropic_400_burst',
-    severity: 'p1',
-    platform: 'anthropic',
-    fingerprint: 'fp1',
-    decision: 'sent',
-    channel: 'telegram',
-    title: 'Alert 1',
-    latency_ms: 120,
-  })
-  repo.recordDelivery({
-    created_at: '2026-12-03T09:15:00.000Z',
-    category: 'incident',
-    event_type: 'anthropic_400_burst',
-    severity: 'p1',
-    platform: 'anthropic',
-    fingerprint: 'fp1',
-    decision: 'suppressed_debounce',
-    channel: 'all',
-    reason: 'debounce',
-  })
-  repo.recordDelivery({
-    created_at: '2026-12-03T09:20:00.000Z',
-    category: 'incident',
-    event_type: 'anthropic_400_burst',
-    severity: 'p1',
-    platform: 'anthropic',
-    fingerprint: 'fp1',
-    decision: 'suppressed_dedup',
-    channel: 'all',
-    reason: 'dedup',
-  })
-  repo.recordDelivery({
-    created_at: '2026-12-03T09:25:00.000Z',
-    category: 'incident',
-    event_type: 'server_resource_high',
-    severity: 'p2',
-    platform: 'system',
-    fingerprint: 'fp2',
-    decision: 'merged',
-    channel: 'all',
-    merged_count: 2,
-  })
-  repo.recordDelivery({
-    created_at: '2026-12-03T09:30:00.000Z',
-    category: 'daily',
-    event_type: 'report_daily',
-    severity: 'info',
-    platform: 'all',
-    fingerprint: 'report:daily',
-    decision: 'failed',
-    channel: 'telegram',
-    error_message: 'timeout',
-  })
+    const eff = await repo.getEfficiencyAsync({ range: '24h', now })
+    assert.equal(eff.kpi.total_evaluated, 5)
+    assert.equal(eff.kpi.sent, 1)
+    assert.equal(eff.kpi.failed, 1)
+    assert.equal(eff.kpi.noise_reduced, 3)
+    assert.equal(eff.kpi.noise_reduction_rate, 0.6)
+    assert.equal(eff.kpi.delivery_success_rate, 0.5)
+    assert.equal(eff.kpi.active_incidents, 1)
+    assert.equal(eff.series.length, 24)
 
-  repo.upsertIncidentState({
-    fingerprint: 'fp1',
-    event_type: 'anthropic_400_burst',
-    severity: 'p1',
-    platform: 'anthropic',
-    state: 'firing',
-    first_seen_at: '2026-12-03T09:05:00.000Z',
-    last_seen_at: '2026-12-03T09:20:00.000Z',
-    last_sent_at: '2026-12-03T09:10:00.000Z',
-    last_sent_value: 25,
-    sent_count: 1,
-  })
+    const suppressedOnly = await repo.listDeliveriesAsync({ decision: 'suppressed', limit: 10 })
+    assert.equal(suppressedOnly.items.length, 2)
 
-  const eff = repo.getEfficiency({ range: '24h', now })
-  assert.equal(eff.kpi.total_evaluated, 5)
-  assert.equal(eff.kpi.sent, 1)
-  assert.equal(eff.kpi.failed, 1)
-  assert.equal(eff.kpi.noise_reduced, 3)
-  assert.equal(eff.kpi.noise_reduction_rate, 0.6)
-  assert.equal(eff.kpi.delivery_success_rate, 0.5)
-  assert.equal(eff.kpi.active_incidents, 1)
-  assert.equal(eff.series.length, 24)
-
-  const suppressedOnly = repo.listDeliveries({ decision: 'suppressed', limit: 10 })
-  assert.equal(suppressedOnly.items.length, 2)
-
-  const page1 = repo.listDeliveries({ limit: 2 })
-  assert.equal(page1.items.length, 2)
-  assert.equal(page1.has_more, true)
-  const page2 = repo.listDeliveries({ limit: 2, cursor: page1.next_cursor })
-  assert.equal(page2.items.length, 2)
-
-  db.close()
+    const page1 = await repo.listDeliveriesAsync({ limit: 2 })
+    assert.equal(page1.items.length, 2)
+    assert.equal(page1.has_more, true)
+    const page2 = await repo.listDeliveriesAsync({ limit: 2, cursor: page1.next_cursor })
+    assert.equal(page2.items.length, 2)
+  } finally {
+    await close()
+  }
 })
 
 test('Telegram client: HTML escaping, <=4096 chunking, 429 retry_after, and proxy credential redaction', async () => {
@@ -1765,46 +1775,41 @@ test('quiet-hour suppressed incident fires once after DND ends, snapshot works w
   dbNoSlotIdent.close()
 
   // 3. NotifyAuditRepo.listDeliveries composite cursor preserves all rows sharing identical created_at
-  const auditDb = new DatabaseSync(':memory:')
-  const migSql = fs.readFileSync(path.resolve('src/lib/db/migrations/080_notify_audit.sql'), 'utf8')
-  auditDb.exec(migSql)
-  const repo = new NotifyAuditRepo(auditDb)
-  const sameTs = '2026-12-03T10:00:00.000Z'
-  for (const id of ['deliv-1', 'deliv-2', 'deliv-3', 'deliv-4', 'deliv-5']) {
-    repo.recordDelivery({
-      id,
-      created_at: sameTs,
-      category: 'incident',
-      event_type: 'platform_pool_low',
-      severity: 'p1',
-      platform: 'anthropic',
-      fingerprint: `fp:${id}`,
-      decision: 'suppressed_debounce',
-      channel: 'all',
-    })
+  const { db: auditDb, pgPool: auditPgPool, close: closeAudit } = await openTestDatabase({ prefix: 'notify_cursor' })
+  try {
+    const repo = new NotifyAuditRepo(auditDb, { pgPool: auditPgPool })
+    const sameTs = '2026-12-03T10:00:00.000Z'
+    for (const id of ['deliv-1', 'deliv-2', 'deliv-3', 'deliv-4', 'deliv-5']) {
+      await repo.recordDeliveryAsync({
+        id,
+        created_at: sameTs,
+        category: 'incident',
+        event_type: 'platform_pool_low',
+        severity: 'p1',
+        platform: 'anthropic',
+        fingerprint: `fp:${id}`,
+        decision: 'suppressed_debounce',
+        channel: 'all',
+      })
+    }
+    const collectedIds = []
+    let cursor = ''
+    while (true) {
+      const page = await repo.listDeliveriesAsync({ limit: 2, cursor })
+      collectedIds.push(...page.items.map((x) => x.id))
+      if (!page.has_more) break
+      cursor = page.next_cursor
+    }
+    assert.deepEqual(collectedIds, ['deliv-5', 'deliv-4', 'deliv-3', 'deliv-2', 'deliv-1'])
+  } finally {
+    await closeAudit()
   }
-  const collectedIds = []
-  let cursor = ''
-  while (true) {
-    const page = repo.listDeliveries({ limit: 2, cursor })
-    collectedIds.push(...page.items.map((x) => x.id))
-    if (!page.has_more) break
-    cursor = page.next_cursor
-  }
-  assert.deepEqual(collectedIds, ['deliv-5', 'deliv-4', 'deliv-3', 'deliv-2', 'deliv-1'])
-  auditDb.close()
 })
 
 test('period stats read the real migrated usage_logs schema (created_at, not ts)', async () => {
-  // Earlier cases build usage_logs by hand; this one runs every migration so a
-  // column rename in the real schema cannot hide behind a hand-made table.
-  const fs = await import('node:fs')
-  const os = await import('node:os')
-  const path = await import('node:path')
-  const { createDatabase } = await import('../../src/lib/db/database.mjs')
+  // Runs real PG18 migrations so a column rename cannot hide behind a hand-made table.
   const { queryPeriodStats, queryPeriodStatsAsync } = await import('../../src/lib/admin/notify/snapshot.mjs')
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-real-schema-'))
-  const db = createDatabase({ dataDir: tmp })
+  const { db, close } = await openTestDatabase({ prefix: 'notify_real_schema' })
   try {
     const at = (minutesAgo) => new Date(Date.parse('2026-12-03T04:00:00Z') - minutesAgo * 60_000).toISOString()
     const insert = db.prepare(
@@ -1821,8 +1826,7 @@ test('period stats read the real migrated usage_logs schema (created_at, not ts)
       assert.equal(stats.cost_total, 3)
     }
   } finally {
-    db.close()
-    fs.rmSync(tmp, { recursive: true, force: true })
+    await close()
   }
 })
 
@@ -2031,10 +2035,9 @@ test('quota notify cooldown is scoped per account and per group pool', async () 
   assert.deepEqual(sent, ['account_quota_5h:vm-a', 'account_quota_5h:vm-b'])
 })
 
-test('createSchedulerPoolSnapshot uses real migrated SQLite SchedulerPoolsRepo.list(), logs errors, and fires pool_quota_5h through monitor', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-notify-pool-snap-'))
+test('createSchedulerPoolSnapshot uses real migrated PG18 SchedulerPoolsRepo.list(), logs errors, and fires pool_quota_5h through monitor', async () => {
+  const { close } = await openTestDatabase({ prefix: 'notify_pool_snap', global: true })
   try {
-    openDatabase({ dataDir: tmpDir })
     const poolsRepo = new SchedulerPoolsRepo()
     const auditRepo = new NotifyAuditRepo()
 
@@ -2127,8 +2130,7 @@ test('createSchedulerPoolSnapshot uses real migrated SQLite SchedulerPoolsRepo.l
       `expected pool-scoped audit fingerprint, got: ${JSON.stringify(audits.map((r) => r.fingerprint))}`,
     )
   } finally {
-    closeDatabase()
-    fs.rmSync(tmpDir, { recursive: true, force: true })
+    await close()
   }
 })
 
@@ -2180,9 +2182,8 @@ test('quota limit notifications are edge-triggered even after cooldown expires w
 })
 
 test('group pool quota cooldown and audit fingerprints are isolated per pool_id', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-notify-dual-pool-'))
+  const { close } = await openTestDatabase({ prefix: 'notify_dual_pool', global: true })
   try {
-    openDatabase({ dataDir: tmpDir })
     const auditRepo = new NotifyAuditRepo()
     const sent = []
     let now = 1_700_000_000_000
@@ -2238,7 +2239,275 @@ test('group pool quota cooldown and audit fingerprints are isolated per pool_id'
     assert.ok(fingerprints.has('pool_quota_5h:pool-a'))
     assert.ok(fingerprints.has('pool_quota_5h:pool-b'))
   } finally {
-    closeDatabase()
-    fs.rmSync(tmpDir, { recursive: true, force: true })
+    await close()
   }
+})
+
+test('30s credential revocation confirmation cancels if recovered and broadcasts once when persistent', async () => {
+  let now = Date.parse('2026-12-08T10:00:00Z')
+  let accountState = {
+    id: 'codex-01',
+    email: 'oai@example.com',
+    platform: 'openai',
+    chatgpt_plan_type: 'pro',
+    has_token: true,
+    availability: { key: 'ok', usable: true, text: '可用' },
+  }
+  let confirmCalls = 0
+  const sentMessages = []
+
+  const monitor = createNotifyMonitor({
+    now: () => now,
+    confirmWaitMs: 30_000,
+    confirmCredential: async () => {
+      confirmCalls += 1
+      return { usable: accountState.availability.usable }
+    },
+    config: {
+      enabled: true,
+      cooldown_sec: 300,
+      events: {
+        digest: false,
+        pool_empty: false,
+        pool_low: false,
+        revoked: true,
+        invalid: true,
+      },
+    },
+    snapshot: () => summarizePoolAvailability([accountState], now),
+    send: async (msg, ev) => {
+      sentMessages.push({ msg, ev })
+      return { ok: true, results: [{ ok: true, channel: 'telegram' }] }
+    },
+  })
+
+  // Baseline ok
+  await monitor.runOnce()
+  assert.equal(sentMessages.length, 0)
+
+  // t=0: transient revocation -> enters 30s confirmation window, must NOT send yet
+  now += 1_000
+  accountState = {
+    ...accountState,
+    availability: { key: 'bad', usable: false, reason: 'invalid_grant', probed_at: new Date(now).toISOString() },
+    cred_status: { key: 'bad', text: '已吊销' },
+  }
+  await monitor.runOnce()
+  assert.equal(sentMessages.length, 0)
+
+  // t=15s: still revoked during intermediate re-check -> wait until 30s
+  now += 15_000
+  await monitor.runOnce()
+  assert.equal(sentMessages.length, 0)
+
+  // t=22s: recovers inside 30s window -> confirmation cancelled, 0 broadcasts
+  now += 7_000
+  accountState = {
+    id: 'codex-01',
+    email: 'oai@example.com',
+    platform: 'openai',
+    chatgpt_plan_type: 'pro',
+    has_token: true,
+    availability: { key: 'ok', usable: true, text: '可用' },
+  }
+  await monitor.runOnce()
+  assert.equal(sentMessages.length, 0)
+
+  // t=40s: real revocation stays bad across t=40s, t=55s, t=71s (>30s) -> confirmed and sent ONCE without slot prefix
+  now += 18_000
+  const revokedAtIso = new Date(now).toISOString()
+  accountState = {
+    id: 'codex-01',
+    email: 'oai@example.com',
+    platform: 'openai',
+    chatgpt_plan_type: 'pro',
+    has_token: true,
+    availability: { key: 'bad', usable: false, reason: 'invalid_grant', probed_at: revokedAtIso },
+    cred_status: { key: 'bad', text: '已吊销' },
+  }
+  await monitor.runOnce()
+  assert.equal(sentMessages.length, 0)
+
+  now += 15_000
+  await monitor.runOnce()
+  assert.equal(sentMessages.length, 0)
+
+  now += 16_000
+  await monitor.runOnce()
+  assert.equal(sentMessages.length, 1)
+  assert.ok(confirmCalls >= 1)
+  assert.doesNotMatch(sentMessages[0].msg.text, /codex-01/)
+  assert.match(sentMessages[0].msg.text, /OpenAI · Pro · oai@example\.com/)
+  assert.match(sentMessages[0].msg.text, /已吊销/)
+
+  // Further checks while still revoked must NOT repeat
+  now += 600_000
+  await monitor.runOnce()
+  assert.equal(sentMessages.length, 1)
+})
+
+test('operational mode avoids duplicate pipelines, P0 cooldown spam, and includes multi-disk + pools + timestamps', async () => {
+  const { collectOperationalSnapshot, collectServerSnapshot } = await import('../../src/lib/admin/notify/snapshot.mjs')
+  const { renderIncidentMessage, renderReportMessage } = await import('../../src/lib/admin/notify/templates.mjs')
+  let now = Date.parse('2026-12-08T12:00:00Z')
+  const sent = []
+
+  // Verify localDisk_pct fix (uses disk_pct and multi-disk max)
+  const servers = collectServerSnapshot({
+    hostStatsFn: () => ({ cpu_pct: 12.3, mem_pct: 41.2 }),
+    localDiskFn: () => ({ disk_total: 1000, disk_used: 320, disk_pct: 32.0 }),
+    localDisksFn: () => [
+      { mount: '/', total: 1000, used: 320, pct: 32.0 },
+      { mount: '/mnt/data', total: 2000, used: 1840, pct: 92.0 },
+    ],
+  })
+  assert.equal(servers.nodes[0].disk_pct, 92)
+  assert.equal(servers.nodes[0].disks.length, 2)
+
+  // In-memory incident state store to prove persistent dedup across P0 & digest restart
+  const stateMap = new Map()
+  const repo = {
+    getIncidentState: (fp) => stateMap.get(fp) || null,
+    listIncidentStates: ({ state } = {}) => [...stateMap.values()].filter((r) => (!state ? true : r.state === state)),
+    upsertIncidentState: (r) => {
+      stateMap.set(r.fingerprint, { ...r })
+      return r
+    },
+    recordDelivery: () => {},
+    getSummary: () => ({ total_evaluated: 0, sent: 0, noise_reduced: 0, noise_reduction_rate: 0 }),
+    pruneDeliveries: () => {},
+  }
+
+  const vms = [
+    {
+      id: 'claude-slot-1',
+      email: 'a@x.com',
+      platform: 'anthropic',
+      verified_subscription: { subscription_type: 'max' },
+      has_token: true,
+      availability: { key: 'bad', usable: false, reason: 'invalid_grant', probed_at: '2026-12-08T11:30:00Z' },
+    },
+    {
+      id: 'codex-slot-9',
+      email: 'oai@x.com',
+      codex_kernel: true,
+      chatgpt_plan_type: 'plus',
+      has_token: true,
+      availability: { key: 'ok', usable: true },
+    },
+  ]
+  const pools = [
+    {
+      id: 'pool-main',
+      name: '主力调度池',
+      slug: 'main',
+      member_ids: ['claude-slot-1', 'codex-slot-9'],
+    },
+  ]
+  Object.defineProperty(pools[0], 'all_members', {
+    value: [
+      { id: 'claude-slot-1', node_type: 'claude_vm' },
+      { id: 'codex-slot-9', node_type: 'codex_vm' },
+      { id: 'gem-slot-3', node_type: 'gemini_env' },
+    ],
+    enumerable: false,
+  })
+
+  const buildOpSnap = (base) =>
+    collectOperationalSnapshot({
+      baseSnapshot: base,
+      geminiScheduler: {
+        listEnvironments: () => [{ id: 'gem-slot-3', email: 'gem@x.com', auth_state: 'authorized', plan: 'ultra' }],
+      },
+      hostStatsFn: () => ({ cpu_pct: 12.3, mem_pct: 41.2 }),
+      localDiskFn: () => ({ disk_total: 1000, disk_used: 320, disk_pct: 32.0 }),
+      localDisksFn: () => [
+        { mount: '/', total: 1000, used: 320, pct: 32.0 },
+        { mount: '/mnt/data', total: 2000, used: 1840, pct: 92.0 },
+      ],
+      now,
+    })
+
+  const opSnap = await buildOpSnap({
+    ...summarizePoolAvailability(vms, now),
+    pools,
+    ...(() => {
+      const o = {}
+      return o
+    })(),
+  })
+  // Verify renderReportMessage output (no prefix names, platform+plan+email, timestamp, pooled accounts, multi-disk)
+  const report = renderReportMessage('daily', opSnap, { timezone: 'Asia/Shanghai' }, { now })
+  assert.match(
+    report.text,
+    /主力调度池（3）: Anthropic · Max · a@x.com、OpenAI · Plus · oai@x.com、Google · Ultra · gem@x.com/,
+  )
+  assert.match(report.text, /Anthropic · Max · a@x.com · 已吊销 · 2026-12-08 19:30:00/)
+  assert.match(report.text, /DISK \/ 32% · \/mnt\/data 92%/)
+  assert.doesNotMatch(report.text, /claude-slot-1|codex-slot-9|gem-slot-3/)
+
+  // Verify operational monitor emits P0 pool_empty at most ONCE (no duplicate pipeline, no cooldown repeat)
+  const makeMonitor = () =>
+    createNotifyMonitor({
+      now: () => now,
+      auditRepo: repo,
+      confirmWaitMs: 30_000,
+      poolSnapshot: () => pools,
+      operationalSnapshot: ({ baseSnapshot, cfg }) =>
+        collectOperationalSnapshot({
+          baseSnapshot,
+          cfg,
+          hostStatsFn: () => ({ cpu_pct: 10, mem_pct: 40 }),
+          localDiskFn: () => ({ disk_pct: 30 }),
+          now,
+        }),
+      config: {
+        enabled: true,
+        cooldown_sec: 300,
+        digest_sec: 21600,
+        events: { digest: true, pool_empty: true, pool_low: true, server_resource_high: false },
+      },
+      snapshot: () => {
+        const s = summarizePoolAvailability([vms[0]], now)
+        Object.defineProperty(s, 'raw_vms', { value: [vms[0]], enumerable: false })
+        return s
+      },
+      send: async (msg) => {
+        sent.push(msg)
+        return { ok: true, results: [{ ok: true, channel: 'telegram' }] }
+      },
+    })
+
+  const m1 = makeMonitor()
+  await m1.runOnce()
+  // Boot digest sent once (anomalies exist via operational pool), pool_empty still in 30s debounce
+  assert.equal(sent.length, 1)
+
+  // +31s: operational pool_empty fires ONCE (never fires Pipeline A's legacy pool_empty)
+  now += 31_000
+  await m1.runOnce()
+  assert.equal(sent.length, 2)
+  assert.doesNotMatch(sent[1].text, /claude-slot-1/)
+  assert.match(sent[1].text, /Anthropic/)
+
+  // +1000s (> cooldown_sec 300s): P0 must NOT repeat on cooldown!
+  now += 1_000_000
+  await m1.runOnce()
+  assert.equal(sent.length, 2)
+
+  // Simulated restart inside digest_sec (21600s): hydrated state prevents boot digest or P0 duplicate!
+  const m2 = makeMonitor()
+  now += 10_000
+  await m2.runOnce()
+  assert.equal(sent.length, 2)
+
+  // Incident render smoke check
+  const inc = renderIncidentMessage(
+    [{ event_type: 'platform_pool_empty', severity: 'p0', title: 'OpenAI 无可用账号', details: ['有效账号 0'] }],
+    opSnap,
+  )
+  assert.match(
+    inc.text,
+    /主力调度池（3）: Anthropic · Max · a@x\.com、OpenAI · Plus · oai@x\.com、Google · Ultra · gem@x\.com/,
+  )
 })

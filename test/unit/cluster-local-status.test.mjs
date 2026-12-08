@@ -2,7 +2,13 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import net from 'node:net'
-import { collectLocalStatus, containerMemoryUsed, localDisk, localDisks } from '../../src/lib/cluster/local-status.mjs'
+import {
+  collectLocalStatus,
+  containerMemoryUsed,
+  localDisk,
+  localDisks,
+  readLocalHostStats,
+} from '../../src/lib/cluster/local-status.mjs'
 
 test('containerMemoryUsed subtracts inactive_file on cgroup v2 and v1', () => {
   assert.equal(containerMemoryUsed({ memory_stats: { usage: 1000, stats: { inactive_file: 300 } } }), 700)
@@ -131,6 +137,38 @@ test('collectLocalStatus gives null slot memory when any stats read fails', asyn
   const status = await collectLocalStatus({ ...base, docker: connect })
   assert.equal(status.docker.slots, 2)
   assert.equal(status.docker.slots_mem, null)
+})
+
+test('readLocalHostStats reads /proc/meminfo MemAvailable and /proc/stat CPU delta instead of load/freemem', () => {
+  const meminfo = ['MemTotal:       16000000 kB', 'MemFree:          500000 kB', 'MemAvailable:   12000000 kB'].join(
+    '\n',
+  )
+  const stat1 = 'cpu  1000 0 500 8500 0 0 0 0 0 0\n'
+  const stat2 = 'cpu  1200 0 600 9200 0 0 0 0 0 0\n'
+  const prevCpu = { idle: 8500, total: 10000 }
+  // Delta: total += 1000, idle += 700 -> busy = 300/1000 = 30.0% (despite load1=8.0 on 2 cores!)
+  const res = readLocalHostStats({
+    platform: 'linux',
+    readMeminfo: () => meminfo,
+    readStat: () => stat2,
+    prevCpu,
+    loadavgFn: () => [8.0, 6.0, 4.0],
+    cpusFn: () => [{}, {}],
+  })
+  assert.equal(res.cpu_pct, 30)
+  assert.equal(res.mem_total, 16000000 * 1024)
+  assert.equal(res.mem_free, 12000000 * 1024)
+  assert.equal(res.mem_used, 4000000 * 1024)
+  assert.equal(res.mem_pct, 25)
+  const resFirst = readLocalHostStats({
+    platform: 'linux',
+    readMeminfo: () => meminfo,
+    readStat: () => stat1,
+    prevCpu: null,
+    loadavgFn: () => [8.0, 6.0, 4.0],
+    cpusFn: () => [{}, {}],
+  })
+  assert.equal(resFirst.cpu_pct, 15)
 })
 
 test('collectLocalStatus reports zero slot memory when no slot runs', async (t) => {
