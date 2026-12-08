@@ -153,6 +153,7 @@ pub struct HandoverCoordinator {
     in_flight: AtomicUsize,
     drain_notify: Notify,
     lock_fd: AtomicI32,
+    owns_lock_fd: AtomicBool,
     data_dir: PathBuf,
     bluegreen_enabled: bool,
     shutdown_drain_timeout_ms: u64,
@@ -193,6 +194,7 @@ impl HandoverCoordinator {
             in_flight: AtomicUsize::new(0),
             drain_notify: Notify::new(),
             lock_fd: AtomicI32::new(fd),
+            owns_lock_fd: AtomicBool::new(false),
             data_dir,
             bluegreen_enabled,
             shutdown_drain_timeout_ms,
@@ -320,8 +322,22 @@ impl HandoverCoordinator {
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        self.lock_fd.store(fd, Ordering::Release);
-        Ok(fd)
+        match self
+            .lock_fd
+            .compare_exchange(-1, fd, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                self.owns_lock_fd.store(true, Ordering::Release);
+                Ok(fd)
+            }
+            Err(winner) => {
+                // Close duplicate OFD so `flock(2)` always targets one canonical descriptor.
+                unsafe {
+                    let _ = libc::close(fd);
+                }
+                Ok(winner)
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -580,6 +596,20 @@ impl HandoverCoordinator {
     }
 }
 
+#[cfg(unix)]
+impl Drop for HandoverCoordinator {
+    fn drop(&mut self) {
+        if self.owns_lock_fd.load(Ordering::Acquire) {
+            let fd = self.lock_fd.swap(-1, Ordering::AcqRel);
+            if fd >= 0 {
+                unsafe {
+                    let _ = libc::close(fd);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,5 +638,102 @@ mod tests {
             .expect("wait_inflight_drain missed notify_waiters() wakeup");
         assert!(drained);
         assert_eq!(coord.in_flight_count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn self_opened_lock_fd_locks_unlocks_and_closes_on_drop_without_touching_external_fd() {
+        use std::os::unix::ffi::OsStrExt;
+
+        fn fd_dev_ino(fd: i32) -> Option<(libc::dev_t, libc::ino_t)> {
+            // SAFETY: zeroed `libc::stat` passed to `fstat` on a candidate fd.
+            unsafe {
+                let mut st: libc::stat = std::mem::zeroed();
+                if libc::fstat(fd, &mut st) == 0 {
+                    Some((st.st_dev, st.st_ino))
+                } else {
+                    None
+                }
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-handover-fd-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let c_path = std::ffi::CString::new(tmp.as_os_str().as_bytes()).unwrap();
+        let probe_fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(probe_fd >= 0);
+        let target_id = fd_dev_ino(probe_fd).expect("fstat probe_fd");
+
+        let opened_fd = {
+            let coord = HandoverCoordinator::with_options(
+                GatewayRole::Standby,
+                None,
+                tmp.clone(),
+                true,
+                1_000,
+            );
+            coord.lock_bootstrap_fd_exclusive().unwrap();
+            let fd1 = coord.bootstrap_lock_fd().expect("self-opened lock_fd");
+            let fd2 = coord.ensure_lock_fd().unwrap();
+            assert_eq!(fd1, fd2);
+            assert_eq!(fd_dev_ino(fd1), Some(target_id));
+
+            // Exclusive flock is held by `coord`'s open file description.
+            let contended = unsafe { libc::flock(probe_fd, libc::LOCK_EX | libc::LOCK_NB) };
+            assert_eq!(contended, -1);
+
+            coord.unlock_bootstrap_fd().unwrap();
+            // Re-lock before Drop (without calling unlock_bootstrap_fd) so only
+            // `close(fd)` in `Drop` can release the kernel open-file-description flock.
+            coord.lock_bootstrap_fd_exclusive().unwrap();
+            fd1
+        };
+
+        // Even if another test thread immediately recycles integer `opened_fd`, it can
+        // no longer point to `tmp`, and the exclusive flock on `tmp` is released.
+        assert_ne!(fd_dev_ino(opened_fd), Some(target_id));
+        let acquired = unsafe { libc::flock(probe_fd, libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(acquired, 0);
+        unsafe {
+            let _ = libc::flock(probe_fd, libc::LOCK_UN);
+            let _ = libc::close(probe_fd);
+        }
+
+        // Externally supplied `bootstrap_lock_fd` is NOT closed on Drop.
+        let ext_fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(ext_fd >= 0);
+        {
+            let coord = HandoverCoordinator::with_options(
+                GatewayRole::Leader,
+                Some(ext_fd),
+                tmp.clone(),
+                true,
+                1_000,
+            );
+            assert_eq!(coord.bootstrap_lock_fd(), Some(ext_fd));
+        }
+        assert_eq!(fd_dev_ino(ext_fd), Some(target_id));
+        unsafe {
+            let _ = libc::close(ext_fd);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
