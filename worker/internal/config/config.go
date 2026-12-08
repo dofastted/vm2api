@@ -73,6 +73,17 @@ func Load(path string) (Config, error) {
 }
 
 func (c *Config) applyDefaults() {
+	c.VMID = strings.TrimSpace(c.VMID)
+	c.SocketPath = strings.TrimSpace(c.SocketPath)
+	c.CredentialPath = strings.TrimSpace(c.CredentialPath)
+	c.ProxyURL = strings.TrimSpace(c.ProxyURL)
+	c.EgressMode = strings.TrimSpace(c.EgressMode)
+	c.AnthropicBaseURL = strings.TrimSpace(c.AnthropicBaseURL)
+	c.OAuthTokenURL = strings.TrimSpace(c.OAuthTokenURL)
+	c.DeliveryMode = strings.TrimSpace(c.DeliveryMode)
+	c.RuntimeKind = strings.TrimSpace(c.RuntimeKind)
+	c.OAuthUserAgent = strings.TrimSpace(c.OAuthUserAgent)
+	c.CLIVersion = strings.TrimSpace(c.CLIVersion)
 	if c.SocketPath == "" {
 		c.SocketPath = "/run/kin/worker.sock"
 	}
@@ -109,7 +120,7 @@ func (c *Config) applyDefaults() {
 	if c.DeliveryMode == "" {
 		c.DeliveryMode = "realtime"
 	}
-	if strings.TrimSpace(c.RuntimeKind) == "" {
+	if c.RuntimeKind == "" {
 		c.RuntimeKind = "docker"
 	}
 	c.RefreshSkew = time.Duration(c.RefreshSkewSecs) * time.Second
@@ -131,8 +142,8 @@ func (c Config) Validate() error {
 	if c.ProxyRequired && strings.TrimSpace(c.ProxyURL) == "" && strings.TrimSpace(c.EgressMode) != "transparent" {
 		return errors.New("proxy_required but proxy_url is empty")
 	}
-	if c.ProxyURL != "" {
-		u, err := url.Parse(c.ProxyURL)
+	if proxyRaw := strings.TrimSpace(c.ProxyURL); proxyRaw != "" {
+		u, err := url.Parse(proxyRaw)
 		if err != nil {
 			return fmt.Errorf("invalid proxy_url: %w", err)
 		}
@@ -141,6 +152,12 @@ func (c Config) Validate() error {
 		}
 		if u.Hostname() == "" || (u.Port() == "" && u.Scheme != "http") {
 			return errors.New("proxy_url requires host and port")
+		}
+		if portStr := u.Port(); portStr != "" {
+			portNum, portErr := strconv.Atoi(portStr)
+			if portErr != nil || portNum < 1 || portNum > 65535 {
+				return errors.New("proxy_url port must be between 1 and 65535")
+			}
 		}
 	}
 	if err := validateEndpoint(c.AnthropicBaseURL, "api.anthropic.com", c.TestEndpoints); err != nil {
@@ -200,6 +217,9 @@ func FromEnv() (Config, error) {
 	cfg.RequestTimeoutSec = envInt("KIN_WORKER_REQUEST_TIMEOUT_SECONDS", DefaultRequestTimeoutSecs)
 	cfg.FirstByteSecs = envInt("KIN_WORKER_FIRST_BYTE_SECONDS", DefaultFirstByteSecs)
 	cfg.IdleTimeoutSecs = envInt("KIN_WORKER_IDLE_SECONDS", DefaultIdleTimeoutSecs)
+	cfg.MaxRequestBytes = envInt64("KIN_WORKER_MAX_REQUEST_BYTES", 0)
+	cfg.MaxResponseBytes = envInt64("KIN_WORKER_MAX_RESPONSE_BYTES", 0)
+	cfg.MaxEventBytes = envInt("KIN_WORKER_MAX_EVENT_BYTES", 0)
 	cfg.applyDefaults()
 	return cfg, cfg.Validate()
 }
@@ -222,6 +242,18 @@ func envInt(key string, fallback int) int {
 		return fallback
 	}
 	value, err := strconv.Atoi(raw)
+	if err != nil {
+		return fallback
+	}
+	return value
+}
+
+func envInt64(key string, fallback int64) int64 {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	value, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil {
 		return fallback
 	}
