@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.0.104 — 2026-12-09 · PG 迁移运行器加固与重复版本前缀检测、SQL 写表检测分词器重写、设置与请求尝试仓库归一化，池成员配额百分比、Gemini 面板配额闸与统计页会话 LIVE 展示修复（#3578, #3579, #3589, #3563, #3586, #3588, #3585）
+
+- **PG 迁移运行器加固**（#3578）：
+  - 改前：重试连接失败时拿到的 client 不销毁；获取咨询锁失败后仍调用解锁；两个迁移文件版本前缀相同时第二个被静默跳过；重试间隔不可注入。
+  - 改后：连接探测失败时 `client.release(true)`；只在确实持锁时才解锁；新增 `listPgMigrationFiles`，同一版本前缀出现两个文件即抛错（启动失败）；`applyPgMigrations` 新增 `baseDelayMs` 选项。
+  - 影响提示：`dev` 当前没有重复前缀；此后带重复前缀的迁移一旦合入，控制面会启动失败而不是静默漏掉迁移。目前 #3269、#3557、#2997 三个未合 PR 同用 `029`，须按 `029` / `030` / `031` 的顺序重命名后再合。
+  - 已知缺口：手破 4 项拦下 3 项，存活 1 项——`baseDelayMs` 透传没有用例。
+- **`SettingsRepo` 归一化与按 key 失效**（#3579）：`set(key, undefined)` 原来把 `undefined` 写进 NOT NULL 列而报错，现在按 `null` 存储；非缓存读取与返回值都改为克隆；写入后按 key 调用 `entity.invalidateSetting`（该方法已存在，key 为空时退回整表失效）；缓存运行时不存在时直接读库。影响提示：`set(k, undefined)` 由抛错变为静默存 `null`。已知缺口：手破 2 项拦下 1 项，存活 1 项——非缓存读取的克隆没有用例。
+- **`RequestAttemptsRepo` PG18 整数归一化与冲突合并**（#3589）：新增 `normalizeAttemptInt`（空/非数字为 `null`，毫秒类字段负数夹到 0），读写都经它；同步 `insert` 增加 `ON CONFLICT (request_id, attempt_no) DO UPDATE` 并逐列 `COALESCE(新值, 旧值)`；`begin()` / `complete()` 对缺失 `requestId` 或非数值 `attempt_no` 返回 `null`。影响提示：`record()` 在 `wait_ms` 缺省时原来写 `0`，现在写 `NULL`。真正写 `request_attempts` 的主路径在 Rust 一侧，本 PR 只影响 Node 侧仓库。已知缺口：手破 2 项全部存活（`wait_ms` 非负夹取、`begin()` 空 `attempt_no`）。
+- **`detectMutatedTables` 改为分词器实现**（#3563）：旧的三条正则会把 `SET`、`SKIP`、`public` 当成表名，对注释、带引号标识符、美元引用不可靠，也不识别 `TRUNCATE`；新实现跳过 `--` 与可嵌套的 `/* */` 注释、`E''`/`B''`/`X''` 字符串与美元引用，识别带引号标识符并补 `TRUNCATE`。因为它是每次同步写后缓存失效的热路径，额外做了差分检查：从 `src` 抽出 330 条写操作 SQL，旧、新实现 269 条一致，其余 61 条的差别全部是旧实现多报的假表名，新实现没有漏掉任何真实表。已知缺口：手破 3 项拦下 2 项，存活 1 项（关键字排除集中的 `set` 条目对用例无影响）；单次调用比旧实现慢，量级为数十微秒。
+- **调度池成员配额百分比与 `/scheduler/explain` 元数据**（#3586）：成员的 `quota_util_5h_pct` / `quota_util_7d_pct` 原来直接取 0–1 比例，界面按 `{n}%` 渲染，0.42 显示成“0.42%”；改用已有的 `toPercentUsed`；explain 的 `order` 项新增 `member_role`、`restricted`、`restrict_reasons`，`excluded` 项新增 `name`。手破 2 项全部被拦下。
+- **Gemini 面板配额闸与 Rust 对齐**（#3588）：`partial`（部分模型耗尽）不再设置节点级 `quota_gate_reached`，只有 `exhausted` 才设置，与 Rust 调度器“全部模型耗尽才拦节点”的规则一致；只影响面板展示。手破 1 项被拦下。
+- **统计页进行中的会话显示 LIVE**（#3585）：`sessionDisplay` 在会话带 `in_progress === true`，或 `inflight_count > 0` 且 `in_progress` 不是 `false` 时显示 LIVE；其余沿用原规则。手破 1 项被拦下。
+- **验证**：
+  - 验证树为上一版的验证树再合入这 7 个 PR（无冲突，相对上一版 14 个文件）：`node --check` + `biome format` 通过；`npm run test:ci` 13 个核心文件通过；`impact-tests` 关联 69 个文件 0 失败（PG18 + Redis 8）；Web `tsc -b`、`prettier --check` 通过，`stats-format.test.ts` 13/13；`bg-migration-guard` 39/39、`pg-sql-compat` 13/13、`settings-entity-cache-shape` 5/5、`pool-runtime-repos` 7/7、`scheduler-pools-inherited-codex-quota` 5/5、`gemini-panel-atomic` 15/15。
+  - 未验证：`ph24` 与真实数据；浏览器 E2E；Node 22 容器复跑；Rust 与 Go 未改动。
+
 ## 2.0.103 — 2026-12-09 · PG18 数据层小修：粘性绑定按条件精确删除、备份数值列归一化、通知事件首次出现时间保留、拒绝证据清理加固、VM 记录解码补列（#3564, #3565, #3577, #3590, #3363）
 
 - **`VmsRepo._decode` 补 `owner_user_id` 与 `origin`**（#3564）：这两列写入时已落库，但同步与异步读取的解码没带出；补上后租户归属与来源在读取侧可见。手破 2 项全部被拦下。
