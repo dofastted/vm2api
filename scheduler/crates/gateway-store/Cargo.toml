@@ -20,7 +20,6 @@ hex.workspace = true
 notify.workspace = true
 parking_lot.workspace = true
 redis.workspace = true
-rusqlite.workspace = true
 scheduler-proto.workspace = true
 serde.workspace = true
 serde_json.workspace = true

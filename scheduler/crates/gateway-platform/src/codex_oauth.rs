@@ -2306,6 +2306,8 @@ mod tests {
                         },
                         detail: Some(CompactString::const_new("high")),
                         filename: None,
+                        context: None,
+                        citations: None,
                     }],
                     is_error: false,
                     loaded_tools: Vec::new(),

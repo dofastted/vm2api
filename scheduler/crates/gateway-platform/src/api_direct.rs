@@ -944,6 +944,15 @@ fn flat_media_to_anthropic_block(media: &FlatMedia) -> Option<Map<String, Value>
                     );
                 }
             }
+            if let Some(title) = media.filename.as_deref().filter(|s| !s.is_empty()) {
+                obj.insert("title".to_owned(), Value::String(title.to_owned()));
+            }
+            if let Some(context) = media.context.as_deref().filter(|s| !s.is_empty()) {
+                obj.insert("context".to_owned(), Value::String(context.to_owned()));
+            }
+            if let Some(citations) = media.citations.as_ref().filter(|v| !v.is_null()) {
+                obj.insert("citations".to_owned(), citations.clone());
+            }
             Some(obj)
         }
         MediaKind::Audio | MediaKind::Video => None,
@@ -3618,6 +3627,8 @@ mod tests {
                 },
                 detail: None,
                 filename: Some("notes.txt".to_owned()),
+                context: None,
+                citations: None,
             }),
             block_boundary: true,
             cache_ttl: None,

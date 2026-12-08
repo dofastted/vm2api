@@ -13,7 +13,7 @@ use gateway_bin::{
     WiredGatewayRuntime, build_gateway_router,
 };
 use gateway_store::{
-    CacheInvalidator, DbBackend, LogSink, SqliteStore, StoreDatabase, StoreError, hmac_sha256_hex,
+    CacheInvalidator, DbBackend, LogSink, PgPool, build_pg_pool, hmac_sha256_hex,
     resolve_api_key_hash_secret,
 };
 use http_body_util::BodyExt;
@@ -64,295 +64,383 @@ impl Drop for TempDir {
     }
 }
 
-async fn seed_e2e_sqlite(sqlite: &Arc<SqliteStore>, raw_api_key: &str, upstream_base_url: &str) {
+fn test_pg_url() -> Option<String> {
+    ["TEST_PG_URL", "VM2API_TEST_PG_URL"].iter().find_map(|k| {
+        std::env::var(k)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    })
+}
+
+struct TestPg {
+    base_url: String,
+    schema: String,
+    url: String,
+    pool: PgPool,
+}
+
+impl TestPg {
+    async fn open(tag: &str) -> Option<Self> {
+        let base_url = test_pg_url()?;
+        static SEQ: AtomicUsize = AtomicUsize::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let clean: String = tag
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(14)
+            .collect();
+        let schema = format!(
+            "e2e_{clean}_{}_{}_{n}",
+            std::process::id(),
+            nanos % 1_000_000
+        );
+        let admin = build_pg_pool(&base_url, 2).expect("build admin pg pool");
+        let client = admin.get().await.expect("connect admin pg");
+        client
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create isolated e2e schema");
+        drop(client);
+        admin.close();
+
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        let pool = build_pg_pool(&url, 2).expect("build e2e test pg pool");
+        Some(Self {
+            base_url,
+            schema,
+            url,
+            pool,
+        })
+    }
+
+    async fn cleanup(self) {
+        self.pool.close();
+        if let Ok(admin) = build_pg_pool(&self.base_url, 2) {
+            if let Ok(client) = admin.get().await {
+                let _ = client
+                    .batch_execute(&format!(
+                        "DROP SCHEMA IF EXISTS \"{}\" CASCADE",
+                        self.schema
+                    ))
+                    .await;
+            }
+            admin.close();
+        }
+    }
+}
+
+async fn seed_e2e_pg(pool: &PgPool, raw_api_key: &str, upstream_base_url: &str) {
     let secret = resolve_api_key_hash_secret(None);
     let key_hash = hmac_sha256_hex(secret.as_bytes(), raw_api_key.as_bytes());
-    let url = upstream_base_url.to_owned();
-    sqlite
-        .write(move |conn| {
-            conn.execute_batch(
-                r#"
-                CREATE TABLE IF NOT EXISTS settings (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL,
-                    updated_at TEXT
-                );
-                CREATE TABLE IF NOT EXISTS users (
-                    id TEXT PRIMARY KEY,
-                    email TEXT NOT NULL,
-                    username TEXT NOT NULL,
-                    password_hash TEXT NOT NULL DEFAULT '',
-                    role TEXT NOT NULL DEFAULT 'user',
-                    status TEXT NOT NULL DEFAULT 'active',
-                    deleted_at TEXT
-                );
-                CREATE TABLE IF NOT EXISTS groups (
-                    id INTEGER PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    rate_multiplier REAL NOT NULL DEFAULT 1.0,
-                    deleted_at TEXT
-                );
-                INSERT OR IGNORE INTO groups (id, name, rate_multiplier) VALUES (1, 'coding', 1.0);
-                CREATE TABLE IF NOT EXISTS api_keys (
-                    id TEXT PRIMARY KEY,
-                    name TEXT,
-                    key TEXT UNIQUE NOT NULL,
-                    status TEXT DEFAULT 'active',
-                    max_concurrency INTEGER DEFAULT 4,
-                    quota_requests INTEGER DEFAULT 0,
-                    quota_requests_used INTEGER DEFAULT 0,
-                    rpm INTEGER DEFAULT 0,
-                    expires_at TEXT,
-                    created_at TEXT,
-                    updated_at TEXT,
-                    last_used_at TEXT,
-                    requests INTEGER DEFAULT 0,
-                    tokens_in INTEGER DEFAULT 0,
-                    tokens_out INTEGER DEFAULT 0,
-                    key_hash TEXT,
-                    cache_read_tokens INTEGER DEFAULT 0,
-                    cache_creation_tokens INTEGER DEFAULT 0,
-                    category TEXT NOT NULL DEFAULT 'oauth',
-                    user_id TEXT,
-                    group_id INTEGER DEFAULT 1,
-                    quota REAL NOT NULL DEFAULT 0,
-                    quota_used REAL NOT NULL DEFAULT 0,
-                    rate_limit_5h REAL NOT NULL DEFAULT 0,
-                    rate_limit_1d REAL NOT NULL DEFAULT 0,
-                    rate_limit_7d REAL NOT NULL DEFAULT 0,
-                    usage_5h REAL NOT NULL DEFAULT 0,
-                    usage_1d REAL NOT NULL DEFAULT 0,
-                    usage_7d REAL NOT NULL DEFAULT 0,
-                    window_5h_start TEXT,
-                    window_1d_start TEXT,
-                    window_7d_start TEXT,
-                    deleted_at TEXT,
-                    group_type TEXT NOT NULL DEFAULT 'all',
-                    allowed_vms TEXT NOT NULL DEFAULT '[]',
-                    vm_pool_id TEXT,
-                    allowed_models TEXT NOT NULL DEFAULT '[]'
-                );
-                CREATE TABLE IF NOT EXISTS api_key_pool_bindings (
-                    api_key_id TEXT NOT NULL,
-                    pool_id TEXT NOT NULL,
-                    is_default INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL DEFAULT '',
-                    PRIMARY KEY (api_key_id, pool_id)
-                );
-                CREATE TABLE IF NOT EXISTS api_endpoints (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL DEFAULT '',
-                    disabled INTEGER NOT NULL DEFAULT 0,
-                    base_url TEXT NOT NULL,
-                    headers_json TEXT,
-                    priority INTEGER NOT NULL DEFAULT 0,
-                    protocol TEXT NOT NULL DEFAULT 'anthropic',
-                    body_policy TEXT NOT NULL DEFAULT 'caller',
-                    created_at TEXT
-                );
-                CREATE TABLE IF NOT EXISTS api_endpoint_keys (
-                    id TEXT PRIMARY KEY,
-                    endpoint_id TEXT NOT NULL,
-                    api_key TEXT NOT NULL,
-                    proxy_url TEXT,
-                    disabled INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT
-                );
-                CREATE TABLE IF NOT EXISTS api_endpoint_models (
-                    id TEXT PRIMARY KEY,
-                    endpoint_id TEXT NOT NULL,
-                    sort INTEGER NOT NULL DEFAULT 0,
-                    upstream_name TEXT NOT NULL,
-                    alias TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS usage_logs (
-                    id TEXT PRIMARY KEY,
-                    request_id TEXT UNIQUE,
-                    created_at TEXT NOT NULL,
-                    log_mode TEXT,
-                    method TEXT,
-                    path TEXT,
-                    protocol TEXT,
-                    model TEXT,
-                    stream INTEGER,
-                    status INTEGER,
-                    duration_ms INTEGER,
-                    api_key_kind TEXT,
-                    api_key_id TEXT,
-                    vm_id TEXT,
-                    account_id TEXT,
-                    workspace TEXT,
-                    input_tokens INTEGER,
-                    output_tokens INTEGER,
-                    error_code TEXT,
-                    error_message TEXT,
-                    user_agent TEXT,
-                    ip_address TEXT,
-                    api_key_presented TEXT,
-                    has_tools INTEGER,
-                    via TEXT,
-                    cache_read_tokens INTEGER,
-                    cache_creation_tokens INTEGER,
-                    cache_creation_5m_tokens INTEGER,
-                    cache_creation_1h_tokens INTEGER,
-                    requested_model TEXT,
-                    upstream_model TEXT,
-                    model_mismatch INTEGER,
-                    first_token_ms INTEGER,
-                    first_byte_ms INTEGER,
-                    generation_ms INTEGER,
-                    stop_reason TEXT,
-                    attempt_count INTEGER,
-                    final_state TEXT,
-                    final_account_id TEXT,
-                    usage_account_id TEXT,
-                    input_cost REAL,
-                    output_cost REAL,
-                    cache_read_cost REAL,
-                    cache_creation_cost REAL,
-                    web_search_requests INTEGER,
-                    web_search_cost REAL,
-                    total_cost REAL,
-                    pricing_model TEXT,
-                    price_source TEXT,
-                    price_version TEXT,
-                    user_id TEXT,
-                    group_id INTEGER,
-                    actual_cost REAL,
-                    rate_multiplier REAL,
-                    service_tier TEXT,
-                    upstream_service_tier TEXT,
-                    speed TEXT,
-                    long_context INTEGER,
-                    session_id TEXT,
-                    outbound_session_id TEXT,
-                    scheduler_session_id TEXT,
-                    reasoning_effort TEXT,
-                    inbound_device_id TEXT,
-                    upstream_status INTEGER,
-                    upstream_400_message TEXT,
-                    intercept TEXT,
-                    jev_state TEXT,
-                    vm_owner_user_id TEXT,
-                    image_model TEXT,
-                    image_usage TEXT,
-                    image_input_tokens INTEGER,
-                    image_output_tokens INTEGER,
-                    image_cost REAL,
-                    advisor_usage TEXT,
-                    advisor_cost REAL,
-                    upstream_type TEXT,
-                    error_details TEXT
-                );
-                CREATE TABLE IF NOT EXISTS request_attempts (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    request_id TEXT NOT NULL,
-                    attempt_no INTEGER NOT NULL,
-                    vm_id TEXT,
-                    account_id TEXT,
-                    model TEXT,
-                    selection_reason TEXT,
-                    selection_notes_json TEXT,
-                    started_at TEXT NOT NULL,
-                    completed_at TEXT,
-                    upstream_status INTEGER,
-                    error_scope TEXT,
-                    action TEXT,
-                    cooldown_until INTEGER,
-                    downstream_committed INTEGER NOT NULL DEFAULT 0,
-                    terminal_state TEXT,
-                    usage_json TEXT,
-                    wait_ms INTEGER,
-                    ttft_ms INTEGER,
-                    latency_ms INTEGER,
-                    queue_wait_ms INTEGER,
-                    scheduling_ms INTEGER,
-                    error_code TEXT,
-                    upstream_type TEXT,
-                    error_details_json TEXT,
-                    hop_request_id TEXT,
-                    provider_run_id TEXT,
-                    provider_turn_id TEXT,
-                    provider_attempt_id INTEGER,
-                    provider_request_id TEXT,
-                    UNIQUE(request_id, attempt_no)
-                );
-                CREATE TABLE IF NOT EXISTS request_log_debug (
-                    request_id TEXT PRIMARY KEY,
-                    ts TEXT NOT NULL,
-                    record_json TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS refusal_guards (
-                    fingerprint TEXT PRIMARY KEY,
-                    model TEXT NOT NULL DEFAULT '',
-                    first_seen_at TEXT NOT NULL,
-                    last_seen_at TEXT NOT NULL,
-                    hit_count INTEGER NOT NULL DEFAULT 0,
-                    source_request_id TEXT,
-                    error_message TEXT,
-                    preview TEXT,
-                    status TEXT NOT NULL DEFAULT 'active',
-                    expires_at TEXT,
-                    minhash_sig TEXT
-                );
-                CREATE TABLE IF NOT EXISTS refusal_device_blocks (
-                    device_id TEXT PRIMARY KEY,
-                    first_seen_at TEXT NOT NULL,
-                    last_seen_at TEXT NOT NULL,
-                    hit_count INTEGER NOT NULL DEFAULT 0,
-                    source_request_id TEXT,
-                    fingerprint TEXT,
-                    reason TEXT,
-                    subject_kind TEXT,
-                    identity_value TEXT,
-                    session_id TEXT,
-                    violations INTEGER NOT NULL DEFAULT 1,
-                    expires_at TEXT
-                );
-                CREATE TABLE IF NOT EXISTS refusal_session_blocks (
-                    session_id TEXT PRIMARY KEY,
-                    first_seen_at TEXT NOT NULL,
-                    last_seen_at TEXT NOT NULL,
-                    hit_count INTEGER NOT NULL DEFAULT 0,
-                    source_request_id TEXT,
-                    reason TEXT
-                );
-                CREATE TABLE IF NOT EXISTS refusal_device_aliases (
-                    alias_key TEXT PRIMARY KEY,
-                    device_id TEXT NOT NULL
-                );
-                "#,
-            )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            conn.execute(
-                "INSERT INTO api_keys (id, name, key, key_hash, status, max_concurrency, group_id) VALUES (?1, 'e2e', ?2, ?3, 'active', 4, 1)",
-                ("ak_e2e_1", "sk-e2e-redacted", key_hash.as_str()),
-            )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            conn.execute(
-                "INSERT INTO api_key_pool_bindings (api_key_id, pool_id, is_default) VALUES ('ak_e2e_1', '__virtual_claude__', 1)",
-                (),
-            )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            conn.execute(
-                "INSERT INTO api_endpoints (id, name, disabled, base_url, protocol, body_policy) VALUES ('ep1', 'Mock Anthropic', 0, ?1, 'anthropic', 'caller')",
-                (url.as_str(),),
-            )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            conn.execute(
-                "INSERT INTO api_endpoint_keys (id, endpoint_id, api_key, disabled) VALUES ('epk1', 'ep1', 'sk-ant-upstream', 0)",
-                (),
-            )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            Ok(())
-        })
+    let client = pool.get().await.expect("get pg client for e2e seed");
+    client
+        .batch_execute(
+            r#"
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL,
+                username TEXT NOT NULL,
+                password_hash TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL DEFAULT 'user',
+                status TEXT NOT NULL DEFAULT 'active',
+                deleted_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS groups (
+                id BIGINT PRIMARY KEY,
+                name TEXT NOT NULL,
+                rate_multiplier DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+                deleted_at TEXT
+            );
+            INSERT INTO groups (id, name, rate_multiplier) VALUES (1, 'coding', 1.0)
+            ON CONFLICT (id) DO NOTHING;
+            CREATE TABLE IF NOT EXISTS api_keys (
+                id TEXT PRIMARY KEY,
+                name TEXT,
+                key TEXT UNIQUE NOT NULL,
+                status TEXT DEFAULT 'active',
+                max_concurrency INTEGER DEFAULT 4,
+                quota_requests BIGINT DEFAULT 0,
+                quota_requests_used BIGINT DEFAULT 0,
+                rpm INTEGER DEFAULT 0,
+                expires_at TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                last_used_at TEXT,
+                requests BIGINT DEFAULT 0,
+                tokens_in BIGINT DEFAULT 0,
+                tokens_out BIGINT DEFAULT 0,
+                key_hash TEXT,
+                cache_read_tokens BIGINT DEFAULT 0,
+                cache_creation_tokens BIGINT DEFAULT 0,
+                category TEXT NOT NULL DEFAULT 'oauth',
+                user_id TEXT,
+                group_id BIGINT DEFAULT 1,
+                quota DOUBLE PRECISION NOT NULL DEFAULT 0,
+                quota_used DOUBLE PRECISION NOT NULL DEFAULT 0,
+                rate_limit_5h DOUBLE PRECISION NOT NULL DEFAULT 0,
+                rate_limit_1d DOUBLE PRECISION NOT NULL DEFAULT 0,
+                rate_limit_7d DOUBLE PRECISION NOT NULL DEFAULT 0,
+                usage_5h DOUBLE PRECISION NOT NULL DEFAULT 0,
+                usage_1d DOUBLE PRECISION NOT NULL DEFAULT 0,
+                usage_7d DOUBLE PRECISION NOT NULL DEFAULT 0,
+                window_5h_start TEXT,
+                window_1d_start TEXT,
+                window_7d_start TEXT,
+                deleted_at TEXT,
+                group_type TEXT NOT NULL DEFAULT 'all',
+                allowed_vms TEXT NOT NULL DEFAULT '[]',
+                vm_pool_id TEXT,
+                allowed_models TEXT NOT NULL DEFAULT '[]',
+                owner_id TEXT,
+                permission_tier TEXT NOT NULL DEFAULT 'platform',
+                default_pool_id TEXT,
+                pool_binding_mode TEXT NOT NULL DEFAULT 'legacy_scope',
+                allowed_endpoints TEXT NOT NULL DEFAULT '[]',
+                allowed_gemini_envs TEXT NOT NULL DEFAULT '[]',
+                api_endpoint_id TEXT
+            );
+            CREATE TABLE IF NOT EXISTS api_key_pool_bindings (
+                api_key_id TEXT NOT NULL,
+                pool_id TEXT NOT NULL,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (api_key_id, pool_id)
+            );
+            CREATE TABLE IF NOT EXISTS api_endpoints (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                disabled INTEGER NOT NULL DEFAULT 0,
+                base_url TEXT NOT NULL,
+                headers_json TEXT,
+                priority INTEGER NOT NULL DEFAULT 0,
+                protocol TEXT NOT NULL DEFAULT 'anthropic',
+                body_policy TEXT NOT NULL DEFAULT 'caller',
+                created_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS api_endpoint_keys (
+                id TEXT PRIMARY KEY,
+                endpoint_id TEXT NOT NULL,
+                api_key TEXT NOT NULL,
+                proxy_url TEXT,
+                disabled INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS api_endpoint_models (
+                id TEXT PRIMARY KEY,
+                endpoint_id TEXT NOT NULL,
+                sort INTEGER NOT NULL DEFAULT 0,
+                upstream_name TEXT NOT NULL,
+                alias TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS usage_logs (
+                id TEXT PRIMARY KEY,
+                request_id TEXT UNIQUE,
+                created_at TEXT NOT NULL,
+                log_mode TEXT,
+                method TEXT,
+                path TEXT,
+                protocol TEXT,
+                model TEXT,
+                stream INTEGER,
+                status INTEGER,
+                duration_ms BIGINT,
+                api_key_kind TEXT,
+                api_key_id TEXT,
+                vm_id TEXT,
+                account_id TEXT,
+                workspace TEXT,
+                input_tokens BIGINT,
+                output_tokens BIGINT,
+                error_code TEXT,
+                error_message TEXT,
+                user_agent TEXT,
+                ip_address TEXT,
+                api_key_presented TEXT,
+                has_tools INTEGER,
+                via TEXT,
+                cache_read_tokens BIGINT,
+                cache_creation_tokens BIGINT,
+                cache_creation_5m_tokens BIGINT,
+                cache_creation_1h_tokens BIGINT,
+                requested_model TEXT,
+                upstream_model TEXT,
+                model_mismatch INTEGER,
+                first_token_ms BIGINT,
+                first_byte_ms BIGINT,
+                generation_ms BIGINT,
+                stop_reason TEXT,
+                attempt_count INTEGER,
+                final_state TEXT,
+                final_account_id TEXT,
+                usage_account_id TEXT,
+                input_cost DOUBLE PRECISION,
+                output_cost DOUBLE PRECISION,
+                cache_read_cost DOUBLE PRECISION,
+                cache_creation_cost DOUBLE PRECISION,
+                web_search_requests INTEGER,
+                web_search_cost DOUBLE PRECISION,
+                total_cost DOUBLE PRECISION,
+                pricing_model TEXT,
+                price_source TEXT,
+                price_version TEXT,
+                user_id TEXT,
+                group_id BIGINT,
+                actual_cost DOUBLE PRECISION,
+                rate_multiplier DOUBLE PRECISION,
+                service_tier TEXT,
+                upstream_service_tier TEXT,
+                speed TEXT,
+                long_context INTEGER,
+                session_id TEXT,
+                outbound_session_id TEXT,
+                scheduler_session_id TEXT,
+                reasoning_effort TEXT,
+                inbound_device_id TEXT,
+                upstream_status INTEGER,
+                upstream_400_message TEXT,
+                intercept TEXT,
+                jev_state TEXT,
+                vm_owner_user_id TEXT,
+                image_model TEXT,
+                image_usage TEXT,
+                image_input_tokens BIGINT,
+                image_output_tokens BIGINT,
+                image_cost DOUBLE PRECISION,
+                advisor_usage TEXT,
+                advisor_cost DOUBLE PRECISION,
+                upstream_type TEXT,
+                error_details TEXT
+            );
+            CREATE TABLE IF NOT EXISTS request_attempts (
+                id BIGSERIAL PRIMARY KEY,
+                request_id TEXT NOT NULL,
+                attempt_no INTEGER NOT NULL,
+                vm_id TEXT,
+                account_id TEXT,
+                model TEXT,
+                selection_reason TEXT,
+                selection_notes_json TEXT,
+                started_at TEXT NOT NULL,
+                completed_at TEXT,
+                upstream_status INTEGER,
+                error_scope TEXT,
+                action TEXT,
+                cooldown_until BIGINT,
+                downstream_committed INTEGER NOT NULL DEFAULT 0,
+                terminal_state TEXT,
+                usage_json TEXT,
+                wait_ms BIGINT,
+                ttft_ms BIGINT,
+                latency_ms BIGINT,
+                queue_wait_ms BIGINT,
+                scheduling_ms BIGINT,
+                error_code TEXT,
+                upstream_type TEXT,
+                error_details_json TEXT,
+                hop_request_id TEXT,
+                provider_run_id TEXT,
+                provider_turn_id TEXT,
+                provider_attempt_id BIGINT,
+                provider_request_id TEXT,
+                UNIQUE(request_id, attempt_no)
+            );
+            CREATE TABLE IF NOT EXISTS request_log_debug (
+                request_id TEXT PRIMARY KEY,
+                ts TEXT NOT NULL,
+                record_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS refusal_guards (
+                fingerprint TEXT PRIMARY KEY,
+                model TEXT NOT NULL DEFAULT '',
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                hit_count BIGINT NOT NULL DEFAULT 0,
+                source_request_id TEXT,
+                error_message TEXT,
+                preview TEXT,
+                expires_at TEXT,
+                signature TEXT
+            );
+            CREATE TABLE IF NOT EXISTS refusal_device_blocks (
+                device_id TEXT PRIMARY KEY,
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                hit_count BIGINT NOT NULL DEFAULT 0,
+                source_request_id TEXT,
+                fingerprint TEXT,
+                reason TEXT,
+                subject_kind TEXT NOT NULL DEFAULT 'device',
+                identity_value TEXT,
+                session_id TEXT,
+                violations INTEGER NOT NULL DEFAULT 1,
+                expires_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS risk_device_aliases (
+                alias_key TEXT PRIMARY KEY,
+                device_key TEXT NOT NULL REFERENCES refusal_device_blocks(device_id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS refusal_session_blocks (
+                session_id TEXT PRIMARY KEY,
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                hit_count BIGINT NOT NULL DEFAULT 0,
+                source_request_id TEXT,
+                account_id TEXT,
+                model TEXT,
+                preview TEXT,
+                reason TEXT
+            );
+            "#,
+        )
         .await
-        .expect("seed sqlite schema");
+        .expect("seed pg e2e schema");
+    client
+        .execute(
+            "INSERT INTO api_keys (id, name, key, key_hash, status, max_concurrency, group_id) VALUES ($1, 'e2e', $2, $3, 'active', 4, 1)",
+            &[&"ak_e2e_1", &"sk-e2e-redacted", &key_hash],
+        )
+        .await
+        .expect("seed api_keys");
+    client
+        .execute(
+            "INSERT INTO api_key_pool_bindings (api_key_id, pool_id, is_default) VALUES ('ak_e2e_1', '__virtual_claude__', 1)",
+            &[],
+        )
+        .await
+        .expect("seed api_key_pool_bindings");
+    client
+        .execute(
+            "INSERT INTO api_endpoints (id, name, disabled, base_url, protocol, body_policy) VALUES ('ep1', 'Mock Anthropic', 0, $1, 'anthropic', 'caller')",
+            &[&upstream_base_url],
+        )
+        .await
+        .expect("seed api_endpoints");
+    client
+        .execute(
+            "INSERT INTO api_endpoint_keys (id, endpoint_id, api_key, disabled) VALUES ('epk1', 'ep1', 'sk-ant-upstream', 0)",
+            &[],
+        )
+        .await
+        .expect("seed api_endpoint_keys");
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_cache_invalidate() {
+    let Some(pg) = TestPg::open("anthropic_e2e").await else {
+        return;
+    };
     let tmp = TempDir::new("anthropic-e2e");
     let data_dir = tmp.path.join("data");
     let config_dir = tmp.path.join("config");
@@ -414,7 +502,7 @@ async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_cache_invali
         let _ = axum::serve(up_listener, mock_upstream).await;
     });
 
-    // 2. Open fully wired Phase 1 runtime & seed SQLite
+    // 2. Open fully wired Phase 1 runtime & seed PostgreSQL
     let raw_key = "sk-e2e-live-key-001";
     let sock_path = data_dir.join("run").join("scheduler.sock");
     let token = "tok_e2e_secret".to_owned();
@@ -422,7 +510,9 @@ async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_cache_invali
         project_root: tmp.path.clone(),
         data_dir: data_dir.clone(),
         routing_file: config_dir.join("routing.json"),
-        db_driver: DbBackend::Sqlite,
+        db_driver: DbBackend::Postgres,
+        database_url: Some(pg.url.clone()),
+        pg_pool_max: 4,
         dataplane_mode: DataplaneMode::Anthropic,
         scheduler_socket: sock_path.clone(),
         scheduler_cap_file: data_dir.join("run").join("scheduler.cap.json"),
@@ -432,14 +522,10 @@ async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_cache_invali
         ..Default::default()
     };
 
+    seed_e2e_pg(&pg.pool, raw_key, &format!("http://{up_addr}")).await;
     let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
         .await
         .expect("open wired runtime");
-    let sqlite = match &wired.store.db {
-        StoreDatabase::Sqlite(s) => Arc::clone(s),
-        StoreDatabase::Postgres(_) => panic!("expected sqlite"),
-    };
-    seed_e2e_sqlite(&sqlite, raw_key, &format!("http://{up_addr}")).await;
     wired
         .store
         .runtime_view
@@ -584,7 +670,7 @@ async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_cache_invali
         ep1.quota_util_5h_pct
     );
 
-    // 6. Drain LogSink & Billing -> verify SQLite persistence
+    // 6. Drain LogSink & Billing -> verify PostgreSQL persistence
     wired.stop_background_jobs();
     let _ = wired.store.auth.drain_billing().await.unwrap();
     let _ = wired
@@ -601,26 +687,31 @@ async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_cache_invali
         Option<String>,
         i64,
         f64,
-    ) = sqlite
-        .read(|conn| {
-            let (uc, tc, ac, ps): (i64, f64, f64, Option<String>) = conn
-                .query_row(
-                    "SELECT COUNT(*), COALESCE(SUM(total_cost), 0.0), COALESCE(SUM(actual_cost), 0.0), MAX(price_source) FROM usage_logs WHERE request_id = 'req_e2e_native_001'",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .map_err(|e| StoreError::Database(e.to_string()))?;
-            let (kr, ku): (i64, f64) = conn
-                .query_row(
-                    "SELECT requests, quota_used FROM api_keys WHERE id = 'ak_e2e_1'",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .map_err(|e| StoreError::Database(e.to_string()))?;
-            Ok((uc, tc, ac, ps, kr, ku))
-        })
-        .await
-        .unwrap();
+    ) = {
+        let client = pg.pool.get().await.unwrap();
+        let urow = client
+            .query_one(
+                "SELECT COUNT(*), COALESCE(SUM(total_cost), 0.0::DOUBLE PRECISION), COALESCE(SUM(actual_cost), 0.0::DOUBLE PRECISION), MAX(price_source) FROM usage_logs WHERE request_id = 'req_e2e_native_001'",
+                &[],
+            )
+            .await
+            .unwrap();
+        let krow = client
+            .query_one(
+                "SELECT requests, quota_used FROM api_keys WHERE id = 'ak_e2e_1'",
+                &[],
+            )
+            .await
+            .unwrap();
+        (
+            urow.get(0),
+            urow.get(1),
+            urow.get(2),
+            urow.get(3),
+            krow.get(0),
+            krow.get(1),
+        )
+    };
     assert_eq!(usage_count, 1, "usage_logs must persist 1 row");
     assert!(
         total_cost > 0.0 && actual_cost > 0.0,
@@ -661,6 +752,8 @@ async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_cache_invali
 
     uds_host.shutdown().await;
     up_task.abort();
+    drop(wired);
+    pg.cleanup().await;
 }
 
 #[cfg(unix)]
@@ -861,12 +954,35 @@ async fn real_kin_gateway_binary_mode_off_proxy_uds_and_bluegreen_signals() {
         .unwrap();
     assert!(status.success(), "expected clean exit 0, got {status:?}");
 
+    // Explicit `VM2API_DB_DRIVER=sqlite` must fail closed with clear v2.0.0 removal error.
+    let sqlite_reject = Command::new(env!("CARGO_BIN_EXE_kin-gateway"))
+        .env("VM2API_DB_DRIVER", "sqlite")
+        .env("KIN_RUST_DATAPLANE_MODE", "off")
+        .env("KIN_GATEWAY_MANAGE_NODE", "0")
+        .env("KIN_PROJECT_ROOT", &tmp.path)
+        .env("KIN_DATA_DIR", &data_dir)
+        .output()
+        .await
+        .expect("run kin-gateway with sqlite driver");
+    assert!(
+        !sqlite_reject.status.success(),
+        "kin-gateway must exit non-zero when VM2API_DB_DRIVER=sqlite"
+    );
+    let reject_stderr = String::from_utf8_lossy(&sqlite_reject.stderr);
+    assert!(
+        reject_stderr.contains("SQLite") && reject_stderr.contains("v2.0.0"),
+        "expected stderr to explain SQLite removal in v2.0.0, got: {reject_stderr}"
+    );
+
     node_task.abort();
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streaming_concurrency() {
+    let Some(pg) = TestPg::open("anthropic_gate").await else {
+        return;
+    };
     let tmp = TempDir::new("anthropic-gates");
     let data_dir = tmp.path.join("data");
     let config_dir = tmp.path.join("config");
@@ -911,37 +1027,36 @@ async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streaming_concurre
         project_root: tmp.path.clone(),
         data_dir: data_dir.clone(),
         routing_file: config_dir.join("routing.json"),
-        db_driver: DbBackend::Sqlite,
+        db_driver: DbBackend::Postgres,
+        database_url: Some(pg.url.clone()),
+        pg_pool_max: 4,
         dataplane_mode: DataplaneMode::Anthropic,
         manage_node: false,
         ..Default::default()
     };
+    seed_e2e_pg(&pg.pool, raw_key, &format!("http://{up_addr}")).await;
+    let secret = resolve_api_key_hash_secret(None);
+    let disabled_hash = hmac_sha256_hex(secret.as_bytes(), disabled_key.as_bytes());
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "UPDATE api_keys SET max_concurrency = 1 WHERE id = 'ak_e2e_1'",
+                &[],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO api_keys (id, name, key, key_hash, status, max_concurrency, group_id) VALUES ('ak_disabled', 'dis', 'sk-dis-redacted', $1, 'disabled', 2, 1)",
+                &[&disabled_hash],
+            )
+            .await
+            .unwrap();
+    }
     let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
         .await
         .expect("open wired runtime");
-    let sqlite = match &wired.store.db {
-        StoreDatabase::Sqlite(s) => Arc::clone(s),
-        StoreDatabase::Postgres(_) => panic!("expected sqlite"),
-    };
-    seed_e2e_sqlite(&sqlite, raw_key, &format!("http://{up_addr}")).await;
-    let secret = resolve_api_key_hash_secret(None);
-    let disabled_hash = hmac_sha256_hex(secret.as_bytes(), disabled_key.as_bytes());
-    sqlite
-        .write(move |conn| {
-            conn.execute(
-                "UPDATE api_keys SET max_concurrency = 1 WHERE id = 'ak_e2e_1'",
-                (),
-            )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            conn.execute(
-                "INSERT INTO api_keys (id, name, key, key_hash, status, max_concurrency, group_id) VALUES ('ak_disabled', 'dis', 'sk-dis-redacted', ?1, 'disabled', 2, 1)",
-                (disabled_hash.as_str(),),
-            )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            Ok(())
-        })
-        .await
-        .unwrap();
     wired
         .store
         .runtime_view
@@ -1128,6 +1243,8 @@ async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streaming_concurre
 
     wired.stop_background_jobs();
     up_task.abort();
+    drop(wired);
+    pg.cleanup().await;
 }
 
 fn gated_sse_body(rx: tokio::sync::watch::Receiver<bool>) -> Body {
@@ -1161,6 +1278,9 @@ fn gated_sse_body(rx: tokio::sync::watch::Receiver<bool>) -> Body {
 #[cfg(unix)]
 #[tokio::test]
 async fn shadow_mode_runs_parity_and_forwards_streaming_response_to_node() {
+    let Some(pg) = TestPg::open("shadow_mode").await else {
+        return;
+    };
     let tmp = TempDir::new("shadow-mode");
     let data_dir = tmp.path.join("data");
     let config_dir = tmp.path.join("config");
@@ -1201,19 +1321,17 @@ async fn shadow_mode_runs_parity_and_forwards_streaming_response_to_node() {
         project_root: tmp.path.clone(),
         data_dir: data_dir.clone(),
         routing_file: config_dir.join("routing.json"),
-        db_driver: DbBackend::Sqlite,
+        db_driver: DbBackend::Postgres,
+        database_url: Some(pg.url.clone()),
+        pg_pool_max: 4,
         dataplane_mode: DataplaneMode::Shadow,
         manage_node: false,
         ..Default::default()
     };
+    seed_e2e_pg(&pg.pool, raw_key, "http://127.0.0.1:1").await;
     let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
         .await
         .unwrap();
-    let sqlite = match &wired.store.db {
-        StoreDatabase::Sqlite(s) => Arc::clone(s),
-        StoreDatabase::Postgres(_) => panic!("expected sqlite"),
-    };
-    seed_e2e_sqlite(&sqlite, raw_key, "http://127.0.0.1:1").await;
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
     let state = GatewayHttpState::new(
@@ -1255,11 +1373,16 @@ async fn shadow_mode_runs_parity_and_forwards_streaming_response_to_node() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     wired.stop_background_jobs();
     node_task.abort();
+    drop(wired);
+    pg.cleanup().await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn wave4_usd_quota_sync_flush_pool_whitelist_allowed_models_and_internal_frame_strip() {
+    let Some(pg) = TestPg::open("wave4_e2e").await else {
+        return;
+    };
     let tmp = TempDir::new("wave4-e2e");
     let data_dir = tmp.path.join("data");
     let config_dir = tmp.path.join("config");
@@ -1327,34 +1450,30 @@ async fn wave4_usd_quota_sync_flush_pool_whitelist_allowed_models_and_internal_f
         project_root: tmp.path.clone(),
         data_dir: data_dir.clone(),
         routing_file: config_dir.join("routing.json"),
-        db_driver: DbBackend::Sqlite,
+        db_driver: DbBackend::Postgres,
+        database_url: Some(pg.url.clone()),
+        pg_pool_max: 4,
         dataplane_mode: DataplaneMode::Anthropic,
         manage_node: false,
         ..Default::default()
     };
+    seed_e2e_pg(&pg.pool, raw_key, &format!("http://{up_addr}")).await;
+    // Configure tight USD quota ($0.0005 < 120 in + 42 out Sonnet cost $0.00099) & allowed_models
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "UPDATE api_keys SET quota = 0.0005, quota_used = 0.0, allowed_models = '[\"claude-sonnet-4-6\"]' WHERE id = 'ak_e2e_1'",
+                &[],
+            )
+            .await
+            .unwrap();
+    }
     let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
         .await
         .expect("open wired runtime");
-    // Stop periodic billing flusher so SQLite update can ONLY happen via force_sync_flush!
+    // Stop periodic billing flusher so PostgreSQL update can ONLY happen via force_sync_flush!
     wired.stop_background_jobs();
-
-    let sqlite = match &wired.store.db {
-        StoreDatabase::Sqlite(s) => Arc::clone(s),
-        StoreDatabase::Postgres(_) => panic!("expected sqlite"),
-    };
-    seed_e2e_sqlite(&sqlite, raw_key, &format!("http://{up_addr}")).await;
-    // Configure tight USD quota ($0.0005 < 120 in + 42 out Sonnet cost $0.00099) & allowed_models
-    sqlite
-        .write(|conn| {
-            conn.execute(
-                "UPDATE api_keys SET quota = 0.0005, quota_used = 0.0, allowed_models = '[\"claude-sonnet-4-6\"]' WHERE id = 'ak_e2e_1'",
-                (),
-            )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            Ok(())
-        })
-        .await
-        .unwrap();
     wired
         .store
         .runtime_view
@@ -1489,18 +1608,15 @@ async fn wave4_usd_quota_sync_flush_pool_whitelist_allowed_models_and_internal_f
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(engine.health().active_leases, 0);
 
-    // Verify immediate SQLite persistence WITHOUT calling `drain_billing()`!
-    let persisted_quota_used: f64 = sqlite
-        .read(|conn| {
-            conn.query_row(
-                "SELECT quota_used FROM api_keys WHERE id = 'ak_e2e_1'",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| StoreError::Database(e.to_string()))
-        })
-        .await
-        .unwrap();
+    // Verify immediate PostgreSQL persistence WITHOUT calling `drain_billing()`!
+    let persisted_quota_used: f64 = {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .query_one("SELECT quota_used FROM api_keys WHERE id = 'ak_e2e_1'", &[])
+            .await
+            .unwrap()
+            .get(0)
+    };
     assert!(
         persisted_quota_used > 0.0005,
         "force_sync_flush must persist USD quota_used > 0.0005 immediately, got {persisted_quota_used}"
@@ -1540,6 +1656,8 @@ async fn wave4_usd_quota_sync_flush_pool_whitelist_allowed_models_and_internal_f
     );
 
     up_task.abort();
+    drop(wired);
+    pg.cleanup().await;
 }
 
 // ============================================================================
@@ -1611,6 +1729,9 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
     use gateway_bin::DataplanePlatforms;
     use scheduler_proto::ModelFamily;
 
+    let Some(pg) = TestPg::open("wave3_unified").await else {
+        return;
+    };
     let tmp = TempDir::new("wave3-unified");
     let data_dir = tmp.path.join("data");
     let run_dir = data_dir.join("run");
@@ -1783,32 +1904,29 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
         project_root: tmp.path.clone(),
         data_dir: data_dir.clone(),
         routing_file: config_dir.join("routing.json"),
-        db_driver: DbBackend::Sqlite,
+        db_driver: DbBackend::Postgres,
+        database_url: Some(pg.url.clone()),
+        pg_pool_max: 4,
         dataplane_mode: DataplaneMode::All,
         dataplane_platforms: DataplanePlatforms::all(),
         manage_node: false,
         ..Default::default()
     };
+    seed_e2e_pg(&pg.pool, raw_key, &format!("http://{ant_addr}")).await;
+    // Remove strict single-pool binding so the key can route across Claude, Codex, and Gemini virtual pools
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "DELETE FROM api_key_pool_bindings WHERE api_key_id = 'ak_e2e_1'",
+                &[],
+            )
+            .await
+            .unwrap();
+    }
     let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
         .await
         .expect("open wave3 runtime");
-    let sqlite = match &wired.store.db {
-        StoreDatabase::Sqlite(s) => Arc::clone(s),
-        StoreDatabase::Postgres(_) => panic!("expected sqlite"),
-    };
-    seed_e2e_sqlite(&sqlite, raw_key, &format!("http://{ant_addr}")).await;
-    // Remove strict single-pool binding so the key can route across Claude, Codex, and Gemini virtual pools
-    sqlite
-        .write(|conn| {
-            conn.execute(
-                "DELETE FROM api_key_pool_bindings WHERE api_key_id = 'ak_e2e_1'",
-                (),
-            )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            Ok(())
-        })
-        .await
-        .unwrap();
     // Clear cached API key after unbinding pool
     wired
         .store
@@ -2303,6 +2421,8 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
     codex_uds_task.abort();
     gemini_uds_task.abort();
     ant_task.abort();
+    drop(wired);
+    pg.cleanup().await;
 }
 
 #[cfg(unix)]
@@ -2311,6 +2431,9 @@ async fn wave3_websocket_responses_warmup_continuation_platform_fallback_and_liv
     use gateway_bin::DataplanePlatforms;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    let Some(pg) = TestPg::open("wave3_ws_jev").await else {
+        return;
+    };
     let tmp = TempDir::new("wave3-ws-jev");
     let data_dir = tmp.path.join("data");
     let run_dir = data_dir.join("run");
@@ -2426,20 +2549,15 @@ async fn wave3_websocket_responses_warmup_continuation_platform_fallback_and_liv
         project_root: tmp.path.clone(),
         data_dir: data_dir.clone(),
         routing_file: config_dir.join("routing.json"),
-        db_driver: DbBackend::Sqlite,
+        db_driver: DbBackend::Postgres,
+        database_url: Some(pg.url.clone()),
+        pg_pool_max: 4,
         dataplane_mode: DataplaneMode::All,
         dataplane_platforms: DataplanePlatforms::all(),
         manage_node: false,
         ..Default::default()
     };
-    let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
-        .await
-        .unwrap();
-    let sqlite = match &wired.store.db {
-        StoreDatabase::Sqlite(s) => Arc::clone(s),
-        StoreDatabase::Postgres(_) => panic!("expected sqlite"),
-    };
-    seed_e2e_sqlite(&sqlite, raw_key, "http://127.0.0.1:1").await;
+    seed_e2e_pg(&pg.pool, raw_key, "http://127.0.0.1:1").await;
     let jev_cfg_str = json!({
         "enabled": true,
         "openai_platform_enabled": true,
@@ -2449,20 +2567,25 @@ async fn wave3_websocket_responses_warmup_continuation_platform_fallback_and_liv
         "block_if_below": true
     })
     .to_string();
-    sqlite
-        .write(move |conn| {
-            conn.execute(
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
                 "DELETE FROM api_key_pool_bindings WHERE api_key_id = 'ak_e2e_1'",
-                (),
+                &[],
             )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            conn.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES ('jev_intercept', ?1)",
-                (jev_cfg_str.as_str(),),
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('jev_intercept', $1)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&jev_cfg_str],
             )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            Ok(())
-        })
+            .await
+            .unwrap();
+    }
+    let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
         .await
         .unwrap();
     wired
@@ -2692,6 +2815,8 @@ async fn wave3_websocket_responses_warmup_continuation_platform_fallback_and_liv
     codex_task.abort();
     jev_task.abort();
     node_task.abort();
+    drop(wired);
+    pg.cleanup().await;
 }
 
 #[tokio::test]
@@ -2699,6 +2824,9 @@ async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_refusal_and_r
     use gateway_bin::{DataplanePlatforms, GatewayRateLimiter};
     use gateway_store::{AuthStoreConfig, GatewayAuthStore, sha256_hex};
 
+    let Some(pg) = TestPg::open("mode_all_par").await else {
+        return;
+    };
     let tmp = TempDir::new("mode-all-parity");
     let data_dir = tmp.path.join("data");
     let config_dir = tmp.path.join("config");
@@ -2788,20 +2916,28 @@ async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_refusal_and_r
         project_root: tmp.path.clone(),
         data_dir: data_dir.clone(),
         routing_file: config_dir.join("routing.json"),
-        db_driver: DbBackend::Sqlite,
+        db_driver: DbBackend::Postgres,
+        database_url: Some(pg.url.clone()),
+        pg_pool_max: 4,
         dataplane_mode: DataplaneMode::All,
         dataplane_platforms: DataplanePlatforms::all(),
         manage_node: false,
         ..Default::default()
     };
+    seed_e2e_pg(&pg.pool, raw_managed_key, &format!("http://{ant_addr}")).await;
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO users (id, email, username, role, status) VALUES ('usr_admin_e2e', 'admin_e2e@example.test', 'admin_e2e', 'admin', 'active')",
+                &[],
+            )
+            .await
+            .unwrap();
+    }
     let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
         .await
         .expect("open parity runtime");
-    let sqlite = match &wired.store.db {
-        StoreDatabase::Sqlite(s) => Arc::clone(s),
-        StoreDatabase::Postgres(_) => panic!("expected sqlite"),
-    };
-    seed_e2e_sqlite(&sqlite, raw_managed_key, &format!("http://{ant_addr}")).await;
     wired
         .store
         .runtime_view
@@ -3086,6 +3222,8 @@ async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_refusal_and_r
 
     wired.stop_background_jobs();
     ant_task.abort();
+    drop(wired);
+    pg.cleanup().await;
 }
 
 /// Closure 1.2 E2E: `cluster_node_direct_links` DB load + hot cache-invalidation refresh into
@@ -3096,6 +3234,9 @@ async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_refusal_and_r
 async fn closure_1_2_direct_link_db_hydration_and_cache_invalidation_e2e() {
     use gateway_bin::refresh_cluster_direct_links_from_db;
 
+    let Some(pg) = TestPg::open("closure_1_2").await else {
+        return;
+    };
     let tmp = TempDir::new("closure-1-2");
     let data_dir = tmp.path.join("data");
     let config_dir = tmp.path.join("config");
@@ -3103,34 +3244,15 @@ async fn closure_1_2_direct_link_db_hydration_and_cache_invalidation_e2e() {
     fs::create_dir_all(&config_dir).unwrap();
     fs::write(config_dir.join("routing.json"), "{}").unwrap();
 
-    let cfg = GatewayConfig {
-        project_root: tmp.path.clone(),
-        data_dir: data_dir.clone(),
-        routing_file: config_dir.join("routing.json"),
-        db_driver: DbBackend::Sqlite,
-        dataplane_mode: DataplaneMode::Anthropic,
-        manage_node: false,
-        ..Default::default()
-    };
-    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
-        .await
-        .expect("open wired runtime");
-    let sqlite = match &wired.store.db {
-        StoreDatabase::Sqlite(s) => Arc::clone(s),
-        StoreDatabase::Postgres(_) => panic!("expected sqlite"),
-    };
-
     let tok_v1 = "0123456789abcdef0123456789abcdef_v1_token";
     let tok_v2 = "fedcba9876543210fedcba9876543210_v2_token";
     let pin_v1 = "a".repeat(64);
     let pin_v2 = "b".repeat(64);
 
-    let tok_v1_clone = tok_v1.to_owned();
-    let pin_v1_clone = pin_v1.clone();
-    sqlite
-        .write(move |conn| {
-            conn.execute_batch(
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(
                 "CREATE TABLE IF NOT EXISTS cluster_node_direct_links (
                     node_id TEXT PRIMARY KEY,
                     address TEXT NOT NULL,
@@ -3139,17 +3261,33 @@ async fn closure_1_2_direct_link_db_hydration_and_cache_invalidation_e2e() {
                     cert_sha256 TEXT
                 );",
             )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            conn.execute(
+            .await
+            .unwrap();
+        client
+            .execute(
                 "INSERT INTO cluster_node_direct_links (node_id, address, port, token, cert_sha256)
-                 VALUES ('node-eu-1', '127.0.0.1', 17790, ?1, ?2)",
-                (tok_v1_clone.as_str(), pin_v1_clone.as_str()),
+                 VALUES ('node-eu-1', '127.0.0.1', 17790, $1, $2)",
+                &[&tok_v1, &pin_v1],
             )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            Ok(())
-        })
+            .await
+            .unwrap();
+    }
+
+    let cfg = GatewayConfig {
+        project_root: tmp.path.clone(),
+        data_dir: data_dir.clone(),
+        routing_file: config_dir.join("routing.json"),
+        db_driver: DbBackend::Postgres,
+        database_url: Some(pg.url.clone()),
+        pg_pool_max: 4,
+        dataplane_mode: DataplaneMode::Anthropic,
+        manage_node: false,
+        ..Default::default()
+    };
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
         .await
-        .unwrap();
+        .expect("open wired runtime");
 
     let loaded =
         refresh_cluster_direct_links_from_db(&wired.store.scheduler_store, &wired.direct_dialer)
@@ -3177,19 +3315,16 @@ async fn closure_1_2_direct_link_db_hydration_and_cache_invalidation_e2e() {
     );
 
     // Update DB row & trigger cache invalidation -> metadata_telemetry_syncer hot-reloads it!
-    let tok_v2_clone = tok_v2.to_owned();
-    let pin_v2_clone = pin_v2.clone();
-    sqlite
-        .write(move |conn| {
-            conn.execute(
-                "UPDATE cluster_node_direct_links SET port = 17791, token = ?1, cert_sha256 = ?2 WHERE node_id = 'node-eu-1'",
-                (tok_v2_clone.as_str(), pin_v2_clone.as_str()),
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "UPDATE cluster_node_direct_links SET port = 17791, token = $1, cert_sha256 = $2 WHERE node_id = 'node-eu-1'",
+                &[&tok_v2, &pin_v2],
             )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+            .await
+            .unwrap();
+    }
 
     wired.store.cache.invalidate_prefixes(
         &["cluster_node_direct_links".to_owned()],
@@ -3212,6 +3347,8 @@ async fn closure_1_2_direct_link_db_hydration_and_cache_invalidation_e2e() {
     );
 
     wired.stop_background_jobs();
+    drop(wired);
+    pg.cleanup().await;
 }
 
 /// Closure 1.3 E2E: Full 3-layer `PriceCatalog` (`override > models.dev > builtin`) wired into
@@ -3222,6 +3359,9 @@ async fn closure_1_3_three_layer_pricing_override_and_multiplatform_e2e() {
     use gateway_bin::{DataplanePlatforms, refresh_price_catalog_from_db};
     use gateway_upstream::{PricingChannelContext, UnifiedPricingInput};
 
+    let Some(pg) = TestPg::open("closure_1_3").await else {
+        return;
+    };
     let tmp = TempDir::new("closure-1-3");
     let data_dir = tmp.path.join("data");
     let config_dir = tmp.path.join("config");
@@ -3265,35 +3405,35 @@ async fn closure_1_3_three_layer_pricing_override_and_multiplatform_e2e() {
         project_root: tmp.path.clone(),
         data_dir: data_dir.clone(),
         routing_file: config_dir.join("routing.json"),
-        db_driver: DbBackend::Sqlite,
+        db_driver: DbBackend::Postgres,
+        database_url: Some(pg.url.clone()),
+        pg_pool_max: 4,
         dataplane_mode: DataplaneMode::Anthropic,
         manage_node: false,
         ..Default::default()
     };
 
-    let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
-        .await
-        .expect("open wired runtime");
-    let sqlite = match &wired.store.db {
-        StoreDatabase::Sqlite(s) => Arc::clone(s),
-        StoreDatabase::Postgres(_) => panic!("expected sqlite"),
-    };
-    seed_e2e_sqlite(&sqlite, raw_key, &format!("http://{up_addr}")).await;
+    seed_e2e_pg(&pg.pool, raw_key, &format!("http://{up_addr}")).await;
 
     // Seed DB custom price override (`input: $10/M, output: $40/M`) for `claude-sonnet-4-6`!
     // For 100k in + 50k out + 2 web_search ($0.01 each):
     // input_cost = 1.0, output_cost = 2.0, web_search_cost = 0.02 -> total_cost = 3.02!
-    sqlite
-        .write(|conn| {
-            conn.execute(
-                "INSERT INTO settings (key, value, updated_at) VALUES ('model_price_overrides', ?1, '2026-12-07T00:00:00Z')",
-                [r#"{"anthropic/claude-sonnet-4-6":{"input":10.0,"output":40.0,"cache_read":1.0}}"#],
+    {
+        let client = pg.pool.get().await.unwrap();
+        let override_json =
+            r#"{"anthropic/claude-sonnet-4-6":{"input":10.0,"output":40.0,"cache_read":1.0}}"#;
+        client
+            .execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES ('model_price_overrides', $1, '2026-12-07T00:00:00Z')",
+                &[&override_json],
             )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            Ok(())
-        })
+            .await
+            .unwrap();
+    }
+
+    let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
         .await
-        .unwrap();
+        .expect("open wired runtime");
 
     assert!(
         refresh_price_catalog_from_db(&wired.store.scheduler_store, &wired.price_catalog).await
@@ -3448,19 +3588,18 @@ async fn closure_1_3_three_layer_pricing_override_and_multiplatform_e2e() {
         .await
         .unwrap();
 
-    let (input_cost, output_cost, ws_cost, total_cost, price_source): (f64, f64, f64, f64, String) =
-        sqlite
-            .read(|conn| {
-                conn.query_row(
-                    "SELECT input_cost, output_cost, web_search_cost, total_cost, price_source
+    let (input_cost, output_cost, ws_cost, total_cost, price_source): (f64, f64, f64, f64, String) = {
+        let client = pg.pool.get().await.unwrap();
+        let r = client
+            .query_one(
+                "SELECT input_cost, output_cost, web_search_cost, total_cost, price_source
                  FROM usage_logs WHERE request_id = 'req_price_override_1'",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )
-                .map_err(|e| StoreError::Database(e.to_string()))
-            })
+                &[],
+            )
             .await
             .unwrap();
+        (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4))
+    };
     assert_eq!(price_source, "override");
     assert!((input_cost - 1.0).abs() < 1e-6, "input_cost={input_cost}");
     assert!(
@@ -3470,25 +3609,24 @@ async fn closure_1_3_three_layer_pricing_override_and_multiplatform_e2e() {
     assert!((ws_cost - 0.02).abs() < 1e-6, "ws_cost={ws_cost}");
     assert!((total_cost - 3.02).abs() < 1e-6, "total_cost={total_cost}");
 
-    let quota_used: f64 = sqlite
-        .read(|conn| {
-            conn.query_row(
-                "SELECT quota_used FROM api_keys WHERE id = 'ak_e2e_1'",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| StoreError::Database(e.to_string()))
-        })
-        .await
-        .unwrap();
+    let quota_used: f64 = {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .query_one("SELECT quota_used FROM api_keys WHERE id = 'ak_e2e_1'", &[])
+            .await
+            .unwrap()
+            .get(0)
+    };
     assert!((quota_used - 3.02).abs() < 1e-5, "quota_used={quota_used}");
 
     wired.stop_background_jobs();
     up_task.abort();
+    drop(wired);
+    pg.cleanup().await;
 }
 
 /// Closure 1.4 E2E: Sticky bindings & penalties durably persisted on SIGTERM/background flush into
-/// SQLite `scheduler_sticky_bindings`, ACKed cleanly, and automatically hydrated on restart by a
+/// PostgreSQL `scheduler_sticky_bindings`, ACKed cleanly, and automatically hydrated on restart by a
 /// fresh `SchedulerEngine` + `WiredGatewayRuntime::open` without Node push.
 #[cfg(unix)]
 #[tokio::test]
@@ -3498,6 +3636,9 @@ async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hydration_e2e(
         ReleaseRequest, StickyQuery,
     };
 
+    let Some(pg) = TestPg::open("closure_1_4").await else {
+        return;
+    };
     let tmp = TempDir::new("closure-1-4");
     let data_dir = tmp.path.join("data");
     let config_dir = tmp.path.join("config");
@@ -3505,28 +3646,10 @@ async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hydration_e2e(
     fs::create_dir_all(&config_dir).unwrap();
     fs::write(config_dir.join("routing.json"), "{}").unwrap();
 
-    let cfg = GatewayConfig {
-        project_root: tmp.path.clone(),
-        data_dir: data_dir.clone(),
-        routing_file: config_dir.join("routing.json"),
-        db_driver: DbBackend::Sqlite,
-        dataplane_mode: DataplaneMode::Anthropic,
-        manage_node: false,
-        ..Default::default()
-    };
-
-    // Instance 1: boot, create sticky binding, persist via `finalize_sigterm_with_persistence`
-    let engine1 = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    let mut wired1 = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine1))
-        .await
-        .expect("open wired runtime 1");
-    let sqlite = match &wired1.store.db {
-        StoreDatabase::Sqlite(s) => Arc::clone(s),
-        StoreDatabase::Postgres(_) => panic!("expected sqlite"),
-    };
-    sqlite
-        .write(|conn| {
-            conn.execute_batch(
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(
                 "CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL,
@@ -3541,11 +3664,11 @@ async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hydration_e2e(
                     node_id TEXT NOT NULL,
                     machine_id TEXT,
                     stood_in INTEGER NOT NULL DEFAULT 0,
-                    bound_at_ms INTEGER NOT NULL,
-                    last_seen_ms INTEGER NOT NULL,
-                    expires_at_ms INTEGER NOT NULL,
-                    hits INTEGER NOT NULL DEFAULT 1,
-                    generation INTEGER NOT NULL DEFAULT 1,
+                    bound_at_ms BIGINT NOT NULL,
+                    last_seen_ms BIGINT NOT NULL,
+                    expires_at_ms BIGINT NOT NULL,
+                    hits BIGINT NOT NULL DEFAULT 1,
+                    generation BIGINT NOT NULL DEFAULT 1,
                     PRIMARY KEY (scope_kind, pool_id, model_family, identity_id)
                 );
                 CREATE TABLE IF NOT EXISTS scheduler_node_penalties (
@@ -3553,16 +3676,33 @@ async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hydration_e2e(
                     node_id TEXT NOT NULL,
                     model_scope TEXT NOT NULL,
                     reason TEXT NOT NULL,
-                    cooldown_until_ms INTEGER NOT NULL,
+                    cooldown_until_ms BIGINT NOT NULL,
                     ladder_step INTEGER NOT NULL DEFAULT 0,
                     updated_at TEXT,
                     PRIMARY KEY (node_type, node_id, model_scope)
                 );",
             )
-            .map_err(|e| StoreError::Database(e.to_string()))
-        })
+            .await
+            .unwrap();
+    }
+
+    let cfg = GatewayConfig {
+        project_root: tmp.path.clone(),
+        data_dir: data_dir.clone(),
+        routing_file: config_dir.join("routing.json"),
+        db_driver: DbBackend::Postgres,
+        database_url: Some(pg.url.clone()),
+        pg_pool_max: 4,
+        dataplane_mode: DataplaneMode::Anthropic,
+        manage_node: false,
+        ..Default::default()
+    };
+
+    // Instance 1: boot, create sticky binding, persist via `finalize_sigterm_with_persistence`
+    let engine1 = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let mut wired1 = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine1))
         .await
-        .unwrap();
+        .expect("open wired runtime 1");
 
     engine1.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-persist-1"),
@@ -3700,21 +3840,21 @@ async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hydration_e2e(
         "SIGTERM handover must durably persist and ACK all DirtyDeltaRing entries"
     );
 
-    let persisted_count: i64 = sqlite
-        .read(|conn| {
-            conn.query_row(
+    let persisted_count: i64 = {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .query_one(
                 "SELECT COUNT(*) FROM scheduler_sticky_bindings
                  WHERE identity_id = 'sess_durable_42' AND node_id = 'ep1'",
-                [],
-                |r| r.get(0),
+                &[],
             )
-            .map_err(|e| StoreError::Database(e.to_string()))
-        })
-        .await
-        .unwrap();
+            .await
+            .unwrap()
+            .get(0)
+    };
     assert_eq!(persisted_count, 1);
 
-    // Instance 2 (cold restart): opens SAME SQLite DB -> auto-hydrates sticky binding at startup!
+    // Instance 2 (cold restart): opens SAME PostgreSQL schema -> auto-hydrates sticky binding at startup!
     let engine2 = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     let mut wired2 = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine2))
         .await
@@ -3736,10 +3876,13 @@ async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hydration_e2e(
     );
 
     wired2.stop_background_jobs();
+    drop(wired2);
+    drop(wired1);
+    pg.cleanup().await;
 }
 
 /// Closure 1.5 E2E: `POST /v1/agent/sessions` routed natively in Rust `proxy.rs`, remapping
-/// `session_id` back to `public_session_id`, billing terminal `result` usage into SQLite,
+/// `session_id` back to `public_session_id`, billing terminal `result` usage into PostgreSQL,
 /// firing `/internal/v1/cancel` on client disconnect, and falling back to Node in `DataplaneMode::Off`.
 #[cfg(unix)]
 #[tokio::test]
@@ -3749,6 +3892,10 @@ async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fallback_e2e() 
     use gateway_store::VmRuntimeRecord;
     use gateway_upstream::{AgentSessionClient, CragUdsClient};
     use tokio::net::UnixListener;
+
+    let Some(pg) = TestPg::open("closure_1_5").await else {
+        return;
+    };
 
     struct AllowTestLicense;
     impl CragLicenseVerifier for AllowTestLicense {
@@ -3904,19 +4051,17 @@ async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fallback_e2e() 
         project_root: tmp.path.clone(),
         data_dir: data_dir.clone(),
         routing_file: config_dir.join("routing.json"),
-        db_driver: DbBackend::Sqlite,
+        db_driver: DbBackend::Postgres,
+        database_url: Some(pg.url.clone()),
+        pg_pool_max: 4,
         dataplane_mode: DataplaneMode::Anthropic,
         manage_node: false,
         ..Default::default()
     };
+    seed_e2e_pg(&pg.pool, raw_key, "http://127.0.0.1:1").await;
     let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
         .await
         .expect("open wired runtime");
-    let sqlite = match &wired.store.db {
-        StoreDatabase::Sqlite(s) => Arc::clone(s),
-        StoreDatabase::Postgres(_) => panic!("expected sqlite"),
-    };
-    seed_e2e_sqlite(&sqlite, raw_key, "http://127.0.0.1:1").await;
 
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-agent"),
@@ -4050,18 +4195,18 @@ async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fallback_e2e() 
         .await
         .unwrap();
 
-    let (proto_col, via_col, in_tok, out_tok, total_cost): (String, String, i64, i64, f64) = sqlite
-        .read(|conn| {
-            conn.query_row(
+    let (proto_col, via_col, in_tok, out_tok, total_cost): (String, String, i64, i64, f64) = {
+        let client = pg.pool.get().await.unwrap();
+        let r = client
+            .query_one(
                 "SELECT protocol, via, input_tokens, output_tokens, total_cost
                  FROM usage_logs WHERE request_id = 'req_agent_e2e_1'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                &[],
             )
-            .map_err(|e| StoreError::Database(e.to_string()))
-        })
-        .await
-        .unwrap();
+            .await
+            .unwrap();
+        (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4))
+    };
     assert_eq!(proto_col, "anthropic.agent_sessions");
     assert_eq!(via_col, "crag-agent-sessions");
     assert_eq!(in_tok, 5000);
@@ -4125,6 +4270,8 @@ async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fallback_e2e() 
     wired.stop_background_jobs();
     uds_task.abort();
     node_task.abort();
+    drop(wired);
+    pg.cleanup().await;
 }
 
 /// Closure 1.6 E2E: Real Rust HTTP inference populates `credential_lifecycles`, writes gzipped
@@ -4135,6 +4282,9 @@ async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fallback_e2e() 
 async fn closure_1_6_sideband_observability_evidence_and_atomic_windows_e2e() {
     use gateway_bin::DataplanePlatforms;
 
+    let Some(pg) = TestPg::open("closure_1_6").await else {
+        return;
+    };
     let tmp = TempDir::new("closure-1-6");
     let data_dir = tmp.path.join("data");
     let config_dir = tmp.path.join("config");
@@ -4196,23 +4346,19 @@ async fn closure_1_6_sideband_observability_evidence_and_atomic_windows_e2e() {
         project_root: tmp.path.clone(),
         data_dir: data_dir.clone(),
         routing_file: config_dir.join("routing.json"),
-        db_driver: DbBackend::Sqlite,
+        db_driver: DbBackend::Postgres,
+        database_url: Some(pg.url.clone()),
+        pg_pool_max: 4,
         dataplane_mode: DataplaneMode::Anthropic,
         manage_node: false,
         ..Default::default()
     };
 
-    let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
-        .await
-        .expect("open wired runtime");
-    let sqlite = match &wired.store.db {
-        StoreDatabase::Sqlite(s) => Arc::clone(s),
-        StoreDatabase::Postgres(_) => panic!("expected sqlite"),
-    };
-    seed_e2e_sqlite(&sqlite, raw_key, &format!("http://{up_addr}")).await;
-    sqlite
-        .write(|conn| {
-            conn.execute_batch(
+    seed_e2e_pg(&pg.pool, raw_key, &format!("http://{up_addr}")).await;
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(
                 "CREATE TABLE IF NOT EXISTS credential_lifecycles (
                     lifecycle_id TEXT PRIMARY KEY,
                     credential_key TEXT NOT NULL,
@@ -4229,29 +4375,29 @@ async fn closure_1_6_sideband_observability_evidence_and_atomic_windows_e2e() {
                     ended_at TEXT,
                     end_reason TEXT,
                     active_since TEXT,
-                    active_ms INTEGER NOT NULL DEFAULT 0,
+                    active_ms BIGINT NOT NULL DEFAULT 0,
                     last_state TEXT,
-                    refresh_count INTEGER NOT NULL DEFAULT 0,
-                    refresh_fail_count INTEGER NOT NULL DEFAULT 0,
+                    refresh_count BIGINT NOT NULL DEFAULT 0,
+                    refresh_fail_count BIGINT NOT NULL DEFAULT 0,
                     last_refreshed_at TEXT,
-                    requests INTEGER NOT NULL DEFAULT 0,
-                    success_requests INTEGER NOT NULL DEFAULT 0,
-                    error_requests INTEGER NOT NULL DEFAULT 0,
-                    status_429_count INTEGER NOT NULL DEFAULT 0,
-                    status_401_count INTEGER NOT NULL DEFAULT 0,
-                    status_403_count INTEGER NOT NULL DEFAULT 0,
-                    status_5xx_count INTEGER NOT NULL DEFAULT 0,
-                    status_529_count INTEGER NOT NULL DEFAULT 0,
-                    attempt_errors INTEGER NOT NULL DEFAULT 0,
-                    input_tokens INTEGER NOT NULL DEFAULT 0,
-                    output_tokens INTEGER NOT NULL DEFAULT 0,
-                    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-                    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
-                    total_cost REAL NOT NULL DEFAULT 0,
-                    actual_cost REAL NOT NULL DEFAULT 0,
-                    duration_ms_sum INTEGER NOT NULL DEFAULT 0,
-                    ttft_ms_sum INTEGER NOT NULL DEFAULT 0,
-                    ttft_count INTEGER NOT NULL DEFAULT 0,
+                    requests BIGINT NOT NULL DEFAULT 0,
+                    success_requests BIGINT NOT NULL DEFAULT 0,
+                    error_requests BIGINT NOT NULL DEFAULT 0,
+                    status_429_count BIGINT NOT NULL DEFAULT 0,
+                    status_401_count BIGINT NOT NULL DEFAULT 0,
+                    status_403_count BIGINT NOT NULL DEFAULT 0,
+                    status_5xx_count BIGINT NOT NULL DEFAULT 0,
+                    status_529_count BIGINT NOT NULL DEFAULT 0,
+                    attempt_errors BIGINT NOT NULL DEFAULT 0,
+                    input_tokens BIGINT NOT NULL DEFAULT 0,
+                    output_tokens BIGINT NOT NULL DEFAULT 0,
+                    cache_read_tokens BIGINT NOT NULL DEFAULT 0,
+                    cache_creation_tokens BIGINT NOT NULL DEFAULT 0,
+                    total_cost DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    actual_cost DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    duration_ms_sum BIGINT NOT NULL DEFAULT 0,
+                    ttft_ms_sum BIGINT NOT NULL DEFAULT 0,
+                    ttft_count BIGINT NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     owner_user_id TEXT,
@@ -4271,8 +4417,8 @@ async fn closure_1_6_sideband_observability_evidence_and_atomic_windows_e2e() {
                     error_class TEXT,
                     path TEXT NOT NULL,
                     sha256 TEXT NOT NULL,
-                    bytes INTEGER NOT NULL DEFAULT 0,
-                    raw_bytes INTEGER NOT NULL DEFAULT 0,
+                    bytes BIGINT NOT NULL DEFAULT 0,
+                    raw_bytes BIGINT NOT NULL DEFAULT 0,
                     hold INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     pinned_until TEXT,
@@ -4282,10 +4428,13 @@ async fn closure_1_6_sideband_observability_evidence_and_atomic_windows_e2e() {
                     unpinned_by TEXT
                 );",
             )
-            .map_err(|e| StoreError::Database(e.to_string()))
-        })
+            .await
+            .unwrap();
+    }
+
+    let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
         .await
-        .unwrap();
+        .expect("open wired runtime");
 
     wired
         .store
@@ -4411,18 +4560,18 @@ async fn closure_1_6_sideband_observability_evidence_and_atomic_windows_e2e() {
         .unwrap();
 
     // Verify `credential_lifecycles` recorded request + tokens
-    let (lc_reqs, lc_ok, lc_in, lc_out): (i64, i64, i64, i64) = sqlite
-        .read(|conn| {
-            conn.query_row(
+    let (lc_reqs, lc_ok, lc_in, lc_out): (i64, i64, i64, i64) = {
+        let client = pg.pool.get().await.unwrap();
+        let r = client
+            .query_one(
                 "SELECT requests, success_requests, input_tokens, output_tokens
                  FROM credential_lifecycles WHERE slot_id = 'ep1'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                &[],
             )
-            .map_err(|e| StoreError::Database(e.to_string()))
-        })
-        .await
-        .unwrap();
+            .await
+            .unwrap();
+        (r.get(0), r.get(1), r.get(2), r.get(3))
+    };
     assert!(
         lc_reqs >= 1,
         "expected lifecycle requests >= 1, got {lc_reqs}"
@@ -4432,22 +4581,19 @@ async fn closure_1_6_sideband_observability_evidence_and_atomic_windows_e2e() {
     assert_eq!(lc_out, 500);
 
     // Verify `evidence_files` rows exist and their `.json.gz` payloads pass SHA-256 verification!
-    let ev_rows: Vec<(String, String, String, String)> = sqlite
-        .read(|conn| {
-            let mut stmt = conn
-                .prepare("SELECT evidence_id, kind, path, sha256 FROM evidence_files")
-                .map_err(|e| StoreError::Database(e.to_string()))?;
-            let iter = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                .map_err(|e| StoreError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for item in iter {
-                out.push(item.map_err(|e| StoreError::Database(e.to_string()))?);
-            }
-            Ok(out)
-        })
-        .await
-        .unwrap();
+    let ev_rows: Vec<(String, String, String, String)> = {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .query(
+                "SELECT evidence_id, kind, path, sha256 FROM evidence_files",
+                &[],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+            .collect()
+    };
     assert!(
         ev_rows.iter().any(|(_, k, _, _)| k == "session_snapshot"),
         "expected session_snapshot evidence row, got: {ev_rows:?}"
@@ -4465,17 +4611,17 @@ async fn closure_1_6_sideband_observability_evidence_and_atomic_windows_e2e() {
     }
 
     // Verify atomic DB-side sliding window columns (`usage_5h`, `usage_1d`, `usage_7d`) were populated
-    let (u5h, u1d, u7d): (f64, f64, f64) = sqlite
-        .read(|conn| {
-            conn.query_row(
+    let (u5h, u1d, u7d): (f64, f64, f64) = {
+        let client = pg.pool.get().await.unwrap();
+        let r = client
+            .query_one(
                 "SELECT usage_5h, usage_1d, usage_7d FROM api_keys WHERE id = 'ak_e2e_1'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                &[],
             )
-            .map_err(|e| StoreError::Database(e.to_string()))
-        })
-        .await
-        .unwrap();
+            .await
+            .unwrap();
+        (r.get(0), r.get(1), r.get(2))
+    };
     assert!(
         u5h > 0.0 && u1d > 0.0 && u7d > 0.0,
         "sliding windows must accumulate atomically: ({u5h}, {u1d}, {u7d})"
@@ -4483,6 +4629,8 @@ async fn closure_1_6_sideband_observability_evidence_and_atomic_windows_e2e() {
 
     wired.stop_background_jobs();
     up_task.abort();
+    drop(wired);
+    pg.cleanup().await;
 }
 
 #[cfg(unix)]
@@ -4491,6 +4639,9 @@ async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observability() {
     use gateway_bin::{DataplanePlatforms, sync_runtime_vm_telemetry};
     use scheduler_proto::{AnthropicQuotaPolicy, AnthropicQuotaRules};
 
+    let Some(pg) = TestPg::open("managed_proxy").await else {
+        return;
+    };
     let tmp = TempDir::new("managed-proxy-repro");
     let data_dir = tmp.path.join("data");
     let run_dir = data_dir.join("run");
@@ -4574,31 +4725,22 @@ async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observability() {
         project_root: tmp.path.clone(),
         data_dir: data_dir.clone(),
         routing_file: config_dir.join("routing.json"),
-        db_driver: DbBackend::Sqlite,
+        db_driver: DbBackend::Postgres,
+        database_url: Some(pg.url.clone()),
+        pg_pool_max: 4,
         dataplane_mode: DataplaneMode::All,
         dataplane_platforms: DataplanePlatforms::all(),
         manage_node: false,
         ..Default::default()
     };
-    let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
-        .await
-        .unwrap();
-    let sqlite = match &wired.store.db {
-        StoreDatabase::Sqlite(s) => Arc::clone(s),
-        StoreDatabase::Postgres(_) => panic!("expected sqlite"),
-    };
-    seed_e2e_sqlite(&sqlite, raw_admin_key, "http://127.0.0.1:1").await;
+    seed_e2e_pg(&pg.pool, raw_admin_key, "http://127.0.0.1:1").await;
 
-    // Upgrade `api_keys` table to full PG18/production schema (`005` + `008`) and configure
-    // `ak_e2e_1` as an admin-owned key with 0 pool bindings and `legacy_scope`.
-    sqlite
-        .write(|conn| {
-            conn.execute_batch(
+    // Configure `ak_e2e_1` as an admin-owned key with 0 pool bindings and `legacy_scope`.
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(
                 r#"
-                ALTER TABLE api_keys ADD COLUMN permission_tier TEXT NOT NULL DEFAULT 'platform';
-                ALTER TABLE api_keys ADD COLUMN owner_id TEXT;
-                ALTER TABLE api_keys ADD COLUMN default_pool_id TEXT;
-                ALTER TABLE api_keys ADD COLUMN pool_binding_mode TEXT NOT NULL DEFAULT 'legacy_scope';
                 INSERT INTO users (id, email, username, role, status)
                 VALUES ('usr_admin_1', 'admin@example.test', 'admin', 'admin', 'active');
                 DELETE FROM api_key_pool_bindings;
@@ -4614,8 +4756,10 @@ async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observability() {
                 WHERE id = 'ak_e2e_1';
                 "#,
             )
-            .map_err(|e| StoreError::Database(e.to_string()))
-        })
+            .await
+            .unwrap();
+    }
+    let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
         .await
         .unwrap();
     wired
@@ -4842,22 +4986,22 @@ async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observability() {
         .unwrap();
 
     let (st_503, code_503, uid_503, details_503): (
-        i64,
+        i32,
         Option<String>,
         Option<String>,
         Option<String>,
-    ) = sqlite
-        .read(|conn| {
-            conn.query_row(
+    ) = {
+        let client = pg.pool.get().await.unwrap();
+        let r = client
+            .query_one(
                 "SELECT status, error_code, user_id, error_details
-                     FROM usage_logs WHERE request_id = 'req_mp_503_obs'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                 FROM usage_logs WHERE request_id = 'req_mp_503_obs'",
+                &[],
             )
-            .map_err(|e| StoreError::Database(e.to_string()))
-        })
-        .await
-        .unwrap();
+            .await
+            .unwrap();
+        (r.get(0), r.get(1), r.get(2), r.get(3))
+    };
     assert_eq!(st_503, 503);
     assert_eq!(code_503.as_deref(), Some("pool_exhausted"));
     assert_eq!(uid_503.as_deref(), Some("usr_admin_1"));
@@ -4869,13 +5013,19 @@ async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observability() {
         "expected DecisionExplain excluded summary (not_schedulable + tenant_mismatch) in usage_logs.error_details, got: {details_str}"
     );
 
+    wired.stop_background_jobs();
     crag_task.abort();
+    drop(wired);
+    pg.cleanup().await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn multi_tier_key_acl_parity_blocks_pool_hijack_cross_family_resource_escalation_and_unauthorized_agent_sessions()
  {
+    let Some(pg) = TestPg::open("multi_tier_acl").await else {
+        return;
+    };
     let tmp = TempDir::new("multi-tier-key-acl");
     let data_dir = tmp.path.join("data");
     let config_dir = tmp.path.join("config");
@@ -4955,38 +5105,25 @@ async fn multi_tier_key_acl_parity_blocks_pool_hijack_cross_family_resource_esca
     let cfg = GatewayConfig {
         data_dir: data_dir.clone(),
         routing_file: config_dir.join("routing.json"),
-        db_driver: DbBackend::Sqlite,
+        db_driver: DbBackend::Postgres,
+        database_url: Some(pg.url.clone()),
+        pg_pool_max: 4,
         dataplane_mode: DataplaneMode::All,
         manage_node: false,
         ..Default::default()
     };
-    let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
-        .await
-        .unwrap();
-    wired.stop_background_jobs();
-
-    let sqlite = match &wired.store.db {
-        StoreDatabase::Sqlite(s) => Arc::clone(s),
-        StoreDatabase::Postgres(_) => panic!("expected sqlite"),
-    };
-    seed_e2e_sqlite(&sqlite, raw_api_key, &format!("http://{api_addr}")).await;
+    seed_e2e_pg(&pg.pool, raw_api_key, &format!("http://{api_addr}")).await;
 
     let secret = resolve_api_key_hash_secret(None);
     let h_oai = hmac_sha256_hex(secret.as_bytes(), raw_oai_key.as_bytes());
     let h_gem_res = hmac_sha256_hex(secret.as_bytes(), raw_gem_res_key.as_bytes());
     let vip_url = format!("http://{vip_addr}");
 
-    sqlite
-        .write(move |conn| {
-            conn.execute_batch(
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(
                 r#"
-                ALTER TABLE api_keys ADD COLUMN permission_tier TEXT NOT NULL DEFAULT 'platform';
-                ALTER TABLE api_keys ADD COLUMN owner_id TEXT;
-                ALTER TABLE api_keys ADD COLUMN default_pool_id TEXT;
-                ALTER TABLE api_keys ADD COLUMN pool_binding_mode TEXT NOT NULL DEFAULT 'legacy_scope';
-                ALTER TABLE api_keys ADD COLUMN api_endpoint_id TEXT;
-                ALTER TABLE api_keys ADD COLUMN allowed_endpoints TEXT NOT NULL DEFAULT '[]';
-                ALTER TABLE api_keys ADD COLUMN allowed_gemini_envs TEXT NOT NULL DEFAULT '[]';
                 DELETE FROM api_key_pool_bindings;
                 UPDATE api_keys
                    SET category = 'api',
@@ -4997,33 +5134,44 @@ async fn multi_tier_key_acl_parity_blocks_pool_hijack_cross_family_resource_esca
                  WHERE id = 'ak_e2e_1';
                 "#,
             )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            conn.execute(
-                "INSERT INTO api_endpoints (id, name, disabled, base_url, protocol, body_policy) VALUES ('ep_vip', 'VIP Endpoint', 0, ?1, 'anthropic', 'caller')",
-                (vip_url.as_str(),),
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO api_endpoints (id, name, disabled, base_url, protocol, body_policy) VALUES ('ep_vip', 'VIP Endpoint', 0, $1, 'anthropic', 'caller')",
+                &[&vip_url],
             )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            conn.execute(
+            .await
+            .unwrap();
+        client
+            .execute(
                 "INSERT INTO api_endpoint_keys (id, endpoint_id, api_key, disabled) VALUES ('epk_vip', 'ep_vip', 'sk-vip-up', 0)",
-                (),
+                &[],
             )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            conn.execute(
+            .await
+            .unwrap();
+        client
+            .execute(
                 "INSERT INTO api_keys (id, name, key, key_hash, status, category, group_type, permission_tier)
-                 VALUES ('ak_oai', 'oai', 'sk-oai-red', ?1, 'active', 'oauth', 'openai', 'platform')",
-                (h_oai.as_str(),),
+                 VALUES ('ak_oai', 'oai', 'sk-oai-red', $1, 'active', 'oauth', 'openai', 'platform')",
+                &[&h_oai],
             )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            conn.execute(
+            .await
+            .unwrap();
+        client
+            .execute(
                 "INSERT INTO api_keys (id, name, key, key_hash, status, category, group_type, permission_tier, allowed_vms, allowed_gemini_envs)
-                 VALUES ('ak_gem_res', 'gem-res', 'sk-gem-red', ?1, 'active', 'oauth', 'all', 'resource', '[]', '[\"gem-1\"]')",
-                (h_gem_res.as_str(),),
+                 VALUES ('ak_gem_res', 'gem-res', 'sk-gem-red', $1, 'active', 'oauth', 'all', 'resource', '[]', '[\"gem-1\"]')",
+                &[&h_gem_res],
             )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            Ok(())
-        })
+            .await
+            .unwrap();
+    }
+
+    let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
         .await
         .unwrap();
+    wired.stop_background_jobs();
     wired
         .store
         .cache
@@ -5311,4 +5459,6 @@ async fn multi_tier_key_acl_parity_blocks_pool_hijack_cross_family_resource_esca
 
     api_srv.abort();
     vip_srv.abort();
+    drop(wired);
+    pg.cleanup().await;
 }

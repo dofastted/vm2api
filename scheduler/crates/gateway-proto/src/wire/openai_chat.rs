@@ -1187,6 +1187,8 @@ fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatM
                     source: MediaSource::Base64 { data },
                     detail,
                     filename: None,
+                    context: None,
+                    citations: None,
                 })
             } else {
                 Some(FlatMedia {
@@ -1197,6 +1199,8 @@ fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatM
                     },
                     detail,
                     filename: None,
+                    context: None,
+                    citations: None,
                 })
             }
         }
@@ -1220,6 +1224,8 @@ fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatM
                 source: MediaSource::Base64 { data },
                 detail: None,
                 filename: None,
+                context: None,
+                citations: None,
             })
         }
         "file" => {
@@ -1243,6 +1249,8 @@ fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatM
                     },
                     detail: None,
                     filename,
+                    context: None,
+                    citations: None,
                 });
             }
             let raw_data = fobj.get("file_data").and_then(Value::as_str)?.trim();
@@ -1256,6 +1264,8 @@ fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatM
                     source: MediaSource::Base64 { data: b64 },
                     detail: None,
                     filename,
+                    context: None,
+                    citations: None,
                 })
             } else {
                 Some(FlatMedia {
@@ -1266,6 +1276,8 @@ fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatM
                     },
                     detail: None,
                     filename,
+                    context: None,
+                    citations: None,
                 })
             }
         }

@@ -2210,6 +2210,8 @@ impl GeminiUpstreamEventDecoder {
                             },
                             detail: None,
                             filename: None,
+                            context: None,
+                            citations: None,
                         },
                     });
                 }
@@ -2656,6 +2658,8 @@ mod tests {
                     },
                     detail: None,
                     filename: None,
+                    context: None,
+                    citations: None,
                 }],
                 is_error: false,
                 loaded_tools: Vec::new(),

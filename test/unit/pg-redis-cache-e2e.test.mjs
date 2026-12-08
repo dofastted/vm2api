@@ -22,14 +22,18 @@ import {
   LiveLogCache,
   MultiTierCacheClient,
   SchedulerCache,
+  closeCacheRuntime,
+  initCacheRuntime,
 } from '../../src/lib/cache/index.mjs'
 import { createPgPool } from '../../src/lib/db/pg/pg-pool.mjs'
 import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
 import { applyPgMigrations } from '../../src/lib/db/pg/migrations-runner.mjs'
 import { withCredentialRefreshLock } from '../../src/lib/oauth/oauth-credentials.mjs'
 import { CodexRuntimeStore } from '../../src/lib/pool/codex-runtime-store.mjs'
+import { classifyJev, resumePausedJevKeys } from '../../src/lib/protocol/jev-intercept.mjs'
 
 const REDIS_URL = process.env.VM2API_TEST_REDIS_URL || ''
+const REDIS_STATE_URL = process.env.VM2API_TEST_REDIS_STATE_URL || ''
 const PG_URL = process.env.VM2API_TEST_PG_URL || ''
 
 function sleep(ms) {
@@ -731,5 +735,321 @@ test('Phase 4 Redis 8 hardening: quota prefix, billing PERSIST (TTL=-1), circuit
   } finally {
     await clientA.close()
     await clientB.close()
+  }
+})
+
+test('Phase 7 Plan A live dual-Redis isolation: fallback alias, strict keyspace split, EVALSHA NOSCRIPT, and volatile-lru eviction safety', {
+  skip: !REDIS_URL || !REDIS_STATE_URL,
+}, async () => {
+  const prefix = `vm2api_p7_${Date.now()}_${Math.floor(Math.random() * 1e5)}:`
+  const cacheCfg = {
+    url: REDIS_URL,
+    keyPrefix: prefix,
+    connectTimeout: 3000,
+    commandTimeout: 2000,
+    maxRetriesPerRequest: 1,
+  }
+  const stateCfg = {
+    url: REDIS_STATE_URL,
+    keyPrefix: prefix,
+    connectTimeout: 3000,
+    commandTimeout: 2000,
+    maxRetriesPerRequest: 1,
+  }
+
+  // 1. Single-Redis fallback: null or identical redisStateConfig aliases stateClient === client (0 extra connections)
+  await closeCacheRuntime()
+  const singleNull = await initCacheRuntime({ redisConfig: cacheCfg, redisStateConfig: null })
+  assert.equal(singleNull.stateClient, singleNull.client)
+  assert.equal(singleNull.stats().dual_redis, false)
+  assert.equal(singleNull.stats().l2_redis_state, undefined)
+  await closeCacheRuntime()
+
+  const singleSame = await initCacheRuntime({ redisConfig: cacheCfg, redisStateConfig: { ...cacheCfg } })
+  assert.equal(singleSame.stateClient, singleSame.client)
+  assert.equal(singleSame.stats().dual_redis, false)
+  await closeCacheRuntime()
+
+  // 2. Live dual-Redis runtime: verify separate instances, no duplicate Pub/Sub on redis-state, and stats
+  const rt = await initCacheRuntime({ redisConfig: cacheCfg, redisStateConfig: stateCfg })
+  assert.notEqual(rt.stateClient, rt.client)
+  assert.equal(rt.client.hasRedis, true)
+  assert.equal(rt.stateClient.hasRedis, true)
+  assert.equal(rt.stateClient.redisSub, null, 'redis-state must not open a duplicate Pub/Sub subscriber')
+  const stats = rt.stats()
+  assert.equal(stats.dual_redis, true)
+  assert.equal(stats.l2_redis.connected, true)
+  assert.equal(stats.l2_redis_state.connected, true)
+
+  const cacheRedis = rt.client.redis
+  const stateRedis = rt.stateClient.redis
+  const scanPrefix = async (redis) => {
+    const found = []
+    let cursor = '0'
+    do {
+      const [next, batch] = await redis.scan(cursor, 'MATCH', `${prefix}*`, 'COUNT', 200)
+      cursor = next
+      if (Array.isArray(batch)) found.push(...batch)
+    } while (cursor !== '0')
+    return found.map((k) => k.slice(prefix.length)).sort()
+  }
+
+  let origMaxMemory = null
+  let origPolicy = null
+  try {
+    // Write cache-tier keys -> MUST land ONLY in redis-cache
+    await rt.apiKeys.getOrLoad('hash_p7_1', async () => ({ id: 'k_p7_1', status: 'active' }))
+    await rt.billing.setUserBalance('u_p7_1', 88.5)
+    await rt.dashboard.getOrSetSWR('stats', { p7: true }, async () => ({ count: 7 }), {
+      freshTtlMs: 30_000,
+      ttlMs: 60_000,
+    })
+    await rt.client.set('entity:user:id:u_p7_1', { id: 'u_p7_1' }, { ttlMs: 60_000 })
+    await rt.client.setRaw('quota:acct:a_p7_1', JSON.stringify({ pct: 12 }), 60_000)
+    await rt.client.setRaw('sched:rev', '1') // TTL-less version marker protected by volatile-lru
+    await rt.client.invalidate({ prefixes: ['dash:overview:'] }) // creates TTL-less epoch:dash:overview:
+
+    // Write state-tier keys -> MUST land ONLY in redis-state
+    await rt.billing.accumulateKeyUsage('k_p7_1', { requests: 4, tokens_in: 500, cost: 3.25 })
+    assert.equal(await stateRedis.ttl(`${prefix}billing:keyusage:delta:k_p7_1`), -1)
+    assert.equal(await stateRedis.ttl(`${prefix}billing:keyusage:dirty`), -1)
+    await rt.billing.recordKeyWindowUsage('k_p7_1', '1h', 1.5, 60_000)
+    assert.equal(await rt.concurrency.acquire('acct:p7', 'req-c1', 5, 60), true)
+    await rt.concurrency.checkAndIncrRpm('key', 'k_p7_1', 100, 60)
+    await rt.concurrency.setSticky('sess-p7-sticky', { vm: 'vm-p7' }, { ttlMs: 60_000 })
+    const leader = await rt.dashboard.acquireLeaderLock('p7-agg', 60_000)
+    assert.equal(leader.acquired, true)
+    const oauthLock = await rt.client.acquireDistributedLock('oauth_refresh:codex:p7', { ttlMs: 60_000 })
+    assert.equal(oauthLock.acquired, true)
+    await rt.liveLogs.startRequest('req_p7_live', {
+      started_at: Date.now(),
+      session_id: 'sess_p7_live',
+      model: 'claude-sonnet-4-6',
+    })
+    await rt.liveLogs.flushPending()
+
+    // JEV pause -> redis-state, JEV verdict -> redis-cache
+    const jevCfg = {
+      enabled: true,
+      hard_regex_enabled: false,
+      base_url: 'http://127.0.0.1:9',
+      api_keys: ['sk-p7-e2e-1', 'sk-p7-e2e-2'],
+      model: 'jev-latest',
+      timeout_ms: 500,
+      dedup_sec: 60,
+      cache: rt,
+    }
+    let hit429 = false
+    const jevRes = await classifyJev(
+      'live dual redis jev e2e',
+      jevCfg,
+      async () => {
+        if (!hit429) {
+          hit429 = true
+          return { ok: false, status: 429 }
+        }
+        return { ok: true, json: async () => ({ answers: { usage_policy: { noul: 0.99 } } }) }
+      },
+      Date.now(),
+    )
+    assert.equal(jevRes.action, 'pass')
+    await sleep(50)
+
+    const cacheKeys = await scanPrefix(cacheRedis)
+    const stateKeys = await scanPrefix(stateRedis)
+
+    const stateOnlyPrefixes = [
+      'billing:keyusage:',
+      'billing:rl:',
+      'conc:slot:',
+      'conc:active:scopes',
+      'rpm:',
+      'sticky:',
+      'leader:lock:',
+      'lock:',
+      'live:sess:conc:',
+      'risk:jev:pause:',
+    ]
+    const cacheOnlyPrefixes = [
+      'epoch:',
+      'sched:rev',
+      'apikey:auth:',
+      'billing:bal:',
+      'dash:',
+      'entity:',
+      'quota:',
+      'live:inflight',
+      'live:req:',
+      'risk:jev:verdict:',
+    ]
+
+    for (const p of stateOnlyPrefixes) {
+      assert.ok(
+        stateKeys.some((k) => k.startsWith(p)),
+        `expected ${p}* in redis-state, got stateKeys=${JSON.stringify(stateKeys)}`,
+      )
+      assert.equal(
+        cacheKeys.some((k) => k.startsWith(p)),
+        false,
+        `stateful key ${p}* must NOT exist in redis-cache`,
+      )
+    }
+    for (const p of cacheOnlyPrefixes) {
+      assert.ok(
+        cacheKeys.some((k) => k.startsWith(p)),
+        `expected ${p}* in redis-cache, got cacheKeys=${JSON.stringify(cacheKeys)}`,
+      )
+      assert.equal(
+        stateKeys.some((k) => k.startsWith(p)),
+        false,
+        `cache key ${p}* must NOT exist in redis-state`,
+      )
+    }
+
+    // Verify withCredentialRefreshLock delegates through rt.client to redis-state
+    let sawLockInState = false
+    await withCredentialRefreshLock(
+      'codex:p7-delegated',
+      async () => {
+        sawLockInState =
+          (await stateRedis.exists(`${prefix}lock:oauth_refresh:codex:p7-delegated`)) === 1 &&
+          (await cacheRedis.exists(`${prefix}lock:oauth_refresh:codex:p7-delegated`)) === 0
+      },
+      { cacheClient: rt.client, ttlMs: 5_000, waitMs: 500 },
+    )
+    assert.equal(sawLockInState, true, 'withCredentialRefreshLock must acquire lock on redis-state only')
+
+    // Verify withCredentialRefreshLock still enforces redis-state distributed locks when redis-cache is circuit-open
+    // (both via default getCacheRuntime() -> stateClient AND via explicit delegated { cacheClient: rt.client }).
+    rt.client._cbOpenUntil = Date.now() + 60_000
+    assert.equal(rt.client.hasRedis, false)
+    assert.equal(rt.client.hasLockRedis, true)
+    try {
+      let sawDefaultRuntimeLock = false
+      await withCredentialRefreshLock(
+        'codex:p7-cache-down-default',
+        async () => {
+          sawDefaultRuntimeLock =
+            (await stateRedis.exists(`${prefix}lock:oauth_refresh:codex:p7-cache-down-default`)) === 1
+        },
+        { ttlMs: 5_000, waitMs: 200 },
+      )
+      assert.equal(
+        sawDefaultRuntimeLock,
+        true,
+        'default getCacheRuntime() path must lock on redis-state when cache is open',
+      )
+
+      const held = await rt.stateClient.acquireDistributedLock('oauth_refresh:codex:p7-cache-down-busy', {
+        ttlMs: 5_000,
+      })
+      assert.equal(held.acquired, true)
+      try {
+        await assert.rejects(
+          () =>
+            withCredentialRefreshLock('codex:p7-cache-down-busy', async () => 'must-not-run', {
+              cacheClient: rt.client,
+              ttlMs: 5_000,
+              waitMs: 80,
+              retryDelayMs: 20,
+            }),
+          (err) => err?.code === 'oauth_refresh_lock_busy' && err?.retryable === true,
+          'delegated { cacheClient: rt.client } must stay fail-closed on redis-state contention while redis-cache is open',
+        )
+      } finally {
+        await rt.stateClient.releaseDistributedLock('oauth_refresh:codex:p7-cache-down-busy', held)
+      }
+    } finally {
+      rt.client._cbOpenUntil = 0
+    }
+
+    // 3. Verify volatile-lru eviction pressure on redis-cache never evicts epoch:*/sched:rev OR any redis-state key
+    const mmRes = await cacheRedis.config('GET', 'maxmemory')
+    const polRes = await cacheRedis.config('GET', 'maxmemory-policy')
+    origMaxMemory = Array.isArray(mmRes) ? mmRes[1] : null
+    origPolicy = Array.isArray(polRes) ? polRes[1] : null
+    const infoBefore = await rt.client.getRedisInfo()
+    const stateInfoBefore = await rt.stateClient.getRedisInfo()
+    const capBytes = Math.max(2 * 1024 * 1024, (infoBefore?.used_memory || 1024 * 1024) + 512 * 1024)
+    await cacheRedis.config('SET', 'maxmemory-policy', 'volatile-lru')
+    await cacheRedis.config('SET', 'maxmemory', String(capBytes))
+    const blob = 'x'.repeat(16_384)
+    const pipe = cacheRedis.pipeline()
+    for (let i = 0; i < 120; i += 1) {
+      pipe.set(`${prefix}dash:evict:${i}`, blob, 'PX', 60_000)
+    }
+    await pipe.exec()
+    const infoAfter = await rt.client.getRedisInfo()
+    const stateInfoAfter = await rt.stateClient.getRedisInfo()
+    assert.ok(
+      (infoAfter?.evicted_keys || 0) > (infoBefore?.evicted_keys || 0),
+      `expected redis-cache volatile-lru eviction under pressure (${infoBefore?.evicted_keys} -> ${infoAfter?.evicted_keys})`,
+    )
+    assert.equal(
+      stateInfoAfter?.evicted_keys || 0,
+      stateInfoBefore?.evicted_keys || 0,
+      'redis-state must never evict any keys during redis-cache pressure',
+    )
+    // TTL-less epoch:* and sched:rev survived volatile-lru on redis-cache
+    assert.equal(await cacheRedis.get(`${prefix}sched:rev`), '1')
+    assert.equal(await cacheRedis.get(`${prefix}epoch:dash:overview:`), '1')
+    // Stateful keys survived 100% untouched on redis-state
+    assert.equal(await stateRedis.exists(`${prefix}billing:keyusage:delta:k_p7_1`), 1)
+    assert.equal(await stateRedis.exists(`${prefix}billing:keyusage:dirty`), 1)
+    assert.equal(await stateRedis.exists(`${prefix}conc:slot:acct:p7`), 1)
+    assert.equal(await stateRedis.exists(`${prefix}leader:lock:p7-agg`), 1)
+    assert.equal(await stateRedis.exists(`${prefix}lock:oauth_refresh:codex:p7`), 1)
+    assert.equal(await stateRedis.get(`${prefix}live:sess:conc:sess_p7_live`), '1')
+
+    // Restore cache maxmemory before finishRequest checks
+    if (origMaxMemory !== null) await cacheRedis.config('SET', 'maxmemory', String(origMaxMemory))
+    if (origPolicy !== null) await cacheRedis.config('SET', 'maxmemory-policy', String(origPolicy))
+    origMaxMemory = null
+    origPolicy = null
+
+    // 4. SCRIPT FLUSH + LiveLogCache finishRequest verifies EVALSHA NOSCRIPT recovery on BOTH redis-cache & redis-state
+    await cacheRedis.script('FLUSH')
+    await stateRedis.script('FLUSH')
+    await rt.liveLogs.finishRequest('req_p7_live', { status: 200, duration_ms: 44 })
+    await rt.liveLogs.flushPending()
+    assert.equal(await stateRedis.exists(`${prefix}live:sess:conc:sess_p7_live`), 0)
+    assert.equal(await cacheRedis.exists(`${prefix}live:req:req_p7_live`), 0)
+    assert.equal(await cacheRedis.exists(`${prefix}live:recent:req:req_p7_live`), 1)
+    assert.equal(await stateRedis.exists(`${prefix}live:recent:req:req_p7_live`), 0)
+
+    // Pop dirty billing usage from redis-state
+    const drained = await rt.billing.popDirtyKeyUsage(50)
+    assert.equal(drained.length, 1)
+    assert.equal(drained[0].keyId, 'k_p7_1')
+    assert.equal(drained[0].requests, 4)
+
+    // Clean up leader lock, oauth lock, and JEV pause
+    assert.equal(await rt.dashboard.releaseLeaderLock('p7-agg', leader.token), true)
+    assert.equal(await rt.client.releaseDistributedLock('oauth_refresh:codex:p7', oauthLock), true)
+    await resumePausedJevKeys(jevCfg, '', Date.now() + 100, { cache: rt })
+    await sleep(50)
+    const remainingState = await scanPrefix(stateRedis)
+    assert.equal(
+      remainingState.some((k) => k.startsWith('risk:jev:pause:')),
+      false,
+    )
+  } finally {
+    if (origMaxMemory !== null) await cacheRedis.config('SET', 'maxmemory', String(origMaxMemory)).catch(() => {})
+    if (origPolicy !== null) await cacheRedis.config('SET', 'maxmemory-policy', String(origPolicy)).catch(() => {})
+    const cleanup = async (redis) => {
+      const keys = await scanPrefix(redis).catch(() => [])
+      if (keys.length) {
+        await redis.del(...keys.map((k) => `${prefix}${k}`)).catch(() => {})
+      }
+    }
+    await cleanup(cacheRedis)
+    await cleanup(stateRedis)
+    const cacheClientRef = rt.client
+    const stateClientRef = rt.stateClient
+    await closeCacheRuntime()
+    assert.equal(cacheClientRef.redis, null, 'closeCacheRuntime must close redis-cache client')
+    assert.equal(stateClientRef.redis, null, 'closeCacheRuntime must close redis-state client')
+    assert.equal(cacheClientRef.redisReady, false)
+    assert.equal(stateClientRef.redisReady, false)
   }
 })

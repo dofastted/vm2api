@@ -274,7 +274,6 @@ impl RuntimeViewStore {
             return Ok(self.inner.api_endpoints.len());
         };
         let records = match db {
-            StoreDatabase::Sqlite(sqlite) => sqlite.read(load_api_endpoints_sqlite).await?,
             StoreDatabase::Postgres(pool) => load_api_endpoints_pg(pool).await?,
         };
         let count = records.len();
@@ -726,105 +725,6 @@ pub fn parse_vm_runtime_record(
         virtual_cwd,
         persona_preset,
     })
-}
-
-fn load_api_endpoints_sqlite(
-    conn: &rusqlite::Connection,
-) -> Result<Vec<ApiEndpointRecord>, StoreError> {
-    let table_exists: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'api_endpoints'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    if table_exists == 0 {
-        return Ok(Vec::new());
-    }
-
-    let mut keys_by_ep: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT endpoint_id, api_key, proxy_url FROM api_endpoint_keys WHERE COALESCE(disabled, 0) = 0 ORDER BY created_at, id",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-            ))
-        }) {
-            for row in rows.flatten() {
-                keys_by_ep
-                    .entry(row.0)
-                    .or_insert((row.1, row.2.filter(|s| !s.is_empty())));
-            }
-        }
-    }
-
-    let mut models_by_ep: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT endpoint_id, alias, upstream_name FROM api_endpoint_models ORDER BY sort, id",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        }) {
-            for (ep_id, alias, upstream) in rows.flatten() {
-                models_by_ep
-                    .entry(ep_id)
-                    .or_default()
-                    .insert(alias, upstream);
-            }
-        }
-    }
-
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, base_url, COALESCE(protocol, 'anthropic'), headers_json, body_policy, COALESCE(disabled, 0)
-             FROM api_endpoints
-             ORDER BY priority DESC, created_at, id",
-        )
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, i64>(5)?,
-            ))
-        })
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-
-    let mut out = Vec::new();
-    for row in rows {
-        let (id, base_url, protocol, headers_json, body_policy, disabled) =
-            row.map_err(|e| StoreError::Database(e.to_string()))?;
-        let headers: BTreeMap<String, String> = headers_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
-        let (api_key, proxy_url) = keys_by_ep.get(&id).cloned().unwrap_or_default();
-        let model_map = models_by_ep.remove(&id).unwrap_or_default();
-        out.push(ApiEndpointRecord {
-            node_key: CompactString::from(format!("api_endpoint:{id}")),
-            id: CompactString::from(id),
-            base_url,
-            api_key,
-            protocol: CompactString::from(protocol),
-            proxy_url,
-            headers,
-            body_policy: body_policy.map(serde_json::Value::String),
-            model_map,
-            enabled: disabled == 0,
-        });
-    }
-    Ok(out)
 }
 
 async fn load_api_endpoints_pg(
