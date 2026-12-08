@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.77 — 2026-12-08 · Rust 数据面剩余 UTF-8 多字节字符串切片 panic 清理与证据日期目录校验（#3472）
+
+- **清除 Rust 工作区剩余 6 处按字节下标切片 `&str` 的 panic，并校验证据日期目录格式**（#3472）：
+  - 改前：多字节字符（中文等）落在 `[..N]` 切片边界内时 Rust 会 panic（`byte index N is not a char boundary`）；涉及 `cc_native.rs`、`codex_oauth.rs`、`rules.rs`（`[1m]` / `-fast` / `openrouter/` 前后缀判断）与 `gateway-upstream/src/error.rs` 的 RFC3339 偏移解析；`gateway-store` 的 `normalize_evidence_day` 直接切 `captured_at[..10]`，非法 `created_at` 既可能 panic，也缺少对证据日期目录的格式校验。
+  - 改后：上述位置改用安全的字符边界/ASCII 判断；`normalize_evidence_day` 校验日期格式，防止非法值进入证据目录路径（路径穿越）。接续 v2.0.72（#3464）同类修复。
+  - 来源与验收：该 PR 由另一会话验收并合入（PR 上有其完整验收评论：Rust 全工作区 fmt / clippy / test、`store_integration` 18/18 on PG18 + Redis 8、两项手破均 FAIL 后恢复 PASS）；本版发版会话未重复验证，只核对了未发布合并列表仅含该 PR。
+- **验证**：
+  - 见 #3472 评论：`cargo +1.86.0 fmt --check` / `clippy --workspace --all-targets -- -D warnings` / `test --workspace --locked` 全部通过；手破 `normalize_evidence_day` 回退切片、移除 `parse_rfc3339_ms` 的 ASCII 守卫，各被对应用例拦下。
+  - 未验证：本发版会话未独立复跑；Node / Web / Go 测试（本 PR 不涉及）；`ph24` 金丝雀。
+
 ## 2.0.76 — 2026-12-08 · 管理端 CRAGGemini 套餐预览按所选 SKU 报价（#3313）
 
 - **管理端 CRAGGemini 套餐预览显示所选 SKU 的实际应付金额**（#3313）：
