@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.0.72 — 2026-12-08 · Rust Observability / Parser 多字节 UTF-8 切片 Panic 根治（#3464）
+
+- **根除 Rust `kin-gateway` 多字节 UTF-8 字符串字节切片 Panic**（#3464）：
+  - 修复 `scheduler/crates/gateway-store/src/observability.rs:1367` 在 `redact_secret_tokens_in_str` 中对 `&str` 裸切 `rest[..7].eq_ignore_ascii_case("bearer ")` 导致含中文/全角破折号（`—`）请求触发 Tokio worker panic 中断 `observability_flusher` 的 P0 缺陷，改用 `.as_bytes()` 安全字节切片并补齐精确复现单测；
+  - 同步加固 `gateway-proto/src/inbound.rs:1168` 与 `gateway-upstream/src/unified.rs:1245/1248/1279/1282` 同类不安全 `&str[..N].eq_ignore_ascii_case(...)` 切片。
+- **验证**：
+  - `cargo fmt --check`、`cargo clippy -p gateway-store -p gateway-proto -p gateway-upstream --all-targets -- -D warnings`、精确复现单测与 GitHub Actions `changes`/`rust`/`ci` 全绿。
+
 ## 2.0.71 — 2026-12-08 · Rust Claude 4.5/4.8 Adaptive Thinking 判定与 `clear_thinking_20251015` 门控修复（#3456）
 
 - **Rust `cc_native` Claude 4.5/4.8 模型能力判定与上下文清理门控修复**（#3456）：
