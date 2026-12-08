@@ -237,9 +237,12 @@ export class CodexRuntimeStore {
 
     this._l1 = new Map() // vmId -> decoded runtime record
     this._dirtyIds = new Set()
+    this._pendingCriticalIds = new Set()
+    this._pendingRedisWrites = new Set()
     this._flushTimer = null
     this._flushInFlight = null
     this._refreshInFlight = null
+    this._refreshQueued = false
     this._lastFlushErrorLogAt = 0
     this._closed = false
 
@@ -272,6 +275,7 @@ export class CodexRuntimeStore {
       if (reason === 'invalidate_all') {
         this._l1.clear()
         this._dirtyIds.clear()
+        this._pendingCriticalIds.clear()
         void this.refreshFromRemote().catch(() => {})
       }
     })
@@ -409,7 +413,28 @@ export class CodexRuntimeStore {
     const cache = this._resolveCacheRuntime()
     if (!cache?.client?.hasRedis) return
     this._stats.redis_writes += 1
-    cache.client.setRaw(`${REDIS_CODEX_KEY_PREFIX}${vmId}`, JSON.stringify(decoded), this.redisTtlMs).catch(() => {})
+    let p = null
+    p = Promise.resolve(
+      cache.client.setRaw(`${REDIS_CODEX_KEY_PREFIX}${vmId}`, JSON.stringify(decoded), this.redisTtlMs),
+    )
+      .catch(() => {})
+      .finally(() => {
+        if (p) this._pendingRedisWrites.delete(p)
+      })
+    this._pendingRedisWrites.add(p)
+  }
+
+  _invalidateLocalScheduler() {
+    const sched = this._resolveCacheRuntime()?.scheduler
+    if (!sched) return
+    if (typeof sched.revision === 'number') {
+      sched.revision = sched.revision + 1
+    }
+    sched.snapshots?.clear?.()
+    sched.invalidateSchedulingSnapshot?.({
+      broadcast: false,
+      eventType: 'codex_runtime_critical',
+    })
   }
 
   _broadcastCritical(vmId) {
@@ -452,7 +477,8 @@ export class CodexRuntimeStore {
     if (this.isPgAsyncMode) {
       this._dirtyIds.add(id)
       if (isCritical) {
-        this._broadcastCritical(id)
+        this._pendingCriticalIds.add(id)
+        this._invalidateLocalScheduler()
         void this.flush().catch(() => {})
       } else {
         this._scheduleFlush()
@@ -494,17 +520,22 @@ export class CodexRuntimeStore {
     const id = String(vmId)
     this._l1.delete(id)
     this._dirtyIds.delete(id)
+    this._pendingCriticalIds.delete(id)
     const cache = this._resolveCacheRuntime()
     if (cache?.client?.hasRedis) {
-      cache.client.delRaw(`${REDIS_CODEX_KEY_PREFIX}${id}`).catch(() => {})
+      await cache.client.delRaw(`${REDIS_CODEX_KEY_PREFIX}${id}`).catch(() => {})
     }
     if (this.isPgAsyncMode) {
-      return deleteCodexRuntimePgAsync(this._resolvePgPool(), id).catch(() => false)
+      const removed = await deleteCodexRuntimePgAsync(this._resolvePgPool(), id).catch(() => false)
+      if (removed) this._broadcastCritical(id)
+      return removed
     }
     const repo = this._resolveRepo()
     if (!repo) return false
     try {
-      return repo.delete(id)
+      const removed = repo.delete(id)
+      if (removed) this._broadcastCritical(id)
+      return removed
     } catch {
       return false
     }
@@ -516,6 +547,7 @@ export class CodexRuntimeStore {
     if (!src || !dst || src === dst) return
     const existing = this._l1.get(src)
     const wasDirty = this._dirtyIds.delete(src)
+    const wasCritical = this._pendingCriticalIds.delete(src)
     this._l1.delete(src)
     const cache = this._resolveCacheRuntime()
     if (cache?.client?.hasRedis) {
@@ -527,6 +559,7 @@ export class CodexRuntimeStore {
       this._mirrorRedisAsync(dst, moved)
       if (wasDirty && this.isPgAsyncMode) {
         this._dirtyIds.add(dst)
+        if (wasCritical) this._pendingCriticalIds.add(dst)
         this._scheduleFlush()
       }
     }
@@ -551,23 +584,35 @@ export class CodexRuntimeStore {
 
   async refreshFromRemote() {
     if (this._closed) return 0
-    if (this._refreshInFlight) return this._refreshInFlight
-    const p = (async () => {
-      this._stats.remote_refreshes += 1
-      if (this.isPgAsyncMode) {
-        const rows = await listAllCodexRuntimeAsync(this._resolvePgPool())
-        return this.adoptSnapshot(rows)
-      }
-      const repo = this._resolveRepo()
-      if (!repo) return 0
+    if (this._refreshInFlight) {
+      this._refreshQueued = true
+      return this._refreshInFlight
+    }
+    let p = null
+    p = (async () => {
       try {
-        return this.adoptSnapshot(repo.listMap())
-      } catch {
-        return 0
+        let adopted = 0
+        do {
+          this._refreshQueued = false
+          this._stats.remote_refreshes += 1
+          if (this.isPgAsyncMode) {
+            const rows = await listAllCodexRuntimeAsync(this._resolvePgPool())
+            adopted = this.adoptSnapshot(rows)
+          } else {
+            const repo = this._resolveRepo()
+            if (!repo) return 0
+            try {
+              adopted = this.adoptSnapshot(repo.listMap())
+            } catch {
+              adopted = 0
+            }
+          }
+        } while (this._refreshQueued && !this._closed)
+        return adopted
+      } finally {
+        if (this._refreshInFlight === p) this._refreshInFlight = null
       }
-    })().finally(() => {
-      if (this._refreshInFlight === p) this._refreshInFlight = null
-    })
+    })()
     this._refreshInFlight = p
     return p
   }
@@ -679,51 +724,70 @@ export class CodexRuntimeStore {
       clearTimeout(this._flushTimer)
       this._flushTimer = null
     }
-    if (!this._dirtyIds.size) return { flushed: 0 }
+    if (!this._dirtyIds.size && !this._pendingRedisWrites.size) return { flushed: 0 }
 
-    const run = (async () => {
+    let run = null
+    run = (async () => {
       let totalFlushed = 0
-      while (this._dirtyIds.size > 0) {
-        const ids = [...this._dirtyIds]
-        this._dirtyIds.clear()
-        const batch = []
-        for (const id of ids) {
-          const rec = this._l1.get(id)
-          if (rec) batch.push(rec)
-        }
-        if (!batch.length) break
-        const t0 = performance.now()
-        try {
-          let count = 0
-          if (this.isPgAsyncMode) {
-            count = await upsertCodexRuntimeBatchPgAsync(this._resolvePgPool(), batch)
-          } else {
-            const repo = this._resolveRepo()
-            count = repo ? repo.upsertBatch(batch) : 0
+      let hadFlushError = false
+      try {
+        while (!hadFlushError && (this._dirtyIds.size > 0 || this._pendingRedisWrites.size > 0)) {
+          while (this._dirtyIds.size > 0) {
+            const ids = [...this._dirtyIds]
+            this._dirtyIds.clear()
+            const criticalIds = []
+            for (const id of ids) {
+              if (this._pendingCriticalIds.delete(id)) criticalIds.push(id)
+            }
+            const batch = []
+            for (const id of ids) {
+              const rec = this._l1.get(id)
+              if (rec) batch.push(rec)
+            }
+            if (!batch.length) {
+              for (const cid of criticalIds) this._broadcastCritical(cid)
+              break
+            }
+            const t0 = performance.now()
+            try {
+              let count = 0
+              if (this.isPgAsyncMode) {
+                count = await upsertCodexRuntimeBatchPgAsync(this._resolvePgPool(), batch)
+              } else {
+                const repo = this._resolveRepo()
+                count = repo ? repo.upsertBatch(batch) : 0
+              }
+              totalFlushed += count
+              this._stats.flushes += 1
+              this._stats.flushed_rows += count
+              this._stats.last_flush_at = new Date().toISOString()
+              this._stats.last_flush_ms = Math.round((performance.now() - t0) * 100) / 100
+              for (const cid of criticalIds) this._broadcastCritical(cid)
+            } catch (err) {
+              hadFlushError = true
+              this._stats.flush_errors += 1
+              for (const rec of batch) this._dirtyIds.add(rec.vm_id)
+              for (const cid of criticalIds) this._pendingCriticalIds.add(cid)
+              const now = Date.now()
+              if (now - this._lastFlushErrorLogAt >= FLUSH_ERROR_LOG_THROTTLE_MS) {
+                this._lastFlushErrorLogAt = now
+                console.warn('[codex-runtime-store] PG flush failed:', err?.message || err)
+              }
+              break
+            }
           }
-          totalFlushed += count
-          this._stats.flushes += 1
-          this._stats.flushed_rows += count
-          this._stats.last_flush_at = new Date().toISOString()
-          this._stats.last_flush_ms = Math.round((performance.now() - t0) * 100) / 100
-        } catch (err) {
-          this._stats.flush_errors += 1
-          for (const rec of batch) this._dirtyIds.add(rec.vm_id)
-          const now = Date.now()
-          if (now - this._lastFlushErrorLogAt >= FLUSH_ERROR_LOG_THROTTLE_MS) {
-            this._lastFlushErrorLogAt = now
-            console.warn('[codex-runtime-store] PG flush failed:', err?.message || err)
+          if (this._pendingRedisWrites.size > 0) {
+            await Promise.allSettled([...this._pendingRedisWrites])
           }
-          break
         }
+        return { flushed: totalFlushed }
+      } finally {
+        if (this._flushInFlight === run) this._flushInFlight = null
+        // A transient failure must not strand dirty rows until the next put().
+        // Retry at the normal interval; _scheduleFlush also respects stop().
+        if (this._dirtyIds.size) this._scheduleFlush()
       }
-      return { flushed: totalFlushed }
-    })().finally(() => {
-      if (this._flushInFlight === run) this._flushInFlight = null
-      // A transient failure must not strand dirty rows until the next put().
-      // Retry at the normal interval; _scheduleFlush also respects stop().
-      if (this._dirtyIds.size) this._scheduleFlush()
-    })
+    })()
     this._flushInFlight = run
     return run
   }
