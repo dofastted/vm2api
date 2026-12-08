@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.0.80 — 2026-12-08 · Rust 数据面 `usage_logs` 字段全量对齐 Node SSOT 与管理端链路标签（#3490）
+
+- **Rust `kin-gateway` `usage_logs`（与 `request_attempts`）17 项字段与 Node SSOT 1:1 对齐**（#3490）：
+  - 改前：HTTP 200 正常请求在 `usage_logs.upstream_type` 误写入 `via`（`crag-uds` / `codex-uds` / `craggemini`），导致管理端每条 200 日志均显示红色 `错误信息: crag-uds` 横幅；`outbound_session_id` 与 `reasoning_effort` 恒为 `NULL`；`final_state` 写 `completed` 误触 `isCommittedFailure` 橙色 `流内失败` 徽标；`protocol`、`session_id`（无状态 Gemini 被 `gemfp_...` 污染）、`inbound_device_id`、`user_agent`、`has_tools`、`attempt_count`、`model_mismatch`、`stop_reason`、`first_byte_ms`/`first_token_ms`/`generation_ms`、`log_mode`、`api_key_kind`、`group_id` 缺失或不一致；管理端 `VIA_LABELS` 缺少 `crag-uds`/`codex-uds`/`api-direct`。
+  - 改后：新增 SSOT `gateway-upstream/src/log_fields.rs`，统一所有数据面路径（`unified.rs`、`failover.rs`、`proxy.rs`、`p2_routes.rs`）：HTTP 200 及本地拒绝置 `upstream_type = NULL`（仅上游错误解析真实 JSON `error.type`/`error.status`）；跨 CRAG/Codex/CRAGGemini 提取实际 `outbound_session_id` 与完整 `reasoning_effort`（含 `output_config.effort`、`thinking.budget_tokens`、`adaptive` 默认强度、Codex `reasoning.effort`、Gemini `thinkingConfig` 与模型档位后缀）；正常完成置 `final_state = verified` 并补齐全部元数据与耗时字段；在 `web/src/features/logs/log-display.ts` 补齐 `crag-uds`/`codex-uds`/`api-direct` 友好标签。
+- **验证**：
+  - WSL `cargo +1.86.0 fmt --check`、`cargo +1.86.0 clippy --workspace --all-targets -- -D warnings`、`cargo +1.86.0 test -p gateway-store -p gateway-upstream -p gateway-bin --lib`（`gateway-bin` 29/29、`gateway-store` 32/32、`gateway-upstream` 115/115）；`pnpm -C web prettier --check` / `typecheck` / `test:ci`（9 文件 143/143）；PR `#3490` GitHub Actions `changes`/`rust`/`web`/`ci` 全绿。
+
+## 2.0.79 — 2026-12-08 · PG18 逻辑备份/恢复修复：JSONB/BYTEA 往返、按在线表列恢复、`--single-transaction`、BackupService 全异步（#3333）
+
+- **PG18 逻辑备份/恢复多处缺陷修复**（#3333）：
+  - 改前：①恢复时 JSONB 数组/标量与 BYTEA 往返类型不对；②`TRUNCATE` 只清备份清单里的表，备份之后新建的表残留；③旧备份里已被删除的表/列在恢复时无条件 `INSERT` 而报错；④`readline` 流在异步 DB 操作之前创建；⑤`pg_restore` 未用 `--single-transaction`；⑥`BackupService` 仍走同步 `repo.insert/get/list`，retention 清理同步。
+  - 改后：`coercePgRestoreValue` 按列类型还原 JSON/BYTEA；dump 与 restore 都读在线表/列清单（排除 `schema_migrations`），恢复只写入在线存在的表与列；`readline` 流改在异步准备完成后创建；`pg_restore` 加 `--single-transaction`；`BackupService` 全部改走 `*Async`，retention 先删文件再删记录；备份引擎非 `postgres` 时拒绝恢复；恢复时拒绝并发备份。
+  - **行为变化（请注意）**：恢复现在会 `TRUNCATE` **全部**在线表（`RESTART IDENTITY CASCADE`），包括备份清单里没有的表；旧行为只清备份里出现的表。这是“恢复 = 回到备份时刻”的语义，但与旧版不同；上线后请先在非生产库演练一次恢复。
+  - 已知缺口：手破 10 项拦下 6 项（JSONB、BYTEA、`--single-transaction`、引擎不匹配拒绝、retention 删文件与删记录）；存活 4 项——两项为等价变异（流式路径与 `insertPgRestoreRows` 各有一道在线表过滤；dump 是否含 `schema_migrations` 在恢复端本就被跳过），**两项为真缺口：已删除的“列”无用例**（用例只注入了已删除的表）、**恢复时拒绝并发备份无用例**。
+- **验证**：
+  - 在 `origin/dev` `d70e42fdf` 合并树上：`node --check` / `biome format`、`npm run test:ci`（13 文件）、`backup-service.test.mjs` 15/15（真实 PG18 往返，0 跳过）、关联 2 个测试文件通过。
+  - 未验证：本机没有 `pg_dump` / `pg_restore`，`--single-transaction` 路径只验了参数，没有真实调用工具恢复 `.pgdump`；生产规模数据恢复演练；`ph24`。
+
 ## 2.0.78 — 2026-12-08 · Rust 数据面 UTF-8 切片防护收口与 observability_flusher panic 隔离（#3469）
 
 - **补齐剩余 UTF-8 多字节切片边界防护并为 `observability_flusher` 加上 `catch_unwind`**（#3469）：

@@ -33,9 +33,10 @@ use gateway_upstream::{
     AgentSessionDispatchResult, AgentSessionStreamEvent, AgentSessionTerminalUsage,
     ClusterDirectDialer, EnabledTargetPlatforms, FailoverRunner, GatewayError, InboundEndpointKind,
     LeaseGuard, PriceCatalog, PricingChannelContext, UnifiedExecutionOutcome, UnifiedPricingInput,
-    UnifiedRequestContext, derive_scoped_kernel_session_id, emit_sideband_observability,
+    UnifiedRequestContext, api_key_kind_for_log, compute_model_mismatch,
+    derive_scoped_kernel_session_id, emit_sideband_observability, extract_upstream_error_type,
     format_utc_rfc3339_ms, has_valid_agent_prompt, resolve_agent_tenant_principal,
-    should_force_sync_flush, summarize_schedule_error,
+    resolve_anthropic_logged_reasoning_effort, should_force_sync_flush, summarize_schedule_error,
 };
 use http_body_util::BodyExt;
 use hyper_util::client::legacy::Client;
@@ -1951,13 +1952,28 @@ impl AgentSessionBillingCtx {
         let final_state = if is_err || status >= 400 {
             "error"
         } else {
-            "completed"
+            "verified"
         };
+        let upstream_type = if is_err || status >= 400 {
+            error_message.and_then(extract_upstream_error_type)
+        } else {
+            None
+        };
+        let routing_snap = self.dp.fleet_store.routing();
+        let reasoning_effort = resolve_anthropic_logged_reasoning_effort(
+            None,
+            None,
+            None,
+            Some(&self.inbound_body),
+            resolved_model,
+            Some(&routing_snap.raw),
+        );
+        drop(routing_snap);
         let row = UsageLogRow {
             id: self.request_id.to_string(),
             request_id: self.request_id.to_string(),
             created_at: format_utc_rfc3339_ms(now_ms),
-            log_mode: Some("rust_dataplane".to_owned()),
+            log_mode: Some("normal".to_owned()),
             method: Some("POST".to_owned()),
             path: Some("/v1/agent/sessions".to_owned()),
             protocol: Some("anthropic.agent_sessions".to_owned()),
@@ -1965,7 +1981,7 @@ impl AgentSessionBillingCtx {
             stream: Some(i32::from(self.stream)),
             status: Some(status as i32),
             duration_ms: Some(duration_ms),
-            api_key_kind: Some("managed".to_owned()),
+            api_key_kind: Some(api_key_kind_for_log(&self.api_key).to_owned()),
             api_key_id: Some(self.api_key.id.to_string()),
             vm_id: Some(self.vm_id.clone()),
             account_id: self.account_id.clone(),
@@ -1981,6 +1997,9 @@ impl AgentSessionBillingCtx {
             requested_model: (!self.requested_model.is_empty())
                 .then(|| self.requested_model.clone()),
             upstream_model: Some(resolved_model.to_owned()),
+            model_mismatch: (!self.requested_model.is_empty())
+                .then(|| compute_model_mismatch(self.requested_model.as_str(), resolved_model))
+                .flatten(),
             stop_reason,
             attempt_count: Some(1),
             final_state: Some(final_state.to_owned()),
@@ -2005,8 +2024,10 @@ impl AgentSessionBillingCtx {
             session_id: Some(self.public_session_id.clone()),
             outbound_session_id: Some(self.kernel_session_id.clone()),
             scheduler_session_id: Some(self.kernel_session_id.clone()),
+            reasoning_effort,
+            group_id: Some(1),
             upstream_status: Some(status as i32),
-            upstream_type: Some("crag-uds".to_owned()),
+            upstream_type,
             ..UsageLogRow::default()
         };
 
@@ -2377,7 +2398,7 @@ async fn handle_agent_sessions_http(
                 id: req_id.to_string(),
                 request_id: req_id.to_string(),
                 created_at: format_utc_rfc3339_ms(now_ms),
-                log_mode: Some("rust_dataplane".to_owned()),
+                log_mode: Some("normal".to_owned()),
                 method: Some("POST".to_owned()),
                 path: Some("/v1/agent/sessions".to_owned()),
                 protocol: Some("anthropic.agent_sessions".to_owned()),
@@ -2386,12 +2407,13 @@ async fn handle_agent_sessions_http(
                 stream: Some(i32::from(stream_flag)),
                 status: Some(status as i32),
                 duration_ms: Some(started_at.elapsed().as_millis() as i64),
-                api_key_kind: Some("managed".to_owned()),
+                api_key_kind: Some(api_key_kind_for_log(&api_key).to_owned()),
                 api_key_id: Some(api_key.id.to_string()),
                 user_id: api_key.owner_id.as_ref().map(|s| s.to_string()),
                 rate_multiplier: Some(api_key.rate_multiplier),
+                group_id: Some(1),
                 via: Some("rust-scheduler".to_owned()),
-                upstream_type: Some("rust-scheduler".to_owned()),
+                upstream_type: None,
                 attempt_count: Some(0),
                 final_state: Some("rejected".to_owned()),
                 error_code: Some(code_str.to_owned()),
