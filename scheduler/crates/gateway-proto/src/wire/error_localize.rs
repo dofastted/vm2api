@@ -36,18 +36,46 @@ pub fn write_error_as(
         StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_GATEWAY)
     };
 
+    let code_lower = err.code.to_ascii_lowercase();
+
     let body_val = match inbound_proto {
         WireProtocol::Anthropic => {
-            let err_type = if is_ctx || raw_status == StatusCode::BAD_REQUEST {
+            let err_type = if is_ctx
+                || raw_status == StatusCode::BAD_REQUEST
+                || raw_status == StatusCode::UNPROCESSABLE_ENTITY
+                || matches!(
+                    code_lower.as_str(),
+                    "invalid_request" | "invalid_request_error"
+                ) {
                 "invalid_request_error"
-            } else if raw_status == StatusCode::UNAUTHORIZED {
+            } else if raw_status == StatusCode::UNAUTHORIZED
+                || matches!(
+                    code_lower.as_str(),
+                    "authentication" | "authentication_error"
+                )
+            {
                 "authentication_error"
-            } else if raw_status == StatusCode::FORBIDDEN {
+            } else if raw_status == StatusCode::FORBIDDEN
+                || matches!(code_lower.as_str(), "permission" | "permission_error")
+            {
                 "permission_error"
-            } else if raw_status == StatusCode::TOO_MANY_REQUESTS {
+            } else if raw_status == StatusCode::NOT_FOUND
+                || matches!(code_lower.as_str(), "not_found" | "not_found_error")
+            {
+                "not_found_error"
+            } else if raw_status == StatusCode::TOO_MANY_REQUESTS
+                || matches!(code_lower.as_str(), "rate_limit" | "rate_limit_error")
+            {
                 "rate_limit_error"
-            } else if raw_status.as_u16() == 529 {
+            } else if raw_status.as_u16() == 529
+                || matches!(code_lower.as_str(), "overloaded" | "overloaded_error")
+            {
                 "overloaded_error"
+            } else if raw_status == StatusCode::REQUEST_TIMEOUT
+                || raw_status == StatusCode::GATEWAY_TIMEOUT
+                || matches!(code_lower.as_str(), "timeout" | "timeout_error")
+            {
+                "timeout_error"
             } else {
                 "api_error"
             };
@@ -81,29 +109,98 @@ pub fn write_error_as(
             }
         }
         WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses => {
-            let code = if is_ctx {
-                "context_length_exceeded"
+            let err_type = if is_ctx
+                || raw_status == StatusCode::BAD_REQUEST
+                || raw_status == StatusCode::UNPROCESSABLE_ENTITY
+                || matches!(
+                    code_lower.as_str(),
+                    "invalid_request" | "invalid_request_error"
+                ) {
+                "invalid_request_error"
+            } else if raw_status == StatusCode::UNAUTHORIZED
+                || matches!(
+                    code_lower.as_str(),
+                    "authentication" | "authentication_error"
+                )
+            {
+                "authentication_error"
+            } else if raw_status == StatusCode::FORBIDDEN
+                || matches!(code_lower.as_str(), "permission" | "permission_error")
+            {
+                "permission_error"
+            } else if raw_status == StatusCode::NOT_FOUND
+                || matches!(code_lower.as_str(), "not_found" | "not_found_error")
+            {
+                "not_found_error"
+            } else if raw_status == StatusCode::TOO_MANY_REQUESTS
+                || matches!(code_lower.as_str(), "rate_limit" | "rate_limit_error")
+            {
+                "rate_limit_error"
+            } else if raw_status == StatusCode::REQUEST_TIMEOUT
+                || raw_status == StatusCode::GATEWAY_TIMEOUT
+                || matches!(code_lower.as_str(), "timeout" | "timeout_error")
+            {
+                "timeout_error"
             } else {
-                err.code.as_str()
+                "server_error"
+            };
+            let code_val = if is_ctx {
+                serde_json::Value::String("context_length_exceeded".to_owned())
+            } else if err.code.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::String(err.code.to_string())
             };
             json!({
                 "error": {
                     "message": err.message,
-                    "type": if is_ctx { "invalid_request_error" } else { "server_error" },
+                    "type": err_type,
                     "param": serde_json::Value::Null,
-                    "code": code,
+                    "code": code_val,
                 }
             })
         }
         WireProtocol::Gemini => {
-            let grpc_status = if is_ctx || raw_status == StatusCode::BAD_REQUEST {
+            let grpc_status = if is_ctx
+                || raw_status == StatusCode::BAD_REQUEST
+                || raw_status == StatusCode::UNPROCESSABLE_ENTITY
+                || matches!(
+                    code_lower.as_str(),
+                    "invalid_request" | "invalid_request_error"
+                ) {
                 "INVALID_ARGUMENT"
-            } else if raw_status == StatusCode::UNAUTHORIZED {
+            } else if raw_status == StatusCode::UNAUTHORIZED
+                || matches!(
+                    code_lower.as_str(),
+                    "authentication" | "authentication_error"
+                )
+            {
                 "UNAUTHENTICATED"
-            } else if raw_status == StatusCode::FORBIDDEN {
+            } else if raw_status == StatusCode::FORBIDDEN
+                || matches!(code_lower.as_str(), "permission" | "permission_error")
+            {
                 "PERMISSION_DENIED"
-            } else if raw_status == StatusCode::TOO_MANY_REQUESTS {
+            } else if raw_status == StatusCode::NOT_FOUND
+                || matches!(code_lower.as_str(), "not_found" | "not_found_error")
+            {
+                "NOT_FOUND"
+            } else if raw_status == StatusCode::TOO_MANY_REQUESTS
+                || matches!(code_lower.as_str(), "rate_limit" | "rate_limit_error")
+            {
                 "RESOURCE_EXHAUSTED"
+            } else if raw_status == StatusCode::SERVICE_UNAVAILABLE
+                || raw_status.as_u16() == 529
+                || matches!(
+                    code_lower.as_str(),
+                    "overloaded" | "overloaded_error" | "unavailable"
+                )
+            {
+                "UNAVAILABLE"
+            } else if raw_status == StatusCode::REQUEST_TIMEOUT
+                || raw_status == StatusCode::GATEWAY_TIMEOUT
+                || matches!(code_lower.as_str(), "timeout" | "timeout_error")
+            {
+                "DEADLINE_EXCEEDED"
             } else {
                 "INTERNAL"
             };
@@ -119,4 +216,66 @@ pub fn write_error_as(
 
     let bytes = Bytes::from(serde_json::to_vec(&body_val).unwrap_or_default());
     RenderedClientResponse::json(raw_status, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use compact_str::CompactString;
+    use serde_json::Value;
+
+    fn parse_body(resp: RenderedClientResponse) -> (StatusCode, Value) {
+        let status = resp.status;
+        let val: Value = serde_json::from_slice(&resp.body).unwrap();
+        (status, val)
+    }
+
+    fn make_err(status: u16, code: &str, message: &str) -> CanonicalStreamError {
+        CanonicalStreamError {
+            status,
+            code: CompactString::from(code),
+            message: message.to_owned(),
+            retryable: false,
+            is_context_length_exceeded: false,
+        }
+    }
+
+    #[test]
+    fn write_error_as_maps_status_and_codes_consistently_across_all_protocols() {
+        let rate_err = make_err(429, "rate_limit_exceeded", "Too many requests");
+        for proto in [WireProtocol::OpenAiChat, WireProtocol::OpenAiResponses] {
+            let (st, v) = parse_body(write_error_as(proto, &rate_err));
+            assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(v["error"]["type"], "rate_limit_error");
+            assert_eq!(v["error"]["code"], "rate_limit_exceeded");
+        }
+
+        let empty_code_401 = make_err(401, "", "Invalid API key");
+        let (st_oai, v_oai) = parse_body(write_error_as(WireProtocol::OpenAiChat, &empty_code_401));
+        assert_eq!(st_oai, StatusCode::UNAUTHORIZED);
+        assert_eq!(v_oai["error"]["type"], "authentication_error");
+        assert!(v_oai["error"]["code"].is_null());
+
+        let not_found = make_err(404, "model_not_found", "Model does not exist");
+        let (_, v_ant_404) = parse_body(write_error_as(WireProtocol::Anthropic, &not_found));
+        assert_eq!(v_ant_404["error"]["type"], "not_found_error");
+        let (_, v_oai_404) = parse_body(write_error_as(WireProtocol::OpenAiResponses, &not_found));
+        assert_eq!(v_oai_404["error"]["type"], "not_found_error");
+        let (_, v_gem_404) = parse_body(write_error_as(WireProtocol::Gemini, &not_found));
+        assert_eq!(v_gem_404["error"]["status"], "NOT_FOUND");
+
+        let timeout_err = make_err(504, "worker_timeout", "Upstream timed out");
+        let (_, v_ant_504) = parse_body(write_error_as(WireProtocol::Anthropic, &timeout_err));
+        assert_eq!(v_ant_504["error"]["type"], "timeout_error");
+        let (_, v_oai_504) = parse_body(write_error_as(WireProtocol::OpenAiChat, &timeout_err));
+        assert_eq!(v_oai_504["error"]["type"], "timeout_error");
+        let (_, v_gem_504) = parse_body(write_error_as(WireProtocol::Gemini, &timeout_err));
+        assert_eq!(v_gem_504["error"]["status"], "DEADLINE_EXCEEDED");
+
+        let overloaded_503 = make_err(503, "overloaded", "Service overloaded");
+        let (_, v_gem_503) = parse_body(write_error_as(WireProtocol::Gemini, &overloaded_503));
+        assert_eq!(v_gem_503["error"]["status"], "UNAVAILABLE");
+        let (_, v_ant_503) = parse_body(write_error_as(WireProtocol::Anthropic, &overloaded_503));
+        assert_eq!(v_ant_503["error"]["type"], "overloaded_error");
+    }
 }
