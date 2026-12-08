@@ -147,7 +147,7 @@ func (c *dnsCache) store(key dnsCacheKey, queryID uint16, reply []byte, now time
 	}
 	var fresh, staleFor time.Duration
 	switch {
-	case msg.RCode == dnsmessage.RCodeSuccess && len(msg.Answers) > 0:
+	case msg.RCode == dnsmessage.RCodeSuccess && hasRequestedAnswer(msg.Answers, question.Type):
 		ttl, ok := minTTL(msg.Answers)
 		if !ok || ttl == 0 {
 			return
@@ -158,6 +158,13 @@ func (c *dnsCache) store(key dnsCacheKey, queryID uint16, reply []byte, now time
 		ttl, ok := negativeTTL(msg.Authorities)
 		if !ok || ttl == 0 {
 			return
+		}
+		if len(msg.Answers) > 0 {
+			ansTTL, ansOK := minTTL(msg.Answers)
+			if !ansOK || ansTTL == 0 {
+				return
+			}
+			ttl = min(ttl, ansTTL)
 		}
 		fresh = min(time.Duration(ttl)*time.Second, dnsCacheMaxNegative)
 	default:
@@ -196,6 +203,18 @@ func stampTTL(in []dnsmessage.Resource, ttl uint32) []dnsmessage.Resource {
 		out[i].Header.TTL = min(out[i].Header.TTL, ttl)
 	}
 	return out
+}
+
+func hasRequestedAnswer(answers []dnsmessage.Resource, qtype dnsmessage.Type) bool {
+	if qtype == dnsmessage.TypeALL {
+		return len(answers) > 0
+	}
+	for _, rr := range answers {
+		if rr.Header.Type == qtype {
+			return true
+		}
+	}
+	return false
 }
 
 func minTTL(rrs []dnsmessage.Resource) (uint32, bool) {
