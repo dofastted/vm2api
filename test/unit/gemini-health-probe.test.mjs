@@ -22,6 +22,7 @@ import {
   synthesizeProtocolResponse,
 } from '../../src/lib/admin/health-probe.mjs'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
+import { getTestPgUrl, openTestDatabase } from '../lib/pg-test-db.mjs'
 import { createRoutingRuntime } from '../../src/lib/admin/routing-runtime.mjs'
 import { createGeminiPublicHandler, runGeminiLoopbackTestChat } from '../../src/lib/gemini/routes.mjs'
 
@@ -588,6 +589,9 @@ test('health probes never run concurrently across models, slots, platforms, or s
 })
 
 test('runGeminiLoopbackTestChat routes Google health probe through /v1beta SSE entry without scheduler.complete bypass', async (t) => {
+  if (!getTestPgUrl()) return t.skip('requires VM2API_TEST_PG_URL')
+  const testDb = await openTestDatabase({ prefix: 'gem-hp-loopback', global: true })
+  t.after(() => testDb.close())
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-gem-hp-loopback-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const requestLog = new RequestLogStore({ dataDir: dir, mode: 'debug' })
@@ -701,11 +705,14 @@ test('runGeminiLoopbackTestChat routes Google health probe through /v1beta SSE e
   assert.equal(streamCalls.length, 1)
   assert.equal(streamCalls[0].sessionEphemeral, true)
   assert.ok(streamCalls[0].outboundBody, 'buildTargetBody must run via full public handler')
-  assert.ok(
-    typeof streamCalls[0].outboundBody.systemInstruction?.parts?.[0]?.text === 'string' &&
-      streamCalls[0].outboundBody.systemInstruction.parts[0].text.length > 0,
-    'Google health probe must carry systemInstruction',
+  // Default craggemini_system_placement is `contents` (#3523): the system prompt rides in the first
+  // user turn inside <attached_system_prompt>, not in systemInstruction.
+  assert.match(
+    String(streamCalls[0].outboundBody.contents?.[0]?.parts?.[0]?.text ?? ''),
+    /^<attached_system_prompt>\n[\s\S]+\n<\/attached_system_prompt>$/,
+    'Google health probe must carry its system prompt in the first contents turn',
   )
+  assert.equal(streamCalls[0].outboundBody.systemInstruction, undefined)
   assert.ok(
     Array.isArray(streamCalls[0].outboundBody.tools?.[0]?.functionDeclarations) &&
       streamCalls[0].outboundBody.tools[0].functionDeclarations.length > 0,
