@@ -86,3 +86,18 @@ HTTP 200 仍可能包含失败项。必须检查 `data.ok`、`data.failed_count`
 | `kernel_start_failed` / `stopped: true` | 核对实际节点状态、内核错误和失败阶段，单独验收恢复启动 |
 
 源码核验入口：[下载信任与缓存](../src/lib/admin/kernel-catalog.mjs)、[安装与恢复](../src/lib/vm/kernel-install.mjs)、[远端镜像资源](../src/lib/cluster/slot-image.mjs)、[下发与凭据协调](../src/lib/cluster/remote-slot-files.mjs)、[普通终端入口](../src/lib/vm/slot-shell.mjs)。
+
+### Windows Docker Desktop / WSL2：新 Claude Docker 槽的运行目录
+
+若 `vms/` 绑定在 Windows 磁盘（容器内为 9p），给控制面单独挂载 Linux 命名卷。例如在现有 Compose override 中追加：
+
+```yaml
+services:
+  vm2api:
+    volumes:
+      - slot_runtime:/opt/vm2api/run
+volumes:
+  slot_runtime:
+```
+
+如果 `run/` 已有专用 Linux 卷，继续使用原卷，**不要覆盖或更换它**。新建的本地 Claude CRAG Docker 槽把运行路径记为 `run/slots/<id>/`，用于授权文件和 worker/kernel 套接字。已有槽、显式指定的 `KIN_SLOT_RUN_ROOT`、KVM 和远程节点不迁移。这个设置不兑换席位，也不替代授权校验。
