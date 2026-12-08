@@ -74,6 +74,7 @@ fn req(req_id: &str, pool_id: &str, model: &str, sid: &str) -> AcquireRequest {
         protocol: CompactString::const_new("anthropic"),
         machine_id: None,
         session_id: CompactString::from(sid),
+        legacy_session_id: None,
         session_id_source: None,
         parent_session_id: None,
         is_ephemeral_probe: false,
@@ -2718,6 +2719,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
         protocol: CompactString::const_new("google"),
         machine_id: None,
         session_id: CompactString::from(sid),
+        legacy_session_id: None,
         session_id_source: Some(CompactString::const_new("caller")),
         parent_session_id: None,
         is_ephemeral_probe: false,
@@ -3036,6 +3038,7 @@ async fn gemini_quota_exhausted_cooldown_refuses_probe_one_until_expiry() {
         protocol: CompactString::const_new("google"),
         machine_id: None,
         session_id: CompactString::from(sid),
+        legacy_session_id: None,
         session_id_source: Some(CompactString::const_new("caller")),
         parent_session_id: None,
         is_ephemeral_probe: false,
@@ -3350,7 +3353,11 @@ async fn balanced_fill_cache_first_strict_priority_and_weight_invariants() {
         id: CompactString::const_new("p_strat"),
         intra_tier_strategy: strategy,
         machine_sticky_enabled: true,
-        unbound_idle_first_window_seconds: 3_600,
+        unbound_idle_first_window_seconds: if strategy == IntraTierStrategy::CacheFirst {
+            3_600
+        } else {
+            0
+        },
         queue_wait_ms: 0,
         members: vec![
             member("claude_vm:a_t9_w10", "a_t9_w10", MemberRole::Active, 1),
@@ -5025,4 +5032,271 @@ async fn auth_error_403_across_two_healthy_google_nodes_never_triggers_poison_ab
         "2nd failed node cooldown must NOT be rolled back"
     );
     release_ok(&eng, &r3.lease_id);
+}
+
+#[tokio::test]
+async fn sticky_hits_never_refund_swrr_to_last_picked_and_spread_fresh_sessions() {
+    // Reproduces the single-account hammering bug in mixed-weight sticky pools:
+    // 6 equal sw=10 accounts + 1 sw=1 account holding a busy sticky conversation.
+    // Previously, every sticky turn on the sw=1 node refunded `+tier_total` back to `last_picked`,
+    // pinning every fresh session onto the same sw=10 account endlessly.
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_swrr_norefund"),
+        intra_tier_strategy: IntraTierStrategy::Balanced,
+        session_sticky_enabled: true,
+        unbound_idle_first_window_seconds: 0,
+        members: vec![
+            member("claude_vm:n1", "n1", MemberRole::Active, 1),
+            member("claude_vm:n2", "n2", MemberRole::Active, 2),
+            member("claude_vm:n3", "n3", MemberRole::Active, 3),
+            member("claude_vm:n4", "n4", MemberRole::Active, 4),
+            member("claude_vm:n5", "n5", MemberRole::Active, 5),
+            member("claude_vm:n6", "n6", MemberRole::Active, 6),
+            member("claude_vm:low", "low", MemberRole::Active, 7),
+        ],
+        ..Default::default()
+    };
+    let eng = boot_pool(
+        EngineOptions::default(),
+        pool,
+        vec![
+            node_cfg("claude_vm:n1", "n1", 10, 10, 4, 4),
+            node_cfg("claude_vm:n2", "n2", 10, 10, 4, 4),
+            node_cfg("claude_vm:n3", "n3", 10, 10, 4, 4),
+            node_cfg("claude_vm:n4", "n4", 10, 10, 4, 4),
+            node_cfg("claude_vm:n5", "n5", 10, 10, 4, 4),
+            node_cfg("claude_vm:n6", "n6", 10, 10, 4, 4),
+            node_cfg("claude_vm:low", "low", 10, 1, 4, 4),
+        ],
+        vec![],
+    );
+
+    // Pin a sticky session on `low` (sw=1) by temporarily excluding n1..n6.
+    let mut seed_low = req(
+        "seed_low",
+        "p_swrr_norefund",
+        "claude-sonnet-4-6",
+        "sess_low",
+    );
+    seed_low.exclude_nodes = vec![
+        CompactString::const_new("claude_vm:n1"),
+        CompactString::const_new("claude_vm:n2"),
+        CompactString::const_new("claude_vm:n3"),
+        CompactString::const_new("claude_vm:n4"),
+        CompactString::const_new("claude_vm:n5"),
+        CompactString::const_new("claude_vm:n6"),
+    ];
+    let r_low = eng.acquire(seed_low).await.unwrap();
+    assert_eq!(r_low.selected_node.node_key, "claude_vm:low");
+    eng.commit(CommitRequest {
+        lease_id: r_low.lease_id.clone(),
+    });
+    release_ok(&eng, &r_low.lease_id);
+
+    // Interleave fresh sessions with sticky turns on `low` -> 6 fresh sessions MUST hit 6 distinct n1..n6!
+    let mut fresh_nodes = Vec::new();
+    for i in 0..6usize {
+        let fresh = eng
+            .acquire(req(
+                &format!("fresh_{i}"),
+                "p_swrr_norefund",
+                "claude-sonnet-4-6",
+                &format!("sess_fresh_{i}"),
+            ))
+            .await
+            .unwrap();
+        fresh_nodes.push(fresh.selected_node.node_key.clone());
+        eng.commit(CommitRequest {
+            lease_id: fresh.lease_id.clone(),
+        });
+        release_ok(&eng, &fresh.lease_id);
+
+        // Fire 2 sticky turns on `low` between every fresh session.
+        for j in 0..2usize {
+            let sticky_turn = eng
+                .acquire(req(
+                    &format!("sticky_{i}_{j}"),
+                    "p_swrr_norefund",
+                    "claude-sonnet-4-6",
+                    "sess_low",
+                ))
+                .await
+                .unwrap();
+            assert_eq!(sticky_turn.selected_node.node_key, "claude_vm:low");
+            assert_eq!(
+                sticky_turn.explain.affinity.why,
+                Some(AffinityWhy::SessionHit)
+            );
+            eng.commit(CommitRequest {
+                lease_id: sticky_turn.lease_id.clone(),
+            });
+            release_ok(&eng, &sticky_turn.lease_id);
+        }
+    }
+
+    let unique: std::collections::HashSet<_> = fresh_nodes.iter().collect();
+    assert_eq!(
+        unique.len(),
+        6,
+        "sticky turns on peer must never refund SWRR to last_picked; got {fresh_nodes:?}"
+    );
+}
+
+#[tokio::test]
+async fn held_seats_prefer_free_accounts_enforce_tier_local_lru_and_report_live_snapshot() {
+    use scheduler_core::ManualClock;
+
+    let clock = Arc::new(ManualClock::new(1_790_000_000_000));
+    let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_held_seats"),
+        intra_tier_strategy: IntraTierStrategy::Balanced,
+        session_sticky_enabled: true,
+        session_ttl_seconds: 3_600,
+        unbound_idle_first_window_seconds: 300,
+        session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
+        queue_wait_ms: 0,
+        members: vec![
+            member("claude_vm:a1", "a1", MemberRole::Active, 1),
+            member("claude_vm:a2", "a2", MemberRole::Active, 2),
+            member("claude_vm:a3", "a3", MemberRole::Active, 3),
+            member("claude_vm:t7", "t7", MemberRole::Active, 4),
+        ],
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_held"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes: vec![
+                node_cfg("claude_vm:a1", "a1", 10, 10, 2, 1),
+                node_cfg("claude_vm:a2", "a2", 10, 10, 2, 1),
+                node_cfg("claude_vm:a3", "a3", 10, 10, 2, 1),
+                node_cfg("claude_vm:t7", "t7", 7, 10, 2, 1),
+            ],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+    });
+
+    // 1. 3 serial committed sessions fill a1, a2, a3 (1/1 seat each) at distinct timestamps.
+    let mut assigned = Vec::new();
+    for (idx, sid) in ["s1", "s2", "s3"].iter().enumerate() {
+        clock.advance_ms(1_000);
+        let acq = eng
+            .acquire(req(
+                &format!("r_{idx}"),
+                "p_held_seats",
+                "claude-sonnet-4-6",
+                sid,
+            ))
+            .await
+            .unwrap();
+        assigned.push((sid.to_string(), acq.selected_node.node_key.clone()));
+        eng.commit(CommitRequest {
+            lease_id: acq.lease_id.clone(),
+        });
+        release_ok(&eng, &acq.lease_id);
+    }
+    let unique_nodes: std::collections::HashSet<_> =
+        assigned.iter().map(|(_, nk)| nk.clone()).collect();
+    assert_eq!(
+        unique_nodes.len(),
+        3,
+        "each session must take a distinct free seat"
+    );
+    assert!(!unique_nodes.contains("claude_vm:t7"));
+
+    // live_snapshot MUST report all 3 held seats (active_sessions=1, inflight=0, held_until_ms=Some).
+    let snap = eng.live_snapshot();
+    for (_, nk) in &assigned {
+        let node_live = snap.nodes.iter().find(|n| n.node_key == *nk).unwrap();
+        assert_eq!(
+            node_live.active_sessions, 1,
+            "held seat must count as occupied"
+        );
+        assert_eq!(node_live.sessions.len(), 1);
+        assert_eq!(node_live.sessions[0].inflight, 0);
+        assert!(node_live.sessions[0].held_until_ms.is_some());
+    }
+
+    // 2. Refresh s1 so s2 becomes the oldest idle held seat (LRU).
+    clock.advance_ms(1_000);
+    let s1_turn2 = eng
+        .acquire(req("r_s1_t2", "p_held_seats", "claude-sonnet-4-6", "s1"))
+        .await
+        .unwrap();
+    assert_eq!(s1_turn2.selected_node.node_key, assigned[0].1);
+    assert_eq!(s1_turn2.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    eng.commit(CommitRequest {
+        lease_id: s1_turn2.lease_id.clone(),
+    });
+    release_ok(&eng, &s1_turn2.lease_id);
+
+    // 3. 4th fresh session arrives while all Tier-10 seats are idle-held:
+    //    MUST evict s2's seat (oldest idle held seat in Tier 10), NEVER spilling to Tier 7!
+    clock.advance_ms(1_000);
+    let s4 = eng
+        .acquire(req("r_s4", "p_held_seats", "claude-sonnet-4-6", "s4"))
+        .await
+        .unwrap();
+    assert_eq!(
+        s4.selected_node.node_key, assigned[1].1,
+        "4th session must evict global LRU idle held seat (s2's node) inside Tier 10"
+    );
+    eng.commit(CommitRequest {
+        lease_id: s4.lease_id.clone(),
+    });
+    // Keep s4 IN-FLIGHT! Now s4's seat is actively in-flight and MUST NOT be evicted.
+
+    // 4. 5th fresh session arrives while s4 is in-flight: must evict s3's idle held seat (oldest remaining).
+    clock.advance_ms(1_000);
+    let s5 = eng
+        .acquire(req("r_s5", "p_held_seats", "claude-sonnet-4-6", "s5"))
+        .await
+        .unwrap();
+    assert_eq!(
+        s5.selected_node.node_key, assigned[2].1,
+        "active in-flight seat must never be evicted; must evict next oldest idle seat (s3's node)"
+    );
+    eng.commit(CommitRequest {
+        lease_id: s5.lease_id.clone(),
+    });
+    release_ok(&eng, &s5.lease_id);
+
+    // 5. While s4 still occupies s2's original home node in-flight, s2 returns:
+    //    transient busy spill MUST borrow a stand-in WITHOUT overwriting s2's home pin (`keep_session_pin=true`).
+    clock.advance_ms(1_000);
+    let s2_busy_spill = eng
+        .acquire(req("r_s2_spill", "p_held_seats", "claude-sonnet-4-6", "s2"))
+        .await
+        .unwrap();
+    assert_ne!(s2_busy_spill.selected_node.node_key, assigned[1].1);
+    assert!(
+        s2_busy_spill.keep_session_pin,
+        "transient busy spill must keep home pin as temporary stand-in"
+    );
+    eng.commit(CommitRequest {
+        lease_id: s2_busy_spill.lease_id.clone(),
+    });
+    release_ok(&eng, &s2_busy_spill.lease_id);
+
+    // Once s4 finishes, s2's next turn returns to its home node (evicting s4's idle hold)!
+    release_ok(&eng, &s4.lease_id);
+    clock.advance_ms(1_000);
+    let s2_home = eng
+        .acquire(req("r_s2_home", "p_held_seats", "claude-sonnet-4-6", "s2"))
+        .await
+        .unwrap();
+    assert_eq!(s2_home.selected_node.node_key, assigned[1].1);
+    assert_eq!(s2_home.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    release_ok(&eng, &s2_home.lease_id);
 }

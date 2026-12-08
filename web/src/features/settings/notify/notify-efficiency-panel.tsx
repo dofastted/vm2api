@@ -371,8 +371,12 @@ export function NotifyEfficiencyPanel({
                       />
                       <span className='text-muted-foreground'>
                         CPU {Math.round(n.cpu_pct)}% · MEM{' '}
-                        {Math.round(n.mem_pct)}% · DISK {Math.round(n.disk_pct)}
-                        %
+                        {Math.round(n.mem_pct)}% · DISK{' '}
+                        {Array.isArray(n.disks) && n.disks.length > 0
+                          ? n.disks
+                              .map((d) => `${d.mount} ${Math.round(d.pct)}%`)
+                              .join(' · ')
+                          : `${Math.round(n.disk_pct)}%`}
                       </span>
                     </div>
                   ))}

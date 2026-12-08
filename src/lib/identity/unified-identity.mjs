@@ -875,6 +875,7 @@ export function syncUnifiedIdentityNetwork({
   fallbackSeed,
   randomFn,
   zoneinfoRoot,
+  persist = true,
 } = {}) {
   const baseProfile =
     existingProfile && typeof existingProfile === 'object' ? existingProfile : readComputerProfile(computerDir)
@@ -945,11 +946,16 @@ export function syncUnifiedIdentityNetwork({
   let timezoneSync = null
   let profilePath = null
   let systemFiles = null
-  if (computerDir) {
+  if (computerDir && persist) {
     timezoneSync = syncComputerSystemTimezone(computerDir, nextGeo.timezone, { zoneinfoRoot })
     profilePath = path.join(computerDir, COMPUTER_PROFILE_FILENAME)
     fs.mkdirSync(computerDir, { recursive: true, mode: 0o755 })
     atomicWriteJson(profilePath, `${JSON.stringify(nextProfile, null, 2)}\n`, { mode: 0o644 })
+    systemFiles = collectComputerSystemFiles(computerDir, {
+      timezone: nextGeo.timezone,
+      locale: nextPosixLocale,
+    })
+  } else if (computerDir) {
     systemFiles = collectComputerSystemFiles(computerDir, {
       timezone: nextGeo.timezone,
       locale: nextPosixLocale,
@@ -1175,4 +1181,377 @@ export function writeAgyInstallationIds(agyHomeDir, installationId) {
   writeFileAtomicMode600(cliPath, cleanId)
   writeFileAtomicMode600(idePath, cleanId)
   return { cliPath, idePath, installationId: cleanId }
+}
+
+const MAX_RESTORE_SYSFILE_ENTRIES = 128
+
+function cloneSafeIdentityValue(value, depth = 0) {
+  if (depth > 8) return undefined
+  if (value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return value
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => cloneSafeIdentityValue(item, depth + 1)).filter((item) => item !== undefined)
+  }
+  if (typeof value === 'object') {
+    const out = {}
+    for (const [key, val] of Object.entries(value)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue
+      const cloned = cloneSafeIdentityValue(val, depth + 1)
+      if (cloned !== undefined) out[key] = cloned
+    }
+    return out
+  }
+  return undefined
+}
+
+function assertNotSymlinkPath(targetPath) {
+  try {
+    const st = fs.lstatSync(targetPath)
+    if (st.isSymbolicLink()) {
+      const err = new Error(`refusing to traverse symlink: ${path.basename(targetPath)}`)
+      err.code = 'invalid_computer_file'
+      throw err
+    }
+    return st
+  } catch (err) {
+    if (err?.code === 'ENOENT') return null
+    throw err
+  }
+}
+
+function ensureSafeSubdir(rootDir, segments = []) {
+  const rootSt = assertNotSymlinkPath(rootDir)
+  if (rootSt && !rootSt.isDirectory()) {
+    const err = new Error('computer directory is not a directory')
+    err.code = 'invalid_computer_file'
+    throw err
+  }
+  if (!rootSt) fs.mkdirSync(rootDir, { recursive: true, mode: 0o755 })
+  let current = rootDir
+  for (const seg of segments) {
+    if (!SAFE_BASENAME_RE.test(seg) || seg === '.' || seg === '..') {
+      const err = new Error(`invalid computer directory segment: ${seg}`)
+      err.code = 'invalid_computer_file'
+      throw err
+    }
+    current = path.join(current, seg)
+    const st = assertNotSymlinkPath(current)
+    if (st && !st.isDirectory()) {
+      const err = new Error(`expected directory: ${seg}`)
+      err.code = 'invalid_computer_file'
+      throw err
+    }
+    if (!st) fs.mkdirSync(current, { mode: 0o755 })
+  }
+  return current
+}
+
+function writeSafeSystemTextFile(dirPath, fileName, text, { mode = 0o644 } = {}) {
+  if (!SAFE_BASENAME_RE.test(fileName) || fileName === '.' || fileName === '..') {
+    const err = new Error(`invalid system file name: ${fileName}`)
+    err.code = 'invalid_computer_file'
+    throw err
+  }
+  const buf = Buffer.from(String(text), 'utf8')
+  if (buf.length > MAX_SYSTEM_FILE_BYTES) {
+    const err = new Error(`system file exceeds 64 KiB: ${fileName}`)
+    err.code = 'invalid_computer_file'
+    throw err
+  }
+  const dest = path.join(dirPath, fileName)
+  const st = assertNotSymlinkPath(dest)
+  if (st && !st.isFile()) {
+    const err = new Error(`system file target is not a regular file: ${fileName}`)
+    err.code = 'invalid_computer_file'
+    throw err
+  }
+  const tmp = path.join(dirPath, `.${fileName}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`)
+  try {
+    fs.writeFileSync(tmp, buf, { mode })
+    fs.renameSync(tmp, dest)
+  } catch (err) {
+    try {
+      fs.rmSync(tmp, { force: true })
+    } catch {}
+    throw err
+  }
+}
+
+/**
+ * Clone `computer-profile.json` for stateless portable export, stripping
+ * slot-bound `env_id` and `seed_id`.
+ */
+export function exportPortableComputerProfile(profile) {
+  if (!profile || typeof profile !== 'object' || Array.isArray(profile)) return null
+  const cloned = cloneSafeIdentityValue(profile)
+  if (!cloned || typeof cloned !== 'object') return null
+  delete cloned.env_id
+  delete cloned.seed_id
+  return cloned
+}
+
+/**
+ * Materialize an imported portable unified computer identity (`computer-profile.json`,
+ * `system/{etc,dmi/id,hardware}/*`, optional `identity.json`, and `localtime`) into
+ * `outDir` without regenerating hardware fingerprints or `installation_id`.
+ */
+export function materializeUnifiedComputerIdentity({
+  outDir,
+  envId,
+  provider,
+  computerProfile,
+  systemFiles = null,
+  identityJson = null,
+  requestIp = null,
+  proxyGeo = null,
+  telemetryEnabled,
+  telemetryMode,
+  account = null,
+  fallbackSeed,
+  randomFn,
+  zoneinfoRoot,
+} = {}) {
+  const cleanEnvId = String(envId ?? '').trim()
+  if (!cleanEnvId) throw new Error('envId required')
+  const resolvedOutDir = String(outDir ?? '').trim()
+  if (!resolvedOutDir) throw new Error('outDir required')
+  if (!computerProfile || typeof computerProfile !== 'object' || Array.isArray(computerProfile)) {
+    const err = new Error('computerProfile must be an object')
+    err.code = 'invalid_computer_profile'
+    throw err
+  }
+  const baseProfile = cloneSafeIdentityValue(computerProfile)
+  if (!baseProfile?.device || typeof baseProfile.device !== 'object' || Array.isArray(baseProfile.device)) {
+    const err = new Error('computerProfile.device must be an object')
+    err.code = 'invalid_computer_profile'
+    throw err
+  }
+
+  const normalizedProvider = normalizeProvider(provider || baseProfile.provider || 'gemini')
+  const isCodex = normalizedProvider === 'codex'
+  const prevEgress =
+    baseProfile.egress && typeof baseProfile.egress === 'object' && !Array.isArray(baseProfile.egress)
+      ? baseProfile.egress
+      : {}
+  const prevGeo =
+    prevEgress.geo && typeof prevEgress.geo === 'object' && !Array.isArray(prevEgress.geo) ? prevEgress.geo : null
+  const prevTz = validTimezone(prevGeo?.timezone) || validTimezone(baseProfile.device?.timezone)
+  let resolvedGeo
+  if (prevGeo && prevTz) {
+    resolvedGeo = {
+      country: cleanText(prevGeo.country),
+      iso3166: normalizeIso3166(prevGeo.iso3166, prevGeo.country),
+      region: cleanText(prevGeo.region),
+      region_code: cleanText(prevGeo.region_code),
+      city: cleanText(prevGeo.city),
+      timezone: prevTz,
+      locale: normalizeBcp47Locale(prevGeo.locale || baseProfile.device?.locale, prevGeo.iso3166),
+      source: cleanText(prevGeo.source) || 'imported',
+    }
+  } else {
+    resolvedGeo =
+      normalizeGeoCandidate(proxyGeo, 'proxy_geo') ||
+      (prevTz
+        ? {
+            country: '',
+            iso3166: 'US',
+            region: '',
+            region_code: '',
+            city: '',
+            timezone: prevTz,
+            locale: normalizeBcp47Locale(baseProfile.device?.locale, 'US'),
+            source: 'imported',
+          }
+        : pickFallbackGeo({ fallbackSeed: fallbackSeed || cleanEnvId, randomFn }))
+  }
+
+  const resolvedTz = resolvedGeo.timezone || DEFAULT_TIMEZONE
+  const resolvedPosixLocale = toPosixLocale(resolvedGeo.locale || baseProfile.device?.posix_locale)
+  const boundIp = normalizeIp(prevEgress.bound_ip) || null
+  const effectiveRequestIp =
+    normalizeIp(requestIp) || normalizeIp(proxyGeo?.ip) || normalizeIp(prevEgress.request_ip_address) || boundIp || null
+
+  const prevTelemetry =
+    baseProfile.telemetry && typeof baseProfile.telemetry === 'object' && !Array.isArray(baseProfile.telemetry)
+      ? baseProfile.telemetry
+      : {}
+  const effectiveTelemetryEnabled =
+    typeof telemetryEnabled === 'boolean'
+      ? telemetryEnabled
+      : typeof prevTelemetry.enabled === 'boolean'
+        ? prevTelemetry.enabled
+        : !isCodex
+  const effectiveTelemetryMode =
+    telemetryMode !== undefined ? normalizeTelemetryMode(telemetryMode) : normalizeTelemetryMode(prevTelemetry.mode)
+
+  const prevAccount =
+    baseProfile.account && typeof baseProfile.account === 'object' && !Array.isArray(baseProfile.account)
+      ? baseProfile.account
+      : {}
+  const mergedAccount = account
+    ? normalizeAccountMeta({ ...prevAccount, ...account }, normalizedProvider)
+    : normalizeAccountMeta(prevAccount, normalizedProvider)
+
+  const nowIso = new Date().toISOString()
+  delete baseProfile.seed_id
+  const nextProfile = {
+    ...baseProfile,
+    schema_version: Number(baseProfile.schema_version) || UNIFIED_IDENTITY_SCHEMA_VERSION,
+    provider: normalizedProvider,
+    platform: cleanText(baseProfile.platform) || (isCodex ? CODEX_DEFAULT_PLATFORM : DEFAULT_UNIFIED_PLATFORM),
+    env_id: cleanEnvId,
+    fingerprint_rev:
+      Number.isInteger(Number(baseProfile.fingerprint_rev)) && Number(baseProfile.fingerprint_rev) >= 1
+        ? Number(baseProfile.fingerprint_rev)
+        : 1,
+    created_at: cleanText(baseProfile.created_at) || nowIso,
+    updated_at: nowIso,
+    egress: {
+      ...prevEgress,
+      bound_ip: boundIp,
+      request_ip_address: effectiveRequestIp,
+      ...(isCodex
+        ? {}
+        : {
+            use_client_ip_as_quota_user:
+              typeof prevEgress.use_client_ip_as_quota_user === 'boolean'
+                ? prevEgress.use_client_ip_as_quota_user
+                : true,
+            block_in_embargoed_countries:
+              typeof prevEgress.block_in_embargoed_countries === 'boolean'
+                ? prevEgress.block_in_embargoed_countries
+                : false,
+          }),
+      geo: resolvedGeo,
+    },
+    device: {
+      ...baseProfile.device,
+      timezone: cleanText(baseProfile.device.timezone) || resolvedTz,
+      locale: cleanText(baseProfile.device.locale) || resolvedGeo.locale,
+      posix_locale: cleanText(baseProfile.device.posix_locale) || resolvedPosixLocale,
+    },
+    account: mergedAccount,
+    telemetry: {
+      ...prevTelemetry,
+      enabled: effectiveTelemetryEnabled,
+      mode: effectiveTelemetryMode,
+      ...(isCodex
+        ? {}
+        : {
+            clearcut_per_device_sampling:
+              typeof prevTelemetry.clearcut_per_device_sampling === 'boolean'
+                ? prevTelemetry.clearcut_per_device_sampling
+                : true,
+          }),
+    },
+  }
+
+  // Pre-validate systemFiles before mutating disk.
+  const sf = systemFiles && typeof systemFiles === 'object' && !Array.isArray(systemFiles) ? systemFiles : {}
+  for (const scalarKey of ['hostname', 'machine_id', 'timezone', 'locale', 'os_release', 'kin_computer']) {
+    if (sf[scalarKey] == null) continue
+    if (typeof sf[scalarKey] !== 'string') {
+      const err = new Error(`system_files.${scalarKey} must be a string`)
+      err.code = 'invalid_computer_file'
+      throw err
+    }
+    if (Buffer.byteLength(sf[scalarKey], 'utf8') > MAX_SYSTEM_FILE_BYTES) {
+      const err = new Error(`system_files.${scalarKey} exceeds 64 KiB`)
+      err.code = 'invalid_computer_file'
+      throw err
+    }
+  }
+  for (const mapKey of ['dmi', 'hardware']) {
+    if (sf[mapKey] == null) continue
+    if (typeof sf[mapKey] !== 'object' || Array.isArray(sf[mapKey])) {
+      const err = new Error(`system_files.${mapKey} must be an object`)
+      err.code = 'invalid_computer_file'
+      throw err
+    }
+    const entries = Object.entries(sf[mapKey])
+    if (entries.length > MAX_RESTORE_SYSFILE_ENTRIES) {
+      const err = new Error(`system_files.${mapKey} exceeds ${MAX_RESTORE_SYSFILE_ENTRIES} entries`)
+      err.code = 'invalid_computer_file'
+      throw err
+    }
+    for (const [k, v] of entries) {
+      if (!SAFE_BASENAME_RE.test(k) || k === '.' || k === '..') {
+        const err = new Error(`invalid system_files.${mapKey} key: ${k}`)
+        err.code = 'invalid_computer_file'
+        throw err
+      }
+      if (typeof v !== 'string' && typeof v !== 'number' && typeof v !== 'boolean') {
+        const err = new Error(`invalid system_files.${mapKey}.${k} value`)
+        err.code = 'invalid_computer_file'
+        throw err
+      }
+      if (Buffer.byteLength(String(v), 'utf8') > MAX_SYSTEM_FILE_BYTES) {
+        const err = new Error(`system_files.${mapKey}.${k} exceeds 64 KiB`)
+        err.code = 'invalid_computer_file'
+        throw err
+      }
+    }
+  }
+
+  ensureSafeSubdir(resolvedOutDir)
+  const etcDir = ensureSafeSubdir(resolvedOutDir, ['system', 'etc'])
+
+  const hostname = String(sf.hostname ?? nextProfile.device.hostname ?? '').trim()
+  if (hostname) writeSafeSystemTextFile(etcDir, 'hostname', `${hostname}\n`)
+  const machineId = String(sf.machine_id ?? nextProfile.device.machine_id ?? '')
+    .trim()
+    .toLowerCase()
+  if (machineId) writeSafeSystemTextFile(etcDir, 'machine-id', `${machineId}\n`)
+  const fileTz = validTimezone(sf.timezone) || resolvedTz
+  writeSafeSystemTextFile(etcDir, 'timezone', `${fileTz}\n`)
+  const fileLocale = toPosixLocale(sf.locale || nextProfile.device.posix_locale || resolvedPosixLocale)
+  if (fileLocale) writeSafeSystemTextFile(etcDir, 'locale.conf', `LANG=${fileLocale}\n`)
+  if (typeof sf.os_release === 'string' && sf.os_release.length > 0) {
+    writeSafeSystemTextFile(etcDir, 'os-release', sf.os_release)
+  }
+  if (typeof sf.kin_computer === 'string' && sf.kin_computer.length > 0) {
+    writeSafeSystemTextFile(etcDir, 'kin-computer', sf.kin_computer)
+  }
+
+  for (const [mapKey, relParts] of [
+    ['dmi', ['system', 'dmi', 'id']],
+    ['hardware', ['system', 'hardware']],
+  ]) {
+    const entries = sf[mapKey]
+    if (!entries || typeof entries !== 'object') continue
+    const targetDir = ensureSafeSubdir(resolvedOutDir, relParts)
+    for (const [k, v] of Object.entries(entries)) {
+      const str = String(v)
+      writeSafeSystemTextFile(targetDir, k, str.endsWith('\n') ? str : `${str}\n`)
+    }
+  }
+
+  const timezoneSync = syncComputerSystemTimezone(resolvedOutDir, fileTz, { zoneinfoRoot })
+
+  if (identityJson && typeof identityJson === 'object' && !Array.isArray(identityJson)) {
+    const cleanIdentity = cloneSafeIdentityValue(identityJson)
+    if (cleanIdentity && typeof cleanIdentity === 'object') {
+      delete cleanIdentity.vm_id
+      const idPath = path.join(resolvedOutDir, 'identity.json')
+      assertNotSymlinkPath(idPath)
+      atomicWriteJson(idPath, `${JSON.stringify(cleanIdentity, null, 2)}\n`, { mode: 0o644 })
+    }
+  }
+
+  const profilePath = path.join(resolvedOutDir, COMPUTER_PROFILE_FILENAME)
+  assertNotSymlinkPath(profilePath)
+  atomicWriteJson(profilePath, `${JSON.stringify(nextProfile, null, 2)}\n`, { mode: 0o644 })
+
+  const collected = collectComputerSystemFiles(resolvedOutDir, {
+    timezone: fileTz,
+    locale: fileLocale,
+  })
+  return {
+    profile: nextProfile,
+    computerDir: resolvedOutDir,
+    profilePath,
+    systemFiles: collected,
+    timezoneSync,
+  }
 }

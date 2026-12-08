@@ -905,6 +905,8 @@ pub fn classify_node_with_state(
             in_flight: 0,
             max_concurrency: node.capacity.max_concurrency,
             active_sessions: 0,
+            occupied_seats: 0,
+            oldest_idle_held_ms: 0,
             max_sessions: node.capacity.max_sessions,
             active_primary_sessions: 0,
             max_primary_sessions: node.capacity.max_primary_sessions.unwrap_or(0),
@@ -1343,6 +1345,7 @@ pub fn classify_node(
         if member.enabled && node.enabled && !needs_anthropic && !needs_caps && !has_static_cold {
             let (_, _, _, flags) = rt.fast.load_packed();
             let cd_until = rt.fast.node_cooldown_until_ms.load(Ordering::Acquire);
+            let earliest_held_exp = rt.fast.earliest_held_expiry_ms.load(Ordering::Acquire);
             if (flags
                 & (HARD_UNAVAIL_FLAGS
                     | FLAG_INACTIVE_HOURS
@@ -1351,6 +1354,7 @@ pub fn classify_node(
                     | COLD_INSPECT_FLAGS))
                 == 0
                 && cd_until <= now_ms
+                && (earliest_held_exp == 0 || earliest_held_exp > now_ms)
             {
                 let metrics = rt.fast.snapshot_metrics_fast(&node.capacity);
                 let rpm_needs_prune = metrics.max_rpm > 0 && metrics.recent_rpm >= metrics.max_rpm;
@@ -2209,6 +2213,7 @@ mod api_endpoint_protocol_tests {
             protocol: CompactString::from(protocol),
             machine_id: None,
             session_id: CompactString::const_new("sess-1"),
+            legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,
             is_ephemeral_probe: false,

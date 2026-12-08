@@ -1723,3 +1723,145 @@ export function ensureVmSlotMachineProfile(vm, accountHints = {}, options = {}) 
     accountChanged,
   }
 }
+
+function cloneSafeProfileValue(value, depth = 0) {
+  if (depth > 8) return undefined
+  if (value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return value
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => cloneSafeProfileValue(item, depth + 1)).filter((item) => item !== undefined)
+  }
+  if (typeof value === 'object') {
+    const out = {}
+    for (const [key, val] of Object.entries(value)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue
+      const cloned = cloneSafeProfileValue(val, depth + 1)
+      if (cloned !== undefined) out[key] = cloned
+    }
+    return out
+  }
+  return undefined
+}
+
+/**
+ * Clone `vm.machine_profile` for portable stateless export, stripping the
+ * host-pepper-bound `account_key` so another host re-binds it cleanly on import.
+ */
+export function exportPortableSlotMachineProfile(profile) {
+  if (!profile || typeof profile !== 'object' || Array.isArray(profile)) return null
+  const cloned = cloneSafeProfileValue(profile)
+  if (!cloned || typeof cloned !== 'object') return null
+  delete cloned.account_key
+  if (cloned.os_family !== 'linux') {
+    for (const key of Object.keys(cloned)) {
+      if (key.startsWith('linux_')) delete cloned[key]
+    }
+  }
+  return cloned
+}
+
+function optionalHex64(value) {
+  if (value == null || value === '') return { present: false, valid: true, value: '' }
+  if (typeof value !== 'string') return { present: true, valid: false, value: '' }
+  const clean = value.trim().toLowerCase()
+  if (!DEVICE_ID_RE.test(clean)) return { present: true, valid: false, value: '' }
+  return { present: true, valid: true, value: clean }
+}
+
+/**
+ * Restore an imported portable (or public-only) 3-OS slot machine profile,
+ * preserving all hardware/OS/device/persona/seed values verbatim while
+ * re-binding `account_key` to the target host's `slot_machine_profile_pepper`.
+ * Returns `null` when required structural invariants fail.
+ */
+export function restoreSlotMachineProfile(imported, accountHints = {}, options = {}) {
+  if (!imported || typeof imported !== 'object' || Array.isArray(imported)) return null
+  const osFamily = typeof imported.os_family === 'string' ? imported.os_family.trim().toLowerCase() : ''
+  if (!OS_FAMILIES.includes(osFamily)) return null
+  const deviceId = typeof imported.device_id === 'string' ? imported.device_id.trim().toLowerCase() : ''
+  if (!DEVICE_ID_RE.test(deviceId)) return null
+  const machineHome = typeof imported.machine_home === 'string' ? imported.machine_home.trim() : ''
+  if (!machineHome || machineHome.length > 260 || /[\x00-\x1f\x7f]/.test(machineHome)) return null
+
+  const machineIdCheck = optionalHex64(imported.machine_id)
+  const cwdSeedCheck = optionalHex64(imported.cwd_seed)
+  const toolSeedCheck = optionalHex64(imported.tool_id_seed)
+  const sessionSeedCheck = optionalHex64(imported.session_id_seed)
+  const gitFeistelCheck = optionalHex64(imported.git_persona?.feistel_seed)
+  if (
+    !machineIdCheck.valid ||
+    !cwdSeedCheck.valid ||
+    !toolSeedCheck.valid ||
+    !sessionSeedCheck.valid ||
+    !gitFeistelCheck.valid
+  ) {
+    return null
+  }
+
+  const hints = accountHints && typeof accountHints === 'object' ? accountHints : {}
+  const opts = options && typeof options === 'object' ? options : {}
+  const explicitNonce = opts.reseedNonce ?? opts.reseed_nonce ?? hints.reseedNonce ?? hints.reseed_nonce
+  const nextNonce =
+    explicitNonce !== undefined ? String(explicitNonce).trim() : String(imported.reseed_nonce ?? '').trim()
+  const fallbackSeed = String(opts.fallbackSeed ?? hints.fallbackSeed ?? deviceId)
+  const expected = computeRootKey({
+    accountUuid: hints.accountUuid ?? hints.account_uuid ?? '',
+    email: hints.email ?? '',
+    reseedNonce: nextNonce,
+    fallbackSeed,
+    pepper: opts.pepper,
+    db: opts.db,
+    settingsRepo: opts.settingsRepo,
+  })
+
+  const cloned = cloneSafeProfileValue(imported)
+  if (!cloned || typeof cloned !== 'object') return null
+  if (osFamily !== 'linux') {
+    for (const key of Object.keys(cloned)) {
+      if (key.startsWith('linux_')) delete cloned[key]
+    }
+  }
+
+  const prevGit =
+    cloned.git_persona && typeof cloned.git_persona === 'object' && !Array.isArray(cloned.git_persona)
+      ? cloned.git_persona
+      : {}
+  const tz = validTimezone(cloned.timezone) || validTimezone(hints.timezoneHint ?? hints.timezone) || 'America/New_York'
+  const platform = cloned.platform || (osFamily === 'darwin' ? 'macos' : osFamily === 'win32' ? 'windows' : 'linux')
+  const deploymentEnv =
+    cloned.deployment_environment ||
+    (osFamily === 'darwin' ? 'unknown-darwin' : osFamily === 'win32' ? 'unknown-win32' : 'unknown-linux')
+  const pathSep = cloned.path_sep || (osFamily === 'win32' ? '\\' : '/')
+
+  return {
+    ...cloned,
+    schema: SLOT_MACHINE_PROFILE_SCHEMA,
+    ephemeral: expected.ephemeral,
+    account_key: expected.accountKey,
+    reseed_nonce: expected.reseedNonce,
+    os_family: osFamily,
+    platform,
+    platform_raw: osFamily,
+    deployment_environment: deploymentEnv,
+    path_sep: pathSep,
+    machine_home: machineHome,
+    claude_config_dir: cloned.claude_config_dir || `${machineHome}${pathSep}.claude`,
+    work_root: cloned.work_root || `${machineHome}${pathSep}work`,
+    device_id: deviceId,
+    machine_id: machineIdCheck.present ? machineIdCheck.value : hmacHex(expected.rootKey, 'machine-id-v1'),
+    timezone: tz,
+    locale: toPosixLocale(cloned.locale) || STANDARD_LOCALE,
+    cwd_seed: cwdSeedCheck.present ? cwdSeedCheck.value : hmacHex(expected.rootKey, 'cwd-mapper-seed-v1'),
+    tool_id_seed: toolSeedCheck.present ? toolSeedCheck.value : hmacHex(expected.rootKey, 'tool-id-feistel-seed-v1'),
+    session_id_seed: sessionSeedCheck.present
+      ? sessionSeedCheck.value
+      : hmacHex(expected.rootKey, 'session-id-seed-v1'),
+    git_persona: {
+      ...prevGit,
+      feistel_seed: gitFeistelCheck.present
+        ? gitFeistelCheck.value
+        : hmacHex(expected.rootKey, 'git-commit-feistel-seed-v1'),
+    },
+  }
+}

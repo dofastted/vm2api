@@ -186,7 +186,8 @@ test('normalizePoolRouting and PoolScheduler.reloadConfig clamp timeouts and rep
   // sticky_wait_timeout_ms is dead since M3 (Rust spills immediately): stored values pass through unclamped.
   assert.equal(pool.config.sticky_wait_timeout_ms, 500)
   assert.equal(Object.hasOwn(pool.config, 'heartbeat_stale_ms'), false)
-  assert.equal(pool.config.fallback_wait_timeout_ms, 120000)
+  assert.equal(pool.config.fallback_wait_timeout_ms, 300000)
+  assert.equal(normalizePoolRouting({ fallback_wait_timeout_ms: 300000 }).fallback_wait_timeout_ms, 300000)
   assert.equal(pool.config.queue_max, 999)
   assert.equal(pool.snapshot().engine, 'rust')
   assert.equal(pool.planner, undefined, 'legacy SeatPlanner must remain removed')
@@ -1243,4 +1244,78 @@ test('SchedulerRuntime.buildConfigSnapshot inherits global inference.session_slo
   assert.equal(byId10.get('vm-new-max5x').capacity.max_sessions, 10)
   assert.equal(byId10.get('vm-wrap-max20').capacity.max_sessions, 10)
   assert.equal(byId10.get('vm-pinned-8').capacity.max_sessions, 8)
+})
+
+test('PoolScheduler.seatSnapshot maps held_until_ms to held state and virtual pools honor sticky wait + 300s Claude hold default', () => {
+  const sched = new PoolScheduler({ schedulerRuntime: { isPoolEnabled: () => true } })
+  const heldUntilMs = 1_790_000_300_000
+  const liveSnap = {
+    ok: true,
+    nodes: [
+      {
+        node_key: 'claude_vm:vm-held',
+        node_type: 'claude_vm',
+        node_id: 'vm-held',
+        schedulable: true,
+        in_flight: 1,
+        effective_in_flight: 1,
+        max_concurrency: 2,
+        effective_max_concurrency: 2,
+        max_sessions: 2,
+        active_sessions: 2,
+        sessions: [
+          { session_id: 'sess-active', inflight: 1, is_primary: true, held_until_ms: heldUntilMs },
+          { session_id: 'sess-idle-held', inflight: 0, is_primary: true, held_until_ms: heldUntilMs },
+        ],
+      },
+      {
+        node_key: 'codex_vm:cx-held',
+        node_type: 'codex_vm',
+        node_id: 'cx-held',
+        schedulable: true,
+        in_flight: 0,
+        effective_in_flight: 0,
+        max_concurrency: 2,
+        effective_max_concurrency: 2,
+        max_sessions: 2,
+        active_sessions: 1,
+        sessions: [{ session_id: 'sess-cx-held', inflight: 0, is_primary: true, held_until_ms: heldUntilMs }],
+      },
+    ],
+    pools: [],
+  }
+  const snap = sched.seatSnapshot(liveSnap)
+  assert.equal(snap.seats['vm-held'].seats_used, 2)
+  assert.equal(snap.seats['vm-held'].sessions[0].state, 'active')
+  assert.equal(snap.seats['vm-held'].sessions[0].held_until, heldUntilMs)
+  assert.equal(snap.seats['vm-held'].sessions[1].state, 'held')
+  assert.equal(snap.seats['vm-held'].sessions[1].held_until, heldUntilMs)
+  assert.equal(snap.codex_seats['cx-held'].seats_used, 1)
+  assert.equal(snap.codex_seats['cx-held'].sessions[0].state, 'held')
+  assert.equal(snap.codex_seats['cx-held'].sessions[0].held_until, heldUntilMs)
+
+  let routing = { pool: {}, sticky: { enabled: true } }
+  const runtime = createSchedulerRuntime({
+    getRoutingConfig: () => routing,
+    getVms: () => [],
+    client: { isStandby: true, stopped: true },
+    telemetryIntervalMs: 0,
+  })
+  const defaultPools = new Map(runtime.buildConfigSnapshot().pools.map((p) => [p.id, p]))
+  const claudeDef = defaultPools.get(VIRTUAL_POOL_IDS.claude)
+  assert.equal(claudeDef.unbound_idle_first_window_seconds, 300)
+  assert.equal(claudeDef.session_busy_wait_ms, 5_000)
+  assert.equal(claudeDef.session_overflow_policy, 'wait_then_spill')
+  assert.equal(defaultPools.get(VIRTUAL_POOL_IDS.codex).unbound_idle_first_window_seconds, 0)
+  assert.equal(defaultPools.get(VIRTUAL_POOL_IDS.gemini).unbound_idle_first_window_seconds, 0)
+  assert.equal(defaultPools.get(VIRTUAL_POOL_IDS.api).unbound_idle_first_window_seconds, 0)
+
+  routing = {
+    pool: { sticky_wait_timeout_ms: 45_000, unbound_idle_first_window_seconds: 0 },
+    sticky: { enabled: true },
+  }
+  const customClaude = new Map(runtime.buildConfigSnapshot().pools.map((p) => [p.id, p])).get(VIRTUAL_POOL_IDS.claude)
+  assert.equal(customClaude.unbound_idle_first_window_seconds, 0)
+  assert.equal(customClaude.session_busy_wait_ms, 30_000)
+  assert.equal(customClaude.session_overflow_policy, 'wait_then_spill')
 })

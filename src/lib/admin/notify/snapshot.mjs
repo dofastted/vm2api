@@ -59,12 +59,163 @@ function emptyPlatformCounts() {
   }
 }
 
+export const PLATFORM_DISPLAY_LABELS = Object.freeze({
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+  google: 'Google',
+})
+
+export function formatPlatformDisplayLabel(raw) {
+  return PLATFORM_DISPLAY_LABELS[normalizeProviderKey(raw)] || 'Anthropic'
+}
+
+function normalizePlanToken(raw) {
+  const s = String(raw || '').trim()
+  if (!s) return null
+  const low = s.toLowerCase()
+  if (low === 'unknown' || low === 'null' || low === 'none' || low === 'default' || low === 'n/a') return null
+  if (/max.*20x|20x.*max/i.test(low)) return 'Max 20x'
+  if (/max.*5x|5x.*max/i.test(low)) return 'Max 5x'
+  if (/\bmax\b|claude_max/i.test(low)) return 'Max'
+  if (/ai_ultra|\bultra\b/i.test(low)) return 'Ultra'
+  if (/ai_pro|\bpro\b|claude_pro/i.test(low)) return 'Pro'
+  if (/\bplus\b/i.test(low)) return 'Plus'
+  if (/\bteam\b/i.test(low)) return 'Team'
+  if (/enterprise/i.test(low)) return 'Enterprise'
+  if (/business/i.test(low)) return 'Business'
+  if (/\bfree\b/i.test(low)) return 'Free'
+  if (/\bgo\b/i.test(low)) return 'Go'
+  return s.length <= 24 ? s.replace(/^[a-z]/, (ch) => ch.toUpperCase()) : null
+}
+
+/**
+ * Resolve normalized plan tier for Anthropic / OpenAI / Google without slot prefixes.
+ */
+export function resolveAccountPlanLabel(v = {}) {
+  if (!v || typeof v !== 'object') return null
+  const candidates = [
+    v.plan,
+    v.verified_subscription?.subscription_type,
+    v.subscription_type,
+    v.verified_subscription?.rate_limit_tier,
+    v.rate_limit_tier,
+    v.plan_type,
+    v.chatgpt_plan_type,
+    v.codex?.plan_type,
+    v.codex?.chatgpt_plan_type,
+    v.codex_usage?.plan_type,
+    v.plan_id,
+    v.account?.plan,
+    v.account?.plan_id,
+    v.account_tier,
+    v.tier,
+  ]
+  for (const cand of candidates) {
+    const label = normalizePlanToken(cand)
+    if (label) return label
+  }
+  return null
+}
+
+export function formatAccountPlatformAndPlan(a = {}) {
+  const plat = formatPlatformDisplayLabel(a.platform || normalizeVmKind(a).platform)
+  const plan = resolveAccountPlanLabel(a)
+  return plan ? `${plat} · ${plan}` : plat
+}
+
+export function formatAccountLabelWithEmail(a = {}) {
+  const base = formatAccountPlatformAndPlan(a)
+  const email = String(a?.email || '').trim()
+  return email ? `${base} · ${email}` : base
+}
+
+export function summarizePoolAccountsText(accounts = []) {
+  const counts = new Map()
+  for (const a of accounts || []) {
+    const label = formatAccountLabelWithEmail(a)
+    counts.set(label, (counts.get(label) || 0) + 1)
+  }
+  return [...counts.entries()].map(([label, n]) => (n > 1 ? `${label} ×${n}` : label)).join('、')
+}
+
+export function resolveAccountIssueAt(v = {}) {
+  if (!v || typeof v !== 'object') return null
+  const candidates = [
+    v.issue_at,
+    v.revoked_at,
+    v.invalid_at,
+    v.refresh_error_at,
+    v.unschedulable_at,
+    v.unschedulable?.at,
+    v.restriction?.at,
+    v.availability?.probed_at,
+    v.availability?.since,
+    v.last_probe?.at,
+    v.worker_credential?.observed_at,
+    v.updated_at,
+    v.last_checked_at,
+    v.refreshed_at,
+  ]
+  for (const c of candidates) {
+    if (!c) continue
+    if (typeof c === 'number' && Number.isFinite(c) && c > 0) return new Date(c).toISOString()
+    const ms = Date.parse(String(c))
+    if (Number.isFinite(ms)) return new Date(ms).toISOString()
+  }
+  return null
+}
+
+export function formatTimestampInTz(isoOrMs, timeZone = 'Asia/Shanghai') {
+  if (isoOrMs == null || isoOrMs === '') return ''
+  const ms = typeof isoOrMs === 'number' ? isoOrMs : Date.parse(String(isoOrMs))
+  if (!Number.isFinite(ms)) return String(isoOrMs)
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      hour12: false,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    }).formatToParts(new Date(ms))
+    const p = Object.fromEntries(parts.map((x) => [x.type, x.value]))
+    const hh = p.hour === '24' ? '00' : p.hour
+    return `${p.year}-${p.month}-${p.day} ${hh}:${p.minute}:${p.second}`
+  } catch {
+    return new Date(ms).toISOString().replace('T', ' ').slice(0, 19)
+  }
+}
+
 export function normalizeProviderKey(raw) {
   const s = String(raw || '')
     .trim()
     .toLowerCase()
-  if (s === 'openai' || s === 'codex') return 'openai'
-  if (s === 'google' || s === 'gemini' || s === 'agy') return 'google'
+  if (!s) return 'anthropic'
+  if (
+    s === 'openai' ||
+    s === 'codex' ||
+    s === 'codex_vm' ||
+    s === 'openai_oauth' ||
+    s === 'gpt' ||
+    s === 'chatgpt' ||
+    s.includes('openai') ||
+    s.includes('codex')
+  ) {
+    return 'openai'
+  }
+  if (
+    s === 'google' ||
+    s === 'gemini' ||
+    s === 'gemini_env' ||
+    s === 'agy' ||
+    s === 'antigravity' ||
+    s.includes('google') ||
+    s.includes('gemini')
+  ) {
+    return 'google'
+  }
   return 'anthropic'
 }
 
@@ -102,9 +253,9 @@ function classifyVmForPlatform(v = {}, dayStartMs = 0) {
   const av = v.availability || {}
   const cred = v.cred_status || {}
   const hasToken = Boolean(v.has_token)
-  const key = hasToken ? String(av.key || cred.key || 'ok') : 'none'
-  const reason = String(av.reason || cred.reason || '')
-  const statusText = String(av.text || cred.text || '')
+  const key = hasToken ? String(av.key || cred.key || (v.usable === false ? 'bad' : 'ok')) : 'none'
+  const reason = String(av.reason || cred.reason || v.reason || '')
+  const statusText = String(av.text || cred.text || v.status || '')
   const blob = [reason, statusText, v.schedule_disabled_reason, v.worker_credential?.last_error]
     .filter(Boolean)
     .join(' ')
@@ -113,21 +264,36 @@ function classifyVmForPlatform(v = {}, dayStartMs = 0) {
   const isTwoStateRestricted = isTwoStateAvailable && (v.restricted === true || (v.restrict_reasons?.length ?? 0) > 0)
   const isLimited =
     hasToken &&
-    (isTwoStateRestricted || key === 'quota' || key === 'cool' || key === 'warn' || key === 'caution' || key === 'rest')
+    (isTwoStateRestricted ||
+      key === 'quota' ||
+      key === 'cool' ||
+      key === 'warn' ||
+      key === 'caution' ||
+      key === 'rest' ||
+      (av.usable == null && v.limited === true))
+  const explicitBad = v.revoked === true || v.invalid === true || (av.usable == null && v.usable === false)
   const isValid =
     hasToken &&
+    !explicitBad &&
     ((isTwoStateAvailable && !isLimited) || key === 'ok' || key === 'drain' || (av.usable === true && !isLimited))
   const isPermanentBan = PERMANENT_BAN_RE.test(blob) || (v.unavailable_reasons || []).includes('permanent_ban')
   const isRevoked =
-    hasToken && !isValid && !isLimited && (CREDENTIAL_REFRESH_FAIL.test(blob) || /吊销|revoke/i.test(blob))
-  const isInvalid = !isValid && !isLimited
+    Boolean(v.revoked) ||
+    (hasToken && !isValid && !isLimited && (CREDENTIAL_REFRESH_FAIL.test(blob) || /吊销|revoke/i.test(blob)))
+  const isInvalid = Boolean(v.invalid) || (!isValid && !isLimited)
   const isRecoverable = isLimited || (hasToken && isInvalid && !isPermanentBan && !isRevoked && key !== 'off')
 
-  const probedAtMs = Date.parse(av.probed_at || v.last_probe?.at || v.refreshed_at || '')
-  const fallbackTodayRevoked = isRevoked && Number.isFinite(probedAtMs) && probedAtMs >= dayStartMs
+  const issueAt = isRevoked || isInvalid ? resolveAccountIssueAt(v) : null
+  const probedAtMs = Date.parse(issueAt || av.probed_at || v.last_probe?.at || v.refreshed_at || '')
+  const fallbackTodayRevoked =
+    Boolean(v.today_revoked) || (isRevoked && Number.isFinite(probedAtMs) && probedAtMs >= dayStartMs)
+  const platform = normalizeProviderKey(v.platform || normalizeVmKind(v).platform)
+  const plan = resolveAccountPlanLabel({ ...v, platform })
 
   return {
-    platform: normalizeProviderKey(normalizeVmKind(v).platform),
+    id: v.id || null,
+    platform,
+    plan,
     hasToken,
     isValid,
     isLimited,
@@ -137,6 +303,7 @@ function classifyVmForPlatform(v = {}, dayStartMs = 0) {
     isAutoCooldown: isLimited,
     isReauthRecoverable: isRecoverable && !isLimited,
     fallbackTodayRevoked,
+    issueAt,
   }
 }
 
@@ -587,11 +754,41 @@ export async function collectLiveRpm({ concurrency = null, db = null, now = Date
   return { total, by_platform: byPlatform }
 }
 
-export function collectServerSnapshot({ hostStatsFn = null, localDiskFn = null, clusterManager = null } = {}) {
+export function collectServerSnapshot({
+  hostStatsFn = null,
+  localDiskFn = null,
+  localDisksFn = null,
+  clusterManager = null,
+} = {}) {
   const nodes = []
   try {
     const localHost = typeof hostStatsFn === 'function' ? hostStatsFn() : null
     const localDisk = typeof localDiskFn === 'function' ? localDiskFn() : null
+    const rawDisks =
+      Array.isArray(localHost?.disks) && localHost.disks.length
+        ? localHost.disks
+        : typeof localDisksFn === 'function'
+          ? localDisksFn()
+          : []
+    const fallbackDiskPct =
+      localDisk?.disk_pct != null ? Number(localDisk.disk_pct) : localDisk?.pct != null ? Number(localDisk.pct) : null
+    const disks = (Array.isArray(rawDisks) ? rawDisks : [])
+      .filter((d) => d && d.pct != null)
+      .map((d) => ({
+        mount: String(d.mount || '/'),
+        total: d.total != null ? Number(d.total) : null,
+        used: d.used != null ? Number(d.used) : null,
+        pct: Number(d.pct),
+      }))
+    if (!disks.length && fallbackDiskPct != null) {
+      disks.push({
+        mount: '/',
+        total: localDisk?.disk_total != null ? Number(localDisk.disk_total) : null,
+        used: localDisk?.disk_used != null ? Number(localDisk.disk_used) : null,
+        pct: fallbackDiskPct,
+      })
+    }
+    const maxDiskPct = disks.length ? Math.max(...disks.map((d) => d.pct)) : Number(fallbackDiskPct ?? 0)
     if (localHost) {
       nodes.push({
         id: 'local',
@@ -601,7 +798,8 @@ export function collectServerSnapshot({ hostStatsFn = null, localDiskFn = null, 
         stale: false,
         cpu_pct: Number(localHost.cpu_pct ?? 0),
         mem_pct: Number(localHost.mem_pct ?? 0),
-        disk_pct: localDisk?.pct != null ? Number(localDisk.pct) : 0,
+        disk_pct: Number(maxDiskPct),
+        ...(disks.length ? { disks } : {}),
       })
     }
   } catch {}
@@ -612,6 +810,19 @@ export function collectServerSnapshot({ hostStatsFn = null, localDiskFn = null, 
       for (const node of listed) {
         if (!node || node.local) continue
         const h = node.health?.host || {}
+        const disks = Array.isArray(h.disks)
+          ? h.disks
+              .filter((d) => d && d.pct != null)
+              .map((d) => ({
+                mount: String(d.mount || '/'),
+                total: d.total != null ? Number(d.total) : null,
+                used: d.used != null ? Number(d.used) : null,
+                pct: Number(d.pct),
+              }))
+          : []
+        const diskPct = disks.length
+          ? Math.max(Number(h.disk_pct ?? 0), ...disks.map((d) => d.pct))
+          : Number(h.disk_pct ?? 0)
         nodes.push({
           id: String(node.id || node.name || 'node'),
           name: String(node.name || node.id || 'node'),
@@ -620,7 +831,8 @@ export function collectServerSnapshot({ hostStatsFn = null, localDiskFn = null, 
           stale: Boolean(node.stale || node.health?.stale),
           cpu_pct: Number(h.cpu_pct ?? 0),
           mem_pct: Number(h.mem_pct ?? 0),
-          disk_pct: Number(h.disk_pct ?? 0),
+          disk_pct: diskPct,
+          ...(disks.length ? { disks } : {}),
         })
       }
     } catch {}
@@ -646,25 +858,29 @@ export function detectOperationalSignals(snapshot = {}, cfg = {}, now = Date.now
     if (!info || info.with_token <= 0) continue
 
     if (eventsCfg.pool_empty !== false && info.valid === 0) {
+      const issueAccounts = (snapshot?.issue_accounts || []).filter((a) => a.platform === p).slice(0, 8)
+      const label = formatPlatformDisplayLabel(p)
       signals.push({
         fingerprint: `pool_empty:${p}`,
         event_type: 'platform_pool_empty',
         severity: 'p0',
         platform: p,
-        title: `${p.toUpperCase()} 账号池无可用账号`,
+        title: `${label} 账号池无可用账号`,
         value: info.with_token,
-        debounce_sec: 0,
+        debounce_sec: 30,
         cooldown_sec: Math.max(300, Number(cfg?.cooldown_sec || 1800)),
-        repeat_on_cooldown: true,
+        repeat_on_cooldown: false,
+        issue_accounts: issueAccounts,
         details: [`有效账号 0 / 受限 ${info.limited} / 无效 ${info.invalid} / 可恢复 ${info.recoverable}`],
       })
     } else if (eventsCfg.pool_low !== false && info.valid < minAvailable) {
+      const label = formatPlatformDisplayLabel(p)
       signals.push({
         fingerprint: `pool_low:${p}`,
         event_type: 'platform_pool_low',
         severity: 'p1',
         platform: p,
-        title: `${p.toUpperCase()} 有效账号低于阈值`,
+        title: `${label} 有效账号低于阈值`,
         value: minAvailable - info.valid,
         debounce_sec: Number(cfg?.anti_noise?.debounce_sec ?? 120),
         cooldown_sec: Math.max(300, Number(cfg?.cooldown_sec || 1800)),
@@ -771,6 +987,10 @@ export function detectOperationalSignals(snapshot = {}, cfg = {}, now = Date.now
       ]
       for (const c of checks) {
         if (c.val >= c.th) {
+          const diskText =
+            Array.isArray(node.disks) && node.disks.length
+              ? `DISK ${node.disks.map((d) => `${d.mount} ${Math.round(d.pct)}%`).join(' · ')}`
+              : `DISK ${Math.round(node.disk_pct)}%`
           signals.push({
             fingerprint: `host_${c.metric}:${node.id}`,
             event_type: 'server_resource_high',
@@ -781,7 +1001,7 @@ export function detectOperationalSignals(snapshot = {}, cfg = {}, now = Date.now
             debounce_sec: 180,
             cooldown_sec: 3600,
             details: [
-              `${c.label} ${c.val.toFixed(1)}%（阈值 ${c.th}%）· CPU ${Math.round(node.cpu_pct)}% · MEM ${Math.round(node.mem_pct)}% · DISK ${Math.round(node.disk_pct)}%`,
+              `${c.label} ${c.val.toFixed(1)}%（阈值 ${c.th}%）· CPU ${Math.round(node.cpu_pct)}% · MEM ${Math.round(node.mem_pct)}% · ${diskText}`,
             ],
           })
         }
@@ -795,10 +1015,12 @@ export function detectOperationalSignals(snapshot = {}, cfg = {}, now = Date.now
 export async function collectOperationalSnapshot({
   baseSnapshot = null,
   vms = null,
+  pools = null,
   geminiScheduler = null,
   concurrency = null,
   hostStatsFn = null,
   localDiskFn = null,
+  localDisksFn = null,
   clusterManager = null,
   auditRepo = null,
   cfg = {},
@@ -850,13 +1072,102 @@ export async function collectOperationalSnapshot({
     timeZone: tz,
   })
 
+  // Collect clean per-account projections (platform + plan + issue timestamps, NO slot prefix)
+  // and scheduler pool membership summaries without leaking raw VM internals.
+  const dayStartMs = Date.parse(dayStartIso)
+  const classifiedById = new Map()
+  const issueAccounts = []
+  const pushAccountMeta = (id, item) => {
+    if (id) classifiedById.set(String(id), item)
+    if (item.revoked || item.invalid) {
+      issueAccounts.push({
+        platform: item.platform,
+        plan: item.plan,
+        email: item.email || null,
+        revoked: item.revoked,
+        invalid: item.invalid,
+        status: item.revoked ? '已吊销' : '已失效',
+        issue_at: item.issue_at,
+      })
+    }
+  }
+  for (const vm of vmList || []) {
+    const c = classifyVmForPlatform(vm, dayStartMs)
+    const email = String(vm?.email || vm?.claude?.email || vm?.codex?.email || '').trim() || null
+    pushAccountMeta(vm?.id, {
+      platform: c.platform,
+      plan: c.plan,
+      email,
+      state: c.isValid ? 'valid' : c.isLimited ? 'limited' : 'invalid',
+      revoked: c.isRevoked,
+      invalid: c.isInvalid && !c.isRevoked,
+      issue_at: c.issueAt,
+    })
+  }
+  for (const env of geminiEnvs || []) {
+    let restrictionInfo = null
+    if (geminiScheduler && typeof geminiScheduler.environmentRestriction === 'function' && env?.id) {
+      try {
+        restrictionInfo = geminiScheduler.environmentRestriction(env.id, now)
+      } catch {}
+    }
+    const c = classifyGeminiEnv(env, restrictionInfo, dayStartMs)
+    const plan = resolveAccountPlanLabel({ ...env, platform: 'google' })
+    const email = String(env?.email || env?.account?.email || '').trim() || null
+    const issueAt =
+      c.isInvalid || c.isRevoked ? resolveAccountIssueAt({ ...env, restriction: restrictionInfo?.restriction }) : null
+    pushAccountMeta(env?.id, {
+      platform: 'google',
+      plan,
+      email,
+      state: c.isValid ? 'valid' : c.isLimited ? 'limited' : 'invalid',
+      revoked: c.isRevoked,
+      invalid: c.isInvalid && !c.isRevoked,
+      issue_at: issueAt,
+    })
+  }
+  issueAccounts.sort((a, b) => {
+    const rankA = a.revoked ? 0 : 1
+    const rankB = b.revoked ? 0 : 1
+    if (rankA !== rankB) return rankA - rankB
+    return (Date.parse(b.issue_at || '') || 0) - (Date.parse(a.issue_at || '') || 0)
+  })
+
+  const rawPools = Array.isArray(pools) ? pools : Array.isArray(baseSnapshot?.pools) ? baseSnapshot.pools : []
+  const poolsSummary = rawPools
+    .map((pool) => {
+      const members = Array.isArray(pool?.all_members)
+        ? pool.all_members
+        : (pool?.member_ids || []).map((id) => ({ id, node_type: null }))
+      const resolved = members
+        .map((m) => {
+          const hit = m?.id != null ? classifiedById.get(String(m.id)) : null
+          if (hit) {
+            return { platform: hit.platform, plan: hit.plan, email: hit.email || null, state: hit.state }
+          }
+          if (!m?.node_type) return null
+          return {
+            platform: normalizeProviderKey(m.node_type),
+            plan: null,
+            state: 'unknown',
+          }
+        })
+        .filter(Boolean)
+      return {
+        name: String(pool?.name || pool?.slug || pool?.id || '默认池'),
+        count: resolved.length,
+        accounts: resolved,
+      }
+    })
+    .filter((p) => p.count > 0)
+
   const periods = { daily }
   if (includeLongPeriods) {
     periods.weekly = weekly
     periods.monthly = monthly
   }
 
-  const servers = collectServerSnapshot({ hostStatsFn, localDiskFn, clusterManager })
+  const servers = collectServerSnapshot({ hostStatsFn, localDiskFn, localDisksFn, clusterManager })
 
   let efficiency24h = null
   if (auditRepo) {
@@ -872,6 +1183,8 @@ export async function collectOperationalSnapshot({
   return copyNotifySnapshot(baseSnapshot, {
     at: new Date(now).toISOString(),
     platforms,
+    issue_accounts: issueAccounts,
+    pools_summary: poolsSummary,
     periods,
     rpm,
     recent_5m: recent5m,

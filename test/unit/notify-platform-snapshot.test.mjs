@@ -83,3 +83,33 @@ test('an all-invalid OpenAI pool still produces its platform empty signal after 
   assert.equal(snapshot.platforms.anthropic.total, 0)
   assert.equal(snapshot.platforms.openai.invalid, 1)
 })
+
+test('OpenAI codex_vm accounts remain detected as openai even without raw_vms fallback', async () => {
+  const base = summarizePoolAvailability(
+    [
+      {
+        id: 'slot-x',
+        node_type: 'codex_vm',
+        chatgpt_plan_type: 'plus',
+        has_token: true,
+        availability: { key: 'bad', usable: false, reason: 'invalid_grant', probed_at: '2026-12-07T03:00:00Z' },
+      },
+      {
+        id: 'slot-y',
+        codex: {},
+        plan_type: 'team',
+        has_token: true,
+        availability: { key: 'ok', usable: true },
+      },
+    ],
+    now,
+  )
+  // Intentionally omit raw_vms to verify classifyAccount preserves platform & plan.
+  const collected = await collectOperationalSnapshot({ baseSnapshot: base, now })
+  assert.equal(collected.platforms.anthropic.total, 0)
+  assert.equal(collected.platforms.openai.total, 2)
+  assert.equal(collected.platforms.openai.valid, 1)
+  assert.equal(collected.platforms.openai.invalid, 1)
+  assert.equal(collected.issue_accounts[0].platform, 'openai')
+  assert.equal(collected.issue_accounts[0].plan, 'Plus')
+})

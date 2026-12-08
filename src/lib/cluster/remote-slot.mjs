@@ -901,7 +901,10 @@ export async function ensureRemoteSharedEgress(session, vm, projectRoot, { image
       imageRef,
       body,
       host: session.host,
-      binaryDigest,
+      // Hash the shared helper binary actually mounted by this container so
+      // Go kin-egress <-> Rust kin-proxy switches and binary upgrades rebuild
+      // the container instead of SIGHUPing a stale binary.
+      binaryDigest: pushed.sha256 || binaryDigest,
     })
 
     const container = await inspectContainerOrNull(session.docker, names.egress)

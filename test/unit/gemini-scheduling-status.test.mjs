@@ -32,7 +32,7 @@ import {
   createGeminiPublicHandler,
   reconcileGeminiAccountCheck,
 } from '../../src/lib/gemini/routes.mjs'
-import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
+import { createGeminiScheduler, localSocketResetFailure } from '../../src/lib/gemini/scheduler.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 import { isGeminiUsageProbeTarget } from '../../src/lib/gemini/usage-probe-monitor.mjs'
 import { FULL_GEMINI_CAPABILITIES } from '../../src/lib/protocol/gemini-convert.mjs'
@@ -5818,6 +5818,122 @@ test('updateCachedEnvironments and listEnvironments keep unavailable Google cred
     ['gemini_env:gem-verify-ok'],
     `passive quota check must protect tos/502 while allowing verified auth_error recovery, got ${JSON.stringify(passiveUnrestCalls)}`,
   )
+})
+
+test('raw pre-commit local socket resets (ECONNRESET / EPIPE) classify as bridgeDisconnected for cross-account failover without penalizing accounts', async (t) => {
+  const resetMapped = localSocketResetFailure(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }))
+  assert.equal(resetMapped?.status, 502)
+  assert.equal(resetMapped?.code, 'gemini_inference_failed')
+  assert.equal(resetMapped?.bridgeDisconnected, true)
+  assert.equal(resetMapped?.localSocketReset, true)
+  assert.equal(resetMapped?.localError, true)
+  assert.equal(resetMapped?.workerCode, 'local_socket_reset')
+
+  const classified = classifyGeminiFailure(resetMapped, { attemptUpstreamStatus: null, now: Date.now() })
+  assert.equal(classified.scope, 'worker')
+  assert.equal(classified.circuit, false)
+  assert.equal(shouldTripGeminiCircuit(resetMapped, classified, { attemptUpstreamStatus: null }), false)
+
+  // HTTP errors or worker envelopes carrying status/upstreamStatus/body must NOT be rewritten as local socket resets.
+  assert.equal(
+    localSocketResetFailure(Object.assign(new Error('upstream 502'), { code: 'ECONNRESET', status: 502 })),
+    null,
+  )
+  assert.equal(
+    localSocketResetFailure(Object.assign(new Error('with body'), { code: 'EPIPE', body: { error: 'bad' } })),
+    null,
+  )
+
+  // 1. Multi-account pool: raw ECONNRESET mid-open before first chunk fails over cleanly to second account without unschedulable/circuit penalty.
+  const envs = [makeEnv('env-sock-a'), makeEnv('env-sock-b')]
+  const slotPrefs = createGeminiSlotPrefs()
+  const pool = new PoolScheduler()
+  pool.unitCircuit.configure({ failureThreshold: 1, openMs: 30_000 })
+  for (const env of envs) pool.unitCircuit.reset(`gemini:${env.id}`)
+  t.after(() => {
+    for (const env of envs) pool.unitCircuit.reset(`gemini:${env.id}`)
+  })
+  const routing = { gemini: mergeGeminiRouting(DEFAULT_GEMINI_ROUTING, { failover: { unschedulable_on_502: true } }) }
+  const calls = []
+
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: makeMockGeminiRuntime(),
+    slotPrefs,
+    poolScheduler: pool,
+    stickyRouter: makeMemoryStickyRouter(),
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async (_op, payload) => {
+      calls.push(payload.id)
+      if (payload.id === 'env-sock-a') {
+        const broken = new Readable({
+          read() {
+            this.destroy(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }))
+          },
+        })
+        broken.statusCode = 200
+        broken.headers = { 'content-type': 'text/event-stream' }
+        return broken
+      }
+      return okSse('recovered after socket reset')
+    },
+    getRoutingConfig: () => routing,
+  })
+
+  const result = await scheduler.complete({
+    model: 'gemini-4-neon-high',
+    text: 'hello after reset',
+    stickyKey: 'k1:sock-reset',
+  })
+  assert.deepEqual(calls, ['env-sock-a', 'env-sock-b'])
+  assert.equal(result.account_id, 'env-sock-b')
+  for (const env of envs) {
+    assert.equal(slotPrefs.resolved(env.id).unschedulable, null, `${env.id} must stay schedulable`)
+    assert.equal(pool.unitCircuit.inspect(`gemini:${env.id}`).ok, true, `${env.id} circuit must stay closed`)
+  }
+
+  // 2. Single-account ephemeral turn: raw EPIPE before first chunk retries once on the same account and recovers.
+  const soloEnv = [makeEnv('env-sock-solo')]
+  let soloCalls = 0
+  const soloSched = createGeminiScheduler({
+    schedulerRuntime: makeMockGeminiRuntime(),
+    slotPrefs: createGeminiSlotPrefs(),
+    poolScheduler: pool,
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: soloEnv }
+      if (op === 'get') return soloEnv.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async () => {
+      soloCalls += 1
+      if (soloCalls === 1) {
+        const broken = new Readable({
+          read() {
+            this.destroy(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))
+          },
+        })
+        broken.statusCode = 200
+        broken.headers = { 'content-type': 'text/event-stream' }
+        return broken
+      }
+      return okSse('solo recovered')
+    },
+    getRoutingConfig: () => routing,
+  })
+
+  const soloRes = await soloSched.stream({
+    model: 'gemini-4-neon-high',
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'ephemeral ping' }] }] },
+    sessionEphemeral: true,
+    wantStream: false,
+  })
+  assert.equal(soloCalls, 2)
+  assert.equal(soloRes.account_id, 'env-sock-solo')
 })
 
 test('Gemini public route marks zero-token local_tool_drain hops with X-VM2API-Local-Tool-Drain: 1 on SSE and JSON without leaking onto real turns or retries (#3251)', async () => {

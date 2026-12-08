@@ -75,7 +75,14 @@ export function platformLabelOf(kind: VmKind): 'Claude' | 'GPT' {
 export function indexVms(vms: Vm[] | undefined | null): Map<string, Vm> {
   const map = new Map<string, Vm>()
   for (const vm of vms || []) {
-    if (vm?.id) map.set(vm.id, vm)
+    if (!vm?.id) continue
+    map.set(vm.id, vm)
+    if (vm.gemini) {
+      const altId = vm.id.startsWith('gemini:')
+        ? vm.id.slice('gemini:'.length)
+        : `gemini:${vm.id}`
+      if (altId && !map.has(altId)) map.set(altId, vm)
+    }
   }
   return map
 }

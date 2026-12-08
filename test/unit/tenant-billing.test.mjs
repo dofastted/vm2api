@@ -4,8 +4,12 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { EventEmitter } from 'node:events'
 import { getCacheRuntime, initCacheRuntime } from '../../src/lib/cache/index.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
+import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
+import { StatisticsRepo } from '../../src/lib/db/repos/statistics-repo.mjs'
+import { createGeminiPanelHandler } from '../../src/lib/gemini/routes.mjs'
 
 async function tmpRepo(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-billing-'))
@@ -356,4 +360,240 @@ test('billingRollupQuery avoids PG18 JIT explosion at 120 aligned windows and pr
     acct3.window_fable,
     syncStats.accounts.find((a) => a.account_id === 'acct-3' && a.vm_id === 'vm-3')?.window_fable,
   )
+})
+
+test('Gemini bare and canonical vm_id rows merge on PG18 across billing, stats, view, statistics, and panel routes', async (t) => {
+  const { logs, db, testDb } = await tmpRepo(t)
+  const nowIso = new Date().toISOString()
+  db.prepare(
+    "INSERT INTO users (id, email, username, password_hash) VALUES ('u-gem', 'gem@example.com', 'gemuser', 'x') ON CONFLICT (id) DO NOTHING",
+  ).run()
+  db.prepare(
+    "INSERT INTO api_keys (id, name, key, user_id) VALUES ('k-gem', 'gem-key', 'sk-gem', 'u-gem') ON CONFLICT (id) DO NOTHING",
+  ).run()
+  db.prepare('INSERT INTO gemini_environment_owners (env_id, owner_user_id, created_at) VALUES (?, ?, ?)').run(
+    'celly131417',
+    'u-gem',
+    nowIso,
+  )
+  db.prepare(
+    'INSERT INTO slot_identities (slot_id, raw_id, provider, slot_seq, slot_code, email, display_name, active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  ).run(
+    'gemini:celly131417',
+    'celly131417',
+    'gemini',
+    7,
+    'g-07',
+    'celly131417@gmail.com',
+    'celly131417',
+    1,
+    nowIso,
+    nowIso,
+  )
+
+  // Legacy Rust rows (bare vm_id without `gemini:` prefix) + canonical prefixed row with email account_id.
+  // gemini-2.5-pro official price: $1.25/M input + $10/M output -> row1=$0.0125, row2=$0.00625, sum=$0.01875.
+  const expectedCost = 0.01875
+  const assertClose = (actual, expected, msg) =>
+    assert.ok(Math.abs(Number(actual) - expected) < 1e-9, `${msg}: expected ${expected}, got ${actual}`)
+  logs.insertSummary({
+    id: 'gem-1',
+    request_id: 'req-gem-1',
+    created_at: nowIso,
+    status: 200,
+    vm_id: 'celly131417',
+    account_id: 'celly131417',
+    via: 'craggemini',
+    model: 'gemini-2.5-pro',
+    user_id: 'u-gem',
+    api_key_id: 'k-gem',
+    input_tokens: 2000,
+    output_tokens: 1000,
+    total_cost: 0.0125,
+    actual_cost: 0.0125,
+  })
+  logs.insertSummary({
+    id: 'gem-2',
+    request_id: 'req-gem-2',
+    created_at: nowIso,
+    status: 200,
+    vm_id: 'gemini:celly131417',
+    account_id: 'gemini:email:celly131417@gmail.com',
+    via: 'craggemini',
+    model: 'gemini-2.5-pro',
+    user_id: 'u-gem',
+    api_key_id: 'k-gem',
+    input_tokens: 1000,
+    output_tokens: 500,
+    total_cost: 0.00625,
+    actual_cost: 0.00625,
+  })
+  logs.insertSummary({
+    id: 'gem-3',
+    request_id: 'req-gem-3',
+    created_at: nowIso,
+    status: 502,
+    error_code: 'gemini_inference_failed',
+    vm_id: 'celly131417',
+    account_id: 'celly131417',
+    via: 'craggemini',
+    model: 'gemini-2.5-pro',
+    user_id: 'u-gem',
+    api_key_id: 'k-gem',
+    input_tokens: 0,
+    output_tokens: 0,
+    total_cost: 0,
+    actual_cost: 0,
+  })
+
+  // 1. ownerBilling merges bare + prefixed into one canonical `gemini:celly131417` row.
+  const billed = logs.ownerBilling({ groupBy: 'vm' })
+  assert.equal(billed.items.length, 1)
+  assert.equal(billed.items[0].vm_id, 'gemini:celly131417')
+  assert.equal(billed.items[0].requests, 3)
+  assert.equal(billed.items[0].ok, 2)
+  assert.equal(billed.items[0].fail, 1)
+  assertClose(billed.items[0].cost_usd, expectedCost, 'ownerBilling cost_usd')
+
+  // Tenant-scoped ownerBilling must also see custom Gemini env IDs without `gemini-` prefix.
+  const tenantBilled = logs.ownerBilling({ ownerUserId: 'u-gem', groupBy: 'vm' })
+  assert.equal(tenantBilled.items.length, 1)
+  assert.equal(tenantBilled.items[0].requests, 3)
+
+  // 2. billingStatsAsync & billingStats canonicalize vm_id to `gemini:celly131417`.
+  const bsAsync = await logs.billingStatsAsync({ bypass: true })
+  assert.ok(bsAsync.accounts.length >= 1)
+  assert.ok(bsAsync.accounts.every((a) => a.vm_id === 'gemini:celly131417'))
+  assert.equal(
+    bsAsync.accounts.reduce((s, a) => s + Number(a.requests || 0), 0),
+    3,
+  )
+  assertClose(
+    bsAsync.accounts.reduce((s, a) => s + Number(a.total_cost || 0), 0),
+    expectedCost,
+    'billingStatsAsync total_cost',
+  )
+
+  // 3. vmUsageStats, costByModel, topErrors, healthBuckets, list all include bare historical rows.
+  const vmStats = logs.vmUsageStats({ vmId: 'gemini:celly131417' })
+  assert.equal(
+    vmStats.history.reduce((s, d) => s + d.requests, 0),
+    3,
+  )
+  assert.equal(
+    vmStats.history.reduce((s, d) => s + d.errors, 0),
+    1,
+  )
+  assertClose(
+    vmStats.history.reduce((s, d) => s + Number(d.total_cost || 0), 0),
+    expectedCost,
+    'vmUsageStats cost',
+  )
+  const byModel = logs.costByModel({ vmId: 'gemini:celly131417' })
+  assert.equal(byModel.length, 1)
+  assert.equal(byModel[0].requests, 3)
+  assertClose(byModel[0].total_cost, expectedCost, 'costByModel cost')
+  const errs = logs.topErrors({ vmId: 'gemini:celly131417', since: new Date(Date.now() - 86_400_000).toISOString() })
+  assert.equal(errs[0]?.code, 'gemini_inference_failed')
+  assert.equal(errs[0]?.count, 1)
+  const health = logs.healthBuckets({ vmId: 'gemini:celly131417', slots: 48, slotMin: 30 }).get('gemini:celly131417')
+  assert.ok(Array.isArray(health))
+  assert.equal(
+    health.reduce((s, [ok]) => s + ok, 0),
+    2,
+  )
+  assert.equal(
+    health.reduce((s, [, er]) => s + er, 0),
+    1,
+  )
+  const listed = logs.query({ vm_id: 'gemini:celly131417', limit: 20 })
+  assert.equal(listed.items.length, 3)
+
+  // 4. UsageLogsView resolves slot identity (`g-07`) for bare custom Gemini vm_id.
+  const view = new UsageLogsView(db, { pgPool: testDb.pgPool })
+  const batch = view.listBatch({ limit: 10 })
+  const bareRow = batch.logs.find((r) => r.requestId === 'req-gem-1')
+  assert.equal(bareRow?.vmCode, 'g-07')
+
+  // 5. StatisticsRepo merges bare + prefixed Gemini rows under `gemini:celly131417`.
+  const statsRepo = new StatisticsRepo(db, { pgPool: testDb.pgPool })
+  const chart = statsRepo.statistics({ range: 'today', dimension: 'vm', owner_user_id: 'u-gem' })
+  assert.deepEqual(
+    chart.series.map((s) => s.id),
+    ['gemini:celly131417'],
+  )
+  assert.equal(chart.totals.requests, 3)
+  assertClose(chart.totals.cost, expectedCost, 'statistics totals.cost')
+
+  // 6. Gemini panel endpoints (/api/panel/gemini, /health, /stats) return merged counts & cost.
+  const envFixture = {
+    id: 'celly131417',
+    name: 'celly131417',
+    proxy_id: 'px-01',
+    auth_state: 'authorized',
+    auth_method: 'oauth',
+    runtime_ready: true,
+    models_discovered: true,
+    models: ['gemini-2.5-pro'],
+    account: { state: 'ok', email: 'celly131417@gmail.com', quotas: [], quota_groups: [], credits: [] },
+  }
+  const requestLogFacade = {
+    repo: logs,
+    billingStatsAsync: (opts) => logs.billingStatsAsync(opts),
+    billingStats: (opts) => logs.billingStats(opts),
+    healthBuckets: (opts) => logs.healthBuckets(opts),
+    topErrors: (opts) => logs.topErrors(opts),
+    vmUsageStats: (opts) => logs.vmUsageStats(opts),
+    costByModel: (opts) => logs.costByModel(opts),
+  }
+  const handler = createGeminiPanelHandler({
+    json: (res, status, payload) => {
+      res.status = status
+      res.body = payload
+    },
+    readBody: async () => ({}),
+    proxyPool: () => ({
+      snapshot: () => ({ proxies: [{ id: 'px-01', enabled: true, status: 'ok', owner_user_id: null }] }),
+      getProxyByIdWithAuth: () => ({ url: 'socks5://192.0.2.10:1080' }),
+    }),
+    requestLog: requestLogFacade,
+    billingReady: true,
+    callHost: async (op) => {
+      if (op === 'list') return { payload_state: 'installed', environments: [envFixture] }
+      if (op === 'get') return envFixture
+      throw new Error(`unexpected host op: ${op}`)
+    },
+  })
+  const callPanel = async (url) => {
+    const req = new EventEmitter()
+    req.method = 'GET'
+    req.url = url
+    req.headers = {}
+    const res = { status: 0, body: null, setHeader() {} }
+    await handler(req, res, new URL(url, 'http://127.0.0.1').pathname)
+    return res
+  }
+
+  const listRes = await callPanel('/api/panel/gemini')
+  assert.equal(listRes.status, 200)
+  const env = listRes.body.data.environments[0]
+  assert.equal(env.usage.requests, 3)
+  assert.equal(env.usage.today_requests, 3)
+  assert.equal(env.usage.window_7d_requests, 3)
+  assert.equal(env.usage.window_7d_success, 2)
+  assert.equal(env.usage.window_7d_errors, 1)
+  assertClose(env.usage.total_cost, expectedCost, 'env.usage.total_cost')
+  assert.equal(env.lifetime_usage.requests, 3)
+  assertClose(env.lifetime_usage.cost, expectedCost, 'env.lifetime_usage.cost')
+
+  const statsRes = await callPanel('/api/panel/gemini/environments/celly131417/stats')
+  assert.equal(statsRes.status, 200)
+  assert.equal(statsRes.body.data.billing.by_model[0].requests, 3)
+  assertClose(statsRes.body.data.billing.by_model[0].total_cost, expectedCost, 'stats by_model cost')
+  assert.equal(statsRes.body.data.billing.window_7d.requests, 3)
+
+  const healthRes = await callPanel('/api/panel/gemini/environments/celly131417/health?range=24h')
+  assert.equal(healthRes.status, 200)
+  assert.equal(healthRes.body.data.top_errors[0]?.code, 'gemini_inference_failed')
+  assert.equal(healthRes.body.data.top_errors[0]?.count, 1)
 })

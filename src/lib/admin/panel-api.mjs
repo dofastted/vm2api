@@ -8,6 +8,7 @@
 
 import { isBlockableClientId } from '../identity/blocked-clients.mjs'
 import { hostMemoryPressureOf, LOCAL_HOST_KEY } from '../cluster/host-memory-pressure.mjs'
+import { localDisks, readLocalHostStats } from '../cluster/local-status.mjs'
 import { THINKING_DISPLAY_MODES } from '../protocol/thinking.mjs'
 import { normalizeRedaction } from '../redaction/policy.mjs'
 import { redactionStatus } from '../redaction/runtime.mjs'
@@ -40,7 +41,11 @@ import {
   migrateVmSchedule,
   markUnschedulable,
 } from '../vm/vm-registry.mjs'
-import { clearRecoverableVmCooldown, markVmRefreshError } from '../oauth/oauth-credentials.mjs'
+import {
+  clearRecoverableVmCooldown,
+  markVmRefreshError,
+  readWorkerCredentialFile,
+} from '../oauth/oauth-credentials.mjs'
 import {
   resolveInferenceEngine,
   resolveCragKernelVersion,
@@ -1587,6 +1592,58 @@ function fatalUsageCredentialFailure(result = {}) {
   )
 }
 
+function snapshotProbeCredential(exec, vm, lifecycleTracker, id) {
+  const cred = exec?.homeDir ? readWorkerCredentialFile(exec.homeDir) : null
+  let lifecycleRefreshedAt = null
+  try {
+    lifecycleRefreshedAt = lifecycleTracker?.getSlotLifecycleSummary?.(id)?.last_refreshed_at || null
+  } catch {}
+  return {
+    accessToken: cred?.access_token || '',
+    refreshToken: cred?.refresh_token || '',
+    credVersion: cred?._token_version ?? null,
+    credExpiresAt: cred?.expires_at || null,
+    vmRefreshedAt: vm?.claude?.refreshed_at || null,
+    vmTokenVersion: vm?.claude?._token_version ?? null,
+    vmExpiresAt: vm?.claude?.expires_at || null,
+    lifecycleRefreshedAt,
+  }
+}
+
+function didProbeCredentialRotate(before, { exec, projectRoot, id, lifecycleTracker }) {
+  if (!before) return false
+  const afterCred = exec?.homeDir ? readWorkerCredentialFile(exec.homeDir) : null
+  if (afterCred) {
+    if (before.accessToken && afterCred.access_token && afterCred.access_token !== before.accessToken) return true
+    if (before.refreshToken && afterCred.refresh_token && afterCred.refresh_token !== before.refreshToken) return true
+    if (
+      before.credVersion != null &&
+      afterCred._token_version != null &&
+      afterCred._token_version !== before.credVersion
+    ) {
+      return true
+    }
+    if (before.credExpiresAt && afterCred.expires_at && afterCred.expires_at !== before.credExpiresAt) return true
+  }
+  const afterVm = getVm(projectRoot, id)
+  if (afterVm?.claude) {
+    if (afterVm.claude.refreshed_at && afterVm.claude.refreshed_at !== before.vmRefreshedAt) return true
+    if (
+      before.vmTokenVersion != null &&
+      afterVm.claude._token_version != null &&
+      afterVm.claude._token_version !== before.vmTokenVersion
+    ) {
+      return true
+    }
+    if (before.vmExpiresAt && afterVm.claude.expires_at && afterVm.claude.expires_at !== before.vmExpiresAt) return true
+  }
+  try {
+    const afterLifecycleRefreshedAt = lifecycleTracker?.getSlotLifecycleSummary?.(id)?.last_refreshed_at || null
+    if (afterLifecycleRefreshedAt && afterLifecycleRefreshedAt !== before.lifecycleRefreshedAt) return true
+  } catch {}
+  return false
+}
+
 export async function buildProbeOne({
   cfg,
   accountQuota,
@@ -1702,7 +1759,19 @@ export async function buildProbeOne({
   if (force) cache.clear(accountId)
   const skipHop = !shouldHopOfficialUsage(acc?.unified, { hop, force })
   const headerProbe = skipHop ? probeFromPassiveHeaders(acc?.unified || {}) : null
-  const result = skipHop
+  const runUsageProbe = (targetExec, targetVm, forceLoad) =>
+    cache.load(
+      accountId,
+      async () => {
+        const startedAt = Date.now()
+        const resetGenerations = accountQuota.resetGenerations?.(accountId) || null
+        const probed = await probeAccount({ exec: targetExec, vm: targetVm, includeFable })
+        return attachUsageFetchMeta(probed, { startedAt, resetGenerations })
+      },
+      { force: !!forceLoad },
+    )
+  const preProbeCred = !skipHop ? snapshotProbeCredential(exec, vm, lifecycleTracker, id) : null
+  let result = skipHop
     ? {
         ok: false,
         error: '暂无请求响应头用量，请先完成一次请求后再检查',
@@ -1711,16 +1780,17 @@ export async function buildProbeOne({
         probed_at: new Date().toISOString(),
         ...(headerProbe ? { ...headerProbe, error: null } : {}),
       }
-    : await cache.load(
-        accountId,
-        async () => {
-          const startedAt = Date.now()
-          const resetGenerations = accountQuota.resetGenerations?.(accountId) || null
-          const probed = await probeAccount({ exec, vm, includeFable })
-          return attachUsageFetchMeta(probed, { startedAt, resetGenerations })
-        },
-        { force: !!force },
-      )
+    : await runUsageProbe(exec, vm, force)
+  if (
+    !skipHop &&
+    fatalUsageCredentialFailure(result) &&
+    didProbeCredentialRotate(preProbeCred, { exec, projectRoot: cfg.paths.project, id, lifecycleTracker })
+  ) {
+    cache.clear(accountId)
+    const freshVm = getVm(cfg.paths.project, id) || vm
+    const freshExec = { ...exec, oauth: freshVm.claude, vm: freshVm }
+    result = await runUsageProbe(freshExec, freshVm, true)
+  }
   // The probe heard the same org refusal the runtime 400/401/403 classifier
   // parks on: park now, without waiting for real traffic to trip it again.
   // Operator-only re-enable, identical to the runtime path (four-state model).
@@ -2281,23 +2351,12 @@ export async function snapshotAccountPool({
 }
 
 export function hostStats() {
-  const cpus = os.cpus() || []
-  const n = cpus.length || 1
-  const [load1, load5, load15] = os.loadavg()
-  const total = os.totalmem()
-  const free = os.freemem()
-  const used = Math.max(0, total - free)
+  const host = readLocalHostStats()
   const mem = process.memoryUsage()
+  const disks = localDisks()
   return {
-    cpu_count: n,
-    load1,
-    load5,
-    load15,
-    cpu_pct: Math.round(Math.min(1000, (load1 / n) * 1000)) / 10,
-    mem_total: total,
-    mem_free: free,
-    mem_used: used,
-    mem_pct: total ? Math.round((used / total) * 1000) / 10 : 0,
+    ...host,
+    ...(disks.length ? { disks } : {}),
     rss: mem.rss,
     heap_used: mem.heapUsed,
     heap_total: mem.heapTotal,
@@ -2932,7 +2991,22 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     reset_credits: isCodex ? v.reset_credits || v.codex?.reset_credits || null : null,
     codex_credits: isCodex ? v.codex_credits || v.codex?.credits || null : null,
     claude_reset_credits: isCodex ? null : v.claude_reset_credits || null,
-    plan_type: isCodex ? v.plan_type || null : null,
+    plan_type: isCodex
+      ? v.plan_type ||
+        v.chatgpt_plan_type ||
+        v.codex?.plan_type ||
+        v.codex?.chatgpt_plan_type ||
+        v.codex_usage?.plan_type ||
+        null
+      : null,
+    chatgpt_plan_type: isCodex
+      ? v.chatgpt_plan_type ||
+        v.plan_type ||
+        v.codex?.chatgpt_plan_type ||
+        v.codex?.plan_type ||
+        v.codex_usage?.plan_type ||
+        null
+      : null,
     chatgpt_subscription_active_until: isCodex ? v.chatgpt_subscription_active_until || null : null,
     subscription_expires_at: v.subscription_expires_at || null,
     subscription_expires_source: v.subscription_expires_source || null,
@@ -3011,6 +3085,9 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     // Claude unit circuit (Codex has its own failover set and never trips it).
     circuit,
     refresh_error: v.refresh_error || v.claude?.refresh_error || runtime?.refresh_error || null,
+    refresh_error_at:
+      v.refresh_error_at || v.claude?.refresh_error_at || runtime?.refresh_error_at || workerCred?.observed_at || null,
+    revoked_at: v.revoked_at || v.invalid_at || null,
     ...(isCodex
       ? {
           sessions: codexSessions,

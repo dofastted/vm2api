@@ -804,6 +804,22 @@ test('zero-width Unicode cloaking does not evade clone detection', () => {
   )
   assert.equal(detectCloneHarness({}, { system: '你是 Keli Agent，智能助手。' }), 'keli_agent')
   assert.equal(detectCloneHarness({}, { system: '你是 Toonflow 视频助手。' }), 'toonflow')
+  assert.equal(
+    detectCloneHarness({}, { system: 'You are Code\u200BBuddy Code.\n\n# Doing tasks\n# Tone and style' }),
+    'codebuddy',
+  )
+  assert.equal(detectCloneHarness({}, { system: '你是 WorkBuddy 编程助手。' }), 'codebuddy')
+  assert.equal(
+    detectCloneHarness({}, { system: '<codebuddy_background_info>\nmodel=eval\n</codebuddy_background_info>' }),
+    'codebuddy',
+  )
+  assert.equal(
+    detectCloneHarness({}, { system: 'Docs: /opt/wb/node_modules/@tencent-ai/codebuddy-code/dist/' }),
+    'codebuddy',
+  )
+  assert.equal(detectCloneHarness({}, { system: 'https://cnb.cool/codebuddy/codebuddy-code/-/issues' }), 'codebuddy')
+  assert.equal(detectCloneHarness({ 'user-agent': 'codebuddy-code/1.2.3' }, {}), 'codebuddy')
+  assert.equal(detectCloneHarness({}, { system: 'Compare CodeBuddy with Claude Code.' }), null)
   assert.equal(detectCloneHarness({}, { tools: [{ name: '__pi_deferred_placeholder__' }] }), 'pi')
 })
 

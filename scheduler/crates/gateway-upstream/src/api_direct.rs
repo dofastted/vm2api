@@ -42,6 +42,12 @@ impl PoolKey {
         let trimmed = proxy_url.unwrap_or("").trim();
         let normalized = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("direct") {
             String::new()
+        } else if let Some((scheme, rest)) = trimmed.split_once("://") {
+            if scheme.eq_ignore_ascii_case("socks5") {
+                format!("socks5h://{rest}")
+            } else {
+                trimmed.to_owned()
+            }
         } else {
             trimmed.to_owned()
         };
@@ -1637,5 +1643,47 @@ mod tests {
             strip_model_prefix("OpenRouter/gpt-5.4", Some("openrouter")),
             "gpt-5.4"
         );
+    }
+
+    #[test]
+    fn pool_key_normalizes_socks5_to_socks5h_for_remote_dns() {
+        let lower = PoolKey::normalize(
+            Some("  socks5://user:pass@127.0.0.1:1080  "),
+            UpstreamTlsMode::Default,
+        );
+        let upper = PoolKey::normalize(
+            Some("SOCKS5://user:pass@127.0.0.1:1080"),
+            UpstreamTlsMode::Default,
+        );
+        let remote_dns = PoolKey::normalize(
+            Some("socks5h://user:pass@127.0.0.1:1080"),
+            UpstreamTlsMode::Default,
+        );
+        assert_eq!(lower.proxy_url, "socks5h://user:pass@127.0.0.1:1080");
+        assert_eq!(upper, lower);
+        assert_eq!(remote_dns, lower);
+
+        assert_eq!(
+            PoolKey::normalize(Some("http://127.0.0.1:8080"), UpstreamTlsMode::Default).proxy_url,
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            PoolKey::normalize(Some("DIRECT"), UpstreamTlsMode::Default).proxy_url,
+            ""
+        );
+        assert_eq!(
+            PoolKey::normalize(None, UpstreamTlsMode::Default).proxy_url,
+            ""
+        );
+
+        // Pooling deduplicates socks5:// and socks5h:// onto one reqwest client.
+        let client = ApiDirectClient::default();
+        client
+            .client_for_proxy(Some("socks5://user:pass@127.0.0.1:1080"))
+            .expect("socks5 proxy client builds");
+        client
+            .client_for_proxy(Some("socks5h://user:pass@127.0.0.1:1080"))
+            .expect("socks5h proxy client reuses pool entry");
+        assert_eq!(client.clients.len(), 1);
     }
 }

@@ -633,6 +633,7 @@ export function readWorkerCredentialFile(homeDir) {
         mode: 'apikey',
         access_token: apiKey,
         api_key: apiKey,
+        ...(api?.baseUrl || api?.base_url ? { base_url: api.baseUrl || api.base_url } : {}),
         refresh_token: '',
         expires_at: null,
         email: api?.email || null,
@@ -1252,7 +1253,14 @@ export function restoreScheduleAfterLiveCredential(vm, { operatorImport = false 
 export function persistOauthToVm(
   vmPath,
   cred,
-  { acceptLiveGrant = false, operatorImport = false, forceReseed = false, lifecycleTracker = null, actor = null } = {},
+  {
+    acceptLiveGrant = false,
+    operatorImport = false,
+    forceReseed = false,
+    lifecycleTracker = null,
+    actor = null,
+    machineProfileOptions = null,
+  } = {},
 ) {
   if (!vmPath || !fs.existsSync(vmPath)) return null
   const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
@@ -1323,7 +1331,10 @@ export function persistOauthToVm(
         orgUuid: vm.claude.org_uuid || null,
         timezoneHint: validTimezone(vm.proxy?.geo?.timezone) || validTimezone(vm.timezone) || undefined,
       },
-      { forceReseed },
+      {
+        ...(machineProfileOptions && typeof machineProfileOptions === 'object' ? machineProfileOptions : {}),
+        forceReseed,
+      },
     )
     if (!vm.timezone && profile?.timezone) vm.timezone = profile.timezone
     if (!vm.locale && profile?.locale) vm.locale = profile.locale

@@ -212,6 +212,13 @@ static CLONE_KELI_1: LazyLock<Regex> =
 static CLONE_KELI_2: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bKeli Agent\b").unwrap());
 static CLONE_TOONFLOW: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?im)^\s*你是\s*Toonflow\b").unwrap());
+static CLONE_CODEBUDDY_1: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^\s*(?:You are|你是)\s*(?:CodeBuddy|WorkBuddy)\b").unwrap());
+static CLONE_CODEBUDDY_2: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<codebuddy_background_info>").unwrap());
+static CLONE_CODEBUDDY_3: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:@tencent-ai/codebuddy-code|cnb\.cool/codebuddy/codebuddy-code)").unwrap()
+});
 
 // Header clone detection regexes
 static UA_OMP_RE: LazyLock<Regex> =
@@ -225,6 +232,8 @@ static UA_CODEX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bcodex_cli(?:_rs)?\b").unwrap());
 static UA_CLINE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:cline|roo-code|kilo-code)\b").unwrap());
+static UA_CODEBUDDY_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:codebuddy|workbuddy)\b").unwrap());
 static LOCAL_AGENT_EP_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bcc_entrypoint\s*=\s*local-agent\b").unwrap());
 
@@ -937,6 +946,11 @@ fn verify_direct_claude_code_headers_map(
     }
 }
 
+/// Public direct official Claude Code header check (`verifyDirectClaudeCodeHeaders` parity).
+pub fn verify_direct_claude_code_headers(headers: &HeaderMap, require_code_beta: bool) -> bool {
+    verify_direct_claude_code_headers_map(&normalize_headers(headers), require_code_beta).ok
+}
+
 pub fn text_matches_clone_signature(raw_text: &str) -> Option<&'static str> {
     let text = strip_invisible_unicode(raw_text);
     if text.trim().is_empty() {
@@ -986,6 +1000,12 @@ pub fn text_matches_clone_signature(raw_text: &str) -> Option<&'static str> {
     }
     if CLONE_TOONFLOW.is_match(&text) {
         return Some("toonflow");
+    }
+    if CLONE_CODEBUDDY_1.is_match(&text)
+        || CLONE_CODEBUDDY_2.is_match(&text)
+        || CLONE_CODEBUDDY_3.is_match(&text)
+    {
+        return Some("codebuddy");
     }
     None
 }
@@ -1071,6 +1091,9 @@ fn detect_clone_harness_map(h: &BTreeMap<String, String>, body: &Value) -> Optio
     }
     if UA_CLINE_RE.is_match(&ua) {
         return Some("cline");
+    }
+    if UA_CODEBUDDY_RE.is_match(&ua) {
+        return Some("codebuddy");
     }
 
     if let Some(tools) = body.get("tools").and_then(Value::as_array) {

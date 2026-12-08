@@ -9,7 +9,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 
 MODEL = re.compile(r"[a-z0-9][a-z0-9._-]{0,99}\Z")
@@ -82,14 +82,69 @@ def _resolve_oauth_clients(oauth_clients=None):
 GOOGLE_USERINFO = "https://www.googleapis.com/oauth2/v2/userinfo"
 CODE_ASSIST = "https://cloudcode-pa.googleapis.com/v1internal:"
 CODE_ASSIST_DAILY = "https://daily-cloudcode-pa.googleapis.com/v1internal:"
-ANTIGRAVITY_VERSION = "2.35.2"
-ANTIGRAVITY_USER_AGENT = f"antigravity/hub/{ANTIGRAVITY_VERSION} linux/amd64"
+CODE_ASSIST_SANDBOX = "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:"
+ANTIGRAVITY_IDE_VERSION = "4.3.0"
+NATIVE_OAUTH_USER_AGENT = f"vscode/1.X.X (Antigravity/{ANTIGRAVITY_IDE_VERSION})"
+ANTIGRAVITY_VERSION = "2.34.0"
+ANTIGRAVITY_HUB_CL = "1026637980"
 ANTIGRAVITY_API_CLIENT = "gl-node/22.21.1"
-ANTIGRAVITY_FALLBACK_USER_AGENTS = (
-    f"antigravity/{ANTIGRAVITY_VERSION} linux/amd64 google-api-nodejs-client/10.3.0",
-    "antigravity/1.5.18 (aidev_client; os_type=linux; arch=amd64)",
-    f"antigravity/hub/{ANTIGRAVITY_VERSION} (aidev_client; os_type=linux; arch=amd64)",
-)
+OAUTH_REFRESH_INVALID_GRANT_BACKOFF_SECS = 0.5
+OAUTH_REFRESH_429_BACKOFF_SECS = 1.5
+LOAD_ASSIST_429_BACKOFF_SECS = 0.5
+_STRICT_PROXY_SCHEMES = ("socks5h", "socks5", "http", "https")
+
+
+def _normalize_platform(platform):
+    raw = platform.strip().lower() if isinstance(platform, str) else ""
+    if raw in ("win", "win32", "windows", "windows_amd64"):
+        return "windows"
+    return "linux"
+
+
+def build_hub_user_agent(platform=None):
+    os_type = _normalize_platform(platform)
+    return (
+        f"antigravity/hub/{ANTIGRAVITY_VERSION} "
+        f"(aidev_client; os_type={os_type}; arch=amd64; cl={ANTIGRAVITY_HUB_CL})"
+    )
+
+
+def _normalize_strict_proxy_url(proxy_url):
+    if not isinstance(proxy_url, str):
+        return None
+    trimmed = proxy_url.strip()
+    if not trimmed or len(trimmed) > 4096 or any(ch in trimmed for ch in "\r\n\x00"):
+        return None
+    try:
+        parsed = urlsplit(trimmed)
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in _STRICT_PROXY_SCHEMES:
+        return None
+    if not parsed.hostname or parsed.query or parsed.fragment:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        if scheme not in ("http", "https"):
+            return None
+    elif not 1 <= port <= 65535:
+        return None
+    if scheme == "socks5":
+        return "socks5h://" + trimmed[len("socks5://") :]
+    return trimmed
+
+
+def build_hub_fallback_user_agents(platform=None):
+    os_type = _normalize_platform(platform)
+    return (f"antigravity/hub/{ANTIGRAVITY_VERSION} {os_type}/amd64",)
+
+
+ANTIGRAVITY_USER_AGENT = build_hub_user_agent("linux")
+ANTIGRAVITY_FALLBACK_USER_AGENTS = build_hub_fallback_user_agents("linux")
 GEMINI_API = "https://generativelanguage.googleapis.com/v1beta"
 GEMINI_MODELS = GEMINI_API + "/models?pageSize=1000"
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin", "LANG": "C.UTF-8"}
@@ -215,16 +270,26 @@ def _redact_proxy_error(raw, proxy_url=None):
 
 
 def get_json(proxy_url, url, header=None, body=None, *, timeout=10):
+    strict_proxy = _normalize_strict_proxy_url(proxy_url)
+    if not strict_proxy:
+        return 0, {"_transport_error": "bound proxy_url is required (direct connection disabled)"}
     config_lines = [
-        f"proxy = {json.dumps(proxy_url)}\n",
+        f"proxy = {json.dumps(strict_proxy)}\n",
         'noproxy = ""\n',
     ]
+    has_user_agent = False
     if isinstance(header, str):
+        if header.lower().startswith("user-agent:"):
+            has_user_agent = True
         config_lines.append(f"header = {json.dumps(header)}\n")
     elif isinstance(header, (list, tuple)):
         for item in header:
             if isinstance(item, str) and item:
+                if item.lower().startswith("user-agent:"):
+                    has_user_agent = True
                 config_lines.append(f"header = {json.dumps(item)}\n")
+    if not has_user_agent:
+        config_lines.append(f"header = {json.dumps(f'User-Agent: {NATIVE_OAUTH_USER_AGENT}')}\n")
     args = [
         "curl",
         "--disable",
@@ -423,10 +488,14 @@ def classify_http_error(status, payload, *, default_code="gemini_inference_faile
 
 
 def post_form_json(proxy_url, url, form_fields, *, timeout=10):
+    strict_proxy = _normalize_strict_proxy_url(proxy_url)
+    if not strict_proxy:
+        return 0, {"_transport_error": "bound proxy_url is required (direct connection disabled)"}
     encoded = urlencode(form_fields)
     config_lines = [
-        f"proxy = {json.dumps(proxy_url)}\n",
+        f"proxy = {json.dumps(strict_proxy)}\n",
         'noproxy = ""\n',
+        f"header = {json.dumps(f'User-Agent: {NATIVE_OAUTH_USER_AGENT}')}\n",
         f"data-binary = {json.dumps(encoded)}\n",
     ]
     args = [
@@ -482,7 +551,9 @@ def _oauth_client_order(auth_method=None, wif_provider=None, oauth_client_key=No
     if client_key in ("gemini_cli", "geminicli") or method_tag in ("gemini_cli", "geminicli"):
         preferred = ("geminicli", "consumer", "enterprise", "cloud")
     elif (
-        client_key in ("cloud", "gcp", "business_licensed_enterprise")
+        client_key in ("cloud", "gcp", "antigravity_gcp", "business_licensed_enterprise")
+        or "gcp" in client_key
+        or "vertex" in client_key
         or method_tag in ("business_licensed_enterprise", "gcp")
         or is_gcp_tos is True
     ):
@@ -527,6 +598,7 @@ def refresh_oauth_token(
     wif_provider=None,
     oauth_clients=None,
     oauth_client_key=None,
+    oauth_client_id=None,
     is_gcp_tos=None,
 ):
     if not isinstance(refresh_token, str) or not REFRESH_TOKEN_RE.fullmatch(refresh_token):
@@ -544,8 +616,20 @@ def refresh_oauth_token(
         oauth_client_key=oauth_client_key,
         is_gcp_tos=is_gcp_tos,
     )
+    hinted_client_id = (
+        oauth_client_id.strip()
+        if isinstance(oauth_client_id, str) and oauth_client_id.strip()
+        else None
+    )
     seen_ids = set()
     clients = []
+    if hinted_client_id:
+        for name in order:
+            entry = configured.get(name)
+            if entry and entry[1] == hinted_client_id and entry[1] not in seen_ids:
+                seen_ids.add(entry[1])
+                clients.append((name, *entry))
+                break
     for name in order:
         entry = configured.get(name)
         if not entry:
@@ -568,69 +652,103 @@ def refresh_oauth_token(
         }
         if client_secret:
             form["client_secret"] = client_secret
-        status, data = post_form_json(proxy_url, token_url, form, timeout=10)
-        last_status = status
-        if status == 200:
-            access_token = data.get("access_token")
-            if not isinstance(access_token, str) or not ACCESS_TOKEN_RE.fullmatch(access_token):
-                return {"state": "error", "error": "invalid_access_token"}
-            raw_expires = data.get("expires_in")
-            try:
-                expires_in = int(raw_expires) if raw_expires is not None else 3600
-            except (TypeError, ValueError):
-                expires_in = 3600
-            if expires_in <= 0 or expires_in > 31536000:
-                expires_in = 3600
-            expiry_iso = datetime.fromtimestamp(
-                int(time.time()) + expires_in, timezone.utc
-            ).strftime("%Y-%m-%dT%H:%M:%SZ")
-            rotated = data.get("refresh_token")
-            effective_rt = (
-                rotated
-                if isinstance(rotated, str) and REFRESH_TOKEN_RE.fullmatch(rotated)
-                else refresh_token
-            )
-            token_type = data.get("token_type")
-            if not isinstance(token_type, str) or not token_type.strip():
-                token_type = "Bearer"
-            token_doc = {
-                "token": {
-                    "access_token": access_token,
-                    "token_type": token_type,
-                    "refresh_token": effective_rt,
-                    "expiry": expiry_iso,
-                },
-                "auth_method": resolved_method,
-                "oauth_client_id": client_id,
-                "oauth_client_key": client_key_name,
-            }
-            if isinstance(is_gcp_tos, bool):
-                token_doc["is_gcp_tos"] = is_gcp_tos
-            if provider:
-                token_doc["wif_provider"] = provider
-                token_doc["saved_wif_provider"] = provider
-            id_token_email = _email_from_id_token(data.get("id_token"))
-            if id_token_email:
-                token_doc["id_token_email"] = id_token_email
-                if not token_doc.get("principal_email"):
-                    token_doc["principal_email"] = id_token_email
-            return {"state": "ok", "token_doc": token_doc}
+        status = 0
+        data = {}
+        err_code = ""
+        for attempt in range(2):
+            status, data = post_form_json(proxy_url, token_url, form, timeout=10)
+            last_status = status
+            if status == 200:
+                access_token = data.get("access_token")
+                if not isinstance(access_token, str) or not ACCESS_TOKEN_RE.fullmatch(access_token):
+                    return {"state": "error", "error": "invalid_access_token"}
+                raw_expires = data.get("expires_in")
+                try:
+                    expires_in = int(raw_expires) if raw_expires is not None else 3600
+                except (TypeError, ValueError):
+                    expires_in = 3600
+                if expires_in <= 0 or expires_in > 31536000:
+                    expires_in = 3600
+                expiry_iso = datetime.fromtimestamp(
+                    int(time.time()) + expires_in, timezone.utc
+                ).strftime("%Y-%m-%dT%H:%M:%SZ")
+                rotated = data.get("refresh_token")
+                effective_rt = (
+                    rotated
+                    if isinstance(rotated, str) and REFRESH_TOKEN_RE.fullmatch(rotated)
+                    else refresh_token
+                )
+                token_type = data.get("token_type")
+                if not isinstance(token_type, str) or not token_type.strip():
+                    token_type = "Bearer"
+                token_doc = {
+                    "token": {
+                        "access_token": access_token,
+                        "token_type": token_type,
+                        "refresh_token": effective_rt,
+                        "expiry": expiry_iso,
+                    },
+                    "auth_method": resolved_method,
+                    "oauth_client_id": client_id,
+                    "oauth_client_key": client_key_name,
+                }
+                if isinstance(is_gcp_tos, bool):
+                    token_doc["is_gcp_tos"] = is_gcp_tos
+                if provider:
+                    token_doc["wif_provider"] = provider
+                    token_doc["saved_wif_provider"] = provider
+                id_token_email = _email_from_id_token(data.get("id_token"))
+                if id_token_email:
+                    token_doc["id_token_email"] = id_token_email
+                    if not token_doc.get("principal_email"):
+                        token_doc["principal_email"] = id_token_email
+                return {"state": "ok", "token_doc": token_doc}
 
-        err_code = data.get("error") if isinstance(data.get("error"), str) else ""
-        last_error = err_code
-        last_message = _sanitize_error_message(
-            data.get("error_description") or data.get("_transport_error")
-        )
-        # Retry across all remaining OAuth clients on client mismatch or invalid_grant.
+            err_code = data.get("error") if isinstance(data.get("error"), str) else ""
+            last_error = err_code
+            last_message = _sanitize_error_message(
+                data.get("error_description") or data.get("_transport_error")
+            )
+            # Align with Antigravity-Manager: back off on 429 rate-limit before a single retry,
+            # and confirm invalid_grant once when no fallback OAuth client remains.
+            if status == 429 and attempt == 0:
+                if OAUTH_REFRESH_429_BACKOFF_SECS > 0:
+                    time.sleep(OAUTH_REFRESH_429_BACKOFF_SECS)
+                continue
+            if (
+                status in (400, 401)
+                and err_code == "invalid_grant"
+                and attempt == 0
+                and idx + 1 >= len(clients)
+            ):
+                if OAUTH_REFRESH_INVALID_GRANT_BACKOFF_SECS > 0:
+                    time.sleep(OAUTH_REFRESH_INVALID_GRANT_BACKOFF_SECS)
+                continue
+            break
+
+        # Never cycle remaining OAuth clients on 429 rate-limit.
+        if status == 429:
+            break
+        # Retry across remaining OAuth clients on client mismatch or confirmed invalid_grant.
         if (
             idx + 1 < len(clients)
-            and status in (400, 401)
+            and status in (400, 401, 403)
             and err_code in ("unauthorized_client", "invalid_client", "invalid_grant")
         ):
             continue
         break
 
     err_lower = (last_error or "").strip().lower()
+    if last_status == 429:
+        out = {
+            "state": "error",
+            "error": err_lower or "rate_limited",
+            "error_kind": "rate_limited",
+            "http_status": 429,
+        }
+        if last_message:
+            out["error_message"] = last_message
+        return out
     if last_status in (400, 401) and err_lower == "invalid_grant":
         out = {
             "state": "reauth_required",
@@ -641,7 +759,7 @@ def refresh_oauth_token(
         if last_message:
             out["error_message"] = last_message
         return out
-    if last_status in (400, 401) and err_lower in ("invalid_client", "unauthorized_client"):
+    if last_status in (400, 401, 403) and err_lower in ("invalid_client", "unauthorized_client"):
         out = {
             "state": "error",
             "error": err_lower,
@@ -663,7 +781,7 @@ def refresh_oauth_token(
     return out
 
 
-def probe_oauth_refresh_import(proxy_url, oauth_token, *, oauth_clients=None):
+def probe_oauth_refresh_import(proxy_url, oauth_token, *, oauth_clients=None, platform=None):
     if not isinstance(oauth_token, dict):
         return {"account": checked("error")}
     refresh_token = oauth_token.get("refresh_token")
@@ -688,6 +806,7 @@ def probe_oauth_refresh_import(proxy_url, oauth_token, *, oauth_clients=None):
         wif_provider=wif_provider,
         oauth_clients=oauth_clients,
         oauth_client_key=oauth_client_key,
+        oauth_client_id=oauth_client_id_hint,
         is_gcp_tos=is_gcp_tos,
     )
     if refreshed.get("state") == "ok" and isinstance(refreshed.get("token_doc"), dict):
@@ -706,7 +825,14 @@ def probe_oauth_refresh_import(proxy_url, oauth_token, *, oauth_clients=None):
             probe_doc["project_id"] = project_hint
         if email_hint and not probe_doc.get("principal_email"):
             probe_doc["principal_email"] = email_hint
-        account = probe_oauth_token(proxy_url, probe_doc, imported=False)
+        account = probe_oauth_token(proxy_url, probe_doc, imported=False, platform=platform)
+        if account.get("http_status") == 429 or account.get("error_kind") == "rate_limited":
+            out = {"account": account, "error_kind": "rate_limited", "http_status": 429}
+            if isinstance(account.get("error_code"), str) and account["error_code"]:
+                out["error"] = account["error_code"]
+            if isinstance(account.get("error_message"), str) and account["error_message"]:
+                out["error_message"] = account["error_message"]
+            return out
         if account.get("state") in ("ok", "partial"):
             email = account.get("principal_email") or account.get("email") or token_doc.get("id_token_email") or email_hint
             if isinstance(email, str) and email:
@@ -720,14 +846,20 @@ def probe_oauth_refresh_import(proxy_url, oauth_token, *, oauth_clients=None):
 
     err_code = refreshed.get("error")
     err_msg = refreshed.get("error_message")
+    err_kind = refreshed.get("error_kind")
+    http_status = refreshed.get("http_status")
     extra = {}
     if isinstance(err_code, str) and err_code:
         extra["error_code"] = err_code
     if isinstance(err_msg, str) and err_msg:
         extra["error_message"] = err_msg
+    if isinstance(err_kind, str) and err_kind:
+        extra["error_kind"] = err_kind
+    if type(http_status) is int and 100 <= http_status <= 599:
+        extra["http_status"] = http_status
     import_state = (
         "reauth_required"
-        if refreshed.get("error_kind") == "oauth_client_mismatch"
+        if err_kind == "oauth_client_mismatch"
         else (refreshed.get("state") or "error")
     )
     out = {"account": checked(import_state, **extra)}
@@ -735,6 +867,10 @@ def probe_oauth_refresh_import(proxy_url, oauth_token, *, oauth_clients=None):
         out["error"] = err_code
     if isinstance(err_msg, str) and err_msg:
         out["error_message"] = err_msg
+    if isinstance(err_kind, str) and err_kind:
+        out["error_kind"] = err_kind
+    if type(http_status) is int and 100 <= http_status <= 599:
+        out["http_status"] = http_status
     return out
 
 
@@ -1102,6 +1238,8 @@ def _refresh_profile_token(proxy_url, profile, token, *, oauth_clients=None):
         wif_provider=token.get("wif_provider") or token.get("saved_wif_provider"),
         oauth_clients=oauth_clients,
         oauth_client_key=token.get("oauth_client_key"),
+        oauth_client_id=token.get("oauth_client_id"),
+        is_gcp_tos=token.get("is_gcp_tos") if isinstance(token.get("is_gcp_tos"), bool) else None,
     )
     if refreshed.get("state") == "ok" and isinstance(refreshed.get("token_doc"), dict):
         merged = _merge_refreshed_token_doc(token, refreshed["token_doc"])
@@ -1122,11 +1260,14 @@ def _fetch_available_models_request(
     prefer_empty_body=False,
     timeout=FETCH_MODELS_TIMEOUT,
     deadline=None,
+    bases=None,
 ):
-    bases = (CODE_ASSIST_DAILY, CODE_ASSIST)
+    # Align with Antigravity-Manager (quota.rs): Daily -> Sandbox by default
+    # (Prod cloudcode-pa returns conflicting quota readings vs Daily/Sandbox).
+    endpoint_bases = tuple(bases) if bases else (CODE_ASSIST_DAILY, CODE_ASSIST_SANDBOX)
     last_status = 0
     last_data = {}
-    for base_idx, base_url in enumerate(bases):
+    for base_idx, base_url in enumerate(endpoint_bases):
         url = base_url + "fetchAvailableModels"
         if prefer_empty_body:
             bodies = [{}] + ([{"project": project_id}] if project_id else [])
@@ -1149,12 +1290,68 @@ def _fetch_available_models_request(
                 continue
             if status == 400 and body_idx + 1 < len(bodies):
                 continue
+            if status == 429 and base_idx + 1 < len(endpoint_bases):
+                if LOAD_ASSIST_429_BACKOFF_SECS > 0:
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining < 2.0:
+                            return last_status, last_data
+                        time.sleep(min(LOAD_ASSIST_429_BACKOFF_SECS, max(0.0, remaining - 2.0)))
+                    else:
+                        time.sleep(LOAD_ASSIST_429_BACKOFF_SECS)
+                should_fallback_base = True
+                break
             if status == 0 or status >= 500:
                 should_fallback_base = True
                 break
             return status, data
-        if not should_fallback_base or base_idx + 1 >= len(bases):
+        if not should_fallback_base or base_idx + 1 >= len(endpoint_bases):
             break
+    return last_status, last_data
+
+
+def _fetch_quota_summary_request(
+    proxy_url,
+    headers,
+    project_body,
+    *,
+    timeout=FETCH_MODELS_TIMEOUT,
+    deadline=None,
+    bases=None,
+):
+    endpoint_bases = tuple(bases) if bases else (CODE_ASSIST_DAILY, CODE_ASSIST_SANDBOX)
+    last_status = 0
+    last_data = {}
+    for base_idx, base_url in enumerate(endpoint_bases):
+        req_timeout = timeout
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining < 2.0 and base_idx > 0:
+                return last_status, last_data
+            req_timeout = max(4, min(timeout, int(remaining)))
+        status, data = get_json(
+            proxy_url,
+            base_url + "retrieveUserQuotaSummary",
+            headers,
+            project_body,
+            timeout=req_timeout,
+        )
+        last_status, last_data = status, data
+        if status == 200 or status in (401, 403):
+            return status, data
+        if status == 429 and base_idx + 1 < len(endpoint_bases):
+            if LOAD_ASSIST_429_BACKOFF_SECS > 0:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining < 2.0:
+                        return last_status, last_data
+                    time.sleep(min(LOAD_ASSIST_429_BACKOFF_SECS, max(0.0, remaining - 2.0)))
+                else:
+                    time.sleep(LOAD_ASSIST_429_BACKOFF_SECS)
+            continue
+        if (status == 0 or status >= 500) and base_idx + 1 < len(endpoint_bases):
+            continue
+        return status, data
     return last_status, last_data
 
 
@@ -1178,6 +1375,14 @@ def _refresh_error_account(refresh_res):
             error_message=err_msg or "OAuth 客户端凭证与刷新令牌不匹配，请检查宿主 OAuth 配置",
             http_status=503,
             error_kind="oauth_client_mismatch",
+        )
+    if err_kind == "rate_limited" or http_status == 429:
+        return checked(
+            "error",
+            error_code="gemini_quota_exhausted",
+            error_message=err_msg or "Google OAuth 刷新触发限流 (429)",
+            http_status=429,
+            error_kind="rate_limited",
         )
     if isinstance(refresh_res, dict) and refresh_res.get("state") == "reauth_required":
         return checked(
@@ -1243,7 +1448,7 @@ def refresh_profile_oauth_token(
     }
 
 
-def probe_oauth(proxy_url, profile, *, oauth_clients=None):
+def probe_oauth(proxy_url, profile, *, oauth_clients=None, platform=None):
     token = read_token(profile)
     if token is None:
         return checked(
@@ -1273,7 +1478,7 @@ def probe_oauth(proxy_url, profile, *, oauth_clients=None):
                 if at_expired or refresh_res.get("state") == "reauth_required":
                     return _refresh_error_account(refresh_res)
                 pre_refresh_error = refresh_res
-    result = probe_oauth_token(proxy_url, token)
+    result = probe_oauth_token(proxy_url, token, platform=platform)
     if result.get("state") == "reauth_required" and not refreshed_already:
         if pre_refresh_error is not None:
             return _refresh_error_account(pre_refresh_error)
@@ -1284,13 +1489,13 @@ def probe_oauth(proxy_url, profile, *, oauth_clients=None):
                 proxy_url, profile, token, oauth_clients=oauth_clients
             )
             if merged is not None:
-                result = probe_oauth_token(proxy_url, merged)
+                result = probe_oauth_token(proxy_url, merged, platform=platform)
             elif isinstance(refresh_res, dict):
                 return _refresh_error_account(refresh_res)
     return result
 
 
-def fetch_oauth_models(proxy_url, profile, *, project_id=None, oauth_clients=None):
+def fetch_oauth_models(proxy_url, profile, *, project_id=None, oauth_clients=None, platform=None):
     token = read_token(profile)
     if token is None:
         return checked(
@@ -1326,14 +1531,16 @@ def fetch_oauth_models(proxy_url, profile, *, project_id=None, oauth_clients=Non
         or text(token.get("project_id"))
         or _read_cached_project_id(profile)
     )
+    hub_ua = build_hub_user_agent(platform)
     headers = _code_assist_headers(
-        f"Authorization: Bearer {access_token}", ANTIGRAVITY_USER_AGENT
+        f"Authorization: Bearer {access_token}", hub_ua
     )
     status, data = _fetch_available_models_request(
         proxy_url,
         headers,
         project_id=effective_project,
         prefer_empty_body=True,
+        bases=(CODE_ASSIST_DAILY, CODE_ASSIST, CODE_ASSIST_SANDBOX),
     )
     if status == 401 and not refreshed_already:
         merged, refresh_res = _refresh_profile_token(
@@ -1342,13 +1549,14 @@ def fetch_oauth_models(proxy_url, profile, *, project_id=None, oauth_clients=Non
         if merged is not None:
             access_token = merged["token"]["access_token"]
             headers = _code_assist_headers(
-                f"Authorization: Bearer {access_token}", ANTIGRAVITY_USER_AGENT
+                f"Authorization: Bearer {access_token}", hub_ua
             )
             status, data = _fetch_available_models_request(
                 proxy_url,
                 headers,
                 project_id=effective_project,
                 prefer_empty_body=True,
+                bases=(CODE_ASSIST_DAILY, CODE_ASSIST, CODE_ASSIST_SANDBOX),
             )
         elif isinstance(refresh_res, dict):
             return _refresh_error_account(refresh_res)
@@ -1375,7 +1583,7 @@ def _code_assist_headers(auth_header, user_agent):
     return headers
 
 
-def probe_oauth_token(proxy_url, token, *, imported=False):
+def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
     credential = token.get("token")
     if not isinstance(credential, dict):
         return checked("error")
@@ -1385,14 +1593,17 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
     ):
         return checked("error")
     auth_header = f"Authorization: Bearer {access_token}"
-    assist_base = CODE_ASSIST
-    code_assist_headers = _code_assist_headers(auth_header, ANTIGRAVITY_USER_AGENT)
+    os_type = _normalize_platform(platform)
+    primary_ua = build_hub_user_agent(os_type)
+    # Align with Antigravity-Manager: Daily primary -> Prod -> Sandbox.
+    assist_base = CODE_ASSIST_DAILY
+    code_assist_headers = _code_assist_headers(auth_header, primary_ua)
     metadata = {
         "metadata": {
             "ideName": "antigravity",
             "ideType": "ANTIGRAVITY",
             "ideVersion": ANTIGRAVITY_VERSION,
-            "platform": "LINUX_AMD64",
+            "platform": "WINDOWS_AMD64" if os_type == "windows" else "LINUX_AMD64",
             "pluginType": "GEMINI",
         }
     }
@@ -1407,16 +1618,20 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
         )
         user_status, user_data = user.result()
         assist_status, assist_data = assist.result()
-    if (
+    client_unsupported = (
         assist_status == 200
         and parse_ineligibility(assist_data)[0] == "client_unsupported"
-    ) or assist_status in (0, 400, 404, 429, 500, 502, 503, 504):
+    )
+    if client_unsupported:
+        other_uas = [
+            ua for ua in build_hub_fallback_user_agents(os_type) if ua != primary_ua
+        ]
         fallback_candidates = [
-            (CODE_ASSIST, fallback_ua)
-            for fallback_ua in ANTIGRAVITY_FALLBACK_USER_AGENTS
+            (CODE_ASSIST_DAILY, fallback_ua) for fallback_ua in other_uas
         ] + [
-            (CODE_ASSIST_DAILY, ANTIGRAVITY_USER_AGENT),
-            (CODE_ASSIST_DAILY, ANTIGRAVITY_FALLBACK_USER_AGENTS[0]),
+            (CODE_ASSIST, primary_ua),
+            *((CODE_ASSIST, other_uas[0]) for _ in (0,) if other_uas),
+            (CODE_ASSIST_SANDBOX, primary_ua),
         ]
         fallback_deadline = time.monotonic() + LOAD_ASSIST_FALLBACK_BUDGET_SECS
         for fb_base, fallback_ua in fallback_candidates:
@@ -1440,6 +1655,35 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
                 assist_status, assist_data = fb_status, fb_data
                 code_assist_headers = fallback_headers
                 break
+    elif assist_status in (0, 400, 404, 429, 500, 502, 503, 504):
+        # Never mutate User-Agent on 429/transient errors (avoids WAF multi-fingerprint bursts).
+        # Align with Antigravity-Manager (quota.rs): Daily -> Sandbox (-> Prod).
+        fallback_bases = (
+            (CODE_ASSIST_SANDBOX,)
+            if assist_status in (400, 429)
+            else (CODE_ASSIST_SANDBOX, CODE_ASSIST)
+        )
+        fallback_deadline = time.monotonic() + LOAD_ASSIST_FALLBACK_BUDGET_SECS
+        for fb_base in fallback_bases:
+            remaining = fallback_deadline - time.monotonic()
+            if remaining < 2.0:
+                break
+            if assist_status == 429 and LOAD_ASSIST_429_BACKOFF_SECS > 0:
+                time.sleep(min(LOAD_ASSIST_429_BACKOFF_SECS, max(0.0, remaining - 2.0)))
+            fb_status, fb_data = get_json(
+                proxy_url,
+                fb_base + "loadCodeAssist",
+                code_assist_headers,
+                metadata,
+                timeout=max(4, min(10, int(remaining))),
+            )
+            if fb_status == 200 and isinstance(fb_data, dict):
+                assist_base = fb_base
+                assist_status, assist_data = fb_status, fb_data
+                break
+            if fb_status in (401, 403, 429):
+                assist_status, assist_data = fb_status, fb_data
+                break
     if imported:
         email = user_data.get("email")
         if user_status in (401, 403) or assist_status in (401, 403):
@@ -1456,19 +1700,24 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
                 http_status=err_info["http_status"],
             )
         if user_status != 200 or assist_status != 200 or not text(email, 254):
-            failed_status, failed_data = (
-                (assist_status, assist_data)
-                if assist_status != 200
-                else (user_status, user_data)
-            )
+            if assist_status == 429:
+                failed_status, failed_data = assist_status, assist_data
+            elif user_status == 429:
+                failed_status, failed_data = user_status, user_data
+            elif assist_status != 200:
+                failed_status, failed_data = assist_status, assist_data
+            else:
+                failed_status, failed_data = user_status, user_data
             err_info = classify_http_error(failed_status, failed_data)
             return checked(
                 "error",
                 error_code=err_info["error_code"],
                 error_message=err_info["error_message"],
                 http_status=err_info["http_status"],
+                **({"error_kind": "rate_limited"} if failed_status == 429 else {}),
             )
     onboard_project = None
+    onboard_rate_limited = None
     if assist_status == 200 and not imported:
         onboard_tier = select_onboard_tier(assist_data)
         if onboard_tier:
@@ -1485,7 +1734,9 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
                 onboard_body,
                 timeout=10,
             )
-            if onboard_status == 200 and isinstance(onboard_data, dict):
+            if onboard_status == 429:
+                onboard_rate_limited = (onboard_status, onboard_data)
+            elif onboard_status == 200 and isinstance(onboard_data, dict):
                 response_obj = onboard_data.get("response")
                 if isinstance(response_obj, dict):
                     onboard_project = project_id_of(
@@ -1503,7 +1754,9 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
                     code_assist_headers,
                     metadata,
                 )
-                if assist_status2 == 200 and isinstance(assist_data2, dict):
+                if assist_status2 == 429:
+                    onboard_rate_limited = (assist_status2, assist_data2)
+                elif assist_status2 == 200 and isinstance(assist_data2, dict):
                     assist_data = assist_data2
     project = (
         project_id_of(assist_data.get("cloudaicompanionProject"))
@@ -1603,7 +1856,9 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
         ]
     model_status = None
     model_data = {}
-    if assist_status == 200:
+    summary_status = None
+    summary_data = {}
+    if assist_status == 200 and onboard_rate_limited is None:
         project_body = {"project": project} if project else {}
         models_deadline = time.monotonic() + float(FETCH_MODELS_TIMEOUT + 8)
         with ThreadPoolExecutor(max_workers=2) as executor:
@@ -1618,12 +1873,12 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
             )
             summary = (
                 executor.submit(
-                    get_json,
+                    _fetch_quota_summary_request,
                     proxy_url,
-                    CODE_ASSIST_DAILY + "retrieveUserQuotaSummary",
                     code_assist_headers,
                     project_body,
                     timeout=FETCH_MODELS_TIMEOUT,
+                    deadline=models_deadline,
                 )
                 if project
                 else None
@@ -1633,6 +1888,20 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
                 summary_status, summary_data = summary.result()
                 if summary_status == 200:
                     account["quota_groups"] = quota_groups(summary_data)
+                elif summary_status == 403:
+                    summary_err = classify_http_error(summary_status, summary_data)
+                    if summary_err.get("eligibility") and not account.get("eligibility"):
+                        account["eligibility"] = summary_err["eligibility"]
+                    if summary_err.get("upstream_reason") and not account.get("upstream_reason"):
+                        account["upstream_reason"] = summary_err["upstream_reason"]
+                    if summary_err.get("validation_url") and not account.get("validation_url"):
+                        account["validation_url"] = summary_err["validation_url"]
+                    if summary_err.get("appeal_url") and not account.get("appeal_url"):
+                        account["appeal_url"] = summary_err["appeal_url"]
+                    if not account.get("error_code"):
+                        account["error_code"] = summary_err["error_code"]
+                        account["error_message"] = summary_err["error_message"]
+                        account["http_status"] = 403
         if model_status == 200:
             account["models"], account["quotas"] = models(model_data)
             catalog = model_catalog(model_data)
@@ -1643,29 +1912,64 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
                 and account.get("models")
             ):
                 account.pop("eligibility", None)
+    has_rate_limit = onboard_rate_limited is not None or 429 in (
+        user_status,
+        assist_status,
+        model_status,
+        summary_status,
+    )
     state = "partial"
-    if user_status == assist_status == model_status == 200:
-        state = "ok"
-    elif 401 in (user_status, assist_status, model_status):
+    if 401 in (user_status, assist_status, model_status):
         state = "reauth_required"
+    elif has_rate_limit:
+        state = "error"
+    elif user_status == assist_status == model_status == 200:
+        state = "ok"
     elif user_status != 200 and assist_status != 200:
         state = "error"
     if state != "ok":
         failed_pair = None
-        for st, payload in (
-            (assist_status, assist_data),
-            (model_status, model_data),
-            (user_status, user_data),
-        ):
-            if st is not None and st != 200:
-                failed_pair = (st, payload)
-                if st in (401, 403):
+        if state == "reauth_required":
+            for st, payload in (
+                (assist_status, assist_data),
+                (model_status, model_data),
+                (user_status, user_data),
+            ):
+                if st == 401:
+                    failed_pair = (st, payload)
                     break
+        elif has_rate_limit:
+            if onboard_rate_limited is not None:
+                failed_pair = onboard_rate_limited
+            else:
+                for st, payload in (
+                    (assist_status, assist_data),
+                    (model_status, model_data),
+                    (user_status, user_data),
+                    (summary_status, summary_data),
+                ):
+                    if st == 429:
+                        failed_pair = (st, payload)
+                        break
+        if failed_pair is None:
+            for st, payload in (
+                (assist_status, assist_data),
+                (model_status, model_data),
+                (user_status, user_data),
+                (summary_status, summary_data),
+            ):
+                if st is not None and st != 200:
+                    if failed_pair is None or st in (401, 403, 429):
+                        failed_pair = (st, payload)
+                    if st in (401, 403, 429):
+                        break
         if failed_pair is not None:
             err_info = classify_http_error(failed_pair[0], failed_pair[1])
             account["error_code"] = err_info["error_code"]
             account["error_message"] = err_info["error_message"]
             account["http_status"] = err_info["http_status"]
+            if failed_pair[0] == 429:
+                account["error_kind"] = "rate_limited"
             if err_info.get("eligibility") and not account.get("eligibility"):
                 account["eligibility"] = err_info["eligibility"]
             if err_info.get("upstream_reason") and not account.get("upstream_reason"):
@@ -1775,13 +2079,13 @@ def _read_http_status_and_type(stream):
 def api_key_stream(request):
     model = request.get("model")
     api_key = request.get("api_key")
-    proxy_url = request.get("proxy_url")
+    proxy_url = _normalize_strict_proxy_url(request.get("proxy_url"))
     body = request.get("body")
     if (
         not isinstance(model, str)
         or not MODEL.fullmatch(model)
         or not isinstance(api_key, str)
-        or not isinstance(proxy_url, str)
+        or not proxy_url
         or not isinstance(body, dict)
     ):
         sys.stdout.buffer.write(b"STATUS 400 application/json\n")
@@ -1916,6 +2220,7 @@ if __name__ == "__main__":
             request["proxy_url"],
             sys.argv[2],
             oauth_clients=request.get("oauth_clients"),
+            platform=request.get("platform"),
         )
     elif sys.argv[1] == "oauth-token-refresh":
         raw_skew = request.get("skew_seconds", 600)
@@ -1940,6 +2245,7 @@ if __name__ == "__main__":
             sys.argv[2],
             project_id=project_hint,
             oauth_clients=request.get("oauth_clients"),
+            platform=request.get("platform"),
         )
     elif sys.argv[1] == "proxy-probe":
         status, _ = get_json(request["proxy_url"], GOOGLE_USERINFO)
@@ -1969,13 +2275,17 @@ if __name__ == "__main__":
         sys.exit(0 if result["status"] == "SUCCESS" else 1)
     elif sys.argv[1] == "oauth_import":
         result = probe_oauth_token(
-            request["proxy_url"], {"token": request["oauth_token"]}, imported=True
+            request["proxy_url"],
+            {"token": request["oauth_token"]},
+            imported=True,
+            platform=request.get("platform"),
         )
     elif sys.argv[1] == "oauth_refresh_import":
         result = probe_oauth_refresh_import(
             request["proxy_url"],
             request.get("oauth_token"),
             oauth_clients=request.get("oauth_clients"),
+            platform=request.get("platform"),
         )
     else:
         result = checked("error")

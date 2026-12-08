@@ -13,7 +13,11 @@ import crypto from 'node:crypto'
 import { getDb, isDbOpen } from '../db/database.mjs'
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { normalizeOwnerId } from '../admin/resource-owner.mjs'
-import { normalizeGeminiOAuthImport } from '../gemini/oauth-import.mjs'
+import {
+  extractGeminiOAuthImportCandidate,
+  hasGeminiOAuthImportInput,
+  normalizeGeminiOAuthImport,
+} from '../gemini/oauth-import.mjs'
 import { parseGeminiTelemetryEnabled } from '../gemini/slot-prefs.mjs'
 import {
   buildComputerSeed,
@@ -594,16 +598,22 @@ export function createGeminiMockPanelHandler({
       if (hasConcurrency && maxConcurrency == null) {
         return fail(400, 'gemini_invalid_concurrency', '并发数必须为 1 到 64 的整数')
       }
-      const imported = body.oauth_account
+      const hasImportInput = hasGeminiOAuthImportInput(body)
+      const imported = hasImportInput ? extractGeminiOAuthImportCandidate(body) : null
       const accountIndex = body.oauth_account_index !== undefined ? body.oauth_account_index : 0
       const normalizedImport = imported != null ? normalizeGeminiOAuthImport(imported, { accountIndex }) : null
-      if (imported != null && (method !== 'oauth' || !normalizedImport)) {
+      if (hasImportInput && (method !== 'oauth' || !normalizedImport)) {
         return fail(400, 'gemini_oauth_import_invalid', 'Google 账号文件中的凭据格式无效')
       }
 
       const ownerUserId = normalizeOwnerId(body.owner_user_id)
+      const hasExplicitProxyId =
+        Object.hasOwn(body, 'proxy_id') &&
+        body.proxy_id !== null &&
+        body.proxy_id !== undefined &&
+        (typeof body.proxy_id !== 'string' || body.proxy_id.trim() !== '')
       let proxyId = typeof body.proxy_id === 'string' ? body.proxy_id.trim() : ''
-      if (proxyId && !validId(proxyId)) {
+      if (hasExplicitProxyId && (typeof body.proxy_id !== 'string' || !validId(proxyId))) {
         return fail(400, 'gemini_invalid_proxy_id', '代理 ID 格式无效')
       }
       if (!proxyId) {
@@ -904,19 +914,30 @@ export function createGeminiMockPanelHandler({
         next.models = [...DEFAULT_MOCK_GEMINI_MODELS]
         next.account = defaultMockAccount({ id, authMethod: 'api_key' })
       } else {
-        const imported = body.oauth_account ?? body.credentials ?? body
+        const imported = extractGeminiOAuthImportCandidate(body, { fallbackToBody: true })
         const accountIndex = body.oauth_account_index !== undefined ? body.oauth_account_index : 0
         const normalizedImport = normalizeGeminiOAuthImport(imported, { accountIndex })
         if (!normalizedImport) {
           return fail(400, 'gemini_oauth_import_invalid', 'Google 账号文件中的凭据格式无效')
         }
+        if (
+          Object.hasOwn(body, 'proxy_id') &&
+          body.proxy_id !== null &&
+          body.proxy_id !== undefined &&
+          String(body.proxy_id).trim() !== ''
+        ) {
+          if (typeof body.proxy_id !== 'string' || !validId(body.proxy_id.trim())) {
+            return fail(400, 'gemini_invalid_proxy_id', '代理 ID 格式无效')
+          }
+          next.proxy_id = body.proxy_id.trim()
+        }
         next.auth_state = 'authorized'
-        next.oauth_imported = true
+        next.oauth_imported = !normalizedImport.refresh_token
         next.models = [...DEFAULT_MOCK_GEMINI_MODELS]
         next.account = defaultMockAccount({
           id,
           authMethod: 'oauth',
-          email: extractImportEmail(imported),
+          email: extractImportEmail(imported) || normalizedImport.principal_email || null,
           projectId: normalizedImport.project_id,
         })
       }
@@ -944,7 +965,63 @@ export function createGeminiMockPanelHandler({
         return ok(mockStore.createAttempt(id))
       }
       if (req.method === 'PUT') {
-        const body = await readBody(req, 4096).catch(() => null)
+        const body = await readBody(req, 64 * 1024).catch(() => null)
+        if (hasGeminiOAuthImportInput(body)) {
+          const imported = extractGeminiOAuthImportCandidate(body, { fallbackToBody: true })
+          const accountIndex = body.oauth_account_index !== undefined ? body.oauth_account_index : 0
+          const normalizedImport = normalizeGeminiOAuthImport(imported, { accountIndex })
+          if (!normalizedImport?.refresh_token) {
+            return fail(
+              400,
+              'gemini_oauth_import_invalid',
+              '请提供有效的 Refresh Token (1//...) 或包含 Refresh Token 的原始凭据 JSON',
+            )
+          }
+          if (existing.auth_method !== 'oauth') {
+            return fail(409, 'gemini_terminal_requires_oauth', '仅 OAuth 类型的 Gemini 环境支持 RT 重新授权')
+          }
+          let nextProxyId = existing.proxy_id
+          if (
+            Object.hasOwn(body, 'proxy_id') &&
+            body.proxy_id !== null &&
+            body.proxy_id !== undefined &&
+            String(body.proxy_id).trim() !== ''
+          ) {
+            if (typeof body.proxy_id !== 'string' || !validId(body.proxy_id.trim())) {
+              return fail(400, 'gemini_invalid_proxy_id', '代理 ID 格式无效')
+            }
+            nextProxyId = body.proxy_id.trim()
+          }
+          const nextAccount = defaultMockAccount({
+            id,
+            authMethod: 'oauth',
+            email: extractImportEmail(imported) || normalizedImport.principal_email || null,
+            projectId: normalizedImport.project_id,
+          })
+          const next = {
+            ...existing,
+            proxy_id: nextProxyId,
+            auth_method: 'oauth',
+            auth_state: 'authorized',
+            oauth_imported: false,
+            models: [...DEFAULT_MOCK_GEMINI_MODELS],
+            account: nextAccount,
+            computer_profile: buildMockGeminiComputerProfile({
+              envId: id,
+              proxyPool,
+              proxyId: nextProxyId,
+              ownerUserId: existing.owner_user_id ?? null,
+              fingerprintRev: existing.computer_profile?.fingerprint_rev || 1,
+              telemetryOverride: typeof existing.telemetry_enabled === 'boolean' ? existing.telemetry_enabled : null,
+              account: nextAccount,
+              existingProfile: existing.computer_profile || null,
+              preserveDevice: true,
+            }),
+            updated_at: nowIso(),
+          }
+          mockStore.save(next)
+          return ok(envView(next))
+        }
         const attemptId = typeof body?.attempt_id === 'string' ? body.attempt_id.trim() : ''
         const code = typeof body?.code === 'string' ? body.code.trim() : ''
         if (!attemptId || !code) {
