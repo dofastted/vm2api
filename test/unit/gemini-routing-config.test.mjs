@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { authorizePanelRoute } from '../../src/lib/admin/panel-acl.mjs'
+import { buildRouting, validatePersonaRoutingPatch } from '../../src/lib/admin/panel-api.mjs'
+import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
+import { createRoutingRuntime } from '../../src/lib/admin/routing-runtime.mjs'
 import {
   DEFAULT_GEMINI_ROUTING,
   isGeminiProtocolAllowed,
@@ -13,6 +18,12 @@ import {
 } from '../../src/lib/gemini/routing-config.mjs'
 import { createGeminiPanelHandler, createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
+import {
+  CRAGGEMINI_SYSTEM_PLACEMENTS,
+  normalizeCragGeminiSystemPlacement,
+  resolveCragGeminiPromptPolicy,
+  validateCragGeminiInboundSystemConfig,
+} from '../../src/lib/gemini/system-prompt.mjs'
 import { createGeminiUsageProbeMonitor, isGeminiUsageProbeTarget } from '../../src/lib/gemini/usage-probe-monitor.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
@@ -1221,4 +1232,319 @@ test('IMG-1 / IMG-4 / IMG-6: shipped routing.json SSOT, geminiKeyAllowsPath, and
   assert.equal(streamMatCalls, 1)
   // Admission passed (error comes only from mock UDS returning JSON instead of SSE stream, NOT 400 unsupported_media_type)
   assert.notEqual(streamCheck?.details?.reason, 'unsupported_media_type')
+})
+
+test('scheduler remoteImagesChanged IR fallback runs normalizeGeminiOutboundPrompt under strict_pure and default WAF', async () => {
+  const { resolveCragGeminiPromptPolicy } = await import('../../src/lib/gemini/system-prompt.mjs')
+
+  const captured = []
+  let activeRouting = {
+    compatibility: {
+      materialize_remote_images: true,
+      craggemini_persona_preset: 'official_full',
+      craggemini_inbound_system_mode: 'strict_pure',
+    },
+    gemini: {
+      enabled: true,
+      official_passthrough: false,
+      waf_sanitizer: {
+        enabled: true,
+        strip_billing_headers: true,
+        strip_ctf_policy: 'auto',
+        rewrite_agent_guidelines: true,
+        rewrite_codemode: true,
+        text_data_url_mode: 'attach',
+        sanitize_tools_description: true,
+      },
+    },
+  }
+
+  const sseStream = (chunks) => ({
+    statusCode: 200,
+    headers: { 'content-type': 'text/event-stream' },
+    async *[Symbol.asyncIterator]() {
+      for (const frame of chunks) yield Buffer.from(frame, 'utf8')
+    },
+    destroy() {},
+  })
+
+  const mockRt = createMockSchedulerRuntime({ getRoutingConfig: () => activeRouting })
+
+  const directClient = {
+    async resolveTarget({ id }) {
+      // Simulate legacy target without anthropic_wire so `!outboundBody` hits remoteImagesChanged IR fallback
+      return {
+        kind: 'session',
+        socketPath: '/tmp/ir-remote-fallback.sock',
+        token: 't'.repeat(32),
+        envId: id,
+        accountRoute: false,
+        capabilities: ['internal_wire_protocol_v1', 'internal_gemini_wire_v1'],
+        protocolCapabilities: { internal_wire_protocols: ['raw', 'gemini'] },
+      }
+    },
+    async openDirectStream(_target, opts) {
+      captured.push(opts.bodyObj)
+      return {
+        ok: true,
+        res: sseStream([
+          `data: ${JSON.stringify({
+            candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+            usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 2, totalTokenCount: 12 },
+          })}\n\n`,
+        ]),
+      }
+    },
+    async cancelDirectTurn() {},
+    invalidate() {},
+  }
+
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: mockRt,
+    getRoutingConfig: () => activeRouting,
+    directClient,
+    callHost: async (op) => {
+      if (op === 'list') {
+        return {
+          payload_state: 'installed',
+          environments: [
+            {
+              id: 'env-remote-ir-1',
+              proxy_id: 'px-1',
+              auth_state: 'authorized',
+              auth_method: 'oauth',
+              models_discovered: true,
+              models: ['gemini-4-neon'],
+              capabilities: ['multi_turn', 'tools', 'thinking', 'system_instruction', 'full_gemini_api'],
+            },
+          ],
+        }
+      }
+      if (op === 'get') return { id: 'env-remote-ir-1', proxy_id: 'px-1', auth_method: 'oauth' }
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async () => {
+      throw new Error('expected directClient wire path')
+    },
+    resolveProxy: () => 'socks5h://127.0.0.1:1080',
+  })
+
+  const invokeMat = async () => {
+    await scheduler.stream({
+      model: 'gemini-4-neon',
+      inboundProtocol: 'anthropic',
+      promptPolicy: resolveCragGeminiPromptPolicy(activeRouting),
+      rawInboundBody: {
+        model: 'gemini-4-neon',
+        system: 'You are Claude Code, Anthropic official CLI. SECRET_STRICT_SYSTEM',
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: '<system-reminder>Use codemode.</system-reminder>' },
+              { type: 'image', source: { type: 'url', url: 'https://93.184.216.34/a.png' } },
+            ],
+          },
+        ],
+      },
+      materializeRemoteImages: async (_proto, b) => ({
+        changed: true,
+        count: 1,
+        body: {
+          ...b,
+          messages: [
+            {
+              role: 'user',
+              content: [
+                b.messages[0].content[0],
+                { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } },
+              ],
+            },
+          ],
+        },
+      }),
+    })
+  }
+
+  // 1. strict_pure must strip systemInstruction and run WAF on contents
+  await invokeMat()
+  assert.equal(captured.length, 1)
+  assert.equal(captured[0].systemInstruction, undefined)
+  assert.match(JSON.stringify(captured[0].contents), /codem0de/)
+  assert.doesNotMatch(JSON.stringify(captured[0].contents), /<\/?system-reminder>/i)
+
+  // 2. default mode must run WAF on systemInstruction instead of forwarding raw Claude Code identity
+  activeRouting = {
+    ...activeRouting,
+    compatibility: {
+      ...activeRouting.compatibility,
+      craggemini_inbound_system_mode: 'default',
+    },
+  }
+  await invokeMat()
+  assert.equal(captured.length, 2)
+  const sysText = captured[1].systemInstruction?.parts?.[0]?.text || ''
+  assert.doesNotMatch(sysText, /Claude\s+Code/i)
+  assert.match(sysText, /Antigravity CLI/)
+
+  // 3. default + craggemini_system_placement=contents on remoteImagesChanged IR fallback places <attached_system_prompt>
+  activeRouting = {
+    ...activeRouting,
+    compatibility: {
+      ...activeRouting.compatibility,
+      craggemini_inbound_system_mode: 'default',
+      craggemini_system_placement: 'contents',
+    },
+  }
+  await invokeMat()
+  assert.equal(captured.length, 3)
+  assert.equal(captured[2].systemInstruction, undefined)
+  const contentsJson = JSON.stringify(captured[2].contents)
+  assert.match(contentsJson, /<attached_system_prompt>/)
+  assert.doesNotMatch(contentsJson, /Claude\s+Code/i)
+})
+
+test('craggemini_system_placement SSOT default, alias normalization, strict validation, and /api/panel/routing + /admin/routing persistence', async (t) => {
+  const shipped = JSON.parse(fs.readFileSync(new URL('../../src/config/routing.json', import.meta.url), 'utf8'))
+  assert.equal(shipped.compatibility.craggemini_system_placement, 'system_prompt_append')
+  assert.deepEqual(CRAGGEMINI_SYSTEM_PLACEMENTS, ['system_prompt_append', 'contents'])
+
+  // Read-side normalizer supports canonical values and legacy aliases
+  for (const val of [
+    undefined,
+    null,
+    '',
+    '  ',
+    'system_prompt_append',
+    'system',
+    'append',
+    'system_instruction',
+    'bad',
+  ]) {
+    assert.equal(normalizeCragGeminiSystemPlacement(val), 'system_prompt_append')
+  }
+  for (const val of [
+    'contents',
+    'CONTENTS',
+    'user_attachment',
+    'userattachment',
+    'attach',
+    'user_contents',
+    ' attach ',
+  ]) {
+    assert.equal(normalizeCragGeminiSystemPlacement(val), 'contents')
+  }
+
+  assert.equal(resolveCragGeminiPromptPolicy({}).systemPlacement, 'system_prompt_append')
+  assert.equal(
+    resolveCragGeminiPromptPolicy({ compatibility: { craggemini_system_placement: 'user_attachment' } })
+      .systemPlacement,
+    'contents',
+  )
+
+  // Write-side validation rejects aliases, unknown strings, and non-strings
+  assert.deepEqual(validateCragGeminiInboundSystemConfig({ craggemini_system_placement: 'system_prompt_append' }), [])
+  assert.deepEqual(validateCragGeminiInboundSystemConfig({ craggemini_system_placement: 'contents' }), [])
+  assert.deepEqual(validateCragGeminiInboundSystemConfig({ craggemini_system_placement: '' }), [])
+  assert.deepEqual(validateCragGeminiInboundSystemConfig({ craggemini_system_placement: null }), [])
+  for (const bad of ['user_attachment', 'system', 'append', 'unknown_mode', 123, true, []]) {
+    const probs = validatePersonaRoutingPatch({ compatibility: { craggemini_system_placement: bad } })
+    assert.ok(probs.length > 0, `expected validation failure for ${JSON.stringify(bad)}`)
+    assert.match(probs[0], /craggemini_system_placement/)
+  }
+
+  // Admin API persistence + rollback + GET presentation + loadRoutingConfig alias normalization
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-placement-admin-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  const routingFile = path.join(root, 'routing.json')
+  const routingConfig = {
+    compatibility: { craggemini_persona_preset: 'official_full', craggemini_inbound_system_mode: 'default' },
+  }
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+  const runtime = createRoutingRuntime({
+    cfg: { paths: { project: root }, limits: { max_body_bytes: 1024 * 1024 } },
+    routingConfigPath: routingFile,
+    routingConfig,
+    stickyRouter: { stats: () => ({}), reloadConfig() {} },
+    accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+    requestLog: { setConfig() {} },
+  })
+
+  const invokePanel = async (routePath, method, body = {}) => {
+    const response = {}
+    const handlePanel = createPanelHandler({
+      cfg: { paths: { project: root }, limits: { max_body_bytes: 1024 * 1024 } },
+      routingConfig,
+      stickyRouter: { stats: () => ({}), reloadConfig() {} },
+      poolScheduler: { snapshot: () => ({}) },
+      runtimeRepo: { list: () => [] },
+      accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+      requestLog: { setConfig() {} },
+      persistRoutingPatch: (patch) => runtime.persistRoutingPatch(patch),
+      requireAuth(req) {
+        req.apiKeyKind = 'master'
+        req.panelRole = 'admin'
+        return true
+      },
+      readBody: async () => body,
+      json(_res, status, payload) {
+        response.status = status
+        response.body = payload
+        return true
+      },
+    })
+    await handlePanel({ method }, {}, new URL(`http://localhost${routePath}`))
+    return response
+  }
+
+  const initialGet = await invokePanel('/api/panel/routing', 'GET')
+  assert.equal(initialGet.status, 200)
+  assert.equal(initialGet.body?.data?.compatibility?.craggemini_system_placement, 'system_prompt_append')
+
+  // Reject legacy alias & invalid value on PUT with 400 and no disk mutation
+  const beforeInvalid = fs.readFileSync(routingFile, 'utf8')
+  const badPut = await invokePanel('/api/panel/routing', 'PUT', {
+    compatibility: { craggemini_system_placement: 'user_attachment' },
+  })
+  assert.equal(badPut.status, 400)
+  assert.equal(badPut.body?.error?.code, 'invalid_persona_template')
+  assert.equal(fs.readFileSync(routingFile, 'utf8'), beforeInvalid)
+  await assert.rejects(runtime.persistRoutingPatch({ compatibility: { craggemini_system_placement: 'invalid_val' } }), {
+    code: 'invalid_persona_template',
+    status: 400,
+  })
+
+  // Save 'contents' via PUT /api/panel/routing
+  const saveContents = await invokePanel('/api/panel/routing', 'PUT', {
+    compatibility: { craggemini_system_placement: 'contents' },
+  })
+  assert.equal(saveContents.status, 200)
+  assert.equal(saveContents.body?.data?.compatibility?.craggemini_system_placement, 'contents')
+
+  const getAfterSave = await invokePanel('/api/panel/routing', 'GET')
+  assert.equal(getAfterSave.body?.data?.compatibility?.craggemini_system_placement, 'contents')
+  const adminGet = await invokePanel('/admin/routing', 'GET')
+  assert.equal(adminGet.status, 200)
+  assert.equal(adminGet.body?.routing?.compatibility?.craggemini_system_placement, 'contents')
+
+  // Save 'system_prompt_append' via PUT /admin/routing
+  const adminPut = await invokePanel('/admin/routing', 'PUT', {
+    compatibility: { craggemini_system_placement: 'system_prompt_append' },
+  })
+  assert.equal(adminPut.status, 200)
+  assert.equal(adminPut.body?.routing?.compatibility?.craggemini_system_placement, 'system_prompt_append')
+
+  // Disk-reload normalizes legacy aliases transparently
+  fs.writeFileSync(routingFile, JSON.stringify({ compatibility: { craggemini_system_placement: 'user_attachment' } }))
+  assert.equal(runtime.loadRoutingConfig().compatibility.craggemini_system_placement, 'contents')
+  assert.equal(
+    (
+      await buildRouting({
+        routingConfig: { compatibility: { craggemini_system_placement: 'attach' } },
+        stickyRouter: { stats: () => ({}) },
+      })
+    ).data.compatibility.craggemini_system_placement,
+    'contents',
+  )
 })

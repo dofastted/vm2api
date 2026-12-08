@@ -31,6 +31,7 @@ import {
   AnthropicBrandPreviewResultView,
   AnthropicBrandSanitizerPanel,
 } from './anthropic-brand-panel'
+import { CragGeminiPanel } from './craggemini-panel'
 import { SystemPromptPage } from './index'
 import {
   handleSlidingTabKeyDown,
@@ -106,7 +107,54 @@ describe('SystemPromptPage brand labels', () => {
     expect(html).toContain('aria-label="服务商"')
     expect(html).toContain('>Anthropic<')
     expect(html).toContain('>Google<')
+    expect(html).toContain(
+      'data-testid="google-system-placement-system_prompt_append"'
+    )
+    expect(html).toContain('data-testid="google-system-placement-contents"')
     expect(html).not.toMatch(/crag|antigravity|cli-node|cli-hop|\bagy\b/i)
+  })
+
+  it('presents Google system placement (contents) and strict_pure override cleanly in Google preview', () => {
+    const contentsHtml = renderToStaticMarkup(
+      <CragGeminiPanel
+        compat={{
+          craggemini_persona_preset: 'official_full',
+          craggemini_system_prompt: 'Operator global rule.',
+          craggemini_inbound_system_mode: 'default',
+          craggemini_system_placement: 'contents',
+        }}
+        onChange={() => {}}
+      />
+    )
+    expect(contentsHtml).toContain(
+      'data-testid="google-contents-placement-callout"'
+    )
+    expect(contentsHtml).toContain('&lt;attached_system_prompt&gt;')
+    expect(contentsHtml).toContain('.systemPrompt.append · 全局保留')
+    expect(contentsHtml).toContain('contents[0] · 首条用户消息前部（WAF 后）')
+    expect(contentsHtml).not.toMatch(
+      /crag|antigravity|cli-node|cli-hop|\bagy\b/i
+    )
+
+    const strictHtml = renderToStaticMarkup(
+      <CragGeminiPanel
+        compat={{
+          craggemini_persona_preset: 'official_full',
+          craggemini_inbound_system_mode: 'strict_pure',
+          craggemini_system_placement: 'contents',
+        }}
+        onChange={() => {}}
+      />
+    )
+    expect(strictHtml).toContain(
+      'data-testid="google-placement-overridden-notice"'
+    )
+    expect(strictHtml).toContain('已被严格纯净覆盖')
+    expect(strictHtml).not.toContain(
+      'data-testid="google-contents-placement-callout"'
+    )
+    expect(strictHtml).not.toContain('&lt;attached_system_prompt&gt;\n‹调用方')
+    expect(strictHtml).not.toMatch(/crag|antigravity|cli-node|cli-hop|\bagy\b/i)
   })
 
   it('renders the hide-system-prompt & billing-deduction switch in SystemPromptWorkspace with inverted semantics', () => {

@@ -691,7 +691,8 @@ fn parse_chat_full(raw: &[u8], headers: &HeaderMap) -> Result<NormalizedFlatRequ
                 | "seed"
                 | "prompt_cache_key"
                 | "stream"
-        ) {
+        ) || super::is_reserved_internal_extra_key(k.as_str())
+        {
             continue;
         }
         req.passthrough.extra_fields.insert(k.clone(), v.clone());

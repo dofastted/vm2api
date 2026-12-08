@@ -1498,7 +1498,8 @@ fn parse_anthropic_full(
                 | "stream"
                 | "anthropic-beta"
                 | "betas"
-        ) {
+        ) || super::is_reserved_internal_extra_key(k.as_str())
+        {
             continue;
         }
         req.passthrough.extra_fields.insert(k.clone(), v.clone());
