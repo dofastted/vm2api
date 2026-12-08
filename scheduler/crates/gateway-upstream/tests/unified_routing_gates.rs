@@ -106,6 +106,25 @@ impl LogSink for NoopLogSink {
     }
 }
 
+#[derive(Default)]
+struct RecordingLogSink {
+    usage: std::sync::Mutex<Vec<UsageLogRow>>,
+}
+
+#[async_trait]
+impl LogSink for RecordingLogSink {
+    fn enqueue_usage(&self, row: UsageLogRow) {
+        self.usage.lock().unwrap().push(row);
+    }
+    fn enqueue_attempt(&self, _row: RequestAttemptRow) {}
+    fn enqueue_debug(&self, _row: RequestDebugRow) {}
+    fn mark_inflight(&self, _request_id: &str, _meta: &InflightMeta) {}
+    fn clear_inflight(&self, _request_id: &str) {}
+    async fn drain(&self, _timeout: std::time::Duration) -> Result<DrainStats, StoreError> {
+        Ok(DrainStats::default())
+    }
+}
+
 struct AllowAllLicense;
 
 impl CragLicenseVerifier for AllowAllLicense {
@@ -130,6 +149,13 @@ fn managed_all_key() -> ApiKeyAuthRecord {
 }
 
 fn build_runner(fleet: Arc<LiveRoutingFleetStore>) -> (Arc<SchedulerEngine>, FailoverRunner) {
+    build_runner_with_log_sink(fleet, Arc::new(NoopLogSink))
+}
+
+fn build_runner_with_log_sink(
+    fleet: Arc<LiveRoutingFleetStore>,
+    log_sink: Arc<dyn LogSink>,
+) -> (Arc<SchedulerEngine>, FailoverRunner) {
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     engine.set_dataplane_owned_node_types(&[NodeType::CodexVm, NodeType::GeminiEnv]);
     engine.bootstrap(BootstrapRequest {
@@ -239,7 +265,7 @@ fn build_runner(fleet: Arc<LiveRoutingFleetStore>) -> (Arc<SchedulerEngine>, Fai
         Arc::clone(&engine),
         Arc::new(NoopAuthStore),
         fleet_trait,
-        Arc::new(NoopLogSink),
+        log_sink,
         Arc::new(NoopPreDispatchGate),
         crag,
         Arc::new(ApiDirectClient::default()),
@@ -589,5 +615,71 @@ async fn health_probe_cache_default_short_circuits_probes_across_protocols() {
     assert!(
         !matches!(normal_out, Ok(UnifiedExecutionOutcome::Immediate(ref r)) if r.status == StatusCode::OK),
         "normal user prompt must never hit health cache"
+    );
+}
+
+#[tokio::test]
+async fn health_probe_cache_short_circuit_is_logged_as_health_cache_and_respects_logging_off() {
+    let fleet = Arc::new(LiveRoutingFleetStore::new(json!({
+        "health_probe": {
+            "realtime_probe": false,
+            "cache_default": { "enabled": true, "text": "ok", "pong_text": "pong" }
+        }
+    })));
+    let sink = Arc::new(RecordingLogSink::default());
+    let (_engine, runner) = build_runner_with_log_sink(Arc::clone(&fleet), sink.clone());
+    let probe = |request_id: &'static str| {
+        UnifiedRequestContext {
+        request_id: CompactString::const_new(request_id),
+        endpoint_kind: InboundEndpointKind::AnthropicMessages,
+        method: "POST".to_owned(),
+        path: "/v1/messages".to_owned(),
+        headers: HeaderMap::new(),
+        raw_body: Bytes::from_static(
+            br#"{"model":"claude-sonnet-4-6","max_tokens":16,"messages":[{"role":"user","content":"pong"}]}"#,
+        ),
+        api_key: managed_all_key(),
+        client_ip: None,
+        device_id: None,
+        enabled_platforms: EnabledTargetPlatforms::all(),
+    }
+    };
+
+    let out = runner.execute_unified(probe("req-hp-log-1")).await;
+    assert!(
+        matches!(out, Ok(UnifiedExecutionOutcome::Immediate(ref r)) if r.status == StatusCode::OK),
+        "enabled cache_default must answer the pong probe locally"
+    );
+    {
+        let rows = sink.usage.lock().unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "an answered probe writes exactly one usage row"
+        );
+        assert_eq!(rows[0].request_id, "req-hp-log-1");
+        assert_eq!(rows[0].via.as_deref(), Some("health-cache"));
+        assert_eq!(rows[0].final_state.as_deref(), Some("health-cache"));
+        assert_eq!(rows[0].status, Some(200));
+        assert_eq!(rows[0].attempt_count, Some(0));
+    }
+
+    // `logging.mode = off` still answers the probe but must not write a usage row.
+    fleet.set_routing(json!({
+        "logging": { "mode": "off" },
+        "health_probe": {
+            "realtime_probe": false,
+            "cache_default": { "enabled": true, "text": "ok", "pong_text": "pong" }
+        }
+    }));
+    let out = runner.execute_unified(probe("req-hp-log-2")).await;
+    assert!(
+        matches!(out, Ok(UnifiedExecutionOutcome::Immediate(ref r)) if r.status == StatusCode::OK),
+        "logging off must not disable the short-circuit itself"
+    );
+    assert_eq!(
+        sink.usage.lock().unwrap().len(),
+        1,
+        "logging.mode=off must not write a usage row for the short-circuit"
     );
 }
