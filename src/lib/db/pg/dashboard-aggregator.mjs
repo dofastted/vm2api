@@ -8,9 +8,14 @@
  */
 
 import { ignoredErrorSqlList } from '../../admin/error-class.mjs'
-import { UNPRICED_MODEL } from '../../admin/pricing.mjs'
 import { getCacheRuntime } from '../../cache/index.mjs'
-import { PROMPT_TOKENS_SQL, SLA_ERROR_PRED, SLA_SUCCESS_PRED, TOTAL_TOKENS_SQL } from '../repos/usage-log-preds.mjs'
+import {
+  PROMPT_TOKENS_SQL,
+  SLA_ERROR_PRED,
+  SLA_SUCCESS_PRED,
+  TOTAL_TOKENS_SQL,
+  UNPRICED_MODEL,
+} from '../repos/usage-log-preds.mjs'
 
 const AGG_LOCK_KEY = 'vm2api_dashboard_aggregator_v1'
 const LEADER_LOCK_NAME = 'dashboard-agg'

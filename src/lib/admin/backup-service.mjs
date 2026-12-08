@@ -43,7 +43,7 @@ import { Worker } from 'node:worker_threads'
 import { getDb, getDbEngine, getPgConfig, getPgPool } from '../db/database.mjs'
 import { buildPgConnectionString } from '../db/pg/config.mjs'
 import { pgRestoreAvailable, queryPgServerMajorVersion, sha256File } from './backup-core.mjs'
-import { invalidateAllCaches } from '../cache/index.mjs'
+import { invalidateAllCaches, notifyRustGatewayRestoring } from '../cache/index.mjs'
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { BackupRepo } from '../db/repos/backup-repo.mjs'
 import { reconcileVms } from '../vm/vm-db-sync.mjs'
@@ -521,6 +521,7 @@ export class BackupService {
     }
 
     this.isRestoring = true
+    await notifyRustGatewayRestoring(true)
     let tmp = null
     try {
       // 0. preflight format, manifest/inner checksums, engine compatibility, and pg_restore
@@ -598,6 +599,7 @@ export class BackupService {
       return { ok: true, restored: rec.id, pre_restore: pre.id }
     } finally {
       this.isRestoring = false
+      await notifyRustGatewayRestoring(false)
       if (tmp) {
         try {
           fs.rmSync(tmp, { recursive: true, force: true })

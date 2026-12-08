@@ -448,6 +448,59 @@ impl NativeRedactor {
         self.mask_plain_slice(args_json, id_map, counter)
     }
 
+    pub fn redact_json_value(
+        &self,
+        val: &mut Value,
+        id_map: &mut AttemptIdMap,
+    ) -> Result<(), SanitizeError> {
+        if !self.initialized {
+            return Err(SanitizeError::RedactionFailedClosed(
+                "routing.redaction.enabled=true but NativeRedactor engine is not configured"
+                    .to_owned(),
+            ));
+        }
+        if let Some(ref reason) = self.init_error {
+            return Err(SanitizeError::RedactionFailedClosed(format!(
+                "routing.redaction.enabled=true but NativeRedactor configuration is invalid: {reason}"
+            )));
+        }
+        let has_any_detector = self.config.secrets
+            || self.config.personal
+            || !self.config.literal_rules.is_empty()
+            || !self.compiled_custom.is_empty();
+        if !has_any_detector {
+            return Ok(());
+        }
+        let mut counter = 1usize;
+        self.mask_json_value(val, id_map, &mut counter);
+        Ok(())
+    }
+
+    pub fn restore_json_value(val: &mut Value, id_map: &AttemptIdMap) {
+        if !id_map.has_redactions() {
+            return;
+        }
+        match val {
+            Value::String(s) => {
+                let restored = id_map.unmask_redacted_text(s);
+                if restored != *s {
+                    *s = restored;
+                }
+            }
+            Value::Array(arr) => {
+                for elem in arr {
+                    Self::restore_json_value(elem, id_map);
+                }
+            }
+            Value::Object(map) => {
+                for (_k, v) in map.iter_mut() {
+                    Self::restore_json_value(v, id_map);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn mask_json_value(
         &self,
         val: &mut Value,
@@ -1531,5 +1584,34 @@ mod tests {
             sha_out,
             "commit 1111111111112222222222223333333333334444 ok"
         );
+    }
+
+    #[test]
+    fn p2_json_value_redaction_roundtrip_and_fail_closed() {
+        let mut id_map = AttemptIdMap::new();
+        let mut val = serde_json::json!({
+            "query": "Contact alice@secret-corp.io about sk-proj-AbCdEfGhIjKlMnOpQrStUvWx12",
+            "nested": ["Bearer topsecret_token_value_12345"]
+        });
+        assert!(matches!(
+            NativeRedactor::unconfigured()
+                .redact_json_value(&mut val, &mut id_map)
+                .unwrap_err(),
+            SanitizeError::RedactionFailedClosed(_)
+        ));
+        let redactor = NativeRedactor::default_configured();
+        redactor.redact_json_value(&mut val, &mut id_map).unwrap();
+        let s = serde_json::to_string(&val).unwrap();
+        assert!(!s.contains("alice@secret-corp.io"));
+        assert!(!s.contains("sk-proj-AbCdEfGhIjKlMnOpQrStUvWx12"));
+        assert!(!s.contains("topsecret_token_value_12345"));
+        assert!(s.contains("[[KIN_REDACT_"));
+
+        NativeRedactor::restore_json_value(&mut val, &id_map);
+        assert_eq!(
+            val["query"],
+            "Contact alice@secret-corp.io about sk-proj-AbCdEfGhIjKlMnOpQrStUvWx12"
+        );
+        assert_eq!(val["nested"][0], "Bearer topsecret_token_value_12345");
     }
 }

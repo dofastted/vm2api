@@ -133,6 +133,7 @@ fn boot_pool(
         active_penalties: vec![],
         initial_telemetry: telemetry,
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     eng
 }
@@ -1168,6 +1169,7 @@ async fn all_cooled_probe_one_allows_single_soonest_probe_and_recovers_on_succes
         ],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     // 1st request gets single probe on `soon` (at most 1 cooled candidate admitted per call)
@@ -1487,6 +1489,7 @@ async fn controller_epoch_bootstrap_reaps_orphan_leases_and_session_gates() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     assert_eq!(boot2.orphans_reaped, 1);
@@ -1700,6 +1703,7 @@ async fn probe_one_failure_does_not_amplify_backoff_ladder() {
         }],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     // Probe fails with 500 -> ladder step stays 0 (30s, NOT escalated to 60s/120s)!
@@ -2692,6 +2696,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     let gem_req = |rid: &str, model: &str, sid: &str| AcquireRequest {
@@ -3009,6 +3014,7 @@ async fn gemini_quota_exhausted_cooldown_refuses_probe_one_until_expiry() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     let gem_req = |rid: &str, sid: &str| AcquireRequest {
@@ -3184,6 +3190,7 @@ async fn global_restricted_band_sinks_tier9_below_tier8_and_manual_clock_recover
             ..Default::default()
         }],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     let pin_req = |rid: &str, nk: &str, sid: &str| {
@@ -3368,6 +3375,7 @@ async fn balanced_fill_cache_first_strict_priority_and_weight_invariants() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     let mut w30 = 0usize;
@@ -3730,6 +3738,7 @@ async fn probe_one_throttles_serial_retries_within_1s_and_allows_after_interval_
         ],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     // 1. First probeOne is admitted on `soon`, then fails quickly (e.g. 529 / 500)
@@ -3874,6 +3883,7 @@ async fn probe_one_switch_within_all_cooled_pool_is_throttled_within_1s() {
         ],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     let p1 = eng
@@ -4416,6 +4426,7 @@ async fn single_writer_telemetry_split_blocks_control_plane_clobber_and_preserve
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     // 2. When `dataplane_owned` is empty (default), legacy `Full` telemetry writes everything.
@@ -4665,6 +4676,7 @@ async fn gemini_explicit_star_quota_exhausted_cools_entire_node_across_all_model
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     let mut r1 = req("iq_1", "p_gem_star", "gemini-3.1-pro", "sess_iq_1");

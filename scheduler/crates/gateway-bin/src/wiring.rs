@@ -470,9 +470,10 @@ pub async fn refresh_price_catalog_from_db(
     store: &SchedulerPersistenceStore,
     catalog: &PriceCatalog,
 ) -> bool {
+    let seq = catalog.begin_refresh();
     match store.load_price_settings().await {
         Ok((overrides, models_dev)) => {
-            catalog.update_from_settings_json(overrides.as_ref(), models_dev.as_ref());
+            catalog.commit_settings_json(seq, overrides.as_ref(), models_dev.as_ref());
             true
         }
         Err(e) => {
@@ -658,6 +659,12 @@ impl WiredGatewayRuntime {
                 .load_reset_watermarks(now_ms)
                 .await
                 .unwrap_or_default();
+            let daily_since_ms = now_ms.saturating_sub(7 * 24 * 3_600 * 1_000);
+            let daily_creations = store
+                .scheduler_store
+                .load_daily_session_creations(daily_since_ms)
+                .await
+                .unwrap_or_default();
             if !stickies.is_empty() || !penalties.is_empty() || !watermarks.is_empty() {
                 let (s_cnt, p_cnt) =
                     engine.hydrate_persisted_state(&stickies, &penalties, &watermarks);
@@ -666,6 +673,13 @@ impl WiredGatewayRuntime {
                     penalties_loaded = p_cnt,
                     watermarks_loaded = watermarks.len(),
                     "hydrated scheduler persisted state from DB at startup"
+                );
+            }
+            if !daily_creations.is_empty() {
+                let d_cnt = engine.hydrate_daily_session_creations(&daily_creations, now_ms);
+                info!(
+                    daily_creations_loaded = d_cnt,
+                    "hydrated daily session ledger from DB at startup"
                 );
             }
         }
@@ -687,8 +701,11 @@ impl WiredGatewayRuntime {
             )
             .with_direct_dialer(Arc::clone(&direct_dialer)),
         );
-        let api_direct_client =
-            Arc::new(ApiDirectClient::default().with_spec_registry(Arc::clone(&spec_registry)));
+        let api_direct_client = Arc::new(
+            ApiDirectClient::default()
+                .with_spec_registry(Arc::clone(&spec_registry))
+                .with_runtime_view(Arc::clone(&store.runtime_view)),
+        );
         let codex_client = Arc::new(
             CodexUdsClient::new(
                 cfg.project_root.clone(),
@@ -778,6 +795,7 @@ impl WiredGatewayRuntime {
             let handle = tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(1));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut ticks: u64 = 0;
                 loop {
                     tokio::select! {
                         _ = rx.changed() => {
@@ -789,12 +807,21 @@ impl WiredGatewayRuntime {
                             if *rx.borrow() {
                                 break;
                             }
+                            ticks = ticks.wrapping_add(1);
                             if eng.health().role != Role::Standby {
                                 let _ = drain_and_persist_scheduler_state(
                                     &eng,
                                     Some(sched_store.as_ref()),
                                     "bg_flusher",
                                 ).await;
+                                if ticks % 3600 == 0 {
+                                    let cutoff = SystemTime::now()
+                                        .duration_since(UNIX_EPOCH)
+                                        .map(|d| d.as_millis() as u64)
+                                        .unwrap_or(0)
+                                        .saturating_sub(7 * 24 * 3_600 * 1_000);
+                                    let _ = sched_store.prune_daily_session_creations(cutoff).await;
+                                }
                             }
                         }
                     }
@@ -822,7 +849,10 @@ impl WiredGatewayRuntime {
             let eng = Arc::clone(&engine);
             let mut rx = shutdown_tx.subscribe();
             let handle = tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_secs(5));
+                let mut ticker = tokio::time::interval_at(
+                    tokio::time::Instant::now() + Duration::from_secs(5),
+                    Duration::from_secs(5),
+                );
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tokio::select! {

@@ -13,6 +13,7 @@ use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tracing::{info, warn};
@@ -100,6 +101,37 @@ pub async fn start_embedded_scheduler_uds_with_services(
     spec_reload: Option<SpecReloadCoordinator>,
     reap_interval_ms: u64,
 ) -> Result<EmbeddedSchedulerHost, String> {
+    start_embedded_scheduler_uds_with_all_services(
+        engine,
+        socket_path,
+        token_file,
+        cap_file,
+        internal_token,
+        cache_sink,
+        stats,
+        spec_reload,
+        None,
+        reap_interval_ms,
+    )
+    .await
+}
+
+/// Same as `start_embedded_scheduler_uds_with_services`, additionally mounting
+/// `POST /internal/v1/gateway/restoring` (protected by `x-kin-internal-token`) when `restoring` is provided.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub async fn start_embedded_scheduler_uds_with_all_services(
+    engine: Arc<SchedulerEngine>,
+    socket_path: PathBuf,
+    token_file: Option<PathBuf>,
+    cap_file: Option<PathBuf>,
+    internal_token: String,
+    cache_sink: Option<Arc<dyn CacheInvalidationSink>>,
+    stats: Option<GatewayStatsCollector>,
+    spec_reload: Option<SpecReloadCoordinator>,
+    restoring: Option<Arc<AtomicBool>>,
+    reap_interval_ms: u64,
+) -> Result<EmbeddedSchedulerHost, String> {
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create socket dir '{}': {e}", parent.display()))?;
@@ -159,6 +191,19 @@ pub async fn start_embedded_scheduler_uds_with_services(
             ))
             .with_state(reload_coord);
         app = app.merge(reload_router);
+    }
+    if let Some(restoring_flag) = restoring {
+        let restoring_router = Router::new()
+            .route(
+                "/internal/v1/gateway/restoring",
+                post(handle_uds_gateway_restoring),
+            )
+            .layer(middleware::from_fn_with_state(
+                Arc::clone(&token_arc),
+                require_internal_token,
+            ))
+            .with_state(restoring_flag);
+        app = app.merge(restoring_router);
     }
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -226,6 +271,45 @@ async fn handle_uds_spec_reload(
         .reload_and_fanout(path_override.as_deref())
         .await;
     (StatusCode::OK, Json(resp)).into_response()
+}
+
+#[cfg(unix)]
+async fn handle_uds_gateway_restoring(
+    State(restoring): State<Arc<AtomicBool>>,
+    body: Bytes,
+) -> Response {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "invalid_json",
+                    "message": "Invalid JSON body",
+                }
+            })),
+        )
+            .into_response();
+    };
+    let Some(next) = val.get("restoring").and_then(serde_json::Value::as_bool) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "invalid_field",
+                    "message": "restoring boolean required",
+                }
+            })),
+        )
+            .into_response();
+    };
+    restoring.store(next, Ordering::Release);
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "restoring": next })),
+    )
+        .into_response()
 }
 
 #[cfg(unix)]

@@ -22,6 +22,7 @@
     "build:gate": "mkdir -p bin && cd worker && CGO_ENABLED=0 go build -trimpath -o ../bin/kin-slot-gate ./cmd/kin-slot-gate",
     "build:scheduler": "mkdir -p bin && cd scheduler && cargo build --release --locked --bin kin-scheduler && cp \"${CARGO_TARGET_DIR:-target}/release/kin-scheduler\" ../bin/kin-scheduler.new && chmod 755 ../bin/kin-scheduler.new && mv -f ../bin/kin-scheduler.new ../bin/kin-scheduler",
     "build:gateway": "mkdir -p bin && cd scheduler && cargo build --release --locked --bin kin-gateway && cp \"${CARGO_TARGET_DIR:-target}/release/kin-gateway\" ../bin/kin-gateway.new && chmod 755 ../bin/kin-gateway.new && mv -f ../bin/kin-gateway.new ../bin/kin-gateway",
+    "build:proxy": "mkdir -p bin && cd scheduler && cargo build --release --locked --bin kin-proxy && cp \"${CARGO_TARGET_DIR:-target}/release/kin-proxy\" ../bin/kin-proxy.new && chmod 755 ../bin/kin-proxy.new && mv -f ../bin/kin-proxy.new ../bin/kin-proxy",
     "build:web": "pnpm -C web build",
     "fetch:payload": "node scripts/fetch-payload.mjs",
     "test:web": "pnpm -C web test",

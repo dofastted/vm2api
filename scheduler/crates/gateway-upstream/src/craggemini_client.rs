@@ -98,6 +98,7 @@ impl CragGeminiClient {
                     body_policy: None,
                     model_map: BTreeMap::new(),
                     enabled: true,
+                    ..Default::default()
                 };
                 let path = format!("/v1beta/models/{model}:streamGenerateContent?alt=sse");
                 let resp = self
@@ -131,6 +132,75 @@ impl CragGeminiClient {
                 })?),
             };
 
+        self.dispatch_raw_json(
+            vm,
+            outbound.endpoint_path.as_str(),
+            &model,
+            envelope_bytes,
+            &outbound.headers,
+            first_byte_timeout,
+            stream_idle_timeout,
+        )
+        .await
+    }
+
+    /// Dispatch Gemini / Antigravity Images (`POST /internal/v1/accounts/<id>/images/{generations,edits}`)
+    /// matching `CragGemini` & `src/lib/gemini/handle-images.mjs`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dispatch_images(
+        &self,
+        vm: Option<&VmRuntimeRecord>,
+        kind: &str,
+        payload: &serde_json::Value,
+        headers: &HeaderMap,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+    ) -> Result<CragGeminiResponse, GatewayError> {
+        let op = if kind == "edits" {
+            "edits"
+        } else {
+            "generations"
+        };
+        let acct = vm
+            .and_then(|v| v.account_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let endpoint_path = match acct {
+            Some(id) => format!("/internal/v1/accounts/{id}/images/{op}"),
+            None => format!("/internal/v1/images/{op}"),
+        };
+        let model = payload
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("gemini-3.1-flash-image");
+        let body_bytes = Bytes::from(serde_json::to_vec(payload).map_err(|e| {
+            GatewayError::Upstream(format!("serialize gemini images payload: {e}"))
+        })?);
+        self.dispatch_raw_json(
+            vm,
+            &endpoint_path,
+            model,
+            body_bytes,
+            headers,
+            first_byte_timeout,
+            stream_idle_timeout,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_raw_json(
+        &self,
+        vm: Option<&VmRuntimeRecord>,
+        endpoint_path: &str,
+        model: &str,
+        envelope_bytes: Bytes,
+        extra_headers: &HeaderMap,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+    ) -> Result<CragGeminiResponse, GatewayError> {
         let internal_token = vm
             .and_then(|v| v.worker_token_file.as_deref())
             .and_then(|p| self.fleet_store.read_token_cached(p).ok())
@@ -152,7 +222,7 @@ impl CragGeminiClient {
             });
 
         if let Some(base_url) = http_env_url {
-            let mut hdrs = outbound.headers.clone();
+            let mut hdrs = extra_headers.clone();
             if let Some(tok) = internal_token.as_deref() {
                 if let Ok(hv) = HeaderValue::from_str(tok.trim()) {
                     hdrs.insert(HEADER_KIN_INTERNAL_TOKEN, hv.clone());
@@ -174,13 +244,14 @@ impl CragGeminiClient {
                 body_policy: None,
                 model_map: BTreeMap::new(),
                 enabled: true,
+                ..Default::default()
             };
             let resp = self
                 .http_bridge
                 .dispatch_typed_http(
                     &ep,
-                    outbound.endpoint_path.as_str(),
-                    model,
+                    endpoint_path,
+                    model.to_owned(),
                     envelope_bytes,
                     hdrs,
                     UpstreamTlsMode::Default,
@@ -215,7 +286,7 @@ impl CragGeminiClient {
 
         let mut req_builder = Request::builder()
             .method(Method::POST)
-            .uri(outbound.endpoint_path.as_str())
+            .uri(endpoint_path)
             .header(HOST, "localhost")
             .header(CONTENT_TYPE, "application/json")
             .header(CONTENT_LENGTH, envelope_bytes.len().to_string());
@@ -223,7 +294,7 @@ impl CragGeminiClient {
             req_builder = req_builder.header(CONNECTION, "close");
         }
 
-        for (k, v) in &outbound.headers {
+        for (k, v) in extra_headers {
             req_builder = req_builder.header(k, v);
         }
         if let Some(tok) = internal_token.as_deref() {

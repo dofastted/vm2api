@@ -52,8 +52,9 @@ mod tests {
     use scheduler_core::{EngineOptions, SchedulerEngine};
     use scheduler_proto::{
         AcquireRequest, ApiKeyScope, BackendNodeConfig, BootstrapRequest, ConfigSnapshot,
-        MemberRole, ModelFamily, NodeCapacityConfig, NodeTelemetryUpdate, NodeType, PoolConfig,
-        PoolMemberConfig, Provider, Role, TelemetryBatchRequest, TelemetrySource, WeightTierMode,
+        MemberRole, ModelFamily, NodeCapacityConfig, NodeKey, NodeTelemetryUpdate, NodeType,
+        PoolConfig, PoolMemberConfig, Provider, Role, TelemetryBatchRequest, TelemetrySource,
+        WeightTierMode,
     };
     use std::collections::{BTreeMap, HashMap};
     use std::convert::Infallible;
@@ -118,6 +119,7 @@ mod tests {
             active_penalties: vec![],
             initial_telemetry: vec![],
             sticky_reset_watermarks: vec![],
+            ..Default::default()
         });
         engine
     }
@@ -185,6 +187,7 @@ mod tests {
             active_penalties: vec![],
             initial_telemetry: vec![],
             sticky_reset_watermarks: vec![],
+            ..Default::default()
         });
         engine
     }
@@ -805,6 +808,7 @@ mod tests {
             body_policy: None,
             model_map: BTreeMap::new(),
             enabled: true,
+            ..Default::default()
         };
 
         let mut caller_headers = HeaderMap::new();
@@ -3876,6 +3880,7 @@ mod tests {
             active_penalties: vec![],
             initial_telemetry: vec![],
             sticky_reset_watermarks: vec![],
+            ..Default::default()
         });
 
         let mut fleet = MockFleetStore::default();
@@ -4511,6 +4516,7 @@ mod tests {
             active_penalties: vec![],
             initial_telemetry: vec![],
             sticky_reset_watermarks: vec![],
+            ..Default::default()
         });
 
         let mut fleet = MockFleetStore::default();
@@ -5010,6 +5016,7 @@ mod tests {
                 active_penalties: vec![],
                 initial_telemetry: vec![],
                 sticky_reset_watermarks: vec![],
+                ..Default::default()
             });
             let mut fleet = MockFleetStore::default();
             for (id, addr) in [("genv-a", a_addr), ("genv-b", b_addr)] {
@@ -5238,6 +5245,7 @@ mod tests {
             active_penalties: vec![],
             initial_telemetry: vec![],
             sticky_reset_watermarks: vec![],
+            ..Default::default()
         });
 
         let mut fleet = MockFleetStore::default();
@@ -5497,6 +5505,7 @@ mod tests {
             active_penalties: vec![],
             initial_telemetry: vec![],
             sticky_reset_watermarks: vec![],
+            ..Default::default()
         });
 
         let mut fleet = MockFleetStore::default();
@@ -5982,6 +5991,7 @@ mod tests {
                 active_penalties: vec![],
                 initial_telemetry: vec![],
                 sticky_reset_watermarks: vec![],
+                daily_session_creations: vec![],
             });
 
             // Warm up Provider::Google so `poison_tracker` treats the provider as healthy.
@@ -6137,5 +6147,170 @@ mod tests {
             tb.abort();
             tc.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn failover_anthropic_api_endpoint_sub_key_failover_without_switching_endpoint() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let srv_hits = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                srv_hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                if idx == 0 {
+                    assert!(req_str.contains("x-api-key: sk-bad"));
+                    let body = r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    assert!(req_str.contains("x-api-key: sk-good"));
+                    let body = r#"{"id":"msg_ok","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"subkey-ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":2}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let engine = engine_with_api_endpoints(&["ep1"]);
+        let mut fleet = MockFleetStore::default();
+        fleet.endpoints.insert(
+            "ep1".to_owned(),
+            Arc::new(ApiEndpointRecord {
+                id: CompactString::const_new("ep1"),
+                node_key: CompactString::const_new("api_endpoint:ep1"),
+                base_url: format!("http://{addr}"),
+                protocol: CompactString::const_new("anthropic"),
+                enabled: true,
+                api_key_entries: vec![
+                    gateway_store::ApiEndpointKeyRecord {
+                        id: CompactString::const_new("k1"),
+                        api_key: "sk-bad".to_owned(),
+                        ..Default::default()
+                    },
+                    gateway_store::ApiEndpointKeyRecord {
+                        id: CompactString::const_new("k2"),
+                        api_key: "sk-good".to_owned(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+        );
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let api_client = Arc::new(ApiDirectClient::default());
+        let runner = FailoverRunner::with_config(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_arc),
+            Arc::new(MockLogSink::default()),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::clone(&api_client),
+            FailoverConfig::default(),
+        );
+
+        let mut inbound = sample_inbound_stream("claude-sonnet-4-6");
+        inbound.stream = false;
+        let mut resp = runner
+            .execute_anthropic(sample_ctx("req-subkey-1"), inbound)
+            .await
+            .expect("should succeed on second sub-key");
+        assert_eq!(resp.status, StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let mut collected = Vec::new();
+        while let Some(chunk) = resp.body_rx.recv().await {
+            collected.extend_from_slice(&chunk);
+        }
+        assert!(String::from_utf8_lossy(&collected).contains("subkey-ok"));
+        assert!(api_client.sub_key_cooldown_until("k1").is_some());
+        srv.await.unwrap();
+    }
+
+    #[test]
+    fn failover_runner_wires_model_gated_and_continuing_node_keys() {
+        let engine = sample_engine_with_claude_vm();
+        let now = engine.now_ms();
+        engine.hydrate_daily_session_creations(
+            &[scheduler_proto::DailySessionCreationDto {
+                platform: CompactString::const_new("anthropic"),
+                account_key: CompactString::const_new("vm1"),
+                day_key: CompactString::const_new("2026-02-07"),
+                session_id: CompactString::const_new("sess-continuing-1"),
+                vm_id: CompactString::const_new("vm1"),
+                created_at_ms: now.saturating_sub(1_000),
+            }],
+            now,
+        );
+
+        let mut denied = BTreeMap::new();
+        denied.insert("claude-sonnet-4-6".to_owned(), u64::MAX / 2);
+        let mut fleet = MockFleetStore::default();
+        fleet.vms.insert(
+            "vm1".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm1"),
+                node_key: CompactString::const_new("claude_vm:vm1"),
+                account_id: Some(CompactString::const_new("vm1")),
+                model_denied_until: denied,
+                ..Default::default()
+            }),
+        );
+        fleet.routing_raw = serde_json::json!({
+            "pool": { "keep_pin_on_model_gate": true }
+        });
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let runner = FailoverRunner::with_config(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_arc),
+            Arc::new(MockLogSink::default()),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+            FailoverConfig::default(),
+        );
+
+        let mut ctx = sample_ctx("req-p1-wiring");
+        ctx.headers.insert(
+            "x-session-id",
+            HeaderValue::from_static("sess-continuing-1"),
+        );
+        let mut inbound = sample_inbound_stream("claude-sonnet-4-6");
+        inbound.session_id = CompactString::const_new("sess-continuing-1");
+        let acq = runner.build_acquire_request(&ctx, &inbound, None, 1, vec![]);
+
+        assert!(acq.keep_pin_on_model_gate);
+        assert!(
+            acq.model_gated_node_keys
+                .contains(&NodeKey::from("claude_vm:vm1"))
+        );
+        assert!(acq.exclude_nodes.contains(&NodeKey::from("claude_vm:vm1")));
+        assert!(
+            acq.continuing_node_keys
+                .contains(&NodeKey::from("claude_vm:vm1"))
+        );
     }
 }
