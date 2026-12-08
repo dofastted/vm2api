@@ -23,6 +23,11 @@ if (process.env.DOCKER_DEFAULT_PLATFORM) {
 }
 fs.appendFileSync(process.env.TEST_LOG, JSON.stringify(recorded) + '\n')
 if (args[0] === 'compose') {
+  if (args.includes('build') && process.env.STAGE_DURING_BUILD === '1') {
+    fs.writeFileSync('docker-compose.build.yml', 'old compose\n')
+    const r = spawnSync('git', ['add', 'docker-compose.build.yml'])
+    process.exit(r.status === 0 ? 1 : 2)
+  }
   if (args.includes('build') && process.env.FAIL_BUILD === '1') process.exit(1)
   if (args.includes('config')) {
     if (process.env.FAIL_CONFIG === '1') process.exit(1)
@@ -41,11 +46,20 @@ if (args[0] === 'compose') {
   if (fullCmd[0] === 'test' && fullCmd[1] === '-f' && String(fullCmd[2]).includes('update-crag.mjs')) {
     process.exit(process.env.HAS_UPDATE_CRAG === '1' ? 0 : 1)
   }
+  if (fullCmd[0] === 'test' && fullCmd[1] === '-f' && String(fullCmd[2]).includes('fetch-payload.mjs')) {
+    process.exit(process.env.HAS_FETCH_PAYLOAD === '1' ? 0 : 1)
+  }
   if (fullCmd[0] === 'test' && fullCmd[1] === '-f' && String(fullCmd[2]).includes('vm-maintain.mjs')) {
     process.exit(process.env.HAS_VM_MAINTAIN === '1' ? 0 : 1)
   }
   if (fullCmd[0] === 'node' && String(fullCmd[1]).includes('update-crag.mjs')) {
     process.exit(process.env.FAIL_UPDATE_CRAG === '1' ? 1 : 0)
+  }
+  if (fullCmd[0] === 'node' && String(fullCmd[1]).includes('fetch-payload.mjs')) {
+    if (fullCmd.includes('--check')) {
+      process.exit(process.env.CRAG_OS_UP_TO_DATE === '1' ? 0 : 1)
+    }
+    process.exit(process.env.FAIL_FETCH_PAYLOAD === '1' ? 1 : 0)
   }
   if (cmd.some((part) => String(part).includes('fleet-services.mjs'))) process.exit(0)
   if (fullCmd[0] === 'node' && String(fullCmd[1]).includes('vm-maintain.mjs')) {
@@ -56,7 +70,19 @@ if (args[0] === 'compose') {
 } else { process.exit(2) }
 `
 
-async function runUpgrade({ source = true, arch = 'amd64', override, env = {}, dotEnvExtra = '' } = {}) {
+async function runUpgrade({
+  source = true,
+  arch = 'amd64',
+  override,
+  env = {},
+  dotEnvExtra = '',
+  conflict,
+  cleanRouting = false,
+  routingConflict = false,
+  originRemote = false,
+  linkedEnvChange = false,
+  gitFile = false,
+} = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-upgrade space-'))
   const bin = path.join(root, 'fake-bin')
   const log = path.join(root, 'calls.jsonl')
@@ -103,14 +129,13 @@ async function runUpgrade({ source = true, arch = 'amd64', override, env = {}, d
   try {
     fs.mkdirSync(bin)
     fs.writeFileSync(path.join(bin, 'docker'), FAKE_DOCKER, { mode: 0o755 })
+    const realGit = (await exec('sh', ['-c', 'command -v git'])).stdout.trim()
+    const git = (...args) => exec(realGit, ['-C', root, ...args])
     fs.writeFileSync(
       path.join(bin, 'git'),
-      '#!/usr/bin/env node\n' +
-        'if (process.argv[2] === "checkout") {\n' +
-        '  const fs = require("node:fs");\n' +
-        '  fs.writeFileSync("src/config/routing.json", "release defaults\\n");\n' +
-        '  fs.writeFileSync("src/config/claude-code-spec.json", JSON.stringify({ claude_version: "2.1.337" }) + "\\n");\n' +
-        '}\n',
+      `#!/bin/sh
+exec ${realGit} "$@"
+`,
       { mode: 0o755 },
     )
     fs.writeFileSync(path.join(bin, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
@@ -123,7 +148,67 @@ async function runUpgrade({ source = true, arch = 'amd64', override, env = {}, d
       path.join(root, 'src/config/claude-code-spec.json'),
       JSON.stringify({ claude_version: '2.1.321' }) + '\n',
     )
-    if (source) fs.mkdirSync(path.join(root, '.git'))
+    fs.writeFileSync(path.join(root, 'docker-compose.build.yml'), 'old compose\n')
+    if (source) {
+      await git('init', '-q', '-b', 'production')
+      await git('config', 'user.name', 'Fixture')
+      await git('config', 'user.email', 'fixture@invalid')
+      if (originRemote) {
+        // A mirror install: the official URL is unreachable and only `origin` works.
+        await git('remote', 'add', 'origin', root)
+        await git('config', 'url./nonexistent/.insteadOf', 'https://github.com/dofastted/vm2api.git')
+      } else {
+        await git('config', 'url.' + root + '.insteadOf', 'https://github.com/dofastted/vm2api.git')
+      }
+      fs.writeFileSync(path.join(root, '.gitignore'), 'operator.conf\n')
+      fs.writeFileSync(path.join(root, '.dockerignore'), '*.md\n')
+      fs.writeFileSync(path.join(root, 'Dockerfile'), 'FROM scratch\n')
+      fs.writeFileSync(path.join(root, 'src/config/agy-acp-spec.json'), 'old Gemini protocol\n')
+      fs.writeFileSync(path.join(root, 'src/config/routing.json'), 'old routing\n')
+      if (linkedEnvChange) {
+        fs.mkdirSync(path.join(root, 'a'))
+        fs.mkdirSync(path.join(root, 'b'))
+        fs.writeFileSync(path.join(root, 'a/config.env'), fs.readFileSync(path.join(root, '.env')))
+        fs.writeFileSync(path.join(root, 'b/config.env'), 'WRONG_TENANT=1\n')
+        fs.rmSync(path.join(root, '.env'))
+        fs.symlinkSync('a', path.join(root, 'active'))
+        fs.symlinkSync('active/config.env', path.join(root, '.env'))
+        await git('add', '.env', 'active', 'a', 'b')
+      }
+      await git('add', 'src/config', 'VERSION', '.gitignore', '.dockerignore', 'Dockerfile', 'docker-compose.build.yml')
+      await git('commit', '-qm', 'old release')
+      await git('checkout', '--detach')
+      fs.writeFileSync(path.join(root, 'VERSION'), '1.2.7\n')
+      fs.writeFileSync(path.join(root, 'src/config/agy-acp-spec.json'), 'new Gemini protocol\n')
+      fs.writeFileSync(path.join(root, 'src/config/claude-code-spec.json'), '{"claude_version":"2.1.337"}\n')
+      fs.writeFileSync(path.join(root, 'docker-compose.build.yml'), 'new compose\n')
+      // Keep the routing file unchanged so an ordinary operator edit can carry.
+      if (cleanRouting || routingConflict) fs.writeFileSync(path.join(root, 'src/config/routing.json'), 'new routing\n')
+      if (linkedEnvChange) {
+        fs.unlinkSync(path.join(root, 'active'))
+        fs.symlinkSync('b', path.join(root, 'active'))
+      }
+      if (conflict === 'ignored') {
+        fs.writeFileSync(path.join(root, 'operator.conf'), 'release\n')
+        await git('add', '-f', 'operator.conf')
+      }
+      await git('add', '-u')
+      await git('commit', '-qm', 'new release')
+      await git('tag', 'v1.2.7')
+      await git('checkout', 'production')
+      if (!cleanRouting || routingConflict) {
+        fs.writeFileSync(path.join(root, 'src/config/routing.json'), 'operator config\n')
+      }
+      if (conflict === 'ignored') fs.writeFileSync(path.join(root, 'operator.conf'), 'operator secret\n')
+      if (conflict === 'staged') {
+        fs.writeFileSync(path.join(root, 'docker-compose.build.yml'), 'new compose\n')
+        await git('add', 'docker-compose.build.yml')
+      }
+      if (gitFile) {
+        fs.renameSync(path.join(root, '.git'), path.join(root, '.git-real'))
+        fs.writeFileSync(path.join(root, '.git'), 'gitdir: .git-real\n')
+      }
+    }
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
     const args = [
       script,
@@ -143,6 +228,7 @@ async function runUpgrade({ source = true, arch = 'amd64', override, env = {}, d
           env: {
             ...process.env,
             PATH: `${bin}:${process.env.PATH}`,
+            TMPDIR: root,
             TEST_LOG: log,
             BOOT_VERSION: bootVersion,
             PORT: String(server.address().port),
@@ -167,6 +253,15 @@ async function runUpgrade({ source = true, arch = 'amd64', override, env = {}, d
       calls: fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse) : [],
       env: fs.readFileSync(path.join(root, '.env'), 'utf8'),
       version: fs.readFileSync(path.join(root, 'VERSION'), 'utf8'),
+      head: source ? (await git('branch', '--show-current')).stdout.trim() : null,
+      composeIndex: source ? (await git('show', ':docker-compose.build.yml')).stdout : null,
+      composeWork: fs.readFileSync(path.join(root, 'docker-compose.build.yml'), 'utf8'),
+      agy: source ? fs.readFileSync(path.join(root, 'src/config/agy-acp-spec.json'), 'utf8') : null,
+      ignore: source ? fs.readFileSync(path.join(root, '.dockerignore'), 'utf8') : null,
+      temporaryIgnore: fs.existsSync(path.join(root, 'Dockerfile.dockerignore')),
+      operatorFile: fs.existsSync(path.join(root, 'operator.conf'))
+        ? fs.readFileSync(path.join(root, 'operator.conf'), 'utf8')
+        : null,
       routing: fs.readFileSync(path.join(root, 'src/config/routing.json'), 'utf8'),
       claudeCodeSpec: fs.existsSync(path.join(root, 'src/config/claude-code-spec.json'))
         ? fs.readFileSync(path.join(root, 'src/config/claude-code-spec.json'), 'utf8')
@@ -212,12 +307,102 @@ test('failed backend build never replaces the running control plane', async () =
   const result = await runUpgrade({ env: { FAIL_BUILD: '1' } })
   assert.equal(result.code, 1)
   assert.ok(!result.calls.some((args) => args.includes('up')))
+  assert.equal(result.head, 'production')
+  assert.equal(result.version, '1.2.6\n')
+  assert.equal(result.agy, 'old Gemini protocol\n')
+  assert.equal(result.routing, 'operator config\n')
+  assert.equal(result.ignore, '*.md\n')
+  assert.equal(result.temporaryIgnore, false)
+  assert.match(result.env, /VM2API_ADMIN_PASSWORD=keep-me/)
+})
+
+test('source release defaults advance without overwriting local configuration', async () => {
+  const result = await runUpgrade({ cleanRouting: true })
+  assert.equal(result.code, 0, result.stderr)
+  assert.equal(result.routing, 'new routing\n')
+  assert.equal(result.agy, 'new Gemini protocol\n')
+  assert.equal(result.ignore, '*.md\n')
+  assert.equal(result.temporaryIgnore, false)
+})
+
+test('operator-edited routing.json survives a release that also changes it while other defaults advance', async () => {
+  const result = await runUpgrade({ routingConflict: true })
+  assert.equal(result.code, 0, result.stderr)
+  assert.equal(result.routing, 'operator config\n')
+  assert.equal(result.agy, 'new Gemini protocol\n')
+  assert.equal(JSON.parse(result.claudeCodeSpec).claude_version, '2.1.337')
+  assert.match(result.stderr, /Kept the operator-modified src\/config\/routing\.json/)
+})
+
+test('failed build restores both the checkout and an operator edit the release also changed', async () => {
+  const result = await runUpgrade({ routingConflict: true, env: { FAIL_BUILD: '1' } })
+  assert.equal(result.code, 1)
+  assert.equal(result.head, 'production')
+  assert.equal(result.routing, 'operator config\n')
+  assert.equal(result.agy, 'old Gemini protocol\n')
+  assert.ok(!result.calls.some((args) => args.includes('up')))
+})
+
+test('a checkout that git refuses puts the set-aside operator routing edit back', async () => {
+  const result = await runUpgrade({ routingConflict: true, conflict: 'ignored' })
+  assert.equal(result.code, 1)
+  assert.equal(result.head, 'production')
+  assert.equal(result.routing, 'operator config\n')
+  assert.equal(result.operatorFile, 'operator secret\n')
+  assert.ok(!result.calls.some((args) => args.includes('build') || args.includes('up')))
+})
+
+test('source upgrade fetches the release from the install remote, not a hard-coded URL', async () => {
+  const result = await runUpgrade({ originRemote: true })
+  assert.equal(result.code, 0, result.stderr)
+  assert.equal(result.version, '1.2.7\n')
+  assert.equal(result.agy, 'new Gemini protocol\n')
+})
+
+test('source checkout preserves staged edits even when they match the new release', async () => {
+  const result = await runUpgrade({ conflict: 'staged' })
+  assert.equal(result.code, 1)
+  assert.equal(result.head, 'production')
+  assert.equal(result.composeIndex, 'new compose\n')
+  assert.equal(result.composeWork, 'new compose\n')
+  assert.ok(!result.calls.some((args) => args.includes('build') || args.includes('up')))
+})
+
+test('source checkout refuses ignored file collisions and changes to intermediate .env links', async () => {
+  for (const options of [{ conflict: 'ignored' }, { linkedEnvChange: true }]) {
+    const result = await runUpgrade(options)
+    assert.equal(result.code, 1)
+    assert.equal(result.head, 'production')
+    assert.match(result.env, /VM2API_ADMIN_PASSWORD=keep-me/)
+    assert.ok(!result.calls.some((args) => args.includes('build') || args.includes('up')))
+    if (options.conflict) assert.equal(result.operatorFile, 'operator secret\n')
+  }
+})
+
+test('failed build leaves newly staged work intact when rollback would consume it', async () => {
+  const result = await runUpgrade({ env: { STAGE_DURING_BUILD: '1' } })
+  assert.equal(result.code, 1)
+  assert.equal(result.head, '')
+  assert.equal(result.version, '1.2.7\n')
+  assert.equal(result.composeIndex, 'old compose\n')
+  assert.equal(result.composeWork, 'old compose\n')
+  assert.match(result.stderr, /Could not safely restore source/)
+  assert.ok(!result.calls.some((args) => args.includes('up')))
+})
+
+test('a gitfile installation remains a source upgrade', async () => {
+  const result = await runUpgrade({ gitFile: true })
+  assert.equal(result.code, 0, result.stderr)
+  assert.ok(result.calls.some((args) => args.includes('build')))
+  assert.ok(!result.calls.some((args) => args.includes('pull')))
 })
 
 test('unchanged container ID cannot be reported as a successful restart', async () => {
   const result = await runUpgrade({ env: { SAME_CONTAINER: '1' } })
   assert.equal(result.code, 1)
   assert.match(result.stderr, /did not replace/)
+  assert.equal(result.version, '1.2.7\n', 'do not roll back source after container recreation was attempted')
+  assert.equal(result.head, '')
   assert.ok(!result.calls.some((args) => args[0] === 'exec' && args.includes('verify')))
 })
 
@@ -533,4 +718,45 @@ test('docker-compose.yml and panel-upgrade.sh align stop grace period with stand
     const upFallback = fallback.calls.find((args) => args.includes('up'))
     assert.equal(upFallback[upFallback.indexOf('-t') + 1], '45', `invalid grace ${invalid} must fall back to 45s`)
   }
+})
+
+test('panel-upgrade.sh checks and syncs crag-debian13 OS assets on amd64 when missing or outdated (#2784)', async () => {
+  const needsSync = await runUpgrade({
+    source: false,
+    arch: 'amd64',
+    env: { HAS_FETCH_PAYLOAD: '1', CRAG_OS_UP_TO_DATE: '0' },
+  })
+  assert.equal(needsSync.code, 0, needsSync.stderr)
+  const fetchCalls = needsSync.calls.filter(
+    (args) =>
+      args[0] === 'exec' && args.some((part) => String(part).includes('fetch-payload.mjs')) && args.includes('node'),
+  )
+  assert.equal(fetchCalls.length, 2)
+  assert.equal(fetchCalls[0].includes('--check'), true)
+  assert.equal(fetchCalls[0].includes('--crag-debian13'), true)
+  assert.equal(fetchCalls[0].includes('--if-pinned'), true)
+  assert.equal(fetchCalls[1].includes('--check'), false)
+  assert.equal(fetchCalls[1].includes('--crag-debian13'), true)
+
+  const alreadyOk = await runUpgrade({
+    source: false,
+    arch: 'amd64',
+    env: { HAS_FETCH_PAYLOAD: '1', CRAG_OS_UP_TO_DATE: '1' },
+  })
+  assert.equal(alreadyOk.code, 0, alreadyOk.stderr)
+  const okCalls = alreadyOk.calls.filter(
+    (args) =>
+      args[0] === 'exec' && args.some((part) => String(part).includes('fetch-payload.mjs')) && args.includes('node'),
+  )
+  assert.equal(okCalls.length, 1)
+  assert.equal(okCalls[0].includes('--check'), true)
+
+  const arm64Run = await runUpgrade({
+    source: false,
+    arch: 'arm64',
+    env: { HAS_FETCH_PAYLOAD: '1', CRAG_OS_UP_TO_DATE: '0' },
+  })
+  assert.equal(arm64Run.code, 0, arm64Run.stderr)
+  const arm64Calls = arm64Run.calls.filter((args) => args.some((part) => String(part).includes('fetch-payload.mjs')))
+  assert.equal(arm64Calls.length, 0)
 })

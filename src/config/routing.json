@@ -233,6 +233,7 @@
   },
   "health_probe": {
     "enabled": false,
+    "realtime_probe": true,
     "interval_sec": 600,
     "cache_ttl_sec": 900,
     "max_stale_sec": 900,
@@ -242,6 +243,21 @@
     "intercept_warmup": true,
     "fail_closed": true,
     "run_on_start": true,
+    "cache_default": {
+      "enabled": false,
+      "text": "ok",
+      "pong_text": "pong",
+      "prefer_live_snapshot": true,
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 2
+      },
+      "model_fallback": {
+        "anthropic": "claude-haiku-4-5-20251001",
+        "openai": "gpt-5.4",
+        "google": "gemini-2.5-flash"
+      }
+    },
     "anthropic": {
       "enabled": false,
       "interval_sec": 600,
@@ -296,9 +312,26 @@
       "timeout_ms": 60000
     },
     "match": {
-      "max_tokens": 32,
-      "max_prompt_chars": 16,
-      "prompts": ["hi", "hello", "ping", "test", "健康"],
+      "max_tokens": 48,
+      "max_prompt_chars": 80,
+      "prompts": [
+        "hi",
+        "hello",
+        "ping",
+        "pong",
+        "test",
+        "ok",
+        "check",
+        "alive",
+        "ready",
+        "status",
+        "health",
+        "健康",
+        "你好",
+        "测试",
+        "在吗"
+      ],
+      "instructional_probes": true,
       "require_no_system": true,
       "require_no_tools": true,
       "require_single_user": true,

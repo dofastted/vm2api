@@ -538,4 +538,25 @@ describe('parseGeminiAccountImportData & parseGeminiAccountImportText', () => {
       },
     })
   })
+
+  test('preserves oauth_client_id, tos_accepted, principal_email, and firebase_id_token aligned with backend parser', () => {
+    const res = parseGeminiAccountImportData({
+      refresh_token: '1//06AlignedMetaToken_abc123',
+      oauth_client_id: '12345-abc.apps.googleusercontent.com',
+      tos_accepted: true,
+      principal_email: 'principal@example.test',
+      firebase_id_token: 'eyJhbGciOiJSUzI1NiJ9.payload1234567890.sig',
+    })
+    expect(res.accounts).toHaveLength(1)
+    expect(res.accounts[0]).toMatchObject({
+      kind: 'oauth',
+      oauth_account: {
+        refresh_token: '1//06AlignedMetaToken_abc123',
+        oauth_client_id: '12345-abc.apps.googleusercontent.com',
+        tos_accepted: true,
+        principal_email: 'principal@example.test',
+        firebase_id_token: 'eyJhbGciOiJSUzI1NiJ9.payload1234567890.sig',
+      },
+    })
+  })
 })

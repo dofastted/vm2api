@@ -1,5 +1,33 @@
 # Changelog
 
+## 2.0.101 — 2026-12-09 · 无状态 v2/Gemini 完整 JSON 包导入导出、CodeBuddy 缓存与会话 TTL 固定、健康探测默认缓存与实时开关、SOCKS5 域名 DoH 回落及源码升级运维态/OS 资产同步修复（#3501, #3566, #3574, #3457, #3555, #3591）
+
+- **无状态 v2 与 Gemini 完整 JSON 槽位包导出/导入**（#3591）：
+  - 改前：面板与外部集成 API 仅支持 v1 槽位包，缺少 Anthropic/Codex/Gemini 统一的无状态 v2 完整 JSON 包导出导入能力；Gemini 缺少 `GET /gemini/environments/:id/package` 与 `POST /gemini/package`；外部集成缺少只导不出的 `POST /api/integration/v1/vms/package` 与 `POST /api/integration/v1/gemini/package`。
+  - 改后：`vm-package.mjs`、`slot-machine-profile.mjs`、`unified-identity.mjs`、`sub2api-account.mjs`、`oauth-credentials.mjs` 支持 Docker/KVM Anthropic、宿主机 Codex 与 Gemini 的无状态 v2 导出（剥离 `vm.id` / `slot_code` / `proxy.id` / `env_id` / `seed_id`，保留完整指纹与凭证/代理/订阅元数据）与顺序建槽导入（兼容 v1 读取），跨机导入按目标 pepper 重绑 `account_key`；对 `computer_files` 路径段/深度/大小（64 KiB）、`os_family` 白名单、回环/`local` 代理、`GEMINI_API_KEY_RE` 等执行 fail-closed 校验；支持 `proxy_id` 覆盖、内联 SOCKS5/HTTP 代理与 `auto_allocate_proxy`，失败自动回滚代理与 `computerDir`。面板与集成路由补齐导出（仅 admin/master，`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`，跨平台/Gemini PUT 覆写返回 409）与导入（外部集成仅开放导入并校验 `vms:write` + `credentials:write`，内联代理追加 `proxies:write`），同步更新 `scripts/gemini-host.py`、Web 面板导入/槽位弹窗与 API 文档。
+  - 影响提示：外部集成 API 刻意不开放明文包导出；`PUT /vms/:id/package` 跨平台或对 Gemini 槽位覆写返回 `409`。
+- **修复 CodeBuddy `system[0]`/`1h` 缓存丢失、顶层 `body.cache_control` 透传与会话缓存 TTL 固定**（#3555）：
+  - 改前：`gateway-proto` 未识别 CodeBuddy/WorkBuddy 克隆特征，误将携带官方环境片段的 CodeBuddy `system[0]` 当作官方 CC 模板丢弃；CC 2.1.328+ 顶层 `body.cache_control` 未计入 `has_client_cache_marks`，`cc_native`/`api_direct` 出站丢失且未挂 `extended-cache-ttl-2025-04-11` beta；`ConversationCacheTtlPin` 未在运行时接线，`default_ttl == FiveMin` 且 `emit_fixed_system_on_crag: false` 时未将入站 `1h` 断点降级为 `5m`。
+  - 改后：`inbound.rs` 新增 `CLONE_CODEBUDDY_1..3` 与 `UA_CODEBUDDY_RE`，`wire/anthropic.rs` 为 `is_official_environment_block` 增加克隆签名守卫与 UA 检测，Node `official-cc-verifier.mjs` 同步；`invariants.rs` 计入顶层 `extra_fields["cache_control"]`，`cc_native.rs` / `api_direct.rs` 透传并整流顶层 `cache_control`（≤4 断点预算、单调 TTL、5m 上限、`scope` 清洗与 beta 挂载）；`failover.rs` 新增 `ConversationCacheTtlPin` 与 `resolve_and_pin_cache_ttl` SSOT 并接线 `unified.rs` 出站与计费 `effective_cache_ttl`。
+- **健康探测默认缓存与正交实时探测开关**（#3457）：
+  - 改前：`routing.health_probe` 仅对开启主动探测且有实时快照的模型回放缓存，短词仅 5 个且无内置默认返回值；Rust `kin-gateway` 未接入 `health_probe`。
+  - 改后：新增正交开关 `cache_default.enabled`（出厂默认 `false`）与 `realtime_probe`（默认 `true`）；扩充短词并新增 `match.instructional_probes`；Node 与 Rust `gateway-proto/src/health_probe.rs` 共享 `test/fixtures/health-probe-contract.json` 覆盖全 5 协议 JSON/SSE/WS；Web 设置页「探测」新增配置卡片与一键纯默认模式。
+- **SOCKS5 拒 IP CONNECT 场景追加域名 DoH 回落**（#3501）：
+  - 改前：`proxy-core`、`worker/internal/egress` 与 Node `src/lib/vm/egress.mjs` 默认 DNS 上游仅含纯 IP，遇拒 IP CONNECT 的 SOCKS5 出口会返回 `SERVFAIL`。
+  - 改后：三处镜像统一在原 4 个纯 IP 上游尾部追加 `https://cloudflare-dns.com/dns-query` 与 `https://dns.google/dns-query` 作为回落，保留原 IP 上游顺序。
+  - 已知缺口：本次未重钉 `deploy/payload.json` 中的 amd64 `kin-egress` 产物（默认 Rust 出口 `kin-proxy` 随控制面镜像直接生效；Go 源码与 ARM64 构建同步生效）。
+- **源码升级保留运维态配置与 `origin` 远端 URL**（#3566，接管 #3275，保留社区作者 `DNAlec` 提交 `a207ad1a9`）：
+  - 改前：源码升级去掉 `git checkout -f` 后，本地改过 `routing.json` / `intercept-rules.json` / `distill-rules.json` 且目标版本也修改时升级中止；`panel-upgrade.sh` 写死官方 GitHub URL。
+  - 改后：检出前暂存上述已修改运维文件，检出后及检出/构建失败回滚路径均自动放回；`panel-upgrade.sh` 优先读取 `git remote get-url origin`；测试夹具目录软链清理改用 `unlinkSync` 兼容 Node 24。
+- **同步 `crag-debian13` OS 资产失败时不中止安装/升级**（#3574，接管 #3254，保留社区作者 `Niutopia` 提交 `581ada7cc`）：
+  - 改前：`update_default_crag` 在 338 MB OS 资产下载失败时 `exit 1` 中止已启动控制面的 install/upgrade，与 `panel-upgrade.sh` 仅警告语义不一致。
+  - 改后：`update_default_crag` 改为警告并提示 `install.sh crag-os-sync` 重试；显式子命令 `crag-os-sync` 仍返回非零失败码。
+- **验证**：
+  - 全部 6 个 PR 均在合入前通过本地针对性回归 + 手破验证（`#3591` `MAX_COMPUTER_FILE_BYTES`/`VALID_OS_FAMILIES`、`#3555` P0/P1a/P1b 3 项、`#3457` `require_no_tools`、`#3501` 域名 DoH 上游、`#3566` 9/11 拦截、`#3574` 失败码 2 项）及各自 GitHub Actions CI（`#3501` `backend/rust/go/ci`、`#3566` `backend/ci`、`#3574` `backend/ci`、`#3457` run `48154286100` `backend/rust/web/ci`、`#3555` run `48161330302` `backend/rust/ci`、`#3591` run `48164368504` `backend/web/ci`）。
+  - 联合合并树与 Rust 全工作区复验：`#3501+#3566+#3574+#3457` 零冲突合入验证 `test_install_pg.py` 32/32、deploy/slot 单测 36/36、`proxy-core` 29/29、`gateway-proto` 99/99、`unified_routing_gates` 3/3、`health-probe`/`identity` 95/95、Go `internal/egress` `-race` PASS；`#3555` rebase 后 `cargo +1.86.0 test --workspace --locked` 43 suites / 742 passed / 0 failed、`clippy` 0 warnings、`strict-official-cc-verifier` 173/173；`#3591` 在独立 PG18.7 + Redis 8 下 `sub2api-account` 5/5、`integration-api` 7/7、`panel-acl` 19/19、`gemini-routes-import-proxy` 16/16、`vm-package` 21/21、`vitest` 18/18、`web typecheck` 与 `web build` PASS。
+  - 备注：同批合入的 `#3582` 已于 `v2.0.100`（`#3583` / `#3584`）发布；`#3263` 经 diff 确认 100% 已被 `#3404`（`02d9153c4`）覆盖并关闭；Draft `#2897` 按约定跳过。
+  - 未验证：生产机 `ph24` 实机部署与全量 557 个 `test/unit` / `test:e2e`、真实 338 MB KVM OS 资产下载、amd64 `deploy/payload.json` `kin-egress` 重钉。
+
 ## 2.0.100 — 2026-12-09 · 无状态会话 v2 统一身份：Rust 与 Node 同源推导（跨语言黄金夹具）、v1→v2 只读双读迁移、Gemini/Codex 派生会话默认不排 FIFO（#3582）
 
 - **统一 v2 无状态会话身份并保持升级期粘性连续**（#3582）：

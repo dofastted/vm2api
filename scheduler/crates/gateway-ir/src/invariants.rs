@@ -438,8 +438,16 @@ impl NormalizedFlatRequest {
         let dir_cache = self.directives.iter().any(|d| d.cache_ttl().is_some());
         let item_cache = self.items.iter().any(|i| i.cache_ttl.is_some());
         let tool_cache = self.tools.iter().any(|t| t.cache_ttl.is_some());
-        self.semantics.has_client_cache_marks =
-            self.semantics.has_client_cache_marks || dir_cache || item_cache || tool_cache;
+        let root_cache = self
+            .passthrough
+            .extra_fields
+            .get("cache_control")
+            .is_some_and(serde_json::Value::is_object);
+        self.semantics.has_client_cache_marks = self.semantics.has_client_cache_marks
+            || dir_cache
+            || item_cache
+            || tool_cache
+            || root_cache;
     }
 
     /// Invariant 5: Lock `readonly_protected` on non-text / signed / sealed / `<pasted_content>`

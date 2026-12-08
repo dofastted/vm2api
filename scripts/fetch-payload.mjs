@@ -7,9 +7,9 @@
  * `initrd.img-custom`) are verified strictly by size + sha256 (no extra
  * encryption or signature layer).
  *
- *   node scripts/fetch-payload.mjs [--dest DIR] [--crag-debian13 | --skip-os]
- *   node scripts/fetch-payload.mjs --check [--crag-debian13 | --skip-os]
- *   node scripts/fetch-payload.mjs --stage DIR [--crag-debian13 | --skip-os]
+ *   node scripts/fetch-payload.mjs [--dest DIR] [--crag-debian13 [--if-pinned] | --skip-os]
+ *   node scripts/fetch-payload.mjs --check [--crag-debian13 [--if-pinned] | --skip-os]
+ *   node scripts/fetch-payload.mjs --stage DIR [--crag-debian13 [--if-pinned] | --skip-os]
  *   node scripts/fetch-payload.mjs --pin TAG
  *   node scripts/fetch-payload.mjs --pin-crag-debian13 TAG
  *   node scripts/fetch-payload.mjs --pin-crag-debian13-custom-kernel TAG
@@ -186,6 +186,7 @@ export async function runFetchPayload(argv = process.argv.slice(2), { fetchImpl 
       'pin-crag-debian13': { type: 'string' },
       'pin-crag-debian13-custom-kernel': { type: 'string' },
       'crag-debian13': { type: 'boolean', default: false },
+      'if-pinned': { type: 'boolean', default: false },
       'skip-os': { type: 'boolean', default: false },
     },
   })
@@ -255,6 +256,10 @@ export async function runFetchPayload(argv = process.argv.slice(2), { fetchImpl 
 
   const osFiles = skipOs ? [] : cragDebian13Files(manifest)
   if (onlyCragDebian13 && osFiles.length === 0) {
+    if (opts['if-pinned'] === true) {
+      console.log('crag_debian13_release is not pinned in payload manifest; skipping')
+      return
+    }
     throw new Error('crag_debian13_release is not pinned in payload manifest')
   }
   const coreFiles = (manifest.files || []).map((file) => ({

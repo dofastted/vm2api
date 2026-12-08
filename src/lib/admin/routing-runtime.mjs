@@ -405,6 +405,8 @@ export function createRoutingRuntime(ctx) {
     const hasNextGoogle = next.google && typeof next.google === 'object'
     const hasNextReal = next.real && typeof next.real === 'object'
     const hasNextGemini = next.gemini && typeof next.gemini === 'object'
+    const hasNextCacheDefault = next.cache_default && typeof next.cache_default === 'object'
+    const hasRealtimeProbeKey = Object.prototype.hasOwnProperty.call(next, 'realtime_probe')
 
     const nextAnthropic = { ...prev.anthropic, ...(hasNextAnthropic ? next.anthropic : {}) }
     const nextOpenai = { ...prev.openai, ...(hasNextOpenai ? next.openai : {}) }
@@ -425,7 +427,13 @@ export function createRoutingRuntime(ctx) {
           if (Object.prototype.hasOwnProperty.call(next.real, k)) nextAnthropic[k] = next.real[k]
         }
       }
-      if (!hasNextOpenai && !hasNextGoogle && Object.prototype.hasOwnProperty.call(next, 'enabled')) {
+      if (
+        !hasNextOpenai &&
+        !hasNextGoogle &&
+        !hasNextCacheDefault &&
+        !hasRealtimeProbeKey &&
+        Object.prototype.hasOwnProperty.call(next, 'enabled')
+      ) {
         nextAnthropic.enabled = next.enabled
       }
     }
@@ -453,9 +461,29 @@ export function createRoutingRuntime(ctx) {
       }
     }
 
+    const nextCacheDefault = hasNextCacheDefault
+      ? {
+          ...(prev.cache_default || {}),
+          ...next.cache_default,
+          usage: {
+            ...(prev.cache_default?.usage || {}),
+            ...(next.cache_default.usage && typeof next.cache_default.usage === 'object'
+              ? next.cache_default.usage
+              : {}),
+          },
+          model_fallback: {
+            ...(prev.cache_default?.model_fallback || {}),
+            ...(next.cache_default.model_fallback && typeof next.cache_default.model_fallback === 'object'
+              ? next.cache_default.model_fallback
+              : {}),
+          },
+        }
+      : prev.cache_default
+
     routingConfig.health_probe = normalizeHealthProbeConfig({
       ...prev,
       ...next,
+      cache_default: nextCacheDefault,
       anthropic: nextAnthropic,
       openai: nextOpenai,
       google: nextGoogle,
