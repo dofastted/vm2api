@@ -39,6 +39,11 @@ export const BIND_LIMIT_MAX = 32
 /** Gemini environments per proxy row (`config.bind_limit_gemini`); same range as `bind_limit`. */
 export const GEMINI_BIND_LIMIT_DEFAULT = 1
 export const PROXY_LABEL_MAX = 64
+// Local production rule (not upstream): supplier accounts without their own proxy
+// draw one address each from this batch, and from no other platform proxy.
+const SUPPLIER_BATCH_HOST = /^167\.253\.154\.\d{1,3}$/
+const SUPPLIER_MARK = '供应商占用'
+export const isSupplierReserved = (p) => String(p?.label || '').startsWith(SUPPLIER_MARK)
 // Local forwarder rows (127.0.0.1 -> sing-box) are probed one at a time: in parallel, the other probes' SOCKS/TLS
 // handshakes ran on the same event loop while one proxy's round trip was being timed, and that wait was counted as
 // its latency (the panel showed similar links as 250 -> 1300 ms stairs).
@@ -1161,12 +1166,43 @@ export class ProxyPool extends EventEmitter {
       if (proxyBlockedReason(preferred, this.state.config.ipv6_enabled)) return null
       const bound = this.bind(preferredId, vmId)
       if (bound.ok) return this.getProxyForVm(vmId)
+      // It still has a proxy, just not a usable one: do not move it to a new address.
+      if (preferred) allocation = { ...allocation, supplierBatch: false }
     }
     return this.allocateForVm(vmId, allocation)
   }
 
+  /**
+   * Take one free address of the supplier batch and mark it as used. The mark
+   * outlives the account, so an address is never handed out twice; clearing the
+   * label in the panel releases it.
+   */
+  claimSupplierProxy(user, { usedProxyIds = null, usedEgressIps = null } = {}) {
+    const pick = this.state.proxies.find(
+      (p) =>
+        SUPPLIER_BATCH_HOST.test(p.host) &&
+        p.enabled &&
+        p.status === 'ok' &&
+        !p.label &&
+        proxyOwnerId(p) === null &&
+        !boundVmIdsOf(p).length &&
+        !usedProxyIds?.has(p.id) &&
+        !usedEgressIps?.has(
+          String(p.geo_ip || p.geo?.ip || '')
+            .trim()
+            .toLowerCase(),
+        ) &&
+        !proxyBlockedReason(p, this.state.config.ipv6_enabled) &&
+        this._anthropicResultOf(p)?.ok !== false,
+    )
+    if (!pick) return null
+    pick.label = `${SUPPLIER_MARK} ${user}`.slice(0, PROXY_LABEL_MAX)
+    this.save()
+    return pick
+  }
+
   /** Allocate one healthy proxy with remaining capacity and bind to vmId */
-  allocateForVm(vmId, { ownerUserId = null, role = 'admin', allowPlatformFallback = false } = {}) {
+  allocateForVm(vmId, { ownerUserId = null, role = 'admin', supplierBatch = true } = {}) {
     if (!vmId) return null
     if (this.state.proxies.some((p) => proxyHasVm(p, vmId) && proxyBlockedReason(p, this.state.config.ipv6_enabled)))
       return null
@@ -1184,13 +1220,17 @@ export class ProxyPool extends EventEmitter {
     const eligible = (p) => {
       if (isLocalEgressProxy(p) && p.id !== localTarget) return false
       if (!p.enabled || p.status === 'dead' || p.status === 'fail') return false
+      if (isSupplierReserved(p)) return false
       if (proxyBlockedReason(p, this.state.config.ipv6_enabled)) return false
       if (boundVmIdsOf(p).length >= limit) return false
       return true
     }
     let candidates = this.state.proxies.filter((p) => eligible(p) && proxyOwnerId(p) === owner)
-    if (candidates.length === 0 && owner && allowPlatformFallback) {
-      candidates = this.state.proxies.filter((p) => eligible(p) && proxyOwnerId(p) === null)
+    if (candidates.length === 0 && owner) {
+      // A slot still bound to a disabled row keeps that binding.
+      const hasProxy = !supplierBatch || this.state.proxies.some((p) => proxyHasVm(p, vmId))
+      const claimed = hasProxy ? null : this.claimSupplierProxy(vmId)
+      candidates = claimed ? [claimed] : []
     }
     candidates.sort((a, b) => {
       const score = (x) => (x.status === 'ok' ? 0 : x.status === 'unknown' ? 1 : 2)

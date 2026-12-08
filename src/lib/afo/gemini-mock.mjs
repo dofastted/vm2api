@@ -25,7 +25,7 @@ import {
   toPosixLocale,
   UNIFIED_IDENTITY_SCHEMA_VERSION,
 } from '../identity/unified-identity.mjs'
-import { proxyGeoOf } from '../vm/proxy-pool.mjs'
+import { isSupplierReserved, proxyGeoOf } from '../vm/proxy-pool.mjs'
 import { parseGeminiDisplayName, parseGeminiScheduleLevel } from '../gemini/slot-prefs.mjs'
 import {
   normalizeSubscriptionAccountKey,
@@ -315,6 +315,7 @@ export function pickAutoGeminiProxyId(
       if (!p?.id || !p.enabled) return false
       if (p.kind === 'local' || String(p.id).startsWith('px-local')) return false
       if (p.status === 'dead' || p.status === 'fail' || p.blocked_reason) return false
+      if (isSupplierReserved(p)) return false
       const pOwner = normalizeOwnerId(p.owner_user_id)
       return pOwner === targetOwner
     })
@@ -358,6 +359,14 @@ export function pickAutoGeminiProxyId(
     const owned = selectFrom(listFor(owner))
     if (owned.length) return owned[0].id
     if (!allowPlatformFallback) return null
+    // Local production rule: suppliers only draw from their own batch without bypassing Gemini isolation.
+    collectUsedPoolIps(pool.snapshot({ ownerUserId: null })?.proxies || [])
+    return (
+      pool.claimSupplierProxy?.(
+        `gemini ${new Date().toISOString().slice(0, 16)}`,
+        requireUnique ? { usedProxyIds: geminiCounts, usedEgressIps: usedIps } : {},
+      )?.id || null
+    )
   }
   const platform = selectFrom(listFor(null))
   return platform[0]?.id || null
