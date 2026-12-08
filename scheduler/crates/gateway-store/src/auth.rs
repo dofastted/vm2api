@@ -2500,6 +2500,8 @@ const LOAD_API_KEY_PG_BY_ID_SQL: &str = r#"SELECT
  LIMIT 1"#;
 
 const LOAD_API_KEY_POOLS_PG_SQL: &str = "SELECT pool_id, COALESCE(is_default, 0)::integer FROM api_key_pool_bindings WHERE api_key_id = $1 ORDER BY is_default DESC, pool_id";
+const LOAD_SCHEDULER_POOL_JEV_PROFILES_PG_SQL: &str =
+    "SELECT id, jev_profile FROM scheduler_pools WHERE id = ANY($1)";
 
 async fn load_api_key_pg(
     pool: &deadpool_postgres::Pool,
@@ -2649,6 +2651,53 @@ async fn load_api_key_pg_with_client(
         .or(default_binding_pool_id)
         .or(effective_vm_pool_id);
 
+    let mut candidate_pool_ids: Vec<String> = Vec::new();
+    if let Some(def_pid) = &default_pool_id {
+        if !def_pid.is_empty() {
+            candidate_pool_ids.push(def_pid.clone());
+        }
+    }
+    for pid in &allowed_pool_ids {
+        if !pid.is_empty() && !candidate_pool_ids.iter().any(|c| c == pid.as_str()) {
+            candidate_pool_ids.push(pid.to_string());
+        }
+    }
+    let mut pool_jev_profiles = serde_json::Map::new();
+    if !candidate_pool_ids.is_empty() {
+        if let Ok(sp_stmt) = client
+            .prepare_cached(LOAD_SCHEDULER_POOL_JEV_PROFILES_PG_SQL)
+            .await
+        {
+            if let Ok(sp_rows) = client.query(&sp_stmt, &[&candidate_pool_ids]).await {
+                for sr in sp_rows {
+                    let pid: String = sr.get(0);
+                    let prof: Option<String> = sr.get(1);
+                    let pid_trimmed = pid.trim();
+                    if let Some(norm) = prof
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| {
+                            matches!(
+                                s.as_str(),
+                                "inherit_global" | "enforce" | "downgrade_only" | "bypass_trusted"
+                            )
+                        })
+                    {
+                        if !pid_trimmed.is_empty() {
+                            pool_jev_profiles
+                                .insert(pid_trimmed.to_owned(), serde_json::Value::String(norm));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let default_jev_profile: Option<String> = default_pool_id
+        .as_deref()
+        .and_then(|pid| pool_jev_profiles.get(pid))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+
     let tier_policy = serde_json::json!({
         "category": category,
         "group_type": group_type,
@@ -2661,6 +2710,8 @@ async fn load_api_key_pg_with_client(
         "permission_tier": permission_tier,
         "pool_binding_mode": pool_binding_mode,
         "default_pool_id": default_pool_id,
+        "jev_profile": default_jev_profile,
+        "pool_jev_profiles": pool_jev_profiles,
         "api_endpoint_id": api_endpoint_id,
         "allowed_endpoints": parse_string_list(Some(&allowed_endpoints_raw)),
         "allowed_gemini_envs": parse_string_list(Some(&allowed_gemini_envs_raw)),

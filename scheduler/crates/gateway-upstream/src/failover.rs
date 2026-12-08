@@ -675,11 +675,28 @@ impl FailoverRunner {
             .is_some_and(|s| s.eq_ignore_ascii_case("fast"));
 
         // 1. PreDispatchGate strictly BEFORE acquiring any scheduler lease.
+        let requested_pool_hdr = ctx
+            .headers
+            .get("x-vm2api-pool")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let pre_pool_id = ctx
+            .api_key
+            .resolve_requested_pool_id(requested_pool_hdr)
+            .unwrap_or_else(|| ctx.origin_pool_id.clone());
+        let pool_jev_profile = self
+            .engine
+            .config_snapshot()
+            .get_pool(pre_pool_id.as_str())
+            .map(|p| p.jev_profile);
         let pre_input = PreDispatchInput {
             request_id: ctx.request_id.clone(),
             protocol: CompactString::const_new("anthropic.messages"),
             model: req.model.clone(),
             api_key: &ctx.api_key,
+            resolved_pool_id: Some(pre_pool_id),
+            pool_jev_profile,
             session_id: if req.session_id.is_empty() {
                 None
             } else {

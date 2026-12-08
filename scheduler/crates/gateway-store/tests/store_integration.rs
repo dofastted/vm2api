@@ -211,6 +211,10 @@ async fn init_test_pg_schema(pool: &PgPool) {
                 created_at TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (api_key_id, pool_id)
             );
+            CREATE TABLE IF NOT EXISTS scheduler_pools (
+                id TEXT PRIMARY KEY,
+                jev_profile TEXT NOT NULL DEFAULT 'inherit_global'
+            );
             CREATE TABLE IF NOT EXISTS api_endpoints (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL DEFAULT '',
@@ -675,6 +679,13 @@ async fn api_key_auth_quota_cap_hit_flushes_immediately_and_invalidates_cache() 
             .unwrap();
         client
             .execute(
+                "INSERT INTO scheduler_pools (id, jev_profile) VALUES ('pool_1', 'bypass_trusted')",
+                &[],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
                 "INSERT INTO api_key_pool_bindings (api_key_id, pool_id, is_default) VALUES ('key_1', 'pool_1', 1)",
                 &[],
             )
@@ -704,6 +715,21 @@ async fn api_key_auth_quota_cap_hit_flushes_immediately_and_invalidates_cache() 
     assert_eq!(rec.allowed_pool_ids.len(), 1);
     assert_eq!(rec.allowed_pool_ids[0].as_str(), "pool_1");
     assert_eq!(rec.allowed_vms[0].as_str(), "vm-a");
+    assert_eq!(
+        rec.tier_policy
+            .as_ref()
+            .and_then(|tp| tp.get("jev_profile"))
+            .and_then(|v| v.as_str()),
+        Some("bypass_trusted")
+    );
+    assert_eq!(
+        rec.tier_policy
+            .as_ref()
+            .and_then(|tp| tp.get("pool_jev_profiles"))
+            .and_then(|m| m.get("pool_1"))
+            .and_then(|v| v.as_str()),
+        Some("bypass_trusted")
+    );
     assert!(
         cache
             .get_l1_raw(&format!("apikey:auth:{key_hash}"))
