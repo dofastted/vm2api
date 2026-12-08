@@ -190,3 +190,67 @@ test('P1-1: ApiKeyCache downsizes L1 and negative cache defaults under KIN_GATEW
     await embeddedClient.close()
   }
 })
+
+test('detectMutatedTables and splitSqlStatements parse PG comments, quoted identifiers, dollar-quote tags with digits, and DML clauses accurately', () => {
+  // 1. Line comments and nested block comments containing DML keywords must be ignored.
+  assert.deepEqual(detectMutatedTables('SELECT 1 -- UPDATE api_keys SET status = 0\nFROM settings'), [])
+  assert.deepEqual(
+    detectMutatedTables('/* outer /* nested DELETE FROM vms */ UPDATE users SET role = 1 */ SELECT id FROM users'),
+    [],
+  )
+
+  // 2. Single-quoted, E-escaped, $$ and digit-bearing $tag1$ dollar-quoted strings must be ignored.
+  assert.deepEqual(
+    detectMutatedTables("SELECT 'DELETE FROM api_keys', E'it\\'s UPDATE vms SET status = 1' FROM settings"),
+    [],
+  )
+  assert.deepEqual(
+    detectMutatedTables(
+      'SELECT $$INSERT INTO users VALUES (1)$$, $tag1$ DELETE FROM api_keys; UPDATE vms SET status = 0 $tag1$',
+    ),
+    [],
+  )
+
+  // 3. Double-quoted column/alias/table identifiers containing DML words must never act as DML keywords.
+  assert.deepEqual(
+    detectMutatedTables('SELECT "delete from api_keys", id AS "update vms" FROM "insert into settings"'),
+    [],
+  )
+
+  // 4. Read-only row locking (`FOR UPDATE`, `FOR NO KEY UPDATE`, `SKIP LOCKED`, `NOWAIT`) and PRAGMA TRUNCATE are not mutations.
+  assert.deepEqual(detectMutatedTables('SELECT * FROM api_keys WHERE id = $1 FOR UPDATE SKIP LOCKED'), [])
+  assert.deepEqual(detectMutatedTables('SELECT * FROM vms WHERE id = $1 FOR NO KEY UPDATE NOWAIT'), [])
+  assert.deepEqual(detectMutatedTables('SELECT * FROM api_keys FOR UPDATE OF api_keys'), [])
+  assert.deepEqual(detectMutatedTables('PRAGMA wal_checkpoint(TRUNCATE)'), [])
+
+  // 5. UPSERT `ON CONFLICT ... DO UPDATE SET` must NOT emit bogus table `set`, while recording quoted/schema-qualified targets.
+  assert.deepEqual(
+    detectMutatedTables(
+      'INSERT INTO "public"."Api_Keys" (id, status) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status',
+    ),
+    ['api_keys'],
+  )
+
+  // 6. `ONLY`, schema qualification, CTE data-modifying subqueries, and `TRUNCATE` lists resolve real table names.
+  assert.deepEqual(detectMutatedTables('UPDATE ONLY public."Vms" SET status = $1 WHERE id = $2'), ['vms'])
+  assert.deepEqual(detectMutatedTables('DELETE FROM ONLY public.sticky_sessions WHERE key = $1'), ['sticky_sessions'])
+  assert.deepEqual(detectMutatedTables('TRUNCATE TABLE ONLY vms, "public"."api_keys" RESTART IDENTITY'), [
+    'vms',
+    'api_keys',
+  ])
+  assert.deepEqual(
+    detectMutatedTables(
+      'WITH purged AS (DELETE FROM sticky_sessions WHERE expires_at < $1 RETURNING key) INSERT OR IGNORE INTO settings (key, value) VALUES ($2, $3)',
+    ),
+    ['sticky_sessions', 'settings'],
+  )
+
+  // 7. splitSqlStatements preserves semicolons inside digit-bearing $fn_v2$ dollar quotes, nested comments, and E'...' strings.
+  const stmts = splitSqlStatements(`
+    CREATE FUNCTION f_v2() RETURNS text AS $fn_v2$ BEGIN PERFORM 1; RETURN 'ok;still_body'; END; $fn_v2$ LANGUAGE plpgsql;
+    /* outer /* nested ; */ ; */ INSERT INTO settings (key, value) VALUES ('k', E'a\\';b');
+  `)
+  assert.equal(stmts.length, 2)
+  assert.match(stmts[0], /\$fn_v2\$/)
+  assert.match(stmts[1], /INSERT INTO settings/)
+})
