@@ -12,6 +12,7 @@
  */
 
 import crypto from 'node:crypto'
+import path from 'node:path'
 import { ClusterError, execCollect } from './ssh-link.mjs'
 
 const sessions = new WeakMap()
@@ -95,8 +96,8 @@ export async function remoteFileSha256(client, file) {
 }
 async function writeRemoteFileBody(sftp, file, data, { mode = 0o600, owner = null } = {}) {
   if (!Buffer.isBuffer(data)) data = Buffer.from(data)
-  const dir = file.slice(0, file.lastIndexOf('/'))
-  const tmp = `${dir}/.kin-${crypto.randomBytes(8).toString('hex')}.tmp`
+  const dir = path.posix.dirname(String(file))
+  const tmp = `${dir === '/' ? '' : dir}/.kin-${crypto.randomBytes(8).toString('hex')}.tmp`
   let handle = null
   try {
     // Always open the temp file writable (0600) so read-only target modes like 0400
@@ -135,22 +136,27 @@ async function writeRemoteFileBody(sftp, file, data, { mode = 0o600, owner = nul
  * exec's text channel.
  */
 export async function readRemoteFileNoFollow(client, file, { maxBytes = 1 << 20 } = {}) {
-  const blocks = Math.ceil(maxBytes / 65536)
+  const cap = Math.max(1, Math.trunc(Number(maxBytes) || 1 << 20))
+  const blocks = Math.max(1, Math.ceil(cap / 65536))
   // BSD dd (macOS nodes) has no iflag: refuse links and non-regular files up front instead.
   const script = [
     `set -o pipefail; f=${shellQuote(file)}; [ -e "$f" ] || [ -L "$f" ] || exit 3;`,
     'if dd if=/dev/null of=/dev/null iflag=nofollow 2>/dev/null; then',
     `dd if="$f" iflag=nofollow,nonblock bs=65536 count=${blocks} status=none;`,
     'else if [ -L "$f" ] || [ ! -f "$f" ]; then echo "not a regular file" >&2; exit 4; fi;',
-    `dd if="$f" bs=65536 count=${blocks} 2>/dev/null; fi | base64 | tr -d '\\n'`,
+    `dd if="$f" bs=65536 count=${blocks} 2>/dev/null; fi | head -c ${cap} | base64 | tr -d '\\n'`,
   ].join(' ')
-  const r = await execCollect(client, `bash -c ${shellQuote(script)}`, { timeoutMs: 15_000, maxBytes: maxBytes * 2 })
+  const base64Budget = Math.ceil(cap / 3) * 4 + 64
+  const r = await execCollect(client, `bash -c ${shellQuote(script)}`, {
+    timeoutMs: 15_000,
+    maxBytes: Math.max(base64Budget, cap * 2),
+  })
   if (r.code === 3) return null
   if (r.code !== 0) {
     const detail = (r.stderr || `exit ${r.code}`).trim().slice(-200)
     throw new ClusterError(502, 'remote_read_refused', `读取 ${file} 被拒绝：${detail}`)
   }
-  return Buffer.from(r.stdout.trim(), 'base64')
+  return Buffer.from(r.stdout.trim(), 'base64').subarray(0, cap)
 }
 
 /** Symlink ownership is never checked by the kernel, so root-created links are fine. */

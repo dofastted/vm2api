@@ -1,11 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { Duplex } from 'node:stream'
 import ssh2 from 'ssh2'
-import { connectSsh } from '../../src/lib/cluster/ssh-link.mjs'
-import { openSftp, writeRemoteFile } from '../../src/lib/cluster/remote-fs.mjs'
+import { openSftp, readRemoteFileNoFollow, writeRemoteFile } from '../../src/lib/cluster/remote-fs.mjs'
+import { connectSsh, execCollect } from '../../src/lib/cluster/ssh-link.mjs'
 
 const { Server, utils } = ssh2
 
@@ -115,4 +118,119 @@ test('remote atomic writes preserve UTF-8 byte offsets and do not follow destina
   await writeRemoteFile(sftp, file, binary)
   assert.deepEqual(fs.readFileSync(file), binary)
   assert.deepEqual(fs.readdirSync(root).sort(), ['egress.json', 'other-slot.json'])
+})
+
+test('execCollect decodes split multi-byte UTF-8 chunks cleanly and caps stdout by prefix / stderr by tail', async () => {
+  const cjk = Buffer.from('远端节点状态正常🙂', 'utf8')
+  const client = {
+    exec(_cmd, cb) {
+      const stream = new EventEmitter()
+      stream.stderr = new EventEmitter()
+      stream.close = () => {}
+      cb(null, stream)
+      setImmediate(() => {
+        stream.emit('data', cjk.subarray(0, 1))
+        stream.emit('data', cjk.subarray(1, 5))
+        stream.emit('data', cjk.subarray(5, cjk.length - 1))
+        stream.emit('data', cjk.subarray(cjk.length - 1))
+        stream.stderr.emit('data', Buffer.from('HEAD-12345'))
+        stream.stderr.emit('data', Buffer.from('TAIL-67890'))
+        stream.emit('exit', 0)
+        stream.emit('close')
+      })
+    },
+  }
+  const res = await execCollect(client, 'echo test', { maxBytes: 10 })
+  assert.equal(res.code, 0)
+  assert.equal(res.stdout.includes('\uFFFD'), false, `unexpected U+FFFD in ${res.stdout}`)
+  assert.equal(res.stdout, '远端节点状态正常🙂')
+  assert.equal(res.stderr, 'TAIL-67890')
+})
+
+test('readRemoteFileNoFollow caps maxBytes < 65536 without chopping leading base64 bytes', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-remote-fs-cap-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+
+  const payload = Buffer.alloc(50 * 1024)
+  for (let i = 0; i < payload.length; i++) payload[i] = (i * 31 + 7) & 0xff
+  const target = path.join(dir, 'cert.pem')
+  fs.writeFileSync(target, payload)
+
+  const realExecClient = {
+    exec(cmd, cb) {
+      const stream = new EventEmitter()
+      stream.stderr = new EventEmitter()
+      stream.close = () => {}
+      cb(null, stream)
+      setImmediate(() => {
+        const proc = spawnSync('bash', ['-c', cmd.replace(/^bash -c /, '')], {
+          shell: true,
+          maxBuffer: 4 * 1024 * 1024,
+        })
+        const out = proc.stdout || Buffer.alloc(0)
+        for (let off = 0; off < out.length; off += 12 * 1024) {
+          stream.emit('data', out.subarray(off, off + 12 * 1024))
+        }
+        if (proc.stderr?.length) stream.stderr.emit('data', proc.stderr)
+        stream.emit('exit', proc.status ?? 1)
+        stream.emit('close')
+      })
+    },
+  }
+
+  const slice16k = await readRemoteFileNoFollow(realExecClient, target, { maxBytes: 16 * 1024 })
+  assert.equal(slice16k.length, 16 * 1024)
+  assert.deepEqual(slice16k, payload.subarray(0, 16 * 1024))
+})
+
+test('connectSsh destroys jump sock on handshake timeout and synchronous connect errors', async () => {
+  let timeoutDestroyed = false
+  const silentJumpSock = new Duplex({
+    read() {},
+    write(_chunk, _enc, cb) {
+      cb()
+    },
+    destroy(err, cb) {
+      timeoutDestroyed = true
+      cb(err)
+    },
+  })
+  await assert.rejects(
+    connectSsh({
+      host: '127.0.0.1',
+      port: 22,
+      username: 'root',
+      authType: 'password',
+      password: 'x',
+      sock: silentJumpSock,
+      readyTimeoutMs: 40,
+    }),
+    { code: 'ssh_timeout' },
+  )
+  assert.equal(timeoutDestroyed, true)
+
+  let syncErrDestroyed = false
+  const syncJumpSock = new Duplex({
+    read() {},
+    write() {
+      throw new Error('broken jump pipe')
+    },
+    destroy(err, cb) {
+      syncErrDestroyed = true
+      cb(err)
+    },
+  })
+  await assert.rejects(
+    connectSsh({
+      host: '127.0.0.1',
+      port: 22,
+      username: 'root',
+      authType: 'password',
+      password: 'x',
+      sock: syncJumpSock,
+      readyTimeoutMs: 200,
+    }),
+    { code: 'ssh_connect_failed' },
+  )
+  assert.equal(syncErrDestroyed, true)
 })
