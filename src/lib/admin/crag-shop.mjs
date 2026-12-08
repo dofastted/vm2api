@@ -743,6 +743,7 @@ export function createCragShopHandler({
   orderPathPattern = ORDER_PATH,
   deviceEnabled = true,
 }) {
+  const receiptDir = process.env.VM2API_CRAG_SHOP_RECEIPT_DIR || dataDir
   const project = (row) => view(row, activationEnabled)
   const catalogSlug = catalogCacheSlug(catalogCacheKey)
   const shopSlug = ownerPrefix
@@ -1210,7 +1211,7 @@ export function createCragShopHandler({
 
   function receiptKey(db, { knownHasOrders = false } = {}) {
     try {
-      return loadOrderReceiptKey(dataDir, () =>
+      return loadOrderReceiptKey(receiptDir, () =>
         knownHasOrders ? true : !!db.prepare('SELECT 1 FROM crag_shop_orders LIMIT 1').get(),
       )
     } catch {

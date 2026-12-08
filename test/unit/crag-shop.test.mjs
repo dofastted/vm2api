@@ -409,7 +409,14 @@ test('SQLite reservation survives restart; owners isolate retries, list, status 
 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-'))
   let { db, reopen } = await openShopTestDb(t, 'crag_shop_res')
+  const receiptDir = fs.mkdtempSync(path.join(root, 'receipts-'))
+  const dataDir = fs.mkdtempSync(path.join(root, 'data-'))
+  fs.chmodSync(dataDir, 0o777)
+  const previousReceiptDir = process.env.VM2API_CRAG_SHOP_RECEIPT_DIR
+  process.env.VM2API_CRAG_SHOP_RECEIPT_DIR = receiptDir
   t.after(() => {
+    if (previousReceiptDir === undefined) delete process.env.VM2API_CRAG_SHOP_RECEIPT_DIR
+    else process.env.VM2API_CRAG_SHOP_RECEIPT_DIR = previousReceiptDir
     fs.rmSync(root, { recursive: true, force: true })
   })
   const saved = new Map()
@@ -438,7 +445,7 @@ test('SQLite reservation survives restart; owners isolate retries, list, status 
       assert.equal(
         receipt,
         deriveOrderReceipt(
-          loadOrderReceiptKey(root, () => true),
+          loadOrderReceiptKey(receiptDir, () => true),
           id,
         ),
       )
@@ -460,7 +467,7 @@ test('SQLite reservation survives restart; owners isolate retries, list, status 
   }
   const handler = () =>
     createCragShopHandler({
-      dataDir: root,
+      dataDir,
       publicBaseUrl: PANEL,
       getDb: () => db,
       json: (_, http, body) => ({ http, ...body }),
@@ -539,7 +546,8 @@ test('SQLite reservation survives restart; owners isolate retries, list, status 
   assert.equal((await call(PERSON, 'GET', `/orders/${id}`)).data.status, 'fulfilled')
   assert.equal((await call(PERSON, 'POST', '/orders', INPUT)).data.url, undefined)
   assert.equal(JSON.stringify(db.prepare('SELECT * FROM crag_shop_orders').all()).includes(CODE), false)
-  const keyPath = path.join(root, 'crag-shop-private', 'receipt.key')
+  assert.equal(fs.existsSync(path.join(dataDir, 'crag-shop-private')), false)
+  const keyPath = path.join(receiptDir, 'crag-shop-private', 'receipt.key')
   assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600)
   assert.equal(fs.statSync(path.dirname(keyPath)).mode & 0o777, 0o700)
   const key = fs.readFileSync(keyPath)
