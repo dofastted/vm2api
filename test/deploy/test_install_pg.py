@@ -198,6 +198,236 @@ ensure_env
             self.assertIn("VM2API_PG_DATA_DIR=/mnt/data/pg", env_text)
 
 
+class SourceUpgradeStateTests(unittest.TestCase):
+    """Exercise release switching against real Git repositories, without Docker."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="vm2api source upgrade ")
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.remote = self.base / "upstream"
+        self.root = self.base / "installed"
+        self.remote.mkdir()
+        self.git(self.remote, "init", "-q", "-b", "production")
+        self.git(self.remote, "config", "user.email", "fixture@invalid")
+        self.git(self.remote, "config", "user.name", "Fixture")
+        files = {
+            ".gitignore": ".env\noperator.conf\n",
+            ".dockerignore": "*.md\n",
+            "Dockerfile": "FROM scratch\n",
+            "VERSION": "1.2.6\n",
+            "CHANGELOG.md": "release history\n",
+            "docker-compose.build.yml": "old compose\n",
+            "src/config/routing.json": "old routing\n",
+            "src/config/claude-code-spec.json": "old Claude protocol\n",
+            "src/config/agy-acp-spec.json": "old Gemini protocol\n",
+        }
+        for name, content in files.items():
+            file = self.remote / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(content)
+        self.git(self.remote, "add", ".")
+        self.git(self.remote, "commit", "-qm", "old release")
+        self.old = self.git(self.remote, "rev-parse", "HEAD").strip()
+        self.git(self.remote, "checkout", "--detach")
+        for name, content in {
+            "VERSION": "1.2.7\n",
+            "docker-compose.build.yml": "new compose\n",
+            "src/config/claude-code-spec.json": "new Claude protocol\n",
+            "src/config/agy-acp-spec.json": "new Gemini protocol\n",
+        }.items():
+            (self.remote / name).write_text(content)
+        self.git(self.remote, "commit", "-qam", "new release")
+        self.target = self.git(self.remote, "rev-parse", "HEAD").strip()
+        self.git(self.remote, "tag", "v1.2.7")
+        self.git(self.remote, "checkout", "production")
+        self.git(self.base, "clone", "-q", str(self.remote), str(self.root))
+        self.git(self.root, "config", f"url.{self.remote}.insteadOf", "https://github.com/dofastted/vm2api.git")
+        (self.root / ".env").write_text("KEEP=operator\n")
+        self.trace = self.base / "compose.log"
+        self.scratch = self.base / "snapshots"
+        self.scratch.mkdir()
+
+    @staticmethod
+    def git(root, *args):
+        return subprocess.run(
+            ["git", "-C", str(root), *args], check=True, text=True,
+            capture_output=True, timeout=15,
+        ).stdout
+
+    def upgrade(self, body="checkout_tag v1.2.7\nstart_stack\n", **env):
+        return run_defs(
+            """
+INSTALL_DIR="$TEST_INSTALL_DIR"
+HOST_ARCH=amd64
+ensure_git_safe() { :; }
+prepare_crag_host() { :; }
+prepare_docker_crag_apparmor() { :; }
+resolve_local_db_ports() { :; }
+wait_local_service_ready() { :; }
+wait_health() { :; }
+verify_db_runtime() { :; }
+refresh_slot_services() { :; }
+need_local_pg() { return "${TEST_LOCAL_PG:-1}"; }
+need_local_redis() { return "${TEST_LOCAL_REDIS:-1}"; }
+compose() {
+  printf '%s\\n' "$*" >> "$TEST_COMPOSE_LOG"
+  if [ "$1" = build ]; then
+    [ -f Dockerfile.dockerignore ] || return 3
+    if [ "${TEST_STAGE_DURING_BUILD:-0}" = 1 ]; then
+      printf 'old compose\\n' > docker-compose.build.yml
+      git add docker-compose.build.yml
+      return 1
+    fi
+    return "${TEST_FAIL_BUILD:-0}"
+  fi
+  return "${TEST_FAIL_UP:-0}"
+}
+""" + body,
+            {
+                "TEST_INSTALL_DIR": str(self.root), "TEST_COMPOSE_LOG": str(self.trace),
+                "TMPDIR": str(self.scratch), "VM2API_GITHUB_REPO": "dofastted/vm2api",
+                **env,
+            },
+        )
+
+    def calls(self):
+        return self.trace.read_text().splitlines() if self.trace.exists() else []
+
+    def test_release_fetch_preserves_local_tags_and_nonconflicting_staged_edits(self):
+        self.git(self.root, "tag", "-f", "v1.2.7", self.old)
+        (self.root / "src/config/routing.json").write_text("operator routing\n")
+        self.git(self.root, "add", "src/config/routing.json")
+        res = self.upgrade()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.git(self.root, "rev-parse", "HEAD").strip(), self.target)
+        self.assertEqual(self.git(self.root, "rev-parse", "v1.2.7").strip(), self.old)
+        self.assertEqual(self.git(self.root, "diff", "--cached", "--name-only").strip(), "src/config/routing.json")
+        self.assertEqual((self.root / "src/config/agy-acp-spec.json").read_text(), "new Gemini protocol\n")
+        self.assertEqual((self.root / ".dockerignore").read_text(), "*.md\n")
+        self.assertFalse((self.root / "Dockerfile.dockerignore").exists())
+        self.assertEqual(self.calls(), ["build vm2api", "up -d --no-build --no-deps vm2api"])
+
+    def test_staged_edit_identical_to_target_is_not_consumed(self):
+        (self.root / "docker-compose.build.yml").write_text("new compose\n")
+        self.git(self.root, "add", "docker-compose.build.yml")
+        res = self.upgrade()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.git(self.root, "rev-parse", "HEAD").strip(), self.old)
+        self.assertEqual(self.git(self.root, "show", ":docker-compose.build.yml"), "new compose\n")
+        self.assertEqual(self.git(self.root, "diff", "--cached", "--name-only").strip(), "docker-compose.build.yml")
+        self.assertEqual(self.calls(), [])
+
+    def test_failed_build_restores_branch_environment_and_staging(self):
+        (self.root / "src/config/routing.json").write_text("operator routing\n")
+        self.git(self.root, "add", "src/config/routing.json")
+        (self.root / ".env").rename(self.root / "operator.env")
+        (self.root / ".env").symlink_to("operator.env")
+        res = self.upgrade("checkout_tag v1.2.7\nenv_set KEEP prepared\nstart_stack\n", TEST_FAIL_BUILD="1")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.git(self.root, "branch", "--show-current").strip(), "production")
+        self.assertEqual((self.root / "VERSION").read_text(), "1.2.6\n")
+        self.assertTrue((self.root / ".env").is_symlink())
+        self.assertEqual((self.root / ".env").read_text(), "KEEP=operator\n")
+        self.assertEqual(self.git(self.root, "diff", "--cached", "--name-only").strip(), "src/config/routing.json")
+        self.assertEqual(self.calls(), ["build vm2api"])
+        self.assertFalse((self.root / "Dockerfile.dockerignore").exists())
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def release_changing_routing(self):
+        """Publish v1.2.8, a release that also changes the panel-written routing.json."""
+        self.git(self.remote, "checkout", "-q", "--detach", self.target)
+        (self.remote / "src/config/routing.json").write_text("new routing\n")
+        self.git(self.remote, "commit", "-qam", "release that changes routing")
+        self.git(self.remote, "tag", "v1.2.8")
+        self.git(self.remote, "checkout", "-q", "production")
+
+    def test_operator_routing_edit_survives_a_release_that_changes_it(self):
+        self.release_changing_routing()
+        (self.root / "src/config/routing.json").write_text("operator routing\n")
+        res = self.upgrade("checkout_tag v1.2.8\nstart_stack\n")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual((self.root / "src/config/routing.json").read_text(), "operator routing\n")
+        self.assertEqual((self.root / "src/config/agy-acp-spec.json").read_text(), "new Gemini protocol\n")
+        self.assertEqual((self.root / "VERSION").read_text(), "1.2.7\n")
+        self.assertIn("src/config/routing.json", res.stderr + res.stdout)
+
+    def test_unedited_routing_follows_a_release_that_changes_it(self):
+        self.release_changing_routing()
+        res = self.upgrade("checkout_tag v1.2.8\nstart_stack\n")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual((self.root / "src/config/routing.json").read_text(), "new routing\n")
+
+    def test_failed_build_restores_an_operator_routing_edit_the_release_changed(self):
+        self.release_changing_routing()
+        (self.root / "src/config/routing.json").write_text("operator routing\n")
+        res = self.upgrade("checkout_tag v1.2.8\nstart_stack\n", TEST_FAIL_BUILD="1")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.git(self.root, "branch", "--show-current").strip(), "production")
+        self.assertEqual((self.root / "VERSION").read_text(), "1.2.6\n")
+        self.assertEqual((self.root / "src/config/routing.json").read_text(), "operator routing\n")
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_failed_recreation_keeps_target_source(self):
+        res = self.upgrade(TEST_FAIL_UP="1")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.git(self.root, "rev-parse", "HEAD").strip(), self.target)
+        self.assertEqual(self.calls(), ["build vm2api", "up -d --no-build --no-deps vm2api"])
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_full_local_stack_keeps_full_project_scope(self):
+        res = self.upgrade(TEST_LOCAL_PG="0", TEST_LOCAL_REDIS="0")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.calls(), ["build", "up -d --no-build"])
+
+    def test_newly_staged_edit_prevents_destructive_rollback(self):
+        res = self.upgrade(TEST_STAGE_DURING_BUILD="1")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.git(self.root, "rev-parse", "HEAD").strip(), self.target)
+        self.assertEqual(self.git(self.root, "show", ":docker-compose.build.yml"), "old compose\n")
+        self.assertEqual(self.git(self.root, "diff", "--cached", "--name-only").strip(), "docker-compose.build.yml")
+        self.assertEqual(self.calls(), ["build vm2api"])
+        self.assertTrue(list(self.scratch.iterdir()))
+
+    def test_gitfile_checkout_is_treated_as_source(self):
+        (self.root / ".git").rename(self.root / ".git-real")
+        (self.root / ".git").write_text("gitdir: .git-real\n")
+        res = self.upgrade()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.calls(), ["build vm2api", "up -d --no-build --no-deps vm2api"])
+
+    def test_locally_edited_protocol_specs_are_rejected(self):
+        spec = self.root / "src/config/agy-acp-spec.json"
+        spec.write_text("operator protocol\n")
+        res = self.upgrade()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(spec.read_text(), "operator protocol\n")
+        self.assertEqual(self.git(self.root, "branch", "--show-current").strip(), "production")
+        self.assertEqual(self.calls(), [])
+
+    def test_ignored_file_collision_is_not_overwritten(self):
+        self.git(self.remote, "checkout", "--detach", self.target)
+        (self.remote / "operator.conf").write_text("release file\n")
+        self.git(self.remote, "add", "-f", "operator.conf")
+        self.git(self.remote, "commit", "-qm", "introduce file")
+        self.git(self.remote, "tag", "-f", "v1.2.7")
+        (self.root / "operator.conf").write_text("operator secret\n")
+        res = self.upgrade()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual((self.root / "operator.conf").read_text(), "operator secret\n")
+        self.assertEqual(self.git(self.root, "branch", "--show-current").strip(), "production")
+        self.assertEqual(self.calls(), [])
+
+    def test_release_cannot_replace_the_active_env_symlink_target(self):
+        (self.root / ".env").unlink()
+        (self.root / ".env").symlink_to("src/config/agy-acp-spec.json")
+        res = self.upgrade()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual((self.root / ".env").read_text(), "old Gemini protocol\n")
+        self.assertEqual(self.git(self.root, "branch", "--show-current").strip(), "production")
+        self.assertEqual(self.calls(), [])
+
+
 class InstallPgWrapperRoutingTests(unittest.TestCase):
     def run_wrapper(self, setup_dir: Path, extra_args: list[str]) -> list[str]:
         with tempfile.TemporaryDirectory() as wrapper_dir:
