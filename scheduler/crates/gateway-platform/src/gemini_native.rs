@@ -1838,6 +1838,7 @@ pub struct GeminiUpstreamEventDecoder {
     saw_tool_call: bool,
     saw_finish_reason: bool,
     saw_terminal_error: bool,
+    pending_finish_reason: Option<String>,
     emitted_stop: bool,
     cum_prompt_tokens: u64,
     cum_candidates_tokens: u64,
@@ -1867,6 +1868,20 @@ impl GeminiUpstreamEventDecoder {
         let idx = self.next_block_index;
         self.next_block_index += 1;
         idx
+    }
+
+    fn emit_pending_stop(&mut self, out: &mut Vec<FlatStreamEvent>) {
+        if self.emitted_stop || self.saw_terminal_error {
+            return;
+        }
+        if let Some(fr) = self.pending_finish_reason.take() {
+            self.emitted_stop = true;
+            let reason = map_gemini_finish_reason(&fr, self.saw_tool_call);
+            out.push(FlatStreamEvent::Stop {
+                reason,
+                stop_sequence: None,
+            });
+        }
     }
 
     fn ensure_message_start(&mut self, chunk: &Value, out: &mut Vec<FlatStreamEvent>) {
@@ -2070,16 +2085,12 @@ impl GeminiUpstreamEventDecoder {
             self.emit_normalized_usage(usage_obj, out);
         }
 
-        // 5. `finishReason` -> canonical `FlatStreamEvent::Stop`
+        // 5. Defer `finishReason` -> canonical `FlatStreamEvent::Stop` until `[DONE]` or `finish()`
+        //    so any trailing usage-only `usageMetadata` frame precedes `Stop` for downstream encoders.
         if let Some(fr) = frame_finish_reason {
             self.saw_finish_reason = true;
             if !self.emitted_stop {
-                self.emitted_stop = true;
-                let reason = map_gemini_finish_reason(&fr, self.saw_tool_call);
-                out.push(FlatStreamEvent::Stop {
-                    reason,
-                    stop_sequence: None,
-                });
+                self.pending_finish_reason = Some(fr);
             }
         }
 
@@ -2451,7 +2462,14 @@ impl UpstreamEventDecoder for GeminiUpstreamEventDecoder {
         out: &mut Vec<FlatStreamEvent>,
     ) -> Result<(), DecodeError> {
         let trimmed = data.trim();
-        if trimmed.is_empty() || trimmed == "[DONE]" {
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if trimmed == "[DONE]" {
+            if !self.json_stream_buf.trim().is_empty() {
+                self.drain_complete_json_objects(event, out)?;
+            }
+            self.emit_pending_stop(out);
             return Ok(());
         }
         if trimmed.starts_with(':') {
@@ -2471,7 +2489,14 @@ impl UpstreamEventDecoder for GeminiUpstreamEventDecoder {
                     cur_event = Some(ev.trim());
                 } else if let Some(d) = l.strip_prefix("data:") {
                     let d_trim = d.trim();
-                    if d_trim.is_empty() || d_trim == "[DONE]" {
+                    if d_trim.is_empty() {
+                        continue;
+                    }
+                    if d_trim == "[DONE]" {
+                        if !self.json_stream_buf.trim().is_empty() {
+                            self.drain_complete_json_objects(cur_event, out)?;
+                        }
+                        self.emit_pending_stop(out);
                         continue;
                     }
                     self.json_stream_buf.push_str(d_trim);
@@ -2510,6 +2535,7 @@ impl UpstreamEventDecoder for GeminiUpstreamEventDecoder {
             ));
         }
 
+        self.emit_pending_stop(out);
         Ok(())
     }
 }
@@ -2869,6 +2895,71 @@ mod tests {
             .unwrap();
         let err = truncated_dec.finish(&mut trunc_events).unwrap_err();
         assert!(matches!(err, DecodeError::MalformedFrame(_)));
+
+        // 3. Trailing usage-only frame arriving AFTER `finishReason` frame must emit `Usage`
+        //    BEFORE `Stop` so live `AnthropicStreamEncoder` / `GeminiStreamEncoder` include final tokens.
+        let mut trailing_dec = GeminiUpstreamEventDecoder::new(
+            Some(CompactString::const_new("acct-2")),
+            "gemini-3-pro",
+        );
+        let mut trailing_events = Vec::new();
+        trailing_dec
+            .decode_chunk(
+                None,
+                r#"{"responseId":"resp_2","modelVersion":"gemini-3-pro","candidates":[{"content":{"role":"model","parts":[{"text":"Done."}]},"finishReason":"STOP"}]}"#,
+                &mut trailing_events,
+            )
+            .unwrap();
+        trailing_dec
+            .decode_chunk(
+                None,
+                r#"{"usageMetadata":{"promptTokenCount":500,"cachedContentTokenCount":300,"candidatesTokenCount":25,"thoughtsTokenCount":15}}"#,
+                &mut trailing_events,
+            )
+            .unwrap();
+        trailing_dec.finish(&mut trailing_events).unwrap();
+
+        let u_pos = trailing_events
+            .iter()
+            .position(|e| matches!(e, FlatStreamEvent::Usage(_)))
+            .expect("expected Usage event");
+        let s_pos = trailing_events
+            .iter()
+            .position(|e| matches!(e, FlatStreamEvent::Stop { .. }))
+            .expect("expected Stop event");
+        assert!(u_pos < s_pos, "Usage ({u_pos}) must precede Stop ({s_pos})");
+
+        use bytes::BytesMut;
+        use gateway_proto::wire::ClientStreamEncoder;
+        use gateway_proto::wire::anthropic::AnthropicStreamEncoder;
+        use gateway_proto::wire::gemini::GeminiStreamEncoder;
+
+        let mut anth_enc = AnthropicStreamEncoder::new();
+        let mut anth_out = BytesMut::new();
+        let mut gem_enc = GeminiStreamEncoder::new(true);
+        let mut gem_out = BytesMut::new();
+        for ev in &trailing_events {
+            anth_enc.encode(ev.clone(), &mut anth_out).unwrap();
+            gem_enc.encode(ev.clone(), &mut gem_out).unwrap();
+        }
+        anth_enc.finish(&mut anth_out).unwrap();
+        gem_enc.finish(&mut gem_out).unwrap();
+
+        let anth_sse = std::str::from_utf8(&anth_out).unwrap();
+        assert!(
+            anth_sse.contains("\"input_tokens\":200")
+                && anth_sse.contains("\"cache_read_input_tokens\":300")
+                && anth_sse.contains("\"output_tokens\":40"),
+            "AnthropicStreamEncoder must encode trailing Gemini usageMetadata: {anth_sse}"
+        );
+        let gem_sse = std::str::from_utf8(&gem_out).unwrap();
+        assert!(
+            gem_sse.contains("\"promptTokenCount\":500")
+                && gem_sse.contains("\"cachedContentTokenCount\":300")
+                && gem_sse.contains("\"candidatesTokenCount\":25")
+                && gem_sse.contains("\"thoughtsTokenCount\":15"),
+            "GeminiStreamEncoder must encode trailing Gemini usageMetadata: {gem_sse}"
+        );
     }
 
     #[test]
