@@ -9,9 +9,10 @@ use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
 use crate::proxy::{
     GatewayDataPlane, GatewayHttpState, GatewayRateLimiter, acquire_key_and_user_conc_or_429,
-    authenticate_and_check_quota, current_time_ms, extract_api_key_token_with_uri,
-    extract_client_ip, extract_device_id, flatten_headers_lowercase, is_model_allowed_by_key,
-    localized_error_response, proxy_http_streaming,
+    authenticate_and_check_quota, authenticate_and_peek_quota, current_time_ms,
+    extract_api_key_token_with_uri, extract_client_ip, extract_device_id,
+    flatten_headers_lowercase, is_model_allowed_by_key, localized_error_response,
+    proxy_http_streaming,
 };
 use axum::Json;
 use axum::body::Body;
@@ -25,19 +26,21 @@ use gateway_ir::{AttemptIdMap, WireProtocol};
 use gateway_risk::{PreDispatchDecision, PreDispatchInput};
 use gateway_sanitize::redactor::NativeRedactor;
 use gateway_store::{
-    ApiKeyAuthRecord, BillingDelta, KeyRecentCursor, KeyUsagePeriodSpec, MASTER_API_KEY_ID,
-    PANEL_SESSION_KEY_PREFIX, QuotaCheckVerdict, UsageLogRow, VmRuntimeRecord, WINDOW_1D_MS,
-    WINDOW_5H_MS, WINDOW_7D_MS, check_api_key_quota,
+    ApiKeyAuthRecord, BillingDelta, FleetSnapshotStore, KeyRecentCursor, KeyUsagePeriodSpec,
+    MASTER_API_KEY_ID, NO_ELIGIBLE_NODE_SENTINEL, PANEL_SESSION_KEY_PREFIX, QuotaCheckVerdict,
+    UsageLogRow, VmRuntimeRecord, WINDOW_1D_MS, WINDOW_5H_MS, WINDOW_7D_MS, check_api_key_quota,
 };
 use gateway_upstream::{
-    ImageUsageInput, InboundEndpointKind, LeaseGuard, PricingChannelContext, UnifiedPricingInput,
-    build_redactor_from_routing, classify_model_family_and_virtual_pool,
-    emit_sideband_observability, format_utc_rfc3339_ms, should_force_sync_flush_for_request,
+    DebugOutboundCapture, DebugRecordInput, DebugResponseCapture, ImageUsageInput,
+    InboundEndpointKind, LeaseGuard, PricingChannelContext, UnifiedPricingInput,
+    build_redactor_from_routing, build_request_debug_row, classify_model_family_and_virtual_pool,
+    compute_model_mismatch, emit_sideband_observability, extract_upstream_error_type,
+    format_utc_rfc3339_ms, resolve_request_log, should_force_sync_flush_for_request,
     summarize_schedule_error,
 };
 use scheduler_proto::{
-    AcquireRequest, ApiKeyScope, ErrorClass, FailureReport, ModelFamily, NodeKey, NodeType,
-    PoolBindingMode, PoolConfig, ScheduleError,
+    AcquireRequest, ApiKeyScope, BackendNodeConfig, ErrorClass, FailureReport, ModelFamily,
+    NodeKey, NodeType, PoolBindingMode, PoolConfig, Provider, ScheduleError, SelectedNodeInfo,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -437,9 +440,15 @@ fn parse_iso_timestamp(raw: &str) -> Option<(i64, u64)> {
         };
         let tz_body = &tail[1..];
         let (th, tm): (i64, i64) = if tz_body.len() == 5 && tz_body.as_bytes()[2] == b':' {
-            (tz_body[0..2].parse().ok()?, tz_body[3..5].parse().ok()?)
+            (
+                tz_body.get(0..2)?.parse().ok()?,
+                tz_body.get(3..5)?.parse().ok()?,
+            )
         } else if tz_body.len() == 4 {
-            (tz_body[0..2].parse().ok()?, tz_body[2..4].parse().ok()?)
+            (
+                tz_body.get(0..2)?.parse().ok()?,
+                tz_body.get(2..4)?.parse().ok()?,
+            )
         } else {
             return None;
         };
@@ -1730,18 +1739,13 @@ pub async fn handle_models_route(
             ModelsEndpointRoute::ListOpenAi { .. }
             | ModelsEndpointRoute::Single { v1beta: false } => WireProtocol::OpenAiChat,
         };
-    let api_key = match authenticate_and_check_quota(
-        dp,
-        state.rate_limiter.as_ref(),
-        headers,
-        uri,
-        err_proto,
-    )
-    .await
-    {
-        Ok(k) => k,
-        Err(resp) => return resp,
-    };
+    let api_key =
+        match authenticate_and_peek_quota(dp, state.rate_limiter.as_ref(), headers, uri, err_proto)
+            .await
+        {
+            Ok(k) => k,
+            Err(resp) => return resp,
+        };
 
     let snap = dp.engine.config_snapshot();
     let is_v1beta = matches!(
@@ -2091,13 +2095,459 @@ fn extract_codex_windows_from_vm_or_extra(
     (w5, w7)
 }
 
+fn usage_protocol_str_to_family(raw: &str) -> Option<ModelFamily> {
+    let p = raw.trim().to_ascii_lowercase();
+    if p.is_empty() {
+        return None;
+    }
+    if p == "anthropic" || p == "claude" || p.contains("anthropic") || p.contains("claude") {
+        Some(ModelFamily::Claude)
+    } else if p == "openai"
+        || p == "openai_auto"
+        || p == "responses"
+        || p == "chat"
+        || p == "codex"
+        || p.contains("openai")
+        || p.contains("responses")
+    {
+        Some(ModelFamily::Openai)
+    } else if p == "google" || p == "gemini" || p.contains("google") || p.contains("gemini") {
+        Some(ModelFamily::Gemini)
+    } else {
+        None
+    }
+}
+
+fn usage_node_family(node: &BackendNodeConfig) -> Option<ModelFamily> {
+    match node.node_type {
+        NodeType::ClaudeVm => Some(ModelFamily::Claude),
+        NodeType::CodexVm => Some(ModelFamily::Openai),
+        NodeType::GeminiEnv => Some(ModelFamily::Gemini),
+        NodeType::ApiEndpoint => node
+            .protocol
+            .as_deref()
+            .and_then(usage_protocol_str_to_family)
+            .or(match node.provider {
+                Provider::Anthropic => Some(ModelFamily::Claude),
+                Provider::Openai => Some(ModelFamily::Openai),
+                Provider::Google => Some(ModelFamily::Gemini),
+                Provider::ApiCustom => None,
+            }),
+    }
+}
+
+fn usage_candidate_families(
+    wanted: UsagePlatformParam,
+    group_type: &str,
+    bound_pool: Option<&PoolConfig>,
+    snap_nodes: &[BackendNodeConfig],
+) -> Vec<(ModelFamily, &'static str, &'static str)> {
+    const CLAUDE: (ModelFamily, &str, &str) = (
+        ModelFamily::Claude,
+        "__virtual_claude__",
+        "anthropic.messages",
+    );
+    const OPENAI: (ModelFamily, &str, &str) =
+        (ModelFamily::Openai, "__virtual_codex__", "openai.responses");
+    const GEMINI: (ModelFamily, &str, &str) =
+        (ModelFamily::Gemini, "__virtual_gemini__", "google.gemini");
+
+    match wanted {
+        UsagePlatformParam::Anthropic => return vec![CLAUDE],
+        UsagePlatformParam::OpenAi => return vec![OPENAI],
+        UsagePlatformParam::Any => {}
+    }
+
+    let mut families = match group_type {
+        "anthropic" => vec![CLAUDE],
+        "openai" => vec![OPENAI],
+        "gemini" => vec![GEMINI],
+        _ => vec![CLAUDE, OPENAI, GEMINI],
+    };
+
+    if let Some(pool) = bound_pool {
+        let mut pool_families: HashSet<ModelFamily> = HashSet::new();
+        for member in pool.members.iter().filter(|m| m.enabled) {
+            if let Some(node) = snap_nodes
+                .iter()
+                .find(|n| n.enabled && n.node_key == member.node_key)
+            {
+                if let Some(fam) = usage_node_family(node) {
+                    pool_families.insert(fam);
+                }
+            }
+        }
+        if !pool_families.is_empty() {
+            families.retain(|(fam, _, _)| pool_families.contains(fam));
+        }
+    }
+
+    families
+}
+
+fn push_unique_usage_node_key(keys: &mut Vec<NodeKey>, nk: NodeKey) {
+    if !keys.contains(&nk) {
+        keys.push(nk);
+    }
+}
+
+fn endpoint_node_key_for_usage(
+    ep_id: &str,
+    family: ModelFamily,
+    fleet_store: &dyn FleetSnapshotStore,
+    snap_nodes: &[BackendNodeConfig],
+) -> Option<NodeKey> {
+    let bare_id = ep_id
+        .split_once(':')
+        .map(|(_, id)| id)
+        .unwrap_or(ep_id)
+        .trim();
+    if bare_id.is_empty() {
+        return None;
+    }
+    if let Some(ep) = fleet_store.get_api_endpoint(bare_id) {
+        if !ep.enabled || usage_protocol_str_to_family(&ep.protocol) != Some(family) {
+            return None;
+        }
+        return Some(if !ep.node_key.is_empty() {
+            ep.node_key.clone()
+        } else {
+            CompactString::from(format!("api_endpoint:{}", ep.id))
+        });
+    }
+    if let Some(node) = snap_nodes.iter().find(|n| {
+        n.node_type == NodeType::ApiEndpoint && (n.node_id == bare_id || n.node_key == ep_id)
+    }) {
+        if !node.enabled || usage_node_family(node) != Some(family) {
+            return None;
+        }
+        return Some(node.node_key.clone());
+    }
+    Some(if ep_id.contains(':') {
+        CompactString::from(ep_id)
+    } else {
+        CompactString::from(format!("api_endpoint:{bare_id}"))
+    })
+}
+
+fn push_matching_usage_endpoints(
+    keys: &mut Vec<NodeKey>,
+    pins: Option<&[CompactString]>,
+    family: ModelFamily,
+    fleet_store: &dyn FleetSnapshotStore,
+    snap_nodes: &[BackendNodeConfig],
+) {
+    match pins {
+        Some(ep_ids) => {
+            for ep_id in ep_ids {
+                if let Some(nk) =
+                    endpoint_node_key_for_usage(ep_id.as_str(), family, fleet_store, snap_nodes)
+                {
+                    push_unique_usage_node_key(keys, nk);
+                }
+            }
+        }
+        None => {
+            for ep in fleet_store.list_api_endpoints() {
+                if !ep.enabled || usage_protocol_str_to_family(&ep.protocol) != Some(family) {
+                    continue;
+                }
+                let nk = if !ep.node_key.is_empty() {
+                    ep.node_key.clone()
+                } else {
+                    CompactString::from(format!("api_endpoint:{}", ep.id))
+                };
+                push_unique_usage_node_key(keys, nk);
+            }
+            for node in snap_nodes {
+                if node.node_type == NodeType::ApiEndpoint
+                    && node.enabled
+                    && usage_node_family(node) == Some(family)
+                {
+                    push_unique_usage_node_key(keys, node.node_key.clone());
+                }
+            }
+        }
+    }
+}
+
+fn resolve_usage_allowed_node_keys(
+    api_key: &ApiKeyAuthRecord,
+    family: ModelFamily,
+    fleet_store: &dyn FleetSnapshotStore,
+    snap_nodes: &[BackendNodeConfig],
+) -> Vec<NodeKey> {
+    let cat = api_key.effective_category();
+    if cat == "api" {
+        let mut keys = Vec::new();
+        push_matching_usage_endpoints(
+            &mut keys,
+            api_key.constrained_endpoint_pins().as_deref(),
+            family,
+            fleet_store,
+            snap_nodes,
+        );
+        if keys.is_empty() {
+            keys.push(CompactString::const_new(NO_ELIGIBLE_NODE_SENTINEL));
+        }
+        return keys;
+    }
+
+    if family == ModelFamily::Gemini {
+        let Some(gem_envs) = api_key.constrained_gemini_env_pins() else {
+            return Vec::new();
+        };
+        let mut keys = Vec::new();
+        for env_id in gem_envs {
+            let nk = if env_id.contains(':') {
+                env_id
+            } else {
+                CompactString::from(format!("gemini_env:{env_id}"))
+            };
+            push_unique_usage_node_key(&mut keys, nk);
+        }
+        if cat == "all" {
+            push_matching_usage_endpoints(
+                &mut keys,
+                api_key.constrained_endpoint_pins().as_deref(),
+                family,
+                fleet_store,
+                snap_nodes,
+            );
+        }
+        if keys.is_empty() {
+            keys.push(CompactString::const_new(NO_ELIGIBLE_NODE_SENTINEL));
+        }
+        return keys;
+    }
+
+    let Some(vm_ids) = api_key.constrained_vm_pins() else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    let default_prefix = if family == ModelFamily::Openai {
+        "codex_vm"
+    } else {
+        "claude_vm"
+    };
+    for vm in vm_ids {
+        if vm.contains(':') {
+            push_unique_usage_node_key(&mut keys, vm);
+            continue;
+        }
+        if let Some(rec) = fleet_store.get_vm(vm.as_str()) {
+            if !rec.node_key.is_empty() {
+                push_unique_usage_node_key(&mut keys, rec.node_key.clone());
+                continue;
+            }
+        }
+        if let Some(ep) = fleet_store.get_api_endpoint(vm.as_str()) {
+            if ep.enabled && usage_protocol_str_to_family(&ep.protocol) == Some(family) {
+                let nk = if !ep.node_key.is_empty() {
+                    ep.node_key.clone()
+                } else {
+                    CompactString::from(format!("api_endpoint:{}", ep.id))
+                };
+                push_unique_usage_node_key(&mut keys, nk);
+            }
+            continue;
+        }
+        push_unique_usage_node_key(
+            &mut keys,
+            CompactString::from(format!("{default_prefix}:{vm}")),
+        );
+    }
+    if cat == "all" {
+        push_matching_usage_endpoints(
+            &mut keys,
+            api_key.constrained_endpoint_pins().as_deref(),
+            family,
+            fleet_store,
+            snap_nodes,
+        );
+    }
+    if keys.is_empty() {
+        keys.push(CompactString::const_new(NO_ELIGIBLE_NODE_SENTINEL));
+    }
+    keys
+}
+
+fn resolve_api_endpoint_usage_platform(
+    ep: Option<&gateway_store::ApiEndpointRecord>,
+    provider: Provider,
+) -> &'static str {
+    let ep_family = ep
+        .and_then(|e| usage_protocol_str_to_family(&e.protocol))
+        .or(match provider {
+            Provider::Anthropic => Some(ModelFamily::Claude),
+            Provider::Openai => Some(ModelFamily::Openai),
+            Provider::Google => Some(ModelFamily::Gemini),
+            Provider::ApiCustom => None,
+        });
+    match ep_family {
+        Some(ModelFamily::Claude) => "anthropic",
+        Some(ModelFamily::Openai) => "openai",
+        Some(ModelFamily::Gemini) => "gemini",
+        _ => "api",
+    }
+}
+
+async fn build_usage_response_for_selected_node(
+    state: &GatewayHttpState,
+    dp: &GatewayDataPlane,
+    sel: &SelectedNodeInfo,
+    now_ms: u64,
+) -> Response {
+    match sel.node_type {
+        NodeType::ClaudeVm => {
+            let vm_id = sel.node_id.as_str();
+            let vm_rec = dp.fleet_store.get_vm(vm_id);
+            let acct_id = vm_rec.as_ref().and_then(|v| v.account_id.as_deref());
+            let extra = dp
+                .auth_store
+                .load_account_extra_json(acct_id, Some(vm_id))
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(Value::Null);
+            let (w5, w7) = extract_claude_windows_from_extra(&extra, now_ms);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "unit": "percent_used",
+                    "five_hour": w5,
+                    "seven_day": w7,
+                    "source": "extra",
+                    "platform": "anthropic",
+                })),
+            )
+                .into_response()
+        }
+        NodeType::CodexVm => {
+            let vm_id = sel.node_id.as_str();
+            let vm_rec = dp.fleet_store.get_vm(vm_id);
+            let acct_id = vm_rec.as_ref().and_then(|v| v.account_id.as_deref());
+            let extra = dp
+                .auth_store
+                .load_account_extra_json(acct_id, Some(vm_id))
+                .await
+                .ok()
+                .flatten();
+            let vm_file_json = state
+                .runtime_meta
+                .project_root
+                .as_ref()
+                .and_then(|root| {
+                    std::fs::read_to_string(root.join("vms").join(format!("{vm_id}.json"))).ok()
+                })
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+            let (w5, w7) = extract_codex_windows_from_vm_or_extra(
+                extra.as_ref(),
+                vm_file_json.as_ref(),
+                now_ms,
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "unit": "percent_used",
+                    "five_hour": w5,
+                    "seven_day": w7,
+                    "source": "codex",
+                    "platform": "openai",
+                })),
+            )
+                .into_response()
+        }
+        NodeType::GeminiEnv => {
+            let env_id = sel.node_id.as_str();
+            let vm_rec = dp.fleet_store.get_vm(env_id);
+            let acct_id = vm_rec.as_ref().and_then(|v| v.account_id.as_deref());
+            let extra = dp
+                .auth_store
+                .load_account_extra_json(acct_id, Some(env_id))
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(Value::Null);
+            let (w5, w7) = extract_claude_windows_from_extra(&extra, now_ms);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "unit": "percent_used",
+                    "five_hour": w5,
+                    "seven_day": w7,
+                    "source": "gemini",
+                    "platform": "gemini",
+                })),
+            )
+                .into_response()
+        }
+        NodeType::ApiEndpoint => {
+            let ep = dp.fleet_store.get_api_endpoint(sel.node_id.as_str());
+            let platform = resolve_api_endpoint_usage_platform(ep.as_deref(), sel.provider);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "unit": "percent_used",
+                    "five_hour": Value::Null,
+                    "seven_day": Value::Null,
+                    "source": "api_endpoint",
+                    "platform": platform,
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+fn resolve_usage_explain_pool_id(
+    api_key: &ApiKeyAuthRecord,
+    bound_pool: Option<&PoolConfig>,
+    requested_pool_hdr: Option<&str>,
+    family: ModelFamily,
+    default_pool: &'static str,
+    has_virtual_api_pool: bool,
+) -> scheduler_proto::PoolId {
+    if let Some(pool) = bound_pool {
+        return pool.id.clone();
+    }
+    if let Some(req_pool) = api_key.resolve_requested_pool_id(requested_pool_hdr) {
+        return req_pool;
+    }
+    let key_cat = api_key.effective_category();
+    let prefer_virtual_api = key_cat == "api"
+        || (has_virtual_api_pool
+            && key_cat == "all"
+            && api_key.is_resource_tier()
+            && api_key
+                .constrained_endpoint_pins()
+                .as_ref()
+                .is_some_and(|eps| !eps.is_empty())
+            && if family == ModelFamily::Gemini {
+                api_key
+                    .constrained_gemini_env_pins()
+                    .as_ref()
+                    .is_some_and(Vec::is_empty)
+            } else {
+                api_key
+                    .constrained_vm_pins()
+                    .as_ref()
+                    .is_some_and(Vec::is_empty)
+            });
+    if prefer_virtual_api {
+        CompactString::const_new("__virtual_api__")
+    } else {
+        CompactString::from(default_pool)
+    }
+}
+
 pub async fn handle_user_usage(
     state: &GatewayHttpState,
     dp: &GatewayDataPlane,
     headers: &HeaderMap,
     uri: &Uri,
 ) -> Response {
-    let api_key = match authenticate_and_check_quota(
+    let api_key = match authenticate_and_peek_quota(
         dp,
         state.rate_limiter.as_ref(),
         headers,
@@ -2156,19 +2606,34 @@ pub async fn handle_user_usage(
     };
 
     let (owner_id_opt, owner_strict) = api_key.resolve_scheduler_owner_scope(false);
+    let has_virtual_api_pool = dp.engine.has_pool("__virtual_api__");
+    let candidate_families =
+        usage_candidate_families(wanted, group_type, bound_pool, &snap.raw.nodes);
+    let initial_default_pool = if api_key.effective_category() == "api" {
+        "__virtual_api__"
+    } else {
+        candidate_families
+            .first()
+            .map(|(_, p, _)| *p)
+            .unwrap_or("__virtual_claude__")
+    };
     let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
-        api_key.resolve_scheduler_pool_scope(&CompactString::const_new("__virtual_claude__"));
+        api_key.resolve_scheduler_pool_scope(&CompactString::from(initial_default_pool));
     let requested_pool_hdr = headers
         .get("x-vm2api-pool")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let run_explain = |family: ModelFamily, default_pool: &'static str| {
-        let origin_pool_id = bound_pool
-            .map(|p| p.id.clone())
-            .or_else(|| api_key.resolve_requested_pool_id(requested_pool_hdr))
-            .unwrap_or_else(|| CompactString::from(default_pool));
+    let run_explain = |family: ModelFamily, default_pool: &'static str, protocol: &'static str| {
+        let origin_pool_id = resolve_usage_explain_pool_id(
+            &api_key,
+            bound_pool,
+            requested_pool_hdr,
+            family,
+            default_pool,
+            has_virtual_api_pool,
+        );
         let req_id = CompactString::from(format!("usage_{:x}", current_time_ms()));
         let session_id = headers
             .get("x-session-id")
@@ -2178,24 +2643,18 @@ pub async fn handle_user_usage(
             .filter(|s| !s.is_empty())
             .map(CompactString::from)
             .unwrap_or_else(|| CompactString::from(format!("usage_sess_{:x}", current_time_ms())));
-        let allowed_node_keys: Vec<NodeKey> =
-            if !matches!(pool_binding_mode, PoolBindingMode::StrictPool)
-                && allowed_pool_ids.is_empty()
-                && !api_key.allowed_vms.is_empty()
-            {
-                let prefix = if family == ModelFamily::Openai {
-                    "codex_vm:"
-                } else {
-                    "claude_vm:"
-                };
-                api_key
-                    .allowed_vms
-                    .iter()
-                    .map(|id| CompactString::from(format!("{prefix}{id}")))
-                    .collect()
-            } else {
-                Vec::new()
-            };
+        let is_managed_pool = matches!(pool_binding_mode, PoolBindingMode::StrictPool)
+            || !allowed_pool_ids.is_empty();
+        let allowed_node_keys: Vec<NodeKey> = if !is_managed_pool {
+            resolve_usage_allowed_node_keys(
+                &api_key,
+                family,
+                dp.fleet_store.as_ref(),
+                &snap.raw.nodes,
+            )
+        } else {
+            Vec::new()
+        };
         let scope = ApiKeyScope {
             api_key_id: api_key.id.clone(),
             pool_binding_mode,
@@ -2216,11 +2675,7 @@ pub async fn handle_user_usage(
             api_key_scope: scope,
             model: CompactString::const_new(""),
             model_family: family,
-            protocol: CompactString::from(if family == ModelFamily::Openai {
-                "openai.responses"
-            } else {
-                "anthropic.messages"
-            }),
+            protocol: CompactString::from(protocol),
             machine_id: None,
             session_id,
             session_id_source: None,
@@ -2247,89 +2702,19 @@ pub async fn handle_user_usage(
     let now_ms = current_time_ms();
     let mut last_err: Option<ScheduleError> = None;
 
-    if wanted != UsagePlatformParam::OpenAi {
+    for (family, default_pool, protocol) in candidate_families {
         match dp
             .engine
-            .explain(run_explain(ModelFamily::Claude, "__virtual_claude__"))
+            .explain(run_explain(family, default_pool, protocol))
             .await
         {
-            Ok(exp) if exp.selected_node.is_some() => {
-                let sel = exp.selected_node.unwrap();
-                let vm_id = sel.node_id.as_str();
-                let vm_rec = dp.fleet_store.get_vm(vm_id);
-                let acct_id = vm_rec.as_ref().and_then(|v| v.account_id.as_deref());
-                let extra = dp
-                    .auth_store
-                    .load_account_extra_json(acct_id, Some(vm_id))
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or(Value::Null);
-                let (w5, w7) = extract_claude_windows_from_extra(&extra, now_ms);
-                return (
-                    StatusCode::OK,
-                    Json(json!({
-                        "unit": "percent_used",
-                        "five_hour": w5,
-                        "seven_day": w7,
-                        "source": "extra",
-                        "platform": "anthropic",
-                    })),
-                )
-                    .into_response();
+            Ok(exp) => {
+                if let Some(sel) = exp.selected_node {
+                    return build_usage_response_for_selected_node(state, dp, &sel, now_ms).await;
+                }
             }
-            Ok(_) => {}
             Err(e) => {
-                last_err = Some(e);
-            }
-        }
-    }
-
-    if wanted != UsagePlatformParam::Anthropic {
-        match dp
-            .engine
-            .explain(run_explain(ModelFamily::Openai, "__virtual_codex__"))
-            .await
-        {
-            Ok(exp) if exp.selected_node.is_some() => {
-                let sel = exp.selected_node.unwrap();
-                let vm_id = sel.node_id.as_str();
-                let vm_rec = dp.fleet_store.get_vm(vm_id);
-                let acct_id = vm_rec.as_ref().and_then(|v| v.account_id.as_deref());
-                let extra = dp
-                    .auth_store
-                    .load_account_extra_json(acct_id, Some(vm_id))
-                    .await
-                    .ok()
-                    .flatten();
-                let vm_file_json = state
-                    .runtime_meta
-                    .project_root
-                    .as_ref()
-                    .and_then(|root| {
-                        std::fs::read_to_string(root.join("vms").join(format!("{vm_id}.json"))).ok()
-                    })
-                    .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-                let (w5, w7) = extract_codex_windows_from_vm_or_extra(
-                    extra.as_ref(),
-                    vm_file_json.as_ref(),
-                    now_ms,
-                );
-                return (
-                    StatusCode::OK,
-                    Json(json!({
-                        "unit": "percent_used",
-                        "five_hour": w5,
-                        "seven_day": w7,
-                        "source": "codex",
-                        "platform": "openai",
-                    })),
-                )
-                    .into_response();
-            }
-            Ok(_) => {}
-            Err(e) => {
-                if wanted == UsagePlatformParam::OpenAi || last_err.is_none() {
+                if last_err.is_none() || wanted != UsagePlatformParam::Any {
                     last_err = Some(e);
                 }
             }
@@ -2874,6 +3259,24 @@ struct ActionAcquireSpec<'a> {
     session_id_override: Option<CompactString>,
 }
 
+fn resolve_action_session_identity(
+    headers: &HeaderMap,
+    session_id_override: Option<CompactString>,
+    request_id: &CompactString,
+) -> (CompactString, bool) {
+    let image_turn_id = header_trimmed(headers, "x-codex-image-turn-id");
+    let session_id = session_id_override
+        .or_else(|| {
+            image_turn_id
+                .as_deref()
+                .map(|tid| gateway_proto::uuid_from_seed(&format!("codex-image-turn:{tid}")))
+        })
+        .or_else(|| header_trimmed(headers, "x-session-id").map(CompactString::from))
+        .unwrap_or_else(|| request_id.clone());
+    let is_ephemeral_probe = image_turn_id.is_none();
+    (session_id, is_ephemeral_probe)
+}
+
 fn build_action_acquire_request(
     dp: &GatewayDataPlane,
     api_key: &ApiKeyAuthRecord,
@@ -2931,10 +3334,8 @@ fn build_action_acquire_request(
     let no_queue = !header_trimmed(headers, "x-vm2api-queue")
         .or_else(|| header_trimmed(headers, "x-allow-queue"))
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let session_id = session_id_override
-        .or_else(|| header_trimmed(headers, "x-session-id").map(CompactString::from))
-        .unwrap_or_else(|| request_id.clone());
-    let is_ephemeral_probe = headers.get("x-codex-image-turn-id").is_none();
+    let (session_id, is_ephemeral_probe) =
+        resolve_action_session_identity(headers, session_id_override, &request_id);
 
     AcquireRequest {
         request_id,
@@ -3143,6 +3544,9 @@ struct ActionBillingLogSpec<'a> {
     usage_json: Option<&'a Value>,
     is_images: bool,
     inbound_val: Option<&'a Value>,
+    outbound_val: Option<&'a Value>,
+    response_val: Option<&'a Value>,
+    response_headers: Option<&'a HeaderMap>,
     error_code: Option<String>,
     error_message: Option<String>,
 }
@@ -3169,6 +3573,9 @@ async fn record_action_billing_and_log(
         usage_json,
         is_images,
         inbound_val,
+        outbound_val,
+        response_val,
+        response_headers,
         error_code,
         error_message,
     } = spec;
@@ -3216,17 +3623,30 @@ async fn record_action_billing_and_log(
             .await;
     }
 
+    let log_cfg = resolve_request_log(&dp.fleet_store.routing(), headers);
+    if log_cfg.is_off() {
+        return;
+    }
+
+    let upstream_type = if status < 300 {
+        None
+    } else {
+        error_message
+            .as_deref()
+            .and_then(extract_upstream_error_type)
+    };
     let row = UsageLogRow {
         id: format!("{request_id}_{}", P2_SEQ.fetch_add(1, Ordering::Relaxed)),
         request_id: request_id.to_string(),
         created_at: format_utc_rfc3339_ms(now_ms),
-        log_mode: Some("rust_dataplane".to_owned()),
+        log_mode: Some(log_cfg.as_str().to_owned()),
         method: Some(method.to_owned()),
         path: Some(path.to_owned()),
         protocol: Some(protocol.to_owned()),
         model: (!req_model.is_empty()).then(|| req_model.to_owned()),
         requested_model: (!req_model.is_empty()).then(|| req_model.to_owned()),
         upstream_model: (!up_model.is_empty()).then(|| up_model.to_owned()),
+        model_mismatch: compute_model_mismatch(req_model, up_model),
         stream: Some(0),
         status: Some(status as i32),
         upstream_status: Some(status as i32),
@@ -3234,12 +3654,13 @@ async fn record_action_billing_and_log(
         api_key_kind: Some(api_key_kind_label(api_key).to_owned()),
         api_key_id: Some(api_key.id.to_string()),
         user_id: api_key.owner_id.as_ref().map(|s| s.to_string()),
+        group_id: Some(1),
         vm_id: vm_id.map(str::to_owned),
         account_id: account_id.map(str::to_owned),
         final_account_id: account_id.map(str::to_owned),
         usage_account_id: account_id.map(str::to_owned),
         via: Some(via.to_owned()),
-        upstream_type: Some(via.to_owned()),
+        upstream_type,
         final_state: Some(
             if status < 300 {
                 "verified"
@@ -3270,6 +3691,37 @@ async fn record_action_billing_and_log(
         error_message,
         ..UsageLogRow::default()
     };
+    if log_cfg.is_debug() {
+        let outbound =
+            (log_cfg.capture_outbound && outbound_val.is_some()).then(|| DebugOutboundCapture {
+                body: outbound_val.cloned(),
+                body_source: Some("gateway"),
+                headers: None,
+                cli_final_headers: None,
+            });
+        let response = response_val.map(|val| {
+            let empty_hdrs = HeaderMap::new();
+            let resp_hdrs = response_headers.unwrap_or(&empty_hdrs);
+            let body_bytes = serde_json::to_vec(val).unwrap_or_default();
+            DebugResponseCapture::from_bytes(
+                status,
+                resp_hdrs,
+                &body_bytes,
+                log_cfg.max_debug_body_chars,
+            )
+        });
+        dp.log_sink.enqueue_debug(build_request_debug_row(
+            &row,
+            DebugRecordInput {
+                log_cfg,
+                inbound_headers: headers,
+                inbound_body: inbound_val,
+                outbound,
+                response,
+                hop_meta: None,
+            },
+        ));
+    }
     if let Some(obs) = dp.observability.as_ref() {
         emit_sideband_observability(obs, &row, now_ms, inbound_val);
     }
@@ -3313,8 +3765,8 @@ async fn execute_codex_account_op_with_failover(
     let (fb_timeout, idle_timeout, max_switches) = action_timeouts_for_codex(dp);
     let max_attempts = max_switches.saturating_add(1).min(8);
     let session_override = header_trimmed(headers, "x-codex-image-turn-id")
-        .or_else(|| header_trimmed(headers, "x-session-id"))
-        .map(CompactString::from);
+        .map(|tid| gateway_proto::uuid_from_seed(&format!("codex-image-turn:{tid}")))
+        .or_else(|| header_trimmed(headers, "x-session-id").map(CompactString::from));
 
     let mut op_headers = BTreeMap::new();
     if let Some(v) = header_trimmed(headers, "x-codex-turn-metadata") {
@@ -3744,6 +4196,9 @@ pub async fn handle_alpha_search(
             usage_json: None,
             is_images: false,
             inbound_val: Some(&body),
+            outbound_val: Some(&outbound),
+            response_val: Some(&payload),
+            response_headers: Some(&up_headers),
             error_code: err_code,
             error_message: err_msg,
         },
@@ -4199,6 +4654,9 @@ pub async fn handle_images(
                 usage_json: usage_val.as_ref(),
                 is_images: true,
                 inbound_val: Some(&body),
+                outbound_val: None,
+                response_val: Some(&payload),
+                response_headers: Some(&up_headers),
                 error_code: err_code,
                 error_message: err_msg,
             },
@@ -4390,6 +4848,9 @@ pub async fn handle_images(
             usage_json: usage_val.as_ref(),
             is_images: true,
             inbound_val: Some(&body),
+            outbound_val: Some(&outbound),
+            response_val: Some(&payload),
+            response_headers: Some(&up_headers),
             error_code: err_code,
             error_message: err_msg,
         },
@@ -4450,5 +4911,554 @@ mod tests {
         assert!(search_extracted.contains("additional search query"));
         assert!(search_extracted.contains("command search term"));
         assert!(search_extracted.contains("opened target"));
+    }
+
+    #[test]
+    fn parse_iso_timestamp_handles_multibyte_utf8_timezone() {
+        assert!(parse_iso_timestamp("2026-12-08T10:42:00+0—:0").is_none());
+        assert!(parse_iso_timestamp("2026-12-08T10:42:00+0—").is_none());
+        assert!(parse_iso_timestamp("2026-12-08T10:42:00+08:00").is_some());
+    }
+
+    #[test]
+    fn user_usage_pool_family_selection_and_allowed_node_keys_respect_gemini_and_api_endpoints() {
+        use gateway_store::{ApiEndpointRecord, RoutingSnapshot, StoreError};
+        use scheduler_proto::{MemberRole, NodeCapacityConfig, PoolMemberConfig, WeightTierMode};
+
+        struct StubFleet {
+            endpoints: Vec<ApiEndpointRecord>,
+        }
+        impl FleetSnapshotStore for StubFleet {
+            fn routing(&self) -> Arc<RoutingSnapshot> {
+                Arc::new(RoutingSnapshot::default())
+            }
+            fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+                None
+            }
+            fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+                Vec::new()
+            }
+            fn get_api_endpoint(&self, id: &str) -> Option<Arc<ApiEndpointRecord>> {
+                self.endpoints
+                    .iter()
+                    .find(|ep| ep.id.as_str() == id)
+                    .cloned()
+                    .map(Arc::new)
+            }
+            fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+                self.endpoints.iter().cloned().map(Arc::new).collect()
+            }
+            fn read_token_cached(&self, _path: &Path) -> Result<Arc<str>, StoreError> {
+                Err(StoreError::NotFound("unused".to_owned()))
+            }
+        }
+
+        let gem_node = BackendNodeConfig {
+            node_key: CompactString::const_new("api_endpoint:goog-001"),
+            node_type: NodeType::ApiEndpoint,
+            node_id: CompactString::const_new("goog-001"),
+            provider: Provider::Google,
+            protocol: Some(CompactString::const_new("gemini")),
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 5,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: Vec::new(),
+            capacity: NodeCapacityConfig::default(),
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: Vec::new(),
+            active_hours_window: None,
+            account_session_key: None,
+        };
+        let gem_pool = PoolConfig {
+            id: CompactString::const_new("pool_gemini_api"),
+            members: vec![PoolMemberConfig {
+                node_key: gem_node.node_key.clone(),
+                node_type: NodeType::ApiEndpoint,
+                node_id: CompactString::const_new("goog-001"),
+                enabled: true,
+                member_role: MemberRole::Active,
+                weight_tier_override: None,
+                sub_weight_override: None,
+                member_order: 0,
+            }],
+            ..PoolConfig::default()
+        };
+
+        // 1) `group_type = "all"` key bound to `pool_gemini_api` must probe ONLY Gemini (never Claude).
+        let fams = usage_candidate_families(
+            UsagePlatformParam::Any,
+            "all",
+            Some(&gem_pool),
+            std::slice::from_ref(&gem_node),
+        );
+        assert_eq!(fams.len(), 1);
+        assert_eq!(fams[0].0, ModelFamily::Gemini);
+        assert_eq!(fams[0].1, "__virtual_gemini__");
+
+        // 2) `group_type = "gemini"` unbound resolves ONLY Gemini; `group_type = "openai"` resolves ONLY Openai.
+        let gem_only = usage_candidate_families(UsagePlatformParam::Any, "gemini", None, &[]);
+        assert_eq!(gem_only.len(), 1);
+        assert_eq!(gem_only[0].0, ModelFamily::Gemini);
+        let oai_only = usage_candidate_families(UsagePlatformParam::Any, "openai", None, &[]);
+        assert_eq!(oai_only.len(), 1);
+        assert_eq!(oai_only[0].0, ModelFamily::Openai);
+
+        // 3) `allowed_node_keys` includes `api_endpoint:` and `gemini_env:` per protocol/family & fails closed.
+        let fleet = StubFleet {
+            endpoints: vec![
+                ApiEndpointRecord {
+                    id: CompactString::const_new("goog-001"),
+                    node_key: CompactString::const_new("api_endpoint:goog-001"),
+                    protocol: CompactString::const_new("gemini"),
+                    enabled: true,
+                    ..ApiEndpointRecord::default()
+                },
+                ApiEndpointRecord {
+                    id: CompactString::const_new("anth-001"),
+                    node_key: CompactString::const_new("api_endpoint:anth-001"),
+                    protocol: CompactString::const_new("anthropic"),
+                    enabled: true,
+                    ..ApiEndpointRecord::default()
+                },
+            ],
+        };
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_api"),
+            tier_policy: Some(json!({
+                "category": "api",
+                "allowed_endpoints": ["goog-001", "anth-001"]
+            })),
+            ..ApiKeyAuthRecord::default()
+        };
+        assert_eq!(
+            resolve_usage_allowed_node_keys(&api_key, ModelFamily::Gemini, &fleet, &[]),
+            vec![CompactString::const_new("api_endpoint:goog-001")]
+        );
+        assert_eq!(
+            resolve_usage_allowed_node_keys(&api_key, ModelFamily::Claude, &fleet, &[]),
+            vec![CompactString::const_new("api_endpoint:anth-001")]
+        );
+        assert_eq!(
+            resolve_usage_allowed_node_keys(&api_key, ModelFamily::Openai, &fleet, &[]),
+            vec![CompactString::const_new(NO_ELIGIBLE_NODE_SENTINEL)]
+        );
+
+        let gem_env_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_gem_env"),
+            tier_policy: Some(json!({
+                "group_type": "gemini",
+                "allowed_gemini_envs": ["genv-7"]
+            })),
+            ..ApiKeyAuthRecord::default()
+        };
+        assert_eq!(
+            resolve_usage_allowed_node_keys(&gem_env_key, ModelFamily::Gemini, &fleet, &[]),
+            vec![CompactString::const_new("gemini_env:genv-7")]
+        );
+
+        // 4) ApiEndpoint platform resolution must reflect endpoint protocol / provider, never hardcoded "anthropic".
+        assert_eq!(
+            resolve_api_endpoint_usage_platform(
+                fleet.get_api_endpoint("goog-001").as_deref(),
+                Provider::Google
+            ),
+            "gemini"
+        );
+        assert_eq!(
+            resolve_api_endpoint_usage_platform(
+                fleet.get_api_endpoint("anth-001").as_deref(),
+                Provider::Anthropic
+            ),
+            "anthropic"
+        );
+        assert_eq!(
+            resolve_api_endpoint_usage_platform(None, Provider::Openai),
+            "openai"
+        );
+    }
+
+    #[tokio::test]
+    async fn unbound_api_category_key_explains_via_virtual_api_pool() {
+        use gateway_store::{ApiEndpointRecord, RoutingSnapshot, StoreError};
+        use scheduler_core::{EngineOptions, SchedulerEngine};
+        use scheduler_proto::{
+            BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig, PoolMemberConfig,
+            Role, WeightTierMode,
+        };
+
+        struct StubFleet {
+            endpoints: Vec<ApiEndpointRecord>,
+        }
+        impl FleetSnapshotStore for StubFleet {
+            fn routing(&self) -> Arc<RoutingSnapshot> {
+                Arc::new(RoutingSnapshot::default())
+            }
+            fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+                None
+            }
+            fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+                Vec::new()
+            }
+            fn get_api_endpoint(&self, id: &str) -> Option<Arc<ApiEndpointRecord>> {
+                self.endpoints
+                    .iter()
+                    .find(|ep| ep.id.as_str() == id)
+                    .cloned()
+                    .map(Arc::new)
+            }
+            fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+                self.endpoints.iter().cloned().map(Arc::new).collect()
+            }
+            fn read_token_cached(&self, _path: &Path) -> Result<Arc<str>, StoreError> {
+                Err(StoreError::NotFound("unused".to_owned()))
+            }
+        }
+
+        let gem_node = BackendNodeConfig {
+            node_key: CompactString::const_new("api_endpoint:goog-001"),
+            node_type: NodeType::ApiEndpoint,
+            node_id: CompactString::const_new("goog-001"),
+            provider: Provider::Google,
+            protocol: Some(CompactString::const_new("gemini")),
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 5,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![
+                CompactString::const_new("gemini-2.5-pro"),
+                CompactString::const_new("gemini-2.5-flash"),
+            ],
+            capacity: NodeCapacityConfig::default(),
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: Vec::new(),
+            active_hours_window: None,
+            account_session_key: None,
+        };
+        let anth_node = BackendNodeConfig {
+            node_key: CompactString::const_new("api_endpoint:anth-001"),
+            node_type: NodeType::ApiEndpoint,
+            node_id: CompactString::const_new("anth-001"),
+            provider: Provider::Anthropic,
+            protocol: Some(CompactString::const_new("anthropic")),
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 5,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![CompactString::const_new("claude-sonnet-4-6")],
+            capacity: NodeCapacityConfig::default(),
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: Vec::new(),
+            active_hours_window: None,
+            account_session_key: None,
+        };
+        let virtual_api_pool = PoolConfig {
+            id: CompactString::const_new("__virtual_api__"),
+            members: vec![
+                PoolMemberConfig {
+                    node_key: gem_node.node_key.clone(),
+                    node_type: NodeType::ApiEndpoint,
+                    node_id: CompactString::const_new("goog-001"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    member_order: 0,
+                },
+                PoolMemberConfig {
+                    node_key: anth_node.node_key.clone(),
+                    node_type: NodeType::ApiEndpoint,
+                    node_id: CompactString::const_new("anth-001"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    member_order: 1,
+                },
+            ],
+            ..PoolConfig::default()
+        };
+        let pool_gemini_api = PoolConfig {
+            id: CompactString::const_new("pool_gemini_api"),
+            members: vec![PoolMemberConfig {
+                node_key: gem_node.node_key.clone(),
+                node_type: NodeType::ApiEndpoint,
+                node_id: CompactString::const_new("goog-001"),
+                enabled: true,
+                member_role: MemberRole::Active,
+                weight_tier_override: None,
+                sub_weight_override: None,
+                member_order: 0,
+            }],
+            ..PoolConfig::default()
+        };
+        let virtual_claude_pool = PoolConfig {
+            id: CompactString::const_new("__virtual_claude__"),
+            ..PoolConfig::default()
+        };
+
+        let mut cfg_snap = ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![gem_node, anth_node],
+            pools: vec![
+                virtual_api_pool,
+                pool_gemini_api.clone(),
+                virtual_claude_pool,
+            ],
+            ..ConfigSnapshot::default()
+        };
+        let engine = SchedulerEngine::new(EngineOptions::default());
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-usage-test"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: std::mem::take(&mut cfg_snap),
+            ..BootstrapRequest::default()
+        });
+        assert!(engine.has_pool("__virtual_api__"));
+
+        let fleet = StubFleet {
+            endpoints: vec![
+                ApiEndpointRecord {
+                    id: CompactString::const_new("goog-001"),
+                    node_key: CompactString::const_new("api_endpoint:goog-001"),
+                    protocol: CompactString::const_new("gemini"),
+                    enabled: true,
+                    ..ApiEndpointRecord::default()
+                },
+                ApiEndpointRecord {
+                    id: CompactString::const_new("anth-001"),
+                    node_key: CompactString::const_new("api_endpoint:anth-001"),
+                    protocol: CompactString::const_new("anthropic"),
+                    enabled: true,
+                    ..ApiEndpointRecord::default()
+                },
+            ],
+        };
+
+        // Unbound `category = "api"` key with non-empty `allowed_models` + endpoints with non-empty `supported_models`.
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_unbound_api"),
+            allowed_models: vec![CompactString::const_new("gemini-2.5-pro")],
+            tier_policy: Some(json!({
+                "category": "api",
+                "allowed_endpoints": ["goog-001"]
+            })),
+            ..ApiKeyAuthRecord::default()
+        };
+        let snap = engine.config_snapshot();
+        let families = usage_candidate_families(
+            UsagePlatformParam::Any,
+            api_key.effective_group_type(),
+            None,
+            &snap.raw.nodes,
+        );
+        let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
+            api_key.resolve_scheduler_pool_scope(&CompactString::const_new("__virtual_api__"));
+
+        let mut selected = None;
+        for (family, default_pool, protocol) in families {
+            let origin_pool_id = resolve_usage_explain_pool_id(
+                &api_key,
+                None,
+                None,
+                family,
+                default_pool,
+                engine.has_pool("__virtual_api__"),
+            );
+            assert_eq!(origin_pool_id.as_str(), "__virtual_api__");
+            let allowed_node_keys =
+                resolve_usage_allowed_node_keys(&api_key, family, &fleet, &snap.raw.nodes);
+            let req = AcquireRequest {
+                request_id: CompactString::from(format!("usage_{}", family.as_str())),
+                attempt_no: 1,
+                controller_epoch: CompactString::default(),
+                min_config_version: 0,
+                origin_pool_id,
+                jev_downgrade_pool_id: None,
+                api_key_scope: ApiKeyScope {
+                    api_key_id: api_key.id.clone(),
+                    pool_binding_mode,
+                    default_pool_id: default_pool_id.clone(),
+                    allowed_pool_ids: allowed_pool_ids.clone(),
+                    allowed_models: api_key.allowed_models.clone(),
+                    owner_id: None,
+                    strict_tenant_only: false,
+                    allowed_node_keys,
+                },
+                model: CompactString::const_new(""),
+                model_family: family,
+                protocol: CompactString::from(protocol),
+                machine_id: None,
+                session_id: CompactString::const_new("sess_unbound_api"),
+                session_id_source: None,
+                parent_session_id: None,
+                is_ephemeral_probe: true,
+                no_queue: true,
+                is_admin_diagnostic: false,
+                pin_node_key: None,
+                exclude_nodes: Vec::new(),
+                keep_pin_on_model_gate: false,
+                model_gated_node_keys: Vec::new(),
+                skip_session_gate: true,
+                session_affinity_first: true,
+                continuing_node_keys: Vec::new(),
+                quota_group: None,
+                is_large_cold: false,
+                estimated_uncached_tokens: None,
+                is_fable_model: false,
+                model_group: None,
+                bypass_model_group_quota: false,
+            };
+            if let Ok(exp) = engine.explain(req).await {
+                if let Some(sel) = exp.selected_node {
+                    selected = Some((exp.resolved_pool_id, sel));
+                    break;
+                }
+            }
+        }
+
+        let (resolved_pool, sel) =
+            selected.expect("unbound api key must resolve via __virtual_api__");
+        assert_eq!(resolved_pool.as_deref(), Some("__virtual_api__"));
+        assert_eq!(sel.node_key.as_str(), "api_endpoint:goog-001");
+        assert_eq!(
+            resolve_api_endpoint_usage_platform(
+                fleet.get_api_endpoint(sel.node_id.as_str()).as_deref(),
+                sel.provider
+            ),
+            "gemini"
+        );
+
+        // Pool-bound key in `pool_gemini_api` whose endpoint has non-empty `supported_models` must also explain cleanly.
+        let pool_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_gem_pool"),
+            allowed_pool_ids: vec![CompactString::const_new("pool_gemini_api")],
+            tier_policy: Some(json!({
+                "pool_binding_mode": "strict_pool",
+                "default_pool_id": "pool_gemini_api"
+            })),
+            ..ApiKeyAuthRecord::default()
+        };
+        let pool_families = usage_candidate_families(
+            UsagePlatformParam::Any,
+            pool_key.effective_group_type(),
+            Some(&pool_gemini_api),
+            &snap.raw.nodes,
+        );
+        assert_eq!(pool_families.len(), 1);
+        let (pf, pdef, pproto) = pool_families[0];
+        let (p_mode, p_def_id, p_allowed) =
+            pool_key.resolve_scheduler_pool_scope(&CompactString::from(pdef));
+        let p_origin =
+            resolve_usage_explain_pool_id(&pool_key, Some(&pool_gemini_api), None, pf, pdef, true);
+        assert_eq!(p_origin.as_str(), "pool_gemini_api");
+        let p_exp = engine
+            .explain(AcquireRequest {
+                request_id: CompactString::const_new("usage_pool_gem"),
+                attempt_no: 1,
+                controller_epoch: CompactString::default(),
+                min_config_version: 0,
+                origin_pool_id: p_origin,
+                jev_downgrade_pool_id: None,
+                api_key_scope: ApiKeyScope {
+                    api_key_id: pool_key.id.clone(),
+                    pool_binding_mode: p_mode,
+                    default_pool_id: p_def_id,
+                    allowed_pool_ids: p_allowed,
+                    allowed_models: Vec::new(),
+                    owner_id: None,
+                    strict_tenant_only: false,
+                    allowed_node_keys: Vec::new(),
+                },
+                model: CompactString::const_new(""),
+                model_family: pf,
+                protocol: CompactString::from(pproto),
+                machine_id: None,
+                session_id: CompactString::const_new("sess_pool_gem"),
+                session_id_source: None,
+                parent_session_id: None,
+                is_ephemeral_probe: true,
+                no_queue: true,
+                is_admin_diagnostic: false,
+                pin_node_key: None,
+                exclude_nodes: Vec::new(),
+                keep_pin_on_model_gate: false,
+                model_gated_node_keys: Vec::new(),
+                skip_session_gate: true,
+                session_affinity_first: true,
+                continuing_node_keys: Vec::new(),
+                quota_group: None,
+                is_large_cold: false,
+                estimated_uncached_tokens: None,
+                is_fable_model: false,
+                model_group: None,
+                bypass_model_group_quota: false,
+            })
+            .await
+            .expect("pool_gemini_api explain must succeed with non-empty supported_models");
+        let p_sel = p_exp
+            .selected_node
+            .expect("pool_gemini_api must select goog-001");
+        assert_eq!(p_sel.node_key.as_str(), "api_endpoint:goog-001");
+        assert_eq!(p_exp.resolved_pool_id.as_deref(), Some("pool_gemini_api"));
+    }
+
+    #[test]
+    fn bug_q7_codex_image_turn_id_isolates_action_session_id() {
+        let mut h1 = HeaderMap::new();
+        h1.insert("x-session-id", HeaderValue::from_static("shared-session-1"));
+        h1.insert(
+            "x-codex-image-turn-id",
+            HeaderValue::from_static("turn-alpha"),
+        );
+
+        let mut h2 = HeaderMap::new();
+        h2.insert("x-session-id", HeaderValue::from_static("shared-session-1"));
+        h2.insert(
+            "x-codex-image-turn-id",
+            HeaderValue::from_static("turn-beta"),
+        );
+
+        let (sid1, ephem1) =
+            resolve_action_session_identity(&h1, None, &CompactString::const_new("req-1"));
+        let (sid2, ephem2) =
+            resolve_action_session_identity(&h2, None, &CompactString::const_new("req-2"));
+        assert!(!ephem1);
+        assert!(!ephem2);
+        assert_eq!(
+            sid1,
+            gateway_proto::uuid_from_seed("codex-image-turn:turn-alpha")
+        );
+        assert_eq!(
+            sid2,
+            gateway_proto::uuid_from_seed("codex-image-turn:turn-beta")
+        );
+        assert_ne!(sid1, sid2);
+        assert_ne!(sid1.as_str(), "shared-session-1");
+
+        // Absent or whitespace-only `x-codex-image-turn-id` remains ephemeral.
+        let mut h_blank = HeaderMap::new();
+        h_blank.insert("x-session-id", HeaderValue::from_static("shared-session-1"));
+        h_blank.insert("x-codex-image-turn-id", HeaderValue::from_static("   "));
+        let (sid_blank, ephem_blank) =
+            resolve_action_session_identity(&h_blank, None, &CompactString::const_new("req-3"));
+        assert!(ephem_blank);
+        assert_eq!(sid_blank.as_str(), "shared-session-1");
     }
 }

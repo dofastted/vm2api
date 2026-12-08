@@ -60,6 +60,13 @@ pub struct TokenUsage {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CapturedSseResponse {
+    pub body: String,
+    pub bytes: usize,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct StreamOutcome {
     pub committed: bool,
     pub terminal_verified: bool,
@@ -81,6 +88,12 @@ pub struct StreamOutcome {
     /// Captured `usage.service_tier` for accurate billing on raw SSE passthrough.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<CompactString>,
+    /// Captured `kin_outbound_headers` event emitted by CRAG/CLI (debug mode observability).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound_headers: Option<Value>,
+    /// Captured downstream-emitted SSE response bytes when `SseProcessorConfig::max_response_capture_bytes > 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_response: Option<CapturedSseResponse>,
 }
 
 // --- Extended runtime configuration (optional, zero breakage to `SseStreamProcessor::new`) ---
@@ -96,6 +109,8 @@ pub struct SseProcessorConfig {
     pub persona_mask: Option<PersonaResponseMaskConfig>,
     pub max_buffer_bytes: Option<usize>,
     pub timed_out: bool,
+    /// When > 0 (debug mode only), captures up to this many bytes of client-facing SSE output.
+    pub max_response_capture_bytes: usize,
 }
 
 /// Incremental UTF-8-safe SSE frame decoder operating directly on raw `&[u8]` chunks.
@@ -283,6 +298,9 @@ pub struct SseStreamProcessor {
     persona_maskers: BTreeMap<usize, PersonaTextStreamMasker>,
     persona_block_types: BTreeMap<usize, CompactString>,
     json_parse_count: usize,
+    captured_response_buf: Vec<u8>,
+    captured_response_total_bytes: usize,
+    captured_response_truncated: bool,
 }
 
 impl SseStreamProcessor {
@@ -321,7 +339,58 @@ impl SseStreamProcessor {
             persona_maskers: BTreeMap::new(),
             persona_block_types: BTreeMap::new(),
             json_parse_count: 0,
+            captured_response_buf: Vec::new(),
+            captured_response_total_bytes: 0,
+            captured_response_truncated: false,
         }
+    }
+
+    async fn send_downstream(&mut self, chunk: Bytes) -> Result<(), ProtoError> {
+        let cap = self.config.max_response_capture_bytes;
+        if cap > 0 {
+            self.captured_response_total_bytes = self
+                .captured_response_total_bytes
+                .saturating_add(chunk.len());
+            if !self.captured_response_truncated {
+                let room = cap.saturating_sub(self.captured_response_buf.len());
+                if chunk.len() <= room {
+                    self.captured_response_buf.extend_from_slice(&chunk);
+                } else {
+                    if room > 0 {
+                        self.captured_response_buf.extend_from_slice(&chunk[..room]);
+                    }
+                    self.captured_response_truncated = true;
+                }
+            }
+        }
+        self.tx
+            .send(chunk)
+            .await
+            .map_err(|_| ProtoError::DownstreamClosed)
+    }
+
+    pub fn take_captured_response(&mut self) -> Option<CapturedSseResponse> {
+        if self.config.max_response_capture_bytes == 0 {
+            return None;
+        }
+        let buf = std::mem::take(&mut self.captured_response_buf);
+        let mut valid_len = buf.len();
+        while valid_len > 0 && std::str::from_utf8(&buf[..valid_len]).is_err() {
+            if buf.len().saturating_sub(valid_len) >= 4 {
+                break;
+            }
+            valid_len -= 1;
+        }
+        let body = if valid_len == buf.len() || std::str::from_utf8(&buf[..valid_len]).is_ok() {
+            String::from_utf8_lossy(&buf[..valid_len]).into_owned()
+        } else {
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+        Some(CapturedSseResponse {
+            body,
+            bytes: self.captured_response_total_bytes,
+            truncated: self.captured_response_truncated,
+        })
     }
 
     pub fn mode(&self) -> SseMode {
@@ -375,10 +444,7 @@ impl SseStreamProcessor {
         let Some(chunk) = self.keepalive.resolve_chunk(protocol, user_agent) else {
             return Ok(false);
         };
-        self.tx
-            .send(chunk)
-            .await
-            .map_err(|_| ProtoError::DownstreamClosed)?;
+        self.send_downstream(chunk).await?;
         Ok(true)
     }
 
@@ -419,10 +485,7 @@ impl SseStreamProcessor {
                 let buffered = std::mem::take(&mut self.pending_verified);
                 self.pending_verified_bytes = 0;
                 for frame in buffered {
-                    self.tx
-                        .send(frame)
-                        .await
-                        .map_err(|_| ProtoError::DownstreamClosed)?;
+                    self.send_downstream(frame).await?;
                 }
                 self.outcome.committed = true;
             }
@@ -431,14 +494,13 @@ impl SseStreamProcessor {
                 self.outcome.committed && self.tracker.has_started(),
                 self.tracker.open_indices(),
             ) {
-                self.tx
-                    .send(recovery_bytes)
-                    .await
-                    .map_err(|_| ProtoError::DownstreamClosed)?;
+                self.send_downstream(recovery_bytes).await?;
                 self.outcome.committed = true;
                 self.outcome.terminal_verified = true;
                 self.outcome.stop_reason = Some(CompactString::const_new("max_tokens"));
                 self.outcome.usage = self.handoff.authoritative_usage();
+                self.outcome.outbound_headers = self.outbound_headers.take();
+                self.outcome.captured_response = self.take_captured_response();
                 self.recovered_thinking_only = true;
                 return Ok(self.outcome);
             }
@@ -470,10 +532,7 @@ impl SseStreamProcessor {
                         self.outcome.error_class = Some(error_class_from_sse_error(&err_body));
                         if self.outcome.committed && !self.saw_error {
                             let frame = serialize_sse_frame("error", &err_body);
-                            self.tx
-                                .send(frame)
-                                .await
-                                .map_err(|_| ProtoError::DownstreamClosed)?;
+                            self.send_downstream(frame).await?;
                         }
                     } else {
                         self.outcome.error_class = Some(ErrorClass::Server5xx);
@@ -496,10 +555,7 @@ impl SseStreamProcessor {
                                 }
                             }),
                         );
-                        self.tx
-                            .send(frame)
-                            .await
-                            .map_err(|_| ProtoError::DownstreamClosed)?;
+                        self.send_downstream(frame).await?;
                     }
                 }
             }
@@ -513,10 +569,7 @@ impl SseStreamProcessor {
                 let buffered = std::mem::take(&mut self.pending_verified);
                 self.pending_verified_bytes = 0;
                 for frame in buffered {
-                    self.tx
-                        .send(frame)
-                        .await
-                        .map_err(|_| ProtoError::DownstreamClosed)?;
+                    self.send_downstream(frame).await?;
                 }
                 self.outcome.committed = true;
             } else {
@@ -531,26 +584,17 @@ impl SseStreamProcessor {
             let recoverable = !self.config.native_handoff && !self.config.timed_out;
             if recoverable {
                 if let Some(closing) = self.tracker.closing_events() {
-                    self.tx
-                        .send(closing)
-                        .await
-                        .map_err(|_| ProtoError::DownstreamClosed)?;
+                    self.send_downstream(closing).await?;
                     self.outcome.stop_reason = Some(CompactString::const_new("max_tokens"));
                 } else {
                     // Thinking block open — cannot synthesize signature, emit retryable 429 error.
                     let err_frame = build_retryable_truncation_error();
-                    self.tx
-                        .send(err_frame)
-                        .await
-                        .map_err(|_| ProtoError::DownstreamClosed)?;
+                    self.send_downstream(err_frame).await?;
                     self.outcome.error_class = Some(ErrorClass::RateLimit429);
                 }
             } else if self.config.timed_out {
                 let err_frame = build_retryable_truncation_error();
-                self.tx
-                    .send(err_frame)
-                    .await
-                    .map_err(|_| ProtoError::DownstreamClosed)?;
+                self.send_downstream(err_frame).await?;
                 self.outcome.error_class = Some(ErrorClass::Timeout);
             }
         }
@@ -579,6 +623,8 @@ impl SseStreamProcessor {
         if self.outcome.stop_reason.is_none() {
             self.outcome.stop_reason = self.handoff.authoritative_stop_reason();
         }
+        self.outcome.outbound_headers = self.outbound_headers.take();
+        self.outcome.captured_response = self.take_captured_response();
 
         Ok(self.outcome)
     }
@@ -610,10 +656,7 @@ impl SseStreamProcessor {
         if meta.is_comment_only {
             // Comment / keepalive line: pass through in Realtime if already committed, never commit.
             if self.mode == SseMode::Realtime && self.outcome.committed {
-                self.tx
-                    .send(raw_frame)
-                    .await
-                    .map_err(|_| ProtoError::DownstreamClosed)?;
+                self.send_downstream(raw_frame).await?;
             }
             return Ok(());
         }
@@ -1124,10 +1167,7 @@ impl SseStreamProcessor {
                 if commit_eligible {
                     self.outcome.committed = true;
                 }
-                self.tx
-                    .send(frame)
-                    .await
-                    .map_err(|_| ProtoError::DownstreamClosed)?;
+                self.send_downstream(frame).await?;
                 Ok(())
             }
             SseMode::Verified => {

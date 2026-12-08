@@ -614,6 +614,13 @@ impl RuntimeViewInner {
     }
 }
 
+fn is_kvm_runtime_type(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.eq_ignore_ascii_case("kvm")
+        || trimmed.eq_ignore_ascii_case("qemu")
+        || trimmed.eq_ignore_ascii_case("libvirt")
+}
+
 pub fn parse_vm_runtime_record(
     project_root: &Path,
     val: &serde_json::Value,
@@ -686,16 +693,17 @@ pub fn parse_vm_runtime_record(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
-            if is_codex {
-                obj.get("runtime")
-                    .and_then(|r| r.get("codex_kernel_socket"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
+            let rt = obj.get("runtime")?;
+            let key = if is_codex {
+                "codex_kernel_socket"
             } else {
-                None
-            }
+                "kernel_socket"
+            };
+            rt.get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
         })
         .or_else(|| {
             if is_codex {
@@ -720,9 +728,21 @@ pub fn parse_vm_runtime_record(
                 .map(PathBuf::from)
         })
         .or_else(|| {
-            let cfg = vm_dir.join("worker").join("config.json");
-            let tok = vm_dir.join("run").join("worker.token");
-            if tok.exists() { Some(tok) } else { Some(cfg) }
+            if let Some(sock_dir) = kernel_socket.as_deref().and_then(Path::parent) {
+                let sock_internal = sock_dir.join("internal.token");
+                if sock_internal.exists() {
+                    return Some(sock_internal);
+                }
+            }
+            let run_internal = vm_dir.join("run").join("internal.token");
+            if run_internal.exists() {
+                return Some(run_internal);
+            }
+            let legacy_tok = vm_dir.join("run").join("worker.token");
+            if legacy_tok.exists() {
+                return Some(legacy_tok);
+            }
+            None
         });
 
     let credentials_file = obj
@@ -825,38 +845,53 @@ pub fn parse_vm_runtime_record(
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-    // Parity with `kvmGuestId` in `src/lib/vm/crag-license.mjs`: prefer `fingerprint.guest_machine_id`
-    // over legacy `fingerprint.machine_id` so KVM slots with a stale `machine_id` do not trigger
-    // false `license_binding_mismatch` denials.
-    let fingerprint_machine_id = obj
-        .get("fingerprint")
-        .and_then(|f| {
-            f.get("guest_machine_id")
+    let is_kvm = obj
+        .get("runtime")
+        .and_then(|r| r.get("type"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            obj.get("runtime_type")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    f.get("machine_id")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                })
         })
+        .is_some_and(is_kvm_runtime_type);
+
+    let guest_machine_id = obj
+        .get("fingerprint")
+        .and_then(|f| f.get("guest_machine_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .or_else(|| {
-            obj.get("machine_profile").and_then(|m| {
-                m.get("guest_machine_id")
+            obj.get("machine_profile")
+                .and_then(|m| m.get("guest_machine_id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(CompactString::from);
+
+    // Parity with `kvmGuestId` in `src/lib/vm/crag-license.mjs`: prefer `fingerprint.guest_machine_id`
+    // over legacy `fingerprint.machine_id` so KVM slots with a stale `machine_id` do not trigger
+    // false `license_binding_mismatch` denials.
+    let fingerprint_machine_id = guest_machine_id.clone().or_else(|| {
+        obj.get("fingerprint")
+            .and_then(|f| f.get("machine_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                obj.get("machine_profile")
+                    .and_then(|m| m.get("machine_id"))
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        m.get("machine_id")
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    })
             })
-        })
-        .map(CompactString::from);
+            .map(CompactString::from)
+    });
 
     let virtual_cwd = obj
         .get("virtual_cwd")
@@ -897,6 +932,19 @@ pub fn parse_vm_runtime_record(
             .or_else(|| obj.get("policy").and_then(|p| p.get("allowed_models"))),
     );
     let (quota_group, model_group, bypass_model_group_quota) = parse_gemini_group_fields(val);
+    let session_id_seed = obj
+        .get("machine_profile")
+        .and_then(|m| m.get("session_id_seed"))
+        .or_else(|| {
+            obj.get("slot_profile")
+                .and_then(|m| m.get("session_id_seed"))
+        })
+        .or_else(|| obj.get("session_id_seed"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CompactString::from);
+    let slot_epoch = obj.get("slot_epoch").and_then(|v| v.as_u64()).unwrap_or(0);
 
     Some(VmRuntimeRecord {
         vm_id: CompactString::from(id),
@@ -915,6 +963,8 @@ pub fn parse_vm_runtime_record(
         owner_id,
         schedulable,
         fingerprint_machine_id,
+        guest_machine_id,
+        is_kvm,
         virtual_cwd,
         persona_preset,
         model_denied_until,
@@ -923,6 +973,8 @@ pub fn parse_vm_runtime_record(
         quota_group,
         model_group,
         bypass_model_group_quota,
+        session_id_seed,
+        slot_epoch,
     })
 }
 
@@ -1570,5 +1622,89 @@ mod tests {
             rec2.fingerprint_machine_id.as_deref(),
             Some("86a3d364000000000000000000000000")
         );
+        assert_eq!(rec2.guest_machine_id, None);
+    }
+
+    #[test]
+    fn parse_vm_runtime_record_reads_nested_runtime_socket_token_and_kvm_flag() {
+        let tmp = std::env::temp_dir().join(format!(
+            "gateway-store-runtime-view-nested-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let vm_dir = tmp.join("vms").join("vm-claude-nested");
+        let custom_run = tmp.join("slot-run").join("vm-claude-nested");
+        fs::create_dir_all(vm_dir.join("worker")).unwrap();
+        fs::create_dir_all(&custom_run).unwrap();
+        // Legacy worker/config.json must never hijack internal.token fallback.
+        fs::write(vm_dir.join("worker").join("config.json"), r#"{"x":1}"#).unwrap();
+
+        // 1. Nested `vm.runtime.{kernel_socket, worker_token_file, type}` parsed for Claude CRAG slot.
+        let nested_sock = custom_run.join("kernel.sock");
+        let nested_tok = custom_run.join("internal.token");
+        let raw_nested = serde_json::json!({
+            "id": "vm-claude-nested",
+            "status": "running",
+            "runtime": {
+                "type": "kvm",
+                "kernel_socket": nested_sock.to_string_lossy(),
+                "worker_token_file": nested_tok.to_string_lossy()
+            },
+            "fingerprint": {
+                "guest_machine_id": "91a02985000000000000000000000000",
+                "machine_id": "86a3d36488091877a1ea46a9cc91d4d6148cd35727dbee34ddfcde766152bd08"
+            }
+        });
+        let rec = parse_vm_runtime_record(&tmp, &raw_nested).expect("nested vm record");
+        assert_eq!(rec.kernel_socket.as_deref(), Some(nested_sock.as_path()));
+        assert_eq!(rec.worker_token_file.as_deref(), Some(nested_tok.as_path()));
+        assert!(rec.is_kvm);
+        assert_eq!(
+            rec.guest_machine_id.as_deref(),
+            Some("91a02985000000000000000000000000")
+        );
+
+        // 2. Without explicit `worker_token_file` and before `internal.token` exists on disk,
+        //    `worker_token_file` must be `None` (never `worker/config.json`) so `crag_uds` resolves
+        //    `socket_path.parent()/internal.token`.
+        let raw_no_tok = serde_json::json!({
+            "id": "vm-claude-nested",
+            "status": "running",
+            "runtime": {
+                "type": "docker",
+                "kernel_socket": nested_sock.to_string_lossy()
+            },
+            "runtime_type": "kvm"
+        });
+        let rec_no_tok = parse_vm_runtime_record(&tmp, &raw_no_tok).expect("docker vm record");
+        assert_eq!(
+            rec_no_tok.kernel_socket.as_deref(),
+            Some(nested_sock.as_path())
+        );
+        assert_eq!(rec_no_tok.worker_token_file, None);
+        // `runtime.type` ("docker") takes precedence over `runtime_type` ("kvm"), matching `runtimeKind`.
+        assert!(!rec_no_tok.is_kvm);
+
+        // 3. Once `internal.token` exists beside `runtime.kernel_socket`, auto-discovery picks it up.
+        fs::write(&nested_tok, "secret-internal-token\n").unwrap();
+        let rec_with_tok =
+            parse_vm_runtime_record(&tmp, &raw_no_tok).expect("docker vm with internal.token");
+        assert_eq!(
+            rec_with_tok.worker_token_file.as_deref(),
+            Some(nested_tok.as_path())
+        );
+
+        // 4. `runtime_type` aliases (`qemu` / `libvirt`) set `is_kvm = true`; default is `false`.
+        for rt in ["kvm", "qemu", "libvirt", "KVM"] {
+            let v = serde_json::json!({ "id": "vm-kvm-alias", "runtime_type": rt });
+            assert!(
+                parse_vm_runtime_record(&tmp, &v).unwrap().is_kvm,
+                "expected is_kvm=true for runtime_type={rt}"
+            );
+        }
+        let v_default = serde_json::json!({ "id": "vm-default-docker" });
+        assert!(!parse_vm_runtime_record(&tmp, &v_default).unwrap().is_kvm);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

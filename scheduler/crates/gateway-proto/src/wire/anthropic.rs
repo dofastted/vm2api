@@ -1216,6 +1216,48 @@ fn map_verdict_to_client_origin(
     }
 }
 
+fn extract_session_id_from_user_id(uid_val: &Value) -> Option<String> {
+    if let Some(parsed) = parse_strict_official_user_id(uid_val) {
+        if !parsed.session_id.is_empty() {
+            return Some(parsed.session_id);
+        }
+    }
+    match uid_val {
+        Value::Object(obj) => obj
+            .get("session_id")
+            .or_else(|| obj.get("sessionId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        Value::String(raw_s) => {
+            let s = raw_s.trim();
+            if s.is_empty() {
+                return None;
+            }
+            if s.starts_with('{') {
+                if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(s) {
+                    return obj
+                        .get("session_id")
+                        .or_else(|| obj.get("sessionId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned);
+                }
+            }
+            // Match Node `identity-rewrite.mjs::parseUserId`:
+            // `^user_(.*?)_account_(.*?)_session_(.*)$` (never treat plain user IDs as session IDs).
+            let rest = s.strip_prefix("user_")?;
+            let (_, after_account) = rest.split_once("_account_")?;
+            let (_, sid) = after_account.split_once("_session_")?;
+            let sid = sid.trim();
+            (!sid.is_empty()).then(|| sid.to_owned())
+        }
+        _ => None,
+    }
+}
+
 fn resolve_anthropic_session_key(
     verdict: &OfficialCcDetailedVerdict,
     metadata: Option<&Value>,
@@ -1228,13 +1270,8 @@ fn resolve_anthropic_session_key(
     }
     if let Some(meta) = metadata {
         if let Some(uid_val) = meta.get("user_id") {
-            if let Some(parsed) = parse_strict_official_user_id(uid_val) {
-                if !parsed.session_id.is_empty() {
-                    return Some(parsed.session_id);
-                }
-            }
-            if let Some(raw_uid) = uid_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                return Some(raw_uid.to_owned());
+            if let Some(sid) = extract_session_id_from_user_id(uid_val) {
+                return Some(sid);
             }
         }
         for key in ["session_id", "conversation_id", "thread_id"] {
@@ -1498,7 +1535,8 @@ fn parse_anthropic_full(
                 | "stream"
                 | "anthropic-beta"
                 | "betas"
-        ) {
+        ) || super::is_reserved_internal_extra_key(k.as_str())
+        {
             continue;
         }
         req.passthrough.extra_fields.insert(k.clone(), v.clone());
@@ -6018,5 +6056,65 @@ mod tests {
             format_warmup_sse(WarmupInterceptKind::Suggestion, "claude-sonnet-4-5");
         assert!(sse_suggestion.contains("\"output_tokens\":1"));
         assert!(sse_suggestion.contains("\"text\":\"\""));
+    }
+
+    #[test]
+    fn anthropic_raw_metadata_user_id_does_not_poison_session_key() {
+        let headers = HeaderMap::new();
+        let raw_plain = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "metadata": { "user_id": "tenant-user-123" },
+            "messages": [{"role": "user", "content": "Explain the architecture."}]
+        }))
+        .unwrap();
+        let facts_plain = AnthropicWireParser
+            .extract_facts(&raw_plain, &headers)
+            .unwrap();
+        assert_eq!(
+            facts_plain.session_key, None,
+            "plain metadata.user_id must not become facts.session_key"
+        );
+        let parsed_plain = AnthropicWireParser
+            .parse_normalized(&raw_plain, &headers)
+            .unwrap();
+        assert_eq!(parsed_plain.facts.session_key, None);
+
+        // Structured CC legacy `user_..._account_..._session_...` and JSON object still extract `session_id`.
+        let raw_cc = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "metadata": {
+                "user_id": "user_abc_account_def_session_11111111-2222-4333-8444-555555555555"
+            },
+            "messages": [{"role": "user", "content": "Explain the architecture."}]
+        }))
+        .unwrap();
+        assert_eq!(
+            AnthropicWireParser
+                .extract_facts(&raw_cc, &headers)
+                .unwrap()
+                .session_key
+                .as_deref(),
+            Some("11111111-2222-4333-8444-555555555555")
+        );
+
+        let raw_json_uid = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "metadata": {
+                "user_id": "{\"device_id\":\"dev-1\",\"session_id\":\"22222222-3333-4444-8555-666666666666\"}"
+            },
+            "messages": [{"role": "user", "content": "Explain the architecture."}]
+        }))
+        .unwrap();
+        assert_eq!(
+            AnthropicWireParser
+                .extract_facts(&raw_json_uid, &headers)
+                .unwrap()
+                .session_key
+                .as_deref(),
+            Some("22222222-3333-4444-8555-666666666666")
+        );
     }
 }

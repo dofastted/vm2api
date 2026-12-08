@@ -1170,7 +1170,7 @@ fn find_id_reminder_close(haystack: &str, open_id: &str) -> Option<(usize, usize
             if attr.is_empty() {
                 return Some((tag_start, tag_end));
             }
-            if attr.len() >= 5 && attr[..4].eq_ignore_ascii_case("id=\"") {
+            if attr.len() >= 5 && attr.as_bytes()[..4].eq_ignore_ascii_case(b"id=\"") {
                 if let Some(val) = attr[4..].strip_suffix('"') {
                     if val.eq_ignore_ascii_case(open_id) {
                         return Some((tag_start, tag_end));
@@ -3767,5 +3767,18 @@ mod inbound_waf_parity_tests {
         );
         assert!(!no_platform.official, "{:?}", no_platform.fail_reasons);
         assert_ne!(no_platform.tier, OfficialCcTier::OfficialDirect);
+    }
+
+    #[test]
+    fn find_id_reminder_close_handles_multibyte_utf8_attrs() {
+        let haystack =
+            "body </system-reminder 中—文🎉> rest </system-reminder id=\"0123456789abcdef\">";
+        let found = find_id_reminder_close(haystack, "0123456789abcdef");
+        assert!(found.is_some());
+        let no_match = find_id_reminder_close(
+            "DE.md — 全局配置（公共层） </system-reminder a—全局>",
+            "0123456789abcdef",
+        );
+        assert!(no_match.is_none());
     }
 }

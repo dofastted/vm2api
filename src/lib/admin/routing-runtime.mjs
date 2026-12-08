@@ -55,6 +55,7 @@ import {
 } from '../protocol/codex-route.mjs'
 import { normalizeToolResultPruneCacheMib } from '../protocol/tool-result-prune-cache.mjs'
 import { mergeGeminiRouting, normalizeGeminiRouting, validateGeminiRoutingPatch } from '../gemini/routing-config.mjs'
+import { normalizeCragGeminiSystemPlacement, validateCragGeminiInboundSystemConfig } from '../gemini/system-prompt.mjs'
 import {
   mergeAnthropicRouting,
   normalizeAnthropicRouting,
@@ -704,6 +705,15 @@ export function createRoutingRuntime(ctx) {
     validateAnthropicRoutingPatch(body)
     validateQuotaRoutingPatch(body, currentRouting.quota)
     validateLoggingRoutingPatch(body, currentRouting.logging)
+    if (body.compatibility) {
+      const compatProblems = validateCragGeminiInboundSystemConfig(body.compatibility)
+      if (compatProblems.length > 0) {
+        throw Object.assign(new TypeError(compatProblems.join('; ')), {
+          code: 'invalid_persona_template',
+          status: 400,
+        })
+      }
+    }
     const nextRedaction = body.redaction !== undefined ? normalizeRedaction(body.redaction, { strict: true }) : null
 
     // Pre-normalize all fields on an isolated clone so failed validation, redaction
@@ -802,6 +812,15 @@ export function createRoutingRuntime(ctx) {
       if (Object.prototype.hasOwnProperty.call(body.compatibility, 'tool_result_prune_cache_mib')) {
         draft.compatibility.tool_result_prune_cache_mib = normalizeToolResultPruneCacheMib(
           draft.compatibility.tool_result_prune_cache_mib,
+        )
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(body.compatibility, 'craggemini_system_placement') ||
+        draft.compatibility.craggemini_system_placement == null ||
+        String(draft.compatibility.craggemini_system_placement).trim() === ''
+      ) {
+        draft.compatibility.craggemini_system_placement = normalizeCragGeminiSystemPlacement(
+          draft.compatibility.craggemini_system_placement,
         )
       }
     }
@@ -1025,6 +1044,19 @@ export function createRoutingRuntime(ctx) {
       if (!hasOpenAIQuota) migrateLegacyOpenAIPolicies(doc)
       if (doc.batch_group != null) doc.batch_group = mergeBatchGroupConfig(doc.batch_group)
       if (doc.redaction != null) doc.redaction = normalizeRedaction(doc.redaction)
+      if (
+        doc.compatibility &&
+        typeof doc.compatibility === 'object' &&
+        !Array.isArray(doc.compatibility) &&
+        Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_system_placement')
+      ) {
+        doc.compatibility = {
+          ...doc.compatibility,
+          craggemini_system_placement: normalizeCragGeminiSystemPlacement(
+            doc.compatibility.craggemini_system_placement,
+          ),
+        }
+      }
       return doc
     } catch (error) {
       throw new Error(`Routing config '${ctx.routingConfigPath}' has invalid JSON: ${error?.message || error}`, {

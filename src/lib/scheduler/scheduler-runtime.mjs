@@ -821,14 +821,27 @@ function normalizeIntraTierStrategy(raw, fallback = 'balanced') {
   return normalizePoolStrategy(v, fallback)
 }
 
+const GEMINI_HARD_DOWN_STATUSES = new Set(['stopped', 'dead', 'error', 'disabled'])
+
 function geminiUnschedulableReason(env) {
-  if (env?.enabled === false) return 'disabled'
+  if (env?.enabled === false || env?.disabled === true || env?.auth_state === 'disabled') return 'disabled'
+  if (typeof env?.status === 'string' && GEMINI_HARD_DOWN_STATUSES.has(env.status.trim().toLowerCase())) {
+    return `env_${env.status.trim().toLowerCase()}`
+  }
+  if (env?.oauth_imported === true) return 'oauth_imported'
+  if (env?.auth_state && env.auth_state !== 'authorized') return `auth_${env.auth_state}`
+  if (env?.account && typeof env.account === 'object') {
+    if (env.account.state === 'reauth_required') return 'reauth_required'
+    const elig = typeof env.account.eligibility === 'string' ? env.account.eligibility.trim().toLowerCase() : ''
+    if (elig === 'verification_required') return 'verification_required'
+    if (elig === 'ineligible' || env.account.ineligible === true) return 'account_ineligible'
+  }
   if (env?.schedulable === false) {
     const reason = String(env?.unschedulable_reason || 'schedulable_false')
     if (isTransientUnschedulableReason(reason)) return null
     return reason
   }
-  if (env?.healthy === false) return String(env?.error || env?.health_error || 'unhealthy')
+  if (env?.healthy === false) return String(env?.health_reason || env?.error || env?.health_error || 'unhealthy')
   return null
 }
 
@@ -1092,6 +1105,43 @@ function normalizeEndpointProtocol(ep) {
   if (proto === 'gemini') return 'google'
   if (proto === 'anthropic' || proto === 'openai' || proto === 'google') return proto
   return proto || 'anthropic'
+}
+
+function normalizeEndpointSupportedModels(ep) {
+  const models = Array.isArray(ep?.models) ? ep.models : []
+  if (models.length === 0) return []
+  const kind = String(ep?.kind || '')
+    .trim()
+    .toLowerCase()
+  if (kind === 'claude' || kind === 'openai') {
+    return []
+  }
+  const prefix = String(ep?.prefix || '').trim()
+  const out = []
+  const seen = new Set()
+  const pushModel = (raw) => {
+    const val = String(raw || '').trim()
+    if (!val) return
+    const key = val.toLowerCase()
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push(val)
+    }
+    if (prefix) {
+      const pref = `${prefix}/${val}`
+      const prefKey = pref.toLowerCase()
+      if (!seen.has(prefKey)) {
+        seen.add(prefKey)
+        out.push(pref)
+      }
+    }
+  }
+  for (const m of models) {
+    pushModel(m?.alias)
+    pushModel(m?.name)
+    pushModel(m?.upstream_name)
+  }
+  return out
 }
 
 function endpointServesModelLocal(ep, model) {
@@ -3069,7 +3119,7 @@ export class SchedulerRuntime {
       const maxSessions = clampInt(env?.max_sessions ?? pref?.max_sessions, 1, 256, defaultGeminiSessions)
       const weightTier = clampInt(pref?.schedule_level ?? env?.schedule_level, 1, 10, 5)
       const subWeight = clampInt(pref?.weight ?? env?.weight, 1, 100, DEFAULT_GEMINI_WEIGHT)
-      const enabled = env?.enabled !== false
+      const enabled = env?.enabled !== false && env?.disabled !== true && env?.auth_state !== 'disabled'
 
       const nodeCfg = {
         node_key,
@@ -3132,7 +3182,7 @@ export class SchedulerRuntime {
         weight_tier: weightTier,
         auto_weight_tier: null,
         sub_weight: subWeight,
-        supported_models: [],
+        supported_models: normalizeEndpointSupportedModels(ep),
         capacity: {
           max_concurrency: maxConc,
           max_sessions: maxConc,

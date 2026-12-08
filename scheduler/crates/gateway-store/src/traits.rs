@@ -47,6 +47,41 @@ pub trait AuthStore: Send + Sync {
         0
     }
 
+    async fn check_rpm_peek(
+        &self,
+        key_id: &str,
+        limit: u32,
+        now_ms: u64,
+    ) -> Result<RpmCheckResult, StoreError> {
+        if limit == 0 || key_id.is_empty() {
+            return Ok(RpmCheckResult::allowed_unlimited(now_ms));
+        }
+        const WIN_SEC: u64 = 60;
+        let now_sec = now_ms / 1_000;
+        let bucket = now_sec / WIN_SEC;
+        let reset_sec = (bucket + 1) * WIN_SEC;
+        let retry_after_sec = reset_sec.saturating_sub(now_sec).max(1);
+        let current = self.peek_rpm_count(key_id, now_ms).await;
+        if current >= limit {
+            return Ok(RpmCheckResult {
+                allowed: false,
+                current,
+                limit,
+                retry_after_sec,
+                reset_at_ms: reset_sec * 1_000,
+            });
+        }
+        Ok(RpmCheckResult {
+            allowed: true,
+            current,
+            limit,
+            retry_after_sec: 0,
+            reset_at_ms: reset_sec * 1_000,
+        })
+    }
+
+    async fn rollback_rpm(&self, _key_id: &str, _reset_at_ms: u64) {}
+
     async fn active_concurrency_counts(
         &self,
         _key_id: &str,

@@ -526,7 +526,7 @@ pub fn resolve_codex_fast_alias(model: &str) -> (String, Option<String>) {
     let Some(&last) = segments.last() else {
         return (trimmed.to_owned(), None);
     };
-    if last.len() > 5 && last[last.len() - 5..].eq_ignore_ascii_case("-fast") {
+    if last.len() > 5 && last.as_bytes()[last.len() - 5..].eq_ignore_ascii_case(b"-fast") {
         let base = &last[..last.len() - 5];
         if !base.is_empty() {
             let owned_base = base.to_owned();
@@ -2794,6 +2794,19 @@ mod tests {
                 FlatStreamEvent::ToolCallEnd { call_id: Some(cid), .. } if cid == "call_1"
             )),
             "second tool call must close before response.completed"
+        );
+    }
+
+    #[test]
+    fn resolve_codex_fast_alias_handles_multibyte_utf8_without_panicking() {
+        // `'型'` spans bytes 7..10 in `"gpt-模型abc"` (len = 13 -> 13 - 5 = 8 mid-codepoint).
+        assert_eq!(
+            resolve_codex_fast_alias("openai/gpt-模型abc"),
+            ("openai/gpt-模型abc".to_owned(), None)
+        );
+        assert_eq!(
+            resolve_codex_fast_alias("openai/gpt-模型-FAST"),
+            ("openai/gpt-模型".to_owned(), Some("priority".to_owned()))
         );
     }
 }

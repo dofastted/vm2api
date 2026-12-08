@@ -4837,3 +4837,192 @@ async fn gemini_explicit_star_quota_exhausted_cools_entire_node_across_all_model
         "cooled GeminiEnv must not be routed even on a different model_group"
     );
 }
+
+#[tokio::test]
+async fn google_auth_dead_node_never_probes_and_evicts_sticky_sessions() {
+    let mut g1 = node_cfg("gemini_env:g1", "g1", 9, 10, 4, 8);
+    g1.node_type = NodeType::GeminiEnv;
+    g1.provider = Provider::Google;
+    let mut g2 = node_cfg("gemini_env:g2", "g2", 8, 10, 4, 8);
+    g2.node_type = NodeType::GeminiEnv;
+    g2.provider = Provider::Google;
+
+    let mut m1 = member("gemini_env:g1", "g1", MemberRole::Active, 0);
+    m1.node_type = NodeType::GeminiEnv;
+    let mut m2 = member("gemini_env:g2", "g2", MemberRole::Active, 1);
+    m2.node_type = NodeType::GeminiEnv;
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_gem_auth"),
+        provider_scope: ProviderScope::Google,
+        session_sticky_enabled: true,
+        queue_wait_ms: 0,
+        members: vec![m1, m2],
+        ..Default::default()
+    };
+    let eng = boot_pool(EngineOptions::default(), pool, vec![g1, g2], vec![]);
+
+    let gem_req = |rid: &str, sid: &str| {
+        let mut r = req(rid, "p_gem_auth", "gemini-2.5-pro", sid);
+        r.model_family = ModelFamily::Gemini;
+        r.protocol = CompactString::const_new("google");
+        r
+    };
+
+    // 1. Bind & commit sticky session on g1.
+    let l1 = eng.acquire(gem_req("ga_1", "sess_ga")).await.unwrap();
+    assert_eq!(l1.selected_node.node_key, "gemini_env:g1");
+    eng.commit(CommitRequest {
+        lease_id: l1.lease_id.clone(),
+    });
+    release_ok(&eng, &l1.lease_id);
+
+    // 2. Subsequent turn hits HTTP 403 AuthError on g1 -> sticky must disconnect immediately.
+    let l2 = eng.acquire(gem_req("ga_2", "sess_ga")).await.unwrap();
+    assert_eq!(l2.selected_node.node_key, "gemini_env:g1");
+    eng.commit(CommitRequest {
+        lease_id: l2.lease_id.clone(),
+    });
+    eng.release(ReleaseRequest {
+        lease_id: l2.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(403),
+        error_class: Some(ErrorClass::AuthError),
+        error_signature: Some("validation_required".to_owned()),
+        error_message: Some("VALIDATION_REQUIRED".to_owned()),
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+        exit_id: None,
+    });
+
+    assert_eq!(
+        eng.query_sticky(&StickyQuery {
+            node_key: Some(CompactString::const_new("gemini_env:g1")),
+            record_reset: Some(false),
+            ..Default::default()
+        })
+        .total,
+        0,
+        "auth_error on g1 must disconnect sticky sessions pinned to g1"
+    );
+
+    // 3. Even when g2 is also unschedulable (all nodes down -> probeOne path),
+    //    AuthDead g1 MUST NEVER be dispatched via probeOne!
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("gemini_env:g2"),
+            schedulable: Some(false),
+            unschedulable_reason: Some(Some(CompactString::const_new("manual_off"))),
+            ..Default::default()
+        }],
+    });
+    let err = eng.acquire(gem_req("ga_3", "sess_probe_check")).await;
+    assert!(
+        err.is_err(),
+        "AuthDead node in auth_error cooldown must never enter probeOne"
+    );
+}
+
+#[tokio::test]
+async fn auth_error_403_across_two_healthy_google_nodes_never_triggers_poison_abort_or_rollback() {
+    let pool = PoolConfig {
+        id: CompactString::const_new("__virtual_gemini__"),
+        main_pool: Some(scheduler_proto::MainPoolKind::Google),
+        provider_scope: scheduler_proto::ProviderScope::Google,
+        intra_tier_strategy: IntraTierStrategy::Balanced,
+        session_sticky_enabled: true,
+        session_ttl_seconds: 300,
+        members: vec![
+            member("gemini_env:g1", "g1", MemberRole::Active, 1),
+            member("gemini_env:g2", "g2", MemberRole::Active, 2),
+            member("gemini_env:g3", "g3", MemberRole::Active, 3),
+        ],
+        ..Default::default()
+    };
+    let mut g1 = node_cfg("gemini_env:g1", "g1", 10, 10, 4, 20);
+    g1.node_type = NodeType::GeminiEnv;
+    g1.provider = Provider::Google;
+    let mut g2 = node_cfg("gemini_env:g2", "g2", 10, 10, 4, 20);
+    g2.node_type = NodeType::GeminiEnv;
+    g2.provider = Provider::Google;
+    let mut g3 = node_cfg("gemini_env:g3", "g3", 10, 10, 4, 20);
+    g3.node_type = NodeType::GeminiEnv;
+    g3.provider = Provider::Google;
+
+    let eng = boot_pool(EngineOptions::default(), pool, vec![g1, g2, g3], vec![]);
+
+    let make_gem_req = |rid: &str, sid: &str, attempt_no: u32| {
+        let mut r = req(rid, "__virtual_gemini__", "gemini-4-hydrogen", sid);
+        r.model_family = ModelFamily::Gemini;
+        r.protocol = CompactString::const_new("google.gemini");
+        r.attempt_no = attempt_no;
+        r
+    };
+
+    // Prime provider health via a real 200 on one request so poison_tracker is armed.
+    let ok_lease = eng
+        .acquire(make_gem_req("prime_ok", "sess_prime", 1))
+        .await
+        .unwrap();
+    eng.commit(CommitRequest {
+        lease_id: ok_lease.lease_id.clone(),
+    });
+    release_ok(&eng, &ok_lease.lease_id);
+
+    // Request hits two distinct Google nodes returning identical 403 AuthError bodies:
+    // MUST NOT PoisonAbort, MUST keep cooldowns on both failed nodes, and MUST fail over to 3rd node!
+    let r1 = eng
+        .acquire(make_gem_req("req_auth_403", "sess_failover", 1))
+        .await
+        .unwrap();
+    let n1 = r1.selected_node.node_key.clone();
+    let r2 = eng
+        .switch(SwitchRequest {
+            release_lease_id: r1.lease_id,
+            failure: FailureReport {
+                http_status: 403,
+                error_class: ErrorClass::AuthError,
+                error_signature: Some("upstream_403".to_owned()),
+                error_message: Some("PERMISSION_DENIED: account unauthorized".to_owned()),
+                ..Default::default()
+            },
+            next_attempt: make_gem_req("req_auth_403", "sess_failover", 2),
+        })
+        .await
+        .expect("first 403 AuthError must switch to 2nd node");
+    let n2 = r2.selected_node.node_key.clone();
+    assert_ne!(n1, n2);
+
+    let r3 = eng
+        .switch(SwitchRequest {
+            release_lease_id: r2.lease_id,
+            failure: FailureReport {
+                http_status: 403,
+                error_class: ErrorClass::AuthError,
+                error_signature: Some("upstream_403".to_owned()),
+                error_message: Some("PERMISSION_DENIED: account unauthorized".to_owned()),
+                ..Default::default()
+            },
+            next_attempt: make_gem_req("req_auth_403", "sess_failover", 3),
+        })
+        .await
+        .expect("identical 403 AuthError on 2nd node must NOT trigger PoisonAbort; must fail over to 3rd node");
+    let n3 = r3.selected_node.node_key.clone();
+    assert_ne!(n3, n1);
+    assert_ne!(n3, n2);
+
+    let now = scheduler_core::now_ms();
+    assert!(
+        eng.node_health_snapshot(n1.as_str()).0 > now,
+        "1st failed node cooldown must NOT be rolled back"
+    );
+    assert!(
+        eng.node_health_snapshot(n2.as_str()).0 > now,
+        "2nd failed node cooldown must NOT be rolled back"
+    );
+    release_ok(&eng, &r3.lease_id);
+}

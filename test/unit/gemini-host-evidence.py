@@ -575,6 +575,102 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             assert refreshed["models_discovered"] is True
             assert refreshed["models"] == [MODEL]
 
+        # `agy models` lists text/agent models only. Image-output models that the upstream
+        # catalog/quotas list must survive agy model pulls and later account refreshes;
+        # call_models feeds both the gateway catalog and the host infer-target gate.
+        image_model = "gemini-3.1-flash-image"
+        agy_models = [MODEL, "claude-opus-5-5-high"]
+        with_image = [*agy_models, image_model]
+        upstream_quotas = [
+            {"model": MODEL, "remaining_fraction": 0.5, "reset_at": None},
+            {"model": image_model, "remaining_fraction": 0.5, "reset_at": None},
+            {"model": "gemini-3.1-flash-image-disabled", "remaining_fraction": 1, "reset_at": None},
+        ]
+        saved_oauth = {key: host.environments[OAUTH][key] for key in ("call_models", "account")}
+        host.environments[OAUTH]["call_models"] = []
+        host.environments[OAUTH]["account"] = {
+            "state": "ok",
+            "checked_at": STARTED,
+            "data_at": STARTED,
+            "models": [MODEL, image_model, "gemini-legacy-from-api"],
+            "quotas": upstream_quotas,
+        }
+
+        def pull_agy_models(listed):
+            with (
+                patch.object(impl, "now", return_value=fresh_ts),
+                patch.object(impl, "profile_secrets", return_value=({"access_token": OAUTH_TOKEN}, b"{}")),
+                patch.object(host, "_profile_token_state", return_value=(True, False)),
+                patch.object(impl, "Headless", return_value=_FakeModelsRun(listed)),
+                patch.object(host, "_sync_profile_token"),
+            ):
+                return bound(host, "models", OAUTH)
+
+        def refresh_upstream(upstream):
+            with (
+                patch.object(impl, "now", return_value=fresh_ts),
+                patch.object(host, "_profile_token_state", return_value=(True, False)),
+                patch.object(
+                    impl,
+                    "read_account",
+                    return_value={"state": "ok", "checked_at": fresh_ts, "data_at": fresh_ts, **upstream},
+                ),
+            ):
+                return bound(host, "refresh", OAUTH)
+
+        # An empty `agy models` result still fails; upstream image models never mask it.
+        rejects(lambda: pull_agy_models([]), 502, "gemini_models_empty")
+        assert host.environments[OAUTH]["call_models"] == []
+
+        pulled = pull_agy_models(agy_models)
+        assert pulled["models"] == with_image, pulled["models"]
+        assert host.environments[OAUTH]["call_models"] == with_image
+        oauth_account = host.environments[OAUTH]["account"]
+        assert oauth_account["models"] == with_image
+        assert oauth_account["models_source"] == "agy_models"
+        assert oauth_account["quotas"] == upstream_quotas
+        assert {row["id"]: row for row in oauth_account["model_catalog"]}[image_model] == {
+            "id": image_model,
+            "provider": "google",
+            "quota_group": "gemini",
+        }
+
+        # A quota-only image model must survive both an agy pull and an upstream refresh.
+        host.environments[OAUTH]["call_models"] = agy_models.copy()
+        host.environments[OAUTH]["account"]["models"] = agy_models.copy()
+        quota_only = pull_agy_models(agy_models)
+        assert quota_only["models"] == with_image, quota_only["models"]
+        assert host.environments[OAUTH]["call_models"] == with_image
+        assert image_model in {row["id"] for row in host.environments[OAUTH]["account"]["model_catalog"]}
+
+        quota_only = refresh_upstream({"models": [MODEL], "quotas": upstream_quotas})
+        assert quota_only["models"] == with_image, quota_only["models"]
+        assert host.environments[OAUTH]["call_models"] == with_image
+        assert image_model in {row["id"] for row in host.environments[OAUTH]["account"]["model_catalog"]}
+
+        # Refresh keeps the agy text list and the image model the upstream read still lists.
+        kept = refresh_upstream({"models": [MODEL, image_model, "gemini-legacy-from-api"], "quotas": upstream_quotas})
+        assert kept["models"] == with_image, kept["models"]
+        assert host.environments[OAUTH]["account"]["models"] == with_image
+        assert host.environments[OAUTH]["account"]["models_source"] == "agy_models"
+
+        # A partial read without the upstream model list leaves call_models alone.
+        kept = refresh_upstream({"state": "partial"})
+        assert kept["models"] == with_image, kept["models"]
+
+        # Upstream stops listing the image model: only it is dropped.
+        dropped = refresh_upstream({"models": [MODEL], "quotas": upstream_quotas[:1]})
+        assert dropped["models"] == agy_models, dropped["models"]
+        assert host.environments[OAUTH]["call_models"] == agy_models
+
+        # An account whose earlier agy pull dropped the image model recovers it on refresh.
+        healed = refresh_upstream({"models": [MODEL, image_model], "quotas": upstream_quotas})
+        assert healed["models"] == with_image, healed["models"]
+        assert host.environments[OAUTH]["call_models"] == with_image
+        assert pull_agy_models(agy_models)["models"] == with_image
+        host.environments[OAUTH].update(saved_oauth)
+        host.save()
+
         # Verify parse_models & model_catalog_from_slugs on real agy 1.5.22 `agy models` output
         inf_mod = impl.invocation_module()
         real_agy_models_stdout = (

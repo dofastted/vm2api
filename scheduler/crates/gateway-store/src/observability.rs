@@ -1207,11 +1207,7 @@ impl GatewayObservabilityStore {
         } else {
             input.created_at.trim().to_string()
         };
-        let day = if captured_at.len() >= 10 {
-            &captured_at[..10]
-        } else {
-            "1970-01-01"
-        };
+        let day = normalize_evidence_day(&captured_at);
         let evidence_id = format!("ev_{}", Uuid::new_v4());
         let rel_path = format!("{day}/{evidence_id}.json.gz");
         let abs_path = self
@@ -1220,8 +1216,38 @@ impl GatewayObservabilityStore {
             .join(format!("{evidence_id}.json.gz"));
 
         let (body_raw, trim_val) =
-            serialize_evidence_body(&input.inbound_body_json, self.max_body_bytes);
-        let summary_redacted = redact_json_value(&input.summary_json, false);
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                serialize_evidence_body(&input.inbound_body_json, self.max_body_bytes)
+            })) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    tracing::error!(
+                        evidence_id = %evidence_id,
+                        kind = %input.kind,
+                        "evidence body redaction/serialization panicked; skipping item"
+                    );
+                    self.counters
+                        .evidence_failed
+                        .fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+            };
+        let summary_redacted = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            redact_json_value(&input.summary_json, false)
+        })) {
+            Ok(val) => val,
+            Err(_) => {
+                tracing::error!(
+                    evidence_id = %evidence_id,
+                    kind = %input.kind,
+                    "evidence summary redaction panicked; skipping item"
+                );
+                self.counters
+                    .evidence_failed
+                    .fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        };
         let summary_raw =
             serde_json::to_string(&summary_redacted).unwrap_or_else(|_| "{}".to_string());
 
@@ -1344,6 +1370,21 @@ fn resolve_evidence_abs_path(root: &Path, stored_rel: &str) -> PathBuf {
     out
 }
 
+fn normalize_evidence_day(captured_at: &str) -> &str {
+    let b = captured_at.as_bytes();
+    if b.len() >= 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        &captured_at[..10]
+    } else {
+        "1970-01-01"
+    }
+}
+
 fn redact_secret_tokens_in_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let bytes = s.as_bytes();
@@ -1364,17 +1405,17 @@ fn redact_secret_tokens_in_str(s: &str) -> String {
             }
         }
         if rest.len() >= 15
-            && rest[..7].eq_ignore_ascii_case("bearer ")
+            && rest.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ")
             && rest.as_bytes()[7..]
                 .iter()
                 .take(8)
                 .all(|b| !b.is_ascii_whitespace())
         {
-            let tok_len = rest[7..]
-                .bytes()
+            let tok_len = rest.as_bytes()[7..]
+                .iter()
                 .take_while(|b| {
                     b.is_ascii_alphanumeric()
-                        || matches!(*b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+                        || matches!(**b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
                 })
                 .count();
             if tok_len >= 8 {
@@ -2443,6 +2484,53 @@ mod tests {
         assert_eq!(
             jev_out.chars().count(),
             MAX_RECENT_JEV_STATE_CHARS + "…[truncated]".chars().count()
+        );
+    }
+
+    #[test]
+    fn redact_secret_tokens_handles_multibyte_utf8_at_byte_7_and_redacts_secrets() {
+        // Exact production panic repro: em-dash `—` spans bytes 6..9 inside `DE.md — 全局配置...`
+        let chinese_prompt =
+            "DE.md — 全局配置（公共层）\nBearer secret_token_12345678\nsk-ant-api03-abcdefghijkl";
+        let redacted = redact_secret_tokens_in_str(chinese_prompt);
+        assert!(redacted.starts_with("DE.md — 全局配置（公共层）\n"));
+        assert!(redacted.contains("Bearer [redacted]"));
+        assert!(redacted.contains("[redacted]"));
+        assert!(!redacted.contains("secret_token_12345678"));
+        assert!(!redacted.contains("sk-ant-api03-abcdefghijkl"));
+    }
+
+    #[test]
+    fn normalize_evidence_day_handles_multibyte_utf8_and_blocks_path_traversal() {
+        // `'中'` spans bytes 9..12, so raw `&captured_at[..10]` previously panicked.
+        assert_eq!(normalize_evidence_day("2026-12-0中文"), "1970-01-01");
+        // 10-byte traversal prefix `"../../tmp/"` previously escaped `evidence_root`.
+        assert_eq!(normalize_evidence_day("../../tmp/evil"), "1970-01-01");
+        assert_eq!(
+            normalize_evidence_day("2026-12-08T10:42:00.000Z"),
+            "2026-12-08"
+        );
+    }
+
+    #[test]
+    fn redact_secret_tokens_handles_multibyte_utf8_at_byte_boundaries() {
+        let cases = [
+            "DE.md — 全局配置（公共层）",
+            "中文测试🎉🚀—长字符串跨越字节偏移3和4和7以及15",
+            "a🎉b🚀c—d全局配置（公共层）sk-ant-abcdefgh12345678",
+            "Bearer 中文令牌不够长但是跨越边界12345678",
+        ];
+        for s in cases {
+            let redacted = redact_secret_tokens_in_str(s);
+            assert!(!redacted.is_empty());
+        }
+        assert_eq!(
+            redact_secret_tokens_in_str("DE.md — 全局配置（公共层）"),
+            "DE.md — 全局配置（公共层）"
+        );
+        assert_eq!(
+            redact_secret_tokens_in_str("DE.md — Bearer abcd1234efgh 全局配置"),
+            "DE.md — Bearer [redacted] 全局配置"
         );
     }
 }

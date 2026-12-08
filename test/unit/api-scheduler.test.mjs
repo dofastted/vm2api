@@ -12,7 +12,7 @@ import {
   modelIdsForEndpoint,
 } from '../../src/lib/pool/api-scheduler.mjs'
 import { runApiInference } from '../../src/lib/pool/api-protocol.mjs'
-import { formatNodeKey } from '../../src/lib/scheduler/scheduler-runtime.mjs'
+import { createSchedulerRuntime, formatNodeKey } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '../..')
@@ -284,4 +284,48 @@ test('L2-13: ApiScheduler rotates sub-keys, pushes key-health telemetry, closes 
   }
   const consoleSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/lib/admin/anthropic-console.mjs'), 'utf8')
   assert.equal(/\bscheduler\.pick\(/.test(consoleSrc), true, 'anthropic-console retains synchronous debug lookup')
+})
+
+test('SchedulerRuntime.buildConfigSnapshot compiles non-empty geminiEnvs and apiEndpoints with protocol and supported_models', () => {
+  const runtime = createSchedulerRuntime({
+    getDb: () => null,
+    getVms: () => [],
+    geminiScheduler: {
+      listEnvironments: () => [{ id: 'gem-env-1', enabled: true, max_concurrency: 4 }],
+    },
+    apiEndpointStore: {
+      listRaw: () => [
+        {
+          id: 'ep-gem',
+          kind: 'custom',
+          protocol: 'gemini',
+          prefix: 'g',
+          disabled: false,
+          models: [{ name: 'gemini-2.5-pro', alias: 'g25p' }],
+        },
+        {
+          id: 'ep-anth-official',
+          kind: 'claude',
+          protocol: 'anthropic',
+          disabled: false,
+          models: [],
+        },
+      ],
+    },
+    client: {},
+  })
+
+  const snapshot = runtime.buildConfigSnapshot({ configVersion: 1, dbPools: [] })
+  const byKey = new Map(snapshot.nodes.map((n) => [n.node_key, n]))
+  assert.deepEqual(byKey.get('gemini_env:gem-env-1')?.supported_models, [])
+  assert.equal(byKey.get('gemini_env:gem-env-1')?.protocol, 'google')
+  assert.equal(byKey.get('api_endpoint:ep-gem')?.protocol, 'google')
+  assert.deepEqual(byKey.get('api_endpoint:ep-gem')?.supported_models, [
+    'g25p',
+    'g/g25p',
+    'gemini-2.5-pro',
+    'g/gemini-2.5-pro',
+  ])
+  assert.equal(byKey.get('api_endpoint:ep-anth-official')?.protocol, 'anthropic')
+  assert.deepEqual(byKey.get('api_endpoint:ep-anth-official')?.supported_models, [])
 })
