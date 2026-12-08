@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.73 — 2026-12-08 · Rust 网关只读/计数路由 RPM 探查与统一路由回落 Node 的 RPM 回滚（#3442）
+
+- **Rust `kin-gateway` 在 `/v1/models`、`/v1/usage`、`count_tokens` 上不再消耗推理 RPM 名额，统一路由回落 Node 时回滚预扣**（#3442）：
+  - 改前：Rust 这三类只读/计数路由走 `check_and_incr_rpm`，每次消耗 1 个 RPM；Node 同路径走 `canAcceptAsync`（`getRpmCount` 只探查、不消耗）。低 RPM（1–2）的密钥在推理前先查模型或 `count_tokens`，会被误判 `429 api_key_rate_limit`。统一 HTTP 在 `UnifiedExecutionOutcome::FallbackToNode` 时已预扣 RPM，交给 Node 后 `acquireAsync` 再扣一次，同一名额计两次。
+  - 改后：`gateway-store` 新增 `AuthStore::check_rpm_peek`（Redis `GET` 探查，键与消耗路径一致）与 `rollback_rpm`（按 `reset_at_ms` 精确桶的钳位 Lua `DECR` / 本地桶饱和减）；`gateway-bin` 的 `handle_models_route`、`handle_user_usage` 与 `count_tokens` 端点改走 `authenticate_and_peek_quota`；`FallbackToNode` 与并发上限拒绝时回滚预扣的 RPM。
+  - 已知偏离与缺口：并发上限拒绝时退还 RPM 是对 Node 的有意偏离（Node `acquireAsync` 先扣 RPM、并发拒绝后不回滚），该路径没有用例覆盖；Redis 路径只验证了回滚 Lua 脚本语义，没有经 Rust 代码在 Redis 8 上端到端跑过。
+- **验证**：
+  - 在含 #3464 的最新 `dev`（`249fba6dc`）合并树上：`cargo +1.86.0 fmt --check`、`clippy --workspace --all-targets --locked -- -D warnings`、`test --workspace --locked`（43 套件，647 passed / 0 failed）全部通过。
+  - 手破 6 项拦下 5 项（models / usage / `count_tokens` 仍消耗、去掉 `FallbackToNode` 回滚、`rollback_rpm` 空操作各被对应断言拦下），存活 1 项即并发上限拒绝退款。
+  - 未验证：真实 `kin-gateway` 二进制对真实 Redis 的端到端；`ph24` 金丝雀。上线后观察低 RPM 密钥查询 `/v1/models` 不再 429、Node 回落请求的 RPM 计数不再翻倍。
+
 ## 2.0.72 — 2026-12-08 · Rust Observability / Parser 多字节 UTF-8 切片 Panic 根治（#3464）
 
 - **根除 Rust `kin-gateway` 多字节 UTF-8 字符串字节切片 Panic**（#3464）：
