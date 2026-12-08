@@ -1364,17 +1364,17 @@ fn redact_secret_tokens_in_str(s: &str) -> String {
             }
         }
         if rest.len() >= 15
-            && rest[..7].eq_ignore_ascii_case("bearer ")
+            && rest.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ")
             && rest.as_bytes()[7..]
                 .iter()
                 .take(8)
                 .all(|b| !b.is_ascii_whitespace())
         {
-            let tok_len = rest[7..]
-                .bytes()
+            let tok_len = rest.as_bytes()[7..]
+                .iter()
                 .take_while(|b| {
                     b.is_ascii_alphanumeric()
-                        || matches!(*b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+                        || matches!(**b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
                 })
                 .count();
             if tok_len >= 8 {
@@ -2444,5 +2444,18 @@ mod tests {
             jev_out.chars().count(),
             MAX_RECENT_JEV_STATE_CHARS + "…[truncated]".chars().count()
         );
+    }
+
+    #[test]
+    fn redact_secret_tokens_handles_multibyte_utf8_at_byte_7_and_redacts_secrets() {
+        // Exact production panic repro: em-dash `—` spans bytes 6..9 inside `DE.md — 全局配置...`
+        let chinese_prompt =
+            "DE.md — 全局配置（公共层）\nBearer secret_token_12345678\nsk-ant-api03-abcdefghijkl";
+        let redacted = redact_secret_tokens_in_str(chinese_prompt);
+        assert!(redacted.starts_with("DE.md — 全局配置（公共层）\n"));
+        assert!(redacted.contains("Bearer [redacted]"));
+        assert!(redacted.contains("[redacted]"));
+        assert!(!redacted.contains("secret_token_12345678"));
+        assert!(!redacted.contains("sk-ant-api03-abcdefghijkl"));
     }
 }
