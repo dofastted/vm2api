@@ -38,6 +38,13 @@ function normUsername(username) {
     .toLowerCase()
 }
 
+function hasEntityId(val) {
+  if (val === null || val === undefined || typeof val === 'boolean') return false
+  if (typeof val === 'number') return Number.isFinite(val)
+  if (typeof val === 'string') return val.trim() !== ''
+  return String(val).trim() !== ''
+}
+
 function uniqueCleanIds(ids) {
   if (!Array.isArray(ids)) return []
   const out = []
@@ -123,7 +130,7 @@ export class EntityCache {
   // ---- Panel Users (by id / username) ----
 
   async getPanelUserById(userId, loader, opts = {}) {
-    if (!userId) return null
+    if (!hasEntityId(userId)) return null
     return this._getOrLoadWrapped(`${USER_ID_PREFIX}${String(userId)}`, loader, {
       ttlMs: opts.ttlMs ?? this.userTtlMs,
       prefixes: [DOMAIN_PREFIX, USER_PREFIX, USER_ID_PREFIX],
@@ -132,7 +139,7 @@ export class EntityCache {
   }
 
   getPanelUserByIdSync(userId, loader, opts = {}) {
-    if (!userId) return null
+    if (!hasEntityId(userId)) return null
     return this._getOrLoadWrappedSync(`${USER_ID_PREFIX}${String(userId)}`, loader, {
       ttlMs: opts.ttlMs ?? this.userTtlMs,
       prefixes: [DOMAIN_PREFIX, USER_PREFIX, USER_ID_PREFIX],
@@ -162,7 +169,7 @@ export class EntityCache {
 
   /** Convenience dispatcher accepting `{ id }` or `{ username }`. */
   async panelUser({ id = null, username = null } = {}, loader, opts = {}) {
-    if (id) return this.getPanelUserById(id, loader, opts)
+    if (hasEntityId(id)) return this.getPanelUserById(id, loader, opts)
     if (username) return this.getPanelUserByUsername(username, loader, opts)
     return null
   }
@@ -170,7 +177,7 @@ export class EntityCache {
   async invalidateUser({ id = null, username = null } = {}) {
     if (!this.cache) return
     const keys = []
-    if (id) keys.push(`${USER_ID_PREFIX}${String(id)}`)
+    if (hasEntityId(id)) keys.push(`${USER_ID_PREFIX}${String(id)}`)
     const norm = normUsername(username)
     if (norm) keys.push(`${USER_NAME_PREFIX}${norm}`)
     if (keys.length) {
@@ -288,7 +295,7 @@ export class EntityCache {
   // ---- Scheduler Pool Access (per API key) ----
 
   async getPoolAccess(apiKeyId, loader, opts = {}) {
-    if (!apiKeyId) return null
+    if (!hasEntityId(apiKeyId)) return null
     return this._getOrLoadWrapped(`${POOL_ACCESS_PREFIX}${String(apiKeyId)}`, loader, {
       ttlMs: opts.ttlMs ?? this.poolAccessTtlMs,
       prefixes: [DOMAIN_PREFIX, POOL_PREFIX, POOL_ACCESS_PREFIX],
@@ -297,7 +304,7 @@ export class EntityCache {
   }
 
   getPoolAccessSync(apiKeyId, loader, opts = {}) {
-    if (!apiKeyId) return null
+    if (!hasEntityId(apiKeyId)) return null
     return this._getOrLoadWrappedSync(`${POOL_ACCESS_PREFIX}${String(apiKeyId)}`, loader, {
       ttlMs: opts.ttlMs ?? this.poolAccessTtlMs,
       prefixes: [DOMAIN_PREFIX, POOL_PREFIX, POOL_ACCESS_PREFIX],
@@ -311,7 +318,7 @@ export class EntityCache {
 
   async invalidatePoolAccess(apiKeyId = null) {
     if (!this.cache) return
-    if (apiKeyId) {
+    if (hasEntityId(apiKeyId)) {
       await this.cache.invalidate({ keys: [`${POOL_ACCESS_PREFIX}${String(apiKeyId)}`] })
     } else {
       await this.cache.invalidate({ prefixes: [POOL_ACCESS_PREFIX] })
@@ -321,7 +328,7 @@ export class EntityCache {
   // ---- VM Owner ----
 
   async getVmOwner(vmId, loader, opts = {}) {
-    if (!vmId) return null
+    if (!hasEntityId(vmId)) return null
     return this._getOrLoadWrapped(`${VM_OWNER_PREFIX}${String(vmId)}`, loader, {
       ttlMs: opts.ttlMs ?? this.vmOwnerTtlMs,
       l1TtlMs: Math.min(opts.ttlMs ?? this.vmOwnerTtlMs, 30_000),
@@ -331,7 +338,7 @@ export class EntityCache {
   }
 
   getVmOwnerSync(vmId, loader, opts = {}) {
-    if (!vmId) return null
+    if (!hasEntityId(vmId)) return null
     return this._getOrLoadWrappedSync(`${VM_OWNER_PREFIX}${String(vmId)}`, loader, {
       ttlMs: opts.ttlMs ?? this.vmOwnerTtlMs,
       l1TtlMs: Math.min(opts.ttlMs ?? this.vmOwnerTtlMs, 30_000),
@@ -346,7 +353,7 @@ export class EntityCache {
 
   async invalidateVmOwner(vmId) {
     if (!this.cache) return
-    if (!vmId) {
+    if (!hasEntityId(vmId)) {
       await this.invalidateVmOwners()
       return
     }
@@ -526,7 +533,7 @@ export class EntityCache {
 
   async invalidateOwnerKeys(ownerUserId = null) {
     if (!this.cache) return
-    if (ownerUserId) {
+    if (hasEntityId(ownerUserId)) {
       await this.cache.invalidate({ keys: [`${OWNER_KEYS_PREFIX}${String(ownerUserId)}`] })
     } else {
       await this.cache.invalidate({ prefixes: [OWNER_KEYS_PREFIX] })

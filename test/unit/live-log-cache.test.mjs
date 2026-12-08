@@ -2,7 +2,9 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { EntityCache, OWNER_KEYS_PREFIX } from '../../src/lib/cache/entity-cache.mjs'
+import { BoundedLruCache } from '../../src/lib/cache/cache-client.mjs'
 import {
+  ApiKeyCache,
   BillingCache,
   ConcurrencyCache,
   DashboardCache,
@@ -1466,4 +1468,102 @@ test('Dual-Redis split routes stateful keys to stateClient and cache keys to cac
     await cacheClient.close()
     await stateClient.close()
   }
+})
+
+function createMemoryTierCache() {
+  const l1 = new BoundedLruCache(256)
+  const invalidations = []
+  return {
+    enabled: true,
+    hasRedis: false,
+    l1,
+    invalidations,
+    singleflightCoalesced: 0,
+    getL1(key) {
+      return l1.get(key)
+    },
+    setL1(key, val, ttlMs) {
+      l1.set(key, val, ttlMs)
+    },
+    async get(key) {
+      return l1.get(key)
+    },
+    async set(key, val, { ttlMs = 15_000 } = {}) {
+      l1.set(key, val, ttlMs)
+    },
+    async getOrLoad(key, loader, { ttlMs = 15_000 } = {}) {
+      const hit = l1.get(key)
+      if (hit.hit) return hit.value
+      const loaded = await loader()
+      l1.set(key, loaded, ttlMs)
+      return loaded
+    },
+    async invalidate(spec) {
+      invalidations.push(spec)
+      if (Array.isArray(spec?.keys)) {
+        for (const k of spec.keys) l1.delete(k)
+      }
+      if (Array.isArray(spec?.prefixes)) {
+        for (const p of spec.prefixes) l1.deleteByPrefix(p)
+      }
+    },
+  }
+}
+
+test('ApiKeyCache isolates L1 snapshots from caller mutations across putSync, getSync, and get', async () => {
+  const tier = createMemoryTierCache()
+  const cache = new ApiKeyCache(tier)
+
+  const original = { id: 'ak_1', scopes: ['chat', 'embeddings'], meta: { tier: 'pro' } }
+  cache.putSync('hash_1', original)
+  original.scopes.push('mutated-input')
+  original.meta.tier = 'tampered'
+
+  const syncHit = cache.getSync('hash_1')
+  assert.equal(syncHit.hit, true)
+  assert.deepEqual(syncHit.value.scopes, ['chat', 'embeddings'])
+  assert.equal(syncHit.value.meta.tier, 'pro')
+
+  syncHit.value.scopes.length = 0
+  syncHit.value.meta.tier = 'corrupted'
+
+  const asyncHit = await cache.get('hash_1')
+  assert.deepEqual(asyncHit.scopes, ['chat', 'embeddings'])
+  assert.equal(asyncHit.meta.tier, 'pro')
+
+  const loaded = await cache.get('hash_2', async () => ({ id: 'ak_2', roles: ['user'] }))
+  loaded.roles.push('admin')
+  const second = cache.getSync('hash_2')
+  assert.deepEqual(second.value.roles, ['user'])
+})
+
+test('EntityCache handles numeric ID 0 without returning null or wiping prefix namespaces', async () => {
+  const tier = createMemoryTierCache()
+  const entities = new EntityCache(tier)
+
+  await entities.getPanelUserById(0, async () => ({ id: 0, username: 'system' }))
+  await entities.getPanelUserById(1, async () => ({ id: 1, username: 'alice' }))
+  assert.equal((await entities.panelUser({ id: 0 }))?.username, 'system')
+  assert.equal(entities.getPanelUserByIdSync(0)?.username, 'system')
+
+  await entities.invalidateUser({ id: 0 })
+  assert.equal(await entities.getPanelUserById(0), null)
+  assert.equal((await entities.getPanelUserById(1))?.username, 'alice')
+
+  await entities.getPoolAccess(0, async () => ['pool-default'])
+  await entities.getPoolAccess(7, async () => ['pool-pro'])
+  assert.deepEqual(entities.getPoolAccessSync(0), ['pool-default'])
+  await entities.invalidatePoolAccess(0)
+  assert.equal(await entities.getPoolAccess(0), null)
+  assert.deepEqual(await entities.getPoolAccess(7), ['pool-pro'])
+
+  await entities.getVmOwner(0, async () => 'owner-0')
+  await entities.getVmOwner(9, async () => 'owner-9')
+  await entities.invalidateVmOwner(0)
+  assert.equal(await entities.getVmOwner(0), null)
+  assert.equal(await entities.getVmOwner(9), 'owner-9')
+
+  tier.invalidations.length = 0
+  await entities.invalidateOwnerKeys(0)
+  assert.deepEqual(tier.invalidations, [{ keys: ['entity:ownerkeys:0'] }])
 })

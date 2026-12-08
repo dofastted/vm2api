@@ -55,6 +55,15 @@ function resolveOutboxEnabled(explicit) {
   return parseBoolEnv(process.env.VM2API_ENABLE_AUTH_OUTBOX) || parseBoolEnv(process.env.VM2API_ENABLE_CACHE_OUTBOX)
 }
 
+function cloneAuthRecord(record) {
+  if (!record || typeof record !== 'object') return record
+  try {
+    return structuredClone(record)
+  } catch {
+    return Array.isArray(record) ? [...record] : { ...record }
+  }
+}
+
 export class ApiKeyCache {
   constructor(
     cacheClient,
@@ -114,16 +123,16 @@ export class ApiKeyCache {
   }
 
   _wrap(record) {
-    return { v: this.version, data: record }
+    return { v: this.version, data: cloneAuthRecord(record) }
   }
 
   _unwrap(raw) {
     if (raw && typeof raw === 'object' && 'v' in raw && 'data' in raw) {
       if (raw.v !== this.version) return { valid: false, value: null }
-      return { valid: true, value: raw.data }
+      return { valid: true, value: cloneAuthRecord(raw.data) }
     }
     // Backward compatibility with any unwrapped record placed in L1
-    return { valid: true, value: raw }
+    return { valid: true, value: cloneAuthRecord(raw) }
   }
 
   _jitteredNegTtl() {
@@ -237,7 +246,7 @@ export class ApiKeyCache {
             prefixes: [DOMAIN_PREFIX, PREFIX],
           })
         }
-        return rec || null
+        return rec ? cloneAuthRecord(rec) : null
       })
       .finally(() => {
         if (this._inflight.get(hash) === token) this._inflight.delete(hash)
