@@ -397,6 +397,15 @@ attempt=0
 while [ "$attempt" -lt 45 ]; do
   if probe verify "$TAG" "$BASELINE"; then
     [ -e .git ] || printf '%s\n' "${TAG#v}" > VERSION
+    # Sync pinned crag-debian13 OS assets into host-mounted share/os/crag-debian13 (#2784).
+    if [ "$ARCH" = amd64 ] && docker exec "$CONTAINER" test -f /opt/vm2api/scripts/fetch-payload.mjs >/dev/null 2>&1; then
+      if ! docker exec "$CONTAINER" node /opt/vm2api/scripts/fetch-payload.mjs --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --check --crag-debian13 --if-pinned >/dev/null 2>&1; then
+        echo "Syncing crag-debian13 OS assets..."
+        if ! docker exec "$CONTAINER" node /opt/vm2api/scripts/fetch-payload.mjs --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --crag-debian13 --if-pinned; then
+          echo "WARNING: crag-debian13 OS asset sync reported an error; retry via fetch-payload.mjs --crag-debian13" >&2
+        fi
+      fi
+    fi
     # Sync CRAG kernel and native Claude Code across slots (hits local cache when
     # the upgraded image already unpacked the pinned release) before fleet-services.
     if ! docker exec "$CONTAINER" test -f /opt/vm2api/scripts/update-crag.mjs >/dev/null 2>&1; then

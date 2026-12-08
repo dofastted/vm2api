@@ -37,6 +37,26 @@ def make_exe(path: Path, content: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
+class CragOsSyncFailureTests(unittest.TestCase):
+    def test_default_crag_update_continues_when_os_asset_sync_fails(self):
+        res = run_defs(
+            "HOST_ARCH=amd64\nrefresh_kvm_runner_images() { :; }\n"
+            "sync_crag_debian13_os() { return 1; }\ncmd_update_crag() { echo CRAG_UPDATED; }\n"
+            "update_default_crag\necho \"rc=$?\"\n"
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("CRAG_UPDATED", res.stdout)
+        self.assertIn("rc=0", res.stdout)
+        self.assertIn("crag-os-sync", res.stdout + res.stderr)
+
+    def test_explicit_crag_os_sync_command_still_reports_failure(self):
+        res = run_defs(
+            "need_root() { :; }\nresolve_host_arch() { HOST_ARCH=amd64; }\n"
+            "sync_crag_debian13_os() { return 1; }\ncmd_sync_crag_os || echo \"rc=$?\"\n"
+        )
+        self.assertIn("rc=1", res.stdout)
+
+
 class InstallPgEnvAndComposeTests(unittest.TestCase):
     def test_env_set_preserves_query_ampersands_and_special_chars(self):
         with tempfile.TemporaryDirectory() as tmp:

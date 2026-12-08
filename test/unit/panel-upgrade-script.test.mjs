@@ -46,11 +46,20 @@ if (args[0] === 'compose') {
   if (fullCmd[0] === 'test' && fullCmd[1] === '-f' && String(fullCmd[2]).includes('update-crag.mjs')) {
     process.exit(process.env.HAS_UPDATE_CRAG === '1' ? 0 : 1)
   }
+  if (fullCmd[0] === 'test' && fullCmd[1] === '-f' && String(fullCmd[2]).includes('fetch-payload.mjs')) {
+    process.exit(process.env.HAS_FETCH_PAYLOAD === '1' ? 0 : 1)
+  }
   if (fullCmd[0] === 'test' && fullCmd[1] === '-f' && String(fullCmd[2]).includes('vm-maintain.mjs')) {
     process.exit(process.env.HAS_VM_MAINTAIN === '1' ? 0 : 1)
   }
   if (fullCmd[0] === 'node' && String(fullCmd[1]).includes('update-crag.mjs')) {
     process.exit(process.env.FAIL_UPDATE_CRAG === '1' ? 1 : 0)
+  }
+  if (fullCmd[0] === 'node' && String(fullCmd[1]).includes('fetch-payload.mjs')) {
+    if (fullCmd.includes('--check')) {
+      process.exit(process.env.CRAG_OS_UP_TO_DATE === '1' ? 0 : 1)
+    }
+    process.exit(process.env.FAIL_FETCH_PAYLOAD === '1' ? 1 : 0)
   }
   if (cmd.some((part) => String(part).includes('fleet-services.mjs'))) process.exit(0)
   if (fullCmd[0] === 'node' && String(fullCmd[1]).includes('vm-maintain.mjs')) {
@@ -709,4 +718,45 @@ test('docker-compose.yml and panel-upgrade.sh align stop grace period with stand
     const upFallback = fallback.calls.find((args) => args.includes('up'))
     assert.equal(upFallback[upFallback.indexOf('-t') + 1], '45', `invalid grace ${invalid} must fall back to 45s`)
   }
+})
+
+test('panel-upgrade.sh checks and syncs crag-debian13 OS assets on amd64 when missing or outdated (#2784)', async () => {
+  const needsSync = await runUpgrade({
+    source: false,
+    arch: 'amd64',
+    env: { HAS_FETCH_PAYLOAD: '1', CRAG_OS_UP_TO_DATE: '0' },
+  })
+  assert.equal(needsSync.code, 0, needsSync.stderr)
+  const fetchCalls = needsSync.calls.filter(
+    (args) =>
+      args[0] === 'exec' && args.some((part) => String(part).includes('fetch-payload.mjs')) && args.includes('node'),
+  )
+  assert.equal(fetchCalls.length, 2)
+  assert.equal(fetchCalls[0].includes('--check'), true)
+  assert.equal(fetchCalls[0].includes('--crag-debian13'), true)
+  assert.equal(fetchCalls[0].includes('--if-pinned'), true)
+  assert.equal(fetchCalls[1].includes('--check'), false)
+  assert.equal(fetchCalls[1].includes('--crag-debian13'), true)
+
+  const alreadyOk = await runUpgrade({
+    source: false,
+    arch: 'amd64',
+    env: { HAS_FETCH_PAYLOAD: '1', CRAG_OS_UP_TO_DATE: '1' },
+  })
+  assert.equal(alreadyOk.code, 0, alreadyOk.stderr)
+  const okCalls = alreadyOk.calls.filter(
+    (args) =>
+      args[0] === 'exec' && args.some((part) => String(part).includes('fetch-payload.mjs')) && args.includes('node'),
+  )
+  assert.equal(okCalls.length, 1)
+  assert.equal(okCalls[0].includes('--check'), true)
+
+  const arm64Run = await runUpgrade({
+    source: false,
+    arch: 'arm64',
+    env: { HAS_FETCH_PAYLOAD: '1', CRAG_OS_UP_TO_DATE: '0' },
+  })
+  assert.equal(arm64Run.code, 0, arm64Run.stderr)
+  const arm64Calls = arm64Run.calls.filter((args) => args.some((part) => String(part).includes('fetch-payload.mjs')))
+  assert.equal(arm64Calls.length, 0)
 })

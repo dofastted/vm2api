@@ -149,6 +149,7 @@ usage() {
   install              安装到 ${INSTALL_DIR}（amd64 自动获取 CRAG 和 Gemini）
   upgrade | update     升级控制面和 CRAG，准备缺失的 Gemini（保留 .env / vms / data）
   crag-update          独立更新 CRAG V2 包及全部既有 CRAG 副本，不切换槽位内核
+  crag-os-sync         校验并下发 crag-debian13 KVM OS 资产（share/os/crag-debian13）
   fleet-reconcile      声明式核对与热更新集群 CRAG / 遥测（默认不重建容器）
   vm-maintain | maintain 统一巡检与修复 VM 状态、配置漂移与磁盘容量（默认 --dry-run 仅预览）
   prepare-native       仅准备 Docker CRAG 的宿主 AppArmor userns 权限
@@ -958,6 +959,8 @@ fetch_release_files() {
   fetch_file "$tag" deploy/install-pg.sh "${INSTALL_DIR}/deploy/install-pg.sh" 1
   fetch_file "$tag" deploy/replace-db-to-pg.sh "${INSTALL_DIR}/deploy/replace-db-to-pg.sh" 1
   fetch_file "$tag" scripts/migrate-sqlite-to-pg.mjs "${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs" 1
+  fetch_file "$tag" deploy/payload.json "${INSTALL_DIR}/deploy/payload.json" 1
+  fetch_file "$tag" scripts/fetch-payload.mjs "${INSTALL_DIR}/scripts/fetch-payload.mjs" 1
   chmod +x "${INSTALL_DIR}/deploy/install.sh" "${INSTALL_DIR}/deploy/install-pg.sh" "${INSTALL_DIR}/deploy/replace-db-to-pg.sh" 2>/dev/null || true
   if [ "$HOST_ARCH" = arm64 ]; then
     fetch_file "$tag" deploy/prepare-arm64.py "${INSTALL_DIR}/deploy/prepare-arm64.py" 1
@@ -2566,6 +2569,53 @@ refresh_kvm_runner_images() {
   done
 }
 
+sync_crag_debian13_os() {
+  [ -n "$HOST_ARCH" ] || resolve_host_arch
+  if [ "$HOST_ARCH" != amd64 ]; then
+    warn "crag-debian13 OS 资产当前仅支持 amd64，已跳过 ${HOST_ARCH}"
+    return 0
+  fi
+  local -a docker_exec=(docker exec)
+  if [ -n "${VM2API_PAYLOAD_BASE_URL:-}" ]; then
+    docker_exec+=(-e "VM2API_PAYLOAD_BASE_URL=${VM2API_PAYLOAD_BASE_URL}")
+  fi
+  docker_exec+=("$SERVICE_NAME")
+  if command -v docker >/dev/null 2>&1 &&
+    [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ] &&
+    docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/fetch-payload.mjs >/dev/null 2>&1; then
+    if "${docker_exec[@]}" node /opt/vm2api/scripts/fetch-payload.mjs \
+      --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --check --crag-debian13 --if-pinned >/dev/null 2>&1; then
+      ok "crag-debian13 OS 资产已就绪"
+      return 0
+    fi
+    info "下载并校验 crag-debian13 KVM OS 资产（share/os/crag-debian13）"
+    "${docker_exec[@]}" node /opt/vm2api/scripts/fetch-payload.mjs \
+      --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --crag-debian13 --if-pinned
+    return $?
+  fi
+  if [ -f "${INSTALL_DIR}/scripts/fetch-payload.mjs" ] &&
+    [ -f "${INSTALL_DIR}/deploy/payload.json" ] &&
+    gemini_node_supported; then
+    if node "${INSTALL_DIR}/scripts/fetch-payload.mjs" \
+      --dest "${INSTALL_DIR}" --manifest "${INSTALL_DIR}/deploy/payload.json" --check --crag-debian13 --if-pinned >/dev/null 2>&1; then
+      ok "crag-debian13 OS 资产已就绪"
+      return 0
+    fi
+    info "下载并校验 crag-debian13 KVM OS 资产（share/os/crag-debian13）"
+    node "${INSTALL_DIR}/scripts/fetch-payload.mjs" \
+      --dest "${INSTALL_DIR}" --manifest "${INSTALL_DIR}/deploy/payload.json" --crag-debian13 --if-pinned
+    return $?
+  fi
+  err "控制面容器 ${SERVICE_NAME} 未运行（且本机缺少 Node 18.3+ 或 scripts/fetch-payload.mjs），无法同步 crag-debian13 OS 资产"
+  return 1
+}
+
+cmd_sync_crag_os() {
+  need_root
+  resolve_host_arch
+  sync_crag_debian13_os
+}
+
 cmd_update_crag() {
   need_root
   if [ "$NO_START" = 1 ]; then
@@ -2585,6 +2635,12 @@ update_default_crag() {
     return 0
   fi
   refresh_kvm_runner_images
+  # The ~338 MB OS image is optional for the control plane: a failed download must not turn an
+  # otherwise complete install/upgrade (the stack is already up) into a failure. KVM slots just
+  # cannot start until it is synced, so say how to retry. The explicit `crag-os-sync` command
+  # still reports the failure.
+  sync_crag_debian13_os ||
+    warn "crag-debian13 OS 资产同步失败：在同步完成前 KVM 槽位无法启动，请稍后运行 install.sh crag-os-sync 重试"
   info "获取 CRAG ${CRAG_TARGET_VERSION:-最新正式版}（保留槽位内核选择）"
   cmd_update_crag
 }
@@ -3125,7 +3181,7 @@ COMMAND="install"
 EXTRA_ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    install|upgrade|update|crag-update|fleet-reconcile|vm-maintain|maintain|prepare-native|prepare-crag-host|prepare-gemini|prepare-deps|check|changelog|status|db-migrate|db-status|db-rollback|uninstall)
+    install|upgrade|update|crag-update|crag-os-sync|fleet-reconcile|vm-maintain|maintain|prepare-native|prepare-crag-host|prepare-gemini|prepare-deps|check|changelog|status|db-migrate|db-status|db-rollback|uninstall)
       COMMAND="$1"
       shift
       if [ "$COMMAND" = "db-migrate" ]; then
@@ -3347,6 +3403,7 @@ case "$COMMAND" in
   install) cmd_install ;;
   upgrade|update) cmd_upgrade ;;
   crag-update) cmd_update_crag ;;
+  crag-os-sync) cmd_sync_crag_os ;;
   fleet-reconcile) cmd_fleet_reconcile ;;
   vm-maintain|maintain) cmd_vm_maintain ;;
   prepare-native) need_root; prepare_docker_crag_apparmor ;;
