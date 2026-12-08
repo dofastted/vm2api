@@ -125,3 +125,22 @@ test('snapshotDatabaseMetricsAsync coalesces PG metadata queries to <= 3 concurr
   assert.ok(queryCount <= 3, `expected <= 3 PG metric queries, got ${queryCount}`)
   assert.ok(maxConcurrent <= 3, `expected <= 3 concurrent PG metric queries, got ${maxConcurrent}`)
 })
+
+test('createPgPool parses TIMESTAMP WITHOUT TIME ZONE as deterministic UTC regardless of host TZ', async () => {
+  const pool = createPgPool({ host: '127.0.0.1', port: 5432, user: 'u', database: 'd' })
+  try {
+    const customTypes = pool.options.types
+    const parseTimestamp = customTypes.getTypeParser(1114, 'text')
+    const parseTimestamptz = customTypes.getTypeParser(1184, 'text')
+    const parseInt8 = customTypes.getTypeParser(20, 'text')
+
+    assert.equal(parseTimestamp('2026-12-08 04:20:30.125'), '2026-12-08T04:20:30.125Z')
+    assert.equal(parseTimestamp('2026-12-08T04:20:30'), '2026-12-08T04:20:30.000Z')
+    assert.equal(parseTimestamp(null), null)
+    assert.equal(parseTimestamptz('2026-12-08 12:20:30+08'), '2026-12-08T04:20:30.000Z')
+    assert.equal(parseInt8('42'), 42)
+    assert.equal(parseInt8(null), null)
+  } finally {
+    await pool.end()
+  }
+})

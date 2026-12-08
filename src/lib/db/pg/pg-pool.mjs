@@ -21,11 +21,7 @@ function buildCustomTypes() {
     getTypeParser(oid, format) {
       if (format !== 'binary') {
         if (oid === INT8_OID) {
-          return (val) => {
-            if (val == null) return null
-            const num = Number(val)
-            return Number.isSafeInteger(num) ? num : Number(val)
-          }
+          return (val) => (val == null ? null : Number(val))
         }
         if (oid === NUMERIC_OID) {
           return (val) => (val == null ? null : Number(val))
@@ -33,10 +29,25 @@ function buildCustomTypes() {
         if (oid === DATE_OID) {
           return (val) => (val == null ? null : String(val))
         }
-        if (oid === TIMESTAMPTZ_OID || oid === TIMESTAMP_OID) {
+        if (oid === TIMESTAMP_OID) {
           return (val) => {
             if (val == null) return null
-            const parsed = Date.parse(val)
+            const raw = String(val).trim()
+            const iso = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(raw)
+              ? `${raw.replace(' ', 'T')}Z`
+              : raw
+            const parsed = Date.parse(iso)
+            return Number.isFinite(parsed) ? new Date(parsed).toISOString() : String(val)
+          }
+        }
+        if (oid === TIMESTAMPTZ_OID) {
+          return (val) => {
+            if (val == null) return null
+            const raw = String(val)
+              .trim()
+              .replace(/^(\d{4}-\d{2}-\d{2}) /, '$1T')
+              .replace(/([+-]\d{2})$/, '$1:00')
+            const parsed = Date.parse(raw)
             return Number.isFinite(parsed) ? new Date(parsed).toISOString() : String(val)
           }
         }
