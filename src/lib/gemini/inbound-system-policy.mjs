@@ -18,7 +18,7 @@ import vm from 'node:vm'
 import { assertSafeToolDescriptionRegex } from './tool-description-rules.mjs'
 
 export const CRAGGEMINI_INBOUND_SYSTEM_MODES = Object.freeze(['default', 'strict_pure', 'keyword_replace'])
-export const CRAGGEMINI_SYSTEM_PLACEMENTS = Object.freeze(['system_prompt_append', 'contents'])
+export const CRAGGEMINI_SYSTEM_PLACEMENTS = Object.freeze(['contents', 'system_prompt_append'])
 export const CRAGGEMINI_SYSTEM_PROMPT_RULE_MATCH_TYPES = Object.freeze(['literal', 'regex'])
 export const CRAGGEMINI_SYSTEM_PROMPT_RULE_ACTIONS = Object.freeze(['remove', 'replace'])
 
@@ -120,6 +120,9 @@ export function normalizeCragGeminiInboundSystemMode(value) {
 
 export function normalizeCragGeminiSystemPlacement(value) {
   const raw = typeof value === 'string' ? value.trim().toLowerCase() : ''
+  if (raw === 'system_prompt_append' || raw === 'system' || raw === 'append' || raw === 'system_instruction') {
+    return 'system_prompt_append'
+  }
   if (
     raw === 'contents' ||
     raw === 'user_attachment' ||
@@ -129,10 +132,7 @@ export function normalizeCragGeminiSystemPlacement(value) {
   ) {
     return 'contents'
   }
-  if (raw === 'system_prompt_append' || raw === 'system' || raw === 'append' || raw === 'system_instruction') {
-    return 'system_prompt_append'
-  }
-  return 'system_prompt_append'
+  return 'contents'
 }
 
 export function normalizeCragGeminiSystemPromptRules(raw) {

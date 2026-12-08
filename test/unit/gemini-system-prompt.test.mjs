@@ -49,20 +49,29 @@ test('applyCragGeminiPromptPolicy handles official_full and zero modes with opti
     systemInstruction: { parts: [{ text: 'Respond in JSON.' }] },
   }
 
-  const official = applyCragGeminiPromptPolicy(base, { preset: 'official_full', globalPrompt: '' })
+  const official = applyCragGeminiPromptPolicy(base, {
+    preset: 'official_full',
+    globalPrompt: '',
+    systemPlacement: 'system_prompt_append',
+  })
   assert.equal(official.system_prompt_mode, 'official_full')
   assert.deepEqual(official.systemInstruction, { parts: [{ text: 'Respond in JSON.' }] })
 
   const officialWithGlobal = applyCragGeminiPromptPolicy(base, {
     preset: 'official_full',
     globalPrompt: 'Global rule.',
+    systemPlacement: 'system_prompt_append',
   })
   assert.equal(officialWithGlobal.system_prompt_mode, 'official_full')
   assert.deepEqual(officialWithGlobal.systemInstruction, {
     parts: [{ text: 'Global rule.\n\nRespond in JSON.' }],
   })
 
-  const zeroWithCaller = applyCragGeminiPromptPolicy(base, { preset: 'zero', globalPrompt: '' })
+  const zeroWithCaller = applyCragGeminiPromptPolicy(base, {
+    preset: 'zero',
+    globalPrompt: '',
+    systemPlacement: 'system_prompt_append',
+  })
   assert.equal(zeroWithCaller.system_prompt_mode, 'zero')
   assert.deepEqual(zeroWithCaller.systemInstruction, { parts: [{ text: 'Respond in JSON.' }] })
 
@@ -126,7 +135,11 @@ test('applyCragGeminiPromptPolicy normalizes conflicting third-party CLI identit
       ],
     },
   }
-  const normalized = applyCragGeminiPromptPolicy(claudeCodeReq, { preset: 'official_full', globalPrompt: '' })
+  const normalized = applyCragGeminiPromptPolicy(claudeCodeReq, {
+    preset: 'official_full',
+    globalPrompt: '',
+    systemPlacement: 'system_prompt_append',
+  })
   assert.equal(
     normalized.systemInstruction.parts[0].text,
     'You are a coding assistant.\nFollow project instructions carefully.',
@@ -157,7 +170,11 @@ test('applyCragGeminiPromptPolicy normalizes Claude Code dual-use security paren
       parts: [{ text: `You are Claude Code, Anthropic's official CLI for Claude.\n\n${stockPara}` }],
     },
   }
-  const normalized = applyCragGeminiPromptPolicy(req, { preset: 'official_full', globalPrompt: '' })
+  const normalized = applyCragGeminiPromptPolicy(req, {
+    preset: 'official_full',
+    globalPrompt: '',
+    systemPlacement: 'system_prompt_append',
+  })
   const outText = normalized.systemInstruction.parts[0].text
   assert.doesNotMatch(outText, /you are claude code/i)
   assert.doesNotMatch(outText, /C2 frameworks/i)
@@ -177,7 +194,7 @@ test('applyCragGeminiPromptPolicy normalizes Claude Code dual-use security paren
       contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
       systemInstruction: { parts: [{ text: 'You are ZCode, an interactive agent.' }] },
     },
-    { preset: 'official_full', globalPrompt: '' },
+    { preset: 'official_full', globalPrompt: '', systemPlacement: 'system_prompt_append' },
   )
   assert.equal(zcodeOut.systemInstruction.parts[0].text, 'You are a coding assistant.')
 })
@@ -432,6 +449,7 @@ test('keyword_replace strictly mutates ONLY inbound system prompt and never user
       craggemini_persona_preset: 'official_full',
       craggemini_prompt_normalization: 'off',
       craggemini_inbound_system_mode: 'keyword_replace',
+      craggemini_system_placement: 'system_prompt_append',
       craggemini_system_prompt_rules: [
         {
           id: 'remove-secret',
@@ -815,6 +833,7 @@ test('production-entry 4-protocol routes honor craggemini_inbound_system_mode an
       craggemini_persona_preset: 'official_full',
       craggemini_prompt_normalization: 'off',
       craggemini_inbound_system_mode: 'keyword_replace',
+      craggemini_system_placement: 'system_prompt_append',
       craggemini_system_prompt_rules: [
         { id: 'drop-tag', enabled: true, match_type: 'literal', pattern: 'STRIP_THIS', action: 'remove' },
       ],
@@ -1011,7 +1030,7 @@ test('agy CLI requests auto-strip inbound system prompt across all 4 protocols, 
     assert.equal(fallback.body.contents[0].parts[0].text, userBanner)
   }
 
-  // Non-agy CLI under default mode MUST keep its inbound system prompt
+  // Non-agy CLI under default mode preserves its inbound system prompt (placed in contents by default)
   const defaultPolicy = policies[0]
   const nonAgy = canonicalizeInboundForAntigravity(
     'openai-chat',
@@ -1024,8 +1043,14 @@ test('agy CLI requests auto-strip inbound system prompt across all 4 protocols, 
     },
     { policy: defaultPolicy, headers: { 'user-agent': 'python-httpx/0.27' } },
   )
-  assert.equal(nonAgy.body.messages[0].role, 'system')
-  assert.equal(nonAgy.body.messages[0].content, 'You are a physics tutor explaining antigravity.')
+  assert.equal(nonAgy.body.messages[0].role, 'user')
+  assert.deepEqual(nonAgy.body.messages[0].content, [
+    {
+      type: 'text',
+      text: '<attached_system_prompt>\nYou are a physics tutor explaining antigravity.\n</attached_system_prompt>',
+    },
+    { type: 'text', text: 'Hello' },
+  ])
 
   // target !== 'antigravity' (api_key) MUST remain completely untouched even for agy CLI
   const apiKeyRes = normalizeGeminiOutboundPrompt(
@@ -1219,7 +1244,13 @@ test('buildRouting exposes gemini_waf_catalog + gemini.waf_sanitizer, persistRou
     })
     const handler = createGeminiPublicHandler({
       scheduler: cragScheduler,
-      getRoutingConfig: () => reloaded,
+      getRoutingConfig: () => ({
+        ...reloaded,
+        compatibility: {
+          ...(reloaded.compatibility || {}),
+          craggemini_system_placement: 'system_prompt_append',
+        },
+      }),
       readBody: async (req) => req.body,
       requireAuth: () => true,
       json: (res, status, data) => {
@@ -1715,6 +1746,7 @@ test('canonicalizeInboundForAntigravity, normalizeGeminiOutboundPrompt, and buil
     compatibility: {
       craggemini_persona_preset: 'official_full',
       craggemini_inbound_system_mode: 'default',
+      craggemini_system_placement: 'system_prompt_append',
     },
   })
   const keywordPolicy = resolveCragGeminiPromptPolicy({
@@ -1722,6 +1754,7 @@ test('canonicalizeInboundForAntigravity, normalizeGeminiOutboundPrompt, and buil
       craggemini_persona_preset: 'official_full',
       craggemini_prompt_normalization: 'off',
       craggemini_inbound_system_mode: 'keyword_replace',
+      craggemini_system_placement: 'system_prompt_append',
       craggemini_system_prompt_rules: [
         { id: 'drop-secret', enabled: true, match_type: 'literal', pattern: 'REMOVE_ME', action: 'remove' },
       ],
@@ -2031,7 +2064,7 @@ test('Shared golden fixture (test/fixtures/gemini-system-placement-golden.json) 
   const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8'))
   assert.equal(fixture.schema_version, 1)
   assert.equal(fixture.vectors.length, 24)
-  assert.deepEqual(CRAGGEMINI_SYSTEM_PLACEMENTS, ['system_prompt_append', 'contents'])
+  assert.deepEqual(CRAGGEMINI_SYSTEM_PLACEMENTS, ['contents', 'system_prompt_append'])
 
   for (const vec of fixture.vectors) {
     const policy = resolveCragGeminiPromptPolicy({ compatibility: vec.routing_compat || {} })

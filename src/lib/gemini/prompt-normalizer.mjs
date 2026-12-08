@@ -3666,7 +3666,7 @@ function applyPostWafSystemPlacement(
   protocol,
   out,
   {
-    systemPlacementRequested = 'system_prompt_append',
+    systemPlacementRequested = 'contents',
     inboundSystemMode = 'default',
     agyCliAutoStripped = false,
     hadInboundSystem = false,
@@ -9712,6 +9712,7 @@ export function previewGeminiWafSanitizer(input = {}, savedRouting = {}) {
       globalPrompt: '',
       normalization: normalizationMode,
       inboundSystemMode: 'default',
+      systemPlacement: 'system_prompt_append',
       systemPromptRules: [],
       wafSanitizer: effectiveConfig,
     },

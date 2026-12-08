@@ -1373,12 +1373,13 @@ test('scheduler remoteImagesChanged IR fallback runs normalizeGeminiOutboundProm
   assert.match(JSON.stringify(captured[0].contents), /codem0de/)
   assert.doesNotMatch(JSON.stringify(captured[0].contents), /<\/?system-reminder>/i)
 
-  // 2. default mode must run WAF on systemInstruction instead of forwarding raw Claude Code identity
+  // 2. default mode with explicit system_prompt_append must run WAF on systemInstruction instead of forwarding raw Claude Code identity
   activeRouting = {
     ...activeRouting,
     compatibility: {
       ...activeRouting.compatibility,
       craggemini_inbound_system_mode: 'default',
+      craggemini_system_placement: 'system_prompt_append',
     },
   }
   await invokeMat()
@@ -1406,24 +1407,19 @@ test('scheduler remoteImagesChanged IR fallback runs normalizeGeminiOutboundProm
 
 test('craggemini_system_placement SSOT default, alias normalization, strict validation, and /api/panel/routing + /admin/routing persistence', async (t) => {
   const shipped = JSON.parse(fs.readFileSync(new URL('../../src/config/routing.json', import.meta.url), 'utf8'))
-  assert.equal(shipped.compatibility.craggemini_system_placement, 'system_prompt_append')
-  assert.deepEqual(CRAGGEMINI_SYSTEM_PLACEMENTS, ['system_prompt_append', 'contents'])
+  assert.equal(shipped.compatibility.craggemini_system_placement, 'contents')
+  assert.deepEqual(CRAGGEMINI_SYSTEM_PLACEMENTS, ['contents', 'system_prompt_append'])
 
   // Read-side normalizer supports canonical values and legacy aliases
+  for (const val of ['system_prompt_append', 'system', 'append', 'system_instruction']) {
+    assert.equal(normalizeCragGeminiSystemPlacement(val), 'system_prompt_append')
+  }
   for (const val of [
     undefined,
     null,
     '',
     '  ',
-    'system_prompt_append',
-    'system',
-    'append',
-    'system_instruction',
     'bad',
-  ]) {
-    assert.equal(normalizeCragGeminiSystemPlacement(val), 'system_prompt_append')
-  }
-  for (const val of [
     'contents',
     'CONTENTS',
     'user_attachment',
@@ -1435,7 +1431,12 @@ test('craggemini_system_placement SSOT default, alias normalization, strict vali
     assert.equal(normalizeCragGeminiSystemPlacement(val), 'contents')
   }
 
-  assert.equal(resolveCragGeminiPromptPolicy({}).systemPlacement, 'system_prompt_append')
+  assert.equal(resolveCragGeminiPromptPolicy({}).systemPlacement, 'contents')
+  assert.equal(
+    resolveCragGeminiPromptPolicy({ compatibility: { craggemini_system_placement: 'system_prompt_append' } })
+      .systemPlacement,
+    'system_prompt_append',
+  )
   assert.equal(
     resolveCragGeminiPromptPolicy({ compatibility: { craggemini_system_placement: 'user_attachment' } })
       .systemPlacement,
@@ -1500,7 +1501,7 @@ test('craggemini_system_placement SSOT default, alias normalization, strict vali
 
   const initialGet = await invokePanel('/api/panel/routing', 'GET')
   assert.equal(initialGet.status, 200)
-  assert.equal(initialGet.body?.data?.compatibility?.craggemini_system_placement, 'system_prompt_append')
+  assert.equal(initialGet.body?.data?.compatibility?.craggemini_system_placement, 'contents')
 
   // Reject legacy alias & invalid value on PUT with 400 and no disk mutation
   const beforeInvalid = fs.readFileSync(routingFile, 'utf8')
