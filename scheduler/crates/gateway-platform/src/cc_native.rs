@@ -233,6 +233,8 @@ pub struct CcNativeMessagesPayload {
     pub container: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inference_geo: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<Value>,
     pub stream: bool,
 }
 
@@ -511,6 +513,9 @@ pub struct CcNativeBuildOptions {
     pub strict_passthrough: bool,
     /// Optional client context discriminator (`ip:ua:api_key_id`) when caller & scheduler sessions are absent.
     pub client_discriminator: Option<String>,
+    /// Resolved & conversation-pinned prompt cache TTL (`x-kin-cache-ttl` -> body -> `routing.compatibility.cache_ttl` -> `1h`),
+    /// capped to `5m` whenever `extended-cache-ttl-2025-04-11` is inactive or sticky-rejected.
+    pub cache_ttl: Option<CacheTtl>,
 }
 
 /// Configured wrapper around [`CcNativeBuilder`].
@@ -671,10 +676,10 @@ impl CcNativeBuilder {
         let allow_diagnostics =
             active_beta_lower.contains(BETA_CACHE_DIAGNOSIS) && !is_legacy_haiku;
 
-        let default_ttl = if allow_extended_ttl {
-            CacheTtl::OneHour
-        } else {
+        let default_ttl = if !allow_extended_ttl {
             CacheTtl::FiveMin
+        } else {
+            opts.cache_ttl.unwrap_or(CacheTtl::OneHour)
         };
 
         // 6. C3 Rule 1: Sample `fp3` strictly from the first non-`is_system_context` real user text
@@ -810,7 +815,13 @@ impl CcNativeBuilder {
         let has_tools = tools_val.as_ref().is_some_and(|t| !t.is_empty());
         let tool_choice_val = build_cc_tool_choice_value(draft, has_tools, thinking_active);
 
-        // 12. Rolling cache breakpoint placement & global `<= 4` budget + monotonic TTL repair.
+        // 12. Rolling cache breakpoint placement & global `<= 4` budget + monotonic TTL repair
+        //     (including CC 2.1.328+ top-level automatic `body.cache_control`).
+        let mut top_level_cache_control = extract_sanitized_top_level_cache_control(
+            &draft.passthrough().extra_fields,
+            default_ttl,
+            allow_extended_ttl,
+        );
         let is_multi_turn = draft.first_assistant_index().is_some();
         let system_is_gateway_injected = matches!(
             prompt_mode,
@@ -820,11 +831,13 @@ impl CcNativeBuilder {
             &mut tools_val,
             &mut system_blocks,
             &mut messages,
+            &mut top_level_cache_control,
             is_official_cc_inbound,
             is_multi_turn,
             system_is_gateway_injected,
             default_ttl,
             allow_caching_scope,
+            allow_extended_ttl,
         );
 
         // 13. Resolve deterministic session / prompt / request UUIDs & `metadata`.
@@ -972,6 +985,7 @@ impl CcNativeBuilder {
             mcp_servers,
             container,
             inference_geo,
+            cache_control: top_level_cache_control,
             stream: stream_flag,
         };
 
@@ -3049,19 +3063,55 @@ fn strip_rejected_tool_beta_fields_in_value(
     }
 }
 
+/// Extracts and sanitizes CC 2.1.328+ top-level automatic `body.cache_control` from
+/// `draft.passthrough().extra_fields`, keeping only legal ephemeral fields (`type`, optional `ttl`)
+/// and capping `1h` to `5m` when `extended-cache-ttl` is disabled or `default_ttl == FiveMin`.
+fn extract_sanitized_top_level_cache_control(
+    extra: &BTreeMap<String, Value>,
+    default_ttl: CacheTtl,
+    allow_extended_ttl: bool,
+) -> Option<Value> {
+    let obj = extra.get("cache_control")?.as_object()?;
+    if obj.get("type").and_then(Value::as_str) != Some("ephemeral") {
+        return None;
+    }
+    let mut out = Map::new();
+    out.insert("type".to_owned(), Value::String("ephemeral".to_owned()));
+    match obj.get("ttl").and_then(Value::as_str).map(str::trim) {
+        Some("5m") => {
+            out.insert("ttl".to_owned(), Value::String("5m".to_owned()));
+        }
+        Some("1h") => {
+            let eff = if !allow_extended_ttl || default_ttl == CacheTtl::FiveMin {
+                "5m"
+            } else {
+                "1h"
+            };
+            out.insert("ttl".to_owned(), Value::String(eff.to_owned()));
+        }
+        _ => {
+            // Omitted TTL is filled during monotonic repair using `default_ttl` / `saw_short_ttl`.
+        }
+    }
+    Some(Value::Object(out))
+}
+
 /// Applies CC `2.1.337` rolling breakpoint #3 (`messages[1]` on Turn 1 -> `messages[last]` on
 /// Turn 2+, `root-cwd-turn2.json:147,188`) and enforces Anthropic's global `<= 4` breakpoint
-/// ceiling and monotonic TTL invariant (`1h` may never follow `5m`).
+/// ceiling and monotonic TTL invariant (`1h` may never follow `5m`) across
+/// `tools -> system -> messages -> top-level cache_control`.
 #[allow(clippy::too_many_arguments)]
 fn apply_cc_2_1_337_rolling_cache_and_repair(
     tools: &mut Option<Vec<Value>>,
     system: &mut Option<Vec<Value>>,
     messages: &mut [Value],
+    top_level_cache_control: &mut Option<Value>,
     is_official_cc_inbound: bool,
     is_multi_turn: bool,
     system_is_gateway_injected: bool,
     default_ttl: CacheTtl,
     allow_caching_scope: bool,
+    allow_extended_ttl: bool,
 ) {
     let existing_total_breakpoints = tools
         .as_ref()
@@ -3092,12 +3142,18 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
                     })
                     .unwrap_or(0)
             })
-            .sum::<usize>();
+            .sum::<usize>()
+        + usize::from(top_level_cache_control.is_some());
 
     // Rolling breakpoint #3 for third-party / fixed `2.1.337` layout:
-    // Only stamp when spare breakpoint budget remains (`< 4`), so caller-authored multi-breakpoint
-    // caching layouts (e.g., 2-4 explicit breakpoints across tools/system/messages) are never crowded out.
-    if !is_official_cc_inbound && !messages.is_empty() && existing_total_breakpoints < 4 {
+    // Only stamp when spare breakpoint budget remains (`< 4`) and caller did NOT already supply
+    // top-level automatic `body.cache_control` (which caches the trailing message block itself),
+    // so caller-authored multi-breakpoint caching layouts are never crowded out.
+    if !is_official_cc_inbound
+        && !messages.is_empty()
+        && existing_total_breakpoints < 4
+        && top_level_cache_control.is_none()
+    {
         if is_multi_turn {
             // Turn 2+: strip `cache_control` from `messages[1]` (`role: "system"`) and stamp
             // breakpoint #3 on the last non-thinking block of the trailing message.
@@ -3170,43 +3226,50 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
         }
     }
 
-    // Enforce global `<= 4` breakpoint limit across `tools -> system -> messages`.
+    // Enforce global `<= 4` breakpoint limit across `tools -> system -> messages -> top-level`.
     #[derive(Clone, Copy)]
     enum Loc {
         Tool(usize),
         System(usize),
         Msg(usize, usize),
+        TopLevel,
     }
-    let collect_locs =
-        |tools: &Option<Vec<Value>>, system: &Option<Vec<Value>>, messages: &[Value]| -> Vec<Loc> {
-            let mut locs = Vec::new();
-            if let Some(t_arr) = tools {
-                for (i, t) in t_arr.iter().enumerate() {
-                    if t.get("cache_control").is_some_and(Value::is_object) {
-                        locs.push(Loc::Tool(i));
+    let collect_locs = |tools: &Option<Vec<Value>>,
+                        system: &Option<Vec<Value>>,
+                        messages: &[Value],
+                        top_level: &Option<Value>|
+     -> Vec<Loc> {
+        let mut locs = Vec::new();
+        if let Some(t_arr) = tools {
+            for (i, t) in t_arr.iter().enumerate() {
+                if t.get("cache_control").is_some_and(Value::is_object) {
+                    locs.push(Loc::Tool(i));
+                }
+            }
+        }
+        if let Some(s_arr) = system {
+            for (i, s) in s_arr.iter().enumerate() {
+                if s.get("cache_control").is_some_and(Value::is_object) {
+                    locs.push(Loc::System(i));
+                }
+            }
+        }
+        for (mi, m) in messages.iter().enumerate() {
+            if let Some(blocks) = m.get("content").and_then(Value::as_array) {
+                for (bi, b) in blocks.iter().enumerate() {
+                    if b.get("cache_control").is_some_and(Value::is_object) {
+                        locs.push(Loc::Msg(mi, bi));
                     }
                 }
             }
-            if let Some(s_arr) = system {
-                for (i, s) in s_arr.iter().enumerate() {
-                    if s.get("cache_control").is_some_and(Value::is_object) {
-                        locs.push(Loc::System(i));
-                    }
-                }
-            }
-            for (mi, m) in messages.iter().enumerate() {
-                if let Some(blocks) = m.get("content").and_then(Value::as_array) {
-                    for (bi, b) in blocks.iter().enumerate() {
-                        if b.get("cache_control").is_some_and(Value::is_object) {
-                            locs.push(Loc::Msg(mi, bi));
-                        }
-                    }
-                }
-            }
-            locs
-        };
+        }
+        if top_level.as_ref().is_some_and(Value::is_object) {
+            locs.push(Loc::TopLevel);
+        }
+        locs
+    };
 
-    let all_locs = collect_locs(tools, system, messages);
+    let all_locs = collect_locs(tools, system, messages, top_level_cache_control);
     if all_locs.len() > 4 {
         let mut stale_msgs = Vec::new();
         let mut tool_locs = Vec::new();
@@ -3215,7 +3278,7 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
         let msg_locs: Vec<Loc> = all_locs
             .iter()
             .copied()
-            .filter(|l| matches!(l, Loc::Msg(_, _)))
+            .filter(|l| matches!(l, Loc::Msg(_, _) | Loc::TopLevel))
             .collect();
         let keep_msg_tail = 2usize.min(msg_locs.len());
         let split = msg_locs.len() - keep_msg_tail;
@@ -3225,7 +3288,7 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
             match l {
                 Loc::Tool(_) => tool_locs.push(*l),
                 Loc::System(_) => sys_locs.push(*l),
-                Loc::Msg(_, _) => {}
+                Loc::Msg(_, _) | Loc::TopLevel => {}
             }
         }
         let mut drop_order = Vec::new();
@@ -3276,12 +3339,16 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
                         obj.remove("cache_control");
                     }
                 }
+                Loc::TopLevel => {
+                    *top_level_cache_control = None;
+                }
             }
         }
     }
 
-    // Enforce monotonic TTL (`1h` -> `5m` allowed; `5m` -> `1h` forbidden).
-    let surviving = collect_locs(tools, system, messages);
+    // Enforce monotonic TTL (`1h` -> `5m` allowed; `5m` -> `1h` forbidden) across
+    // `tools -> system -> messages -> top-level`.
+    let surviving = collect_locs(tools, system, messages, top_level_cache_control);
     let mut saw_short_ttl = false;
     for loc in surviving {
         let cc_opt = match loc {
@@ -3305,19 +3372,24 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
                 .and_then(Value::as_object_mut)
                 .and_then(|o| o.get_mut("cache_control"))
                 .and_then(Value::as_object_mut),
+            Loc::TopLevel => top_level_cache_control
+                .as_mut()
+                .and_then(Value::as_object_mut),
         };
         let Some(cc) = cc_opt else {
             continue;
         };
+        let force_five_min = !allow_extended_ttl || default_ttl == CacheTtl::FiveMin;
         if cc.get("ttl").is_none() {
-            let fill = if saw_short_ttl {
+            let fill = if saw_short_ttl || force_five_min {
                 "5m"
             } else {
                 default_ttl.as_str()
             };
             cc.insert("ttl".to_owned(), Value::String(fill.to_owned()));
         }
-        if saw_short_ttl && cc.get("ttl").and_then(Value::as_str) == Some("1h") {
+        if (saw_short_ttl || force_five_min) && cc.get("ttl").and_then(Value::as_str) == Some("1h")
+        {
             cc.insert("ttl".to_owned(), Value::String("5m".to_owned()));
             cc.remove("scope");
         }
@@ -7126,5 +7198,433 @@ mod tests {
         assert_eq!(disabled_body["temperature"], json!(0.5));
         assert_eq!(disabled_body["top_p"], json!(0.7));
         assert_eq!(disabled_body["top_k"], json!(20));
+    }
+
+    #[test]
+    fn codebuddy_system_block_and_1h_breakpoint_relocated_into_messages_while_official_cc_dropped()
+    {
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::anthropic::AnthropicWireParser;
+
+        let codebuddy_system = concat!(
+            "You are CodeBuddy Code.\n\n",
+            "You are an interactive CLI tool that helps users with software engineering tasks.\n\n",
+            "# Tone and style\nKeep answers brief.\n\n",
+            "# Doing tasks\nAlways verify edits.\n\n",
+            "<codebuddy_background_info>\nYou are powered by the model named eval-model.\n</codebuddy_background_info>"
+        );
+        let raw_cb = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "system": [{
+                "type": "text",
+                "text": codebuddy_system,
+                "cache_control": { "type": "ephemeral", "ttl": "1h" }
+            }],
+            "messages": [{"role": "user", "content": "Hello CodeBuddy"}]
+        }))
+        .unwrap();
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            http::header::USER_AGENT,
+            HeaderValue::from_static("claude-cli/2.1.339 (external, cli)"),
+        );
+        let parsed_cb = AnthropicWireParser
+            .parse_normalized(&raw_cb, &hdrs)
+            .unwrap();
+        let draft_cb = AttemptDraft::from_shared(Arc::new(parsed_cb));
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-cb-1");
+        ctx.persona_preset = Some(CompactString::const_new("official_full"));
+        ctx.fixed_official = true;
+
+        let out_cb = CcNativeBuilder::new()
+            .fill_with_options(&draft_cb, &ctx, &CcNativeBuildOptions::default())
+            .unwrap();
+        let msg0_blocks = out_cb.payload.messages[0]["content"]
+            .as_array()
+            .expect("messages[0].content array");
+        let relocated = msg0_blocks
+            .iter()
+            .find(|b| {
+                b.get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.contains("You are CodeBuddy Code."))
+            })
+            .expect("CodeBuddy system[0] must be relocated into messages[0]");
+        assert_eq!(
+            relocated["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "1h" }),
+            "CodeBuddy system[0] 1h cache_control breakpoint must survive relocation"
+        );
+
+        // Genuine official CC boilerplate is still stripped in fixed official_full mode.
+        let raw_cc = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "system": [{
+                "type": "text",
+                "text": "You are an interactive agent that helps users.\n# Tone and style\nBe concise.\n# Doing tasks\nVerify edits.",
+                "cache_control": { "type": "ephemeral", "ttl": "1h" }
+            }],
+            "messages": [{"role": "user", "content": "Hello CC"}]
+        }))
+        .unwrap();
+        let parsed_cc = AnthropicWireParser
+            .parse_normalized(&raw_cc, &HeaderMap::new())
+            .unwrap();
+        let out_cc = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(parsed_cc)),
+                &ctx,
+                &CcNativeBuildOptions::default(),
+            )
+            .unwrap();
+        let cc_msg0_text: String = out_cc.payload.messages[0]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !cc_msg0_text.contains("# Doing tasks"),
+            "genuine official CC boilerplate must remain stripped in fixed official_full mode"
+        );
+    }
+
+    #[test]
+    fn cc_native_preserves_top_level_cache_control_budget_and_monotonic_ttl() {
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::anthropic::AnthropicWireParser;
+
+        // 1) Official CC 2.1.328+ automatic caching with top-level 1h cache_control survives on wire.
+        let raw_auto = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "cache_control": { "type": "ephemeral", "ttl": "1h" },
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "Turn 1", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "Reply 1"}]},
+                {"role": "user", "content": [{"type": "text", "text": "Turn 2", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}
+            ]
+        }))
+        .unwrap();
+        let parsed_auto = AnthropicWireParser
+            .parse_normalized(&raw_auto, &HeaderMap::new())
+            .unwrap();
+        assert!(
+            parsed_auto.semantics.has_client_cache_marks,
+            "top-level cache_control must set has_client_cache_marks"
+        );
+
+        let mut ctx_fixed = SlotContext::new(TargetChannel::CcNativeCrag, "slot-top-1");
+        ctx_fixed.persona_preset = Some(CompactString::const_new("official_full"));
+        ctx_fixed.fixed_official = true;
+        let out_fixed = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(parsed_auto.clone())),
+                &ctx_fixed,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: true,
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        let body_fixed = serde_json::to_value(&out_fixed.payload).unwrap();
+        assert_eq!(
+            body_fixed["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "1h" }),
+            "top-level cache_control must be preserved on CcNativeMessagesPayload"
+        );
+        // 2 gateway-injected system breakpoints + 2 caller message breakpoints + 1 top-level = 5 ->
+        // evicted down to <= 4 (dropping injected system[3] first, preserving top-level).
+        let count_bps = |v: &Value| -> usize {
+            let t = v["tools"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter(|x| x.get("cache_control").is_some())
+                        .count()
+                })
+                .unwrap_or(0);
+            let s = v["system"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter(|x| x.get("cache_control").is_some())
+                        .count()
+                })
+                .unwrap_or(0);
+            let m: usize = v["messages"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|msg| {
+                            msg["content"]
+                                .as_array()
+                                .map(|bs| {
+                                    bs.iter()
+                                        .filter(|b| b.get("cache_control").is_some())
+                                        .count()
+                                })
+                                .unwrap_or(0)
+                        })
+                        .sum()
+                })
+                .unwrap_or(0);
+            let r = usize::from(v.get("cache_control").is_some_and(Value::is_object));
+            t + s + m + r
+        };
+        assert!(
+            count_bps(&body_fixed) <= 4,
+            "total breakpoints including top-level must never exceed 4: {body_fixed}"
+        );
+        assert!(
+            body_fixed["system"][3].get("cache_control").is_none(),
+            "dynamic injected system[3] should be evicted first to stay within <= 4"
+        );
+
+        // 2) Single-turn with top-level omitted TTL does NOT stamp a duplicate rolling message breakpoint,
+        //    and fills TTL from `opts.cache_ttl`.
+        let raw_omitted = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 512,
+            "cache_control": { "type": "ephemeral" },
+            "messages": [{"role": "user", "content": "Hello"}]
+        }))
+        .unwrap();
+        let parsed_omitted = AnthropicWireParser
+            .parse_normalized(&raw_omitted, &HeaderMap::new())
+            .unwrap();
+        let out_omitted = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(parsed_omitted)),
+                &ctx_fixed,
+                &CcNativeBuildOptions {
+                    cache_ttl: Some(CacheTtl::FiveMin),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            out_omitted.payload.cache_control,
+            Some(json!({ "type": "ephemeral", "ttl": "5m" }))
+        );
+        let msg_bps: usize = out_omitted
+            .payload
+            .messages
+            .iter()
+            .map(|m| {
+                m["content"]
+                    .as_array()
+                    .map(|bs| {
+                        bs.iter()
+                            .filter(|b| b.get("cache_control").is_some())
+                            .count()
+                    })
+                    .unwrap_or(0)
+            })
+            .sum();
+        assert_eq!(
+            msg_bps, 0,
+            "rolling breakpoint #3 must not duplicate top-level automatic cache_control"
+        );
+
+        // 3) Sticky-rejected `extended-cache-ttl-2025-04-11` (`!allow_extended_ttl`) downgrades
+        //    top-level 1h -> 5m so upstream never 400s.
+        let mut rej_ctx = ctx_fixed.clone();
+        rej_ctx
+            .sticky_rejected_betas
+            .push("extended-cache-ttl-2025-04-11".to_owned());
+        let out_rej = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(parsed_auto)),
+                &rej_ctx,
+                &CcNativeBuildOptions {
+                    cache_ttl: Some(CacheTtl::OneHour),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            out_rej.payload.cache_control,
+            Some(json!({ "type": "ephemeral", "ttl": "5m" })),
+            "sticky-rejected extended-cache-ttl beta must downgrade top-level 1h to 5m"
+        );
+        assert_eq!(
+            out_rej
+                .transport_envelope
+                .as_ref()
+                .and_then(|e| e.get("cache_ttl"))
+                .and_then(Value::as_str),
+            Some("5m")
+        );
+
+        // 4) Monotonic TTL: explicit 5m message breakpoint before top-level 1h downgrades top-level to 5m.
+        let mut mono_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        let mut msg_5m = FlatItem::user_text(0, "Earlier 5m block");
+        msg_5m.cache_ttl = Some(CacheTtl::FiveMin);
+        mono_req.items.push(msg_5m);
+        mono_req.passthrough.extra_fields.insert(
+            "cache_control".to_owned(),
+            json!({ "type": "ephemeral", "ttl": "1h" }),
+        );
+        mono_req.after_parse();
+        let out_mono = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(mono_req)),
+                &ctx_fixed,
+                &CcNativeBuildOptions {
+                    cache_ttl: Some(CacheTtl::OneHour),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            out_mono.payload.cache_control,
+            Some(json!({ "type": "ephemeral", "ttl": "5m" })),
+            "top-level 1h after 5m block must be downgraded to 5m for monotonic TTL"
+        );
+    }
+
+    #[test]
+    fn cc_native_honors_resolved_cache_ttl_five_min_across_system_messages_and_envelope() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        req.items.push(FlatItem::user_text(0, "Short cache please"));
+        req.after_parse();
+
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-ttl-5m");
+        ctx.persona_preset = Some(CompactString::const_new("official_full"));
+        ctx.fixed_official = true;
+
+        let out_5m = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(req)),
+                &ctx,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: true,
+                    cache_ttl: Some(CacheTtl::FiveMin),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        let sys = out_5m.payload.system.as_ref().unwrap();
+        assert_eq!(
+            sys[2]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "5m" })
+        );
+        assert_eq!(
+            sys[3]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "5m" })
+        );
+        assert!(
+            sys[2]["cache_control"].get("scope").is_none(),
+            "5m breakpoint must never carry scope: global"
+        );
+        assert_eq!(
+            out_5m.payload.messages[0]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "5m" })
+        );
+        assert_eq!(
+            out_5m
+                .transport_envelope
+                .as_ref()
+                .and_then(|e| e.get("cache_ttl"))
+                .and_then(Value::as_str),
+            Some("5m")
+        );
+
+        // Prod `CcNativeShm` (`emit_fixed_system_on_crag: false`, so `system_blocks` is `None`):
+        // inbound `1h` breakpoints on tools, user messages, and opaque blocks MUST ALL downgrade
+        // to `5m` (and strip `scope`) when `cache_ttl: Some(FiveMin)` so CRAG's injected `5m`
+        // system prefix never creates `system(5m) -> tools/messages(1h)` HTTP 400!
+        let mut shm_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        shm_req.tools.push(FlatToolDef {
+            name: "read_file".to_owned(),
+            description: Some("Read a file".to_owned()),
+            input_schema: json!({"type": "object", "properties": {}}),
+            strict: None,
+            defer_loading: false,
+            eager_input_streaming: None,
+            cache_ttl: Some(CacheTtl::OneHour),
+            cache_scope: None,
+            server_tool_type: None,
+            raw_server_spec: None,
+        });
+        let mut user_1h = FlatItem::user_text(0, "Inspect repo");
+        user_1h.cache_ttl = Some(CacheTtl::OneHour);
+        shm_req.items.push(user_1h);
+        shm_req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({
+                        "type": "server_tool_use",
+                        "id": "srvtoolu_5m_cap",
+                        "name": "web_search",
+                        "input": { "query": "cache" },
+                        "cache_control": { "type": "ephemeral", "ttl": "1h", "scope": "global" }
+                    }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        shm_req.after_parse();
+
+        let mut shm_ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-shm-5m");
+        shm_ctx.persona_preset = Some(CompactString::const_new("official_full"));
+        shm_ctx.fixed_official = true;
+
+        let out_shm = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(shm_req)),
+                &shm_ctx,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: false,
+                    cache_ttl: Some(CacheTtl::FiveMin),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(out_shm.payload.system.is_none());
+        assert_eq!(
+            out_shm.payload.tools.as_ref().unwrap()[0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "5m" })
+        );
+        assert_eq!(
+            out_shm.payload.messages[0]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "5m" })
+        );
+        let opaque_cc = &out_shm.payload.messages[1]["content"][0]["cache_control"];
+        assert_eq!(opaque_cc, &json!({ "type": "ephemeral", "ttl": "5m" }));
+        assert!(opaque_cc.get("scope").is_none());
+        assert_eq!(
+            out_shm
+                .transport_envelope
+                .as_ref()
+                .and_then(|e| e.get("cache_ttl"))
+                .and_then(Value::as_str),
+            Some("5m")
+        );
     }
 }

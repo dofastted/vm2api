@@ -2815,7 +2815,22 @@ fn apply_pool_prompt_policy_to_draft(
     }
 }
 
+fn proto_to_ir_cache_ttl(ttl: ProtoCacheTtl) -> gateway_ir::CacheTtl {
+    match ttl {
+        ProtoCacheTtl::FiveMin => gateway_ir::CacheTtl::FiveMin,
+        ProtoCacheTtl::OneHour => gateway_ir::CacheTtl::OneHour,
+    }
+}
+
 fn resolve_proto_cache_ttl(draft: &AttemptDraft, routing_raw: &Value) -> ProtoCacheTtl {
+    for t in draft.tools() {
+        if let Some(ttl) = t.cache_ttl {
+            return match ttl {
+                gateway_ir::CacheTtl::FiveMin => ProtoCacheTtl::FiveMin,
+                gateway_ir::CacheTtl::OneHour => ProtoCacheTtl::OneHour,
+            };
+        }
+    }
     for d in draft.directives() {
         if let Some(ttl) = d.cache_ttl() {
             return match ttl {
@@ -2832,13 +2847,70 @@ fn resolve_proto_cache_ttl(draft: &AttemptDraft, routing_raw: &Value) -> ProtoCa
             };
         }
     }
+    if let Some(ttl) = draft
+        .passthrough()
+        .extra_fields
+        .get("cache_control")
+        .and_then(|cc| cc.get("ttl"))
+        .and_then(Value::as_str)
+    {
+        match ttl.trim() {
+            "5m" => return ProtoCacheTtl::FiveMin,
+            "1h" => return ProtoCacheTtl::OneHour,
+            _ => {}
+        }
+    }
     match routing_raw
         .get("compatibility")
         .and_then(|c| c.get("cache_ttl"))
         .and_then(Value::as_str)
     {
-        Some(s) if s.trim().eq_ignore_ascii_case("5m") => ProtoCacheTtl::FiveMin,
-        _ => ProtoCacheTtl::OneHour,
+        Some(raw) => ProtoCacheTtl::parse(raw, ProtoCacheTtl::OneHour),
+        None => ProtoCacheTtl::OneHour,
+    }
+}
+
+fn effective_api_direct_cache_ttl(
+    payload: &gateway_platform::api_direct::AnthropicApiDirectPayload,
+    fallback: ProtoCacheTtl,
+) -> ProtoCacheTtl {
+    let mut saw_1h = false;
+    let mut saw_5m = false;
+    let mut inspect = |cc: Option<&Value>| {
+        let Some(obj) = cc.and_then(Value::as_object) else {
+            return;
+        };
+        match obj.get("ttl").and_then(Value::as_str).map(str::trim) {
+            Some("1h") => saw_1h = true,
+            Some("5m") => saw_5m = true,
+            _ => {}
+        }
+    };
+    if let Some(tools) = &payload.tools {
+        for t in tools {
+            inspect(t.get("cache_control"));
+        }
+    }
+    if let Some(system) = &payload.system {
+        for s in system {
+            inspect(s.get("cache_control"));
+        }
+    }
+    for msg in &payload.messages {
+        inspect(msg.get("cache_control"));
+        if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+            for b in blocks {
+                inspect(b.get("cache_control"));
+            }
+        }
+    }
+    inspect(payload.cache_control.as_ref());
+    if saw_1h {
+        ProtoCacheTtl::OneHour
+    } else if saw_5m {
+        ProtoCacheTtl::FiveMin
+    } else {
+        fallback
     }
 }
 
@@ -4210,6 +4282,7 @@ impl FailoverRunner {
         let mut allow_queue = true;
         let mut home_same_account_retries: usize = 0;
         let mut total_hops: usize = 0;
+        let mut pinned_anthropic_cache_ttl: Option<ProtoCacheTtl> = None;
 
         let pinned_node_key = if panel_diagnostics {
             resolve_pinned_node_key(&ctx.headers, model_family, self.fleet_store().as_ref())
@@ -4858,6 +4931,37 @@ impl FailoverRunner {
                     )));
                 }
 
+                // Step 3b: Resolve & pin per-conversation Anthropic prompt cache TTL once per request
+                // (`x-kin-cache-ttl` -> body explicit TTL -> `routing.compatibility.cache_ttl` -> `1h`,
+                // pinned via `ConversationCacheTtlPin` on sticky/session key so conversations never thrash).
+                let resolved_cache_ttl = if matches!(
+                    target_channel,
+                    TargetChannel::CcNativeCrag
+                        | TargetChannel::CcNativeShm
+                        | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+                ) {
+                    Some(*pinned_anthropic_cache_ttl.get_or_insert_with(|| {
+                        let ttl_pin_key = effective_pre_session_id
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| facts.session_key.as_deref().filter(|s| !s.is_empty()))
+                            .unwrap_or("");
+                        let inbound_body_for_ttl = if inbound_proto == WireProtocol::Anthropic {
+                            serde_json::from_slice::<Value>(&ctx.raw_body).ok()
+                        } else {
+                            None
+                        };
+                        self.resolve_and_pin_cache_ttl(
+                            &ctx.headers,
+                            inbound_body_for_ttl.as_ref(),
+                            &routing_snap.raw,
+                            ttl_pin_key,
+                        )
+                    }))
+                } else {
+                    None
+                };
+
                 // Step 4: Strongly-typed PlatformBuilder::fill & Upstream Dispatch.
                 let dispatched = self
                     .dispatch_built_attempt_with_sub_key(
@@ -4873,6 +4977,7 @@ impl FailoverRunner {
                         acquired.stood_in,
                         acquired.reset_generation,
                         log_cfg.capture_outbound,
+                        resolved_cache_ttl,
                     )
                     .await;
 
@@ -5564,7 +5669,9 @@ impl FailoverRunner {
                     .to_ascii_lowercase();
                 let upstream_is_sse = content_type_lower.contains("text/event-stream");
 
-                let effective_cache_ttl = Some(resolve_proto_cache_ttl(&draft, &routing_snap.raw));
+                let effective_cache_ttl = attempt_meta
+                    .effective_cache_ttl
+                    .or_else(|| Some(resolve_proto_cache_ttl(&draft, &routing_snap.raw)));
                 let effective_fast_mode =
                     draft.params().service_tier.as_deref().is_some_and(|st| {
                         let lower = st.trim().to_ascii_lowercase();
@@ -7180,6 +7287,7 @@ impl FailoverRunner {
             false,
             0,
             false,
+            None,
         )
         .await
     }
@@ -7226,6 +7334,53 @@ impl FailoverRunner {
         }
     }
 
+    fn resolve_pinned_cache_ttl_for_attempt(
+        &self,
+        ctx: &UnifiedRequestContext,
+        draft: &AttemptDraft,
+        inbound_val: Option<&Value>,
+        routing_raw: &Value,
+        fallback_session_seed: Option<&str>,
+        resolved_cache_ttl: Option<ProtoCacheTtl>,
+    ) -> ProtoCacheTtl {
+        if let Some(ttl) = resolved_cache_ttl {
+            return ttl;
+        }
+        let ttl_pin_key = fallback_session_seed
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                draft
+                    .facts()
+                    .session_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("");
+        if let Some(raw_val) = inbound_val {
+            let body_for_ttl =
+                (draft.facts().inbound_proto == WireProtocol::Anthropic).then_some(raw_val);
+            self.resolve_and_pin_cache_ttl(&ctx.headers, body_for_ttl, routing_raw, ttl_pin_key)
+        } else {
+            let hdr_ttl = ctx
+                .headers
+                .get("x-kin-cache-ttl")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let wanted = match hdr_ttl {
+                Some(raw) => ProtoCacheTtl::parse(raw, ProtoCacheTtl::OneHour),
+                None => resolve_proto_cache_ttl(draft, routing_raw),
+            };
+            self.conversation_cache_ttl_pin().lock().unwrap().pin(
+                ttl_pin_key,
+                wanted,
+                self.engine().now_ms(),
+            )
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_built_attempt_with_sub_key(
         &self,
@@ -7241,6 +7396,7 @@ impl FailoverRunner {
         stood_in: bool,
         reset_generation: u64,
         capture_outbound: bool,
+        resolved_cache_ttl: Option<ProtoCacheTtl>,
     ) -> Result<
         (
             StatusCode,
@@ -7310,6 +7466,14 @@ impl FailoverRunner {
                     user_agent,
                     Some(ctx.api_key.id.as_str()),
                 );
+                let effective_requested_ttl = self.resolve_pinned_cache_ttl_for_attempt(
+                    ctx,
+                    draft,
+                    inbound_val.as_ref(),
+                    routing_raw,
+                    fallback_session_seed,
+                    resolved_cache_ttl,
+                );
                 let build_opts = CcNativeBuildOptions {
                     emit_fixed_system_on_crag: http_mock.is_some(),
                     eager_tool_streaming: explicit_eager,
@@ -7330,6 +7494,7 @@ impl FailoverRunner {
                         .map(str::to_owned),
                     strict_passthrough: slot_ctx.official_passthrough && !slot_ctx.fixed_official,
                     client_discriminator: Some(client_discriminator),
+                    cache_ttl: Some(proto_to_ir_cache_ttl(effective_requested_ttl)),
                     ..CcNativeBuildOptions::default()
                 };
                 let outbound = CcNativeBuilder::new()
@@ -7339,6 +7504,13 @@ impl FailoverRunner {
                             e.to_string(),
                         ))
                     })?;
+                let sent_cache_ttl = outbound
+                    .transport_envelope
+                    .as_ref()
+                    .and_then(|env| env.get("cache_ttl"))
+                    .and_then(Value::as_str)
+                    .map(|s| ProtoCacheTtl::parse(s, effective_requested_ttl))
+                    .unwrap_or(effective_requested_ttl);
                 let upstream_model = outbound.payload.model.clone();
                 let outbound_session_id = extract_session_id_from_metadata(
                     outbound.payload.metadata.as_ref(),
@@ -7380,6 +7552,7 @@ impl FailoverRunner {
                     reasoning_effort,
                     has_tools,
                     outbound_capture,
+                    effective_cache_ttl: Some(sent_cache_ttl),
                 };
 
                 if let Some(mock_url) = http_mock {
@@ -7614,6 +7787,7 @@ impl FailoverRunner {
                     reasoning_effort,
                     has_tools,
                     outbound_capture,
+                    effective_cache_ttl: None,
                 };
 
                 let default_vm;
@@ -7710,6 +7884,7 @@ impl FailoverRunner {
                     reasoning_effort,
                     has_tools,
                     outbound_capture,
+                    effective_cache_ttl: None,
                 };
                 let dec = GeminiUpstreamEventDecoder::new(
                     Some(slot_ctx.account_id.clone()),
@@ -7733,13 +7908,36 @@ impl FailoverRunner {
                 })?;
                 match proto {
                     WireProtocol::Anthropic => {
+                        let effective_requested_ttl = self.resolve_pinned_cache_ttl_for_attempt(
+                            ctx,
+                            draft,
+                            inbound_val.as_ref(),
+                            routing_raw,
+                            fallback_session_seed,
+                            resolved_cache_ttl,
+                        );
+                        let preserve_caller_body = ep
+                            .body_policy
+                            .as_ref()
+                            .and_then(|v| {
+                                v.as_str().or_else(|| v.get("mode").and_then(Value::as_str))
+                            })
+                            .is_some_and(|p| p.trim().eq_ignore_ascii_case("caller"));
                         let outbound = AnthropicApiDirectBuilder::default()
+                            .with_cache_ttl(
+                                proto_to_ir_cache_ttl(effective_requested_ttl),
+                                !preserve_caller_body,
+                            )
                             .fill(draft, slot_ctx)
                             .map_err(|e| {
-                            GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
-                                e.to_string(),
-                            ))
-                        })?;
+                                GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
+                                    e.to_string(),
+                                ))
+                            })?;
+                        let sent_cache_ttl = effective_api_direct_cache_ttl(
+                            &outbound.payload,
+                            effective_requested_ttl,
+                        );
                         let upstream_model = outbound.payload.model.clone();
                         let outbound_session_id =
                             extract_session_id_from_anthropic_body(inbound_val.as_ref())
@@ -7792,6 +7990,7 @@ impl FailoverRunner {
                             reasoning_effort,
                             has_tools,
                             outbound_capture,
+                            effective_cache_ttl: Some(sent_cache_ttl),
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -7877,6 +8076,7 @@ impl FailoverRunner {
                             reasoning_effort,
                             has_tools: !draft.tools().is_empty(),
                             outbound_capture,
+                            effective_cache_ttl: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -7968,6 +8168,7 @@ impl FailoverRunner {
                             reasoning_effort,
                             has_tools: !draft.tools().is_empty(),
                             outbound_capture,
+                            effective_cache_ttl: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -8031,6 +8232,7 @@ impl FailoverRunner {
                             reasoning_effort,
                             has_tools,
                             outbound_capture,
+                            effective_cache_ttl: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -8647,6 +8849,7 @@ struct DispatchedAttemptMeta {
     reasoning_effort: Option<String>,
     has_tools: bool,
     outbound_capture: Option<DebugOutboundCapture>,
+    effective_cache_ttl: Option<ProtoCacheTtl>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -12205,5 +12408,126 @@ mod tests {
         assert_eq!(s_slot1, s_slot1_again);
         assert_ne!(s_slot1.as_str(), "raw-codex-sess-1");
         assert_ne!(s_slot1, s_slot2);
+    }
+
+    #[test]
+    fn runner_resolve_and_pin_cache_ttl_precedence_and_conversation_pin_expiry() {
+        use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
+
+        struct StubLicense;
+        impl gateway_risk::CragLicenseVerifier for StubLicense {
+            fn check_slot(
+                &self,
+                _: &std::path::Path,
+                _: &gateway_store::VmRuntimeRecord,
+                _: i64,
+            ) -> gateway_risk::CragLicenseVerdict {
+                gateway_risk::CragLicenseVerdict::Allowed
+            }
+        }
+
+        let clock = Arc::new(ManualClock::new(1_000_000));
+        let engine = Arc::new(SchedulerEngine::with_clock(
+            EngineOptions::default(),
+            Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+        ));
+        let fleet = Arc::new(QaTestFleetStore {
+            routing: json!({}),
+            endpoints: Vec::new(),
+        });
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(QaTestAuthStore),
+            fleet.clone(),
+            Arc::new(QaTestLogSink),
+            Arc::new(QaAllowAllGate),
+            Arc::new(crate::crag_uds::CragUdsClient::new(
+                std::path::PathBuf::from("/virtual"),
+                fleet,
+                Arc::new(StubLicense),
+            )),
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        );
+
+        let routing_1h = json!({ "compatibility": { "cache_ttl": "1h" } });
+        let routing_5m = json!({ "compatibility": { "cache_ttl": "5m" } });
+        let body_1h = json!({
+            "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let body_5m_top = json!({
+            "cache_control": { "type": "ephemeral", "ttl": "5m" },
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let body_omitted = json!({
+            "cache_control": { "type": "ephemeral" },
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+
+        // 1) x-kin-cache-ttl header wins over body explicit 1h and routing 1h.
+        let mut hdr_5m = HeaderMap::new();
+        hdr_5m.insert("x-kin-cache-ttl", HeaderValue::from_static("5m"));
+        assert_eq!(
+            runner.resolve_and_pin_cache_ttl(&hdr_5m, Some(&body_1h), &routing_1h, "sess-hdr"),
+            ProtoCacheTtl::FiveMin
+        );
+
+        // 2) Body explicit 5m (including top-level cache_control) wins over routing 1h.
+        assert_eq!(
+            runner.resolve_and_pin_cache_ttl(
+                &HeaderMap::new(),
+                Some(&body_5m_top),
+                &routing_1h,
+                "sess-body-5m",
+            ),
+            ProtoCacheTtl::FiveMin
+        );
+
+        // 3) Omitted TTL defers to routing.compatibility.cache_ttl (5m vs 1h).
+        assert_eq!(
+            runner.resolve_and_pin_cache_ttl(
+                &HeaderMap::new(),
+                Some(&body_omitted),
+                &routing_5m,
+                "sess-routing-5m",
+            ),
+            ProtoCacheTtl::FiveMin
+        );
+        assert_eq!(
+            runner.resolve_and_pin_cache_ttl(
+                &HeaderMap::new(),
+                Some(&body_omitted),
+                &routing_1h,
+                "sess-routing-1h",
+            ),
+            ProtoCacheTtl::OneHour
+        );
+
+        // 4) ConversationCacheTtlPin keeps `sess-routing-5m` pinned at 5m even when routing flips
+        //    to 1h inside the 5m window, then re-resolves to 1h once idle > 5m!
+        clock.advance_ms(2 * 60_000);
+        assert_eq!(
+            runner.resolve_and_pin_cache_ttl(
+                &HeaderMap::new(),
+                Some(&body_omitted),
+                &routing_1h,
+                "sess-routing-5m",
+            ),
+            ProtoCacheTtl::FiveMin,
+            "active conversation must remain pinned to 5m inside the 5m TTL window"
+        );
+        clock.advance_ms(6 * 60_000);
+        assert_eq!(
+            runner.resolve_and_pin_cache_ttl(
+                &HeaderMap::new(),
+                Some(&body_omitted),
+                &routing_1h,
+                "sess-routing-5m",
+            ),
+            ProtoCacheTtl::OneHour,
+            "conversation pin must expire after idle > 5m and adopt new routing 1h TTL"
+        );
     }
 }

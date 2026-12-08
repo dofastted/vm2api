@@ -198,12 +198,19 @@ pub struct AnthropicApiDirectPayload {
     pub context_management: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_config: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<Value>,
     pub stream: bool,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct AnthropicApiDirectBuilder {
     pub model_map: BTreeMap<String, String>,
+    /// Optional resolved & conversation-pinned prompt cache TTL (`x-kin-cache-ttl` -> body ->
+    /// `routing.compatibility.cache_ttl` -> `1h`). When `Some(CacheTtl::FiveMin)`, caps `1h`
+    /// breakpoints to `5m`; when `fill_missing_cache_ttl` is true, fills omitted top-level TTL.
+    pub cache_ttl: Option<CacheTtl>,
+    pub fill_missing_cache_ttl: bool,
 }
 
 impl AnthropicApiDirectBuilder {
@@ -212,7 +219,17 @@ impl AnthropicApiDirectBuilder {
     }
 
     pub fn with_model_map(model_map: BTreeMap<String, String>) -> Self {
-        Self { model_map }
+        Self {
+            model_map,
+            cache_ttl: None,
+            fill_missing_cache_ttl: false,
+        }
+    }
+
+    pub fn with_cache_ttl(mut self, cache_ttl: CacheTtl, fill_missing: bool) -> Self {
+        self.cache_ttl = Some(cache_ttl);
+        self.fill_missing_cache_ttl = fill_missing;
+        self
     }
 }
 
@@ -232,7 +249,7 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
         let mut cache_budget_used = 0usize;
 
         // 1) Tools (preserving caller schema, capping total `cache_control <= 4`, zero `scope: "global"`)
-        let tools = build_anthropic_direct_tools(draft, &mut cache_budget_used);
+        let mut tools = build_anthropic_direct_tools(draft, &mut cache_budget_used);
         let has_tools = tools.as_ref().is_some_and(|t| !t.is_empty());
 
         // 2) Top-level `system` (preserves caller custom system verbatim; never injects CC 4-block
@@ -271,12 +288,31 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
                 }
             }
         }
-        let system = (!system_blocks.is_empty()).then_some(system_blocks);
+        let mut system = (!system_blocks.is_empty()).then_some(system_blocks);
 
         // 3) Messages (strictly alternating `user` / `assistant`, `tool_result` first in `user`,
         //    trailing-assistant prefill guard when `semantics.last_is_turn`)
-        let messages =
+        let mut messages =
             build_anthropic_direct_messages(draft, ctx, &mid_turn_dirs, &mut cache_budget_used);
+
+        // 3b) Preserve CC 2.1.328+ top-level automatic `body.cache_control` within the global
+        //     `<= 4` breakpoint budget and enforce monotonic TTL / sticky-beta capping across
+        //     `tools -> system -> messages -> top-level`.
+        let allow_extended_ttl = !ctx
+            .sticky_rejected_betas
+            .iter()
+            .any(|b| b.trim().eq_ignore_ascii_case(BETA_EXTENDED_CACHE_TTL));
+        let mut top_level_cache_control =
+            extract_anthropic_direct_top_level_cache_control(&draft.passthrough().extra_fields);
+        enforce_anthropic_direct_cache_controls(
+            &mut tools,
+            &mut system,
+            &mut messages,
+            &mut top_level_cache_control,
+            allow_extended_ttl,
+            self.cache_ttl,
+            self.fill_missing_cache_ttl,
+        );
 
         // 4) Thinking & generation parameters
         let (thinking, mut max_tokens) = resolve_anthropic_direct_thinking_and_max_tokens(draft);
@@ -291,7 +327,12 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
             max_tokens = DEFAULT_ANTHROPIC_DIRECT_MAX_TOKENS;
         }
 
-        let has_1h_cache = has_1h_cache_breakpoints(system.as_deref(), tools.as_deref(), &messages);
+        let has_1h_cache = has_1h_cache_breakpoints(
+            system.as_deref(),
+            tools.as_deref(),
+            &messages,
+            top_level_cache_control.as_ref(),
+        );
         let output_config = build_anthropic_direct_output_config(draft);
         let context_management = draft.passthrough().anthropic_context_management.clone();
 
@@ -309,6 +350,7 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
             thinking,
             context_management: context_management.clone(),
             output_config,
+            cache_control: top_level_cache_control,
             stream: draft.facts().stream,
         };
 
@@ -342,19 +384,124 @@ fn ephemeral_cache_json(ttl: CacheTtl) -> Value {
     })
 }
 
-fn block_has_1h_cache_control(block: &Value) -> bool {
-    block
-        .get("cache_control")
-        .and_then(|cc| cc.get("ttl"))
+fn extract_anthropic_direct_top_level_cache_control(
+    extra: &BTreeMap<String, Value>,
+) -> Option<Value> {
+    let obj = extra.get("cache_control")?.as_object()?;
+    if obj.get("type").and_then(Value::as_str) != Some("ephemeral") {
+        return None;
+    }
+    let mut out = Map::new();
+    out.insert("type".to_owned(), Value::String("ephemeral".to_owned()));
+    if let Some(ttl) = obj.get("ttl").and_then(Value::as_str).map(str::trim) {
+        if ttl == "5m" || ttl == "1h" {
+            out.insert("ttl".to_owned(), Value::String(ttl.to_owned()));
+        }
+    }
+    Some(Value::Object(out))
+}
+
+fn enforce_anthropic_direct_cache_controls(
+    tools: &mut Option<Vec<Value>>,
+    system: &mut Option<Vec<Value>>,
+    messages: &mut [Value],
+    top_level_cache_control: &mut Option<Value>,
+    allow_extended_ttl: bool,
+    resolved_ttl: Option<CacheTtl>,
+    fill_missing_ttl: bool,
+) {
+    let force_five_min = !allow_extended_ttl || resolved_ttl == Some(CacheTtl::FiveMin);
+    let mut used = 0usize;
+    let mut saw_short_ttl = false;
+
+    let mut visit_cc = |cc: &mut Map<String, Value>, is_top_level: bool| -> bool {
+        if used >= ANTHROPIC_MAX_CACHE_BREAKPOINTS {
+            return false;
+        }
+        used += 1;
+        cc.remove("scope");
+        if is_top_level && fill_missing_ttl && cc.get("ttl").is_none() {
+            let fill = if force_five_min || saw_short_ttl {
+                CacheTtl::FiveMin
+            } else {
+                resolved_ttl.unwrap_or(CacheTtl::OneHour)
+            };
+            cc.insert("ttl".to_owned(), Value::String(fill.as_str().to_owned()));
+        }
+        if (force_five_min || saw_short_ttl) && cc.get("ttl").and_then(Value::as_str) == Some("1h")
+        {
+            cc.insert("ttl".to_owned(), Value::String("5m".to_owned()));
+        }
+        if cc.get("ttl").and_then(Value::as_str) != Some("1h") {
+            saw_short_ttl = true;
+        }
+        true
+    };
+
+    if let Some(t_arr) = tools.as_mut() {
+        for tool in t_arr.iter_mut() {
+            if let Some(obj) = tool.as_object_mut() {
+                if let Some(cc) = obj.get_mut("cache_control").and_then(Value::as_object_mut) {
+                    if !visit_cc(cc, false) {
+                        obj.remove("cache_control");
+                    }
+                }
+            }
+        }
+    }
+    if let Some(s_arr) = system.as_mut() {
+        for blk in s_arr.iter_mut() {
+            if let Some(obj) = blk.as_object_mut() {
+                if let Some(cc) = obj.get_mut("cache_control").and_then(Value::as_object_mut) {
+                    if !visit_cc(cc, false) {
+                        obj.remove("cache_control");
+                    }
+                }
+            }
+        }
+    }
+    for msg in messages.iter_mut() {
+        if let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) {
+            for blk in blocks.iter_mut() {
+                if let Some(obj) = blk.as_object_mut() {
+                    if let Some(cc) = obj.get_mut("cache_control").and_then(Value::as_object_mut) {
+                        if !visit_cc(cc, false) {
+                            obj.remove("cache_control");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(cc) = top_level_cache_control
+        .as_mut()
+        .and_then(Value::as_object_mut)
+    {
+        if !visit_cc(cc, true) {
+            *top_level_cache_control = None;
+        }
+    }
+}
+
+fn cache_control_is_1h(cc: &Value) -> bool {
+    cc.get("ttl")
         .and_then(Value::as_str)
         .is_some_and(|ttl| ttl.trim().eq_ignore_ascii_case("1h"))
+}
+
+fn block_has_1h_cache_control(block: &Value) -> bool {
+    block.get("cache_control").is_some_and(cache_control_is_1h)
 }
 
 fn has_1h_cache_breakpoints(
     system: Option<&[Value]>,
     tools: Option<&[Value]>,
     messages: &[Value],
+    top_level_cache_control: Option<&Value>,
 ) -> bool {
+    if top_level_cache_control.is_some_and(cache_control_is_1h) {
+        return true;
+    }
     if system.is_some_and(|blocks| blocks.iter().any(block_has_1h_cache_control)) {
         return true;
     }
@@ -4292,5 +4439,121 @@ mod tests {
         assert_eq!(off_body["temperature"], json!(0.3));
         assert_eq!(off_body["top_p"], json!(0.7));
         assert_eq!(off_body["top_k"], json!(16));
+    }
+
+    #[test]
+    fn anthropic_api_direct_preserves_top_level_cache_control_beta_budget_and_ttl_cap() {
+        // 1) Top-level 1h cache_control is preserved verbatim and triggers extended-cache-ttl beta.
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        req.items.push(FlatItem::user_text(0, "Automatic cache"));
+        req.passthrough.extra_fields.insert(
+            "cache_control".to_owned(),
+            json!({ "type": "ephemeral", "ttl": "1h", "scope": "global" }),
+        );
+        req.after_parse();
+
+        let ctx = SlotContext::new(
+            TargetChannel::ApiDirect(WireProtocol::Anthropic),
+            "ep-top-1",
+        );
+        let out_1h = AnthropicApiDirectBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(req.clone())), &ctx)
+            .unwrap();
+        assert_eq!(
+            out_1h.payload.cache_control,
+            Some(json!({ "type": "ephemeral", "ttl": "1h" })),
+            "top-level cache_control must be forwarded with illegal scope stripped"
+        );
+        let beta_1h = out_1h
+            .headers
+            .get("anthropic-beta")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            beta_1h.contains("extended-cache-ttl-2025-04-11"),
+            "top-level 1h cache_control must enable extended-cache-ttl beta, got: {beta_1h}"
+        );
+
+        // 2) Resolved 5m TTL (e.g. x-kin-cache-ttl: 5m or pinned 5m) caps top-level 1h -> 5m and omits 1h beta.
+        let out_5m = AnthropicApiDirectBuilder::default()
+            .with_cache_ttl(CacheTtl::FiveMin, true)
+            .fill(&AttemptDraft::from_shared(Arc::new(req.clone())), &ctx)
+            .unwrap();
+        assert_eq!(
+            out_5m.payload.cache_control,
+            Some(json!({ "type": "ephemeral", "ttl": "5m" }))
+        );
+        let beta_5m = out_5m
+            .headers
+            .get("anthropic-beta")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            !beta_5m.contains("extended-cache-ttl-2025-04-11"),
+            "5m-capped top-level cache_control must not attach extended-cache-ttl beta"
+        );
+
+        // 3) Sticky-rejected extended-cache-ttl beta also caps 1h -> 5m.
+        let mut rej_ctx = ctx.clone();
+        rej_ctx
+            .sticky_rejected_betas
+            .push("extended-cache-ttl-2025-04-11".to_owned());
+        let out_rej = AnthropicApiDirectBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(req)), &rej_ctx)
+            .unwrap();
+        assert_eq!(
+            out_rej.payload.cache_control,
+            Some(json!({ "type": "ephemeral", "ttl": "5m" }))
+        );
+
+        // 4) Monotonic TTL: 5m message block before top-level 1h downgrades top-level to 5m.
+        let mut mono_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        let mut u = FlatItem::user_text(0, "Earlier 5m");
+        u.cache_ttl = Some(CacheTtl::FiveMin);
+        mono_req.items.push(u);
+        mono_req.passthrough.extra_fields.insert(
+            "cache_control".to_owned(),
+            json!({ "type": "ephemeral", "ttl": "1h" }),
+        );
+        mono_req.after_parse();
+        let out_mono = AnthropicApiDirectBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(mono_req)), &ctx)
+            .unwrap();
+        assert_eq!(
+            out_mono.payload.cache_control,
+            Some(json!({ "type": "ephemeral", "ttl": "5m" }))
+        );
+
+        // 5) 4-breakpoint budget: 4 block markers + 1 top-level drops top-level so total stays <= 4.
+        let mut cap_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        for i in 0..4 {
+            let mut it = FlatItem::user_text(i, format!("msg {i}"));
+            it.cache_ttl = Some(CacheTtl::FiveMin);
+            cap_req.items.push(it);
+        }
+        cap_req.passthrough.extra_fields.insert(
+            "cache_control".to_owned(),
+            json!({ "type": "ephemeral", "ttl": "5m" }),
+        );
+        cap_req.after_parse();
+        let out_cap = AnthropicApiDirectBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(cap_req)), &ctx)
+            .unwrap();
+        assert!(
+            out_cap.payload.cache_control.is_none(),
+            "top-level cache_control must be dropped when 4 block breakpoints already fill the budget"
+        );
     }
 }

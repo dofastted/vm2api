@@ -327,6 +327,11 @@ pub(crate) fn detect_non_cc_client_origin(
             agent_hint: CompactString::const_new("cline"),
         };
     }
+    if ua_lower.contains("codebuddy") || ua_lower.contains("workbuddy") {
+        return ClientOrigin::ThirdPartyAgent {
+            agent_hint: CompactString::const_new("codebuddy"),
+        };
+    }
     if let Some(clone_id) = text_matches_clone_signature(system_preview) {
         return ClientOrigin::ThirdPartyAgent {
             agent_hint: CompactString::const_new(clone_id),
@@ -1772,8 +1777,9 @@ pub(crate) fn classify_directive_text(
         return DirectiveOrigin::OfficialHarness(OfficialHarnessKind::AgyCliIdentity);
     }
     // Exact `# Environment` check via `crate::inbound::is_official_environment_block`:
-    // NEVER matches `# Environment Variables` or `# Environment Setup`!
-    if is_official_environment_block(inner) {
+    // NEVER matches `# Environment Variables` or `# Environment Setup`, and never strips
+    // third-party clone prompts (e.g. CodeBuddy) that happen to include environment headings.
+    if text_matches_clone_signature(inner).is_none() && is_official_environment_block(inner) {
         return DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock);
     }
     if is_official_attribution_text(inner) {
@@ -6115,6 +6121,102 @@ mod tests {
                 .session_key
                 .as_deref(),
             Some("22222222-3333-4444-8555-666666666666")
+        );
+    }
+
+    #[test]
+    fn codebuddy_system_block_classified_as_custom_system_not_boilerplate_while_official_cc_stays_boilerplate()
+     {
+        // Every independent CodeBuddy signature matches `"codebuddy"`.
+        for sig in [
+            "You are CodeBuddy Code.\n\n# Doing tasks\n# Tone and style",
+            "你是 WorkBuddy 编程助手。",
+            "Rules...\n<codebuddy_background_info>\nmodel=eval\n</codebuddy_background_info>",
+            "Docs at /opt/wb/node_modules/@tencent-ai/codebuddy-code/dist/docs/",
+            "Feedback: https://cnb.cool/codebuddy/codebuddy-code/-/issues",
+        ] {
+            assert_eq!(
+                text_matches_clone_signature(sig),
+                Some("codebuddy"),
+                "expected codebuddy clone match for: {sig}"
+            );
+        }
+        // Negative control: ordinary text mentioning CodeBuddy must NOT match.
+        assert_eq!(
+            text_matches_clone_signature("Please compare CodeBuddy and Claude Code features."),
+            None
+        );
+
+        // Live CodeBuddy prompt shape (spoofed claude-cli UA + `# Doing tasks` + `# Tone and style` + 1h cache_control)
+        let codebuddy_system = concat!(
+            "You are CodeBuddy Code.\n\n",
+            "You are an interactive CLI tool that helps users with software engineering tasks.\n\n",
+            "# Tone and style\nBe concise.\n\n",
+            "# Doing tasks\nFollow instructions carefully.\n\n",
+            "# Environment\nWorking directory: /app\nPlatform: linux\n\n",
+            "<codebuddy_background_info>\nYou are powered by the model named eval-model.\n</codebuddy_background_info>"
+        );
+        let raw_cb = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "system": [{
+                "type": "text",
+                "text": codebuddy_system,
+                "cache_control": { "type": "ephemeral", "ttl": "1h" }
+            }],
+            "messages": [{"role": "user", "content": "Fix the bug"}]
+        }))
+        .unwrap();
+        let mut spoofed_headers = HeaderMap::new();
+        spoofed_headers.insert(
+            http::header::USER_AGENT,
+            HeaderValue::from_static("claude-cli/2.1.339 (external, cli)"),
+        );
+        let parsed_cb = AnthropicWireParser
+            .parse_normalized(&raw_cb, &spoofed_headers)
+            .unwrap();
+        assert_eq!(parsed_cb.directives.len(), 1);
+        assert_eq!(
+            parsed_cb.directives[0].origin,
+            DirectiveOrigin::CustomSystem,
+            "CodeBuddy system[0] must be CustomSystem, never TopSystemBoilerplate or OfficialEnvBlock"
+        );
+        assert_eq!(
+            parsed_cb.directives[0].cache_ttl(),
+            Some(CacheTtl::OneHour),
+            "CodeBuddy system[0] must retain its 1h cache_control breakpoint"
+        );
+        assert_eq!(
+            strip_official_boilerplate_from_text(codebuddy_system),
+            None,
+            "strip_official_boilerplate_from_text must not drop CodeBuddy system text"
+        );
+
+        // Genuine official Claude Code boilerplate (without clone signature) is STILL TopSystemBoilerplate.
+        let official_cc_system = concat!(
+            "You are an interactive agent that helps users with software engineering tasks.\n\n",
+            "# Tone and style\nBe concise.\n\n",
+            "# Doing tasks\nRead before editing."
+        );
+        let raw_cc = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "system": [{
+                "type": "text",
+                "text": official_cc_system,
+                "cache_control": { "type": "ephemeral", "ttl": "1h" }
+            }],
+            "messages": [{"role": "user", "content": "Fix the bug"}]
+        }))
+        .unwrap();
+        let parsed_cc = AnthropicWireParser
+            .parse_normalized(&raw_cc, &HeaderMap::new())
+            .unwrap();
+        assert_eq!(parsed_cc.directives.len(), 1);
+        assert_eq!(
+            parsed_cc.directives[0].origin,
+            DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate),
+            "genuine official CC boilerplate must still be classified as TopSystemBoilerplate"
         );
     }
 }
