@@ -20,13 +20,24 @@ const COLUMNS = [
   'note',
 ]
 
+function normalizeNullableInt(value) {
+  if (value == null || value === '') return null
+  const n = Number(value)
+  return Number.isFinite(n) ? Math.trunc(n) : null
+}
+
 function fromRow(row) {
   if (!row) return null
   let includes = null
   try {
     includes = row.includes_json ? JSON.parse(row.includes_json) : null
   } catch {}
-  return { ...row, includes }
+  return {
+    ...row,
+    size_bytes: normalizeNullableInt(row.size_bytes),
+    db_bytes: normalizeNullableInt(row.db_bytes),
+    includes,
+  }
 }
 
 export class BackupRepo {
@@ -46,6 +57,7 @@ export class BackupRepo {
     this._insert.run(
       ...COLUMNS.map((c) => {
         if (c === 'includes_json') return rec.includes ? JSON.stringify(rec.includes) : (rec.includes_json ?? null)
+        if (c === 'size_bytes' || c === 'db_bytes') return normalizeNullableInt(rec[c])
         return rec[c] ?? null
       }),
     )
@@ -91,6 +103,7 @@ export class BackupRepo {
     const placeholders = COLUMNS.map((_, i) => `$${i + 1}`).join(', ')
     const values = COLUMNS.map((c) => {
       if (c === 'includes_json') return rec.includes ? JSON.stringify(rec.includes) : (rec.includes_json ?? null)
+      if (c === 'size_bytes' || c === 'db_bytes') return normalizeNullableInt(rec[c])
       return rec[c] ?? null
     })
     const { rows } = await pgPool.query(

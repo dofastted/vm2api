@@ -124,6 +124,58 @@ test('tar is available in this environment', () => {
   assert.equal(tarAvailable(), true)
 })
 
+test('BackupRepo normalizes PG18 BIGINT size_bytes and db_bytes across sync/async reads and writes', async () => {
+  const tdb = await openTestDatabase({ prefix: 'vm2api_backup_repo_bigint', global: false })
+  try {
+    const repo = new BackupRepo(tdb.db, { pgPool: tdb.pgPool })
+    const rec1 = await repo.insertAsync({
+      id: 'pg_bk_1',
+      created_at: '2026-12-08T01:00:00.000Z',
+      kind: 'scheduled',
+      status: 'ok',
+      file_name: 'pg_bk_1.tar.gz',
+      size_bytes: 8_388_608,
+      db_bytes: 2_097_152,
+      includes: ['pg18'],
+    })
+    assert.strictEqual(rec1.size_bytes, 8_388_608)
+    assert.strictEqual(rec1.db_bytes, 2_097_152)
+    assert.deepEqual(rec1.includes, ['pg18'])
+
+    // Fractional and empty-string inputs must not trigger PG 22P02 invalid bigint syntax on insertAsync.
+    const rec2 = await repo.insertAsync({
+      id: 'pg_bk_frac',
+      created_at: '2026-12-08T01:05:00.000Z',
+      kind: 'manual',
+      status: 'failed',
+      size_bytes: 524288.9,
+      db_bytes: '',
+      error: 'aborted',
+    })
+    assert.strictEqual(rec2.size_bytes, 524288)
+    assert.strictEqual(rec2.db_bytes, null)
+
+    const recSync = repo.insert({
+      id: 'pg_bk_sync',
+      created_at: '2026-12-08T01:10:00.000Z',
+      kind: 'manual',
+      status: 'ok',
+      file_name: 'pg_bk_sync.tar.gz',
+      size_bytes: '1048576',
+      db_bytes: null,
+    })
+    assert.strictEqual(recSync.size_bytes, 1048576)
+    assert.strictEqual(recSync.db_bytes, null)
+
+    const listed = await repo.listAsync({ limit: 10 })
+    const hit = listed.find((r) => r.id === 'pg_bk_1')
+    assert.strictEqual(hit?.size_bytes, 8_388_608)
+    assert.strictEqual((await repo.lastSuccessfulAsync())?.size_bytes, 1048576)
+  } finally {
+    await tdb.close()
+  }
+})
+
 test('createBackup produces PG18 tar.gz with manifest v2 + db snapshot + vms + config, records ok', async (t) => {
   const { root, svc } = await setupBackupEnv(t)
   seedVm(root)
