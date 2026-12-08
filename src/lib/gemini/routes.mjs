@@ -7506,11 +7506,12 @@ function findCatalogModel(models, requestedId, { allowUnprefixedNonGemini = fals
   return list.find((m) => String(m?.id || '').toLowerCase() === canonical) || null
 }
 
-function beginSse(res) {
+function beginSse(res, extraHeaders = null) {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache',
     Connection: 'keep-alive',
+    ...(extraHeaders || {}),
   })
 }
 
@@ -8730,10 +8731,11 @@ export function createGeminiPublicHandler({
       }
       if (msgResults.length) continuationCallIds.unshift(...msgResults)
     }
+    let localToolDrainHeader = false
     const writeChunk = (text) => {
       if (!text || controller.signal.aborted) return
       if (!headersSent) {
-        beginSse(res)
+        beginSse(res, localToolDrainHeader ? { 'X-VM2API-Local-Tool-Drain': '1' } : null)
         headersSent = true
         downstreamKeepalive?.arm()
       }
@@ -8774,6 +8776,8 @@ export function createGeminiPublicHandler({
       pendingEncodedChunks = []
       firstThinkingAt = 0
       notifyCommitted = null
+      localToolDrainHeader = false
+      if (!res.headersSent) res.removeHeader?.('X-VM2API-Local-Tool-Drain')
       if (wantStream) {
         encoder = createGeminiProtocolStreamEncoder(protocol, {
           model: parsed.model,
@@ -9004,6 +9008,12 @@ export function createGeminiPublicHandler({
             }
           : {}),
         onResetStream: resetStreamBuffer,
+        onLocalToolDrain: () => {
+          if (!headersSent && !res.headersSent) {
+            localToolDrainHeader = true
+            res.setHeader?.('X-VM2API-Local-Tool-Drain', '1')
+          }
+        },
         onOutboundBody: (finalBody, meta = {}) => {
           lastOutboundBody = finalBody
           logBag.outbound_summary = summarizeBody(finalBody)
@@ -9090,6 +9100,15 @@ export function createGeminiPublicHandler({
       if (turnCompleted && lastIrPrefixCommit) {
         confirmSanitizerPrefix(lastIrPrefixCommit)
       }
+      if (!headersSent && !res.headersSent) {
+        if (turn?.local_tool_drain === true) {
+          localToolDrainHeader = true
+          res.setHeader?.('X-VM2API-Local-Tool-Drain', '1')
+        } else {
+          localToolDrainHeader = false
+          res.removeHeader?.('X-VM2API-Local-Tool-Drain')
+        }
+      }
       if (wantStream) {
         const closed = Boolean(res.destroyed || res.closed || res.writableEnded)
         if (!turn.passthroughHandled && !closed) {
@@ -9097,7 +9116,9 @@ export function createGeminiPublicHandler({
           writeChunk(encoder.finish())
         }
         if (!closed) {
-          if (!headersSent && !res.headersSent) beginSse(res)
+          if (!headersSent && !res.headersSent) {
+            beginSse(res, localToolDrainHeader ? { 'X-VM2API-Local-Tool-Drain': '1' } : null)
+          }
           res.end()
         }
         if (ownLogCtx && (!hasFinishHook || res.destroyed || res.closed)) finishOwnLog(200)
@@ -9135,6 +9156,10 @@ export function createGeminiPublicHandler({
     } catch (error) {
       downstreamKeepalive?.stop()
       applyErrorLog(error)
+      if (!headersSent && !res.headersSent) {
+        localToolDrainHeader = false
+        res.removeHeader?.('X-VM2API-Local-Tool-Drain')
+      }
       if (controller.signal.aborted) {
         logBag.error_code = 'gemini_inference_cancelled'
         logBag.final_state = 'cancelled'

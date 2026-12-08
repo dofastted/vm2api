@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import http from 'node:http'
 import { Readable } from 'node:stream'
 import test from 'node:test'
@@ -5933,4 +5934,296 @@ test('raw pre-commit local socket resets (ECONNRESET / EPIPE) classify as bridge
   })
   assert.equal(soloCalls, 2)
   assert.equal(soloRes.account_id, 'env-sock-solo')
+})
+
+test('Gemini public route marks zero-token local_tool_drain hops with X-VM2API-Local-Tool-Drain: 1 on SSE and JSON without leaking onto real turns or retries (#3251)', async () => {
+  const sseStream = (frames, headers = {}) => {
+    const s = Readable.from(frames.map((f) => Buffer.from(f, 'utf8')))
+    s.statusCode = 200
+    s.headers = { 'content-type': 'text/event-stream', ...headers }
+    return s
+  }
+  const drainMakeRes = () => {
+    const res = new EventEmitter()
+    res.headers = {}
+    res.statusCode = 200
+    res.chunks = []
+    res.writableEnded = false
+    res.headersSent = false
+    res.setHeader = (k, v) => {
+      res.headers[k.toLowerCase()] = v
+    }
+    res.removeHeader = (k) => {
+      delete res.headers[k.toLowerCase()]
+    }
+    res.getHeaders = () => ({ ...res.headers })
+    res.writeHead = (status, headers = {}) => {
+      res.statusCode = status
+      res.headersSent = true
+      for (const [k, v] of Object.entries(headers)) res.headers[k.toLowerCase()] = v
+    }
+    res.write = (chunk) => {
+      res.headersSent = true
+      res.chunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+      return true
+    }
+    res.end = (chunk) => {
+      if (chunk) res.write(chunk)
+      res.headersSent = true
+      res.writableEnded = true
+      res.emit('finish')
+      res.emit('close')
+    }
+    res.bodyText = () => res.chunks.join('')
+    res.jsonBody = () => JSON.parse(res.bodyText())
+    return res
+  }
+  const drainMakeReq = ({ url, body, headers = {} }) => {
+    const req = new EventEmitter()
+    req.method = 'POST'
+    req.url = url
+    req.body = body
+    req.headers = headers
+    req.socket = { remoteAddress: '127.0.0.1' }
+    req.apiKeyKind = 'managed'
+    req.apiKeyRecord = { id: 'key-gem-drain', user_id: 9, group_id: 1, group_type: 'gemini' }
+    return req
+  }
+  const drainJson = (res, status, payload) => {
+    res.writeHead(status, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify(payload))
+  }
+
+  const logs = []
+  let reqSeq = 0
+  const store = {
+    start: () => ({ request_id: `req-drain-${++reqSeq}`, t0: Date.now() }),
+    finish: (_ctx, bag) => logs.push(bag),
+  }
+
+  const convId = 'cs_drainhdr0123456789abcdef'
+  let callIndex = 0
+  const envs = [
+    {
+      id: 'env-drain-1',
+      proxy_id: 'px-1',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      models_discovered: true,
+      models: ['gemini-4-carbon-high'],
+      capabilities: [...FULL_GEMINI_CAPABILITIES],
+    },
+    {
+      id: 'env-drain-2',
+      proxy_id: 'px-2',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      models_discovered: true,
+      models: ['gemini-4-carbon-high'],
+      capabilities: [...FULL_GEMINI_CAPABILITIES],
+    },
+  ]
+
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: makeMockGeminiRuntime(),
+    directClient: {
+      resolveTarget: async () => ({
+        protocolCapabilities: {
+          internal_wire_protocols: ['raw', 'anthropic', 'gemini', 'openai-responses', 'openai-chat'],
+          provider_result_v2: true,
+        },
+      }),
+      openDirectStream: async () => {
+        callIndex += 1
+        if (callIndex === 1) {
+          return {
+            ok: true,
+            res: sseStream([
+              `data: ${JSON.stringify({
+                candidates: [
+                  {
+                    index: 0,
+                    content: { role: 'model', parts: [{ functionCall: { id: 'call_d_1', name: 'Read', args: {} } }] },
+                    finishReason: 'STOP',
+                  },
+                ],
+                modelVersion: 'gemini-4-carbon-high',
+                usageMetadata: { promptTokenCount: 1200, candidatesTokenCount: 45, totalTokenCount: 1245 },
+                craggeminiMeta: { conversation_id: convId, awaiting_tool_results: true },
+              })}\n\n`,
+            ]),
+          }
+        }
+        if (callIndex === 2) {
+          return {
+            ok: true,
+            res: sseStream([
+              `data: ${JSON.stringify({
+                candidates: [
+                  {
+                    index: 0,
+                    content: { role: 'model', parts: [{ functionCall: { id: 'call_d_2', name: 'Grep', args: {} } }] },
+                    finishReason: 'STOP',
+                  },
+                ],
+                modelVersion: 'gemini-4-carbon-high',
+                craggeminiMeta: { conversation_id: convId, awaiting_tool_results: true, local_tool_drain: true },
+              })}\n\n`,
+            ]),
+          }
+        }
+        if (callIndex === 3) {
+          return {
+            ok: true,
+            res: sseStream([
+              `data: ${JSON.stringify({
+                candidates: [
+                  {
+                    index: 0,
+                    content: { role: 'model', parts: [{ functionCall: { id: 'call_d_3', name: 'Glob', args: {} } }] },
+                    finishReason: 'STOP',
+                  },
+                ],
+                modelVersion: 'gemini-4-carbon-high',
+                craggeminiMeta: { conversation_id: convId, awaiting_tool_results: true, local_tool_drain: true },
+              })}\n\n`,
+            ]),
+          }
+        }
+        if (callIndex === 4) {
+          // Attempt 1 of Turn 4: sends X-Kin-Provider-Result local_tool_drain=true header then fails pre-commit on bridge disconnect
+          const failing = new Readable({
+            read() {
+              this.destroy(
+                Object.assign(new Error('bridge disconnected before first frame'), {
+                  status: 502,
+                  code: 'gemini_inference_failed',
+                  bridgeDisconnected: true,
+                  localError: true,
+                }),
+              )
+            },
+          })
+          failing.statusCode = 200
+          failing.headers = {
+            'content-type': 'text/event-stream',
+            'x-kin-provider-result': JSON.stringify({
+              conversation_id: convId,
+              awaiting_tool_results: true,
+              local_tool_drain: true,
+            }),
+          }
+          return { ok: true, res: failing }
+        }
+        return {
+          ok: true,
+          res: sseStream([
+            `data: ${JSON.stringify({
+              candidates: [
+                {
+                  index: 0,
+                  content: { role: 'model', parts: [{ text: 'All files inspected.' }] },
+                  finishReason: 'STOP',
+                },
+              ],
+              modelVersion: 'gemini-4-carbon-high',
+              usageMetadata: { promptTokenCount: 1500, candidatesTokenCount: 30, totalTokenCount: 1530 },
+              craggeminiMeta: { conversation_id: convId, awaiting_tool_results: false, local_tool_drain: false },
+            })}\n\n`,
+          ]),
+        }
+      },
+      cancelDirectTurn: async () => {},
+      invalidate() {},
+    },
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return { id: payload.id, proxy_id: 'px-1', auth_method: 'oauth' }
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async () => {
+      throw new Error('expected direct stream')
+    },
+    resolveProxy: () => 'socks5h://192.0.2.10:1080',
+  })
+
+  const handler = createGeminiPublicHandler({
+    json: drainJson,
+    readBody: async () => ({}),
+    scheduler,
+    requestLog: store,
+    groupsRepo: { rateMultiplier: () => 1 },
+  })
+
+  const tools = [{ functionDeclarations: [{ name: 'Read' }, { name: 'Grep' }, { name: 'Glob' }] }]
+
+  const res1 = drainMakeRes()
+  await handler(
+    drainMakeReq({
+      url: '/v1beta/models/gemini-4-carbon-high:streamGenerateContent?alt=sse',
+      body: { tools, contents: [{ role: 'user', parts: [{ text: 'inspect repo' }] }] },
+    }),
+    res1,
+  )
+  assert.equal(res1.statusCode, 200)
+  assert.equal(res1.headers['x-vm2api-local-tool-drain'], undefined)
+
+  const res2 = drainMakeRes()
+  await handler(
+    drainMakeReq({
+      url: '/v1beta/models/gemini-4-carbon-high:streamGenerateContent?alt=sse',
+      body: {
+        tools,
+        contents: [
+          { role: 'user', parts: [{ text: 'inspect repo' }] },
+          { role: 'model', parts: [{ functionCall: { id: 'call_d_1', name: 'Read', args: {} } }] },
+          { role: 'user', parts: [{ functionResponse: { id: 'call_d_1', name: 'Read', response: { ok: true } } }] },
+        ],
+      },
+    }),
+    res2,
+  )
+  assert.equal(res2.statusCode, 200)
+  assert.equal(res2.headers['x-vm2api-local-tool-drain'], '1')
+  assert.match(res2.bodyText(), /"name":"Grep"/)
+
+  const res3 = drainMakeRes()
+  await handler(
+    drainMakeReq({
+      url: '/v1beta/models/gemini-4-carbon-high:generateContent',
+      body: {
+        tools,
+        contents: [
+          { role: 'user', parts: [{ text: 'inspect repo' }] },
+          { role: 'model', parts: [{ functionCall: { id: 'call_d_1', name: 'Read', args: {} } }] },
+          { role: 'user', parts: [{ functionResponse: { id: 'call_d_1', name: 'Read', response: { ok: true } } }] },
+          { role: 'model', parts: [{ functionCall: { id: 'call_d_2', name: 'Grep', args: {} } }] },
+          { role: 'user', parts: [{ functionResponse: { id: 'call_d_2', name: 'Grep', response: { ok: true } } }] },
+        ],
+      },
+    }),
+    res3,
+  )
+  assert.equal(res3.statusCode, 200)
+  assert.equal(res3.headers['x-vm2api-local-tool-drain'], '1')
+  assert.equal(res3.jsonBody()?.candidates?.[0]?.content?.parts?.[0]?.functionCall?.name, 'Glob')
+
+  const res4 = drainMakeRes()
+  await handler(
+    drainMakeReq({
+      url: '/v1beta/models/gemini-4-carbon-high:streamGenerateContent?alt=sse',
+      body: {
+        tools,
+        contents: [
+          { role: 'user', parts: [{ text: 'inspect repo' }] },
+          { role: 'model', parts: [{ functionCall: { id: 'call_d_3', name: 'Glob', args: {} } }] },
+          { role: 'user', parts: [{ functionResponse: { id: 'call_d_3', name: 'Glob', response: { ok: true } } }] },
+        ],
+      },
+    }),
+    res4,
+  )
+  assert.equal(res4.statusCode, 200)
+  assert.equal(res4.headers['x-vm2api-local-tool-drain'], undefined)
+  assert.match(res4.bodyText(), /All files inspected\./)
 })
