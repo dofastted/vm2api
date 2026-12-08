@@ -952,6 +952,7 @@ export type Vm = {
 /** 全局排队：还没落到任何 VM 的请求数与上限 `routing.pool.queue_max`。 */
 export type PoolQueueSummary = {
   global_queue_depth: number
+  claude_queue_depth?: number
   queue_max: number
 }
 
