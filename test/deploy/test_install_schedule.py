@@ -25,7 +25,8 @@ def run_installer(command, response=None, extra_env=None, mock=None):
     if mock:
         script += mock + "\n"
     return subprocess.run(
-        ["bash", "-c", script + command],
+        ["bash", "-s"],
+        input=script + command,
         env=env, capture_output=True, text=True, timeout=10,
     )
 
@@ -201,6 +202,43 @@ fetch_file() {
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(local_compose.read_text(), "# custom ph24 overrides\nservices: {}\n")
             self.assertTrue((root / "docker-compose.local.yml.upstream").exists())
+            self.assertTrue((root / "store").is_dir())
+
+    def test_fetch_release_files_backs_up_changed_compose_and_skips_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            compose_file = root / "docker-compose.yml"
+            compose_file.write_text("# operator customized mount\nservices: {}\n")
+            mock = r'''
+fetch_file() {
+  local tag="$1" rel="$2" dest="$3"
+  printf 'upstream %s %s\n' "$tag" "$rel" > "$dest"
+}
+'''
+            res = run_installer(
+                'INSTALL_DIR="$TEST_ROOT"; HOST_ARCH=amd64; fetch_release_files v1.5.104',
+                mock=mock,
+                extra_env={"TEST_ROOT": str(root)},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(compose_file.read_text(), "upstream v1.5.104 docker-compose.yml\n")
+            self.assertEqual(
+                (root / "docker-compose.yml.bak").read_text(),
+                "# operator customized mount\nservices: {}\n",
+            )
+            self.assertIn("docker-compose.yml.bak", res.stdout)
+            self.assertIn("docker-compose.override.yml", res.stdout)
+
+            # Re-running with identical upstream content should not overwrite .bak or warn.
+            (root / "docker-compose.yml.bak").unlink()
+            res_same = run_installer(
+                'INSTALL_DIR="$TEST_ROOT"; HOST_ARCH=amd64; fetch_release_files v1.5.104',
+                mock=mock,
+                extra_env={"TEST_ROOT": str(root)},
+            )
+            self.assertEqual(res_same.returncode, 0, res_same.stderr)
+            self.assertFalse((root / "docker-compose.yml.bak").exists())
+            self.assertFalse((root / "docker-compose.yml.upstream").exists())
 
         with tempfile.TemporaryDirectory() as tmp:
             trace = Path(tmp) / "docker-trace"
@@ -275,7 +313,8 @@ class VmMaintainTests(unittest.TestCase):
         env.update(extra_env or {})
         script = DEFINITIONS + "\n" + mock + '\nset -- ' + " ".join(f'"{a}"' for a in cli_args) + "\n" + DISPATCH + TAIL
         return subprocess.run(
-            ["bash", "-c", script],
+            ["bash", "-s"],
+            input=script,
             env=env,
             capture_output=True,
             text=True,

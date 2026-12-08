@@ -24,6 +24,7 @@ const UNSCHEDULABLE_REASONS = Object.freeze({
   credential_refresh_failed: '刷新失败',
   credential_blocked: '凭证不可用',
   organization_disabled: '组织禁用',
+  account_verification: '需账号验证',
   proxy_required: '未绑代理',
   proxy_desynced: '代理失配',
   runtime_start_failed: '启动失败',
@@ -99,8 +100,9 @@ const STATELESS = [
   /^(wrap_connection_error|worker_transport_failure|worker_timeout|worker_process_exit|upstream_network_error|stream_interrupted|empty_response|incomplete_assistant|downstream_committed_or_incomplete|provider_timeout|client_cancelled|oauth_unconfirmed)$/,
   // Quota reset-boundary write-guard rejections (stale pre-reset samples ignored; never restrict a slot).
   /^(pre_reset_generation|pre_reset_started_at|pre_reset_probed_at|missing_reset_timing)$/,
-  // Worker answers that move the request to another slot without cooling this one down (continueWithoutCooldown).
-  /^(license_invalid|crag_prompt_replace_empty_unsupported)$/,
+  // Worker answers that move the request to another slot without cooling the account down
+  // (continueWithoutCooldown, or worker-local circuit failover such as CRAG principal_identity_drift).
+  /^(license_invalid|crag_prompt_replace_empty_unsupported|principal_identity_drift)$/,
   // Seat placement labels (why this VM was picked), not a slot condition.
   /^sticky$/,
 ]
@@ -204,6 +206,7 @@ export function applyScheduleOff(vm, off, { reason = null, now = Date.now(), pre
     delete vm.schedule_off
     delete vm.schedule_off_reason
     delete vm.unschedulable
+    if (vm.auto_stop?.state === 'pending') delete vm.auto_stop
   }
   stamp(vm, now)
   return deriveScheduleFields(vm, { preserveStatus })
@@ -222,6 +225,7 @@ export function applyClearUnschedulable(vm, { by, now = Date.now() } = {}) {
   if (!vm.unschedulable) return vm
   if (by === 'credential_present' && !NO_TICKET_REASONS.has(vm.unschedulable.reason)) return vm
   delete vm.unschedulable
+  if (vm.auto_stop?.state === 'pending') delete vm.auto_stop
   stamp(vm, now)
   return deriveScheduleFields(vm)
 }
@@ -352,6 +356,132 @@ function staleProxyHoldText(vm) {
   return '历史代理遗留'
 }
 
+const CANONICAL_RESTRICT_REASONS = new Set([
+  'seats_full',
+  'rate_limited_429',
+  'quota_gate_reached',
+  'new_sessions_blocked',
+  'active_hours_rest',
+])
+
+const CANONICAL_UNAVAILABLE_REASONS = new Set([
+  'disabled',
+  'permanent_ban',
+  'auth_dead',
+  'offline',
+  'proxy_not_ready',
+  'license_invalid',
+  'hard_fault_cooldown',
+])
+
+export function mapRestrictReasonCode(rawReason, scope = null) {
+  const code = String(rawReason || '')
+    .trim()
+    .toLowerCase()
+  if (!code) return scope === 'new_session' ? 'new_sessions_blocked' : null
+  if (CANONICAL_RESTRICT_REASONS.has(code)) return code
+  if (code === 'seats_full' || code === 'sessions_full') return 'seats_full'
+  if (code === 'rest_period' || code.includes('active_hours')) return 'active_hours_rest'
+  if (code === 'daily_session_limit' || code === 'new_sessions_blocked' || scope === 'new_session') {
+    if (/^(quota_|gate_)/.test(code)) return 'quota_gate_reached'
+    return 'new_sessions_blocked'
+  }
+  if (/^(quota_|gate_|weekly_split|fable_split|regular_split|fable_quota|account_quota_exhausted)/.test(code)) {
+    return 'quota_gate_reached'
+  }
+  if (
+    /^(rate_limited|rpm_limited|overloaded|provider_overloaded|cooldown|account_cooldown|node_cooldown|circuit_|restricted|auth_cooldown|maintenance|proxy_cooldown|kernel_faulted|worker_unhealthy|node_offline|license_)/.test(
+      code,
+    ) ||
+    /_rate_limited$/.test(code)
+  ) {
+    return 'rate_limited_429'
+  }
+  return 'rate_limited_429'
+}
+
+export function mapUnavailableReasonCode(rawReason, scheduleState = null) {
+  if (scheduleState === 'off') return 'disabled'
+  const code = String(rawReason || '')
+    .trim()
+    .toLowerCase()
+  if (!code) return 'disabled'
+  if (CANONICAL_UNAVAILABLE_REASONS.has(code)) return code
+  if (/^(disabled|schedulable_false|account_disabled|vm_disabled|schedule_off)$/.test(code)) return 'disabled'
+  if (/permanent_ban|account_suspended|organization_disabled|account_tos_disabled|tos_disabled/.test(code)) {
+    return 'permanent_ban'
+  }
+  if (/^(no_credential|account_missing|oauth_|credential_|auth_|reauth_required|account_verification)/.test(code)) {
+    return 'auth_dead'
+  }
+  if (/^(vm_stopped|vm_dead|vm_error|node_offline|worker_unhealthy|runtime_start_failed|env_not_ready)/.test(code)) {
+    return 'offline'
+  }
+  if (/^proxy_/.test(code)) return 'proxy_not_ready'
+  if (/license/.test(code)) return 'license_invalid'
+  if (/^(circuit_escalated|maintenance_failed|kernel_faulted|hard_fault)/.test(code)) return 'hard_fault_cooldown'
+  return 'hard_fault_cooldown'
+}
+
+/**
+ * Project canonical 2-state API fields (`availability_state`, `restricted`,
+ * `restrict_reasons`, `unavailable_reasons`, and transitional `schedule_state`)
+ * from Rust live node SSOT merged with local `resolveSlotState` verdict.
+ */
+export function projectTwoStateStatus({ triad = {}, liveNode = null } = {}) {
+  const localUnavailable = triad.schedule_state === 'off' || triad.schedule_state === 'unschedulable'
+  const localRestricted = !localUnavailable && triad.schedule_state === 'restricted'
+  const rustState =
+    liveNode && (liveNode.availability_state === 'available' || liveNode.availability_state === 'unavailable')
+      ? liveNode.availability_state
+      : null
+  const availability_state = localUnavailable || rustState === 'unavailable' ? 'unavailable' : 'available'
+
+  if (availability_state === 'unavailable') {
+    const reasons = new Set()
+    if (Array.isArray(liveNode?.unavailable_reasons)) {
+      for (const r of liveNode.unavailable_reasons) {
+        if (r) reasons.add(String(r))
+      }
+    }
+    if (localUnavailable || reasons.size === 0) {
+      reasons.add(
+        mapUnavailableReasonCode(triad.unschedulable_reason || liveNode?.unschedulable_reason, triad.schedule_state),
+      )
+    }
+    const transitionalState = triad.schedule_state === 'off' ? 'off' : 'unschedulable'
+    return {
+      availability_state: 'unavailable',
+      restricted: false,
+      restrict_reasons: [],
+      unavailable_reasons: [...reasons],
+      schedule_state: transitionalState,
+    }
+  }
+
+  const rReasons = new Set()
+  if (Array.isArray(liveNode?.restrict_reasons)) {
+    for (const r of liveNode.restrict_reasons) {
+      if (r) rReasons.add(String(r))
+    }
+  }
+  if (localRestricted) {
+    const mapped = mapRestrictReasonCode(triad.restriction_reason, triad.restriction_scope)
+    if (mapped) rReasons.add(mapped)
+  }
+  const restricted = Boolean(liveNode?.restricted === true || localRestricted || rReasons.size > 0)
+  return {
+    availability_state: 'available',
+    restricted,
+    restrict_reasons: [...rReasons],
+    unavailable_reasons: [],
+    // Transitional `schedule_state`: `'on'` whenever `available` (including restricted),
+    // while `restricted`, `restrict_reasons`, `restriction_reason`, `restriction_text`,
+    // `restriction_label`, and `restriction_until` carry the inline restriction badges.
+    schedule_state: 'on',
+  }
+}
+
 export function resolveSlotState({
   vm = {},
   availability = {},
@@ -366,6 +496,10 @@ export function resolveSlotState({
 } = {}) {
   const textOf = (reason) => stateOfReason(reason)?.text || null
   const base = {
+    availability_state: 'available',
+    restricted: false,
+    restrict_reasons: [],
+    unavailable_reasons: [],
     restriction_reason: null,
     restriction_text: null,
     restriction_until: null,
@@ -375,8 +509,20 @@ export function resolveSlotState({
     unschedulable_text: textOf(vm.unschedulable?.reason),
     unschedulable_detail: vm.unschedulable?.detail || null,
   }
+  const off = () => ({
+    ...base,
+    availability_state: 'unavailable',
+    restricted: false,
+    restrict_reasons: [],
+    unavailable_reasons: ['disabled'],
+    schedule_state: 'off',
+  })
   const unschedulable = (reason) => ({
     ...base,
+    availability_state: 'unavailable',
+    restricted: false,
+    restrict_reasons: [],
+    unavailable_reasons: [mapUnavailableReasonCode(reason, 'unschedulable')],
     schedule_state: 'unschedulable',
     unschedulable_reason: reason,
     unschedulable_text: textOf(reason),
@@ -386,13 +532,13 @@ export function resolveSlotState({
   // waiting to be switched back on.
   if (vm.unschedulable?.reason) return unschedulable(vm.unschedulable.reason)
   if (vm.schedule_off === true || (vm.schedulable === false && vm.schedule_manual === true)) {
-    return { ...base, schedule_state: 'off' }
+    return off()
   }
   // A record not yet migrated: its legacy reason decides.
   if (vm.schedulable === false && !vm.schedule_hold) {
     const legacy = stateOfReason(vm.schedule_disabled_reason)
     if (legacy?.state === 'unschedulable') return unschedulable(vm.schedule_disabled_reason)
-    if (!legacy || legacy.state !== 'restricted') return { ...base, schedule_state: 'off' }
+    if (!legacy || legacy.state !== 'restricted') return off()
   }
   if (availability?.key === 'none' || availability?.key === 'bad') {
     const reason = availability.reason || (availability.key === 'none' ? 'no_credential' : 'credential_refresh_failed')
@@ -402,15 +548,22 @@ export function resolveSlotState({
   // this has to win over quota, cooldown, and the final on.
   const down = hardDownReason(vm.status)
   if (down) return unschedulable(down)
-  const restricted = (reason, until, scope = 'slot', soft = false) => ({
-    ...base,
-    schedule_state: 'restricted',
-    restriction_reason: reason,
-    restriction_text: textOf(reason),
-    restriction_until: Number(until) > 0 ? Number(until) : null,
-    restriction_scope: scope,
-    restriction_soft: soft,
-  })
+  const restricted = (reason, until, scope = 'slot', soft = false) => {
+    const mapped = mapRestrictReasonCode(reason, scope)
+    return {
+      ...base,
+      availability_state: 'available',
+      restricted: true,
+      restrict_reasons: mapped ? [mapped] : [],
+      unavailable_reasons: [],
+      schedule_state: 'restricted',
+      restriction_reason: reason,
+      restriction_text: textOf(reason),
+      restriction_until: Number(until) > 0 ? Number(until) : null,
+      restriction_scope: scope,
+      restriction_soft: soft,
+    }
+  }
   if (vm.schedule_hold?.reason) {
     const stale = staleProxyHoldText(vm)
     const held = restricted(vm.schedule_hold.reason, null)

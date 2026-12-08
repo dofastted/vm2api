@@ -274,7 +274,7 @@ export function isThirdPartyClientMessage(message = '') {
 export const THIRD_PARTY_CLIENT_CLIENT_MESSAGE =
   '上游将此请求识别为第三方客户端调用，不按订阅额度计费，已拒绝。这不是内容拒答；原样重试会得到同样结果。'
 
-export const IMAGE_TOO_LARGE_MESSAGE = '图片过大,调整上传图片'
+export const IMAGE_TOO_LARGE_MESSAGE = '请求包含的图片体积或尺寸超出上限，请压缩或裁剪后重试'
 
 const IMAGE_DIMENSIONS_TOO_LARGE_MESSAGE = /image dimensions? exceed max allowed size/i
 
@@ -321,27 +321,6 @@ const REFUSAL_GUARD_MESSAGES = Object.freeze({
   session: `${REFUSAL_GUARD_MESSAGE} 这个会话此前被上游拒答。`,
   upstream: 'Anthropic refused this request under its usage policy. Do not retry this request.',
 })
-
-/**
- * Disguised overload response (HTTP 429 + Retry-After) used for temporary
- * JEV risk-control cooldowns so clients back off without probing the gate.
- */
-export function makePolicyOverloadError({ requestId, retryAfterSec = 600 } = {}) {
-  const secs =
-    Number.isFinite(Number(retryAfterSec)) && Number(retryAfterSec) > 0
-      ? Math.max(1, Math.ceil(Number(retryAfterSec)))
-      : 600
-  return {
-    ...makeError({
-      type: ErrorType.OVERLOADED,
-      code: ErrorCode.POOL_OVERLOADED,
-      message: CLIENT_POOL_BUSY_MESSAGE,
-      status: 429,
-      request_id: requestId,
-    }),
-    retryAfterSec: secs,
-  }
-}
 
 /** Policy blocks are non-retryable 400 rejections, not 403 auth/login failures. */
 export const POLICY_BLOCK_STATUS = 400
@@ -1307,6 +1286,35 @@ function terminalRelayDetails(status, body) {
   return {}
 }
 
+const BUN_FETCH_VERBOSE_RE =
+  /\s*(?:For more information,\s*)?pass\s+[`'" ]*verbose:\s*true[`'" ]*\s+in the second argument to fetch\(\)\.?\s*/gi
+const BUN_FETCH_NETWORK_HINT_RE = /\s*Is the computer able to access the url\??\s*/gi
+const RAW_BUN_SOCKET_ERROR_RE =
+  /(?:\b(?:ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|EAI_AGAIN|ConnectionRefused)\b|socket connection was closed unexpectedly|unable to connect\.?\s*$)/i
+
+/**
+ * Strip Bun/fetch internal diagnostic hints (e.g. `verbose: true` in fetch())
+ * and normalize raw socket-reset noise before exposing an error message to clients.
+ */
+export function sanitizeUpstreamTransportErrorMessage(message) {
+  if (typeof message !== 'string') return message
+  const trimmed = message.trim()
+  if (!trimmed) return message
+  const stripped = trimmed
+    .replace(BUN_FETCH_VERBOSE_RE, ' ')
+    .replace(BUN_FETCH_NETWORK_HINT_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const hadBunNoise = stripped !== trimmed
+  if (hadBunNoise || /socket connection was closed unexpectedly/i.test(stripped)) {
+    if (!stripped || RAW_BUN_SOCKET_ERROR_RE.test(stripped)) {
+      return 'Upstream connection was interrupted; please retry'
+    }
+    return stripped
+  }
+  return message
+}
+
 export function mapUpstreamError(status, body, headers = {}) {
   const upType = upstreamErrorType(body)
   const inboundCode = body?.error?.code || null
@@ -1344,6 +1352,9 @@ export function mapUpstreamError(status, body, headers = {}) {
     (upType ? body?.message : null) ||
     body?.raw ||
     null
+  if (typeof msg === 'string') {
+    msg = sanitizeUpstreamTransportErrorMessage(msg)
+  }
   const licenseCode = extractCragLicenseCode(body)
   if (licenseCode) {
     return makeError({

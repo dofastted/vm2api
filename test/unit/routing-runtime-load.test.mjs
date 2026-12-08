@@ -6,11 +6,12 @@ import path from 'node:path'
 import { buildRouting, buildVmDetail } from '../../src/lib/admin/panel-api.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { createRoutingRuntime } from '../../src/lib/admin/routing-runtime.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { OFFICIAL_CLI_VERSION } from '../../src/lib/identity/vm-identity.mjs'
 import { mergeCodexRuntimeIntoVm, setActiveCodexRuntimeStore } from '../../src/lib/pool/codex-runtime-store.mjs'
 import { createDailySessionGate } from '../../src/lib/pool/daily-session-gate.mjs'
 import { DEFAULT_CODEX_ROUTING } from '../../src/lib/protocol/codex-route.mjs'
+import { blockedClientsFromRouting } from '../../src/lib/identity/blocked-clients.mjs'
 
 function runtimeFor(file) {
   return createRoutingRuntime({ routingConfigPath: file })
@@ -132,6 +133,66 @@ test('Codex SessionGate config persists partial patches and reloads live', async
   }
 })
 
+test('PUT /api/panel/routing merges compatibility.blocked_clients per client instead of replacing the map', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'routing-blocked-clients-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const file = path.join(root, 'routing.json')
+  const routingConfig = {
+    compatibility: { cache_ttl: '1h', blocked_clients: { openclaw: true, t3_code: true } },
+    concurrency: {},
+    tiers: {},
+  }
+  fs.writeFileSync(file, JSON.stringify(routingConfig))
+  const runtime = persistHarness(root, file, routingConfig)
+  const result = {}
+  let patch
+  const handlePanel = createPanelHandler({
+    cfg: { paths: { project: root }, limits: { max_body_bytes: 4096 } },
+    routingConfig,
+    stickyRouter: { stats: () => ({}) },
+    persistRoutingPatch: (body) => runtime.persistRoutingPatch(body),
+    readBody: async () => patch,
+    requireAuth(req) {
+      req.apiKeyKind = 'master'
+      req.panelRole = 'admin'
+      return true
+    },
+    json(_res, status, body) {
+      Object.assign(result, { status, body })
+    },
+  })
+  const url = new URL('http://localhost/api/panel/routing')
+  const put = async (body) => {
+    patch = body
+    await handlePanel({ method: 'PUT' }, {}, url)
+    assert.equal(result.status, 200, JSON.stringify(result.body))
+  }
+  const expectBlocked = (map, on) => {
+    assert.deepEqual(routingConfig.compatibility.blocked_clients, map)
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).compatibility.blocked_clients, map)
+    assert.deepEqual(runtime.loadRoutingConfig().compatibility.blocked_clients, map)
+    assert.deepEqual(blockedClientsFromRouting(routingConfig), on)
+  }
+
+  // A patch naming one client leaves the other client's switch alone.
+  await put({ compatibility: { blocked_clients: { openclaw: false } } })
+  expectBlocked({ openclaw: false, t3_code: true }, ['t3_code'])
+  assert.equal(routingConfig.compatibility.cache_ttl, '1h')
+
+  // The panel sends the whole map; that still lands exactly as sent.
+  await put({ compatibility: { blocked_clients: { openclaw: true, t3_code: false } } })
+  expectBlocked({ openclaw: true, t3_code: false }, ['openclaw'])
+
+  // A compatibility patch without blocked_clients keeps the map.
+  await put({ compatibility: { cache_ttl: '5m' } })
+  expectBlocked({ openclaw: true, t3_code: false }, ['openclaw'])
+
+  // Unknown ids already in the stored map are kept, still ignored at read time.
+  routingConfig.compatibility.blocked_clients = { openclaw: true, t3_code: false, retired: true }
+  await put({ compatibility: { blocked_clients: { t3_code: true } } })
+  expectBlocked({ openclaw: true, t3_code: true, retired: true }, ['openclaw', 't3_code'])
+})
+
 test('routing persistence rejects invalid bot URLs before applying other changes', async () => {
   const routingConfig = { sticky: { enabled: true } }
   const runtime = createRoutingRuntime({ routingConfig })
@@ -142,15 +203,22 @@ test('routing persistence rejects invalid bot URLs before applying other changes
     }),
     { code: 'invalid_feishu_webhook' },
   )
+  await assert.rejects(
+    runtime.persistRoutingPatch({
+      sticky: { enabled: false },
+      notify: { dingtalk: { webhook: 'https://example.test/webhook' } },
+    }),
+    { code: 'invalid_dingtalk_webhook' },
+  )
   assert.deepEqual(routingConfig, { sticky: { enabled: true } })
 })
 
 test('successful model access clears its denial without promoting a Pro account to Max', async () => {
-  const { openDatabase, closeDatabase } = await import('../../src/lib/db/database.mjs')
   const { AccountQuota } = await import('../../src/lib/pool/account-quota.mjs')
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'routing-model-tier-'))
   fs.mkdirSync(path.join(root, 'vms'))
-  const db = openDatabase({ dataDir: path.join(root, 'data') })
+  const testDb = await openTestDatabase({ prefix: 'routing_model_tier', global: true })
+  const db = testDb.db
   const quota = new AccountQuota({ db })
   quota.ensure({ account_id: 'pro-account' })
   quota.setAccountTier('pro-account', 'pro')
@@ -177,7 +245,7 @@ test('successful model access clears its denial without promoting a Pro account 
   } finally {
     ctx.poolScheduler?.stopMaintenance()
     await ctx.poolScheduler?.maintenanceFlight
-    closeDatabase()
+    await testDb.close()
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
@@ -432,6 +500,7 @@ test('persistRoutingPatch writes persona_preset into Claude kernel system_layout
 
     const applied = await runtime.persistRoutingPatch({ compatibility: { persona_preset: 'zero' } })
     assert.equal(applied.kernel_persona.updated, 1)
+    assert.equal(applied.kernel_persona.skipped, 0)
 
     const kernel = JSON.parse(fs.readFileSync(path.join(vms, 'vm-claude', 'run', 'kernel.json'), 'utf8'))
     assert.equal(kernel.system_layout, 'zero')
@@ -654,7 +723,7 @@ test('loadRoutingConfig normalizes a missing or invalid vm section', () => {
       file,
       JSON.stringify({
         codex: { quota: { max_concurrency: 2 } },
-        vm: { memory: '3g', vcpus: 99, allow_tcg: 'yes' },
+        vm: { memory: '5g', vcpus: 99, allow_tcg: 'yes' },
       }),
     )
     const doc = runtimeFor(file).loadRoutingConfig()
@@ -785,12 +854,35 @@ test('PUT /api/panel/routing rejects an invalid vm patch before persist', async 
       response.body = payload
       return true
     },
-    readBody: async () => ({ vm: { memory: '3g' } }),
+    readBody: async () => ({ vm: { memory: '5g' } }),
   })
   await handlePanel({ method: 'PUT' }, {}, new URL('http://localhost/api/panel/routing'))
   assert.equal(response.status, 400)
   assert.equal(response.body?.error?.code, 'invalid_vm_config')
   assert.match(response.body?.error?.message, /memory/)
+})
+
+test('CRAG audit retention persists in routing and in the next kernel launch configuration', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-audit-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const routingFile = path.join(root, 'routing.json')
+  const vmId = 'vm-crag'
+  const slotDir = path.join(root, 'vms', vmId)
+  fs.mkdirSync(path.join(slotDir, 'run'), { recursive: true })
+  fs.writeFileSync(
+    path.join(root, 'vms', `${vmId}.json`),
+    JSON.stringify({ id: vmId, dataplane: 'crag', status: 'stopped' }),
+  )
+  const routingConfig = { concurrency: {}, tiers: {} }
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+  const runtime = persistHarness(root, routingFile, routingConfig)
+  await runtime.persistRoutingPatch({ telemetry: { audit_retention_days: 30 } })
+  const saved = JSON.parse(fs.readFileSync(routingFile, 'utf8'))
+  const kernel = JSON.parse(fs.readFileSync(path.join(slotDir, 'run', 'kernel.json'), 'utf8'))
+  assert.equal(saved.telemetry.audit_retention_days, 30)
+  assert.equal(kernel.telemetry.audit_retention_days, 30)
+  const publicRouting = await buildRouting({ routingConfig: saved, stickyRouter: { stats: () => ({}) } })
+  assert.equal(publicRouting.data.telemetry.audit_retention_days, 30)
 })
 
 test('PUT /api/panel/routing returns telemetry publication failures to the panel', async () => {
@@ -955,8 +1047,9 @@ test('daily_session_gate: loadRoutingConfig normalizes, persistRoutingPatch deep
   assert.deepEqual(built.data.quota.daily_session_gate, loaded.quota.daily_session_gate)
 
   // 2. persistRoutingPatch deep-merges partial daily_session_gate patches and reloads dailySessionGate
-  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
-  t.after(() => db.close())
+  const testDb = await openTestDatabase({ prefix: 'routing_daily_gate' })
+  t.after(() => testDb.close())
+  const db = testDb.db
   let routingConfig = loaded
   const dailySessionGate = createDailySessionGate({ getRoutingConfig: () => routingConfig, db })
   const runtime = createRoutingRuntime({
@@ -1095,8 +1188,9 @@ test('PATCH /api/panel/vms/:id daily_session_limit override (null/0/N, Codex for
   fs.writeFileSync(path.join(root, 'vms', 'vm-claude-1.json'), JSON.stringify(claudeVm))
   fs.writeFileSync(path.join(root, 'vms', 'vm-codex-1.json'), JSON.stringify(codexVm))
 
-  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
-  t.after(() => db.close())
+  const testDb = await openTestDatabase({ prefix: 'routing_daily_gate_detail' })
+  t.after(() => testDb.close())
+  const db = testDb.db
 
   const routingConfig = {
     quota: {
@@ -1148,7 +1242,10 @@ test('PATCH /api/panel/vms/:id daily_session_limit override (null/0/N, Codex for
   assert.equal(d0.daily_sessions.blocked, true)
   assert.equal(d0.daily_sessions.tier_key, 'pro')
   assert.equal(d0.daily_sessions.source, 'tier')
-  assert.equal(d0.schedule_state, 'restricted')
+  assert.equal(d0.availability_state, 'available')
+  assert.equal(d0.restricted, true)
+  assert.equal(d0.schedule_state, 'on')
+  assert.ok(d0.restrict_reasons.includes('new_sessions_blocked'))
   assert.equal(d0.restriction_scope, 'new_session')
   assert.equal(d0.restriction_reason, 'daily_session_limit')
   assert.equal(d0.restriction_text, '今日新会话上限')
@@ -1405,11 +1502,12 @@ test('P4: persistRoutingPatch serializes concurrent patches in FIFO order and av
 })
 
 test('PG2: initPoolRuntime skips synchronous attemptsRepo.cleanup when DB engine is postgres', async (t) => {
-  const { openDatabase, closeDatabase, getDb } = await import('../../src/lib/db/database.mjs')
+  const { getDb } = await import('../../src/lib/db/database.mjs')
   const { AccountQuota } = await import('../../src/lib/pool/account-quota.mjs')
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'routing-pg2-init-'))
   fs.mkdirSync(path.join(root, 'vms'))
-  const db = openDatabase({ dataDir: path.join(root, 'data') })
+  const testDb = await openTestDatabase({ prefix: 'routing_pg2_init', global: true })
+  const db = testDb.db
   const quota = new AccountQuota({ db })
   const origEngine = db.engine
   let attemptsCleanupRan = false
@@ -1435,7 +1533,7 @@ test('PG2: initPoolRuntime skips synchronous attemptsRepo.cleanup when DB engine
     db.engine = origEngine
     ctx.poolScheduler?.stopMaintenance()
     await ctx.poolScheduler?.maintenanceFlight
-    closeDatabase()
+    await testDb.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
 
@@ -1451,12 +1549,13 @@ test('PG2: initPoolRuntime skips synchronous attemptsRepo.cleanup when DB engine
 })
 
 test('issue #2201: PoolScheduler.startMaintenance defers initial tick and initPoolRuntime honors startMaintenance=false', async (t) => {
-  const { openDatabase, closeDatabase, getDb } = await import('../../src/lib/db/database.mjs')
+  const { getDb } = await import('../../src/lib/db/database.mjs')
   const { AccountQuota } = await import('../../src/lib/pool/account-quota.mjs')
   const { PoolScheduler } = await import('../../src/lib/pool/pool-scheduler.mjs')
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'routing-2201-maint-'))
   fs.mkdirSync(path.join(root, 'vms'))
-  const db = openDatabase({ dataDir: path.join(root, 'data') })
+  const testDb = await openTestDatabase({ prefix: 'routing_2201_maint', global: true })
+  const db = testDb.db
   const quota = new AccountQuota({ db })
   const origEngine = db.engine
   const schedulers = []
@@ -1466,7 +1565,7 @@ test('issue #2201: PoolScheduler.startMaintenance defers initial tick and initPo
       s?.stopMaintenance?.()
       await s?.maintenanceFlight
     }
-    closeDatabase()
+    await testDb.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
 
@@ -1581,4 +1680,57 @@ test('issue #2201: server.mjs defers requestLog cleanup and pool maintenance int
     bgBlock.includes('onLeaderStop(() => poolScheduler?.stopMaintenance?.())'),
     'background activation must stop poolScheduler maintenance on leader handover/shutdown',
   )
+})
+
+test('persistRoutingPatch skips kernel/Gemini sync on notify-only patch and reports zero skipped on Codex-only kernel sync', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-notify-codex-'))
+  const vms = path.join(root, 'vms')
+  const routingFile = path.join(root, 'routing.json')
+  fs.mkdirSync(vms, { recursive: true })
+  fs.writeFileSync(
+    path.join(vms, 'vm-codex-1.json'),
+    JSON.stringify({ id: 'vm-codex-1', platform: 'openai', family: 'codex', codex: {} }),
+  )
+  fs.writeFileSync(
+    path.join(vms, 'vm-codex-2.json'),
+    JSON.stringify({ id: 'vm-codex-2', platform: 'openai', family: 'codex', codex: {} }),
+  )
+  const routingConfig = {
+    compatibility: { cache_ttl: '1h', persona_preset: 'official_full' },
+    concurrency: {},
+    tiers: {},
+  }
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+  let geminiHostCalls = 0
+  try {
+    const runtime = createRoutingRuntime({
+      cfg: { paths: { project: root } },
+      routingConfigPath: routingFile,
+      routingConfig,
+      stickyRouter: { reloadConfig() {} },
+      accountQuota: {
+        reloadConfig() {},
+        applyTierConcurrency() {},
+        applyTierRpm() {},
+        repo: { get: () => null },
+      },
+      requestLog: { setConfig() {} },
+      callGeminiHost: async () => {
+        geminiHostCalls += 1
+        return { shards_updated: 2, shards_total: 2 }
+      },
+    })
+
+    const notifyOnly = await runtime.persistRoutingPatch({ notify: { quota_scope: 'all' } })
+    assert.equal(notifyOnly.kernel_persona, null)
+    assert.equal(notifyOnly.gemini_sync, null)
+    assert.equal(geminiHostCalls, 0)
+
+    const compatOnCodexOnly = await runtime.persistRoutingPatch({ compatibility: { persona_preset: 'zero' } })
+    assert.deepEqual(compatOnCodexOnly.kernel_persona, { updated: 0, skipped: 0 })
+    assert.equal(compatOnCodexOnly.gemini_sync, null)
+    assert.equal(geminiHostCalls, 0)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })

@@ -158,6 +158,39 @@ def _read_cached_project_id(profile):
         return None
 
 
+def _token_expiry_ms(token_doc):
+    if not isinstance(token_doc, dict):
+        return None
+    cred = token_doc.get("token") if isinstance(token_doc.get("token"), dict) else token_doc
+    if not isinstance(cred, dict):
+        return None
+    expiry = cred.get("expiry") or cred.get("expires_at") or cred.get("expiresAt")
+    if type(expiry) in (int, float) and expiry > 0:
+        return int(expiry) if expiry >= 10_000_000_000 else int(expiry * 1000)
+    if isinstance(expiry, str) and expiry.strip():
+        normalized = re.sub(r"\.[0-9]+", "", expiry.strip())
+        if normalized.endswith("Z"):
+            normalized = normalized[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(normalized)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return int(parsed.timestamp() * 1000)
+        except ValueError:
+            return None
+    return None
+
+
+def _token_has_refresh(token_doc):
+    if not isinstance(token_doc, dict):
+        return False
+    cred = token_doc.get("token") if isinstance(token_doc.get("token"), dict) else token_doc
+    if not isinstance(cred, dict):
+        return False
+    rt = cred.get("refresh_token") or cred.get("refreshToken")
+    return isinstance(rt, str) and bool(REFRESH_TOKEN_RE.fullmatch(rt))
+
+
 def _token_needs_refresh(token_doc, *, skew_seconds=300):
     if not isinstance(token_doc, dict):
         return True
@@ -167,24 +200,10 @@ def _token_needs_refresh(token_doc, *, skew_seconds=300):
     access = cred.get("access_token") or cred.get("accessToken")
     if not isinstance(access, str) or not access.strip():
         return True
-    expiry = cred.get("expiry") or cred.get("expires_at") or cred.get("expiresAt")
-    expires_at_ts = None
-    if type(expiry) in (int, float) and expiry > 0:
-        expires_at_ts = expiry / 1000.0 if expiry >= 10_000_000_000 else float(expiry)
-    elif isinstance(expiry, str) and expiry.strip():
-        normalized = re.sub(r"\.[0-9]+", "", expiry.strip())
-        if normalized.endswith("Z"):
-            normalized = normalized[:-1] + "+00:00"
-        try:
-            parsed = datetime.fromisoformat(normalized)
-            if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=timezone.utc)
-            expires_at_ts = parsed.timestamp()
-        except ValueError:
-            expires_at_ts = None
-    if expires_at_ts is None:
+    expires_at_ms = _token_expiry_ms(token_doc)
+    if expires_at_ms is None:
         return False
-    return expires_at_ts <= time.time() + skew_seconds
+    return (expires_at_ms / 1000.0) <= time.time() + skew_seconds
 
 
 def _redact_proxy_error(raw, proxy_url=None):
@@ -511,7 +530,12 @@ def refresh_oauth_token(
     is_gcp_tos=None,
 ):
     if not isinstance(refresh_token, str) or not REFRESH_TOKEN_RE.fullmatch(refresh_token):
-        return {"state": "reauth_required", "error": "invalid_refresh_token"}
+        return {
+            "state": "reauth_required",
+            "error": "invalid_refresh_token",
+            "error_kind": "grant_revoked",
+            "http_status": 401,
+        }
     provider = wif_provider.strip() if isinstance(wif_provider, str) else ""
     configured = _resolve_oauth_clients(oauth_clients)
     order = _oauth_client_order(
@@ -606,12 +630,34 @@ def refresh_oauth_token(
             continue
         break
 
-    if last_status in (400, 401, 403):
-        out = {"state": "reauth_required", "error": last_error or "refresh_rejected"}
+    err_lower = (last_error or "").strip().lower()
+    if last_status in (400, 401) and err_lower == "invalid_grant":
+        out = {
+            "state": "reauth_required",
+            "error": "invalid_grant",
+            "error_kind": "grant_revoked",
+            "http_status": last_status,
+        }
         if last_message:
             out["error_message"] = last_message
         return out
-    out = {"state": "error", "error": last_error or "refresh_transport_error"}
+    if last_status in (400, 401) and err_lower in ("invalid_client", "unauthorized_client"):
+        out = {
+            "state": "error",
+            "error": err_lower,
+            "error_kind": "oauth_client_mismatch",
+            "http_status": last_status,
+        }
+        if last_message:
+            out["error_message"] = last_message
+        return out
+    out = {
+        "state": "error",
+        "error": last_error
+        or ("refresh_http_error" if last_status else "refresh_transport_error"),
+        "error_kind": "transient",
+        "http_status": last_status or 502,
+    }
     if last_message:
         out["error_message"] = last_message
     return out
@@ -679,7 +725,12 @@ def probe_oauth_refresh_import(proxy_url, oauth_token, *, oauth_clients=None):
         extra["error_code"] = err_code
     if isinstance(err_msg, str) and err_msg:
         extra["error_message"] = err_msg
-    out = {"account": checked(refreshed.get("state") or "error", **extra)}
+    import_state = (
+        "reauth_required"
+        if refreshed.get("error_kind") == "oauth_client_mismatch"
+        else (refreshed.get("state") or "error")
+    )
+    out = {"account": checked(import_state, **extra)}
     if isinstance(err_code, str) and err_code:
         out["error"] = err_code
     if isinstance(err_msg, str) and err_msg:
@@ -924,10 +975,26 @@ def models(data, is_api_key=False, *, chat_only=False):
             {
                 "model": model,
                 "remaining_fraction": remaining,
-                "reset_at": text(quota.get("resetTime")),
+                "reset_at": _normalize_reset_time(quota.get("resetTime")),
             }
         )
     return sorted(names), sorted(quotas, key=lambda quota: quota["model"])
+
+
+def _normalize_reset_time(raw):
+    cleaned = text(raw)
+    if not cleaned:
+        return None
+    try:
+        iso = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+        parsed = datetime.fromisoformat(iso)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        if parsed.timestamp() <= 0:
+            return None
+    except ValueError:
+        pass
+    return cleaned
 
 
 def quota_groups(data):
@@ -966,7 +1033,7 @@ def quota_groups(data):
                     "id": identifier,
                     "period": period,
                     "remaining_fraction": remaining,
-                    "reset_at": text(bucket.get("resetTime")),
+                    "reset_at": _normalize_reset_time(bucket.get("resetTime")),
                 }
             )
         if windows:
@@ -1091,6 +1158,91 @@ def _fetch_available_models_request(
     return last_status, last_data
 
 
+def _refresh_error_account(refresh_res):
+    err = refresh_res.get("error") if isinstance(refresh_res, dict) else None
+    err_kind = refresh_res.get("error_kind") if isinstance(refresh_res, dict) else None
+    err_msg = refresh_res.get("error_message") if isinstance(refresh_res, dict) else None
+    http_status = refresh_res.get("http_status") if isinstance(refresh_res, dict) else None
+    if err == "oauth_client_not_configured" or err_kind == "oauth_client_not_configured":
+        return checked(
+            "error",
+            error_code="gemini_oauth_client_not_configured",
+            error_message=err_msg or "宿主未配置 OAuth 客户端凭证",
+            http_status=503,
+            error_kind="oauth_client_not_configured",
+        )
+    if err_kind == "oauth_client_mismatch" or err in ("invalid_client", "unauthorized_client"):
+        return checked(
+            "error",
+            error_code="gemini_oauth_client_mismatch",
+            error_message=err_msg or "OAuth 客户端凭证与刷新令牌不匹配，请检查宿主 OAuth 配置",
+            http_status=503,
+            error_kind="oauth_client_mismatch",
+        )
+    if isinstance(refresh_res, dict) and refresh_res.get("state") == "reauth_required":
+        return checked(
+            "reauth_required",
+            error_code="gemini_oauth_required",
+            error_message=err_msg or "Google OAuth 凭证刷新被拒绝，请重新完成授权",
+            http_status=http_status if isinstance(http_status, int) and http_status > 0 else 401,
+            error_kind=err_kind or "grant_revoked",
+        )
+    return checked(
+        "error",
+        error_code="gemini_proxy_error",
+        error_message=err_msg or "无法通过绑定代理刷新 Google OAuth 凭证",
+        http_status=http_status if isinstance(http_status, int) and http_status > 0 else 502,
+        error_kind=err_kind or "transient",
+    )
+
+
+def refresh_profile_oauth_token(
+    proxy_url,
+    profile,
+    *,
+    oauth_clients=None,
+    skew_seconds=600,
+    force=False,
+):
+    token = read_token(profile)
+    if token is None:
+        return {
+            **checked(
+                "reauth_required",
+                error_code="gemini_oauth_required",
+                error_message="缺少本地 OAuth 凭证文件，请重新完成授权",
+                http_status=401,
+                error_kind="grant_revoked",
+            ),
+            "refreshed": False,
+        }
+    if not _token_has_refresh(token):
+        return {
+            **checked("ok", refreshed=False, skipped=True, reason="no_refresh_token"),
+            "expires_at": _token_expiry_ms(token),
+        }
+    if not force and not _token_needs_refresh(token, skew_seconds=skew_seconds):
+        return {
+            **checked("ok", refreshed=False, skipped=True, reason="token_fresh"),
+            "expires_at": _token_expiry_ms(token),
+        }
+    merged, refresh_res = _refresh_profile_token(
+        proxy_url, profile, token, oauth_clients=oauth_clients
+    )
+    if merged is not None:
+        return {
+            **checked("ok", refreshed=True, skipped=False),
+            "expires_at": _token_expiry_ms(merged),
+            "expiry": (merged.get("token") or {}).get("expiry"),
+        }
+    if isinstance(refresh_res, dict):
+        return {**_refresh_error_account(refresh_res), "refreshed": False}
+    return {
+        **checked("ok", refreshed=False, skipped=True, reason="no_refresh_token"),
+        "expires_at": _token_expiry_ms(token),
+    }
+
+
 def probe_oauth(proxy_url, profile, *, oauth_clients=None):
     token = read_token(profile)
     if token is None:
@@ -1099,27 +1251,42 @@ def probe_oauth(proxy_url, profile, *, oauth_clients=None):
             error_code="gemini_oauth_required",
             error_message="缺少本地 OAuth 凭证文件，请重新完成授权",
             http_status=401,
+            error_kind="grant_revoked",
         )
     refreshed_already = False
+    pre_refresh_error = None
+    has_refresh = _token_has_refresh(token)
     configured_clients = _resolve_oauth_clients(oauth_clients)
-    if _token_needs_refresh(token) and configured_clients:
-        merged, _ = _refresh_profile_token(
-            proxy_url, profile, token, oauth_clients=oauth_clients
-        )
-        if merged is not None:
-            token = merged
-            refreshed_already = True
+    at_expired = _token_needs_refresh(token, skew_seconds=0)
+    if _token_needs_refresh(token):
+        if not configured_clients:
+            if at_expired and has_refresh:
+                return _refresh_error_account({"state": "error", "error": "oauth_client_not_configured"})
+        elif has_refresh:
+            merged, refresh_res = _refresh_profile_token(
+                proxy_url, profile, token, oauth_clients=oauth_clients
+            )
+            if merged is not None:
+                token = merged
+                refreshed_already = True
+            elif isinstance(refresh_res, dict):
+                if at_expired or refresh_res.get("state") == "reauth_required":
+                    return _refresh_error_account(refresh_res)
+                pre_refresh_error = refresh_res
     result = probe_oauth_token(proxy_url, token)
-    if (
-        result.get("state") == "reauth_required"
-        and not refreshed_already
-        and configured_clients
-    ):
-        merged, _ = _refresh_profile_token(
-            proxy_url, profile, token, oauth_clients=oauth_clients
-        )
-        if merged is not None:
-            result = probe_oauth_token(proxy_url, merged)
+    if result.get("state") == "reauth_required" and not refreshed_already:
+        if pre_refresh_error is not None:
+            return _refresh_error_account(pre_refresh_error)
+        if has_refresh:
+            if not configured_clients:
+                return _refresh_error_account({"state": "error", "error": "oauth_client_not_configured"})
+            merged, refresh_res = _refresh_profile_token(
+                proxy_url, profile, token, oauth_clients=oauth_clients
+            )
+            if merged is not None:
+                result = probe_oauth_token(proxy_url, merged)
+            elif isinstance(refresh_res, dict):
+                return _refresh_error_account(refresh_res)
     return result
 
 
@@ -1131,6 +1298,7 @@ def fetch_oauth_models(proxy_url, profile, *, project_id=None, oauth_clients=Non
             error_code="gemini_oauth_required",
             error_message="缺少本地 OAuth 凭证文件，请重新完成授权",
             http_status=401,
+            error_kind="grant_revoked",
         )
     refreshed_already = False
     if _token_needs_refresh(token):
@@ -1141,28 +1309,7 @@ def fetch_oauth_models(proxy_url, profile, *, project_id=None, oauth_clients=Non
             token = merged
             refreshed_already = True
         elif isinstance(refresh_res, dict):
-            err = refresh_res.get("error")
-            err_msg = refresh_res.get("error_message")
-            if err == "oauth_client_not_configured":
-                return checked(
-                    "error",
-                    error_code="gemini_oauth_client_not_configured",
-                    error_message=err_msg or "宿主未配置 OAuth 客户端凭证",
-                    http_status=503,
-                )
-            if refresh_res.get("state") == "reauth_required":
-                return checked(
-                    "reauth_required",
-                    error_code="gemini_oauth_required",
-                    error_message=err_msg or "Google OAuth 凭证刷新被拒绝，请重新完成授权",
-                    http_status=401,
-                )
-            return checked(
-                "error",
-                error_code="gemini_proxy_error",
-                error_message=err_msg or "无法通过绑定代理刷新 Google OAuth 凭证",
-                http_status=502,
-            )
+            return _refresh_error_account(refresh_res)
 
     credential = token.get("token") if isinstance(token, dict) else None
     access_token = credential.get("access_token") if isinstance(credential, dict) else None
@@ -1203,13 +1350,8 @@ def fetch_oauth_models(proxy_url, profile, *, project_id=None, oauth_clients=Non
                 project_id=effective_project,
                 prefer_empty_body=True,
             )
-        elif isinstance(refresh_res, dict) and refresh_res.get("error") == "oauth_client_not_configured":
-            return checked(
-                "error",
-                error_code="gemini_oauth_client_not_configured",
-                error_message=refresh_res.get("error_message") or "宿主未配置 OAuth 客户端凭证",
-                http_status=503,
-            )
+        elif isinstance(refresh_res, dict):
+            return _refresh_error_account(refresh_res)
 
     if status == 200:
         names, quotas = models(data)
@@ -1774,6 +1916,19 @@ if __name__ == "__main__":
             request["proxy_url"],
             sys.argv[2],
             oauth_clients=request.get("oauth_clients"),
+        )
+    elif sys.argv[1] == "oauth-token-refresh":
+        raw_skew = request.get("skew_seconds", 600)
+        try:
+            skew_seconds = max(0, min(int(raw_skew), 3600))
+        except (TypeError, ValueError):
+            skew_seconds = 600
+        result = refresh_profile_oauth_token(
+            request["proxy_url"],
+            sys.argv[2],
+            oauth_clients=request.get("oauth_clients"),
+            skew_seconds=skew_seconds,
+            force=bool(request.get("force")),
         )
     elif sys.argv[1] == "oauth-models":
         oauth_meta = request.get("oauth_token")

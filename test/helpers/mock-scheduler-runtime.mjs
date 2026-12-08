@@ -180,12 +180,15 @@ export function createMockSchedulerRuntime({
   onRelease = null,
 } = {}) {
   let leaseSeq = 0
+  let selectSeq = 0
   let rrCursor = 0
   let configVersion = 1
   const activeLeases = new Map()
   const activeCount = new Map()
+  const lastSelectedAt = new Map()
   const stickyBySession = new Map()
   const modelCooldowns = new Map()
+  const modelGroupQuotas = new Map()
   const unschedulableNodes = new Set()
   const heldVms = new Set()
   const failures = []
@@ -423,10 +426,51 @@ export function createMockSchedulerRuntime({
       return until > ts ? until : 0
     }
 
+    const bypassGroupQuota = Boolean(params.bypassModelGroupQuota || params.bypass_model_group_quota)
+    const modelGroup = String(params.modelGroup ?? params.model_group ?? '').trim()
+    let quotaEligible = candidates
+    if (nodeType === 'gemini_env' && !bypassGroupQuota && modelGroup) {
+      const exhaustedEntries = []
+      const remaining = []
+      for (const cand of candidates) {
+        const q = modelGroupQuotas.get(cand.nodeKey)?.get(modelGroup) || null
+        const resetPassed = q?.reset_at_ms != null && q.reset_at_ms > 0 && q.reset_at_ms <= ts
+        const isExhausted = Boolean(
+          q &&
+            !resetPassed &&
+            (q.exhausted === true || (typeof q.remaining_fraction === 'number' && q.remaining_fraction <= 0)),
+        )
+        if (isExhausted) exhaustedEntries.push({ cand, resetAtMs: q.reset_at_ms ?? null })
+        else remaining.push(cand)
+      }
+      if (!remaining.length && exhaustedEntries.length) {
+        const resets = exhaustedEntries.map((e) => Number(e.resetAtMs)).filter((ms) => Number.isFinite(ms) && ms > ts)
+        const retryAfterSec = resets.length ? Math.max(1, Math.ceil((Math.min(...resets) - ts) / 1000)) : null
+        const err = new SchedulerApiError({
+          status: 429,
+          code: 'gemini_quota_exhausted',
+          message: 'All authorized accounts for this model have exhausted their quota.',
+          ...(retryAfterSec != null ? { retryAfterSec } : {}),
+          explain: {
+            reason: 'quota_exhausted',
+            excluded: exhaustedEntries.map(({ cand }) => ({
+              node: cand.nodeKey,
+              node_key: cand.nodeKey,
+              reason: 'quota_exhausted',
+            })),
+          },
+        })
+        if (retryAfterSec != null) err.retryAfter = retryAfterSec
+        err.upstreamReason = 'quota_exhausted'
+        return { ok: false, error: err }
+      }
+      quotaEligible = remaining
+    }
+
     const unsaturated = (list) => list.filter((c) => (activeCount.get(c.nodeKey) || 0) < capFor(c, params))
 
-    const uncooled = candidates.filter((c) => !cooldownUntil(c))
-    const pool = uncooled.length ? uncooled : candidates
+    const uncooled = quotaEligible.filter((c) => !cooldownUntil(c))
+    const pool = uncooled.length ? uncooled : quotaEligible
     const isCooldownFallback = uncooled.length === 0
     const available = unsaturated(pool)
     if (!available.length) {
@@ -467,13 +511,19 @@ export function createMockSchedulerRuntime({
         }
       }
       const rest = available.filter((c) => !seen.has(c.nodeKey))
-      if (strat === 'round_robin' && rest.length > 0) {
-        const start = rrCursor++ % rest.length
-        for (let i = 0; i < rest.length; i++) {
-          list.push({ cand: rest[(start + i) % rest.length], why: 'round_robin' })
-        }
-      } else if (strat === 'fill') {
+      const normStrat = strat === 'round_robin' || strat === 'least_inflight_swrr' ? 'balanced' : strat
+      const weightOf = (cand) => Number(cand.raw?.policy?.weight ?? cand.raw?.weight ?? cand.weight ?? 10) || 10
+      const lastUsedOf = (cand) => {
+        const external =
+          cand.nodeType === 'gemini_env' && poolScheduler?.lastUsed?.size
+            ? poolScheduler.lastUsed.get(`gemini:${cand.nodeId}`) || 0
+            : 0
+        return external || lastSelectedAt.get(cand.nodeKey) || 0
+      }
+      if (normStrat === 'fill') {
         const sorted = [...rest].sort((a, b) => {
+          // Strict priority tier ALWAYS wins before intra-tier load/weight.
+          if (b.priority !== a.priority) return b.priority - a.priority
           const curA = activeCount.get(a.nodeKey) || 0
           const curB = activeCount.get(b.nodeKey) || 0
           const capA = capFor(a, params)
@@ -481,12 +531,31 @@ export function createMockSchedulerRuntime({
           const loadA = Number.isFinite(capA) ? curA / capA : curA
           const loadB = Number.isFinite(capB) ? curB / capB : curB
           if (loadB !== loadA) return loadB - loadA
-          if (b.priority !== a.priority) return b.priority - a.priority
+          const wDiff = weightOf(b) - weightOf(a)
+          if (wDiff !== 0) return wDiff
           return 0
         })
         for (const cand of sorted) list.push({ cand, why: 'fill' })
+      } else if (normStrat === 'cache_first') {
+        const sorted = [...rest].sort((a, b) => {
+          if (b.priority !== a.priority) return b.priority - a.priority
+          const luDiff = lastUsedOf(b) - lastUsedOf(a)
+          if (luDiff !== 0) return luDiff
+          const curA = activeCount.get(a.nodeKey) || 0
+          const curB = activeCount.get(b.nodeKey) || 0
+          const capA = capFor(a, params)
+          const capB = capFor(b, params)
+          const loadA = Number.isFinite(capA) ? curA / capA : curA
+          const loadB = Number.isFinite(capB) ? curB / capB : curB
+          if (loadB !== loadA) return loadB - loadA
+          const wDiff = weightOf(b) - weightOf(a)
+          if (wDiff !== 0) return wDiff
+          return 0
+        })
+        for (const cand of sorted) list.push({ cand, why: 'cache_first' })
       } else {
         const sorted = [...rest].sort((a, b) => {
+          if (b.priority !== a.priority) return b.priority - a.priority
           const curA = activeCount.get(a.nodeKey) || 0
           const curB = activeCount.get(b.nodeKey) || 0
           const capA = capFor(a, params)
@@ -494,12 +563,11 @@ export function createMockSchedulerRuntime({
           const loadA = Number.isFinite(capA) ? curA / capA : curA
           const loadB = Number.isFinite(capB) ? curB / capB : curB
           if (loadA !== loadB) return loadA - loadB
-          if (b.priority !== a.priority) return b.priority - a.priority
-          if (a.nodeType === 'gemini_env' && poolScheduler?.lastUsed?.size) {
-            const luA = poolScheduler.lastUsed.get(`gemini:${a.nodeId}`) || 0
-            const luB = poolScheduler.lastUsed.get(`gemini:${b.nodeId}`) || 0
-            if (luA !== luB) return luA - luB
-          }
+          const wDiff = weightOf(b) - weightOf(a)
+          if (wDiff !== 0) return wDiff
+          const luA = lastUsedOf(a)
+          const luB = lastUsedOf(b)
+          if (luA !== luB) return luA - luB
           return 0
         })
         for (const cand of sorted) list.push({ cand, why: 'balanced' })
@@ -530,6 +598,7 @@ export function createMockSchedulerRuntime({
         const picked = selectCandidate(params, { dryRun: false })
         if (picked.ok) {
           const { cand, why } = picked
+          lastSelectedAt.set(cand.nodeKey, ++selectSeq)
           bumpActive(cand.nodeKey, 1)
           const leaseId = `mock-lease-${++leaseSeq}`
           const rec = {
@@ -639,8 +708,11 @@ export function createMockSchedulerRuntime({
       for (const rec of activeLeases.values()) rec.releaseLock?.()
       activeLeases.clear()
       activeCount.clear()
+      lastSelectedAt.clear()
+      selectSeq = 0
       stickyBySession.clear()
       modelCooldowns.clear()
+      modelGroupQuotas.clear()
       unschedulableNodes.clear()
       heldVms.clear()
       failures.length = 0
@@ -741,6 +813,16 @@ export function createMockSchedulerRuntime({
         if (upd?.node_key && typeof upd.schedulable === 'boolean') {
           if (upd.schedulable) unschedulableNodes.delete(upd.node_key)
           else unschedulableNodes.add(upd.node_key)
+        }
+        if (upd?.node_key && upd.model_group_quotas && typeof upd.model_group_quotas === 'object') {
+          let map = modelGroupQuotas.get(upd.node_key)
+          if (!map) {
+            map = new Map()
+            modelGroupQuotas.set(upd.node_key, map)
+          }
+          for (const [gk, q] of Object.entries(upd.model_group_quotas)) {
+            if (q && typeof q === 'object') map.set(gk, q)
+          }
         }
       }
     },

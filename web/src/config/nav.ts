@@ -76,6 +76,8 @@ export const ROUTE_VIEWS = {
   '/logs': 'logs',
   '/cluster': 'cluster',
   '/vm': 'vm',
+  // 账号生命周期页面对所有拥有虚拟机视图的角色开放（admin / super / user），租户后端按归属隔离。
+  '/lifecycles': 'vm',
   '/import': 'import',
   '/pools': 'pools',
   '/specs': 'specs',

@@ -1,6 +1,11 @@
 import type { SupplierTag } from '@/features/afo/types'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
-import type { PoolBriefRef } from './panel-pools'
+import type {
+  MainPoolKind,
+  MainPoolLiveSummary,
+  PoolAvailabilityState,
+  PoolBriefRef,
+} from './panel-pools'
 import type { WindowEstimate } from './panel-pricing'
 
 /**
@@ -31,6 +36,22 @@ export type ProxyGeo = {
   timezone?: string | null
   checked_at?: string | null
   error?: string | null
+}
+
+/**
+ * 经代理到 `api.anthropic.com:443` 的 TLS 握手检测结果。纯信息：不参与代理健康判定，
+ * 不改 `status` / `latency_ms` / `last_error`。`mode: 'direct'` 是控制面本机直连，没有经过代理。
+ */
+export type ProxyAnthropicProbe = {
+  ok: boolean
+  /** 连代理开始到 TLS 握手完成的总耗时；失败为 null。 */
+  latency_ms: number | null
+  /** 失败时的稳定错误码，见 `proxy-anthropic.ts` 的 `ANTHROPIC_PROBE_CODES`。 */
+  code: string | null
+  error: string | null
+  mode: 'proxy' | 'direct'
+  /** ISO 时间。 */
+  checked_at: string
 }
 
 export type VmProxySnap = {
@@ -64,6 +85,8 @@ export type VmProxySnap = {
   geo?: ProxyGeo | null
   /** 公网 IPv6 出口地理位置；从未检测过为 null。 */
   geo_v6?: ProxyGeo | null
+  /** Anthropic 连通检测结果。null / 缺省 = 本进程内未检测，或代理被编辑后结果已失效。 */
+  anthropic?: ProxyAnthropicProbe | null
   /** 本地代理所在节点：池行是它那台 VPS（控制面为 null），槽位视图是槽所在节点。 */
   node_id?: string | null
   /**
@@ -128,14 +151,34 @@ export type VmTelemetryState = {
   last_error: string | null
 }
 
+export type CragTelemetryRuntimeStatus = {
+  enabled: boolean
+  opted_out: boolean
+  upload_confirmed: boolean
+  last_upload_at: string | null
+  last_attempt_at: string | null
+  last_error: string | null
+  audit_write_error: string | null
+  pending_events: number
+  sent_events_total: number
+  failed_batches_total: number
+}
+
 export type CragTelemetryState = {
   state: 'launch_policy'
   enabled: boolean | null
+  opted_out?: boolean
   error: string | null
   upload_confirmed: boolean
   upload_supported?: boolean
   last_upload_at?: string | null
+  last_attempt_at?: string | null
   last_error?: string | null
+  audit_write_error?: string | null
+  pending_events?: number | null
+  sent_events_total?: number | null
+  failed_batches_total?: number | null
+  upload_interval_seconds?: number | null
 }
 
 export type VmKernelHealth = {
@@ -146,15 +189,22 @@ export type VmKernelHealth = {
   worker_version?: string | null
   engine?: string | null
   provider?: string | null
+  /** ABI 2 多账号共享守护 (`shared`) 或 ABI 1 单槽进程 (`per-slot`). */
+  mode?: 'shared' | 'per-slot' | string | null
+  abi?: 1 | 2 | number | null
+  /** ABI 2 账号登錄表状态 (`empty` | `reconciling` | `ready`). */
+  registry_state?: 'empty' | 'reconciling' | 'ready' | string | null
   ready_slots?: number | null
   cli_pid?: number | null
   error_code?: string | null
   proxy_ok?: boolean | null
-  accounts?: number | null
+  accounts?:
+    number | { total?: number; ready?: number; failing?: number } | null
   vm_id?: string | null
   vm_telemetry?: boolean
   telemetry_ready?: boolean
   telemetry?: VmTelemetryState | null
+  crag_telemetry?: CragTelemetryRuntimeStatus | null
 }
 export type VmKernelSnapshot = {
   credential_owner?: string | null
@@ -181,8 +231,65 @@ export type VmCircuit = {
   open_ms: number
 }
 
-/** 槽位执行形态。缺省按 docker 展示。 */
-export type RuntimeType = 'docker' | 'kvm'
+/** 槽位执行形态。Codex 宿主机首选 `host`，旧槽缺省按 `docker` 展示。 */
+export type RuntimeType = 'host' | 'docker' | 'kvm'
+
+/** 统一物理机特征档案地理信息（复用 `unified-identity.mjs` 脱敏结构）。 */
+export type VmComputerGeo = {
+  country?: string | null
+  iso3166?: string | null
+  region?: string | null
+  region_code?: string | null
+  city?: string | null
+  timezone?: string | null
+  locale?: string | null
+  source?: string | null
+}
+
+/** `GET /vms/:id` 脱敏后的宿主机物理机特征档案（`sanitizeComputerProfileForApi`）。 */
+export type VmComputerProfile = {
+  schema_version?: number | null
+  provider?: 'codex' | 'gemini' | string | null
+  platform?: string | null
+  fingerprint_rev?: number | null
+  created_at?: string | null
+  updated_at?: string | null
+  egress?: {
+    bound_ip?: string | null
+    request_ip_address?: string | null
+    geo?: VmComputerGeo | null
+  } | null
+  device?: {
+    hostname?: string | null
+    mac_address?: string | null
+    machine_id?: string | null
+    hardware_uuid?: string | null
+    hardware_identifier?: string | null
+    device_fingerprint?: string | null
+    installation_id?: string | null
+    source_profile?: string | null
+    os_id?: string | null
+    os_name?: string | null
+    os_version?: string | null
+    os_release?: {
+      id?: string | null
+      version_id?: string | null
+    } | null
+    machine?: string | null
+    term?: string | null
+    timezone?: string | null
+    locale?: string | null
+  } | null
+  account?: {
+    email?: string | null
+    principal_email?: string | null
+    chatgpt_account_id?: string | null
+  } | null
+  telemetry?: {
+    enabled?: boolean | null
+    mode?: string | null
+  } | null
+}
 
 /** `GET /cluster/local` 与 `GET /vms/create-options` 的 KVM 探测。 */
 export type KvmProbe = {
@@ -319,6 +426,65 @@ export type ActiveUsageQueryResult = {
   settle_remaining_ms?: number
 }
 
+export type AutoStopSummary = {
+  state: 'pending' | 'completed' | 'cancelled'
+  reason: string
+  detected_at: string
+  due_at: string
+  remaining_sec: number | null
+  stopped_at: string | null
+  cancelled_at: string | null
+  attempts: number
+  last_error: string | null
+}
+
+export type AutoStopCancelResponse = {
+  cancelled: boolean
+  auto_stop: AutoStopSummary | null
+}
+
+export type CredentialLifecycleProvider = 'anthropic' | 'openai' | 'gemini'
+
+export type CredentialLifecycleProviderCounts = {
+  total: number
+  active: number
+  dead: number
+  unloaded: number
+}
+
+export type CredentialLifecycleOverviewSummary = {
+  total_imported: number
+  distinct_accounts: number
+  by_status: {
+    active: number
+    swapped: number
+    unloaded: number
+    revoked: number
+    banned: number
+    disabled: number
+    deleted: number
+    migrated: number
+  }
+  dead_total: number
+  by_provider: Record<
+    CredentialLifecycleProvider,
+    CredentialLifecycleProviderCounts
+  >
+  totals: {
+    requests: number
+    success_requests: number
+    error_requests: number
+    input_tokens: number
+    output_tokens: number
+    cache_read_tokens: number
+    cache_creation_tokens: number
+    total_tokens: number
+    total_cost: number
+    actual_cost: number
+    active_ms: number
+  }
+}
+
 export type CredentialLifecycleSummary = {
   lifecycle_id: string
   credential_key: string
@@ -327,12 +493,16 @@ export type CredentialLifecycleSummary = {
   slot_id?: string | null
   slot_code?: string | null
   email?: string | null
+  owner_user_id?: string | null
+  load_source?: string | null
   status: string
   loaded_at: string | null
   first_used_at?: string | null
   last_used_at?: string | null
   ended_at?: string | null
   end_reason?: string | null
+  end_detail?: string | null
+  actor?: string | null
   active_ms?: number | null
   total_ms?: number | null
   refresh_count?: number
@@ -356,6 +526,35 @@ export type CredentialLifecycleSummary = {
   actual_cost?: number
   avg_duration_ms?: number | null
   avg_ttft_ms?: number | null
+}
+
+export type CredentialLifecyclesResponse = {
+  lifecycles: CredentialLifecycleSummary[]
+  total: number
+  summary?: CredentialLifecycleOverviewSummary | null
+}
+
+export type CredentialLifecycleEvent = {
+  event_id: string
+  lifecycle_id: string | null
+  credential_key: string | null
+  provider: string
+  slot_id: string
+  slot_code: string | null
+  email: string | null
+  owner_user_id: string | null
+  event_type: string
+  reason: string | null
+  detail: string | null
+  actor: string
+  meta: Record<string, unknown> | null
+  created_at: string
+}
+
+export type CredentialLifecycleEventsResponse = {
+  events: CredentialLifecycleEvent[]
+  total: number
+  by_event_type: Record<string, number>
 }
 
 export type CredentialLifecycleAggregate = {
@@ -563,12 +762,14 @@ export type Vm = {
   crag_kernel_version?: 'legacy' | 'v2' | null
   resolved_crag_kernel_version?: 'legacy' | 'v2' | null
   kernel?: string
-  /** docker | kvm。缺省按 docker 展示。 */
+  /** host | docker | kvm。缺省按 docker 展示。 */
   runtime_type?: RuntimeType | null
-  /** 创建时固化的机器规格；旧槽可能缺省。 */
+  /** 创建时固化的机器规格；旧槽或宿主机槽可能缺省。 */
   machine?: VmMachine | null
   /** 观测到的客户机特征；列表也可能带上。缺省按未采集展示。 */
   physical_features?: VmPhysicalFeatures | null
+  /** 宿主机统一物理机特征档案（Codex 等宿主机路线，经脱敏白名单返回）。 */
+  computer_profile?: VmComputerProfile | null
 
   region?: string
   /** 槽位环境时区（容器 `TZ` + persona `# Environment`）。 */
@@ -615,6 +816,16 @@ export type Vm = {
         sessions_override: boolean
       })
     | null
+  /** 所属三主池（anthropic / openai / google），由 Rust SSOT 投影。 */
+  main_pool?: MainPoolKind
+  /** 顶层二态（available / unavailable）：受限账号保留在 available 内并自动沉底。 */
+  availability_state?: PoolAvailabilityState
+  /** 是否处于受限态（unavailable 时恒为 false）。 */
+  restricted?: boolean
+  /** 受限原因列表（seats_full / rate_limited_429 / quota_gate_reached / new_sessions_blocked / active_hours_rest）。 */
+  restrict_reasons?: string[]
+  /** 不可用原因列表（disabled / permanent_ban / auth_dead / offline / proxy_not_ready / license_invalid / hard_fault_cooldown）。 */
+  unavailable_reasons?: string[]
   /** 当前有效调度等级；自动模式范围 1～7，手动模式范围 1～10。 */
   schedule_level?: number
   /** 调度等级来源；缺失时按自动模式展示。 */
@@ -628,7 +839,7 @@ export type Vm = {
   /** 此刻是否在工作时段内；未设时段为 null。独立于 availability（它可能被冷却/额度盖住）。 */
   active_hours_active?: boolean | null
   rpm?: number
-  /** 同等级权重（只用于 Codex 选槽；Claude 预调度不看），不是调度等级。 */
+  /** 同优先级权重（1–100，默认 10；用于同级内按权重平衡/填充/缓存优先调度）。 */
   weight?: number
   inflight?: number
   allowed_models?: string[] | null
@@ -652,6 +863,7 @@ export type Vm = {
   credential_lifecycle?: CredentialLifecycleSummary | null
   credential_aggregate?: CredentialLifecycleAggregate | null
   credential_history?: CredentialLifecycleSummary[]
+  auto_stop?: AutoStopSummary | null
   expires_at?: string
   refreshed_at?: string
   oauth_source?: string
@@ -750,6 +962,7 @@ export type VmsListResponse = {
   total?: number
   proxy_pool?: Record<string, unknown>
   pool_queue?: PoolQueueSummary
+  main_pools?: Partial<Record<MainPoolKind, MainPoolLiveSummary>>
 }
 
 /** 单台 VM 的实时席位；缺席的 VM 表示空闲（全 0）。 */
@@ -759,6 +972,10 @@ export type PoolSeatLive = {
   queue_depth: number
   schedule_rank?: number | null
   schedule_rank_reason?: string | null
+  availability_state?: PoolAvailabilityState
+  restricted?: boolean
+  restrict_reasons?: string[]
+  unavailable_reasons?: string[]
   /** 正在这台 VM 上执行的请求数（含无席位探测与 pin）。 */
   inflight?: number
   /** 占着槽位的 session；旧帧可能没有。 */
@@ -768,6 +985,7 @@ export type PoolSeatLive = {
 /** `GET /api/panel/pool/stream` 的 `event: seats` 负载。 */
 export type PoolSeatSnapshot = PoolQueueSummary & {
   seats: Record<string, PoolSeatLive>
+  main_pools?: Partial<Record<MainPoolKind, MainPoolLiveSummary>>
   ts: number
 }
 
@@ -872,6 +1090,7 @@ export type VmDetailPayload = {
   credential_lifecycle?: CredentialLifecycleSummary | null
   credential_aggregate?: CredentialLifecycleAggregate | null
   credential_history?: CredentialLifecycleSummary[]
+  auto_stop?: AutoStopSummary | null
   billing?:
     | (Record<string, unknown> & {
         by_model?: VmBillingModelRow[]
@@ -912,6 +1131,8 @@ export type VmSeedSettings = {
   seed_files?: VmSeedFileObservation
   telemetry_log?: string[]
   telemetry_log_error?: string | null
+  telemetry_runtime?: CragTelemetryRuntimeStatus | null
+  upload_interval_seconds?: number
   saved?: boolean
   published?: boolean
   applied?: boolean

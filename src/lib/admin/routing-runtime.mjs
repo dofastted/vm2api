@@ -55,6 +55,11 @@ import {
 } from '../protocol/codex-route.mjs'
 import { normalizeToolResultPruneCacheMib } from '../protocol/tool-result-prune-cache.mjs'
 import { mergeGeminiRouting, normalizeGeminiRouting, validateGeminiRoutingPatch } from '../gemini/routing-config.mjs'
+import {
+  mergeAnthropicRouting,
+  normalizeAnthropicRouting,
+  validateAnthropicRoutingPatch,
+} from '../protocol/anthropic-brand-sanitizer.mjs'
 import { callGeminiHost } from '../gemini/routes.mjs'
 import {
   validateOpenAIQuotaPatch,
@@ -71,8 +76,10 @@ import { isCodexVm } from '../vm/vm-kind.mjs'
 import { syncCodexQuotaSchedule } from '../vm/vm-registry.mjs'
 import { normalizeVmConfig } from '../vm/machine-spec.mjs'
 import { normalizeCragZombieGuardConfig } from '../vm/crag-zombie-guard.mjs'
+import { normalizeDeadSlotReapConfig } from '../vm/dead-slot-reaper.mjs'
 import { applyNativeTelemetry } from '../vm/fleet-update.mjs'
 import {
+  telemetryAuditRetentionDays,
   telemetryDefaultEnabled,
   telemetryDisableNonessentialTraffic,
   telemetryUploadInterval,
@@ -97,6 +104,10 @@ export function createRoutingRuntime(ctx) {
       : ctx.geminiUsageProbeMonitor
   const getWarmup = () => ctx.warmupMonitor
   const getCragZombieGuard = () => ctx.cragZombieGuard
+  const getDeadSlotReaper = () =>
+    typeof ctx.getDeadSlotReaper === 'function' ? ctx.getDeadSlotReaper() : ctx.deadSlotReaper
+  const getLifecycleTracker = () =>
+    typeof ctx.getLifecycleTracker === 'function' ? ctx.getLifecycleTracker() : ctx.lifecycleTracker
   const getNotify = () => ctx.notifyMonitor
   const getDailySessionGate = () =>
     typeof ctx.getDailySessionGate === 'function' ? ctx.getDailySessionGate() : ctx.dailySessionGate
@@ -479,6 +490,15 @@ export function createRoutingRuntime(ctx) {
     if (applyLive) getCragZombieGuard()?.setConfig(target.crag_zombie_guard)
   }
 
+  function applyDeadSlotReapRoutingBody(body, previous = null, { target = getRouting(), applyLive = true } = {}) {
+    if (!body || typeof body !== 'object' || body.dead_slot_reap == null) return
+    target.dead_slot_reap = normalizeDeadSlotReapConfig({
+      ...(previous && typeof previous === 'object' ? previous : {}),
+      ...(body.dead_slot_reap && typeof body.dead_slot_reap === 'object' ? body.dead_slot_reap : {}),
+    })
+    if (applyLive) getDeadSlotReaper()?.setConfig?.(target.dead_slot_reap)
+  }
+
   function applyNotifyRoutingBody(body, previous = null, { target = getRouting(), applyLive = true } = {}) {
     if (!body || typeof body !== 'object' || body.notify == null) return
     target.notify = mergeNotifyConfig(previous, body.notify)
@@ -498,7 +518,13 @@ export function createRoutingRuntime(ctx) {
 
   function inferenceTouchesKernel(inference) {
     if (!inference || typeof inference !== 'object') return false
-    return ['session_idle_ttl_seconds', 'session_slots', 'prewarm_enabled'].some((key) => Object.hasOwn(inference, key))
+    return [
+      'session_idle_ttl_seconds',
+      'session_slots',
+      'prewarm_enabled',
+      'mode_b_builder_profile',
+      'mode_b_max_builders',
+    ].some((key) => Object.hasOwn(inference, key))
   }
 
   function reloadCragSessionPolicy(vm) {
@@ -536,7 +562,13 @@ export function createRoutingRuntime(ctx) {
   // Native slots hot-read kernel.json; publication must be acknowledged per VM.
   async function syncTelemetryUploadInterval(
     routingConfig,
-    { defaultEnabled = false, prevDefaultEnabled = false, disableNonessentialChanged = false } = {},
+    {
+      defaultEnabled = false,
+      prevDefaultEnabled = false,
+      disableNonessentialChanged = false,
+      auditRetentionChanged = false,
+      intervalChanged = false,
+    } = {},
   ) {
     const project = ctx.cfg.paths.project
     const applied = { updated: 0, queued: 0, skipped: 0, failed: [] }
@@ -545,6 +577,11 @@ export function createRoutingRuntime(ctx) {
     for (const { id } of listVms(project)) {
       const vm = getVm(project, id)
       if (!vm || isCodexVm(vm)) continue
+      const isCrag = resolveKernelDataplane(vm, routingConfig) === 'crag'
+      if (!isCrag && auditRetentionChanged && !intervalChanged && !optIn && !disableNonessentialChanged) {
+        applied.skipped += 1
+        continue
+      }
       if (optIn && vm.seed_policy?.telemetry_disabled !== false) {
         const vmPath = path.join(project, 'vms', `${id}.json`)
         const fresh = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
@@ -553,7 +590,7 @@ export function createRoutingRuntime(ctx) {
         atomicWriteJson(vmPath, fresh, { mode: 0o600 })
         optedIn += 1
       }
-      if (resolveKernelDataplane(vm, routingConfig) === 'crag' && !optIn && !disableNonessentialChanged) {
+      if (isCrag && !optIn && !disableNonessentialChanged && !auditRetentionChanged) {
         applied.skipped += 1
         continue
       }
@@ -571,6 +608,17 @@ export function createRoutingRuntime(ctx) {
         }
         if (!result.ok || !result.published) {
           applied.failed.push(vm.id)
+          continue
+        }
+        if (
+          auditRetentionChanged &&
+          isCrag &&
+          !optIn &&
+          !disableNonessentialChanged &&
+          result.applied &&
+          result.audit_retention_days === undefined
+        ) {
+          applied.skipped += 1
           continue
         }
         applied.updated += 1
@@ -625,6 +673,7 @@ export function createRoutingRuntime(ctx) {
     if (hasCodexQuota) validateOpenAIQuotaPatch(body.codex.quota)
     validateInferenceWebsocketPatch(body)
     validateGeminiRoutingPatch(body)
+    validateAnthropicRoutingPatch(body)
     validateQuotaRoutingPatch(body, currentRouting.quota)
     validateLoggingRoutingPatch(body, currentRouting.logging)
     const nextRedaction = body.redaction !== undefined ? normalizeRedaction(body.redaction, { strict: true }) : null
@@ -637,12 +686,14 @@ export function createRoutingRuntime(ctx) {
     const prevUsageProbe = draft.usage_probe
     const prevWarmup = draft.warmup
     const prevCragZombieGuard = draft.crag_zombie_guard
+    const prevDeadSlotReap = draft.dead_slot_reap
     const prevNotify = draft.notify
     const prevTiers = draft.tiers
     const prevDailySessionGate = draft.quota?.daily_session_gate
     const prevIdleMs = streamIdleTimeoutMs(currentRouting)
     const prevRequestBytes = maxRequestBytes(currentRouting)
     const prevUploadInterval = telemetryUploadInterval(currentRouting)
+    const prevAuditRetention = telemetryAuditRetentionDays(currentRouting)
     const prevDefaultEnabled = telemetryDefaultEnabled(currentRouting)
     const prevDisableNonessential = telemetryDisableNonessentialTraffic(currentRouting)
 
@@ -676,7 +727,19 @@ export function createRoutingRuntime(ctx) {
     }
     const nextSessionSlots = normalizeSessionSlots(draft.inference?.session_slots)
     if (body.compatibility) {
-      draft.compatibility = { ...(draft.compatibility || {}), ...body.compatibility }
+      const prevCompatibility = draft.compatibility || {}
+      draft.compatibility = { ...prevCompatibility, ...body.compatibility }
+      // blocked_clients is a map of independent per-client switches: a patch that
+      // names one client must not wipe the others. Merge it key by key; the panel
+      // still sends the full map, which this leaves unchanged.
+      const patchBlocked = body.compatibility.blocked_clients
+      if (patchBlocked && typeof patchBlocked === 'object' && !Array.isArray(patchBlocked)) {
+        const prevBlocked = prevCompatibility.blocked_clients
+        draft.compatibility.blocked_clients = {
+          ...(prevBlocked && typeof prevBlocked === 'object' && !Array.isArray(prevBlocked) ? prevBlocked : {}),
+          ...patchBlocked,
+        }
+      }
       delete draft.compatibility.persona_rules
       delete draft.compatibility.persona_leak_append
       // Unified SSOT: saving persona_preset retires stale crag_persona_preset drift.
@@ -702,6 +765,12 @@ export function createRoutingRuntime(ctx) {
       if (Object.prototype.hasOwnProperty.call(body.compatibility, 'preserve_pruned_tool_results')) {
         draft.compatibility.preserve_pruned_tool_results = draft.compatibility.preserve_pruned_tool_results === true
       }
+      if (
+        Object.prototype.hasOwnProperty.call(body.compatibility, 'materialize_remote_images') ||
+        draft.compatibility.materialize_remote_images == null
+      ) {
+        draft.compatibility.materialize_remote_images = draft.compatibility.materialize_remote_images !== false
+      }
       if (Object.prototype.hasOwnProperty.call(body.compatibility, 'tool_result_prune_cache_mib')) {
         draft.compatibility.tool_result_prune_cache_mib = normalizeToolResultPruneCacheMib(
           draft.compatibility.tool_result_prune_cache_mib,
@@ -716,6 +785,9 @@ export function createRoutingRuntime(ctx) {
     }
     if (body.codex) {
       const nextCodex = { ...(draft.codex || {}), ...body.codex }
+      if (body.codex.pool && typeof body.codex.pool === 'object' && !Array.isArray(body.codex.pool)) {
+        nextCodex.pool = { ...(draft.codex?.pool || {}), ...body.codex.pool }
+      }
       if (hasCodexQuota) {
         nextCodex.quota = mergeOpenAIQuotaPolicy(draft.codex?.quota, body.codex.quota)
       }
@@ -723,6 +795,9 @@ export function createRoutingRuntime(ctx) {
     }
     if (body.gemini) {
       draft.gemini = mergeGeminiRouting(draft.gemini, body.gemini)
+    }
+    if (body.anthropic) {
+      draft.anthropic = mergeAnthropicRouting(draft.anthropic, body.anthropic)
     }
     if (body.vm) {
       const prev = draft.vm && typeof draft.vm === 'object' ? draft.vm : {}
@@ -740,6 +815,9 @@ export function createRoutingRuntime(ctx) {
     }
     if (body.telemetry && typeof body.telemetry === 'object' && !Array.isArray(body.telemetry)) {
       const nextTelemetry = { ...(draft.telemetry || {}) }
+      if (Object.hasOwn(body.telemetry, 'audit_retention_days')) {
+        nextTelemetry.audit_retention_days = telemetryAuditRetentionDays({ telemetry: body.telemetry })
+      }
       if (Object.hasOwn(body.telemetry, 'upload_interval_seconds')) {
         nextTelemetry.upload_interval_seconds = telemetryUploadInterval({ telemetry: body.telemetry })
       }
@@ -756,6 +834,7 @@ export function createRoutingRuntime(ctx) {
     applyUsageProbeRoutingBody(body, prevUsageProbe, { target: draft, applyLive: false })
     applyWarmupRoutingBody(body, prevWarmup, { target: draft, applyLive: false })
     applyCragZombieGuardRoutingBody(body, prevCragZombieGuard, { target: draft, applyLive: false })
+    applyDeadSlotReapRoutingBody(body, prevDeadSlotReap, { target: draft, applyLive: false })
     applyNotifyRoutingBody(body, prevNotify, { target: draft, applyLive: false })
     draft.tiers = normalizeTiers(
       body.tiers ? mergeTierMaps(prevTiers, body.tiers) : prevTiers,
@@ -780,6 +859,7 @@ export function createRoutingRuntime(ctx) {
     if (body.usage_probe != null) getUsage()?.setConfig(routingConfig.usage_probe)
     if (body.warmup != null) getWarmup()?.setConfig(routingConfig.warmup)
     if (body.crag_zombie_guard != null) getCragZombieGuard()?.setConfig(routingConfig.crag_zombie_guard)
+    if (body.dead_slot_reap != null) getDeadSlotReaper()?.setConfig?.(routingConfig.dead_slot_reap)
     if (body.notify != null) getNotify()?.setConfig(routingConfig.notify)
     if (body.logging) {
       ctx.requestLog.setConfig({
@@ -800,12 +880,15 @@ export function createRoutingRuntime(ctx) {
         : { updated: 0, skipped: 0 }
     const idleChanged = streamIdleTimeoutMs(routingConfig) !== prevIdleMs
     const requestBytesChanged = maxRequestBytes(routingConfig) !== prevRequestBytes
+    const auditRetentionChanged = telemetryAuditRetentionDays(routingConfig) !== prevAuditRetention
+    const intervalChanged = telemetryUploadInterval(routingConfig) !== prevUploadInterval
     // Body limit is applied once, when axum builds DefaultBodyLimit.
     const kernelPersona =
       compatibilityTouchesKernel(body.compatibility) ||
       inferenceTouchesKernel(body.inference) ||
       idleChanged ||
-      requestBytesChanged
+      requestBytesChanged ||
+      auditRetentionChanged
         ? syncKernelPanelConfig(routingConfig)
         : null
     const reloadNeeded =
@@ -816,13 +899,13 @@ export function createRoutingRuntime(ctx) {
     const disableNonessential = telemetryDisableNonessentialTraffic(routingConfig)
     const disableNonessentialChanged = disableNonessential !== prevDisableNonessential
     const telemetrySync =
-      telemetryUploadInterval(routingConfig) !== prevUploadInterval ||
-      defaultEnabled !== prevDefaultEnabled ||
-      disableNonessentialChanged
+      intervalChanged || defaultEnabled !== prevDefaultEnabled || auditRetentionChanged || disableNonessentialChanged
         ? await syncTelemetryUploadInterval(routingConfig, {
             defaultEnabled,
             prevDefaultEnabled,
             disableNonessentialChanged,
+            auditRetentionChanged,
+            intervalChanged,
           })
         : null
     // Pool and failover settings hot-reload into the live scheduler and runner.
@@ -831,7 +914,9 @@ export function createRoutingRuntime(ctx) {
     if (body.failover) ctx.failoverRunner?.reloadConfig?.(routingConfig.failover || {})
     const kernelReload = await reloadNeeded
     let geminiSync = null
-    if (body.gemini) {
+    const geminiTouchesHost =
+      body.gemini && typeof body.gemini === 'object' && Object.keys(body.gemini).some((key) => key !== 'waf_sanitizer')
+    if (geminiTouchesHost) {
       try {
         getGeminiUsageProbe()?.reconfigure?.()
       } catch (err) {
@@ -901,8 +986,10 @@ export function createRoutingRuntime(ctx) {
       doc.websocket = normalizeInferenceWebsocket(doc.websocket)
       doc.codex = normalizeCodexRouting(doc.codex)
       doc.gemini = normalizeGeminiRouting(doc.gemini)
+      doc.anthropic = normalizeAnthropicRouting(doc.anthropic)
       doc.pool = normalizePoolRouting(doc.pool)
       doc.vm = normalizeVmConfig(doc.vm)
+      doc.dead_slot_reap = normalizeDeadSlotReapConfig(doc.dead_slot_reap)
       doc.quota = {
         ...(doc.quota && typeof doc.quota === 'object' && !Array.isArray(doc.quota) ? doc.quota : {}),
         daily_session_gate: normalizeDailySessionGate(doc.quota?.daily_session_gate),
@@ -1068,32 +1155,57 @@ export function createRoutingRuntime(ctx) {
       onCredentialFailure: ({ selected, policy }) => {
         if (!selected?.vmId) return
         const vmPath = path.join(ctx.cfg.paths.project, 'vms', `${selected.vmId}.json`)
+        const deadSlotReapConfig = getRouting()?.dead_slot_reap
+        const tracker = getLifecycleTracker()
         if (policy?.reason === 'oauth_revoked' || policy?.reason === 'oauth_invalid_grant') {
           try {
-            markVmRefreshError(vmPath, {
-              error: {
-                code: policy.reason === 'oauth_revoked' ? 'oauth_revoked' : 'invalid_grant',
-                message:
-                  policy.reason === 'oauth_revoked'
-                    ? 'OAuth access token has been revoked'
-                    : 'OAuth credential was rejected',
+            markVmRefreshError(
+              vmPath,
+              {
+                error: {
+                  code: policy.reason === 'oauth_revoked' ? 'oauth_revoked' : 'invalid_grant',
+                  message:
+                    policy.reason === 'oauth_revoked'
+                      ? 'OAuth access token has been revoked'
+                      : 'OAuth credential was rejected',
+                },
               },
-            })
+              { lifecycleTracker: tracker, deadSlotReapConfig, actor: 'system' },
+            )
           } catch {}
           return
         }
         if (policy?.reason === 'oauth_no_refresh' && shouldMarkMissingRefresh(selected.vm)) {
-          markUnschedulable(ctx.cfg.paths.project, selected.vmId, 'oauth_no_refresh')
+          markUnschedulable(
+            ctx.cfg.paths.project,
+            selected.vmId,
+            'oauth_no_refresh',
+            { message: policy?.detail?.message || 'OAuth credential has no refresh_token' },
+            { lifecycleTracker: tracker, deadSlotReapConfig, actor: 'system' },
+          )
         }
       },
       // Org refusal: 不可调度 even over the operator's "on"; only an operator action reopens it.
       onSchedulePause: ({ selected, policy }) => {
         if (!selected?.vmId) return
-        markUnschedulable(ctx.cfg.paths.project, selected.vmId, policy?.reason || 'organization_disabled', {
-          ...policy?.detail,
-          account_id: selected.accountId || null,
-          at: new Date().toISOString(),
-        })
+        const rawReason = policy?.reason || 'organization_disabled'
+        const canonicalReason = rawReason === 'account_disabled' ? 'organization_disabled' : rawReason
+        markUnschedulable(
+          ctx.cfg.paths.project,
+          selected.vmId,
+          canonicalReason,
+          {
+            ...policy?.detail,
+            ...(rawReason !== canonicalReason ? { original_reason: rawReason } : {}),
+            account_id: selected.accountId || null,
+            at: new Date().toISOString(),
+          },
+          {
+            lifecycleTracker: getLifecycleTracker(),
+            deadSlotReapConfig: getRouting()?.dead_slot_reap,
+            actor: 'system',
+          },
+        )
       },
     })
     setFailover(failoverRunner)
@@ -1105,6 +1217,7 @@ export function createRoutingRuntime(ctx) {
     applyHealthProbeRoutingBody,
     applyUsageProbeRoutingBody,
     applyWarmupRoutingBody,
+    applyDeadSlotReapRoutingBody,
     applyNotifyRoutingBody,
     applyRoutingConcurrency,
     applyRoutingTierConcurrency,

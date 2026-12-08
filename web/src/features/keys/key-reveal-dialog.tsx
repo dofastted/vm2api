@@ -1,5 +1,6 @@
 import { useRef } from 'react'
 import { toast } from 'sonner'
+import { NO_AUTOFILL_INPUT_PROPS } from '@/lib/autofill'
 import { copyText } from '@/lib/clipboard'
 import { Button } from '@/components/ui/button'
 import {
@@ -70,6 +71,7 @@ export function KeyRevealDialog({
           rows={2}
           aria-label='明文密钥'
           spellCheck={false}
+          {...NO_AUTOFILL_INPUT_PROPS}
           value={plain}
           onFocus={(e) => e.currentTarget.select()}
           className='w-full resize-none rounded-md border bg-muted/40 p-3 font-mono text-sm break-all outline-none focus-visible:ring-2 focus-visible:ring-ring'

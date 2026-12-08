@@ -31,6 +31,11 @@ export type PreviewEdit =
       field: 'name' | 'description'
       value: string
     }
+  | {
+      target: 'access_pass'
+      field: 'name' | 'description'
+      value: string
+    }
   // 推荐角标文案走 edit 通道而不是 layout 通道：父页的 crag-preview:layout
   // 只认 plan_columns / orders_position / featured_sku，其余 key 一律丢弃，
   // featured_label 在它的 crag-preview:edit 分支里以 target:'layout' 处理，
@@ -79,6 +84,18 @@ function validPlan(value: unknown): value is DraftPlan {
   )
 }
 
+function validAccessPass(value: unknown): boolean {
+  if (!record(value)) return false
+  return (
+    typeof value.enabled === 'boolean' &&
+    integer(value.amount_minor, 1) &&
+    integer(value.bonus_slots, 0) &&
+    integer(value.bonus_days, 1) &&
+    (value.name === undefined || text(value.name, 120)) &&
+    (value.description === undefined || text(value.description, 500))
+  )
+}
+
 function validCommerce(value: unknown): value is CommerceRules {
   if (!record(value)) return false
   return (
@@ -93,7 +110,8 @@ function validCommerce(value: unknown): value is CommerceRules {
     (value.custom_enabled === undefined ||
       typeof value.custom_enabled === 'boolean') &&
     (value.custom_renewable === undefined ||
-      typeof value.custom_renewable === 'boolean')
+      typeof value.custom_renewable === 'boolean') &&
+    (value.access_pass === undefined || validAccessPass(value.access_pass))
   )
 }
 

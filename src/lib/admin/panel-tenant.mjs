@@ -85,6 +85,18 @@ export function denyIfUserMissesKey(req, res, { apiKeyStore, json, keyId }) {
   return false
 }
 
+export async function denyIfUserMissesKeyAsync(req, res, { apiKeyStore, json, keyId }) {
+  const rec =
+    typeof apiKeyStore?.repo?.getByIdAsync === 'function'
+      ? await apiKeyStore.repo.getByIdAsync(keyId)
+      : apiKeyStore?.repo?.getById?.(keyId) || null
+  if (!panelOwnsKey(req, rec)) {
+    json(res, 404, { ok: false, error: { message: 'api key not found' } })
+    return true
+  }
+  return false
+}
+
 const PROXY_COLLECTION = new Set(['import', 'config', 'probe'])
 
 export function denyIfUserMissesProxy(req, res, { proxyPool, json, path }) {
@@ -92,7 +104,10 @@ export function denyIfUserMissesProxy(req, res, { proxyPool, json, path }) {
   if (ident.role !== 'user') return false
   const m = String(path || '').match(/^\/api\/panel\/proxies\/([^/]+)/)
   if (!m || PROXY_COLLECTION.has(m[1])) return false
-  const row = (proxyPool?.state?.proxies || []).find((p) => p.id === m[1])
+  const row =
+    typeof proxyPool?.getById === 'function'
+      ? proxyPool.getById(m[1])
+      : (proxyPool?.state?.proxies || []).find((p) => p.id === m[1])
   if (!row || proxyOwnerId(row) !== normalizeOwnerId(req.panelUserId)) {
     json(res, 404, { ok: false, error: { message: 'proxy not found' } })
     return true

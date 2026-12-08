@@ -7,7 +7,10 @@ import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 
+import { resolveDrainTimeoutMs } from '../../src/lib/http/graceful-shutdown.mjs'
+
 const exec = promisify(execFile)
+const composePath = path.resolve(import.meta.dirname, '../../docker-compose.yml')
 const script = path.resolve(import.meta.dirname, '../../scripts/panel-upgrade.sh')
 
 const FAKE_DOCKER = String.raw`#!/usr/bin/env node
@@ -35,8 +38,14 @@ if (args[0] === 'compose') {
   const interactive = args[1] === '-i'
   const fullCmd = args.slice(interactive ? 3 : 2)
   const cmd = args.slice(interactive ? 4 : 3)
+  if (fullCmd[0] === 'test' && fullCmd[1] === '-f' && String(fullCmd[2]).includes('update-crag.mjs')) {
+    process.exit(process.env.HAS_UPDATE_CRAG === '1' ? 0 : 1)
+  }
   if (fullCmd[0] === 'test' && fullCmd[1] === '-f' && String(fullCmd[2]).includes('vm-maintain.mjs')) {
     process.exit(process.env.HAS_VM_MAINTAIN === '1' ? 0 : 1)
+  }
+  if (fullCmd[0] === 'node' && String(fullCmd[1]).includes('update-crag.mjs')) {
+    process.exit(process.env.FAIL_UPDATE_CRAG === '1' ? 1 : 0)
   }
   if (cmd.some((part) => String(part).includes('fleet-services.mjs'))) process.exit(0)
   if (fullCmd[0] === 'node' && String(fullCmd[1]).includes('vm-maintain.mjs')) {
@@ -47,7 +56,7 @@ if (args[0] === 'compose') {
 } else { process.exit(2) }
 `
 
-async function runUpgrade({ source = true, arch = 'amd64', override, env = {} } = {}) {
+async function runUpgrade({ source = true, arch = 'amd64', override, env = {}, dotEnvExtra = '' } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-upgrade space-'))
   const bin = path.join(root, 'fake-bin')
   const log = path.join(root, 'calls.jsonl')
@@ -97,16 +106,23 @@ async function runUpgrade({ source = true, arch = 'amd64', override, env = {} } 
     fs.writeFileSync(
       path.join(bin, 'git'),
       '#!/usr/bin/env node\n' +
-        'if (process.argv[2] === "checkout") ' +
-        'require("node:fs").writeFileSync("src/config/routing.json", "release defaults\\n")\n',
+        'if (process.argv[2] === "checkout") {\n' +
+        '  const fs = require("node:fs");\n' +
+        '  fs.writeFileSync("src/config/routing.json", "release defaults\\n");\n' +
+        '  fs.writeFileSync("src/config/claude-code-spec.json", JSON.stringify({ claude_version: "2.1.337" }) + "\\n");\n' +
+        '}\n',
       { mode: 0o755 },
     )
     fs.writeFileSync(path.join(bin, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
     fs.writeFileSync(path.join(root, 'VERSION'), '1.2.6\n')
     fs.writeFileSync(bootVersion, 'v1.2.6')
-    fs.writeFileSync(path.join(root, '.env'), 'VM2API_ADMIN_PASSWORD=keep-me\nVM2API_IMAGE_TAG=v1.2.6\n')
+    fs.writeFileSync(path.join(root, '.env'), `VM2API_ADMIN_PASSWORD=keep-me\nVM2API_IMAGE_TAG=v1.2.6\n${dotEnvExtra}`)
     fs.mkdirSync(path.join(root, 'src/config'), { recursive: true })
     fs.writeFileSync(path.join(root, 'src/config/routing.json'), 'operator config\n')
+    fs.writeFileSync(
+      path.join(root, 'src/config/claude-code-spec.json'),
+      JSON.stringify({ claude_version: '2.1.321' }) + '\n',
+    )
     if (source) fs.mkdirSync(path.join(root, '.git'))
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
     const args = [
@@ -152,6 +168,9 @@ async function runUpgrade({ source = true, arch = 'amd64', override, env = {} } 
       env: fs.readFileSync(path.join(root, '.env'), 'utf8'),
       version: fs.readFileSync(path.join(root, 'VERSION'), 'utf8'),
       routing: fs.readFileSync(path.join(root, 'src/config/routing.json'), 'utf8'),
+      claudeCodeSpec: fs.existsSync(path.join(root, 'src/config/claude-code-spec.json'))
+        ? fs.readFileSync(path.join(root, 'src/config/claude-code-spec.json'), 'utf8')
+        : '',
       cragOverlays: fs
         .readdirSync(root)
         .filter((file) => file.startsWith('.vm2api-crag-host-machine-id.'))
@@ -176,6 +195,12 @@ test('source upgrade builds the backend, preserves overrides, recreates it, and 
   const up = result.calls.find((args) => args.includes('up'))
   assert.ok(up.includes('--force-recreate'))
   assert.ok(up.includes('--no-deps'))
+  const timeoutIdx = up.indexOf('-t')
+  assert.ok(
+    timeoutIdx !== -1,
+    'panel upgrade must pass an explicit stop timeout so pre-existing containers are not SIGKILLed at 10s',
+  )
+  assert.equal(up[timeoutIdx + 1], '45')
   assert.ok(up.includes('vm2api'))
   assert.ok(result.calls.some((args) => args[0] === 'exec'))
   assert.match(result.stdout, /restarted and verified at v1\.2\.7/)
@@ -374,4 +399,138 @@ test('panel upgrade runs unified vm-maintain remediation when present and fails 
   })
   assert.equal(failRun.code, 1)
   assert.match(failRun.stderr, /VM maintenance\/disk remediation failed/)
+})
+
+test('panel upgrade refreshes claude-code-spec.json while preserving routing.json and runs update-crag.mjs before fleet-services.mjs with fault tolerance', async () => {
+  const srcRun = await runUpgrade({ source: true, arch: 'amd64', env: { HAS_UPDATE_CRAG: '1' } })
+  assert.equal(srcRun.code, 0, srcRun.stderr)
+  assert.equal(srcRun.routing, 'operator config\n')
+  assert.equal(JSON.parse(srcRun.claudeCodeSpec).claude_version, '2.1.337')
+
+  const updateCragIdx = srcRun.calls.findIndex(
+    (args) => args[0] === 'exec' && args[2] === 'node' && args.includes('/opt/vm2api/scripts/update-crag.mjs'),
+  )
+  const fleetIdx = srcRun.calls.findIndex(
+    (args) => args[0] === 'exec' && args[2] === 'node' && args.includes('/opt/vm2api/scripts/fleet-services.mjs'),
+  )
+  assert.ok(updateCragIdx >= 0, 'expected update-crag.mjs call on amd64 upgrade')
+  assert.ok(fleetIdx > updateCragIdx, 'expected update-crag.mjs to run before fleet-services.mjs')
+  assert.deepEqual(srcRun.calls[updateCragIdx].slice(0, 5), [
+    'exec',
+    'custom-control',
+    'node',
+    '/opt/vm2api/scripts/update-crag.mjs',
+    '/opt/vm2api',
+  ])
+
+  // Fault tolerance: a non-zero update-crag.mjs warning must not abort an already-verified panel upgrade.
+  const warnRun = await runUpgrade({
+    source: false,
+    arch: 'amd64',
+    env: { HAS_UPDATE_CRAG: '1', FAIL_UPDATE_CRAG: '1' },
+  })
+  assert.equal(warnRun.code, 0, warnRun.stderr)
+  assert.match(warnRun.stderr, /WARNING: CRAG\/Claude Code slot sync reported an error/)
+  assert.ok(
+    warnRun.calls.some(
+      (args) => args[0] === 'exec' && args[2] === 'node' && args.includes('/opt/vm2api/scripts/fleet-services.mjs'),
+    ),
+  )
+})
+
+test('panel upgrade refuses target >= v2.0.0 on unmigrated SQLite (amd64 and arm64) without mutating .env or containers', async () => {
+  for (const { label, arch, override, relDb } of [
+    { label: 'amd64', arch: 'amd64', override: 'docker-compose.override.yml', relDb: 'data/kin.db' },
+    { label: 'arm64', arch: 'arm64', override: 'docker-compose.arm64.yml', relDb: '.local/arm64/data/kin.db' },
+  ]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), `vm2api-upgrade-v2-guard-${label}-`))
+    const bin = path.join(root, 'fake-bin')
+    const log = path.join(root, 'calls.jsonl')
+    try {
+      fs.mkdirSync(bin)
+      fs.mkdirSync(path.dirname(path.join(root, relDb)), { recursive: true })
+      fs.writeFileSync(path.join(root, relDb), 'sqlite-placeholder')
+      fs.writeFileSync(path.join(bin, 'docker'), FAKE_DOCKER, { mode: 0o755 })
+      fs.writeFileSync(path.join(bin, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+      fs.writeFileSync(path.join(root, 'VERSION'), '1.5.160\n')
+      fs.writeFileSync(path.join(root, '.env'), 'VM2API_ADMIN_PASSWORD=keep-me\nVM2API_IMAGE_TAG=v1.5.160\n')
+      let err = null
+      try {
+        await exec(
+          'sh',
+          [
+            script,
+            root,
+            'stack',
+            'vm2api',
+            'old-id',
+            'v2.0.0',
+            arch,
+            path.join(root, 'docker-compose.yml'),
+            path.join(root, override),
+          ],
+          {
+            env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, TEST_LOG: log },
+            timeout: 15000,
+          },
+        )
+      } catch (e) {
+        err = e
+      }
+      assert.ok(err, `${label}: expected panel-upgrade.sh to fail`)
+      assert.equal(err.code, 78, `${label}: expected exit 78, got ${err.code}: ${err.stderr}`)
+      assert.match(err.stderr, /--migrate-pg/)
+      assert.match(err.stderr, /--keep-sqlite/)
+      assert.equal(fs.existsSync(log), false, `${label}: must not invoke docker when blocked`)
+      assert.equal(
+        fs.readFileSync(path.join(root, '.env'), 'utf8'),
+        'VM2API_ADMIN_PASSWORD=keep-me\nVM2API_IMAGE_TAG=v1.5.160\n',
+      )
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }
+})
+
+test('docker-compose.yml and panel-upgrade.sh align stop grace period with standalone graceful shutdown budget (#3228)', async () => {
+  const composeYaml = fs.readFileSync(composePath, 'utf8')
+  const vm2apiBlock = composeYaml.split(/\n  vm2api:\n/)[1] || ''
+  assert.ok(vm2apiBlock, 'expected vm2api service block in docker-compose.yml')
+  const match = vm2apiBlock.match(/^\s+stop_grace_period:\s*\$\{VM2API_STOP_GRACE_PERIOD:-(\d+)s\}/m)
+  assert.ok(match, 'expected vm2api stop_grace_period default in docker-compose.yml')
+  const defaultStopGraceSec = Number(match[1])
+  // Standalone drain (25s) + 3*3s afterDrain phases (9s) + 5s busy-backup exit wait = 39s worst case.
+  const standaloneWorstCaseSec = Math.ceil(resolveDrainTimeoutMs({}) / 1000) + 14
+  assert.equal(defaultStopGraceSec, 45)
+  assert.ok(
+    defaultStopGraceSec >= standaloneWorstCaseSec,
+    `stop_grace_period (${defaultStopGraceSec}s) must cover standalone shutdown budget (${standaloneWorstCaseSec}s)`,
+  )
+
+  const fromDotEnv = await runUpgrade({
+    source: false,
+    dotEnvExtra: 'VM2API_STOP_GRACE_PERIOD="60s" # custom grace\n',
+  })
+  assert.equal(fromDotEnv.code, 0, fromDotEnv.stderr)
+  const upDotEnv = fromDotEnv.calls.find((args) => args.includes('up'))
+  assert.equal(upDotEnv[upDotEnv.indexOf('-t') + 1], '60')
+
+  const fromEnvVar = await runUpgrade({
+    source: false,
+    dotEnvExtra: 'VM2API_STOP_GRACE_PERIOD=60s\n',
+    env: { VM2API_STOP_GRACE_SECONDS: '75' },
+  })
+  assert.equal(fromEnvVar.code, 0, fromEnvVar.stderr)
+  const upEnvVar = fromEnvVar.calls.find((args) => args.includes('up'))
+  assert.equal(upEnvVar[upEnvVar.indexOf('-t') + 1], '75')
+
+  for (const invalid of ['0s', 'invalid']) {
+    const fallback = await runUpgrade({
+      source: false,
+      env: { VM2API_STOP_GRACE_PERIOD: invalid, VM2API_STOP_GRACE_SECONDS: '' },
+    })
+    assert.equal(fallback.code, 0, fallback.stderr)
+    const upFallback = fallback.calls.find((args) => args.includes('up'))
+    assert.equal(upFallback[upFallback.indexOf('-t') + 1], '45', `invalid grace ${invalid} must fall back to 45s`)
+  }
 })

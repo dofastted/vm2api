@@ -119,8 +119,8 @@ export function VmEngineEditor({
           vm.resolved_dataplane,
           vm.resolved_crag_kernel_version
         )}{' '}
-        本槽可在 cli-node 与 CRAG v2
-        之间切换。运行中切换会重启内核，必要时重建容器；保留凭证和数据，不影响其他槽。
+        当前实例可在 cli-node 与 CRAG v2
+        之间切换。运行中切换会重启内核，必要时重建容器；保留凭证和数据，不影响其他实例。
         全局默认内核与批量重装在{' '}
         <Link to='/wrap' className='underline underline-offset-4'>
           内核页
@@ -158,9 +158,9 @@ function slotKernelLabel(next: SlotKernelTarget) {
 function kernelSwitchSuccess(next: SlotKernelTarget, status?: string) {
   const label = slotKernelLabel(next)
   if (status === 'stopped') {
-    return `本槽内核配置已切换为 ${label}；VM 保持停止，下次启动生效。`
+    return `当前实例内核配置已切换为 ${label}；VM 保持停止，下次启动生效。`
   }
-  return `本槽已切换到 ${label}${status === 'running' ? '，内核重启完成' : ''}。`
+  return `当前实例已切换到 ${label}${status === 'running' ? '，内核重启完成' : ''}。`
 }
 
 function SlotKernelSwitch({
@@ -243,7 +243,7 @@ function SlotKernelSwitch({
       toast.loading(`正在切换到 ${slotKernelLabel(next)}…`, {
         id: switchToastId,
         description:
-          '正在等待本槽内核切换完成，请勿重复操作。关闭页面不会取消任务，可重新打开查看进度。',
+          '正在等待当前实例内核切换完成，请勿重复操作。关闭页面不会取消任务，可重新打开查看进度。',
       })
       return
     }
@@ -256,18 +256,18 @@ function SlotKernelSwitch({
         )
       )
     } else if (job.deferred_start) {
-      toast.warning(`本槽已切换到 ${slotKernelLabel(next)}（暂未启动）`, {
+      toast.warning(`当前实例已切换到 ${slotKernelLabel(next)}（暂未启动）`, {
         id: switchToastId,
         description:
           job.start_error ||
-          '运行中的 CRAG 已达上限或尚未激活授权，本槽已保留为停机状态。',
+          '运行中的 CRAG 已达上限或尚未激活授权，当前实例已保留为停机状态。',
       })
     } else {
       const notify = job.reclaim_pending ? toast.warning : toast.success
       notify(kernelSwitchSuccess(next, vm.status), {
         id: switchToastId,
         description: job.reclaim_pending
-          ? 'CRAG 绑定额度待回收确认；启用槽位回收后，请在内核页重装 cli-node 完成回收。'
+          ? 'CRAG 绑定额度待回收确认；启用实例额度回收后，请在内核页重装 cli-node 完成回收。'
           : undefined,
       })
     }
@@ -327,7 +327,7 @@ function SlotKernelSwitch({
         id: switchToastId,
         description:
           vm.status === 'running'
-            ? '正在重启本槽内核，请勿重复操作。'
+            ? '正在重启当前实例内核，请勿重复操作。'
             : '正在保存内核配置，VM 不会因此启动。',
       })
     },
@@ -338,11 +338,11 @@ function SlotKernelSwitch({
         return
       }
       if (data?.deferred_start) {
-        toast.warning(`本槽已切换到 ${slotKernelLabel(next)}（暂未启动）`, {
+        toast.warning(`当前实例已切换到 ${slotKernelLabel(next)}（暂未启动）`, {
           id: switchToastId,
           description:
             data.start_error ||
-            '运行中的 CRAG 已达上限或尚未激活授权，本槽已保留为停机状态。',
+            '运行中的 CRAG 已达上限或尚未激活授权，当前实例已保留为停机状态。',
         })
         return
       }
@@ -350,7 +350,7 @@ function SlotKernelSwitch({
       notify(kernelSwitchSuccess(next, vm.status), {
         id: switchToastId,
         description: data?.reclaim_pending
-          ? 'CRAG 绑定额度待回收确认；启用槽位回收后，请在内核页重装 cli-node 完成回收。'
+          ? 'CRAG 绑定额度待回收确认；启用实例额度回收后，请在内核页重装 cli-node 完成回收。'
           : undefined,
       })
     },
@@ -412,7 +412,7 @@ function SlotKernelSwitch({
         >
           {switching && target === 'wrap'
             ? '正在切回 cli-node…'
-            : '本槽切回 cli-node'}
+            : '当前实例切回 cli-node'}
         </Button>
         <Button
           variant='outline'
@@ -422,7 +422,7 @@ function SlotKernelSwitch({
         >
           {switching && target === 'v2'
             ? '正在切换到 CRAG v2…'
-            : '本槽切到 CRAG v2'}
+            : '当前实例切到 CRAG v2'}
         </Button>
         {!blocked ? (
           <Button
@@ -438,7 +438,7 @@ function SlotKernelSwitch({
       </div>
       {checkingJob ? (
         <p role='status' className='text-sm text-muted-foreground'>
-          正在核对本槽是否有未完成的内核切换…
+          正在核对当前实例是否有未完成的内核切换…
         </p>
       ) : null}
       {needsCheck ? (
@@ -489,8 +489,8 @@ function SlotKernelSwitch({
               : switchFailed
                 ? `${switchErrorMessage} 请先核对当前内核、VM 运行和调度状态，再重试；也可在“恢复服务”中查看诊断。`
                 : deferredStart
-                  ? `本槽已切换到 ${slotKernelLabel(target)}，因${switchResult?.start_error || '运行中的 CRAG 已达上限或尚未激活授权'}暂保持停机。`
-                  : `${kernelSwitchSuccess(target, vm.status)}${reclaimPending ? ' CRAG 绑定额度待回收确认；启用槽位回收后，请在内核页重装 cli-node 完成回收。' : ''}`}
+                  ? `当前实例已切换到 ${slotKernelLabel(target)}，因${switchResult?.start_error || '运行中的 CRAG 已达上限或尚未激活授权'}暂保持停机。`
+                  : `${kernelSwitchSuccess(target, vm.status)}${reclaimPending ? ' CRAG 绑定额度待回收确认；启用实例额度回收后，请在内核页重装 cli-node 完成回收。' : ''}`}
           </AlertDescription>
         </Alert>
       ) : null}
@@ -500,7 +500,8 @@ function SlotKernelSwitch({
           vm.resolved_dataplane,
           vm.resolved_crag_kernel_version
         )}
-        。只改这一槽。cli-node 留在盘上。没有 CRAG v2 包时拒绝切换，原内核不动。
+        。只改当前实例。cli-node 留在盘上。没有 CRAG v2
+        包时拒绝切换，原内核不动。
       </p>
       {blocked ? (
         <p className='text-xs text-muted-foreground'>
@@ -539,18 +540,18 @@ function SlotKernelSwitch({
         onOpenChange={(open) => {
           if (!open && !switchKernel.isPending) setPending(null)
         }}
-        title={`本槽切换到 ${slotKernelLabel(target)}？`}
+        title={`当前实例切换到 ${slotKernelLabel(target)}？`}
         desc={
           <div className='space-y-2'>
             <p>
               {vm.status !== 'running'
-                ? '仅修改本槽内核配置，VM 保持当前停机状态，下次启动生效。'
+                ? '仅修改当前实例内核配置，VM 保持当前停机状态，下次启动生效。'
                 : kvm
-                  ? '切换并重启本槽内核，保留 KVM 虚拟机和磁盘。'
+                  ? '切换并重启当前实例内核，保留 KVM 虚拟机和磁盘。'
                   : remote
-                    ? '重建本槽容器以更换内核命令，并等待内核就绪。'
-                    : '切换并重启本槽内核，必要时重建容器。'}
-              保留凭证和数据，不影响其他槽；原有调度关闭设置不变。
+                    ? '重建当前实例容器以更换内核命令，并等待内核就绪。'
+                    : '切换并重启当前实例内核，必要时重建容器。'}
+              保留凭证和数据，不影响其他实例；原有调度关闭设置不变。
             </p>
             {switching ? (
               <p role='status' aria-live='polite'>

@@ -1,11 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
+import http from 'node:http'
+import net from 'node:net'
+import { once } from 'node:events'
 import {
   canReloadRemoteEgress,
   canReuseRemoteEgress,
+  ensureRemoteNetwork,
   remoteEgressContainer,
 } from '../../src/lib/cluster/remote-slot.mjs'
+import { EGRESS_NOFILE } from '../../src/lib/vm/egress.mjs'
 
 const base = {
   vmId: 'vm-01',
@@ -82,4 +87,60 @@ test('only helpers created with the reload label take a SIGHUP', () => {
   // An old binary has no SIGHUP handler: HUP would kill it.
   assert.equal(canReloadRemoteEgress({ Config: { Labels: { 'kin.egress.cfg': 'x' } } }), false)
   assert.equal(canReloadRemoteEgress(null), false)
+})
+
+test('remoteEgressContainer sets nofile ulimit aligned with local egress and invalidates old digests', () => {
+  const host = { uid: 0, gid: 0 }
+  const { digest, spec } = remoteEgressContainer({ ...base, host })
+  assert.deepEqual(spec.HostConfig.Ulimits, [{ Name: 'nofile', Soft: EGRESS_NOFILE, Hard: EGRESS_NOFILE }])
+  const oldNoUlimitDigest = crypto
+    .createHash('sha256')
+    .update(`egress-v2\0\0\0${base.dir}\0`)
+    .update(base.imageRef)
+    .update('0:0')
+    .update('')
+    .digest('hex')
+    .slice(0, 16)
+  assert.notEqual(digest, oldNoUlimitDigest)
+  assert.equal(
+    canReuseRemoteEgress(
+      { State: { Running: true }, Config: { Labels: { 'kin.egress.cfg': oldNoUlimitDigest } } },
+      digest,
+    ),
+    false,
+  )
+})
+
+test('ensureRemoteNetwork selects IPv4 subnet via ipv4ConfigOf even when IPv6 Config[0] comes first', async (t) => {
+  const server = http.createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/networks/kin-dual-net') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          Name: 'kin-dual-net',
+          IPAM: {
+            Config: [
+              { Subnet: 'fd00:1234::/64', Gateway: 'fd00:1234::1' },
+              { Subnet: '100.64.10.0/28', Gateway: '100.64.10.1' },
+            ],
+          },
+        }),
+      )
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => server.close())
+  const { port } = server.address()
+  const connect = async () => net.connect(port, '127.0.0.1')
+  const netInfo = await ensureRemoteNetwork(connect, { name: 'kin-dual-net', bridge: 'kegdual', masquerade: false })
+  assert.deepEqual(netInfo, {
+    name: 'kin-dual-net',
+    subnet: '100.64.10.0/28',
+    gateway: '100.64.10.1',
+    bridge: 'kegdual',
+  })
 })

@@ -26,6 +26,7 @@ import {
   isPresetEnvEnabled,
   isPresetGuidanceEnabled,
   isPresetHarnessEnabled,
+  isPresetPrimaryEnvEnabled,
   normalizeZeroBillingFormat,
   parsePersonaPreset,
   personaPresetFromLegacyMode,
@@ -118,6 +119,19 @@ export function resolveUnifiedPreset({ routing = {}, slot = null, poolPolicy = n
   return { mode: fromGlobal, preset: fromGlobal, source: 'global', passthrough: false, poolMode: null }
 }
 
+/**
+ * True when the effective system prompt mode is fixed official (`official` or
+ * `official_full`, excluding pool `passthrough` / `zero_inject` / `override` and
+ * `zero` / `custom` presets). In fixed official mode, top-level `system[]` is
+ * strictly locked to 2.1.321 official prompt regardless of `official_cc_passthrough`
+ * or `crag_strict_passthrough`.
+ */
+export function isFixedOfficialMode({ routing = {}, slot = null, poolPolicy = null, modeOverride = null } = {}) {
+  const chosen = resolveUnifiedPreset({ routing, slot, poolPolicy, modeOverride })
+  if (chosen.passthrough) return false
+  return chosen.mode === 'official' || chosen.mode === 'official_full'
+}
+
 function emptyEnvironmentSections() {
   return {
     enabled: false,
@@ -188,17 +202,21 @@ export function resolveSystemPromptSpec({
   strictPassthrough = false,
   modeOverride = null,
   relocateCallerSystem = true,
+  callerSystemPolicy = null,
   customBlocks = null,
 } = {}) {
   const compat = canonicalPersonaCompat(routing?.compatibility || {})
   const chosen = resolveUnifiedPreset({ routing, slot, poolPolicy, modeOverride })
+  const fixedOfficial = !chosen.passthrough && (chosen.mode === 'official' || chosen.mode === 'official_full')
 
-  // Pool non-official policies (`zero_inject` / `override` / `append` / `passthrough`) take precedence
-  // over global officialPassthrough / strictPassthrough.
+  // Fixed official modes (`official` / `official_full`) always strip inbound official
+  // boilerplate and replace with fixed 2.1.321, ignoring officialPassthrough / strictPassthrough.
+  // Pool non-official policies (`zero_inject` / `override` / `append` / `passthrough`) also
+  // take precedence over global passthrough switches.
   const effectiveOfficialPassthrough =
-    poolPolicy?.applies && poolPolicy.mode !== 'official' ? false : officialPassthrough === true
+    fixedOfficial || (poolPolicy?.applies && poolPolicy.mode !== 'official') ? false : officialPassthrough === true
   const effectiveStrictPassthrough =
-    poolPolicy?.applies && poolPolicy.mode !== 'official' && poolPolicy.mode !== 'passthrough'
+    fixedOfficial || (poolPolicy?.applies && poolPolicy.mode !== 'official' && poolPolicy.mode !== 'passthrough')
       ? false
       : strictPassthrough === true
 
@@ -322,10 +340,13 @@ export function resolveSystemPromptSpec({
   const corePrompt = isPresetHarnessEnabled(compat, mode)
   const behaviorGuidance = isPresetGuidanceEnabled(compat, mode)
   const envEnabled = isPresetEnvEnabled(compat, mode)
+  const primaryEnvEnabled = envEnabled && isPresetPrimaryEnvEnabled(compat, mode)
   const envInstructions = envEnabled && presetFlagEnabled(compat, 'persona_env_instructions_presets', mode)
   const envTimezone = envEnabled && presetFlagEnabled(compat, 'persona_timezone_presets', mode)
   const envLocale = envEnabled && presetFlagEnabled(compat, 'persona_locale_presets', mode)
   const envModelExtra = envEnabled && presetFlagEnabled(compat, 'model_env_extra_presets', mode)
+  const effectiveEnvEnabled =
+    envEnabled && (primaryEnvEnabled || envInstructions || envTimezone || envLocale || envModelExtra)
   const tzValue = envTimezone ? resolveTimezoneValue(slot, identity) : null
   const localeValue = envLocale ? resolveLocaleValue(slot, identity) : null
 
@@ -354,7 +375,7 @@ export function resolveSystemPromptSpec({
       core_prompt: corePrompt,
       behavior_guidance: behaviorGuidance,
       environment: {
-        enabled: envEnabled,
+        enabled: effectiveEnvEnabled,
         instructions: envInstructions,
         timezone: envTimezone,
         locale: envLocale,
@@ -364,7 +385,14 @@ export function resolveSystemPromptSpec({
       },
     },
     caller_system: {
-      policy: relocateCallerSystem ? 'relocate_user' : 'preserve',
+      policy:
+        callerSystemPolicy && CALLER_SYSTEM_POLICIES.includes(callerSystemPolicy)
+          ? callerSystemPolicy
+          : relocateCallerSystem
+            ? 'relocate_user'
+            : chosen.poolMode === 'append'
+              ? 'preserve'
+              : 'replace',
       strip_official_identity: true,
     },
     custom_blocks: resolvedCustomBlocks,
@@ -424,7 +452,7 @@ export function sanitizePromptSpec(raw) {
           if (entry.cache_control.ttl === '5m' || entry.cache_control.ttl === '1h') {
             cc.ttl = entry.cache_control.ttl
           }
-          if (entry.cache_control.scope === 'global' || entry.cache_control.scope === 'org') {
+          if (entry.cache_control.scope === 'org' || (entry.cache_control.scope === 'global' && cc.ttl === '1h')) {
             cc.scope = entry.cache_control.scope
           }
         }

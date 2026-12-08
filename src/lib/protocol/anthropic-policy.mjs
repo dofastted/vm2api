@@ -6,6 +6,7 @@ import {
   liftMidConversationSystemMessages,
   mergeConsecutiveAnthropicMessages,
   messageHasTurnControls,
+  reanchorStrandedSystemTurns,
   stripEmptyEffort,
   stripIllegalContentFields,
   sanitizeAnthropicBody,
@@ -310,7 +311,7 @@ export function stripInvalidThinkingBlocks(body = {}, { preserveThinkingBlocks =
   const withoutEmpty = stripped.filter(
     (message) => !anthropicContentIsEmpty(message?.content) || messageHasTurnControls(message),
   )
-  return dropEmptySystemControlTurns({ ...body, messages: mergeConsecutiveAnthropicMessages(withoutEmpty) })
+  return dropEmptySystemControlTurns({ ...body, messages: reanchorStrandedSystemTurns(withoutEmpty) })
 }
 
 /**
@@ -344,7 +345,7 @@ export function mapThinkingBlocks(body = {}, map = () => null) {
   const withoutEmpty = messages.filter(
     (message) => !anthropicContentIsEmpty(message?.content) || messageHasTurnControls(message),
   )
-  return { body: { ...body, messages: mergeConsecutiveAnthropicMessages(withoutEmpty) }, changed }
+  return { body: { ...body, messages: reanchorStrandedSystemTurns(withoutEmpty) }, changed }
 }
 export const CONTEXT_MANAGEMENT_BETA = 'context-management-2025-06-27'
 export const PROMPT_CACHING_SCOPE_BETA = 'prompt-caching-scope-2026-01-05'
@@ -627,6 +628,18 @@ export function rewriteToolNames(body = {}, { enabled = true } = {}) {
   return { body: out, reverse }
 }
 
+function mapToolReferenceList(refs, mapName) {
+  let changed = false
+  const next = refs.map((ref) => {
+    if (!ref || typeof ref !== 'object' || typeof ref.tool_name !== 'string') return ref
+    const tool_name = mapName(ref.tool_name)
+    if (tool_name === ref.tool_name) return ref
+    changed = true
+    return { ...ref, tool_name }
+  })
+  return { list: changed ? next : refs, changed }
+}
+
 function restoreToolReferenceName(toolName, reverse) {
   return typeof toolName === 'string' && reverse[toolName] ? reverse[toolName] : toolName
 }
@@ -636,16 +649,26 @@ function restoreToolNameBlock(block, reverse) {
   if (block.type === 'tool_use' && reverse[block.name]) {
     return { ...block, name: reverse[block.name] }
   }
-  if (block.type === 'tool_search_tool_result' && Array.isArray(block.tool_references)) {
+  if (block.type === 'tool_search_tool_result') {
+    let next = block
     let changed = false
-    const tool_references = block.tool_references.map((ref) => {
-      if (!ref || typeof ref !== 'object' || typeof ref.tool_name !== 'string') return ref
-      const tool_name = restoreToolReferenceName(ref.tool_name, reverse)
-      if (tool_name === ref.tool_name) return ref
-      changed = true
-      return { ...ref, tool_name }
-    })
-    return changed ? { ...block, tool_references } : block
+    if (Array.isArray(block.tool_references)) {
+      const mapped = mapToolReferenceList(block.tool_references, (name) => restoreToolReferenceName(name, reverse))
+      if (mapped.changed) {
+        next = { ...next, tool_references: mapped.list }
+        changed = true
+      }
+    }
+    if (block.content && typeof block.content === 'object' && Array.isArray(block.content.tool_references)) {
+      const mapped = mapToolReferenceList(block.content.tool_references, (name) =>
+        restoreToolReferenceName(name, reverse),
+      )
+      if (mapped.changed) {
+        next = { ...next, content: { ...block.content, tool_references: mapped.list } }
+        changed = true
+      }
+    }
+    return changed ? next : block
   }
   if (block.type === 'tool_result' && Array.isArray(block.content)) {
     let changed = false
@@ -892,16 +915,24 @@ function scrubToolReferenceFields(block, rename) {
     })
     return changed ? { block: { ...block, content }, changed: true } : { block, changed: false }
   }
-  if (block.type === 'tool_search_tool_result' && Array.isArray(block.tool_references)) {
+  if (block.type === 'tool_search_tool_result') {
+    let next = block
     let changed = false
-    const tool_references = block.tool_references.map((ref) => {
-      if (!ref || typeof ref !== 'object' || typeof ref.tool_name !== 'string') return ref
-      const tool_name = rename(ref.tool_name)
-      if (tool_name === ref.tool_name) return ref
-      changed = true
-      return { ...ref, tool_name }
-    })
-    return changed ? { block: { ...block, tool_references }, changed: true } : { block, changed: false }
+    if (Array.isArray(block.tool_references)) {
+      const mapped = mapToolReferenceList(block.tool_references, rename)
+      if (mapped.changed) {
+        next = { ...next, tool_references: mapped.list }
+        changed = true
+      }
+    }
+    if (block.content && typeof block.content === 'object' && Array.isArray(block.content.tool_references)) {
+      const mapped = mapToolReferenceList(block.content.tool_references, rename)
+      if (mapped.changed) {
+        next = { ...next, content: { ...block.content, tool_references: mapped.list } }
+        changed = true
+      }
+    }
+    return changed ? { block: next, changed: true } : { block, changed: false }
   }
   return { block, changed: false }
 }

@@ -27,6 +27,10 @@ const PREFIX = '/api/panel/cluster'
 const NODE_RE = /^\/api\/panel\/cluster\/nodes\/([a-z0-9-]{1,64})(\/.*)?$/
 const SHELL_RE = /^\/api\/panel\/cluster\/nodes\/([a-z0-9-]{1,64})\/shell$/
 const MAX_BODY = 64 * 1024
+const READ_CACHE_FRESH_MS = 3_000
+const READ_CACHE_STALE_MS = 6_000
+const TTY_CACHE_TTL_MS = 10 * 60_000
+const TTY_CACHE_MAX_ENTRIES = 512
 
 function clampInt(v, lo, hi, dflt) {
   const n = Number.parseInt(v, 10)
@@ -34,7 +38,104 @@ function clampInt(v, lo, hi, dflt) {
   return Math.min(hi, Math.max(lo, n))
 }
 
-export function createClusterRoutes({ manager, json, readBody, ok }) {
+export function createClusterRoutes({ manager, json, readBody, ok, cacheTtlMs = READ_CACHE_FRESH_MS }) {
+  const freshMs = Math.max(0, Number(cacheTtlMs) || 0)
+  const staleMs = freshMs > 0 ? Math.max(freshMs * 2, READ_CACHE_STALE_MS) : 0
+  const readCache = new Map() // key -> { at, value }
+  const readInflight = new Map() // key -> Promise
+  const readBg = new Set() // key
+  const containerTtyCache = new Map() // `${nodeId}\0${cid}` -> { tty, expiresAt }
+  let readCacheEpoch = 0
+
+  function invalidateReadCache(prefix = '') {
+    readCacheEpoch += 1
+    if (!prefix) {
+      readCache.clear()
+      readInflight.clear()
+      return
+    }
+    for (const k of [...readCache.keys()]) {
+      if (k.startsWith(prefix)) readCache.delete(k)
+    }
+    for (const k of [...readInflight.keys()]) {
+      if (k.startsWith(prefix)) readInflight.delete(k)
+    }
+  }
+
+  function invalidateNodeCaches(nodeId) {
+    invalidateReadCache('nodes')
+    invalidateReadCache(`docker:${nodeId}:`)
+    const ttyPrefix = `${nodeId}\0`
+    for (const k of [...containerTtyCache.keys()]) {
+      if (k.startsWith(ttyPrefix)) containerTtyCache.delete(k)
+    }
+  }
+
+  async function cachedRead(key, loader, { bypass = false } = {}) {
+    if (freshMs <= 0) return loader()
+    const now = Date.now()
+    if (!bypass) {
+      const hit = readCache.get(key)
+      if (hit) {
+        const age = Math.max(0, now - hit.at)
+        if (age <= freshMs) return hit.value
+        if (age <= staleMs) {
+          if (!readBg.has(key)) {
+            const bgEpoch = readCacheEpoch
+            readBg.add(key)
+            Promise.resolve()
+              .then(() => loader())
+              .then((value) => {
+                if (bgEpoch === readCacheEpoch) readCache.set(key, { at: Date.now(), value })
+              })
+              .catch(() => {})
+              .finally(() => readBg.delete(key))
+          }
+          return hit.value
+        }
+      }
+      const existing = readInflight.get(key)
+      if (existing) return existing
+    } else {
+      readCacheEpoch += 1
+      readInflight.delete(key)
+    }
+    const startEpoch = readCacheEpoch
+    const run = Promise.resolve()
+      .then(() => loader())
+      .then((value) => {
+        if (startEpoch === readCacheEpoch) readCache.set(key, { at: Date.now(), value })
+        return value
+      })
+      .finally(() => {
+        if (readInflight.get(key) === run) readInflight.delete(key)
+      })
+    if (!bypass) readInflight.set(key, run)
+    return run
+  }
+
+  function getCachedTty(nodeId, cid) {
+    const key = `${nodeId}\0${cid}`
+    const entry = containerTtyCache.get(key)
+    if (!entry) return null
+    if (entry.expiresAt <= Date.now()) {
+      containerTtyCache.delete(key)
+      return null
+    }
+    return entry.tty
+  }
+
+  function setCachedTty(nodeId, cid, tty) {
+    const key = `${nodeId}\0${cid}`
+    if (containerTtyCache.has(key)) {
+      containerTtyCache.delete(key)
+    } else if (containerTtyCache.size >= TTY_CACHE_MAX_ENTRIES) {
+      const oldest = containerTtyCache.keys().next().value
+      if (oldest !== undefined) containerTtyCache.delete(oldest)
+    }
+    containerTtyCache.set(key, { tty: Boolean(tty), expiresAt: Date.now() + TTY_CACHE_TTL_MS })
+  }
+
   function fail(res, err) {
     const status = err instanceof ClusterError ? err.status : 500
     const code = err instanceof ClusterError ? err.code : 'cluster_error'
@@ -45,13 +146,19 @@ export function createClusterRoutes({ manager, json, readBody, ok }) {
     const p = url.pathname
     const m = req.method
 
-    if (p === `${PREFIX}/nodes` && m === 'GET') return json(res, 200, ok({ items: manager.list() }))
+    const bypass = url.searchParams.get('refresh') === '1'
+    if (p === `${PREFIX}/nodes` && m === 'GET') {
+      const items = await cachedRead('nodes:list', () => manager.list(), { bypass })
+      return json(res, 200, ok({ items }))
+    }
     if (p === `${PREFIX}/local` && m === 'GET') {
-      return json(res, 200, ok(await manager.localStatus({ refresh: url.searchParams.get('refresh') === '1' })))
+      return json(res, 200, ok(await manager.localStatus({ refresh: bypass })))
     }
     if (p === `${PREFIX}/nodes` && m === 'POST') {
       const body = await readBody(req, MAX_BODY)
-      return json(res, 201, ok(manager.add(body)))
+      const created = manager.add(body)
+      invalidateReadCache('nodes')
+      return json(res, 201, ok(created))
     }
     if (p === `${PREFIX}/nodes/probe` && m === 'POST') {
       const body = await readBody(req, MAX_BODY)
@@ -66,7 +173,9 @@ export function createClusterRoutes({ manager, json, readBody, ok }) {
     if (sub === '' && m === 'GET') return json(res, 200, ok(manager.get(id)))
     if (sub === '' && m === 'PATCH') {
       const body = await readBody(req, MAX_BODY)
-      return json(res, 200, ok(await manager.update(id, body)))
+      const updated = await manager.update(id, body)
+      invalidateNodeCaches(id)
+      return json(res, 200, ok(updated))
     }
     if (sub === '/probe' && m === 'POST') {
       const body = await readBody(req, MAX_BODY)
@@ -74,17 +183,31 @@ export function createClusterRoutes({ manager, json, readBody, ok }) {
     }
     if (sub === '' && m === 'DELETE') {
       await manager.remove(id)
+      invalidateNodeCaches(id)
       return json(res, 200, ok({ id }))
     }
-    if (sub === '/reconnect' && m === 'POST') return json(res, 200, ok(manager.reconnect(id)))
+    if (sub === '/reconnect' && m === 'POST') {
+      const out = manager.reconnect(id)
+      invalidateNodeCaches(id)
+      return json(res, 200, ok(out))
+    }
     if (sub === '/direct-link' && m === 'PUT') {
       const body = await readBody(req, MAX_BODY)
-      return json(res, 200, ok(await manager.setDirectLink(id, body)))
+      const out = await manager.setDirectLink(id, body)
+      invalidateReadCache('nodes')
+      return json(res, 200, ok(out))
     }
-    if (sub === '/direct-link' && m === 'DELETE') return json(res, 200, ok(await manager.clearDirectLink(id)))
+    if (sub === '/direct-link' && m === 'DELETE') {
+      const out = await manager.clearDirectLink(id)
+      invalidateReadCache('nodes')
+      return json(res, 200, ok(out))
+    }
     if (sub === '/shell-ticket' && m === 'POST') return json(res, 200, ok(manager.issueShellTicket(id)))
 
-    if (sub === '/docker/info' && m === 'GET') return json(res, 200, ok(await dockerInfo(manager.docker(id))))
+    if (sub === '/docker/info' && m === 'GET') {
+      const info = await cachedRead(`docker:${id}:info`, () => dockerInfo(manager.docker(id)), { bypass })
+      return json(res, 200, ok(info))
+    }
     if (sub === '/preflight' && m === 'POST') {
       const body = await readBody(req, MAX_BODY)
       return json(
@@ -120,11 +243,14 @@ export function createClusterRoutes({ manager, json, readBody, ok }) {
     if (sub === '/docker/install' && m === 'POST') return json(res, 202, ok(manager.startDockerInstall(id)))
     if (sub === '/docker/install' && m === 'GET') return json(res, 200, ok(manager.get(id).install))
     if (sub === '/docker/containers' && m === 'GET') {
-      return json(res, 200, ok({ items: await listContainers(manager.docker(id)) }))
+      const items = await cachedRead(`docker:${id}:containers`, () => listContainers(manager.docker(id)), { bypass })
+      return json(res, 200, ok({ items }))
     }
     if (sub === '/docker/containers' && m === 'POST') {
       const body = await readBody(req, MAX_BODY)
-      return json(res, 201, ok(await createAndStartContainer(manager.docker(id), body)))
+      const created = await createAndStartContainer(manager.docker(id), body)
+      invalidateReadCache(`docker:${id}:`)
+      return json(res, 201, ok(created))
     }
 
     const cm = /^\/docker\/containers\/([^/]+)(?:\/(start|stop|restart|logs))?$/.exec(sub)
@@ -138,14 +264,26 @@ export function createClusterRoutes({ manager, json, readBody, ok }) {
       const action = cm[2]
       if (!action && m === 'DELETE') {
         await removeContainer(manager.docker(id), cid)
+        containerTtyCache.delete(`${id}\0${cid}`)
+        invalidateReadCache(`docker:${id}:`)
         return json(res, 200, ok({ id: cid }))
       }
       if (action === 'logs' && m === 'GET') {
         const tail = clampInt(url.searchParams.get('tail'), 1, 5000, 200)
-        return json(res, 200, ok(await containerLogs(manager.docker(id), cid, { tail })))
+        const cachedTty = bypass ? null : getCachedTty(id, cid)
+        let resLogs
+        try {
+          resLogs = await containerLogs(manager.docker(id), cid, { tail, tty: cachedTty })
+        } catch (err) {
+          if (cachedTty !== null) containerTtyCache.delete(`${id}\0${cid}`)
+          throw err
+        }
+        if (cachedTty === null) setCachedTty(id, cid, resLogs.tty)
+        return json(res, 200, ok(resLogs))
       }
       if (action && action !== 'logs' && m === 'POST') {
         await containerAction(manager.docker(id), cid, action)
+        invalidateReadCache(`docker:${id}:`)
         return json(res, 200, ok({ id: cid, action }))
       }
     }

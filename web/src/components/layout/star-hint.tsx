@@ -56,7 +56,7 @@ export function StarHint() {
       onMouseLeave={() => setPaused(false)}
       onFocus={() => setPaused(true)}
       onBlur={() => setPaused(false)}
-      className='animate-settings-pane-in fixed inset-x-4 bottom-4 z-50 overflow-hidden rounded-xl border border-primary/30 bg-popover text-popover-foreground shadow-lg sm:inset-x-auto sm:right-4 sm:w-[22rem]'
+      className='animate-settings-pane-in fixed inset-x-4 bottom-[calc(1rem+env(safe-area-inset-bottom,0px))] z-50 overflow-hidden rounded-xl border border-primary/30 bg-popover text-popover-foreground shadow-lg sm:inset-x-auto sm:right-4 sm:w-[22rem]'
     >
       <div className='pointer-events-none absolute inset-0 bg-gradient-to-br from-primary/12 via-transparent to-transparent' />
       <div className='relative flex gap-3 p-4 pe-10'>

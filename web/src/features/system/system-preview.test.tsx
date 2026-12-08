@@ -1,3 +1,4 @@
+import { Children, isValidElement, type ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
@@ -7,8 +8,29 @@ import {
   setPresetFlag,
   setTemplateBlock,
 } from '@/lib/persona-template'
+import { setSession } from '@/lib/session'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { routingQueryOptions } from '@/features/settings/queries'
+import {
+  ANTHROPIC_BRAND_MAX_LABEL_LENGTH,
+  ANTHROPIC_BRAND_MAX_PATTERN_LENGTH,
+  ANTHROPIC_BRAND_MAX_REPLACEMENT_LENGTH,
+  ANTHROPIC_BRAND_MAX_RULES,
+  DEFAULT_ANTHROPIC_BRAND_CONFIG,
+  anthropicBrandCatalogFromRouting,
+  anthropicBrandConfigFromRouting,
+  anthropicBrandConfigProblem,
+  type AnthropicBrandCatalog,
+  type AnthropicBrandPreviewResponse,
+  type AnthropicBrandSanitizerConfig,
+} from './anthropic-brand'
+import {
+  AnthropicBrandCatalogSection,
+  AnthropicBrandConfigControls,
+  AnthropicBrandPreviewDrawer,
+  AnthropicBrandPreviewResultView,
+  AnthropicBrandSanitizerPanel,
+} from './anthropic-brand-panel'
 import { SystemPromptPage } from './index'
 import {
   handleSlidingTabKeyDown,
@@ -16,7 +38,10 @@ import {
   splitLongPreviewBlock,
 } from './prompt-presentation'
 import { SystemPromptWorkspace } from './prompt-workspace'
-import { personaPreviewVarsQueryOptions } from './queries'
+import {
+  personaPreviewVarsQueryOptions,
+  previewAnthropicBrandSanitizer,
+} from './queries'
 import {
   buildAnthropicRawJsonPayload,
   canShowRawJson,
@@ -385,8 +410,19 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
     expect(defaultHtml).toContain('计费归因')
     expect(defaultHtml).toContain('身份')
     expect(defaultHtml).not.toContain('OFFICIAL_HARNESS_CONTENT')
-    expect(defaultHtml).not.toContain('OFFICIAL_GUIDANCE_CONTENT')
+    expect(defaultHtml).toContain('OFFICIAL_GUIDANCE_CONTENT')
     expect(defaultHtml).not.toContain('# Environment')
+
+    const guidanceOffHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <SystemPreview
+          preset='official'
+          blocks={DEFAULT_PERSONA_TEMPLATES.official}
+          compat={{ persona_guidance_presets: { official: false } }}
+        />
+      </QueryClientProvider>
+    )
+    expect(guidanceOffHtml).not.toContain('OFFICIAL_GUIDANCE_CONTENT')
 
     let compat: Record<string, unknown> = {}
     compat = setTemplateBlock(compat, 'official', 'harness', true, {})
@@ -531,5 +567,743 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
       </QueryClientProvider>
     )
     expect(zeroOnHtml).toContain('注入块回包遮蔽且不计 usage 与计费')
+  })
+
+  it('always exposes the 2.1.321 model selector in non-zero modes, renders Full 4.x without a placeholder guidance block, and falls back to official model_sentence when model_env_extra switch is enabled', () => {
+    const qc = createSeededClient()
+    qc.setQueryData(
+      personaPreviewVarsQueryOptions('UTC', 'claude-sonnet-5-5').queryKey,
+      {
+        vars: {
+          cli_version: '2.1.321',
+          prompt_shape: 'lean',
+          harness_303: 'LEAN_HARNESS_55',
+          guidance_303: 'LEAN_GUIDANCE_SONNET55',
+          env_303: '# Environment\n - Platform: linux',
+          env_official: '# Environment\n - Platform: linux',
+          env_instructions_303: '',
+          env_timezone: ' - Timezone: UTC',
+          env_locale: ' - Language: en-US',
+          model_sentence:
+            'You are powered by the model named Sonnet 5.5. The exact model ID is claude-sonnet-5-5.',
+        },
+      }
+    )
+    qc.setQueryData(
+      personaPreviewVarsQueryOptions('UTC', 'claude-opus-4-6').queryKey,
+      {
+        vars: {
+          cli_version: '2.1.321',
+          prompt_shape: 'full',
+          harness_303: 'FULL_4X_OFFICIAL_PROMPT_BODY',
+          guidance_303: '',
+          env_303: '# Environment\n - Platform: linux',
+          env_official: '# Environment\n - Platform: linux',
+          env_instructions_303: '',
+          env_timezone: ' - Timezone: UTC',
+          env_locale: ' - Language: en-US',
+          model_sentence:
+            'You are powered by the model named Opus 4.6. The exact model ID is claude-opus-4-6.',
+        },
+      }
+    )
+
+    // Model selector visible even when env & model_env_extra_presets are OFF
+    const leanDefaultHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <SystemPreview
+          preset='official'
+          blocks={DEFAULT_PERSONA_TEMPLATES.official}
+          compat={{}}
+        />
+      </QueryClientProvider>
+    )
+    expect(leanDefaultHtml).toContain('aria-label="预览用模型"')
+    expect(leanDefaultHtml).toContain('2.1.321 · Lean')
+    expect(leanDefaultHtml).not.toContain('You are powered by the model named')
+
+    // Turning ON model_env_extra_presets displays the official model_sentence fallback immediately
+    const withModelSentenceHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <SystemPreview
+          preset='official_full'
+          blocks={DEFAULT_PERSONA_TEMPLATES.official_full}
+          compat={{ model_env_extra_presets: { official_full: true } }}
+        />
+      </QueryClientProvider>
+    )
+    expect(withModelSentenceHtml).toContain(
+      'You are powered by the model named Sonnet 5.5.'
+    )
+
+    // Previewing a 4.x Full model renders 完整官方提示词 (4.x) and drops empty guidance without 零宽占位
+    const full4xHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <SystemPreview
+          preset='official_full'
+          blocks={DEFAULT_PERSONA_TEMPLATES.official_full}
+          compat={{}}
+          previewModel='claude-opus-4-6'
+        />
+      </QueryClientProvider>
+    )
+    expect(full4xHtml).toContain('2.1.321 · Full 4.x')
+    expect(full4xHtml).toContain('完整官方提示词 (4.x)')
+    expect(full4xHtml).toContain('FULL_4X_OFFICIAL_PROMPT_BODY')
+    expect(full4xHtml).not.toContain('零宽占位')
+  })
+})
+
+function collectElements(
+  node: ReactNode
+): React.ReactElement<Record<string, unknown>>[] {
+  return Children.toArray(node).flatMap((child) =>
+    isValidElement<{ children?: ReactNode }>(child)
+      ? [child, ...collectElements(child.props.children)]
+      : []
+  )
+}
+
+const SAMPLE_ANTHROPIC_BRAND_CATALOG: AnthropicBrandCatalog = {
+  version: '1',
+  replacement_modes: [
+    {
+      id: 'claude',
+      label: '替换为 Claude',
+      description: '将身份或归属声明中的竞品厂牌与开源模型名替换为 Claude。',
+    },
+    {
+      id: 'blank',
+      label: '替换为空白',
+      description: '直接删除命中的竞品厂牌与开源模型名并折叠多余空格。',
+    },
+  ],
+  tracks: [
+    {
+      id: 'system',
+      name: 'System 轨',
+      scope: 'system（文本块，保留 cache_control）',
+      code_protection: 'fenced_and_inline',
+      description: '仅在身份与归属声明句内清洗竞品厂牌和开源模型名。',
+    },
+    {
+      id: 'leading_messages',
+      name: '首轮前导消息轨',
+      scope:
+        '首个 assistant 轮次前的 <system*> / <identity*> / <system-reminder>',
+      code_protection: 'fenced_and_inline',
+      description: '严格冻结首轮边界保证 KV 缓存稳定，标签外正文原样保留。',
+    },
+    {
+      id: 'tools_description',
+      name: '工具描述轨',
+      scope: 'tools[].description',
+      code_protection: 'fenced_and_inline',
+      description: '仅清洗工具描述文本，绝不触碰 name 或 input_schema。',
+    },
+  ],
+  rule_groups: [
+    {
+      id: 'competitor_vendor_brands',
+      track: 'system',
+      title: '竞品厂商厂牌清洗',
+      summary: '在身份声明句中清洗 OpenAI、Google、字节、腾讯等第三方厂牌。',
+      rule_ids: ['brand_competitor_vendor'],
+      config_key: 'clean_competitor_brands',
+      channels: ['managed_third_party'],
+      examples: ['developed by OpenAI -> developed by Claude'],
+    },
+    {
+      id: 'open_source_models',
+      track: 'system',
+      title: '开源与第三方模型名清洗',
+      summary: '在模型声明句中清洗 DeepSeek、Qwen、GLM、Kimi、Llama 等模型名。',
+      rule_ids: ['brand_open_source_model'],
+      config_key: 'clean_open_source_models',
+      channels: ['managed_third_party'],
+      examples: ['powered by DeepSeek -> powered by Claude'],
+    },
+    {
+      id: 'tools_description_hygiene',
+      track: 'tools_description',
+      title: '工具声明描述清洗',
+      summary: '仅清洗 tools[].description，绝不修改工具名和 input_schema。',
+      rule_ids: ['brand_tools_description'],
+      config_key: 'sanitize_tools_description',
+      channels: ['managed_third_party'],
+    },
+    {
+      id: 'official_cc_exempt',
+      track: 'invariant',
+      title: '官方 Claude Code 透传豁免',
+      summary: '已校验的官方 Claude Code 请求字节原样透传，保留 1h 缓存前缀。',
+      rule_ids: [],
+      config_key: null,
+      channels: ['official_cc_passthrough'],
+    },
+    {
+      id: 'anthropic_direct_exempt',
+      track: 'invariant',
+      title: 'Anthropic 直连 API Key 豁免',
+      summary: '直连 API Key 通道字节原样透传，绝不执行前置清洗。',
+      rule_ids: [],
+      config_key: null,
+      channels: ['anthropic_direct'],
+    },
+    {
+      id: 'kv_cache_and_block_immutability',
+      track: 'invariant',
+      title: 'KV 缓存前缀与非文本块不可变',
+      summary:
+        'thinking、tool_use、tool_result、image/document 与代码块完全豁免。',
+      rule_ids: [],
+      config_key: null,
+      channels: ['managed_third_party'],
+    },
+  ],
+  invariants: {
+    official_cc_passthrough_exempt: true,
+    anthropic_direct_exempt: true,
+    anthropic_claude_and_billing_untouched: true,
+    kv_cache_prefix_stable: true,
+    fenced_and_inline_code_protected: true,
+    thinking_and_media_blocks_immutable: true,
+    tool_name_and_schema_immutable: true,
+  },
+  custom_rule_limits: {
+    max_rules: 64,
+    max_id_length: 64,
+    max_label_length: 128,
+    max_pattern_length: 8192,
+    max_replacement_length: 16384,
+    scopes: ['all', 'prompt', 'tools'],
+    matching_semantics:
+      '线性时间无 ReDoS 行内 * 通配匹配（不跨行），大小写不敏感；支持 \\n \\r \\t \\\\ \\* 转义。',
+  },
+  relationship_note:
+    '前置厂牌与开源模型清洗仅作用于非官方第三方请求，与上方 Anthropic 提示词模板正交，绝不改写 Anthropic / Claude 文案。',
+}
+
+describe('Anthropic brand & open-source model sanitizer UI', () => {
+  it('mounts inside SystemPromptPage Claude tab with read-only exemption badges, SSOT catalog, and zero forbidden jargon', () => {
+    const qc = createSeededClient()
+    qc.setQueryData(routingQueryOptions().queryKey, {
+      compatibility: {
+        persona_preset: 'official',
+        craggemini_persona_preset: 'official_full',
+      },
+      anthropic: {
+        brand_sanitizer: {
+          enabled: true,
+          replacement_mode: 'claude',
+        },
+      },
+      anthropic_brand_catalog: SAMPLE_ANTHROPIC_BRAND_CATALOG,
+    })
+
+    const routingData = qc.getQueryData(
+      routingQueryOptions().queryKey
+    ) as Record<string, unknown>
+    const config = anthropicBrandConfigFromRouting(routingData)
+    const catalog = anthropicBrandCatalogFromRouting(routingData)
+    expect(config).toEqual(DEFAULT_ANTHROPIC_BRAND_CONFIG)
+    expect(catalog).toEqual(SAMPLE_ANTHROPIC_BRAND_CATALOG)
+
+    const pageHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <SystemPromptPage />
+      </QueryClientProvider>
+    )
+    expect(pageHtml).toContain(
+      'data-testid="anthropic-brand-sanitizer-section"'
+    )
+    expect(pageHtml).toContain('data-testid="anthropic-brand-exempt-badges"')
+    expect(pageHtml).toContain('data-testid="anthropic-brand-exempt-notice"')
+    expect(pageHtml).toContain(
+      '官方 Claude Code 透传已豁免（原样透传保 1h 缓存）'
+    )
+    expect(pageHtml).toContain('Anthropic 直连 API Key 已豁免（原样透传）')
+    expect(pageHtml).toContain(
+      '官方 Claude Code 透传与直连 API Key 已豁免，原样透传保缓存'
+    )
+    expect(pageHtml).toContain('data-testid="anthropic-brand-mode-claude"')
+    expect(pageHtml).toContain('data-testid="anthropic-brand-mode-blank"')
+    expect(pageHtml).not.toMatch(/crag|antigravity|cli-node|cli-hop|\bagy\b/i)
+
+    const catalogHtml = renderToStaticMarkup(
+      <AnthropicBrandCatalogSection
+        catalog={catalog}
+        config={config}
+        defaultOpen
+      />
+    )
+    expect(catalogHtml).toContain('data-testid="anthropic-brand-catalog-panel"')
+    expect(catalogHtml).toContain('data-testid="anthropic-brand-track-system"')
+    expect(catalogHtml).toContain(
+      'data-testid="anthropic-brand-track-leading_messages"'
+    )
+    expect(catalogHtml).toContain(
+      'data-testid="anthropic-brand-track-tools_description"'
+    )
+    expect(catalogHtml).toContain(
+      'data-testid="anthropic-brand-group-competitor_vendor_brands"'
+    )
+    expect(catalogHtml).toContain(
+      'data-testid="anthropic-brand-group-open_source_models"'
+    )
+    expect(catalogHtml).toContain(
+      'data-testid="anthropic-brand-group-official_cc_exempt"'
+    )
+    expect(catalogHtml).toContain('已豁免（原样透传）')
+    expect(catalogHtml).toContain('Anthropic / Claude 与计费头零改动')
+    expect(catalogHtml).not.toMatch(
+      /crag|antigravity|cli-node|cli-hop|\bagy\b/i
+    )
+  })
+
+  it('updates master switch, replacement_mode (claude/blank), and 3 scope toggles via onChange and reflects disabled state', () => {
+    const onChange = vi.fn()
+    const panelTree = AnthropicBrandSanitizerPanel({
+      config: DEFAULT_ANTHROPIC_BRAND_CONFIG,
+      catalog: SAMPLE_ANTHROPIC_BRAND_CATALOG,
+      onChange,
+    })
+    const masterSwitch = collectElements(panelTree).find(
+      (el) => el.props['data-testid'] === 'anthropic-brand-master-switch'
+    )
+    expect(masterSwitch).toBeDefined()
+    ;(masterSwitch!.props.onCheckedChange as (v: boolean) => void)(false)
+    expect(onChange).toHaveBeenLastCalledWith({
+      ...DEFAULT_ANTHROPIC_BRAND_CONFIG,
+      enabled: false,
+    })
+
+    const controlsTree = AnthropicBrandConfigControls({
+      config: DEFAULT_ANTHROPIC_BRAND_CONFIG,
+      catalog: SAMPLE_ANTHROPIC_BRAND_CATALOG,
+      onChange,
+    })
+    const allControls = collectElements(controlsTree)
+
+    const blankBtn = allControls.find(
+      (el) => el.props['data-testid'] === 'anthropic-brand-mode-blank'
+    )
+    expect(blankBtn).toBeDefined()
+    ;(blankBtn!.props.onClick as () => void)()
+    expect(onChange).toHaveBeenLastCalledWith({
+      ...DEFAULT_ANTHROPIC_BRAND_CONFIG,
+      replacement_mode: 'blank',
+    })
+
+    const vendorSwitch = allControls.find(
+      (el) =>
+        el.props['data-testid'] ===
+        'anthropic-brand-switch-clean_competitor_brands'
+    )
+    expect(vendorSwitch).toBeDefined()
+    ;(vendorSwitch!.props.onCheckedChange as (v: boolean) => void)(false)
+    expect(onChange).toHaveBeenLastCalledWith({
+      ...DEFAULT_ANTHROPIC_BRAND_CONFIG,
+      clean_competitor_brands: false,
+    })
+
+    const ossSwitch = allControls.find(
+      (el) =>
+        el.props['data-testid'] ===
+        'anthropic-brand-switch-clean_open_source_models'
+    )
+    expect(ossSwitch).toBeDefined()
+    ;(ossSwitch!.props.onCheckedChange as (v: boolean) => void)(false)
+    expect(onChange).toHaveBeenLastCalledWith({
+      ...DEFAULT_ANTHROPIC_BRAND_CONFIG,
+      clean_open_source_models: false,
+    })
+
+    const toolsSwitch = allControls.find(
+      (el) =>
+        el.props['data-testid'] ===
+        'anthropic-brand-switch-sanitize_tools_description'
+    )
+    expect(toolsSwitch).toBeDefined()
+    ;(toolsSwitch!.props.onCheckedChange as (v: boolean) => void)(false)
+    expect(onChange).toHaveBeenLastCalledWith({
+      ...DEFAULT_ANTHROPIC_BRAND_CONFIG,
+      sanitize_tools_description: false,
+    })
+
+    const disabledHtml = renderToStaticMarkup(
+      <AnthropicBrandConfigControls
+        config={{ ...DEFAULT_ANTHROPIC_BRAND_CONFIG, enabled: false }}
+        catalog={SAMPLE_ANTHROPIC_BRAND_CATALOG}
+        onChange={() => {}}
+      />
+    )
+    expect(disabledHtml).toContain(
+      'data-testid="anthropic-brand-disabled-banner"'
+    )
+    expect(disabledHtml).toMatch(
+      /<button(?=[^>]*data-testid="anthropic-brand-mode-blank")(?=[^>]*disabled="")/
+    )
+    expect(disabledHtml).toMatch(
+      /<button(?=[^>]*data-testid="anthropic-brand-switch-clean_competitor_brands")(?=[^>]*disabled="")/
+    )
+  })
+
+  it('adds, applies quick presets, edits, deletes, and validates custom brand replacement rules', () => {
+    const onChange = vi.fn()
+    const emptyTree = AnthropicBrandConfigControls({
+      config: DEFAULT_ANTHROPIC_BRAND_CONFIG,
+      catalog: SAMPLE_ANTHROPIC_BRAND_CATALOG,
+      onChange,
+    })
+    const emptyEls = collectElements(emptyTree)
+
+    const addBtn = emptyEls.find(
+      (el) => el.props['data-testid'] === 'anthropic-brand-add-rule-btn'
+    )
+    expect(addBtn).toBeDefined()
+    ;(addBtn!.props.onClick as () => void)()
+    expect(onChange).toHaveBeenLastCalledWith({
+      ...DEFAULT_ANTHROPIC_BRAND_CONFIG,
+      custom_rules: [
+        {
+          id: 'brand-rule-1',
+          label: '',
+          enabled: true,
+          scope: 'all',
+          pattern: '',
+          replacement: '',
+        },
+      ],
+    })
+
+    const presetVendorBtn = emptyEls.find(
+      (el) => el.props['data-testid'] === 'anthropic-brand-preset-vendor'
+    )
+    expect(presetVendorBtn).toBeDefined()
+    ;(presetVendorBtn!.props.onClick as () => void)()
+    const afterPreset = onChange.mock
+      .lastCall![0] as AnthropicBrandSanitizerConfig
+    expect(afterPreset.custom_rules).toEqual([
+      {
+        id: 'brand-rule-1',
+        label: '替换竞品厂牌声明',
+        enabled: true,
+        scope: 'prompt',
+        pattern: 'You are powered by *',
+        replacement: 'You are Claude.',
+      },
+    ])
+
+    const popEls = collectElements(
+      AnthropicBrandConfigControls({
+        config: afterPreset,
+        catalog: SAMPLE_ANTHROPIC_BRAND_CATALOG,
+        onChange,
+      })
+    )
+    const scopeToolsBtn = popEls.find(
+      (el) => el.props['data-testid'] === 'anthropic-brand-rule-scope-0-tools'
+    )
+    ;(scopeToolsBtn!.props.onClick as () => void)()
+    expect(onChange.mock.lastCall![0].custom_rules[0].scope).toBe('tools')
+
+    const patternInput = popEls.find(
+      (el) => el.props['data-testid'] === 'anthropic-brand-rule-pattern-0'
+    )
+    ;(
+      patternInput!.props.onChange as (e: { target: { value: string } }) => void
+    )({ target: { value: 'Built by * labs' } })
+    expect(onChange.mock.lastCall![0].custom_rules[0].pattern).toBe(
+      'Built by * labs'
+    )
+
+    const deleteBtn = popEls.find(
+      (el) => el.props['data-testid'] === 'anthropic-brand-rule-delete-0'
+    )
+    ;(deleteBtn!.props.onClick as () => void)()
+    expect(onChange.mock.lastCall![0].custom_rules).toEqual([])
+
+    // Validation parity with backend limits
+    expect(
+      anthropicBrandConfigProblem({ replacement_mode: 'invalid_mode' })
+    ).toContain('替换方式无效')
+    expect(
+      anthropicBrandConfigProblem({
+        custom_rules: [
+          {
+            id: 'brand-rule-1',
+            label: '',
+            enabled: true,
+            scope: 'all',
+            pattern: '   ',
+            replacement: '',
+          },
+        ],
+      })
+    ).toContain('匹配模式不能为空')
+    expect(
+      anthropicBrandConfigProblem({
+        custom_rules: [
+          {
+            id: 'brand-rule-1',
+            label: '',
+            enabled: true,
+            scope: 'all',
+            pattern: '***',
+            replacement: '',
+          },
+        ],
+      })
+    ).toContain('纯通配符')
+    expect(
+      anthropicBrandConfigProblem({
+        custom_rules: [
+          {
+            id: 'brand-rule-1',
+            label: '',
+            enabled: true,
+            scope: 'all',
+            pattern: '\\*',
+            replacement: '',
+          },
+        ],
+      })
+    ).toBeNull()
+    expect(
+      anthropicBrandConfigProblem({
+        custom_rules: [
+          {
+            id: 'brand-rule-1',
+            label: 'x'.repeat(ANTHROPIC_BRAND_MAX_LABEL_LENGTH + 1),
+            enabled: true,
+            scope: 'all',
+            pattern: 'ok',
+            replacement: '',
+          },
+        ],
+      })
+    ).toContain(`备注超过 ${ANTHROPIC_BRAND_MAX_LABEL_LENGTH}`)
+    expect(
+      anthropicBrandConfigProblem({
+        custom_rules: [
+          {
+            id: 'brand-rule-1',
+            label: '',
+            enabled: true,
+            scope: 'all',
+            pattern: 'x'.repeat(ANTHROPIC_BRAND_MAX_PATTERN_LENGTH + 1),
+            replacement: '',
+          },
+        ],
+      })
+    ).toContain(`匹配模式超过 ${ANTHROPIC_BRAND_MAX_PATTERN_LENGTH}`)
+    expect(
+      anthropicBrandConfigProblem({
+        custom_rules: [
+          {
+            id: 'brand-rule-1',
+            label: '',
+            enabled: true,
+            scope: 'all',
+            pattern: 'ok',
+            replacement: 'r'.repeat(ANTHROPIC_BRAND_MAX_REPLACEMENT_LENGTH + 1),
+          },
+        ],
+      })
+    ).toContain(`替换内容超过 ${ANTHROPIC_BRAND_MAX_REPLACEMENT_LENGTH}`)
+
+    const tooMany = Array.from(
+      { length: ANTHROPIC_BRAND_MAX_RULES + 1 },
+      (_, i) => ({
+        id: `brand-rule-${i + 1}`,
+        label: '',
+        enabled: true,
+        scope: 'all' as const,
+        pattern: `pat-${i}`,
+        replacement: '',
+      })
+    )
+    expect(anthropicBrandConfigProblem({ custom_rules: tooMany })).toContain(
+      `最多 ${ANTHROPIC_BRAND_MAX_RULES} 条`
+    )
+  })
+
+  it('renders Dry-Run preview for managed third-party hits and official CC / direct API Key exemptions, and posts draft config to preview endpoint', async () => {
+    const managedResult: AnthropicBrandPreviewResponse = {
+      read_only: true,
+      channel: 'managed_third_party',
+      exempt: false,
+      effective_config: DEFAULT_ANTHROPIC_BRAND_CONFIG,
+      before: {
+        system: 'You are developed by OpenAI and powered by DeepSeek.',
+        user_message: '<system-reminder>Built on Qwen.</system-reminder>',
+        tool_description: 'Powered by OpenAI assistant.',
+      },
+      after: {
+        system: 'You are developed by Claude and powered by Claude.',
+        user_message: '<system-reminder>Built on Claude.</system-reminder>',
+        tool_description: 'Powered by Claude assistant.',
+      },
+      changed: true,
+      system_changed: true,
+      user_message_changed: true,
+      tool_description_changed: true,
+      rules_applied: [
+        'brand_competitor_vendor',
+        'brand_open_source_model',
+        'brand_custom:brand-rule-1',
+      ],
+      scopes_touched: ['system', 'leading_messages', 'tools_description'],
+      custom_matches: [
+        {
+          id: 'brand-rule-1',
+          label: '替换竞品厂牌声明',
+          scope: 'prompt',
+          match_count: 1,
+          locations: ['system'],
+        },
+      ],
+      invariants: {
+        official_cc_exempt: true,
+        anthropic_direct_exempt: true,
+        anthropic_claude_preserved: true,
+        tool_name_untouched: true,
+        tool_schema_untouched: true,
+      },
+    }
+
+    const managedHtml = renderToStaticMarkup(
+      <AnthropicBrandPreviewResultView result={managedResult} />
+    )
+    expect(managedHtml).toContain(
+      'data-testid="anthropic-brand-preview-result"'
+    )
+    expect(managedHtml).toContain('已触发清洗改写')
+    expect(managedHtml).toContain('Anthropic / Claude 保持原样')
+    expect(managedHtml).toContain('brand_competitor_vendor')
+    expect(managedHtml).toContain('brand_open_source_model')
+    expect(managedHtml).toContain('替换竞品厂牌声明')
+    expect(managedHtml).toContain('命中 1 次')
+    expect(managedHtml).toContain(
+      'data-testid="anthropic-brand-preview-before-system"'
+    )
+    expect(managedHtml).toContain(
+      'data-testid="anthropic-brand-preview-after-system"'
+    )
+    expect(managedHtml).toContain(
+      'You are developed by Claude and powered by Claude.'
+    )
+    expect(managedHtml).not.toMatch(
+      /crag|antigravity|cli-node|cli-hop|\bagy\b/i
+    )
+
+    const exemptResult: AnthropicBrandPreviewResponse = {
+      read_only: true,
+      channel: 'official_cc_passthrough',
+      exempt: true,
+      effective_config: DEFAULT_ANTHROPIC_BRAND_CONFIG,
+      before: {
+        system: 'You are developed by OpenAI.',
+        user_message: '',
+        tool_description: '',
+      },
+      after: {
+        system: 'You are developed by OpenAI.',
+        user_message: '',
+        tool_description: '',
+      },
+      changed: false,
+      system_changed: false,
+      user_message_changed: false,
+      tool_description_changed: false,
+      rules_applied: [],
+      scopes_touched: [],
+      custom_matches: [],
+      invariants: {
+        official_cc_exempt: true,
+        anthropic_direct_exempt: true,
+        anthropic_claude_preserved: true,
+        tool_name_untouched: true,
+        tool_schema_untouched: true,
+      },
+    }
+
+    const exemptDrawerHtml = renderToStaticMarkup(
+      <AnthropicBrandPreviewDrawer
+        config={DEFAULT_ANTHROPIC_BRAND_CONFIG}
+        catalog={SAMPLE_ANTHROPIC_BRAND_CATALOG}
+        defaultOpen
+        defaultChannel='official_cc_passthrough'
+        initialResult={exemptResult}
+      />
+    )
+    expect(exemptDrawerHtml).toContain(
+      'data-testid="anthropic-brand-preview-exempt-hint"'
+    )
+    expect(exemptDrawerHtml).toContain('已豁免（原样透传）')
+    expect(exemptDrawerHtml).toContain(
+      '官方 Claude Code 透传已豁免前置清洗，所有内容保持原样透传。'
+    )
+    expect(exemptDrawerHtml).not.toMatch(
+      /crag|antigravity|cli-node|cli-hop|\bagy\b/i
+    )
+
+    // Verify preview API helper sends POST to exact endpoint with unsaved draft config
+    const store = new Map<string, string>()
+    vi.stubGlobal('location', {
+      hostname: 'console.example',
+      protocol: 'https:',
+    })
+    vi.stubGlobal('document', { cookie: '' })
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => store.set(key, value),
+      removeItem: (key: string) => store.delete(key),
+      clear: () => store.clear(),
+    })
+    setSession('test-panel-token')
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ ok: true, data: managedResult }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    try {
+      const draftConfig: AnthropicBrandSanitizerConfig = {
+        ...DEFAULT_ANTHROPIC_BRAND_CONFIG,
+        replacement_mode: 'blank',
+        custom_rules: [
+          {
+            id: 'brand-rule-1',
+            label: 'Unsaved Rule',
+            enabled: true,
+            scope: 'prompt',
+            pattern: 'Powered by DeepSeek*',
+            replacement: '',
+          },
+        ],
+      }
+      const res = await previewAnthropicBrandSanitizer({
+        channel: 'managed_third_party',
+        system: 'Powered by DeepSeek R1',
+        config: draftConfig,
+      })
+      expect(res).toEqual(managedResult)
+      const [url, init] = fetchMock.mock.calls[0] as unknown as [
+        string,
+        RequestInit,
+      ]
+      expect(url).toBe('/api/panel/anthropic/brand-sanitizer/preview')
+      expect(init.method).toBe('POST')
+      const sent = JSON.parse(String(init.body))
+      expect(sent.config.replacement_mode).toBe('blank')
+      expect(sent.config.custom_rules[0].pattern).toBe('Powered by DeepSeek*')
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

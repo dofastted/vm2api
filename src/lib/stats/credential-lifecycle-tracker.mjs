@@ -1,20 +1,23 @@
 /**
- * Credential Full-Lifecycle Statistics Tracker (`credential_lifecycles`).
+ * Credential Full-Lifecycle Statistics Tracker (`credential_lifecycles` +
+ * `credential_lifecycle_events`).
  *
  * Tracks every credential across Anthropic (Claude), OpenAI (Codex), and Gemini
  * starting from its first "normal loading" timestamp (`loaded_at`) until swap,
- * revocation, unload, disable, migration, or slot deletion.
+ * revocation, ban, unload, disable, migration, or slot deletion, and records an
+ * append-only audit event stream shared with dead-slot auto-close.
  *
  * Hot-path performance & PG18 design:
  * - Zero main-thread DB I/O per request: `recordRequest()` and `recordAttemptError()`
  *   update the in-memory `activeBySlot` snapshot and accumulate into `pendingDeltas`.
- * - Periodic flushes (`flushIntervalMs = 2500`) persist structural rows and additive
- *   deltas asynchronously:
+ * - Periodic flushes (`flushIntervalMs = 2500`) persist structural rows, additive
+ *   deltas, and audit events asynchronously:
  *     - PostgreSQL 18: fixed-parameter `UNNEST` batches on `pgPool` (`0 Atomics.wait`).
  *     - SQLite: write-behind queue (`enqueueWrite`) on periodic ticks, direct
  *       transaction on explicit `flush()` / `stop()`.
  * - All raw tokens/API keys passed to `deriveCredentialKey()` are one-way hashed
- *   (SHA-256 16-hex) and NEVER stored in memory or DB.
+ *   (SHA-256 16-hex) and NEVER stored in memory or DB. Detail strings are redacted
+ *   and clamped to <= 300 chars.
  */
 import crypto from 'node:crypto'
 import { getDb, getPgPool, isDbOpen, withTransaction } from '../db/database.mjs'
@@ -22,15 +25,25 @@ import {
   CredentialLifecyclesRepo,
   aggregateCredentialKeyPgAsync,
   applyCredentialLifecycleDeltasPgAsync,
+  backfillMissingOwnerUserIdsPgAsync,
+  createEmptyLifecycleSummary,
+  insertCredentialLifecycleEventsBatchPgAsync,
   listActiveCredentialLifecyclesPgAsync,
   listCredentialLifecyclesPgAsync,
   listSlotCredentialLifecyclesPgAsync,
+  normalizeCredentialLifecycleEvent,
+  normalizeEventTypeFilter,
+  normalizeProviderFilter,
+  normalizeStatusFilter,
+  queryCredentialLifecycleEventsPgAsync,
+  sanitizeLifecycleDetail,
+  summarizeCredentialLifecyclesPgAsync,
   upsertCredentialLifecyclesBatchPgAsync,
 } from '../db/repos/credential-lifecycles-repo.mjs'
 import { enqueueWrite, writeBehindArmed } from '../db/write-behind.mjs'
 import { canonicalSlotId, normalizeSlotProvider, rawIdFromSlotId } from '../vm/slot-code.mjs'
 
-const TERMINAL_STATUSES = new Set(['swapped', 'revoked', 'unloaded', 'disabled', 'deleted', 'migrated'])
+const TERMINAL_STATUSES = new Set(['swapped', 'revoked', 'banned', 'unloaded', 'disabled', 'deleted', 'migrated'])
 
 function cleanStr(val) {
   if (val == null) return null
@@ -80,6 +93,31 @@ function nonNegNum(val) {
 
 function cloneRow(row) {
   return row ? { ...row } : null
+}
+
+function clampLimit(val, fallback = 50, max = 500) {
+  const n = Number(val)
+  if (!Number.isFinite(n) || n < 1) return fallback
+  return Math.min(max, Math.floor(n))
+}
+
+function clampOffset(val) {
+  const n = Number(val)
+  if (!Number.isFinite(n) || n < 0) return 0
+  return Math.floor(n)
+}
+
+function eventTypeForTerminalStatus(status, reason) {
+  const st = String(status || '').toLowerCase()
+  const rs = String(reason || '').toLowerCase()
+  if (st === 'revoked') return 'revoked'
+  if (st === 'banned') return 'banned'
+  if (st === 'deleted') return 'deleted'
+  if (st === 'disabled') return 'disabled'
+  if (st === 'migrated') return 'migrated'
+  if (st === 'swapped') return 'swapped'
+  if (st === 'unloaded' && rs === 'vm_reset') return 'slot_reset'
+  return 'cleared'
 }
 
 /**
@@ -191,12 +229,16 @@ export function formatLifecycleSummary(row, nowMs = Date.now()) {
     slot_id: String(row.slot_id),
     slot_code: cleanStr(row.slot_code),
     email: cleanStr(row.email),
+    owner_user_id: cleanStr(row.owner_user_id),
+    load_source: cleanStr(row.load_source),
+    actor: cleanStr(row.actor),
     status: cleanStr(row.status) || 'active',
     loaded_at: String(row.loaded_at),
     first_used_at: cleanStr(row.first_used_at),
     last_used_at: cleanStr(row.last_used_at),
     ended_at: cleanStr(row.ended_at),
     end_reason: cleanStr(row.end_reason),
+    end_detail: cleanStr(row.end_detail),
     active_ms: activeMs,
     total_ms: totalMs,
     refresh_count: nonNegInt(row.refresh_count),
@@ -309,7 +351,7 @@ function isVmBackfillEligible(vm) {
     if (!hasToken) return false
     if (vm.refresh_error || vm.codex?.refresh_error) return false
     const unsched = String(vm.unschedulable?.reason || '').toLowerCase()
-    if (unsched === 'oauth_revoked' || unsched === 'no_credential') return false
+    if (unsched === 'oauth_revoked' || unsched === 'organization_disabled' || unsched === 'no_credential') return false
     return true
   }
   const hasToken = Boolean(vm.has_token || vm.claude?.has_access || vm.claude?.account_uuid || vm.account_uuid)
@@ -320,6 +362,8 @@ function isVmBackfillEligible(vm) {
     unsched === 'oauth_revoked' ||
     unsched === 'oauth_invalid_grant' ||
     unsched === 'organization_disabled' ||
+    unsched === 'account_disabled' ||
+    unsched === 'oauth_no_refresh' ||
     unsched === 'no_credential'
   ) {
     return false
@@ -332,6 +376,15 @@ function isGeminiBackfillEligible(env) {
   if (String(env.auth_state || '').toLowerCase() !== 'authorized') return false
   const accState = String(env.account?.state || '').toLowerCase()
   if (accState && accState !== 'ok' && accState !== 'partial') return false
+  const unsched = String(env.unschedulable?.reason || '').toLowerCase()
+  if (
+    unsched === 'reauth_required' ||
+    unsched === 'account_suspended' ||
+    unsched === 'account_tos_disabled' ||
+    unsched === 'permanent_ban'
+  ) {
+    return false
+  }
   return true
 }
 
@@ -371,6 +424,121 @@ function inferProviderFromEntry(slotId, entry = null, slotRegistry = null) {
   return 'anthropic'
 }
 
+function matchesLifecycleFilters(row, filters = {}, { ignoreStatus = false } = {}) {
+  if (!row) return false
+  const p = normalizeProviderFilter(filters.provider)
+  if (p && normalizeProviderFilter(row.provider) !== p) return false
+  const sId = cleanStr(filters.slotId ?? filters.slot_id)
+  if (sId && String(row.slot_id || '') !== sId) return false
+  const cKey = cleanStr(filters.credentialKey ?? filters.credential_key)
+  if (cKey && String(row.credential_key || '') !== cKey) return false
+  if (!ignoreStatus) {
+    const statuses = normalizeStatusFilter(filters.status)
+    if (statuses.length && !statuses.includes(String(row.status || '').toLowerCase())) return false
+  }
+  const ownerId = cleanStr(filters.ownerUserId ?? filters.owner_user_id)
+  if (ownerId && String(row.owner_user_id || '') !== ownerId) return false
+  const endReason = cleanStr(filters.endReason ?? filters.end_reason)
+  if (endReason && String(row.end_reason || '').toLowerCase() !== endReason.toLowerCase()) return false
+  const q = cleanStr(filters.q)?.toLowerCase()
+  if (q) {
+    const haystack = [row.email, row.slot_code, row.slot_id, row.credential_key, row.end_reason]
+      .filter(Boolean)
+      .map((v) => String(v).toLowerCase())
+    if (!haystack.some((v) => v.includes(q))) return false
+  }
+  const rawTimeField = cleanStr(filters.timeField ?? filters.time_field)?.toLowerCase()
+  const timeVal = rawTimeField === 'ended_at' ? cleanStr(row.ended_at) : cleanStr(row.loaded_at)
+  const since = cleanStr(filters.since)
+  if (since && (!timeVal || timeVal < since)) return false
+  const until = cleanStr(filters.until)
+  if (until && (!timeVal || timeVal > until)) return false
+  return true
+}
+
+function matchesEventFilters(ev, filters = {}, { ignoreEventType = false } = {}) {
+  if (!ev) return false
+  const p = normalizeProviderFilter(filters.provider)
+  if (p && normalizeProviderFilter(ev.provider) !== p) return false
+  const sId = cleanStr(filters.slotId ?? filters.slot_id)
+  if (sId && String(ev.slot_id || '') !== sId) return false
+  const lcId = cleanStr(filters.lifecycleId ?? filters.lifecycle_id)
+  if (lcId && String(ev.lifecycle_id || '') !== lcId) return false
+  const cKey = cleanStr(filters.credentialKey ?? filters.credential_key)
+  if (cKey && String(ev.credential_key || '') !== cKey) return false
+  const ownerId = cleanStr(filters.ownerUserId ?? filters.owner_user_id)
+  if (ownerId && String(ev.owner_user_id || '') !== ownerId) return false
+  if (!ignoreEventType) {
+    const types = normalizeEventTypeFilter(filters.eventType ?? filters.event_type)
+    if (types.length && !types.includes(String(ev.event_type || '').toLowerCase())) return false
+  }
+  const q = cleanStr(filters.q)?.toLowerCase()
+  if (q) {
+    const haystack = [ev.email, ev.slot_code, ev.slot_id, ev.credential_key, ev.reason, ev.detail, ev.actor]
+      .filter(Boolean)
+      .map((v) => String(v).toLowerCase())
+    if (!haystack.some((v) => v.includes(q))) return false
+  }
+  const since = cleanStr(filters.since)
+  if (since && (!ev.created_at || ev.created_at < since)) return false
+  const until = cleanStr(filters.until)
+  if (until && (!ev.created_at || ev.created_at > until)) return false
+  return true
+}
+
+function compareLifecycleRows(a, b, sort) {
+  const s = String(sort || '')
+    .trim()
+    .toLowerCase()
+  if (s === 'ended_at_desc') {
+    const aNull = !a.ended_at
+    const bNull = !b.ended_at
+    if (aNull !== bNull) return aNull ? 1 : -1
+    if (a.ended_at !== b.ended_at) return a.ended_at < b.ended_at ? 1 : -1
+  } else if (s === 'total_cost_desc') {
+    const diff = nonNegNum(b.total_cost) - nonNegNum(a.total_cost)
+    if (diff !== 0) return diff
+  } else if (s === 'requests_desc') {
+    const diff = nonNegInt(b.requests) - nonNegInt(a.requests)
+    if (diff !== 0) return diff
+  }
+  if (a.loaded_at !== b.loaded_at) return a.loaded_at < b.loaded_at ? 1 : -1
+  const ac = a.created_at || a.loaded_at || ''
+  const bc = b.created_at || b.loaded_at || ''
+  if (ac !== bc) return ac < bc ? 1 : -1
+  return String(b.lifecycle_id || '').localeCompare(String(a.lifecycle_id || ''))
+}
+
+function adjustSummaryStatusBucket(summary, provider, status, delta) {
+  if (!delta) return
+  const st = cleanStr(status)?.toLowerCase() || 'active'
+  const prov = normalizeProviderFilter(provider) || 'anthropic'
+  summary.total_imported = Math.max(0, summary.total_imported + delta)
+  summary.by_status[st] = Math.max(0, (summary.by_status[st] || 0) + delta)
+  if (st === 'revoked' || st === 'banned') {
+    summary.dead_total = Math.max(0, summary.dead_total + delta)
+  }
+  if (!summary.by_provider[prov]) {
+    summary.by_provider[prov] = {
+      total: 0,
+      active: 0,
+      dead: 0,
+      unloaded: 0,
+      swapped: 0,
+      disabled: 0,
+      deleted: 0,
+      migrated: 0,
+    }
+  }
+  const pb = summary.by_provider[prov]
+  pb.total = Math.max(0, pb.total + delta)
+  if (st === 'revoked' || st === 'banned') {
+    pb.dead = Math.max(0, pb.dead + delta)
+  } else if (Object.hasOwn(pb, st)) {
+    pb[st] = Math.max(0, pb[st] + delta)
+  }
+}
+
 /**
  * Create the non-blocking Credential Lifecycle Tracker.
  *
@@ -380,6 +548,7 @@ function inferProviderFromEntry(slotId, entry = null, slotRegistry = null) {
  *   slotRegistry?: object|null,
  *   flushIntervalMs?: number,
  *   useWriteBehind?: boolean,
+ *   onEnded?: ((event: object) => void)|null,
  * }} [opts]
  */
 export function createCredentialLifecycleTracker({
@@ -388,6 +557,7 @@ export function createCredentialLifecycleTracker({
   slotRegistry = null,
   flushIntervalMs = 2500,
   useWriteBehind = true,
+  onEnded = null,
 } = {}) {
   const resolvedPgPool =
     pgPool !== undefined ? pgPool : db?.engine === 'postgres' && isDbOpen() && db === getDb() ? getPgPool() : null
@@ -402,13 +572,28 @@ export function createCredentialLifecycleTracker({
   const pendingDeltas = new Map()
   /** @type {Set<string>} lifecycle_ids newly created in memory, not yet flushed to DB */
   const unpersistedIds = new Set()
+  /** @type {Map<string, object>} lifecycle_id -> pre-mutation persisted metadata snapshot */
+  const persistedSnapshots = new Map()
+  /** @type {object[]} pending lifecycle audit events not yet flushed to DB */
+  const pendingEvents = []
+  /** @type {Set<string>} idempotency keys currently queued in pendingEvents */
+  const pendingEventIdemKeys = new Set()
 
   let flushInFlight = null
   let timer = null
   let stopped = false
+  let ownerBackfilled = false
+  /** Legacy single-slot listener preserved for `setEndedListener` compatibility. */
+  let legacyEndedListener = typeof onEnded === 'function' ? onEnded : null
+  /** Multicast ended listeners registered via `addEndedListener(fn)`. */
+  const endedListeners = new Set()
 
   // Synchronous startup hydration for SQLite / PgSyncDb (when not using async PG pool).
   if (!resolvedPgPool) {
+    try {
+      repo.backfillMissingOwnerUserIds()
+      ownerBackfilled = true
+    } catch {}
     try {
       for (const row of repo.listActive()) {
         if (!activeBySlot.has(row.slot_id)) {
@@ -419,6 +604,16 @@ export function createCredentialLifecycleTracker({
   }
 
   async function hydrateAsync() {
+    if (!ownerBackfilled) {
+      try {
+        if (resolvedPgPool) {
+          await backfillMissingOwnerUserIdsPgAsync(resolvedPgPool)
+        } else {
+          repo.backfillMissingOwnerUserIds()
+        }
+        ownerBackfilled = true
+      } catch {}
+    }
     const rows = resolvedPgPool ? await listActiveCredentialLifecyclesPgAsync(resolvedPgPool) : repo.listActive()
     for (const row of rows) {
       if (!activeBySlot.has(row.slot_id)) {
@@ -435,19 +630,29 @@ export function createCredentialLifecycleTracker({
     const p = normalizeSlotProvider(provider)
     if (p) return canonicalSlotId(raw, p)
     if (raw.startsWith('gemini-')) {
-      const gem = canonicalSlotId(raw, 'gemini')
-      if (activeBySlot.has(gem)) return gem
-      return gem
+      return canonicalSlotId(raw, 'gemini')
     }
     return raw
+  }
+
+  function lookupSlotIdentity(slotId) {
+    if (!slotRegistry || !slotId) return null
+    return slotRegistry.resolveSlotIdentity?.(slotId) || slotRegistry.getBySlotId?.(slotId) || null
   }
 
   function lookupSlotCode(slotId, explicitCode = null) {
     const explicit = cleanStr(explicitCode)
     if (explicit) return explicit
-    if (!slotRegistry) return null
-    const ident = slotRegistry.resolveSlotIdentity?.(slotId) || slotRegistry.getBySlotId?.(slotId) || null
+    const ident = lookupSlotIdentity(slotId)
     return cleanStr(ident?.slot_code)
+  }
+
+  function rememberPersistedBeforeMutate(row) {
+    if (!row?.lifecycle_id) return
+    if (unpersistedIds.has(row.lifecycle_id)) return
+    if (!persistedSnapshots.has(row.lifecycle_id)) {
+      persistedSnapshots.set(row.lifecycle_id, cloneRow(row))
+    }
   }
 
   function markStructuralDirty(row) {
@@ -478,6 +683,55 @@ export function createCredentialLifecycleTracker({
     return elapsed
   }
 
+  function recordEvent(input = {}) {
+    if (!input || typeof input !== 'object') return null
+    const rawSlot = cleanStr(input.slotId ?? input.slot_id ?? input.rawId ?? input.raw_id)
+    const activeByRaw = rawSlot ? activeBySlot.get(rawSlot) : null
+    const provider =
+      normalizeSlotProvider(input.provider) ||
+      normalizeSlotProvider(activeByRaw?.provider) ||
+      normalizeSlotProvider(lookupSlotIdentity(rawSlot)?.provider) ||
+      (rawSlot && (rawSlot.startsWith('gemini:') || rawSlot.startsWith('gemini-')) ? 'gemini' : '')
+    const canonical = rawSlot ? resolveCanonicalSlotId(rawSlot, provider || null) : ''
+    const active = canonical ? activeBySlot.get(canonical) || activeByRaw : activeByRaw
+    const finalProvider = provider || normalizeSlotProvider(active?.provider)
+    const finalSlotId = canonical || cleanStr(active?.slot_id)
+    if (!finalProvider || !finalSlotId) return null
+
+    const createdIso = toIso(input.createdAt ?? input.created_at ?? input.at)
+    const ident = lookupSlotIdentity(finalSlotId)
+    const norm = normalizeCredentialLifecycleEvent(
+      {
+        event_id: input.eventId ?? input.event_id,
+        idempotency_key: input.idempotencyKey ?? input.idempotency_key,
+        lifecycle_id: cleanStr(input.lifecycleId ?? input.lifecycle_id) || active?.lifecycle_id || null,
+        credential_key: cleanStr(input.credentialKey ?? input.credential_key) || active?.credential_key || null,
+        provider: finalProvider,
+        slot_id: finalSlotId,
+        slot_code: cleanStr(input.slotCode ?? input.slot_code) || active?.slot_code || cleanStr(ident?.slot_code),
+        email: cleanStr(input.email) || active?.email || cleanStr(ident?.email),
+        owner_user_id: cleanStr(input.ownerUserId ?? input.owner_user_id) || active?.owner_user_id || null,
+        event_type: input.eventType ?? input.event_type,
+        reason: input.reason,
+        detail: input.detail,
+        actor: cleanStr(input.actor) || active?.actor || 'system',
+        meta: input.meta,
+        meta_json: input.metaJson ?? input.meta_json,
+        created_at: createdIso,
+      },
+      createdIso,
+    )
+    if (!norm) return null
+    if (norm.idempotency_key && pendingEventIdemKeys.has(norm.idempotency_key)) {
+      return null
+    }
+    if (norm.idempotency_key) {
+      pendingEventIdemKeys.add(norm.idempotency_key)
+    }
+    pendingEvents.push(norm)
+    return { ...norm }
+  }
+
   function onCredentialLoaded({
     slotId,
     rawId = null,
@@ -486,10 +740,17 @@ export function createCredentialLifecycleTracker({
     authMethod = 'oauth',
     externalAccountId = null,
     email = null,
+    ownerUserId = null,
+    owner_user_id = null,
+    loadSource = null,
+    load_source = null,
+    actor = null,
     loadedAt = new Date().toISOString(),
     state = 'ok',
     isHealthy = true,
     slotCode = null,
+    recordReloadEvent = false,
+    suppressEvents = false,
   } = {}) {
     const p = normalizeSlotProvider(provider)
     const key = cleanStr(credentialKey)
@@ -500,6 +761,9 @@ export function createCredentialLifecycleTracker({
     const resolvedCode = lookupSlotCode(canonical, slotCode)
     const cleanEmail = cleanStr(email)
     const cleanExtId = cleanStr(externalAccountId)
+    const cleanOwnerId = cleanStr(ownerUserId ?? owner_user_id)
+    const cleanLoadSource = cleanStr(loadSource ?? load_source)
+    const cleanActor = cleanStr(actor)
     const cleanMethod = cleanStr(authMethod) || 'oauth'
     const cleanState = cleanStr(state) || 'ok'
 
@@ -514,46 +778,82 @@ export function createCredentialLifecycleTracker({
 
     if (existing && existing.credential_key === key) {
       let changed = false
-      if (resolvedCode && resolvedCode !== existing.slot_code) {
-        existing.slot_code = resolvedCode
+      const beforeMutate = () => {
+        if (!changed) rememberPersistedBeforeMutate(existing)
         changed = true
+      }
+      if (resolvedCode && resolvedCode !== existing.slot_code) {
+        beforeMutate()
+        existing.slot_code = resolvedCode
       }
       if (cleanEmail && cleanEmail !== existing.email) {
+        beforeMutate()
         existing.email = cleanEmail
-        changed = true
       }
       if (cleanExtId && cleanExtId !== existing.external_account_id) {
+        beforeMutate()
         existing.external_account_id = cleanExtId
-        changed = true
       }
       if (cleanMethod && cleanMethod !== existing.auth_method) {
+        beforeMutate()
         existing.auth_method = cleanMethod
-        changed = true
+      }
+      if (cleanOwnerId && cleanOwnerId !== existing.owner_user_id) {
+        beforeMutate()
+        existing.owner_user_id = cleanOwnerId
+      }
+      if (cleanLoadSource && cleanLoadSource !== existing.load_source) {
+        beforeMutate()
+        existing.load_source = cleanLoadSource
+      }
+      if (cleanActor && cleanActor !== existing.actor) {
+        beforeMutate()
+        existing.actor = cleanActor
       }
       if (cleanState && cleanState !== existing.last_state) {
+        beforeMutate()
         existing.last_state = cleanState
-        changed = true
       }
       if (isHealthy && !existing.active_since) {
+        beforeMutate()
         existing.active_since = loadedIso
-        changed = true
       }
       if (changed) {
         existing.updated_at = loadedIso
         markStructuralDirty(existing)
       }
+      if (!suppressEvents && (recordReloadEvent || (cleanLoadSource && cleanLoadSource !== 'backfill'))) {
+        recordEvent({
+          slotId: canonical,
+          provider: p,
+          lifecycleId: existing.lifecycle_id,
+          credentialKey: key,
+          slotCode: existing.slot_code,
+          email: existing.email,
+          ownerUserId: existing.owner_user_id,
+          eventType: 'reimported',
+          reason: cleanLoadSource || 'reimported',
+          actor: cleanActor || existing.actor || 'system',
+          meta: cleanLoadSource ? { load_source: cleanLoadSource } : null,
+          createdAt: loadedIso,
+        })
+      }
       return formatLifecycleSummary(existing, parseMs(loadedIso) ?? Date.now())
     }
 
+    let swappedFrom = null
     if (existing) {
+      rememberPersistedBeforeMutate(existing)
       settleActiveWindow(existing, loadedIso)
       existing.status = 'swapped'
       existing.ended_at = loadedIso
       existing.end_reason = 'account_swapped'
       existing.last_state = 'swapped'
+      if (cleanActor) existing.actor = cleanActor
       existing.updated_at = loadedIso
       markStructuralDirty(existing)
       activeBySlot.delete(canonical)
+      swappedFrom = existing
     }
 
     const row = {
@@ -565,6 +865,10 @@ export function createCredentialLifecycleTracker({
       slot_code: resolvedCode,
       external_account_id: cleanExtId,
       email: cleanEmail,
+      owner_user_id: cleanOwnerId || swappedFrom?.owner_user_id || null,
+      load_source: cleanLoadSource,
+      end_detail: null,
+      actor: cleanActor,
       status: 'active',
       loaded_at: loadedIso,
       first_used_at: null,
@@ -602,6 +906,53 @@ export function createCredentialLifecycleTracker({
     activeBySlot.set(canonical, row)
     unpersistedIds.add(row.lifecycle_id)
     markStructuralDirty(row)
+
+    if (!suppressEvents) {
+      if (swappedFrom) {
+        recordEvent({
+          slotId: canonical,
+          provider: p,
+          lifecycleId: swappedFrom.lifecycle_id,
+          credentialKey: swappedFrom.credential_key,
+          slotCode: swappedFrom.slot_code || resolvedCode,
+          email: swappedFrom.email,
+          ownerUserId: swappedFrom.owner_user_id,
+          eventType: 'swapped',
+          reason: 'account_swapped',
+          actor: cleanActor || 'system',
+          meta: { next_lifecycle_id: row.lifecycle_id, next_credential_key: key },
+          idempotencyKey: `${swappedFrom.lifecycle_id}:ended:swapped`,
+          createdAt: loadedIso,
+        })
+      }
+      recordEvent({
+        slotId: canonical,
+        provider: p,
+        lifecycleId: row.lifecycle_id,
+        credentialKey: key,
+        slotCode: resolvedCode,
+        email: cleanEmail,
+        ownerUserId: row.owner_user_id,
+        eventType: 'imported',
+        reason: cleanLoadSource || 'imported',
+        actor: cleanActor || 'system',
+        meta:
+          cleanLoadSource || swappedFrom
+            ? {
+                ...(cleanLoadSource ? { load_source: cleanLoadSource } : {}),
+                ...(swappedFrom
+                  ? {
+                      prev_lifecycle_id: swappedFrom.lifecycle_id,
+                      prev_credential_key: swappedFrom.credential_key,
+                    }
+                  : {}),
+              }
+            : null,
+        idempotencyKey: `${row.lifecycle_id}:imported`,
+        createdAt: loadedIso,
+      })
+    }
+
     return formatLifecycleSummary(row, parseMs(loadedIso) ?? Date.now())
   }
 
@@ -610,6 +961,9 @@ export function createCredentialLifecycleTracker({
     provider = null,
     isHealthy,
     state = null,
+    reason = null,
+    detail = null,
+    actor = null,
     at = new Date().toISOString(),
   } = {}) {
     const canonical = resolveCanonicalSlotId(slotId, provider)
@@ -619,6 +973,7 @@ export function createCredentialLifecycleTracker({
     const atIso = toIso(at)
     const nextState = cleanStr(state)
 
+    rememberPersistedBeforeMutate(row)
     if (isHealthy) {
       if (!row.active_since) {
         row.active_since = atIso
@@ -631,6 +986,25 @@ export function createCredentialLifecycleTracker({
 
     row.updated_at = atIso
     markStructuralDirty(row)
+
+    const lowerState = nextState?.toLowerCase()
+    if (lowerState === 'stopped' || lowerState === 'started') {
+      recordEvent({
+        slotId: canonical,
+        provider: row.provider,
+        lifecycleId: row.lifecycle_id,
+        credentialKey: row.credential_key,
+        slotCode: row.slot_code,
+        email: row.email,
+        ownerUserId: row.owner_user_id,
+        eventType: lowerState === 'stopped' ? 'slot_stopped' : 'slot_started',
+        reason: cleanStr(reason) || lowerState,
+        detail,
+        actor: cleanStr(actor) || 'system',
+        createdAt: atIso,
+      })
+    }
+
     return formatLifecycleSummary(row, parseMs(atIso) ?? Date.now())
   }
 
@@ -658,7 +1032,12 @@ export function createCredentialLifecycleTracker({
     provider = null,
     status = 'unloaded',
     reason = null,
+    detail = null,
+    endDetail = null,
+    end_detail = null,
+    actor = null,
     at = new Date().toISOString(),
+    suppressEvents = false,
   } = {}) {
     const canonical = resolveCanonicalSlotId(slotId, provider)
     if (!canonical) return null
@@ -668,16 +1047,80 @@ export function createCredentialLifecycleTracker({
     const normalizedStatus = TERMINAL_STATUSES.has(String(status || '').toLowerCase())
       ? String(status).toLowerCase()
       : 'unloaded'
+    const cleanReason = cleanStr(reason) || normalizedStatus
+    const sanitizedDetail = sanitizeLifecycleDetail(endDetail ?? end_detail ?? detail)
+    const cleanActor = cleanStr(actor)
 
+    rememberPersistedBeforeMutate(row)
     settleActiveWindow(row, atIso)
     row.status = normalizedStatus
     row.ended_at = atIso
-    row.end_reason = cleanStr(reason) || normalizedStatus
+    row.end_reason = cleanReason
+    if (sanitizedDetail) row.end_detail = sanitizedDetail
+    if (cleanActor) row.actor = cleanActor
     row.last_state = normalizedStatus
     row.updated_at = atIso
     activeBySlot.delete(canonical)
     markStructuralDirty(row)
+
+    if (!suppressEvents) {
+      const eventType = eventTypeForTerminalStatus(normalizedStatus, cleanReason)
+      recordEvent({
+        slotId: canonical,
+        provider: row.provider,
+        lifecycleId: row.lifecycle_id,
+        credentialKey: row.credential_key,
+        slotCode: row.slot_code,
+        email: row.email,
+        ownerUserId: row.owner_user_id,
+        eventType,
+        reason: cleanReason,
+        detail: sanitizedDetail,
+        actor: cleanActor || row.actor || 'system',
+        idempotencyKey: `${row.lifecycle_id}:ended:${eventType}`,
+        createdAt: atIso,
+      })
+    }
+
+    const payload = {
+      lifecycleId: row.lifecycle_id,
+      credentialKey: row.credential_key,
+      slotId: canonical,
+      slotCode: row.slot_code || null,
+      provider: row.provider,
+      status: normalizedStatus,
+      reason: row.end_reason,
+      endDetail: row.end_detail || null,
+      actor: cleanActor || row.actor || 'system',
+      ownerUserId: row.owner_user_id || null,
+      email: row.email || null,
+      externalAccountId: row.external_account_id || null,
+      loadedAt: row.loaded_at || null,
+      at: atIso,
+    }
+    if (legacyEndedListener) {
+      try {
+        legacyEndedListener(payload)
+      } catch {}
+    }
+    for (const listener of endedListeners) {
+      try {
+        listener(payload)
+      } catch {}
+    }
     return formatLifecycleSummary(row, parseMs(atIso) ?? Date.now())
+  }
+
+  function addEndedListener(fn) {
+    if (typeof fn !== 'function') return () => {}
+    endedListeners.add(fn)
+    return () => {
+      endedListeners.delete(fn)
+    }
+  }
+
+  function setEndedListener(fn) {
+    legacyEndedListener = typeof fn === 'function' ? fn : null
   }
 
   function onGeminiMigrated({
@@ -690,6 +1133,9 @@ export function createCredentialLifecycleTracker({
     externalAccountId = null,
     authMethod = null,
     slotCode = null,
+    ownerUserId = null,
+    owner_user_id = null,
+    actor = null,
     at = new Date().toISOString(),
   } = {}) {
     const oldId = canonicalSlotId(oldSlotId || oldRawId, 'gemini')
@@ -698,6 +1144,8 @@ export function createCredentialLifecycleTracker({
     const atIso = toIso(at)
     const prev = oldId ? activeBySlot.get(oldId) : null
     const nextEmail = cleanStr(email)
+    const cleanOwnerId = cleanStr(ownerUserId ?? owner_user_id)
+    const cleanActor = cleanStr(actor)
     const nextKey =
       cleanStr(credentialKey) ||
       (nextEmail ? deriveCredentialKey({ provider: 'gemini', email: nextEmail, authMethod }) : null) ||
@@ -707,6 +1155,7 @@ export function createCredentialLifecycleTracker({
 
     if (prev) {
       if (nextKey && prev.credential_key === nextKey) {
+        rememberPersistedBeforeMutate(prev)
         if (oldId !== newId) {
           activeBySlot.delete(oldId)
           prev.slot_id = newId
@@ -716,8 +1165,24 @@ export function createCredentialLifecycleTracker({
         if (nextEmail) prev.email = nextEmail
         if (cleanStr(externalAccountId)) prev.external_account_id = cleanStr(externalAccountId)
         if (cleanStr(authMethod)) prev.auth_method = cleanStr(authMethod)
+        if (cleanOwnerId) prev.owner_user_id = cleanOwnerId
+        if (cleanActor) prev.actor = cleanActor
         prev.updated_at = atIso
         markStructuralDirty(prev)
+        recordEvent({
+          slotId: newId,
+          provider: 'gemini',
+          lifecycleId: prev.lifecycle_id,
+          credentialKey: prev.credential_key,
+          slotCode: prev.slot_code,
+          email: prev.email,
+          ownerUserId: prev.owner_user_id,
+          eventType: 'migrated',
+          reason: 'gemini_slot_migrated',
+          actor: cleanActor || 'system',
+          meta: { old_slot_id: oldId, new_slot_id: newId },
+          createdAt: atIso,
+        })
         return formatLifecycleSummary(prev, parseMs(atIso) ?? Date.now())
       }
 
@@ -727,6 +1192,7 @@ export function createCredentialLifecycleTracker({
         provider: 'gemini',
         status: 'migrated',
         reason: 'gemini_reimport_account_changed',
+        actor: cleanActor,
         at: atIso,
       })
     }
@@ -739,6 +1205,9 @@ export function createCredentialLifecycleTracker({
       authMethod: authMethod || 'oauth',
       externalAccountId,
       email: nextEmail,
+      ownerUserId: cleanOwnerId || prev?.owner_user_id || null,
+      loadSource: 'gemini_reimport',
+      actor: cleanActor,
       loadedAt: atIso,
       state: 'authorized',
       isHealthy: true,
@@ -784,9 +1253,12 @@ export function createCredentialLifecycleTracker({
         authMethod: entry.auth_method || 'oauth',
         externalAccountId: cleanStr(entry.final_account_id || entry.account_id),
         email: cleanStr(entry.email),
+        ownerUserId: cleanStr(entry.vm_owner_user_id || entry.owner_user_id),
+        loadSource: 'traffic_auto_open',
         loadedAt: tsIso,
         state: 'ok',
         isHealthy: true,
+        suppressEvents: true,
       })
       row = activeBySlot.get(canonical)
       if (!row) return false
@@ -936,9 +1408,12 @@ export function createCredentialLifecycleTracker({
         authMethod,
         externalAccountId: isOpenAi ? chatgptAccountId : accountUuid,
         email,
+        ownerUserId: cleanStr(vm.owner_user_id),
+        loadSource: 'backfill',
         loadedAt,
         state: isOpenAi ? 'normal' : 'ok',
         isHealthy: vm.schedulable !== false,
+        suppressEvents: true,
       })
       seeded += 1
     }
@@ -975,9 +1450,12 @@ export function createCredentialLifecycleTracker({
         authMethod,
         externalAccountId: cleanStr(env.account?.project_id),
         email,
+        ownerUserId: cleanStr(env.owner_user_id),
+        loadSource: 'backfill',
         loadedAt,
         state: 'authorized',
         isHealthy: env.schedulable !== false,
+        suppressEvents: true,
       })
       seeded += 1
     }
@@ -986,12 +1464,15 @@ export function createCredentialLifecycleTracker({
   }
 
   function snapshotPendingBatch() {
-    if (!pendingStructural.size && !pendingDeltas.size) return null
+    if (!pendingStructural.size && !pendingDeltas.size && !pendingEvents.length) return null
     const rawStructural = [...pendingStructural.values()]
     const deltas = [...pendingDeltas.values()]
+    const events = pendingEvents.splice(0, pendingEvents.length)
+    pendingEventIdemKeys.clear()
     const newIds = [...pendingStructural.keys()].filter((id) => unpersistedIds.has(id))
     const newIdSet = new Set(newIds)
     const deltasById = new Map(deltas.map((d) => [d.lifecycle_id, d]))
+    const snapshots = new Map(persistedSnapshots)
 
     const structuralForDb = rawStructural.map((row) => {
       if (!newIdSet.has(row.lifecycle_id)) return row
@@ -1030,13 +1511,17 @@ export function createCredentialLifecycleTracker({
 
     pendingStructural.clear()
     pendingDeltas.clear()
+    persistedSnapshots.clear()
     for (const id of newIds) unpersistedIds.delete(id)
-    return { rawStructural, structural: structuralForDb, deltas, newIds }
+    return { rawStructural, structural: structuralForDb, deltas, events, newIds, snapshots }
   }
 
   function restoreFailedBatch(batch) {
     if (!batch) return
     for (const id of batch.newIds || []) unpersistedIds.add(id)
+    for (const [id, snap] of batch.snapshots || []) {
+      if (!persistedSnapshots.has(id)) persistedSnapshots.set(id, snap)
+    }
     for (const row of batch.rawStructural || []) {
       if (!pendingStructural.has(row.lifecycle_id)) {
         pendingStructural.set(row.lifecycle_id, row)
@@ -1050,15 +1535,29 @@ export function createCredentialLifecycleTracker({
         addIntoDelta(existing, d)
       }
     }
+    if (batch.events?.length) {
+      // Prepend failed events while preserving newer queued events and idempotency keys.
+      const restored = []
+      for (const ev of batch.events) {
+        if (ev.idempotency_key) {
+          if (pendingEventIdemKeys.has(ev.idempotency_key)) continue
+          pendingEventIdemKeys.add(ev.idempotency_key)
+        }
+        restored.push(ev)
+      }
+      pendingEvents.unshift(...restored)
+    }
   }
 
   async function flush({ background = false } = {}) {
     if (flushInFlight) {
       await flushInFlight
-      if (!pendingStructural.size && !pendingDeltas.size) return { structural: 0, deltas: 0 }
+      if (!pendingStructural.size && !pendingDeltas.size && !pendingEvents.length) {
+        return { structural: 0, deltas: 0, events: 0 }
+      }
     }
     const batch = snapshotPendingBatch()
-    if (!batch) return { structural: 0, deltas: 0 }
+    if (!batch) return { structural: 0, deltas: 0, events: 0 }
 
     const run = async () => {
       try {
@@ -1069,18 +1568,27 @@ export function createCredentialLifecycleTracker({
           if (batch.deltas.length) {
             await applyCredentialLifecycleDeltasPgAsync(resolvedPgPool, batch.deltas)
           }
+          if (batch.events.length) {
+            await insertCredentialLifecycleEventsBatchPgAsync(resolvedPgPool, batch.events)
+          }
         } else if (background && useWriteBehind && writeBehindArmed() && isDbOpen() && db === getDb()) {
           enqueueWrite(() => {
             if (batch.structural.length) repo.upsertStructuralBatch(batch.structural)
             if (batch.deltas.length) repo.applyDeltas(batch.deltas)
+            if (batch.events.length) repo.insertEventsBatch(batch.events)
           })
         } else {
           withTransaction(db, () => {
             if (batch.structural.length) repo.upsertStructuralBatch(batch.structural)
             if (batch.deltas.length) repo.applyDeltas(batch.deltas)
+            if (batch.events.length) repo.insertEventsBatch(batch.events)
           })
         }
-        return { structural: batch.structural.length, deltas: batch.deltas.length }
+        return {
+          structural: batch.structural.length,
+          deltas: batch.deltas.length,
+          events: batch.events.length,
+        }
       } catch (err) {
         restoreFailedBatch(batch)
         throw err
@@ -1207,6 +1715,223 @@ export function createCredentialLifecycleTracker({
     return row
   }
 
+  function collectLiveInMemoryRows() {
+    const byId = new Map()
+    for (const row of activeBySlot.values()) {
+      byId.set(row.lifecycle_id, row)
+    }
+    for (const row of pendingStructural.values()) {
+      if (!byId.has(row.lifecycle_id)) {
+        byId.set(row.lifecycle_id, row)
+      }
+    }
+    return byId
+  }
+
+  function overlayLifecyclesList(dbResult, filters, nowMs) {
+    const liveById = collectLiveInMemoryRows()
+    const limit = clampLimit(filters.limit, 100, 500)
+    const offset = clampOffset(filters.offset)
+
+    // Adjust total for unpersisted rows and persisted rows whose filter membership changed in memory.
+    let totalDelta = 0
+    const extraMatchingRows = []
+    const excludedPersistedIds = new Set()
+
+    for (const row of liveById.values()) {
+      const matchesNow = matchesLifecycleFilters(row, filters, { ignoreStatus: false })
+      if (unpersistedIds.has(row.lifecycle_id)) {
+        if (matchesNow) {
+          totalDelta += 1
+          extraMatchingRows.push(row)
+        }
+        continue
+      }
+      const prevSnap = persistedSnapshots.get(row.lifecycle_id)
+      if (prevSnap) {
+        const matchedBefore = matchesLifecycleFilters(prevSnap, filters, { ignoreStatus: false })
+        if (!matchedBefore && matchesNow) {
+          totalDelta += 1
+          extraMatchingRows.push(row)
+        } else if (matchedBefore && !matchesNow) {
+          totalDelta -= 1
+          excludedPersistedIds.add(row.lifecycle_id)
+        }
+      }
+    }
+
+    const byId = new Map()
+    for (const dbRow of dbResult?.items || []) {
+      if (excludedPersistedIds.has(dbRow.lifecycle_id)) continue
+      const overlaid = overlayRowWithLive(dbRow)
+      if (matchesLifecycleFilters(overlaid, filters, { ignoreStatus: false })) {
+        byId.set(overlaid.lifecycle_id, overlaid)
+      }
+    }
+    if (offset === 0) {
+      for (const extra of extraMatchingRows) {
+        byId.set(extra.lifecycle_id, extra)
+      }
+    }
+
+    const sorted = [...byId.values()].sort((a, b) => compareLifecycleRows(a, b, filters.sort))
+    const pageRows = sorted.slice(0, limit)
+    const total = Math.max(pageRows.length, Number(dbResult?.total || 0) + totalDelta)
+
+    return {
+      items: pageRows.map((r) => formatLifecycleSummary(r, nowMs)),
+      total,
+    }
+  }
+
+  function overlaySummaryWithPending(dbSummary, filters, nowMs) {
+    const base = dbSummary || createEmptyLifecycleSummary()
+    const summary = {
+      total_imported: nonNegInt(base.total_imported),
+      distinct_accounts: nonNegInt(base.distinct_accounts),
+      by_status: { ...base.by_status },
+      dead_total: nonNegInt(base.dead_total),
+      by_provider: Object.fromEntries(Object.entries(base.by_provider || {}).map(([k, v]) => [k, { ...v }])),
+      totals: { ...base.totals },
+    }
+
+    const liveById = collectLiveInMemoryRows()
+    const unpersistedKeys = new Set()
+
+    for (const row of liveById.values()) {
+      const matchesNow = matchesLifecycleFilters(row, filters, { ignoreStatus: true })
+      if (unpersistedIds.has(row.lifecycle_id)) {
+        if (matchesNow) {
+          adjustSummaryStatusBucket(summary, row.provider, row.status, 1)
+          if (row.credential_key) unpersistedKeys.add(row.credential_key)
+          const inTok = nonNegInt(row.input_tokens)
+          const outTok = nonNegInt(row.output_tokens)
+          const crTok = nonNegInt(row.cache_read_tokens)
+          const ccTok = nonNegInt(row.cache_creation_tokens)
+          summary.totals.requests += nonNegInt(row.requests)
+          summary.totals.success_requests += nonNegInt(row.success_requests)
+          summary.totals.error_requests += nonNegInt(row.error_requests)
+          summary.totals.input_tokens += inTok
+          summary.totals.output_tokens += outTok
+          summary.totals.cache_read_tokens += crTok
+          summary.totals.cache_creation_tokens += ccTok
+          summary.totals.total_tokens += inTok + outTok + crTok + ccTok
+          summary.totals.total_cost += nonNegNum(row.total_cost)
+          summary.totals.actual_cost += nonNegNum(row.actual_cost)
+          summary.totals.active_ms += nonNegInt(row.active_ms)
+          if (row.status === 'active' && row.active_since) {
+            const sinceMs = parseMs(row.active_since)
+            if (sinceMs != null && nowMs > sinceMs) {
+              summary.totals.active_ms += Math.floor(nowMs - sinceMs)
+            }
+          }
+        }
+        continue
+      }
+
+      // Persisted row: adjust status transition if dirty, and add pending deltas + open active_since.
+      const prevSnap = persistedSnapshots.get(row.lifecycle_id)
+      if (prevSnap) {
+        const matchedBefore = matchesLifecycleFilters(prevSnap, filters, { ignoreStatus: true })
+        if (matchedBefore && !matchesNow) {
+          adjustSummaryStatusBucket(summary, prevSnap.provider, prevSnap.status, -1)
+        } else if (!matchedBefore && matchesNow) {
+          adjustSummaryStatusBucket(summary, row.provider, row.status, 1)
+        } else if (matchedBefore && matchesNow && prevSnap.status !== row.status) {
+          adjustSummaryStatusBucket(summary, prevSnap.provider, prevSnap.status, -1)
+          adjustSummaryStatusBucket(summary, row.provider, row.status, 1)
+        }
+      }
+
+      if (matchesNow) {
+        const d = pendingDeltas.get(row.lifecycle_id)
+        if (d) {
+          const inTok = nonNegInt(d.input_tokens)
+          const outTok = nonNegInt(d.output_tokens)
+          const crTok = nonNegInt(d.cache_read_tokens)
+          const ccTok = nonNegInt(d.cache_creation_tokens)
+          summary.totals.requests += nonNegInt(d.requests)
+          summary.totals.success_requests += nonNegInt(d.success_requests)
+          summary.totals.error_requests += nonNegInt(d.error_requests)
+          summary.totals.input_tokens += inTok
+          summary.totals.output_tokens += outTok
+          summary.totals.cache_read_tokens += crTok
+          summary.totals.cache_creation_tokens += ccTok
+          summary.totals.total_tokens += inTok + outTok + crTok + ccTok
+          summary.totals.total_cost += nonNegNum(d.total_cost)
+          summary.totals.actual_cost += nonNegNum(d.actual_cost)
+          summary.totals.active_ms += nonNegInt(d.active_ms_delta)
+        }
+        if (row.status === 'active' && row.active_since) {
+          const sinceMs = parseMs(row.active_since)
+          if (sinceMs != null && nowMs > sinceMs) {
+            summary.totals.active_ms += Math.floor(nowMs - sinceMs)
+          }
+        }
+      }
+    }
+
+    if (unpersistedKeys.size) {
+      // Best-effort distinct bump: only add keys not already present in any persisted active row.
+      const knownPersistedKeys = new Set()
+      for (const row of liveById.values()) {
+        if (!unpersistedIds.has(row.lifecycle_id) && row.credential_key) {
+          knownPersistedKeys.add(row.credential_key)
+        }
+      }
+      for (const k of unpersistedKeys) {
+        if (!knownPersistedKeys.has(k)) {
+          summary.distinct_accounts += 1
+        }
+      }
+      if (summary.distinct_accounts > summary.total_imported) {
+        summary.distinct_accounts = summary.total_imported
+      }
+    }
+
+    return summary
+  }
+
+  function overlayEventsWithPending(dbRes, filters = {}) {
+    const limit = clampLimit(filters.limit, 50, 500)
+    const offset = clampOffset(filters.offset)
+    const byEventType = { ...(dbRes?.by_event_type || {}) }
+    if (!pendingEvents.length) {
+      return {
+        items: dbRes?.items || [],
+        total: Number(dbRes?.total || 0),
+        by_event_type: byEventType,
+      }
+    }
+
+    const dbEventIds = new Set((dbRes?.items || []).map((e) => e.event_id))
+    const dbIdemKeys = new Set((dbRes?.items || []).map((e) => e.idempotency_key).filter(Boolean))
+
+    const matchingPending = []
+    for (const ev of pendingEvents) {
+      if (dbEventIds.has(ev.event_id)) continue
+      if (ev.idempotency_key && dbIdemKeys.has(ev.idempotency_key)) continue
+      if (matchesEventFilters(ev, filters, { ignoreEventType: true })) {
+        byEventType[ev.event_type] = (byEventType[ev.event_type] || 0) + 1
+      }
+      if (matchesEventFilters(ev, filters, { ignoreEventType: false })) {
+        matchingPending.push({ ...ev })
+      }
+    }
+
+    const total = Number(dbRes?.total || 0) + matchingPending.length
+    if (!matchingPending.length || offset > 0) {
+      return { items: dbRes?.items || [], total, by_event_type: byEventType }
+    }
+
+    const combined = [...matchingPending, ...(dbRes?.items || [])]
+    combined.sort((a, b) => {
+      if (a.created_at !== b.created_at) return a.created_at < b.created_at ? 1 : -1
+      return String(b.event_id || '').localeCompare(String(a.event_id || ''))
+    })
+    return { items: combined.slice(0, limit), total, by_event_type: byEventType }
+  }
+
   function getSlotLifecycleSummary(slotId, nowMs = Date.now()) {
     const canonical = resolveCanonicalSlotId(slotId)
     if (!canonical) return null
@@ -1287,20 +2012,44 @@ export function createCredentialLifecycleTracker({
   }
 
   function listLifecycles(filters = {}, nowMs = Date.now()) {
-    const res = repo.list(filters)
-    return {
-      items: res.items.map((r) => formatLifecycleSummary(overlayRowWithLive(r), nowMs)),
-      total: res.total,
-    }
+    const dbRes = repo.queryLifecycles(filters)
+    return overlayLifecyclesList(dbRes, filters, nowMs)
   }
 
   async function listLifecyclesAsync(filters = {}, nowMs = Date.now()) {
     if (!resolvedPgPool) return listLifecycles(filters, nowMs)
-    const res = await listCredentialLifecyclesPgAsync(resolvedPgPool, filters)
-    return {
-      items: res.items.map((r) => formatLifecycleSummary(overlayRowWithLive(r), nowMs)),
-      total: res.total,
-    }
+    const dbRes = await listCredentialLifecyclesPgAsync(resolvedPgPool, filters)
+    return overlayLifecyclesList(dbRes, filters, nowMs)
+  }
+
+  function queryLifecyclesWithSummary(filters = {}, nowMs = Date.now()) {
+    const dbRes = repo.queryLifecycles(filters)
+    const dbSummary = repo.summarizeLifecycles(filters)
+    const listed = overlayLifecyclesList(dbRes, filters, nowMs)
+    const summary = overlaySummaryWithPending(dbSummary, filters, nowMs)
+    return { ...listed, summary }
+  }
+
+  async function queryLifecyclesWithSummaryAsync(filters = {}, nowMs = Date.now()) {
+    if (!resolvedPgPool) return queryLifecyclesWithSummary(filters, nowMs)
+    const [dbRes, dbSummary] = await Promise.all([
+      listCredentialLifecyclesPgAsync(resolvedPgPool, filters),
+      summarizeCredentialLifecyclesPgAsync(resolvedPgPool, filters),
+    ])
+    const listed = overlayLifecyclesList(dbRes, filters, nowMs)
+    const summary = overlaySummaryWithPending(dbSummary, filters, nowMs)
+    return { ...listed, summary }
+  }
+
+  function queryEvents(filters = {}) {
+    const dbRes = repo.queryEvents(filters)
+    return overlayEventsWithPending(dbRes, filters)
+  }
+
+  async function queryEventsAsync(filters = {}) {
+    if (!resolvedPgPool) return queryEvents(filters)
+    const dbRes = await queryCredentialLifecycleEventsPgAsync(resolvedPgPool, filters)
+    return overlayEventsWithPending(dbRes, filters)
   }
 
   if (Number.isFinite(flushIntervalMs) && flushIntervalMs > 0) {
@@ -1332,7 +2081,10 @@ export function createCredentialLifecycleTracker({
     onCredentialStateChange,
     onCredentialRefresh,
     onCredentialEnded,
+    addEndedListener,
+    setEndedListener,
     onGeminiMigrated,
+    recordEvent,
     recordRequest,
     recordAttemptError,
     backfillExistingSlots,
@@ -1342,12 +2094,17 @@ export function createCredentialLifecycleTracker({
     getActiveLifecycleMap,
     listLifecycles,
     listLifecyclesAsync,
+    queryLifecyclesWithSummary,
+    queryLifecyclesWithSummaryAsync,
+    queryEvents,
+    queryEventsAsync,
     flush: () => flush({ background: false }),
     stop,
     pendingCounts: () => ({
       activeSlots: activeBySlot.size,
       pendingStructural: pendingStructural.size,
       pendingDeltas: pendingDeltas.size,
+      pendingEvents: pendingEvents.length,
     }),
   }
 }

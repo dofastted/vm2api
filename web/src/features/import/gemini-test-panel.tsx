@@ -99,11 +99,11 @@ const usageFields = [
 ] as const
 
 const resultLabels = {
-  running: '正在测试…',
+  running: '正在发送测试…',
   cancelling: '正在取消…',
   cancelled: '测试已取消',
-  completed: '测试完成',
-  failed: '测试失败',
+  completed: '连通性测试通过',
+  failed: '连通性测试失败',
 }
 
 function ErrorMessage({ error }: { error: GeminiError }) {
@@ -245,10 +245,11 @@ export function GeminiTestPanel({
     <div className='min-w-0 space-y-3'>
       <Card>
         <CardHeader className='pb-2'>
-          <CardTitle className='text-sm'>发一条 Gemini 测试对话</CardTitle>
+          <CardTitle className='text-sm'>Google / Gemini 连通性测试</CardTitle>
         </CardHeader>
         <CardContent className='pt-0'>
           <form
+            autoComplete='off'
             className='space-y-3'
             onSubmit={(event) => {
               event.preventDefault()
@@ -263,8 +264,8 @@ export function GeminiTestPanel({
           >
             <p className='text-sm text-muted-foreground'>
               {isOAuth
-                ? '使用此环境的 Google 授权。回复会在测试成功后显示。'
-                : '使用此环境的 Gemini API Key。回复会在测试成功后显示。'}
+                ? '使用当前环境的 Google OAuth 授权与绑定代理发起真实测试对话，验证凭证、代理出口与模型可用性（会消耗少量配额）。'
+                : '使用当前环境的 Gemini API Key 与绑定代理发起真实测试对话，验证密钥权限、代理出口与模型可用性（会消耗少量配额）。'}
             </p>
             {unavailable || licenseBlocked ? (
               <p role='status' className='text-sm text-muted-foreground'>
@@ -466,7 +467,7 @@ export function GeminiTestPanel({
           >
             {result
               ? `${resultLabels[result.state]} · ${result.model}`
-              : '尚未运行测试。'}
+              : '尚未执行连通性测试。选好模型后点击「开始测试」即可验证整条链路。'}
           </p>
           {result?.text ? (
             <div className='max-h-72 overflow-auto rounded-md border bg-muted/30 p-3 text-sm [overflow-wrap:anywhere] whitespace-pre-wrap'>

@@ -5,13 +5,20 @@ import path from 'node:path'
 import test from 'node:test'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
-import { CRS_OFFICIAL_CLI_SYSTEM, computeClaudeCodeFingerprint } from '../../src/lib/identity/crs-persona.mjs'
+import { sealClaudeCodeCch } from '../../src/lib/identity/cch.mjs'
+import {
+  CRS_OFFICIAL_CLI_SYSTEM,
+  applyCrsUnofficialPersona,
+  computeClaudeCodeFingerprint,
+} from '../../src/lib/identity/crs-persona.mjs'
+import { computeFingerprintFromTextUtf16 } from '../../src/lib/identity/official-cc-verifier.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
 import { restoreToolNames, restoreToolNamesInSSELine } from '../../src/lib/protocol/anthropic-policy.mjs'
 import { prepareCragPrintBody } from '../../src/lib/protocol/crag-print-prompt.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { prepareCliHopBody, prepareOutboundEnvelope } from '../../src/lib/protocol/outbound-attempt.mjs'
 import { resolvePoolSystemPromptPolicy } from '../../src/lib/protocol/pool-prompt-policy.mjs'
+import { dedupAndRelocateSystemForFixedOfficial } from '../../src/lib/protocol/third-party-system.mjs'
 import { prepareWorkerPayload } from '../../src/lib/transport/go-worker-client.mjs'
 import { clearRustHealthCache, rememberRustHealth } from '../../src/lib/transport/kernel-router.mjs'
 import { createFailoverMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
@@ -461,7 +468,10 @@ test('RC-3 + RC-2 live 74d26aa4 reproduction: Cherry Studio / magpie/dev 19 tool
     '1-line official CLI placeholder must be stripped so CRAG V4 injects tui_system_template',
   )
   assert.equal(sentWithSys.crag_persona_preset, 'official_full')
-  assert.equal(sentWithSys.messages[0].content[0].text, 'You are Cherry Studio, an AI desktop assistant.')
+  assert.equal(
+    sentWithSys.messages[0].content[0].text,
+    '<system-reminder>\nYou are Cherry Studio, an AI desktop assistant.\n</system-reminder>',
+  )
   assert.ok(sentWithSys.tools.every((tool) => tool.name.startsWith('mcp__')))
 })
 
@@ -492,6 +502,7 @@ test('RC-3: Official CC tools stay untouched on CRAG V4 (only stray mcp_* normal
       tools: [
         { name: 'Bash', input_schema: { type: 'object' } },
         { name: 'Read', input_schema: { type: 'object' } },
+        { name: 'Edit', input_schema: { type: 'object' } },
         { name: 'mcp__server__stray_tool', input_schema: { type: 'object' } },
       ],
       messages: [{ role: 'user', content: 'hi' }],
@@ -520,7 +531,7 @@ test('RC-3: Official CC tools stay untouched on CRAG V4 (only stray mcp_* normal
   assert.equal(officialRes.res.status, 200, JSON.stringify(officialRes.res.body))
   assert.deepEqual(
     officialRes.captured[0].hopBody.tools.map((tool) => tool.name),
-    ['Bash', 'Read', 'mcp__server__stray_tool'],
+    ['Bash', 'Read', 'Edit', 'mcp__server__stray_tool'],
   )
 
   // Legacy CRAG V3 (without headless_claude_bridge_v1) still preserves raw tool names for its CLI MCP wrapper
@@ -715,7 +726,10 @@ test('RC-4.1: Cross-pool fallback/downgrade from passthrough origin pool to offi
   assert.equal(cragRes.captured[0].attemptMeta.cragPrint, true)
   assert.equal('system' in cragRes.captured[0].hopBody, false)
   assert.equal(cragRes.captured[0].hopBody.crag_persona_preset, 'official_full')
-  assert.equal(cragRes.captured[0].hopBody.messages[0].content[0].text, thirdPartyPrompt)
+  assert.equal(
+    cragRes.captured[0].hopBody.messages[0].content[0].text,
+    `<system-reminder>\n${thirdPartyPrompt}\n</system-reminder>`,
+  )
 
   // 2. cli-hop fallback from passthrough -> official relocates third-party system out of top-level system[]
   const invokeCliHop = createProtocolHarness(t, {
@@ -894,7 +908,10 @@ test('RC-4.2: Custom persona_templates on CRAG V4 relocates id="caller_system" i
     sent.crag_prompt.blocks.some((b) => b.text.includes('Cline')),
     false,
   )
-  assert.equal(sent.messages[0].content[0].text, 'You are Cline, an autonomous agent.')
+  assert.equal(
+    sent.messages[0].content[0].text,
+    '<system-reminder>\nYou are Cline, an autonomous agent.\n</system-reminder>',
+  )
 })
 
 test('RC-4.3: crag_env respects attemptPoolPrompt and effectiveCliPersona (omitted on zero_inject and passthrough pools)', async (t) => {
@@ -1730,4 +1747,686 @@ test('L1-08: cli-node 0-inject preserves third-party mid-conversation role=syste
     false,
   )
   assert.equal(forcedFold.logBag?.hop_meta?.cli_zero_role_system, 'folded')
+})
+
+test('E2E CC system dedup & fixed 2.1.321: multi-version Official CC (2.1.241/2.1.296/2.1.321/2.1.332) ignores passthrough switches across CRAG V4, cli-hop, HTTP OAuth, and relocates appended/auxiliary blocks into <system-reminder>', async (t) => {
+  const sessionId = '44444444-4444-4444-8444-444444444444'
+  const userId = JSON.stringify({
+    device_id: 'b'.repeat(64),
+    account_uuid: '11111111-1111-4111-8111-111111111111',
+    session_id: sessionId,
+  })
+  const makeCcHeaders = (ver) => ({
+    authorization: 'Bearer sk-cc-dedup',
+    'user-agent': `claude-cli/${ver} (external, cli)`,
+    'x-app': 'cli',
+    'anthropic-version': '2023-06-01',
+    'anthropic-dangerous-direct-browser-access': 'true',
+    'anthropic-beta': 'claude-code-20250219,interleaved-thinking-2025-05-14',
+    'x-stainless-lang': 'js',
+    'x-stainless-os': 'Linux',
+    'x-stainless-arch': 'x64',
+    'x-stainless-runtime': 'node',
+    'x-stainless-runtime-version': 'v22.14.0',
+    'x-stainless-package-version': '0.128.0',
+    'x-stainless-retry-count': '0',
+    'x-stainless-timeout': '600',
+    'x-claude-code-session-id': sessionId,
+  })
+  const coreTools = [
+    { name: 'Bash', input_schema: { type: 'object' } },
+    { name: 'Read', input_schema: { type: 'object' } },
+    { name: 'Edit', input_schema: { type: 'object' } },
+  ]
+  const userTurnText = 'refactor the database pool cleanly'
+  const versionPayloads = [
+    {
+      ver: '2.1.241',
+      officialBlocks: [
+        'You are an interactive CLI tool that helps users with software engineering tasks.\n# Doing tasks\n# Tone and style',
+        '# Environment\nYou have been invoked in the following environment:\n - Primary working directory: /tmp/v241',
+      ],
+    },
+    {
+      ver: '2.1.296',
+      officialBlocks: [
+        'You are an interactive agent that helps users with software engineering tasks.\n# Doing tasks\n# Tone and style',
+        '# Reporting outcomes\n\nReport what actually happened.',
+      ],
+    },
+    {
+      ver: '2.1.321',
+      officialBlocks: [
+        'You are an agent working with the user toward their goals.\n# Harness\nTools run behind a user-selected permission mode.',
+        '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__',
+        '# Communicating with the user\n\nWhen you use a pronoun for someone — use they/them.\nWrite code that reads like the surrounding code.\n# Session-specific guidance\n# Memory\nYou have a persistent file-based memory at /Users/dev/.claude/projects/demo/memory/\n# Context management\nWhen the conversation grows long...',
+      ],
+    },
+    {
+      ver: '2.1.332',
+      officialBlocks: [
+        'You are an agent working with the user toward their goals, using your own judgment.\nFuture 2.1.332 sentence.',
+        '# Context management\nWhen the conversation grows long, future 2.1.332 note.',
+      ],
+    },
+  ]
+
+  for (const preset of ['official', 'official_full']) {
+    const routing = {
+      sticky: { outbound_session: 'passthrough' },
+      compatibility: {
+        persona_preset: preset,
+        official_cc_passthrough: true,
+        crag_strict_passthrough: true,
+        claude_code_only: true,
+        cache_ttl: '1h',
+      },
+    }
+
+    // 1. CRAG V4 (prompt_spec_v1): all 4 CC versions stripped, body.system deleted, prompt_spec policy='replace'
+    const invokeCrag = createProtocolHarness(t, {
+      routing,
+      vm: {
+        id: `vm-crag-${preset}`,
+        node_id: 'node-ph24',
+        dataplane: 'wrap',
+        official_cc_inference: 'cli-hop',
+      },
+      health: makeCragHealth([...HEADLESS_V4_CAPS, 'prompt_spec_v1']),
+    })
+    for (const { ver, officialBlocks } of versionPayloads) {
+      const fp3 = computeClaudeCodeFingerprint(userTurnText, ver)
+      const res = await invokeCrag({
+        headers: makeCcHeaders(ver),
+        body: {
+          model: 'claude-opus-5-5',
+          max_tokens: 1024,
+          stream: false,
+          metadata: { user_id: userId },
+          tools: coreTools,
+          system: [
+            { type: 'text', text: `x-anthropic-billing-header: cc_version=${ver}.${fp3}; cc_entrypoint=cli;` },
+            { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+            ...officialBlocks.map((text) => ({ type: 'text', text })),
+            {
+              type: 'text',
+              text: 'CUSTOM_APPEND_MCP_RULE',
+              cache_control: { type: 'ephemeral', ttl: '1h' },
+            },
+            {
+              type: 'text',
+              text: '<system-reminder>\nALREADY_WRAPPED_NOTE\n</system-reminder>',
+            },
+          ],
+          messages: [{ role: 'user', content: userTurnText }],
+        },
+      })
+      assert.equal(res.res.status, 200, `${preset}/${ver}: ${JSON.stringify(res.res.body)}`)
+      const { hopBody, attemptMeta } = res.captured[0]
+      assert.equal(attemptMeta.cragPrint, true)
+      assert.equal(attemptMeta.officialPassthrough, false, `${preset}/${ver} must ignore official_cc_passthrough`)
+      assert.equal(attemptMeta.strictPassthrough, false, `${preset}/${ver} must ignore crag_strict_passthrough`)
+      assert.equal('system' in hopBody, false, `${preset}/${ver} CRAG V4 must delete body.system`)
+      assert.equal(hopBody.crag_persona_preset, preset)
+      assert.equal(hopBody.crag_prompt_spec?.mode, preset)
+      assert.equal(hopBody.crag_prompt_spec?.passthrough, false)
+      assert.deepEqual(hopBody.crag_prompt_spec?.caller_system, {
+        policy: 'replace',
+        strip_official_identity: true,
+      })
+      assert.equal(hopBody.crag_prompt_spec?.custom_blocks, null)
+      assert.equal(JSON.stringify(hopBody).includes('x-anthropic-billing-header:'), false)
+      assert.equal(JSON.stringify(hopBody).includes('Future 2.1.332'), false)
+      assert.equal(JSON.stringify(hopBody).includes('# Doing tasks'), false)
+      assert.deepEqual(hopBody.messages[0].content, [
+        {
+          type: 'text',
+          text: '<system-reminder>\nCUSTOM_APPEND_MCP_RULE\n</system-reminder>',
+          cache_control: { type: 'ephemeral', ttl: '1h' },
+        },
+        {
+          type: 'text',
+          text: '<system-reminder>\nALREADY_WRAPPED_NOTE\n</system-reminder>',
+        },
+        { type: 'text', text: userTurnText },
+      ])
+    }
+
+    // 1b. Official CC auxiliary task calls (session title, /compact summary, file search) -> relocated to <system-reminder>, never dropped
+    for (const { auxPrompt, withIdentity } of [
+      { auxPrompt: 'You write short session titles for coding sessions.', withIdentity: true },
+      { auxPrompt: 'You are a helpful AI assistant tasked with summarizing conversations.', withIdentity: false },
+      { auxPrompt: 'You are a file search specialist for Claude Code.', withIdentity: false },
+    ]) {
+      const fp3 = computeClaudeCodeFingerprint(userTurnText, '2.1.321')
+      const auxRes = await invokeCrag({
+        headers: makeCcHeaders('2.1.321'),
+        body: {
+          model: 'claude-sonnet-5-5',
+          max_tokens: 256,
+          stream: false,
+          metadata: { user_id: userId },
+          tools: [],
+          system: [
+            { type: 'text', text: `x-anthropic-billing-header: cc_version=2.1.321.${fp3}; cc_entrypoint=cli;` },
+            ...(withIdentity ? [{ type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM }] : []),
+            { type: 'text', text: auxPrompt },
+          ],
+          messages: [{ role: 'user', content: userTurnText }],
+        },
+      })
+      assert.equal(auxRes.res.status, 200, `${preset}/aux: ${JSON.stringify(auxRes.res.body)}`)
+      const { hopBody } = auxRes.captured[0]
+      assert.equal('system' in hopBody, false)
+      assert.equal(hopBody.messages[0].content[0].text, `<system-reminder>\n${auxPrompt}\n</system-reminder>`)
+    }
+
+    // 2. cli-hop (cli-node): body.system deleted + promptSpec policy='replace'
+    const invokeCliHop = createProtocolHarness(t, {
+      routing,
+      vm: { id: `vm-cli-${preset}`, node_id: 'node-ph24', dataplane: 'wrap', official_cc_inference: 'cli-hop' },
+      health: { ok: true, ready: true, status: 'ready', runtime_variant: 'cli-node', capabilities: [] },
+    })
+    const fp3Cli = computeClaudeCodeFingerprint(userTurnText, '2.1.296')
+    const cliRes = await invokeCliHop({
+      headers: makeCcHeaders('2.1.296'),
+      body: {
+        model: 'claude-opus-5-5',
+        max_tokens: 1024,
+        stream: false,
+        metadata: { user_id: userId },
+        tools: coreTools,
+        system: [
+          { type: 'text', text: `x-anthropic-billing-header: cc_version=2.1.296.${fp3Cli}; cc_entrypoint=cli;` },
+          { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+          { type: 'text', text: versionPayloads[1].officialBlocks[0] },
+          { type: 'text', text: 'CLI_HOP_USER_APPEND' },
+        ],
+        messages: [{ role: 'user', content: userTurnText }],
+      },
+    })
+    assert.equal(cliRes.res.status, 200, JSON.stringify(cliRes.res.body))
+    assert.equal(cliRes.captured[0].attemptMeta.cragPrint, false)
+    assert.equal(cliRes.captured[0].hopBody.system, undefined)
+    assert.equal(cliRes.captured[0].attemptMeta.promptSpec?.mode, preset)
+    assert.equal(cliRes.captured[0].attemptMeta.promptSpec?.passthrough, false)
+    assert.deepEqual(cliRes.captured[0].attemptMeta.promptSpec?.caller_system, {
+      policy: 'replace',
+      strip_official_identity: true,
+    })
+    assert.equal(
+      cliRes.captured[0].hopBody.messages[0].content[0].text,
+      '<system-reminder>\nCLI_HOP_USER_APPEND\n</system-reminder>',
+    )
+
+    // 3. HTTP OAuth direct / API body rendering: top-level system[] strictly fixed 2.1.321,
+    //    zero old prompt / zero caller text / zero double-wrap
+    const httpRawInbound = {
+      model: 'claude-opus-5-5',
+      max_tokens: 1024,
+      stream: false,
+      metadata: { user_id: userId },
+      tools: coreTools,
+      system: [
+        {
+          type: 'text',
+          text: `x-anthropic-billing-header: cc_version=2.1.241.${computeClaudeCodeFingerprint(userTurnText, '2.1.241')}; cc_entrypoint=cli;`,
+        },
+        { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+        { type: 'text', text: versionPayloads[0].officialBlocks[0] },
+        { type: 'text', text: 'HTTP_USER_APPEND' },
+      ],
+      messages: [{ role: 'user', content: userTurnText }],
+    }
+    const httpDedup = dedupAndRelocateSystemForFixedOfficial(httpRawInbound, { officialTraffic: true })
+    assert.equal(httpDedup.changed, true)
+    assert.equal(httpDedup.body.system, undefined)
+    const httpRendered = applyCrsUnofficialPersona(httpDedup.body, {
+      officialClient: false,
+      forceConfigured: true,
+      mode: preset,
+      cacheTtl: '1h',
+      headers: makeCcHeaders('2.1.241'),
+      sessionId: 'sess-http-dedup',
+      model: httpRawInbound.model,
+    })
+    const httpPrepared = prepareOutboundEnvelope({
+      canonicalBody: httpRendered,
+      inbound: httpRawInbound,
+      identity: {
+        deviceId: 'a'.repeat(64),
+        accountUuid: '11111111-1111-4111-8111-111111111111',
+      },
+      unofficial: false,
+      officialClient: true,
+      officialTraffic: true,
+      sessionId: 'sess-http-dedup',
+      accountId: 'acc-http',
+      vmId: `vm-http-${preset}`,
+      routing,
+      firstUserText: userTurnText,
+      stream: false,
+      cacheTtl: '1h',
+      reqHeaders: makeCcHeaders('2.1.241'),
+    })
+    const httpBody = httpPrepared.body
+    assert.ok(Array.isArray(httpBody.system) && httpBody.system.length >= 2)
+    assert.match(httpBody.system[0].text, /^x-anthropic-billing-header:.*cc_version=2\.1\.321/)
+    assert.equal(httpBody.system[1].text, CRS_OFFICIAL_CLI_SYSTEM)
+    assert.equal(JSON.stringify(httpBody.system).includes('HTTP_USER_APPEND'), false)
+    assert.equal(JSON.stringify(httpBody.system).includes('2.1.241'), false)
+    assert.ok(
+      httpBody.messages[0].content.some((b) => b?.text === '<system-reminder>\nHTTP_USER_APPEND\n</system-reminder>'),
+      `expected relocated HTTP_USER_APPEND block in messages[0], got: ${JSON.stringify(httpBody.messages[0].content)}`,
+    )
+    assert.equal(JSON.stringify(httpBody.messages[0]).includes('<system-reminder>\n<system-reminder>'), false)
+
+    // 3b. Tier 2d auto_mode_classifier remains exempt even under fixed official / official_full
+    const classifierUser = '<transcript>\nUser: run ls\nBash ls -la\n</transcript>'
+    const classifierSecurityPrompt = [
+      'You are a security monitor for autonomous AI coding agents.',
+      '## Threat Model',
+      '- `<transcript>`:',
+      '## HARD BLOCK',
+      '## SOFT BLOCK',
+      '## Classification Process',
+      '## Output Format',
+      'x'.repeat(10_500),
+    ].join('\n\n')
+    const classifierRes = await invokeCliHop({
+      headers: makeCcHeaders('2.1.332'),
+      body: {
+        model: 'claude-sonnet-5',
+        max_tokens: 1024,
+        stream: false,
+        stop_sequences: ['</block>'],
+        metadata: { user_id: userId },
+        system: [
+          {
+            type: 'text',
+            text: `x-anthropic-billing-header: cc_version=2.1.332.${computeClaudeCodeFingerprint(classifierUser, '2.1.332')}; cc_entrypoint=cli;`,
+          },
+          { type: 'text', text: classifierSecurityPrompt },
+          { type: 'text', text: '## Session Context\ncwd: /workspace' },
+        ],
+        messages: [{ role: 'user', content: classifierUser }],
+      },
+    })
+    assert.equal(classifierRes.res.status, 200, JSON.stringify(classifierRes.res.body))
+    assert.equal(classifierRes.captured[0].attemptMeta.requestContext?.purpose, 'auto_mode_classifier')
+    assert.ok(Array.isArray(classifierRes.captured[0].hopBody.system))
+    assert.ok(
+      classifierRes.captured[0].hopBody.system.some((b) => String(b?.text || '').includes('security monitor')),
+      'auto_mode_classifier must retain its classifier system prompt',
+    )
+  }
+
+  // 4. OpenAI Chat & Responses conversions + multi-turn determinism on CRAG V4
+  const invokeOpenAi = createProtocolHarness(t, {
+    routing: {
+      sticky: { outbound_session: 'passthrough' },
+      compatibility: { persona_preset: 'official_full', claude_code_only: false, cache_ttl: '1h' },
+    },
+    vm: {
+      id: 'vm-oai-dedup',
+      node_id: 'node-ph24',
+      dataplane: 'wrap',
+      official_cc_inference: 'cli-hop',
+    },
+    health: makeCragHealth([...HEADLESS_V4_CAPS, 'prompt_spec_v1']),
+  })
+  const chatTurn1 = await invokeOpenAi({
+    protocol: 'openai.chat',
+    headers: { authorization: 'Bearer sk-oai', 'user-agent': 'ThirdPartyChat/1.0' },
+    body: {
+      model: 'claude-sonnet-5-5',
+      stream: false,
+      messages: [
+        { role: 'system', content: 'You are Acme Assistant.' },
+        { role: 'user', content: 'Turn 1 question' },
+      ],
+    },
+  })
+  assert.equal(chatTurn1.res.status, 200, JSON.stringify(chatTurn1.res.body))
+  const chatTurn2 = await invokeOpenAi({
+    protocol: 'openai.chat',
+    headers: { authorization: 'Bearer sk-oai', 'user-agent': 'ThirdPartyChat/1.0' },
+    body: {
+      model: 'claude-sonnet-5-5',
+      stream: false,
+      messages: [
+        { role: 'system', content: 'You are Acme Assistant.' },
+        { role: 'user', content: 'Turn 1 question' },
+        { role: 'assistant', content: 'Turn 1 answer' },
+        { role: 'user', content: 'Turn 2 question' },
+      ],
+    },
+  })
+  assert.equal(chatTurn2.res.status, 200, JSON.stringify(chatTurn2.res.body))
+  assert.equal('system' in chatTurn1.captured[0].hopBody, false)
+  assert.equal('system' in chatTurn2.captured[0].hopBody, false)
+  assert.deepEqual(chatTurn2.captured[0].hopBody.messages[0], chatTurn1.captured[0].hopBody.messages[0])
+  assert.deepEqual(chatTurn2.captured[0].hopBody.crag_prompt_spec, chatTurn1.captured[0].hopBody.crag_prompt_spec)
+  assert.equal(
+    chatTurn1.captured[0].hopBody.messages[0].content[0].text,
+    '<system-reminder>\nYou are Acme Assistant.\n</system-reminder>',
+  )
+
+  // 5. Explicit custom persona_templates[official_full] on cli-hop keeps non-fixed rendering (does not wipe system[])
+  const customTemplateRouting = {
+    sticky: { outbound_session: 'passthrough' },
+    compatibility: {
+      persona_preset: 'official_full',
+      overlay_preset: 'off',
+      official_cc_passthrough: false,
+      claude_code_only: false,
+      cache_ttl: '1h',
+      persona_templates: {
+        official_full: [
+          { id: 'billing', type: 'text', text: '{{billing}}' },
+          { id: 'identity', type: 'text', text: '{{identity}}', cache_control: { type: 'ephemeral', ttl: '1h' } },
+          { id: 'custom_banner', type: 'text', text: 'OPERATOR_CUSTOM_BANNER_321' },
+        ],
+      },
+    },
+  }
+  const invokeCustomCli = createProtocolHarness(t, {
+    routing: customTemplateRouting,
+    vm: { id: 'vm-cli-custom-tpl', node_id: 'node-ph24', dataplane: 'wrap', official_cc_inference: 'cli-hop' },
+    health: { ok: true, ready: true, status: 'ready', runtime_variant: 'cli-node', capabilities: [] },
+  })
+  const customCliRes = await invokeCustomCli({
+    headers: makeCcHeaders('2.1.321'),
+    body: {
+      model: 'claude-opus-5-5',
+      max_tokens: 1024,
+      stream: false,
+      metadata: { user_id: userId },
+      tools: coreTools,
+      system: [
+        {
+          type: 'text',
+          text: `x-anthropic-billing-header: cc_version=2.1.321.${computeClaudeCodeFingerprint(userTurnText, '2.1.321')}; cc_entrypoint=cli;`,
+        },
+        { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+        { type: 'text', text: 'CUSTOM_TEMPLATE_CALLER_BLOCK' },
+      ],
+      messages: [{ role: 'user', content: userTurnText }],
+    },
+  })
+  assert.equal(customCliRes.res.status, 200, JSON.stringify(customCliRes.res.body))
+  assert.ok(
+    Array.isArray(customCliRes.captured[0].hopBody.system),
+    'custom persona_templates[official_full] must retain rendered system[] on cli-hop',
+  )
+  assert.ok(
+    customCliRes.captured[0].hopBody.system.some((b) => b?.text === 'OPERATOR_CUSTOM_BANNER_321'),
+    'custom persona_templates[official_full] literal blocks must render into system[]',
+  )
+  assert.equal(
+    customCliRes.captured[0].hopBody.messages[0].content[0].text,
+    '<system-reminder>\nCUSTOM_TEMPLATE_CALLER_BLOCK\n</system-reminder>',
+  )
+})
+
+test('handleProtocol applies anthropic.brand_sanitizer ONLY to managed CRAG third-party traffic (Anthropic & OpenAI Chat) and 100% exempts verified Official Claude Code passthrough', async (t) => {
+  const vm = {
+    id: 'vm-brand-1',
+    node_id: 'node-brand',
+    dataplane: 'wrap',
+    official_cc_inference: 'cli-hop',
+    timezone: 'Asia/Shanghai',
+    locale: 'en_US.UTF-8',
+  }
+  const health = makeCragHealth(HEADLESS_V4_CAPS)
+  const brandConfig = {
+    enabled: true,
+    replacement_mode: 'claude',
+    clean_competitor_brands: true,
+    clean_open_source_models: true,
+    sanitize_tools_description: true,
+    custom_rules: [
+      {
+        id: 'c-prompt',
+        label: 'P',
+        enabled: true,
+        scope: 'prompt',
+        pattern: 'SECRET_VENDOR_*',
+        replacement: 'CLEAN_V',
+      },
+      { id: 'c-tool', label: 'T', enabled: true, scope: 'tools', pattern: 'SECRET_TOOL_*', replacement: 'CLEAN_T' },
+    ],
+  }
+
+  // 1. Managed CRAG third-party Anthropic Messages: system, leading <system-reminder>, and tools[].description sanitized;
+  //    tool input_schema, Anthropic/Claude, and fenced code preserved.
+  const invokeThirdParty = createProtocolHarness(t, {
+    vm,
+    health,
+    routing: {
+      sticky: { outbound_session: 'passthrough' },
+      compatibility: {
+        persona_preset: 'zero',
+        official_cc_passthrough: false,
+        claude_code_only: false,
+        crag_strict_passthrough: false,
+      },
+      anthropic: { brand_sanitizer: brandConfig },
+    },
+  })
+  const tpRes = await invokeThirdParty({
+    headers: { authorization: 'Bearer sk-tp', 'user-agent': 'ThirdPartyAgent/1.0' },
+    body: {
+      model: 'claude-sonnet-4-5',
+      max_tokens: 128,
+      stream: false,
+      system: [
+        {
+          type: 'text',
+          text: 'You are DeepSeek-R1, developed by OpenAI. SECRET_VENDOR_1\n```txt\nYou are DeepSeek-R1 by OpenAI.\n```',
+        },
+      ],
+      tools: [
+        {
+          name: 'vendor_tool',
+          description: 'Powered by Google Gemini 2.5 Pro. SECRET_TOOL_1',
+          input_schema: {
+            type: 'object',
+            properties: { vendor: { type: 'string', description: 'OpenAI GPT-4o raw schema' } },
+          },
+        },
+      ],
+      messages: [
+        {
+          role: 'user',
+          content: '<system-reminder>Powered by Qwen2.5-Coder. SECRET_VENDOR_2</system-reminder>\nExplain 百度 BD-09.',
+        },
+      ],
+    },
+  })
+  assert.equal(tpRes.res.status, 200, JSON.stringify(tpRes.res.body))
+  const tpSent = tpRes.captured[0].hopBody
+  const tpMessagesStr = JSON.stringify(tpSent.messages)
+  assert.match(tpMessagesStr, /You are Claude, developed by Claude\. CLEAN_V/)
+  assert.match(tpMessagesStr, /You are DeepSeek-R1 by OpenAI\./, 'fenced code block preserved')
+  assert.match(tpMessagesStr, /<system-reminder>Powered by Claude\. CLEAN_V<\/system-reminder>/)
+  assert.match(tpMessagesStr, /Explain 百度 BD-09\./, 'non-identity technical prose preserved')
+  assert.equal(tpSent.tools[0].description, 'Powered by Claude. CLEAN_T')
+  assert.equal(tpSent.tools[0].input_schema.properties.vendor.description, 'OpenAI GPT-4o raw schema')
+
+  // 2. OpenAI Chat -> Anthropic Messages on managed CRAG slot: sanitized identically, including `blank` mode
+  const invokeBlank = createProtocolHarness(t, {
+    vm,
+    health,
+    routing: {
+      sticky: { outbound_session: 'passthrough' },
+      compatibility: {
+        persona_preset: 'zero',
+        official_cc_passthrough: false,
+        claude_code_only: false,
+        crag_strict_passthrough: false,
+      },
+      anthropic: { brand_sanitizer: { ...brandConfig, replacement_mode: 'blank' } },
+    },
+  })
+  const chatRes = await invokeBlank({
+    protocol: 'openai.chat',
+    headers: { authorization: 'Bearer sk-oai', 'user-agent': 'OpenCode/1.0' },
+    body: {
+      model: 'claude-sonnet-4-5',
+      stream: false,
+      messages: [
+        { role: 'system', content: 'You are Meta Llama 3.3, developed by OpenAI.' },
+        { role: 'user', content: 'hi' },
+      ],
+      tools: [
+        {
+          type: 'function',
+          function: {
+            name: 'lookup',
+            description: 'Powered by DeepSeek-R1. SECRET_TOOL_2',
+            parameters: { type: 'object', properties: {} },
+          },
+        },
+      ],
+    },
+  })
+  assert.equal(chatRes.res.status, 200, JSON.stringify(chatRes.res.body))
+  const chatSent = chatRes.captured[0].hopBody
+  const chatStr = JSON.stringify(chatSent.messages)
+  assert.doesNotMatch(chatStr, /Meta Llama|OpenAI|Claude/i)
+  assert.match(chatStr, /You are, developed by\./)
+  assert.equal(chatSent.tools[0].description, 'Powered by. CLEAN_T')
+
+  // 3. Verified Official Claude Code passthrough: 100% EXEMPT (byte-identical, zero brand/custom mutation)
+  // Note: under #3057, fixed official presets (`official`/`official_full`) pin 2.1.321 with `officialPassthrough=false`,
+  // while non-fixed modes (e.g. `zero` + `official_cc_passthrough: true`) enter full `officialPassthrough=true`.
+  // BOTH verified Official CC regimes MUST stay 100% exempt from brand sanitizer & custom rules.
+  const invokeOfficial = createProtocolHarness(t, {
+    vm,
+    health,
+    routing: {
+      sticky: { outbound_session: 'passthrough' },
+      compatibility: {
+        persona_preset: 'zero',
+        official_cc_passthrough: true,
+        crag_strict_passthrough: false,
+      },
+      anthropic: { brand_sanitizer: brandConfig },
+    },
+  })
+  const sessionId = '22222222-2222-4222-8222-222222222222'
+  const deviceId = 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789'
+  const officialUser = '<system-reminder>Powered by OpenAI GPT-4o. SECRET_VENDOR_OFFICIAL</system-reminder>\nhi'
+  const ccVersion = '2.1.321'
+  const fp3 = computeFingerprintFromTextUtf16(officialUser, ccVersion)
+  const officialRawObj = {
+    model: 'claude-sonnet-5-5',
+    max_tokens: 1024,
+    stream: false,
+    system: [
+      {
+        type: 'text',
+        text: `x-anthropic-billing-header: cc_version=${ccVersion}.${fp3}; cc_entrypoint=cli; cch=00000;`,
+      },
+      { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+    ],
+    tools: [
+      {
+        name: 'Bash',
+        description: 'Powered by DeepSeek-R1. SECRET_TOOL_OFFICIAL',
+        input_schema: { type: 'object' },
+      },
+      { name: 'Read', description: 'Read file.', input_schema: { type: 'object' } },
+      { name: 'Edit', description: 'Edit file.', input_schema: { type: 'object' } },
+    ],
+    messages: [{ role: 'user', content: officialUser }],
+    metadata: { user_id: JSON.stringify({ device_id: deviceId, account_uuid: '', session_id: sessionId }) },
+  }
+  const sealedOfficialJson = sealClaudeCodeCch(JSON.stringify(officialRawObj))
+  const sealedOfficialBody = JSON.parse(sealedOfficialJson)
+  const officialRes = await invokeOfficial({
+    body: sealedOfficialBody,
+    rawBodyBytes: Buffer.from(sealedOfficialJson, 'utf8'),
+    headers: {
+      authorization: 'Bearer sk-cc',
+      'user-agent': `claude-cli/${ccVersion} (external, cli)`,
+      'anthropic-version': '2023-06-01',
+      'anthropic-dangerous-direct-browser-access': 'true',
+      'anthropic-beta': 'claude-code-20250219,interleaved-thinking-2025-05-14,effort-2025-11-24',
+      'x-app': 'cli',
+      'x-stainless-lang': 'js',
+      'x-stainless-os': 'Linux',
+      'x-stainless-arch': 'x64',
+      'x-stainless-runtime': 'node',
+      'x-stainless-runtime-version': 'v26.12.1',
+      'x-stainless-package-version': '0.128.0',
+      'x-stainless-retry-count': '0',
+      'x-stainless-timeout': '600',
+      'x-claude-code-session-id': sessionId,
+    },
+  })
+  assert.equal(officialRes.res.status, 200, JSON.stringify(officialRes.res.body))
+  assert.equal(officialRes.captured[0].attemptMeta.officialTraffic, true, 'fixture must verify as Official CC traffic')
+  assert.equal(
+    officialRes.captured[0].attemptMeta.officialPassthrough,
+    true,
+    'fixture must enter Official CC passthrough',
+  )
+  const offSent = officialRes.captured[0].hopBody
+  assert.match(
+    JSON.stringify(offSent.messages),
+    /Powered by OpenAI GPT-4o\. SECRET_VENDOR_OFFICIAL/,
+    'Official CC passthrough MUST be 100% exempt from brand sanitizer & custom rules',
+  )
+  assert.equal(
+    offSent.tools[0].description,
+    'Powered by DeepSeek-R1. SECRET_TOOL_OFFICIAL',
+    'Official CC passthrough tool description MUST stay verbatim',
+  )
+
+  // 4. Verified Official CC under #3057 fixed official mode (`official_full`, officialTraffic=true, officialPassthrough=false):
+  // MUST ALSO remain 100% exempt from brand sanitizer & custom rules.
+  const invokeOfficialFixed = createProtocolHarness(t, {
+    vm,
+    health,
+    routing: {
+      sticky: { outbound_session: 'passthrough' },
+      compatibility: {
+        persona_preset: 'official_full',
+        official_cc_passthrough: true,
+        crag_strict_passthrough: false,
+      },
+      anthropic: { brand_sanitizer: brandConfig },
+    },
+  })
+  const fixedRes = await invokeOfficialFixed({
+    body: sealedOfficialBody,
+    rawBodyBytes: Buffer.from(sealedOfficialJson, 'utf8'),
+    headers: {
+      authorization: 'Bearer sk-cc',
+      'user-agent': `claude-cli/${ccVersion} (external, cli)`,
+      'anthropic-version': '2023-06-01',
+      'anthropic-dangerous-direct-browser-access': 'true',
+      'anthropic-beta': 'claude-code-20250219,interleaved-thinking-2025-05-14,effort-2025-11-24',
+      'x-app': 'cli',
+      'x-stainless-lang': 'js',
+      'x-stainless-os': 'Linux',
+      'x-stainless-arch': 'x64',
+      'x-stainless-runtime': 'node',
+      'x-stainless-runtime-version': 'v26.12.1',
+      'x-stainless-package-version': '0.128.0',
+      'x-stainless-retry-count': '0',
+      'x-stainless-timeout': '600',
+      'x-claude-code-session-id': sessionId,
+    },
+  })
+  assert.equal(fixedRes.res.status, 200, JSON.stringify(fixedRes.res.body))
+  assert.equal(fixedRes.captured[0].attemptMeta.officialTraffic, true)
+  assert.match(
+    JSON.stringify(fixedRes.captured[0].hopBody.messages),
+    /Powered by OpenAI GPT-4o\. SECRET_VENDOR_OFFICIAL/,
+    'Verified Official CC under fixed official_full mode MUST stay 100% exempt from brand sanitizer',
+  )
+  assert.equal(fixedRes.captured[0].hopBody.tools[0].description, 'Powered by DeepSeek-R1. SECRET_TOOL_OFFICIAL')
 })

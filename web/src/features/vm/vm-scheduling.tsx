@@ -48,9 +48,13 @@ import { useVmPerms } from '@/features/vm/vm-perms'
 import {
   DAY_LABELS,
   DAY_PRESET_DAYS,
+  DEFAULT_SLOT_WEIGHT,
   HHMM,
   LEVELS,
   QUOTA_FIELDS,
+  SLOT_WEIGHT_MAX,
+  SLOT_WEIGHT_MIN,
+  WEIGHT_STEPS,
   dayPreset,
   draftOf,
   fmtQuota,
@@ -135,7 +139,7 @@ function Tile({
 
 /**
  * VM 内的「调度」块：执行位、并发、RPM、调度优先级与配额闸的生效值；
- * 本槽覆盖的项高亮，悬停看全局值，一个弹窗改全部。
+ * 当前实例覆盖的项高亮，悬停看全局值，一个弹窗改全部。
  */
 export function VmSchedulingBlock({
   vm,
@@ -184,7 +188,7 @@ export function VmSchedulingBlock({
             {vm.warmup.phase === 'abnormal'
               ? `预热异常 · 近窗致命错误 ${vm.warmup.last_fatal_at ?? ''}`
               : vm.warmup.phase === 'paused'
-                ? '预热暂停 · 槽位当前不可调度或不在池'
+                ? '预热暂停 · 实例当前不可调度或已停用调度'
                 : `预热中 · ${vm.warmup.accumulated_minutes} 分钟 · 目标 ${vm.warmup.target_rpm} RPM`}
           </span>
           {canEdit ? (
@@ -208,7 +212,7 @@ export function VmSchedulingBlock({
               custom ? 'text-primary' : 'text-muted-foreground'
             )}
           >
-            {custom ? `本槽覆盖 ${custom} 项` : '全部跟随全局'}
+            {custom ? `当前实例覆盖 ${custom} 项` : '全部跟随全局'}
           </div>
           {!codex && canEdit && !vm.warmup ? (
             <button
@@ -255,7 +259,7 @@ export function VmSchedulingBlock({
           own={vm.concurrency_override}
           title={
             vm.concurrency_override
-              ? `本槽钉住；${codex ? 'OpenAI 全局' : '分档'}值 ${inherited?.max_concurrency ?? '—'}`
+              ? `当前实例单独指定；${codex ? 'OpenAI 全局' : '分档'}值 ${inherited?.max_concurrency ?? '—'}`
               : codex
                 ? '跟随 OpenAI 全局默认'
                 : '跟随分档'
@@ -267,7 +271,7 @@ export function VmSchedulingBlock({
           own={vm.rpm_override}
           title={
             vm.rpm_override
-              ? `本槽钉住；${codex ? 'OpenAI 全局' : '分档'}值 ${inherited?.max_rpm || '不限'}`
+              ? `当前实例单独指定；${codex ? 'OpenAI 全局' : '分档'}值 ${inherited?.max_rpm || '不限'}`
               : codex
                 ? '跟随 OpenAI 全局默认'
                 : '跟随分档'
@@ -280,7 +284,7 @@ export function VmSchedulingBlock({
             own={vm.session_slots_override}
             title={
               vm.session_slots_override
-                ? `本槽钉住；全局 ${inherited?.session_slots ?? '—'}`
+                ? `当前实例单独指定；全局 ${inherited?.session_slots ?? '—'}`
                 : '跟随全局'
             }
           />
@@ -292,7 +296,7 @@ export function VmSchedulingBlock({
             own={vm.max_primary_sessions_override}
             title={
               vm.max_primary_sessions_override
-                ? `本槽钉住；全局 ${inherited?.max_primary_sessions ?? seatsMax}`
+                ? `当前实例单独指定；全局 ${inherited?.max_primary_sessions ?? seatsMax}`
                 : '跟随全局；未设置全局时等于执行位上限'
             }
           />
@@ -307,7 +311,7 @@ export function VmSchedulingBlock({
               own={vm.max_subagents_per_session_override}
               title={
                 vm.max_subagents_per_session_override
-                  ? `本槽钉住；全局 ${inherited?.max_subagents_per_session ?? '关闭'}`
+                  ? `当前实例单独指定；全局 ${inherited?.max_subagents_per_session ?? '关闭'}`
                   : vm.max_subagents_per_session == null
                     ? '跟随全局；全局留空时关闭家族模式'
                     : `跟随全局；每个主会话最多 ${vm.max_subagents_per_session} 个`
@@ -322,7 +326,7 @@ export function VmSchedulingBlock({
             own={vm.max_sessions_override}
             title={
               vm.max_sessions_override
-                ? `本槽钉住；全局 ${inherited?.max_sessions ?? '不限'}`
+                ? `当前实例单独指定；全局 ${inherited?.max_sessions ?? '不限'}`
                 : '跟随 OpenAI 全局默认'
             }
           />
@@ -336,6 +340,21 @@ export function VmSchedulingBlock({
           }
           own={vm.schedule_level_mode === 'manual'}
           title='权重等级 1–10，数值越大越优先；manual 为手动固定，auto 按 7D 重置倒计时计算（1–7）'
+        />
+        <Tile
+          label='同级权重'
+          value={
+            typeof vm.weight === 'number' &&
+            Number.isInteger(vm.weight) &&
+            vm.weight >= SLOT_WEIGHT_MIN &&
+            vm.weight <= SLOT_WEIGHT_MAX
+              ? vm.weight
+              : DEFAULT_SLOT_WEIGHT
+          }
+          own={
+            typeof vm.weight === 'number' && vm.weight !== DEFAULT_SLOT_WEIGHT
+          }
+          title='同优先级内按权重分配（1–100，默认 10）；不跨优先级倒挂'
         />
         <Tile
           label='工作时段'
@@ -454,7 +473,7 @@ function KnobRow({
           value={own ? 'own' : 'inherit'}
           options={[
             ['inherit', `跟随 · ${inheritedText}`],
-            ['own', '本槽'],
+            ['own', '当前实例'],
           ]}
           onChange={(v) => onOwnChange(v === 'own')}
           disabled={disabled}
@@ -557,8 +576,8 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
           <DialogHeader>
             <DialogTitle>调度配置 · {vm.name || vm.id}</DialogTitle>
             <DialogDescription>
-              只作用于本槽，热更新不重启。选「跟随」的项随 设置 → 账号池 / 配额
-              变化；选「本槽」后全局保存不会改它。
+              只作用于当前实例，热更新不重启。选「跟随」的项随 设置 → 账号池 /
+              配额 变化；选「当前实例」后全局保存不会改它。
             </DialogDescription>
           </DialogHeader>
 
@@ -771,8 +790,54 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                 />
               </div>
               <KnobRow
+                label='同优先级权重'
+                desc='同一调度优先级内按权重分配流量（1–100，默认 10）；高优先级始终先于低优先级，不受权重倒挂。'
+                inheritedText={`默认 ${DEFAULT_SLOT_WEIGHT}`}
+                own={draft.weight.own}
+                onOwnChange={(own) =>
+                  setDraft({ ...draft, weight: { ...draft.weight, own } })
+                }
+                disabled={pending}
+              >
+                <div className='flex flex-wrap items-center gap-2'>
+                  <ChipGroup
+                    label='同优先级权重常用值'
+                    value={draft.weight.value}
+                    options={withCurrent([...WEIGHT_STEPS], draft.weight.value)}
+                    onChange={(value) =>
+                      setDraft({ ...draft, weight: { own: true, value } })
+                    }
+                    disabled={pending}
+                  />
+                  <Input
+                    type='number'
+                    min={SLOT_WEIGHT_MIN}
+                    max={SLOT_WEIGHT_MAX}
+                    step={1}
+                    aria-label='同优先级权重'
+                    className='h-8 w-24 font-mono tabular-nums'
+                    value={draft.weight.value}
+                    disabled={pending}
+                    onChange={(event) => {
+                      const raw = Math.round(Number(event.target.value))
+                      if (!Number.isFinite(raw)) return
+                      setDraft({
+                        ...draft,
+                        weight: {
+                          own: true,
+                          value: Math.min(
+                            SLOT_WEIGHT_MAX,
+                            Math.max(SLOT_WEIGHT_MIN, raw)
+                          ),
+                        },
+                      })
+                    }}
+                  />
+                </div>
+              </KnobRow>
+              <KnobRow
                 label='工作时段'
-                desc='只在此时段内接单，窗口外此号不参与调度（模拟真人作息）。开始晚于结束 = 跨夜班次；时区跟随槽位。'
+                desc='只在此时段内接单，窗口外此号不参与调度（模拟真人作息）。开始晚于结束 = 跨夜班次；时区跟随实例。'
                 inheritedText='全天'
                 own={draft.hours.own}
                 onOwnChange={(own) =>

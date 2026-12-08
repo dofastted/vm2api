@@ -5,7 +5,8 @@
  */
 
 import { DB_INSTANCE_ID, getDb, isDbOpen } from '../database.mjs'
-import { getCacheRuntime, notifyDbTablesMutated } from '../../cache/index.mjs'
+import { notifyPrimaryTablesMutated, resolveRepoPgPool } from '../pg/repo-helper.mjs'
+import { getCacheRuntime } from '../../cache/index.mjs'
 
 export const DEFAULT_GROUP_ID = 1
 
@@ -30,23 +31,51 @@ function rowToRec(row) {
 }
 
 export class GroupsRepo {
-  constructor(db = getDb()) {
+  constructor(db = getDb(), { pgPool = null } = {}) {
     this.db = db
+    this._pgPool = pgPool || null
     this._list = db.prepare('SELECT * FROM groups WHERE deleted_at IS NULL ORDER BY sort_order, id')
     this._get = db.prepare('SELECT * FROM groups WHERE id = ? AND deleted_at IS NULL')
     this._getByName = db.prepare('SELECT * FROM groups WHERE name = ? AND deleted_at IS NULL')
+  }
+
+  _resolvePgPool() {
+    return resolveRepoPgPool(this.db, this._pgPool)
   }
 
   list() {
     return this._list.all().map(rowToRec)
   }
 
+  async listAsync() {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.list()
+    const res = await pgPool.query('SELECT * FROM groups WHERE deleted_at IS NULL ORDER BY sort_order, id')
+    return (res?.rows || []).map(rowToRec)
+  }
+
   getById(id) {
     return rowToRec(this._get.get(id))
   }
 
+  async getByIdAsync(id) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.getById(id)
+    const res = await pgPool.query('SELECT * FROM groups WHERE id = $1 AND deleted_at IS NULL', [id])
+    return rowToRec(res?.rows?.[0] || null)
+  }
+
   getByName(name) {
     return rowToRec(this._getByName.get(String(name || '').trim()))
+  }
+
+  async getByNameAsync(name) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.getByName(name)
+    const res = await pgPool.query('SELECT * FROM groups WHERE name = $1 AND deleted_at IS NULL', [
+      String(name || '').trim(),
+    ])
+    return rowToRec(res?.rows?.[0] || null)
   }
 
   /** The coding group — where keys/accounts land unless told otherwise. */
@@ -54,10 +83,22 @@ export class GroupsRepo {
     return this.getById(DEFAULT_GROUP_ID)
   }
 
+  async getDefaultAsync() {
+    return this.getByIdAsync(DEFAULT_GROUP_ID)
+  }
+
   _groupCacheKey(id) {
     const gid = id ?? DEFAULT_GROUP_ID
     if (isDbOpen() && this.db === getDb()) return String(gid)
     return `${this.db?.[DB_INSTANCE_ID] || 'isolated'}:${gid}`
+  }
+
+  _invalidateGroup(id) {
+    const cacheKey = this._groupCacheKey(id)
+    getCacheRuntime()
+      .entity.invalidateGroup(cacheKey)
+      .catch(() => {})
+    notifyPrimaryTablesMutated(this.db, ['groups'])
   }
 
   /** Patch editable attributes only (name/platform/id are fixed). */
@@ -73,14 +114,27 @@ export class GroupsRepo {
       new Date().toISOString(),
       id,
     )
-    const cacheKey = this._groupCacheKey(id)
-    getCacheRuntime()
-      .entity.invalidateGroup(cacheKey)
-      .catch(() => {})
-    if (isDbOpen() && this.db === getDb()) {
-      notifyDbTablesMutated(['groups'])
-    }
+    this._invalidateGroup(id)
     return this.getById(id)
+  }
+
+  async updateAsync(id, patch = {}) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.update(id, patch)
+    const cols = EDITABLE.filter((c) => patch[c] !== undefined)
+    if (!cols.length) return this.getByIdAsync(id)
+    const sets = cols.map((c, i) => `${c} = $${i + 1}`)
+    const updatedAtIdx = cols.length + 1
+    const idIdx = cols.length + 2
+    const sql = `UPDATE groups SET ${sets.join(', ')}, updated_at = $${updatedAtIdx} WHERE id = $${idIdx} AND deleted_at IS NULL RETURNING *`
+    const params = [
+      ...cols.map((c) => (c === 'is_exclusive' ? (patch[c] ? 1 : 0) : patch[c])),
+      new Date().toISOString(),
+      id,
+    ]
+    const res = await pgPool.query(sql, params)
+    this._invalidateGroup(id)
+    return rowToRec(res?.rows?.[0] || null)
   }
 
   /** Effective billing multiplier for a group id (missing group → 1; explicit 0 preserved). */
@@ -98,17 +152,17 @@ export class GroupsRepo {
     })
   }
 
-  /** Async L1+Redis L2 billing multiplier lookup for request hot path. */
+  /** Async L1+Redis L2 billing multiplier lookup for request hot path (native async PG on miss). */
   async rateMultiplierAsync(id) {
     const gid = id ?? DEFAULT_GROUP_ID
     const cache = getCacheRuntime()
     if (!cache?.client?.enabled) {
-      const g = this.getById(gid)
+      const g = await this.getByIdAsync(gid)
       return g ? g.rate_multiplier : 1
     }
     const cacheKey = this._groupCacheKey(gid)
-    return await cache.entity.getGroupRateMultiplier(cacheKey, () => {
-      const g = this.getById(gid)
+    return await cache.entity.getGroupRateMultiplier(cacheKey, async () => {
+      const g = await this.getByIdAsync(gid)
       return g ? g.rate_multiplier : 1
     })
   }

@@ -1,4 +1,5 @@
 /**
+ * @deprecated (legacy; planned removal after v1.5.150)
  * Per-unit circuit breaker (Gemini `gemini:<id>` scope only).
  *
  * One environment is one unit. Half-open admits a single probe; a second
@@ -16,7 +17,6 @@ export class UnitCircuit {
     this.openMs = Math.max(1, Number(openMs) || 30_000)
     this.now = now
     this.units = new Map()
-    this.scopes = new Map()
   }
 
   bindRepo(_repo) {
@@ -29,37 +29,8 @@ export class UnitCircuit {
     if (openMs != null) this.openMs = Math.max(1000, Number(openMs) || 30_000)
   }
 
-  /**
-   * Settings for units whose id starts with `prefix`. Unset fields follow the
-   * global settings; a threshold of 0 disables the circuit for the scope.
-   */
-  configureScope(prefix, { failureThreshold, openMs } = {}) {
-    if (!prefix) return
-    const scope = {}
-    if (failureThreshold != null && Number.isFinite(Number(failureThreshold))) {
-      scope.failureThreshold = Math.max(0, Math.trunc(Number(failureThreshold)))
-    }
-    if (openMs != null) scope.openMs = Math.max(1000, Number(openMs) || 30_000)
-    this.scopes.set(String(prefix), scope)
-  }
-
-  clearScope(prefix) {
-    this.scopes.delete(String(prefix))
-  }
-
-  settingsFor(accountId) {
-    let failureThreshold = this.failureThreshold
-    let openMs = this.openMs
-    if (accountId && this.scopes.size) {
-      const id = String(accountId)
-      let matched = ''
-      for (const [prefix, scope] of this.scopes) {
-        if (prefix.length <= matched.length || !id.startsWith(prefix)) continue
-        matched = prefix
-        failureThreshold = scope.failureThreshold ?? this.failureThreshold
-        openMs = scope.openMs ?? this.openMs
-      }
-    }
+  settingsFor(_accountId) {
+    const { failureThreshold, openMs } = this
     return { failureThreshold, openMs, enabled: failureThreshold > 0 }
   }
 

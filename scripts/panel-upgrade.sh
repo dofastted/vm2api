@@ -16,6 +16,52 @@ for file do
   COMPOSE_FILE_LIST="$COMPOSE_FILE_LIST$file"
 done
 
+DATA_DIR="data"
+case ":$COMPOSE_FILE_LIST:" in
+  *":$ROOT/docker-compose.arm64.yml:"*|*":docker-compose.arm64.yml:"*)
+    DATA_DIR=".local/arm64/data"
+    ;;
+esac
+
+semver_ge() {
+  a="${1#v}"
+  b="${2#v}"
+  a="${a%%-*}"
+  b="${b%%-*}"
+  a1=$(printf '%s' "$a" | awk -F. '{print ($1+0)}')
+  a2=$(printf '%s' "$a" | awk -F. '{print ($2+0)}')
+  a3=$(printf '%s' "$a" | awk -F. '{print ($3+0)}')
+  b1=$(printf '%s' "$b" | awk -F. '{print ($1+0)}')
+  b2=$(printf '%s' "$b" | awk -F. '{print ($2+0)}')
+  b3=$(printf '%s' "$b" | awk -F. '{print ($3+0)}')
+  [ "$a1" -gt "$b1" ] && return 0
+  [ "$a1" -lt "$b1" ] && return 1
+  [ "$a2" -gt "$b2" ] && return 0
+  [ "$a2" -lt "$b2" ] && return 1
+  [ "$a3" -ge "$b3" ]
+}
+
+env_has_pg_config() {
+  [ -f .env ] || return 1
+  if grep -qE '^VM2API_DB_DRIVER=postgres([[:space:]]|$)' .env 2>/dev/null; then
+    return 0
+  fi
+  if grep -qE '^(DATABASE_URL|VM2API_DATABASE_URL)=.+' .env 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+PG_ONLY_MIN_VERSION="${VM2API_PG_ONLY_MIN_VERSION:-2.0.0}"
+SQLITE_LAST_TAG="${VM2API_SQLITE_LAST_TAG:-v1.5.160}"
+if [ -f "$DATA_DIR/kin.db" ] && ! env_has_pg_config && semver_ge "$TAG" "$PG_ONLY_MIN_VERSION"; then
+  echo "Refusing in-panel upgrade to $TAG on unmigrated SQLite ($DATA_DIR/kin.db)." >&2
+  echo "Target $TAG requires PostgreSQL 18 + Redis 8. Run on the host instead:" >&2
+  echo "  Migrate to PG18 + Redis 8: curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version $TAG" >&2
+  echo "  Keep SQLite ($SQLITE_LAST_TAG): curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite" >&2
+  exit 78
+fi
+
 compose() {
   COMPOSE_FILE="$COMPOSE_FILE_LIST" env -u DOCKER_DEFAULT_PLATFORM docker compose \
     --project-directory "$ROOT" --project-name "$PROJECT" "$@"
@@ -111,8 +157,12 @@ if [ -d .git ]; then
   # History was rewritten once to drop build artifacts; --force lets old clones take the new tags.
   git fetch --force --tags origin
   # Routing and interception rules are tracked defaults but live operator config.
+  # claude-code-spec.json is a read-only release protocol spec and must advance with TAG.
   CONFIG_BACKUP=$(mktemp -d)
-  if [ -d src/config ]; then cp -a src/config "$CONFIG_BACKUP/config"; fi
+  if [ -d src/config ]; then
+    cp -a src/config "$CONFIG_BACKUP/config"
+    rm -f "$CONFIG_BACKUP/config/claude-code-spec.json"
+  fi
   restore_config() {
     if [ -d "$CONFIG_BACKUP/config" ]; then
       mkdir -p src/config
@@ -179,14 +229,39 @@ fi
 
 # Protect existing SQLite deployments when upgrading to PG-capable releases:
 # do not let docker-compose.yml's default DATABASE_HOST flip an unmigrated kin.db onto PostgreSQL.
-if [ -f data/kin.db ]; then
+if [ -f "$DATA_DIR/kin.db" ]; then
   touch .env
   if ! grep -qE '^(VM2API_DB_DRIVER|DATABASE_URL|VM2API_DATABASE_URL)=' .env; then
     printf '\nVM2API_DB_DRIVER=sqlite\n' >> .env
   fi
 fi
 
-compose up -d --no-deps --force-recreate vm2api
+resolve_stop_grace_seconds() {
+  raw="${VM2API_STOP_GRACE_SECONDS:-${VM2API_STOP_GRACE_PERIOD:-}}"
+  if [ -z "$raw" ] && [ -f .env ]; then
+    raw=$(awk -F= '/^[[:space:]]*(VM2API_STOP_GRACE_SECONDS|VM2API_STOP_GRACE_PERIOD)[[:space:]]*=/ {
+      val=substr($0, index($0, "=") + 1)
+      sub(/^[[:space:]]+/, "", val)
+      sub(/[[:space:]]*(#.*)?$/, "", val)
+      gsub(/^["'\'']|["'\'']$/, "", val)
+      last=val
+    } END { if (last != "") print last }' .env 2>/dev/null || true)
+  fi
+  raw="${raw%s}"
+  case "$raw" in
+    ''|*[!0-9]*) printf '45\n' ;;
+    *)
+      if [ "$raw" -gt 0 ]; then
+        printf '%s\n' "$raw"
+      else
+        printf '45\n'
+      fi
+      ;;
+  esac
+}
+
+STOP_GRACE_SECONDS=$(resolve_stop_grace_seconds)
+compose up -d --no-deps --force-recreate -t "$STOP_GRACE_SECONDS" vm2api
 CURRENT_ID=$(docker inspect --format '{{.Id}}' "$CONTAINER")
 if [ "$CURRENT_ID" = "$PREVIOUS_ID" ]; then
   echo 'Compose did not replace the running control plane' >&2
@@ -198,6 +273,16 @@ attempt=0
 while [ "$attempt" -lt 45 ]; do
   if probe verify "$TAG" "$BASELINE"; then
     [ -d .git ] || printf '%s\n' "${TAG#v}" > VERSION
+    # Sync CRAG kernel and native Claude Code across slots (hits local cache when
+    # the upgraded image already unpacked the pinned release) before fleet-services.
+    if ! docker exec "$CONTAINER" test -f /opt/vm2api/scripts/update-crag.mjs >/dev/null 2>&1; then
+      echo "CRAG upgrade helper is not present in the control plane; skipping CRAG/Claude Code sync" >&2
+    elif [ "$ARCH" = amd64 ]; then
+      echo "Syncing CRAG kernel and native Claude Code across slots..."
+      if ! docker exec "$CONTAINER" node /opt/vm2api/scripts/update-crag.mjs /opt/vm2api; then
+        echo "WARNING: CRAG/Claude Code slot sync reported an error; inspect per-slot state and retry via panel or update-crag.mjs" >&2
+      fi
+    fi
     # Slot payloads through the new server (it alone holds the cluster links):
     # local slots take the new kernel/cli-node files, node slots move onto a
     # rebuilt slot image, then every slot restarts kin-worker/kin-egress.

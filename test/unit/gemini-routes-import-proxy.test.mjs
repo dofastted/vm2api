@@ -6,6 +6,10 @@ import path from 'node:path'
 import test, { after } from 'node:test'
 import { callGeminiHost, createGeminiPanelHandler } from '../../src/lib/gemini/routes.mjs'
 
+import { Readable } from 'node:stream'
+import { pickAutoGeminiProxyId } from '../../src/lib/afo/gemini-mock.mjs'
+import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 const testComputersDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-routes-panel-'))
 after(() => fs.rmSync(testComputersDir, { recursive: true, force: true }))
 
@@ -18,7 +22,7 @@ const baseEnv = {
   auth_method: 'oauth',
 }
 
-function makePanel({ proxies = [], callHost, owners = new Map() }) {
+function makePanel({ proxies = [], callHost, owners = new Map(), testChatLoopback = null }) {
   const response = { setHeader() {} }
   const proxyPool = () => ({
     snapshot: ({ ownerUserId = null } = {}) => ({
@@ -44,6 +48,7 @@ function makePanel({ proxies = [], callHost, owners = new Map() }) {
     proxyPool,
     geminiOwnersRepo,
     callHost,
+    testChatLoopback,
   })
   return (method, pathname, body) => panel({ method, pathname, body }, response, pathname)
 }
@@ -331,18 +336,38 @@ test('panel test-chat status and environment view surface actual sanitized upstr
         url: proxyUrl,
       },
     ],
+    testChatLoopback: {
+      baseUrl: 'http://127.0.0.1:8787',
+      apiKey: 'test-master-key',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              code: 403,
+              status: 'PERMISSION_DENIED',
+              message:
+                'This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product. Bearer secret-tok-123',
+              details: [
+                {
+                  '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                  reason: 'gemini_account_ineligible',
+                  metadata: {
+                    upstream_reason: 'TOS_VIOLATION',
+                    validation_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+                  },
+                },
+              ],
+            },
+          }),
+          { status: 403, headers: { 'content-type': 'application/json' } },
+        ),
+    },
     callHost: async (operation) => {
-      if (operation === 'test-chat-status') {
+      if (operation === 'get') {
         return {
-          state: 'failed',
-          text: '',
-          error: {
-            code: 'gemini_account_ineligible',
-            upstream_reason: 'TOS_VIOLATION',
-            message:
-              'This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product. Bearer secret-tok-123',
-            validation_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
-          },
+          ...baseEnv,
+          models_discovered: true,
+          models: ['gemini-4-neon'],
         }
       }
       if (operation === 'list') {
@@ -383,11 +408,22 @@ test('panel test-chat status and environment view surface actual sanitized upstr
           ],
         }
       }
-      return {}
+      throw new Error(`unexpected direct host op: ${operation}`)
     },
   })
 
-  const statusRes = await run('GET', `${root}/environments/${baseEnv.id}/test-chat/${'a'.repeat(32)}`)
+  const startRes = await run('POST', `${root}/environments/${baseEnv.id}/test-chat`, {
+    model: 'gemini-4-neon',
+    prompt: 'hello',
+  })
+  assert.equal(startRes.status, 200)
+  const rid = startRes.body.data.run_id
+  let statusRes = null
+  for (let i = 0; i < 40; i++) {
+    statusRes = await run('GET', `${root}/environments/${baseEnv.id}/test-chat/${rid}`)
+    if (statusRes.body?.data?.state !== 'running') break
+    await new Promise((r) => setTimeout(r, 10))
+  }
   assert.equal(statusRes.status, 200)
   const snap = statusRes.body.data
   assert.equal(snap.state, 'failed')
@@ -894,14 +930,12 @@ test('Gemini 3-region US geo fallback when detectGeo fails, PATCH Strategy 2A pr
 })
 
 test('Gemini panel integrates slotRegistry g-XX carry across replacement import and exposes lifecycle detail', async (t) => {
-  const { createDatabase } = await import('../../src/lib/db/database.mjs')
   const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
   const { createCredentialLifecycleTracker } = await import('../../src/lib/stats/credential-lifecycle-tracker.mjs')
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-lc-'))
-  const db = createDatabase({ dbPath: path.join(tmpDir, 'test.db') })
-  t.after(() => {
-    db.close()
-    fs.rmSync(tmpDir, { recursive: true, force: true })
+  const pg = await openTestDatabase({ global: true, prefix: 'gemini_lc' })
+  const db = pg.db
+  t.after(async () => {
+    await pg.close()
   })
   const slotRegistry = createSlotIdentityRegistry({ db })
   const lifecycleTracker = createCredentialLifecycleTracker({ db, slotRegistry, flushIntervalMs: 0 })
@@ -1014,4 +1048,769 @@ test('Gemini panel integrates slotRegistry g-XX carry across replacement import 
   assert.equal(deleted.status, 200)
   assert.equal(slotRegistry.getByRawId('gemini-bbbbbbbbbbbbbbbbbbbbbbbb').active, false)
   assert.equal(lifecycleTracker.getSlotLifecycleSummary('gemini:gemini-bbbbbbbbbbbbbbbbbbbbbbbb'), null)
+})
+
+test('Gemini real-host create/import fail closed without kin-computer, roll back dropped host profile, and backfill legacy env on proxy rebind', async () => {
+  const tmpComputers = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-routes-strict-id-'))
+  const prevBin = process.env.KIN_COMPUTER_BIN
+  try {
+    const proxies = [
+      {
+        id: 'px-us-1',
+        enabled: true,
+        status: 'ok',
+        owner_user_id: null,
+        url: 'socks5://198.51.100.31:1080',
+        geo: {
+          ip: '198.51.100.31',
+          country: 'United States',
+          country_code: 'US',
+          region: 'New York',
+          city: 'New York',
+          timezone: 'America/New_York',
+        },
+      },
+      {
+        id: 'px-us-2',
+        enabled: true,
+        status: 'ok',
+        owner_user_id: null,
+        url: 'socks5://198.51.100.32:1080',
+        geo: {
+          ip: '198.51.100.32',
+          country: 'United States',
+          country_code: 'US',
+          region: 'California',
+          city: 'Los Angeles',
+          timezone: 'America/Los_Angeles',
+        },
+      },
+    ]
+    const makePool = () => () => ({
+      snapshot: ({ ownerUserId = null } = {}) => ({
+        proxies: proxies.filter((p) => (ownerUserId ? p.owner_user_id === ownerUserId : !p.owner_user_id)),
+      }),
+      getProxyByIdWithAuth: (id) => proxies.find((p) => p.id === id) || null,
+    })
+    const response = { setHeader() {} }
+
+    // 1. Missing kin-computer binary with requireComputerProfile=true -> fail closed with 503 gemini_computer_unavailable
+    process.env.KIN_COMPUTER_BIN = path.join(tmpComputers, 'missing-kin-computer')
+    let hostCreateCalls = 0
+    const missingBinPanel = createGeminiPanelHandler({
+      json: (_res, status, body) => ({ status, body }),
+      readBody: async (req) => req.body,
+      proxyPool: makePool(),
+      computersDir: tmpComputers,
+      requireComputerProfile: true,
+      callHost: (op) => {
+        if (op === 'create') hostCreateCalls++
+        if (op === 'get') return { ...baseEnv, id: 'gemini-legacy-1', proxy_id: 'px-us-1' }
+        return {}
+      },
+    })
+    const createNoBin = await missingBinPanel(
+      { method: 'POST', pathname: `${root}/environments`, body: { name: 'no-bin', proxy_id: 'px-us-1' } },
+      response,
+      `${root}/environments`,
+    )
+    assert.equal(createNoBin.status, 503)
+    assert.equal(createNoBin.body.error.code, 'gemini_computer_unavailable')
+    assert.equal(hostCreateCalls, 0)
+
+    const importNoBin = await missingBinPanel(
+      {
+        method: 'POST',
+        pathname: `${root}/environments/gemini-legacy-1/import`,
+        body: { oauth_account: '1//06MissingBinToken_123456' },
+      },
+      response,
+      `${root}/environments/gemini-legacy-1/import`,
+    )
+    assert.equal(importNoBin.status, 503)
+    assert.equal(importNoBin.body.error.code, 'gemini_computer_unavailable')
+    assert.equal(hostCreateCalls, 0)
+
+    // 2. kin-computer create error maps cleanly to 503 gemini_computer_create_failed (not gemini_host_unavailable)
+    const failCreatePanel = createGeminiPanelHandler({
+      json: (_res, status, body) => ({ status, body }),
+      readBody: async (req) => req.body,
+      proxyPool: makePool(),
+      computersDir: tmpComputers,
+      requireComputerProfile: true,
+      identityFactory: {
+        createUnifiedComputerIdentity: () => {
+          const e = new Error('kin-computer exited 1')
+          e.code = 'computer_create_failed'
+          throw e
+        },
+      },
+      callHost: () => {
+        throw new Error('host must not be called on identity failure')
+      },
+    })
+    const failedCreate = await failCreatePanel(
+      { method: 'POST', pathname: `${root}/environments`, body: { name: 'fail-id', proxy_id: 'px-us-1' } },
+      response,
+      `${root}/environments`,
+    )
+    assert.equal(failedCreate.status, 503)
+    assert.equal(failedCreate.body.error.code, 'gemini_computer_create_failed')
+
+    // 3. Host drops computer_profile on create -> rollback via delete + 503 gemini_host_protocol_error
+    const deletedIds = []
+    let createdId = null
+    const droppedProfilePanel = createGeminiPanelHandler({
+      json: (_res, status, body) => ({ status, body }),
+      readBody: async (req) => req.body,
+      proxyPool: makePool(),
+      computersDir: tmpComputers,
+      requireComputerProfile: true,
+      identityFactory: {
+        createUnifiedComputerIdentity: ({ envId, outDir }) => {
+          fs.mkdirSync(outDir, { recursive: true })
+          return {
+            profile: {
+              schema_version: 1,
+              platform: 'windows',
+              fingerprint_rev: 1,
+              egress: {
+                bound_ip: '198.51.100.31',
+                request_ip_address: '198.51.100.31',
+                geo: { timezone: 'America/New_York', locale: 'en-US' },
+              },
+              device: {
+                hostname: 'DESKTOP-TEST1',
+                machine_id: 'a'.repeat(32),
+                hardware_uuid: '11111111-1111-4111-8111-111111111111',
+                installation_id: '22222222-2222-4222-8222-222222222222',
+                timezone: 'America/New_York',
+                locale: 'en-US',
+              },
+              account: {},
+              telemetry: { enabled: true, mode: 'inherit', clearcut_per_device_sampling: true },
+            },
+            systemFiles: {
+              hostname: 'DESKTOP-TEST1',
+              machine_id: 'a'.repeat(32),
+              timezone: 'America/New_York',
+              locale: 'en_US.UTF-8',
+              dmi: { sys_vendor: 'Dell' },
+              hardware: { mac: '02:11:22:33:44:55' },
+            },
+            computerDir: outDir,
+            profilePath: path.join(outDir, 'computer-profile.json'),
+            created: true,
+          }
+        },
+      },
+      callHost: (op, payload) => {
+        if (op === 'create') {
+          createdId = payload.id
+          return { ...baseEnv, id: payload.id, proxy_id: payload.proxy_id }
+        }
+        if (op === 'delete') {
+          deletedIds.push(payload.id)
+          return { deleted: true }
+        }
+        return {}
+      },
+    })
+    const droppedRes = await droppedProfilePanel(
+      { method: 'POST', pathname: `${root}/environments`, body: { name: 'dropped', proxy_id: 'px-us-1' } },
+      response,
+      `${root}/environments`,
+    )
+    assert.equal(droppedRes.status, 503)
+    assert.equal(droppedRes.body.error.code, 'gemini_host_protocol_error')
+    assert.deepEqual(deletedIds, [createdId])
+    assert.equal(fs.existsSync(path.join(tmpComputers, createdId)), false)
+
+    // 4. Legacy profile-less env gets full computer_profile + system_files backfilled on PUT /proxy when requireComputerProfile=true
+    const bindCalls = []
+    const legacyRebindPanel = createGeminiPanelHandler({
+      json: (_res, status, body) => ({ status, body }),
+      readBody: async (req) => req.body,
+      proxyPool: makePool(),
+      computersDir: tmpComputers,
+      requireComputerProfile: true,
+      identityFactory: {
+        createUnifiedComputerIdentity: ({ envId, boundIp, proxyGeo, account }) => ({
+          profile: {
+            schema_version: 1,
+            platform: 'windows',
+            env_id: envId,
+            fingerprint_rev: 1,
+            egress: {
+              bound_ip: boundIp,
+              request_ip_address: boundIp,
+              geo: { timezone: proxyGeo.timezone, locale: 'en-US' },
+            },
+            device: {
+              hostname: 'DESKTOP-LEGACY',
+              machine_id: 'b'.repeat(32),
+              hardware_uuid: '33333333-3333-4333-8333-333333333333',
+              installation_id: '44444444-4444-4444-8444-444444444444',
+              timezone: proxyGeo.timezone,
+              locale: 'en-US',
+            },
+            account: { principal_email: account?.email || null },
+            telemetry: { enabled: true, mode: 'inherit', clearcut_per_device_sampling: true },
+          },
+          systemFiles: {
+            hostname: 'DESKTOP-LEGACY',
+            machine_id: 'b'.repeat(32),
+            timezone: proxyGeo.timezone,
+            locale: 'en_US.UTF-8',
+            dmi: { sys_vendor: 'HP' },
+            hardware: { mac: '02:aa:bb:cc:dd:ee' },
+          },
+        }),
+        readComputerProfile: () => null,
+      },
+      callHost: (op, payload) => {
+        if (op === 'get') {
+          return { ...baseEnv, id: 'gemini-legacy-rebind', proxy_id: 'px-us-1', account: { email: 'legacy@gmail.com' } }
+        }
+        if (op === 'proxy-bind') {
+          bindCalls.push(payload)
+          return { ...baseEnv, id: payload.id, proxy_id: payload.proxy_id, computer_profile: payload.computer_profile }
+        }
+        return {}
+      },
+    })
+    const rebindRes = await legacyRebindPanel(
+      { method: 'PUT', pathname: `${root}/environments/gemini-legacy-rebind/proxy`, body: { proxy_id: 'px-us-2' } },
+      response,
+      `${root}/environments/gemini-legacy-rebind/proxy`,
+    )
+    assert.equal(rebindRes.status, 200)
+    assert.equal(bindCalls.length, 1)
+    assert.equal(bindCalls[0].computer_profile.device.hostname, 'DESKTOP-LEGACY')
+    assert.equal(bindCalls[0].computer_profile.egress.request_ip_address, '198.51.100.32')
+    assert.equal(bindCalls[0].system_files.dmi.sys_vendor, 'HP')
+    assert.equal(rebindRes.body.data.computer_profile.device.installation_id, '44444444-4444-4444-8444-444444444444')
+
+    // 5. Legacy profile-less env rebind via PATCH /:id and PUT /:id/proxy fails closed (503) without host mutation when kin-computer is missing
+    process.env.KIN_COMPUTER_BIN = path.join(tmpComputers, 'missing-kin-computer')
+    const missingRebindOps = []
+    const missingLegacyRebindPanel = createGeminiPanelHandler({
+      json: (_res, status, body) => ({ status, body }),
+      readBody: async (req) => req.body,
+      proxyPool: makePool(),
+      computersDir: tmpComputers,
+      requireComputerProfile: true,
+      callHost: (op, payload) => {
+        if (op === 'get') {
+          return {
+            ...baseEnv,
+            id: 'gemini-legacy-missing',
+            proxy_id: 'px-us-1',
+            account: { email: 'legacy@gmail.com' },
+          }
+        }
+        missingRebindOps.push({ op, payload })
+        return {}
+      },
+    })
+    const missingPutRes = await missingLegacyRebindPanel(
+      { method: 'PUT', pathname: `${root}/environments/gemini-legacy-missing/proxy`, body: { proxy_id: 'px-us-2' } },
+      response,
+      `${root}/environments/gemini-legacy-missing/proxy`,
+    )
+    assert.equal(missingPutRes.status, 503)
+    assert.equal(missingPutRes.body.error.code, 'gemini_computer_unavailable')
+    assert.equal(missingRebindOps.length, 0)
+
+    const missingPatchRes = await missingLegacyRebindPanel(
+      { method: 'PATCH', pathname: `${root}/environments/gemini-legacy-missing`, body: { proxy_id: 'px-us-2' } },
+      response,
+      `${root}/environments/gemini-legacy-missing`,
+    )
+    assert.equal(missingPatchRes.status, 503)
+    assert.equal(missingPatchRes.body.error.code, 'gemini_computer_unavailable')
+    assert.equal(missingRebindOps.length, 0)
+  } finally {
+    if (prevBin === undefined) delete process.env.KIN_COMPUTER_BIN
+    else process.env.KIN_COMPUTER_BIN = prevBin
+    fs.rmSync(tmpComputers, { recursive: true, force: true })
+  }
+})
+
+test('pickAutoGeminiProxyId isolates 10 Gemini accounts onto distinct proxies and distinct egress IPs', () => {
+  const proxies = []
+  for (let i = 1; i <= 12; i++) {
+    proxies.push({
+      id: `px-${String(i).padStart(2, '0')}`,
+      enabled: true,
+      kind: 'socks5',
+      status: 'ok',
+      owner_user_id: null,
+      bound_vm_ids: [],
+      // Proxies 02 and 12 intentionally share an egress IP to verify IP deduplication.
+      geo_ip: i === 12 ? '198.51.100.2' : `198.51.100.${i}`,
+    })
+  }
+  const pool = { snapshot: () => ({ proxies }) }
+
+  const usedProxyCounts = new Map()
+  const assignedIds = []
+  const assignedIps = new Set()
+
+  for (let i = 0; i < 10; i++) {
+    const picked = pickAutoGeminiProxyId(pool, { usedProxyCounts })
+    assert.ok(picked, `allocation #${i + 1} should find a proxy`)
+    assert.equal(usedProxyCounts.has(picked), false, `proxy ${picked} must not be reused`)
+    const proxyObj = proxies.find((p) => p.id === picked)
+    assert.equal(assignedIps.has(proxyObj.geo_ip), false, `egress IP ${proxyObj.geo_ip} must not collide`)
+    assignedIds.push(picked)
+    assignedIps.add(proxyObj.geo_ip)
+    usedProxyCounts.set(picked, 1)
+  }
+
+  assert.equal(new Set(assignedIds).size, 10)
+  assert.equal(assignedIps.size, 10)
+
+  // With 10 used + 1 colliding-IP proxy (px-12 shares px-02's IP), one unique proxy remains (px-11),
+  // after which requireUnique must return null instead of picking the colliding-IP proxy.
+  const eleventh = pickAutoGeminiProxyId(pool, { usedProxyCounts, requireUnique: true })
+  assert.equal(eleventh, 'px-11')
+  usedProxyCounts.set(eleventh, 1)
+  assert.equal(pickAutoGeminiProxyId(pool, { usedProxyCounts, requireUnique: true }), null)
+})
+
+test('POST /api/panel/gemini/environments enforces fail-closed unique proxy/IP allocation and reserves across concurrent creates', async (t) => {
+  const pg = await openTestDatabase({ global: true, prefix: 'gemini_px_uniq' })
+  t.after(() => pg.close())
+  const offlineGeo = async () => ({ ok: false, error: 'offline' })
+  const pool = new ProxyPool({ db: pg.db, geoLookup: offlineGeo, geoV6Lookup: offlineGeo })
+  pool.state = {
+    config: { bind_limit: 5, ipv6_enabled: false },
+    proxies: [
+      {
+        id: 'px-u1',
+        enabled: true,
+        kind: 'socks5',
+        status: 'ok',
+        owner_user_id: null,
+        bind_limit: 5,
+        bound_vm_ids: [],
+        scheme: 'socks5',
+        host: '198.51.100.11',
+        port: 1080,
+        url: 'socks5://198.51.100.11:1080',
+        geo_ip: '198.51.100.11',
+      },
+      {
+        id: 'px-u2',
+        enabled: true,
+        kind: 'socks5',
+        status: 'ok',
+        owner_user_id: null,
+        bind_limit: 5,
+        bound_vm_ids: [],
+        scheme: 'socks5',
+        host: '198.51.100.12',
+        port: 1080,
+        url: 'socks5://198.51.100.12:1080',
+        geo_ip: '198.51.100.12',
+      },
+      {
+        // Same egress IP as px-u1 -> must be rejected by fail-closed unique allocation.
+        id: 'px-u3-dup-ip',
+        enabled: true,
+        kind: 'socks5',
+        status: 'ok',
+        owner_user_id: null,
+        bind_limit: 5,
+        bound_vm_ids: [],
+        scheme: 'socks5',
+        host: '198.51.100.11',
+        port: 1081,
+        url: 'socks5://198.51.100.11:1081',
+        geo_ip: '198.51.100.11',
+      },
+    ],
+  }
+
+  const hostEnvs = []
+  let envSeq = 0
+  const handler = createGeminiPanelHandler({
+    proxyPool: () => pool,
+    json: (res, code, body) => {
+      res.statusCode = code
+      res.body = body
+      return true
+    },
+    readBody: async (req) => {
+      const chunks = []
+      for await (const chunk of req) chunks.push(chunk)
+      return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    },
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: [...hostEnvs] }
+      if (op === 'create') {
+        // Yield across a timer so concurrent POST /environments overlap in list -> create.
+        await new Promise((r) => setTimeout(r, 25))
+        const env = {
+          id: `gem-env-${++envSeq}`,
+          name: payload.name,
+          proxy_id: payload.proxy_id,
+          auth_method: 'oauth',
+          auth_state: 'unverified',
+          models: [],
+        }
+        hostEnvs.push(env)
+        return env
+      }
+      throw new Error(`unexpected op ${op}`)
+    },
+  })
+
+  const postCreate = async (bodyObj) => {
+    const payloadBuf = Buffer.from(JSON.stringify(bodyObj), 'utf8')
+    const req = Object.assign(Readable.from([payloadBuf]), {
+      method: 'POST',
+      url: '/api/panel/gemini/environments',
+      headers: { 'content-type': 'application/json', 'content-length': String(payloadBuf.length) },
+    })
+    const res = {
+      statusCode: 200,
+      body: null,
+      setHeader() {},
+    }
+    await handler(req, res, '/api/panel/gemini/environments')
+    return { status: res.statusCode, body: res.body }
+  }
+  // 1. Two concurrent creates must reserve distinct proxies across list -> create without colliding.
+  const [r1, r2] = await Promise.all([
+    postCreate({ name: 'acc-1', auto_allocate_proxy: true }),
+    postCreate({ name: 'acc-2', auto_allocate_proxy: true }),
+  ])
+  assert.equal(r1.status, 200, JSON.stringify(r1))
+  assert.equal(r2.status, 200, JSON.stringify(r2))
+  const assigned = [r1.body.data.proxy_id, r2.body.data.proxy_id].sort()
+  assert.deepEqual(assigned, ['px-u1', 'px-u2'])
+
+  // 2. Third create sees only duplicate-IP px-u3-dup-ip left -> must fail closed with 409 gemini_no_unique_proxy.
+  const r3 = await postCreate({ name: 'acc-3', auto_allocate_proxy: true })
+  assert.equal(r3.status, 409)
+  assert.equal(r3.body?.error?.code || r3.body?.code, 'gemini_no_unique_proxy')
+})
+
+test('Gemini panel GET uses canonical gemini: slotId (0 raw-id misses), guards SWR stale write-back, cancels deferred sync on DELETE, and re-reads lifecycle on first backfill', async () => {
+  const resolvedIds = []
+  const syncedIds = []
+  const slotMap = new Map([
+    ['gemini:env-g1', { slot_id: 'gemini:env-g1', raw_id: 'env-g1', slot_code: 'G1', slot_seq: 1 }],
+  ])
+  const slotRegistry = {
+    resolveSlotIdentity(id) {
+      resolvedIds.push(id)
+      return slotMap.get(id) || null
+    },
+    backfillSlots({ geminiEnvs = [] } = {}) {
+      for (const e of geminiEnvs) {
+        slotMap.set(`gemini:${e.id}`, { slot_id: `gemini:${e.id}`, raw_id: e.id, slot_code: 'G2', slot_seq: 2 })
+      }
+    },
+    ensureSlot({ rawId }) {
+      syncedIds.push(rawId)
+      const existing = slotMap.get(`gemini:${rawId}`)
+      if (existing) return existing
+      const created = { slot_id: `gemini:${rawId}`, raw_id: rawId, slot_code: 'G2', slot_seq: 2 }
+      slotMap.set(`gemini:${rawId}`, created)
+      return created
+    },
+  }
+  const lcBackfilled = new Set(['gemini:env-g1'])
+  const lifecycleTracker = {
+    getSlotLifecycleSummary: (slotId) =>
+      lcBackfilled.has(slotId) ? { slot_id: slotId, email: 'g1@example.com' } : null,
+    backfillExistingSlots({ geminiEnvs = [] } = {}) {
+      for (const e of geminiEnvs) lcBackfilled.add(`gemini:${e.id}`)
+    },
+    getSlotLifecycleDetailAsync: async (slotId) =>
+      lcBackfilled.has(slotId)
+        ? { credential_lifecycle: { slot_id: slotId }, credential_aggregate: null, credential_history: [] }
+        : null,
+  }
+
+  let holdNextList = false
+  let returnFreshList = false
+  let resolveSlowList = null
+  const mkEnv = (id, email = `${id}@example.com`) => ({
+    ...baseEnv,
+    id,
+    name: id,
+    email,
+    models: [],
+  })
+  const handler = createGeminiPanelHandler({
+    json: (res, status, body) => {
+      res.statusCode = status
+      res.body = body
+      return true
+    },
+    readBody: async () => ({}),
+    inventorySwrMs: 5_000,
+    computersDir: testComputersDir,
+    slotRegistry,
+    lifecycleTracker,
+    callHost: async (op, params) => {
+      if (op === 'list') {
+        if (holdNextList) {
+          holdNextList = false
+          return new Promise((r) => (resolveSlowList = r))
+        }
+        if (returnFreshList) {
+          return { payload_state: 'installed', environments: [mkEnv('env-fresh')] }
+        }
+        return { payload_state: 'installed', environments: [mkEnv('env-g1', 'g1@example.com')] }
+      }
+      if (op === 'get') return mkEnv(params.id)
+      if (op === 'delete') return { deleted: true }
+      return {}
+    },
+  })
+  const mkRes = () => ({
+    statusCode: null,
+    body: null,
+    headers: {},
+    setHeader(k, v) {
+      this.headers[k] = v
+    },
+    writeHead(code, hdrs = {}) {
+      this.statusCode = code
+      Object.assign(this.headers, hdrs)
+    },
+    end() {},
+  })
+
+  // 1. Steady-state GET must query canonical `gemini:env-g1` (never bare `env-g1`)
+  const r1 = mkRes()
+  await handler({ method: 'GET', url: root, headers: {} }, r1, root)
+  assert.equal(r1.statusCode, 200)
+  assert.equal(r1.body.data.available, true, JSON.stringify(r1.body))
+  assert.ok(r1.headers.ETag)
+  assert.ok(resolvedIds.length >= 2)
+  assert.ok(
+    resolvedIds.every((id) => id === 'gemini:env-g1'),
+    `expected only canonical gemini: slot ids, got ${JSON.stringify(resolvedIds)}`,
+  )
+
+  // Conditional 304 hit + derived ETag non-collision for pipe characters
+  const r1NotMod = mkRes()
+  await handler({ method: 'GET', url: root, headers: { 'if-none-match': r1.headers.ETag } }, r1NotMod, root)
+  assert.equal(r1NotMod.statusCode, 304)
+  const rf1 = mkRes()
+  const rf2 = mkRes()
+  await handler({ method: 'GET', url: `${root}?owner_user_id=a|1&supplier_id=b`, headers: {} }, rf1, root)
+  await handler({ method: 'GET', url: `${root}?owner_user_id=a&supplier_id=1|b`, headers: {} }, rf2, root)
+  assert.notEqual(rf1.headers.ETag, rf2.headers.ETag)
+
+  // 2. DELETE cancels pending deferredSyncEnvs for env-g1 before setImmediate fires
+  syncedIds.length = 0
+  await handler(
+    { method: 'DELETE', url: `${root}/environments/env-g1`, headers: {} },
+    mkRes(),
+    `${root}/environments/env-g1`,
+  )
+  await new Promise((r) => setImmediate(r))
+  assert.equal(syncedIds.includes('env-g1'), false, 'deleted env must not be synced by deferred setImmediate')
+
+  // 3. Stale write-back guard: slow GET invalidated by DELETE must NOT overwrite inventoryCache
+  holdNextList = true
+  returnFreshList = true
+  const slowRes = mkRes()
+  const slowGet = handler({ method: 'GET', url: root, headers: {} }, slowRes, root)
+  await new Promise((r) => setTimeout(r, 10))
+  await handler(
+    { method: 'DELETE', url: `${root}/environments/env-old`, headers: {} },
+    mkRes(),
+    `${root}/environments/env-old`,
+  )
+  assert.equal(typeof resolveSlowList, 'function', 'slow GET must have entered callHost(list)')
+  resolveSlowList({ payload_state: 'installed', environments: [mkEnv('env-stale')] })
+  await slowGet
+  const freshRes = mkRes()
+  await handler({ method: 'GET', url: root, headers: {} }, freshRes, root)
+  assert.deepEqual(
+    freshRes.body.data.environments.map((e) => e.id),
+    ['env-fresh'],
+    'stale in-flight inventory load invalidated by mutation must not populate inventoryCache',
+  )
+
+  // 3b. Stale write-back guard: slow GET superseded by ?refresh=1 bypass must NOT overwrite inventoryCache
+  await handler(
+    { method: 'DELETE', url: `${root}/environments/env-clear`, headers: {} },
+    mkRes(),
+    `${root}/environments/env-clear`,
+  )
+  holdNextList = true
+  returnFreshList = true
+  resolveSlowList = null
+  const slowBypassGet = handler({ method: 'GET', url: root, headers: {} }, mkRes(), root)
+  await new Promise((r) => setTimeout(r, 10))
+  const refreshRes = mkRes()
+  await handler({ method: 'GET', url: `${root}?refresh=1`, headers: {} }, refreshRes, root)
+  assert.deepEqual(
+    refreshRes.body.data.environments.map((e) => e.id),
+    ['env-fresh'],
+  )
+  resolveSlowList({ payload_state: 'installed', environments: [mkEnv('env-stale-bypass')] })
+  await slowBypassGet
+  const cachedAfterRefresh = mkRes()
+  await handler({ method: 'GET', url: root, headers: {} }, cachedAfterRefresh, root)
+  assert.deepEqual(
+    cachedAfterRefresh.body.data.environments.map((e) => e.id),
+    ['env-fresh'],
+    'stale in-flight inventory load superseded by ?refresh=1 must not overwrite inventoryCache',
+  )
+
+  // 4. First-time GET /environments/:id on unbackfilled env re-reads lifecycle detail after backfill
+  const detailRes = mkRes()
+  await handler(
+    { method: 'GET', url: `${root}/environments/env-new-lc`, headers: {} },
+    detailRes,
+    `${root}/environments/env-new-lc`,
+  )
+  assert.equal(detailRes.statusCode, 200)
+  assert.equal(
+    detailRes.body.data.credential_lifecycle?.slot_id,
+    'gemini:env-new-lc',
+    'GET /environments/:id must return backfilled lifecycle detail on first read',
+  )
+})
+
+test('Gemini panel inventoryCache re-projects live slotPrefs (#3245), owner, and supplier mutations without extra UDS list hops or false 304s', async () => {
+  const root = '/api/panel/gemini'
+  const { createGeminiSlotPrefs } = await import('../../src/lib/gemini/slot-prefs.mjs')
+  const slotPrefs = createGeminiSlotPrefs()
+  const owners = new Map()
+  const suppliers = new Map()
+  let listCalls = 0
+  const handler = createGeminiPanelHandler({
+    json: (res, status, body) => {
+      res.statusCode = status
+      res.body = body
+      return true
+    },
+    readBody: async () => ({}),
+    inventorySwrMs: 10_000,
+    geminiSlotPrefs: slotPrefs,
+    geminiOwnersRepo: {
+      getOwner: (id) => owners.get(id) ?? null,
+      setOwner: (id, owner) => (owner ? owners.set(id, owner) : owners.delete(id)),
+      remove: (id) => owners.delete(id),
+    },
+    supplierTagStore: {
+      get: (_kind, id) => suppliers.get(id) ?? null,
+      set: (_kind, id, tag) => suppliers.set(id, tag),
+    },
+    callHost: async (op) => {
+      if (op === 'list') {
+        listCalls += 1
+        return {
+          payload_state: 'installed',
+          environments: [
+            {
+              id: 'env-live-1',
+              name: 'Live1',
+              proxy_id: 'px-1',
+              auth_state: 'authorized',
+              auth_method: 'oauth',
+              runtime_ready: true,
+              models_discovered: true,
+              models: ['gemini-2.5-pro'],
+              account: { state: 'ok', email: 'live1@gmail.com', quotas: [], quota_groups: [] },
+            },
+          ],
+        }
+      }
+      return {}
+    },
+  })
+  const mkRes = () => ({
+    statusCode: null,
+    body: null,
+    headers: {},
+    setHeader(k, v) {
+      this.headers[k] = v
+    },
+    writeHead(code, hdrs = {}) {
+      this.statusCode = code
+      Object.assign(this.headers, hdrs)
+    },
+    end() {},
+  })
+
+  // 1. Prime cache + filtered empty query ETag
+  const rBase = mkRes()
+  await handler({ method: 'GET', url: root, headers: {} }, rBase, root)
+  assert.equal(rBase.statusCode, 200)
+  assert.equal(listCalls, 1)
+  assert.equal(rBase.body.data.environments[0].google_account_status, 'online')
+
+  const rFilteredBefore = mkRes()
+  await handler(
+    { method: 'GET', url: `${root}?owner_user_id=u-9&supplier_id=sup-9`, headers: {} },
+    rFilteredBefore,
+    root,
+  )
+  assert.equal(rFilteredBefore.statusCode, 200)
+  assert.equal(rFilteredBefore.body.data.environments.length, 0)
+  assert.equal(listCalls, 1, 'filtered read must hit SWR cache without UDS list hop')
+
+  // 2. Runtime #3245 inference marks slot verification_required via slotPrefs:
+  //    conditional GET with prior ETag MUST return 200 (never false 304) and still 0 extra UDS list hops!
+  slotPrefs.markUnschedulable('env-live-1', 'verification_required', 'Verify your account', {
+    upstream_reason: 'VALIDATION_REQUIRED',
+    validation_url: 'https://accounts.google.com/signin/continue',
+  })
+  const rAfterVerify = mkRes()
+  await handler({ method: 'GET', url: root, headers: { 'if-none-match': rBase.headers.ETag } }, rAfterVerify, root)
+  assert.equal(rAfterVerify.statusCode, 200, 'runtime slotPrefs change must bust ETag instead of returning false 304')
+  assert.equal(rAfterVerify.body.data.environments[0].google_account_status, 'verification_required')
+  assert.equal(rAfterVerify.body.data.environments[0].validation_url, 'https://accounts.google.com/signin/continue')
+  assert.equal(listCalls, 1, 'overlay re-projection must not trigger extra callHost(list)')
+
+  // 3. External owner + supplier assignment: conditional filtered GET with prior ETag MUST return 200
+  //    with updated owner_user_id & supplier fields embedded on the environment object!
+  owners.set('env-live-1', 'u-9')
+  suppliers.set('env-live-1', {
+    supplier_id: 'sup-9',
+    supplier_name: 'Supplier Nine',
+    external_source: 'manual',
+  })
+  const rFilteredAfter = mkRes()
+  await handler(
+    {
+      method: 'GET',
+      url: `${root}?owner_user_id=u-9&supplier_id=sup-9`,
+      headers: { 'if-none-match': rFilteredBefore.headers.ETag },
+    },
+    rFilteredAfter,
+    root,
+  )
+  assert.equal(rFilteredAfter.statusCode, 200, 'filtered GET must not return false 304 after owner/supplier mutation')
+  assert.equal(rFilteredAfter.body.data.environments.length, 1)
+  assert.equal(rFilteredAfter.body.data.environments[0].owner_user_id, 'u-9')
+  assert.equal(rFilteredAfter.body.data.environments[0].supplier_id, 'sup-9')
+  assert.equal(rFilteredAfter.body.data.environments[0].supplier_name, 'Supplier Nine')
+  assert.equal(listCalls, 1)
+
+  // 4. Subsequent steady-state poll with the new ETag returns 304 Not Modified
+  const rSteady304 = mkRes()
+  await handler(
+    {
+      method: 'GET',
+      url: `${root}?owner_user_id=u-9&supplier_id=sup-9`,
+      headers: { 'if-none-match': rFilteredAfter.headers.ETag },
+    },
+    rSteady304,
+    root,
+  )
+  assert.equal(rSteady304.statusCode, 304)
+  assert.equal(listCalls, 1)
 })

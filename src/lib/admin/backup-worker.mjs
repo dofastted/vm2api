@@ -1,12 +1,12 @@
 /**
- * Worker entry for the backup pipeline (supports both SQLite and PostgreSQL).
+ * Worker entry for the PostgreSQL 18 backup and restore pipeline.
  */
 
 import { parentPort, workerData } from 'node:worker_threads'
-import { openDatabase, openDatabaseAsync, closeDatabase, closeDatabaseAsync } from '../db/database.mjs'
+import { openDatabaseAsync, closeDatabaseAsync } from '../db/database.mjs'
 import { resolvePgConfig } from '../db/pg/config.mjs'
 import { createPgPool } from '../db/pg/pg-pool.mjs'
-import { runBackupJob, runPgBackupJob, restorePgSnapshotJob } from './backup-core.mjs'
+import { runPgBackupJob, restorePgSnapshotJob } from './backup-core.mjs'
 
 async function main() {
   if (workerData.op === 'pg_restore') {
@@ -30,33 +30,15 @@ async function main() {
     return
   }
 
-  if (workerData.engine === 'postgres') {
-    try {
-      await openDatabaseAsync({
-        dataDir: workerData.dataDir,
-        driver: 'postgres',
-        connectionString: workerData.pgConnectionString,
-        pooled: false,
-        enableAggregator: false,
-      })
-      const rec = await runPgBackupJob(workerData.ctx, workerData.job)
-      parentPort.postMessage({ ok: true, rec })
-    } catch (e) {
-      parentPort.postMessage({
-        ok: false,
-        error: { message: String((e && e.message) || e), code: (e && e.code) || null },
-      })
-    } finally {
-      try {
-        await closeDatabaseAsync()
-      } catch {}
-    }
-    return
-  }
-
   try {
-    openDatabase({ dataDir: workerData.dataDir })
-    const rec = runBackupJob(workerData.ctx, workerData.job)
+    await openDatabaseAsync({
+      dataDir: workerData.dataDir,
+      driver: 'postgres',
+      connectionString: workerData.pgConnectionString,
+      pooled: false,
+      enableAggregator: false,
+    })
+    const rec = await runPgBackupJob(workerData.ctx, workerData.job)
     parentPort.postMessage({ ok: true, rec })
   } catch (e) {
     parentPort.postMessage({
@@ -65,7 +47,7 @@ async function main() {
     })
   } finally {
     try {
-      closeDatabase()
+      await closeDatabaseAsync()
     } catch {}
   }
 }

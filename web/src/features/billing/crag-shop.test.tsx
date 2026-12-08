@@ -734,7 +734,12 @@ describe('CRAG buyer presentation and activation wire', () => {
     expect(html).toContain(
       '每张码从兑换时独立计时，未到期额度相加；不绑定、不启动 VM。'
     )
-    expect(state.hostInput?.type).toBe('password')
+    expect(state.hostInput?.type).toBe('text')
+    expect((state.hostInput as Record<string, unknown>)['data-masked']).toBe(
+      'true'
+    )
+    expect(state.hostInput?.className).toContain('masked-input')
+    expect(state.hostInput?.autoComplete).toBe('chrome-off')
     fillHostCode('   ')
     expect(
       state.buttons.find((button) => button.children === '兑换到本机')?.disabled
@@ -1852,7 +1857,7 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
       expect(geminiHtml).toContain('CRAGGemini 订阅')
       expect(geminiHtml).toContain('本机 CRAGGemini 订阅')
       expect(geminiHtml).toContain('按订单号取回订阅')
-      expect(geminiHtml).toContain('CRAGGemini 宿主机身份与云端历史订单')
+      expect(geminiHtml).toContain('CRAGGemini 原子订单与宿主机身份')
       expect(geminiHtml).not.toContain('免登录购买到本机')
       expect(state.queries[0]?.enabled).toBe(false)
 

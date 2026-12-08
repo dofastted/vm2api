@@ -508,28 +508,23 @@ test('official preset with overlay official parks the mandatory reminder without
     assert.ok(!out.system.some((b) => String(b?.text || '').includes(DEFAULT_AGENT_STANDING)))
     assert.match(out.system[0].text, /^x-anthropic-billing-header: /)
     assert.equal(out.system[1].text, CRS_OFFICIAL_CLI_SYSTEM)
-    assert.equal(out.system.length, 2)
-    assert.equal(
-      out.system.some((block) => String(block.text).startsWith('Write code that reads like the surrounding code')),
-      false,
-    )
+    assert.equal(out.system.length, 4)
+    assert.equal(out.system[2].text, '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
+    assert.equal(out.system[3].text.startsWith('When you use a pronoun for someone'), true)
   })
 })
-test('official_full routing preset writes the 303 harness, Environment as role=system, and guidance only on opt-in', () => {
+test('official_full routing preset writes the 303 harness, guidance, and Environment as role=system by default, honoring guidance opt-out', () => {
   withRoutingFile({ persona_preset: 'official_full', overlay_preset: 'off' }, (file) => {
     const out = applyCrsUnofficialPersona(
       { model: 'claude-opus-5-5', messages: [{ role: 'user', content: 'hello' }] },
-      { routingFile: file },
+      { routingFile: file, cacheTtl: '1h' },
     )
     assert.match(out.system[0].text, /^x-anthropic-billing-header: /)
     assert.equal(out.system[1].text, CRS_OFFICIAL_CLI_SYSTEM)
     assert.equal(out.system[2].text, OFFICIAL_303_HARNESS)
-    assert.deepEqual(out.system[2].cache_control, { type: 'ephemeral', scope: 'global' })
+    assert.deepEqual(out.system[2].cache_control, { type: 'ephemeral', ttl: '1h', scope: 'global' })
     assert.equal(out.system[3].text, '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
-    assert.equal(
-      out.system.some((block) => String(block.text).startsWith('Write code that reads like the surrounding code')),
-      false,
-    )
+    assert.equal(out.system[4].text, renderOfficial303Guidance())
     assert.equal(
       out.system.some((block) => String(block.text).startsWith('# Environment')),
       false,
@@ -541,11 +536,14 @@ test('official_full routing preset writes the 303 harness, Environment as role=s
     assert.match(envMessages(out)[0], /^# Environment/)
   })
   withRoutingFile(
-    { persona_preset: 'official_full', overlay_preset: 'off', persona_guidance_presets: { official_full: true } },
+    { persona_preset: 'official_full', overlay_preset: 'off', persona_guidance_presets: { official_full: false } },
     (file) => {
-      const out = applyCrsUnofficialPersona({ messages: [{ role: 'user', content: 'hello' }] }, { routingFile: file })
+      const out = applyCrsUnofficialPersona(
+        { model: 'claude-opus-5-5', messages: [{ role: 'user', content: 'hello' }] },
+        { routingFile: file },
+      )
       assert.equal(out.system[3].text, '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
-      assert.equal(out.system[4].text, renderOfficial303Guidance())
+      assert.equal(out.system.length, 4)
     },
   )
 })
@@ -581,7 +579,7 @@ test('cli-hop renders official and official_full from the configured template, t
         preset,
       )
       assert.equal(
-        texts.some((text) => /# Environment/.test(text)),
+        texts.some((text) => /^# Environment/.test(text)),
         preset === 'official_full',
         preset,
       )
@@ -841,8 +839,13 @@ test('edited built-in templates saved with the old global-scope default stop sen
     },
     (file) => {
       const out = applyCrsUnofficialPersona({ messages: [{ role: 'user', content: 'hi' }] }, { routingFile: file })
-      assert.ok(
+      // 5m TTL strips scope: 'global' so illegal 5m + global combinations never reach upstream
+      assert.equal(
         out.system.some((block) => block?.cache_control?.scope === 'global' && block.cache_control.ttl === '5m'),
+        false,
+      )
+      assert.ok(
+        out.system.some((block) => block?.cache_control?.ttl === '5m' && block?.cache_control?.scope === undefined),
       )
     },
   )
@@ -922,12 +925,10 @@ test('agent standing: default off, explicit per-preset on, and custom text repla
   )
   withRoutingFile({ persona_preset: 'official', overlay_preset: 'off' }, (file) => {
     const out = applyCrsUnofficialPersona({ messages: [{ role: 'user', content: 'hi' }] }, { routingFile: file })
-    assert.equal(out.system.length, 2)
+    assert.equal(out.system.length, 4)
     assert.equal(out.system[1].text, CRS_OFFICIAL_CLI_SYSTEM)
-    assert.equal(
-      out.system.some((block) => String(block.text).startsWith('Write code that reads like the surrounding code')),
-      false,
-    )
+    assert.equal(out.system[2].text, '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
+    assert.equal(out.system[3].text.startsWith('When you use a pronoun for someone'), true)
   })
   withRoutingFile({ persona_preset: 'official_full', overlay_preset: 'off' }, (file) => {
     const out = applyCrsUnofficialPersona(body(), { routingFile: file })
@@ -1006,7 +1007,7 @@ test('official env block goes to a role=system message and is switchable per pre
       const out = applyCrsUnofficialPersona(body(), { routingFile: file, identity })
       assert.match(envMessages(out)[0], /^# Environment/)
       assert.equal(
-        out.system.some((block) => String(block.text).includes('# Environment')),
+        out.system.some((block) => String(block.text).startsWith('# Environment')),
         false,
       )
     },
@@ -1184,24 +1185,24 @@ test('official preset preserves caller system verbatim in a reminder at the fron
   })
 })
 
-test('routing persona_guidance_presets turns the 303 guidance block on; default leaves it off', () => {
+test('routing persona_guidance_presets defaults the 303 guidance block on; explicit false turns it off', () => {
   const guidance = (out) =>
     out.system.filter((block) => String(block.text).startsWith('When you use a pronoun for someone'))
   withRoutingFile({ persona_preset: 'official_full', overlay_preset: 'off' }, (file) => {
     const out = applyCrsUnofficialPersona({ messages: [{ role: 'user', content: 'hi' }] }, { routingFile: file })
-    assert.equal(guidance(out).length, 0)
+    const [block] = guidance(out)
+    assert.equal(block?.text, renderOfficial303Guidance({ model: 'claude-sonnet-5-5' }))
+    assert.deepEqual(block.cache_control, { type: 'ephemeral', ttl: '5m' })
+    assert.equal(
+      out.system.indexOf(block),
+      out.system.findIndex((b) => b.text === '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__') + 1,
+    )
   })
   withRoutingFile(
-    { persona_preset: 'official_full', overlay_preset: 'off', persona_guidance_presets: { official_full: true } },
+    { persona_preset: 'official_full', overlay_preset: 'off', persona_guidance_presets: { official_full: false } },
     (file) => {
       const out = applyCrsUnofficialPersona({ messages: [{ role: 'user', content: 'hi' }] }, { routingFile: file })
-      const [block] = guidance(out)
-      assert.equal(block?.text, renderOfficial303Guidance())
-      assert.deepEqual(block.cache_control, { type: 'ephemeral', ttl: '5m' })
-      assert.equal(
-        out.system.indexOf(block),
-        out.system.findIndex((b) => b.text === '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__') + 1,
-      )
+      assert.equal(guidance(out).length, 0)
     },
   )
 })
@@ -1240,7 +1241,7 @@ test('Environment is a role=system message only for models that accept mid-conve
       )
       assert.match(out.messages[1].content, /^# Environment/, model)
       assert.equal(
-        out.system.some((block) => String(block.text).includes('# Environment')),
+        out.system.some((block) => String(block.text).startsWith('# Environment')),
         false,
         model,
       )

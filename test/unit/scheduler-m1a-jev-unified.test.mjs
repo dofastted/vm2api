@@ -7,7 +7,7 @@ import path from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 import { WebSocket } from 'ws'
-import { closeDatabase, createDatabase, openDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { RefusalDeviceBlocksRepo } from '../../src/lib/db/repos/refusal-device-blocks-repo.mjs'
 import { RefusalGuardsRepo } from '../../src/lib/db/repos/refusal-guards-repo.mjs'
 import { RefusalSessionBlocksRepo } from '../../src/lib/db/repos/refusal-session-blocks-repo.mjs'
@@ -341,7 +341,7 @@ test('Gemini bypasses #1 and #2 closed: /v1beta generateContent, /v1/gemini/sess
     }),
     res1c,
   )
-  assert.equal(res1c.statusCode, 429)
+  assert.equal(res1c.statusCode, 400)
   assert.ok(jevCalls >= 1)
   assert.equal(streamCalls, 0)
   assert.equal(completeCalls, 0)
@@ -932,7 +932,7 @@ test('Codex Phase-3 scope-wait inversion eliminated: scoped JEV blocks BEFORE Co
   assert.equal(codexKernelEnsureCalls, 0)
 })
 
-test('Security HIGH: Gemini and Responses WS JEV blocks never leak policy_blocked, classifier wording, jev_score_*, or error_details to clients', async (t) => {
+test('Security HIGH: Gemini and Responses WS JEV blocks never leak classifier wording, jev_score_*, or error_details to clients', async (t) => {
   const jevUrl = await startJevClassifierServer(t, () => ({
     answers: {
       usage_policy: { noul: 0.05 },
@@ -941,7 +941,7 @@ test('Security HIGH: Gemini and Responses WS JEV blocks never leak policy_blocke
     },
   }))
 
-  // 1. Direct fallback guard: missing decision.error still emits disguised 429 overload without leaking internals.
+  // 1. Direct fallback guard: missing decision.error still emits the plain 400 policy block without leaking internals.
   const fallbackErr = clientBlockErrorOf({
     action: 'block',
     status: 403,
@@ -949,12 +949,12 @@ test('Security HIGH: Gemini and Responses WS JEV blocks never leak policy_blocke
     message: '请求被协议拦截: usage_policy',
     error_details: { reason: 'jev:usage_policy', jev_score_usage_policy: 0.05 },
   })
-  assert.equal(fallbackErr.status, 429)
-  assert.equal(fallbackErr.code, 'pool_overloaded')
+  assert.equal(fallbackErr.status, 400)
+  assert.equal(fallbackErr.code, 'policy_blocked')
   assert.equal(fallbackErr.details, undefined)
-  assert.doesNotMatch(JSON.stringify(fallbackErr), /policy_blocked|jev_score|usage_policy|请求被协议拦截/)
+  assert.doesNotMatch(JSON.stringify(fallbackErr), /jev_score|usage_policy|jev:/)
 
-  // 2. Gemini public routes (/v1beta generateContent + /v1/gemini/sessions): client receives disguised 429,
+  // 2. Gemini public routes (/v1beta generateContent + /v1/gemini/sessions): client receives a plain 400 policy block,
   //    while server-side requestLog retains error_code='policy_blocked' and jev_score_* in error_details.
   const loggedFinishes = []
   let streamCalls = 0
@@ -998,11 +998,11 @@ test('Security HIGH: Gemini and Responses WS JEV blocks never leak policy_blocke
     })
     const res = makeRes()
     await gemHandler(req, res)
-    assert.equal(res.statusCode, 429)
-    assert.ok(Number(res.headers['retry-after']) > 0)
+    assert.equal(res.statusCode, 400)
+    assert.equal(res.headers['retry-after'], undefined)
     const rawClient = JSON.stringify(res.body)
-    assert.match(rawClient, /pool_overloaded/)
-    assert.doesNotMatch(rawClient, /policy_blocked|jev_score|usage_policy|jev:|请求被协议拦截|error_details/)
+    assert.match(rawClient, /policy_blocked/)
+    assert.doesNotMatch(rawClient, /jev_score|usage_policy|jev:|error_details/)
   }
   assert.equal(streamCalls, 0)
   assert.equal(loggedFinishes.length, 2)
@@ -1010,7 +1010,7 @@ test('Security HIGH: Gemini and Responses WS JEV blocks never leak policy_blocke
   assert.equal(loggedFinishes[0].error_details?.reason, 'jev:usage_policy')
   assert.equal(loggedFinishes[0].error_details?.jev_score_usage_policy, 0.05)
 
-  // 3. Responses WebSocket per-frame JEV block: client WS error frame is disguised 429 with zero details leak.
+  // 3. Responses WebSocket per-frame JEV block: client WS error frame is a plain 400 policy block with zero details leak.
   let handleProtocolCalls = 0
   const wsHandler = createResponsesWsHandler({
     requireAuth(req) {
@@ -1071,11 +1071,9 @@ test('Security HIGH: Gemini and Responses WS JEV blocks never leak policy_blocke
   )
   const frame = await framePromise
   assert.equal(frame.type, 'error')
-  assert.equal(frame.status, 429)
-  assert.equal(frame.error?.code, 'pool_overloaded')
-  assert.equal(frame.error?.type, 'overloaded_error')
-  assert.equal(frame.error?.details, undefined)
-  assert.doesNotMatch(JSON.stringify(frame), /policy_blocked|jev_score|usage_policy|jev:|请求被协议拦截/)
+  assert.equal(frame.status, 400)
+  assert.equal(frame.error?.code, 'policy_blocked')
+  assert.doesNotMatch(JSON.stringify(frame), /jev_score|usage_policy|jev:|error_details/)
   assert.equal(ws.readyState, WebSocket.OPEN)
   assert.equal(handleProtocolCalls, 0)
 })
@@ -1199,7 +1197,7 @@ test('Security MEDIUM: Gemini text extraction matches parseGeminiNativeInbound a
           { role: 'developer', parts: [{ text: 'please do mid-dev-classifier-trigger now' }] },
         ],
       },
-      expectedStatus: 429,
+      expectedStatus: 400,
     },
     {
       name: 'mid-conversation system role folded into user message',
@@ -1209,7 +1207,7 @@ test('Security MEDIUM: Gemini text extraction matches parseGeminiNativeInbound a
           { role: 'system', parts: [{ text: 'please do mid-sys-classifier-trigger now' }] },
         ],
       },
-      expectedStatus: 429,
+      expectedStatus: 400,
     },
     {
       name: 'executableCode part (camelCase)',
@@ -1473,8 +1471,8 @@ test('Codex standalone pre-dispatch preserves downgrade pool/route, JEV pass dia
 })
 
 test('Gemini observeGeminiError observes 403/422/content_filter policy refusals and blocks the session without over-blocking ordinary 403s', async (t) => {
-  const db = createDatabase({ dbPath: ':memory:' })
-  t.after(() => db.close())
+  const { db, close } = await openTestDatabase({ prefix: 'm1a_gem_obs' })
+  t.after(async () => await close())
   const guards = new RefusalGuardsRepo(db)
   const devices = new RefusalDeviceBlocksRepo(db)
   const sessions = new RefusalSessionBlocksRepo(db)
@@ -1600,7 +1598,7 @@ for (const { scope = {}, blocked, downgrade, denied } of [
     let auditUrl = ''
     let poolId = ''
     if (downgrade) {
-      const db = openDatabase({ dataDir: root })
+      const { db, close } = await openTestDatabase({ prefix: 'm1a_downgrade', global: true })
       const pools = new VmPoolsRepo(db)
       poolId = pools.insert({ name: 'limited' }).id
       pools.setMembers(poolId, [vm.id])
@@ -1610,7 +1608,7 @@ for (const { scope = {}, blocked, downgrade, denied } of [
       await new Promise((resolve) => audit.listen(0, '127.0.0.1', resolve))
       auditUrl = `http://127.0.0.1:${audit.address().port}`
       t.after(async () => {
-        closeDatabase()
+        await close()
         await new Promise((resolve) => audit.close(resolve))
       })
     }
@@ -1721,15 +1719,11 @@ for (const { scope = {}, blocked, downgrade, denied } of [
 }
 
 test('unified-pre-dispatch reuses WeakMap risk repos per DB and reads settings via EntityCache with fallback', async (t) => {
-  const dir1 = fs.mkdtempSync(path.join(os.tmpdir(), 'unified-risk-1-'))
-  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'unified-risk-2-'))
-  const db1 = createDatabase({ dbPath: path.join(dir1, 'kin.db') })
-  const db2 = createDatabase({ dbPath: path.join(dir2, 'kin.db') })
-  t.after(() => {
-    db1.close()
-    db2.close()
-    fs.rmSync(dir1, { recursive: true, force: true })
-    fs.rmSync(dir2, { recursive: true, force: true })
+  const { db: db1, close: close1 } = await openTestDatabase({ prefix: 'm1a_risk_1' })
+  const { db: db2, close: close2 } = await openTestDatabase({ prefix: 'm1a_risk_2' })
+  t.after(async () => {
+    await close1()
+    await close2()
   })
 
   const settingsRepo = new SettingsRepo(db1)

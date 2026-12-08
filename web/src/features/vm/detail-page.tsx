@@ -71,6 +71,7 @@ import {
   type DeleteActiveVmPlan,
 } from '@/features/vm/active-vm'
 import { ActiveVmBadge } from '@/features/vm/active-vm-badge'
+import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import {
   DeleteActiveVmHint,
   NodeGoneDeleteOption,
@@ -138,7 +139,9 @@ export function VmDetailPage() {
   return <VmDetailBody key={id} id={id} tab={tab} onTabChange={setTab} />
 }
 
-function VmDetailBody({
+const SEED_TAB_POLL_MS = 4_000
+
+export function VmDetailBody({
   id,
   tab: wantedTab,
   onTabChange,
@@ -163,12 +166,12 @@ function VmDetailBody({
   })
   const detail = useQuery({
     ...vmQueryOptions(id),
-    refetchInterval: wantedTab === 'seed' ? 2000 : false,
+    refetchInterval: wantedTab === 'seed' ? SEED_TAB_POLL_MS : false,
   })
   const seed = useQuery({
     ...vmSeedQueryOptions(id),
     enabled: perms.admin && wantedTab === 'seed',
-    refetchInterval: wantedTab === 'seed' ? 2000 : false,
+    refetchInterval: wantedTab === 'seed' ? SEED_TAB_POLL_MS : false,
   })
   const cragTelemetry =
     detail.data?.kernel?.telemetry?.state === 'launch_policy' ||
@@ -176,7 +179,8 @@ function VmDetailBody({
   const seedUploadLog = useQuery({
     ...vmSeedUploadLogQueryOptions(id),
     enabled: perms.admin && wantedTab === 'seed' && seedDebug,
-    refetchInterval: seedDebug && wantedTab === 'seed' ? 2000 : false,
+    refetchInterval:
+      seedDebug && wantedTab === 'seed' ? SEED_TAB_POLL_MS : false,
   })
   usePoolSeatStream()
 
@@ -450,7 +454,7 @@ function VmDetailBody({
         error={detail.error}
         skeleton={<VmDetailSkeleton />}
       >
-        <div className='mb-4 flex flex-wrap items-center gap-2'>
+        <div className='mb-4 flex min-w-0 flex-wrap items-center gap-2'>
           <Button variant='ghost' size='sm' asChild>
             <Link to='/vm'>列表</Link>
           </Button>
@@ -461,7 +465,10 @@ function VmDetailBody({
                 navigate({ to: '/vm/$id', params: { id: next } })
               }
             >
-              <SelectTrigger className='h-8 w-[220px]' aria-label='切换节点'>
+              <SelectTrigger
+                className='h-8 w-full min-w-0 sm:w-[220px]'
+                aria-label='切换节点'
+              >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -503,7 +510,7 @@ function VmDetailBody({
             <SchedulableSwitch {...vmSchedulableProps(vm)} />
           </div>
           {perms.power ? (
-            <div className='ms-auto flex flex-wrap gap-2'>
+            <div className='flex flex-wrap gap-2 sm:ms-auto'>
               {vmRunning(vm) ? (
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -549,6 +556,16 @@ function VmDetailBody({
             </div>
           ) : null}
         </div>
+        {vm.auto_stop?.state === 'pending' ||
+        vm.auto_stop?.state === 'completed' ? (
+          <AutoStopBadge
+            vmId={vm.id}
+            isGemini={Boolean(vm.gemini)}
+            autoStop={vm.auto_stop}
+            canCancel={Boolean(perms.power || perms.admin)}
+            className='mb-3'
+          />
+        ) : null}
         <VmNameField
           vm={vm}
           canEdit={perms.admin}
@@ -557,8 +574,8 @@ function VmDetailBody({
           onSave={(name) => saveName.mutate(name)}
           onSaveId={(nextId) => saveId.mutate(nextId)}
         />
-        <Tabs value={tab} onValueChange={onTabChange}>
-          <TabsList>
+        <Tabs value={tab} onValueChange={onTabChange} className='min-w-0'>
+          <TabsList className='w-full justify-start sm:w-fit'>
             <TabsTrigger value='overview'>概览</TabsTrigger>
             <TabsTrigger value='account'>账号</TabsTrigger>
             <TabsTrigger value='proxy'>代理</TabsTrigger>

@@ -5,14 +5,15 @@
  * rather hear "busy" at once and send the request elsewhere than have it wait here
  * for a seat. `x-kin-queue: off` asks for exactly that: a seat that can be had right
  * now is taken as usual; otherwise the request fails right away with 529
- * `pool_overloaded` instead of joining the seat queue. A conversation whose own seat
- * is held (or, with `keep_session_home` enabled, whose home account's kernel has no
- * free slot) is not moved to another account either: it loses its prompt cache
- * either way, so the caller decides.
+ * `pool_overloaded` instead of joining the seat queue.
  *
- * Only the seat/slot wait is skipped. A conversation's turns still run one at a time
- * (`session_queue_timeout_ms`), since that queue orders turns rather than waiting
- * for capacity.
+ * The Rust scheduler also skips the two per-conversation waits. A conversation whose
+ * home account is busy with other sessions follows the pool's
+ * `session_overflow_policy` without the home wait: `spill_immediately` (the default)
+ * moves it to another account, `strict` fails it with 429 `session_node_busy`.
+ * Turns of one conversation still queue behind each other (`session_queue_timeout_ms`);
+ * only the capacity waits are skipped. With `failover.keep_session_home`, a home kernel
+ * without a free slot answers 529 `pool_overloaded` (`session_home_slot_busy`) at once.
  */
 export const QUEUE_HINT_HEADER = 'x-kin-queue'
 

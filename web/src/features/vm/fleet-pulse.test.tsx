@@ -22,4 +22,53 @@ describe('fleet today cost wording', () => {
     expect(html).not.toContain('7d 余量分布')
     expect(html).not.toContain('7D 成败')
   })
+
+  it('renders only two top-level zones (可用 / 不可用) with inline restricted count inside 可用', () => {
+    const html = renderToStaticMarkup(
+      <FleetPulse
+        vms={[
+          {
+            id: 'vm-ok',
+            has_token: true,
+            availability_state: 'available',
+            restricted: false,
+          } as Vm,
+          {
+            id: 'vm-res',
+            has_token: true,
+            availability_state: 'available',
+            restricted: true,
+            restrict_reasons: ['rate_limited_429'],
+          } as Vm,
+          {
+            id: 'vm-off',
+            has_token: true,
+            availability_state: 'unavailable',
+            schedule_state: 'off',
+            schedulable: false,
+          } as Vm,
+        ]}
+        filter='all'
+        onFilter={() => undefined}
+      />
+    )
+    expect(html).toContain('可用（含受限 1）')
+    expect(html).toContain('>不可用</span>')
+    expect(html).not.toContain('>受限</span>')
+    expect(html).not.toContain('>额度耗尽</span>')
+  })
+
+  it('uses a compact 2-column grid on mobile while keeping the xl 10-column layout', () => {
+    const html = renderToStaticMarkup(
+      <FleetPulse
+        vms={[{ id: 'vm-01', today_cost: 1.25 } as Vm]}
+        filter='all'
+        onFilter={() => undefined}
+      />
+    )
+    expect(html).toContain('grid-cols-2')
+    expect(html).toContain('xl:grid-cols-10')
+    expect(html).toContain('p-2.5')
+    expect(html).toContain('sm:p-3.5')
+  })
 })

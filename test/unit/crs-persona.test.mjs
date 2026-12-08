@@ -153,6 +153,12 @@ test('official Claude Code client leaves system untouched', () => {
   assert.equal(out.messages.length, 1)
 })
 
+const OFFICIAL_CORE_TOOLS = [
+  { name: 'Bash', input_schema: { type: 'object' } },
+  { name: 'Read', input_schema: { type: 'object' } },
+  { name: 'Edit', input_schema: { type: 'object' } },
+]
+
 test('forceConfigured rewrites official and proxied-official system onto the preset', () => {
   const appended = 'Custom workspace notes: prefer concise diffs.'
   const body = {
@@ -168,6 +174,7 @@ test('forceConfigured rewrites official and proxied-official system onto the pre
       },
       { type: 'text', text: appended, cache_control: { type: 'ephemeral' } },
     ],
+    tools: OFFICIAL_CORE_TOOLS,
     messages: [{ role: 'user', content: 'ping' }],
     metadata: {
       user_id: officialCcUserId(),
@@ -189,11 +196,12 @@ test('forceConfigured rewrites official and proxied-official system onto the pre
   assert.match(out.system[0].text, /^x-anthropic-billing-header:/)
   assert.equal(out.system[1].text, CRS_OFFICIAL_CLI_SYSTEM)
   assert.equal(out.system[2].text.startsWith('\nYou are an agent working with the user'), true)
-  assert.deepEqual(out.system[2].cache_control, { type: 'ephemeral', scope: 'global' })
+  // Without explicit 1h cacheTtl, scope: 'global' is stripped from omitted-TTL harness marker
+  assert.deepEqual(out.system[2].cache_control, { type: 'ephemeral' })
   assert.equal(out.system[3].text, '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
   assert.equal(
-    out.system.some((block) => String(block.text).startsWith('Write code that reads like the surrounding code')),
-    false,
+    out.system.some((block) => String(block.text).startsWith('When you use a pronoun for someone')),
+    true,
   )
   assert.equal(
     out.system.some((block) => String(block.text).includes(appended)),
@@ -237,20 +245,18 @@ test('official family passthrough is off unless the protocol switch is on', () =
   )
 })
 
-test('empty unofficial system writes billing, CLI identity, 303 harness and boundary; guidance stays off', () => {
+test('empty unofficial system writes billing, CLI identity, 303 harness, boundary and guidance by default', () => {
   const messages = [{ role: 'user', content: 'ping' }]
   const out = applyCrsUnofficialPersona({ model: 'claude-opus-5-5', messages }, { officialClient: false })
-  assert.equal(out.system.length, 4)
+  assert.equal(out.system.length, 5)
   assert.match(out.system[0].text, /^x-anthropic-billing-header:/)
   assert.equal(out.system[0].cache_control, undefined)
   assert.equal(out.system[1].text, CRS_OFFICIAL_CLI_SYSTEM)
   assert.equal(out.system[2].text.startsWith('\nYou are an agent working with the user'), true)
-  assert.deepEqual(out.system[2].cache_control, { type: 'ephemeral', scope: 'global' })
+  assert.deepEqual(out.system[2].cache_control, { type: 'ephemeral' })
   assert.equal(out.system[3].text, '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
-  assert.equal(
-    out.system.some((block) => String(block.text).startsWith('Write code that reads like the surrounding code')),
-    false,
-  )
+  assert.equal(out.system[4].text.startsWith('When you use a pronoun for someone'), true)
+  assert.deepEqual(out.system[4].cache_control, { type: 'ephemeral', ttl: '5m' })
   assert.equal(
     out.system.some((block) => String(block.text).includes('# Text output')),
     false,
@@ -258,6 +264,18 @@ test('empty unofficial system writes billing, CLI identity, 303 harness and boun
   assert.equal(out.messages.length, 2)
   assert.equal(out.messages[1].role, 'system')
   assert.match(out.messages[1].content, /^# Environment\n/)
+
+  // 1h cacheTtl preserves scope: 'global' on harness, while 5m strips scope: 'global'
+  const out1h = applyCrsUnofficialPersona(
+    { model: 'claude-opus-5-5', messages },
+    { officialClient: false, cacheTtl: '1h' },
+  )
+  assert.deepEqual(out1h.system[2].cache_control, { type: 'ephemeral', ttl: '1h', scope: 'global' })
+  const out5m = applyCrsUnofficialPersona(
+    { model: 'claude-opus-5-5', messages },
+    { officialClient: false, cacheTtl: '5m' },
+  )
+  assert.deepEqual(out5m.system[2].cache_control, { type: 'ephemeral', ttl: '5m' })
   assertParkedStanding(out, 'ping')
 })
 
@@ -649,6 +667,7 @@ test('spoofed claude-cli UA without valid user_id still gets default mimic', () 
 test('official claude-cli UA plus valid user_id is cleaned unless passthrough is on', () => {
   const body = {
     system: CRS_OFFICIAL_SYSTEM,
+    tools: OFFICIAL_CORE_TOOLS,
     messages: [{ role: 'user', content: 'hi' }],
     metadata: {
       user_id: officialCcUserId(),
@@ -834,7 +853,7 @@ test('personaModeFromRoutingFile rereads disk so scp applies without restart', (
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
-test('official_prompt defaults to billing + CLI identity + overlay (harness and env off by default)', () => {
+test('official_prompt defaults to billing + CLI identity + guidance + overlay (harness and env off by default)', () => {
   const out = applyCrsUnofficialPersona(
     {
       model: 'claude-opus-5-5',
@@ -842,9 +861,11 @@ test('official_prompt defaults to billing + CLI identity + overlay (harness and 
     },
     { mode: 'official_prompt', park: true },
   )
-  assert.equal(out.system.length, 2)
+  assert.equal(out.system.length, 4)
   assert.match(out.system[0].text, /x-anthropic-billing-header:/)
   assert.equal(out.system[1].text, CRS_OFFICIAL_CLI_SYSTEM)
+  assert.equal(out.system[2].text, '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
+  assert.equal(out.system[3].text.startsWith('When you use a pronoun for someone'), true)
   assert.ok(!out.system.some((b) => String(b?.text || '').includes(DEFAULT_AGENT_STANDING)))
   assert.ok(!out.system.some((b) => b?.text === CRS_AGENT_EXPANSION))
   assert.equal(roleSystemText(out), '')
@@ -866,8 +887,10 @@ test('official_prompt drops the caller agent prompt and moves other caller syste
     park: false,
     sessionId: '11111111-2222-4333-8444-555555555555',
   })
-  assert.equal(out.system.length, 2)
+  assert.equal(out.system.length, 4)
   assert.equal(out.system[1].text, CRS_OFFICIAL_CLI_SYSTEM)
+  assert.equal(out.system[2].text, '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
+  assert.equal(out.system[3].text.startsWith('When you use a pronoun for someone'), true)
   assert.equal(
     out.system.some((block) => String(block.text).includes('你是一个高速收费员。')),
     false,
@@ -945,7 +968,7 @@ test('official_full with guidance enabled keeps guidance in system and the calle
       { mode: 'official_full', park: false, routingFile },
     )
     assert.equal(out.system[3].text, '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
-    assert.equal(out.system.at(-1).text, renderOfficial303Guidance())
+    assert.equal(out.system.at(-1).text, renderOfficial303Guidance({ model: 'claude-sonnet-5-5' }))
     assert.equal(
       out.system.some((block) => String(block.text).includes('你是一个高速收费员。')),
       false,
@@ -1178,6 +1201,7 @@ test('inbound mid-conversation role:system is kept', () => {
 test('vscode / cowork / desktop official family is cleaned unless passthrough is on', () => {
   const body = {
     system: CRS_OFFICIAL_SYSTEM,
+    tools: OFFICIAL_CORE_TOOLS,
     messages: [{ role: 'user', content: 'hi' }],
     metadata: {
       user_id: officialCcUserId(),
@@ -1635,6 +1659,7 @@ test('zero env off keeps caller system without generating Environment', () => {
 test('new official identity variant is cleaned unless passthrough is on', () => {
   const body = {
     system: "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.",
+    tools: OFFICIAL_CORE_TOOLS,
     messages: [{ role: 'user', content: 'hi' }],
     metadata: {
       user_id: officialCcUserId(),
@@ -1667,6 +1692,7 @@ test('official anchored vscode billing + identity is cleaned unless passthrough 
       },
       { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
     ],
+    tools: OFFICIAL_CORE_TOOLS,
     messages: [{ role: 'user', content: 'hi' }],
     metadata: { user_id: officialCcUserId(true) },
   }

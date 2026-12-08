@@ -3,6 +3,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
+import http from 'node:http'
+import net from 'node:net'
+import os from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
 import ssh2 from 'ssh2'
 import { createAuthHandler } from '../../src/lib/cluster/ssh-auth.mjs'
 import {
@@ -15,6 +19,8 @@ import {
 } from '../../src/lib/cluster/ssh-link.mjs'
 import { buildCreateSpec, demuxDockerLog, normalizeImageRef } from '../../src/lib/cluster/docker-remote.mjs'
 import { ClusterManager, parseNodeInput } from '../../src/lib/cluster/cluster-manager.mjs'
+import { ClusterNodesRepo } from '../../src/lib/db/repos/cluster-nodes-repo.mjs'
+import { createClusterRoutes } from '../../src/lib/cluster/cluster-routes.mjs'
 
 const { Server, utils } = ssh2
 
@@ -325,4 +331,380 @@ test('NAT verdict compares the address a node sees against local interfaces', ()
   assert.equal(behindNat('198.51.100.4', addrs), false)
   assert.equal(behindNat('::ffff:198.51.100.4', addrs), false)
   assert.equal(behindNat(null, addrs), null)
+})
+
+test('ClusterNodesRepo caches directLinks in memory, isolates clones, and invalidates on writes', () => {
+  const db = new DatabaseSync(':memory:')
+  db.exec(`
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE cluster_nodes (
+      id TEXT PRIMARY KEY,
+      label TEXT NOT NULL,
+      host TEXT NOT NULL,
+      port INTEGER NOT NULL DEFAULT 22,
+      username TEXT NOT NULL DEFAULT 'root',
+      auth_type TEXT NOT NULL DEFAULT 'password',
+      password TEXT,
+      private_key TEXT,
+      passphrase TEXT,
+      host_key_alg TEXT NOT NULL DEFAULT 'ssh-ed25519',
+      host_key_sha256 TEXT NOT NULL DEFAULT '',
+      jump_node_id TEXT,
+      platform TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE cluster_node_direct_links (
+      node_id TEXT PRIMARY KEY REFERENCES cluster_nodes(id) ON DELETE CASCADE,
+      address TEXT NOT NULL,
+      port INTEGER NOT NULL,
+      token TEXT NOT NULL,
+      cert_sha256 TEXT,
+      updated_at TEXT NOT NULL
+    );
+  `)
+  const repo = new ClusterNodesRepo(db)
+  repo.insert({
+    id: 'node-a',
+    label: 'A',
+    host: '10.0.0.1',
+    port: 22,
+    username: 'root',
+    auth_type: 'password',
+    password: 'pw',
+    host_key_alg: 'ssh-ed25519',
+    host_key_sha256: 'SHA256:aaa',
+  })
+  const token = 'a'.repeat(64)
+  repo.setDirectLink('node-a', { address: '127.0.0.1', port: 2443, token })
+
+  const sql = 'SELECT node_id, address, port, token, cert_sha256 FROM cluster_node_direct_links'
+  const stmt = repo._stmt(sql)
+  let queryCount = 0
+  const origAll = stmt.all.bind(stmt)
+  stmt.all = (...args) => {
+    queryCount += 1
+    return origAll(...args)
+  }
+
+  // First load populates cache; subsequent directLinks / getDirectLink calls reuse memory cache.
+  const first = repo.getDirectLink('node-a')
+  assert.deepEqual(first, { address: '127.0.0.1', port: 2443, token, certSha256: null })
+  assert.equal(queryCount, 1)
+
+  const links = repo.directLinks()
+  assert.deepEqual(links.get('node-a'), { address: '127.0.0.1', port: 2443 })
+  assert.equal(repo.getDirectLink('node-a').token, token)
+  assert.equal(repo.getDirectLink('missing'), null)
+  assert.equal(queryCount, 1, 'repeated reads hit in-memory directLinks cache')
+
+  // Returned Map and objects must be cloned so external mutations do not poison the cache.
+  first.port = 9999
+  links.delete('node-a')
+  assert.equal(repo.getDirectLink('node-a').port, 2443)
+  assert.equal(repo.directLinks().has('node-a'), true)
+
+  // Write-through invalidations refresh from DB on next read.
+  repo.setDirectLinkCert('node-a', 'pin-1')
+  assert.equal(repo.getDirectLink('node-a').certSha256, 'pin-1')
+  assert.equal(queryCount, 2)
+
+  repo.setDirectLink('node-a', { address: '127.0.0.1', port: 2444, token })
+  assert.equal(repo.getDirectLink('node-a').port, 2444)
+  assert.equal(queryCount, 3)
+
+  repo.clearDirectLink('node-a')
+  assert.equal(repo.getDirectLink('node-a'), null)
+  assert.equal(queryCount, 4)
+
+  // ClusterManager.stop() also drops the repo directLinks cache.
+  repo.setDirectLink('node-a', { address: '127.0.0.1', port: 2445, token })
+  assert.equal(repo.getDirectLink('node-a').port, 2445)
+  assert.equal(queryCount, 5)
+  const manager = new ClusterManager({ repo, dataDir: os.tmpdir() })
+  manager.stop()
+  assert.equal(repo.getDirectLink('node-a').port, 2445)
+  assert.equal(queryCount, 6)
+
+  // Removing node invalidates cached direct link too.
+  assert.equal(repo.remove('node-a'), true)
+  assert.equal(repo.getDirectLink('node-a'), null)
+  assert.equal(queryCount, 7)
+  db.close()
+})
+
+test('ClusterNodesRepo _loadDirectLinksCacheAsync does not backfill stale rows after concurrent invalidation', async () => {
+  const db = new DatabaseSync(':memory:')
+  db.exec(`
+    CREATE TABLE cluster_nodes (
+      id TEXT PRIMARY KEY,
+      label TEXT NOT NULL,
+      host TEXT NOT NULL,
+      port INTEGER NOT NULL DEFAULT 22,
+      username TEXT NOT NULL DEFAULT 'root',
+      auth_type TEXT NOT NULL DEFAULT 'password',
+      password TEXT,
+      private_key TEXT,
+      passphrase TEXT,
+      host_key_alg TEXT NOT NULL DEFAULT 'ssh-ed25519',
+      host_key_sha256 TEXT NOT NULL DEFAULT '',
+      jump_node_id TEXT,
+      platform TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `)
+  let releaseFirstRead
+  let selectCalls = 0
+  let currentRows = [{ node_id: 'node-a', address: '127.0.0.1', port: 2443, token: 'old-tok', cert_sha256: null }]
+  const fakePgPool = {
+    async query(sql, params = []) {
+      if (sql.startsWith('SELECT node_id, address')) {
+        selectCalls += 1
+        const snapshot = currentRows.map((r) => ({ ...r }))
+        if (selectCalls === 1) {
+          await new Promise((resolve) => {
+            releaseFirstRead = resolve
+          })
+        }
+        return { rows: snapshot }
+      }
+      if (sql.startsWith('INSERT INTO cluster_node_direct_links')) {
+        currentRows = [{ node_id: params[0], address: params[1], port: params[2], token: params[3], cert_sha256: null }]
+        return { rowCount: 1, rows: [] }
+      }
+      return { rowCount: 0, rows: [] }
+    },
+  }
+
+  const repo = new ClusterNodesRepo(db, { pgPool: fakePgPool })
+  const staleReadPromise = repo.getDirectLinkAsync('node-a')
+  await Promise.resolve()
+
+  // Concurrent write invalidates cache generation while the first SELECT is still in flight.
+  await repo.setDirectLinkAsync('node-a', { address: '127.0.0.1', port: 3443, token: 'new-tok' })
+  releaseFirstRead()
+  const staleResult = await staleReadPromise
+  assert.equal(staleResult.port, 2443)
+
+  // Stale result must NOT have populated _directLinksCache; next read fetches fresh port 3443 and caches it.
+  const fresh = await repo.getDirectLinkAsync('node-a')
+  assert.equal(fresh.port, 3443)
+  assert.equal(fresh.token, 'new-tok')
+  assert.equal(selectCalls, 2)
+
+  // Subsequent read hits the freshly populated cache without another query.
+  const cached = await repo.getDirectLinkAsync('node-a')
+  assert.equal(cached.port, 3443)
+  assert.equal(selectCalls, 2)
+  db.close()
+})
+
+test('createClusterRoutes coalesces GET /nodes with 3s SWR, honors ?refresh=1, and invalidates on mutation', async () => {
+  let listCalls = 0
+  let nodes = [{ id: 'node-1', name: 'n1' }]
+  const manager = {
+    async list() {
+      listCalls += 1
+      await new Promise((r) => setTimeout(r, 15))
+      return nodes.map((n) => ({ ...n }))
+    },
+    add(body) {
+      const created = { id: body.id, name: body.name }
+      nodes = [...nodes, created]
+      return created
+    },
+  }
+  const responses = []
+  const routes = createClusterRoutes({
+    manager,
+    json: (_res, status, body) => {
+      responses.push({ status, body })
+      return true
+    },
+    readBody: async (req) => req._body,
+    ok: (data) => ({ ok: true, data }),
+    cacheTtlMs: 3_000,
+  })
+
+  const getUrl = new URL('http://localhost/api/panel/cluster/nodes')
+  await Promise.all([
+    routes.handle({ method: 'GET' }, {}, getUrl),
+    routes.handle({ method: 'GET' }, {}, getUrl),
+    routes.handle({ method: 'GET' }, {}, getUrl),
+  ])
+  assert.equal(listCalls, 1, 'concurrent GET /nodes must coalesce via singleflight')
+
+  await routes.handle({ method: 'GET' }, {}, getUrl)
+  assert.equal(listCalls, 1, 'subsequent GET /nodes within 3s must hit SWR cache')
+
+  await routes.handle({ method: 'GET' }, {}, new URL('http://localhost/api/panel/cluster/nodes?refresh=1'))
+  assert.equal(listCalls, 2, '?refresh=1 must bypass cached read')
+
+  await routes.handle(
+    { method: 'POST', _body: { id: 'node-2', name: 'n2' } },
+    {},
+    new URL('http://localhost/api/panel/cluster/nodes'),
+  )
+  await routes.handle({ method: 'GET' }, {}, getUrl)
+  assert.equal(listCalls, 3, 'POST /nodes mutation must invalidate GET /nodes cache')
+  assert.equal(responses.at(-1).body.data.items.length, 2)
+
+  // Stale write-back guard: slow GET resolving AFTER POST must not overwrite cache with stale data
+  let resolveSlow
+  let slowCall = 0
+  const raceResponses = []
+  const raceRoutes = createClusterRoutes({
+    manager: {
+      list() {
+        slowCall += 1
+        if (slowCall === 1) return new Promise((r) => (resolveSlow = r))
+        return [{ id: 'fresh-node' }]
+      },
+      add: (b) => b,
+    },
+    json: (_res, status, body) => {
+      raceResponses.push({ status, body })
+      return true
+    },
+    readBody: async (req) => req._body,
+    ok: (data) => ({ ok: true, data }),
+    cacheTtlMs: 3_000,
+  })
+  const inflightGet = raceRoutes.handle({ method: 'GET' }, {}, getUrl)
+  await new Promise((r) => setTimeout(r, 10))
+  await raceRoutes.handle({ method: 'POST', _body: { id: 'fresh-node' } }, {}, getUrl)
+  resolveSlow([{ id: 'stale-node' }])
+  await inflightGet
+  await raceRoutes.handle({ method: 'GET' }, {}, getUrl)
+  assert.deepEqual(
+    raceResponses.at(-1).body.data.items,
+    [{ id: 'fresh-node' }],
+    'in-flight GET invalidated by POST must not poison readCache',
+  )
+
+  // Concurrent ?refresh=1 (bypass) finishing before a slower cold GET must not be overwritten.
+  let resolveSlowBypassRace
+  let bypassCalls = 0
+  const bypassResponses = []
+  const bypassRoutes = createClusterRoutes({
+    manager: {
+      list: () => {
+        bypassCalls += 1
+        if (bypassCalls === 1) return new Promise((resolve) => (resolveSlowBypassRace = resolve))
+        return [{ id: 'fresh-bypass' }]
+      },
+    },
+    json: (_res, status, body) => {
+      bypassResponses.push({ status, body })
+      return true
+    },
+    readBody: async () => ({}),
+    ok: (data) => ({ ok: true, data }),
+    cacheTtlMs: 3_000,
+  })
+  const slowCold = bypassRoutes.handle({ method: 'GET' }, {}, getUrl)
+  await new Promise((r) => setTimeout(r, 10))
+  await bypassRoutes.handle({ method: 'GET' }, {}, new URL('http://localhost/api/panel/cluster/nodes?refresh=1'))
+  resolveSlowBypassRace([{ id: 'stale-cold' }])
+  await slowCold
+  await bypassRoutes.handle({ method: 'GET' }, {}, getUrl)
+  assert.deepEqual(
+    bypassResponses.at(-1).body.data.items,
+    [{ id: 'fresh-bypass' }],
+    'slower pre-bypass GET must not overwrite fresher ?refresh=1 cache entry',
+  )
+})
+
+test('createClusterRoutes evicts containerTtyCache when containerLogs throws using cached tty', async (t) => {
+  let jsonCalls = 0
+  let logsCalls = 0
+  let currentTty = true
+  let failNextLogs = false
+
+  const server = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url, 'http://docker')
+    if (reqUrl.pathname === '/containers/c-tty/json') {
+      jsonCalls += 1
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ Config: { Tty: currentTty } }))
+      return
+    }
+    if (reqUrl.pathname === '/containers/c-tty/logs') {
+      logsCalls += 1
+      if (failNextLogs) {
+        failNextLogs = false
+        res.writeHead(404, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ message: 'no such container' }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/octet-stream' })
+      if (currentTty) {
+        res.end('tty-line\n')
+      } else {
+        res.end(frame(1, 'mux-line\n'))
+      }
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => {
+    server.closeAllConnections?.()
+    return new Promise((resolve) => server.close(() => resolve()))
+  })
+  const { port } = server.address()
+
+  const connect = () =>
+    new Promise((resolve, reject) => {
+      const sock = net.connect(port, '127.0.0.1')
+      sock.once('connect', () => resolve(sock))
+      sock.once('error', reject)
+    })
+
+  const responses = []
+  const routes = createClusterRoutes({
+    manager: { docker: () => connect },
+    json: (_res, status, body) => {
+      responses.push({ status, body })
+      return true
+    },
+    readBody: async () => ({}),
+    ok: (data) => ({ ok: true, data }),
+  })
+
+  const logsUrl = new URL('http://localhost/api/panel/cluster/nodes/node-1/docker/containers/c-tty/logs?tail=50')
+
+  // 1. Cold read inspects /json once (tty=true) and caches tty.
+  await routes.handle({ method: 'GET' }, {}, logsUrl)
+  assert.equal(responses.at(-1).status, 200)
+  assert.equal(responses.at(-1).body.data.tty, true)
+  assert.equal(responses.at(-1).body.data.lines[0].text, 'tty-line\n')
+  assert.equal(jsonCalls, 1)
+  assert.equal(logsCalls, 1)
+
+  // 2. Warm read reuses cached tty without calling /json again.
+  await routes.handle({ method: 'GET' }, {}, logsUrl)
+  assert.equal(responses.at(-1).status, 200)
+  assert.equal(responses.at(-1).body.data.tty, true)
+  assert.equal(jsonCalls, 1)
+  assert.equal(logsCalls, 2)
+
+  // 3. containerLogs throws while using cached tty -> route returns error and evicts cached tty.
+  failNextLogs = true
+  await routes.handle({ method: 'GET' }, {}, logsUrl)
+  assert.equal(responses.at(-1).status, 502)
+  assert.equal(responses.at(-1).body.ok, false)
+  assert.equal(jsonCalls, 1, 'failing attempt used cached tty')
+  assert.equal(logsCalls, 3)
+
+  // 4. Container recreated with Tty=false -> next read MUST re-inspect /json and demux logs.
+  currentTty = false
+  await routes.handle({ method: 'GET' }, {}, logsUrl)
+  assert.equal(responses.at(-1).status, 200)
+  assert.equal(responses.at(-1).body.data.tty, false)
+  assert.deepEqual(responses.at(-1).body.data.lines, [{ stream: 'stdout', text: 'mux-line\n' }])
+  assert.equal(jsonCalls, 2, 'evicted containerTtyCache must force fresh /json inspect')
+  assert.equal(logsCalls, 4)
 })

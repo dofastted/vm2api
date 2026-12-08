@@ -164,8 +164,8 @@ export function chainName(proxyId) {
   return (`KEG${hex}` || 'KEG').slice(0, 28)
 }
 
-/** 8000 slots, two ports each, starting at 20000. */
-const PORT_SLOTS = 8000
+/** 6000 slots, two ports each, 20000..31999 (below Linux default ephemeral range 32768..60999). */
+const PORT_SLOTS = 6000
 const PORT_BASE = 20000
 
 function portPairAt(slot) {
@@ -454,7 +454,14 @@ function ownsEgressProcess(pid, configPath, { allowDeleted = false } = {}) {
   // A replaced binary keeps the old inode in this process. Reusing it leaves
   // the new file unrun and its listen port permanently busy.
   if (!allowDeleted && processExeDeleted(pid)) return false
-  const args = processText(pid, 'cmdline').split('\0').filter(Boolean)
+  return egressCmdlineMatches(processText(pid, 'cmdline'), configPath)
+}
+
+/** Is this NUL-separated cmdline a kin-egress started with this run dir's config? */
+function egressCmdlineMatches(cmdline, configPath) {
+  const args = String(cmdline || '')
+    .split('\0')
+    .filter(Boolean)
   const configIndex = args.indexOf('-config')
   if (configIndex < 0 || !args[configIndex + 1]) return false
   const command = args.find((arg) => path.basename(String(arg || '')).startsWith('kin-egress'))
@@ -469,14 +476,17 @@ function egressProcessPids() {
   const probe = pidNamespaceCommand([
     'sh',
     '-c',
-    // The loop's status is the last /proc entry's grep; end with true so a non-matching tail is not a failed scan.
-    'for dir in /proc/[1-9]*; do tr "\\0" " " < "$dir/cmdline" 2>/dev/null | grep -q kin-egress && basename "$dir"; done; true',
+    // One grep over every cmdline instead of a tr|grep pair per process: a host with a
+    // thousand processes took seconds per scan, blocking the event loop. Relative paths
+    // keep the argument list short. -s skips processes that exit mid-scan; grep then
+    // exits 2, so end with true.
+    'cd /proc && grep -ls kin-egress [1-9]*/cmdline; true',
   ])
   const result = sh(probe)
   if (!result.ok) return []
   return result.stdout
     .split(/\s+/)
-    .map(Number)
+    .map((line) => Number(/^(\d+)\/cmdline$/.exec(line)?.[1]))
     .filter((pid) => Number.isInteger(pid) && pid > 0)
 }
 
@@ -1483,6 +1493,105 @@ export function egressListening(projectRoot, proxyId, timeoutMs = 400) {
   return st
 }
 
+/**
+ * `egressListening` without event-loop stalls, for the proxy probe path. The sync version starts
+ * four child processes per bound proxy (`kill -0`, `readlink`, `cat cmdline`, `ss -ltnp`; ~50-65 ms on the production
+ * host) on the control plane's only thread, and every probe round ran it for each bound proxy while other proxies'
+ * latency was being timed. Here the process checks read /proc directly (same pid namespace as this process) and
+ * `ss` runs asynchronously. With KIN_EGRESS_CMD_PREFIX (helpers in another pid namespace) the sync path is kept.
+ */
+export async function egressListeningAsync(
+  projectRoot,
+  proxyId,
+  timeoutMs = 400,
+  { runtime = egressRuntime(), procRoot = '/proc', run = shAsync, alive = processAlive } = {},
+) {
+  if (isLocalEgressProxy(typeof proxyId === 'object' ? proxyId : { id: proxyId })) {
+    return { ok: true, mode: 'direct' }
+  }
+  if (commandPrefix('ss').length) return egressListening(projectRoot, proxyId, timeoutMs)
+  const st =
+    runtime === 'container'
+      ? await inspectEgressProcessAsync(projectRoot, proxyId, { runtime })
+      : inspectEgressProcessProcfs(projectRoot, proxyId, { procRoot, alive })
+  if (!st.ok) return st
+  const spec = String(st.listen_tcp || '')
+  const colon = spec.lastIndexOf(':')
+  const host = colon > 0 ? spec.slice(0, colon) : ''
+  const port = colon > 0 ? Number(spec.slice(colon + 1)) : 0
+  if (!host || !Number.isFinite(port) || port <= 0) return { ok: false, pid: st.pid, reason: 'bad_listen' }
+  const listening = await waitListenAsync(host, port, timeoutMs, st.container ? 0 : st.pid, run)
+  if (listening == null) return { ok: false, pending: true, pid: st.pid, reason: 'egress_listener_probe_unavailable' }
+  if (!listening) return { ok: false, pid: st.pid, reason: 'not_listening' }
+  return st
+}
+
+/** Async twin of `proxyEgressReady` (same verdicts). */
+export async function proxyEgressReadyAsync(proxy, projectRoot, timeoutMs = 400, opts = {}) {
+  const blocked = proxyBlockedReason(proxy)
+  if (blocked) return { ok: false, reason: blocked }
+  if (isLocalEgressProxy(proxy)) return { ok: true, mode: 'direct' }
+  return egressListeningAsync(projectRoot, proxy?.id, timeoutMs, opts)
+}
+
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (e) {
+    return e?.code === 'EPERM'
+  }
+}
+
+/** `inspectEgressProcess` for the `process` runtime, reading /proc instead of spawning helpers. */
+function inspectEgressProcessProcfs(projectRoot, proxyId, { procRoot = '/proc', alive = processAlive } = {}) {
+  const dir = egressRunDir(projectRoot, proxyId)
+  const pid = readPid(path.join(dir, 'egress.pid'))
+  const configPath = path.join(dir, 'egress.json')
+  const n = Number(pid)
+  let owned = Number.isInteger(n) && n > 0 && alive(n)
+  if (owned) {
+    let exe = ''
+    try {
+      exe = fs.readlinkSync(path.join(procRoot, String(n), 'exe'))
+    } catch {
+      exe = ''
+    }
+    // A replaced binary keeps the old inode in this process (see ownsEgressProcess).
+    if (exe.endsWith(' (deleted)')) owned = false
+  }
+  if (owned) {
+    let cmdline = ''
+    try {
+      cmdline = fs.readFileSync(path.join(procRoot, String(n), 'cmdline'), 'utf8')
+    } catch {
+      cmdline = ''
+    }
+    owned = egressCmdlineMatches(cmdline, configPath)
+  }
+  if (!owned) return { ok: false, pid: pid || null, reason: 'not_running' }
+  let listenTcp = ''
+  try {
+    listenTcp = String(JSON.parse(fs.readFileSync(configPath, 'utf8')).listen_tcp || '')
+  } catch {
+    listenTcp = ''
+  }
+  return { ok: true, pid, listen_tcp: listenTcp }
+}
+
+async function waitListenAsync(host, port, timeoutMs = 8000, ownerPid = 0, run = shAsync) {
+  const h = host || '127.0.0.1'
+  const start = Date.now()
+  do {
+    const r = await run(listenProbeArgs(port, ownerPid), { timeout: 2000 })
+    if (!r.ok) return null
+    if (listenLinesMatch(r.stdout, h, port, ownerPid)) return true
+    if (Date.now() - start >= timeoutMs) break
+    await delay(100)
+  } while (Date.now() - start < timeoutMs)
+  return false
+}
+
 export function boundProxyUrl(proxy) {
   if (isLocalEgressProxy(proxy)) return ''
   assertProxyAllowed(proxy)
@@ -1604,20 +1713,27 @@ function portListening(host, port, ownerPid = 0) {
   const h = host || '127.0.0.1'
   // A TCP connect is traffic to the transparent forwarder, not a passive
   // readiness check. Inspect LISTEN sockets without entering its data path.
-  const probe = ownerPid
-    ? ['ss', '-H', '-ltnp', `sport = :${Number(port)}`]
-    : ['ss', '-H', '-ltn', `sport = :${Number(port)}`]
-  const r = sh(probe, { timeout: 2000 })
+  const r = sh(listenProbeArgs(port, ownerPid), { timeout: 2000 })
   if (!r.ok) return null
-  return r.stdout.split('\n').some((line) => {
-    const fields = line.trim().split(/\s+/)
-    const local = fields[3]
-    const addressMatches =
-      local === `${h}:${port}` || local === `0.0.0.0:${port}` || local === `*:${port}` || local === `[::]:${port}`
-    if (!addressMatches) return false
-    if (!ownerPid) return true
-    return new RegExp(`pid=${ownerPid}(?:\\D|$)`).test(fields.at(-1) || '')
-  })
+  return listenLinesMatch(r.stdout, h, port, ownerPid)
+}
+
+function listenProbeArgs(port, ownerPid) {
+  return ownerPid ? ['ss', '-H', '-ltnp', `sport = :${Number(port)}`] : ['ss', '-H', '-ltn', `sport = :${Number(port)}`]
+}
+
+function listenLinesMatch(stdout, h, port, ownerPid) {
+  return String(stdout || '')
+    .split('\n')
+    .some((line) => {
+      const fields = line.trim().split(/\s+/)
+      const local = fields[3]
+      const addressMatches =
+        local === `${h}:${port}` || local === `0.0.0.0:${port}` || local === `*:${port}` || local === `[::]:${port}`
+      if (!addressMatches) return false
+      if (!ownerPid) return true
+      return new RegExp(`pid=${ownerPid}(?:\\D|$)`).test(fields.at(-1) || '')
+    })
 }
 
 function waitListen(host, port, timeoutMs = 8000, ownerPid = 0) {
@@ -1900,6 +2016,43 @@ export async function startSharedEgress(
  */
 export async function ensureSharedEgress(projectRoot, opts = {}) {
   return runExclusiveProxyEgress(projectRoot, sharedEgressId(opts?.nodeId), () => startSharedEgress(projectRoot, opts))
+}
+
+/**
+ * Reload or restart a node's shared helper from its on-disk `egress.json` route
+ * table inside a single acquisition of `runExclusiveProxyEgress`.
+ *
+ * Reading `persistedEgressRoutes` under the lock ensures a concurrent slot boot
+ * cannot have its newly merged route overwritten by a stale snapshot, and avoids
+ * claiming/leaking `shared-claims.json` entries when healing a stopped helper.
+ */
+export async function reloadSharedEgress(
+  projectRoot,
+  {
+    nodeId = '',
+    dnsUpstream,
+    dnsEmptyTypes,
+    resolveDnsEmptyTypes = null,
+    readRoutes = persistedEgressRoutes,
+    start = startSharedEgress,
+    ...opts
+  } = {},
+) {
+  const sharedId = sharedEgressId(nodeId)
+  return runExclusiveProxyEgress(projectRoot, sharedId, async () => {
+    const routes = readRoutes(projectRoot, sharedId)
+    if (!routes.length) return { ok: true, proxy_id: sharedId, skipped: true, routes: 0 }
+    const members = routesAsMembers(routes)
+    const emptyTypes =
+      typeof resolveDnsEmptyTypes === 'function' ? resolveDnsEmptyTypes(members, routes) : dnsEmptyTypes
+    return start(projectRoot, {
+      ...opts,
+      nodeId,
+      members,
+      ...(dnsUpstream !== undefined ? { dnsUpstream } : {}),
+      ...(emptyTypes !== undefined ? { dnsEmptyTypes: emptyTypes } : {}),
+    })
+  })
 }
 
 /** The route table the helper is currently configured with, as written on disk. */

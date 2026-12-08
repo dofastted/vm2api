@@ -129,7 +129,7 @@ export function QuickFiltersBar({
           })}
         </div>
       ))}
-      <div className='relative ml-auto min-w-[220px] flex-1 sm:max-w-[320px]'>
+      <div className='relative w-full min-w-0 basis-full sm:ml-auto sm:w-auto sm:max-w-[320px] sm:min-w-[220px] sm:flex-1 sm:basis-auto'>
         <Search className='pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground' />
         <Input
           type='search'
@@ -145,7 +145,7 @@ export function QuickFiltersBar({
           }}
           placeholder='搜索路径 / request_id / 错误码 / 报错信息'
           aria-label='全文搜索日志'
-          className='h-8 pr-7 pl-8 text-xs'
+          className='h-9 pr-7 pl-8 text-xs sm:h-8'
         />
         {searchTerm ? (
           <button

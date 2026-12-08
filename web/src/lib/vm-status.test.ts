@@ -12,6 +12,7 @@ import {
   isRestrictedSchedule,
   localProxyOptsFromProxy,
   localProxyText,
+  mainPoolCounts,
   poolStatus,
   proxyHostLabel,
   proxyNamedLabel,
@@ -350,7 +351,9 @@ describe('claudeTier follows OAuth subscription metadata', () => {
   it.each([
     ['team_program_premium', 'Team Premium'],
     ['team_premium', 'Team Premium'],
+    ['team_tier_1', 'Team Premium'],
     ['team_standard', 'Team Standard'],
+    ['team_tier_99', 'Team'],
     [null, 'Team'],
   ])('shows the verified seat %s as %s', (seat, label) => {
     expect(
@@ -397,6 +400,7 @@ describe('claudeTier follows OAuth subscription metadata', () => {
         badge: max.badge,
         row: max.row,
       })
+      expect(tierVisual(teamVm('team_tier_1'))).toEqual(premium)
     })
 
     it('keeps a Team without a verified seat neutral instead of guessing', () => {
@@ -463,8 +467,8 @@ describe('claudeTier follows OAuth subscription metadata', () => {
   })
 })
 
-describe('fleetGroup splits 受限 from 在池 and 关闭调用', () => {
-  it('returns restricted when poolStatus is cool or quota', () => {
+describe('fleetGroup two-state model keeps 受限 inside 可用 and collapses 不可用', () => {
+  it('keeps cool and quota restrictions inside available with restricted metadata', () => {
     const cool = liveVm({
       schedule_state: 'restricted',
       restriction_reason: 'rate_limited',
@@ -483,14 +487,15 @@ describe('fleetGroup splits 受限 from 在池 and 关闭调用', () => {
         reason: 'quota_5h_header',
       },
     })
-    expect(fleetGroup(cool)).toBe('restricted')
-    expect(fleetGroup(quota)).toBe('restricted')
+    expect(fleetGroup(cool)).toBe('available')
+    expect(fleetGroup(quota)).toBe('available')
+    expect(isRestrictedSchedule(cool)).toBe(true)
     expect(isRestrictedSchedule(quota)).toBe(true)
-    expect(scheduleStateLabel(quota)).toBe('受限')
+    expect(scheduleStateLabel(quota)).toBe('可用')
     expect(restrictionCopy(quota)).toBe('5h 限制')
   })
 
-  it('does not count restricted into 在池', () => {
+  it('counts restricted inside available in fleetCounts without a third state', () => {
     const pool = liveVm({ schedule_state: 'on', schedulable: true })
     const restricted = liveVm({
       schedulable: true,
@@ -504,13 +509,11 @@ describe('fleetGroup splits 受限 from 在池 and 关闭调用', () => {
       },
     })
     const counts = fleetCounts([pool, restricted])
-    expect(fleetGroup(pool)).toBe('pool')
-    expect(counts.pool).toBe(1)
-    expect(counts.restricted).toBe(1)
-    expect(counts.off).toBe(0)
+    expect(fleetGroup(pool)).toBe('available')
+    expect(counts).toEqual({ all: 2, available: 2, unavailable: 0 })
   })
 
-  it('keeps 关闭调用 as operator off only', () => {
+  it('keeps operator off unavailable while leftover quota-off stays available + restricted', () => {
     const off = liveVm({
       schedulable: false,
       schedule_state: 'off',
@@ -532,18 +535,20 @@ describe('fleetGroup splits 受限 from 在池 and 关闭调用', () => {
         reason: 'quota_5h_header',
       },
     })
-    expect(fleetGroup(off)).toBe('off')
-    expect(scheduleStateLabel(off)).toBe('关')
-    expect(fleetGroup(leftoverQuota)).toBe('restricted')
-    expect(scheduleStateLabel(leftoverQuota)).toBe('受限')
-    expect(fleetCounts([off, leftoverQuota])).toMatchObject({
-      off: 1,
-      restricted: 1,
-      pool: 0,
+    expect(fleetGroup(off)).toBe('unavailable')
+    expect(scheduleStateLabel(off)).toBe('不可用')
+    expect(isRestrictedSchedule(off)).toBe(false)
+    expect(fleetGroup(leftoverQuota)).toBe('available')
+    expect(isRestrictedSchedule(leftoverQuota)).toBe(true)
+    expect(scheduleStateLabel(leftoverQuota)).toBe('可用')
+    expect(fleetCounts([off, leftoverQuota])).toEqual({
+      all: 2,
+      available: 1,
+      unavailable: 1,
     })
   })
 
-  it('keeps 5h/7d warning in 在池, not 受限', () => {
+  it('keeps 5h/7d warning in available without restricted flag', () => {
     const withAvailability = liveVm({
       schedulable: true,
       schedule_state: 'on',
@@ -566,21 +571,21 @@ describe('fleetGroup splits 受限 from 在池 and 关闭调用', () => {
       status_7d: 'allowed_warning',
       availability: undefined,
     })
-    expect(fleetGroup(withAvailability)).toBe('pool')
+    expect(fleetGroup(withAvailability)).toBe('available')
     expect(isRestrictedSchedule(withAvailability)).toBe(false)
     expect(poolStatus(fallback5h)).toMatchObject({
       key: 'quota',
       text: '5h 警告',
     })
-    expect(fleetGroup(fallback5h)).toBe('pool')
+    expect(fleetGroup(fallback5h)).toBe('available')
     expect(poolStatus(fallback7d)).toMatchObject({
       key: 'quota',
       text: '7d 警告',
     })
-    expect(fleetGroup(fallback7d)).toBe('pool')
+    expect(fleetGroup(fallback7d)).toBe('available')
   })
 
-  it('paints a spent kernel-recovery budget as a red restriction, not quota', () => {
+  it('paints a spent kernel-recovery budget as a red restriction inside available', () => {
     const vm = liveVm({
       schedulable: true,
       schedule_state: 'restricted',
@@ -593,11 +598,99 @@ describe('fleetGroup splits 受限 from 在池 and 关闭调用', () => {
       text: '内核故障',
       cls: 'bad',
     })
-    expect(fleetGroup(vm)).toBe('restricted')
-    expect(scheduleStateLabel(vm)).toBe('受限')
+    expect(fleetGroup(vm)).toBe('available')
+    expect(isRestrictedSchedule(vm)).toBe(true)
+    expect(scheduleStateLabel(vm)).toBe('可用')
     expect(restrictionCopy(vm)).toBe('内核故障')
     // 与额度限制区分：不是让人等窗口，而是叫人去诊断。
     expect(poolStatus(vm).cls).not.toBe('warn')
+  })
+
+  it('projects Rust SSOT two-state payloads and auto-recovery across all 3 main pools', () => {
+    const anthropicRestricted = liveVm({
+      id: 'vm-a',
+      main_pool: 'anthropic',
+      availability_state: 'available',
+      restricted: true,
+      restrict_reasons: ['rate_limited_429'],
+      schedule_state: 'on',
+    })
+    const openaiSeatsFull = liveVm({
+      id: 'vm-o',
+      platform: 'openai',
+      main_pool: 'openai',
+      availability_state: 'available',
+      restricted: true,
+      restrict_reasons: ['seats_full'],
+      schedule_state: 'on',
+    })
+    const recovered = liveVm({
+      id: 'vm-a-ok',
+      main_pool: 'anthropic',
+      availability_state: 'available',
+      restricted: false,
+      restrict_reasons: [],
+      schedule_state: 'on',
+    })
+    const unavailable = liveVm({
+      id: 'vm-dead',
+      main_pool: 'openai',
+      availability_state: 'unavailable',
+      restricted: true,
+      unavailable_reasons: ['permanent_ban'],
+      schedule_state: 'unschedulable',
+    })
+    expect(fleetGroup(anthropicRestricted)).toBe('available')
+    expect(isRestrictedSchedule(anthropicRestricted)).toBe(true)
+    expect(restrictionCopy(anthropicRestricted)).toBe('429 限流')
+    expect(fleetGroup(openaiSeatsFull)).toBe('available')
+    expect(isRestrictedSchedule(openaiSeatsFull)).toBe(true)
+    expect(restrictionCopy(openaiSeatsFull)).toBe('席位已满')
+    expect(isRestrictedSchedule(recovered)).toBe(false)
+    expect(fleetGroup(unavailable)).toBe('unavailable')
+    expect(isRestrictedSchedule(unavailable)).toBe(false)
+    expect(
+      fleetCounts([
+        anthropicRestricted,
+        openaiSeatsFull,
+        recovered,
+        unavailable,
+      ])
+    ).toEqual({
+      all: 4,
+      available: 3,
+      unavailable: 1,
+    })
+    expect(
+      mainPoolCounts([
+        anthropicRestricted,
+        openaiSeatsFull,
+        recovered,
+        unavailable,
+      ])
+    ).toEqual({
+      anthropic: {
+        total: 2,
+        available: 2,
+        unrestricted: 1,
+        restricted: 1,
+        unavailable: 0,
+      },
+      openai: {
+        total: 2,
+        available: 1,
+        unrestricted: 0,
+        restricted: 1,
+        unavailable: 1,
+      },
+      google: {
+        total: 0,
+        available: 0,
+        unrestricted: 0,
+        restricted: 0,
+        unavailable: 0,
+      },
+    })
   })
 })
 
@@ -723,10 +816,10 @@ describe('near-gate and seats-full are not restrictions', () => {
       cls: 'caution',
     })
     expect(accountStatus(vm).cls).toBe('caution')
-    expect(fleetGroup(vm)).toBe('pool')
+    expect(fleetGroup(vm)).toBe('available')
   })
 
-  it('shows seats full last and keeps the VM in the pool group', () => {
+  it('shows seats full last and keeps the VM in the available group with restricted flag', () => {
     const full = liveVm({
       schedule_state: 'on',
       availability: { key: 'ok', usable: true, text: '可用' },
@@ -734,8 +827,10 @@ describe('near-gate and seats-full are not restrictions', () => {
       seats_max: 4,
     })
     expect(poolStatus(full)).toMatchObject({ key: 'seats', text: '席位满' })
-    expect(fleetGroup(full)).toBe('pool')
+    expect(fleetGroup(full)).toBe('available')
+    expect(isRestrictedSchedule(full)).toBe(true)
     expect(poolStatus({ ...full, seats_used: 3 }).key).toBe('pool')
+    expect(isRestrictedSchedule({ ...full, seats_used: 3 })).toBe(false)
     const drainFull = {
       ...full,
       availability: {
@@ -859,8 +954,9 @@ describe('rest period (working window) is scheduling, not cooldown or credential
     expect(accountStatus(resting).cls).toBe('caution')
   })
 
-  it('groups as restricted', () => {
-    expect(fleetGroup(resting)).toBe('restricted')
+  it('stays available with restricted flag during rest period', () => {
+    expect(fleetGroup(resting)).toBe('available')
+    expect(isRestrictedSchedule(resting)).toBe(true)
   })
 
   it('credential cell still answers the credential question', () => {
@@ -868,23 +964,23 @@ describe('rest period (working window) is scheduling, not cooldown or credential
   })
 })
 
-describe('four-state schedule model (backend resolveSlotState)', () => {
-  it('不可调度 shows the backend reason and groups with the dead zone', () => {
+describe('two-state schedule projection (backend resolveSlotState)', () => {
+  it('不可调度 shows the backend reason and groups under unavailable', () => {
     const vm = liveVm({
       schedule_state: 'unschedulable',
       schedulable: false,
       unschedulable_reason: 'organization_disabled',
       unschedulable_text: '组织禁用',
     })
-    expect(scheduleStateLabel(vm)).toBe('不可调度')
+    expect(scheduleStateLabel(vm)).toBe('不可用')
     expect(poolStatus(vm)).toMatchObject({
       key: 'unschedulable',
       text: '不可调度 · 组织禁用',
       cls: 'bad',
     })
     expect(accountStatus(vm).text).toBe('不可调度 · 组织禁用')
-    expect(fleetGroup(vm)).toBe('unschedulable')
-    expect(fleetCounts([vm]).unschedulable).toBe(1)
+    expect(fleetGroup(vm)).toBe('unavailable')
+    expect(fleetCounts([vm]).unavailable).toBe(1)
     expect(
       restrictionCopy({
         ...vm,
@@ -893,7 +989,7 @@ describe('four-state schedule model (backend resolveSlotState)', () => {
     ).toBe('不可调度 · 组织禁用：OAuth not allowed')
   })
 
-  it('a slot that never had a ticket stays 未使用, not an error', () => {
+  it('a slot that never had a ticket groups under unavailable', () => {
     const vm = liveVm({
       has_token: false,
       has_refresh: false,
@@ -902,10 +998,10 @@ describe('four-state schedule model (backend resolveSlotState)', () => {
       unschedulable_text: '无凭证',
       availability: { key: 'none', usable: false, text: '无凭证' },
     })
-    expect(fleetGroup(vm)).toBe('none')
+    expect(fleetGroup(vm)).toBe('unavailable')
   })
 
-  it('restriction text comes from the backend table', () => {
+  it('restriction text comes from the backend table while staying available', () => {
     const vm = liveVm({
       schedule_state: 'restricted',
       restriction_reason: 'maintenance',
@@ -914,10 +1010,11 @@ describe('four-state schedule model (backend resolveSlotState)', () => {
     })
     expect(poolStatus(vm).text).toBe('维护中')
     expect(restrictionCopy(vm)).toBe('维护中')
-    expect(fleetGroup(vm)).toBe('restricted')
+    expect(fleetGroup(vm)).toBe('available')
+    expect(isRestrictedSchedule(vm)).toBe(true)
   })
 
-  it('seats full is 受限 for new sessions only', () => {
+  it('seats full stays available with restricted flag and reason', () => {
     const vm = liveVm({
       schedule_state: 'restricted',
       restriction_reason: 'seats_full',
@@ -931,8 +1028,9 @@ describe('four-state schedule model (backend resolveSlotState)', () => {
       text: '席位满',
       cls: 'caution',
     })
-    expect(fleetGroup(vm)).toBe('restricted')
-    expect(scheduleStateLabel(vm)).toBe('受限')
+    expect(fleetGroup(vm)).toBe('available')
+    expect(isRestrictedSchedule(vm)).toBe(true)
+    expect(scheduleStateLabel(vm)).toBe('可用')
   })
 
   it('a circuit restriction keeps the circuit tone', () => {
@@ -1039,8 +1137,9 @@ describe('custom quota window restriction labels (#1744)', () => {
       cls: 'caution',
     })
     expect(restrictionCopy(capped)).toBe('今日新会话上限')
-    expect(scheduleStateLabel(capped)).toBe('受限')
-    expect(fleetGroup(capped)).toBe('restricted')
+    expect(scheduleStateLabel(capped)).toBe('可用')
+    expect(fleetGroup(capped)).toBe('available')
+    expect(isRestrictedSchedule(capped)).toBe(true)
 
     const fallbackText = liveVm({
       schedule_state: 'restricted',

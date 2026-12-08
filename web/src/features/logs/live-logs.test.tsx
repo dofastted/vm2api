@@ -11,9 +11,25 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as apiModule from '@/lib/api'
 import {
   ActiveSessionsList,
+  conversationsFirst,
   sessionInflightState,
 } from './active-sessions-list'
 import { SummaryTab } from './log-detail/summary-tab'
+import { cacheReadTokenStyle } from './log-display'
+import {
+  DEFAULT_LOGS_APPEARANCE,
+  LOGS_COLUMN_ORDER,
+  LOGS_COLUMN_SPECS,
+  clampColumnWidth,
+  computeTableMinWidth,
+  getColumnLayoutStyle,
+  getLogsRowHeights,
+  getLogsThemeClass,
+  loadColumnWidths,
+  loadLogsAppearance,
+  saveColumnWidths,
+  saveLogsAppearance,
+} from './logs-display-prefs'
 import {
   USAGE_LOGS_BATCH_QUERY_KEY,
   USAGE_LOGS_QUERY_KEY,
@@ -31,6 +47,8 @@ import {
 } from './virtualized-logs-table'
 
 const mockState = vi.hoisted(() => ({
+  isMobile: false,
+  capturedRowHeight: null as number | null,
   infiniteResult: null as null | Record<string, unknown>,
   activeSessionsResult: {
     data: undefined as ActiveSessionsData | undefined,
@@ -112,21 +130,28 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
   }
 })
 
+vi.mock('@/hooks/use-mobile', () => ({
+  useIsMobile: () => mockState.isMobile,
+}))
+
 vi.mock('@/hooks/use-virtualized-infinite-list', () => ({
   useVirtualizedInfiniteList: (opts: {
     itemCount: number
+    estimateSize: (index: number) => number
     getItemKey?: (index: number) => string | number
   }) => {
+    const size = opts.estimateSize(0)
+    mockState.capturedRowHeight = size
     const keys: Array<string | number> = []
     const virtualItems = Array.from({ length: opts.itemCount }, (_, index) => {
       const key = opts.getItemKey ? opts.getItemKey(index) : index
       keys.push(key)
-      return { index, key, start: index * 52, size: 52 }
+      return { index, key, start: index * size, size }
     })
     mockState.capturedItemKeys = keys
     return {
       parentRef: { current: null },
-      rowVirtualizer: { getTotalSize: () => opts.itemCount * 52 },
+      rowVirtualizer: { getTotalSize: () => opts.itemCount * size },
       virtualItems,
       showScrollToTop: false,
       handleScroll: () => {},
@@ -228,6 +253,8 @@ function makeSession(overrides: Partial<ActiveSession> = {}): ActiveSession {
 }
 
 beforeEach(() => {
+  mockState.isMobile = false
+  mockState.capturedRowHeight = null
   mockState.infiniteResult = null
   mockState.activeSessionsResult = { data: undefined, isLoading: false }
   mockState.lastUseQueryOptions = null
@@ -775,6 +802,55 @@ describe('ActiveSessionsList auto-refresh control and in_progress rendering', ()
     expect(mockState.lastUseQueryOptions?.refetchInterval).toBe(false)
   })
 
+  it('lists one-offs after conversations itself, keeping the newest-first feed order within each group', () => {
+    // The API is newest first and no longer demotes one-offs (the statistics
+    // panel reads the same feed); this list does the demotion.
+    const feed = [
+      makeSession({ sessionId: 'side-new', oneOff: true, requests: 1 }),
+      makeSession({ sessionId: 'conv-a' }),
+      makeSession({ sessionId: 'side-old', oneOff: true, requests: 1 }),
+      makeSession({ sessionId: 'conv-b' }),
+    ]
+    expect(conversationsFirst(feed).map((s) => s.sessionId)).toEqual([
+      'conv-a',
+      'conv-b',
+      'side-new',
+      'side-old',
+    ])
+    expect(feed.map((s) => s.sessionId)).toEqual([
+      'side-new',
+      'conv-a',
+      'side-old',
+      'conv-b',
+    ])
+
+    mockState.activeSessionsResult = {
+      data: { minutes: 5, total: 4, oneOffTotal: 2, sessions: feed },
+      isLoading: false,
+    }
+    const collapsedHtml = renderToStaticMarkup(
+      <ActiveSessionsList autoRefreshEnabled onSelectSession={() => {}} />
+    )
+    expect(collapsedHtml).toContain('2 个 Session')
+    expect(collapsedHtml).toContain(' + 2 个一次性')
+    expect(collapsedHtml).not.toContain('title="Session conv-a')
+
+    const html = renderToStaticMarkup(
+      <ActiveSessionsList
+        autoRefreshEnabled
+        defaultOpen
+        onSelectSession={() => {}}
+      />
+    )
+    const at = (id: string) => html.indexOf(`title="Session ${id}`)
+    expect(at('conv-a')).toBeGreaterThan(-1)
+    expect(at('conv-a')).toBeLessThan(at('conv-b'))
+    expect(at('conv-b')).toBeLessThan(at('side-new'))
+    expect(at('side-new')).toBeLessThan(at('side-old'))
+    expect(html).toContain('2 个 Session')
+    expect(html).toContain(' + 2 个一次性')
+  })
+
   it('renders in_progress badge with inflight_count and distinguishes completed sessions', () => {
     expect(
       sessionInflightState(
@@ -821,8 +897,20 @@ describe('ActiveSessionsList auto-refresh control and in_progress rendering', ()
       isLoading: false,
     }
 
-    const html = renderToStaticMarkup(
+    const collapsedHtml = renderToStaticMarkup(
       <ActiveSessionsList autoRefreshEnabled onSelectSession={() => {}} />
+    )
+    expect(collapsedHtml).toContain('3 个 Session')
+    expect(collapsedHtml).toContain('2 进行中')
+    expect(collapsedHtml).not.toContain('进行中 ×2')
+    expect(collapsedHtml).not.toContain('title="Session sess-concurrent')
+
+    const html = renderToStaticMarkup(
+      <ActiveSessionsList
+        autoRefreshEnabled
+        defaultOpen
+        onSelectSession={() => {}}
+      />
     )
 
     expect(typeof mockState.lastUseQueryOptions?.refetchInterval).toBe(
@@ -993,8 +1081,344 @@ describe('request log detail parallel fetch, log stats key, and batch-only reset
       />
     )
 
-    expect(html).toContain('<span class="ml-auto">0</span>')
-    expect(html).toContain('<span class="ml-auto">1.5K</span>')
-    expect(html).not.toContain('<span class="ml-auto">-</span>')
+    // The cell reads "写<value>"; the label sits in its own span.
+    expect(html).toContain('写</span>0</span>')
+    expect(html).toContain('写</span>1.5K</span>')
+    expect(html).not.toContain('写</span>-</span>')
+    // Tokens column displays actual total loaded input tokens (uncached + cache write + cache read).
+    expect(html).toContain('↑</span>240.95K</span>')
+    expect(html).toContain('↑</span>2.5K</span>')
+  })
+
+  it('displays actualInputTokens in Tokens column when persona prompt tokens are hidden from billed inputTokens', () => {
+    const hiddenPromptRow = makeLogRow({
+      id: 'log_hidden_prompt',
+      requestId: 'req_hidden_prompt',
+      model: 'claude-sonnet-5-5',
+      inputTokens: 13,
+      actualInputTokens: 12413,
+      outputTokens: 25,
+      cacheCreationInputTokens: 0,
+      cacheReadInputTokens: 0,
+    })
+    mockState.infiniteResult = {
+      data: {
+        pages: [{ logs: [hiddenPromptRow], nextCursor: null, hasMore: false }],
+      },
+      error: null,
+      isLoading: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+
+    const html = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled={false}
+        onOpenDetail={() => {}}
+      />
+    )
+    expect(html).toContain('↑</span>12.41K</span>')
+    expect(html).toContain('注入提示词(不计费): 12.4K')
+  })
+
+  it('renders compact mobile card rows without min-w-[900px] table header when useIsMobile is true', () => {
+    mockState.isMobile = true
+    const errRow = makeLogRow({
+      id: 'log_mobile_1',
+      requestId: 'req_mobile_1',
+      statusCode: 429,
+      errorLabel: '限流',
+      model: 'claude-opus-4-6',
+      originalModel: 'claude-opus-4-6',
+      vmName: 'slot-m1',
+      durationMs: 1850,
+      ttftMs: 320,
+      inputTokens: 2000,
+      outputTokens: 500,
+      costUsd: 0.025,
+      actualCostUsd: 0.025,
+    })
+    mockState.infiniteResult = {
+      data: { pages: [{ logs: [errRow], nextCursor: null, hasMore: false }] },
+      error: null,
+      isLoading: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+
+    const html = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled={false}
+        onOpenDetail={() => {}}
+      />
+    )
+    expect(mockState.capturedRowHeight).toBe(88)
+    expect(html).toContain('data-layout="mobile-cards"')
+    expect(html).toContain('data-slot="mobile-log-row"')
+    expect(html).not.toContain('min-w-[900px]')
+    expect(html).toContain('429')
+    expect(html).toContain('限流')
+    expect(html).toContain('claude-opus-4-6')
+    expect(html).toContain('slot-m1')
+    expect(html).toContain('1.85s')
+    expect(html).toContain('TTFT 320ms')
+    expect(html).toContain('↑2K ↓500')
+    expect(html).toContain('$0.025')
+
+    const hiddenVmHtml = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled={false}
+        hiddenColumns={['provider']}
+        onOpenDetail={() => {}}
+      />
+    )
+    expect(hiddenVmHtml).not.toContain('slot-m1')
+  })
+})
+
+function createMemoryStorage() {
+  const store = new Map<string, string>()
+  return {
+    getItem: (key: string) => (store.has(key) ? store.get(key)! : null),
+    setItem: (key: string, value: string) => {
+      store.set(key, String(value))
+    },
+    removeItem: (key: string) => {
+      store.delete(key)
+    },
+    clear: () => {
+      store.clear()
+    },
+    store,
+  }
+}
+
+describe('logs display prefs (column widths, font size, themes)', () => {
+  it('clamps column widths, computes layout styles, and computes table minWidth', () => {
+    expect(clampColumnWidth('model', 20)).toBe(LOGS_COLUMN_SPECS.model.minWidth)
+    expect(clampColumnWidth('model', 9999)).toBe(
+      LOGS_COLUMN_SPECS.model.maxWidth
+    )
+    expect(clampColumnWidth('model', 224.6)).toBe(225)
+    expect(clampColumnWidth('model', Number.NaN)).toBe(
+      LOGS_COLUMN_SPECS.model.defaultWidth
+    )
+
+    expect(getColumnLayoutStyle('model')).toEqual({
+      minWidth: LOGS_COLUMN_SPECS.model.minWidth,
+      flex: `${LOGS_COLUMN_SPECS.model.defaultFlex} 1 0%`,
+    })
+    expect(getColumnLayoutStyle('model', { model: 260 })).toEqual({
+      width: 260,
+      minWidth: 260,
+      flex: '0 0 260px',
+    })
+    expect(getColumnLayoutStyle('model', { model: 10 })).toEqual({
+      width: LOGS_COLUMN_SPECS.model.minWidth,
+      minWidth: LOGS_COLUMN_SPECS.model.minWidth,
+      flex: `0 0 ${LOGS_COLUMN_SPECS.model.minWidth}px`,
+    })
+
+    expect(computeTableMinWidth(['time', 'model', 'status'])).toBe(900)
+    expect(
+      computeTableMinWidth(LOGS_COLUMN_ORDER, {
+        provider: 420,
+        model: 480,
+      })
+    ).toBeGreaterThan(900)
+  })
+
+  it('round-trips and sanitizes column widths and appearance prefs in localStorage', () => {
+    const storage = createMemoryStorage()
+    vi.stubGlobal('localStorage', storage)
+
+    expect(loadColumnWidths('alice')).toEqual({})
+    saveColumnWidths('alice', { model: 310, time: 10 })
+    expect(loadColumnWidths('alice')).toEqual({
+      model: 310,
+      time: LOGS_COLUMN_SPECS.time.minWidth,
+    })
+    saveColumnWidths('alice', {})
+    expect(storage.getItem('vm2api-column-widths:usage-logs:alice')).toBeNull()
+
+    storage.setItem('vm2api-column-widths:usage-logs:alice', '{not-json')
+    expect(loadColumnWidths('alice')).toEqual({})
+
+    storage.setItem(
+      'vm2api-column-widths:usage-logs:alice',
+      JSON.stringify({ model: 280, unknownCol: 200, time: 'bad' })
+    )
+    expect(loadColumnWidths('alice')).toEqual({ model: 280 })
+
+    expect(loadLogsAppearance('alice')).toEqual(DEFAULT_LOGS_APPEARANCE)
+    saveLogsAppearance('alice', { fontSize: 'lg', colorTheme: 'claude' })
+    expect(loadLogsAppearance('alice')).toEqual({
+      fontSize: 'lg',
+      colorTheme: 'claude',
+    })
+
+    storage.setItem('vm2api-logs-appearance:alice', 'invalid{json')
+    expect(loadLogsAppearance('alice')).toEqual(DEFAULT_LOGS_APPEARANCE)
+
+    storage.setItem(
+      'vm2api-logs-appearance:alice',
+      JSON.stringify({ fontSize: 'giant', colorTheme: 'neon-pink' })
+    )
+    expect(loadLogsAppearance('alice')).toEqual(DEFAULT_LOGS_APPEARANCE)
+
+    expect(getLogsRowHeights('xs')).toEqual({ desktop: 44, mobile: 80 })
+    expect(getLogsRowHeights('lg')).toEqual({ desktop: 66, mobile: 104 })
+    expect(getLogsThemeClass('gemini')).toBe('logs-theme-gemini')
+  })
+})
+
+describe('VirtualizedLogsTable column resize, appearance, and progressive cache-read tiers', () => {
+  it('renders resize handles, syncs custom column widths across header and rows, and applies font size & theme classes', () => {
+    const row = makeLogRow({
+      id: 'log_appearance_1',
+      requestId: 'req_appearance_1',
+      vmName: 'slot-scale-01',
+      cacheReadInputTokens: 0,
+    })
+    const nonBillingEvenRow = makeLogRow({
+      id: 'log_appearance_non_billing',
+      requestId: 'req_appearance_non_billing',
+      endpoint: '/v1/messages/count_tokens',
+      cacheReadInputTokens: 0,
+    })
+    mockState.infiniteResult = {
+      data: {
+        pages: [
+          {
+            logs: [row, nonBillingEvenRow],
+            nextCursor: null,
+            hasMore: false,
+          },
+        ],
+      },
+      error: null,
+      isLoading: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+
+    const claudeHtml = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled={false}
+        hiddenColumns={['ip', 'sessionId']}
+        columnWidths={{ model: 260, provider: 240 }}
+        appearance={{ fontSize: 'lg', colorTheme: 'claude' }}
+        onOpenDetail={() => {}}
+      />
+    )
+
+    expect(mockState.capturedRowHeight).toBe(66)
+    expect(claudeHtml).toContain('data-logs-table=""')
+    expect(claudeHtml).toContain('data-logs-font-size="lg"')
+    expect(claudeHtml).toContain('logs-theme-claude')
+    expect(claudeHtml).toContain('data-logs-header=""')
+    expect(claudeHtml).toContain('data-logs-row=""')
+    expect(claudeHtml).toContain('data-logs-resize-handle=""')
+    expect(claudeHtml).toContain('role="separator"')
+    expect(claudeHtml).toContain('aria-orientation="vertical"')
+    expect(claudeHtml).toContain('aria-label="调整计费模型列宽"')
+    // Hidden columns should not render handles.
+    expect(claudeHtml).not.toContain('aria-label="调整IP列宽"')
+    // ProviderCell must use logs-text-mono instead of hardcoded text-xs so font-size presets scale it.
+    expect(claudeHtml).toContain(
+      'class="logs-text-mono min-w-0 truncate font-mono">slot-scale-01</span>'
+    )
+    // Even non-billing rows should keep their muted background without data-row-even striping override.
+    expect(claudeHtml).not.toContain('data-row-even="true"')
+    // Custom width style must apply to both header cell and body row cells for the same column.
+    const modelWidthMatches = claudeHtml.match(
+      /data-col="model" style="width:260px;min-width:260px;flex:0 0 260px"/g
+    )
+    expect(modelWidthMatches).toHaveLength(3)
+    const providerWidthMatches = claudeHtml.match(
+      /data-col="provider" style="width:240px;min-width:240px;flex:0 0 240px"/g
+    )
+    expect(providerWidthMatches).toHaveLength(3)
+
+    const geminiHtml = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled={false}
+        appearance={{ fontSize: 'xs', colorTheme: 'gemini' }}
+        onOpenDetail={() => {}}
+      />
+    )
+    expect(mockState.capturedRowHeight).toBe(44)
+    expect(geminiHtml).toContain('data-logs-font-size="xs"')
+    expect(geminiHtml).toContain('logs-theme-gemini')
+  })
+
+  it('renders progressive data-cache-read-tier attributes and Tailwind color classes on desktop and mobile cache-read spans', () => {
+    const tierCases = [
+      { id: 'cr_0', tokens: 0, tier: 'none' },
+      { id: 'cr_400k', tokens: 420_000, tier: 't400k' },
+      { id: 'cr_500k', tokens: 560_000, tier: 't500k' },
+      { id: 'cr_1m', tokens: 1_250_000, tier: 't1m' },
+      { id: 'cr_2m', tokens: 2_500_000, tier: 't2m' },
+    ] as const
+
+    const rows = tierCases.map((tc) =>
+      makeLogRow({
+        id: tc.id,
+        requestId: `req_${tc.id}`,
+        cacheReadInputTokens: tc.tokens,
+      })
+    )
+    mockState.infiniteResult = {
+      data: { pages: [{ logs: rows, nextCursor: null, hasMore: false }] },
+      error: null,
+      isLoading: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+
+    const desktopHtml = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled={false}
+        onOpenDetail={() => {}}
+      />
+    )
+
+    for (const tc of tierCases) {
+      const style = cacheReadTokenStyle(tc.tokens)
+      expect(style.tier).toBe(tc.tier)
+      expect(desktopHtml).toContain(
+        `data-cache-read-tier="${tc.tier}" class="${style.className}"`
+      )
+      if (tc.tier !== 'none') {
+        expect(desktopHtml).toContain(`(${style.label})`)
+      }
+    }
+
+    mockState.isMobile = true
+    const mobileHtml = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled={false}
+        appearance={{ fontSize: 'md', colorTheme: 'ops' }}
+        onOpenDetail={() => {}}
+      />
+    )
+    expect(mockState.capturedRowHeight).toBe(96)
+    expect(mobileHtml).toContain('logs-theme-ops')
+    expect(mobileHtml).toContain('data-cache-read-tier="t400k"')
+    expect(mobileHtml).toContain('data-cache-read-tier="t500k"')
+    expect(mobileHtml).toContain('data-cache-read-tier="t1m"')
+    expect(mobileHtml).toContain('data-cache-read-tier="t2m"')
+    expect(mobileHtml).toContain(cacheReadTokenStyle(560_000).className)
   })
 })

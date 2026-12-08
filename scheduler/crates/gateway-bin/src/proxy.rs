@@ -1,0 +1,2628 @@
+use crate::config::{DataplaneMode, DataplanePlatforms};
+use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
+use crate::handover::{GatewayRole, HandoverCoordinator, InflightGuard};
+use crate::telemetry::{is_telemetry_path, telemetry_intercept_response};
+use crate::wiring::{GatewayStatsCollector, SpecReloadCoordinator, parse_spec_reload_request_body};
+use axum::body::Body;
+use axum::extract::FromRequestParts;
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{Request, State};
+use axum::http::header::{self, HeaderName, HeaderValue};
+use axum::http::{Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use bytes::Bytes;
+use compact_str::CompactString;
+use futures_util::stream;
+use gateway_ir::{CanonicalStreamError, WireProtocol};
+use gateway_proto::wire::InboundParser;
+use gateway_proto::wire::error_localize::write_error_as;
+use gateway_proto::wire::openai_responses::{OpenAiResponsesWireParser, render_ws_warmup_events};
+use gateway_proto::{
+    InboundGateOutcome, RawSseGateInput, StrictOfficialUserId, evaluate_inbound_gates,
+    evaluate_raw_sse_gate, parse_anthropic_inbound,
+};
+use gateway_risk::{PreDispatchDecision, PreDispatchGate, PreDispatchInput};
+use gateway_store::{
+    ApiKeyAuthRecord, AuthStore, BillingDelta, FleetSnapshotStore, LogSink, MASTER_API_KEY_ID,
+    PANEL_SESSION_KEY_PREFIX, QuotaCheckVerdict, SidebandObservabilitySink, StoreError,
+    UsageLogRow, check_api_key_quota,
+};
+use gateway_upstream::{
+    AGENT_SESSION_DEFAULT_TIMEOUT_MS, AgentSessionClient, AgentSessionDispatchRequest,
+    AgentSessionDispatchResult, AgentSessionStreamEvent, AgentSessionTerminalUsage,
+    ClusterDirectDialer, EnabledTargetPlatforms, FailoverRunner, GatewayError, InboundEndpointKind,
+    LeaseGuard, PriceCatalog, PricingChannelContext, UnifiedExecutionOutcome, UnifiedPricingInput,
+    UnifiedRequestContext, derive_scoped_kernel_session_id, emit_sideband_observability,
+    format_utc_rfc3339_ms, has_valid_agent_prompt, resolve_agent_tenant_principal,
+    should_force_sync_flush, summarize_schedule_error,
+};
+use http_body_util::BodyExt;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use scheduler_core::SchedulerEngine;
+use scheduler_daemon::auth::{INTERNAL_TOKEN_HEADER, constant_time_token_eq};
+use scheduler_proto::{
+    AcquireRequest, ApiKeyScope, ErrorClass, FailureReport, ModelFamily, NodeKey, ReleaseOutcome,
+};
+use serde_json::json;
+use std::collections::{BTreeMap, HashMap};
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tokio::net::TcpStream;
+use tracing::{debug, warn};
+
+const RATE_LIMITER_MAX_BUCKETS: usize = 10_000;
+
+#[derive(Clone, Debug)]
+struct RateBucket {
+    tokens: f64,
+    last: Instant,
+}
+
+/// Global token-bucket rate limiter matching `src/lib/core/security.mjs:61-94` (`createRateLimiter`)
+/// and `src/server.mjs` (`requireAuthAsync`):
+/// - `capacity <= 0 || refill_per_sec <= 0` disables limiting.
+/// - Bounded to `10_000` buckets (sweeps refilled buckets first, then evicts oldest).
+/// - Panel sessions (`__panel:<user>__`) are always bucketed under `panel:<user>`.
+/// - Master Key (`__master__`) is unlimited unless `rate_capacity_explicit == true` (`KIN_RATE_CAP` set).
+/// - Managed API keys follow their own panel limits (quota/window/concurrency).
+#[derive(Clone, Debug)]
+pub struct GatewayRateLimiter {
+    capacity: f64,
+    refill_per_sec: f64,
+    rate_capacity_explicit: bool,
+    buckets: Arc<Mutex<HashMap<String, RateBucket>>>,
+}
+
+impl GatewayRateLimiter {
+    pub fn new(capacity: f64, refill_per_sec: f64, rate_capacity_explicit: bool) -> Self {
+        Self {
+            capacity,
+            refill_per_sec,
+            rate_capacity_explicit,
+            buckets: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.capacity.is_finite()
+            && self.refill_per_sec.is_finite()
+            && self.capacity > 0.0
+            && self.refill_per_sec > 0.0
+    }
+
+    pub fn bucket_count(&self) -> usize {
+        self.buckets.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// Consume 1 token for `bucket_key`; returns `Err(retry_after_sec)` when rate-limited.
+    pub fn allow(&self, bucket_key: &str) -> Result<(), u64> {
+        if !self.is_enabled() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bucket) = guard.get_mut(bucket_key) {
+            let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
+            bucket.tokens = (bucket.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+            bucket.last = now;
+            if bucket.tokens < 1.0 {
+                let deficit = (1.0 - bucket.tokens).max(0.0);
+                let retry_after = (deficit / self.refill_per_sec).ceil().max(1.0) as u64;
+                return Err(retry_after);
+            }
+            bucket.tokens -= 1.0;
+            return Ok(());
+        }
+
+        if guard.len() >= RATE_LIMITER_MAX_BUCKETS {
+            let cap = self.capacity;
+            let refill = self.refill_per_sec;
+            guard.retain(|_, b| {
+                let elapsed = now.saturating_duration_since(b.last).as_secs_f64();
+                b.tokens + elapsed * refill < cap
+            });
+            if guard.len() >= RATE_LIMITER_MAX_BUCKETS {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, b)| b.last)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+        }
+
+        if self.capacity < 1.0 {
+            let deficit = (1.0 - self.capacity).max(0.0);
+            let retry_after = (deficit / self.refill_per_sec).ceil().max(1.0) as u64;
+            return Err(retry_after);
+        }
+        guard.insert(
+            bucket_key.to_owned(),
+            RateBucket {
+                tokens: self.capacity - 1.0,
+                last: now,
+            },
+        );
+        Ok(())
+    }
+
+    /// Apply Node `requireAuthAsync` rate-limit semantics to an authenticated key record.
+    pub fn check_authenticated(&self, api_key: &ApiKeyAuthRecord) -> Result<(), u64> {
+        if !self.is_enabled() {
+            return Ok(());
+        }
+        if api_key.id == MASTER_API_KEY_ID {
+            if self.rate_capacity_explicit {
+                let key = format!("master:{}", api_key.key_hash);
+                return self.allow(&key);
+            }
+            return Ok(());
+        }
+        if let Some(user) = api_key
+            .id
+            .strip_prefix(PANEL_SESSION_KEY_PREFIX)
+            .and_then(|s| s.strip_suffix("__"))
+        {
+            let key = format!("panel:{user}");
+            return self.allow(&key);
+        }
+        Ok(())
+    }
+}
+
+/// Trait-wired Rust dataplane handles injected into `GatewayHttpState`.
+/// Wave 3 binds the concrete constructors from `gateway-{store,risk,proto,upstream}`.
+#[derive(Clone)]
+pub struct GatewayDataPlane {
+    pub engine: Arc<SchedulerEngine>,
+    pub auth_store: Arc<dyn AuthStore>,
+    pub fleet_store: Arc<dyn FleetSnapshotStore>,
+    pub pre_dispatch: Arc<dyn PreDispatchGate>,
+    pub failover: Arc<FailoverRunner>,
+    pub log_sink: Arc<dyn LogSink>,
+    pub agent_sessions: Arc<AgentSessionClient>,
+    pub price_catalog: Arc<PriceCatalog>,
+    pub direct_dialer: Arc<ClusterDirectDialer>,
+    pub observability: Option<Arc<dyn SidebandObservabilitySink>>,
+}
+
+#[derive(Clone)]
+pub struct GatewayHttpState {
+    pub handover: Arc<HandoverCoordinator>,
+    pub dataplane_mode: DataplaneMode,
+    pub dataplane_platforms: DataplanePlatforms,
+    /// Loopback host:port of the hosted Node control-plane child (e.g. `"127.0.0.1:8788"`).
+    pub node_addr: Arc<String>,
+    pub http_client: Client<HttpConnector, Body>,
+    pub dataplane: Option<GatewayDataPlane>,
+    pub internal_token: Option<Arc<String>>,
+    pub stats: Option<GatewayStatsCollector>,
+    pub spec_reload: Option<SpecReloadCoordinator>,
+    pub rate_limiter: Option<GatewayRateLimiter>,
+    pub max_body_bytes: usize,
+}
+
+impl GatewayHttpState {
+    pub fn new(
+        handover: Arc<HandoverCoordinator>,
+        dataplane_mode: DataplaneMode,
+        node_addr: impl Into<String>,
+        dataplane: Option<GatewayDataPlane>,
+    ) -> Self {
+        let mut connector = HttpConnector::new();
+        connector.set_nodelay(true);
+        let http_client = Client::builder(TokioExecutor::new())
+            .pool_max_idle_per_host(128)
+            .build(connector);
+        Self {
+            handover,
+            dataplane_mode,
+            dataplane_platforms: DataplanePlatforms::from_mode(dataplane_mode),
+            node_addr: Arc::new(node_addr.into()),
+            http_client,
+            dataplane,
+            internal_token: None,
+            stats: None,
+            spec_reload: None,
+            rate_limiter: None,
+            max_body_bytes: crate::config::DEFAULT_MAX_BODY_CEILING_BYTES,
+        }
+    }
+
+    pub fn with_rate_limiter(mut self, rate_limiter: GatewayRateLimiter) -> Self {
+        self.rate_limiter = Some(rate_limiter);
+        self
+    }
+
+    pub fn with_max_body_bytes(mut self, max_body_bytes: usize) -> Self {
+        self.max_body_bytes = max_body_bytes;
+        self
+    }
+
+    pub fn with_dataplane_platforms(mut self, platforms: DataplanePlatforms) -> Self {
+        self.dataplane_platforms = platforms;
+        self
+    }
+
+    pub fn with_internal_stats(
+        mut self,
+        internal_token: impl Into<String>,
+        stats: GatewayStatsCollector,
+    ) -> Self {
+        self.internal_token = Some(Arc::new(internal_token.into()));
+        self.stats = Some(stats);
+        self
+    }
+
+    pub fn with_spec_reload(
+        mut self,
+        internal_token: impl Into<String>,
+        spec_reload: SpecReloadCoordinator,
+    ) -> Self {
+        if self.internal_token.is_none() {
+            self.internal_token = Some(Arc::new(internal_token.into()));
+        }
+        self.spec_reload = Some(spec_reload);
+        self
+    }
+}
+
+pub fn build_gateway_router(state: GatewayHttpState) -> Router {
+    Router::new()
+        .fallback(handle_gateway_request)
+        .with_state(state)
+}
+
+async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Request) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+
+    // 1. Liveness `/healthz` (always local, zero Node dependency, exact blue-green role contract)
+    if (method == Method::GET || method == Method::HEAD) && path == "/healthz" {
+        return handle_healthz(&state, method == Method::HEAD);
+    }
+
+    // 1b. Internal operational stats endpoint (token-protected, available in all roles)
+    if method == Method::GET && path == "/internal/v1/gateway/stats" {
+        return handle_internal_gateway_stats(&state, req.headers());
+    }
+
+    // 1c. Internal protocol spec hot-reload endpoint (token-protected, available in all roles)
+    if path == "/internal/v1/spec/reload" {
+        if method != Method::POST {
+            return (
+                StatusCode::METHOD_NOT_ALLOWED,
+                Json(json!({
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "method_not_allowed",
+                        "message": "POST required for /internal/v1/spec/reload",
+                    }
+                })),
+            )
+                .into_response();
+        }
+        return handle_internal_spec_reload(&state, req).await;
+    }
+
+    // 2. Blue-green Standby / Draining / Shutting-down guards matching `src/server.mjs:2575-2633`
+    let role = state.handover.role();
+    if role != GatewayRole::Leader
+        && path == "/health"
+        && !(role == GatewayRole::Draining && state.handover.is_shutting_down())
+    {
+        return handle_healthz(&state, method == Method::HEAD);
+    }
+
+    let is_admin_or_control = path == "/health"
+        || path == "/healthz"
+        || path.starts_with("/admin")
+        || path.starts_with("/api/panel")
+        || path.starts_with("/api/integration");
+
+    if role == GatewayRole::Standby || (role == GatewayRole::Draining && is_admin_or_control) {
+        let code = if role == GatewayRole::Standby {
+            "controller_standby"
+        } else {
+            "controller_draining"
+        };
+        return reject_overloaded(
+            is_admin_or_control,
+            code,
+            "Gateway is switching versions; retry shortly",
+        );
+    }
+
+    if state.handover.is_shutting_down() {
+        if path == "/health" || path == "/healthz" {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "status": "shutting_down" })),
+            )
+                .into_response();
+        }
+        return reject_overloaded(
+            is_admin_or_control,
+            "server_shutting_down",
+            "Gateway is shutting down; retry shortly",
+        );
+    }
+
+    // Track in-flight request via RAII guard for graceful SIGTERM drain.
+    // Moved into streaming response bodies / WS tunnels so drain waits until EOF/close.
+    let inflight = state.handover.track_request();
+
+    // 3. Telemetry short-circuit (exact 1:1 parity with `isTelemetryPath` / `telemetryInterceptResponse`)
+    if is_telemetry_path(&path) {
+        return (StatusCode::OK, Json(telemetry_intercept_response(&path))).into_response();
+    }
+
+    // 4. WebSocket Upgrade: native Rust `/v1/responses` when Codex/API dataplane is enabled,
+    //    otherwise transparent tunnel to hosted Node (covering all control-plane WS endpoints).
+    if is_websocket_upgrade(req.headers()) {
+        if (path == "/v1/responses" || path == "/responses")
+            && state.dataplane.is_some()
+            && (state.dataplane_platforms.codex || state.dataplane_platforms.api)
+        {
+            return handle_responses_websocket(&state, req, inflight).await;
+        }
+        return proxy_websocket_upgrade(&state, req, inflight).await;
+    }
+
+    // 5. Shadow parity mode on `/v1/messages` & `/messages`
+    if state.dataplane_mode == DataplaneMode::Shadow
+        && method == Method::POST
+        && (path == "/v1/messages" || path == "/messages")
+    {
+        return handle_anthropic_shadow(&state, req, inflight).await;
+    }
+
+    // 5b. CRAG V5.1 `POST /v1/agent/sessions` (native Rust multisession streaming when Anthropic
+    //     dataplane is enabled; falls back to hosted Node `:8788` otherwise).
+    if method == Method::POST && (path == "/v1/agent/sessions" || path == "/agent/sessions") {
+        if state.dataplane_platforms.anthropic && state.dataplane.is_some() {
+            return handle_agent_sessions_http(&state, req, inflight).await;
+        }
+        return proxy_http_streaming(&state, req, inflight).await;
+    }
+
+    // 6. Full-protocol unified Rust dataplane dispatch across Anthropic, OpenAI Chat,
+    //    OpenAI Responses (+ count_tokens / input_tokens), and Gemini `/v1beta/models/*`,
+    //    with smooth per-platform fallback to hosted Node `:8788`.
+    if state.dataplane_platforms.any_enabled() {
+        if let Some(endpoint_kind) = classify_inbound_http_route(&method, req.uri()) {
+            return handle_unified_http(&state, endpoint_kind, req, inflight).await;
+        }
+    }
+
+    // 7. All remaining routes (`/api/panel/*`, `/api/integration/*`, `/health`, `/v1/meta`, etc.)
+    //    transparently stream-proxy to hosted Node `127.0.0.1:8788`.
+    proxy_http_streaming(&state, req, inflight).await
+}
+
+fn handle_healthz(state: &GatewayHttpState, is_head: bool) -> Response {
+    let payload = state.handover.health_payload();
+    let status = if payload.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    if is_head {
+        return status.into_response();
+    }
+    (status, Json(payload)).into_response()
+}
+
+fn is_internal_token_authorized(state: &GatewayHttpState, headers: &http::HeaderMap) -> bool {
+    let provided = headers
+        .get(INTERNAL_TOKEN_HEADER)
+        .or_else(|| headers.get("x-internal-token"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    match (state.internal_token.as_deref(), provided) {
+        (Some(expected), Some(actual)) if !expected.is_empty() && !actual.is_empty() => {
+            constant_time_token_eq(expected, actual)
+        }
+        _ => false,
+    }
+}
+
+fn handle_internal_gateway_stats(state: &GatewayHttpState, headers: &http::HeaderMap) -> Response {
+    if !is_internal_token_authorized(state, headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": {
+                    "code": "unauthorized",
+                    "message": "missing or invalid x-kin-internal-token",
+                }
+            })),
+        )
+            .into_response();
+    }
+    match state.stats.as_ref() {
+        Some(collector) => (StatusCode::OK, Json(collector.snapshot())).into_response(),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": {
+                    "code": "stats_unavailable",
+                    "message": "gateway stats collector not initialized",
+                }
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_internal_spec_reload(state: &GatewayHttpState, req: Request) -> Response {
+    if !is_internal_token_authorized(state, req.headers()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": {
+                    "code": "unauthorized",
+                    "message": "missing or invalid x-kin-internal-token",
+                }
+            })),
+        )
+            .into_response();
+    }
+    let Some(coordinator) = state.spec_reload.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": {
+                    "code": "spec_reload_unavailable",
+                    "message": "gateway spec reload coordinator not initialized",
+                }
+            })),
+        )
+            .into_response();
+    };
+    let raw = match axum::body::to_bytes(req.into_body(), 16 * 1024).await {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "invalid_spec_reload",
+                        "message": format!("failed to read spec reload body: {e}"),
+                    }
+                })),
+            )
+                .into_response();
+        }
+    };
+    let path_override = match parse_spec_reload_request_body(&raw) {
+        Ok(p) => p,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "invalid_spec_reload",
+                        "message": msg,
+                    }
+                })),
+            )
+                .into_response();
+        }
+    };
+    let resp = coordinator
+        .reload_and_fanout(path_override.as_deref())
+        .await;
+    (StatusCode::OK, Json(resp)).into_response()
+}
+
+fn reject_overloaded(is_admin: bool, code: &str, message: &str) -> Response {
+    let status = if is_admin {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::TOO_MANY_REQUESTS
+    };
+    let mut resp = (
+        status,
+        Json(json!({
+            "error": {
+                "type": "overloaded_error",
+                "code": code,
+                "message": message,
+            }
+        })),
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    if !is_admin {
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    }
+    resp
+}
+
+fn extract_panel_token(headers: &http::HeaderMap) -> Option<String> {
+    if let Some(v) = headers.get("x-panel-token").and_then(|v| v.to_str().ok()) {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+        for part in cookie_hdr.split(';') {
+            let trimmed = part.trim();
+            if let Some(val) = trimmed.strip_prefix("kin_panel_token=") {
+                let tok = val.trim();
+                if !tok.is_empty() {
+                    return Some(tok.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_api_key_token(headers: &http::HeaderMap) -> Option<String> {
+    extract_api_key_token_with_uri(headers, None)
+}
+
+fn extract_api_key_token_with_uri(headers: &http::HeaderMap, uri: Option<&Uri>) -> Option<String> {
+    if let Some(panel_tok) = extract_panel_token(headers) {
+        return Some(panel_tok);
+    }
+    for hdr_name in ["x-api-key", "x-goog-api-key"] {
+        if let Some(v) = headers.get(hdr_name).and_then(|v| v.to_str().ok()) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = auth.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("Bearer ")
+            .or_else(|| trimmed.strip_prefix("bearer "))
+        {
+            let token = rest.trim();
+            if !token.is_empty() {
+                return Some(token.to_owned());
+            }
+        }
+    }
+    if let Some(q) = uri.and_then(|u| u.query()) {
+        for pair in q.split('&') {
+            if let Some(val) = pair.strip_prefix("key=") {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn classify_inbound_http_route(method: &Method, uri: &Uri) -> Option<InboundEndpointKind> {
+    if *method != Method::POST {
+        return None;
+    }
+    let path = uri.path();
+    match path {
+        "/v1/messages" | "/messages" => Some(InboundEndpointKind::AnthropicMessages),
+        "/v1/messages/count_tokens" | "/messages/count_tokens" => {
+            Some(InboundEndpointKind::AnthropicCountTokens)
+        }
+        "/v1/chat/completions" | "/chat/completions" | "/v1/completions" | "/completions" => {
+            Some(InboundEndpointKind::OpenAiChatCompletions)
+        }
+        "/v1/responses" | "/responses" => Some(InboundEndpointKind::OpenAiResponsesHttp),
+        "/v1/responses/compact" | "/responses/compact" => {
+            Some(InboundEndpointKind::OpenAiResponsesCompact)
+        }
+        "/v1/responses/input_tokens" | "/responses/input_tokens" => {
+            Some(InboundEndpointKind::OpenAiResponsesInputTokens)
+        }
+        _ if path.starts_with("/v1beta/models/") || path.starts_with("/models/") => {
+            if path.ends_with(":generateContent")
+                || path.ends_with(":streamGenerateContent")
+                || path.ends_with(":countTokens")
+            {
+                let pq = uri
+                    .path_and_query()
+                    .map(|p| p.as_str().to_owned())
+                    .unwrap_or_else(|| path.to_owned());
+                Some(InboundEndpointKind::Gemini { path_and_query: pq })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn to_enabled_target_platforms(p: DataplanePlatforms) -> EnabledTargetPlatforms {
+    EnabledTargetPlatforms {
+        anthropic: p.anthropic,
+        codex: p.codex,
+        gemini: p.gemini,
+        api: p.api,
+    }
+}
+
+fn rendered_to_axum_response(rendered: gateway_proto::wire::RenderedClientResponse) -> Response {
+    let mut builder = Response::builder().status(rendered.status);
+    for (k, v) in &rendered.headers {
+        builder = builder.header(k, v);
+    }
+    builder
+        .body(Body::from(rendered.body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn localized_error_response(
+    proto: WireProtocol,
+    status: u16,
+    code: &'static str,
+    message: impl Into<String>,
+) -> Response {
+    let canonical = CanonicalStreamError {
+        code: CompactString::const_new(code),
+        message: message.into(),
+        status,
+        retryable: matches!(status, 429 | 502 | 503 | 504),
+        is_context_length_exceeded: false,
+    };
+    rendered_to_axum_response(write_error_as(proto, &canonical))
+}
+
+fn current_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn extract_client_ip(headers: &http::HeaderMap) -> Option<CompactString> {
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = xff
+            .split(',')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(CompactString::from(first));
+        }
+    }
+    headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CompactString::from)
+}
+
+fn extract_device_id(
+    headers: &http::HeaderMap,
+    user_id: Option<&StrictOfficialUserId>,
+) -> Option<CompactString> {
+    if let Some(uid) = user_id {
+        if !uid.device_id.is_empty() {
+            return Some(CompactString::from(uid.device_id.as_str()));
+        }
+    }
+    headers
+        .get("x-device-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CompactString::from)
+}
+
+/// Resolve `origin_pool_id` for `/v1/agent/sessions`:
+/// Only master/admin-panel sessions (`api_key.is_master_session()`) may pick an arbitrary pool via
+/// `x-vm2api-pool` when unbound; managed keys may ONLY select pools explicitly authorized in
+/// `allowed_pool_ids` / `default_pool_id`, falling back to their bound default or `__virtual_claude__`.
+pub fn resolve_origin_pool_id(
+    headers: &http::HeaderMap,
+    api_key: &ApiKeyAuthRecord,
+) -> CompactString {
+    let requested = headers
+        .get("x-vm2api-pool")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    api_key
+        .resolve_requested_pool_id(requested)
+        .unwrap_or_else(|| CompactString::const_new("__virtual_claude__"))
+}
+
+fn flatten_headers_lowercase(headers: &http::HeaderMap) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in headers {
+        if let Ok(s) = v.to_str() {
+            out.insert(k.as_str().to_ascii_lowercase(), s.to_owned());
+        }
+    }
+    out
+}
+
+async fn handle_anthropic_shadow(
+    state: &GatewayHttpState,
+    req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let raw_bytes = match body.collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": { "type": "invalid_request_error", "message": format!("failed to read body: {e}") } })),
+            )
+                .into_response();
+        }
+    };
+
+    if let Some(dp) = state.dataplane.clone() {
+        let headers = parts.headers.clone();
+        let bytes_clone = raw_bytes.clone();
+        tokio::spawn(async move {
+            let routing = dp.fleet_store.routing();
+            let inbound = match parse_anthropic_inbound(bytes_clone) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    debug!(error = %e, "shadow dataplane inbound parse failed");
+                    return;
+                }
+            };
+            let gate = evaluate_inbound_gates(&headers, &inbound, &routing.raw, false);
+            let (gate_label, strict_passthrough, device_id) = match &gate {
+                InboundGateOutcome::BlockedClient(m) => (m.id, false, None),
+                InboundGateOutcome::ClaudeDesktopProbe => ("desktop_probe", false, None),
+                InboundGateOutcome::ClaudeCodeOnlyRejected { .. } => {
+                    ("claude_code_only_rejected", false, None)
+                }
+                InboundGateOutcome::Allowed {
+                    verdict,
+                    strict_passthrough,
+                    ..
+                } => (
+                    "allowed",
+                    *strict_passthrough,
+                    extract_device_id(&headers, verdict.user_id.as_ref()),
+                ),
+            };
+            let raw_sse = evaluate_raw_sse_gate(&RawSseGateInput {
+                stream: inbound.stream,
+                strict_passthrough,
+                ..RawSseGateInput::default()
+            });
+            let auth_rec = match extract_api_key_token(&headers) {
+                Some(raw) => dp
+                    .auth_store
+                    .authenticate_api_key(&raw)
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            };
+            let pre_dispatch_label = if let Some(ref api_key) = auth_rec {
+                let input = PreDispatchInput {
+                    request_id: CompactString::const_new("shadow"),
+                    protocol: CompactString::const_new("anthropic.messages"),
+                    model: inbound.model.clone(),
+                    api_key,
+                    session_id: if inbound.session_id.is_empty() {
+                        None
+                    } else {
+                        Some(inbound.session_id.clone())
+                    },
+                    device_id,
+                    client_ip: extract_client_ip(&headers),
+                    headers: flatten_headers_lowercase(&headers),
+                    messages_tail_text: String::new(),
+                };
+                match dp.pre_dispatch.evaluate(&input).await {
+                    Ok(PreDispatchDecision::Allow) => "allow",
+                    Ok(PreDispatchDecision::Downgrade { .. }) => "downgrade",
+                    Ok(PreDispatchDecision::Block { .. }) => "block",
+                    Err(_) => "error",
+                }
+            } else {
+                "skipped_unauth"
+            };
+            debug!(
+                model = %inbound.model,
+                auth_ok = auth_rec.is_some(),
+                inbound_gate = gate_label,
+                raw_sse_eligible = raw_sse.eligible,
+                pre_dispatch = pre_dispatch_label,
+                "shadow dataplane parity evaluation"
+            );
+        });
+    }
+
+    let rebuilt = Request::from_parts(parts, Body::from(raw_bytes));
+    proxy_http_streaming(state, rebuilt, inflight).await
+}
+
+async fn authenticate_and_check_quota(
+    dp: &GatewayDataPlane,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    headers: &http::HeaderMap,
+    uri: &Uri,
+    proto: WireProtocol,
+) -> Result<ApiKeyAuthRecord, Response> {
+    let Some(raw_key) = extract_api_key_token_with_uri(headers, Some(uri)) else {
+        return Err(localized_error_response(
+            proto,
+            401,
+            "authentication_error",
+            "Missing API key",
+        ));
+    };
+
+    let api_key = match dp.auth_store.authenticate_api_key(&raw_key).await {
+        Ok(Some(rec)) => rec,
+        Ok(None) => {
+            return Err(localized_error_response(
+                proto,
+                401,
+                "authentication_error",
+                "Invalid API key",
+            ));
+        }
+        Err(e) => {
+            warn!(error = %e, "AuthStore error on unified dataplane");
+            return Err(localized_error_response(
+                proto,
+                503,
+                "auth_store_unavailable",
+                "Auth store unavailable",
+            ));
+        }
+    };
+
+    if let Some(limiter) = rate_limiter {
+        if let Err(retry_after) = limiter.check_authenticated(&api_key) {
+            let mut resp = localized_error_response(
+                proto,
+                429,
+                "gateway_rate_limit",
+                "Gateway rate limit exceeded. Retry later.",
+            );
+            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            return Err(resp);
+        }
+    }
+
+    let now_ms = current_time_ms();
+    match check_api_key_quota(&api_key, now_ms) {
+        QuotaCheckVerdict::Allowed => Ok(api_key),
+        QuotaCheckVerdict::StatusDisabled { status } => Err(localized_error_response(
+            proto,
+            403,
+            "api_key_disabled",
+            format!("API key status is {status}"),
+        )),
+        QuotaCheckVerdict::UsdQuotaExhausted { .. } => Err(localized_error_response(
+            proto,
+            429,
+            "quota_exhausted",
+            "API key quota exhausted",
+        )),
+        QuotaCheckVerdict::WindowExceeded {
+            window,
+            reset_at_ms,
+            ..
+        } => {
+            let retry_after = reset_at_ms.saturating_sub(now_ms).div_ceil(1_000).max(1);
+            let mut resp = localized_error_response(
+                proto,
+                429,
+                "rate_limit_exceeded",
+                format!("API key {window} spend limit exceeded"),
+            );
+            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            Err(resp)
+        }
+    }
+}
+
+async fn handle_unified_http(
+    state: &GatewayHttpState,
+    endpoint_kind: InboundEndpointKind,
+    req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let proto = endpoint_kind.wire_protocol();
+
+    // Fast pre-body check: if a Gemini wire endpoint arrives and none of `gemini`, `api`, or the
+    // URL model's target family (`#70 B2`, e.g. `/v1beta/models/claude-sonnet-4-6:generateContent`)
+    // is enabled in `KIN_RUST_DATAPLANE_PLATFORMS`, stream-proxy straight to hosted Node!
+    if let InboundEndpointKind::Gemini { ref path_and_query } = endpoint_kind {
+        let (parser, _, _) =
+            gateway_proto::wire::gemini::parse_gemini_endpoint_path(path_and_query);
+        let url_model = parser.default_model.unwrap_or_default();
+        let enabled = to_enabled_target_platforms(state.dataplane_platforms);
+        let can_handle = state.dataplane_platforms.gemini
+            || state.dataplane_platforms.api
+            || gateway_upstream::classify_model_family_and_virtual_pool(&endpoint_kind, &url_model)
+                .is_some_and(|(fam, _)| enabled.allows_family_or_api(fam, enabled.api));
+        if !can_handle {
+            return proxy_http_streaming(state, req, inflight).await;
+        }
+    }
+
+    let Some(dp) = state.dataplane.as_ref() else {
+        return localized_error_response(
+            proto,
+            503,
+            "dataplane_unwired",
+            "Rust unified dataplane is not initialized",
+        );
+    };
+
+    let body_limit = crate::config::resolve_inbound_body_limit_bytes(
+        &dp.fleet_store.routing().raw,
+        state.max_body_bytes,
+    );
+    let (mut parts, body) = req.into_parts();
+    let raw_bytes = match axum::body::to_bytes(body, body_limit).await {
+        Ok(b) => b,
+        Err(e) => {
+            return localized_error_response(
+                proto,
+                413,
+                "payload_too_large",
+                format!("request body error: {e}"),
+            );
+        }
+    };
+
+    let plain_bytes =
+        match decompress_request_body_if_encoded(&mut parts.headers, raw_bytes, body_limit) {
+            Ok(b) => b,
+            Err(DecompressError::PayloadTooLarge(max_bytes)) => {
+                return localized_error_response(
+                    proto,
+                    413,
+                    "payload_too_large",
+                    format!("decompressed request body exceeds {max_bytes} bytes"),
+                );
+            }
+            Err(DecompressError::UnsupportedEncoding(enc)) => {
+                return localized_error_response(
+                    proto,
+                    415,
+                    "unsupported_content_encoding",
+                    format!("unsupported Content-Encoding `{enc}`"),
+                );
+            }
+            Err(e) => {
+                return localized_error_response(
+                    proto,
+                    400,
+                    "invalid_compressed_body",
+                    e.to_string(),
+                );
+            }
+        };
+
+    // Quick pre-auth platform fallback check so disabled platforms cleanly proxy to hosted Node
+    // even before API-key/inbound-gate evaluation on non-owned families.
+    if !state.dataplane_platforms.all_enabled() {
+        let mut model_probe = serde_json::from_slice::<serde_json::Value>(&plain_bytes)
+            .ok()
+            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_owned))
+            .unwrap_or_default();
+        if model_probe.trim().is_empty() {
+            if let InboundEndpointKind::Gemini { ref path_and_query } = endpoint_kind {
+                let (parser, _, _) =
+                    gateway_proto::wire::gemini::parse_gemini_endpoint_path(path_and_query);
+                model_probe = parser.default_model.unwrap_or_default();
+            }
+        }
+        if let Some((fam, _)) =
+            gateway_upstream::classify_model_family_and_virtual_pool(&endpoint_kind, &model_probe)
+        {
+            let enabled = to_enabled_target_platforms(state.dataplane_platforms);
+            if !enabled.allows_family_or_api(fam, enabled.api) {
+                let mut gemini_key_override = false;
+                if enabled.gemini {
+                    if let Some(raw_tok) =
+                        extract_api_key_token_with_uri(&parts.headers, Some(&parts.uri))
+                    {
+                        if let Ok(Some(rec)) = dp.auth_store.authenticate_api_key(&raw_tok).await {
+                            let routing_snap = dp.fleet_store.routing();
+                            gemini_key_override =
+                                gateway_upstream::classify_model_family_for_request(
+                                    &endpoint_kind,
+                                    &model_probe,
+                                    &rec,
+                                    None,
+                                    &routing_snap.raw,
+                                )
+                                .is_some_and(
+                                    |(resolved_fam, _)| {
+                                        enabled.allows_family_or_api(resolved_fam, enabled.api)
+                                    },
+                                );
+                        }
+                    }
+                }
+                if !gemini_key_override {
+                    let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
+                    return proxy_http_streaming(state, rebuilt, inflight).await;
+                }
+            }
+        }
+    }
+
+    let api_key = match authenticate_and_check_quota(
+        dp,
+        state.rate_limiter.as_ref(),
+        &parts.headers,
+        &parts.uri,
+        proto,
+    )
+    .await
+    {
+        Ok(rec) => rec,
+        Err(resp) => return resp,
+    };
+
+    let req_id = parts
+        .headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .map(CompactString::from)
+        .unwrap_or_else(|| {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            CompactString::from(format!("gw_{now:x}"))
+        });
+
+    // Inbound dual-gates (`BlockedClient`, `ClaudeDesktopProbe`, `claude_code_only`, and `#3141`
+    // `panelDiagnostics` bypass across `/v1/messages` AND `/v1/messages/count_tokens`) are enforced
+    // in `FailoverRunner::execute_unified` (SSOT).
+    let resolved_device_id = extract_device_id(&parts.headers, None);
+
+    // Enforce API key concurrency limit; hold RAII permit until streaming response completes.
+    let conc_permit = match dp
+        .auth_store
+        .acquire_concurrency(api_key.id.as_str(), api_key.max_concurrency.unwrap_or(0))
+        .await
+    {
+        Ok(permit) => permit,
+        Err(StoreError::ConcurrencyLimitExceeded { max, .. }) => {
+            let mut resp = localized_error_response(
+                proto,
+                429,
+                "concurrency_limit_exceeded",
+                format!("API key max concurrency ({max}) exceeded"),
+            );
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            return resp;
+        }
+        Err(e) => {
+            warn!(error = %e, "AuthStore concurrency check error");
+            return localized_error_response(
+                proto,
+                503,
+                "concurrency_limiter_unavailable",
+                "Concurrency limiter unavailable",
+            );
+        }
+    };
+
+    let client_ip = extract_client_ip(&parts.headers);
+    let u_ctx = UnifiedRequestContext {
+        request_id: req_id,
+        endpoint_kind,
+        method: parts.method.as_str().to_owned(),
+        path: parts.uri.path().to_owned(),
+        headers: parts.headers.clone(),
+        raw_body: plain_bytes.clone(),
+        api_key,
+        client_ip,
+        device_id: resolved_device_id,
+        enabled_platforms: to_enabled_target_platforms(state.dataplane_platforms),
+    };
+
+    match dp.failover.execute_unified(u_ctx).await {
+        Ok(UnifiedExecutionOutcome::FallbackToNode) => {
+            drop(conc_permit);
+            let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
+            proxy_http_streaming(state, rebuilt, inflight).await
+        }
+        Ok(UnifiedExecutionOutcome::Immediate(rendered)) => rendered_to_axum_response(rendered),
+        Ok(UnifiedExecutionOutcome::Stream(stream_resp)) => {
+            let body_stream = stream::unfold(
+                (stream_resp.body_rx, inflight, conc_permit),
+                |(mut rx, inflight, conc_permit)| async move {
+                    rx.recv()
+                        .await
+                        .map(|chunk| (Ok::<Bytes, Infallible>(chunk), (rx, inflight, conc_permit)))
+                },
+            );
+            let mut builder = Response::builder().status(stream_resp.status);
+            for (k, v) in &stream_resp.headers {
+                builder = builder.header(k, v);
+            }
+            builder
+                .body(Body::from_stream(body_stream))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(GatewayError::Blocked {
+            http_status,
+            code,
+            message,
+        }) => {
+            let canonical = CanonicalStreamError {
+                code,
+                message,
+                status: http_status,
+                retryable: false,
+                is_context_length_exceeded: false,
+            };
+            rendered_to_axum_response(write_error_as(proto, &canonical))
+        }
+        Err(GatewayError::Schedule(sched_err)) => {
+            let status = sched_err.http_status_code();
+            let canonical = CanonicalStreamError {
+                code: CompactString::const_new(sched_err.code().as_str()),
+                message: sched_err.to_string(),
+                status,
+                retryable: status == 429 || status >= 500,
+                is_context_length_exceeded: false,
+            };
+            let mut resp = rendered_to_axum_response(write_error_as(proto, &canonical));
+            if let Some(sec) = sched_err.retry_after_sec() {
+                if let Ok(val) = HeaderValue::from_str(&sec.to_string()) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, val);
+                }
+            }
+            resp
+        }
+        Err(GatewayError::Proto(proto_err)) => {
+            localized_error_response(proto, 400, "invalid_request", proto_err.to_string())
+        }
+        Err(e) => {
+            warn!(error = %e, "unified dataplane execution error");
+            localized_error_response(proto, 502, "upstream_error", e.to_string())
+        }
+    }
+}
+
+struct AgentSessionBillingCtx {
+    dp: GatewayDataPlane,
+    request_id: CompactString,
+    api_key: ApiKeyAuthRecord,
+    requested_model: String,
+    public_session_id: String,
+    kernel_session_id: String,
+    vm_id: String,
+    account_id: Option<String>,
+    stream: bool,
+    client_ip: Option<String>,
+    user_agent: Option<String>,
+    inbound_body: serde_json::Value,
+    started_at: Instant,
+}
+
+impl AgentSessionBillingCtx {
+    async fn record_outcome(
+        &self,
+        status: u16,
+        usage: Option<&AgentSessionTerminalUsage>,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+    ) {
+        let now_ms = current_time_ms();
+        let duration_ms = self.started_at.elapsed().as_millis() as i64;
+        let resolved_model = usage
+            .and_then(|u| u.model.as_deref())
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or(if self.requested_model.trim().is_empty() {
+                "claude-sonnet-4-6"
+            } else {
+                self.requested_model.as_str()
+            });
+
+        let (in_tok, out_tok, cr_tok, cc_tok, official_cost, is_err, stop_reason) = match usage {
+            Some(u) => (
+                u.input_tokens,
+                u.output_tokens,
+                u.cache_read_tokens,
+                u.cache_creation_tokens,
+                u.official_cost_usd,
+                u.is_error,
+                u.subtype.clone(),
+            ),
+            None => (
+                0,
+                0,
+                0,
+                0,
+                None,
+                status >= 400 || error_code.is_some(),
+                None,
+            ),
+        };
+
+        let pricing_in = UnifiedPricingInput {
+            input_tokens: in_tok,
+            output_tokens: out_tok,
+            cache_read_tokens: cr_tok,
+            cache_creation_tokens: cc_tok,
+            channel: PricingChannelContext {
+                via: Some("crag-agent-sessions".to_owned()),
+                auth_method: None,
+            },
+            ..UnifiedPricingInput::default()
+        };
+        let mut cost = self.dp.price_catalog.calculate_cost(
+            resolved_model,
+            &pricing_in,
+            self.api_key.rate_multiplier,
+            now_ms as i64,
+        );
+        if let Some(off) = official_cost.filter(|c| c.is_finite() && *c > 0.0) {
+            let mult = if self.api_key.rate_multiplier.is_finite()
+                && self.api_key.rate_multiplier >= 0.0
+            {
+                self.api_key.rate_multiplier
+            } else {
+                1.0
+            };
+            cost.total_cost = off;
+            cost.actual_cost = (off * mult * 1_000_000.0).round() / 1_000_000.0;
+        }
+
+        let has_billable =
+            in_tok > 0 || out_tok > 0 || cr_tok > 0 || cc_tok > 0 || cost.actual_cost > 0.0;
+        if has_billable {
+            let force_sync_flush = should_force_sync_flush(&self.api_key, cost.actual_cost, now_ms);
+            let _ = self
+                .dp
+                .auth_store
+                .record_billing_delta(BillingDelta {
+                    api_key_id: self.api_key.id.clone(),
+                    requests: 1,
+                    tokens_in: in_tok,
+                    tokens_out: out_tok,
+                    cache_read: cr_tok,
+                    cache_write: cc_tok,
+                    cost_usd: cost.actual_cost,
+                    now_ms,
+                    force_sync_flush,
+                })
+                .await;
+        }
+
+        let final_state = if is_err || status >= 400 {
+            "error"
+        } else {
+            "completed"
+        };
+        let row = UsageLogRow {
+            id: self.request_id.to_string(),
+            request_id: self.request_id.to_string(),
+            created_at: format_utc_rfc3339_ms(now_ms),
+            log_mode: Some("rust_dataplane".to_owned()),
+            method: Some("POST".to_owned()),
+            path: Some("/v1/agent/sessions".to_owned()),
+            protocol: Some("anthropic.agent_sessions".to_owned()),
+            model: Some(resolved_model.to_owned()),
+            stream: Some(i32::from(self.stream)),
+            status: Some(status as i32),
+            duration_ms: Some(duration_ms),
+            api_key_kind: Some("managed".to_owned()),
+            api_key_id: Some(self.api_key.id.to_string()),
+            vm_id: Some(self.vm_id.clone()),
+            account_id: self.account_id.clone(),
+            input_tokens: in_tok as i64,
+            output_tokens: out_tok as i64,
+            error_code: error_code.map(str::to_owned),
+            error_message: error_message.map(str::to_owned),
+            user_agent: self.user_agent.clone(),
+            ip_address: self.client_ip.clone(),
+            via: Some("crag-agent-sessions".to_owned()),
+            cache_read_tokens: cr_tok as i64,
+            cache_creation_tokens: Some(cc_tok as i64),
+            requested_model: (!self.requested_model.is_empty())
+                .then(|| self.requested_model.clone()),
+            upstream_model: Some(resolved_model.to_owned()),
+            stop_reason,
+            attempt_count: Some(1),
+            final_state: Some(final_state.to_owned()),
+            final_account_id: self.account_id.clone(),
+            usage_account_id: self.account_id.clone(),
+            input_cost: Some(cost.input_cost),
+            output_cost: Some(cost.output_cost),
+            cache_read_cost: Some(cost.cache_read_cost),
+            cache_creation_cost: Some(cost.cache_creation_cost),
+            web_search_requests: cost.web_search_requests as i32,
+            web_search_cost: Some(cost.web_search_cost),
+            total_cost: Some(cost.total_cost),
+            pricing_model: {
+                let pm = cost.db_pricing_model();
+                (!pm.is_empty()).then(|| pm.to_owned())
+            },
+            price_source: cost.price_source.clone(),
+            price_version: cost.price_version.clone(),
+            user_id: self.api_key.owner_id.as_ref().map(|s| s.to_string()),
+            actual_cost: Some(cost.actual_cost),
+            rate_multiplier: Some(self.api_key.rate_multiplier),
+            session_id: Some(self.public_session_id.clone()),
+            outbound_session_id: Some(self.kernel_session_id.clone()),
+            scheduler_session_id: Some(self.kernel_session_id.clone()),
+            upstream_status: Some(status as i32),
+            upstream_type: Some("crag-uds".to_owned()),
+            ..UsageLogRow::default()
+        };
+
+        if let Some(obs) = self.dp.observability.as_ref() {
+            emit_sideband_observability(obs, &row, now_ms, Some(&self.inbound_body));
+        }
+        self.dp.log_sink.enqueue_usage(row);
+    }
+}
+
+fn is_model_allowed_by_key(allowed_models: &[CompactString], requested: &str) -> bool {
+    if allowed_models.is_empty() || requested.trim().is_empty() {
+        return true;
+    }
+    let req_lower = requested.trim().to_ascii_lowercase();
+    allowed_models.iter().any(|pattern| {
+        let pat = pattern.trim().to_ascii_lowercase();
+        if pat == "*" || pat == req_lower {
+            true
+        } else if let Some(prefix) = pat.strip_suffix('*') {
+            req_lower.starts_with(prefix)
+        } else {
+            false
+        }
+    })
+}
+
+async fn handle_agent_sessions_http(
+    state: &GatewayHttpState,
+    req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let proto = WireProtocol::Anthropic;
+    let Some(dp) = state.dataplane.clone() else {
+        return localized_error_response(
+            proto,
+            503,
+            "dataplane_unwired",
+            "Rust agent sessions dataplane is not initialized",
+        );
+    };
+
+    let started_at = Instant::now();
+    let routing = dp.fleet_store.routing();
+    let body_limit =
+        crate::config::resolve_inbound_body_limit_bytes(&routing.raw, state.max_body_bytes);
+    let (mut parts, body) = req.into_parts();
+    let raw_bytes = match axum::body::to_bytes(body, body_limit).await {
+        Ok(b) => b,
+        Err(e) => {
+            return localized_error_response(
+                proto,
+                413,
+                "payload_too_large",
+                format!("request body error: {e}"),
+            );
+        }
+    };
+    let plain_bytes =
+        match decompress_request_body_if_encoded(&mut parts.headers, raw_bytes, body_limit) {
+            Ok(b) => b,
+            Err(DecompressError::PayloadTooLarge(max_bytes)) => {
+                return localized_error_response(
+                    proto,
+                    413,
+                    "payload_too_large",
+                    format!("decompressed request body exceeds {max_bytes} bytes"),
+                );
+            }
+            Err(DecompressError::UnsupportedEncoding(enc)) => {
+                return localized_error_response(
+                    proto,
+                    415,
+                    "unsupported_content_encoding",
+                    format!("unsupported Content-Encoding `{enc}`"),
+                );
+            }
+            Err(e) => {
+                return localized_error_response(
+                    proto,
+                    400,
+                    "invalid_compressed_body",
+                    e.to_string(),
+                );
+            }
+        };
+
+    // Routing opt-out check (`routing.agent_sessions.enabled === false`).
+    if routing
+        .raw
+        .get("agent_sessions")
+        .and_then(|v| v.get("enabled"))
+        .and_then(|v| v.as_bool())
+        == Some(false)
+    {
+        return localized_error_response(
+            proto,
+            403,
+            "agent_sessions_disabled",
+            "Agent sessions endpoint is disabled by routing policy",
+        );
+    }
+
+    let api_key = match authenticate_and_check_quota(
+        &dp,
+        state.rate_limiter.as_ref(),
+        &parts.headers,
+        &parts.uri,
+        proto,
+    )
+    .await
+    {
+        Ok(rec) => rec,
+        Err(resp) => return resp,
+    };
+    if let Err((err_code, err_msg)) = api_key.check_agent_sessions_access(&routing.raw) {
+        return localized_error_response(proto, 403, err_code, err_msg);
+    }
+
+    let body_json: serde_json::Value =
+        match serde_json::from_slice::<serde_json::Value>(&plain_bytes) {
+            Ok(v) if v.is_object() => v,
+            Ok(_) => {
+                return localized_error_response(
+                    proto,
+                    400,
+                    "invalid_request_error",
+                    "Request body must be a JSON object",
+                );
+            }
+            Err(e) => {
+                return localized_error_response(
+                    proto,
+                    400,
+                    "invalid_request_error",
+                    format!("Invalid JSON body: {e}"),
+                );
+            }
+        };
+
+    if !has_valid_agent_prompt(&body_json) {
+        return localized_error_response(
+            proto,
+            400,
+            "invalid_request_error",
+            "Missing non-empty prompt, message.content, or user message in messages",
+        );
+    }
+
+    let requested_model = body_json
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_default();
+    if !is_model_allowed_by_key(&api_key.allowed_models, &requested_model) {
+        return localized_error_response(
+            proto,
+            403,
+            "model_not_allowed",
+            format!("Model '{requested_model}' is not allowed for this API key"),
+        );
+    }
+
+    let conc_permit = match dp
+        .auth_store
+        .acquire_concurrency(api_key.id.as_str(), api_key.max_concurrency.unwrap_or(0))
+        .await
+    {
+        Ok(p) => p,
+        Err(StoreError::ConcurrencyLimitExceeded { max, .. }) => {
+            let mut resp = localized_error_response(
+                proto,
+                429,
+                "concurrency_limit_exceeded",
+                format!("API key max concurrency ({max}) exceeded"),
+            );
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            return resp;
+        }
+        Err(e) => {
+            warn!(error = %e, "AuthStore concurrency check error on agent sessions");
+            return localized_error_response(
+                proto,
+                503,
+                "concurrency_limiter_unavailable",
+                "Concurrency limiter unavailable",
+            );
+        }
+    };
+
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let req_id = parts
+        .headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CompactString::from)
+        .unwrap_or_else(|| CompactString::from(format!("ags_{now_ns:x}")));
+
+    let public_session_id = body_json
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            parts
+                .headers
+                .get("x-claude-code-session-id")
+                .or_else(|| parts.headers.get("x-session-id"))
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| format!("sess_{now_ns:x}"));
+
+    let tenant_principal = resolve_agent_tenant_principal(
+        Some(api_key.id.as_str()),
+        Some("managed"),
+        None,
+        api_key.owner_id.as_deref(),
+    );
+    let kernel_session_id = derive_scoped_kernel_session_id(&tenant_principal, &public_session_id);
+    let stream_flag = body_json.get("stream").and_then(|v| v.as_bool()) != Some(false);
+    let timeout_ms = body_json
+        .get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .filter(|&v| v > 0)
+        .unwrap_or(AGENT_SESSION_DEFAULT_TIMEOUT_MS);
+    let accept_header = parts
+        .headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
+    // Filter eligible CRAG v2 slots (respecting api_key.allowed_vms when set).
+    let eligible_crag_nodes: Vec<NodeKey> = dp
+        .fleet_store
+        .list_vms()
+        .into_iter()
+        .filter(|vm| {
+            let is_crag = vm.dataplane.eq_ignore_ascii_case("crag")
+                || vm.crag_kernel_version.is_some()
+                || vm.kernel_socket.is_some();
+            if !is_crag {
+                return false;
+            }
+            if api_key.has_pool_binding() {
+                true
+            } else {
+                match api_key.constrained_vm_pins() {
+                    None => true,
+                    Some(pins) => pins.iter().any(|id| *id == vm.vm_id || *id == vm.node_key),
+                }
+            }
+        })
+        .map(|vm| vm.node_key.clone())
+        .collect();
+
+    if eligible_crag_nodes.is_empty() {
+        return localized_error_response(
+            proto,
+            503,
+            "no_crag_agent_slot",
+            "No eligible CRAG agent session slot available",
+        );
+    }
+
+    let origin_pool_id = resolve_origin_pool_id(&parts.headers, &api_key);
+    let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
+        api_key.resolve_scheduler_pool_scope(&origin_pool_id);
+    let (sched_owner_id, strict_tenant_only) = api_key.resolve_scheduler_owner_scope(false);
+    let sched_model = if requested_model.is_empty() {
+        CompactString::const_new("claude-sonnet-4-6")
+    } else {
+        CompactString::from(requested_model.as_str())
+    };
+    let lower_sched_model = sched_model.to_ascii_lowercase();
+    let allowed_models = api_key.effective_scheduler_allowed_models(sched_model.as_str());
+    let acq_req = AcquireRequest {
+        request_id: req_id.clone(),
+        attempt_no: 1,
+        controller_epoch: CompactString::default(),
+        min_config_version: 0,
+        origin_pool_id: origin_pool_id.clone(),
+        jev_downgrade_pool_id: None,
+        api_key_scope: ApiKeyScope {
+            api_key_id: api_key.id.clone(),
+            pool_binding_mode,
+            default_pool_id,
+            allowed_pool_ids,
+            allowed_models,
+            owner_id: sched_owner_id,
+            strict_tenant_only,
+            allowed_node_keys: eligible_crag_nodes,
+        },
+        model: sched_model.clone(),
+        model_family: ModelFamily::Claude,
+        protocol: CompactString::const_new("anthropic.agent_sessions"),
+        machine_id: extract_device_id(&parts.headers, None),
+        session_id: CompactString::from(kernel_session_id.as_str()),
+        session_id_source: Some(CompactString::const_new("agent_sessions")),
+        parent_session_id: None,
+        is_ephemeral_probe: false,
+        no_queue: false,
+        is_admin_diagnostic: false,
+        pin_node_key: None,
+        exclude_nodes: vec![],
+        keep_pin_on_model_gate: false,
+        model_gated_node_keys: vec![],
+        skip_session_gate: false,
+        session_affinity_first: true,
+        continuing_node_keys: vec![],
+        quota_group: None,
+        is_large_cold: false,
+        estimated_uncached_tokens: None,
+        is_fable_model: lower_sched_model.contains("fable") || lower_sched_model.contains("mythos"),
+        model_group: None,
+        bypass_model_group_quota: false,
+    };
+
+    let acquired = match dp.engine.acquire(acq_req).await {
+        Ok(acq) => acq,
+        Err(sched_err) => {
+            let status = sched_err.http_status_code();
+            let code_str = sched_err.code().as_str();
+            let (excluded_summary, details_json) = summarize_schedule_error(&sched_err);
+            warn!(
+                request_id = %req_id,
+                path = "/v1/agent/sessions",
+                model = %sched_model,
+                api_key_id = %api_key.id,
+                origin_pool_id = %origin_pool_id,
+                status = status,
+                error_code = code_str,
+                excluded_summary = %excluded_summary,
+                "scheduler rejected agent session request"
+            );
+            let now_ms = current_time_ms();
+            let row = UsageLogRow {
+                id: req_id.to_string(),
+                request_id: req_id.to_string(),
+                created_at: format_utc_rfc3339_ms(now_ms),
+                log_mode: Some("rust_dataplane".to_owned()),
+                method: Some("POST".to_owned()),
+                path: Some("/v1/agent/sessions".to_owned()),
+                protocol: Some("anthropic.agent_sessions".to_owned()),
+                model: Some(sched_model.to_string()),
+                requested_model: (!requested_model.is_empty()).then(|| requested_model.clone()),
+                stream: Some(i32::from(stream_flag)),
+                status: Some(status as i32),
+                duration_ms: Some(started_at.elapsed().as_millis() as i64),
+                api_key_kind: Some("managed".to_owned()),
+                api_key_id: Some(api_key.id.to_string()),
+                user_id: api_key.owner_id.as_ref().map(|s| s.to_string()),
+                rate_multiplier: Some(api_key.rate_multiplier),
+                via: Some("rust-scheduler".to_owned()),
+                upstream_type: Some("rust-scheduler".to_owned()),
+                attempt_count: Some(0),
+                final_state: Some("rejected".to_owned()),
+                error_code: Some(code_str.to_owned()),
+                error_message: Some(sched_err.to_string()),
+                error_details: details_json,
+                session_id: Some(public_session_id.clone()),
+                scheduler_session_id: Some(kernel_session_id.clone()),
+                ip_address: extract_client_ip(&parts.headers).map(|s| s.to_string()),
+                user_agent: parts
+                    .headers
+                    .get(header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
+                ..UsageLogRow::default()
+            };
+            if let Some(obs) = dp.observability.as_ref() {
+                emit_sideband_observability(obs, &row, now_ms, None);
+            }
+            dp.log_sink.enqueue_usage(row);
+
+            let mut resp = localized_error_response(proto, status, code_str, sched_err.to_string());
+            if let Some(sec) = sched_err.retry_after_sec() {
+                if let Ok(val) = HeaderValue::from_str(&sec.to_string()) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, val);
+                }
+            }
+            return resp;
+        }
+    };
+
+    let mut guard = LeaseGuard::with_node(
+        Arc::clone(&dp.engine),
+        acquired.lease_id.clone(),
+        acquired.selected_node.node_key.clone(),
+    );
+
+    let Some(vm) = dp
+        .fleet_store
+        .get_vm(acquired.selected_node.node_id.as_str())
+    else {
+        let _ = guard.release_aborted(Some("selected VM record missing".to_owned()));
+        return localized_error_response(
+            proto,
+            503,
+            "slot_not_found",
+            "Selected CRAG slot runtime record not found",
+        );
+    };
+
+    let vm_exit_id = vm.exit_id();
+    guard.set_exit_id(vm_exit_id.clone());
+    let client_ip = extract_client_ip(&parts.headers).map(|s| s.to_string());
+    let user_agent = parts
+        .headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let billing_ctx = AgentSessionBillingCtx {
+        dp: dp.clone(),
+        request_id: req_id.clone(),
+        api_key: api_key.clone(),
+        requested_model: requested_model.clone(),
+        public_session_id: public_session_id.clone(),
+        kernel_session_id: kernel_session_id.clone(),
+        vm_id: vm.vm_id.to_string(),
+        account_id: vm.account_id.as_ref().map(|a| a.to_string()),
+        stream: stream_flag,
+        client_ip,
+        user_agent,
+        inbound_body: body_json.clone(),
+        started_at,
+    };
+
+    let dispatch_req = AgentSessionDispatchRequest {
+        request_id: req_id,
+        public_session_id: public_session_id.clone(),
+        kernel_session_id,
+        tenant_principal,
+        model: (!requested_model.is_empty()).then_some(requested_model),
+        stream: stream_flag,
+        accept_header,
+        body: body_json,
+        timeout_ms,
+        max_request_bytes: body_limit,
+    };
+
+    match dp.agent_sessions.dispatch(&vm, dispatch_req).await {
+        Ok(AgentSessionDispatchResult::Json(non_stream)) => {
+            let ok_2xx = (200..300).contains(&non_stream.status);
+            if ok_2xx {
+                let _ = guard.commit();
+            }
+            let is_err = !ok_2xx
+                || non_stream
+                    .terminal_usage
+                    .as_ref()
+                    .is_some_and(|u| u.is_error);
+            let ttft_ms = started_at.elapsed().as_millis() as u64;
+            if is_err {
+                let _ = guard.release_failure(
+                    ReleaseOutcome::Error,
+                    FailureReport {
+                        http_status: non_stream.status,
+                        error_class: if non_stream.status >= 500 {
+                            ErrorClass::Server5xx
+                        } else {
+                            ErrorClass::Client4xx
+                        },
+                        error_signature: Some("agent_session_error".to_owned()),
+                        error_message: None,
+                        retry_after_sec: None,
+                        quota_headers: None,
+                        cooldown_scope: None,
+                        exit_id: vm_exit_id.clone(),
+                    },
+                    Some(ttft_ms),
+                );
+            } else {
+                let total_tok = non_stream.terminal_usage.as_ref().map(|u| {
+                    u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_creation_tokens
+                });
+                let _ = guard.release_ok(Some(ttft_ms), total_tok, None);
+            }
+            billing_ctx
+                .record_outcome(
+                    non_stream.status,
+                    non_stream.terminal_usage.as_ref(),
+                    is_err.then_some("agent_session_error"),
+                    None,
+                )
+                .await;
+
+            let body_bytes =
+                serde_json::to_vec(&non_stream.body).unwrap_or_else(|_| b"{}".to_vec());
+            let mut builder = Response::builder()
+                .status(non_stream.status)
+                .header(header::CONTENT_TYPE, "application/json; charset=utf-8");
+            for (k, v) in &non_stream.headers {
+                if k == header::CONTENT_LENGTH
+                    || k == header::TRANSFER_ENCODING
+                    || k == header::CONTENT_TYPE
+                {
+                    continue;
+                }
+                builder = builder.header(k, v);
+            }
+            if let Ok(hv) = HeaderValue::from_str(&public_session_id) {
+                builder = builder.header("x-claude-code-session-id", hv);
+            }
+            builder
+                .body(Body::from(body_bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Ok(AgentSessionDispatchResult::Streaming(stream_resp)) => {
+            let status = stream_resp.status;
+            if (200..300).contains(&status) {
+                let _ = guard.commit();
+            }
+            let content_type = stream_resp.content_type.clone();
+            let resp_headers = stream_resp.headers.clone();
+
+            struct AgentStreamState {
+                rx: tokio::sync::mpsc::Receiver<AgentSessionStreamEvent>,
+                guard: Option<LeaseGuard>,
+                exit_id: Option<String>,
+                _inflight: InflightGuard,
+                _conc_permit: gateway_store::ConcurrencyPermit,
+                billing: AgentSessionBillingCtx,
+                status: u16,
+                billed: bool,
+                finished: bool,
+            }
+
+            let init_state = AgentStreamState {
+                rx: stream_resp.rx,
+                guard: Some(guard),
+                exit_id: vm_exit_id.clone(),
+                _inflight: inflight,
+                _conc_permit: conc_permit,
+                billing: billing_ctx,
+                status,
+                billed: false,
+                finished: false,
+            };
+
+            let body_stream = stream::unfold(init_state, |mut st| async move {
+                if st.finished {
+                    return None;
+                }
+                loop {
+                    match st.rx.recv().await {
+                        Some(AgentSessionStreamEvent::Chunk(bytes)) => {
+                            return Some((Ok::<Bytes, Infallible>(bytes), st));
+                        }
+                        Some(AgentSessionStreamEvent::TerminalUsage(usage)) => {
+                            if !st.billed {
+                                st.billed = true;
+                                let ttft_ms = st.billing.started_at.elapsed().as_millis() as u64;
+                                if let Some(g) = st.guard.take() {
+                                    if usage.is_error || st.status >= 400 {
+                                        let _ = g.release_failure(
+                                            ReleaseOutcome::Error,
+                                            FailureReport {
+                                                http_status: st.status,
+                                                error_class: ErrorClass::Server5xx,
+                                                error_signature: Some(
+                                                    "agent_session_terminal_error".to_owned(),
+                                                ),
+                                                error_message: usage.subtype.clone(),
+                                                retry_after_sec: None,
+                                                quota_headers: None,
+                                                cooldown_scope: None,
+                                                exit_id: st.exit_id.clone(),
+                                            },
+                                            Some(ttft_ms),
+                                        );
+                                    } else {
+                                        let total_tok = usage.input_tokens
+                                            + usage.output_tokens
+                                            + usage.cache_read_tokens
+                                            + usage.cache_creation_tokens;
+                                        let _ = g.release_ok(Some(ttft_ms), Some(total_tok), None);
+                                    }
+                                }
+                                st.billing
+                                    .record_outcome(
+                                        st.status,
+                                        Some(&usage),
+                                        usage.is_error.then_some("agent_session_error"),
+                                        None,
+                                    )
+                                    .await;
+                            }
+                        }
+                        Some(AgentSessionStreamEvent::Error {
+                            status: err_status,
+                            code,
+                            message,
+                        }) => {
+                            st.finished = true;
+                            if !st.billed {
+                                st.billed = true;
+                                if let Some(g) = st.guard.take() {
+                                    let _ = g.release_failure(
+                                        ReleaseOutcome::Error,
+                                        FailureReport {
+                                            http_status: err_status,
+                                            error_class: ErrorClass::Server5xx,
+                                            error_signature: Some(code.to_string()),
+                                            error_message: Some(message.clone()),
+                                            retry_after_sec: None,
+                                            quota_headers: None,
+                                            cooldown_scope: None,
+                                            exit_id: st.exit_id.clone(),
+                                        },
+                                        None,
+                                    );
+                                }
+                                st.billing
+                                    .record_outcome(
+                                        err_status,
+                                        None,
+                                        Some(code.as_str()),
+                                        Some(message.as_str()),
+                                    )
+                                    .await;
+                            }
+                            let frame = format!(
+                                "{}\n",
+                                json!({
+                                    "type": "error",
+                                    "error": { "code": code, "message": message }
+                                })
+                            );
+                            return Some((Ok::<Bytes, Infallible>(Bytes::from(frame)), st));
+                        }
+                        None => {
+                            st.finished = true;
+                            if let Some(g) = st.guard.take() {
+                                if (200..300).contains(&st.status) {
+                                    let _ = g.release_ok(None, None, None);
+                                } else {
+                                    let _ = g.release_aborted(Some("agent stream eof".to_owned()));
+                                }
+                            }
+                            if !st.billed {
+                                st.billed = true;
+                                st.billing.record_outcome(st.status, None, None, None).await;
+                            }
+                            return None;
+                        }
+                    }
+                }
+            });
+
+            let mut builder = Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::CACHE_CONTROL, "no-cache")
+                .header("x-accel-buffering", "no");
+            for (k, v) in &resp_headers {
+                if k == header::CONTENT_LENGTH
+                    || k == header::TRANSFER_ENCODING
+                    || k == header::CONTENT_TYPE
+                    || k == header::CACHE_CONTROL
+                    || k.as_str().eq_ignore_ascii_case("x-accel-buffering")
+                {
+                    continue;
+                }
+                builder = builder.header(k, v);
+            }
+            if let Ok(hv) = HeaderValue::from_str(&public_session_id) {
+                builder = builder.header("x-claude-code-session-id", hv);
+            }
+            builder
+                .body(Body::from_stream(body_stream))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(GatewayError::Blocked {
+            http_status,
+            code,
+            message,
+        }) => {
+            let _ = guard.release_failure(
+                ReleaseOutcome::Error,
+                FailureReport {
+                    http_status,
+                    error_class: ErrorClass::Client4xx,
+                    error_signature: Some(code.to_string()),
+                    error_message: Some(message.clone()),
+                    retry_after_sec: None,
+                    quota_headers: None,
+                    cooldown_scope: None,
+                    exit_id: vm_exit_id.clone(),
+                },
+                None,
+            );
+            billing_ctx
+                .record_outcome(
+                    http_status,
+                    None,
+                    Some(code.as_str()),
+                    Some(message.as_str()),
+                )
+                .await;
+            let canonical = CanonicalStreamError {
+                code,
+                message,
+                status: http_status,
+                retryable: false,
+                is_context_length_exceeded: false,
+            };
+            rendered_to_axum_response(write_error_as(proto, &canonical))
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            let _ = guard.release_failure(
+                ReleaseOutcome::Error,
+                FailureReport {
+                    http_status: 502,
+                    error_class: ErrorClass::Transport,
+                    error_signature: Some("agent_session_dispatch_failed".to_owned()),
+                    error_message: Some(msg.clone()),
+                    retry_after_sec: None,
+                    quota_headers: None,
+                    cooldown_scope: None,
+                    exit_id: vm_exit_id,
+                },
+                None,
+            );
+            billing_ctx
+                .record_outcome(502, None, Some("upstream_error"), Some(msg.as_str()))
+                .await;
+            warn!(error = %msg, "agent session dispatch error");
+            localized_error_response(proto, 502, "upstream_error", msg)
+        }
+    }
+}
+
+async fn handle_responses_websocket(
+    state: &GatewayHttpState,
+    req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let Some(dp) = state.dataplane.clone() else {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            503,
+            "dataplane_unwired",
+            "Rust Responses WebSocket dataplane is not initialized",
+        );
+    };
+
+    let (mut parts, _body) = req.into_parts();
+    let api_key = match authenticate_and_check_quota(
+        &dp,
+        state.rate_limiter.as_ref(),
+        &parts.headers,
+        &parts.uri,
+        WireProtocol::OpenAiResponses,
+    )
+    .await
+    {
+        Ok(rec) => rec,
+        Err(resp) => return resp,
+    };
+
+    let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+        Ok(u) => u,
+        Err(rej) => return rej.into_response(),
+    };
+
+    let headers = parts.headers;
+    let path = parts.uri.path().to_owned();
+    let platforms = to_enabled_target_platforms(state.dataplane_platforms);
+
+    ws.on_upgrade(move |socket| async move {
+        run_responses_ws_session(socket, dp, headers, path, api_key, platforms, inflight).await;
+    })
+}
+
+async fn run_responses_ws_session(
+    mut socket: WebSocket,
+    dp: GatewayDataPlane,
+    headers: http::HeaderMap,
+    path: String,
+    api_key: ApiKeyAuthRecord,
+    enabled_platforms: EnabledTargetPlatforms,
+    _inflight: InflightGuard,
+) {
+    let client_ip = extract_client_ip(&headers);
+    let device_id = extract_device_id(&headers, None);
+    let mut turn_counter: u64 = 0;
+
+    while let Some(Ok(msg)) = socket.recv().await {
+        let frame_bytes: Vec<u8> = match msg {
+            WsMessage::Text(utf8) => utf8.as_bytes().to_vec(),
+            WsMessage::Binary(bin) => bin.to_vec(),
+            WsMessage::Ping(p) => {
+                let _ = socket.send(WsMessage::Pong(p)).await;
+                continue;
+            }
+            WsMessage::Pong(_) => continue,
+            WsMessage::Close(_) => break,
+        };
+
+        if frame_bytes.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+
+        // Ignore or acknowledge control frames (`ping`, `response.cancel`, `interrupt`).
+        if let Ok(ctrl) = serde_json::from_slice::<serde_json::Value>(&frame_bytes) {
+            if let Some(t) = ctrl.get("type").and_then(|v| v.as_str()) {
+                if t == "ping" {
+                    let _ = socket
+                        .send(WsMessage::Text(r#"{"type":"pong"}"#.into()))
+                        .await;
+                    continue;
+                }
+                if t == "response.cancel" || t == "interrupt" {
+                    let ack = json!({
+                        "type": "response.cancelled",
+                        "sequence_number": 0,
+                    })
+                    .to_string();
+                    let _ = socket.send(WsMessage::Text(ack.into())).await;
+                    continue;
+                }
+            }
+        }
+
+        turn_counter += 1;
+        let parsed_res = OpenAiResponsesWireParser.parse_normalized(&frame_bytes, &headers);
+        let mut parsed = match parsed_res {
+            Ok(p) => p,
+            Err(e) => {
+                let fail_frame = json!({
+                    "type": "response.failed",
+                    "sequence_number": 0,
+                    "response": {
+                        "object": "response",
+                        "status": "failed",
+                        "error": {
+                            "code": "invalid_request",
+                            "message": e.to_string(),
+                        }
+                    }
+                })
+                .to_string();
+                if socket
+                    .send(WsMessage::Text(fail_frame.into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        // Handle `"generate": false` warmup frame (#22 Rule 6): synthesize bare JSON warmup events
+        // and store warmup directives/items in `PreviousResponseStore` for Turn 2 continuation!
+        if parsed.passthrough.extra_fields.get("generate") == Some(&serde_json::Value::Bool(false))
+        {
+            dp.failover
+                .previous_responses()
+                .expand_into_request(&mut parsed);
+            let now_ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let warmup_id = format!("resp_warmup_{now_ns:x}_{turn_counter}");
+            let frames = render_ws_warmup_events(&parsed.facts.requested_model, Some(&warmup_id));
+            dp.failover
+                .previous_responses()
+                .record(warmup_id, parsed.directives, parsed.items);
+            let mut send_failed = false;
+            for frame in frames {
+                if socket.send(WsMessage::Text(frame.into())).await.is_err() {
+                    send_failed = true;
+                    break;
+                }
+            }
+            if send_failed {
+                break;
+            }
+            continue;
+        }
+
+        let conc_permit = match dp
+            .auth_store
+            .acquire_concurrency(api_key.id.as_str(), api_key.max_concurrency.unwrap_or(0))
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                let fail_frame = json!({
+                    "type": "response.failed",
+                    "sequence_number": 0,
+                    "response": {
+                        "object": "response",
+                        "status": "failed",
+                        "error": {
+                            "code": "rate_limit_exceeded",
+                            "message": e.to_string(),
+                        }
+                    }
+                })
+                .to_string();
+                if socket
+                    .send(WsMessage::Text(fail_frame.into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let req_id = CompactString::from(format!("ws_{now_ns:x}_{turn_counter}"));
+        let u_ctx = UnifiedRequestContext {
+            request_id: req_id,
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesWs,
+            method: "WS".to_owned(),
+            path: path.clone(),
+            headers: headers.clone(),
+            raw_body: Bytes::from(frame_bytes),
+            api_key: api_key.clone(),
+            client_ip: client_ip.clone(),
+            device_id: device_id.clone(),
+            enabled_platforms,
+        };
+
+        match dp.failover.execute_unified(u_ctx).await {
+            Ok(UnifiedExecutionOutcome::Stream(mut stream_resp)) => {
+                let mut line_buf = Vec::new();
+                let mut client_closed = false;
+                while let Some(chunk) = stream_resp.body_rx.recv().await {
+                    line_buf.extend_from_slice(&chunk);
+                    while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
+                        let line_bytes: Vec<u8> = line_buf.drain(..=nl).collect();
+                        let line = String::from_utf8_lossy(&line_bytes);
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty()
+                            && socket
+                                .send(WsMessage::Text(trimmed.to_owned().into()))
+                                .await
+                                .is_err()
+                        {
+                            client_closed = true;
+                            break;
+                        }
+                    }
+                    if client_closed {
+                        break;
+                    }
+                }
+                if !client_closed && !line_buf.is_empty() {
+                    let rem = String::from_utf8_lossy(&line_buf);
+                    let trimmed = rem.trim();
+                    if !trimmed.is_empty() {
+                        let _ = socket
+                            .send(WsMessage::Text(trimmed.to_owned().into()))
+                            .await;
+                    }
+                }
+                drop(conc_permit);
+                if client_closed {
+                    break;
+                }
+            }
+            Ok(UnifiedExecutionOutcome::Immediate(rendered)) => {
+                drop(conc_permit);
+                let body_str = String::from_utf8_lossy(&rendered.body);
+                let err_val: serde_json::Value = serde_json::from_str(&body_str)
+                    .unwrap_or_else(|_| json!({ "message": body_str }));
+                let fail_frame = json!({
+                    "type": "response.failed",
+                    "sequence_number": 0,
+                    "response": {
+                        "object": "response",
+                        "status": "failed",
+                        "error": err_val.get("error").cloned().unwrap_or(err_val),
+                    }
+                })
+                .to_string();
+                if socket
+                    .send(WsMessage::Text(fail_frame.into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(UnifiedExecutionOutcome::FallbackToNode) | Err(_) => {
+                drop(conc_permit);
+                let fail_frame = json!({
+                    "type": "response.failed",
+                    "sequence_number": 0,
+                    "response": {
+                        "object": "response",
+                        "status": "failed",
+                        "error": {
+                            "code": "upstream_unavailable",
+                            "message": "Responses WebSocket upstream unavailable",
+                        }
+                    }
+                })
+                .to_string();
+                if socket
+                    .send(WsMessage::Text(fail_frame.into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn wrap_streaming_body<B>(body: B, inflight: InflightGuard) -> Body
+where
+    B: hyper::body::Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    let s = stream::unfold((body, inflight), |(mut body, inflight)| async move {
+        loop {
+            match body.frame().await {
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        return Some((Ok::<Bytes, std::io::Error>(data), (body, inflight)));
+                    }
+                }
+                Some(Err(e)) => {
+                    return Some((Err(std::io::Error::other(e.to_string())), (body, inflight)));
+                }
+                None => return None,
+            }
+        }
+    });
+    Body::from_stream(s)
+}
+
+/// Zero-buffering streaming HTTP/1.1 reverse proxy to hosted Node `127.0.0.1:<node_port>`.
+async fn proxy_http_streaming(
+    state: &GatewayHttpState,
+    mut req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    let target_uri_str = format!("http://{}{}", state.node_addr, path_and_query);
+    let target_uri: Uri = match target_uri_str.parse() {
+        Ok(u) => u,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": { "type": "invalid_request_error", "message": format!("invalid target uri: {e}") } })),
+            )
+                .into_response();
+        }
+    };
+
+    *req.uri_mut() = target_uri;
+    strip_hop_by_hop_headers(req.headers_mut(), false);
+    if let Ok(host_val) = HeaderValue::from_str(&state.node_addr) {
+        req.headers_mut().insert(header::HOST, host_val);
+    }
+
+    match state.http_client.request(req).await {
+        Ok(upstream_resp) => {
+            let (mut parts, body) = upstream_resp.into_parts();
+            strip_hop_by_hop_headers(&mut parts.headers, false);
+            Response::from_parts(parts, wrap_streaming_body(body, inflight))
+        }
+        Err(e) => {
+            warn!(error = %e, node = %state.node_addr, "reverse proxy to hosted Node failed");
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "error": {
+                        "type": "upstream_error",
+                        "code": "node_control_plane_unreachable",
+                        "message": "Hosted Node control-plane unreachable",
+                    }
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Bidirectional WebSocket Upgrade reverse proxy (`101 Switching Protocols` + `copy_bidirectional`).
+async fn proxy_websocket_upgrade(
+    state: &GatewayHttpState,
+    mut req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_owned())
+        .unwrap_or_else(|| "/".to_owned());
+    let client_upgrade = hyper::upgrade::on(&mut req);
+
+    let tcp = match TcpStream::connect(state.node_addr.as_str()).await {
+        Ok(s) => {
+            let _ = s.set_nodelay(true);
+            s
+        }
+        Err(e) => {
+            warn!(error = %e, node = %state.node_addr, "WS proxy TCP connect failed");
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": { "type": "upstream_error", "message": "WS upstream unreachable" } })),
+            )
+                .into_response();
+        }
+    };
+
+    let io = TokioIo::new(tcp);
+    let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
+        Ok(pair) => pair,
+        Err(e) => {
+            warn!(error = %e, "WS proxy upstream handshake failed");
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+    };
+    tokio::spawn(async move {
+        if let Err(e) = conn.with_upgrades().await {
+            debug!(error = %e, "WS upstream connection ended");
+        }
+    });
+
+    let mut up_req_builder = http::Request::builder()
+        .method(req.method().clone())
+        .uri(path_and_query);
+    for (k, v) in req.headers() {
+        if k == header::HOST {
+            continue;
+        }
+        up_req_builder = up_req_builder.header(k, v);
+    }
+    up_req_builder = up_req_builder.header(header::HOST, state.node_addr.as_str());
+
+    let up_req = match up_req_builder.body(Body::empty()) {
+        Ok(r) => r,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+
+    let mut up_resp = match sender.send_request(up_req).await {
+        Ok(r) => r,
+        Err(e) => {
+            warn!(error = %e, "WS proxy upgrade request failed");
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+    };
+
+    if up_resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let upstream_upgrade = hyper::upgrade::on(&mut up_resp);
+        tokio::spawn(async move {
+            let _ws_inflight = inflight;
+            match tokio::try_join!(client_upgrade, upstream_upgrade) {
+                Ok((client_upgraded, upstream_upgraded)) => {
+                    let mut client_io = TokioIo::new(client_upgraded);
+                    let mut upstream_io = TokioIo::new(upstream_upgraded);
+                    let _ = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await;
+                }
+                Err(e) => {
+                    debug!(error = %e, "WS bidirectional upgrade failed");
+                }
+            }
+        });
+    }
+
+    let (parts, body) = up_resp.into_parts();
+    Response::from_parts(parts, Body::new(body))
+}
+
+fn is_websocket_upgrade(headers: &http::HeaderMap) -> bool {
+    let has_upgrade_hdr = headers
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    let has_conn_upgrade = headers
+        .get(header::CONNECTION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
+        });
+    has_upgrade_hdr && has_conn_upgrade
+}
+
+fn strip_hop_by_hop_headers(headers: &mut http::HeaderMap, preserve_upgrade: bool) {
+    let extra: Vec<HeaderName> = headers
+        .get(header::CONNECTION)
+        .and_then(|v| v.to_str().ok())
+        .map(|conn| {
+            conn.split(',')
+                .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for name in extra {
+        if preserve_upgrade && name == header::UPGRADE {
+            continue;
+        }
+        headers.remove(&name);
+    }
+
+    const HOP_HEADERS: &[HeaderName] = &[
+        header::CONNECTION,
+        header::PROXY_AUTHENTICATE,
+        header::PROXY_AUTHORIZATION,
+        header::TE,
+        header::TRAILER,
+        header::TRANSFER_ENCODING,
+    ];
+    for h in HOP_HEADERS {
+        if preserve_upgrade && *h == header::CONNECTION {
+            continue;
+        }
+        headers.remove(h);
+    }
+    if !preserve_upgrade {
+        headers.remove(header::UPGRADE);
+    }
+}

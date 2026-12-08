@@ -1,4 +1,5 @@
 /**
+ * @deprecated (legacy; planned removal after v1.5.150)
  * Claude Code 2.1.321 / CRAG structural protocol rectifier (SSOT).
  *
  * Enforces Anthropic upstream & CRAG 3.1.30+ wire invariants at the final CRAG
@@ -17,6 +18,7 @@
  */
 import { repairCacheBreakpoints } from './cache-ttl.mjs'
 import { isEmptyEffortValue } from './log-fields.mjs'
+import { wrapSystemReminderText } from './third-party-system.mjs'
 import { CONTINUE_USER_TEXT, ensureOutputConfigSchema } from './request-rectifier.mjs'
 import {
   anthropicContentIsEmpty,
@@ -392,7 +394,7 @@ function partitionSystemBeforeUser(sysMsg, { rejectsPerMessageEffort = false } =
  */
 export function rectifyCrag321Request(
   body,
-  { strictPassthrough = false, countTokens = false, capabilities: _capabilities = null } = {},
+  { strictPassthrough = false, countTokens = false, capabilities: _capabilities = null, fixedOfficial = false } = {},
 ) {
   if (!isPlainObject(body)) return body
 
@@ -558,7 +560,8 @@ export function rectifyCrag321Request(
     }
   }
 
-  if (liftedLeadingSystemBlocks.length > 0) {
+  const effectiveFixedOfficial = fixedOfficial === true || out?.crag_prompt_spec?.caller_system?.policy === 'replace'
+  if (liftedLeadingSystemBlocks.length > 0 && !effectiveFixedOfficial) {
     out.system = appendSystemBlocks(out.system, liftedLeadingSystemBlocks)
   }
   if (promotedTools.length > 0) {
@@ -577,6 +580,25 @@ export function rectifyCrag321Request(
   }
   if (rest.length === 0 || rest[0].role !== 'user') {
     rest.unshift(makeContinueUserTurn())
+  }
+  if (effectiveFixedOfficial && liftedLeadingSystemBlocks.length > 0) {
+    const wrappedLead = liftedLeadingSystemBlocks
+      .map((block) => {
+        const rawText = typeof block === 'string' ? block : typeof block?.text === 'string' ? block.text : ''
+        const wrapped = wrapSystemReminderText(rawText)
+        if (!wrapped) return null
+        return block && typeof block === 'object' && block.cache_control != null
+          ? { type: 'text', text: wrapped, cache_control: block.cache_control }
+          : { type: 'text', text: wrapped }
+      })
+      .filter(Boolean)
+    if (wrappedLead.length > 0) {
+      const firstUser = rest[0]
+      rest[0] = {
+        ...firstUser,
+        content: [...wrappedLead, ...asContentBlocks(firstUser.content)],
+      }
+    }
   }
   if (deferredAfterFirstUser.length > 0) {
     rest.splice(1, 0, ...deferredAfterFirstUser)

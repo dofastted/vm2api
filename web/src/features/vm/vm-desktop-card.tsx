@@ -111,8 +111,8 @@ export function VmDesktopCard({
   }
 
   return (
-    <Card>
-      <CardHeader className='flex flex-row items-center justify-between space-y-0 pb-2'>
+    <Card className='min-w-0 overflow-hidden'>
+      <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-2'>
         <CardTitle className='text-sm'>浏览器桌面</CardTitle>
         <div className='flex items-center gap-2 text-xs text-muted-foreground'>
           <span>{s ? (s.enabled ? STATE_TEXT[s.state] : '未启用') : '…'}</span>
@@ -130,8 +130,8 @@ export function VmDesktopCard({
               ref={frameRef}
               className={
                 fullscreen
-                  ? 'h-screen w-screen'
-                  : 'h-[calc(100vh-280px)] min-h-[480px]'
+                  ? 'h-screen w-screen overflow-hidden'
+                  : 'h-[60dvh] min-h-[300px] max-w-full min-w-0 overflow-hidden sm:h-[calc(100vh-280px)] sm:min-h-[480px]'
               }
             >
               <NoVncViewer
@@ -152,7 +152,7 @@ export function VmDesktopCard({
               onMouseUp={() => setTimeout(refocusDesktop, 0)}
             >
               <Input
-                className='h-8 max-w-xs'
+                className='h-8 w-full sm:max-w-xs'
                 placeholder='粘贴发送到桌面（长文本兜底）'
                 value={clip}
                 onChange={(e) => setClip(e.target.value)}

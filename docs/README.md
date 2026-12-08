@@ -2,8 +2,10 @@
 
 ## 部署、构建与基础设施
 
+> 架构分层定位：Go `worker/`（`kin-worker` / `kin-egress` / `kin-slot-gate`）为长期保留的出口、OAuth TLS 与集群门禁基础设施；`api-kernel` 与默认关闭的 `redact` 为过渡辅助；早期 Legacy 实验 `protofront` 已从仓库移除。详见 [技术路线](技术路线.md#5-和实现目录的对应) 与 [BUILD.md](BUILD.md)。
+
 - [DEPLOY.md](DEPLOY.md) — 安装与升级（含 `deploy/install.sh` 一键安装 / 更新、CRAG `5.0.0`、`panel-upgrade.sh` 与防火墙）
-- [BUILD.md](BUILD.md) — 版本、payload 钉选（CRAG `5.0.0` / Codex `0.4.10` / CRAGGemini `0.6.1` / `crag-debian13` `1.1.0`）、Go/Rust 自编二进制与本机验证
+- [BUILD.md](BUILD.md) — 版本、payload 钉选（CRAG `5.0.0` / Codex `0.4.10` / `crag-debian13` `1.1.0`）、Go/Rust 自编二进制与本机验证
 - [ARM64.md](ARM64.md) — 实验性 Linux ARM64 控制平面部署与 Native CLI overlay
 - [MACOS_NODE.md](MACOS_NODE.md) — 实验性 Apple Silicon macOS 原生节点接入
 - [BLUEGREEN.md](BLUEGREEN.md) — 单机不停服蓝绿部署（`bg-deploy.sh`）
@@ -11,6 +13,8 @@
 - [技术路线.md](技术路线.md) — 产品主路线（Setup Token → Console API、原生 subagent、0 提示词注入）
 
 ## 协议、推理与安全
+
+> Legacy 迁移说明：Node 侧旧调度残余、协议转换与整流链（`src/lib/protocol/*`、`src/lib/gemini/*` 整流等）、旧风控前置及控制面本地缓存业务代码已归为 Legacy，计划在 `1.5.15`（`v1.5.150` 系列）版本之后全面下线。
 
 - [API.md](API.md) — `/v1` 对外协议接口（Messages / Chat / Responses / Images / Models / Key 自助查询）
 - [PANEL_API.md](PANEL_API.md) — 管理台 API（`/api/panel/*`、RBAC、四态调度、槽位与集群）
@@ -32,6 +36,7 @@
 - [CRAG 网关僵尸子进程说明](crag-gateway-zombies.md) — CRAG KVM 槽 `claude` 子进程未回收症状与处理
 - [槽位伴生浏览器桌面](slot-desktop.md) — Docker 槽同出口伴生 Chromium / noVNC 桌面
 - [槽位迁移说明](slot-migration.md) — 集群 KVM 槽冷迁移与在线内存扩容
+- [同一会话换账号](session-account-switch.md) — 三个会话字段的含义、换号率与换号原因 SQL
 - [Docker CPU 限制](docker-cpu-limits.md) — Docker 槽 `machine.docker_cpus` 上限说明
 - [主动查询官方额度](active-usage-query.md) — Claude 槽主动额度查询接口与退避规则
 - [共享出口内核参数](egress-shared-kernel.md) · [共享出口切换手册](egress-shared-switch.md) — 节点折叠共享出口网络配置
@@ -39,7 +44,7 @@
 
 ## Gemini 宿主机与维护
 
-- [Gemini 宿主机候选](gemini-host.md) — Linux amd64 CRAGGemini（`0.6.1`）安装、导入、多协议调度与账号状态
+- [Gemini 宿主机候选](gemini-host.md) — Linux amd64 CRAGGemini 本地签名载荷安装、导入、多协议调度与账号状态
 - [Gemini 维护与版本管理](gemini-maintenance.md) — 设置 → Gemini 维护（`vm2api-gemini-maintenance.service`）操作与回滚
 - [Gemini 面板状态与调度](gemini-panel-status.md) — 账号状态优先级与完成态证据投影
 - [Gemini 账号配额准入](gemini-quota-admission.md) — 5h / weekly 窗口准入与 M3 调度交集门控
@@ -47,7 +52,7 @@
 ## 开发、CI 与历史记录
 
 - [DEVELOPMENT.md](DEVELOPMENT.md) — 分支（`dev` 开发 / `main` 发布）、工作树、验证、CI 触发与发版流程
-- [开发验证与 CI](../README.md#开发验证与-ci) — 13 套后端 / 9 套前端核心集、4 个 Go 模块 + Rust `scheduler` 检查
+- [开发验证与 CI](../README.md#开发验证与-ci) — 13 套后端 / 9 套前端核心集、3 个 Go 模块 + Rust `scheduler` 检查
 - [FORMAT.md](FORMAT.md) — 仅格式化改动文件；手动全量 CI 使用同一套 Biome / gofmt / Prettier 配置（LF）
 - [M3 调度对照](scheduler-m3-parity.md) — JS 调度规则向 Rust `kin-scheduler` 迁移对照
 - [CRAG 面板历史复用](performance/crag-panel-history-reuse.md) — 入站优化过程、CPU 对照、长会话回放和缓存边界

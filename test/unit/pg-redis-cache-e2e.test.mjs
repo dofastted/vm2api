@@ -14,10 +14,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  ALL_CACHE_PREFIXES,
   ApiKeyCache,
   BillingCache,
   ConcurrencyCache,
   DashboardCache,
+  LiveLogCache,
   MultiTierCacheClient,
   SchedulerCache,
 } from '../../src/lib/cache/index.mjs'
@@ -484,6 +486,248 @@ test('Codex OAuth distributed refresh lock, leader lock delegation, and cluster-
       waitMs: 500,
     })
     assert.equal(failOpenResult, 'ok-failopen')
+  } finally {
+    await clientA.close()
+    await clientB.close()
+  }
+})
+
+test('Phase 4 Redis 8 hardening: quota prefix, billing PERSIST (TTL=-1), circuit breaker, SWR withMeta ETag, INFO, logs-summary alias, and EVALSHA NOSCRIPT', {
+  skip: !REDIS_URL,
+}, async () => {
+  assert.ok(ALL_CACHE_PREFIXES.includes('quota:'), 'ALL_CACHE_PREFIXES must include quota:')
+  const prefix = `vm2api_p4_${Date.now()}_${Math.floor(Math.random() * 1e5)}:`
+  const redisCfg = {
+    url: REDIS_URL,
+    keyPrefix: prefix,
+    connectTimeout: 3000,
+    commandTimeout: 2000,
+    maxRetriesPerRequest: 1,
+  }
+  const clientA = new MultiTierCacheClient({
+    redisConfig: redisCfg,
+    cacheConfig: {
+      disabled: false,
+      l1MaxItems: 256,
+      defaultTtlMs: 30_000,
+      circuitFailureThreshold: 3,
+      circuitCooldownsMs: [80, 160, 320],
+    },
+  })
+  const clientB = new MultiTierCacheClient({ redisConfig: redisCfg })
+
+  try {
+    await clientA.connect()
+    await clientB.connect()
+    const rawRedis = clientA.redis
+
+    // 1. BillingCache PERSIST strips pre-existing 86400s TTL on accumulate, claim (inflight), and reclaim
+    const billing = new BillingCache(clientA, { inflightLeaseMs: 5_000 })
+    const deltaKey = clientA.redisKey('billing:keyusage:delta:p4_k1')
+    const inflightKey = clientA.redisKey('billing:keyusage:inflight:p4_k1')
+    const dirtyKey = clientA.redisKey('billing:keyusage:dirty')
+    const inflightZset = clientA.redisKey('billing:keyusage:inflight_zset')
+    await rawRedis.hset(deltaKey, 'requests', '1')
+    await rawRedis.expire(deltaKey, 86_400)
+    await rawRedis.sadd(dirtyKey, 'p4_k1')
+    await rawRedis.expire(dirtyKey, 86_400)
+
+    await billing.accumulateKeyUsage('p4_k1', { requests: 2, cost: 1.25 })
+    assert.equal(await rawRedis.ttl(deltaKey), -1, 'delta hash must have TTL=-1 (PERSIST)')
+    assert.equal(await rawRedis.ttl(dirtyKey), -1, 'dirty set must have TTL=-1 (PERSIST)')
+
+    // Keep inflight keys un-acked once by failing the ack pipeline, verifying CLAIM_KEY_USAGE_LUA PERSIST
+    await rawRedis.hset(inflightKey, 'requests', '0')
+    await rawRedis.expire(inflightKey, 86_400)
+    const origPipe = rawRedis.pipeline.bind(rawRedis)
+    let pipeCall = 0
+    rawRedis.pipeline = (...args) => {
+      pipeCall += 1
+      const p = origPipe(...args)
+      if (pipeCall === 2) {
+        p.exec = async () => {
+          throw new Error('simulated ack failure')
+        }
+      }
+      return p
+    }
+    try {
+      const claimed = await billing.popDirtyKeyUsage(10)
+      assert.equal(claimed.length, 1)
+      assert.equal(claimed[0].requests, 3)
+    } finally {
+      rawRedis.pipeline = origPipe
+    }
+    assert.equal(await rawRedis.ttl(inflightKey), -1, 'inflight hash must have TTL=-1 after CLAIM')
+    assert.equal(await rawRedis.ttl(inflightZset), -1, 'inflight zset must have TTL=-1 after CLAIM')
+
+    // Reclaim strips any legacy TTL on delta & dirty
+    await rawRedis.hset(deltaKey, 'requests', '1')
+    await rawRedis.expire(deltaKey, 86_400)
+    await billing._reclaimInflightKeys(rawRedis, dirtyKey, inflightZset, ['p4_k1'])
+    assert.equal(await rawRedis.ttl(deltaKey), -1, 'delta hash must have TTL=-1 after RECLAIM')
+    assert.equal(await rawRedis.ttl(dirtyKey), -1, 'dirty set must have TTL=-1 after RECLAIM')
+    const drained = await billing.popDirtyKeyUsage(10)
+    assert.equal(drained.length, 1)
+    assert.equal(drained[0].requests, 4)
+
+    // 2. SWR withMeta caches ETag in L1+L2 and upgrades legacy { v, ts } envelopes
+    const dashA = new DashboardCache(clientA)
+    const dashB = new DashboardCache(clientB)
+    let loads = 0
+    const m1 = await dashA.getOrSetSWRWithMeta(
+      'stats',
+      { q: 'meta' },
+      async () => {
+        loads += 1
+        return { total: 42 }
+      },
+      { freshTtlMs: 10_000, ttlMs: 30_000 },
+    )
+    assert.equal(loads, 1)
+    assert.equal(m1.cacheStatus, 'miss')
+    assert.ok(typeof m1.etag === 'string' && m1.etag.length > 8)
+    const m2 = await dashA.getOrSetSWRWithMeta('stats', { q: 'meta' }, async () => ({ total: 99 }), {
+      freshTtlMs: 10_000,
+      ttlMs: 30_000,
+    })
+    assert.equal(m2.cacheStatus, 'hit')
+    assert.equal(m2.etag, m1.etag)
+    const mB = await dashB.getOrSetSWRWithMeta('stats', { q: 'meta' }, async () => ({ total: 99 }), {
+      freshTtlMs: 10_000,
+      ttlMs: 30_000,
+    })
+    assert.equal(mB.cacheStatus, 'hit')
+    assert.equal(mB.etag, m1.etag)
+
+    // Legacy { v, ts } envelope (no etag) written directly in L1 upgrades lazily on read
+    clientA.setL1('dash:legacy:1', { v: { legacy: true }, ts: Date.now() }, 30_000)
+    const leg = await clientA.getOrSetSWR('dash:legacy:1', async () => ({ legacy: false }), {
+      freshTtlMs: 10_000,
+      ttlMs: 30_000,
+      withMeta: true,
+    })
+    assert.deepEqual(leg.value, { legacy: true })
+    assert.ok(typeof leg.etag === 'string' && leg.etag.length > 8)
+    assert.equal(clientA.getL1('dash:legacy:1').value.etag, leg.etag)
+
+    // 3. logs-summary namespace alias evicts snapshotCache and bumps dash:logs-summary: epoch
+    const snapKey = dashA.snapshotCache.buildKey('logs-summary', { range: '1h' })
+    dashA.snapshotCache.set(snapKey, { count: 7 }, 30_000)
+    assert.equal(dashA.snapshotCache.get(snapKey).hit, true)
+    await dashA.invalidateNamespace('logs-summary')
+    assert.equal(dashA.snapshotCache.get(snapKey).hit, false)
+
+    // 4. getRedisInfo parses memory/stats/clients via 1-RTT single-section pipeline
+    const info = await clientA.getRedisInfo()
+    assert.ok(info && typeof info === 'object')
+    assert.ok(info.used_memory > 0)
+    assert.ok(info.connected_clients >= 1)
+    assert.equal(typeof info.maxmemory_policy, 'string')
+    assert.ok(info.evicted_keys >= 0)
+    assert.ok(info.keyspace_hits >= 0)
+    assert.ok(info.keyspace_misses >= 0)
+
+    // 5. Real Redis 8 SCRIPT FLUSH + LiveLogCache EVALSHA NOSCRIPT recovery
+    const live = new LiveLogCache(clientA, { reqTtlMs: 60_000, recentTtlMs: 15_000 })
+    await live.startRequest('req_sha_1', {
+      started_at: Date.now(),
+      session_id: 'sess_sha_1',
+      model: 'claude-sonnet-4-6',
+    })
+    await live.flushPending()
+    await rawRedis.script('FLUSH')
+    await live.finishRequest('req_sha_1', { status: 200, duration_ms: 55 })
+    await live.flushPending()
+    assert.equal(await rawRedis.exists(clientA.redisKey('live:req:req_sha_1')), 0)
+    assert.equal(await rawRedis.exists(clientA.redisKey('live:sess:conc:sess_sha_1')), 0)
+    assert.ok(await rawRedis.exists(clientA.redisKey('live:recent:req:req_sha_1')))
+
+    // 6. Circuit breaker: corrupted JSON does NOT trip; 3 consecutive Redis errors trip; recovery invalidates L1
+    const rBad = await clientA.resolveRedisKey('corrupt:k')
+    await rawRedis.set(rBad, '{not-valid-json', 'PX', 10_000)
+    const errBefore = clientA.l2Errors
+    const badRes = await clientA.get('corrupt:k')
+    assert.equal(badRes.hit, false)
+    assert.equal(clientA.l2Errors, errBefore + 1)
+    assert.equal(clientA.isCircuitOpen(), false, 'corrupted JSON must not trip circuit breaker')
+
+    const origGet = rawRedis.get.bind(rawRedis)
+    const origEval = rawRedis.eval.bind(rawRedis)
+    rawRedis.get = async () => {
+      throw new Error('ECONNRESET')
+    }
+    rawRedis.eval = async () => {
+      throw new Error('ECONNRESET')
+    }
+    try {
+      await clientA.getRaw('cb:probe1')
+      await clientA.getRaw('cb:probe2')
+      assert.equal(clientA.isCircuitOpen(), false)
+      await clientA.getRaw('cb:probe3')
+      assert.equal(clientA.isCircuitOpen(), true, '3 consecutive Redis failures must open circuit')
+      assert.equal(clientA.hasRedis, false)
+      assert.equal(clientA.stats().l2_redis.circuit_open, true)
+      assert.equal(clientA.stats().l2_redis.circuit_trips, 1)
+      // Trailing in-flight failures while circuit is already open must NOT double-trip or escalate cooldown
+      const openUntilBefore = clientA._cbOpenUntil
+      clientA._recordRedisFailure(openUntilBefore - 10)
+      clientA._recordRedisFailure(openUntilBefore - 5)
+      assert.equal(clientA.stats().l2_redis.circuit_trips, 1, 'already-open circuit must not double-trip')
+      assert.equal(clientA._cbOpenUntil, openUntilBefore, 'already-open circuit must not escalate cooldown')
+    } finally {
+      rawRedis.get = origGet
+      rawRedis.eval = origEval
+    }
+
+    const reasons = []
+    clientA.onInvalidate((ev) => reasons.push(ev?.reason || ''))
+    clientA.setL1('apikey:auth:stale_cb', { id: 'k' }, 30_000)
+    await sleep(110)
+    // stats() must stay passive (must not mutate _cbOpenUntil when reporting post-cooldown status)
+    assert.equal(clientA.stats().l2_redis.circuit_open, false)
+    assert.ok(clientA._cbOpenUntil > 0, 'stats() must not mutate _cbOpenUntil')
+    assert.equal(clientA.isCircuitOpen(), false, 'circuit must transition half-open after cooldown')
+    await clientA.getRaw('cb:probe_ok')
+    assert.equal(clientA.hasRedis, true)
+    assert.equal(clientA.getL1('apikey:auth:stale_cb').hit, false, 'recovery must invalidate local L1')
+    assert.ok(reasons.includes('redis_circuit_recovered'))
+
+    // 7. getRedisInfo must not issue 3 redundant redis.info() calls when pipeline.exec returns errors,
+    //    and execPipeline must count all-error replies toward circuit failures.
+    let directInfoCalls = 0
+    const origPipeInfo = rawRedis.pipeline.bind(rawRedis)
+    const origInfo = rawRedis.info.bind(rawRedis)
+    rawRedis.info = async (...a) => {
+      directInfoCalls += 1
+      return origInfo(...a)
+    }
+    rawRedis.pipeline = () => ({
+      info() {
+        return this
+      },
+      get() {
+        return this
+      },
+      async exec() {
+        return [
+          [new Error('LOADING Redis is loading the dataset'), null],
+          [new Error('LOADING Redis is loading the dataset'), null],
+          [new Error('LOADING Redis is loading the dataset'), null],
+        ]
+      },
+    })
+    try {
+      const failsBefore = clientA._cbConsecutiveFailures
+      assert.equal(await clientA.getRedisInfo(), null)
+      assert.equal(directInfoCalls, 0, 'pipeline command error must not fall back to 3 extra redis.info calls')
+      assert.equal(clientA._cbConsecutiveFailures, failsBefore + 1)
+      await clientA.execPipeline((p, rk) => p.get(rk('x')))
+      assert.equal(clientA._cbConsecutiveFailures, failsBefore + 2)
+    } finally {
+      rawRedis.pipeline = origPipeInfo
+      rawRedis.info = origInfo
+    }
   } finally {
     await clientA.close()
     await clientB.close()

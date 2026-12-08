@@ -124,13 +124,13 @@ export function VmAccountTab(props: VmAccountTabProps) {
         )}
       >
         {perms.credential ? (
-          <Card>
+          <Card className='min-w-0'>
             <CardHeader className='pb-2'>
               <CardTitle className='text-sm'>导入凭证</CardTitle>
             </CardHeader>
             <CardContent className='pt-0'>
               {blocked ? (
-                <div className='space-y-3'>
+                <div className='min-w-0 space-y-3'>
                   <p className='text-sm text-muted-foreground'>
                     该槽需要已绑定且健康的 SOCKS5 才能换票。
                   </p>
@@ -156,7 +156,7 @@ export function VmAccountTab(props: VmAccountTabProps) {
           </Card>
         ) : null}
 
-        <div className='space-y-3'>
+        <div className='min-w-0 space-y-3'>
           <Card>
             <CardHeader className='pb-2'>
               <CardTitle className='text-sm'>账号</CardTitle>
@@ -304,8 +304,8 @@ export function VmAccountTab(props: VmAccountTabProps) {
             </CardContent>
           </Card>
 
-          <div className='grid grid-cols-2 gap-3'>
-            <Card>
+          <div className='grid grid-cols-1 gap-3 sm:grid-cols-2'>
+            <Card className='min-w-0'>
               <CardHeader className='pb-2'>
                 <CardTitle className='text-sm'>探测</CardTitle>
               </CardHeader>
@@ -338,29 +338,29 @@ export function VmAccountTab(props: VmAccountTabProps) {
                 )}
               </CardContent>
             </Card>
-            <Card>
+            <Card className='min-w-0'>
               <CardHeader className='pb-2'>
                 <CardTitle className='text-sm'>今日</CardTitle>
               </CardHeader>
               <CardContent className='space-y-2 pt-0'>
-                <div className='grid grid-cols-3 gap-2 text-center'>
-                  <div>
+                <div className='grid min-w-0 grid-cols-3 gap-2 text-center'>
+                  <div className='min-w-0'>
                     <div className='text-[11px] text-muted-foreground'>
                       请求
                     </div>
-                    <div className='text-sm font-semibold tabular-nums'>
+                    <div className='truncate text-sm font-semibold tabular-nums'>
                       {fmtNum(today.requests)}
                     </div>
                   </div>
-                  <div>
+                  <div className='min-w-0'>
                     <div className='text-[11px] text-muted-foreground'>入</div>
-                    <div className='text-sm font-semibold tabular-nums'>
+                    <div className='truncate text-sm font-semibold tabular-nums'>
                       {fmtNum(today.input)}
                     </div>
                   </div>
-                  <div>
+                  <div className='min-w-0'>
                     <div className='text-[11px] text-muted-foreground'>出</div>
-                    <div className='text-sm font-semibold tabular-nums'>
+                    <div className='truncate text-sm font-semibold tabular-nums'>
                       {fmtNum(today.output)}
                     </div>
                   </div>

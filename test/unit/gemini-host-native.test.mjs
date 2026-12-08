@@ -44,3 +44,12 @@ test('Gemini host UMask=0077 self-heal, OAuth multi-client RT import, direct pul
     timeout: 12_000,
   })
 })
+
+test('Python host infer strips controls at the actual raw and Gemini dispatch boundary', () => {
+  execFileSync('python3', ['-B', path.join(root, 'test/unit/gemini-host-generation-config.py')], {
+    cwd: root,
+    encoding: 'utf8',
+    stdio: 'pipe',
+    timeout: 10_000,
+  })
+})

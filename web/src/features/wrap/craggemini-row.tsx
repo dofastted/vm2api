@@ -41,6 +41,11 @@ import {
   startMaintenance,
   type MaintenanceRequest,
 } from '@/features/settings/gemini-maintenance'
+import {
+  ArtifactDownload,
+  useArtifactAccess,
+  useArtifactCatalog,
+} from './artifact-download'
 import { kernelCatalogQueryOptions } from './queries'
 
 type ReleaseOption = {
@@ -79,6 +84,20 @@ export function CragGeminiKernelRow({
   onOpenVersionMenu,
 }: CragGeminiKernelRowProps) {
   const qc = useQueryClient()
+  const access = useArtifactAccess(canEdit)
+  const downloadAllowed =
+    access.data?.products?.craggemini?.download_available === true
+  const artifactCatalog = useArtifactCatalog(
+    'craggemini',
+    canEdit && downloadAllowed
+  )
+  const catalogReleaseTags = useMemo(
+    () =>
+      (artifactCatalog.data?.releases ?? [])
+        .map((item) => item.tag)
+        .filter(Boolean),
+    [artifactCatalog.data?.releases]
+  )
   const maintenance = useQuery({
     ...maintenanceQueryOptions,
     enabled: canEdit,
@@ -144,13 +163,12 @@ export function CragGeminiKernelRow({
   )
   const installedVersion = payload?.version ?? null
 
+  const geminiPinTag = geminiPin?.tag
   const pinTag = supportsRemote
-    ? geminiPin?.tag || bundledReleases[0]?.id || null
+    ? geminiPinTag || bundledReleases[0]?.id || null
     : bundledReleases[0]?.id || null
   const pinVersion = pinTag
-    ? (supportsRemote && geminiPin?.tag === pinTag
-        ? geminiPin.version
-        : null) ||
+    ? (supportsRemote && geminiPinTag === pinTag ? geminiPin?.version : null) ||
       bundledReleases.find((item) => item.id === pinTag)?.version ||
       geminiReleaseVersionLabel(pinTag)
     : null
@@ -169,7 +187,8 @@ export function CragGeminiKernelRow({
     if (supportsRemote) {
       const candidates = [
         ...(remoteVersions || []),
-        ...(geminiPin?.tag ? [geminiPin.tag] : []),
+        ...catalogReleaseTags,
+        ...(geminiPinTag ? [geminiPinTag] : []),
       ]
       for (const tag of candidates) {
         if (!tag || byTag.has(tag)) continue
@@ -191,13 +210,39 @@ export function CragGeminiKernelRow({
     return Array.from(byTag.values())
   }, [
     bundledReleases,
-    geminiPin?.tag,
+    catalogReleaseTags,
+    geminiPinTag,
     hasInstalledPayload,
     installedVersion,
     pinTag,
     remoteVersions,
     supportsRemote,
   ])
+
+  const latestOption = useMemo<ReleaseOption | undefined>(() => {
+    if (supportsRemote) {
+      const remoteTop = remoteVersions?.[0]
+      const catalogTop = catalogReleaseTags[0]
+      let latestRemote = remoteTop || catalogTop
+      if (remoteTop && catalogTop) {
+        const order = compareGeminiVersions(
+          geminiReleaseVersionLabel(remoteTop),
+          geminiReleaseVersionLabel(catalogTop)
+        )
+        if (order !== null && order < 0) latestRemote = catalogTop
+      }
+      if (latestRemote) {
+        const hit = options.find((item) => item.tag === latestRemote)
+        if (hit) return hit
+      }
+      if (pinTag) {
+        const hit = options.find((item) => item.tag === pinTag)
+        if (hit) return hit
+      }
+      return options[0]
+    }
+    return options[0]
+  }, [catalogReleaseTags, options, pinTag, remoteVersions, supportsRemote])
 
   const effectiveSelected = useMemo(() => {
     if (supportsRemote) {
@@ -210,20 +255,9 @@ export function CragGeminiKernelRow({
   }, [options, selectedTag, supportsRemote])
 
   const resolvedTarget = useMemo<ReleaseOption | undefined>(() => {
-    if (effectiveSelected === 'latest') {
-      const latestRemote = remoteVersions?.[0]
-      if (latestRemote) {
-        const hit = options.find((item) => item.tag === latestRemote)
-        if (hit) return hit
-      }
-      if (pinTag) {
-        const hit = options.find((item) => item.tag === pinTag)
-        if (hit) return hit
-      }
-      return options[0]
-    }
+    if (effectiveSelected === 'latest') return latestOption
     return options.find((item) => item.tag === effectiveSelected)
-  }, [effectiveSelected, options, pinTag, remoteVersions])
+  }, [effectiveSelected, latestOption, options])
 
   const pinOption = pinTag
     ? options.find((item) => item.tag === pinTag)
@@ -268,6 +302,13 @@ export function CragGeminiKernelRow({
 
   function openConfirm(action: ConfirmAction) {
     if (!canEdit || busy || !snapshot) return
+    if (
+      ['install', 'repair', 'update_cli', 'update_native'].includes(
+        action.request.action
+      ) &&
+      !downloadAllowed
+    )
+      return
     setConfirm(action)
   }
 
@@ -292,7 +333,7 @@ export function CragGeminiKernelRow({
 
   function requestUpdate(
     target: ReleaseOption | undefined,
-    isPinUpgrade: boolean
+    mode: 'selected' | 'pin' | 'latest'
   ) {
     if (!canEdit || busy || !snapshot) return
     if (!target) {
@@ -301,9 +342,11 @@ export function CragGeminiKernelRow({
     }
     if (target.installed) {
       toast.success(
-        isPinUpgrade
+        mode === 'pin'
           ? `CRAGGemini 已是锁定版本 ${target.version}，无需升级`
-          : `CRAGGemini 已安装 ${target.version}，无需重复更新`
+          : mode === 'latest'
+            ? `CRAGGemini 已是最新版本 ${target.version}，无需更新`
+            : `CRAGGemini 已安装 ${target.version}，无需重复更新`
       )
       return
     }
@@ -315,12 +358,20 @@ export function CragGeminiKernelRow({
     }
     openConfirm({
       request: { action: 'update_native', release_id: target.tag },
-      title: isPinUpgrade
-        ? `将 CRAGGemini 升级到锁定版本 ${target.version} 并重启服务？`
-        : `将 CRAGGemini 更新到 ${target.version} 并重启服务？`,
+      title:
+        mode === 'pin'
+          ? `将 CRAGGemini 升级到锁定版本 ${target.version} 并重启服务？`
+          : mode === 'latest'
+            ? `将 CRAGGemini 一键更新到最新版本 ${target.version} 并重启服务？`
+            : `将 CRAGGemini 更新到 ${target.version} 并重启服务？`,
       description:
         '宿主机将完整验签并原子切换 CRAGGemini 载荷，随后重启 vm2api-gemini.service，同时保留上一版以供回滚。不会重启控制面或影响 Claude / Codex 槽位；若宿主仍有进行中的授权、终端或推理任务会拒绝变更。',
-      confirmText: isPinUpgrade ? '升级并重启' : '更新并重启',
+      confirmText:
+        mode === 'pin'
+          ? '升级并重启'
+          : mode === 'latest'
+            ? '更新到最新并重启'
+            : '更新并重启',
       targetLabel: `CRAGGemini ${target.version}（${target.tag}）`,
     })
   }
@@ -496,9 +547,21 @@ export function CragGeminiKernelRow({
             ) : null}
             <Link
               to='/crag-subscription'
+              search={{ product: 'craggemini' }}
               className='inline-flex text-sm text-primary underline underline-offset-4'
             >
               兑换槽位
+            </Link>
+            <Link
+              to='/crag-subscription'
+              search={{ product: 'craggemini' }}
+              hash='craggemini-cf-download'
+              className='inline-flex items-center gap-1 text-sm font-medium text-primary underline underline-offset-4'
+            >
+              <Download aria-hidden='true' className='size-3.5' />
+              {downloadAllowed
+                ? '前往下载页选择版本（CF 专线）'
+                : '订阅并解锁 CF 鉴权下载'}
             </Link>
             <Link
               to='/settings/$tab'
@@ -510,6 +573,13 @@ export function CragGeminiKernelRow({
             </Link>
           </div>
         ) : null}
+        <ArtifactDownload
+          product='craggemini'
+          enabled={canEdit}
+          tag={resolvedTarget?.tag || geminiPin?.tag}
+          showVersionPicker
+          showSystemInstall={false}
+        />
 
         {payload?.issue && !payloadReady ? (
           <p className='mt-2 text-base break-words text-destructive sm:text-sm'>
@@ -533,7 +603,8 @@ export function CragGeminiKernelRow({
                 onClick={() =>
                   openConfirm({
                     request: { action: 'repair' },
-                    title: '为 Antigravity CLI（agy）自动应用资格补丁并重启服务？',
+                    title:
+                      '为 Antigravity CLI（agy）自动应用资格补丁并重启服务？',
                     description:
                       '宿主机维护服务将复制当前 agy、验证并应用 4 字节资格补丁、原子切换目录并重启 vm2api-gemini.service，同时保留上一版以供回滚。',
                     confirmText: '应用补丁并重启',
@@ -700,7 +771,7 @@ export function CragGeminiKernelRow({
           <Button
             className='h-11'
             aria-label='安装 CRAGGemini 内核'
-            disabled={!canEdit || busy || !snapshot}
+            disabled={!canEdit || busy || !snapshot || !downloadAllowed}
             loading={
               (submit.isPending || running) &&
               (submit.variables?.action === 'install' ||
@@ -709,36 +780,70 @@ export function CragGeminiKernelRow({
             onClick={requestInstall}
           >
             <Download aria-hidden='true' />
-            安装 CRAGGemini
+            {effectiveSelected === 'latest' && latestOption
+              ? `一键安装最新 ${latestOption.version}`
+              : resolvedTarget
+                ? `安装 ${resolvedTarget.version}`
+                : '安装 CRAGGemini'}
           </Button>
         ) : (
           <>
             <Button
-              variant='outline'
               className='h-11'
-              aria-label={`更新 CRAGGemini 到 ${resolvedTarget?.version || '所选版本'}`}
-              disabled={!canEdit || busy || !snapshot || !resolvedTarget}
+              aria-label={`一键将 CRAGGemini 更新到最新版本${latestOption ? ` ${latestOption.version}` : ''}`}
+              disabled={
+                !canEdit ||
+                busy ||
+                !snapshot ||
+                !latestOption ||
+                !downloadAllowed
+              }
               loading={
                 (submit.isPending || running) &&
                 (submit.variables?.action === 'update_native' ||
                   job?.action === 'update_native')
               }
-              onClick={() => requestUpdate(resolvedTarget, false)}
+              onClick={() => requestUpdate(latestOption, 'latest')}
             >
-              <Download aria-hidden='true' />
-              更新到所选版本
+              <RefreshCw aria-hidden='true' />
+              一键更新到最新
+              {latestOption ? ` ${latestOption.version}` : ''}
             </Button>
-            {pinOption ? (
+            {effectiveSelected !== 'latest' ? (
               <Button
+                variant='outline'
                 className='h-11'
-                aria-label={`将 CRAGGemini 升级到锁定版本 ${pinOption.tag}`}
-                disabled={!canEdit || busy || !snapshot}
+                aria-label={`更新 CRAGGemini 到 ${resolvedTarget?.version || '所选版本'}`}
+                disabled={
+                  !canEdit ||
+                  busy ||
+                  !snapshot ||
+                  !resolvedTarget ||
+                  !downloadAllowed
+                }
                 loading={
                   (submit.isPending || running) &&
                   (submit.variables?.action === 'update_native' ||
                     job?.action === 'update_native')
                 }
-                onClick={() => requestUpdate(pinOption, true)}
+                onClick={() => requestUpdate(resolvedTarget, 'selected')}
+              >
+                <Download aria-hidden='true' />
+                更新到所选版本
+              </Button>
+            ) : null}
+            {pinOption ? (
+              <Button
+                variant='outline'
+                className='h-11'
+                aria-label={`将 CRAGGemini 升级到锁定版本 ${pinOption.tag}`}
+                disabled={!canEdit || busy || !snapshot || !downloadAllowed}
+                loading={
+                  (submit.isPending || running) &&
+                  (submit.variables?.action === 'update_native' ||
+                    job?.action === 'update_native')
+                }
+                onClick={() => requestUpdate(pinOption, 'pin')}
               >
                 <RefreshCw aria-hidden='true' />
                 升级到锁定版本 {pinOption.version}

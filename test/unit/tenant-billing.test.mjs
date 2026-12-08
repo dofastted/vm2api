@@ -3,13 +3,18 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { getCacheRuntime, initCacheRuntime } from '../../src/lib/cache/index.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 
-function tmpRepo() {
+async function tmpRepo(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-billing-'))
-  const db = createDatabase({ dataDir: dir })
-  return { dir, db, logs: new UsageLogsRepo(db) }
+  const testDb = await openTestDatabase({ dataDir: dir, prefix: 'tenant_billing' })
+  t.after(async () => {
+    await testDb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  return { dir, db: testDb.db, testDb, logs: new UsageLogsRepo(testDb.db, { pgPool: testDb.pgPool }) }
 }
 
 function row(partial) {
@@ -28,8 +33,8 @@ function row(partial) {
   }
 }
 
-test('ownerBilling and query hide other tenants', () => {
-  const { logs, db } = tmpRepo()
+test('ownerBilling and query hide other tenants', async (t) => {
+  const { logs, db } = await tmpRepo(t)
   db.prepare(
     "INSERT INTO vms (id, name, vm_json, owner_user_id, origin) VALUES ('vm-a','a','{}','user-a','user_created')",
   ).run()
@@ -58,12 +63,297 @@ test('ownerBilling and query hide other tenants', () => {
   assert.equal(logs.belongsToOwner('r2', 'user-a'), false)
 })
 
-test('ownerBilling exposes official cost next to rate-multiplied cost', () => {
-  const { logs } = tmpRepo()
+test('ownerBilling exposes official cost next to rate-multiplied cost', async (t) => {
+  const { logs } = await tmpRepo(t)
   logs.insertSummary(row({ id: 'm1', request_id: 'rm1', vm_id: 'vm-x', total_cost: 1, actual_cost: 2 }))
   const billed = logs.ownerBilling({ groupBy: 'vm' })
   assert.equal(billed.totals.cost_usd, 2)
   assert.equal(billed.totals.official_cost_usd, 1)
   assert.equal(billed.items[0].cost_usd, 2)
   assert.equal(billed.items[0].official_cost_usd, 1)
+})
+
+test('billingStats and billingStatsAsync push aligned windows and healthBuckets into SQL on PG18 without raw event scans', async (t) => {
+  const { logs, db } = await tmpRepo(t)
+  const now = Date.parse('2026-11-20T12:00:00.000Z')
+  const H = 3600_000
+  const DAY = 24 * H
+  const at = (ms) => new Date(now - ms).toISOString()
+
+  const insert = (id, partial) =>
+    logs.insertSummary({
+      id,
+      request_id: `req-${id}`,
+      created_at: partial.created_at,
+      status: partial.status ?? 200,
+      vm_id: partial.vm_id ?? 'vm-a',
+      account_id: partial.account_id ?? 'acc-1',
+      input_tokens: partial.input_tokens ?? 0,
+      output_tokens: partial.output_tokens ?? 0,
+      cache_read_tokens: partial.cache_read_tokens ?? 0,
+      cache_creation_tokens: partial.cache_creation_tokens ?? 0,
+      total_cost: partial.total_cost ?? 0,
+      actual_cost: partial.actual_cost ?? partial.total_cost ?? 0,
+      pricing_model: partial.pricing_model ?? 'claude-sonnet-4',
+      upstream_model: partial.upstream_model ?? null,
+      model: partial.model ?? null,
+      error_code: partial.error_code ?? null,
+    })
+
+  // Exact 5h boundary (inside), 1ms before 5h boundary (outside 5h, inside 7d),
+  // negative cost clamping, unpriced with/without tokens, Fable inside/outside 7d_oi,
+  // and 24h health error slot.
+  insert('b1', { created_at: at(4 * H), input_tokens: 10, total_cost: 0.01 })
+  insert('b2', { created_at: at(4 * H + 1), input_tokens: 20, total_cost: 0.02 })
+  insert('b3', { created_at: at(H), input_tokens: 7, total_cost: -5 })
+  insert('b4', { created_at: at(2 * H), input_tokens: 5, pricing_model: 'unpriced' })
+  insert('b5', { created_at: at(3 * H), input_tokens: 0, pricing_model: 'unpriced' })
+  insert('b6', { created_at: at(2 * DAY), input_tokens: 100, total_cost: 0.5, upstream_model: 'claude-fable-5-2' })
+  insert('b7', { created_at: at(4 * DAY + 1), input_tokens: 1000, total_cost: 9, upstream_model: 'claude-fable-5-2' })
+  insert('b8', { created_at: at(10 * 60_000), status: 500, error_code: 'api_error', input_tokens: 0, total_cost: 0 })
+  // Unparseable timestamp must not land in aligned windows or healthBuckets.
+  db.prepare(
+    `INSERT INTO usage_logs (id, request_id, created_at, account_id, vm_id, status, input_tokens, total_cost)
+     VALUES ('log_bad', 'req-bad', 'not-a-date', 'acc-1', 'vm-a', 200, 999, 7)`,
+  ).run()
+
+  const accountWindows = [
+    {
+      account_id: 'acc-1',
+      vm_id: 'vm-a',
+      reset_5h: new Date(now + H).toISOString(),
+      reset_7d: new Date(now + 2 * DAY).toISOString(),
+      reset_7d_oi: new Date(now + 3 * DAY).toISOString(),
+    },
+    { account_id: 'acc-2', vm_id: 'vm-b', reset_5h: new Date(now + H).toISOString() },
+  ]
+
+  const executedSql = []
+  const origReadRowsAsync = logs._readRowsAsync.bind(logs)
+  logs._readRowsAsync = async (sql, params = []) => {
+    executedSql.push(String(sql))
+    return origReadRowsAsync(sql, params)
+  }
+
+  const syncStats = logs.billingStats({ now, accountWindows })
+  const asyncStats = await logs.billingStatsAsync({ now, accountWindows })
+
+  const usageLogQueries = executedSql.filter((s) => /\bFROM\s+usage_logs\b/i.test(s))
+  assert.equal(usageLogQueries.length, 2, 'aligned billingStatsAsync must run only 1 rollup + 1 grouped health query')
+  assert.ok(
+    usageLogQueries.every((s) => /\bGROUP BY\b/i.test(s)),
+    'every usage_logs query in billingStatsAsync must aggregate in SQL (zero raw event streaming)',
+  )
+  assert.ok(
+    usageLogQueries.some(
+      (s) => /EXTRACT\(EPOCH FROM created_at::timestamptz\)/i.test(s) && /GROUP BY 1, 2, 3/i.test(s),
+    ),
+    'PG18 healthBuckets must bucket 30m slots directly in SQL',
+  )
+
+  for (const stats of [syncStats, asyncStats]) {
+    const acc = stats.accounts.find((a) => a.account_id === 'acc-1')
+    assert.ok(acc)
+    assert.deepEqual(
+      {
+        requests: acc.window_5h.requests,
+        prompt_tokens: acc.window_5h.prompt_tokens,
+        total_cost: acc.window_5h.total_cost,
+        unpriced: acc.window_5h.unpriced,
+      },
+      { requests: 5, prompt_tokens: 22, total_cost: 0.01, unpriced: 1 },
+    )
+    assert.deepEqual(
+      {
+        requests: acc.window_7d.requests,
+        prompt_tokens: acc.window_7d.prompt_tokens,
+        total_cost: acc.window_7d.total_cost,
+      },
+      { requests: 8, prompt_tokens: 1142, total_cost: 9.53 },
+    )
+    assert.deepEqual(acc.window_fable, {
+      cost: 0.5,
+      tokens: 100,
+      requests: 1,
+      unpriced: 0,
+      start: new Date(now - 4 * DAY).toISOString(),
+    })
+    assert.equal(acc.health_24h.length, 48)
+    assert.deepEqual(acc.health_24h[47], [0, 1], 'recent 500 error lands in slot 47')
+    assert.equal(
+      acc.health_24h.reduce((sum, [ok, err]) => sum + ok + err, 0),
+      6,
+      '24h health counts 5 successes + 1 error and excludes >24h and unparseable rows',
+    )
+    assert.equal(
+      stats.accounts.find((a) => a.account_id === 'acc-2'),
+      undefined,
+    )
+  }
+})
+
+test('billingStatsAsync isolates cache from routine panel mutations and coalesces concurrent bypass refreshes', async (t) => {
+  const { logs } = await tmpRepo(t)
+  logs.insertSummary(row({ id: 'c1', request_id: 'rc1', vm_id: 'vm-a', total_cost: 1.5, actual_cost: 1.5 }))
+
+  const redisUrl = String(process.env.VM2API_TEST_REDIS_URL || '').trim()
+  await initCacheRuntime({
+    redisConfig: redisUrl ? { enabled: true, url: redisUrl } : { enabled: false },
+    cacheConfig: { enabled: true, defaultTtlMs: 15_000, dashboardTtlMs: 15_000 },
+  })
+  const cacheRt = getCacheRuntime()
+  t.after(async () => {
+    await cacheRt.client?.close?.().catch?.(() => {})
+  })
+  await cacheRt.invalidateAllCaches({ broadcast: false })
+
+  let computes = 0
+  const origCompute = logs._computeBillingStatsAsync.bind(logs)
+  logs._computeBillingStatsAsync = async (opts) => {
+    computes += 1
+    await new Promise((r) => setTimeout(r, 20))
+    return origCompute(opts)
+  }
+
+  const first = await logs.billingStatsAsync()
+  assert.equal(computes, 1)
+  assert.equal(first.total.requests, 1)
+
+  // Routine metadata/counter mutations on accounts/settings/credential_lifecycles/vms/proxies
+  // invalidate `panel`, but must NOT evict `billing-stats`.
+  cacheRt.onDbTablesMutated(['accounts', 'settings', 'credential_lifecycles', 'vms', 'proxies'])
+  await new Promise((r) => setTimeout(r, 15))
+  const second = await logs.billingStatsAsync()
+  assert.equal(computes, 1, 'routine panel table mutations must not evict billing-stats cache')
+  assert.equal(second.total.requests, 1)
+
+  // Explicit billing invalidation (e.g., reprice/prune) MUST evict `billing-stats`.
+  logs.invalidateBillingCache()
+  await new Promise((r) => setTimeout(r, 15))
+  await logs.billingStatsAsync()
+  assert.equal(computes, 2, 'invalidateBillingCache must evict billing-stats cache')
+
+  // Concurrent ?refresh=1 (bypass=true) polls must still coalesce via in-process singleflight.
+  const [b1, b2, b3] = await Promise.all([
+    logs.billingStatsAsync({ bypass: true }),
+    logs.billingStatsAsync({ bypass: true }),
+    logs.billingStatsAsync({ bypass: true }),
+  ])
+  assert.equal(computes, 3, 'concurrent bypass=true refreshes must coalesce into a single computation')
+  assert.equal(b1.total.requests, 1)
+  assert.equal(b2.total.requests, 1)
+  assert.equal(b3.total.requests, 1)
+})
+
+test('billingRollupQuery avoids PG18 JIT explosion at 120 aligned windows and preserves exact-match null fable priority', async (t) => {
+  const { logs, testDb } = await tmpRepo(t)
+  const now = Date.UTC(2026, 11, 7, 12, 0, 0)
+  const HOUR = 3_600_000
+  const DAY = 86_400_000
+  const nowIso = new Date(now).toISOString()
+
+  // Seed 10,000 rows across 120 accounts + 1 exact-match row whose reset_7d_oi is NULL
+  // while another window for the same account_id has reset_7d_oi set (must NOT leak across priority levels).
+  await testDb.pgPool.query(
+    `
+    INSERT INTO usage_logs (
+      id, created_at, vm_id, account_id, final_account_id, usage_account_id,
+      model, upstream_model, pricing_model, status,
+      input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+      input_cost, output_cost, cache_read_cost, cache_creation_cost, total_cost
+    )
+    SELECT
+      'jit-' || g,
+      to_char((($1::timestamptz) - ((g % 10080) || ' minutes')::interval) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+      'vm-' || (g % 120),
+      'acct-' || (g % 120),
+      'acct-' || (g % 120),
+      'acct-' || (g % 120),
+      CASE WHEN g % 7 = 0 THEN 'claude-fable-4' ELSE 'claude-sonnet-4-6' END,
+      CASE WHEN g % 7 = 0 THEN 'claude-fable-4' ELSE 'claude-sonnet-4-6' END,
+      'claude-sonnet-4-6',
+      200,
+      100, 50, 200, 10,
+      0.01, 0.01, 0.005, 0.005, 0.03
+    FROM generate_series(1, 10000) AS g
+    `,
+    [nowIso],
+  )
+  await testDb.pgPool.query('ANALYZE usage_logs')
+
+  const accountWindows = [
+    // Exact match for (acct-0, vm-0) with reset_7d_oi = null must win over the second entry for acct-0.
+    {
+      account_id: 'acct-0',
+      vm_id: 'vm-0',
+      reset_5h: new Date(now + 2 * HOUR).toISOString(),
+      reset_7d: new Date(now + 3 * DAY).toISOString(),
+      reset_7d_oi: null,
+    },
+    {
+      account_id: 'acct-0',
+      vm_id: 'vm-other',
+      reset_5h: new Date(now + 4 * HOUR).toISOString(),
+      reset_7d: new Date(now + 6 * DAY).toISOString(),
+      reset_7d_oi: new Date(now + 2 * DAY).toISOString(),
+    },
+    ...Array.from({ length: 119 }, (_, idx) => {
+      const i = idx + 1
+      return {
+        account_id: `acct-${i}`,
+        vm_id: `vm-${i}`,
+        reset_5h: new Date(now + ((i % 4) + 1) * HOUR).toISOString(),
+        reset_7d: new Date(now + ((i % 6) + 1) * DAY).toISOString(),
+        reset_7d_oi: i % 3 === 0 ? new Date(now + 2 * DAY).toISOString() : null,
+      }
+    }),
+  ]
+
+  const todayStart = new Date(now - 12 * HOUR).toISOString()
+  const fiveHStart = new Date(now - 5 * HOUR).toISOString()
+  const sevenDStart = new Date(now - 7 * DAY).toISOString()
+  const rollup = logs._billingRollupQuery({ accountWindows, todayStart, fiveHStart, sevenDStart, now })
+
+  assert.match(rollup.sql, /\bwin_exact\b[\s\S]*\bAS MATERIALIZED\b/)
+  assert.match(rollup.sql, /\bscoped AS MATERIALIZED\b/)
+  assert.doesNotMatch(rollup.sql, /WHEN account_id = \?/, 'must not emit per-account CASE WHEN chains')
+
+  let pIdx = 0
+  const pgSql = rollup.sql.replace(/\?/g, () => `$${++pIdx}`)
+  const client = await testDb.pgPool.connect()
+  try {
+    await client.query('BEGIN')
+    await client.query('SET LOCAL jit = on')
+    const t0 = performance.now()
+    const exp = await client.query(`EXPLAIN (ANALYZE) ${pgSql}`, rollup.params)
+    const elapsedMs = performance.now() - t0
+    await client.query('COMMIT')
+    const planText = exp.rows.map((r) => r['QUERY PLAN']).join('\n')
+    assert.ok(elapsedMs < 3000, `expected <3000ms under PG18 jit=on with 120 windows, got ${elapsedMs.toFixed(1)}ms`)
+    assert.doesNotMatch(
+      planText,
+      /Optimization [1-9]\d{3,}\./,
+      `unexpected multi-second JIT optimization:\n${planText}`,
+    )
+  } finally {
+    client.release()
+  }
+
+  const stats = await logs.billingStatsAsync({ accountWindows, now, bypass: true })
+  const syncStats = logs.billingStats({ accountWindows, now })
+  assert.deepEqual(stats.total, syncStats.total)
+  assert.deepEqual(stats.today, syncStats.today)
+  const acct0 = stats.accounts.find((a) => a.account_id === 'acct-0' && a.vm_id === 'vm-0')
+  assert.ok(acct0, 'acct-0/vm-0 must be present')
+  assert.equal(acct0.window_fable, null, 'exact window with reset_7d_oi=null must not inherit fallback reset_7d_oi')
+
+  const acct3 = stats.accounts.find((a) => a.account_id === 'acct-3' && a.vm_id === 'vm-3')
+  assert.ok(
+    acct3?.window_fable && acct3.window_fable.requests > 0,
+    'acct-3 custom reset_7d_oi fable bucket must populate',
+  )
+  assert.deepEqual(
+    acct3.window_fable,
+    syncStats.accounts.find((a) => a.account_id === 'acct-3' && a.vm_id === 'vm-3')?.window_fable,
+  )
 })

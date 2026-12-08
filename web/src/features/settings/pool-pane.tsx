@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link } from '@tanstack/react-router'
+import type { PoolStrategy } from '@/types/panel-routing'
 import {
   ArrowRightLeft,
   Armchair,
@@ -28,6 +29,10 @@ import {
   FAILOVER_DEFAULTS,
   POOL_DEFAULTS,
   effectiveSeatCap,
+  normalizeModeBBuilderProfile,
+  normalizeModeBMaxBuilders,
+  normalizePoolStrategy,
+  type ModeBBuilderProfile,
 } from './routing-draft'
 import {
   ChipGroup,
@@ -51,13 +56,29 @@ type PoolPaneProps = {
   pendingCards?: Partial<Record<'strategy' | 'seats' | 'queue', boolean>>
 }
 
+const MODE_B_BUILDER_PROFILE_OPTIONS: readonly {
+  value: ModeBBuilderProfile
+  label: string
+}[] = [
+  { value: 'auto', label: '自动（按服务器 CPU 与内存压力动态调整）' },
+  { value: 'eco', label: '节能单路（固定 1 路，最低内存占用）' },
+  { value: 'balanced', label: '均衡多路（最高 3 路，承压时自动回退单路）' },
+  { value: 'performance', label: '高性能多路（积极并发，临界时自动回退）' },
+]
+
 function numOf(source: Obj, key: string, fallback: number): number {
   const n = Number(source[key] ?? fallback)
   return Number.isFinite(n) ? n : fallback
 }
 
+const STRATEGY_LABEL: Record<PoolStrategy, string> = {
+  balanced: '平衡',
+  fill: '填充',
+  cache_first: '缓存优先',
+}
+
 const STRATEGIES: {
-  id: 'balanced' | 'fill'
+  id: PoolStrategy
   title: string
   desc: string
   demo: number[]
@@ -66,16 +87,23 @@ const STRATEGIES: {
   {
     id: 'balanced',
     title: '平衡',
-    desc: '新设备先去占用比例最低的 VM，负载摊平，单台额度消耗慢。',
+    desc: '同优先级内按权重加权平滑分摊请求，各账号额度消耗更均匀。',
     demo: [2, 1, 3],
     next: 1,
   },
   {
     id: 'fill',
     title: '填充',
-    desc: '新设备先去占用比例最高、还没满的 VM，集中用满少数几台，其它保持空闲。',
+    desc: '同优先级内优先按权重填满在线账号，再启用下一账号，减少空闲账号唤醒。',
     demo: [4, 3, 1],
     next: 1,
+  },
+  {
+    id: 'cache_first',
+    title: '缓存优先',
+    desc: '同优先级内优先复用已有会话或本地缓存命中的账号，未命中再按权重分配。',
+    demo: [3, 2, 1],
+    next: 0,
   },
 ]
 
@@ -83,14 +111,14 @@ function StrategyCards({
   value,
   onChange,
 }: {
-  value: 'balanced' | 'fill'
-  onChange: (next: 'balanced' | 'fill') => void
+  value: PoolStrategy
+  onChange: (next: PoolStrategy) => void
 }) {
   return (
     <div
       role='radiogroup'
-      aria-label='开席策略'
-      className='grid gap-3 sm:grid-cols-2'
+      aria-label='分配策略'
+      className='grid gap-3 sm:grid-cols-3'
     >
       {STRATEGIES.map((strategy) => {
         const selected = strategy.id === value
@@ -135,7 +163,7 @@ function StrategyCards({
                     )}
                   >
                     VM {String.fromCharCode(65 + index)}
-                    {index === strategy.next ? ' ← 下一席' : ''}
+                    {index === strategy.next ? ' ← 优先分配' : ''}
                   </div>
                   <SeatCells
                     used={used}
@@ -229,10 +257,8 @@ function QueueTimeline({
       ))}
       <p className='text-[11px] leading-4 text-muted-foreground'>
         红线 = 总重试时限 {fmtDuration(deadline)}
-        ，任何等待都不会越过它；超时返回 529 <code>
-          pool_queue_timeout
-        </code>{' '}
-        并带 retry-after。
+        ，排队与重试等待均不会超过此时限；超时将返回 529（
+        <code>pool_queue_timeout</code>）并附带 Retry-After。
       </p>
     </div>
   )
@@ -298,7 +324,7 @@ export function PoolPane({
   pending = false,
   pendingCards,
 }: PoolPaneProps) {
-  const strategy = pool.strategy === 'fill' ? 'fill' : 'balanced'
+  const strategy = normalizePoolStrategy(pool.strategy)
   const resetPriority = pool.reset_priority !== false
   const physicalSlots = Math.min(
     SEAT_CAP_MAX,
@@ -335,21 +361,34 @@ export function PoolPane({
   }, [open])
 
   const begin = (kind: PoolDialog) => {
+    const accountCap = Math.min(
+      3,
+      Math.max(
+        1,
+        numOf(
+          failover,
+          'max_accounts_per_request',
+          FAILOVER_DEFAULTS.max_accounts_per_request
+        ) || FAILOVER_DEFAULTS.max_accounts_per_request
+      )
+    )
+    const maxSwitchesAllowed = Math.max(0, accountCap - 1)
+    const rawSwitches = Math.max(
+      0,
+      Math.floor(
+        numOf(
+          failover,
+          'max_account_switches',
+          FAILOVER_DEFAULTS.max_account_switches
+        )
+      )
+    )
     setDrafts({
       pool: { ...pool },
       failover: {
         ...failover,
-        max_accounts_per_request: Math.min(
-          3,
-          Math.max(
-            1,
-            numOf(
-              failover,
-              'max_accounts_per_request',
-              FAILOVER_DEFAULTS.max_accounts_per_request
-            ) || FAILOVER_DEFAULTS.max_accounts_per_request
-          )
-        ),
+        max_accounts_per_request: accountCap,
+        max_account_switches: Math.min(rawSwitches, maxSwitchesAllowed),
       },
       inference: { ...inference },
     })
@@ -378,6 +417,12 @@ export function PoolPane({
       onInferenceChange({
         session_slots: inferenceDraft.session_slots,
         prewarm_enabled: inferenceDraft.prewarm_enabled === true,
+        mode_b_builder_profile: normalizeModeBBuilderProfile(
+          inferenceDraft.mode_b_builder_profile
+        ),
+        mode_b_max_builders: normalizeModeBMaxBuilders(
+          inferenceDraft.mode_b_max_builders
+        ),
       })
       onPoolChange({
         max_primary_sessions: poolDraft.max_primary_sessions ?? null,
@@ -411,11 +456,23 @@ export function PoolPane({
   const poolDraft = drafts.pool
   const failoverDraft = drafts.failover
   const inferenceDraft = drafts.inference
+  const draftAccountCap = Math.min(
+    3,
+    Math.max(
+      1,
+      numOf(
+        failoverDraft,
+        'max_accounts_per_request',
+        FAILOVER_DEFAULTS.max_accounts_per_request
+      )
+    )
+  )
+  const draftMaxSwitchesCap = Math.max(0, draftAccountCap - 1)
   const dialogTitle =
     open === 'strategy'
-      ? '开席策略'
+      ? '分配策略'
       : open === 'seats'
-        ? '席位容量'
+        ? '并发位容量'
         : open === 'queue'
           ? '排队等待'
           : '重试与切号'
@@ -427,8 +484,8 @@ export function PoolPane({
         <SummaryButton
           icon={Layers}
           title='分配策略'
-          value={`${strategy === 'fill' ? '填充' : '平衡'}${resetPriority ? ' · 临近重置优先' : ''}`}
-          desc='Claude 新 session 开席的优先顺序'
+          value={`${STRATEGY_LABEL[strategy]}${resetPriority ? ' · 临近重置优先' : ''}`}
+          desc='Anthropic / Claude 账号池默认选号策略（OpenAI 未单独覆盖时一并沿用）'
           pending={pendingCards ? !!pendingCards.strategy : pending}
           disabled={saving}
           buttonRef={(node) => {
@@ -438,9 +495,9 @@ export function PoolPane({
         />
         <SummaryButton
           icon={Armchair}
-          title='席位容量'
-          value={`${seatCap} 席 / VM`}
-          desc='对话结束即释放'
+          title='并发位容量'
+          value={`${seatCap} 个 / 实例`}
+          desc='按活跃会话占用，请求结束后即释放'
           pending={pendingCards ? !!pendingCards.seats : pending}
           disabled={saving}
           buttonRef={(node) => {
@@ -511,7 +568,7 @@ export function PoolPane({
             {open === 'strategy' ? (
               <>
                 <StrategyCards
-                  value={poolDraft.strategy === 'fill' ? 'fill' : 'balanced'}
+                  value={normalizePoolStrategy(poolDraft.strategy)}
                   onChange={(next) => updateDraft('pool', { strategy: next })}
                 />
                 <div className='flex items-center justify-between gap-4 rounded-md border px-3 py-2.5'>
@@ -534,9 +591,9 @@ export function PoolPane({
             {open === 'seats' ? (
               <>
                 <div className='space-y-2'>
-                  <Label>每台 VM 席位上限</Label>
+                  <Label>每台实例并发位上限</Label>
                   <ChipGroup
-                    label='每台 VM 席位上限'
+                    label='每台实例并发位上限'
                     value={Math.min(
                       SEAT_CAP_MAX,
                       Math.max(
@@ -571,7 +628,7 @@ export function PoolPane({
                   <FamilyLimitSelect
                     label='主会话上限'
                     min={1}
-                    emptyText='跟随 VM 物理席位上限'
+                    emptyText='跟随实例物理并发位上限'
                     value={
                       typeof poolDraft.max_primary_sessions === 'number'
                         ? poolDraft.max_primary_sessions
@@ -587,7 +644,7 @@ export function PoolPane({
                   <FamilyLimitSelect
                     label='每会话子代理上限'
                     min={0}
-                    emptyText='关闭(子代理各占一个执行位)'
+                    emptyText='不限（每个子代理单独占用 1 个并发位）'
                     value={
                       typeof poolDraft.max_subagents_per_session === 'number'
                         ? poolDraft.max_subagents_per_session
@@ -602,8 +659,7 @@ export function PoolPane({
                   <div>
                     <Label htmlFor='crag-prewarm'>CRAG 原生会话预热</Label>
                     <p className='text-xs leading-5 text-muted-foreground'>
-                      开启后预热可运行槽位的一半，向下取整。VM
-                      内存不足时自动减少；关闭只停用预热，不关闭正常会话。保存后内核空闲时生效。
+                      开启后提前预热可用实例的一半（向下取整），内存紧张时自动缩减；关闭仅停止新预热，不影响正常会话。保存后在实例空闲时生效。
                     </p>
                   </div>
                   <Switch
@@ -614,6 +670,61 @@ export function PoolPane({
                     }
                   />
                 </div>
+                <div className='flex flex-wrap items-center justify-between gap-3 rounded-md border px-3 py-2.5'>
+                  <div className='min-w-44 flex-1'>
+                    <Label htmlFor='crag-mode-b-builder-profile'>
+                      CRAG Mode B Builder 并发策略
+                    </Label>
+                    <p className='text-xs leading-5 text-muted-foreground'>
+                      默认按服务器 CPU 与内存压力动态调节 Mode B Builder
+                      并发数，资源吃紧时自动回退单路；保存后同步到各 Claude
+                      实例并在空闲时生效。
+                    </p>
+                  </div>
+                  <select
+                    id='crag-mode-b-builder-profile'
+                    aria-label='CRAG Mode B Builder 并发策略'
+                    className='max-w-full rounded-md border bg-background px-2 py-1.5 text-sm'
+                    value={normalizeModeBBuilderProfile(
+                      inferenceDraft.mode_b_builder_profile
+                    )}
+                    onChange={(event) =>
+                      updateDraft('inference', {
+                        mode_b_builder_profile: normalizeModeBBuilderProfile(
+                          event.target.value
+                        ),
+                      })
+                    }
+                  >
+                    {MODE_B_BUILDER_PROFILE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className='flex flex-wrap items-center justify-between gap-3 rounded-md border px-3 py-2.5'>
+                  <div className='min-w-44 flex-1'>
+                    <Label>CRAG Mode B 最大 Builder 并发上限</Label>
+                    <p className='text-xs leading-5 text-muted-foreground'>
+                      可选 1–20
+                      硬上限；留空则由上方策略结合服务器核数与负载自动决定。
+                    </p>
+                  </div>
+                  <FamilyLimitSelect
+                    label='CRAG Mode B 最大 Builder 并发上限'
+                    min={1}
+                    emptyText='跟随策略自动调整'
+                    value={normalizeModeBMaxBuilders(
+                      inferenceDraft.mode_b_max_builders
+                    )}
+                    onChange={(value) =>
+                      updateDraft('inference', {
+                        mode_b_max_builders: normalizeModeBMaxBuilders(value),
+                      })
+                    }
+                  />
+                </div>
               </>
             ) : null}
             {open === 'queue' ? (
@@ -621,6 +732,7 @@ export function PoolPane({
                 <SliderSetting
                   id='pool-queue-max'
                   label='允许排队数量'
+                  desc='全池总排队请求上限；达到上限后新请求直接返回 529 过载保护。'
                   value={numOf(poolDraft, 'queue_max', POOL_DEFAULTS.queue_max)}
                   min={1}
                   max={999}
@@ -634,17 +746,18 @@ export function PoolPane({
                 <SliderSetting
                   id='pool-fallback-wait'
                   label='全局等待'
+                  desc='所有兼容账号均无空闲并发位时，新请求在全局队列中的最长等待时长；超时返回 529 并附带 Retry-After。'
                   value={numOf(
                     poolDraft,
                     'fallback_wait_timeout_ms',
                     POOL_DEFAULTS.fallback_wait_timeout_ms
                   )}
                   min={1000}
-                  max={120000}
+                  max={300000}
                   step={1000}
                   format={fmtDuration}
                   fallback={POOL_DEFAULTS.fallback_wait_timeout_ms}
-                  presets={[10000, 30000, 60000, 120000]}
+                  presets={[10000, 30000, 60000, 120000, 300000]}
                   onChange={(value) =>
                     updateDraft('pool', {
                       fallback_wait_timeout_ms: value,
@@ -666,6 +779,7 @@ export function PoolPane({
                 <SliderSetting
                   id='failover-total-deadline'
                   label='总重试时限'
+                  desc='单次请求在同号重试与跨号切换上的累计最长时间；超过后立即结束并返回最后一次错误。'
                   value={numOf(
                     failoverDraft,
                     'total_retry_deadline_ms',
@@ -686,7 +800,7 @@ export function PoolPane({
                 <SliderSetting
                   id='failover-stream-idle'
                   label='流空闲超时'
-                  desc='上游流连续无事件超过此时长即断开；大文件 Write 会被上游整段缓冲，过短会误断。未在面板设置时可用控制面环境变量 KIN_STREAM_IDLE_TIMEOUT（毫秒）。保存后各槽 kernel 会在没有请求时自动重启以应用新值。'
+                  desc='上游流式响应连续无事件超过此时长即判定断开；大文件 Write 可能被上游整段缓冲，设得过短容易误断。未配置时读取 KIN_STREAM_IDLE_TIMEOUT（毫秒）；保存后实例将在无进行中请求时自动热重载新值。'
                   value={numOf(
                     failoverDraft,
                     'stream_idle_timeout_ms',
@@ -710,10 +824,9 @@ export function PoolPane({
                       工具参数流式下发
                     </Label>
                     <p className='text-xs leading-5 text-muted-foreground'>
-                      默认开启。给所有自定义工具加 eager_input_streaming（官方
-                      Claude Code
-                      直连官方地址并开启细粒度工具流式时的形态），大文件 Write
-                      内容边生成边下发，避免经中转时长静默触发空闲超时。显式关闭后恢复整段缓冲；客户端自带的布尔值优先。
+                      默认开启。为自定义工具附带 eager_input_streaming（与官方
+                      Claude Code 直连时的细粒度工具流式形态一致），大文件 Write
+                      边生成边下发，避免长时间静默触发空闲超时。关闭后恢复整段缓冲；客户端显式指定的值优先。
                     </p>
                   </div>
                   <Switch
@@ -727,6 +840,7 @@ export function PoolPane({
                 <SliderSetting
                   id='failover-oauth-cooldown'
                   label='OAuth 401 冷却'
+                  desc='账号遇到 401 认证异常后暂停调度的冷却时长；期满后自动尝试恢复候选。'
                   value={numOf(
                     failoverDraft,
                     'oauth_401_cooldown_ms',
@@ -747,6 +861,7 @@ export function PoolPane({
                 <StepperSetting
                   id='failover-same-retries'
                   label='同 VM 重试'
+                  desc='同一账号遇瞬态超时或连接抖动时的最大原地重试次数；设为 0 则直接切号。'
                   value={numOf(
                     failoverDraft,
                     'max_same_account_retries',
@@ -765,6 +880,7 @@ export function PoolPane({
                 <SliderSetting
                   id='failover-same-delay'
                   label='同 VM 重试间隔'
+                  desc='同一账号原地重试前的等待间隔；设为 0 ms 表示立即重试。'
                   value={numOf(
                     failoverDraft,
                     'same_account_retry_delay_ms',
@@ -806,42 +922,66 @@ export function PoolPane({
                 <StepperSetting
                   id='failover-accounts'
                   label='单请求账号总数'
-                  desc='包含首号，最多 3 个；达到上限后直接返回最后一次错误，不再尝试新账号。'
-                  value={numOf(
-                    failoverDraft,
-                    'max_accounts_per_request',
-                    FAILOVER_DEFAULTS.max_accounts_per_request
-                  )}
+                  desc='包含首号，最多 3 个（Web 权威总上限，统一约束 Claude VM / API / Codex 池）；达到上限直接返回最后一次错误，不再尝试新账号。'
+                  value={draftAccountCap}
                   min={1}
                   max={3}
                   unit='个'
                   fallback={FAILOVER_DEFAULTS.max_accounts_per_request}
-                  onChange={(value) =>
-                    updateDraft('failover', { max_accounts_per_request: value })
-                  }
+                  onChange={(value) => {
+                    const nextCap = Math.min(3, Math.max(1, value))
+                    const nextSwitchCap = Math.max(0, nextCap - 1)
+                    const currentSwitches = Math.max(
+                      0,
+                      Math.floor(
+                        numOf(
+                          failoverDraft,
+                          'max_account_switches',
+                          FAILOVER_DEFAULTS.max_account_switches
+                        )
+                      )
+                    )
+                    updateDraft('failover', {
+                      max_accounts_per_request: nextCap,
+                      max_account_switches: Math.min(
+                        currentSwitches,
+                        nextSwitchCap
+                      ),
+                    })
+                  }}
                 />
                 <StepperSetting
                   id='failover-switches'
                   label='切号上限'
-                  desc='严格限制切号次数，同时受上方账号总数限制。上游拒答拦截直接返回，不切号。'
-                  value={numOf(
-                    failoverDraft,
-                    'max_account_switches',
-                    FAILOVER_DEFAULTS.max_account_switches
+                  desc='最多切号次数（不含首号，受上方「单请求账号总数 − 1」封顶）；上游 400 与拒答拦截直接返回，不切号。'
+                  value={Math.min(
+                    Math.max(
+                      0,
+                      numOf(
+                        failoverDraft,
+                        'max_account_switches',
+                        draftMaxSwitchesCap
+                      )
+                    ),
+                    draftMaxSwitchesCap
                   )}
                   min={0}
-                  max={50}
+                  max={draftMaxSwitchesCap}
                   unit='次'
-                  fallback={FAILOVER_DEFAULTS.max_account_switches}
+                  fallback={draftMaxSwitchesCap}
                   onChange={(value) =>
                     updateDraft('failover', {
-                      max_account_switches: value,
+                      max_account_switches: Math.min(
+                        Math.max(0, value),
+                        draftMaxSwitchesCap
+                      ),
                     })
                   }
                 />
                 <StepperSetting
                   id='failover-total'
                   label='总尝试'
+                  desc='单次请求含首号、同号重试与跨号切换在内的最大尝试次数上限。'
                   value={numOf(
                     failoverDraft,
                     'max_total_attempts',
@@ -866,8 +1006,8 @@ export function PoolPane({
                   }
                   options={
                     [
-                      ['realtime', 'realtime · 实时'],
-                      ['verified', 'verified · 校验后'],
+                      ['realtime', 'realtime · 实时下发'],
+                      ['verified', 'verified · 校验后下发'],
                     ] as ['realtime' | 'verified', string][]
                   }
                   onChange={(value) =>
@@ -877,10 +1017,11 @@ export function PoolPane({
                 <div className='flex items-center justify-between gap-4 rounded-md border px-3 py-2.5'>
                   <div>
                     <Label htmlFor='failover-signature-repair'>
-                      启用签名修复
+                      思考签名自动修复
                     </Label>
                     <p className='text-xs leading-5 text-muted-foreground'>
-                      仅对可修复的签名错误执行一次修复跳转。
+                      当历史消息中的 thinking
+                      签名损坏或跨账号不兼容且可修复时，自动清理异常块并重试一次。
                     </p>
                   </div>
                   <Switch

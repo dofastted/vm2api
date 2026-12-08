@@ -28,11 +28,27 @@ import { isCodexVm } from '../vm/vm-kind.mjs'
 import { isHexDeviceId } from '../identity/workstation-fingerprint.mjs'
 import { ensureVmSlotMachineProfile, toPublicSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
 import { activeCragManifestForSlot, supportsSlotMachineProfileKernel } from '../vm/slot-engine.mjs'
+import {
+  applyAutoStopPending,
+  clearAutoStop,
+  clearPendingAutoStop,
+  deathLifecycleStatusOf,
+  isTerminalAccountDeathReason,
+  normalizeDeadSlotReapConfig,
+  normalizeDeathReason,
+  sanitizeAutoStop,
+} from '../vm/dead-slot-reaper.mjs'
+
+const HARD_DOWN_VM_STATUSES = new Set(['stopped', 'dead', 'error', 'disabled'])
 
 const credentialRefreshTail = new Map()
+const credentialRefreshInFlight = new Map()
+const credentialRefreshNegativeCache = new Map()
 const OAUTH_DISTRIBUTED_LOCK_TTL_MS = 30_000
 const OAUTH_DISTRIBUTED_LOCK_WAIT_MS = 25_000
 const OAUTH_DISTRIBUTED_LOCK_RETRY_MS = 50
+const DEFAULT_REFRESH_NEGATIVE_CACHE_MS = 10_000
+const REFRESH_NEGATIVE_CACHE_MAX_ENTRIES = 1024
 
 const OAUTH_REFRESH_LOCK_BUSY_CODE = 'oauth_refresh_lock_busy'
 
@@ -43,18 +59,71 @@ function makeRefreshLockBusyError(key) {
   return err
 }
 
-/**
- * Per-key refresh serialization (SSOT shared across Claude & Codex).
- * Always serializes locally first, then (for Codex keys or `opts.distributed === true`)
- * acquires a Redis distributed lock (`lock:oauth_refresh:<key>`) when Redis is ready so
- * multi-instance deployments never double-spend single-use OpenAI refresh tokens.
- * - Fail-open when Redis is unavailable or errors (`!hasRedis` / `backend === 'failopen'`).
- * - Fail-closed (`oauth_refresh_lock_busy`) when Redis is healthy and confirms a peer instance
- *   still owns the lock past `waitMs`, preventing concurrent single-use refresh token replay.
- */
-export function withCredentialRefreshLock(key, fn, opts = {}) {
+function makeRefreshAbortError(signal) {
+  const reason = signal?.reason
+  if (reason instanceof Error) {
+    if (!reason.name || reason.name === 'Error') reason.name = 'AbortError'
+    if (!reason.code) reason.code = 'ABORT_ERR'
+    return reason
+  }
+  const err = new Error(typeof reason === 'string' && reason ? reason : 'OAuth credential refresh aborted')
+  err.name = 'AbortError'
+  err.code = 'ABORT_ERR'
+  return err
+}
+
+function raceWithAbortSignal(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) {
+    promise.catch(() => {})
+    return Promise.reject(makeRefreshAbortError(signal))
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      reject(makeRefreshAbortError(signal))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      },
+    )
+  })
+}
+
+export function clearCredentialRefreshNegativeCache(key = null) {
+  if (key == null) {
+    credentialRefreshNegativeCache.clear()
+    return
+  }
+  const suffix = `:${String(key)}`
+  credentialRefreshNegativeCache.delete(String(key))
+  for (const k of credentialRefreshNegativeCache.keys()) {
+    if (k.endsWith(suffix)) credentialRefreshNegativeCache.delete(k)
+  }
+}
+
+function pruneNegativeRefreshCache(now = Date.now()) {
+  if (credentialRefreshNegativeCache.size < REFRESH_NEGATIVE_CACHE_MAX_ENTRIES) return
+  for (const [k, entry] of credentialRefreshNegativeCache.entries()) {
+    if (!entry || entry.expiresAt <= now) credentialRefreshNegativeCache.delete(k)
+  }
+  while (credentialRefreshNegativeCache.size >= REFRESH_NEGATIVE_CACHE_MAX_ENTRIES) {
+    credentialRefreshNegativeCache.delete(credentialRefreshNegativeCache.keys().next().value)
+  }
+}
+
+function runSerializedCredentialLock(localKey, key, fn, opts = {}) {
+  const signal = opts?.signal || null
+  if (signal?.aborted) {
+    return Promise.reject(makeRefreshAbortError(signal))
+  }
   const cacheClient = opts?.cacheClient || getCacheRuntime()?.client || null
-  const localKey = opts?.cacheClient?.instanceId ? `${opts.cacheClient.instanceId}:${key}` : key
   const prev = credentialRefreshTail.get(localKey) || Promise.resolve()
   let release
   const gate = new Promise((resolve) => {
@@ -68,9 +137,14 @@ export function withCredentialRefreshLock(key, fn, opts = {}) {
   const waitMs = Math.max(0, Number(opts?.waitMs ?? OAUTH_DISTRIBUTED_LOCK_WAIT_MS))
   const retryDelayMs = Math.max(10, Number(opts?.retryDelayMs) || OAUTH_DISTRIBUTED_LOCK_RETRY_MS)
 
-  return prev
+  const execution = prev
     .catch(() => {})
     .then(async () => {
+      if (signal?.aborted) {
+        release()
+        if (credentialRefreshTail.get(localKey) === tail) credentialRefreshTail.delete(localKey)
+        throw makeRefreshAbortError(signal)
+      }
       let distributedLock = null
       let renewTimer = null
       const lockName = `oauth_refresh:${key}`
@@ -111,6 +185,106 @@ export function withCredentialRefreshLock(key, fn, opts = {}) {
         if (credentialRefreshTail.get(localKey) === tail) credentialRefreshTail.delete(localKey)
       }
     })
+
+  if (!signal) return execution
+  execution.catch(() => {})
+  return raceWithAbortSignal(execution, signal)
+}
+
+/**
+ * Per-key refresh serialization (SSOT shared across Claude & Codex).
+ * Always serializes locally first, then (for Codex keys or `opts.distributed === true`)
+ * acquires a Redis distributed lock (`lock:oauth_refresh:<key>`) when Redis is ready so
+ * multi-instance deployments never double-spend single-use OpenAI refresh tokens.
+ * - Fail-open when Redis is unavailable or errors (`!hasRedis` / `backend === 'failopen'`).
+ * - Fail-closed (`oauth_refresh_lock_busy`) when Redis is healthy and confirms a peer instance
+ *   still owns the lock past `waitMs`, preventing concurrent single-use refresh token replay.
+ * - When `opts.singleflight === true`, concurrent callers for the same key share the single
+ *   in-flight refresh Promise (with bounded short failure negative caching) and each caller's
+ *   `opts.signal` cancels only its own wait while the shared background refresh finishes cleanly.
+ */
+export function withCredentialRefreshLock(key, fn, opts = {}) {
+  const localKey = opts?.cacheClient?.instanceId ? `${opts.cacheClient.instanceId}:${key}` : String(key)
+  if (opts?.singleflight !== true) {
+    return runSerializedCredentialLock(localKey, key, fn, opts)
+  }
+
+  const signal = opts?.signal || null
+  if (signal?.aborted) {
+    return Promise.reject(makeRefreshAbortError(signal))
+  }
+
+  const inFlight = credentialRefreshInFlight.get(localKey)
+  if (inFlight) {
+    return raceWithAbortSignal(inFlight, signal)
+  }
+
+  const negativeCacheMs = Math.max(0, Number(opts?.negativeCacheMs ?? DEFAULT_REFRESH_NEGATIVE_CACHE_MS) || 0)
+  const bypassNegativeCache = opts?.bypassNegativeCache === true
+  if (!bypassNegativeCache && negativeCacheMs > 0) {
+    const cached = credentialRefreshNegativeCache.get(localKey)
+    if (cached) {
+      const stillFresh = cached.expiresAt > Date.now()
+      const stampValid =
+        stillFresh &&
+        (typeof opts?.isNegativeCacheValid !== 'function' || opts.isNegativeCacheValid(cached.stamp) === true)
+      if (stampValid) {
+        if (cached.hasError) return Promise.reject(cached.error)
+        return Promise.resolve(
+          cached.result && typeof cached.result === 'object'
+            ? { ...cached.result, negative_cached: true }
+            : cached.result,
+        )
+      }
+      credentialRefreshNegativeCache.delete(localKey)
+    }
+  }
+
+  const shared = runSerializedCredentialLock(localKey, key, fn, {
+    ...opts,
+    signal: undefined,
+    singleflight: false,
+  }).then(
+    (result) => {
+      if (result && result.ok === false && negativeCacheMs > 0 && !bypassNegativeCache) {
+        const now = Date.now()
+        pruneNegativeRefreshCache(now)
+        credentialRefreshNegativeCache.set(localKey, {
+          hasError: false,
+          result,
+          expiresAt: now + negativeCacheMs,
+          stamp: typeof opts?.negativeCacheStamp === 'function' ? opts.negativeCacheStamp() : null,
+        })
+      } else if (result?.ok) {
+        credentialRefreshNegativeCache.delete(localKey)
+      }
+      return result
+    },
+    (err) => {
+      if (negativeCacheMs > 0 && !bypassNegativeCache) {
+        const now = Date.now()
+        pruneNegativeRefreshCache(now)
+        credentialRefreshNegativeCache.set(localKey, {
+          hasError: true,
+          error: err,
+          expiresAt: now + negativeCacheMs,
+          stamp: typeof opts?.negativeCacheStamp === 'function' ? opts.negativeCacheStamp() : null,
+        })
+      }
+      throw err
+    },
+  )
+  // Keep unhandled rejections suppressed if all waiting callers abort or fn() throws.
+  credentialRefreshInFlight.set(localKey, shared)
+  shared
+    .finally(() => {
+      if (credentialRefreshInFlight.get(localKey) === shared) {
+        credentialRefreshInFlight.delete(localKey)
+      }
+    })
+    .catch(() => {})
+
+  return raceWithAbortSignal(shared, signal)
 }
 
 export const REFRESH_SKEW_MS = 5 * 60 * 1000
@@ -906,6 +1080,7 @@ export function writeWorkerCredentialFile(homeDir, cred, options = {}) {
     chownSlotCredentialFile(homeDir, file)
     sealSlotCredentialFile(file)
     ensureOfficialCredentialLink(homeDir, { adoptOfficial: false })
+    clearCredentialRefreshNegativeCache(String(homeDir))
     return file
   }
   const n = normalizeOauth(cred)
@@ -963,6 +1138,7 @@ export function writeWorkerCredentialFile(homeDir, cred, options = {}) {
   chownSlotCredentialFile(homeDir, file)
   sealSlotCredentialFile(file)
   ensureOfficialCredentialLink(homeDir, { adoptOfficial: false })
+  clearCredentialRefreshNegativeCache(String(homeDir))
   return file
 }
 
@@ -1074,7 +1250,7 @@ export function restoreScheduleAfterLiveCredential(vm, { operatorImport = false 
 export function persistOauthToVm(
   vmPath,
   cred,
-  { acceptLiveGrant = false, operatorImport = false, forceReseed = false } = {},
+  { acceptLiveGrant = false, operatorImport = false, forceReseed = false, lifecycleTracker = null, actor = null } = {},
 ) {
   if (!vmPath || !fs.existsSync(vmPath)) return null
   const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
@@ -1159,10 +1335,38 @@ export function persistOauthToVm(
   vm.claude.refresh_error = null
   vm.claude.refreshed_at = new Date().toISOString()
   vm.claude._token_version = n._token_version || Date.now()
+  const prevAutoStop = sanitizeAutoStop(vm.auto_stop)
   clearClaudeAuthCooldown(vm)
   restoreScheduleAfterLiveCredential(vm, { operatorImport })
+  if (operatorImport) clearAutoStop(vm)
+  else clearPendingAutoStop(vm)
   vm.updated_at = new Date().toISOString()
   atomicWriteJson(vmPath, vm, { mode: 0o600 })
+  if (prevAutoStop?.state === 'pending' && vm.auto_stop?.state !== 'pending') {
+    const tracker = lifecycleTracker || activeLifecycleTracker
+    const slotId = vm.id || path.basename(vmPath, '.json')
+    const provider = isCodexVm(vm) || vm?.platform === 'openai' || vm?.family === 'openai' ? 'openai' : 'anthropic'
+    const cancelReason = operatorImport ? 'credential_import' : 'refresh_recovered'
+    try {
+      tracker?.recordEvent?.({
+        slotId,
+        provider,
+        slotCode: vm.slot_code || null,
+        email: vm.claude?.email || vm.email || null,
+        ownerUserId: vm.owner_user_id || null,
+        eventType: 'auto_close_cancelled',
+        reason: cancelReason,
+        detail: prevAutoStop.reason,
+        actor: actor || (operatorImport ? 'operator' : 'system'),
+        meta: {
+          death_reason: prevAutoStop.reason,
+          detected_at: prevAutoStop.detected_at,
+          previous_due_at: prevAutoStop.due_at,
+        },
+        idempotencyKey: `auto_close_cancelled:${slotId}:${prevAutoStop.detected_at}:${cancelReason}`,
+      })
+    } catch {}
+  }
   return vm
 }
 
@@ -1453,23 +1657,66 @@ export function clearUpgradeRequired(vmPath) {
 }
 
 let activeLifecycleTracker = null
+let activeDeadSlotReapConfigGetter = null
 
-export function setOauthLifecycleTracker(tracker) {
+export function setOauthLifecycleTracker(tracker, opts = null) {
   activeLifecycleTracker = tracker || null
+  if (opts && typeof opts === 'object' && Object.hasOwn(opts, 'getDeadSlotReapConfig')) {
+    activeDeadSlotReapConfigGetter = opts.getDeadSlotReapConfig || null
+  }
+}
+
+export function setOauthDeadSlotReapConfigGetter(getter) {
+  activeDeadSlotReapConfigGetter = typeof getter === 'function' ? getter : null
 }
 
 /** Persist a fatal/failed refresh onto vm.json. Dead tickets leave the pool even if 调度 was manually on. */
-export function markVmRefreshError(vmPath, result, { lifecycleTracker = null } = {}) {
+export function markVmRefreshError(
+  vmPath,
+  result,
+  { lifecycleTracker = null, deadSlotReapConfig = null, actor = 'system' } = {},
+) {
   if (!vmPath || !fs.existsSync(vmPath)) return null
   const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
   vm.claude = stripCredentialSecrets({ ...(vm.claude || {}) })
   vm.claude.refresh_error = refreshErrorCodeOf(result)
   const isFatal = classifyCredentialRefresh(result) === 'fatal'
+  const provider = isCodexVm(vm) || vm?.platform === 'openai' || vm?.family === 'openai' ? 'openai' : 'anthropic'
+  const detailMsg =
+    String(result?.error?.message || result?.message || result?.error || vm.claude.refresh_error || '')
+      .trim()
+      .slice(0, 300) || null
+  let normalizedReason = null
+  let newlyArmed = false
+  let armedStop = null
   if (isFatal) {
     migrateScheduleRecord(vm)
     const code = vm.claude.refresh_error
-    applyUnschedulable(vm, code === 'oauth_revoked' ? 'oauth_revoked' : 'oauth_invalid_grant', { refresh_error: code })
+    const rawReason = code === 'oauth_revoked' ? 'oauth_revoked' : 'oauth_invalid_grant'
+    normalizedReason = normalizeDeathReason(provider, rawReason) || rawReason
+    applyUnschedulable(vm, rawReason, { refresh_error: code, ...(detailMsg ? { message: detailMsg } : {}) })
     if (String(vm.status || '').toLowerCase() === 'running') vm.status = 'paused'
+    const reapCfg = normalizeDeadSlotReapConfig(deadSlotReapConfig ?? activeDeadSlotReapConfigGetter?.() ?? {})
+    const isHardDown = HARD_DOWN_VM_STATUSES.has(String(vm.status || '').toLowerCase())
+    if (reapCfg.enabled && !isHardDown && isTerminalAccountDeathReason(provider, normalizedReason)) {
+      const existingStop = sanitizeAutoStop(vm.auto_stop)
+      const nextStop = applyAutoStopPending(existingStop, {
+        reason: normalizedReason,
+        detail: detailMsg,
+        delaySec: reapCfg.delay_sec,
+        unschedulableAt: vm.unschedulable?.at || null,
+      })
+      const unchanged =
+        nextStop.state !== 'pending' ||
+        (existingStop?.state === 'pending' &&
+          existingStop.detected_at === nextStop.detected_at &&
+          existingStop.due_at === nextStop.due_at)
+      if (!unchanged) {
+        vm.auto_stop = nextStop
+        newlyArmed = true
+        armedStop = nextStop
+      }
+    }
   }
 
   vm.updated_at = new Date().toISOString()
@@ -1478,15 +1725,38 @@ export function markVmRefreshError(vmPath, result, { lifecycleTracker = null } =
     const tracker = lifecycleTracker || activeLifecycleTracker
     const slotId = vm.id || path.basename(vmPath, '.json')
     if (tracker && slotId) {
-      const provider = vm?.platform === 'openai' || vm?.family === 'openai' ? 'openai' : 'anthropic'
+      const endStatus = deathLifecycleStatusOf(provider, normalizedReason) || 'revoked'
       try {
         tracker.onCredentialEnded?.({
           slotId,
           provider,
-          status: 'revoked',
-          reason: vm.claude.refresh_error || 'oauth_revoked',
+          status: endStatus,
+          reason: normalizedReason || vm.claude.refresh_error || 'oauth_revoked',
+          endDetail: detailMsg,
+          actor: actor || 'system',
         })
       } catch {}
+      if (newlyArmed && armedStop) {
+        try {
+          tracker.recordEvent?.({
+            slotId,
+            provider,
+            slotCode: vm.slot_code || null,
+            email: vm.claude?.email || vm.email || null,
+            ownerUserId: vm.owner_user_id || null,
+            eventType: 'auto_close_scheduled',
+            reason: normalizedReason,
+            detail: detailMsg,
+            actor: actor || 'system',
+            meta: {
+              detected_at: armedStop.detected_at,
+              due_at: armedStop.due_at,
+              delay_sec: armedStop.delay_sec,
+            },
+            idempotencyKey: `auto_close_scheduled:${slotId}:${armedStop.detected_at}:${normalizedReason}`,
+          })
+        } catch {}
+      }
     }
   }
   return vm

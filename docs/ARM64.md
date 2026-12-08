@@ -21,7 +21,7 @@ checkout 本机构建。
 无后缀附件保持 linux amd64，已部署的面板按原名下载 kernel / CLI。slot 内
 kernel、OAuth 和控制面造机服务 `kin-computer` 仍使用 amd64/QEMU。本机 Docker
 Claude 推理 CLI 使用镜像内单独构建的 ARM64 overlay；远程节点保持 amd64 发布物。
-控制面 Go helper 也有原生 ARM64 版本，详见文末 Native CLI 小节。
+控制面 Go 基础设施（`kin-worker`、`kin-egress`）与过渡辅助（`kin-api-kernel`、`kin-redact`）也有原生 ARM64 版本，详见文末 Native CLI 小节。
 
 版本参数可带架构后缀：`v1.2.3`、`v1.2.3-arm64`、`v1.2.3-aarch64` 都解析为
 版本 `v1.2.3`；后缀只用于核对，与宿主架构不一致时一键脚本和面板都会拒绝。
@@ -224,7 +224,9 @@ checkout 中进行；有本地修改时先审查并保留这些修改。
 ```sh
 git pull --ff-only
 docker compose build vm2api
-docker compose up -d --no-deps vm2api
+# 若仍在 SQLite（.local/arm64/data/kin.db），先执行迁移再拉起 PG18 + Redis 8：
+# sudo bash deploy/replace-db-to-pg.sh --dir "$PWD"
+docker compose up -d postgres redis vm2api
 ```
 
 更新保留原有挂载目录与密钥。完成后重复状态检查及之前成功的实际请求。
@@ -245,7 +247,7 @@ QEMU 准备失败时先阅读脚本错误，再运行 `--check` 核对恢复后�
 
 ## Native CLI for local ARM64 Docker slots
 
-The ARM control image now builds a native CLI overlay (`kin-api-kernel`, `kin-redact`, `kin-proto-front`, and `kin-scheduler` are also compiled natively for ARM64, and `deploy/Dockerfile.arm64-control` fetches payloads with `--skip-os`). The Rust kernel (`kin-kernel`, `kin-codex-kernel` `0.4.10`) and OAuth/computer payloads remain amd64/QEMU (`cc-node` is retired in v1.5); only the long-lived inference CLI runs on native ARM64 Bun. This avoids a reproducible `native stdin write blocked for 10s` failure while sending large frames to the emulated CLI.
+The ARM control image now builds a native CLI overlay (`kin-api-kernel`, `kin-redact` transitional Go helpers, and Rust `kin-scheduler` / `kin-gateway` are also compiled natively for ARM64, alongside retained `worker/` Go infrastructure `kin-worker`/`kin-egress`; legacy `kin-proto-front` has been removed, and `deploy/Dockerfile.arm64-control` fetches payloads with `--skip-os`). The Rust kernel (`kin-kernel`, `kin-codex-kernel` `0.4.10`) and OAuth/computer payloads remain amd64/QEMU (`cc-node` is retired in v1.5); only the long-lived inference CLI runs on native ARM64 Bun. This avoids a reproducible `native stdin write blocked for 10s` failure while sending large frames to the emulated CLI.
 
 `deploy/arm64-cli.json` pins the existing CLI, its embedded JavaScript, Bun
 and the unpacking tool by SHA-256. `deploy/build-native-cli.py` extracts only

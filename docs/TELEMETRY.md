@@ -158,6 +158,14 @@ and `DO_NOT_TRACK`; on disable it writes the telemetry kill switches.
 `routing.telemetry.disable_nonessential_traffic` is `true` (which writes `"1"`).
 Other kernels retain their existing settings policy.
 
+For local custom-OS KVM slots, publishing telemetry also updates the slot's
+persistent `10-slot-preset.json`. A running guest must acknowledge that exact
+preset over the slot agent before the panel confirms policy publication. This
+also repairs stale presets during the post-upgrade fleet telemetry refresh,
+which republishes the saved policy without toggling it. A stopped slot gets
+the new preset at its next boot. Upload confirmation still requires an accepted
+batch from the running kernel.
+
 The panel checks `POST /internal/v1/telemetry/apply` and, only on a restart-required
 response, uses slot maintenance to drain requests, restart the selected CRAG
 kernel, verify again and restore the scheduling intent. Active native work or
@@ -176,6 +184,18 @@ to `run/telemetry-upload.log` (capped at 40 lines), and report actual
 CRAG workers without `crag_telemetry_upload_v1` continue to report
 `upload_confirmed: false`. The managed upload interval is not applied to CRAG's
 official Claude process.
+
+CRAG kernels advertising `crag_telemetry_audit_v1` instead store upload
+receipts in each slot's `CLAUDE_CONFIG_DIR/crag-telemetry/telemetry-upload.log`.
+The directory is owned by the slot user (`0700`) and the log is written with
+`0600`; the KVM runtime configuration directory keeps its original permissions.
+The panel reads these receipts over the authenticated kernel connection.
+Set `routing.telemetry.audit_retention_days` under Settings → Telemetry to `1`,
+`7` (default), or `30`. The kernel prunes expired receipts on startup, hourly
+while running, and when writing a receipt or shortening retention. This works
+with telemetry off and does not delete pending events or credentials. The log
+keeps at most 40 recent receipts. Older kernels still accept the original
+telemetry policy; they do not apply the new retention setting.
 
 ### Official initialization
 

@@ -66,6 +66,15 @@ REDIS_DATA_DIR_ARG=""
 EXTERNAL_PG=0
 NO_REDIS=0
 AUTO_INSTALL_DEPS=1
+USE_PGDG_PG18="${VM2API_PGDG_PG18:-0}"
+AUTO_CATCHUP=1
+SQLITE_LAST_TAG="${VM2API_SQLITE_LAST_TAG:-v1.5.160}"
+PG_ONLY_MIN_VERSION="${VM2API_PG_ONLY_MIN_VERSION:-2.0.0}"
+TARGET_IMAGE_TAG_ARG=""
+NEED_SQLITE_CATCHUP=0
+GEMINI_PG_ENV_FILE="${VM2API_GEMINI_PG_ENV_FILE:-/etc/vm2api/gemini-postgres.env}"
+GEMINI_PG_SCHEMA="${VM2API_GEMINI_PG_SCHEMA:-craggemini}"
+GEMINI_PG_SYNCED=0
 CHECK_DEPS_ONLY=0
 PREFLIGHT_ONLY=0
 AUTO_PULL=0
@@ -100,12 +109,17 @@ usage() {
   --pg-data-dir PATH         指定本地 PG 数据目录（隐含 --local-data）
   --redis-data-dir PATH      指定本地 Redis 数据目录（隐含 --local-data）
   --no-redis                 不启用 Redis L2，仅启用 L1 + PG LISTEN/NOTIFY 缓存
+  --pgdg-pg18                原生 apt 模式添加 PGDG 官方源安装 postgresql-18（或设 VM2API_PGDG_PG18=1）
 
 依赖与迁移控制:
   --install-deps             自动安装缺失的宿主/PG/Node 依赖（默认开启）
   --no-install-deps          禁用自动安装依赖，缺失时仅报错提示
   --check-deps               仅检查依赖与环境就绪情况，不修改配置、不停止服务
   --preflight                零停机 SQLite 完整性/表结构/约束隐患预扫与目标库权限检测
+  --auto-catchup             检测到旧版 SQLite (<084) 时，停服备份后自动用 SQLITE_LAST_TAG 离线追平（默认开启）
+  --no-auto-catchup          禁用旧版 SQLite 自动离线追平，低于 084 时直接中止
+  --sqlite-last-tag TAG      指定离线追平与回滚使用的最终 SQLite 兼容版 tag（默认: ${SQLITE_LAST_TAG}）
+  --target-image-tag TAG     迁移校验通过后再切换 .env 的 VM2API_IMAGE_TAG（由 install.sh Migrate-Before-Boot 传入）
   --auto-pull                Docker 模式下若镜像版本过旧缺少迁移脚本，自动执行 compose pull
   --truncate                 导入前清空目标 PostgreSQL 表（用于干净重跑）
   --skip-debug               跳过超大 request_log_debug 调试正文表
@@ -132,10 +146,15 @@ while [ $# -gt 0 ]; do
     --pg-data-dir) PG_DATA_DIR_ARG="$2"; LOCAL_DATA=1; shift 2 ;;
     --redis-data-dir) REDIS_DATA_DIR_ARG="$2"; LOCAL_DATA=1; shift 2 ;;
     --no-redis) NO_REDIS=1; shift ;;
+    --pgdg-pg18) USE_PGDG_PG18=1; shift ;;
     --install-deps) AUTO_INSTALL_DEPS=1; shift ;;
     --no-install-deps) AUTO_INSTALL_DEPS=0; shift ;;
     --check-deps) CHECK_DEPS_ONLY=1; shift ;;
     --preflight) PREFLIGHT_ONLY=1; shift ;;
+    --auto-catchup) AUTO_CATCHUP=1; shift ;;
+    --no-auto-catchup) AUTO_CATCHUP=0; shift ;;
+    --sqlite-last-tag) SQLITE_LAST_TAG="$2"; shift 2 ;;
+    --target-image-tag) TARGET_IMAGE_TAG_ARG="$2"; shift 2 ;;
     --auto-pull) AUTO_PULL=1; shift ;;
     --truncate) TRUNCATE_TARGET=1; shift ;;
     --skip-debug) SKIP_DEBUG=1; shift ;;
@@ -163,11 +182,70 @@ ENV_FILE="${INSTALL_DIR}/.env"
 SYSTEMD_PG_ENV_FILE="${INSTALL_DIR}/.env.postgres"
 SYSTEMD_DROPIN_DIR="${VM2API_SYSTEMD_DROPIN_DIR:-/etc/systemd/system/${SYSTEMD_UNIT}.d}"
 SYSTEMD_DROPIN_FILE="${SYSTEMD_DROPIN_DIR}/20-postgres.conf"
-BACKUP_ROOT="${INSTALL_DIR}/data/backups"
 SCRIPT_DIR=""
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fi
+
+detect_host_arch() {
+  case "$(uname -m 2>/dev/null || echo amd64)" in
+    aarch64|arm64) echo "arm64" ;;
+    *) echo "amd64" ;;
+  esac
+}
+
+url_encode() {
+  local raw="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""), end="")' "$raw"
+  elif command -v node >/dev/null 2>&1; then
+    node -e 'process.stdout.write(encodeURIComponent(process.argv[1]))' "$raw"
+  else
+    printf '%s' "$raw"
+  fi
+}
+
+semver_ge() {
+  local a="${1#v}" b="${2#v}" a1 a2 a3 b1 b2 b3
+  a="${a%%-*}"
+  b="${b%%-*}"
+  IFS=. read -r a1 a2 a3 <<<"$a"
+  IFS=. read -r b1 b2 b3 <<<"$b"
+  a1="${a1:-0}"; a2="${a2:-0}"; a3="${a3:-0}"
+  b1="${b1:-0}"; b2="${b2:-0}"; b3="${b3:-0}"
+  [[ "$a1" =~ ^[0-9]+$ ]] && [[ "$a2" =~ ^[0-9]+$ ]] && [[ "$a3" =~ ^[0-9]+$ ]] || return 1
+  [[ "$b1" =~ ^[0-9]+$ ]] && [[ "$b2" =~ ^[0-9]+$ ]] && [[ "$b3" =~ ^[0-9]+$ ]] || return 1
+  if [ "$a1" -gt "$b1" ]; then return 0; fi
+  if [ "$a1" -lt "$b1" ]; then return 1; fi
+  if [ "$a2" -gt "$b2" ]; then return 0; fi
+  if [ "$a2" -lt "$b2" ]; then return 1; fi
+  [ "$a3" -ge "$b3" ]
+}
+
+resolve_host_data_dir() {
+  local cf
+  cf="$(env_get COMPOSE_FILE)"
+  if [ -n "$cf" ] && printf '%s' "$cf" | grep -Fq 'docker-compose.arm64.yml'; then
+    echo "${INSTALL_DIR}/.local/arm64/data"
+    return
+  fi
+  if [ -d "${INSTALL_DIR}/.git" ] && [ "$(detect_host_arch)" = "arm64" ]; then
+    echo "${INSTALL_DIR}/.local/arm64/data"
+    return
+  fi
+  echo "${INSTALL_DIR}/data"
+}
+
+sqlite_last_image_tag_for_arch() {
+  local tag="${1:-$SQLITE_LAST_TAG}" arch
+  tag="v${tag#v}"
+  arch="$(detect_host_arch)"
+  if [ "$arch" = "arm64" ]; then
+    echo "${tag}-arm64"
+  else
+    echo "${tag}"
+  fi
+}
 
 gen_secret() {
   if command -v openssl >/dev/null 2>&1; then
@@ -334,6 +412,14 @@ compose_cmd() {
   else
     err "未检测到 docker compose 或 docker-compose"
     exit 1
+  fi
+}
+
+migrator_compose_cmd() {
+  if [ -n "$TARGET_IMAGE_TAG_ARG" ]; then
+    VM2API_IMAGE_TAG="$TARGET_IMAGE_TAG_ARG" compose_cmd "$@"
+  else
+    compose_cmd "$@"
   fi
 }
 
@@ -548,7 +634,7 @@ resolve_sqlite_path() {
     echo "${data_dir%/}/kin.db"
     return
   fi
-  echo "${INSTALL_DIR}/data/kin.db"
+  echo "$(resolve_host_data_dir)/kin.db"
 }
 
 is_local_port_in_use() {
@@ -666,11 +752,24 @@ ensure_host_migrator_script() {
 
 verify_pg_sync_rpc_safety() {
   local sync_file="${INSTALL_DIR}/src/lib/db/pg/pg-sync-db.mjs"
-  if [ ! -f "$sync_file" ] || ! grep -q 'PG_SYNC_PROTOCOL_ERROR' "$sync_file" 2>/dev/null; then
-    err "当前 ${INSTALL_DIR} 的 PostgreSQL 同步桥接层（src/lib/db/pg/pg-sync-db.mjs）缺少 #1905 RPC 关联修复（>= v1.4.227），在 Atomics.wait 虚假唤醒或超时后会发生永久查询错位！"
-    err "控制面尚未停止（零停机中止）。请先将控制面升级至 >= v1.4.227 再切换 PostgreSQL。"
-    return 1
+  local pool_file="${INSTALL_DIR}/src/lib/db/pg/pg-pool.mjs"
+  if [ -f "$sync_file" ]; then
+    if ! grep -q 'PG_SYNC_PROTOCOL_ERROR' "$sync_file" 2>/dev/null; then
+      err "当前 ${INSTALL_DIR} 的 PostgreSQL 同步桥接层（src/lib/db/pg/pg-sync-db.mjs）缺少 #1905 RPC 关联修复（>= v1.4.227），在 Atomics.wait 虚假唤醒或超时后会发生永久查询错位！"
+      err "控制面尚未停止（零停机中止）。请先将控制面升级至 >= v1.4.227 再切换 PostgreSQL。"
+      return 1
+    fi
+    return 0
   fi
+  if [ -f "$pool_file" ]; then
+    return 0
+  fi
+  err "当前 ${INSTALL_DIR} 缺少 PostgreSQL 运行时模块（src/lib/db/pg/pg-pool.mjs 或含 #1905 修复的 pg-sync-db.mjs）。请先升级至 >= v1.4.227 再切换 PostgreSQL。"
+  return 1
+}
+
+verify_pg_migrator_ready() {
+  verify_pg_sync_rpc_safety
 }
 
 ensure_host_node_pg_deps() {
@@ -724,21 +823,21 @@ ensure_host_node_pg_deps() {
 }
 
 verify_docker_migrator_image() {
-  local probe_js="import fs from 'node:fs'; if (!fs.existsSync('/opt/vm2api/scripts/migrate-sqlite-to-pg.mjs')) process.exit(2); const syncPath = '/opt/vm2api/src/lib/db/pg/pg-sync-db.mjs'; if (!fs.existsSync(syncPath) || !fs.readFileSync(syncPath, 'utf8').includes('PG_SYNC_PROTOCOL_ERROR')) process.exit(3); await import('pg'); await import('ioredis'); await import('node:sqlite');"
-  info "校验 Docker 控制面镜像是否包含 PG 驱动（pg/ioredis）、迁移脚本及 PgSyncDb 安全修复 (>= v1.4.227)..."
+  local probe_js="import fs from 'node:fs'; if (!fs.existsSync('/opt/vm2api/scripts/migrate-sqlite-to-pg.mjs')) process.exit(2); const syncPath = '/opt/vm2api/src/lib/db/pg/pg-sync-db.mjs'; const poolPath = '/opt/vm2api/src/lib/db/pg/pg-pool.mjs'; if (fs.existsSync(syncPath)) { if (!fs.readFileSync(syncPath, 'utf8').includes('PG_SYNC_PROTOCOL_ERROR')) process.exit(3); } else if (!fs.existsSync(poolPath)) { process.exit(2); } await import('pg'); await import('ioredis'); await import('node:sqlite');"
+  info "校验 Docker 控制面镜像是否包含 PG 驱动（pg/ioredis）、迁移脚本及安全门禁..."
   local rc=0
-  compose_cmd run --rm --no-deps --entrypoint node "$SERVICE_NAME" -e "$probe_js" >/dev/null 2>&1 || rc=$?
+  migrator_compose_cmd run --rm --no-deps --entrypoint node "$SERVICE_NAME" -e "$probe_js" >/dev/null 2>&1 || rc=$?
   if [ "$rc" = 0 ]; then
-    ok "Docker 控制面镜像 PG 迁移依赖与 PgSyncDb 安全门禁校验通过"
+    ok "Docker 控制面镜像 PG 迁移依赖与安全门禁校验通过"
     return 0
   fi
   if [ "$AUTO_PULL" = 1 ]; then
-    warn "本地控制面镜像版本过旧（退出码 ${rc}：缺少 PG 依赖或 #1905 PgSyncDb 修复），尝试自动拉取最新镜像..."
-    compose_cmd pull "$SERVICE_NAME"
+    warn "本地控制面镜像版本过旧（退出码 ${rc}：缺少 PG 依赖或安全门禁），尝试自动拉取最新镜像..."
+    migrator_compose_cmd pull "$SERVICE_NAME"
     rc=0
-    compose_cmd run --rm --no-deps --entrypoint node "$SERVICE_NAME" -e "$probe_js" >/dev/null 2>&1 || rc=$?
+    migrator_compose_cmd run --rm --no-deps --entrypoint node "$SERVICE_NAME" -e "$probe_js" >/dev/null 2>&1 || rc=$?
     if [ "$rc" = 0 ]; then
-      ok "拉取新镜像后 PG 迁移依赖与 PgSyncDb 安全门禁校验通过"
+      ok "拉取新镜像后 PG 迁移依赖与安全门禁校验通过"
       return 0
     fi
   fi
@@ -783,12 +882,390 @@ ensure_base_host_deps() {
   ok "宿主机基础与 PostgreSQL 客户端依赖（curl/openssl/python3/psql/pg_dump/pg_isready）已就绪"
 }
 
+# --- Native PG/Redis tuning helpers (begin) ---
+resolve_pgdg_apt_codename() {
+  local os_release="${1:-/etc/os-release}"
+  [ -r "$os_release" ] || return 1
+  local os_id="" codename="" line key val
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      ID=*|VERSION_CODENAME=*)
+        key="${line%%=*}"
+        val="${line#*=}"
+        val="${val#\"}"
+        val="${val%\"}"
+        val="${val#\'}"
+        val="${val%\'}"
+        if [ "$key" = "ID" ]; then
+          os_id="$val"
+        else
+          codename="$val"
+        fi
+        ;;
+    esac
+  done < "$os_release"
+  case "$os_id" in
+    debian|ubuntu) ;;
+    *) return 1 ;;
+  esac
+  if [[ "$codename" =~ ^[a-z0-9-]+$ ]]; then
+    printf '%s\n' "$codename"
+    return 0
+  fi
+  return 1
+}
+
+setup_pgdg_pg18_apt_repo() {
+  local os_release="${1:-/etc/os-release}"
+  local codename
+  if ! codename="$(resolve_pgdg_apt_codename "$os_release")"; then
+    warn "当前系统非 Debian/Ubuntu 或缺少 VERSION_CODENAME，跳过 PGDG PG18 源配置，回退系统默认源"
+    return 1
+  fi
+  if grep -qs 'apt\.postgresql\.org/pub/repos/apt' /etc/apt/sources.list.d/pgdg.list /etc/apt/sources.list.d/pgdg.sources 2>/dev/null; then
+    info "检测到已配置 PGDG apt 源 (${codename}-pgdg)"
+    return 0
+  fi
+  install_os_pkgs ca-certificates curl || return 1
+  local key_dir="/usr/share/postgresql-common/pgdg"
+  local key_file="${key_dir}/apt.postgresql.org.asc"
+  local list_file="/etc/apt/sources.list.d/pgdg.list"
+  install -d -m 0755 "$key_dir"
+  info "配置 PGDG 官方源 (${codename}-pgdg) 以安装 postgresql-18..."
+  curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o "${key_file}.tmp" || {
+    rm -f "${key_file}.tmp"
+    warn "下载 PGDG 公钥失败，回退系统默认源"
+    return 1
+  }
+  chmod 0644 "${key_file}.tmp"
+  mv -f "${key_file}.tmp" "$key_file"
+  printf 'deb [signed-by=%s] https://apt.postgresql.org/pub/repos/apt %s-pgdg main\n' \
+    "$key_file" "$codename" > "${list_file}.tmp"
+  chmod 0644 "${list_file}.tmp"
+  mv -f "${list_file}.tmp" "$list_file"
+  APT_UPDATED=0
+  ok "PGDG apt 源已写入 ${list_file}"
+}
+
+detect_host_mem_gb() {
+  local meminfo="${1:-/proc/meminfo}"
+  if [[ "${VM2API_HOST_MEM_GB:-}" =~ ^[0-9]+$ ]] && [ "${VM2API_HOST_MEM_GB}" -gt 0 ]; then
+    printf '%s\n' "$VM2API_HOST_MEM_GB"
+    return 0
+  fi
+  local kb=""
+  if [ -r "$meminfo" ]; then
+    kb="$(awk '/^MemTotal:/ { print $2; exit }' "$meminfo" 2>/dev/null || true)"
+  fi
+  if [[ "$kb" =~ ^[0-9]+$ ]] && [ "$kb" -gt 0 ]; then
+    local gb=$(( (kb + 524288) / 1048576 ))
+    [ "$gb" -lt 1 ] && gb=1
+    printf '%s\n' "$gb"
+    return 0
+  fi
+  printf '4\n'
+}
+
+resolve_native_memory_tier() {
+  local mem_gb="${1:-4}"
+  if ! [[ "$mem_gb" =~ ^[0-9]+$ ]] || [ "$mem_gb" -le 0 ]; then
+    mem_gb=4
+  fi
+  if [ "$mem_gb" -le 6 ]; then
+    TIER_PG_SHARED_BUFFERS="256MB"
+    TIER_PG_EFFECTIVE_CACHE_SIZE="768MB"
+    TIER_PG_WORK_MEM="8MB"
+    TIER_PG_MAINTENANCE_WORK_MEM="128MB"
+    TIER_PG_MAX_WAL_SIZE="1GB"
+    TIER_PG_IO_WORKERS="2"
+    TIER_REDIS_MAXMEMORY="256mb"
+  elif [ "$mem_gb" -le 11 ]; then
+    TIER_PG_SHARED_BUFFERS="512MB"
+    TIER_PG_EFFECTIVE_CACHE_SIZE="2GB"
+    TIER_PG_WORK_MEM="16MB"
+    TIER_PG_MAINTENANCE_WORK_MEM="256MB"
+    TIER_PG_MAX_WAL_SIZE="2GB"
+    TIER_PG_IO_WORKERS="4"
+    TIER_REDIS_MAXMEMORY="512mb"
+  elif [ "$mem_gb" -le 24 ]; then
+    TIER_PG_SHARED_BUFFERS="1GB"
+    TIER_PG_EFFECTIVE_CACHE_SIZE="4GB"
+    TIER_PG_WORK_MEM="16MB"
+    TIER_PG_MAINTENANCE_WORK_MEM="256MB"
+    TIER_PG_MAX_WAL_SIZE="2GB"
+    TIER_PG_IO_WORKERS="4"
+    TIER_REDIS_MAXMEMORY="512mb"
+  else
+    TIER_PG_SHARED_BUFFERS="2GB"
+    TIER_PG_EFFECTIVE_CACHE_SIZE="8GB"
+    TIER_PG_WORK_MEM="16MB"
+    TIER_PG_MAINTENANCE_WORK_MEM="512MB"
+    TIER_PG_MAX_WAL_SIZE="4GB"
+    TIER_PG_IO_WORKERS="6"
+    TIER_REDIS_MAXMEMORY="1gb"
+  fi
+}
+
+detect_pg_wal_compression() {
+  local pg_major="${1:-}"
+  local pg_cfg_bin="${2:-}"
+  if [ -n "${PG_WAL_COMPRESSION:-}" ]; then
+    printf '%s\n' "$PG_WAL_COMPRESSION"
+    return 0
+  fi
+  if [ -z "$pg_cfg_bin" ]; then
+    if [ -n "$pg_major" ] && [ -x "/usr/lib/postgresql/${pg_major}/bin/pg_config" ]; then
+      pg_cfg_bin="/usr/lib/postgresql/${pg_major}/bin/pg_config"
+    else
+      pg_cfg_bin="$(command -v pg_config 2>/dev/null || true)"
+    fi
+  fi
+  if [ -n "$pg_cfg_bin" ] && [ -x "$pg_cfg_bin" ]; then
+    local cfg_flags=""
+    cfg_flags="$("$pg_cfg_bin" --configure 2>/dev/null || true)"
+    if printf '%s' "$cfg_flags" | grep -q -- '--with-lz4'; then
+      printf 'lz4\n'
+      return 0
+    fi
+  fi
+  printf 'pglz\n'
+}
+
+render_native_pg_conf() {
+  local pg_major="${1:-18}"
+  local pg_port="${2:-5432}"
+  local wal_comp="${3:-pglz}"
+  local mem_gb="${4:-$(detect_host_mem_gb)}"
+  local enable_pgss="${5:-1}"
+  resolve_native_memory_tier "$mem_gb"
+
+  local max_conn="${PG_MAX_CONNECTIONS:-200}"
+  local shared_buf="${PG_SHARED_BUFFERS:-$TIER_PG_SHARED_BUFFERS}"
+  local eff_cache="${PG_EFFECTIVE_CACHE_SIZE:-$TIER_PG_EFFECTIVE_CACHE_SIZE}"
+  local work_mem="${PG_WORK_MEM:-$TIER_PG_WORK_MEM}"
+  local maint_mem="${PG_MAINTENANCE_WORK_MEM:-$TIER_PG_MAINTENANCE_WORK_MEM}"
+  local wal_buf="${PG_WAL_BUFFERS:-16MB}"
+  local ckpt_target="${PG_CHECKPOINT_COMPLETION_TARGET:-0.9}"
+  local max_wal="${PG_MAX_WAL_SIZE:-$TIER_PG_MAX_WAL_SIZE}"
+  local idle_tx_ms="${PG_IDLE_IN_TX_TIMEOUT_MS:-60000}"
+  local rand_cost="${PG_RANDOM_PAGE_COST:-1.1}"
+  local slow_ms="${PG_LOG_MIN_DURATION_MS:-200}"
+  local av_insert="${PG_AUTOVACUUM_INSERT_SCALE_FACTOR:-0.05}"
+  local io_method="${PG_IO_METHOD:-worker}"
+  local io_workers="${PG_IO_WORKERS:-$TIER_PG_IO_WORKERS}"
+
+  cat <<EOF
+# Managed by vm2api deploy/replace-db-to-pg.sh (host_mem_gb=${mem_gb}, pg_major=${pg_major})
+listen_addresses = '127.0.0.1'
+port = ${pg_port}
+max_connections = ${max_conn}
+shared_buffers = '${shared_buf}'
+effective_cache_size = '${eff_cache}'
+work_mem = '${work_mem}'
+maintenance_work_mem = '${maint_mem}'
+wal_buffers = '${wal_buf}'
+wal_compression = '${wal_comp}'
+checkpoint_completion_target = ${ckpt_target}
+max_wal_size = '${max_wal}'
+idle_in_transaction_session_timeout = ${idle_tx_ms}
+random_page_cost = ${rand_cost}
+log_min_duration_statement = ${slow_ms}
+autovacuum_vacuum_insert_scale_factor = ${av_insert}
+EOF
+  if [ "$enable_pgss" = "1" ]; then
+    cat <<'EOF'
+shared_preload_libraries = 'pg_stat_statements'
+pg_stat_statements.max = 5000
+pg_stat_statements.track = 'top'
+EOF
+  fi
+  if [[ "$pg_major" =~ ^[0-9]+$ ]] && [ "$pg_major" -ge 18 ]; then
+    cat <<EOF
+# PostgreSQL 18 async I/O (default 'worker' for broad kernel/seccomp safety)
+io_method = '${io_method}'
+io_workers = ${io_workers}
+EOF
+  fi
+}
+
+render_native_redis_conf() {
+  local redis_port="${1:-6379}"
+  local redis_password="${2:-}"
+  local mem_gb="${3:-$(detect_host_mem_gb)}"
+  resolve_native_memory_tier "$mem_gb"
+
+  local redis_bind="${REDIS_BIND:-127.0.0.1 ::1}"
+  local redis_maxmem="${REDIS_MAXMEMORY:-$TIER_REDIS_MAXMEMORY}"
+  local redis_policy="${REDIS_MAXMEMORY_POLICY:-volatile-lru}"
+  local esc_pass="${redis_password//\\/\\\\}"
+  esc_pass="${esc_pass//\"/\\\"}"
+
+  cat <<EOF
+# Managed by vm2api deploy/replace-db-to-pg.sh (host_mem_gb=${mem_gb})
+# Compatible with Redis 7.0+ / Redis 8 / Valkey 8 classic command subset
+bind ${redis_bind}
+protected-mode yes
+port ${redis_port}
+requirepass "${esc_pass}"
+appendonly yes
+appendfsync everysec
+auto-aof-rewrite-percentage 100
+maxmemory ${redis_maxmem}
+maxmemory-policy ${redis_policy}
+EOF
+}
+# --- Native PG/Redis tuning helpers (end) ---
+
+apply_native_pg_conf() {
+  local pg_port="$1"
+  local pg_conf_dir="" pg_major=""
+
+  if [ -d /etc/postgresql ]; then
+    if [ "$USE_PGDG_PG18" = 1 ] && [ -f /etc/postgresql/18/main/postgresql.conf ]; then
+      pg_conf_dir="/etc/postgresql/18/main"
+      pg_major="18"
+    else
+      local ver_dir ver
+      while IFS= read -r ver; do
+        [ -n "$ver" ] || continue
+        if [ -f "/etc/postgresql/${ver}/main/postgresql.conf" ]; then
+          pg_conf_dir="/etc/postgresql/${ver}/main"
+          pg_major="$ver"
+          break
+        fi
+        for ver_dir in "/etc/postgresql/${ver}"/*; do
+          if [ -f "${ver_dir}/postgresql.conf" ]; then
+            pg_conf_dir="$ver_dir"
+            pg_major="$ver"
+            break 2
+          fi
+        done
+      done < <(find /etc/postgresql -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | grep -E '^[0-9]+$' | sort -rn)
+    fi
+  fi
+
+  if [ -z "$pg_conf_dir" ]; then
+    local candidate
+    for candidate in /var/lib/pgsql/data /var/lib/postgresql/data; do
+      if [ -f "${candidate}/postgresql.conf" ]; then
+        pg_conf_dir="$candidate"
+        if [ -r "${candidate}/PG_VERSION" ]; then
+          pg_major="$(tr -dc '0-9' < "${candidate}/PG_VERSION" | head -c 4)"
+        fi
+        break
+      fi
+    done
+  fi
+
+  if [ -z "$pg_conf_dir" ]; then
+    warn "未找到原生 PostgreSQL postgresql.conf，跳过 99-vm2api.conf 调优 drop-in 下发"
+    return 1
+  fi
+  if [ -z "$pg_major" ] && command -v postgres >/dev/null 2>&1; then
+    pg_major="$(postgres -V 2>/dev/null | grep -oE '[0-9]+' | head -n1 || true)"
+  fi
+  pg_major="${pg_major:-16}"
+
+  local mem_gb wal_comp enable_pgss=1 pg_cfg_bin="" pkglibdir=""
+  mem_gb="$(detect_host_mem_gb)"
+  wal_comp="$(detect_pg_wal_compression "$pg_major")"
+  if [ -x "/usr/lib/postgresql/${pg_major}/bin/pg_config" ]; then
+    pg_cfg_bin="/usr/lib/postgresql/${pg_major}/bin/pg_config"
+  else
+    pg_cfg_bin="$(command -v pg_config 2>/dev/null || true)"
+  fi
+  if [ -n "$pg_cfg_bin" ] && [ -x "$pg_cfg_bin" ]; then
+    pkglibdir="$("$pg_cfg_bin" --pkglibdir 2>/dev/null || true)"
+    if [ -n "$pkglibdir" ] && [ ! -f "${pkglibdir}/pg_stat_statements.so" ]; then
+      enable_pgss=0
+      warn "未检测到 ${pkglibdir}/pg_stat_statements.so，跳过 shared_preload_libraries = 'pg_stat_statements'"
+    fi
+  elif [ -d "/usr/lib/postgresql/${pg_major}/lib" ] && [ ! -f "/usr/lib/postgresql/${pg_major}/lib/pg_stat_statements.so" ]; then
+    enable_pgss=0
+    warn "未检测到 /usr/lib/postgresql/${pg_major}/lib/pg_stat_statements.so，跳过 pg_stat_statements 预加载"
+  fi
+
+  local conf_d="${pg_conf_dir}/conf.d"
+  local dropin="${conf_d}/99-vm2api.conf"
+  local main_conf="${pg_conf_dir}/postgresql.conf"
+  mkdir -p "$conf_d"
+  render_native_pg_conf "$pg_major" "$pg_port" "$wal_comp" "$mem_gb" "$enable_pgss" > "${dropin}.tmp"
+  chmod 0644 "${dropin}.tmp"
+  if id postgres >/dev/null 2>&1; then
+    chown postgres:postgres "$conf_d" "${dropin}.tmp" 2>/dev/null || true
+  fi
+  mv -f "${dropin}.tmp" "$dropin"
+
+  if ! grep -Eq "^[[:space:]]*include_dir[[:space:]]*=[[:space:]]*'conf\\.d'" "$main_conf" 2>/dev/null; then
+    printf "\ninclude_dir = 'conf.d'\n" >> "$main_conf"
+  fi
+  info "已下发原生 PostgreSQL ${pg_major} 调优 drop-in: ${dropin} (mem=${mem_gb}GB, wal_compression=${wal_comp}, port=${pg_port})"
+  return 0
+}
+
+apply_native_redis_conf() {
+  local redis_port="$1"
+  local redis_password="$2"
+  local main_conf="" candidate
+  for candidate in /etc/redis/redis.conf /etc/redis.conf /etc/valkey/valkey.conf; do
+    if [ -f "$candidate" ]; then
+      main_conf="$candidate"
+      break
+    fi
+  done
+  if [ -z "$main_conf" ]; then
+    warn "未找到原生 Redis/Valkey 主配置文件，跳过 vm2api.conf drop-in 下发"
+    return 1
+  fi
+  local dropin_dir dropin mem_gb svc_group=""
+  dropin_dir="$(dirname "$main_conf")"
+  dropin="${dropin_dir}/vm2api.conf"
+  mem_gb="$(detect_host_mem_gb)"
+  (
+    umask 077
+    render_native_redis_conf "$redis_port" "$redis_password" "$mem_gb" > "${dropin}.tmp"
+  )
+  if getent group redis >/dev/null 2>&1; then
+    svc_group="redis"
+  elif getent group valkey >/dev/null 2>&1; then
+    svc_group="valkey"
+  fi
+  if [ -n "$svc_group" ]; then
+    chown "root:${svc_group}" "${dropin}.tmp" 2>/dev/null || true
+    chmod 0640 "${dropin}.tmp"
+  else
+    chmod 0600 "${dropin}.tmp"
+  fi
+  mv -f "${dropin}.tmp" "$dropin"
+
+  if ! grep -Eq "^[[:space:]]*include[[:space:]]+${dropin}[[:space:]]*$" "$main_conf" 2>/dev/null; then
+    printf '\ninclude %s\n' "$dropin" >> "$main_conf"
+  fi
+  info "已下发原生 Redis 调优 drop-in: ${dropin} (mem=${mem_gb}GB, port=${redis_port}, policy=${REDIS_MAXMEMORY_POLICY:-volatile-lru})"
+  return 0
+}
+
 ensure_native_pg_redis_deps() {
   local mgr
   mgr="$(detect_pkg_mgr)"
   local -a native_pkgs=()
 
-  if ! command -v postgres >/dev/null 2>&1 && ! [ -d /etc/postgresql ] && ! command -v initdb >/dev/null 2>&1; then
+  if [ "$USE_PGDG_PG18" = 1 ] && [ "$mgr" = "apt" ] && [ ! -x /usr/lib/postgresql/18/bin/postgres ]; then
+    if [ "$AUTO_INSTALL_DEPS" != 1 ]; then
+      err "缺少 postgresql-18（已启用 --no-install-deps，请手动配置 PGDG 源安装 postgresql-18）"
+      return 1
+    fi
+    if [ "$(id -u)" -ne 0 ]; then
+      err "配置 PGDG PG18 源并安装 postgresql-18 需要 root 权限（请使用 sudo 运行）"
+      return 1
+    fi
+    if setup_pgdg_pg18_apt_repo; then
+      native_pkgs+=(postgresql-18 postgresql-client-18)
+    elif ! command -v postgres >/dev/null 2>&1 && ! [ -d /etc/postgresql ] && ! command -v initdb >/dev/null 2>&1; then
+      native_pkgs+=(postgresql postgresql-client)
+    fi
+  elif ! command -v postgres >/dev/null 2>&1 && ! [ -d /etc/postgresql ] && ! command -v initdb >/dev/null 2>&1; then
     case "$mgr" in
       apt) native_pkgs+=(postgresql postgresql-client) ;;
       dnf|yum) native_pkgs+=(postgresql-server postgresql) ;;
@@ -797,7 +1274,7 @@ ensure_native_pg_redis_deps() {
     esac
   fi
 
-  if [ "$NO_REDIS" = 0 ] && [ -z "$REDIS_URL_ARG" ] && ! command -v redis-server >/dev/null 2>&1; then
+  if [ "$NO_REDIS" = 0 ] && [ -z "$REDIS_URL_ARG" ] && ! command -v redis-server >/dev/null 2>&1 && ! command -v valkey-server >/dev/null 2>&1; then
     case "$mgr" in
       apt) native_pkgs+=(redis-server) ;;
       dnf|yum|apk) native_pkgs+=(redis) ;;
@@ -820,10 +1297,23 @@ provision_native_pg_redis() {
   if command -v postgresql-setup >/dev/null 2>&1 && [ ! -f /var/lib/pgsql/data/PG_VERSION ]; then
     postgresql-setup --initdb || true
   fi
+  local pg_conf_applied=0
+  if apply_native_pg_conf "$PG_PORT"; then
+    pg_conf_applied=1
+  fi
   if command -v systemctl >/dev/null 2>&1; then
-    systemctl enable --now postgresql >/dev/null 2>&1 || systemctl start postgresql
+    systemctl enable postgresql >/dev/null 2>&1 || true
+    if [ "$pg_conf_applied" = 1 ]; then
+      systemctl restart postgresql
+    else
+      systemctl start postgresql
+    fi
   elif command -v service >/dev/null 2>&1; then
-    service postgresql start
+    if [ "$pg_conf_applied" = 1 ]; then
+      service postgresql restart
+    else
+      service postgresql start
+    fi
   fi
 
   local pg_ready=0
@@ -866,17 +1356,64 @@ ALTER SCHEMA public OWNER TO "${PG_USER}";
 SQL
   ok "宿主机原生 PostgreSQL 角色与数据库已就绪"
 
-  if [ "$NO_REDIS" = 0 ] && [ -z "$REDIS_URL_ARG" ] && command -v redis-server >/dev/null 2>&1; then
-    if command -v systemctl >/dev/null 2>&1; then
-      systemctl enable --now redis-server >/dev/null 2>&1 || systemctl enable --now redis >/dev/null 2>&1 || true
-    elif command -v service >/dev/null 2>&1; then
-      service redis-server start >/dev/null 2>&1 || true
+  if [ "$NO_REDIS" = 0 ] && [ -z "$REDIS_URL_ARG" ] && { command -v redis-server >/dev/null 2>&1 || command -v valkey-server >/dev/null 2>&1; }; then
+    if [ -z "$REDIS_PASSWORD" ]; then
+      REDIS_PASSWORD="$(gen_secret)"
+      env_set REDIS_PASSWORD "$REDIS_PASSWORD"
     fi
-    # Use passwordless local redis URL if system redis-server has no requirepass configured
-    if command -v redis-cli >/dev/null 2>&1 && redis-cli -h 127.0.0.1 -p "$REDIS_PORT" ping 2>/dev/null | grep -qx PONG; then
-      REDIS_PASSWORD=""
-      TARGET_REDIS_URL="redis://127.0.0.1:${REDIS_PORT}/0"
-      ok "宿主机原生 Redis (127.0.0.1:${REDIS_PORT}) 已就绪"
+    TARGET_REDIS_URL="redis://:$(url_encode "$REDIS_PASSWORD")@127.0.0.1:${REDIS_PORT}/0"
+    local redis_conf_applied=0
+    if apply_native_redis_conf "$REDIS_PORT" "$REDIS_PASSWORD"; then
+      redis_conf_applied=1
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+      local rsvc=""
+      for rsvc in redis-server redis valkey-server; do
+        if systemctl cat "${rsvc}.service" >/dev/null 2>&1; then
+          systemctl enable "$rsvc" >/dev/null 2>&1 || true
+          if [ "$redis_conf_applied" = 1 ]; then
+            systemctl restart "$rsvc" >/dev/null 2>&1 || true
+          else
+            systemctl start "$rsvc" >/dev/null 2>&1 || true
+          fi
+          break
+        fi
+      done
+    elif command -v service >/dev/null 2>&1; then
+      if [ "$redis_conf_applied" = 1 ]; then
+        service redis-server restart >/dev/null 2>&1 || service redis restart >/dev/null 2>&1 || true
+      else
+        service redis-server start >/dev/null 2>&1 || service redis start >/dev/null 2>&1 || true
+      fi
+    fi
+
+    local redis_cli_bin=""
+    if command -v redis-cli >/dev/null 2>&1; then
+      redis_cli_bin="redis-cli"
+    elif command -v valkey-cli >/dev/null 2>&1; then
+      redis_cli_bin="valkey-cli"
+    fi
+    local redis_ok=0
+    if [ -n "$redis_cli_bin" ]; then
+      if [ "$redis_conf_applied" = 1 ]; then
+        for _ in $(seq 1 10); do
+          if "$redis_cli_bin" -h 127.0.0.1 -p "$REDIS_PORT" -a "$REDIS_PASSWORD" --no-auth-warning ping 2>/dev/null | grep -qx PONG; then
+            redis_ok=1
+            break
+          fi
+          sleep 1
+        done
+        if [ "$redis_ok" = 1 ]; then
+          ok "宿主机原生 Redis (127.0.0.1:${REDIS_PORT}) 已就绪（已启用 requirepass / AOF / ${REDIS_MAXMEMORY_POLICY:-volatile-lru}）"
+        else
+          warn "宿主机原生 Redis 认证探活未通过，请检查 redis 服务日志（vm2api 启动时将按需降级为 L1 + PG LISTEN/NOTIFY）"
+        fi
+      elif "$redis_cli_bin" -h 127.0.0.1 -p "$REDIS_PORT" ping 2>/dev/null | grep -qx PONG; then
+        warn "未写入 Redis drop-in，沿用宿主机现有无密码本地 Redis (127.0.0.1:${REDIS_PORT})"
+        REDIS_PASSWORD=""
+        TARGET_REDIS_URL="redis://127.0.0.1:${REDIS_PORT}/0"
+        ok "宿主机原生 Redis (127.0.0.1:${REDIS_PORT}) 已就绪"
+      fi
     fi
   fi
 }
@@ -963,35 +1500,324 @@ start_control_plane() {
 }
 
 run_sqlite_preflight() {
-  local runner="$1" sqlite_file="$2" dsn="${3:-}"
+  local runner="$1" sqlite_file="$2" dsn="${3:-}" allow_catchup="${4:-0}"
   info "执行零停机 SQLite 表结构与约束预检（--preflight）..."
   local -a extra=()
   [ -n "$dsn" ] && extra+=(--pg-url "$dsn")
+  local raw_out="" rc=0
   if [ "$runner" = "host" ]; then
-    node "${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs" \
+    raw_out="$(node "${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs" \
       --sqlite "$sqlite_file" \
       --preflight \
-      "${extra[@]}"
+      --json \
+      "${extra[@]}" 2>&1)" || rc=$?
   else
-    local default_sqlite="${INSTALL_DIR}/data/kin.db"
+    local default_sqlite="$(resolve_host_data_dir)/kin.db"
     if [ "$sqlite_file" = "$default_sqlite" ]; then
-      compose_cmd run --rm --no-deps --entrypoint node "$SERVICE_NAME" \
+      raw_out="$(migrator_compose_cmd run --rm --no-deps --entrypoint node "$SERVICE_NAME" \
         /opt/vm2api/scripts/migrate-sqlite-to-pg.mjs \
         --sqlite /opt/vm2api/data/kin.db \
         --preflight \
-        "${extra[@]}"
+        --json \
+        "${extra[@]}" 2>&1)" || rc=$?
     else
       local src_dir src_base
       src_dir="$(cd "$(dirname "$sqlite_file")" && pwd)"
       src_base="$(basename "$sqlite_file")"
-      compose_cmd run --rm --no-deps \
+      raw_out="$(migrator_compose_cmd run --rm --no-deps \
         -v "${src_dir}:/tmp/vm2api-migrate-src:ro" \
         --entrypoint node "$SERVICE_NAME" \
         /opt/vm2api/scripts/migrate-sqlite-to-pg.mjs \
         --sqlite "/tmp/vm2api-migrate-src/${src_base}" \
         --preflight \
-        "${extra[@]}"
+        --json \
+        "${extra[@]}" 2>&1)" || rc=$?
     fi
+  fi
+  if [ "$rc" = 0 ]; then
+    ok "SQLite 表结构、完整性与约束预检通过"
+    return 0
+  fi
+  if [ "$allow_catchup" = 1 ] && [ "$AUTO_CATCHUP" = 1 ] && command -v python3 >/dev/null 2>&1; then
+    local catchup_only=""
+    catchup_only="$(printf '%s' "$raw_out" | python3 -c '
+import json, sys
+text = sys.stdin.read()
+start = text.find("{")
+if start == -1:
+    print("no")
+    raise SystemExit(0)
+try:
+    data = json.loads(text[start:])
+except Exception:
+    print("no")
+    raise SystemExit(0)
+issues = data.get("blockingIssues") or []
+if data.get("needsSchemaCatchup") and issues and all(str(x).startswith("SQLITE_SCHEMA_OUTDATED:") for x in issues):
+    print("yes")
+else:
+    print("no")
+' 2>/dev/null || echo "no")"
+    if [ "$catchup_only" = "yes" ]; then
+      NEED_SQLITE_CATCHUP=1
+      warn "检测到存量 SQLite 版本低于迁移最低基线，将在 Phase 1 停服并备份后自动使用 ${SQLITE_LAST_TAG} 执行离线追平"
+      return 0
+    fi
+  fi
+  printf '%s\n' "$raw_out" >&2
+  return "$rc"
+}
+
+flush_sqlite_wal() {
+  local sqlite_file="$1" runner="$2"
+  [ -f "${sqlite_file}-wal" ] || return 0
+  if node_supports_sqlite; then
+    node -e "import { DatabaseSync } from 'node:sqlite'; const db = new DatabaseSync(process.argv[1]); db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); db.close();" "$sqlite_file" 2>/dev/null || true
+    return 0
+  fi
+  if [ "$runner" = "docker" ] && command -v docker >/dev/null 2>&1; then
+    local src_dir src_base
+    src_dir="$(cd "$(dirname "$sqlite_file")" && pwd)"
+    src_base="$(basename "$sqlite_file")"
+    migrator_compose_cmd run --rm --no-deps \
+      -v "${src_dir}:/tmp/vm2api-wal-flush" \
+      --entrypoint node "$SERVICE_NAME" \
+      -e "import { DatabaseSync } from 'node:sqlite'; const db = new DatabaseSync('/tmp/vm2api-wal-flush/' + process.argv[1]); db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); db.close();" \
+      "$src_base" 2>/dev/null || true
+  fi
+}
+
+run_offline_sqlite_catchup() {
+  local sqlite_file="$1" backup_dir="$2" runner="$3" mode="$4"
+  local pre_dir="${backup_dir}/pre-catchup"
+  mkdir -p "$pre_dir"
+  cp -a "$sqlite_file" "${pre_dir}/kin.db"
+  [ -f "${sqlite_file}-wal" ] && cp -a "${sqlite_file}-wal" "${pre_dir}/kin.db-wal" || true
+  [ -f "${sqlite_file}-shm" ] && cp -a "${sqlite_file}-shm" "${pre_dir}/kin.db-shm" || true
+  chmod 600 "${pre_dir}/kin.db"* 2>/dev/null || true
+  ok "已保存离线追平前原始快照: ${pre_dir}/"
+
+  local orig_uid="" orig_gid=""
+  orig_uid="$(stat -c '%u' "$sqlite_file" 2>/dev/null || true)"
+  orig_gid="$(stat -c '%g' "$sqlite_file" 2>/dev/null || true)"
+
+  if [ "$runner" = "host" ] && [ -d "${INSTALL_DIR}/src/lib/db/migrations" ] && [ -f "${INSTALL_DIR}/src/lib/db/database.mjs" ] && node_supports_sqlite; then
+    info "使用本地 ${INSTALL_DIR} SQLite 迁移器执行离线追平..."
+    (
+      cd "$INSTALL_DIR"
+      node --input-type=module -e "
+        import { createDatabase } from './src/lib/db/database.mjs';
+        const db = createDatabase({ dbPath: process.argv[1] });
+        db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+        db.exec('PRAGMA journal_mode = DELETE');
+        db.close();
+      " "$sqlite_file"
+    )
+  else
+    local host_arch image_repo catchup_tag catchup_image src_dir src_base
+    host_arch="$(detect_host_arch)"
+    image_repo="$(env_get VM2API_IMAGE)"
+    image_repo="${image_repo:-ghcr.io/${GITHUB_REPO}}"
+    catchup_tag="$(sqlite_last_image_tag_for_arch "$SQLITE_LAST_TAG")"
+    catchup_image="${image_repo}:${catchup_tag}"
+    src_dir="$(cd "$(dirname "$sqlite_file")" && pwd)"
+    src_base="$(basename "$sqlite_file")"
+    info "使用钉选过渡镜像 ${catchup_image}（linux/${host_arch}）执行离线 SQLite 追平与 WAL 收口..."
+    env -u DOCKER_DEFAULT_PLATFORM docker pull --platform "linux/${host_arch}" "$catchup_image" >/dev/null 2>&1 || true
+    env -u DOCKER_DEFAULT_PLATFORM docker run --rm --platform "linux/${host_arch}" \
+      -v "${src_dir}:/tmp/vm2api-catchup" \
+      --entrypoint node "$catchup_image" \
+      --input-type=module -e "
+        import { createDatabase } from '/opt/vm2api/src/lib/db/database.mjs';
+        const db = createDatabase({ dbPath: '/tmp/vm2api-catchup/' + process.argv[1] });
+        db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+        db.exec('PRAGMA journal_mode = DELETE');
+        db.close();
+      " "$src_base"
+  fi
+
+  if [ "$mode" = "systemd" ] && [ -n "$orig_uid" ] && [ -n "$orig_gid" ] && [ "$orig_uid" != "0" ]; then
+    chown "${orig_uid}:${orig_gid}" "$sqlite_file" 2>/dev/null || true
+    [ -f "${sqlite_file}-wal" ] && chown "${orig_uid}:${orig_gid}" "${sqlite_file}-wal" 2>/dev/null || true
+    [ -f "${sqlite_file}-shm" ] && chown "${orig_uid}:${orig_gid}" "${sqlite_file}-shm" 2>/dev/null || true
+  fi
+  ok "离线 SQLite 追平与 WAL 收口完成"
+}
+
+sync_gemini_postgres_env() {
+  local dsn="$1" backup_dir="$2"
+  [ "$(uname -s 2>/dev/null || echo Linux)" = "Linux" ] || return 0
+  [ "$(detect_host_arch)" = "amd64" ] || return 0
+  command -v systemctl >/dev/null 2>&1 || return 0
+  if ! systemctl cat vm2api-gemini.service >/dev/null 2>&1 && [ ! -f /etc/systemd/system/vm2api-gemini.service ]; then
+    return 0
+  fi
+
+  # Guard: never overwrite symlink or hand-managed gemini-postgres.env
+  if [ -L "$GEMINI_PG_ENV_FILE" ]; then
+    warn "检测到 ${GEMINI_PG_ENV_FILE} 为软链，跳过自动同步以保护手工配置"
+    return 0
+  fi
+  local existing_ns=""
+  if [ -f "$GEMINI_PG_ENV_FILE" ]; then
+    local first_line=""
+    first_line="$(head -n1 "$GEMINI_PG_ENV_FILE" 2>/dev/null || true)"
+    if [[ "$first_line" != "# Managed by vm2api"* ]]; then
+      warn "检测到手工维护的 ${GEMINI_PG_ENV_FILE}（首行非 '# Managed by vm2api'），保持不变"
+      return 0
+    fi
+    existing_ns="$(grep -E '^CRAGGEMINI_PG_NAMESPACE=' "$GEMINI_PG_ENV_FILE" 2>/dev/null | tail -n1 || true)"
+    mkdir -p "$backup_dir"
+    cp -a "$GEMINI_PG_ENV_FILE" "${backup_dir}/gemini-postgres.env.bak"
+    chmod 600 "${backup_dir}/gemini-postgres.env.bak" || true
+  fi
+
+  # Cloud PG enforcing hostssl/TLS: _PgUnixRelay does plain TCP relay until v2.0.x TLS termination lands.
+  if printf '%s' "$dsn" | grep -qiE '(^|[?&])sslmode=(require|verify-ca|verify-full)([&]|$)'; then
+    warn "目标 PG DSN 启用了强制 TLS（sslmode=require/verify-*）；当前 Gemini _PgUnixRelay 暂不支持云 PG TLS 终结，已跳过写入 ${GEMINI_PG_ENV_FILE}"
+    return 0
+  fi
+
+  if ! command -v psql >/dev/null 2>&1; then
+    warn "缺少 psql，无法探测 PG 版本并初始化 ${GEMINI_PG_SCHEMA} schema，跳过写入 ${GEMINI_PG_ENV_FILE}"
+    return 0
+  fi
+
+  local ver_num=""
+  ver_num="$(psql "$dsn" -Atqc 'SHOW server_version_num;' 2>/dev/null | tr -d '[:space:]' || true)"
+  if ! [[ "$ver_num" =~ ^[0-9]+$ ]] || [ "$ver_num" -lt 180000 ]; then
+    warn "目标 PostgreSQL 版本 (${ver_num:-unknown}) 低于 PG 18（180000），CRAGGemini 需要 PG18+，已跳过同步 ${GEMINI_PG_ENV_FILE}"
+    return 0
+  fi
+
+  if ! [[ "$GEMINI_PG_SCHEMA" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+    warn "无效 CRAGGemini schema 名称 (${GEMINI_PG_SCHEMA})，跳过同步 ${GEMINI_PG_ENV_FILE}"
+    return 0
+  fi
+
+  # Isolate CRAGGemini cg_* tables in dedicated schema so vm2api backup-core.mjs (public schema) never collides on restore.
+  if ! psql "$dsn" -v ON_ERROR_STOP=1 -Atqc "CREATE SCHEMA IF NOT EXISTS \"${GEMINI_PG_SCHEMA}\";" >/dev/null 2>&1; then
+    warn "目标 PG 账号缺少 CREATE SCHEMA 权限（无法创建 ${GEMINI_PG_SCHEMA} schema 隔离 cg_* 表），为防破坏 vm2api 备份恢复，已跳过自动写入 ${GEMINI_PG_ENV_FILE}；请手动预建 schema 或使用独立库。"
+    return 0
+  fi
+
+  local gemini_dsn=""
+  if command -v python3 >/dev/null 2>&1; then
+    gemini_dsn="$(python3 - "$dsn" "$GEMINI_PG_SCHEMA" <<'PY'
+import sys
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+dsn, schema = sys.argv[1], sys.argv[2]
+parts = urlsplit(dsn)
+q = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != 'options']
+q.append(('options', f'-c search_path={schema}'))
+print(urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(q), parts.fragment)), end='')
+PY
+)"
+  else
+    local sep="?"
+    [[ "$dsn" == *"?"* ]] && sep="&"
+    gemini_dsn="${dsn}${sep}options=-c%20search_path%3D${GEMINI_PG_SCHEMA}"
+  fi
+
+  mkdir -p "$(dirname "$GEMINI_PG_ENV_FILE")"
+  local tmp_env=""
+  tmp_env="$(mktemp "${GEMINI_PG_ENV_FILE}.XXXXXX")"
+  {
+    printf '# Managed by vm2api (%s)\n' "$STAMP"
+    printf 'CRAGGEMINI_PG_URL=%s\n' "$gemini_dsn"
+    [ -n "$existing_ns" ] && printf '%s\n' "$existing_ns"
+  } >"$tmp_env"
+  chown 0:0 "$tmp_env" 2>/dev/null || true
+  chmod 0600 "$tmp_env"
+  mv -f "$tmp_env" "$GEMINI_PG_ENV_FILE"
+  GEMINI_PG_SYNCED=1
+  ok "已同步 Gemini Host PG18 配置（独立 schema=${GEMINI_PG_SCHEMA}）: ${GEMINI_PG_ENV_FILE}"
+
+  if systemctl is-active --quiet vm2api-gemini.service 2>/dev/null; then
+    systemctl restart vm2api-gemini.service || warn "重启 vm2api-gemini.service 失败，请手动执行 systemctl restart vm2api-gemini.service"
+  fi
+}
+
+restore_gemini_postgres_env() {
+  local backup_dir="${1:-}"
+  [ "$(uname -s 2>/dev/null || echo Linux)" = "Linux" ] || return 0
+  command -v systemctl >/dev/null 2>&1 || return 0
+  local changed=0
+  if [ -n "$backup_dir" ] && [ -f "${backup_dir}/gemini-postgres.env.bak" ]; then
+    cp -f "${backup_dir}/gemini-postgres.env.bak" "$GEMINI_PG_ENV_FILE"
+    chown 0:0 "$GEMINI_PG_ENV_FILE" 2>/dev/null || true
+    chmod 0600 "$GEMINI_PG_ENV_FILE" || true
+    changed=1
+    ok "已还原 ${GEMINI_PG_ENV_FILE}"
+  elif [ -f "$GEMINI_PG_ENV_FILE" ] && [ ! -L "$GEMINI_PG_ENV_FILE" ]; then
+    local first_line=""
+    first_line="$(head -n1 "$GEMINI_PG_ENV_FILE" 2>/dev/null || true)"
+    if [[ "$first_line" == "# Managed by vm2api"* ]]; then
+      rm -f "$GEMINI_PG_ENV_FILE"
+      changed=1
+      ok "已清理托管的 ${GEMINI_PG_ENV_FILE}"
+    fi
+  fi
+  if [ "$changed" = 1 ] && systemctl is-active --quiet vm2api-gemini.service 2>/dev/null; then
+    systemctl restart vm2api-gemini.service 2>/dev/null || true
+  fi
+}
+
+snapshot_rollback_metadata() {
+  local backup_dir="$1" mode="$2"
+  local meta="${backup_dir}/pre-migrate-meta.env"
+  local prev_tag="" prev_git_sha="" rollback_tag="" running_img=""
+  prev_tag="$(env_get VM2API_IMAGE_TAG)"
+  if [ -f "${INSTALL_DIR}/VERSION" ]; then
+    cp -f "${INSTALL_DIR}/VERSION" "${backup_dir}/VERSION.bak"
+  fi
+  if [ -f "${INSTALL_DIR}/docker-compose.yml" ]; then
+    cp -f "${INSTALL_DIR}/docker-compose.yml" "${backup_dir}/docker-compose.yml.bak"
+  fi
+  if [ -d "${INSTALL_DIR}/.git" ] && command -v git >/dev/null 2>&1; then
+    prev_git_sha="$(git -C "$INSTALL_DIR" rev-parse HEAD 2>/dev/null || true)"
+  fi
+  if [ "$mode" = "docker" ] && command -v docker >/dev/null 2>&1; then
+    running_img="$(docker inspect --format '{{.Image}}' "$SERVICE_NAME" 2>/dev/null || true)"
+    if [ -n "$running_img" ]; then
+      if docker tag "$running_img" vm2api:pre-pg-rollback >/dev/null 2>&1; then
+        rollback_tag="vm2api:pre-pg-rollback"
+      fi
+    fi
+  fi
+  {
+    printf 'PREV_IMAGE_TAG=%s\n' "$prev_tag"
+    printf 'PREV_GIT_SHA=%s\n' "$prev_git_sha"
+    printf 'ROLLBACK_IMAGE_TAG=%s\n' "$rollback_tag"
+  } >"$meta"
+  chmod 600 "$meta" || true
+}
+
+restore_rollback_metadata() {
+  local backup_dir="$1"
+  [ -n "$backup_dir" ] || return 0
+  if [ -f "${backup_dir}/VERSION.bak" ]; then
+    cp -f "${backup_dir}/VERSION.bak" "${INSTALL_DIR}/VERSION"
+  fi
+  if [ -f "${backup_dir}/docker-compose.yml.bak" ]; then
+    cp -f "${backup_dir}/docker-compose.yml.bak" "${INSTALL_DIR}/docker-compose.yml"
+  fi
+  local meta="${backup_dir}/pre-migrate-meta.env"
+  if [ -f "$meta" ]; then
+    local prev_sha=""
+    prev_sha="$(env_get PREV_GIT_SHA "$meta")"
+    if [ -n "$prev_sha" ] && [ -d "${INSTALL_DIR}/.git" ] && command -v git >/dev/null 2>&1; then
+      git -C "$INSTALL_DIR" checkout -f "$prev_sha" >/dev/null 2>&1 || true
+    fi
+  fi
+  # Guard against restarting a PG-only image with VM2API_DB_DRIVER=sqlite
+  local cur_tag=""
+  cur_tag="$(env_get VM2API_IMAGE_TAG)"
+  if [ -n "$cur_tag" ] && semver_ge "$cur_tag" "$PG_ONLY_MIN_VERSION"; then
+    local safe_tag=""
+    safe_tag="$(sqlite_last_image_tag_for_arch "$SQLITE_LAST_TAG")"
+    env_set VM2API_IMAGE_TAG "$safe_tag"
+    warn "回滚目标镜像 ${cur_tag} >= v${PG_ONLY_MIN_VERSION}（不支持 SQLite），已自动切回最终 SQLite 兼容版镜像 ${safe_tag}"
   fi
 }
 
@@ -1013,6 +1839,8 @@ show_status() {
     else
       echo "PG 同步桥:  UNSAFE (缺少 #1905 修复，请立即升级控制面至 >= v1.4.227)"
     fi
+  elif [ -f "${INSTALL_DIR}/src/lib/db/pg/pg-pool.mjs" ]; then
+    echo "PG 驱动:    native-async (纯异步 PG18 运行时)"
   fi
   if [ -f "$SYSTEMD_DROPIN_FILE" ]; then
     echo "Systemd PG: ${SYSTEMD_DROPIN_FILE} (已启用${SYSTEMD_PG_ENV_FILE:+, env=${SYSTEMD_PG_ENV_FILE}})"
@@ -1028,7 +1856,8 @@ show_status() {
 }
 
 do_rollback() {
-  local mode latest_env port bg_active
+  local mode latest_env latest_backup_dir port bg_active
+  BACKUP_ROOT="$(resolve_host_data_dir)/backups"
   mode="$(detect_mode)"
   bg_active="$(detect_bluegreen_active)"
   info "开始回滚到 SQLite（模式=${mode}${bg_active:+/bluegreen:${bg_active}}，保留 PostgreSQL 数据以便排障）..."
@@ -1047,12 +1876,16 @@ do_rollback() {
   fi
 
   latest_env="$(ls -1t "${BACKUP_ROOT}"/pre-pg-migration-*/.env.bak 2>/dev/null | head -n1 || true)"
+  latest_backup_dir=""
   if [ -n "$latest_env" ] && [ -f "$latest_env" ]; then
+    latest_backup_dir="$(dirname "$latest_env")"
     cp -f "$latest_env" "$ENV_FILE"
     chmod 600 "$ENV_FILE" || true
     ok "已还原切换前 .env 备份: ${latest_env}"
   fi
   env_set VM2API_DB_DRIVER sqlite
+  restore_rollback_metadata "$latest_backup_dir"
+  restore_gemini_postgres_env "$latest_backup_dir"
 
   # Rollback to SQLite must NEVER depend on PG/Redis containers.
   start_control_plane "$mode" "$bg_active" 1
@@ -1079,6 +1912,8 @@ if [ "$DO_ROLLBACK" = 1 ]; then
   exit 0
 fi
 
+HOST_DATA_DIR="$(resolve_host_data_dir)"
+BACKUP_ROOT="${HOST_DATA_DIR}/backups"
 MODE="$(detect_mode)"
 BG_ACTIVE="$(detect_bluegreen_active)"
 RESOLVED_PG_RUNTIME="$(resolve_pg_runtime "$MODE")"
@@ -1104,7 +1939,7 @@ MIGRATOR_RUNNER=""
 if [ "$MODE" = "systemd" ]; then
   ensure_host_node_pg_deps "$MODE"
   MIGRATOR_RUNNER="host"
-elif [ -f "${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs" ] && node_supports_sqlite; then
+elif [ -f "${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs" ] && [ -f "${INSTALL_DIR}/src/lib/db/pg/config.mjs" ] && node_supports_sqlite; then
   if host_has_pg_npm_deps; then
     MIGRATOR_RUNNER="host"
     ok "将使用宿主机 Node 运行时（pg + ioredis + node:sqlite 已就绪）"
@@ -1137,7 +1972,7 @@ SRC_SIZE_MB="$((SRC_SIZE_BYTES / 1048576))"
 info "源 SQLite 大小: ${SRC_SIZE_MB} MiB"
 
 if [ "$SKIP_DISK_CHECK" = 0 ]; then
-  DISK_CHECK_DIR="${INSTALL_DIR}/data"
+  DISK_CHECK_DIR="${HOST_DATA_DIR}"
   [ -d "$DISK_CHECK_DIR" ] || DISK_CHECK_DIR="${INSTALL_DIR}"
   [ -d "$DISK_CHECK_DIR" ] || DISK_CHECK_DIR="$(dirname "$SRC_SQLITE")"
   AVAIL_KB="$(df -Pk "$DISK_CHECK_DIR" 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
@@ -1176,7 +2011,7 @@ else
   if [ -z "$PG_PASSWORD" ]; then
     PG_PASSWORD="$(gen_secret)"
   fi
-  TARGET_DSN="postgresql://${PG_USER}:${PG_PASSWORD}@127.0.0.1:${PG_PORT}/${PG_DB}?sslmode=disable"
+  TARGET_DSN="postgresql://$(url_encode "$PG_USER"):$(url_encode "$PG_PASSWORD")@127.0.0.1:${PG_PORT}/$(url_encode "$PG_DB")?sslmode=disable"
   info "目标 PostgreSQL: 本地(${RESOLVED_PG_RUNTIME}) 127.0.0.1:${PG_PORT}/${PG_DB}"
 fi
 
@@ -1196,16 +2031,16 @@ else
   if [ -z "$REDIS_PASSWORD" ]; then
     REDIS_PASSWORD="$(gen_secret)"
   fi
-  TARGET_REDIS_URL="redis://:${REDIS_PASSWORD}@127.0.0.1:${REDIS_PORT}/0"
+  TARGET_REDIS_URL="redis://:$(url_encode "$REDIS_PASSWORD")@127.0.0.1:${REDIS_PORT}/0"
   info "目标缓存: L1 + 本地(${RESOLVED_PG_RUNTIME}) Redis 127.0.0.1:${REDIS_PORT}"
 fi
 
 # External target pre-flight probe + zero-downtime SQLite schema/hazard preflight BEFORE stopping control plane
 if [ "$EXTERNAL_PG" = 1 ]; then
   probe_pg_connectivity "$TARGET_DSN" "$MIGRATOR_RUNNER"
-  run_sqlite_preflight "$MIGRATOR_RUNNER" "$SRC_SQLITE" "$TARGET_DSN"
+  run_sqlite_preflight "$MIGRATOR_RUNNER" "$SRC_SQLITE" "$TARGET_DSN" 1
 else
-  run_sqlite_preflight "$MIGRATOR_RUNNER" "$SRC_SQLITE"
+  run_sqlite_preflight "$MIGRATOR_RUNNER" "$SRC_SQLITE" "" 1
 fi
 if [ -n "$REDIS_URL_ARG" ] && [ "$NO_REDIS" = 0 ]; then
   probe_redis_connectivity "$TARGET_REDIS_URL" "$MIGRATOR_RUNNER"
@@ -1249,6 +2084,7 @@ if [ -f "$ENV_FILE" ]; then
   cp -f "$ENV_FILE" "${MIGRATION_BACKUP_DIR}/.env.bak"
   chmod 600 "${MIGRATION_BACKUP_DIR}/.env.bak" || true
 fi
+snapshot_rollback_metadata "$MIGRATION_BACKUP_DIR" "$MODE"
 if [ "$EXTERNAL_PG" = 0 ]; then
   env_set POSTGRES_USER "$PG_USER"
   env_set POSTGRES_PASSWORD "$PG_PASSWORD"
@@ -1260,8 +2096,16 @@ if [ "$NO_REDIS" = 0 ] && [ -z "$REDIS_URL_ARG" ]; then
   env_set VM2API_REDIS_PORT "$REDIS_PORT"
 fi
 if [ "$LOCAL_DATA" = 1 ]; then
-  [ -n "$PG_DATA_DIR_ARG" ] && env_set VM2API_PG_DATA_DIR "$PG_DATA_DIR_ARG"
-  [ -n "$REDIS_DATA_DIR_ARG" ] && env_set VM2API_REDIS_DATA_DIR "$REDIS_DATA_DIR_ARG"
+  if [ -n "$PG_DATA_DIR_ARG" ]; then
+    env_set VM2API_PG_DATA_DIR "$PG_DATA_DIR_ARG"
+  elif [ "$HOST_DATA_DIR" != "${INSTALL_DIR}/data" ] && [ -z "$(env_get VM2API_PG_DATA_DIR)" ]; then
+    env_set VM2API_PG_DATA_DIR "./.local/arm64/data/postgres"
+  fi
+  if [ -n "$REDIS_DATA_DIR_ARG" ]; then
+    env_set VM2API_REDIS_DATA_DIR "$REDIS_DATA_DIR_ARG"
+  elif [ "$HOST_DATA_DIR" != "${INSTALL_DIR}/data" ] && [ -z "$(env_get VM2API_REDIS_DATA_DIR)" ]; then
+    env_set VM2API_REDIS_DATA_DIR "./.local/arm64/data/redis"
+  fi
   if [ "$RESOLVED_PG_RUNTIME" = "docker" ]; then
     ensure_compose_file_includes "docker-compose.local.yml"
   fi
@@ -1295,9 +2139,10 @@ start_local_pg_redis() {
         fi
       fi
       if [ "$need_create_pg" = 1 ]; then
-        local pg_host_dir="${PG_DATA_DIR_ARG:-${INSTALL_DIR}/data/postgres}"
+        local pg_host_dir="${PG_DATA_DIR_ARG:-${HOST_DATA_DIR}/postgres}"
         mkdir -p "$pg_host_dir"
-        docker run -d --name "$PG_CONTAINER_NAME" --restart unless-stopped \
+        env -u DOCKER_DEFAULT_PLATFORM docker run -d --name "$PG_CONTAINER_NAME" --restart unless-stopped \
+          --shm-size "${PG_SHM_SIZE:-256mb}" \
           -e POSTGRES_USER="$PG_USER" \
           -e POSTGRES_PASSWORD="$PG_PASSWORD" \
           -e POSTGRES_DB="$PG_DB" \
@@ -1307,16 +2152,24 @@ start_local_pg_redis() {
           --health-cmd "pg_isready -U ${PG_USER} -d ${PG_DB}" \
           --health-interval 5s --health-timeout 5s --health-retries 12 \
           postgres:18-alpine \
-          -c max_connections=200 \
-          -c shared_buffers=256MB \
-          -c effective_cache_size=768MB \
-          -c work_mem=16MB \
-          -c maintenance_work_mem=128MB \
-          -c wal_buffers=16MB \
-          -c checkpoint_completion_target=0.9 \
-          -c max_wal_size=1GB \
-          -c idle_in_transaction_session_timeout=60000 \
-          -c random_page_cost=1.1
+          -c max_connections="${PG_MAX_CONNECTIONS:-200}" \
+          -c shared_buffers="${PG_SHARED_BUFFERS:-256MB}" \
+          -c effective_cache_size="${PG_EFFECTIVE_CACHE_SIZE:-768MB}" \
+          -c work_mem="${PG_WORK_MEM:-16MB}" \
+          -c maintenance_work_mem="${PG_MAINTENANCE_WORK_MEM:-128MB}" \
+          -c wal_buffers="${PG_WAL_BUFFERS:-16MB}" \
+          -c wal_compression="${PG_WAL_COMPRESSION:-lz4}" \
+          -c checkpoint_completion_target="${PG_CHECKPOINT_COMPLETION_TARGET:-0.9}" \
+          -c max_wal_size="${PG_MAX_WAL_SIZE:-1GB}" \
+          -c idle_in_transaction_session_timeout="${PG_IDLE_IN_TX_TIMEOUT_MS:-60000}" \
+          -c random_page_cost="${PG_RANDOM_PAGE_COST:-1.1}" \
+          -c io_method="${PG_IO_METHOD:-worker}" \
+          -c io_workers="${PG_IO_WORKERS:-4}" \
+          -c log_min_duration_statement="${PG_LOG_MIN_DURATION_MS:-200}" \
+          -c autovacuum_vacuum_insert_scale_factor="${PG_AUTOVACUUM_INSERT_SCALE_FACTOR:-0.05}" \
+          -c shared_preload_libraries=pg_stat_statements \
+          -c pg_stat_statements.max=5000 \
+          -c pg_stat_statements.track=top
       else
         docker start "$PG_CONTAINER_NAME" >/dev/null
       fi
@@ -1359,14 +2212,14 @@ start_local_pg_redis() {
         fi
       fi
       if [ "$need_create_redis" = 1 ]; then
-        local redis_host_dir="${REDIS_DATA_DIR_ARG:-${INSTALL_DIR}/data/redis}"
+        local redis_host_dir="${REDIS_DATA_DIR_ARG:-${HOST_DATA_DIR}/redis}"
         mkdir -p "$redis_host_dir"
-        docker run -d --name "$REDIS_CONTAINER_NAME" --restart unless-stopped \
+        env -u DOCKER_DEFAULT_PLATFORM docker run -d --name "$REDIS_CONTAINER_NAME" --restart unless-stopped \
           -p "127.0.0.1:${REDIS_PORT}:6379" \
           -v "${redis_host_dir}:/data" \
           --health-cmd "redis-cli -a \"${REDIS_PASSWORD}\" --no-auth-warning ping | grep -q PONG" \
           --health-interval 5s --health-timeout 5s --health-retries 10 \
-          redis:8-alpine redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru --requirepass "$REDIS_PASSWORD"
+          redis:8-alpine redis-server --appendonly yes --maxmemory "${REDIS_MAXMEMORY:-256mb}" --maxmemory-policy "${REDIS_MAXMEMORY_POLICY:-volatile-lru}" --requirepass "$REDIS_PASSWORD"
       else
         docker start "$REDIS_CONTAINER_NAME" >/dev/null
       fi
@@ -1418,6 +2271,10 @@ cleanup_on_failure() {
   else
     env_set VM2API_DB_DRIVER sqlite
   fi
+  restore_rollback_metadata "$MIGRATION_BACKUP_DIR"
+  if [ "$GEMINI_PG_SYNCED" = 1 ]; then
+    restore_gemini_postgres_env "$MIGRATION_BACKUP_DIR"
+  fi
   if [ "$MODE" = "systemd" ]; then
     rm -f "$SYSTEMD_DROPIN_FILE" "$SYSTEMD_PG_ENV_FILE" 2>/dev/null || true
     systemctl daemon-reload || true
@@ -1429,9 +2286,13 @@ cleanup_on_failure() {
 }
 trap cleanup_on_failure ERR
 
-# Flush WAL cleanly if present so backup snapshot is self-contained
-if [ -f "${SRC_SQLITE}-wal" ] && node_supports_sqlite; then
-  node -e "import { DatabaseSync } from 'node:sqlite'; const db = new DatabaseSync(process.argv[1]); db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); db.close();" "$SRC_SQLITE" 2>/dev/null || true
+# Flush WAL cleanly if present so backup snapshot is self-contained (works even on Docker-only hosts)
+flush_sqlite_wal "$SRC_SQLITE" "$MIGRATOR_RUNNER"
+
+# Offline SQLite catch-up for legacy schemas (< 084) before streaming migration
+if [ "$NEED_SQLITE_CATCHUP" = 1 ]; then
+  run_offline_sqlite_catchup "$SRC_SQLITE" "$MIGRATION_BACKUP_DIR" "$MIGRATOR_RUNNER" "$MODE"
+  run_sqlite_preflight "$MIGRATOR_RUNNER" "$SRC_SQLITE" "$([ "$EXTERNAL_PG" = 1 ] && echo "$TARGET_DSN" || true)" 0
 fi
 
 # Consistent SQLite backup snapshot (copy db + wal + shm)
@@ -1457,9 +2318,9 @@ if [ "$MIGRATOR_RUNNER" = "host" ]; then
     "${MIGRATE_FLAGS[@]}"
 else
   # Docker image-only install: honor custom --sqlite path via read-only bind mount
-  DEFAULT_SQLITE="${INSTALL_DIR}/data/kin.db"
+  DEFAULT_SQLITE="${HOST_DATA_DIR}/kin.db"
   if [ "$SRC_SQLITE" = "$DEFAULT_SQLITE" ]; then
-    compose_cmd run --rm --no-deps --entrypoint node "$SERVICE_NAME" \
+    migrator_compose_cmd run --rm --no-deps --entrypoint node "$SERVICE_NAME" \
       /opt/vm2api/scripts/migrate-sqlite-to-pg.mjs \
       --sqlite /opt/vm2api/data/kin.db \
       --pg-url "$TARGET_DSN" \
@@ -1467,7 +2328,7 @@ else
   else
     SRC_DIR="$(cd "$(dirname "$SRC_SQLITE")" && pwd)"
     SRC_BASE="$(basename "$SRC_SQLITE")"
-    compose_cmd run --rm --no-deps \
+    migrator_compose_cmd run --rm --no-deps \
       -v "${SRC_DIR}:/tmp/vm2api-migrate-src:ro" \
       --entrypoint node "$SERVICE_NAME" \
       /opt/vm2api/scripts/migrate-sqlite-to-pg.mjs \
@@ -1489,6 +2350,12 @@ if [ -n "$TARGET_REDIS_URL" ]; then
   env_set VM2API_REDIS_DISABLED 0
 else
   env_set VM2API_REDIS_DISABLED 1
+fi
+if [ -n "$TARGET_IMAGE_TAG_ARG" ]; then
+  env_set VM2API_IMAGE_TAG "$TARGET_IMAGE_TAG_ARG"
+fi
+if [ -f "$ENV_FILE" ] && grep -q '^VM2API_LEGACY_SQLITE_PIN=' "$ENV_FILE" 2>/dev/null; then
+  sed -i '/^VM2API_LEGACY_SQLITE_PIN=/d' "$ENV_FILE" 2>/dev/null || true
 fi
 
 USE_NO_DEPS=0
@@ -1517,6 +2384,14 @@ if [ "$MODE" = "systemd" ]; then
   mkdir -p "$SYSTEMD_DROPIN_DIR"
   {
     printf '# Managed by deploy/replace-db-to-pg.sh (%s)\n' "$STAMP"
+    if [ "$EXTERNAL_PG" = 0 ]; then
+      printf '[Unit]\n'
+      if [ "$RESOLVED_PG_RUNTIME" = "docker" ]; then
+        printf 'After=docker.service\n'
+      else
+        printf 'After=postgresql.service redis-server.service\n'
+      fi
+    fi
     printf '[Service]\n'
     printf 'EnvironmentFile=%s\n' "$SYSTEMD_PG_ENV_FILE"
   } >"$SYSTEMD_DROPIN_FILE"
@@ -1571,6 +2446,8 @@ if (db.engine !== "postgres" || !db.ok) process.exit(1);
 '
   fi
 fi
+
+sync_gemini_postgres_env "$TARGET_DSN" "$MIGRATION_BACKUP_DIR"
 
 MIGRATION_COMMITTED=1
 trap - ERR

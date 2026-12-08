@@ -8,6 +8,7 @@ import {
   GeminiAuthorizationChallenge,
   GeminiEnvironments,
   GeminiOperationError,
+  GeminiReauthPanel,
   type GeminiEnvironment,
   type GeminiInventory,
 } from './gemini-environments'
@@ -20,11 +21,14 @@ import {
   shortFingerprintValue,
 } from './gemini-identity-section'
 import {
+  buildGeminiCredentialFilename,
+  fetchGeminiCredentialJson,
   geminiProxyAddress,
   geminiProxyOptionLabel,
   isGeminiProxy,
   patchGeminiEnvironmentTelemetry,
   probeGeminiEnvironmentUsage,
+  reauthorizeGeminiWithRt,
   resetGeminiEnvironmentFingerprint,
   unwrapGeminiEnvironment,
 } from './gemini-operations'
@@ -1255,5 +1259,95 @@ test('EnvironmentData defensively folds Google tiered models and accepts model_e
   expect(quotaHtml).toContain('Google Gemini（1/2）：')
   expect(quotaHtml).toContain('gemini-4-neon（已耗尽）')
   expect(quotaHtml).toContain('已耗尽')
+  expect(quotaHtml).toContain('同级权重（1–100）')
   expect(quotaHtml).not.toContain('gemini-4-neon-high')
+})
+
+test('VM Gemini detail renders raw JSON download + RT reauth panel and calls exact backend contracts', async () => {
+  // 1. OAuth VM view exposes 下载原始 JSON button; API Key view hides it
+  const oauthHtml = showGemini(true, 'vm', 'oauth', {}, 'admin')
+  expect(oauthHtml).toContain('下载原始 JSON')
+  const apiKeyHtml = showGemini(true, 'vm', 'api_key', {}, 'admin')
+  expect(apiKeyHtml).not.toContain('下载原始 JSON')
+
+  // 2. GeminiReauthPanel renders both RT/JSON login & OAuth browser tabs
+  const reauthHtml = renderToStaticMarkup(
+    <GeminiReauthPanel
+      environmentId='gemini-one'
+      oauthAvailable
+      proxyReady
+      busy={false}
+      submittingRt={false}
+      challenge={null}
+      code=''
+      onCodeChange={() => {}}
+      onStartOAuth={() => {}}
+      onCompleteOAuth={() => {}}
+      onSubmitRt={() => {}}
+    />
+  )
+  expect(reauthHtml).toContain('RT / JSON 登录')
+  expect(reauthHtml).toContain('OAuth 浏览器授权')
+  expect(reauthHtml).toContain('选择 JSON 文件')
+  expect(reauthHtml).toContain('使用 RT 重新授权')
+
+  // 3. Filename helper sanitizes slot code / id cleanly
+  expect(buildGeminiCredentialFilename('g-01', 'gemini-abc')).toBe(
+    'gemini-g-01-credential.json'
+  )
+  expect(buildGeminiCredentialFilename(null, 'gemini-abc')).toBe(
+    'gemini-abc-credential.json'
+  )
+
+  // 4. API helpers target exact backend routes with no-store & mode=refresh_token
+  const storage = new Map<string, string>()
+  vi.stubGlobal('location', { hostname: 'console.example', protocol: 'https:' })
+  vi.stubGlobal('document', { cookie: '' })
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => storage.set(key, value),
+    removeItem: (key: string) => storage.delete(key),
+    clear: () => storage.clear(),
+  })
+  setSession('tok-admin')
+  const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        data: {
+          id: 'gemini-one',
+          slot_code: 'g-01',
+          auth_method: 'oauth',
+          format: 'antigravity_oauth_token',
+          has_refresh_token: true,
+          credential: { token: { refresh_token: '1//06TestToken' } },
+          url,
+          method: init?.method,
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    )
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  try {
+    await fetchGeminiCredentialJson('gemini-one')
+    await reauthorizeGeminiWithRt('gemini-one', {
+      refresh_token: '1//06TestToken',
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+      '/api/panel/gemini/environments/gemini-one/credential-json'
+    )
+    expect(fetchMock.mock.calls[0]?.[1]?.cache).toBe('no-store')
+    expect(String(fetchMock.mock.calls[1]?.[0])).toBe(
+      '/api/panel/gemini/environments/gemini-one/authorization'
+    )
+    expect(fetchMock.mock.calls[1]?.[1]?.method).toBe('PUT')
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({
+      mode: 'refresh_token',
+      oauth_account: { refresh_token: '1//06TestToken' },
+    })
+  } finally {
+    vi.unstubAllGlobals()
+  }
 })

@@ -27,34 +27,29 @@ import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { ThinkingOwnerStore } from '../../src/lib/pool/thinking-owner.mjs'
 import { snapshotDatabaseMetricsAsync } from '../../src/lib/db/database-metrics.mjs'
 import { applyPgMigrations, PG_MIGRATIONS_DIR } from '../../src/lib/db/pg/migrations-runner.mjs'
-import { resetWatermarkBefore, runDashboardAggregation } from '../../src/lib/db/pg/dashboard-aggregator.mjs'
-import { readAll, usagePoolEnabled, usageRead } from '../../src/lib/db/sqlite-pool.mjs'
+import {
+  _resetAggregatorIdleState,
+  markDashboardUsageDirty,
+  resetWatermarkBefore,
+  runDashboardAggregation,
+} from '../../src/lib/db/pg/dashboard-aggregator.mjs'
+import { readAll, selectLeastInflightReader, usagePoolEnabled, usageRead } from '../../src/lib/db/sqlite-pool.mjs'
+import { ownerPred, ownerPredPg } from '../../src/lib/db/repos/usage-log-preds.mjs'
+import { PANEL_STATUS_SYM, createSendCachedJson, deriveEtag } from '../../src/lib/http/respond.mjs'
+import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
+import { createSchedulerPoolsHandler } from '../../src/lib/admin/scheduler-pools-routes.mjs'
+import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
+import { buildDashboard } from '../../src/lib/admin/panel-api.mjs'
 import { enqueueWrite, flushWrites } from '../../src/lib/db/write-behind.mjs'
 import { buildPgToolInvocation } from '../../src/lib/admin/backup-core.mjs'
 import { MultiTierCacheClient, getCacheRuntime } from '../../src/lib/cache/index.mjs'
+import { readPoolRows } from '../../scripts/verify-oauth-egress.mjs'
+import { getTestPgUrl, withPgTestSchema } from '../lib/pg-test-db.mjs'
 
-const PG_URL = process.env.VM2API_TEST_PG_URL || ''
+const PG_URL = getTestPgUrl()
 
 async function withTestSchema(baseUrl, fn) {
-  const schema = `vm2api_it_${Date.now()}_${Math.floor(Math.random() * 1e6)}`
-  const admin = new pg.Client({ connectionString: baseUrl })
-  await admin.connect()
-  await admin.query(`CREATE SCHEMA "${schema}"`)
-  await admin.end()
-
-  const u = new URL(baseUrl)
-  u.searchParams.set('options', `-c search_path=${schema}`)
-  const schemaUrl = u.toString()
-
-  try {
-    await fn(schemaUrl, schema)
-  } finally {
-    await closeDatabaseAsync()
-    const cleanup = new pg.Client({ connectionString: baseUrl })
-    await cleanup.connect()
-    await cleanup.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
-    await cleanup.end()
-  }
+  return withPgTestSchema(fn, { baseUrl, prefix: 'vm2api_it' })
 }
 
 test('PostgreSQL end-to-end engine, repos, read pool, metrics, aggregation, and cache', { skip: !PG_URL }, async () => {
@@ -520,6 +515,960 @@ test('applyPgMigrations detects and rebuilds an INVALID concurrent index left by
     } finally {
       await pool.end()
       fs.rmSync(tmpMigDir, { recursive: true, force: true })
+    }
+  })
+})
+
+test('PostgreSQL active sessions: scheduler history follows outbound changes and respects tenant scope', {
+  skip: !PG_URL,
+}, async () => {
+  await withTestSchema(PG_URL, async (schemaUrl) => {
+    const pool = new pg.Pool({ connectionString: schemaUrl, max: 3 })
+    try {
+      await applyPgMigrations(pool)
+      const now = Date.now()
+      const iso = (ago) => new Date(now - ago).toISOString()
+      const rows = [
+        // [ago, scheduler_session_id, outbound_session_id, has_tools, user_id, api_key_id]
+        [20 * 60_000, 'sched-history', 'out-a', 1, 'u1', 'k1'],
+        [10 * 60_000, 'sched-history', 'out-a', 1, 'u1', 'k1'],
+        [60_000, 'sched-history', 'out-b', 0, 'u1', 'k1'],
+        [50_000, 'new-sched', 'new-out', 0, 'u1', 'k1'],
+        [20 * 60_000, 'shared-sched', 'other-out', 1, 'u2', 'k2'],
+        [40_000, 'shared-sched', 'my-out', 0, 'u1', 'k1'],
+      ]
+      for (const [i, [ago, schedulerId, outbound, hasTools, userId, keyId]] of rows.entries()) {
+        await pool.query(
+          `INSERT INTO usage_logs (id, request_id, created_at, scheduler_session_id, outbound_session_id, has_tools, user_id, api_key_id, status)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 200)`,
+          [`log_sched_${i}`, `req_sched_${i}`, iso(ago), schedulerId, outbound, hasTools, userId, keyId],
+        )
+      }
+      const view = new UsageLogsView(null)
+      const all = await view._activeSessionsPgAsync(pool, { now })
+      assert.equal(all.total, 3)
+      assert.equal(all.oneOffTotal, 1)
+      assert.deepEqual(
+        all.rows.map((r) => [r.sid, r.one_off]),
+        [
+          ['my-out', 0],
+          ['new-out', 1],
+          ['out-b', 0],
+        ],
+      )
+      for (const ownerKeyIds of [[], ['k1']]) {
+        const { sql, params } = view._buildActiveSessionsSql({
+          sinceIso: iso(5 * 60_000),
+          ownerId: 'u1',
+          ownerKeyIds,
+          pg: true,
+        })
+        const owned = (await pool.query(sql, [...params, 50])).rows
+        assert.equal(Number(owned[0]._one_off_total), 2)
+        assert.deepEqual(
+          owned.map((r) => [r.sid, r.one_off]),
+          [
+            ['my-out', 1],
+            ['new-out', 1],
+            ['out-b', 0],
+          ],
+        )
+      }
+    } finally {
+      await pool.end()
+    }
+  })
+})
+
+test('PostgreSQL active sessions: one-off needs no history before the window, rows stay newest first', {
+  skip: !PG_URL,
+}, async () => {
+  await withTestSchema(PG_URL, async (schemaUrl) => {
+    const pool = new pg.Pool({ connectionString: schemaUrl, max: 3 })
+    try {
+      await applyPgMigrations(pool)
+      const now = Date.now()
+      const iso = (ago) => new Date(now - ago).toISOString()
+      const min = 60_000
+      const rows = [
+        // [ago, session_id, outbound_session_id, has_tools, api_key_id]
+        [20 * min, 'conv-cs', 'out-a', 1, 'k1'],
+        [10 * min, 'conv-cs', 'out-b', 1, 'k1'],
+        [1 * min, 'conv-cs', 'out-c', 0, 'k1'],
+        [12 * min, null, 'conv-out', 1, 'k1'],
+        [50_000, null, 'conv-out', 0, 'k1'],
+        [15 * min, '第三方', 'conv-3p', 0, 'k1'],
+        [40_000, '第三方', 'conv-3p', 0, 'k1'],
+        [30_000, null, 'side-1', 0, 'k1'],
+        [9 * min, 'other-conv', 'side-2', 1, 'k1'],
+        [20_000, null, 'side-2', 0, 'k1'],
+      ]
+      for (const [i, [ago, sessionId, outbound, hasTools, keyId]] of rows.entries()) {
+        await pool.query(
+          `INSERT INTO usage_logs (id, request_id, created_at, session_id, outbound_session_id, has_tools, api_key_id, status)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, 200)`,
+          [`log_os_${i}`, `req_os_${i}`, iso(ago), sessionId, outbound, hasTools, keyId],
+        )
+      }
+      const expected = [
+        ['side-2', 1],
+        ['side-1', 1],
+        ['conv-3p', 0],
+        ['conv-out', 0],
+        ['conv-cs', 0],
+      ]
+      const view = new UsageLogsView(null)
+      const all = await view._activeSessionsPgAsync(pool, { now })
+      assert.equal(all.total, 5)
+      assert.equal(all.oneOffTotal, 2)
+      assert.deepEqual(
+        all.rows.map((r) => [r.sid, r.one_off]),
+        expected,
+      )
+      const top2 = await view._activeSessionsPgAsync(pool, { now, limit: 2 })
+      assert.deepEqual(
+        top2.rows.map((r) => r.sid),
+        ['side-2', 'side-1'],
+      )
+
+      // Tenant UNION branch numbers its placeholders differently; the window start is still $1.
+      const { sql, params } = view._buildActiveSessionsSql({
+        sinceIso: iso(5 * min),
+        ownerId: 'u-none',
+        ownerKeyIds: ['k1'],
+        pg: true,
+      })
+      const owned = (await pool.query(sql, [...params, 50])).rows
+      assert.equal(Number(owned[0]._total), 5)
+      assert.equal(Number(owned[0]._one_off_total), 2)
+      assert.deepEqual(
+        owned.map((r) => [r.sid, r.one_off]),
+        expected,
+      )
+
+      // Another tenant's older rows under the same keys are not this tenant's history.
+      await pool.query(
+        `INSERT INTO usage_logs (id, request_id, created_at, session_id, outbound_session_id, has_tools, api_key_id, user_id, status)
+         VALUES ('log_os_x', 'req_os_x', $1, NULL, 'side-1', 1, 'k2', 'u-other', 200)`,
+        [iso(20 * min)],
+      )
+      assert.equal(Number((await pool.query(sql, [...params, 50])).rows[0]._one_off_total), 2)
+      for (const ownerKeyIds of [[], ['k2']]) {
+        const other = view._buildActiveSessionsSql({
+          sinceIso: iso(5 * min),
+          ownerId: 'u-other',
+          ownerKeyIds,
+          pg: true,
+        })
+        assert.equal((await pool.query(other.sql, [...other.params, 50])).rows.length, 0)
+      }
+      assert.equal((await view._activeSessionsPgAsync(pool, { now })).oneOffTotal, 1)
+    } finally {
+      await pool.end()
+    }
+  })
+})
+
+test('applyPgMigrations enforces lock_timeout and retries on 55P03 without blocking indefinitely', {
+  skip: !PG_URL,
+}, async (t) => {
+  await withTestSchema(PG_URL, async (schemaUrl) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-pg-lock-'))
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+    fs.writeFileSync(path.join(tmpDir, '001_base.sql'), 'CREATE TABLE lock_test_tbl (id TEXT PRIMARY KEY);\n')
+
+    const pool = new pg.Pool({ connectionString: schemaUrl, max: 4 })
+    try {
+      await applyPgMigrations(pool, { migrationsDir: tmpDir })
+      fs.writeFileSync(
+        path.join(tmpDir, '002_add_col.sql'),
+        "ALTER TABLE lock_test_tbl ADD COLUMN note TEXT NOT NULL DEFAULT 'ok';\n",
+      )
+
+      // Hold an ACCESS SHARE lock in another transaction long enough to force 55P03 on ALTER TABLE.
+      const blocker = await pool.connect()
+      await blocker.query('BEGIN')
+      await blocker.query('SELECT * FROM lock_test_tbl')
+      try {
+        await assert.rejects(
+          () =>
+            applyPgMigrations(pool, {
+              migrationsDir: tmpDir,
+              lockTimeoutMs: 120,
+              maxLockRetries: 1,
+              lockRetryDelayMs: 50,
+            }),
+          /lock timeout/i,
+        )
+      } finally {
+        await blocker.query('ROLLBACK')
+        blocker.release()
+      }
+
+      // Now hold the lock briefly and release mid-retry so applyPgMigrations recovers cleanly on retry.
+      const briefBlocker = await pool.connect()
+      await briefBlocker.query('BEGIN')
+      await briefBlocker.query('SELECT * FROM lock_test_tbl')
+      let briefReleased = false
+      const releaseBrief = () => {
+        if (briefReleased) return Promise.resolve()
+        briefReleased = true
+        return briefBlocker
+          .query('ROLLBACK')
+          .catch(() => {})
+          .finally(() => briefBlocker.release())
+      }
+      const releaseTimer = setTimeout(() => {
+        void releaseBrief()
+      }, 220)
+      try {
+        const applied = await applyPgMigrations(pool, {
+          migrationsDir: tmpDir,
+          lockTimeoutMs: 120,
+          maxLockRetries: 5,
+          lockRetryDelayMs: 80,
+        })
+        assert.deepEqual(applied, ['002_add_col.sql'])
+      } finally {
+        clearTimeout(releaseTimer)
+        await releaseBrief()
+      }
+    } finally {
+      await pool.end()
+    }
+  })
+})
+
+test('verify-oauth-egress readPoolRows queries PostgreSQL proxies table instead of returning null', {
+  skip: !PG_URL,
+}, async (t) => {
+  await withTestSchema(PG_URL, async (schemaUrl) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-oauth-egress-pg-'))
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+    const pool = new pg.Pool({ connectionString: schemaUrl, max: 2 })
+    try {
+      await applyPgMigrations(pool)
+      await pool.query(
+        `INSERT INTO proxies (id, name, protocol, host, port, username, password, status, enabled, bound_vm_id)
+         VALUES ('px-pg-1', 'pg-exit', 'socks5', '10.0.0.5', 1080, 'u', 'p', 'ok', 1, 'vm-10')`,
+      )
+      const rows = await readPoolRows({
+        root: tmpDir,
+        env: { VM2API_DB_DRIVER: 'postgres', DATABASE_URL: schemaUrl },
+      })
+      assert.ok(Array.isArray(rows))
+      assert.equal(rows.length, 1)
+      assert.equal(rows[0].id, 'px-pg-1')
+      assert.equal(rows[0].bound_vm_id, 'vm-10')
+    } finally {
+      await pool.end()
+    }
+  })
+})
+
+test('Phase 3 fail-closed: resolveDbDriver and openDatabase/openDatabaseAsync reject SQLite runtime', async () => {
+  const { resolveDbDriver } = await import('../../src/lib/db/pg/config.mjs')
+  const { openDatabase } = await import('../../src/lib/db/database.mjs')
+  await closeDatabaseAsync().catch(() => {})
+
+  assert.equal(resolveDbDriver({ env: {} }), 'postgres')
+  assert.equal(resolveDbDriver({ driver: 'auto', env: {} }), 'postgres')
+  assert.equal(resolveDbDriver({ driver: 'postgres', env: {} }), 'postgres')
+  assert.throws(
+    () => resolveDbDriver({ driver: 'sqlite', env: {} }),
+    (err) => err?.code === 'sqlite_removed' && /SQLite runtime was removed/i.test(err.message),
+  )
+  assert.throws(
+    () => resolveDbDriver({ env: { VM2API_DB_DRIVER: 'sqlite3' } }),
+    (err) => err?.code === 'sqlite_removed',
+  )
+  await assert.rejects(
+    () => openDatabaseAsync({ driver: 'sqlite' }),
+    (err) => err?.code === 'sqlite_removed',
+  )
+  assert.throws(
+    () => openDatabase(),
+    (err) => err?.code === 'sqlite_removed',
+  )
+})
+
+test('Phase 4 PG18 regressions: SQL health buckets, coverageMetaCache, aggregateAsync TRUNC parity, ownerPred without COALESCE, aggregator idle/outbox/rollup, bypass write-back, least-inflight, sendCachedJson 304', {
+  skip: !PG_URL,
+}, async () => {
+  // 1. ownerPred / ownerPredPg omit COALESCE(api_key_id, '') so idx_reqlog_key is usable
+  assert.ok(!ownerPred('u1').sql.includes('COALESCE(api_key_id'))
+  assert.ok(!ownerPredPg('u1', 1).sql.includes('COALESCE(api_key_id'))
+
+  // 2. selectLeastInflightReader avoids busy reader and tie-breaks round-robin
+  const fakeReaders = [
+    { id: 'r0', inflight: 3 },
+    { id: 'r1', inflight: 1 },
+    { id: 'r2', inflight: 1 },
+  ]
+  const p1 = selectLeastInflightReader(fakeReaders, 0)
+  assert.equal(p1.reader.id, 'r1')
+  const p2 = selectLeastInflightReader(fakeReaders, p1.nextCursor)
+  assert.equal(p2.reader.id, 'r2')
+  fakeReaders[0].inflight = 0
+  assert.equal(selectLeastInflightReader(fakeReaders, 1).reader.id, 'r0')
+
+  // 3. createSendCachedJson stamps PANEL_STATUS_SYM = 304 on If-None-Match hit
+  const written = []
+  const sendCachedJson = createSendCachedJson({
+    json: (res, status, body, headers) => {
+      res[PANEL_STATUS_SYM] = status
+      written.push({ status, body, headers })
+      return true
+    },
+  })
+  const res1 = {
+    _headers: {},
+    setHeader(k, v) {
+      this._headers[k] = v
+    },
+    writeHead(code, headers) {
+      this._code = code
+      this._headers = headers
+    },
+    end() {
+      this._ended = true
+    },
+  }
+  sendCachedJson({ headers: {} }, res1, 200, { hello: 'world' }, { etag: 'W/"abc-123"', cacheStatus: 'hit' })
+  assert.equal(res1[PANEL_STATUS_SYM], 200)
+  assert.equal(res1._headers.ETag, 'W/"abc-123"')
+
+  const res304 = {
+    _headers: {},
+    setHeader(k, v) {
+      this._headers[k] = v
+    },
+    writeHead(code, headers) {
+      this._code = code
+      this._headers = headers
+    },
+    end() {
+      this._ended = true
+    },
+  }
+  sendCachedJson(
+    { headers: { 'if-none-match': 'W/"abc-123"' } },
+    res304,
+    200,
+    { hello: 'world' },
+    { etag: 'W/"abc-123"', cacheStatus: 'hit' },
+  )
+  assert.equal(res304._code, 304)
+  assert.equal(res304._ended, true)
+  assert.equal(res304[PANEL_STATUS_SYM], 304)
+
+  await withTestSchema(PG_URL, async (schemaUrl) => {
+    await closeDatabaseAsync().catch(() => {})
+    await openDatabaseAsync({ connectionString: schemaUrl, enableAggregator: false })
+    try {
+      const db = getDb()
+      const pool = getPgPool()
+      const users = new UsersRepo(db)
+      const keys = new ApiKeyStore({ db })
+      const logs = new UsageLogsRepo(db)
+      const view = new UsageLogsView(db)
+      const reqLog = new RequestLogStore({ db, dataDir: os.tmpdir(), pgPool: pool })
+
+      users.insert({ id: 'u_p4_a', username: 'p4_a', email: 'p4a@example.com', password_hash: 'h', role: 'user' })
+      users.insert({ id: 'u_p4_b', username: 'p4_b', email: 'p4b@example.com', password_hash: 'h', role: 'user' })
+      const keyA = keys.create({ name: 'p4-key-a', user_id: 'u_p4_a' })
+      const keyB = keys.create({ name: 'p4-key-b', user_id: 'u_p4_b' })
+
+      const fixedNow = Date.parse('2026-07-01T12:15:00.000Z')
+      const h1 = '2026-07-01T10:10:00.000Z'
+      const h2 = '2026-07-01T11:40:00.000Z'
+      const h3 = '2026-07-01T11:55:00.000Z'
+      logs.insertSummary({
+        id: 'p4_l1',
+        request_id: 'p4_r1',
+        ts: h1,
+        model: 'claude-sonnet-4-6',
+        status: 200,
+        duration_ms: 100,
+        first_token_ms: 50,
+        input_tokens: 100,
+        output_tokens: 50,
+        total_cost: 0.4,
+        actual_cost: 0.4,
+        account_id: 'acct_p4_1',
+        vm_id: 'vm_p4_1',
+        user_id: 'u_p4_a',
+        api_key_id: keyA.id,
+      })
+      logs.insertSummary({
+        id: 'p4_l2',
+        request_id: 'p4_r2',
+        ts: h2,
+        model: 'claude-sonnet-4-6',
+        status: 500,
+        error_code: 'upstream_500',
+        duration_ms: 101,
+        first_token_ms: 51,
+        input_tokens: 200,
+        output_tokens: 80,
+        total_cost: 0.6,
+        actual_cost: 0.6,
+        account_id: 'acct_p4_1',
+        vm_id: 'vm_p4_1',
+        user_id: 'u_p4_a',
+        api_key_id: keyA.id,
+      })
+      logs.insertSummary({
+        id: 'p4_l3',
+        request_id: 'p4_r3',
+        ts: h3,
+        model: 'claude-opus-4-6',
+        status: 429,
+        error_code: 'rate_limit',
+        duration_ms: 200,
+        first_token_ms: 80,
+        input_tokens: 50,
+        output_tokens: 10,
+        total_cost: 0.25,
+        actual_cost: 0.25,
+        account_id: 'acct_p4_2',
+        vm_id: 'vm_p4_2',
+        user_id: 'u_p4_b',
+        api_key_id: keyB.id,
+      })
+
+      // 4. aggregateAsync truncation parity across sync, repo async, production RequestLogStore (no explicit pgPool),
+      //    and explicit-pgPool RequestLogStore for both day and hour buckets: (100 + 101) / 2 -> 100 (TRUNC, not 101).
+      const prodReqLog = new RequestLogStore({ db, dataDir: os.tmpdir() })
+      const syncAgg = logs.aggregate({ since: '2026-07-01T00:00:00.000Z', bucket: 'day', owner_user_id: 'u_p4_a' })
+      const asyncAgg = await logs.aggregateAsync({
+        since: '2026-07-01T00:00:00.000Z',
+        bucket: 'day',
+        owner_user_id: 'u_p4_a',
+      })
+      const prodRlAgg = await prodReqLog.aggregateAsync({
+        since: '2026-07-01T00:00:00.000Z',
+        bucket: 'day',
+        owner_user_id: 'u_p4_a',
+      })
+      const rlAgg = await reqLog.aggregateAsync({
+        since: '2026-07-01T00:00:00.000Z',
+        bucket: 'day',
+        owner_user_id: 'u_p4_a',
+      })
+      assert.deepEqual(asyncAgg, syncAgg)
+      assert.deepEqual(prodRlAgg, syncAgg)
+      assert.deepEqual(rlAgg, syncAgg)
+      assert.equal(rlAgg.length, 1)
+      assert.equal(rlAgg[0].requests, 2)
+      assert.equal(rlAgg[0].avg_duration_ms, 100, 'TRUNC(AVG(100,101)) must be 100, matching SQLite')
+      assert.equal(prodRlAgg[0].avg_duration_ms, 100, 'production RequestLogStore must also truncate AVG to 100')
+      const hourSync = logs.aggregate({ since: '2026-07-01T00:00:00.000Z', bucket: 'hour', owner_user_id: 'u_p4_a' })
+      const hourAsync = await prodReqLog.aggregateAsync({
+        since: '2026-07-01T00:00:00.000Z',
+        bucket: 'hour',
+        owner_user_id: 'u_p4_a',
+      })
+      assert.deepEqual(hourAsync, hourSync)
+      assert.equal(hourAsync.length, 2)
+
+      // 5. PG18 SQL GROUP BY healthBuckets (upstream #3229 SSOT) exact parity between sync and async paths.
+      const healthQuery = logs._healthBucketsGroupedQuery({ now: fixedNow, slots: 48, slotMin: 30, vmId: null })
+      const syncHealth = logs.healthBuckets({ now: fixedNow })
+      const asyncHealthRows = await logs._readRowsAsync(healthQuery.sql, healthQuery.params)
+      assert.ok(
+        asyncHealthRows.length > 0 && 'slot_idx' in asyncHealthRows[0],
+        'PG18 must return pre-aggregated slot_idx rows',
+      )
+      const asyncHealth = logs._formatHealthBuckets(asyncHealthRows, {
+        now: fixedNow,
+        slots: 48,
+        slotMs: healthQuery.slotMs,
+        start: healthQuery.start,
+        vmId: null,
+      })
+      assert.deepEqual([...asyncHealth.entries()].sort(), [...syncHealth.entries()].sort())
+
+      // 6. _coverageMetaCache avoids redundant schema_migrations / settings queries on repeated _computeBillingStatsAsync
+      const origQuery = pool.query.bind(pool)
+      let metaQueries = 0
+      pool.query = (...args) => {
+        const sql = typeof args[0] === 'string' ? args[0] : args[0]?.text || ''
+        if (/FROM\s+schema_migrations|DB_CREATED_AT|db_created_at|pruned_through/i.test(sql)) {
+          metaQueries += 1
+        }
+        return origQuery(...args)
+      }
+      try {
+        logs.invalidateBillingCache()
+        await logs._computeBillingStatsAsync({ now: fixedNow })
+        const firstCount = metaQueries
+        assert.ok(firstCount >= 1)
+        await logs._computeBillingStatsAsync({ now: fixedNow })
+        assert.equal(metaQueries, firstCount, 'second call within TTL must reuse _coverageMetaCache')
+        // bypass: true must refresh cached metadata
+        await logs._computeBillingStatsAsync({ now: fixedNow, bypass: true })
+        assert.ok(metaQueries > firstCount, 'bypass: true must re-query coverage metadata')
+        // Missing schema_migrations('001') must NOT extend fetchedAt of un-refetched origin/pruned rows
+        const savedMig = (await pool.query("SELECT * FROM schema_migrations WHERE version = '001'")).rows[0]
+        await pool.query("DELETE FROM schema_migrations WHERE version = '001'")
+        try {
+          logs.invalidateBillingCache()
+          await logs._computeBillingStatsAsync({ now: fixedNow })
+          const fetchedAt1 = logs._coverageMetaCache.fetchedAt
+          await new Promise((r) => setTimeout(r, 20))
+          await logs._computeBillingStatsAsync({ now: fixedNow })
+          assert.equal(
+            logs._coverageMetaCache.fetchedAt,
+            fetchedAt1,
+            'missing schema_migrations row must not extend TTL of cached origin/pruned rows',
+          )
+        } finally {
+          if (savedMig) {
+            await pool.query(
+              'INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+              [savedMig.version, savedMig.applied_at],
+            )
+          }
+        }
+        logs.invalidateBillingCache()
+        await logs._computeBillingStatsAsync({ now: fixedNow })
+        assert.ok(metaQueries > firstCount, 'invalidateBillingCache must reset _coverageMetaCache')
+      } finally {
+        pool.query = origQuery
+      }
+
+      // 7. Tenant windowStatsAsync executes without COALESCE and with padded request_attempts bounds
+      const capturedSql = []
+      const origPoolQueryWin = pool.query.bind(pool)
+      pool.query = (...args) => {
+        capturedSql.push(typeof args[0] === 'string' ? args[0] : args[0]?.text || '')
+        return origPoolQueryWin(...args)
+      }
+      let tenantWin
+      try {
+        tenantWin = await reqLog.windowStatsAsync({
+          since: '2026-07-01T09:00:00.000Z',
+          until: '2026-07-01T13:00:00.000Z',
+          owner_user_id: 'u_p4_a',
+          useCache: false,
+        })
+      } finally {
+        pool.query = origPoolQueryWin
+      }
+      assert.equal(tenantWin.requests, 2)
+      assert.ok(
+        capturedSql.every((s) => !s.includes('COALESCE(api_key_id')),
+        'windowStatsAsync must not use COALESCE(api_key_id) on PG18',
+      )
+      const attSql = capturedSql.find((s) => s.includes('FROM request_attempts')) || ''
+      assert.match(
+        attSql,
+        /EXISTS\s*\([\s\S]*created_at\s*>=|IN\s*\([\s\S]*created_at\s*>=/i,
+        'tenant request_attempts subquery must include padded created_at bounds',
+      )
+
+      // 7b. onDbTablesMutated with skipDashboard: true keeps dashboard.snapshotCache intact
+      const rtSkip = getCacheRuntime()
+      const sk = rtSkip.dashboard.snapshotCache.buildKey('stats', { keep: 1 })
+      rtSkip.dashboard.snapshotCache.set(sk, { ok: true }, 30_000)
+      rtSkip.onDbTablesMutated(['vm_pools'], { skipDashboard: true })
+      assert.equal(rtSkip.dashboard.snapshotCache.get(sk).hit, true)
+
+      // 8. UsageLogsView bypass:true writes refreshed result back into DashboardCache SWR
+      const cacheRt = getCacheRuntime()
+      await cacheRt.dashboard.invalidateAll()
+      const fo1 = await view.filterOptionsAsync({ owner_user_id: 'u_p4_a' })
+      assert.deepEqual(fo1.models, ['claude-sonnet-4-6'])
+      logs.insertSummary({
+        id: 'p4_l4',
+        request_id: 'p4_r4',
+        ts: '2026-07-01T12:05:00.000Z',
+        model: 'claude-haiku-4-5',
+        status: 200,
+        duration_ms: 40,
+        user_id: 'u_p4_a',
+        api_key_id: keyA.id,
+      })
+      // Cached hit still sees old model list
+      const foStale = await view.filterOptionsAsync({ owner_user_id: 'u_p4_a' })
+      assert.deepEqual(foStale.models, ['claude-sonnet-4-6'])
+      // bypass: true reloads AND writes fresh value back into SWR cache
+      const foFresh = await view.filterOptionsAsync({ owner_user_id: 'u_p4_a', bypass: true })
+      assert.ok(foFresh.models.includes('claude-haiku-4-5'))
+      const foAfterBypass = await view.filterOptionsAsync({ owner_user_id: 'u_p4_a' })
+      assert.ok(
+        foAfterBypass.models.includes('claude-haiku-4-5'),
+        'bypass: true must write fresh result back into SWR cache',
+      )
+
+      // 9. dashboard-aggregator: daily rollup distinct users parity across overlapping hours,
+      //    outbox skipped on incremental tick when disabled, pruned when enabled,
+      //    and allowIdleSkip respects dirty flag + markDashboardUsageDirty.
+      _resetAggregatorIdleState({ dirty: true, lastReconciledMs: 0 })
+      await runDashboardAggregation(pool, { fullBackfill: true })
+      const dailyRow = (
+        await pool.query(
+          "SELECT total_requests, error_requests, active_users, total_cost FROM usage_dashboard_daily WHERE bucket_date = '2026-07-01'",
+        )
+      ).rows[0]
+      assert.equal(Number(dailyRow.total_requests), 4)
+      assert.equal(Number(dailyRow.error_requests), 2)
+      assert.equal(
+        Number(dailyRow.active_users),
+        2,
+        'daily active_users rolled up from hourly_users must deduplicate u_p4_a across 3 hours',
+      )
+      assert.ok(Math.abs(Number(dailyRow.total_cost) - 1.25) < 1e-6)
+
+      // Idle fast-path skips when clean & within reconcile window
+      const idleSkip = await runDashboardAggregation(pool, {
+        allowIdleSkip: true,
+        reconcileIntervalMs: 300_000,
+      })
+      assert.equal(idleSkip.skipped, true)
+      assert.equal(idleSkip.reason, 'idle_clean')
+
+      // Stale outbox rows are NOT pruned on incremental pass when outbox is disabled
+      await pool.query(
+        "INSERT INTO scheduler_outbox (event_type, created_at) VALUES ('p4_stale', NOW() - INTERVAL '48 hours')",
+      )
+      await pool.query(
+        "INSERT INTO auth_cache_invalidation_outbox (key_hash, reason, created_at) VALUES ('p4_h', 'rot', NOW() - INTERVAL '48 hours')",
+      )
+      markDashboardUsageDirty()
+      const incDisabled = await runDashboardAggregation(pool, {
+        allowIdleSkip: true,
+        reconcileIntervalMs: 300_000,
+      })
+      assert.equal(incDisabled.skipped, false, 'markDashboardUsageDirty must bypass idle skip')
+      assert.equal(incDisabled.outboxPruned, 0, 'incremental pass must skip outbox DELETE when disabled')
+
+      // Enabled outbox flag prunes both stale rows
+      const incEnabled = await runDashboardAggregation(pool, {
+        cacheRuntime: { scheduler: { enableOutbox: true }, apiKeys: { enableOutbox: true } },
+      })
+      assert.ok(incEnabled.outboxPruned >= 2)
+
+      // Rollback inside runDashboardAggregation must re-arm Redis dirty key for peer instances
+      const redisOps = []
+      const fakePool = {
+        async connect() {
+          const real = await pool.connect()
+          const origQ = real.query.bind(real)
+          return {
+            query(sql, params) {
+              if (typeof sql === 'string' && sql.includes('WITH base AS MATERIALIZED')) {
+                return Promise.reject(new Error('simulated_agg_failure'))
+              }
+              return origQ(sql, params)
+            },
+            release: () => real.release(),
+          }
+        },
+      }
+      await assert.rejects(
+        () =>
+          runDashboardAggregation(fakePool, {
+            cacheRuntime: {
+              client: {
+                hasRedis: true,
+                delRaw: async (k) => {
+                  redisOps.push(['del', k])
+                  return 1
+                },
+                setRaw: async (k, v) => {
+                  redisOps.push(['set', k, v])
+                  return true
+                },
+              },
+            },
+          }),
+        /simulated_agg_failure/,
+      )
+      assert.ok(
+        redisOps.some(([op, k]) => op === 'set' && k === 'dash:agg:dirty'),
+        'rollback must restore Redis dash:agg:dirty for peer instances',
+      )
+
+      // 10. HTTP route-layer Phase 4 contracts: pools derived ETag + 304 + filter-options invalidation,
+      //     deriveEtag non-collision & bounded length, leaderboard Top-100 slice, request-logs/stats 304,
+      //     active-sessions native PG + 304, requireAuthAsync, and buildDashboard muted_error_classes semantics.
+      assert.notEqual(
+        deriveEtag('"abc"', 'f', ['', '', '', 'a|1', 'b']),
+        deriveEtag('"abc"', 'f', ['', '', '', 'a', '1|b']),
+      )
+      const hugeTag = deriveEtag('"abc"', 'f', ['x'.repeat(4096)])
+      assert.ok(hugeTag && hugeTag.length < 64, 'derived ETag must stay compact regardless of query size')
+
+      const makeMockRes = () => ({
+        status: null,
+        body: null,
+        headers: {},
+        ended: false,
+        setHeader(k, v) {
+          this.headers[k] = v
+        },
+        writeHead(code, hdrs = {}) {
+          this.status = code
+          Object.assign(this.headers, hdrs)
+        },
+        end() {
+          this.ended = true
+        },
+      })
+      const mockJson = (res, status, body) => {
+        res.status = status
+        res.body = body
+        res[PANEL_STATUS_SYM] = status
+        return true
+      }
+
+      const poolsHandler = createSchedulerPoolsHandler({
+        getDb: () => db,
+        json: mockJson,
+        readBody: async (req) => req._body,
+      })
+      const createRes = makeMockRes()
+      await poolsHandler(
+        { method: 'POST', headers: {}, _body: { name: 'Alpha Pool', plan_tags: ['pro'] } },
+        createRes,
+        '/api/panel/pools',
+        new URL('http://x/api/panel/pools'),
+      )
+      assert.equal(createRes.status, 201)
+      const poolId = createRes.body.data.pool.id
+
+      // PATCH pool with vm_pools must invalidate both 'panel' and 'filter-options'
+      const invBatches = []
+      const origInvNss = cacheRt.dashboard.invalidateNamespaces.bind(cacheRt.dashboard)
+      cacheRt.dashboard.invalidateNamespaces = async (nss) => {
+        invBatches.push([...nss])
+        return origInvNss(nss)
+      }
+      try {
+        await poolsHandler(
+          { method: 'PATCH', headers: {}, _body: { name: 'Alpha Pool v2' } },
+          makeMockRes(),
+          `/api/panel/pools/${poolId}`,
+          new URL(`http://x/api/panel/pools/${poolId}`),
+        )
+      } finally {
+        cacheRt.dashboard.invalidateNamespaces = origInvNss
+      }
+      assert.ok(
+        invBatches.some((b) => b.includes('panel') && b.includes('filter-options')),
+        `pool PATCH must invalidate both panel and filter-options, got ${JSON.stringify(invBatches)}`,
+      )
+
+      // Filtered /pools non-collision, bounded ETag, and 304 PANEL_STATUS_SYM
+      const pRes1 = makeMockRes()
+      const pRes2 = makeMockRes()
+      const pResLong = makeMockRes()
+      await poolsHandler(
+        { method: 'GET', headers: {} },
+        pRes1,
+        '/api/panel/pools',
+        new URL('http://x/api/panel/pools?plan_tag=a|1&enabled=b'),
+      )
+      await poolsHandler(
+        { method: 'GET', headers: {} },
+        pRes2,
+        '/api/panel/pools',
+        new URL('http://x/api/panel/pools?plan_tag=a&enabled=1|b'),
+      )
+      await poolsHandler(
+        { method: 'GET', headers: {} },
+        pResLong,
+        '/api/panel/pools',
+        new URL(`http://x/api/panel/pools?plan_tag=${'z'.repeat(2048)}`),
+      )
+      assert.notEqual(pRes1.headers.ETag, pRes2.headers.ETag, 'pipe chars in pool filter params must not collide ETag')
+      assert.ok(pResLong.headers.ETag.length < 96, 'derived pool ETag must stay bounded')
+      const pRes304 = makeMockRes()
+      await poolsHandler(
+        { method: 'GET', headers: { 'if-none-match': pRes1.headers.ETag } },
+        pRes304,
+        '/api/panel/pools',
+        new URL('http://x/api/panel/pools?plan_tag=a|1&enabled=b'),
+      )
+      assert.equal(pRes304.status, 304)
+      assert.equal(pRes304[PANEL_STATUS_SYM], 304)
+
+      // /pools/:id reuses baseline SWR and responds 304
+      const singleRes = makeMockRes()
+      await poolsHandler(
+        { method: 'GET', headers: {} },
+        singleRes,
+        `/api/panel/pools/${poolId}`,
+        new URL(`http://x/api/panel/pools/${poolId}`),
+      )
+      assert.equal(singleRes.status, 200)
+      assert.equal(singleRes.body.data.pool.id, poolId)
+      const single304 = makeMockRes()
+      await poolsHandler(
+        { method: 'GET', headers: { 'if-none-match': singleRes.headers.ETag } },
+        single304,
+        `/api/panel/pools/${poolId}`,
+        new URL(`http://x/api/panel/pools/${poolId}`),
+      )
+      assert.equal(single304.status, 304)
+      assert.equal(single304[PANEL_STATUS_SYM], 304)
+
+      // buildDashboard omits muted_error_classes when requestLog lacks it (preserving frontend ['auth'] default)
+      // and returns a defensive copy when present.
+      const tmpProj = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-p4-dash-'))
+      try {
+        fs.mkdirSync(path.join(tmpProj, 'vms'), { recursive: true })
+        const stubQuota = {
+          snapshot: () => ({ accounts: [], tiers: {} }),
+          snapshotAsync: async () => ({ accounts: [], tiers: {} }),
+        }
+        const dashNoLog = await buildDashboard({
+          cfg: { paths: { project: tmpProj }, limits: {} },
+          accountQuota: stubQuota,
+          requestLog: null,
+        })
+        assert.equal(
+          Object.hasOwn(dashNoLog.data, 'muted_error_classes'),
+          false,
+          'buildDashboard must omit muted_error_classes when unavailable so frontend defaults to [auth]',
+        )
+        const dashWithLog = await buildDashboard({
+          cfg: { paths: { project: tmpProj }, limits: {} },
+          accountQuota: stubQuota,
+          requestLog: prodReqLog,
+        })
+        assert.deepEqual(dashWithLog.data.muted_error_classes, prodReqLog.mutedErrorClasses)
+        dashWithLog.data.muted_error_classes.push('mutated_probe')
+        assert.ok(!prodReqLog.mutedErrorClasses.includes('mutated_probe'))
+
+        // Real createPanelHandler: requireAuthAsync + leaderboard Top-100 slice + request-logs/stats 304 + active-sessions 304
+        let asyncAuthCalls = 0
+        let syncAuthCalls = 0
+        const nowLogIso = new Date().toISOString()
+        for (let i = 1; i <= 5; i += 1) {
+          logs.insertSummary({
+            id: `p4_lb_${i}`,
+            request_id: `p4_lb_r_${i}`,
+            ts: nowLogIso,
+            model: `model-lb-${i}`,
+            status: 200,
+            duration_ms: 50,
+            total_cost: i,
+            actual_cost: i,
+            outbound_session_id: `out-sess-${i}`,
+            user_id: 'u_p4_a',
+            api_key_id: keyA.id,
+          })
+        }
+        const panelHandler = createPanelHandler({
+          cfg: { paths: { project: tmpProj }, limits: { max_body_bytes: 65536 }, api_key: 'master' },
+          routingConfig: {},
+          json: mockJson,
+          readBody: async (r) => r._body || {},
+          requireAuth: () => {
+            syncAuthCalls += 1
+            throw new Error('sync requireAuth must not be called when requireAuthAsync is injected')
+          },
+          requireAuthAsync: async (req) => {
+            asyncAuthCalls += 1
+            await Promise.resolve()
+            req.panelUser = 'admin'
+            req.panelRole = 'admin'
+            req.panelUserId = 'u_admin'
+            return true
+          },
+          accountQuota: stubQuota,
+          requestLog: prodReqLog,
+          apiKeyStore: keys,
+          panelUsers: { getByUsername: () => ({ id: 'u_admin', username: 'admin', role: 'admin' }) },
+        })
+        await cacheRt.dashboard.invalidateAll()
+        const lb3 = makeMockRes()
+        await panelHandler(
+          { method: 'GET', url: '/api/panel/statistics/leaderboard?range=today&scope=model&limit=3', headers: {} },
+          lb3,
+          new URL('http://x/api/panel/statistics/leaderboard?range=today&scope=model&limit=3'),
+        )
+        assert.equal(lb3.status, 200)
+        assert.equal(lb3.body.data.entries.length, 3)
+        assert.equal(syncAuthCalls, 0)
+        assert.ok(asyncAuthCalls >= 1)
+
+        const lb50 = makeMockRes()
+        await panelHandler(
+          { method: 'GET', url: '/api/panel/statistics/leaderboard?range=today&scope=model&limit=50', headers: {} },
+          lb50,
+          new URL('http://x/api/panel/statistics/leaderboard?range=today&scope=model&limit=50'),
+        )
+        assert.equal(lb50.status, 200)
+        assert.equal(lb50.body.data.entries.length, 5)
+        assert.equal(
+          lb50.headers['X-Snapshot-Cache'],
+          'hit',
+          'limit=50 must hit cached Top-100 SWR populated by limit=3',
+        )
+        assert.notEqual(lb3.headers.ETag, lb50.headers.ETag)
+
+        const lb3NotMod = makeMockRes()
+        await panelHandler(
+          {
+            method: 'GET',
+            url: '/api/panel/statistics/leaderboard?range=today&scope=model&limit=3',
+            headers: { 'if-none-match': lb3.headers.ETag },
+          },
+          lb3NotMod,
+          new URL('http://x/api/panel/statistics/leaderboard?range=today&scope=model&limit=3'),
+        )
+        assert.equal(lb3NotMod.status, 304)
+
+        // /request-logs/stats stable ETag -> 304 (even if snapshot inflight count changes)
+        const st1 = makeMockRes()
+        await panelHandler(
+          { method: 'GET', url: '/api/panel/request-logs/stats?bucket=day', headers: {} },
+          st1,
+          new URL('http://x/api/panel/request-logs/stats?bucket=day'),
+        )
+        assert.equal(st1.status, 200)
+        assert.ok(st1.headers.ETag)
+        const st2 = makeMockRes()
+        await panelHandler(
+          {
+            method: 'GET',
+            url: '/api/panel/request-logs/stats?bucket=day',
+            headers: { 'if-none-match': st1.headers.ETag },
+          },
+          st2,
+          new URL('http://x/api/panel/request-logs/stats?bucket=day'),
+        )
+        assert.equal(st2.status, 304)
+
+        // /usage-logs/active-sessions native async PG path + ETag -> 304
+        const as1 = makeMockRes()
+        await panelHandler(
+          { method: 'GET', url: '/api/panel/usage-logs/active-sessions?minutes=5&limit=50', headers: {} },
+          as1,
+          new URL('http://x/api/panel/usage-logs/active-sessions?minutes=5&limit=50'),
+        )
+        assert.equal(as1.status, 200)
+        assert.ok(as1.body.data.sessions.length >= 5)
+        const as2 = makeMockRes()
+        await panelHandler(
+          {
+            method: 'GET',
+            url: '/api/panel/usage-logs/active-sessions?minutes=5&limit=50',
+            headers: { 'if-none-match': as1.headers.ETag },
+          },
+          as2,
+          new URL('http://x/api/panel/usage-logs/active-sessions?minutes=5&limit=50'),
+        )
+        assert.equal(as2.status, 304)
+      } finally {
+        fs.rmSync(tmpProj, { recursive: true, force: true })
+      }
+    } finally {
+      await closeDatabaseAsync()
     }
   })
 })

@@ -521,6 +521,9 @@ export function presetFlagDefault(
   if (field === 'persona_env_presets') {
     return key === 'official' || key === 'zero' ? false : true
   }
+  if (field === 'persona_guidance_presets') {
+    return key !== 'zero'
+  }
   if (field === 'agent_standing_hide_presets') return true
   if (field === 'persona_hide_presets') return key === 'zero'
   return false
@@ -894,7 +897,7 @@ export function previewBillingVars(
   compat: Record<string, unknown> | undefined,
   cliVersion?: string
 ): { billing: string; billing_semi: string } {
-  const ver = String(cliVersion || '').trim() || '2.1.303'
+  const ver = String(cliVersion || '').trim() || '2.1.321'
   const entrypoint = compat?.cc_entrypoint === 'sdk-cli' ? 'sdk-cli' : 'cli'
   const billing = `x-anthropic-billing-header: cc_version=${ver}; cc_entrypoint=${entrypoint}; cch=00000;`
   return { billing, billing_semi: billing }
@@ -1031,24 +1034,32 @@ export function applyPersonaEnvVars(
   return next
 }
 
-/** 预览用的模型句。开关默认关；打开后才取当前草稿里该模型的句子。 */
+/** 预览用的模型句。开关默认关；打开后优先取当前草稿自定义句，未覆盖时回落官方模型句。 */
 export function previewModelSentence(
   compat: Record<string, unknown> | undefined,
   model: string,
-  preset: PersonaPreset
+  preset: PersonaPreset,
+  fallbackSentence = ''
 ): string {
   if (!isPresetEnvEnabled(compat, preset)) return ''
   if (!presetFlagEnabled(compat, 'model_env_extra_presets', preset)) return ''
-  const map = compat?.model_env_extra
-  if (!map || typeof map !== 'object' || Array.isArray(map)) return ''
   const id = model
     .trim()
     .toLowerCase()
     .replace(/^.*\//, '')
     .replace(/\[[^\]]*\]$/, '')
     .replace(/-\d{8}$/, '')
-  const text = (map as Record<string, unknown>)[id]
-  return typeof text === 'string' ? text.trim() : ''
+  const map = compat?.model_env_extra
+  if (
+    map &&
+    typeof map === 'object' &&
+    !Array.isArray(map) &&
+    Object.prototype.hasOwnProperty.call(map, id)
+  ) {
+    const text = (map as Record<string, unknown>)[id]
+    return typeof text === 'string' ? text.trim() : ''
+  }
+  return fallbackSentence.trim()
 }
 
 export function templateBlockDefault(
@@ -1058,7 +1069,7 @@ export function templateBlockDefault(
   const key = normalizePersonaPreset(preset)
   if (!['zero', 'official', 'official_full'].includes(key)) return true
   if (id === 'harness') return key === 'official_full'
-  if (id === 'guidance') return false
+  if (id === 'guidance') return key !== 'zero'
   return true
 }
 
@@ -1104,9 +1115,10 @@ export function setTemplateBlock(
   const serverSelected = serverPresets?.[key] as
     Record<string, unknown> | undefined
   const serverHadId = typeof serverSelected?.[id] === 'boolean'
+  const serverGuidanceMap = server?.persona_guidance_presets as
+    Record<string, unknown> | undefined
   const serverHadGuidanceFlag =
-    id === 'guidance' &&
-    presetFlagEnabled(server, 'persona_guidance_presets', key)
+    id === 'guidance' && typeof serverGuidanceMap?.[key] === 'boolean'
   const defaultOn = templateBlockDefault(key, id)
   if (on === defaultOn && !serverHadId && !serverHadGuidanceFlag) {
     delete selected[id]
@@ -1293,6 +1305,7 @@ export function previewSystemBlocks(
     if (
       blank &&
       (block.drop_if_empty ||
+        used.includes('guidance_303') ||
         used.some((name) => PERSONA_ENV_VARS.includes(name)))
     )
       continue

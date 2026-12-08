@@ -1,14 +1,15 @@
 /**
  * Codex kernel hop client. Same Unix-socket + internal token contract as
- * go-worker-client, socket is run/codex-kernel.sock.
+ * go-worker-client. Supports both ABI 1 (per-slot vms/<id>/run/codex-kernel.sock)
+ * and ABI 2 (--shared host daemon on vms/run/codex-shared-kernel.sock).
  */
 import crypto from 'node:crypto'
+import fs from 'node:fs'
+import http from 'node:http'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import { maxRequestBytes } from '../core/config.mjs'
 import { callGoWorker, interruptWorker, streamGoWorker, workerHealth, workerPaths } from './go-worker-client.mjs'
-import http from 'node:http'
-import fs from 'node:fs'
 
 const UDS_PACKED_BUDGET_BYTES = 32 * 1024 * 1024
 const UDS_PACKED_MAX_ENTRIES = 64
@@ -23,6 +24,20 @@ const UDS_ROLL_POW = (() => {
   return p
 })()
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/
+const ADMIN_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+const OP_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+const IMAGE_OP_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
+const SUPPORTED_ACCOUNT_OPS = new Set([
+  'usage',
+  'accounts_check',
+  'profile_statistics',
+  'models',
+  'reset_credits',
+  'consume_credit',
+  'search',
+  'images_generate',
+  'images_edit',
+])
 
 const socketCapabilities = new Map()
 const slotBasePools = new Map()
@@ -57,6 +72,12 @@ export function getCodexKernelInFlight(vmId) {
   return key ? localInFlightByVm.get(key) || 0 : 0
 }
 
+export function getTotalCodexKernelInFlight() {
+  let total = 0
+  for (const count of localInFlightByVm.values()) total += count
+  return total
+}
+
 export function getCachedCodexKernelHealth(vmId, socketPath, ttlMs, now = Date.now()) {
   const key = String(vmId || '').trim()
   if (!key || !(ttlMs > 0)) return null
@@ -89,6 +110,10 @@ export function clearCodexKernelSocketCache(socketPath) {
   if (!socketPath) return
   socketCapabilities.delete(socketPath)
   slotBasePools.delete(socketPath)
+  const prefix = `${socketPath}\0`
+  for (const key of [...slotBasePools.keys()]) {
+    if (key.startsWith(prefix)) slotBasePools.delete(key)
+  }
   for (const [vmId, entry] of kernelHealthCache.entries()) {
     if (entry.socketPath === socketPath) kernelHealthCache.delete(vmId)
   }
@@ -103,6 +128,31 @@ export function resetCodexKernelClientCachesForTests() {
 }
 
 export function codexKernelPaths(exec = {}) {
+  const shared = exec?.codexShared && typeof exec.codexShared === 'object' ? exec.codexShared : null
+  const isShared = exec?.mode === 'shared' || shared != null
+  if (isShared) {
+    const socketPath = shared?.socketPath || exec?.socketPath || exec?.vm?.runtime?.codex_kernel_socket || null
+    const tokenPath = shared?.tokenPath || exec?.tokenPath || exec?.vm?.runtime?.worker_token_file || null
+    const runDir = socketPath ? path.dirname(socketPath) : null
+    return {
+      runDir,
+      socketPath,
+      tokenPath,
+      configPath:
+        shared?.configPath || exec?.configPath || (runDir ? path.join(runDir, 'codex-shared-kernel.json') : null),
+      credentialPath: null,
+    }
+  }
+  if (exec?.socketPath && !exec?.homeDir && !exec?.vm) {
+    const runDir = path.dirname(exec.socketPath)
+    return {
+      runDir,
+      socketPath: exec.socketPath,
+      tokenPath: exec.tokenPath || null,
+      configPath: exec.configPath || null,
+      credentialPath: null,
+    }
+  }
   const base = workerPaths(exec)
   const runDir = base.runDir
   return {
@@ -130,30 +180,84 @@ export function withCodexKernelExec(exec) {
   }
 }
 
+function resolveTarget(target = {}) {
+  const shared = target?.codexShared && typeof target.codexShared === 'object' ? target.codexShared : null
+  const paths = codexKernelPaths(target)
+  const socketPath = shared?.socketPath || target?.socketPath || paths.socketPath || null
+  const tokenPath = shared?.tokenPath || target?.tokenPath || paths.tokenPath || null
+  let token = String(shared?.token || target?.token || '').trim()
+  if (!token && tokenPath) {
+    try {
+      token = fs.readFileSync(tokenPath, 'utf8').trim()
+    } catch {
+      token = ''
+    }
+  }
+  return {
+    socketPath,
+    tokenPath,
+    token,
+    mode: target?.mode === 'shared' || shared ? 'shared' : 'per-slot',
+    accountRef: String(shared?.accountRef || target?.accountRef || target?.vmId || target?.vm?.id || '').trim(),
+    envGeneration: Number(shared?.envGeneration ?? target?.envGeneration) || 0,
+  }
+}
+
 function poolKeyOf(exec) {
   const paths = codexKernelPaths(exec)
-  return paths.socketPath || exec?.vmId || exec?.vm?.id || 'default'
+  const base = paths.socketPath || exec?.vmId || exec?.vm?.id || 'default'
+  const accountRef = String(
+    exec?.codexShared?.accountRef || exec?.accountRef || exec?.vmId || exec?.vm?.id || '',
+  ).trim()
+  if (paths.socketPath && accountRef && (exec?.mode === 'shared' || exec?.codexShared)) {
+    return `${paths.socketPath}\0${accountRef}`
+  }
+  return base
+}
+
+function hasCapability(status, capName) {
+  if (!status || typeof status !== 'object') return false
+  if (Array.isArray(status.capabilities)) return status.capabilities.includes(capName)
+  if (status.capabilities && typeof status.capabilities === 'object') return status.capabilities[capName] === true
+  return false
+}
+
+export function kernelSupportsSharedAbi2(describe) {
+  if (!describe || typeof describe !== 'object' || describe.ok === false) return false
+  const abi = Number(describe.abi ?? describe.abi_version ?? 0)
+  return abi >= 2 && hasCapability(describe, 'multi_account')
 }
 
 function capabilityMatchesPacked(status = null) {
   if (!status || typeof status !== 'object') return false
   if (status.uds_packed_v1 === true) return true
-  return Array.isArray(status.capabilities) && status.capabilities.includes('uds_packed_v1')
+  return hasCapability(status, 'uds_packed_v1')
 }
 
-function recordSocketCapabilities(exec, status) {
-  const { socketPath } = codexKernelPaths(exec)
+function recordSocketCapabilities(targetOrExec, status) {
+  const { socketPath } = resolveTarget(targetOrExec)
   if (!socketPath || !status || typeof status !== 'object' || status.ok === false) return
+  const caps = Array.isArray(status.capabilities)
+    ? [...status.capabilities]
+    : status.capabilities && typeof status.capabilities === 'object'
+      ? Object.entries(status.capabilities)
+          .filter(([, enabled]) => enabled === true)
+          .map(([name]) => name)
+      : []
+  const prev = socketCapabilities.get(socketPath) || {}
+  const abi = Number(status.abi ?? status.abi_version ?? prev.abi ?? 0) || null
   if (capabilityMatchesPacked(status)) {
     socketCapabilities.set(socketPath, {
       udsPackedV1: true,
-      capabilities: Array.isArray(status.capabilities) ? [...status.capabilities] : ['uds_packed_v1'],
+      abi,
+      capabilities: caps.length ? caps : prev.capabilities || ['uds_packed_v1'],
       updatedAt: Date.now(),
     })
-  } else if (status.abi != null || Array.isArray(status.capabilities)) {
+  } else if (status.abi != null || status.abi_version != null || status.capabilities != null) {
     socketCapabilities.set(socketPath, {
       udsPackedV1: false,
-      capabilities: Array.isArray(status.capabilities) ? [...status.capabilities] : [],
+      abi,
+      capabilities: caps,
       updatedAt: Date.now(),
     })
   }
@@ -162,7 +266,7 @@ function recordSocketCapabilities(exec, status) {
 function canUseUdsPacked(exec, opts = {}) {
   if (opts.requestPath && opts.requestPath !== '/internal/v1/codex/responses/packed') return false
   if (capabilityMatchesPacked(exec?.workerStatus)) return true
-  const { socketPath } = codexKernelPaths(exec)
+  const { socketPath } = resolveTarget(exec)
   return !!(socketPath && socketCapabilities.get(socketPath)?.udsPackedV1)
 }
 
@@ -401,75 +505,62 @@ function remapVia(result) {
   }
 }
 
-export async function callCodexKernel(opts = {}) {
-  const exec = withCodexKernelExec(opts.exec)
-  const usePacked = canUseUdsPacked(exec, opts)
-  const vmId = String(opts?.exec?.vmId || opts?.exec?.vm?.id || '').trim()
-  const release = opts?.exec?._codexInFlightTracked === true ? null : acquireCodexKernelInFlight(vmId)
+function parseJsonSafe(rawText) {
+  if (!rawText) return null
   try {
-    const out = remapVia(
-      await callGoWorker({
-        ...opts,
-        maxRequestBytes: maxRequestBytes(opts.routing),
-        exec,
-        requestPath: usePacked
-          ? '/internal/v1/codex/responses/packed'
-          : opts.requestPath || '/internal/v1/codex/responses',
-        ...(usePacked ? { packedCodec: udsPackedCodec } : {}),
-      }),
-    )
-    if (vmId && (out?.transportError === true || Number(out?.status) === 0)) {
-      invalidateCodexKernelHealthCache(vmId)
-    }
-    return out
-  } finally {
-    release?.()
-  }
-}
-
-export async function streamCodexKernel(opts = {}) {
-  const exec = withCodexKernelExec(opts.exec)
-  const usePacked = canUseUdsPacked(exec, opts)
-  const vmId = String(opts?.exec?.vmId || opts?.exec?.vm?.id || '').trim()
-  const release = opts?.exec?._codexInFlightTracked === true ? null : acquireCodexKernelInFlight(vmId)
-  try {
-    const out = remapVia(
-      await streamGoWorker({
-        ...opts,
-        maxRequestBytes: maxRequestBytes(opts.routing),
-        exec,
-        requestPath: usePacked
-          ? '/internal/v1/codex/responses/packed'
-          : opts.requestPath || '/internal/v1/codex/responses',
-        ...(usePacked ? { packedCodec: udsPackedCodec } : {}),
-      }),
-    )
-    if (vmId && (out?.transportError === true || Number(out?.status) === 0)) {
-      invalidateCodexKernelHealthCache(vmId)
-    }
-    return out
-  } finally {
-    release?.()
-  }
-}
-
-export async function interruptCodexKernel(exec, opts = {}) {
-  return interruptWorker(withCodexKernelExec(exec), opts)
-}
-
-export async function codexKernelDescribe(exec, { timeoutMs = 2000 } = {}) {
-  const mapped = withCodexKernelExec(exec)
-  const paths = codexKernelPaths(mapped)
-  if (!paths.socketPath || !paths.tokenPath) return { ok: false, status: 0, code: 'worker_socket_missing' }
-  let token = ''
-  try {
-    token = fs.readFileSync(paths.tokenPath, 'utf8').trim()
+    return JSON.parse(rawText)
   } catch {
-    return { ok: false, status: 0, code: 'worker_token_missing' }
+    return null
   }
-  const DESCRIBE_MAX_BYTES = 1024 * 1024
+}
+
+function normalizeUpstreamSent(raw) {
+  const text = String(raw || '')
+    .trim()
+    .toLowerCase()
+  if (text === '0' || text === '1' || text === 'unknown') return text
+  return null
+}
+
+function codexUdsRequest(
+  target,
+  {
+    method = 'GET',
+    requestPath,
+    body = null,
+    headers = {},
+    timeoutMs = 5000,
+    maxResponseBytes = ADMIN_MAX_RESPONSE_BYTES,
+    signal,
+    parseMode = 'json',
+  } = {},
+) {
+  const resolved = resolveTarget(target)
+  if (!resolved.socketPath) {
+    return Promise.resolve({ ok: false, status: 0, code: 'worker_socket_missing', upstreamSent: '0' })
+  }
+  if (!resolved.token) {
+    return Promise.resolve({ ok: false, status: 0, code: 'worker_token_missing', upstreamSent: '0' })
+  }
+  const payload =
+    body == null
+      ? null
+      : Buffer.isBuffer(body)
+        ? body
+        : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))
+  const reqHeaders = {
+    'x-kin-internal-token': resolved.token,
+    'x-internal-token': resolved.token,
+    ...headers,
+  }
+  if (payload) {
+    const hasContentType = Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'content-type')
+    if (!hasContentType) reqHeaders['content-type'] = 'application/json'
+    reqHeaders['content-length'] = String(payload.length)
+  }
   return new Promise((resolve) => {
     let settled = false
+    let sentOverWire = false
     const done = (result) => {
       if (settled) return
       settled = true
@@ -477,14 +568,12 @@ export async function codexKernelDescribe(exec, { timeoutMs = 2000 } = {}) {
     }
     const req = http.request(
       {
-        socketPath: paths.socketPath,
-        path: '/internal/v1/describe',
-        method: 'GET',
-        headers: {
-          'x-kin-internal-token': token,
-          'x-internal-token': token,
-        },
+        socketPath: resolved.socketPath,
+        path: requestPath,
+        method,
+        headers: reqHeaders,
         timeout: timeoutMs,
+        signal,
       },
       (res) => {
         const chunks = []
@@ -492,39 +581,291 @@ export async function codexKernelDescribe(exec, { timeoutMs = 2000 } = {}) {
         res.on('data', (chunk) => {
           if (settled) return
           size += chunk.length
-          if (size > DESCRIBE_MAX_BYTES) {
+          if (size > maxResponseBytes) {
             req.destroy()
-            done({ ok: false, status: res.statusCode || 0, code: 'describe_too_large' })
+            done({
+              ok: false,
+              status: res.statusCode || 0,
+              code: 'response_too_large',
+              upstreamSent: normalizeUpstreamSent(res.headers?.['x-kin-upstream-sent']) || 'unknown',
+              headers: res.headers,
+            })
             return
           }
           chunks.push(chunk)
         })
         res.on('end', () => {
-          try {
-            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-            const status = res.statusCode || 0
-            if (status === 200 && parsed && typeof parsed === 'object') {
-              recordSocketCapabilities(mapped, parsed)
-              done({ ok: true, status, ...parsed })
+          const status = res.statusCode || 0
+          const rawBuf = Buffer.concat(chunks)
+          const rawText = rawBuf.toString('utf8')
+          const contentType = String(res.headers?.['content-type'] || '')
+          const upstreamSent = normalizeUpstreamSent(res.headers?.['x-kin-upstream-sent'])
+          const parsed =
+            parseMode === 'json' || contentType.toLowerCase().includes('json') ? parseJsonSafe(rawText) : null
+          const is2xx = status >= 200 && status < 300
+          if (parseMode === 'json') {
+            if (is2xx && parsed && typeof parsed === 'object') {
+              done({
+                ok: true,
+                status,
+                headers: res.headers,
+                ...(upstreamSent ? { upstreamSent } : {}),
+                ...parsed,
+              })
               return
             }
-            done({ ok: false, status, body: parsed })
-          } catch {
-            done({ ok: false, status: res.statusCode || 0 })
+            if (is2xx && rawBuf.length === 0) {
+              done({
+                ok: true,
+                status,
+                headers: res.headers,
+                ...(upstreamSent ? { upstreamSent } : {}),
+              })
+              return
+            }
+            const errObj = parsed?.error && typeof parsed.error === 'object' ? parsed.error : null
+            done({
+              ok: false,
+              status,
+              code: errObj?.code || (is2xx ? 'invalid_json' : `http_${status}`),
+              error: errObj?.message || (is2xx ? 'invalid JSON response from codex kernel' : rawText.slice(0, 300)),
+              upstreamSent: upstreamSent || 'unknown',
+              headers: res.headers,
+              body: parsed ?? rawText,
+            })
+            return
           }
+          const errObj = !is2xx && parsed?.error && typeof parsed.error === 'object' ? parsed.error : null
+          done({
+            ok: is2xx,
+            status,
+            contentType,
+            headers: res.headers,
+            body: parsed ?? rawText,
+            rawBody: rawBuf,
+            ...(upstreamSent ? { upstreamSent } : {}),
+            ...(errObj?.code ? { code: errObj.code } : {}),
+            ...(errObj?.message ? { error: errObj.message } : {}),
+          })
         })
-        res.on('error', (error) => done({ ok: false, status: 0, code: error?.code || 'worker_unavailable' }))
+        res.on('error', (error) => {
+          done({
+            ok: false,
+            status: 0,
+            code: error?.code || 'worker_unavailable',
+            error: String(error?.message || error),
+            upstreamSent: sentOverWire ? 'unknown' : '0',
+          })
+        })
         res.once('close', () => {
-          if (!settled && !res.complete) done({ ok: false, status: 0, code: 'worker_stream_closed' })
+          if (!settled && !res.complete) {
+            done({
+              ok: false,
+              status: 0,
+              code: 'worker_stream_closed',
+              upstreamSent: sentOverWire ? 'unknown' : '0',
+            })
+          }
         })
       },
     )
     req.on('timeout', () => {
-      req.destroy(Object.assign(new Error('describe timeout'), { code: 'worker_timeout' }))
+      req.destroy(Object.assign(new Error('codex kernel request timeout'), { code: 'worker_timeout' }))
     })
-    req.on('error', (error) => done({ ok: false, status: 0, code: error.code || 'worker_unavailable' }))
+    req.on('error', (error) => {
+      const preConnect = error?.code === 'ENOENT' || error?.code === 'ECONNREFUSED'
+      done({
+        ok: false,
+        status: 0,
+        code: error?.code || 'worker_unavailable',
+        error: String(error?.message || error),
+        upstreamSent: preConnect ? '0' : sentOverWire ? 'unknown' : '0',
+      })
+    })
+    if (payload) req.write(payload)
+    sentOverWire = true
     req.end()
   })
+}
+
+function prepareCodexEnvelope(opts = {}, overrideAccount = null) {
+  const baseEnvelope = opts.envelope
+  if (!baseEnvelope || typeof baseEnvelope !== 'object') return baseEnvelope
+  const shared = opts.shared || opts.exec?.codexShared || null
+  const isShared = opts.mode === 'shared' || opts.exec?.mode === 'shared' || shared != null || opts.account != null
+  const codexIdentity = opts.codexIdentity || opts.exec?.codexIdentity || shared?.codexIdentity || null
+  const nextOptions = { ...(baseEnvelope.options || {}) }
+  if (codexIdentity?.clientEnvironment && nextOptions.client_environment == null) {
+    nextOptions.client_environment = codexIdentity.clientEnvironment
+  }
+  if (codexIdentity?.telemetryRuntime && nextOptions.telemetry_runtime == null) {
+    nextOptions.telemetry_runtime = codexIdentity.telemetryRuntime
+  }
+  if (codexIdentity?.deviceId && !nextOptions.installation_id) {
+    nextOptions.installation_id = codexIdentity.deviceId
+  }
+  // Preserve explicit envelope.headers verbatim (including empty-string opt-outs for
+  // x-codex-exclude / x-codex-exclude-stream-fields on kin-codex-kernel >= v0.5.0).
+  // With nothing to inject the envelope keeps its original shape (no empty `options`).
+  const envelope = {
+    ...baseEnvelope,
+    ...(baseEnvelope.headers ? { headers: { ...baseEnvelope.headers } } : {}),
+    ...(baseEnvelope.options != null || Object.keys(nextOptions).length ? { options: nextOptions } : {}),
+  }
+  if (isShared) {
+    const accountRef = String(
+      overrideAccount?.ref ||
+        opts.account?.ref ||
+        baseEnvelope.account?.ref ||
+        shared?.accountRef ||
+        opts.accountRef ||
+        opts.exec?.accountRef ||
+        opts.exec?.vmId ||
+        opts.exec?.vm?.id ||
+        '',
+    ).trim()
+    const envGeneration = Number(
+      overrideAccount?.env_generation ??
+        overrideAccount?.envGeneration ??
+        opts.account?.env_generation ??
+        baseEnvelope.account?.env_generation ??
+        shared?.envGeneration ??
+        opts.envGeneration ??
+        opts.exec?.envGeneration ??
+        0,
+    )
+    if (accountRef && envGeneration > 0) {
+      envelope.account = { ref: accountRef, env_generation: envGeneration }
+    }
+    if (overrideAccount?.installationId) {
+      envelope.options = { ...(envelope.options || {}), installation_id: overrideAccount.installationId }
+    }
+    if (overrideAccount?.telemetryRuntime !== undefined) {
+      envelope.options = { ...(envelope.options || {}), telemetry_runtime: overrideAccount.telemetryRuntime }
+    }
+  }
+  return envelope
+}
+
+function isSafeGenerationMismatch(result) {
+  if (!result || result.ok === true) return false
+  if (Number(result.status) !== 409) return false
+  const code = String(result.body?.error?.code || result.code || '').trim()
+  if (code !== 'account_generation_mismatch') return false
+  // Strictly refuse retry unless the kernel explicitly guarantees x-kin-upstream-sent: 0.
+  const sent = normalizeUpstreamSent(result.upstreamSent ?? result.headers?.['x-kin-upstream-sent'])
+  return sent === '0'
+}
+
+async function dispatchCodexHop(runner, opts = {}) {
+  const shared = opts.shared || opts.exec?.codexShared || null
+  const baseExec =
+    shared || opts.mode === 'shared'
+      ? {
+          ...(opts.exec || {}),
+          mode: 'shared',
+          codexShared: {
+            ...(opts.exec?.codexShared || {}),
+            ...(shared || {}),
+            ...(opts.socketPath ? { socketPath: opts.socketPath } : {}),
+            ...(opts.tokenPath ? { tokenPath: opts.tokenPath } : {}),
+            ...(opts.token ? { token: opts.token } : {}),
+            ...(opts.accountRef ? { accountRef: opts.accountRef } : {}),
+            ...(opts.envGeneration ? { envGeneration: opts.envGeneration } : {}),
+          },
+        }
+      : opts.exec
+  const exec = withCodexKernelExec(baseExec)
+  const usePacked = canUseUdsPacked(exec, opts)
+  const vmId = String(exec?.codexShared?.accountRef || exec?.vmId || exec?.vm?.id || '').trim()
+  const release = opts?.exec?._codexInFlightTracked === true ? null : acquireCodexKernelInFlight(vmId)
+  const runOnce = async (overrideAccount = null) => {
+    const envelope = prepareCodexEnvelope(opts, overrideAccount)
+    const out = remapVia(
+      await runner({
+        ...opts,
+        envelope,
+        maxRequestBytes: maxRequestBytes(opts.routing),
+        exec,
+        requestPath: usePacked
+          ? '/internal/v1/codex/responses/packed'
+          : opts.requestPath || '/internal/v1/codex/responses',
+        ...(usePacked ? { packedCodec: udsPackedCodec } : {}),
+      }),
+    )
+    if (vmId && (out?.transportError === true || Number(out?.status) === 0)) {
+      invalidateCodexKernelHealthCache(vmId)
+    }
+    return out
+  }
+  try {
+    let result = await runOnce(null)
+    if (
+      isSafeGenerationMismatch(result) &&
+      typeof opts.onGenerationMismatch === 'function' &&
+      !opts.signal?.aborted &&
+      !result.committed
+    ) {
+      const refreshed = await opts.onGenerationMismatch({
+        accountRef: vmId,
+        result,
+      })
+      const nextGen = Number(refreshed?.envGeneration ?? refreshed?.env_generation ?? 0)
+      if (nextGen > 0 && !opts.signal?.aborted) {
+        result = await runOnce({
+          ref: refreshed?.ref || vmId,
+          env_generation: nextGen,
+          ...(refreshed?.installationId ? { installationId: refreshed.installationId } : {}),
+          ...(refreshed?.telemetryRuntime !== undefined ? { telemetryRuntime: refreshed.telemetryRuntime } : {}),
+        })
+      }
+    }
+    return result
+  } finally {
+    release?.()
+  }
+}
+
+export async function callCodexKernel(opts = {}) {
+  return dispatchCodexHop(callGoWorker, opts)
+}
+
+export async function streamCodexKernel(opts = {}) {
+  return dispatchCodexHop(streamGoWorker, opts)
+}
+
+export async function interruptCodexKernel(exec, opts = {}) {
+  return interruptWorker(withCodexKernelExec(exec), opts)
+}
+
+export async function describeCodexKernel(target, { timeoutMs = 2000, signal } = {}) {
+  const res = await codexUdsRequest(target, {
+    method: 'GET',
+    requestPath: '/internal/v1/describe',
+    timeoutMs,
+    maxResponseBytes: 1024 * 1024,
+    signal,
+    parseMode: 'json',
+  })
+  if (res.ok) recordSocketCapabilities(target, res)
+  return res
+}
+
+export async function codexKernelDescribe(exec, opts = {}) {
+  return describeCodexKernel(withCodexKernelExec(exec), opts)
+}
+
+export async function healthCodexKernel(target, { timeoutMs = 3000, signal } = {}) {
+  const res = await codexUdsRequest(target, {
+    method: 'GET',
+    requestPath: '/internal/health',
+    timeoutMs,
+    maxResponseBytes: 1024 * 1024,
+    signal,
+    parseMode: 'json',
+  })
+  if (res.ok) recordSocketCapabilities(target, res)
+  return { ...res, source: 'codex-kernel' }
 }
 
 export async function codexKernelHealth(exec, opts = {}) {
@@ -535,4 +876,244 @@ export async function codexKernelHealth(exec, opts = {}) {
     return { ...health, source: String(health.source).replace(/go-worker/g, 'codex-kernel') }
   }
   return health
+}
+
+export async function listSharedCodexAccounts(target, { timeoutMs = 5000, signal } = {}) {
+  return codexUdsRequest(target, {
+    method: 'GET',
+    requestPath: '/internal/v1/accounts',
+    timeoutMs,
+    signal,
+    parseMode: 'json',
+  })
+}
+
+export async function getSharedCodexAccountHealth(target, ref, { timeoutMs = 5000, signal } = {}) {
+  const accountRef = String(ref || '').trim()
+  if (!accountRef) {
+    return { ok: false, status: 400, code: 'invalid_request', error: 'account ref is required', upstreamSent: '0' }
+  }
+  return codexUdsRequest(target, {
+    method: 'GET',
+    requestPath: `/internal/v1/accounts/${encodeURIComponent(accountRef)}/health`,
+    timeoutMs,
+    signal,
+    parseMode: 'json',
+  })
+}
+
+export async function reconcileCodexAccounts(target, payload = {}, { timeoutMs = 15_000, signal } = {}) {
+  const accounts = Array.isArray(payload) ? payload : Array.isArray(payload?.accounts) ? payload.accounts : null
+  if (!accounts) {
+    return { ok: false, status: 400, code: 'invalid_request', error: 'accounts array is required', upstreamSent: '0' }
+  }
+  const body = {
+    accounts,
+    ...(payload?.expected_registry_revision != null
+      ? { expected_registry_revision: String(payload.expected_registry_revision) }
+      : {}),
+  }
+  return codexUdsRequest(target, {
+    method: 'POST',
+    requestPath: '/internal/v1/accounts/reconcile',
+    body,
+    timeoutMs,
+    signal,
+    parseMode: 'json',
+  })
+}
+
+export async function upsertCodexAccount(target, ref, payload = {}, { timeoutMs = 5000, signal } = {}) {
+  const accountRef = String(ref || payload?.ref || '').trim()
+  if (!accountRef) {
+    return { ok: false, status: 400, code: 'invalid_request', error: 'account ref is required', upstreamSent: '0' }
+  }
+  const res = await codexUdsRequest(target, {
+    method: 'PUT',
+    requestPath: `/internal/v1/accounts/${encodeURIComponent(accountRef)}`,
+    body: { ...payload, ref: accountRef },
+    timeoutMs,
+    signal,
+    parseMode: 'json',
+  })
+  return { ...res, created: res.ok && res.status === 201 }
+}
+
+export async function deleteCodexAccount(target, ref, opts = {}) {
+  const accountRef = String(ref || '').trim()
+  if (!accountRef) {
+    return { ok: false, status: 400, code: 'invalid_request', error: 'account ref is required', upstreamSent: '0' }
+  }
+  const envGeneration = Number(opts.env_generation ?? opts.envGeneration ?? 0)
+  if (!(envGeneration >= 1)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'invalid_request',
+      error: 'env_generation >= 1 is required',
+      upstreamSent: '0',
+    }
+  }
+  const forceQuery = opts.force === true ? '?force=1' : ''
+  return codexUdsRequest(target, {
+    method: 'DELETE',
+    requestPath: `/internal/v1/accounts/${encodeURIComponent(accountRef)}${forceQuery}`,
+    body: { env_generation: envGeneration },
+    timeoutMs: opts.timeoutMs ?? 5000,
+    signal: opts.signal,
+    parseMode: 'json',
+  })
+}
+
+// kin-codex-kernel ABI 2 (`crates/credentials/src/stored.rs:8,387-403` & `docs/ABI2.md:71`)
+// stores and validates `credential.expires_at` as a Unix epoch MILLISECONDS integer (i64/u64),
+// matching vm2api; string values (e.g. ISO-8601) are rejected with HTTP 400 `invalid_request`.
+function normalizeCredentialExpiresAtMs(raw) {
+  if (raw == null || raw === '') return undefined
+  if (raw instanceof Date) {
+    const ms = raw.getTime()
+    return Number.isFinite(ms) && ms > 0 ? Math.trunc(ms) : undefined
+  }
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw <= 0) return undefined
+    return raw > 1e11 ? Math.trunc(raw) : Math.trunc(raw * 1000)
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return undefined
+    if (/^\d+(\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed)
+      if (!Number.isFinite(n) || n <= 0) return undefined
+      return n > 1e11 ? Math.trunc(n) : Math.trunc(n * 1000)
+    }
+    const ms = Date.parse(trimmed)
+    return Number.isFinite(ms) && ms > 0 ? Math.trunc(ms) : undefined
+  }
+  return undefined
+}
+
+export async function importCodexAccountCredential(target, ref, payload = {}, { timeoutMs = 10_000, signal } = {}) {
+  const accountRef = String(ref || '').trim()
+  if (!accountRef) {
+    return { ok: false, status: 400, code: 'invalid_request', error: 'account ref is required', upstreamSent: '0' }
+  }
+  const envGeneration = Number(payload?.env_generation ?? payload?.envGeneration ?? 0)
+  if (!(envGeneration >= 1)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'invalid_request',
+      error: 'env_generation >= 1 is required for credential import',
+      upstreamSent: '0',
+    }
+  }
+  if (!payload?.credential || typeof payload.credential !== 'object' || Array.isArray(payload.credential)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'invalid_request',
+      error: 'credential object is required',
+      upstreamSent: '0',
+    }
+  }
+  const credential = { ...payload.credential }
+  if ('expires_at' in credential) {
+    const normalizedExpMs = normalizeCredentialExpiresAtMs(credential.expires_at)
+    if (normalizedExpMs !== undefined) credential.expires_at = normalizedExpMs
+    else delete credential.expires_at
+  }
+  return codexUdsRequest(target, {
+    method: 'PUT',
+    requestPath: `/internal/v1/accounts/${encodeURIComponent(accountRef)}/credential`,
+    body: {
+      env_generation: envGeneration,
+      credential,
+      expected_credential_generation: Number(
+        payload.expected_credential_generation ?? payload.expectedCredentialGeneration ?? 0,
+      ),
+    },
+    timeoutMs,
+    signal,
+    parseMode: 'json',
+  })
+}
+
+export async function refreshCodexAccountCredential(target, ref, payload = {}, { timeoutMs = 60_000, signal } = {}) {
+  const accountRef = String(ref || '').trim()
+  if (!accountRef) {
+    return { ok: false, status: 400, code: 'invalid_request', error: 'account ref is required', upstreamSent: '0' }
+  }
+  const envGeneration = Number(payload?.env_generation ?? payload?.envGeneration ?? 0)
+  if (!(envGeneration >= 1)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'invalid_request',
+      error: 'env_generation >= 1 is required for ops/refresh',
+      upstreamSent: '0',
+    }
+  }
+  const res = await codexUdsRequest(target, {
+    method: 'POST',
+    requestPath: `/internal/v1/accounts/${encodeURIComponent(accountRef)}/ops/refresh`,
+    body: { env_generation: envGeneration },
+    timeoutMs,
+    signal,
+    parseMode: 'json',
+  })
+  const reauthRequired = !res.ok && res.status === 401 && res.code === 'reauth_required'
+  return {
+    ...res,
+    reauthRequired,
+    ...(reauthRequired ? { grantDead: true } : {}),
+  }
+}
+
+export async function callCodexAccountOp(target, ref, op, body = null, opts = {}) {
+  const accountRef = String(ref || '').trim()
+  const opName = String(op || '').trim()
+  if (!accountRef) {
+    return { ok: false, status: 400, code: 'invalid_request', error: 'account ref is required', upstreamSent: '0' }
+  }
+  if (!SUPPORTED_ACCOUNT_OPS.has(opName)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'invalid_request',
+      error: `unsupported account op: ${opName}`,
+      upstreamSent: '0',
+    }
+  }
+  const envGeneration = Number(opts.env_generation ?? opts.envGeneration ?? 0)
+  if (!(envGeneration >= 1)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'invalid_request',
+      error: 'env_generation >= 1 is required for account op',
+      upstreamSent: '0',
+    }
+  }
+  const isImageOp = opName === 'images_generate' || opName === 'images_edit'
+  const requestBody = {
+    env_generation: envGeneration,
+    ...(opts.requestId || opts.request_id ? { request_id: String(opts.requestId || opts.request_id) } : {}),
+    ...(body != null ? { body } : {}),
+    ...(opts.headers && typeof opts.headers === 'object' ? { headers: opts.headers } : {}),
+  }
+  const res = await codexUdsRequest(target, {
+    method: 'POST',
+    requestPath: `/internal/v1/accounts/${encodeURIComponent(accountRef)}/ops/${encodeURIComponent(opName)}`,
+    body: requestBody,
+    timeoutMs: opts.timeoutMs ?? (isImageOp ? 180_000 : 60_000),
+    maxResponseBytes: isImageOp ? IMAGE_OP_MAX_RESPONSE_BYTES : OP_MAX_RESPONSE_BYTES,
+    signal: opts.signal,
+    parseMode: 'raw',
+  })
+  const reauthRequired = !res.ok && res.status === 401 && res.code === 'reauth_required'
+  return {
+    ...res,
+    reauthRequired,
+    ...(reauthRequired ? { grantDead: true } : {}),
+  }
 }

@@ -1,5 +1,9 @@
 import { getDb } from '../database.mjs'
-import { archiveReferencedRefusalEvidence } from './refusal-evidence-logs-repo.mjs'
+import {
+  archiveReferencedRefusalEvidence,
+  archiveReferencedRefusalEvidencePgAsync,
+} from './refusal-evidence-logs-repo.mjs'
+import { resolveRepoPgPool } from '../pg/repo-helper.mjs'
 import { enqueueWrite, writeBehindArmed } from '../write-behind.mjs'
 import { getPgLogWriter } from '../pg/pg-log-writer.mjs'
 import { sanitizeErrorDetailsForLog, sanitizeErrorToken } from '../../core/errors.mjs'
@@ -45,6 +49,7 @@ function normalizeProviderAttemptId(value) {
   return null
 }
 
+/** Tenants can read these rows: selection_notes_json names other accounts, so it stays in the database. */
 export function rowToAttempt(row) {
   if (!row) return null
   const errorDetails = parse(row.error_details_json)
@@ -82,10 +87,11 @@ export function rowToAttempt(row) {
 }
 
 export class RequestAttemptsRepo {
-  constructor(db = getDb(), { pgLogWriter = null, forceSyncWrite = false } = {}) {
+  constructor(db = getDb(), { pgLogWriter = null, forceSyncWrite = false, pgPool = null } = {}) {
     this.db = db
     this._pgLogWriter = pgLogWriter
     this._forceSyncWrite = !!forceSyncWrite
+    this._pgPool = pgPool
     this._insert = db.prepare(`
       INSERT INTO request_attempts (
         request_id, attempt_no, vm_id, account_id, model, selection_reason,
@@ -93,8 +99,9 @@ export class RequestAttemptsRepo {
         cooldown_until, downstream_committed, terminal_state, usage_json,
         wait_ms, ttft_ms, latency_ms, queue_wait_ms, scheduling_ms,
         error_code, upstream_type, error_details_json,
-        hop_request_id, provider_run_id, provider_turn_id, provider_attempt_id, provider_request_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        hop_request_id, provider_run_id, provider_turn_id, provider_attempt_id, provider_request_id,
+        selection_notes_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
     this._complete = db.prepare(`
       UPDATE request_attempts SET
@@ -134,6 +141,7 @@ export class RequestAttemptsRepo {
     accountId,
     model,
     selectionReason,
+    selectionNotes = null,
     waitMs = 0,
     queueWaitMs = null,
     schedulingMs = null,
@@ -141,6 +149,7 @@ export class RequestAttemptsRepo {
   }) {
     const startedAt = new Date().toISOString()
     const safeHopRequestId = correlationIdForLog(hopRequestId)
+    const notesJson = Array.isArray(selectionNotes) && selectionNotes.length > 0 ? JSON.stringify(selectionNotes) : null
     const pgWriter = this._activePgLogWriter()
     if (pgWriter) {
       pgWriter.enqueueAttempt({
@@ -150,6 +159,7 @@ export class RequestAttemptsRepo {
         account_id: accountId ?? null,
         model: model ?? null,
         selection_reason: selectionReason ?? null,
+        selection_notes_json: notesJson,
         started_at: startedAt,
         completed_at: null,
         upstream_status: null,
@@ -205,6 +215,7 @@ export class RequestAttemptsRepo {
         null,
         null,
         null,
+        notesJson,
       )
     }
     if (writeBehindArmed()) {
@@ -399,6 +410,7 @@ export class RequestAttemptsRepo {
         providerTurnId,
         providerAttemptId,
         providerRequestId,
+        null,
       )
     }
     if (writeBehindArmed()) {
@@ -428,5 +440,36 @@ export class RequestAttemptsRepo {
     const days = Math.max(1, Number(retainDays) || 7)
     const cutoff = new Date(Date.now() - days * 86400_000).toISOString()
     return this._removeOld.run(cutoff).changes
+  }
+
+  _resolvePgPool() {
+    return resolveRepoPgPool(this.db, this._pgPool)
+  }
+
+  async listAsync(requestId) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.list(requestId)
+    const { rows } = await pgPool.query('SELECT * FROM request_attempts WHERE request_id = $1 ORDER BY attempt_no', [
+      requestId,
+    ])
+    return rows.map(rowToAttempt)
+  }
+
+  async removeByRequestIdAsync(requestId) {
+    if (!requestId) return 0
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.removeByRequestId(requestId)
+    const res = await pgPool.query('DELETE FROM request_attempts WHERE request_id = $1', [requestId])
+    return Number(res.rowCount || 0)
+  }
+
+  async cleanupAsync(retainDays = 7) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.cleanup(retainDays)
+    await archiveReferencedRefusalEvidencePgAsync(pgPool)
+    const days = Math.max(1, Number(retainDays) || 7)
+    const cutoff = new Date(Date.now() - days * 86400_000).toISOString()
+    const res = await pgPool.query('DELETE FROM request_attempts WHERE started_at < $1', [cutoff])
+    return Number(res.rowCount || 0)
   }
 }

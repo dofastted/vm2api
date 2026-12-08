@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { ApiKeyCache, resolveApiKeyCacheLimits } from '../../src/lib/cache/api-key-cache.mjs'
+import { MultiTierCacheClient } from '../../src/lib/cache/cache-client.mjs'
+import { resolveCacheConfig, resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
 import {
   detectMutatedTables,
   isConstraintError,
@@ -8,6 +11,7 @@ import {
   splitSqlStatements,
   translateSqliteToPg,
 } from '../../src/lib/db/pg/sql-compat.mjs'
+import { resolveReadPoolWorkers } from '../../src/lib/db/sqlite-pool.mjs'
 
 test('translateSqliteToPg converts positional placeholders without touching quoted strings', () => {
   const { sql } = translateSqliteToPg("SELECT '?' AS q, id FROM users WHERE id = ? AND note <> 'a?b' AND status = ?")
@@ -98,4 +102,91 @@ test('splitSqlStatements respects $$ dollar-quoted functions and string semicolo
   assert.equal(stmts.length, 2)
   assert.match(stmts[0], /SELECT 'a;b'/)
   assert.match(stmts[1], /'x;y'/)
+})
+
+test('P1-1: resolvePgConfig and resolveCacheConfig downsize defaults when KIN_GATEWAY_EMBEDDED=1 while preserving explicit overrides', () => {
+  const url = 'postgresql://vm2api:pw@127.0.0.1:5432/vm2api'
+
+  // Non-embedded defaults remain unchanged (total=25 -> async=19, sync=6; L1=8192).
+  const standalonePg = resolvePgConfig({ connectionString: url, env: {} })
+  assert.equal(standalonePg.max, 25)
+  assert.equal(standalonePg.asyncPoolMax, 19)
+  assert.equal(standalonePg.syncPoolMax, 6)
+  assert.equal(resolveCacheConfig({}).l1MaxItems, 8_192)
+
+  // Embedded defaults downsize PG pool to 8 (async=6, sync=2) and cache L1 to 1024.
+  const embeddedPg = resolvePgConfig({ connectionString: url, env: { KIN_GATEWAY_EMBEDDED: '1' } })
+  assert.equal(embeddedPg.max, 8)
+  assert.equal(embeddedPg.asyncPoolMax, 6)
+  assert.equal(embeddedPg.syncPoolMax, 2)
+  assert.equal(resolveCacheConfig({ KIN_GATEWAY_EMBEDDED: '1' }).l1MaxItems, 1_024)
+
+  // Explicit env / pgConfig overrides always win even when embedded.
+  const envOverridePg = resolvePgConfig({
+    connectionString: url,
+    env: { KIN_GATEWAY_EMBEDDED: '1', VM2API_DB_MAX_OPEN_CONNS: '18' },
+  })
+  assert.equal(envOverridePg.max, 18)
+  assert.equal(envOverridePg.syncPoolMax, 6)
+  assert.equal(envOverridePg.asyncPoolMax, 12)
+
+  const explicitArgPg = resolvePgConfig({
+    connectionString: url,
+    pgConfig: { max: 12 },
+    env: { KIN_GATEWAY_EMBEDDED: '1', DATABASE_MAX_OPEN_CONNS: '20' },
+  })
+  assert.equal(explicitArgPg.max, 12)
+  assert.equal(explicitArgPg.syncPoolMax, 4)
+  assert.equal(explicitArgPg.asyncPoolMax, 8)
+
+  assert.equal(resolveCacheConfig({ KIN_GATEWAY_EMBEDDED: '1', VM2API_CACHE_L1_MAX_ITEMS: '4096' }).l1MaxItems, 4_096)
+})
+
+test('P1-1: resolveReadPoolWorkers defaults to 1 when KIN_GATEWAY_EMBEDDED=1 and honors explicit env overrides', () => {
+  assert.equal(resolveReadPoolWorkers({ env: {}, parallelism: 8 }), 4)
+  assert.equal(resolveReadPoolWorkers({ env: {}, parallelism: 3 }), 2)
+  assert.equal(resolveReadPoolWorkers({ env: { KIN_GATEWAY_EMBEDDED: '1' }, parallelism: 8 }), 1)
+  assert.equal(
+    resolveReadPoolWorkers({ env: { KIN_GATEWAY_EMBEDDED: '1', VM2API_PG_READ_WORKERS: '3' }, parallelism: 8 }),
+    3,
+  )
+  assert.equal(
+    resolveReadPoolWorkers({ env: { KIN_GATEWAY_EMBEDDED: '1', VM2API_DB_READ_WORKERS: '2' }, parallelism: 8 }),
+    2,
+  )
+})
+
+test('P1-1: ApiKeyCache downsizes L1 and negative cache defaults under KIN_GATEWAY_EMBEDDED=1 with override support', async () => {
+  assert.deepEqual(resolveApiKeyCacheLimits({ env: {} }), { l1MaxItems: 8_192, negMaxItems: 4_096 })
+  assert.deepEqual(resolveApiKeyCacheLimits({ env: { KIN_GATEWAY_EMBEDDED: '1' } }), {
+    l1MaxItems: 1_024,
+    negMaxItems: 256,
+  })
+  assert.deepEqual(
+    resolveApiKeyCacheLimits({
+      env: {
+        KIN_GATEWAY_EMBEDDED: '1',
+        VM2API_CACHE_L1_MAX_ITEMS: '2048',
+        VM2API_APIKEY_NEG_CACHE_MAX_ITEMS: '512',
+      },
+    }),
+    { l1MaxItems: 2_048, negMaxItems: 512 },
+  )
+
+  const embeddedClient = new MultiTierCacheClient({
+    redisConfig: null,
+    cacheConfig: resolveCacheConfig({ KIN_GATEWAY_EMBEDDED: '1' }),
+  })
+  const embeddedKeyCache = new ApiKeyCache(embeddedClient, { env: { KIN_GATEWAY_EMBEDDED: '1' } })
+  const explicitKeyCache = new ApiKeyCache(embeddedClient, {
+    env: { KIN_GATEWAY_EMBEDDED: '1' },
+    negMaxItems: 600,
+  })
+  try {
+    assert.equal(embeddedClient.l1.maxItems, 1_024)
+    assert.equal(embeddedKeyCache.negCache.maxItems, 256)
+    assert.equal(explicitKeyCache.negCache.maxItems, 600)
+  } finally {
+    await embeddedClient.close()
+  }
 })

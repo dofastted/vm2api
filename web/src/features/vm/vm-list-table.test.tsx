@@ -12,6 +12,7 @@ import {
 } from '@/lib/gemini-quota-groups'
 import { SlotIdentity } from '@/components/platform-chip'
 import { restrictionTitle } from './clear-restriction'
+import { Field } from './detail-section-primitives'
 import { FleetPulse } from './fleet-pulse'
 import { geminiSlot } from './gemini-slot'
 import { VmThemeSwitch } from './list-page'
@@ -27,8 +28,10 @@ import {
   DATA_COL_MAX_WIDTH,
   DATA_COL_MIN_WIDTH,
   DATA_COL_WIDTHS_STORAGE_KEY,
+  FIRST_COL_DEFAULT_MIN,
   FIRST_COL_MAX_WIDTH,
   FIRST_COL_MIN_WIDTH,
+  FIRST_COL_MOBILE_WIDTH,
   FIRST_COL_STORAGE_KEY,
   formatGeminiGeoChip,
   nextDataColWidthForKey,
@@ -53,8 +56,26 @@ import { VmRowDetail } from './vm-row-detail'
 import { VmSchedulingBlock, VmSchedulingEditor } from './vm-scheduling'
 import { draftOf, fmtQuota, patchOf } from './vm-scheduling-model'
 import { filterVms, sortVms } from './vm-table'
+import {
+  COL_ORDER_STORAGE_KEY,
+  DEFAULT_COL_ORDER,
+  isDefaultColOrder,
+  moveCol,
+  readColOrder,
+  sanitizeColOrder,
+  writeColOrder,
+} from './vm-table-columns'
 
-vi.mock('./vm-actions-context', () => ({ useVmActions: () => ({}) }))
+let mockIsMobile = false
+vi.mock('@/hooks/use-mobile', () => ({
+  useIsMobile: () => mockIsMobile,
+}))
+vi.mock('./vm-actions-context', () => ({
+  useVmActions: () => ({
+    openSupplierTag: vi.fn(),
+    openSubscriptionExpiry: vi.fn(),
+  }),
+}))
 vi.mock('./vm-action-menu', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./vm-action-menu')>()),
   VmActionMenu: () => null,
@@ -101,6 +122,197 @@ function withStorage<T>(entries: Record<string, string>, run: () => T): T {
   }
 }
 
+/** 只取第一行的直接单元格；明细未展开，不受内部 span/div 嵌套影响。 */
+function firstRowCells(html: string): string[] {
+  return html
+    .split('data-vm-row="true"')[1]
+    .split(/<div role="cell"[^>]*>/)
+    .slice(1)
+}
+
+describe('VM table column layout', () => {
+  it('sanitizes unknown and duplicate ids and appends missing ids in default order', () => {
+    expect(
+      sanitizeColOrder(['total', 'bogus', 'today', 'total', null])
+    ).toEqual([
+      'total',
+      'today',
+      ...DEFAULT_COL_ORDER.filter((id) => id !== 'total' && id !== 'today'),
+    ])
+    for (const raw of [undefined, null, {}, 'today', 1, []]) {
+      expect(sanitizeColOrder(raw)).toEqual(DEFAULT_COL_ORDER)
+    }
+    expect(isDefaultColOrder([...DEFAULT_COL_ORDER])).toBe(true)
+    expect(isDefaultColOrder(['account'])).toBe(false)
+  })
+
+  it('moves before or after either neighbor and preserves the reference for invalid moves', () => {
+    const order = ['today', 'seats', 'total']
+    expect(moveCol(order, 'total', 'today', 'before')).toEqual([
+      'total',
+      'today',
+      'seats',
+    ])
+    expect(moveCol(order, 'total', 'today', 'after')).toEqual([
+      'today',
+      'total',
+      'seats',
+    ])
+    expect(moveCol(order, 'today', 'total', 'after')).toEqual([
+      'seats',
+      'total',
+      'today',
+    ])
+    expect(order).toEqual(['today', 'seats', 'total'])
+    expect(moveCol(order, 'today', 'today', 'before')).toBe(order)
+    expect(moveCol(order, 'unknown', 'today', 'before')).toBe(order)
+    expect(moveCol(order, 'today', 'unknown', 'after')).toBe(order)
+  })
+
+  it('round trips only the order key, removes default order and tolerates bad JSON or denied storage', () => {
+    const getItem = vi.fn<Storage['getItem']>()
+    const setItem = vi.fn<Storage['setItem']>()
+    const removeItem = vi.fn<Storage['removeItem']>()
+    const storage = { getItem, setItem, removeItem }
+    const order = moveCol([...DEFAULT_COL_ORDER], 'total', 'today', 'before')
+    writeColOrder(order, storage)
+    expect(setItem.mock.calls).toEqual([
+      [COL_ORDER_STORAGE_KEY, JSON.stringify(order)],
+    ])
+    getItem.mockReturnValue(JSON.stringify(order))
+    expect(readColOrder(storage)).toEqual(order)
+    expect(isDefaultColOrder(order)).toBe(false)
+    getItem.mockReturnValue('{bad')
+    expect(readColOrder(storage)).toEqual(DEFAULT_COL_ORDER)
+    expect(
+      getItem.mock.calls.every(([key]) => key === COL_ORDER_STORAGE_KEY)
+    ).toBe(true)
+    writeColOrder(DEFAULT_COL_ORDER, storage)
+    expect(removeItem.mock.calls).toEqual([[COL_ORDER_STORAGE_KEY]])
+    getItem.mockImplementation(() => {
+      throw new Error('denied')
+    })
+    setItem.mockImplementation(() => {
+      throw new Error('denied')
+    })
+    removeItem.mockImplementation(() => {
+      throw new Error('denied')
+    })
+    expect(readColOrder(storage)).toEqual(DEFAULT_COL_ORDER)
+    expect(() => writeColOrder(order, storage)).not.toThrow()
+    expect(() => writeColOrder(DEFAULT_COL_ORDER, storage)).not.toThrow()
+  })
+
+  it('keeps resized tracks attached to ids when reordered, hides unpinned tracks and preserves minimum totals', () => {
+    const order = moveCol([...DEFAULT_COL_ORDER], 'total', 'today', 'before')
+    const widths = {
+      account: 111,
+      exit: 112,
+      sched: 201,
+      health: 202,
+      '5h': 105,
+      '7d': 106,
+      fable: 107,
+      total: 333,
+      today: 222,
+    }
+    expect(buildVmTableGridTemplate(false, null, widths, true, order)).toBe(
+      '34px minmax(240px,max-content) 111px 112px 201px 202px 105px 106px 107px 333px 222px minmax(80px,auto) minmax(40px,auto) minmax(40px,auto) minmax(80px,auto) minmax(60px,auto) minmax(62px,auto) 56px'
+    )
+    const moved = moveCol(order, 'exit', 'total', 'after')
+    expect(
+      buildVmTableGridTemplate(false, null, widths, true, moved)
+    ).toContain('107px 333px 112px 222px')
+    const hidden = buildVmTableGridTemplate(false, null, widths, false, moved)
+    expect(hidden).not.toContain('111px')
+    expect(hidden).not.toContain('112px')
+    expect(hidden).toContain('107px 333px 222px')
+    for (const pinned of [false, true]) {
+      expect(buildVmTableMinWidth(true, 320, widths, pinned, moved)).toBe(
+        buildVmTableMinWidth(true, 320, widths, pinned)
+      )
+    }
+  })
+
+  it('reads and writes account, exit and sched widths with the existing clamp and rejects unknown keys', () => {
+    const widths = {
+      account: 1,
+      exit: 5000,
+      sched: 190.6,
+      health: 205,
+      '5h': 115,
+      '7d': 116,
+      fable: 117,
+      bogus: 99,
+    }
+    withStorage({}, () => {
+      writeDataColWidths(widths)
+      expect(
+        JSON.parse(localStorage.getItem(DATA_COL_WIDTHS_STORAGE_KEY)!)
+      ).toEqual({
+        account: 1,
+        exit: 5000,
+        sched: 190.6,
+        health: 205,
+        '5h': 115,
+        '7d': 116,
+        fable: 117,
+      })
+      expect(readDataColWidths()).toEqual({
+        account: 28,
+        exit: 960,
+        sched: 191,
+        health: 205,
+        '5h': 115,
+        '7d': 116,
+        fable: 117,
+      })
+      expect(localStorage.getItem(COL_ORDER_STORAGE_KEY)).toBeNull()
+      expect(localStorage.getItem(FIRST_COL_STORAGE_KEY)).toBeNull()
+    })
+  })
+
+  it('renders reordered header labels and first-row contents in the same order with every visible resizer', () => {
+    const order = moveCol([...DEFAULT_COL_ORDER], 'total', 'today', 'before')
+    const html = withStorage(
+      { ...PINNED, [COL_ORDER_STORAGE_KEY]: JSON.stringify(order) },
+      () => render({ total_cost: 987, today_requests: 123 })
+    )
+    const headers = [
+      ...html.matchAll(/role="columnheader" data-col-id="([^"]+)"/g),
+    ].map((m) => m[1])
+    const row = html.split('data-vm-row="true"')[1]
+    const cells = [...row.matchAll(/role="cell" data-col-id="([^"]+)"/g)].map(
+      (m) => m[1]
+    )
+    expect(headers).toEqual(order)
+    expect(cells).toEqual(order)
+    expect(html.indexOf('总费用')).toBeLessThan(html.indexOf('今日请求数'))
+    const contents = firstRowCells(html)
+    expect(contents[2 + order.indexOf('total')]).toContain('$987')
+    expect(contents[2 + order.indexOf('today')]).toBe('123</div>')
+    for (const id of order) {
+      expect(html).toContain(`data-col-resizer="${id}" draggable="false"`)
+    }
+    expect(
+      html.match(/aria-keyshortcuts="Alt\+ArrowLeft Alt\+ArrowRight"/g)
+    ).toHaveLength(order.length)
+    expect(html).toContain('还原列布局')
+    for (const raw of ['{bad', '{}', 'null', '"total"']) {
+      const fallback = withStorage(
+        { ...PINNED, [COL_ORDER_STORAGE_KEY]: raw },
+        () => render()
+      )
+      expect(
+        [
+          ...fallback.matchAll(/role="columnheader" data-col-id="([^"]+)"/g),
+        ].map((m) => m[1])
+      ).toEqual(DEFAULT_COL_ORDER)
+      expect(fallback).not.toContain('还原列布局')
+    }
+  })
+})
+
 describe('VM scheduling priority', () => {
   it('groups the three Claude seat PATCH fields under one VM type check', () => {
     const source = readFileSync(
@@ -131,7 +343,7 @@ describe('VM scheduling priority', () => {
         weight: 42,
       }
       const list = render(vm)
-      expect(list).toContain('>调度 · 优先级</div>')
+      expect(list).toContain('>调度 · 优先级<div role="separator"')
       expect(list).toMatch(
         /text-blue-800[^"]*shadow-\[inset_0_0_0_1px_currentColor\][^"]*"[^>]*>P8</
       )
@@ -242,7 +454,7 @@ describe('VM row interaction and health', () => {
     )
     expect(block).toContain('主会话上限')
     expect(block).toContain('子代理 0/0 · 排队 2')
-    expect(block).toContain('本槽钉住；全局 关闭')
+    expect(block).toContain('当前实例单独指定；全局 关闭')
     expect(
       renderToStaticMarkup(
         <QueryClientProvider client={new QueryClient()}>
@@ -296,7 +508,9 @@ describe('VM account column kernel label', () => {
       models: [],
       account: null,
     })
-    expect(filterVms([gemini], 'px-011f', 'dead', 'gemini')).toEqual([gemini])
+    expect(filterVms([gemini], 'px-011f', 'unavailable', 'gemini')).toEqual([
+      gemini,
+    ])
     expect(filterVms([gemini], '', 'all', 'gpt')).toEqual([])
     expect(filterVms([gemini], '', 'all', 'claude')).toEqual([])
 
@@ -385,9 +599,17 @@ describe('VM account column kernel label', () => {
         </QueryClientProvider>
       ).match(/<div[^>]*bg-ok-1[^>]*>.*?<\/div>/)?.[0]
     const geminiChip = chip(gemini)
-    expect(geminiChip).toContain('1.2.3.4:1080')
-    expect(geminiChip).toContain('88')
+    expect(geminiChip).toContain('>1.2.3.4:1080</span>')
+    expect(geminiChip).toContain('>88</span>')
     expect(geminiChip).toBe(chip(normal))
+
+    const namedChip = chip({
+      ...normal,
+      proxy: { ...pool[0], label: '  出口 A  ' },
+    })
+    expect(namedChip).toContain('>出口 A</span>')
+    expect(namedChip).toContain('>88</span>')
+    expect(namedChip).toContain('title="出口 A · 1.2.3.4:1080 · 88ms"')
   })
 
   it('keeps Gemini rows and cards compact and hides stale eligibility after a newer verified run', () => {
@@ -439,13 +661,13 @@ describe('VM account column kernel label', () => {
       html(<VmRack vms={[verified]} size='l' filter='all' />),
       html(<VmRack vms={[verified]} size='s' filter='all' />),
     ]) {
-      expect(view).toContain('上次宿主推理成功')
+      expect(view).toContain('最近连通测试通过')
       expect(view).not.toContain('VALIDATION_REQUIRED')
       expect(view).not.toContain('text-[color:var(--status-caution)]')
     }
   })
 
-  it('keeps pending, cancelled, failed and verified turns out of generic 在池 counts', () => {
+  it('projects completed Gemini accounts into 可用/在池 while keeping pending, cancelled and failed out of 在池', () => {
     const candidate: NonNullable<Vm['gemini']> = {
       id: 'pending-gemini',
       name: 'Pending Gemini',
@@ -478,20 +700,12 @@ describe('VM account column kernel label', () => {
       })
     )
     const vms = [pending, cancelled, failed, verified]
-    expect(zoneCounts(vms)).toMatchObject({
-      pool: 0,
-      pending: 2,
-      host_failed: 1,
-      host_verified: 1,
-      dead: 0,
+    expect(zoneCounts(vms)).toEqual({
+      available: 4,
+      unavailable: 0,
     })
-    expect(filterVms(vms, '', 'pool', 'gemini')).toEqual([])
-    expect(filterVms(vms, '', 'pending', 'gemini')).toEqual([
-      pending,
-      cancelled,
-    ])
-    expect(filterVms(vms, '', 'host_failed', 'gemini')).toEqual([failed])
-    expect(filterVms(vms, '', 'host_verified', 'gemini')).toEqual([verified])
+    expect(filterVms(vms, '', 'available', 'gemini')).toEqual(vms)
+    expect(filterVms(vms, '', 'unavailable', 'gemini')).toEqual([])
 
     for (const view of [
       <VmTable vms={vms} />,
@@ -507,23 +721,22 @@ describe('VM account column kernel label', () => {
       expect(html).toContain('已发现 1 个模型')
       expect(html).toContain('候选条件已满足')
       expect(html).toContain('待验证')
-      expect(html).toContain('尚无宿主推理记录')
-      expect(html).toContain('上次宿主推理已取消')
-      expect(html).toContain('上次宿主推理成功')
-      expect(html).toContain('上次宿主推理失败')
-      expect(html).toContain('Google 403：地区或账号受限')
+      expect(html).toContain('尚无测试或推理记录')
+      expect(html).toContain('最近连通测试已取消')
+      expect(html).toContain('最近连通测试通过')
+      expect(html).toContain('最近连通测试失败')
+      expect(html).toContain('Google 403：地区不受支持或账号受限')
       expect(html).toContain('gemini-2.5-pro')
       expect(html).not.toContain('无效凭证')
+      expect(html).not.toContain('近期推理完成')
       expect(html).toContain('role="switch"')
     }
 
     const pulse = renderToStaticMarkup(
-      <FleetPulse vms={vms} filter='pending' onFilter={() => undefined} />
+      <FleetPulse vms={vms} filter='available' onFilter={() => undefined} />
     )
-    expect(pulse).toContain('待验证')
-    expect(pulse).toContain('宿主推理失败')
-    expect(pulse).toContain('近期推理完成')
-    expect(pulse).not.toContain('在池')
+    expect(pulse).toContain('可用')
+    expect(pulse).not.toContain('受限')
   })
 
   it.each(['wrap', 'cc'] as const)(
@@ -626,7 +839,7 @@ describe('VM list summary and toggles', () => {
     )
     const html = render({ health_24h: buckets, seats_used: 1, seats_max: 4 })
     expect(html).toContain('aria-label="全局汇总"')
-    expect(html).toContain('>在池</div>')
+    expect(html).toContain('>可用</div>')
     expect(html).toContain('>今日请求数</button>')
     expect(html).toContain('>近 24h 请求</div>')
     expect(html).not.toContain('>24h 请求')
@@ -641,6 +854,44 @@ describe('VM list summary and toggles', () => {
     expect(html).toMatch(/aria-pressed="false"[^>]*>.*按状态分组/)
     expect(html).toMatch(/aria-pressed="false"[^>]*>.*次要信息常显/)
     expect(html).toContain('data-pin="false"')
+
+    // Regression guard for vm-rack-blade.tsx:660: restricted slot lives in available zone
+    // and must still render its inline restricted reason badge in VmRack, plus weight draft/patch.
+    const restrictedSlot: Vm = {
+      id: 'vm-res-1',
+      name: 'Restricted 1',
+      has_token: true,
+      has_refresh: true,
+      availability_state: 'available',
+      restricted: true,
+      restrict_reasons: ['rate_limited_429'],
+      schedule_state: 'on',
+      utilization_5h: 0.2,
+      utilization_7d: 0.3,
+    }
+    const rackHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmRack vms={[restrictedSlot]} filter='all' size='l' />
+      </QueryClientProvider>
+    )
+    expect(rackHtml).toContain('受限 · 429 限流')
+
+    const baseDraft = draftOf({ id: 'vm-w', weight: 10 })
+    expect(baseDraft.weight).toEqual({ own: false, value: 10 })
+    expect(
+      patchOf(
+        { id: 'vm-w', weight: 10 },
+        { ...baseDraft, weight: { own: true, value: 30 } }
+      )
+    ).toEqual({ weight: 30 })
+    const customDraft = draftOf({ id: 'vm-w', weight: 30 })
+    expect(customDraft.weight).toEqual({ own: true, value: 30 })
+    expect(
+      patchOf(
+        { id: 'vm-w', weight: 30 },
+        { ...customDraft, weight: { own: false, value: 30 } }
+      )
+    ).toEqual({ weight: null })
   })
 })
 
@@ -795,7 +1046,7 @@ describe('Gemini VM page full UI alignment', () => {
     expect(rackL).toContain('$28.90')
     expect(rackL).toContain('刷新数据')
     expect(rackL).toContain('拉取模型')
-    expect(rackL).toContain('执行位')
+    expect(rackL).toContain('在途')
 
     const rackS = renderNode(<VmRack vms={[gemini]} filter='all' size='s' />)
     expect(rackS).toContain('--tier-gemini-solid')
@@ -1024,7 +1275,7 @@ describe('Gemini VM page full UI alignment', () => {
       id: 'gem-off',
       schedulable: false,
     })
-    expect(zoneCounts([paused]).off).toBe(1)
+    expect(zoneCounts([paused]).unavailable).toBe(1)
     const tableOff = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
         <VmTable vms={[paused]} />
@@ -1041,7 +1292,8 @@ describe('Gemini VM page full UI alignment', () => {
         until: Date.now() + 120_000,
       },
     })
-    expect(zoneCounts([cooled]).restricted).toBe(1)
+    expect(zoneCounts([cooled]).available).toBe(1)
+    expect(cooled.restricted).toBe(true)
     expect(restrictionTitle(cooled)).toContain('账号冷却中')
 
     const tripped = geminiSlot({
@@ -1060,7 +1312,8 @@ describe('Gemini VM page full UI alignment', () => {
         open_ms: 60_000,
       },
     })
-    expect(zoneCounts([tripped]).restricted).toBe(1)
+    expect(zoneCounts([tripped]).available).toBe(1)
+    expect(tripped.restricted).toBe(true)
     expect(restrictionTitle(tripped)).toContain('熔断中')
   })
 })
@@ -1752,9 +2005,9 @@ describe('VM table tail data-column resize', () => {
       const html = renderTable(
         <VmTable vms={[{ id: 'vm-1', name: '01', has_token: true }]} />
       )
-      // 八个数据列各有一个把手（不含操作列与首列的 first 把手）。
+      // 所有可见的可移动列各有一个把手，不含操作列与首列。
       const grips = html.match(/data-col-resizer="(?!first")[^"]+"/g) ?? []
-      expect(grips).toHaveLength(8)
+      expect(grips).toHaveLength(DEFAULT_COL_ORDER.length - 2)
       expect(html).toContain('data-col-resizer="today"')
       expect(html).toContain(
         'aria-label="拖拽调整该列宽度，双击或按 Home 键恢复默认"'
@@ -1804,6 +2057,155 @@ describe('VM list secondary info columns', () => {
     },
   }
 
+  const secondary: Partial<Vm> = {
+    ...vm,
+    resolved_dataplane: 'crag',
+    supplier_id: 'supplier-layout',
+    supplier_name: '供应商布局测试',
+    subscription_expires_at: '2099-12-31',
+    subscription_expires_source: 'manual',
+    warmup: {
+      phase: 'warming',
+      started_at: '2026-12-01',
+      accumulated_minutes: 12,
+      target_rpm: 3,
+      last_fatal_at: null,
+    },
+    pools: [
+      {
+        id: 'pool-layout',
+        name: '布局节点池',
+        provider_scope: 'anthropic',
+        system_prompt_mode: 'official',
+        pool_role: 'standard',
+        enabled: true,
+      },
+    ],
+  }
+
+  it('keeps Claude plan before email and moves all secondary badges into columns or the zero-width overlay', () => {
+    for (const pinned of [false, true]) {
+      const html = withStorage(pinned ? PINNED : {}, () => render(secondary))
+      const cells = firstRowCells(html)
+      const primary = cells[1].split('<span data-unpinned-exit-overlay')[0]
+      expect(primary.indexOf('>Pro</span>')).toBeGreaterThan(-1)
+      expect(primary.indexOf('>Pro</span>')).toBeLessThan(
+        primary.indexOf('>account@example.com</span>')
+      )
+      expect(primary).toContain('>slot-alpha</span>')
+      const secondaryMarkup = pinned
+        ? cells[2]
+        : cells[1].split('data-unpinned-exit-overlay="true"')[1]
+      for (const text of [
+        '当前内核',
+        '>crag</span>',
+        '>预热</span>',
+        '布局节点池',
+        '供应商布局测试',
+        'data-subscription-expiry',
+      ]) {
+        expect(primary).not.toContain(text)
+        expect(secondaryMarkup).toContain(text)
+      }
+      expect(secondaryMarkup).toContain(
+        'aria-label="供应商 供应商布局测试，点击编辑"'
+      )
+      expect(secondaryMarkup).toMatch(/<button[^>]*data-subscription-expiry/)
+      expect(primary).not.toContain('data-proxy-chip')
+      expect(primary.replace(/<[^>]*>/g, '')).not.toContain('US-East-01')
+      expect(pinned ? cells[3] : secondaryMarkup).toContain('US-East-01')
+      if (pinned) {
+        expect(cells[2]).toContain('>kvm</span>')
+        expect(cells[2]).toContain('>oauth</span>')
+        expect(html).not.toContain('data-unpinned-exit-overlay')
+      } else {
+        expect(secondaryMarkup).toContain('absolute')
+        expect(secondaryMarkup).toContain('overflow-x-auto')
+        expect(secondaryMarkup).toContain('pointer-events-none')
+        for (const state of [
+          'group-hover',
+          'group-focus-within',
+          'group-aria-expanded',
+        ]) {
+          expect(secondaryMarkup).toContain(`${state}:pointer-events-auto`)
+          expect(secondaryMarkup).toContain(`${state}:opacity-100`)
+        }
+      }
+    }
+  })
+
+  it('keeps Gemini plan before email and moves credits, API Key, geo and telemetry to secondary info', () => {
+    const gemini = geminiSlot({
+      id: 'gem-layout',
+      name: 'Gemini 布局',
+      proxy_id: 'px-layout',
+      auth_state: 'authorized',
+      auth_method: 'api_key',
+      runtime_ready: true,
+      billing_ready: true,
+      kernel_version: '0.6.7',
+      created_at: null,
+      updated_at: null,
+      models: [],
+      mock: true,
+      effective_telemetry_enabled: true,
+      computer_profile: {
+        egress: {
+          geo: { iso3166: 'US', region_code: 'CA', source: 'measured' },
+        },
+      },
+      account: {
+        state: 'ok',
+        checked_at: null,
+        email: 'gem-layout@example.com',
+        project_id: null,
+        region: null,
+        plan: 'Google AI Pro',
+        expires_at: null,
+        quotas: [],
+        credits: [{ type: 'BONUS', amount: '1200' }],
+      },
+    })
+    for (const pinned of [false, true]) {
+      const html = withStorage(pinned ? PINNED : {}, () =>
+        render({ ...gemini, ...secondary, email: 'gem-layout@example.com' })
+      )
+      const cells = firstRowCells(html)
+      const primary = cells[1].split('<span data-unpinned-exit-overlay')[0]
+      expect(primary.indexOf('>Pro</span>')).toBeGreaterThan(-1)
+      expect(primary.indexOf('>Pro</span>')).toBeLessThan(
+        primary.indexOf('>gem-layout@example.com</span>')
+      )
+      expect(primary).toContain('title="Google AI Pro"')
+      const account = pinned
+        ? cells[2]
+        : cells[1].split('data-unpinned-exit-overlay="true"')[1]
+      const exit = pinned ? cells[3] : account
+      for (const text of [
+        'data-gemini-credits="1,200"',
+        '>API Key</span>',
+        '>预热</span>',
+        '布局节点池',
+        '实验性 / Mock',
+        '供应商布局测试',
+        'data-subscription-expiry',
+      ]) {
+        expect(primary).not.toContain(text)
+        expect(account).toContain(text)
+      }
+      for (const text of ['>US·CA</span>', '>遥测开</span>']) {
+        expect(primary).not.toContain(text)
+        expect(exit).toContain(text)
+        if (pinned) expect(account).not.toContain(text)
+      }
+      expect(account).not.toContain('当前内核')
+      if (pinned) {
+        expect(account).not.toContain('gem-layout@example.com')
+        expect(html).not.toContain('data-unpinned-exit-overlay')
+      }
+    }
+  })
+
   it('unpinned: hides inline email placeholders while keeping a zero-width hover exit chip and exit tooltip', () => {
     const off = render(vm)
     expect(off).not.toMatch(/role="columnheader"[^>]*>账号</)
@@ -1827,15 +2229,15 @@ describe('VM list secondary info columns', () => {
 
   it('pinned: renders dedicated account and exit columns with actual ProxyChip content and no duplicate overlay', () => {
     const on = withStorage(PINNED, () => render(vm))
-    expect(on).toMatch(/role="columnheader"[^>]*>账号</)
-    expect(on).toMatch(/role="columnheader"[^>]*>出口</)
+    expect(on).toMatch(/role="columnheader"[^>]*>账号<div role="separator"/)
+    expect(on).toMatch(/role="columnheader"[^>]*>出口<div role="separator"/)
     expect(on).toContain('title="account@example.com"')
     expect(on).toContain('minmax(96px,auto) minmax(96px,auto)')
     // 常显时不再在槽位格里重复渲染悬浮出口层。
     expect(on).not.toContain('data-unpinned-exit-overlay')
     // 出口单元格内真实渲染 ProxyChip 内容，而不只是表头。
     const exitCellMatch = on.match(
-      /<div role="cell" data-exit-cell="true"[^>]*>([\s\S]*?)<\/div><div role="cell"/
+      /<div role="cell" data-col-id="exit" data-exit-cell="true"[^>]*>([\s\S]*?)<\/div><div role="cell"/
     )
     expect(exitCellMatch).not.toBeNull()
     expect(exitCellMatch![1]).toContain('US-East-01')
@@ -2301,6 +2703,33 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     ])
     expect(families[1].resetAt).toBe('2030-01-01T04:00:00Z')
 
+    // Reset time must track the tightest bottleneck model, not a fuller model with an earlier reset.
+    const misalignedResetEnv: NonNullable<Vm['gemini']> = {
+      ...env,
+      account: {
+        ...env.account!,
+        quotas: [
+          {
+            model: 'gemini-2.5-pro',
+            remaining_fraction: 0.59,
+            reset_at: '2030-01-06T06:00:00Z',
+          },
+          {
+            model: 'gemini-2.5-flash',
+            remaining_fraction: 1,
+            reset_at: '2030-01-01T02:00:00Z',
+          },
+        ],
+      },
+    }
+    const alignedFamilies = summarizeGeminiQuotaFamilies(
+      misalignedResetEnv,
+      now
+    )
+    const geminiFamily = alignedFamilies.find((f) => f.key === 'gemini')
+    expect(geminiFamily?.remainingPct).toBeCloseTo(59)
+    expect(geminiFamily?.resetAt).toBe('2030-01-06T06:00:00Z')
+
     // Snapshot marked unknown never fabricates remaining %
     const unknownEnv: NonNullable<Vm['gemini']> = {
       ...env,
@@ -2414,5 +2843,445 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     const apiKeyHeat = renderNode(<VmHeatmapMatrix vms={[apiKeyVm]} />)
     expect(apiKeyHeat).toContain('API Key · 按量计费')
     expect(apiKeyHeat).not.toContain('data-gemini-heat-family')
+  })
+
+  it('places detailed account status in secondary hover info and row detail for all slot types', () => {
+    const now = Date.parse('2030-01-01T00:00:00Z')
+    const renderNode = (node: ReactNode) =>
+      renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          {node}
+        </QueryClientProvider>
+      )
+
+    const restrictedClaude: Vm = {
+      id: 'vm-claude-sec',
+      slot_code: 'c-01',
+      email: 'claude@example.com',
+      schedulable: true,
+      schedule_state: 'restricted',
+      restriction_reason: 'rate_limit',
+      restriction_text: '上游限流冷却中',
+    }
+    const proxyFailedGemini = geminiSlot({
+      id: 'gem-sec-01',
+      slot_code: 'g-09',
+      name: 'G-09',
+      email: 'g09@example.com',
+      proxy_id: 'px-1',
+      proxy_ready: true,
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      schedulable: true,
+      runtime_ready: true,
+      billing_ready: false,
+      kernel_version: '0.1.0',
+      created_at: '2029-12-30T00:00:00Z',
+      updated_at: '2029-12-31T23:59:00Z',
+      models_discovered: true,
+      models: ['gemini-2.5-pro'],
+      last_inference: {
+        state: 'failed',
+        model: 'gemini-2.5-pro',
+        started_at: '2029-12-31T23:55:00Z',
+        finished_at: '2029-12-31T23:56:00Z',
+        error_code: 'gemini_proxy_error',
+      },
+      quota_status: {
+        state: 'available',
+        snapshot_state: 'fresh',
+        model_count: 1,
+        exhausted_models: [],
+        unknown_count: 0,
+        reset_at: null,
+        checked_at: '2029-12-31T23:59:00Z',
+      },
+      account: {
+        state: 'ok',
+        email: 'g09@example.com',
+        project_id: null,
+        region: null,
+        plan: 'Ultra',
+        expires_at: null,
+        checked_at: '2029-12-31T23:59:00Z',
+        quotas: [],
+        credits: [],
+      },
+    })
+
+    const tableHtml = renderNode(
+      <VmTable vms={[restrictedClaude, proxyFailedGemini]} />
+    )
+    // Primary status stays visible; detailed status text uses secondary SEC classes (opacity-0 until hover/pin).
+    expect(tableHtml).toMatch(
+      /data-secondary-status=""[^>]*class="[^"]*group-data-\[pin=true\]\/tbl:opacity-100[^"]*opacity-0[^"]*"[^>]*>(?:受限 · )?上游限流冷却中<\/span>/
+    )
+    expect(tableHtml).toMatch(
+      /data-secondary-status=""[^>]*class="[^"]*group-data-\[pin=true\]\/tbl:opacity-100[^"]*opacity-0[^"]*"[^>]*>代理连接错误<\/span>/
+    )
+
+    // Row detail shows unified account status strip for both regular and Gemini slots.
+    const claudeDetail = renderNode(
+      <VmRowDetail
+        id='row-claude-sec'
+        vm={restrictedClaude}
+        now={now}
+        onOpenDetail={() => undefined}
+      />
+    )
+    expect(claudeDetail).toContain('data-row-detail-account-status=""')
+    expect(claudeDetail).toContain('claude@example.com')
+    expect(claudeDetail).toContain('上游限流冷却中')
+
+    const geminiDetail = renderNode(
+      <VmRowDetail
+        id='row-gem-sec'
+        vm={proxyFailedGemini}
+        now={now}
+        onOpenDetail={() => undefined}
+      />
+    )
+    expect(geminiDetail).toContain('data-row-detail-account-status=""')
+    expect(geminiDetail).toContain('可用')
+    expect(geminiDetail).toContain('最近推理：代理连接错误')
+  })
+
+  it('renders pending auto-stop countdown and completed badge in VM table and row detail', () => {
+    const dueAt = new Date(Date.now() + 58 * 60_000).toISOString()
+    const pendingHtml = render({
+      schedule_state: 'unschedulable',
+      unschedulable_reason: 'organization_disabled',
+      unschedulable_text: '组织已停用',
+      auto_stop: {
+        state: 'pending',
+        reason: 'organization_disabled',
+        detected_at: new Date(Date.now() - 2 * 60_000).toISOString(),
+        due_at: dueAt,
+        remaining_sec: 58 * 60,
+        stopped_at: null,
+        cancelled_at: null,
+        attempts: 0,
+        last_error: null,
+      },
+    })
+    expect(pendingHtml).toContain('data-auto-stop-state="pending"')
+    expect(pendingHtml).toContain('58 分钟后自动关机')
+
+    const completedHtml = render({
+      auto_stop: {
+        state: 'completed',
+        reason: 'oauth_revoked',
+        detected_at: '2026-12-01T10:00:00Z',
+        due_at: '2026-12-01T11:00:00Z',
+        remaining_sec: null,
+        stopped_at: '2026-12-01T11:00:05Z',
+        cancelled_at: null,
+        attempts: 1,
+        last_error: null,
+      },
+    })
+    expect(completedHtml).toContain('data-auto-stop-state="completed"')
+    expect(completedHtml).toContain('已自动关机')
+
+    const cancelledHtml = render({
+      auto_stop: {
+        state: 'cancelled',
+        reason: 'oauth_revoked',
+        detected_at: '2026-12-01T10:00:00Z',
+        due_at: '2026-12-01T11:00:00Z',
+        remaining_sec: null,
+        stopped_at: null,
+        cancelled_at: '2026-12-01T10:20:00Z',
+        attempts: 0,
+        last_error: null,
+      },
+    })
+    expect(cancelledHtml).not.toContain('data-auto-stop-state')
+  })
+
+  it('keeps mobile-safe grid, sticky, touch visibility, and detail field rules', () => {
+    const vm: Vm = {
+      id: 'vm-mob-1',
+      email: 'mobile@example.com',
+      has_token: true,
+      schedule_state: 'on',
+    }
+    const matrixHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmHeatmapMatrix vms={[vm]} />
+      </QueryClientProvider>
+    )
+    expect(matrixHtml).toContain('minmax(min(100%,340px),1fr)')
+    expect(matrixHtml).not.toContain('minmax(340px,1fr)')
+    expect(matrixHtml).toContain(
+      'md:sticky md:top-[var(--app-header-height,4rem)] md:z-[6]'
+    )
+    expect(matrixHtml).not.toContain('sticky top-0 z-[6]')
+
+    const tableHtml = render({ has_token: true, schedule_state: 'on' })
+    expect(tableHtml).toContain('overscroll-y-auto')
+    expect(tableHtml).toContain('md:sticky md:z-[2]')
+    expect(tableHtml).not.toMatch(/class="[^"]*\bsticky z-\[2\]/)
+    expect(tableHtml).toContain('pointer-coarse:opacity-100')
+    expect(tableHtml).toContain('grid-cols-2')
+
+    const detailHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmRowDetail
+          id='row-mob-1'
+          vm={vm}
+          now={Date.now()}
+          onOpenDetail={() => undefined}
+        />
+      </QueryClientProvider>
+    )
+    expect(detailHtml).toContain('pl-3 sm:pl-12')
+
+    const rackHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmRack vms={[vm]} filter='all' size='l' />
+      </QueryClientProvider>
+    )
+    expect(rackHtml).toMatch(/<dl class="[^"]*flex-wrap[^"]*">/)
+
+    const fieldHtml = renderToStaticMarkup(
+      <Field label='邮箱'>mobile@example.com</Field>
+    )
+    expect(fieldHtml).toContain('grid-cols-1')
+    expect(fieldHtml).toContain('sm:grid-cols-[6.5rem_1fr]')
+    expect(fieldHtml).toContain('break-words')
+  })
+
+  it('keeps Button icon touch hitboxes centered without after:-inset-* offset collisions', async () => {
+    const tableHtml = render({ has_token: true, schedule_state: 'on' })
+    expect(tableHtml).not.toContain('pointer-coarse:after:-inset-')
+    expect(tableHtml).toMatch(
+      /class="[^"]*pointer-coarse:after:top-1\/2[^"]*pointer-coarse:after:left-1\/2[^"]*pointer-coarse:after:-translate-x-1\/2[^"]*pointer-coarse:after:-translate-y-1\/2[^"]*pointer-coarse:after:min-w-7[^"]*pointer-coarse:after:min-h-9[^"]*"[^>]*aria-label="打开 vm-01 详情页"/
+    )
+    expect(tableHtml).toMatch(
+      /class="[^"]*pointer-coarse:after:top-1\/2[^"]*pointer-coarse:after:left-1\/2[^"]*pointer-coarse:after:-translate-x-1\/2[^"]*pointer-coarse:after:-translate-y-1\/2[^"]*pointer-coarse:after:min-w-7[^"]*pointer-coarse:after:min-h-9[^"]*"[^>]*aria-label="展开 vm-01 明细"/
+    )
+    expect(tableHtml).not.toMatch(
+      /class="[^"]*pointer-coarse:after:min-h-11[^"]*"[^>]*aria-label="展开 vm-01 明细"/
+    )
+
+    const { VmActionMenu: RealVmActionMenu } =
+      await vi.importActual<typeof import('./vm-action-menu')>(
+        './vm-action-menu'
+      )
+    for (const target of [
+      { id: 'vm-std' } as Vm,
+      {
+        id: 'gem-1',
+        gemini: { auth_state: 'authorized', auth_method: 'oauth', models: [] },
+      } as unknown as Vm,
+    ]) {
+      const menuHtml = renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <RealVmActionMenu vm={target} />
+        </QueryClientProvider>
+      )
+      expect(menuHtml).not.toContain('pointer-coarse:after:-inset-')
+      expect(menuHtml).toContain('pointer-coarse:after:top-1/2')
+      expect(menuHtml).toContain('pointer-coarse:after:left-1/2')
+      expect(menuHtml).toContain('pointer-coarse:after:-translate-x-1/2')
+      expect(menuHtml).toContain('pointer-coarse:after:-translate-y-1/2')
+      expect(menuHtml).toContain('pointer-coarse:size-9')
+    }
+  })
+
+  it('always renders visible 需验证 and 已封禁 badges with clickable links for blocked Gemini accounts', () => {
+    const verifyVm = geminiSlot({
+      id: 'gem-verify-ui',
+      name: 'gem-verify-ui',
+      proxy_id: 'px-1',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      runtime_ready: true,
+      billing_ready: true,
+      proxy_ready: true,
+      kernel_version: '0.3.0',
+      created_at: '2026-12-07T00:00:00Z',
+      updated_at: '2026-12-07T00:00:00Z',
+      models: [],
+      schedulable: false,
+      google_account_status: 'verification_required',
+      validation_url: 'https://accounts.google.com/v3/signin/challenge?id=ui1',
+      unschedulable: {
+        reason: 'verification_required',
+        upstream_reason: 'VALIDATION_REQUIRED',
+        validation_url:
+          'https://accounts.google.com/v3/signin/challenge?id=ui1',
+      },
+      account: {
+        state: 'ok',
+        checked_at: null,
+        email: 'verify-ui@gmail.com',
+        project_id: null,
+        region: null,
+        plan: null,
+        expires_at: null,
+        quotas: [],
+        quota_groups: [],
+        credits: [],
+        eligibility: 'verification_required',
+        validation_url:
+          'https://accounts.google.com/v3/signin/challenge?id=ui1',
+      },
+    })
+    const banVm = geminiSlot({
+      id: 'gem-ban-ui',
+      name: 'gem-ban-ui',
+      proxy_id: 'px-1',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      runtime_ready: true,
+      billing_ready: true,
+      proxy_ready: true,
+      kernel_version: '0.3.0',
+      created_at: '2026-12-07T00:00:00Z',
+      updated_at: '2026-12-07T00:00:00Z',
+      models: [],
+      schedulable: false,
+      google_account_status: 'banned',
+      appeal_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+      unschedulable: {
+        reason: 'account_tos_disabled',
+        upstream_reason: 'TOS_VIOLATION',
+        detail:
+          'Google 因违反服务条款已停用该账号的 Antigravity 服务（403 TOS_VIOLATION），请通过申诉链接提交复核或更换其他健康账号 (gemini_account_ineligible)',
+        appeal_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+      },
+      account: {
+        state: 'ok',
+        checked_at: null,
+        email: 'ban-ui@gmail.com',
+        project_id: null,
+        region: null,
+        plan: null,
+        expires_at: null,
+        quotas: [],
+        quota_groups: [],
+        credits: [],
+        eligibility: 'ineligible',
+        upstream_reason: 'TOS_VIOLATION',
+        appeal_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+      },
+    })
+
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmTable vms={[verifyVm, banVm]} />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('data-google-account-badge="verification_required"')
+    expect(html).toContain('需验证')
+    expect(html).toContain(
+      'href="https://accounts.google.com/v3/signin/challenge?id=ui1"'
+    )
+    expect(html).toContain('去验证')
+
+    expect(html).toContain('data-google-account-badge="banned"')
+    expect(html).toContain('已封禁')
+    expect(html).toContain('href="https://forms.gle/hGzM9MEUv2azZsrb9"')
+    expect(html).toContain('申诉')
+
+    const verifyDetail = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmRowDetail
+          id='row-gem-verify'
+          vm={verifyVm}
+          now={Date.now()}
+          onOpenDetail={() => undefined}
+        />
+      </QueryClientProvider>
+    )
+    expect(verifyDetail).toContain('需验证')
+    expect(verifyDetail).toContain(
+      'href="https://accounts.google.com/v3/signin/challenge?id=ui1"'
+    )
+  })
+
+  it('caps the first column to a compact truncating track on mobile without changing desktop layout', () => {
+    expect(
+      buildVmTableGridTemplate(false, null, {}, false, DEFAULT_COL_ORDER, true)
+    ).toMatch(new RegExp(`^34px ${FIRST_COL_MOBILE_WIDTH}px `))
+    expect(
+      buildVmTableGridTemplate(true, 420, {}, false, DEFAULT_COL_ORDER, true)
+    ).toMatch(new RegExp(`^34px 34px ${FIRST_COL_MOBILE_WIDTH}px `))
+    expect(
+      buildVmTableMinWidth(false, null, {}, false, DEFAULT_COL_ORDER, true)
+    ).toBe(
+      buildVmTableMinWidth(false, null) -
+        (FIRST_COL_DEFAULT_MIN - FIRST_COL_MOBILE_WIDTH)
+    )
+    expect(
+      buildVmTableGridTemplate(false, null, {}, false, DEFAULT_COL_ORDER, false)
+    ).toMatch(/^34px minmax\(240px,max-content\) /)
+
+    const sampleVm: Partial<Vm> = {
+      id: 'vm-01',
+      name: 'us-east-claude-max-01',
+      email: 'alpha.very-long-account-name@example.com',
+      has_token: true,
+      subscription_type: 'max',
+      proxy: {
+        id: 'px-1',
+        host: '198.51.100.10',
+        port: 1080,
+        label: 'us-east-resi-01',
+        status: 'ok',
+        latency_ms: 42,
+      },
+    }
+
+    const desktopHtml = render(sampleVm)
+    expect(desktopHtml).toContain('data-first-col-mode="auto"')
+    expect(desktopHtml).toContain(
+      'grid-template-columns:34px minmax(240px,max-content)'
+    )
+    expect(desktopHtml).toContain('data-unpinned-exit-overlay="true"')
+    expect(desktopHtml).toContain('data-col-resizer="first"')
+
+    mockIsMobile = true
+    try {
+      const mobileHtml = withStorage({ [FIRST_COL_STORAGE_KEY]: '420' }, () =>
+        render(sampleVm)
+      )
+      expect(mobileHtml).toContain('data-first-col-mode="mobile"')
+      expect(mobileHtml).toContain(
+        `grid-template-columns:34px ${FIRST_COL_MOBILE_WIDTH}px `
+      )
+      expect(mobileHtml).not.toContain('minmax(240px,max-content)')
+      expect(mobileHtml).toContain('data-slot-code="vm-01"')
+      expect(mobileHtml).toMatch(
+        /class="font-semibold min-w-0 flex-1 truncate"[^>]*>alpha\.very-long-account-name@example\.com<\/span>/
+      )
+      expect(mobileHtml).not.toContain('data-unpinned-exit-overlay')
+      expect(mobileHtml).not.toContain('data-col-resizer="first"')
+      expect(mobileHtml).not.toContain('还原首列宽度')
+
+      const mobileOpsSelectionHtml = renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <VmTable
+            vms={[{ id: 'vm-01', name: 'only-custom-name' }]}
+            theme='ops'
+            selection={{
+              selectedIds: new Set(),
+              onToggle: () => undefined,
+              onToggleMany: () => undefined,
+            }}
+          />
+        </QueryClientProvider>
+      )
+      expect(mobileOpsSelectionHtml).toContain(
+        `grid-template-columns:34px 34px ${FIRST_COL_MOBILE_WIDTH}px `
+      )
+      expect(mobileOpsSelectionHtml).toMatch(
+        /class="font-semibold min-w-0 truncate flex-1"[^>]*>only-custom-name<\/span>/
+      )
+    } finally {
+      mockIsMobile = false
+    }
   })
 })

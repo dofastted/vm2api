@@ -239,9 +239,9 @@ test('R4 runtime explain uses alias eligibility and legacy effort quota on bare 
   }
   runtime.buildConfigSnapshot()
   const high = await runtime.explainDispatch({ ...params, requestedEffort: 'high' })
-  assert.deepEqual(high.api_key_scope.allowed_node_keys, ['__no_eligible_node__'])
+  assert.equal(high.model_group, 'gemini-4-hydrogen-high')
   const defaultHigh = await runtime.explainDispatch(params)
-  assert.deepEqual(defaultHigh.api_key_scope.allowed_node_keys, ['__no_eligible_node__'])
+  assert.equal(defaultHigh.model_group, 'gemini-4-hydrogen-high')
 })
 
 test('R4 runtime default effort follows the base policy behind an alias on tiered accounts', async (t) => {
@@ -262,9 +262,9 @@ test('R4 runtime default effort follows the base policy behind an alias on tiere
   runtime.buildConfigSnapshot()
   const params = { apiKeyKind: 'master', nodeTypes: ['gemini_env'], model: 'h-fast', protocol: 'google.gemini' }
   const aliasDefault = await runtime.explainDispatch(params)
-  assert.deepEqual(aliasDefault.api_key_scope.allowed_node_keys, ['__no_eligible_node__'])
+  assert.equal(aliasDefault.model_group, 'gemini-4-hydrogen-high')
   const low = await runtime.explainDispatch({ ...params, requestedEffort: 'low' })
-  assert.notDeepEqual(low.api_key_scope.allowed_node_keys, ['__no_eligible_node__'])
+  assert.notEqual(low.model_group, 'gemini-4-hydrogen-high')
 })
 
 test('R4 primary protocol and count_tokens recognize panel aliases on all keys', async (t) => {
@@ -559,11 +559,10 @@ test('scheduler isolates 3p 429 cooldown from gemini quota group and automatical
     assert.equal(turn1.text, 'reply-from-env-b')
     assert.deepEqual(calls, [
       { id: 'env-a', model: 'claude-sonnet-4-6-high' },
-      { id: 'env-a', model: 'claude-sonnet-4-6-high' },
       { id: 'env-b', model: 'claude-sonnet-4-6-high' },
     ])
 
-    // 2. Second call to ag-claude-sonnet-4-6-high within 60s skips env-a completely (0 wasted 429 hits).
+    // 2. Second call to ag-claude-sonnet-4-6-high within cooldown skips env-a completely (0 wasted 429 hits).
     clock += 5_000
     const turn2 = await scheduler.stream({
       model: 'ag-claude-sonnet-4-6-high',
@@ -571,8 +570,8 @@ test('scheduler isolates 3p 429 cooldown from gemini quota group and automatical
       apiKeyRecord: { id: 'k-all', group_type: 'all' },
     })
     assert.equal(turn2.account_id, 'env-b')
-    assert.equal(calls.length, 4)
-    assert.equal(calls[3].id, 'env-b')
+    assert.equal(calls.length, 3)
+    assert.equal(calls[2].id, 'env-b')
 
     // 3. Call to gemini-4-neon within the same 60s window STILL schedules env-a because `gemini` quota group is NOT cooled!
     const turn3 = await scheduler.stream({
@@ -949,7 +948,7 @@ test('catalog folds cross-account tiers, /v1beta/models exposes rich metadata, a
     settings: { get: (k, fb) => settings.get(k) ?? fb, set: (k, v) => settings.set(k, v) },
   })
   t.after(() => setGeminiModelPolicyTestHooks(null))
-  assert.equal(DEFAULT_GEMINI_EFFORT, 'low')
+  assert.equal(DEFAULT_GEMINI_EFFORT, 'medium')
 
   const directRecords = []
   const directClient = {
@@ -1050,7 +1049,7 @@ test('catalog folds cross-account tiers, /v1beta/models exposes rich metadata, a
   assert.ok(betaNeon.inputTokenLimit > 0)
   assert.ok(betaNeon.outputTokenLimit > 0)
   assert.deepEqual(betaNeon.supportedThinkingLevels, ['low', 'medium', 'high', 'xhigh'])
-  assert.equal(betaNeon.defaultThinkingLevel, 'low')
+  assert.equal(betaNeon.defaultThinkingLevel, 'medium')
   assert.equal(betaNeon.capabilities.effort.supported, true)
 
   const betaImage = googleModelEntry(cat.models.find((m) => m.id === 'gemini-3.1-flash-image'))
@@ -1074,7 +1073,7 @@ test('catalog folds cross-account tiers, /v1beta/models exposes rich metadata, a
       onOutboundBody: (body, meta) => outboundObserved.push({ wire: meta.wireProtocol, body }),
     })
 
-  // (a) Anthropic omitted thinking -> injects `thinking: { type: 'adaptive' }` + `output_config: { effort: 'low' }`
+  // (a) Anthropic omitted thinking -> injects `thinking: { type: 'adaptive' }` + `output_config: { effort: 'medium' }`
   const anthTurn = await runStreamWithObserve({
     model: 'gemini-3.8-flash',
     inboundProtocol: 'anthropic',
@@ -1086,11 +1085,11 @@ test('catalog folds cross-account tiers, /v1beta/models exposes rich metadata, a
   })
   assert.equal(anthTurn.model, 'gemini-3.8-flash')
   assert.equal(anthTurn.dispatched_model, 'gemini-3.8-flash')
-  assert.equal(anthTurn.resolved_effort, 'low')
+  assert.equal(anthTurn.resolved_effort, 'medium')
   assert.deepEqual(outboundObserved.at(-1).body.thinking, { type: 'adaptive' })
-  assert.deepEqual(outboundObserved.at(-1).body.output_config, { effort: 'low' })
+  assert.deepEqual(outboundObserved.at(-1).body.output_config, { effort: 'medium' })
 
-  // (b) Anthropic bare `thinking: { type: 'adaptive' }` without `output_config.effort` -> injects `output_config.effort: 'low'` & preserves `thinking`
+  // (b) Anthropic bare `thinking: { type: 'adaptive' }` without `output_config.effort` -> injects `output_config.effort: 'medium'` & preserves `thinking`
   await runStreamWithObserve({
     model: 'gemini-3.8-flash',
     inboundProtocol: 'anthropic',
@@ -1102,7 +1101,7 @@ test('catalog folds cross-account tiers, /v1beta/models exposes rich metadata, a
     },
   })
   assert.deepEqual(outboundObserved.at(-1).body.thinking, { type: 'adaptive', display: 'omitted' })
-  assert.deepEqual(outboundObserved.at(-1).body.output_config, { effort: 'low' })
+  assert.deepEqual(outboundObserved.at(-1).body.output_config, { effort: 'medium' })
 
   // (c) Anthropic explicit `enabled` budget or `output_config.effort` is NEVER overwritten
   await runStreamWithObserve({
@@ -1134,7 +1133,7 @@ test('catalog folds cross-account tiers, /v1beta/models exposes rich metadata, a
   assert.equal(disTurn.resolved_effort, 'off')
   assert.equal(outboundObserved.at(-1).body.output_config, undefined)
 
-  // (e) OpenAI Chat omitted -> injects `reasoning_effort: 'low'`; explicit preserved
+  // (e) OpenAI Chat omitted -> injects `reasoning_effort: 'medium'`; explicit preserved
   await runStreamWithObserve({
     model: 'gemini-3.8-flash',
     inboundProtocol: 'openai-chat',
@@ -1143,7 +1142,7 @@ test('catalog folds cross-account tiers, /v1beta/models exposes rich metadata, a
       messages: [{ role: 'user', content: 'hi' }],
     },
   })
-  assert.equal(outboundObserved.at(-1).body.reasoning_effort, 'low')
+  assert.equal(outboundObserved.at(-1).body.reasoning_effort, 'medium')
 
   await runStreamWithObserve({
     model: 'gemini-3.8-flash',
@@ -1157,7 +1156,7 @@ test('catalog folds cross-account tiers, /v1beta/models exposes rich metadata, a
   })
   assert.equal(outboundObserved.at(-1).body.reasoning_effort, 'high')
 
-  // (f) OpenAI Responses omitted -> injects `reasoning.effort: 'low'` (preserving `summary`)
+  // (f) OpenAI Responses omitted -> injects `reasoning.effort: 'medium'` (preserving `summary`)
   await runStreamWithObserve({
     model: 'gemini-3.8-flash',
     inboundProtocol: 'openai-responses',
@@ -1167,9 +1166,9 @@ test('catalog folds cross-account tiers, /v1beta/models exposes rich metadata, a
       input: 'hi',
     },
   })
-  assert.deepEqual(outboundObserved.at(-1).body.reasoning, { summary: 'concise', effort: 'low' })
+  assert.deepEqual(outboundObserved.at(-1).body.reasoning, { summary: 'concise', effort: 'medium' })
 
-  // (g) Gemini native omitted -> injects `generationConfig.thinkingConfig.thinkingLevel: 'low'`
+  // (g) Gemini native omitted -> injects `generationConfig.thinkingConfig.thinkingLevel: 'medium'`
   await runStreamWithObserve({
     model: 'gemini-3.8-flash',
     inboundProtocol: 'gemini',
@@ -1178,7 +1177,7 @@ test('catalog folds cross-account tiers, /v1beta/models exposes rich metadata, a
       contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
     },
   })
-  assert.equal(outboundObserved.at(-1).body.generationConfig.thinkingConfig.thinkingLevel, 'low')
+  assert.equal(outboundObserved.at(-1).body.generationConfig.thinkingConfig.thinkingLevel, 'medium')
 
   // (h) Non-thinking image model NEVER injects effort
   const imgTurn = await runStreamWithObserve({
@@ -1292,7 +1291,7 @@ test('catalog folds cross-account tiers, /v1beta/models exposes rich metadata, a
     { logBag: fbLogBag },
   )
   assert.equal(fbRes.statusCode, 200)
-  assert.equal(fallbackSent[0].generationConfig.thinkingConfig.thinkingLevel, 'low')
+  assert.equal(fallbackSent[0].generationConfig.thinkingConfig.thinkingLevel, 'medium')
   assert.equal(fbLogBag.model, 'gemini-3.8-flash')
-  assert.equal(fbLogBag.reasoning_effort, 'low')
+  assert.equal(fbLogBag.reasoning_effort, 'medium')
 })

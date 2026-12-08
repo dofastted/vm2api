@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { CalendarIcon, ChevronLeft, ChevronRight } from 'lucide-react'
 import type { DateRange } from 'react-day-picker'
 import { cn } from '@/lib/utils'
+import { useIsMobile } from '@/hooks/use-mobile'
 import { Button } from '@/components/ui/button'
 import { Calendar } from '@/components/ui/calendar'
 import { Input } from '@/components/ui/input'
@@ -39,6 +40,7 @@ function LogsDateRangePicker({
   onChange,
 }: DateRangeStrings & { onChange: (range: DateRangeStrings) => void }) {
   const [calendarOpen, setCalendarOpen] = useState(false)
+  const isMobile = useIsMobile()
   const hasRange = Boolean(startDate && endDate)
   const today = formatDate(new Date())
   const activePeriod = detectQuickPeriod(startDate, endDate)
@@ -56,7 +58,7 @@ function LogsDateRangePicker({
   return (
     <div className='flex flex-wrap items-center gap-2'>
       <div
-        className='flex items-center gap-1'
+        className='flex flex-wrap items-center gap-1'
         role='group'
         aria-label='按浏览器时区的自然日'
         title='按浏览器时区的自然日'
@@ -82,12 +84,12 @@ function LogsDateRangePicker({
           </Button>
         ))}
       </div>
-      <div className='flex items-center gap-1'>
+      <div className='flex w-full min-w-0 items-center gap-1 sm:w-auto'>
         <Button
           type='button'
           variant='outline'
           size='icon'
-          className='size-8'
+          className='size-8 shrink-0'
           disabled={!hasRange}
           title='上一周期'
           onClick={() =>
@@ -105,20 +107,23 @@ function LogsDateRangePicker({
               variant={hasRange && !activePeriod ? 'default' : 'outline'}
               size='sm'
               className={cn(
-                'h-8 min-w-[200px] justify-start text-left font-normal',
+                'h-8 w-full min-w-0 flex-1 justify-start text-left font-normal sm:w-auto sm:min-w-[200px] sm:flex-none',
                 !hasRange && 'text-muted-foreground'
               )}
             >
-              <CalendarIcon className='mr-2 h-4 w-4' />
+              <CalendarIcon className='mr-2 h-4 w-4 shrink-0' />
               <span className='truncate'>{label}</span>
             </Button>
           </PopoverTrigger>
-          <PopoverContent className='w-auto p-0' align='start'>
+          <PopoverContent
+            className='w-auto max-w-[calc(100vw-2rem)] p-0'
+            align='start'
+          >
             <Calendar
               mode='range'
               defaultMonth={selected?.from}
               selected={selected}
-              numberOfMonths={2}
+              numberOfMonths={isMobile ? 1 : 2}
               disabled={{ after: parseDate(today) }}
               onSelect={(range) => {
                 if (!range?.from) return
@@ -152,7 +157,7 @@ function LogsDateRangePicker({
           type='button'
           variant='outline'
           size='icon'
-          className='size-8'
+          className='size-8 shrink-0'
           disabled={!hasRange || (endDate !== undefined && endDate >= today)}
           title='下一周期'
           onClick={() =>

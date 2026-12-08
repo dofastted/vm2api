@@ -152,8 +152,12 @@ read_env_driver() {
 
 # Auto-detect fresh PG install vs existing SQLite systemd/Docker migration vs existing PG upgrade
 env_driver="$(read_env_driver)"
+has_sqlite_db=0
+if [ -f "${INSTALL_DIR}/data/kin.db" ] || [ -f "${INSTALL_DIR}/.local/arm64/data/kin.db" ]; then
+  has_sqlite_db=1
+fi
 
-if [ -f "${INSTALL_DIR}/data/kin.db" ] && [ "$env_driver" != "postgres" ]; then
+if [ "$has_sqlite_db" = 1 ] && [ "$env_driver" != "postgres" ]; then
   if is_systemd_host; then
     exec bash "$INSTALLER" db-migrate "${PASS_ARGS[@]}"
   elif [ -f "${INSTALL_DIR}/docker-compose.yml" ]; then

@@ -189,7 +189,7 @@ function loadEnvDefaults(projectRoot) {
         .replace(/^['"]|['"]$/g, '')
         .trim()
       parsed[key] = val
-      if (!(key in process.env)) process.env[key] = val
+      if (!process.env[key]) process.env[key] = val
     }
   } catch {}
   return parsed
@@ -239,13 +239,23 @@ async function detectLiveControlPlane(projectRoot, envMap) {
   }
 }
 
-function shouldOpenDatabase(projectRoot) {
-  const driver = String(process.env.VM2API_DB_DRIVER || '')
-    .trim()
-    .toLowerCase()
+function shouldOpenDatabase(projectRoot, envMap = {}) {
+  const pick = (key) => String(process.env[key] || envMap[key] || '').trim()
+  const driver = pick('VM2API_DB_DRIVER').toLowerCase()
   if (driver === 'postgres') return true
-  if (process.env.DATABASE_URL || process.env.VM2API_DATABASE_URL || process.env.DATABASE_HOST) return true
-  return fs.existsSync(path.join(projectRoot, 'data', 'kin.db'))
+  if (
+    pick('DATABASE_URL') ||
+    pick('VM2API_DATABASE_URL') ||
+    pick('DATABASE_HOST') ||
+    pick('VM2API_PG_HOST') ||
+    pick('PGHOST')
+  ) {
+    return true
+  }
+  return (
+    fs.existsSync(path.join(projectRoot, 'data', 'kin.db')) ||
+    fs.existsSync(path.join(projectRoot, '.local', 'arm64', 'data', 'kin.db'))
+  )
 }
 
 export async function runVmMaintainCli(argv = process.argv.slice(2), deps = {}) {
@@ -268,9 +278,13 @@ export async function runVmMaintainCli(argv = process.argv.slice(2), deps = {}) 
   } catch {}
 
   let dbOpened = false
-  if (deps.openDb !== false && shouldOpenDatabase(opts.projectRoot)) {
+  if (deps.openDb !== false && shouldOpenDatabase(opts.projectRoot, envMap)) {
     try {
-      await openDatabaseAsync({ dataDir: path.join(opts.projectRoot, 'data'), enableAggregator: false })
+      const composeFile = String(process.env.COMPOSE_FILE || envMap.COMPOSE_FILE || '')
+      const dataDir = composeFile.includes('docker-compose.arm64.yml')
+        ? path.join(opts.projectRoot, '.local', 'arm64', 'data')
+        : path.join(opts.projectRoot, 'data')
+      await openDatabaseAsync({ dataDir, enableAggregator: false })
       dbOpened = true
     } catch (err) {
       console.warn(`[vm-maintain] database open skipped: ${err?.message || err}`)

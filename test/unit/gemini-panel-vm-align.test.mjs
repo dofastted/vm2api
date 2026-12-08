@@ -109,13 +109,13 @@ test('Gemini panel API enriches list with usage/health/inflight and serves healt
     snapshot: () => ({ proxies: [{ id: 'px-01', enabled: true, status: 'ok', owner_user_id: null }] }),
     getProxyByIdWithAuth: () => ({ url: 'socks5://192.0.2.10:1080' }),
   }
-  const poolScheduler = { inflight: new Map([['gemini:gem-01', 3]]) }
+  const geminiScheduler = { inflightOf: (id) => (id === 'gem-01' ? 3 : 0) }
 
   const handler = createGeminiPanelHandler({
     json: jsonResponder,
     readBody: async () => ({}),
     proxyPool: () => proxyPool,
-    poolScheduler: () => poolScheduler,
+    geminiScheduler,
     requestLog,
     billingReady: true,
     callHost: async (op) => {
@@ -232,6 +232,10 @@ test('Gemini panel supports schedulable, prefs, recover, and owner with schedule
   const unrested = []
   const schedulerRuntime = {
     liveNodeState: (nodeKey) => (nodeKey === 'gemini_env:gem-01' ? liveNode : null),
+    fetchAuthoritativeLiveSnapshot: async () => ({
+      ok: true,
+      snapshot: { nodes: [{ node_key: 'gemini_env:gem-01', ...(liveNode || {}) }] },
+    }),
     unrestNode: async (nodeKey) => {
       unrested.push(nodeKey)
       liveNode = null
@@ -322,6 +326,22 @@ test('Gemini panel supports schedulable, prefs, recover, and owner with schedule
   assert.equal(listRecovered.body.data.environments[0].circuit, undefined)
   assert.equal(listRecovered.body.data.environments[0].restriction, undefined)
 
+  // A permanent ban survives an operator refresh of the account, and every way of turning scheduling on lifts it.
+  for (const [method, path] of [
+    ['POST', '/schedulable'],
+    ['PATCH', '/prefs'],
+    ['PATCH', ''],
+  ]) {
+    unrested.length = 0
+    liveNode = { permanent_unschedulable: true, permanent_reason: 'permanent_ban' }
+    geminiScheduler.syncAccountQuotaState('gem-01', { state: 'ok', eligibility: null, quotas: [] })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(unrested, [])
+    const onAgain = await call(method, `/api/panel/gemini/environments/gem-01${path}`, { schedulable: true })
+    assert.equal(onAgain.status, 200, path)
+    assert.deepEqual(unrested, ['gemini_env:gem-01'], path)
+  }
+
   // 4. PATCH owner assigns and reclaims tenant owner; unknown user returns 404.
   const badOwner = await call('PATCH', '/api/panel/gemini/environments/gem-01/owner', { user_id: 'no-such-user' })
   assert.equal(badOwner.status, 404)
@@ -338,4 +358,110 @@ test('Gemini panel supports schedulable, prefs, recover, and owner with schedule
   const delRes = await call('DELETE', '/api/panel/gemini/environments/gem-01')
   assert.equal(delRes.status, 200)
   assert.equal(slotPrefs.get('gem-01').schedule_level, null)
+})
+
+test('Gemini panel DELETE requests deferOnFailure, surfaces reclaim_pending, fails closed on throw, and keeps API key seatless', async () => {
+  const oauthEnv = {
+    id: 'gem-02',
+    name: 'Host Gemini 02',
+    auth_method: 'oauth',
+    auth_state: 'authorized',
+    runtime_ready: true,
+    models: ['gemini-2.5-pro'],
+    models_discovered: true,
+  }
+  const apiKeyEnv = {
+    id: 'gem-api-key-01',
+    name: 'Gemini API Key 01',
+    auth_method: 'api_key',
+    auth_state: 'authorized',
+  }
+
+  // 1) Deferred reclamation: route passes deferOnFailure: true, deletes host env, and returns reclaim_pending: true.
+  const releaseCalls = []
+  let deletedIds = []
+  const deferredHandler = createGeminiPanelHandler({
+    json: jsonResponder,
+    readBody: async () => ({}),
+    cragSubscription: {
+      releaseEnvironment: async (id, opts) => {
+        releaseCalls.push({ id, opts })
+        return { released: false, reclaim_pending: true, deferred: true }
+      },
+    },
+    callHost: async (op, payload) => {
+      if (op === 'get') return oauthEnv
+      if (op === 'delete') {
+        deletedIds.push(payload.id)
+        return { deleted: true }
+      }
+      throw new Error(`unexpected host op: ${op}`)
+    },
+  })
+  const resDeferred = makeRes()
+  await deferredHandler(
+    makeReq('DELETE', `/api/panel/gemini/environments/${oauthEnv.id}`),
+    resDeferred,
+    `/api/panel/gemini/environments/${oauthEnv.id}`,
+  )
+  assert.equal(resDeferred.status, 200)
+  assert.deepEqual(releaseCalls, [{ id: oauthEnv.id, opts: { ignoreMissing: true, deferOnFailure: true } }])
+  assert.deepEqual(deletedIds, [oauthEnv.id])
+  assert.deepEqual(resDeferred.body.data, { deleted: true, seat_released: false, reclaim_pending: true })
+
+  // 2) Fail-closed: if releaseEnvironment throws (e.g. deferred persistence failed), host env MUST NOT be deleted.
+  deletedIds = []
+  const failClosedHandler = createGeminiPanelHandler({
+    json: jsonResponder,
+    readBody: async () => ({}),
+    cragSubscription: {
+      releaseEnvironment: async () => {
+        throw Object.assign(new Error('persist failed'), { code: 'gemini_subscription_invalid_reclaim', status: 409 })
+      },
+    },
+    callHost: async (op, payload) => {
+      if (op === 'get') return oauthEnv
+      if (op === 'delete') {
+        deletedIds.push(payload.id)
+        return { deleted: true }
+      }
+      throw new Error(`unexpected host op: ${op}`)
+    },
+  })
+  const resFailClosed = makeRes()
+  await failClosedHandler(
+    makeReq('DELETE', `/api/panel/gemini/environments/${oauthEnv.id}`),
+    resFailClosed,
+    `/api/panel/gemini/environments/${oauthEnv.id}`,
+  )
+  assert.equal(resFailClosed.status, 409)
+  assert.equal(resFailClosed.body.error.code, 'gemini_subscription_invalid_reclaim')
+  assert.deepEqual(deletedIds, [])
+
+  // 3) API key environment remains seatless without reclaim_pending.
+  deletedIds = []
+  const apiKeyHandler = createGeminiPanelHandler({
+    json: jsonResponder,
+    readBody: async () => ({}),
+    cragSubscription: {
+      releaseEnvironment: async () => ({ released: false, seat_required: false }),
+    },
+    callHost: async (op, payload) => {
+      if (op === 'get') return apiKeyEnv
+      if (op === 'delete') {
+        deletedIds.push(payload.id)
+        return { deleted: true }
+      }
+      throw new Error(`unexpected host op: ${op}`)
+    },
+  })
+  const resApiKey = makeRes()
+  await apiKeyHandler(
+    makeReq('DELETE', `/api/panel/gemini/environments/${apiKeyEnv.id}`),
+    resApiKey,
+    `/api/panel/gemini/environments/${apiKeyEnv.id}`,
+  )
+  assert.equal(resApiKey.status, 200)
+  assert.deepEqual(deletedIds, [apiKeyEnv.id])
+  assert.deepEqual(resApiKey.body.data, { deleted: true, seat_released: false })
 })

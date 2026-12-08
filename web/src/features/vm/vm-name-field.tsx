@@ -90,7 +90,8 @@ export function VmNameField({
     <div className='mb-4 space-y-2'>
       <div className='flex flex-wrap items-end gap-2'>
         <form
-          className='flex flex-wrap items-end gap-2'
+          autoComplete='off'
+          className='flex w-full flex-wrap items-end gap-2 sm:w-auto'
           onSubmit={(event) => {
             event.preventDefault()
             if (busy || !dirty || tooLong) return
@@ -101,7 +102,7 @@ export function VmNameField({
             }
           }}
         >
-          <div className='space-y-1'>
+          <div className='min-w-0 flex-1 space-y-1 sm:flex-none'>
             <Label
               htmlFor='vm-display-name'
               className='text-xs text-muted-foreground'
@@ -115,7 +116,7 @@ export function VmNameField({
               maxLength={VM_DISPLAY_NAME_MAX}
               disabled={busy}
               spellCheck={false}
-              className='h-8 w-56'
+              className='h-8 w-full sm:w-56'
               aria-label='自定义名称'
               onChange={(event) => setDraft(event.target.value)}
             />
@@ -131,14 +132,15 @@ export function VmNameField({
           </Button>
         </form>
         <form
-          className='flex flex-wrap items-end gap-2'
+          autoComplete='off'
+          className='flex w-full flex-wrap items-end gap-2 sm:w-auto'
           onSubmit={(event) => {
             event.preventDefault()
             if (busy || !idDirty || idProblem || !onSaveId) return
             onSaveId(nextId)
           }}
         >
-          <div className='space-y-1'>
+          <div className='min-w-0 flex-1 space-y-1 sm:flex-none'>
             <Label htmlFor='vm-id' className='text-xs text-muted-foreground'>
               编号
             </Label>
@@ -148,7 +150,7 @@ export function VmNameField({
               maxLength={VM_ID_MAX}
               disabled={busy || !onSaveId}
               spellCheck={false}
-              className='h-8 w-40 font-mono text-xs'
+              className='h-8 w-full font-mono text-xs sm:w-40'
               aria-label='编号'
               onChange={(event) => setIdDraft(event.target.value)}
             />

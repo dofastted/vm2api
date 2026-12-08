@@ -214,6 +214,7 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
 
         {flow.step === 'password' ? (
           <form
+            autoComplete='off'
             className='space-y-3 rounded-lg border p-4'
             onSubmit={(event) => {
               event.preventDefault()
@@ -273,6 +274,7 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
 
         {flow.step === 'verify' ? (
           <form
+            autoComplete='off'
             className='space-y-4 rounded-lg border p-4'
             onSubmit={(event) => {
               event.preventDefault()

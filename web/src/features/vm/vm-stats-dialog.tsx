@@ -396,7 +396,7 @@ export function DistributionChart({
           </PieChart>
         </ResponsiveContainer>
       </div>
-      <div className='min-w-0 overflow-x-auto'>
+      <div className='min-w-0 overflow-x-auto overscroll-y-auto'>
         <table className='w-full text-xs'>
           <thead>
             <tr className='text-muted-foreground'>
@@ -730,7 +730,7 @@ function StatsBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
 
   return (
     <div className='space-y-3 pb-1'>
-      <div className='flex items-center justify-between gap-3 rounded-xl border border-primary/25 bg-gradient-to-r from-primary/10 to-transparent p-3'>
+      <div className='flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/25 bg-gradient-to-r from-primary/10 to-transparent p-3'>
         <div className='flex min-w-0 items-center gap-3'>
           <span className='grid size-10 shrink-0 place-items-center rounded-lg bg-primary text-primary-foreground'>
             <BarChart3 className='size-5' />
@@ -925,7 +925,7 @@ export function VmStatsDialog({
 }) {
   return (
     <Dialog open={vm != null} onOpenChange={onOpenChange}>
-      <DialogContent className='flex max-h-[92vh] flex-col gap-3 sm:max-w-4xl'>
+      <DialogContent className='flex max-h-[90dvh] flex-col gap-3 p-4 sm:max-h-[92vh] sm:max-w-4xl sm:p-6'>
         <DialogHeader>
           <DialogTitle className='flex items-center gap-2 text-base'>
             查看统计

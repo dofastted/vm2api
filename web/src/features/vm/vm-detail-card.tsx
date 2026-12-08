@@ -59,6 +59,7 @@ import { meQueryOptions } from '@/features/auth/queries'
 import { ProxyChip } from '@/features/proxies/proxy-chip'
 import { usersQueryOptions } from '@/features/users/queries'
 import { ActiveVmBadge } from '@/features/vm/active-vm-badge'
+import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import { restrictionTitle } from '@/features/vm/clear-restriction'
 import { CredentialLifecycleStrip } from '@/features/vm/credential-lifecycle-panel'
 import { Field } from '@/features/vm/detail-section-primitives'
@@ -153,6 +154,15 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
         </div>
       </div>
       <p className='text-xs text-muted-foreground'>{restrictionCopy(vm)}</p>
+      {vm.auto_stop?.state === 'pending' ||
+      vm.auto_stop?.state === 'completed' ? (
+        <AutoStopBadge
+          vmId={vm.id}
+          isGemini={Boolean(vm.gemini)}
+          autoStop={vm.auto_stop}
+          canCancel={Boolean(perms.power || perms.admin)}
+        />
+      ) : null}
 
       <section className='min-w-0 rounded-lg border px-3 py-2.5'>
         <VmUsagePanel vm={vm} accounts={accounts} />
@@ -275,7 +285,7 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
             className='mt-2'
           />
         </Section>
-        <Section title='槽位'>
+        <Section title='实例'>
           <div className='divide-y'>
             {slotCodeOf(vm) ? (
               <Field label='编号' compact>
@@ -318,7 +328,7 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
             variant='outline'
             onClick={() => actions.openTest(vm)}
           >
-            <Play /> 测试链接
+            <Play /> 连通性测试
           </Button>
         ) : null}
         <Button
@@ -387,7 +397,7 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
   )
 }
 
-/** 点击槽位弹出的详情卡：身份、状态、用量窗口、账号信息与常用操作。 */
+/** 点击实例弹出的详情卡：身份、状态、用量窗口、账号信息与常用操作。 */
 export function VmDetailCard({
   vm,
   accounts,
@@ -412,11 +422,11 @@ export function VmDetailCard({
       >
         <DialogHeader>
           <DialogTitle className='flex min-w-0 items-center gap-1.5 text-base'>
-            {vm ? <SlotIdentity vm={vm} compact showSlotCode /> : '槽位详情'}
+            {vm ? <SlotIdentity vm={vm} compact showSlotCode /> : '实例详情'}
             {vm ? <RuntimeChip vm={vm} /> : null}
             {vm ? <NodeChip nodeId={vm.node_id} /> : null}
           </DialogTitle>
-          <DialogDescription className='sr-only'>槽位详情</DialogDescription>
+          <DialogDescription className='sr-only'>实例详情</DialogDescription>
         </DialogHeader>
         <div className='-me-3 min-h-0 flex-1 overflow-y-auto pe-3'>
           <div className='space-y-2.5 pb-1'>

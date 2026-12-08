@@ -1,4 +1,7 @@
+import type { MainPoolStrategy } from '@/types/panel-pools'
 import type { RuntimeType } from '@/types/panel-vm'
+
+export type PoolStrategy = MainPoolStrategy
 
 /** `routing.compatibility.persona_preset`。PUT 严格匹配，不做别名归一化。 */
 export type PersonaPreset = 'official' | 'official_full' | 'zero' | 'custom'
@@ -13,6 +16,21 @@ export type OverlayPreset = 'off' | 'official' | 'minimal' | 'custom'
 export const SESSION_IDLE_TTL_SECONDS_MIN = 1
 export const SESSION_IDLE_TTL_SECONDS_MAX = 86400
 export const SESSION_IDLE_TTL_SECONDS_DEFAULT = 600
+
+/**
+ * `routing.inference.mode_b_builder_profile` 与 `mode_b_max_builders`。
+ * CRAG 6.0.3+ Mode B 匿名 Builder 自适应并发策略与最大并发上限（null 表示跟随策略自动调整）。
+ */
+export const MODE_B_BUILDER_PROFILES = [
+  'auto',
+  'eco',
+  'balanced',
+  'performance',
+] as const
+export type ModeBBuilderProfile = (typeof MODE_B_BUILDER_PROFILES)[number]
+export const DEFAULT_MODE_B_BUILDER_PROFILE: ModeBBuilderProfile = 'auto'
+export const MODE_B_MAX_BUILDERS_MIN = 1
+export const MODE_B_MAX_BUILDERS_MAX = 20
 
 /**
  * `routing.compatibility.tool_result_prune_cache_mib`。
@@ -228,7 +246,7 @@ export type JevScopeAccount = {
   platform: string | null
   plan_type: string | null
   account_tier?: string | null
-  /** `claude:max` / `gpt:plus`. The chip id. */
+  /** `claude:max` / `google:ultra` / `gpt:plus`. The chip id. */
   scope_key?: string
   schedulable: boolean
 }
@@ -330,6 +348,9 @@ export type JevInterceptConfig = {
   prescreen?: JevPrescreenConfig
 }
 
+export type NotifyQuotaScope = 'all' | 'hard_only'
+export type NotifyPoolQuotaMode = 'exhausted' | 'ratio' | 'min_available'
+
 export type NotifyEvents = {
   pool_empty: boolean
   pool_low: boolean
@@ -339,6 +360,14 @@ export type NotifyEvents = {
   invalid: boolean
   account_down: boolean
   account_up: boolean
+  account_quota_5h: boolean
+  account_quota_7d: boolean
+  account_quota_5h_recovered: boolean
+  account_quota_7d_recovered: boolean
+  pool_quota_5h: boolean
+  pool_quota_7d: boolean
+  pool_quota_5h_recovered: boolean
+  pool_quota_7d_recovered: boolean
   vm_down: boolean
   jev_paused: boolean
   jev_resumed: boolean
@@ -417,6 +446,16 @@ export type NotifyFeishuConfig = {
   clear_secret?: boolean
 }
 
+export type NotifyDingtalkConfig = {
+  enabled: boolean
+  webhook: string
+  webhook_set?: boolean
+  secret: string
+  secret_set?: boolean
+  clear_secret?: boolean
+  mention_all: boolean
+}
+
 export type NotifyEmailConfig = {
   enabled: boolean
   host: string
@@ -438,6 +477,10 @@ export type NotifyConfig = {
   cooldown_sec: number
   digest_sec: number
   min_available: number
+  quota_scope?: NotifyQuotaScope
+  pool_quota_mode?: NotifyPoolQuotaMode
+  pool_quota_ratio_pct?: number
+  pool_quota_min_available?: number
   run_on_start: boolean
   console_url: string
   anti_noise?: NotifyAntiNoiseConfig
@@ -447,6 +490,7 @@ export type NotifyConfig = {
   telegram: NotifyTelegramConfig
   wecom: NotifyWecomConfig
   feishu: NotifyFeishuConfig
+  dingtalk: NotifyDingtalkConfig
   email?: NotifyEmailConfig
 }
 
@@ -564,6 +608,9 @@ export type NotifyPlatformAccountStats = {
   today_revoked: number
   recoverable: number
   no_token: number
+  available?: number
+  restricted?: number
+  unavailable?: number
 }
 
 export type NotifyOperationalSnapshot = Record<string, unknown> & {
@@ -630,6 +677,7 @@ export type NotifyStatus = {
     telegram?: boolean
     wecom?: boolean
     feishu?: boolean
+    dingtalk?: boolean
     any?: boolean
   }
 }
@@ -684,9 +732,14 @@ export type CodexAnalyticsConfig = {
   enabled: boolean
 }
 
+/** `routing.codex.pool`：OpenAI 主池调度策略（null / 缺省回退全局 `routing.pool.strategy`）。 */
+export type CodexRoutingPoolConfig = {
+  strategy?: PoolStrategy | null
+}
+
 /** `routing.gemini.pool`：Gemini 账号池并发、超时与 `agy /usage` 额度轮询配置。 */
 export type GeminiRoutingPoolConfig = {
-  strategy?: 'balanced' | 'fill' | 'round_robin'
+  strategy?: PoolStrategy | 'round_robin'
   accounts_per_daemon?: number
   daemon_fault_isolation?: boolean
   max_concurrency_per_account?: number
@@ -712,6 +765,24 @@ export type GeminiRoutingPoolConfig = {
   usage_probe_account_ids?: string[]
 }
 
+/** `routing.failover`：全池共享的容灾与单请求账号总数上限（Web SSOT）。 */
+export type RoutingFailoverConfig = {
+  /** 单次请求最多尝试的不同账号总数（含首号，1..3，权威上限）。 */
+  max_accounts_per_request?: number
+  /** 切号次数上限（不含首号，受 `max_accounts_per_request - 1` 封顶）。 */
+  max_account_switches?: number
+  max_same_account_retries?: number
+  same_account_retry_delay_ms?: number
+  same_account_retry_max_hop_ms?: number
+  max_total_attempts?: number
+  total_retry_deadline_ms?: number
+  oauth_401_cooldown_ms?: number
+  signature_repair?: boolean
+  delivery_mode?: 'realtime' | 'verified'
+  stream_idle_timeout_ms?: number
+  eager_tool_streaming?: boolean
+}
+
 /** `routing.gemini`：Gemini 路由与账号池配置。 */
 export type GeminiRoutingConfig = {
   enabled?: boolean
@@ -723,9 +794,9 @@ export type GeminiRoutingConfig = {
     ttl_seconds?: number
   }
   failover?: {
+    max_accounts_per_request?: number
     max_account_switches?: number
     quota_cooldown_ms?: number
-    account_cooldown_ms?: number
     unschedulable_on_502?: boolean
   }
   shm?: {

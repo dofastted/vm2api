@@ -5,8 +5,11 @@ import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
+import { stripInvalidThinkingBlocks } from '../../src/lib/protocol/anthropic-policy.mjs'
+import { prepareOutboundAttempt } from '../../src/lib/protocol/outbound-attempt.mjs'
 import {
   ThinkingOwnerStore,
+  dropForeignThinkingForCrag,
   filterThinkingForAccount,
   recordThinkingOwners,
   thinkingSignatureKey,
@@ -344,4 +347,192 @@ test('ThinkingOwnerStore PG mode runs ownersOfAsync/prewarmOwnersAsync/record on
   assert.deepEqual(insertCall.params[0], [unknownKey])
   assert.equal(insertCall.params[1], 'pg-acc-2')
   assert.equal(owners.ownersOf([unknownKey], t0 + 3_000).get(unknownKey), 'pg-acc-2')
+})
+
+test('issue #3231: dropping an empty thinking-only assistant turn never strands role=system (# Environment) before a user turn', async () => {
+  const owners = store()
+  recordThinkingOwners({ content: [{ type: 'thinking', thinking: '', signature: FOREIGN }] }, 'account-b', owners)
+
+  // 1. Direct thinking filters when `# Environment` role=system already precedes the empty thinking-only assistant
+  const withEnvBeforeEmptyAssistant = {
+    model: 'claude-opus-5-5',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'first turn' }] },
+      {
+        role: 'system',
+        content: '# Environment\nYou have been invoked in the following environment:\n - Platform: linux',
+      },
+      { role: 'assistant', content: [{ type: 'thinking', thinking: '', signature: FOREIGN }] },
+      { role: 'user', content: [{ type: 'text', text: 'second turn' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'prior answer' }] },
+      { role: 'user', content: [{ type: 'text', text: 'current ask' }] },
+    ],
+  }
+
+  const filtered = filterThinkingForAccount(withEnvBeforeEmptyAssistant, 'account-a', owners)
+  assert.equal(filtered.dropped, 1)
+  assert.deepEqual(
+    filtered.body.messages.map((m) => m.role),
+    ['user', 'system', 'assistant', 'user'],
+  )
+  assert.deepEqual(filtered.body.messages[0].content, [
+    { type: 'text', text: 'first turn' },
+    { type: 'text', text: 'second turn' },
+  ])
+
+  const cragDropped = dropForeignThinkingForCrag(withEnvBeforeEmptyAssistant, 'account-a', owners, { mode: 'all' })
+  assert.equal(cragDropped.droppedTurns, 1)
+  assert.deepEqual(
+    cragDropped.body.messages.map((m) => m.role),
+    ['user', 'system', 'assistant', 'user'],
+  )
+
+  const invalidStripped = stripInvalidThinkingBlocks(
+    { ...withEnvBeforeEmptyAssistant, thinking: { type: 'disabled' } },
+    { preserveThinkingBlocks: false },
+  )
+  assert.deepEqual(
+    invalidStripped.messages.map((m) => m.role),
+    ['user', 'system', 'assistant', 'user'],
+  )
+
+  // 2. prepareOutboundAttempt (persona `# Environment` injection -> stripInvalidThinkingBlocks)
+  const outbound = prepareOutboundAttempt({
+    canonicalBody: {
+      model: 'claude-opus-5-5',
+      max_tokens: 1024,
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'history user' }] },
+        { role: 'assistant', content: [{ type: 'thinking', thinking: '', signature: UNKNOWN }] },
+        { role: 'user', content: [{ type: 'text', text: 'next user' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'history reply' }] },
+        { role: 'user', content: [{ type: 'text', text: 'latest question' }] },
+      ],
+    },
+    identity: {},
+    unofficial: true,
+    officialClient: false,
+    preserveThinkingBlocks: false,
+    routing: { compatibility: { persona_preset: 'official_303' } },
+  })
+  for (let i = 0; i < outbound.body.messages.length; i++) {
+    if (outbound.body.messages[i].role === 'system') {
+      const next = outbound.body.messages[i + 1]
+      assert.ok(!next || next.role === 'assistant', `messages[${i}] role=system must precede assistant or end array`)
+    }
+  }
+
+  // 3. handleProtocol cli-hop unofficial persona render (`# Environment` via `insertSystemAfterUser`)
+  const customEnvTemplate = [
+    { id: 'billing', type: 'text', text: '{{billing}}' },
+    { id: 'identity', type: 'text', text: '{{identity_cli}}' },
+    { id: 'guidance', type: 'text', text: 'Custom operator standing guidance.' },
+    { id: 'env', role: 'system', type: 'text', text: '{{env_303}}' },
+  ]
+  for (const routingConfig of [
+    {
+      compatibility: {
+        persona_preset: 'official_full',
+        persona_templates: { official_full: customEnvTemplate },
+      },
+      failover: {},
+    },
+    {
+      compatibility: {
+        persona_preset: 'custom',
+        persona_templates: { custom: customEnvTemplate },
+      },
+      failover: {},
+    },
+  ]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-issue-3231-'))
+    const seen = []
+    const routingFile = path.join(root, 'routing.json')
+    fs.writeFileSync(routingFile, JSON.stringify(routingConfig), 'utf8')
+    const handler = createHandleProtocol({
+      json: (_res, status) => status,
+      writeSSEHeaders() {},
+      readBody: async () => ({
+        model: 'claude-opus-5-5',
+        max_tokens: 1024,
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: 'truncated user 1' }] },
+          { role: 'assistant', content: [{ type: 'thinking', thinking: '', signature: FOREIGN }] },
+          { role: 'user', content: [{ type: 'text', text: 'truncated user 2' }] },
+          {
+            role: 'assistant',
+            content: [
+              { type: 'text', text: 'calling tool' },
+              { type: 'tool_use', id: 'toolu_01', name: 'lookup', input: {} },
+            ],
+          },
+          {
+            role: 'user',
+            content: [{ type: 'tool_result', tool_use_id: 'toolu_01', content: 'ok' }],
+          },
+        ],
+        tools: [{ name: 'lookup', description: 'Lookup', input_schema: { type: 'object', properties: {} } }],
+      }),
+      requireAuth: () => true,
+      cfg: {
+        rewrite: { enabled: false },
+        intercept: { rules: [] },
+        distill: { enabled: false },
+        limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 2000, stream_idle_timeout_ms: 2000 },
+        paths: { data: root, project: root },
+      },
+      requestLog: { start: () => ({ request_id: 'issue-3231', mode: 'normal' }), finish() {} },
+      stickyRouter: { extractPoolKey: () => null, collectPoolKeys: () => [] },
+      accountQuota: { ingestHeaders() {} },
+      apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
+      apiScheduler: {},
+      apiEndpointStore: {},
+      stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+      routingConfigPath: routingFile,
+      routingConfig,
+      groupsRepo: { rateMultiplier: () => 1 },
+      thinkingOwners: owners,
+      failoverRunner: {
+        async run(opts) {
+          const selected = { vmId: 'vm-01', accountId: 'account-a', vm: { id: 'vm-01' }, exec: { homeDir: root } }
+          const prepared = await opts.applyAttempt(opts.canonicalBody, selected)
+          seen.push(prepared.body)
+          return {
+            ok: true,
+            status: 200,
+            accountId: 'account-a',
+            sawMessageStop: true,
+            body: {
+              type: 'message',
+              role: 'assistant',
+              stop_reason: 'end_turn',
+              content: [{ type: 'text', text: 'ok' }],
+            },
+          }
+        },
+      },
+    })
+    try {
+      await handler.handleProtocol(
+        {
+          method: 'POST',
+          url: '/v1/messages',
+          headers: { authorization: 'Bearer sk-vm-x', 'user-agent': 'GenericAgent/1.0' },
+          apiKeyKind: 'managed',
+          apiKeyRecord: { id: 'key-1' },
+          once() {},
+          off() {},
+        },
+        { headersSent: false, on() {}, once() {}, off() {}, write() {}, end() {} },
+        'anthropic.messages',
+        '/v1/messages',
+      )
+      assert.equal(seen.length, 1)
+      const roles = seen[0].messages.map((m) => m.role)
+      assert.deepEqual(roles, ['user', 'system', 'assistant', 'user'])
+      assert.match(JSON.stringify(seen[0].messages[1].content), /# Environment/)
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }
 })

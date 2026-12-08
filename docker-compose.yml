@@ -14,11 +14,12 @@ services:
     image: ${VM2API_PG_IMAGE:-postgres:18-alpine}
     container_name: ${VM2API_PG_CONTAINER_NAME:-vm2api-postgres}
     restart: unless-stopped
+    shm_size: ${PG_SHM_SIZE:-256mb}
     ports:
       - "127.0.0.1:${VM2API_PG_PORT:-5432}:5432"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-vm2api}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-vm2api_change_me}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: ${POSTGRES_DB:-vm2api}
       # PostgreSQL 18 默认 PGDATA 为 /var/lib/postgresql/18/docker，显式固定避免匿名卷丢失数据
       PGDATA: /var/lib/postgresql/data
@@ -36,7 +37,9 @@ services:
       - -c
       - maintenance_work_mem=${PG_MAINTENANCE_WORK_MEM:-128MB}
       - -c
-      - wal_buffers=16MB
+      - wal_buffers=${PG_WAL_BUFFERS:-16MB}
+      - -c
+      - wal_compression=${PG_WAL_COMPRESSION:-lz4}
       - -c
       - checkpoint_completion_target=${PG_CHECKPOINT_COMPLETION_TARGET:-0.9}
       - -c
@@ -44,7 +47,22 @@ services:
       - -c
       - idle_in_transaction_session_timeout=${PG_IDLE_IN_TX_TIMEOUT_MS:-60000}
       - -c
-      - random_page_cost=1.1
+      - random_page_cost=${PG_RANDOM_PAGE_COST:-1.1}
+      # PG18 异步 I/O 默认保持 worker（勿默认 io_uring，Docker 默认 seccomp 会拒绝 io_uring_setup）
+      - -c
+      - io_method=${PG_IO_METHOD:-worker}
+      - -c
+      - io_workers=${PG_IO_WORKERS:-4}
+      - -c
+      - log_min_duration_statement=${PG_LOG_MIN_DURATION_MS:-200}
+      - -c
+      - autovacuum_vacuum_insert_scale_factor=${PG_AUTOVACUUM_INSERT_SCALE_FACTOR:-0.05}
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.max=5000
+      - -c
+      - pg_stat_statements.track=top
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -67,13 +85,13 @@ services:
       - --maxmemory
       - "${REDIS_MAXMEMORY:-256mb}"
       - --maxmemory-policy
-      - allkeys-lru
+      - "${REDIS_MAXMEMORY_POLICY:-volatile-lru}"
       - --requirepass
-      - "${REDIS_PASSWORD:-vm2api_redis_change_me}"
+      - "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}"
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a \"${REDIS_PASSWORD:-vm2api_redis_change_me}\" ping | grep -q PONG"]
+      test: ["CMD-SHELL", "redis-cli -a \"${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}\" --no-auth-warning ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -84,6 +102,9 @@ services:
     container_name: ${VM2API_CONTAINER_NAME:-vm2api}
     restart: unless-stopped
     init: true
+    # Standalone graceful shutdown budget: up to 25s in-flight drain + 9s two-phase
+    # afterDrain flush/close + 5s busy-backup exit grace (~39s worst case, #3228).
+    stop_grace_period: ${VM2API_STOP_GRACE_PERIOD:-45s}
     network_mode: host
     depends_on:
       postgres:
@@ -106,18 +127,18 @@ services:
       KIN_COMPUTER_BIN: ${KIN_COMPUTER_BIN:-/opt/vm2api/bin/kin-computer}
       KIN_AUTO_SYNC_WRAP: ${KIN_AUTO_SYNC_WRAP:-1}
       # 数据库与缓存默认指向本机 127.0.0.1；若外部云库配置了 DATABASE_URL / REDIS_URL 则自动优先生效
-      VM2API_DB_DRIVER: ${VM2API_DB_DRIVER:-auto}
+      VM2API_DB_DRIVER: ${VM2API_DB_DRIVER:-postgres}
       DATABASE_URL: ${DATABASE_URL:-}
       DATABASE_HOST: ${DATABASE_HOST:-127.0.0.1}
       DATABASE_PORT: ${VM2API_PG_PORT:-5432}
       DATABASE_USER: ${POSTGRES_USER:-vm2api}
-      DATABASE_PASSWORD: ${POSTGRES_PASSWORD:-vm2api_change_me}
+      DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       DATABASE_DBNAME: ${POSTGRES_DB:-vm2api}
       DATABASE_SSLMODE: ${DATABASE_SSLMODE:-disable}
       REDIS_URL: ${REDIS_URL:-}
       REDIS_HOST: ${REDIS_HOST:-127.0.0.1}
       REDIS_PORT: ${VM2API_REDIS_PORT:-6379}
-      REDIS_PASSWORD: ${REDIS_PASSWORD:-vm2api_redis_change_me}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
       VM2API_REDIS_DISABLED: ${VM2API_REDIS_DISABLED:-0}
       # 自省容器名；VM2API_HOST_ROOT 可显式覆盖宿主安装目录。
       VM2API_CONTAINER_NAME: ${VM2API_CONTAINER_NAME:-vm2api}
@@ -138,6 +159,7 @@ services:
       - ./data:/opt/vm2api/data
       - ./bin:/opt/vm2api/bin
       - ./share:/opt/vm2api/share
+      - ./store:/opt/vm2api/store
       - ./src/config:/opt/vm2api/src/config
 
 volumes:

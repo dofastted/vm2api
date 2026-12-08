@@ -2,11 +2,12 @@
 """Offline root smoke: run on private /opt (e.g. a network-isolated root namespace).
 
 No service manager, download server, credentials, or real CLI are used. The
-fetcher's network boundary is replaced by a local copy; its pin checks and the
+fetcher's network boundary is replaced by a local copy; the daemon's pin checks and the
 real Ed25519/member verifier still run in separate, isolated commands.
 """
 
 from contextlib import contextmanager
+import argparse
 import hashlib
 import http.client
 import importlib.util
@@ -126,20 +127,12 @@ def make_bundle(root, source, broker):
         "'0.3.0-rc.1', '0.3.0-rc.2'", "'0.3.0-rc.1', '0.3.0-rc.2', '0.4.0'"
     )
     verifier.write_text(code, encoding="utf-8")
-    shutil.copyfile(
-        REPO / "scripts/fetch-default-gemini.py",
-        bundle / "scripts/production-fetcher.py",
-    )
     fetcher = bundle / "scripts/fetch-default-gemini.py"
     fetcher.write_text(
-        f"""import runpy, shutil, sys
+        f"""import shutil, sys
 from pathlib import Path
-fetcher = runpy.run_path(str(Path(__file__).with_name('production-fetcher.py')))
-main = fetcher['main']
-main.__globals__.update(VERSION={version!r}, TAG={tag!r})
 dest = Path(sys.argv[sys.argv.index('--dest') + 1])
 shutil.copytree({str(source)!r}, dest)
-sys.exit(main())
 """,
         encoding="utf-8",
     )
@@ -214,8 +207,9 @@ class OfflineService:
 
 
 class Fixture:
-    def __init__(self, root, broker):
+    def __init__(self, root, broker, *, direct=False):
         self.broker = broker
+        self.direct = direct
         self.install = root / "app"
         self.runtime = root / "runtime"
         self.state = root / "state"
@@ -263,6 +257,13 @@ class Fixture:
 
     @contextmanager
     def serve(self, daemon):
+        if self.direct:
+            self.direct_daemon = daemon
+            try:
+                yield
+            finally:
+                await_condition(lambda: not daemon.inspecting)
+            return
         stop = threading.Event()
         server = threading.Thread(
             target=self.broker.serve,
@@ -286,6 +287,13 @@ class Fixture:
             await_condition(lambda: not daemon.inspecting)
 
     def http(self, target, value=None, *, body=None, method="POST", headers=None):
+        if self.direct:
+            try:
+                if target == "/status":
+                    return 200, self.direct_daemon.snapshot()
+                return 202, self.direct_daemon.start_job(value["action"], value.get("release_id"))
+            except self.broker.Failure as error:
+                return error.status, {"code": error.code}
         client = self.broker.UnixHTTP(self.socket)
         client.timeout = 4
         try:
@@ -451,7 +459,7 @@ def simulate_interruption(fixture, bundle, release):
     assert fixture.pending.is_file() and fixture.current.is_dir()
 
 
-def smoke(root, broker):
+def smoke(root, broker, *, direct=False):
     old = make_source(root, "old", OLDER, "1.5.8", b"native ABI A")
     cli = make_source(root, "cli", PINNED, "1.5.9", b"native ABI A")
     native = make_source(root, "native", PINNED, "1.5.9", b"native ABI B")
@@ -462,7 +470,7 @@ def smoke(root, broker):
     native_bundle, native_id = make_bundle(root, native, broker)
     newer_bundle, newer_id = make_bundle(root, newer, broker)
     bad_bundle, bad_id = make_bundle(root, bad, broker)
-    fixture = Fixture(root, broker)
+    fixture = Fixture(root, broker, direct=direct)
     config = root / "config.json"
     write_json(
         config,
@@ -517,10 +525,11 @@ def smoke(root, broker):
     shutil.rmtree(declared_root, ignore_errors=True)
 
     with fixture.serve(fixture.daemon(bad_bundle)):
-        fixture.job("install", bad_id, "fetch_failed")
+        fixture.job("install", bad_id, "payload_invalid")
         assert not fixture.current.exists() and not fixture.unit.exists()
     with fixture.serve(old_daemon):
-        transport_cases(fixture)
+        if not direct:
+            transport_cases(fixture)
         initial = fixture.status()
         assert initial["service"] == {"active": False, "installed": False}
         assert initial["job"] is None and initial["releases"][0]["compatible"]
@@ -668,8 +677,47 @@ def smoke(root, broker):
         )
         assert manual_key.read_bytes() == (newer / "gemini-ed25519.pub").read_bytes()
 
+    # A current bundle has no public Gemini release. Keep local maintenance and
+    # manual-source recovery usable, including the previously installed runtime.
+    descriptor = json.loads((native_bundle / "deploy/payload.json").read_bytes())
+    del descriptor["geminiDefaultLinuxAmd64"]
+    write_json(native_bundle / "deploy/payload.json", descriptor)
+    write_json(native_bundle / "catalog.json", [])
+    local_daemon = fixture.daemon(native_bundle)
+    with fixture.serve(local_daemon):
+        assert fixture.status()["releases"] == []
+        fixture.job("diagnose")
+        fixture.job("install")
+        fixture.job("repair")
+        fixture.job("recover")
+        fixture.job("update_native", error="local_payload_source_required")
+        fixture.job("update_cli", error="local_payload_source_required")
+        assert fixture.manifest() == (newer / "manifest.json").read_bytes()
+        assert fixture.activation.read_bytes() == newer_activation
+        fixture.job("rollback")
+        assert fixture.manifest() == original_manifest
+
+    # A lost current directory can still be rebuilt from the operator's trusted
+    # local source; no release target or default download is needed.
+    options = local_daemon.unit_args(old_unit)
+    options.pop("--default-public-key", None)
+    options.pop("--default-release-verifier", None)
+    options["--public-key"] = str(old / "gemini-ed25519.pub")
+    options["--release-verifier"] = str(old / "gemini-release.json")
+    options["--payload-source"] = str(old)
+    line = "ExecStart=/usr/bin/python3 -I " + str(fixture.runtime / "scripts/gemini-host.py")
+    line += "".join(f" {name} {value}" for name, value in options.items())
+    fixture.unit.write_bytes(re.sub(rb"(?m)^ExecStart=.*$", line.encode(), old_unit))
+    shutil.rmtree(fixture.current)
+    with fixture.serve(fixture.daemon(native_bundle)):
+        fixture.job("repair")
+        assert fixture.manifest() == original_manifest
+
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--direct", action="store_true", help="exercise maintenance jobs without Unix socket transport/peer tests")
+    args = parser.parse_args()
     if os.geteuid() != 0:
         raise SystemExit(
             "run this fixture as root in an isolated Linux amd64 namespace"
@@ -689,9 +737,11 @@ def main():
             target.write_text("#!/bin/sh\nexit 99\n")
             target.chmod(0o755)
         broker.SYSTEM_ENV["PATH"] = str(tools) + ":" + broker.SYSTEM_ENV["PATH"]
-        smoke(root, broker)
+        smoke(root, broker, direct=args.direct)
     print(
-        "Gemini maintenance offline smoke passed: fixed transport, trust, busy fencing, recovery, update and rollback"
+        "Gemini maintenance offline smoke passed: "
+        + ("direct jobs (transport/peers not tested), " if args.direct else "fixed transport, ")
+        + "trust, busy fencing, recovery, update, rollback and local-only maintenance"
     )
 
 

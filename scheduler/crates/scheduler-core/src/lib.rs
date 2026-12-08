@@ -1,15 +1,20 @@
 pub mod admission;
 pub mod affinity;
+pub mod clock;
+pub mod daily_gate;
 pub mod delta;
 pub mod engine;
 pub mod events;
 pub mod health;
+pub mod idle_first;
 pub mod lease;
 pub mod node_state;
+pub mod pool_queue;
 pub mod session_gate;
 pub mod snapshot;
 pub mod tier_rank;
 
+pub use clock::{Clock, ManualClock, SystemClock};
 pub use engine::{EngineOptions, SchedulerEngine};
 pub use session_gate::{GateHoldGuard, GateToken, SessionGateTable};
 

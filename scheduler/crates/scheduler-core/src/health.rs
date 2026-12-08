@@ -1,27 +1,62 @@
 //! Error attribution, dual-granularity (node + node/model) cooldowns, 429 Sink,
 //! poison-request multi-node rollback (`poison_tracker`, 120s TTL), and manual `/admin/unrest`.
 
+use crate::admission::{
+    applicable_cooldown_scopes, format_quota_group_scope, is_quota_near_limit_for_cooldown,
+};
 use crate::delta::DirtyDeltaRing;
 use crate::events::EventRingBuffer;
 use crate::lease::ActiveLease;
 use crate::node_state::{ModelCooldownEntry, NodeRuntimeState};
+use crate::snapshot::IndexedSnapshot;
 use compact_str::CompactString;
 use dashmap::DashMap;
 use scheduler_proto::{
-    ErrorClass, FailureReport, NodeKey, NodePenaltyDto, PenaltyDeleteKeyDto, Provider,
-    QuotaHeaders, RequestId, SchedulerEventKind, UnrestResponse,
+    ErrorClass, FailureReport, LeaseId, NodeKey, NodePenaltyDto, NodeType, PenaltyDeleteKeyDto,
+    Provider, QuotaHeaders, RequestId, SchedulerEventKind, UnrestResponse,
 };
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::Notify;
 
 pub const POISON_WINDOW_TTL_MS: u64 = 120_000;
 pub const PROVIDER_HEALTHY_RECENT_MS: u64 = 300_000;
 pub const LONG_COOLDOWN_PERSIST_THRESHOLD_MS: u64 = 60_000;
+pub const PRE_COMMIT_TIMEOUT_NODE_ESCALATION_THRESHOLD: u32 = 3;
+pub const PRE_COMMIT_TIMEOUT_MODEL_COOLDOWN_MS: u64 = 10_000;
 
 const MODEL_COOLDOWN_LADDER_MS: &[u64] = &[15_000, 30_000, 60_000, 120_000, 300_000];
+const RATE_LIMIT_429_LADDER_MS: &[u64] = &[8_000, 15_000, 30_000, 60_000];
 const NODE_COOLDOWN_LADDER_MS: &[u64] = &[30_000, 60_000, 120_000, 300_000, 600_000];
+
+fn resolve_cooldown_scope(
+    lease: &ActiveLease,
+    failure: &FailureReport,
+    default_model_scoped: bool,
+) -> CompactString {
+    if let Some(explicit) = failure
+        .cooldown_scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return CompactString::from(explicit);
+    }
+    if lease.node_type == NodeType::GeminiEnv {
+        if let Some(group_scope) = lease
+            .quota_group
+            .as_deref()
+            .and_then(format_quota_group_scope)
+        {
+            return group_scope;
+        }
+    }
+    if default_model_scoped {
+        lease.model.clone()
+    } else {
+        CompactString::const_new("*")
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FailureVerdict {
@@ -32,12 +67,14 @@ pub enum FailureVerdict {
 #[derive(Clone, Debug)]
 pub struct PoisonNodeSnapshot {
     pub node_key: NodeKey,
+    pub exit_id: Option<String>,
     pub model: CompactString,
     pub prev_node_cooldown_until_ms: u64,
     pub prev_node_cooldown_reason: Option<CompactString>,
     pub prev_node_cooldown_step: u32,
     pub prev_consecutive_failures: u32,
     pub prev_sink_seq: u64,
+    pub prev_sink_is_rate_limit: bool,
     pub prev_model_cooldown: Option<ModelCooldownEntry>,
     pub persisted_node_penalty: bool,
     pub persisted_model_penalty: bool,
@@ -50,6 +87,33 @@ pub struct PoisonWindow {
     pub expires_at_ms: u64,
 }
 
+fn normalize_exit_id(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Require >=2 distinct `node_key` hits with independent exits when `exit_id` is supplied.
+/// When `exit_id` is `None` on both hits, preserve the original `>=2` distinct nodes rule.
+fn has_independent_poison_hits(hits: &[PoisonNodeSnapshot]) -> bool {
+    for (i, a) in hits.iter().enumerate() {
+        for b in &hits[i + 1..] {
+            if a.node_key == b.node_key {
+                continue;
+            }
+            let independent = match (a.exit_id.as_deref(), b.exit_id.as_deref()) {
+                (Some(ea), Some(eb)) => ea != eb,
+                (None, None) => true,
+                (Some(_), None) | (None, Some(_)) => false,
+            };
+            if independent {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Apply upstream quota response headers to a node's runtime state.
 pub fn apply_quota_headers(node_rt: &NodeRuntimeState, headers: &QuotaHeaders) {
     let mut st = node_rt.inner.lock();
@@ -59,6 +123,7 @@ pub fn apply_quota_headers(node_rt: &NodeRuntimeState, headers: &QuotaHeaders) {
     if let Some(p7) = headers.quota_util_7d_pct {
         st.quota_util_7d_pct = p7.clamp(0.0, 100.0);
     }
+    st.sync_fast(&node_rt.fast);
 }
 
 /// Compute normalized SHA-256 error signature stripping UUIDs, request IDs, timestamps,
@@ -173,6 +238,7 @@ fn is_iso_timestamp_like(s: &str) -> bool {
 pub fn apply_failure(
     lease: &ActiveLease,
     failure: &FailureReport,
+    snap: Option<&IndexedSnapshot>,
     nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
     poison_tracker: &DashMap<RequestId, PoisonWindow>,
     provider_last_healthy: &DashMap<Provider, AtomicU64>,
@@ -181,10 +247,16 @@ pub fn apply_failure(
     events: &EventRingBuffer,
     now_ms: u64,
 ) -> FailureVerdict {
-    // 1. Classify request faults that MUST NOT penalize or cool down the node.
+    // 1. Classify non-node faults that MUST NOT penalize or cool down the node.
     //    Infer first so callers that omit `error_class` (e.g. plain 400/404/413/422) are exempt too.
     let effective_class = infer_error_class(failure);
     if is_request_fault(effective_class, failure.http_status) {
+        return FailureVerdict::Recorded;
+    }
+
+    // 1b. Post-commit stream timeouts (HTTP 200 already streaming) must NEVER cool down
+    //     the node/model, increment `node_cooldown_step`, or penalize `consecutive_failures`.
+    if lease.committed && effective_class == ErrorClass::Timeout {
         return FailureVerdict::Recorded;
     }
 
@@ -203,6 +275,7 @@ pub fn apply_failure(
         st.permanent_reason = Some(CompactString::from(
             failure.error_message.as_deref().unwrap_or("permanent_ban"),
         ));
+        st.sync_fast(&node_rt.fast);
         drop(st);
         delta_ring.record_penalty_upsert(NodePenaltyDto {
             node_key: lease.node_key.clone(),
@@ -226,24 +299,39 @@ pub fn apply_failure(
     }
 
     // Snapshot pre-failure state for potential poison rollback.
+    let snap_scope = resolve_cooldown_scope(
+        lease,
+        failure,
+        matches!(
+            effective_class,
+            ErrorClass::RateLimit429 | ErrorClass::Overloaded529 | ErrorClass::Timeout
+        ),
+    );
+    let model_snap_key = if snap_scope.as_str() == "*" {
+        lease.model.clone()
+    } else {
+        snap_scope
+    };
     let (pre_snap, was_healthy_node) = {
         let st = node_rt.inner.lock();
         let healthy_before = st.consecutive_failures == 0
             && st.node_cooldown_until_ms <= now_ms
             && st
                 .model_cooldowns
-                .get(&lease.model)
+                .get(&model_snap_key)
                 .is_none_or(|m| m.until_ms <= now_ms);
         (
             PoisonNodeSnapshot {
                 node_key: lease.node_key.clone(),
-                model: lease.model.clone(),
+                exit_id: normalize_exit_id(failure.exit_id.as_deref()),
+                model: model_snap_key.clone(),
                 prev_node_cooldown_until_ms: st.node_cooldown_until_ms,
                 prev_node_cooldown_reason: st.node_cooldown_reason.clone(),
                 prev_node_cooldown_step: st.node_cooldown_step,
                 prev_consecutive_failures: st.consecutive_failures,
                 prev_sink_seq: st.sink_seq,
-                prev_model_cooldown: st.model_cooldowns.get(&lease.model).cloned(),
+                prev_sink_is_rate_limit: st.sink_is_rate_limit,
+                prev_model_cooldown: st.model_cooldowns.get(&model_snap_key).cloned(),
                 persisted_node_penalty: false,
                 persisted_model_penalty: false,
             },
@@ -262,47 +350,138 @@ pub fn apply_failure(
         let mut st = node_rt.inner.lock();
         match effective_class {
             ErrorClass::RateLimit429 => {
-                // Always sink on 429 within tier to prevent hammering the same node.
+                // Always sink on 429 (global restricted_band = 1) to prevent hammering the same node.
                 let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
                 st.sink_seq = seq;
+                st.sink_is_rate_limit = true;
                 emit_sunk = true;
 
-                // If explicit long retry-after (>5s) or already elevated failures/quota >= 90%,
-                // also apply model-level cooldown (without amplifying on probe failure).
+                let scope = resolve_cooldown_scope(lease, failure, true);
                 let retry_ms = failure.retry_after_sec.map(|s| s.saturating_mul(1000));
-                if retry_ms.is_some_and(|ms| ms > 5_000) || st.max_quota_pct() >= 90.0 {
-                    let entry = st.model_cooldowns.entry(lease.model.clone()).or_insert(
-                        ModelCooldownEntry {
-                            until_ms: 0,
-                            reason: CompactString::const_new("rate_limit_429"),
-                            ladder_step: 0,
-                        },
-                    );
-                    let step = if lease.is_probe_one {
-                        entry.ladder_step
+                let quota_near_limit = snap
+                    .and_then(|s| s.get_node(&lease.node_key).map(|node| (s, node)))
+                    .map(|(s, node)| is_quota_near_limit_for_cooldown(s, node, &st, now_ms))
+                    .unwrap_or_else(|| st.effective_max_quota_pct(now_ms) >= 90.0);
+                let apply_cooldown = lease.node_type == NodeType::GeminiEnv
+                    || failure.cooldown_scope.is_some()
+                    || retry_ms.is_some_and(|ms| ms > 5_000)
+                    || quota_near_limit;
+
+                if apply_cooldown {
+                    if scope.as_str() == "*" {
+                        let dur_ms = match retry_ms {
+                            Some(ms) => ms,
+                            None => {
+                                let step = if lease.is_probe_one {
+                                    st.node_cooldown_step
+                                } else {
+                                    let s = st.node_cooldown_step;
+                                    st.node_cooldown_step = (st.node_cooldown_step + 1)
+                                        .min(RATE_LIMIT_429_LADDER_MS.len() as u32 - 1);
+                                    s
+                                };
+                                RATE_LIMIT_429_LADDER_MS
+                                    [(step as usize).min(RATE_LIMIT_429_LADDER_MS.len() - 1)]
+                            }
+                        };
+                        if dur_ms > 0 {
+                            let target_until = now_ms.saturating_add(dur_ms);
+                            let keep_quota_reason = st.node_cooldown_until_ms > now_ms
+                                && st.node_cooldown_reason.as_deref() == Some("quota_exhausted");
+                            if st.node_cooldown_until_ms <= now_ms
+                                || target_until >= st.node_cooldown_until_ms
+                            {
+                                st.node_cooldown_until_ms = target_until;
+                                if !keep_quota_reason {
+                                    st.node_cooldown_reason =
+                                        Some(CompactString::const_new("rate_limit_429"));
+                                }
+                            }
+                            emit_cooldown_detail =
+                                Some(format!("node dur_ms={dur_ms} reason=rate_limit_429"));
+                            if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
+                                pre_snap.persisted_node_penalty = true;
+                                penalty_to_persist = Some(NodePenaltyDto {
+                                    node_key: lease.node_key.clone(),
+                                    node_type: lease.node_type,
+                                    node_id: lease.node_id.clone(),
+                                    model_scope: CompactString::const_new("*"),
+                                    reason: st.node_cooldown_reason.clone().unwrap_or_else(|| {
+                                        CompactString::const_new("rate_limit_429")
+                                    }),
+                                    cooldown_until_ms: st.node_cooldown_until_ms,
+                                    ladder_step: st.node_cooldown_step,
+                                    permanent: false,
+                                    updated_at_ms: now_ms,
+                                });
+                            }
+                        }
                     } else {
-                        let s = entry.ladder_step;
-                        entry.ladder_step =
-                            (entry.ladder_step + 1).min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
-                        s
-                    };
-                    let dur_ms = retry_ms.unwrap_or(MODEL_COOLDOWN_LADDER_MS[step as usize]);
-                    entry.until_ms = now_ms.saturating_add(dur_ms);
-                    entry.reason = CompactString::const_new("rate_limit_429");
-                    emit_cooldown_detail = Some(format!("model={} dur_ms={dur_ms}", lease.model));
-                    if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
-                        pre_snap.persisted_model_penalty = true;
-                        penalty_to_persist = Some(NodePenaltyDto {
-                            node_key: lease.node_key.clone(),
-                            node_type: lease.node_type,
-                            node_id: lease.node_id.clone(),
-                            model_scope: lease.model.clone(),
-                            reason: CompactString::const_new("rate_limit_429"),
-                            cooldown_until_ms: entry.until_ms,
-                            ladder_step: entry.ladder_step,
-                            permanent: false,
-                            updated_at_ms: now_ms,
-                        });
+                        let ladder = if lease.node_type == NodeType::GeminiEnv {
+                            RATE_LIMIT_429_LADDER_MS
+                        } else {
+                            MODEL_COOLDOWN_LADDER_MS
+                        };
+                        let dur_ms = match retry_ms {
+                            Some(ms) => ms,
+                            None => {
+                                let entry = st.model_cooldowns.entry(scope.clone()).or_insert(
+                                    ModelCooldownEntry {
+                                        until_ms: 0,
+                                        reason: CompactString::const_new("rate_limit_429"),
+                                        ladder_step: 0,
+                                    },
+                                );
+                                let step = if lease.is_probe_one {
+                                    entry.ladder_step
+                                } else {
+                                    let s = entry.ladder_step;
+                                    entry.ladder_step =
+                                        (entry.ladder_step + 1).min(ladder.len() as u32 - 1);
+                                    s
+                                };
+                                ladder[(step as usize).min(ladder.len() - 1)]
+                            }
+                        };
+                        if dur_ms > 0 {
+                            let entry = st.model_cooldowns.entry(scope.clone()).or_insert(
+                                ModelCooldownEntry {
+                                    until_ms: 0,
+                                    reason: CompactString::const_new("rate_limit_429"),
+                                    ladder_step: 0,
+                                },
+                            );
+                            if retry_ms.is_some() && !lease.is_probe_one {
+                                entry.ladder_step =
+                                    (entry.ladder_step + 1).min(ladder.len() as u32 - 1);
+                            }
+                            let target_until = now_ms.saturating_add(dur_ms);
+                            let keep_quota_reason = entry.until_ms > now_ms
+                                && entry.reason.as_str() == "quota_exhausted";
+                            if entry.until_ms <= now_ms || target_until >= entry.until_ms {
+                                entry.until_ms = target_until;
+                                if !keep_quota_reason {
+                                    entry.reason = CompactString::const_new("rate_limit_429");
+                                }
+                            }
+                            emit_cooldown_detail = Some(format!(
+                                "scope={scope} dur_ms={dur_ms} reason=rate_limit_429"
+                            ));
+                            if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
+                                pre_snap.persisted_model_penalty = true;
+                                penalty_to_persist = Some(NodePenaltyDto {
+                                    node_key: lease.node_key.clone(),
+                                    node_type: lease.node_type,
+                                    node_id: lease.node_id.clone(),
+                                    model_scope: scope,
+                                    reason: entry.reason.clone(),
+                                    cooldown_until_ms: entry.until_ms,
+                                    ladder_step: entry.ladder_step,
+                                    permanent: false,
+                                    updated_at_ms: now_ms,
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -315,20 +494,25 @@ pub fn apply_failure(
                             reason: CompactString::const_new("overloaded_529"),
                             ladder_step: 0,
                         });
-                let step = if lease.is_probe_one {
-                    entry.ladder_step
-                } else {
-                    let s = entry.ladder_step;
-                    entry.ladder_step =
-                        (entry.ladder_step + 1).min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
-                    s
+                let dur_ms = match failure.retry_after_sec {
+                    Some(s) => s.saturating_mul(1000),
+                    None => {
+                        let step = if lease.is_probe_one {
+                            entry.ladder_step
+                        } else {
+                            let s = entry.ladder_step;
+                            entry.ladder_step = (entry.ladder_step + 1)
+                                .min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
+                            s
+                        };
+                        MODEL_COOLDOWN_LADDER_MS[step as usize]
+                    }
                 };
-                let dur_ms = failure
-                    .retry_after_sec
-                    .map(|s| s.saturating_mul(1000))
-                    .unwrap_or(MODEL_COOLDOWN_LADDER_MS[step as usize]);
-                entry.until_ms = now_ms.saturating_add(dur_ms);
-                entry.reason = CompactString::const_new("overloaded_529");
+                let target_until = now_ms.saturating_add(dur_ms);
+                if target_until >= entry.until_ms {
+                    entry.until_ms = target_until;
+                    entry.reason = CompactString::const_new("overloaded_529");
+                }
                 emit_cooldown_detail = Some(format!("model={} dur_ms={dur_ms}", lease.model));
                 if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
                     pre_snap.persisted_model_penalty = true;
@@ -345,12 +529,137 @@ pub fn apply_failure(
                     });
                 }
             }
-            ErrorClass::QuotaExhausted | ErrorClass::AuthError => {
-                let reason = if effective_class == ErrorClass::QuotaExhausted {
-                    CompactString::const_new("quota_exhausted")
+            ErrorClass::QuotaExhausted => {
+                let explicit_account_wide =
+                    failure.cooldown_scope.as_deref().map(str::trim) == Some("*");
+                let scope = resolve_cooldown_scope(lease, failure, false);
+                let reason = CompactString::const_new("quota_exhausted");
+                if !explicit_account_wide
+                    && scope.as_str() == "*"
+                    && lease.node_type == NodeType::GeminiEnv
+                    && lease
+                        .model_group
+                        .as_deref()
+                        .is_some_and(|g| !g.trim().is_empty())
+                {
+                    let grp = lease.model_group.as_ref().unwrap();
+                    let entry =
+                        st.model_group_cooldowns
+                            .entry(grp.clone())
+                            .or_insert(ModelCooldownEntry {
+                                until_ms: 0,
+                                reason: reason.clone(),
+                                ladder_step: 0,
+                            });
+                    let step = if lease.is_probe_one {
+                        entry.ladder_step
+                    } else {
+                        let s = entry.ladder_step;
+                        entry.ladder_step =
+                            (entry.ladder_step + 1).min(NODE_COOLDOWN_LADDER_MS.len() as u32 - 1);
+                        s
+                    };
+                    let dur_ms = failure
+                        .quota_headers
+                        .as_ref()
+                        .and_then(|q| q.resets_at_ms)
+                        .map(|reset| reset.saturating_sub(now_ms).max(1_000))
+                        .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
+                        .unwrap_or(NODE_COOLDOWN_LADDER_MS[step as usize]);
+                    let target_until = now_ms.saturating_add(dur_ms);
+                    if entry.until_ms <= now_ms || target_until >= entry.until_ms {
+                        entry.until_ms = target_until;
+                    }
+                    entry.reason = reason.clone();
+                    emit_cooldown_detail =
+                        Some(format!("model_group={grp} dur_ms={dur_ms} reason={reason}"));
+                } else if scope.as_str() == "*" {
+                    let step = if lease.is_probe_one {
+                        st.node_cooldown_step
+                    } else {
+                        let s = st.node_cooldown_step;
+                        st.node_cooldown_step = (st.node_cooldown_step + 1)
+                            .min(NODE_COOLDOWN_LADDER_MS.len() as u32 - 1);
+                        s
+                    };
+                    let dur_ms = failure
+                        .quota_headers
+                        .as_ref()
+                        .and_then(|q| q.resets_at_ms)
+                        .map(|reset| reset.saturating_sub(now_ms).max(1_000))
+                        .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
+                        .unwrap_or(NODE_COOLDOWN_LADDER_MS[step as usize]);
+                    let target_until = now_ms.saturating_add(dur_ms);
+                    if st.node_cooldown_until_ms <= now_ms
+                        || target_until >= st.node_cooldown_until_ms
+                    {
+                        st.node_cooldown_until_ms = target_until;
+                    }
+                    st.node_cooldown_reason = Some(reason.clone());
+                    emit_cooldown_detail = Some(format!("node dur_ms={dur_ms} reason={reason}"));
+                    if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
+                        pre_snap.persisted_node_penalty = true;
+                        penalty_to_persist = Some(NodePenaltyDto {
+                            node_key: lease.node_key.clone(),
+                            node_type: lease.node_type,
+                            node_id: lease.node_id.clone(),
+                            model_scope: CompactString::const_new("*"),
+                            reason,
+                            cooldown_until_ms: st.node_cooldown_until_ms,
+                            ladder_step: st.node_cooldown_step,
+                            permanent: false,
+                            updated_at_ms: now_ms,
+                        });
+                    }
                 } else {
-                    CompactString::const_new("auth_error")
-                };
+                    let entry =
+                        st.model_cooldowns
+                            .entry(scope.clone())
+                            .or_insert(ModelCooldownEntry {
+                                until_ms: 0,
+                                reason: reason.clone(),
+                                ladder_step: 0,
+                            });
+                    let step = if lease.is_probe_one {
+                        entry.ladder_step
+                    } else {
+                        let s = entry.ladder_step;
+                        entry.ladder_step =
+                            (entry.ladder_step + 1).min(NODE_COOLDOWN_LADDER_MS.len() as u32 - 1);
+                        s
+                    };
+                    let dur_ms = failure
+                        .quota_headers
+                        .as_ref()
+                        .and_then(|q| q.resets_at_ms)
+                        .map(|reset| reset.saturating_sub(now_ms).max(1_000))
+                        .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
+                        .unwrap_or(NODE_COOLDOWN_LADDER_MS[step as usize]);
+                    let target_until = now_ms.saturating_add(dur_ms);
+                    if entry.until_ms <= now_ms || target_until >= entry.until_ms {
+                        entry.until_ms = target_until;
+                    }
+                    entry.reason = reason.clone();
+                    emit_cooldown_detail =
+                        Some(format!("scope={scope} dur_ms={dur_ms} reason={reason}"));
+                    if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
+                        pre_snap.persisted_model_penalty = true;
+                        penalty_to_persist = Some(NodePenaltyDto {
+                            node_key: lease.node_key.clone(),
+                            node_type: lease.node_type,
+                            node_id: lease.node_id.clone(),
+                            model_scope: scope,
+                            reason,
+                            cooldown_until_ms: entry.until_ms,
+                            ladder_step: entry.ladder_step,
+                            permanent: false,
+                            updated_at_ms: now_ms,
+                        });
+                    }
+                }
+            }
+            ErrorClass::AuthError => {
+                let reason = CompactString::const_new("auth_error");
                 let step = if lease.is_probe_one {
                     st.node_cooldown_step
                 } else {
@@ -366,8 +675,12 @@ pub fn apply_failure(
                     .map(|reset| reset.saturating_sub(now_ms).max(1_000))
                     .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
                     .unwrap_or(NODE_COOLDOWN_LADDER_MS[step as usize]);
-                st.node_cooldown_until_ms = now_ms.saturating_add(dur_ms);
-                st.node_cooldown_reason = Some(reason.clone());
+                let target_until = now_ms.saturating_add(dur_ms);
+                if st.node_cooldown_until_ms <= now_ms || target_until >= st.node_cooldown_until_ms
+                {
+                    st.node_cooldown_until_ms = target_until;
+                    st.node_cooldown_reason = Some(reason.clone());
+                }
                 emit_cooldown_detail = Some(format!("node dur_ms={dur_ms} reason={reason}"));
                 if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
                     pre_snap.persisted_node_penalty = true;
@@ -384,50 +697,142 @@ pub fn apply_failure(
                     });
                 }
             }
+            ErrorClass::Timeout => {
+                st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+                let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                st.sink_seq = seq;
+                emit_sunk = true;
+
+                if st.consecutive_failures < PRE_COMMIT_TIMEOUT_NODE_ESCALATION_THRESHOLD
+                    || st.has_committed_in_flight()
+                {
+                    let dur_ms = failure
+                        .retry_after_sec
+                        .map(|s| s.saturating_mul(1000))
+                        .unwrap_or(PRE_COMMIT_TIMEOUT_MODEL_COOLDOWN_MS);
+                    let entry = st.model_cooldowns.entry(lease.model.clone()).or_insert(
+                        ModelCooldownEntry {
+                            until_ms: 0,
+                            reason: CompactString::const_new("timeout"),
+                            ladder_step: 0,
+                        },
+                    );
+                    let target_until = now_ms.saturating_add(dur_ms);
+                    if target_until >= entry.until_ms {
+                        entry.until_ms = target_until;
+                        entry.reason = CompactString::const_new("timeout");
+                    }
+                    emit_cooldown_detail = Some(format!(
+                        "model={} dur_ms={dur_ms} reason=timeout",
+                        lease.model
+                    ));
+                    if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
+                        pre_snap.persisted_model_penalty = true;
+                        penalty_to_persist = Some(NodePenaltyDto {
+                            node_key: lease.node_key.clone(),
+                            node_type: lease.node_type,
+                            node_id: lease.node_id.clone(),
+                            model_scope: lease.model.clone(),
+                            reason: CompactString::const_new("timeout"),
+                            cooldown_until_ms: entry.until_ms,
+                            ladder_step: entry.ladder_step,
+                            permanent: false,
+                            updated_at_ms: now_ms,
+                        });
+                    }
+                } else {
+                    let step = if lease.is_probe_one {
+                        st.node_cooldown_step
+                    } else {
+                        let s = st.node_cooldown_step;
+                        st.node_cooldown_step = (st.node_cooldown_step + 1)
+                            .min(NODE_COOLDOWN_LADDER_MS.len() as u32 - 1);
+                        s
+                    };
+                    let dur_ms = failure
+                        .retry_after_sec
+                        .map(|s| s.saturating_mul(1000))
+                        .unwrap_or(NODE_COOLDOWN_LADDER_MS[step as usize]);
+                    st.node_cooldown_until_ms = now_ms.saturating_add(dur_ms);
+                    st.node_cooldown_reason =
+                        Some(CompactString::from(format!("http_{}", failure.http_status)));
+                    emit_cooldown_detail =
+                        Some(format!("node http={} dur_ms={dur_ms}", failure.http_status));
+                    if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
+                        pre_snap.persisted_node_penalty = true;
+                        penalty_to_persist = Some(NodePenaltyDto {
+                            node_key: lease.node_key.clone(),
+                            node_type: lease.node_type,
+                            node_id: lease.node_id.clone(),
+                            model_scope: CompactString::const_new("*"),
+                            reason: CompactString::from(format!("http_{}", failure.http_status)),
+                            cooldown_until_ms: st.node_cooldown_until_ms,
+                            ladder_step: st.node_cooldown_step,
+                            permanent: false,
+                            updated_at_ms: now_ms,
+                        });
+                    }
+                }
+            }
             ErrorClass::Server5xx
             | ErrorClass::Transport
-            | ErrorClass::Timeout
             | ErrorClass::Client4xx
             | ErrorClass::Unknown => {
                 st.consecutive_failures = st.consecutive_failures.saturating_add(1);
-                let step = if lease.is_probe_one {
-                    st.node_cooldown_step
-                } else {
-                    let s = st.node_cooldown_step;
-                    st.node_cooldown_step =
-                        (st.node_cooldown_step + 1).min(NODE_COOLDOWN_LADDER_MS.len() as u32 - 1);
-                    s
-                };
-                let dur_ms = failure
-                    .retry_after_sec
-                    .map(|s| s.saturating_mul(1000))
-                    .unwrap_or(NODE_COOLDOWN_LADDER_MS[step as usize]);
-                st.node_cooldown_until_ms = now_ms.saturating_add(dur_ms);
-                st.node_cooldown_reason =
-                    Some(CompactString::from(format!("http_{}", failure.http_status)));
-                emit_cooldown_detail =
-                    Some(format!("node http={} dur_ms={dur_ms}", failure.http_status));
-                if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
-                    pre_snap.persisted_node_penalty = true;
-                    penalty_to_persist = Some(NodePenaltyDto {
-                        node_key: lease.node_key.clone(),
-                        node_type: lease.node_type,
-                        node_id: lease.node_id.clone(),
-                        model_scope: CompactString::const_new("*"),
-                        reason: CompactString::from(format!("http_{}", failure.http_status)),
-                        cooldown_until_ms: st.node_cooldown_until_ms,
-                        ladder_step: st.node_cooldown_step,
-                        permanent: false,
-                        updated_at_ms: now_ms,
-                    });
+                // Always sink failing nodes within their tier so repeated 5xx / proxy / transport
+                // faults (even with `retry_after_sec: Some(0)`) move to sub-bucket 2 instead of
+                // staying first-choice in sub-bucket 0.
+                let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                st.sink_seq = seq;
+                emit_sunk = true;
+
+                if failure.retry_after_sec != Some(0) {
+                    let step = if lease.is_probe_one {
+                        st.node_cooldown_step
+                    } else {
+                        let s = st.node_cooldown_step;
+                        st.node_cooldown_step = (st.node_cooldown_step + 1)
+                            .min(NODE_COOLDOWN_LADDER_MS.len() as u32 - 1);
+                        s
+                    };
+                    let dur_ms = failure
+                        .retry_after_sec
+                        .map(|s| s.saturating_mul(1000))
+                        .unwrap_or(NODE_COOLDOWN_LADDER_MS[step as usize]);
+                    let target_until = now_ms.saturating_add(dur_ms);
+                    if st.node_cooldown_until_ms <= now_ms
+                        || target_until >= st.node_cooldown_until_ms
+                    {
+                        st.node_cooldown_until_ms = target_until;
+                        st.node_cooldown_reason =
+                            Some(CompactString::from(format!("http_{}", failure.http_status)));
+                    }
+                    emit_cooldown_detail =
+                        Some(format!("node http={} dur_ms={dur_ms}", failure.http_status));
+                    if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
+                        pre_snap.persisted_node_penalty = true;
+                        penalty_to_persist = Some(NodePenaltyDto {
+                            node_key: lease.node_key.clone(),
+                            node_type: lease.node_type,
+                            node_id: lease.node_id.clone(),
+                            model_scope: CompactString::const_new("*"),
+                            reason: CompactString::from(format!("http_{}", failure.http_status)),
+                            cooldown_until_ms: st.node_cooldown_until_ms,
+                            ladder_step: st.node_cooldown_step,
+                            permanent: false,
+                            updated_at_ms: now_ms,
+                        });
+                    }
                 }
             }
             ErrorClass::JevBlocked
             | ErrorClass::Refusal
             | ErrorClass::ContextTooLong
             | ErrorClass::RequestProtocol
+            | ErrorClass::KernelBusy
             | ErrorClass::PermanentBan => {}
         }
+        st.sync_fast(&node_rt.fast);
     }
 
     if let Some(p) = penalty_to_persist {
@@ -462,7 +867,7 @@ pub fn apply_failure(
                 if !entry.hits.iter().any(|h| h.node_key == lease.node_key) {
                     entry.hits.push(pre_snap);
                 }
-                if entry.hits.len() >= 2 {
+                if has_independent_poison_hits(&entry.hits) {
                     Some(entry.hits.clone())
                 } else {
                     None
@@ -486,6 +891,7 @@ pub fn apply_failure(
                     st.node_cooldown_step = h.prev_node_cooldown_step;
                     st.consecutive_failures = h.prev_consecutive_failures;
                     st.sink_seq = h.prev_sink_seq;
+                    st.sink_is_rate_limit = h.prev_sink_is_rate_limit;
                     match &h.prev_model_cooldown {
                         Some(prev_mc) => {
                             st.model_cooldowns.insert(h.model.clone(), prev_mc.clone());
@@ -494,6 +900,7 @@ pub fn apply_failure(
                             st.model_cooldowns.remove(&h.model);
                         }
                     }
+                    st.sync_fast(&rt.fast);
                 }
                 if h.persisted_node_penalty {
                     delta_ring.record_penalty_delete(PenaltyDeleteKeyDto {
@@ -551,6 +958,43 @@ pub fn infer_error_class(f: &FailureReport) -> ErrorClass {
     if f.error_class != ErrorClass::Unknown {
         return f.error_class;
     }
+    if f.http_status == 503
+        && [f.error_signature.as_deref(), f.error_message.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|detail| {
+                let lower = detail.to_ascii_lowercase();
+                lower.contains("runtime_queue_full") || lower.contains("runtime queue is full")
+            })
+    {
+        return ErrorClass::KernelBusy;
+    }
+    if f.http_status == 503
+        && (f.error_signature.as_deref().is_some_and(|sig| {
+            sig.eq_ignore_ascii_case("gemini_upstream_unavailable")
+                || sig.eq_ignore_ascii_case("upstream_unavailable")
+                || sig.eq_ignore_ascii_case("provider_overloaded")
+        }) || f
+            .error_message
+            .as_deref()
+            .is_some_and(|msg| msg.to_ascii_lowercase().contains("no capacity available")))
+    {
+        return ErrorClass::Overloaded529;
+    }
+    if f.http_status == 408
+        || f.http_status == 504
+        || (f.http_status == 200
+            && (f
+                .error_signature
+                .as_deref()
+                .is_some_and(|sig| sig.to_ascii_lowercase().contains("timeout"))
+                || f.error_message.as_deref().is_some_and(|msg| {
+                    let lower = msg.to_ascii_lowercase();
+                    lower.contains("timeout") || lower.contains("timed out")
+                })))
+    {
+        return ErrorClass::Timeout;
+    }
     match f.http_status {
         429 => ErrorClass::RateLimit429,
         529 => ErrorClass::Overloaded529,
@@ -562,13 +1006,14 @@ pub fn infer_error_class(f: &FailureReport) -> ErrorClass {
     }
 }
 
-/// Request-side faults (including local protocol validation and plain 4xx except 403/429)
-/// are never the node's fault: no cooldown, no Sink, no sticky unbinding.
+/// Request-side faults and kernel queue saturation are not node faults:
+/// no cooldown, no Sink, no sticky unbinding.
 pub fn is_request_fault(effective_class: ErrorClass, http_status: u16) -> bool {
     match effective_class {
         ErrorClass::JevBlocked
         | ErrorClass::Refusal
         | ErrorClass::ContextTooLong
+        | ErrorClass::KernelBusy
         | ErrorClass::RequestProtocol => true,
         ErrorClass::Client4xx => http_status != 403 && http_status != 429,
         _ => false,
@@ -600,15 +1045,93 @@ fn is_provider_recently_healthy(
     }
 }
 
-/// Manual `/internal/v1/admin/unrest`: clear node/model cooldowns + 429 Sink + permanent block
-/// and broadcast `slot_notify` to wake queued waiters.
+/// Clear node Sink, consecutive failures, and expired/probed cooldown state on confirmed
+/// healthy traffic (`commit()` or `release(ReleaseOutcome::Ok)`), without prematurely clearing
+/// any still-active cooldown when `is_probe_one == false`.
+/// Returns `true` if any active cooldown/restriction was cleared (signaling callers to trigger O(1) handoff).
+#[allow(clippy::too_many_arguments)]
+pub fn record_healthy_recovery(
+    node_key: &NodeKey,
+    model: &CompactString,
+    quota_group: Option<&str>,
+    is_probe_one: bool,
+    committed_lease_id: Option<&LeaseId>,
+    node_rt: &NodeRuntimeState,
+    delta_ring: &DirtyDeltaRing,
+    now_ms: u64,
+) -> bool {
+    let mut delete_node_penalty = false;
+    let mut deleted_model_scopes = smallvec::SmallVec::<[CompactString; 3]>::new();
+    let mut cleared_active_cooldown = false;
+    let scopes = applicable_cooldown_scopes(model, quota_group);
+    {
+        let mut st = node_rt.inner.lock();
+        if let Some(lid) = committed_lease_id {
+            if st.live_leases.contains(lid) {
+                st.committed_leases.insert(lid.clone());
+            }
+        }
+        st.sink_seq = 0;
+        st.sink_is_rate_limit = false;
+        st.consecutive_failures = 0;
+        if is_probe_one {
+            st.last_probe_at_ms = 0;
+        }
+        if is_probe_one || st.node_cooldown_until_ms <= now_ms {
+            if st.node_cooldown_until_ms > now_ms {
+                cleared_active_cooldown = true;
+            }
+            if !st.permanent_unschedulable
+                && (st.node_cooldown_until_ms > 0
+                    || st.node_cooldown_step > 0
+                    || st.node_cooldown_reason.is_some())
+            {
+                delete_node_penalty = true;
+            }
+            st.node_cooldown_until_ms = 0;
+            st.node_cooldown_reason = None;
+            st.node_cooldown_step = 0;
+        }
+        for scope in scopes {
+            if is_probe_one
+                || st
+                    .model_cooldowns
+                    .get(&scope)
+                    .is_some_and(|mc| mc.until_ms <= now_ms)
+            {
+                if let Some(removed) = st.model_cooldowns.remove(&scope) {
+                    if removed.until_ms > now_ms {
+                        cleared_active_cooldown = true;
+                    }
+                    deleted_model_scopes.push(scope);
+                }
+            }
+        }
+        st.sync_fast(&node_rt.fast);
+    }
+    if delete_node_penalty {
+        delta_ring.record_penalty_delete(PenaltyDeleteKeyDto {
+            node_key: node_key.clone(),
+            model_scope: CompactString::const_new("*"),
+        });
+    }
+    for scope in deleted_model_scopes {
+        delta_ring.record_penalty_delete(PenaltyDeleteKeyDto {
+            node_key: node_key.clone(),
+            model_scope: scope,
+        });
+    }
+    cleared_active_cooldown
+}
+
+/// Manual `/internal/v1/admin/unrest`: clear node/model/model_group cooldowns + 429 Sink + permanent block.
 pub fn unrest_node(
     nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
     delta_ring: &DirtyDeltaRing,
-    slot_notify: &Notify,
     events: &EventRingBuffer,
     node_key: &NodeKey,
     model_scope: Option<&str>,
+    permanent_only: bool,
 ) -> UnrestResponse {
     let mut cleared_cooldowns = 0usize;
     let mut sink_cleared = false;
@@ -616,38 +1139,64 @@ pub fn unrest_node(
 
     if let Some(rt) = nodes.get(node_key) {
         let mut st = rt.inner.lock();
-        if st.sink_seq > 0 {
-            st.sink_seq = 0;
-            sink_cleared = true;
-        }
-        match model_scope
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "*")
-        {
-            Some(model) => {
-                if st.model_cooldowns.remove(model).is_some() {
-                    cleared_cooldowns += 1;
-                    cleared_scopes.push(CompactString::from(model));
-                }
-            }
-            None => {
-                if st.node_cooldown_until_ms > 0 || st.permanent_unschedulable {
-                    cleared_cooldowns += 1;
-                    cleared_scopes.push(CompactString::const_new("*"));
-                }
-                st.node_cooldown_until_ms = 0;
-                st.node_cooldown_reason = None;
-                st.node_cooldown_step = 0;
+        if permanent_only {
+            if st.permanent_unschedulable {
                 st.permanent_unschedulable = false;
                 st.permanent_reason = None;
-                st.consecutive_failures = 0;
-                st.probe_in_flight = false;
-                for (m, _) in st.model_cooldowns.drain() {
-                    cleared_cooldowns += 1;
-                    cleared_scopes.push(m);
+                cleared_cooldowns += 1;
+                if st.node_cooldown_until_ms == 0 {
+                    cleared_scopes.push(CompactString::const_new("*"));
+                }
+            }
+        } else {
+            if st.sink_seq > 0 {
+                st.sink_seq = 0;
+                st.sink_is_rate_limit = false;
+                sink_cleared = true;
+            }
+            match model_scope
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "*")
+            {
+                Some(model) => {
+                    if st.model_cooldowns.remove(model).is_some() {
+                        cleared_cooldowns += 1;
+                        cleared_scopes.push(CompactString::from(model));
+                    }
+                    if st.model_group_cooldowns.remove(model).is_some() {
+                        cleared_cooldowns += 1;
+                    }
+                }
+                None => {
+                    if st.node_cooldown_until_ms > 0 || st.permanent_unschedulable {
+                        cleared_cooldowns += 1;
+                        cleared_scopes.push(CompactString::const_new("*"));
+                    }
+                    st.node_cooldown_until_ms = 0;
+                    st.node_cooldown_reason = None;
+                    st.node_cooldown_step = 0;
+                    st.permanent_unschedulable = false;
+                    st.permanent_reason = None;
+                    if st.dataplane_locked_unschedulable {
+                        st.dataplane_locked_unschedulable = false;
+                        if !st.schedulable {
+                            st.schedulable = true;
+                            st.unschedulable_reason = None;
+                            cleared_cooldowns += 1;
+                        }
+                    }
+                    st.consecutive_failures = 0;
+                    st.probe_in_flight = false;
+                    st.last_probe_at_ms = 0;
+                    for (m, _) in st.model_cooldowns.drain() {
+                        cleared_cooldowns += 1;
+                        cleared_scopes.push(m);
+                    }
+                    cleared_cooldowns += st.model_group_cooldowns.drain().count();
                 }
             }
         }
+        st.sync_fast(&rt.fast);
     }
 
     for scope in cleared_scopes {
@@ -657,7 +1206,6 @@ pub fn unrest_node(
         });
     }
 
-    slot_notify.notify_waiters();
     events.emit(
         SchedulerEventKind::AdminUnrest,
         None,
@@ -673,5 +1221,363 @@ pub fn unrest_node(
         node_key: node_key.clone(),
         cleared_cooldowns,
         sink_cleared,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scheduler_proto::{ModelFamily, ScopedSessionKey};
+
+    #[test]
+    fn kernel_busy_records_repeated_failures_without_node_penalty() {
+        let node_key = CompactString::const_new("claude_vm:n1");
+        let lease = ActiveLease {
+            lease_id: CompactString::const_new("lease_1"),
+            request_id: CompactString::const_new("req_busy"),
+            attempt_no: 1,
+            controller_epoch: CompactString::const_new("ep1"),
+            origin_pool_id: CompactString::const_new("p1"),
+            resolved_pool_id: CompactString::const_new("p1"),
+            model: CompactString::const_new("m"),
+            model_group: None,
+            model_family: ModelFamily::Claude,
+            quota_group: None,
+            provider: Provider::Anthropic,
+            node_key: node_key.clone(),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::const_new("n1"),
+            session_key: ScopedSessionKey::new("p1", ModelFamily::Claude, "s1"),
+            parent_session_key: None,
+            machine_id: None,
+            daily_account_key: None,
+            is_ephemeral_probe: false,
+            is_probe_one: false,
+            stood_in: false,
+            preserve_machine_home: false,
+            keep_session_pin: false,
+            prior_node_key: None,
+            prior_generation: 0,
+            parent_node_key: None,
+            reset_generation: 0,
+            target_generation: 0,
+            committed: false,
+            strict_session_overflow: false,
+            gate_hold: None,
+            created_at_ms: 1_000,
+            expires_at_ms: 10_000,
+        };
+        let nodes = DashMap::new();
+        let node = Arc::new(NodeRuntimeState::default());
+        nodes.insert(node_key, Arc::clone(&node));
+        let poison_tracker = DashMap::new();
+        let provider_last_healthy = DashMap::new();
+        mark_provider_healthy(&provider_last_healthy, Provider::Anthropic, 1_000);
+        let sink_counter = AtomicU64::new(0);
+        let delta_ring = DirtyDeltaRing::new();
+        let events = EventRingBuffer::new("ep1");
+        let failure = FailureReport {
+            http_status: 503,
+            error_class: ErrorClass::KernelBusy,
+            error_signature: Some("runtime_queue_full".to_owned()),
+            retry_after_sec: Some(30),
+            ..Default::default()
+        };
+
+        for now_ms in 1_001..=1_003 {
+            assert_eq!(
+                apply_failure(
+                    &lease,
+                    &failure,
+                    None,
+                    &nodes,
+                    &poison_tracker,
+                    &provider_last_healthy,
+                    &sink_counter,
+                    &delta_ring,
+                    &events,
+                    now_ms,
+                ),
+                FailureVerdict::Recorded
+            );
+            let state = node.inner.lock();
+            assert_eq!(state.node_cooldown_until_ms, 0);
+            assert!(state.model_cooldowns.is_empty());
+            assert_eq!(state.consecutive_failures, 0);
+            assert_eq!(state.sink_seq, 0);
+            assert!(
+                poison_tracker.is_empty(),
+                "kernel busy entered the poison window"
+            );
+        }
+    }
+
+    #[test]
+    fn infers_kernel_busy_from_503_signature_or_message() {
+        for (signature, message, status, expected) in [
+            (
+                Some("worker: runtime_queue_full"),
+                None,
+                503,
+                ErrorClass::KernelBusy,
+            ),
+            (
+                None,
+                Some("kernel: RUNTIME_QUEUE_FULL"),
+                503,
+                ErrorClass::KernelBusy,
+            ),
+            (
+                Some("slot_busy"),
+                Some("runtime queue is full"),
+                503,
+                ErrorClass::KernelBusy,
+            ),
+            (Some("provider_error"), None, 503, ErrorClass::Server5xx),
+            (
+                Some("runtime_queue_timeout"),
+                None,
+                504,
+                ErrorClass::Timeout,
+            ),
+            (Some("runtime_queue_full"), None, 504, ErrorClass::Timeout),
+        ] {
+            let failure = FailureReport {
+                http_status: status,
+                error_signature: signature.map(str::to_owned),
+                error_message: message.map(str::to_owned),
+                ..Default::default()
+            };
+            assert_eq!(infer_error_class(&failure), expected);
+        }
+    }
+
+    #[test]
+    fn forced_release_before_commit_recovery_never_leaks_committed_in_flight() {
+        let rt = NodeRuntimeState::default();
+        let delta_ring = DirtyDeltaRing::new();
+        let node_key = CompactString::const_new("gemini_env:g1");
+        let model = CompactString::const_new("gemini-2.5-pro");
+        let lid = CompactString::const_new("ls_race_1");
+
+        // 1. Reserve inserts into `live_leases`
+        {
+            let mut st = rt.inner.lock();
+            st.in_flight = 1;
+            st.live_leases.insert(lid.clone());
+        }
+
+        // 2. Forced interleaving: concurrent release/reaper runs `decrement_node_slot` FIRST
+        //    (after `leases.get_mut` set `entry.committed = true`, before `record_healthy_recovery` locks `st`)
+        {
+            let mut st = rt.inner.lock();
+            st.in_flight = st.in_flight.saturating_sub(1);
+            st.live_leases.remove(&lid);
+            st.committed_leases.remove(&lid);
+        }
+
+        // 3. Delayed `commit` thread now enters `record_healthy_recovery(..., Some(&lid), ...)`
+        let _ = record_healthy_recovery(
+            &node_key,
+            &model,
+            None,
+            false,
+            Some(&lid),
+            &rt,
+            &delta_ring,
+            1_000,
+        );
+
+        let st = rt.inner.lock();
+        assert!(!st.has_committed_in_flight());
+        assert!(st.committed_leases.is_empty());
+    }
+
+    #[test]
+    fn poison_tracker_requires_distinct_exit_id_when_present_and_preserves_none_behavior() {
+        let make_lease = |node_id: &str, req_id: &str| ActiveLease {
+            lease_id: CompactString::from(format!("ls_{node_id}_{req_id}")),
+            request_id: CompactString::from(req_id),
+            attempt_no: 1,
+            controller_epoch: CompactString::const_new("ep1"),
+            origin_pool_id: CompactString::const_new("pool_1"),
+            resolved_pool_id: CompactString::const_new("pool_1"),
+            node_key: CompactString::from(format!("claude_vm:{node_id}")),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::from(node_id),
+            provider: Provider::Anthropic,
+            model: CompactString::const_new("claude-sonnet-4"),
+            model_group: None,
+            model_family: ModelFamily::Claude,
+            quota_group: None,
+            session_key: ScopedSessionKey::new("pool_1", ModelFamily::Claude, "sess_1"),
+            parent_session_key: None,
+            machine_id: None,
+            daily_account_key: None,
+            is_ephemeral_probe: false,
+            is_probe_one: false,
+            stood_in: false,
+            preserve_machine_home: false,
+            keep_session_pin: false,
+            prior_node_key: None,
+            prior_generation: 0,
+            parent_node_key: None,
+            reset_generation: 0,
+            target_generation: 0,
+            committed: false,
+            strict_session_overflow: false,
+            gate_hold: None,
+            created_at_ms: 1_000,
+            expires_at_ms: 10_000,
+        };
+        let setup = || {
+            let nodes = DashMap::new();
+            for id in ["vm1", "vm2", "vm3"] {
+                nodes.insert(
+                    CompactString::from(format!("claude_vm:{id}")),
+                    Arc::new(NodeRuntimeState::default()),
+                );
+            }
+            let poison_tracker = DashMap::new();
+            let provider_last_healthy = DashMap::new();
+            mark_provider_healthy(&provider_last_healthy, Provider::Anthropic, 1_000);
+            (
+                nodes,
+                poison_tracker,
+                provider_last_healthy,
+                AtomicU64::new(0),
+                DirtyDeltaRing::new(),
+                EventRingBuffer::new("ep1"),
+            )
+        };
+        let fail_with_exit = |exit_id: Option<&str>| FailureReport {
+            http_status: 403,
+            error_class: ErrorClass::Transport,
+            error_signature: Some("proxy_edge_403".to_owned()),
+            exit_id: exit_id.map(str::to_owned),
+            ..Default::default()
+        };
+
+        // 1. Same exit_id across 2 distinct nodes must NOT trigger PoisonAbort;
+        //    a 3rd node on a distinct exit_id DOES trigger and rolls back all 3.
+        let (nodes, pt, plh, sink, delta, events) = setup();
+        assert_eq!(
+            apply_failure(
+                &make_lease("vm1", "r_shared"),
+                &fail_with_exit(Some("px-shared")),
+                None,
+                &nodes,
+                &pt,
+                &plh,
+                &sink,
+                &delta,
+                &events,
+                1_001
+            ),
+            FailureVerdict::Recorded
+        );
+        assert_eq!(
+            apply_failure(
+                &make_lease("vm2", "r_shared"),
+                &fail_with_exit(Some("px-shared")),
+                None,
+                &nodes,
+                &pt,
+                &plh,
+                &sink,
+                &delta,
+                &events,
+                1_002
+            ),
+            FailureVerdict::Recorded,
+            "co-located slots sharing one exit_id must not trigger PoisonAbort"
+        );
+        assert!(matches!(
+            apply_failure(
+                &make_lease("vm3", "r_shared"),
+                &fail_with_exit(Some("px-other")),
+                None,
+                &nodes,
+                &pt,
+                &plh,
+                &sink,
+                &delta,
+                &events,
+                1_003
+            ),
+            FailureVerdict::PoisonAbort(_)
+        ));
+        for id in ["vm1", "vm2", "vm3"] {
+            let key = format!("claude_vm:{id}");
+            let rt = nodes.get(key.as_str()).unwrap();
+            let st = rt.inner.lock();
+            assert_eq!(st.consecutive_failures, 0, "{id} should be rolled back");
+        }
+
+        // 2. None exit_id on both nodes preserves original >=2 distinct node_key behavior.
+        let (nodes, pt, plh, sink, delta, events) = setup();
+        assert_eq!(
+            apply_failure(
+                &make_lease("vm1", "r_none"),
+                &fail_with_exit(None),
+                None,
+                &nodes,
+                &pt,
+                &plh,
+                &sink,
+                &delta,
+                &events,
+                1_001
+            ),
+            FailureVerdict::Recorded
+        );
+        assert!(matches!(
+            apply_failure(
+                &make_lease("vm2", "r_none"),
+                &fail_with_exit(None),
+                None,
+                &nodes,
+                &pt,
+                &plh,
+                &sink,
+                &delta,
+                &events,
+                1_002
+            ),
+            FailureVerdict::PoisonAbort(_)
+        ));
+
+        // 3. Mixed Some + None does not falsely assume exit independence.
+        let (nodes, pt, plh, sink, delta, events) = setup();
+        assert_eq!(
+            apply_failure(
+                &make_lease("vm1", "r_mix"),
+                &fail_with_exit(Some("px-a")),
+                None,
+                &nodes,
+                &pt,
+                &plh,
+                &sink,
+                &delta,
+                &events,
+                1_001
+            ),
+            FailureVerdict::Recorded
+        );
+        assert_eq!(
+            apply_failure(
+                &make_lease("vm2", "r_mix"),
+                &fail_with_exit(None),
+                None,
+                &nodes,
+                &pt,
+                &plh,
+                &sink,
+                &delta,
+                &events,
+                1_002
+            ),
+            FailureVerdict::Recorded
+        );
     }
 }

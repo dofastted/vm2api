@@ -21,6 +21,8 @@ import { isKvmRuntime } from './runtime-kind.mjs'
 import { publishKvmCragLicense } from './kvm-crag-license.mjs'
 import { publishClusterSubscription } from '../cluster/crag-subscription-files.mjs'
 import { blockKvmCragSubscription, holdKvmCragSubscriptionPublications } from './kvm-crag-subscription.mjs'
+import { validateArtifactGrantResponse } from '../admin/artifact-grant.mjs'
+import { readArtifactIssuer } from '../admin/artifact-download.mjs'
 
 const AUTHORITY = 'https://www.vm2api.org'
 const HOST_ID_MOUNT = '/run/crag-host-machine-id'
@@ -639,6 +641,33 @@ export function createCragSubscription({
   let expiryProbe
   let lastExpiryProbe
   let lastForceStatusProbe = 0
+  let localRightsCache = null
+
+  function fileStatSig(file) {
+    try {
+      const st = fs.lstatSync(file, { bigint: true })
+      return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.mode}:${st.uid}`
+    } catch (err) {
+      return err?.code === 'ENOENT' ? 'ENOENT' : `ERR:${err?.code || 'unknown'}`
+    }
+  }
+
+  function localRightsSig() {
+    const files = [
+      publicDir,
+      privateDir,
+      hostFile,
+      `${hostFile}.legacy`,
+      uuidFile,
+      entitlementFile,
+      marker,
+      intentFile,
+      rosterIntentFile,
+      ...(machineIdFile ? [machineIdFile].flat() : [HOST_ID_MOUNT]),
+      path.join(projectRoot, 'deploy', 'payload.json'),
+    ]
+    return files.map(fileStatSig).join('|')
+  }
 
   function machineIdRaw(file, native) {
     let raw
@@ -1011,6 +1040,10 @@ export function createCragSubscription({
   }
 
   function readLocalRights() {
+    const sig = process.platform === 'linux' ? localRightsSig() : null
+    if (sig && localRightsCache && localRightsCache.sig === sig) {
+      return { ...localRightsCache.value }
+    }
     // One resolution yields all three: the identity is resolved here anyway, so
     // carrying the displayable form and its source along costs nothing.
     const { hostId, uuid, source } = deviceIdentity()
@@ -1021,7 +1054,14 @@ export function createCragSubscription({
       load(rosterIntentFile, 0o600, 1024) != null
     const claims = previous?.claims ?? null
     if (claims && (!safeTime(claims.expires_at) || !safeTime(claims.revision))) throw fail()
-    return { hostId, uuid, source, claims, pending, previous }
+    const value = { hostId, uuid, source, claims, pending, previous }
+    if (sig && previous && !pending && uuid) {
+      const afterSig = localRightsSig()
+      localRightsCache = afterSig === sig ? { sig, value } : null
+    } else {
+      localRightsCache = null
+    }
+    return { ...value }
   }
 
   function unchangedRights(before, after) {
@@ -1196,7 +1236,7 @@ export function createCragSubscription({
       }
       const rights = readLocalRights()
       if (!rights.claims) return usageUnverified()
-      if (localKvm && exclusiveState) return EXCLUSIVE_BUSY
+      if (localKvm && exclusiveState?.mutating) return EXCLUSIVE_BUSY
       const { license } = getCragLicense(projectRoot, vm)
       if (!license.valid) {
         if (localKvm) {
@@ -1241,20 +1281,21 @@ export function createCragSubscription({
 
   /**
    * Any roster change republishes the single host entitlement every slot's grant
-   * is derived from, so an in-flight exclusive operation cannot be narrowed to the
-   * slot it names. Rather than deny every local KVM slot for the whole operation
-   * (#1307: 27 slots, ~25 minutes of rolling 403s during a per-slot migration),
-   * wait for it to finish and re-run the same checks against the settled host.
+   * is derived from, so an operation that is still changing the host rights cannot
+   * be narrowed to the slot it names. Rather than deny every local KVM slot for the
+   * whole operation (#1307: 27 slots, ~25 minutes of rolling 403s during a per-slot
+   * migration), wait for the rights to settle and re-run the same checks. Once they
+   * have, the rest of the operation only re-delivers them to every guest, and
+   * admission publishes its own slot's binding on demand, so it does not wait for that.
    */
   async function admitInference({ vm, routing, health, slotWaitDeadlineMs } = {}) {
     const first = await admitOnce({ vm, routing, health })
     if (first !== EXCLUSIVE_BUSY) return first
     // Running inside the work body itself: waiting here would wait on us.
     if (exclusiveScope.getStore()) return usageUnverified()
-    const pending = exclusiveState
     const budgetMs = exclusiveWaitBudgetMs(slotWaitDeadlineMs)
     const retryable = { retryable: true, retryAfterSeconds: Math.max(1, Math.ceil(budgetMs / 1000)) }
-    if (!(await settledWithin(pending, budgetMs))) return usageUnverified(retryable)
+    if (!(await settledWithin({ done: exclusiveState?.rightsSettled }, budgetMs))) return usageUnverified(retryable)
     // One retry only: back-to-back operations must not chain a request forever.
     const second = await admitOnce({ vm, routing, health })
     return second === EXCLUSIVE_BUSY ? usageUnverified(retryable) : second
@@ -1809,9 +1850,9 @@ export function createCragSubscription({
     if (!vm?.id) return { ok: false, reason: 'missing_vm' }
     const liveCrag = health?.runtime_variant === 'crag-v2' || (!health?.runtime_variant && health?.dataplane === 'crag')
     if (!liveCrag && resolveKernelDataplane(vm, routing) !== 'crag') return { ok: false, reason: 'not_crag' }
-    if (exclusiveState && !exclusiveScope.getStore()) {
+    if (exclusiveState?.mutating && !exclusiveScope.getStore()) {
       const budgetMs = exclusiveWaitBudgetMs(slotWaitDeadlineMs)
-      if (!(await settledWithin(exclusiveState, budgetMs))) {
+      if (!(await settledWithin({ done: exclusiveState.rightsSettled }, budgetMs))) {
         return { ok: false, reason: 'exclusive_busy' }
       }
     }
@@ -1865,8 +1906,16 @@ export function createCragSubscription({
 
   async function exclusive(work, { blockBefore = false } = {}) {
     if (exclusiveState) throw fail('crag_subscription_busy', 409)
-    let settle
-    exclusiveState = { since: Date.now(), done: new Promise((resolve) => (settle = resolve)) }
+    let settle, settleRights
+    const state = {
+      since: Date.now(),
+      // Host rights may change until the work body ends and publications are released;
+      // local KVM admission waits for this part only (see admitInference).
+      mutating: true,
+      rightsSettled: new Promise((resolve) => (settleRights = resolve)),
+      done: new Promise((resolve) => (settle = resolve)),
+    }
+    exclusiveState = state
     const release = holdKvmCragSubscriptionPublications(projectRoot)
     let result, failure
     try {
@@ -1878,6 +1927,11 @@ export function createCragSubscription({
       failure = error
     } finally {
       release()
+      // The rights are settled. Re-delivering them to every guest one by one takes about a
+      // minute on a host with a few dozen local KVM slots; admission publishes its own slot's
+      // binding on demand (why recover() can skip this step), so it no longer waits for that.
+      state.mutating = false
+      settleRights()
       try {
         await restoreKvmBindings()
       } catch (error) {
@@ -2641,10 +2695,23 @@ export function createCragSubscription({
       const safeLimit = Number.isInteger(limit) && limit >= 1 && limit <= 200 ? limit : 50
       const safeOffset = Number.isInteger(offset) && offset >= 0 && offset <= 1_000_000 ? offset : 0
       const hostId = identity()
-      const data = await authority('orders', hostId, optionalCredential(hostId), {
-        limit: safeLimit,
-        offset: safeOffset,
-      })
+      if (!optionalCredential(hostId)) {
+        await status().catch(() => {})
+      }
+      let data
+      try {
+        data = await authority('orders', hostId, optionalCredential(hostId), {
+          limit: safeLimit,
+          offset: safeOffset,
+        })
+      } catch (error) {
+        if (error?.code !== 'auth_forbidden') throw error
+        await status().catch(() => {})
+        data = await authority('orders', hostId, optionalCredential(hostId), {
+          limit: safeLimit,
+          offset: safeOffset,
+        })
+      }
       return {
         host_id: typeof data.host_id === 'string' ? data.host_id : hostId,
         product: typeof data.product === 'string' ? data.product : 'crag-v2',
@@ -2982,6 +3049,58 @@ export function createCragSubscription({
           )
         }
         await bindForStart(vm, previous, hostId, payloadKeyId, { install: true })
+      })
+    },
+    async requestArtifactGrant({ arch = 'linux-amd64' } = {}) {
+      if (arch !== 'linux-amd64') throw fail('invalid_request', 400)
+      const hostId = identity()
+      await ensureCredential(hostId).catch(() => {})
+      let key = optionalCredential(hostId)
+      const bootstrapPlaceholderIfNeeded = async () => {
+        try {
+          const remote = await authority('status', hostId, null, {}, false)
+          if (typeof remote?.entitlement === 'string' && remote.entitlement.trim()) {
+            const trimmed = remote.entitlement.trim()
+            verifyCragHostEntitlement(projectRoot, trimmed, hostId, { allowExpired: true })
+            publish(entitlementFile, trimmed, 0o644)
+            if (!load(hostFile, 0o644, 64)) publish(hostFile, hostId, 0o644, true)
+            const replacement = optionalCredential(hostId) || randomBytes(32).toString('base64url')
+            await authority('recover', hostId, replacement, { entitlement: trimmed }, false)
+            publish(keyFile, replacement, 0o600)
+            key = replacement
+            return true
+          }
+        } catch {}
+        return false
+      }
+      if (!key) {
+        await bootstrapPlaceholderIfNeeded()
+      }
+      if (!key) throw fail('crag_purchase_required', 403)
+      let data
+      try {
+        data = await authority('artifact-grant', hostId, key, { arch })
+      } catch (error) {
+        if (error?.code === 'auth_forbidden' && (await bootstrapPlaceholderIfNeeded())) {
+          try {
+            data = await authority('artifact-grant', hostId, key, { arch }, false)
+          } catch (retryError) {
+            if (['not_found', 'host_subscription_inactive', 'auth_forbidden'].includes(retryError?.code)) {
+              throw fail('crag_purchase_required', 403)
+            }
+            throw retryError
+          }
+        } else {
+          if (['not_found', 'host_subscription_inactive', 'auth_forbidden'].includes(error?.code)) {
+            throw fail('crag_purchase_required', 403)
+          }
+          throw error
+        }
+      }
+      return validateArtifactGrantResponse(data, {
+        product: 'crag',
+        hostId,
+        publicKey: readArtifactIssuer(projectRoot, 'crag'),
       })
     },
   }

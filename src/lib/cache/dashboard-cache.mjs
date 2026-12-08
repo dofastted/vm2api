@@ -11,7 +11,7 @@
  *   background aggregation, degrading seamlessly to local single-node acquisition without Redis.
  */
 import crypto from 'node:crypto'
-import { createSnapshotCache, matchesEtag, stableStringify } from './cache-client.mjs'
+import { computeEtag, createSnapshotCache, matchesEtag, stableStringify } from './cache-client.mjs'
 
 const PREFIX = 'dash:'
 const LOCK_PREFIX = 'leader:lock:'
@@ -20,9 +20,11 @@ const NAMESPACE_ALIASES = {
   overview: ['overview', 'usage-overview'],
   stats: ['stats', 'statistics', 'statistics-leaderboard', 'stats-filtered'],
   panel: ['panel', 'panel-totals', 'ops-window'],
+  'billing-stats': ['billing-stats'],
   'panel-totals': ['panel-totals'],
   'ops-window': ['ops-window'],
   'stats-filtered': ['stats-filtered'],
+  'logs-summary': ['logs-summary'],
   'filter-options': ['filter-options'],
   'active-sessions': ['active-sessions'],
   metrics: ['metrics'],
@@ -82,9 +84,12 @@ export class DashboardCache {
     ns,
     keyOrParams,
     loader,
-    { freshTtlMs = null, ttlMs = this.ttlMs, jitter = true, bypass = false, now } = {},
+    { freshTtlMs = null, ttlMs = this.ttlMs, jitter = true, bypass = false, withMeta = false, now } = {},
   ) {
-    if (!this.cache?.enabled) return loader()
+    if (!this.cache?.enabled) {
+      const value = await loader()
+      return withMeta ? { value, etag: computeEtag(value), cacheStatus: 'bypass' } : value
+    }
     const key = stableKey(ns, keyOrParams)
     return this.cache.getOrSetSWR(key, loader, {
       freshTtlMs,
@@ -92,8 +97,14 @@ export class DashboardCache {
       prefixes: [PREFIX, `${PREFIX}${ns}:`],
       jitter,
       bypass,
+      withMeta,
       ...(now !== undefined ? { now } : {}),
     })
+  }
+
+  /** SWR read-through returning `{ value, etag, cacheStatus }` with precomputed ETag cached in envelope. */
+  async getOrSetSWRWithMeta(ns, keyOrParams, loader, opts = {}) {
+    return this.getOrSetSWR(ns, keyOrParams, loader, { ...opts, withMeta: true })
   }
 
   /**

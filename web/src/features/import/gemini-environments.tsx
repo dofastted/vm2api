@@ -2,13 +2,22 @@ import { useEffect, useRef, useState } from 'react'
 import { queryOptions, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type {
+  AutoStopSummary,
   CredentialLifecycleAggregate,
   CredentialLifecycleSummary,
   VmCircuit,
 } from '@/types/panel-vm'
-import { Check, Copy, ExternalLink } from 'lucide-react'
+import {
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  KeyRound,
+  Upload,
+} from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
+import { NO_AUTOFILL_INPUT_PROPS } from '@/lib/autofill'
 import { copyText } from '@/lib/clipboard'
 import type { GeminiPanelEvidence } from '@/lib/gemini-account-status'
 import {
@@ -34,6 +43,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Textarea } from '@/components/ui/textarea'
 import { WsTerminal } from '@/components/ws-terminal-lazy'
 import type { SupplierTag } from '@/features/afo/types'
 import { GeminiRedeemDialog } from '@/features/billing/gemini-redeem-dialog'
@@ -46,6 +56,7 @@ import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
 import { geminiConfigQueryOptions } from '@/features/settings/queries'
 import { usersQueryOptions } from '@/features/users/queries'
+import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-panel'
 import { geminiSlot } from '@/features/vm/gemini-slot'
 import { SubscriptionExpiryDialog } from '@/features/vm/subscription-expiry-dialog'
@@ -53,6 +64,7 @@ import { resolveOwnerUsername } from '@/features/vm/vm-owner'
 import { useVmPerms } from '@/features/vm/vm-perms'
 import {
   GEMINI_IMPORT_FORMAT_LABELS,
+  type GeminiOAuthImportPayload,
   type ParsedGeminiImportResult,
   parseGeminiAccountImportText,
   readGeminiAccountImportFile,
@@ -64,14 +76,23 @@ import {
 import {
   GEMINI_INVENTORY_KEY as QUERY_KEY,
   GEMINI_ROOT as ROOT,
+  enableGeminiEnvironment,
+  fetchGeminiCredentialJson,
+  geminiBatchProxyIds,
+  geminiProxyHasSeat,
   geminiProxyOptionLabel,
   geminiProxyOptions,
   type GeminiProxy,
+  geminiSeats,
+  geminiSeatsFullText,
+  type GeminiSeats,
   type GeminiTelemetryOverride,
   geminiError,
   isGeminiProxy,
   probeGeminiEnvironmentUsage,
+  reauthorizeGeminiWithRt,
   syncGeminiEnvironment,
+  triggerGeminiCredentialJsonDownload,
   unwrapGeminiEnvironment,
   useGeminiBusy,
   useGeminiMutation,
@@ -160,6 +181,10 @@ export type GeminiEnvironmentUnschedulable = {
   at?: string
   upstream_status?: number
   error_code?: string
+  upstream_reason?: string | null
+  validation_url?: string | null
+  appeal_url?: string | null
+  permanent?: boolean
 }
 
 export type GeminiComputerGeo = {
@@ -233,9 +258,22 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   subscription_expires_source?: 'manual' | 'oauth' | null
   mock?: boolean
   experimental?: boolean
+  status?: string | null
+  google_account_status?:
+    'online' | 'verification_required' | 'banned' | 'unavailable' | null
+  validation_url?: string | null
+  appeal_url?: string | null
+  disabled_reason?: string | null
+  schedule_disabled_reason?: string | null
+  last_error?: string | null
   schedulable?: boolean
+  availability_state?: 'available' | 'unavailable'
+  restricted?: boolean
+  restrict_reasons?: string[]
+  unavailable_reasons?: string[]
   schedule_level?: number
   schedule_level_mode?: 'auto' | 'manual'
+  weight?: number
   unschedulable?: GeminiEnvironmentUnschedulable | null
   unschedulable_reason?: string | null
   unschedulable_detail?: string | null
@@ -258,6 +296,7 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   credential_lifecycle?: CredentialLifecycleSummary | null
   credential_aggregate?: CredentialLifecycleAggregate | null
   credential_history?: CredentialLifecycleSummary[]
+  auto_stop?: AutoStopSummary | null
   created_at: string | null
   updated_at: string | null
   models: string[]
@@ -453,7 +492,9 @@ const ACCOUNT_LABELS = {
 function localTime(value?: string | null) {
   if (!value) return '—'
   const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString()
+  return Number.isNaN(date.getTime()) || date.getTime() <= 0
+    ? '—'
+    : date.toLocaleString()
 }
 
 const percent = new Intl.NumberFormat(undefined, {
@@ -642,6 +683,9 @@ function GeminiBasicPrefs({
       ? String(environment.max_concurrency)
       : ''
   )
+  const [weight, setWeight] = useState(
+    environment.weight != null ? String(environment.weight) : ''
+  )
   const [levelMode, setLevelMode] = useState<'auto' | 'manual'>(
     environment.schedule_level_mode === 'manual' ? 'manual' : 'auto'
   )
@@ -660,6 +704,7 @@ function GeminiBasicPrefs({
         ? String(environment.max_concurrency)
         : ''
     )
+    setWeight(environment.weight != null ? String(environment.weight) : '')
     setLevelMode(
       environment.schedule_level_mode === 'manual' ? 'manual' : 'auto'
     )
@@ -674,6 +719,7 @@ function GeminiBasicPrefs({
     environment.id,
     environment.name,
     environment.max_concurrency,
+    environment.weight,
     environment.schedule_level,
     environment.schedule_level_mode,
   ])
@@ -691,6 +737,23 @@ function GeminiBasicPrefs({
         }
         if (parsed !== environment.max_concurrency) {
           payload.max_concurrency = parsed
+        }
+      }
+      if (weight.trim() === '') {
+        if (environment.weight != null && environment.weight !== 10) {
+          payload.weight = null
+        }
+      } else {
+        const parsedWeight = Number(weight.trim())
+        if (
+          !Number.isSafeInteger(parsedWeight) ||
+          parsedWeight < 1 ||
+          parsedWeight > 100
+        ) {
+          throw new Error('同级权重必须为 1 到 100 的整数')
+        }
+        if (parsedWeight !== environment.weight) {
+          payload.weight = parsedWeight
         }
       }
       const updated = await api<GeminiEnvironment>(
@@ -719,7 +782,7 @@ function GeminiBasicPrefs({
           属主：{ownerLabel}
         </span>
       </div>
-      <div className='grid gap-3 sm:grid-cols-2'>
+      <div className='grid gap-3 sm:grid-cols-3'>
         <div className='space-y-1.5'>
           <Label htmlFor={`gemini-pref-name-${environment.id}`}>显示名称</Label>
           <Input
@@ -744,6 +807,22 @@ function GeminiBasicPrefs({
             value={concurrency}
             disabled={busy || save.isPending}
             onChange={(e) => setConcurrency(e.target.value)}
+          />
+        </div>
+        <div className='space-y-1.5'>
+          <Label htmlFor={`gemini-pref-weight-${environment.id}`}>
+            同级权重（1–100）
+          </Label>
+          <Input
+            id={`gemini-pref-weight-${environment.id}`}
+            type='number'
+            min={1}
+            max={100}
+            step={1}
+            placeholder='默认（10）'
+            value={weight}
+            disabled={busy || save.isPending}
+            onChange={(e) => setWeight(e.target.value)}
           />
         </div>
       </div>
@@ -866,7 +945,7 @@ function EnvironmentData({
         </dd>
       </div>
       <div>
-        <dt className='text-muted-foreground'>最近宿主推理</dt>
+        <dt className='text-muted-foreground'>最近连通与推理</dt>
         <dd>{geminiInferenceLabel(environment)}</dd>
         {environment.last_inference ? (
           <dd className='text-xs [overflow-wrap:anywhere] text-muted-foreground'>
@@ -940,7 +1019,7 @@ function EnvironmentData({
       </div>
       <div>
         <dt className='text-muted-foreground'>公共 API 端到端验证</dt>
-        <dd>未上报；宿主推理记录不等同于公共 API 成功</dd>
+        <dd>未上报（单账号连通测试不等同于全链路并发验证）</dd>
       </div>
       <div>
         <dt className='text-muted-foreground'>逐回合结算数据</dt>
@@ -1081,6 +1160,17 @@ function EnvironmentData({
           </dd>
         </div>
       ) : null}
+      {environment.auto_stop?.state === 'pending' ||
+      environment.auto_stop?.state === 'completed' ? (
+        <div className='sm:col-span-2 lg:col-span-3'>
+          <AutoStopBadge
+            vmId={environment.id}
+            isGemini
+            autoStop={environment.auto_stop}
+            canCancel={Boolean(perms.power || perms.admin)}
+          />
+        </div>
+      ) : null}
       {(() => {
         const notice = geminiEligibilityNotice(
           account,
@@ -1218,7 +1308,7 @@ function EnvironmentData({
       <div className='text-sm text-muted-foreground sm:col-span-2 lg:col-span-3'>
         <dt className='sr-only'>状态含义</dt>
         <dd>
-          授权和模型发现是前置状态，不代表推理已验证。宿主记录只来自已执行回合；配置不匹配或服务重启后不再显示旧记录，当前状态需重新验证。
+          授权状态、模型列表与真实对话属于不同阶段的验证；账号或代理变更、服务重启后，旧测试记录会自动失效，请重新发起测试确认。
         </dd>
       </div>
     </dl>
@@ -1293,10 +1383,12 @@ export function geminiInventoryOptions() {
 function GeminiDetails({
   environment,
   initialTab = 'account',
+  seats,
   children,
 }: {
   environment: GeminiEnvironment
   initialTab?: 'account' | 'proxy' | 'test'
+  seats?: GeminiSeats | null
   children: React.ReactNode
 }) {
   const [tab, setTab] = useState<'account' | 'proxy' | 'test'>(initialTab)
@@ -1324,7 +1416,11 @@ function GeminiDetails({
         value='proxy'
         className='pt-2 data-[state=inactive]:hidden'
       >
-        <GeminiProxyPanel environment={environment} active={tab === 'proxy'} />
+        <GeminiProxyPanel
+          environment={environment}
+          active={tab === 'proxy'}
+          seats={seats}
+        />
       </TabsContent>
       <TabsContent
         forceMount
@@ -1371,6 +1467,7 @@ export function GeminiAuthorizationChallenge({
 
   return (
     <form
+      autoComplete='off'
       className='space-y-2'
       onSubmit={(event) => {
         event.preventDefault()
@@ -1431,12 +1528,328 @@ export function GeminiAuthorizationChallenge({
   )
 }
 
+export function GeminiReauthPanel({
+  environmentId,
+  oauthAvailable,
+  oauthBlockedReason,
+  proxyReady,
+  busy,
+  submittingRt,
+  challenge,
+  code,
+  onCodeChange,
+  onStartOAuth,
+  onCompleteOAuth,
+  onSubmitRt,
+  onClose,
+}: {
+  environmentId: string
+  oauthAvailable: boolean
+  oauthBlockedReason?: string | null
+  proxyReady: boolean
+  busy: boolean
+  submittingRt: boolean
+  challenge: { attempt_id: string; url: string } | null
+  code: string
+  onCodeChange: (value: string) => void
+  onStartOAuth: () => void
+  onCompleteOAuth: () => void
+  onSubmitRt: (oauthAccount: GeminiOAuthImportPayload) => void
+  onClose?: () => void
+}) {
+  const [mode, setMode] = useState<'oauth' | 'rt'>(challenge ? 'oauth' : 'rt')
+  const [rtText, setRtText] = useState('')
+  const [parsed, setParsed] = useState<ParsedGeminiImportResult | null>(null)
+  const [selectedIdx, setSelectedIdx] = useState(0)
+  const [parseError, setParseError] = useState<string | null>(null)
+  const fileRef = useRef<HTMLInputElement>(null)
+  const parseSeq = useRef(0)
+
+  const rtAccounts = (parsed?.accounts ?? []).filter(
+    (item): item is Extract<typeof item, { kind: 'oauth' }> =>
+      item.kind === 'oauth' &&
+      item.hasRefreshToken &&
+      'refresh_token' in item.oauth_account
+  )
+  const selectedAccount = rtAccounts[selectedIdx] ?? rtAccounts[0] ?? null
+
+  const applyParsedResult = (result: ParsedGeminiImportResult) => {
+    const validRt = result.accounts.filter(
+      (item) =>
+        item.kind === 'oauth' &&
+        item.hasRefreshToken &&
+        'refresh_token' in item.oauth_account
+    )
+    setParsed(result)
+    setSelectedIdx(0)
+    if (!validRt.length) {
+      setParseError(
+        '未解析到有效的 Refresh Token（1//...）。请直接粘贴 RT 或包含 refresh_token 的原始 JSON。'
+      )
+    } else {
+      setParseError(null)
+    }
+  }
+
+  const handleTextChange = (raw: string) => {
+    parseSeq.current += 1
+    setRtText(raw)
+    setParsed(null)
+    setSelectedIdx(0)
+    setParseError(null)
+    if (!raw.trim()) return
+    try {
+      applyParsedResult(parseGeminiAccountImportText(raw))
+    } catch (error) {
+      setParseError(
+        error instanceof Error ? error.message : 'Refresh Token / JSON 解析失败'
+      )
+    }
+  }
+
+  const handleFileChange = (file: File | null) => {
+    const seq = ++parseSeq.current
+    setParsed(null)
+    setSelectedIdx(0)
+    setParseError(null)
+    if (!file) return
+    void readGeminiAccountImportFile(file)
+      .then((result) => {
+        if (parseSeq.current !== seq) return
+        setRtText('')
+        applyParsedResult(result)
+      })
+      .catch((error: unknown) => {
+        if (parseSeq.current !== seq) return
+        setParseError(
+          error instanceof Error ? error.message : '账号 JSON 文件解析失败'
+        )
+      })
+  }
+
+  const handleRtSubmit = (event: React.FormEvent) => {
+    event.preventDefault()
+    if (
+      !selectedAccount ||
+      !('refresh_token' in selectedAccount.oauth_account)
+    ) {
+      if (rtText.trim()) {
+        handleTextChange(rtText)
+      } else {
+        setParseError(
+          '请输入 Refresh Token（1//...）或选择包含 RT 的原始 JSON 文件。'
+        )
+      }
+      return
+    }
+    onSubmitRt(selectedAccount.oauth_account)
+  }
+
+  return (
+    <div
+      data-gemini-reauth-panel=''
+      className='space-y-3 rounded-lg border border-border/80 bg-muted/25 p-3.5'
+    >
+      <div className='flex flex-wrap items-center justify-between gap-2'>
+        <div
+          role='tablist'
+          aria-label='重新授权方式'
+          className='inline-flex rounded-md border border-border/80 bg-background p-0.5'
+        >
+          <button
+            type='button'
+            role='tab'
+            aria-selected={mode === 'rt'}
+            onClick={() => setMode('rt')}
+            className={cn(
+              'inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors',
+              mode === 'rt'
+                ? 'bg-primary text-primary-foreground'
+                : 'text-muted-foreground hover:text-foreground'
+            )}
+          >
+            <KeyRound className='size-3.5' aria-hidden='true' />
+            RT / JSON 登录
+          </button>
+          <button
+            type='button'
+            role='tab'
+            aria-selected={mode === 'oauth'}
+            onClick={() => setMode('oauth')}
+            className={cn(
+              'inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors',
+              mode === 'oauth'
+                ? 'bg-primary text-primary-foreground'
+                : 'text-muted-foreground hover:text-foreground'
+            )}
+          >
+            <ExternalLink className='size-3.5' aria-hidden='true' />
+            OAuth 浏览器授权
+          </button>
+        </div>
+        {onClose ? (
+          <Button
+            type='button'
+            size='sm'
+            variant='ghost'
+            className='h-7 px-2 text-xs text-muted-foreground'
+            disabled={busy}
+            onClick={onClose}
+          >
+            收起
+          </Button>
+        ) : null}
+      </div>
+
+      {mode === 'rt' ? (
+        <form
+          autoComplete='off'
+          className='space-y-3'
+          onSubmit={handleRtSubmit}
+        >
+          <div className='flex flex-wrap items-center justify-between gap-2'>
+            <Label
+              htmlFor={`gemini-rt-input-${environmentId}`}
+              className='text-xs'
+            >
+              粘贴 Refresh Token（1//...）或原始凭据 JSON
+            </Label>
+            <div className='flex items-center gap-2'>
+              <input
+                ref={fileRef}
+                type='file'
+                accept='.json,application/json,text/plain'
+                className='sr-only'
+                onChange={(e) => {
+                  const file = e.target.files?.[0] ?? null
+                  handleFileChange(file)
+                  e.target.value = ''
+                }}
+              />
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                className='h-7 gap-1 px-2 text-xs'
+                disabled={busy}
+                onClick={() => fileRef.current?.click()}
+              >
+                <Upload className='size-3.5' aria-hidden='true' />
+                选择 JSON 文件
+              </Button>
+            </div>
+          </div>
+          <Textarea
+            id={`gemini-rt-input-${environmentId}`}
+            rows={4}
+            spellCheck={false}
+            placeholder='粘贴 1//... Refresh Token，或粘贴此前下载的原始 JSON（支持 Antigravity / CPA / sub2api 格式）'
+            className='font-mono text-xs leading-relaxed'
+            value={rtText}
+            onChange={(e) => handleTextChange(e.target.value)}
+            disabled={busy}
+          />
+          {rtAccounts.length > 1 ? (
+            <div className='space-y-1'>
+              <Label
+                htmlFor={`gemini-rt-account-select-${environmentId}`}
+                className='text-xs'
+              >
+                检测到多个含 RT 账号，请选择要写入当前槽位的账号
+              </Label>
+              <select
+                id={`gemini-rt-account-select-${environmentId}`}
+                className='h-8 w-full rounded-md border border-input bg-background px-2 text-xs'
+                value={selectedIdx}
+                onChange={(e) => setSelectedIdx(Number(e.target.value) || 0)}
+                disabled={busy}
+              >
+                {rtAccounts.map((acc, idx) => (
+                  <option key={`${acc.label}-${idx}`} value={idx}>
+                    {acc.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ) : null}
+          {selectedAccount ? (
+            <p
+              role='status'
+              className='rounded border border-[color:var(--status-ok)]/30 bg-[color:var(--status-ok-bg)] px-2.5 py-1.5 text-xs text-[color:var(--status-ok)]'
+            >
+              已解析有效 Refresh Token（
+              {GEMINI_IMPORT_FORMAT_LABELS[selectedAccount.format]}
+              {selectedAccount.email ? ` · ${selectedAccount.email}` : ''}
+              ），提交后将原地刷新并写入当前槽位，不改变槽位 ID、归属与配置。
+            </p>
+          ) : null}
+          {parseError ? (
+            <p role='alert' className='text-xs text-destructive'>
+              {parseError}
+            </p>
+          ) : null}
+          {!proxyReady ? (
+            <p role='alert' className='text-xs text-destructive'>
+              当前绑定的代理不可用，请先修复或更换代理再进行 RT 重新授权。
+            </p>
+          ) : null}
+          <div className='flex flex-wrap items-center gap-2'>
+            <Button
+              type='submit'
+              size='sm'
+              loading={submittingRt}
+              disabled={busy || !proxyReady || !selectedAccount}
+            >
+              使用 RT 重新授权
+            </Button>
+          </div>
+        </form>
+      ) : (
+        <div className='space-y-3'>
+          <p className='text-xs text-muted-foreground'>
+            通过当前环境绑定的代理生成官方 Google OAuth
+            授权链接，并在浏览器登录后粘贴回调码完成换绑。
+          </p>
+          {oauthBlockedReason ? (
+            <p role='alert' className='text-xs text-destructive'>
+              {oauthBlockedReason}
+            </p>
+          ) : null}
+          {!challenge ? (
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              disabled={busy || !oauthAvailable || !proxyReady}
+              onClick={onStartOAuth}
+            >
+              获取 Google 授权链接
+            </Button>
+          ) : (
+            <GeminiAuthorizationChallenge
+              key={challenge.attempt_id}
+              environmentId={environmentId}
+              url={challenge.url}
+              code={code}
+              busy={busy}
+              onCodeChange={onCodeChange}
+              onSubmit={onCompleteOAuth}
+            />
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 export function GeminiEnvironments({
   environmentId,
   initialTab,
+  initialReauthOpen = false,
 }: {
   environmentId?: string
   initialTab?: 'account' | 'proxy' | 'test'
+  initialReauthOpen?: boolean
 }) {
   const isImport = !environmentId
   const client = useQueryClient()
@@ -1453,6 +1866,13 @@ export function GeminiEnvironments({
   const globalTelemetryEnabled = geminiConfig.data?.telemetry_enabled ?? true
   const proxyPool = proxies.data?.proxies ?? []
   const exits = proxyPool.filter((proxy) => isGeminiProxy(proxy))
+  // Gemini seats per row (`bind_limit_gemini`), counted from this inventory.
+  // A new environment is only offered rows with a free seat.
+  const seats = geminiSeats(
+    proxies.data?.config?.bind_limit_gemini,
+    inventory.data?.environments
+  )
+  const openExits = exits.filter((proxy) => geminiProxyHasSeat(proxy.id, seats))
   const busy = useGeminiBusy()
   const now = useNow(60_000)
   const [name, setName] = useState('')
@@ -1469,6 +1889,16 @@ export function GeminiEnvironments({
     useState<ParsedGeminiImportResult | null>(null)
   const [accountImportIndex, setAccountImportIndex] = useState(0)
   const [batchImport, setBatchImport] = useState(false)
+  // Accounts a batch import would skip for want of a free Gemini seat.
+  const batchSeatsShort =
+    batchImport && proxyId && accountImport && accountImport.accounts.length > 1
+      ? geminiBatchProxyIds(
+          proxyId,
+          openExits,
+          accountImport.accounts.length,
+          seats
+        ).filter((id) => !id).length
+      : 0
   const [batchImportSummary, setBatchImportSummary] = useState<string | null>(
     null
   )
@@ -1479,6 +1909,7 @@ export function GeminiEnvironments({
   const [challenge, setChallenge] = useState<
     (Authorization & { id: string }) | null
   >(null)
+  const [reauthOpen, setReauthOpen] = useState(initialReauthOpen)
   const [code, setCode] = useState('')
   const [deleteId, setDeleteId] = useState<string | null>(null)
   const [createdId, setCreatedId] = useState<string | null>(null)
@@ -1570,8 +2001,11 @@ export function GeminiEnvironments({
       type:
         | 'create'
         | 'authorize'
+        | 'authorize_rt'
         | 'complete'
+        | 'download_json'
         | 'disable'
+        | 'enable'
         | 'delete'
         | 'refresh'
         | 'usage'
@@ -1579,6 +2013,7 @@ export function GeminiEnvironments({
         | 'release_seat'
         | 'sync_subscription'
       id?: string
+      oauthAccount?: GeminiOAuthImportPayload
     }) => {
       const resource = `${ROOT}/environments${action.id ? `/${encodeURIComponent(action.id)}` : ''}`
       if (action.type === 'create') {
@@ -1599,18 +2034,30 @@ export function GeminiEnvironments({
           const prefix = name.trim()
           const created: GeminiEnvironment[] = []
           const failures: string[] = []
+          // Each account takes its own Gemini seat, starting with the chosen row.
+          const itemProxyIds = geminiBatchProxyIds(
+            proxyId,
+            openExits,
+            parsedResult.accounts.length,
+            seats
+          )
           for (let idx = 0; idx < parsedResult.accounts.length; idx += 1) {
             const item = parsedResult.accounts[idx]
             const itemName = (
               item.suggestedName ||
               (prefix ? `${prefix}-${idx + 1}` : `gemini-${idx + 1}`)
             ).slice(0, 80)
+            const itemProxyId = itemProxyIds[idx]
+            if (!itemProxyId) {
+              failures.push(`${itemName}: 没有空的 Gemini 代理席位`)
+              continue
+            }
             try {
               const environment = await api<GeminiEnvironment>(resource, {
                 method: 'POST',
                 body: JSON.stringify({
                   name: itemName,
-                  proxy_id: proxyId,
+                  proxy_id: itemProxyId,
                   auth_method: item.kind === 'api_key' ? 'api_key' : 'oauth',
                   telemetry_enabled: telemetryEnabled,
                   ...(item.kind === 'oauth'
@@ -1715,7 +2162,29 @@ export function GeminiEnvironments({
           method: 'POST',
         })
         setChallenge({ ...auth, id: action.id })
+        setReauthOpen(true)
         setCode('')
+        return
+      }
+      if (action.type === 'authorize_rt' && action.id && action.oauthAccount) {
+        const updated = await reauthorizeGeminiWithRt(
+          action.id,
+          action.oauthAccount
+        )
+        if (updated && typeof updated === 'object' && 'id' in updated) {
+          await syncGeminiEnvironment(client, updated)
+        }
+        setReauthOpen(false)
+        toast.success('已通过 RT 完成重新授权')
+      }
+      if (action.type === 'download_json' && action.id) {
+        const payload = await fetchGeminiCredentialJson(action.id)
+        const filename = triggerGeminiCredentialJsonDownload(payload, action.id)
+        toast.success(
+          payload.has_refresh_token
+            ? `已下载原始 JSON（含 RT）：${filename}`
+            : `已下载原始 JSON（不含 RT）：${filename}`
+        )
         return
       }
       if (action.type === 'complete') {
@@ -1729,9 +2198,16 @@ export function GeminiEnvironments({
             code: code.trim(),
           }),
         })
+        setReauthOpen(false)
       }
       if (action.type === 'disable')
         await api(`${resource}/disable`, { method: 'POST' })
+      if (action.type === 'enable' && action.id) {
+        const payload = await enableGeminiEnvironment(action.id)
+        const updated = unwrapGeminiEnvironment(payload)
+        if (updated) await syncGeminiEnvironment(client, updated)
+        toast.success('已启用 Gemini 环境')
+      }
       if (action.type === 'refresh')
         await api(`${resource}/refresh`, { method: 'POST' })
       if (action.type === 'usage' && action.id) {
@@ -1813,21 +2289,33 @@ export function GeminiEnvironments({
           <Button
             type='button'
             variant='outline'
-            disabled={
-              busy ||
-              !canInstall ||
-              Boolean(inventory.data.oauth_runtime_issue) ||
-              environment.proxy_ready === false
-            }
-            onClick={() =>
-              operation.mutate({ type: 'authorize', id: environment.id })
-            }
+            disabled={busy || environment.proxy_ready === false}
+            onClick={() => setReauthOpen((open) => !open)}
           >
             {environment.oauth_imported
               ? '完成官方 Google 授权'
               : environment.auth_state === 'authorized'
                 ? '重新授权'
                 : 'Google 授权'}
+          </Button>
+        ) : null}
+        {environment.auth_method !== 'api_key' ? (
+          <Button
+            type='button'
+            variant='outline'
+            disabled={busy}
+            loading={
+              operation.isPending &&
+              operation.variables?.type === 'download_json' &&
+              operation.variables?.id === environment.id
+            }
+            title='下载宿主机当前保存的原始 OAuth 凭据 JSON（含 Refresh Token）'
+            onClick={() =>
+              operation.mutate({ type: 'download_json', id: environment.id })
+            }
+          >
+            <Download className='size-4' aria-hidden='true' />
+            下载原始 JSON
           </Button>
         ) : null}
         {environment.auth_method === 'oauth' &&
@@ -1843,7 +2331,7 @@ export function GeminiEnvironments({
               operation.variables?.type === 'usage' &&
               operation.variables?.id === environment.id
             }
-            title='通过 agy /usage 立即探测当前账号最新可用额度'
+            title='立即通过隔离通道查询该 Google 账号最新的官方配额（5 小时 / 7 天窗口）'
             onClick={() =>
               operation.mutate({ type: 'usage', id: environment.id })
             }
@@ -1928,6 +2416,18 @@ export function GeminiEnvironments({
             </Button>
           </>
         ) : null}
+        {environment.auth_state === 'disabled' ? (
+          <Button
+            type='button'
+            variant='outline'
+            disabled={busy}
+            onClick={() =>
+              operation.mutate({ type: 'enable', id: environment.id })
+            }
+          >
+            启用
+          </Button>
+        ) : null}
         <Button
           type='button'
           variant='outline'
@@ -1974,19 +2474,51 @@ export function GeminiEnvironments({
           />
         )
       ) : null}
-      {payloadReady &&
-      challenge?.id === environment.id &&
-      environment.auth_state === 'authorizing' ? (
-        <GeminiAuthorizationChallenge
-          key={challenge.attempt_id}
+      {environment.auth_method !== 'api_key' &&
+      (reauthOpen ||
+        (payloadReady &&
+          challenge?.id === environment.id &&
+          environment.auth_state === 'authorizing')) ? (
+        <GeminiReauthPanel
           environmentId={environment.id}
-          url={challenge.url}
-          code={code}
+          oauthAvailable={canInstall && !inventory.data.oauth_runtime_issue}
+          oauthBlockedReason={
+            inventory.data.oauth_runtime_issue
+              ? OAUTH_ISSUES[inventory.data.oauth_runtime_issue]
+              : !canInstall
+                ? '请先安装并激活 Gemini 载荷后再使用浏览器 OAuth 授权。'
+                : null
+          }
+          proxyReady={environment.proxy_ready !== false}
           busy={busy}
+          submittingRt={
+            operation.isPending &&
+            operation.variables?.type === 'authorize_rt' &&
+            operation.variables?.id === environment.id
+          }
+          challenge={
+            payloadReady &&
+            challenge?.id === environment.id &&
+            environment.auth_state === 'authorizing'
+              ? challenge
+              : null
+          }
+          code={code}
           onCodeChange={setCode}
-          onSubmit={() =>
+          onStartOAuth={() =>
+            operation.mutate({ type: 'authorize', id: environment.id })
+          }
+          onCompleteOAuth={() =>
             operation.mutate({ type: 'complete', id: environment.id })
           }
+          onSubmitRt={(oauthAccount) =>
+            operation.mutate({
+              type: 'authorize_rt',
+              id: environment.id,
+              oauthAccount,
+            })
+          }
+          onClose={() => setReauthOpen(false)}
         />
       ) : null}
     </div>
@@ -2054,6 +2586,7 @@ export function GeminiEnvironments({
       ) : null}
       {isImport ? (
         <form
+          autoComplete='off'
           className='space-y-3'
           onSubmit={(event) => {
             event.preventDefault()
@@ -2150,6 +2683,7 @@ export function GeminiEnvironments({
                   id='gemini-account-paste'
                   rows={3}
                   spellCheck={false}
+                  {...NO_AUTOFILL_INPUT_PROPS}
                   disabled={operation.isPending}
                   placeholder='[{"email": "user@example.com", "refresh_token": "1//..."}] 或直接粘贴 1//...'
                   className='block w-full rounded-md border bg-background px-3 py-2 font-mono text-xs'
@@ -2189,8 +2723,19 @@ export function GeminiEnvironments({
                           }
                         />
                         批量导入全部 {accountImport.accounts.length}{' '}
-                        个账号（共用所选代理）
+                        {seats
+                          ? '个账号（每个账号各占一条代理的 Gemini 席位，从所选代理开始往下排）'
+                          : '个账号（共用所选代理）'}
                       </label>
+                      {batchImport && batchSeatsShort > 0 ? (
+                        <p
+                          role='status'
+                          className='text-xs text-muted-foreground'
+                        >
+                          有空位的代理不够，最后 {batchSeatsShort}{' '}
+                          个账号会跳过。
+                        </p>
+                      ) : null}
                       {!batchImport ? (
                         <div className='space-y-1.5'>
                           <Label htmlFor='gemini-import-account'>
@@ -2297,12 +2842,17 @@ export function GeminiEnvironments({
               onChange={(event) => setProxyId(event.target.value)}
             >
               <option value=''>选择 SOCKS5 / HTTP 代理</option>
-              {exits.map((proxy) => (
+              {openExits.map((proxy) => (
                 <option key={proxy.id} value={proxy.id}>
                   {geminiProxyOptionLabel(proxy)}
                 </option>
               ))}
             </select>
+            {seats && exits.length && !openExits.length ? (
+              <p role='status' className='text-xs text-muted-foreground'>
+                {geminiSeatsFullText(seats.limit)}
+              </p>
+            ) : null}
           </div>
           <div className='space-y-1.5'>
             <span className='block text-sm font-medium'>Clearcut 遥测</span>
@@ -2335,7 +2885,7 @@ export function GeminiEnvironments({
                 ((!accountFile && !accountText.trim()) ||
                   Boolean(accountImportError) ||
                   !selectedImportAccount)) ||
-              !exits.some((proxy) => proxy.id === proxyId)
+              !openExits.some((proxy) => proxy.id === proxyId)
             }
           >
             {authMethod === 'oauth_file'
@@ -2354,7 +2904,11 @@ export function GeminiEnvironments({
         <GeminiOperationError error={operation.error} />
       ) : null}
       {environment && !isImport ? (
-        <GeminiDetails environment={environment} initialTab={initialTab}>
+        <GeminiDetails
+          environment={environment}
+          initialTab={initialTab}
+          seats={seats}
+        >
           {account}
         </GeminiDetails>
       ) : (

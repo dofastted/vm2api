@@ -45,6 +45,8 @@ import {
   isHeadlessBridgeCaps,
   KERNEL_NATIVE_SLOT_COUNT,
   NATIVE_MULTISESSION_PROFILE,
+  normalizeModeBBuilderProfile,
+  normalizeModeBMaxBuilders,
   normalizeSessionIdleTtlSeconds,
   resolveSessionSlots,
   LOCAL_CRAG_CLAUDE,
@@ -56,6 +58,7 @@ import {
   resolveKernelDataplane,
   resolveSlotPersonaPreset,
   resolveSlotShmProfile,
+  supportsModeBAdaptiveBuildersKernel,
   supportsSlotMachineProfileKernel,
 } from '../vm/slot-engine.mjs'
 import {
@@ -70,7 +73,7 @@ import {
 import { slotHost } from '../vm/slot-host.mjs'
 import { slotClaudeDir, slotHome } from '../vm/slot-identity.mjs'
 import { repairClaudeConfigFromBackup } from '../vm/claude-config-repair.mjs'
-import { buildNativeTelemetry } from '../vm/native-telemetry.mjs'
+import { buildNativeTelemetry, telemetryAuditRetentionDays } from '../vm/native-telemetry.mjs'
 import { defaultSeedPolicy, isTelemetryEnabled } from '../protocol/seed-policy.mjs'
 import { RETIRE_LEGACY_TELEMETRY, retireScriptVerdict } from '../vm/slot-process-status.mjs'
 import { checkCragLicense } from '../vm/crag-license.mjs'
@@ -1285,6 +1288,13 @@ async function startRustKernel(
   )
 }
 
+export function buildKernelLaunchEnv(env = process.env) {
+  const launchEnv = ['KIN_SUBMIT_WAIT_MS=30000', 'KIN_SLOT_MAX_LIFETIME_SECS=604800']
+  const specPath = String(env?.CRAG_PROTOCOL_SPEC_PATH || '').trim()
+  if (specPath) launchEnv.push(`CRAG_PROTOCOL_SPEC_PATH=${specPath}`)
+  return launchEnv
+}
+
 async function launchRustKernel(
   exec,
   {
@@ -1366,7 +1376,7 @@ async function launchRustKernel(
     : await runDockerExec(
         execArgv(exec, cpuLimited ? kernelCpuCommand(argv) : argv, {
           detach: true,
-          env: ['KIN_SUBMIT_WAIT_MS=30000', 'KIN_SLOT_MAX_LIFETIME_SECS=604800'],
+          env: buildKernelLaunchEnv(),
         }),
         { timeoutMs: Math.min(timeoutMs, 5000) },
       )
@@ -1627,6 +1637,7 @@ export function writeKernelConfig(
     ...(!host.native && !isCodexVm(target) ? { telemetry: buildNativeTelemetry(target, projectRoot, routing) } : {}),
   }
   if (dataplane === 'crag' && resolveCragKernelVersion(target, kernelRouting) === 'v2' && !host.native) {
+    config.telemetry.audit_retention_days = telemetryAuditRetentionDays(routing, projectRoot)
     config.session_slots = Math.min(requestedCragSessionSlots(target, routing, kernelRouting), config.slots_per_worker)
     config.prewarm_enabled = kernelRouting.inference?.prewarm_enabled === true
     config.crag_kernel_version = 'v2'
@@ -1640,6 +1651,28 @@ export function writeKernelConfig(
       config.memory_high_mib = multisessionCap.memoryHighMiB
     } else if (shmProfile === CO_LOCATED_SHM_PROFILE) {
       config.shm_profile = CO_LOCATED_SHM_PROFILE
+    }
+    const modeBBuilderProfile =
+      routing == null
+        ? normalizeModeBBuilderProfile(previous.mode_b_builder_profile)
+        : normalizeModeBBuilderProfile(routing?.inference?.mode_b_builder_profile)
+    const modeBMaxBuilders =
+      routing == null
+        ? normalizeModeBMaxBuilders(previous.mode_b_max_builders)
+        : normalizeModeBMaxBuilders(routing?.inference?.mode_b_max_builders)
+    const kernelSupportsModeBAdaptive = supportsModeBAdaptiveBuildersKernel({
+      manifest: activeCragManifest,
+      capabilities: capabilities || target?.workerStatus?.capabilities || null,
+    })
+    // Emit `mode_b_builder_profile` when explicitly non-default or when the active CRAG kernel
+    // advertises `mode_b_adaptive_builders_v1` (crag-v2 config.rs has #[serde(flatten)] extra so
+    // older kernels safely ignore unknown fields, while omitting default "auto" on legacy kernels
+    // avoids unnecessary kernel.json churn during upgrades).
+    if (modeBBuilderProfile !== 'auto' || kernelSupportsModeBAdaptive) {
+      config.mode_b_builder_profile = modeBBuilderProfile
+    }
+    if (modeBMaxBuilders != null) {
+      config.mode_b_max_builders = modeBMaxBuilders
     }
     const slotCustomOs =
       resolvedClaude.customOs ||
@@ -1771,7 +1804,9 @@ export function writeKernelConfig(
       config.runtime_variant === 'crag-v2' &&
       (previous.session_slots !== config.session_slots ||
         previous.prewarm_enabled !== config.prewarm_enabled ||
-        (previous.shm_profile || '') !== (config.shm_profile || '')),
+        (previous.shm_profile || '') !== (config.shm_profile || '') ||
+        (previous.mode_b_builder_profile || 'auto') !== (config.mode_b_builder_profile || 'auto') ||
+        (previous.mode_b_max_builders ?? null) !== (config.mode_b_max_builders ?? null)),
     persona_preset: config.persona_preset,
   }
 }
@@ -1788,12 +1823,14 @@ export function syncClaudeKernelConfigs(projectRoot, routing, onSessionPolicyCha
   if (!projectRoot) return { updated: 0, skipped: 0 }
   let updated = 0
   let skipped = 0
-  for (const { id } of listVms(projectRoot)) {
-    const vm = getVm(projectRoot, id)
-    if (!vm || isCodexVm(vm)) {
+  for (const listed of listVms(projectRoot)) {
+    if (isCodexVm(listed)) continue
+    const vm = getVm(projectRoot, listed.id)
+    if (!vm) {
       skipped += 1
       continue
     }
+    if (isCodexVm(vm)) continue
     try {
       const written = writeKernelConfig(projectRoot, vm, { routing })
       if (written?.changed) updated += 1
@@ -1803,7 +1840,7 @@ export function syncClaudeKernelConfigs(projectRoot, routing, onSessionPolicyCha
       console.error(
         JSON.stringify({
           event: 'kernel_persona_sync_failed',
-          vm_id: id,
+          vm_id: listed.id,
           error: String(error?.message || error),
         }),
       )

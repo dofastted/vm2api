@@ -12,7 +12,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
 import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
@@ -42,9 +42,9 @@ function claudeVm(id, tier, priority) {
   }
 }
 
-function setup(t, { vms, routing, accounts = {} }) {
+async function setup(t, { vms, routing, accounts = {} }) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-m3-home-'))
-  const db = createDatabase({ dbPath: path.join(tmp, 'kin.db') })
+  const { db, close } = await openTestDatabase({ prefix: 'm3_home' })
   const state = { vms, routing }
   const accountQuota = {
     repo: { get: (id) => accounts[id] || null, list: () => Object.values(accounts) },
@@ -66,7 +66,7 @@ function setup(t, { vms, routing, accounts = {} }) {
   })
   t.after(async () => {
     await runtime.shutdown({ drain: false, stopProcess: true })
-    db.close()
+    await close()
     fs.rmSync(tmp, { recursive: true, force: true })
   })
   return { runtime, state, accountQuota }
@@ -106,7 +106,7 @@ const SLOT_BUSY = {
 }
 
 async function boot(t, failover) {
-  const { runtime } = setup(t, { vms: VMS(), routing: { pool: {} } })
+  const { runtime } = await setup(t, { vms: VMS(), routing: { pool: {} } })
   await runtime.start({ waitMs: 5_000, startLoops: false })
   await runtime.pushTelemetryNow()
   const runner = new FailoverRunner({

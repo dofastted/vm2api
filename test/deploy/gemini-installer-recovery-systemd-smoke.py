@@ -66,7 +66,7 @@ def service():
     with (state / "service.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if "--fail" in sys.argv:
-            add_network(state, 255, 31008)
+            add_network(state, 255, 31256)
             raise SystemExit(7)
         expected = json.loads((FIXTURE / "expected.json").read_text())
         assert all(digest(Path(path)) == value for path, value in expected.items()), "mixed runtime started"
@@ -159,9 +159,13 @@ WantedBy=multi-user.target
                     target = HOST / relative
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(ROOT / relative, target)
+                if failure == "first-copy":
+                    # Simulate the upstream 256-slot host before offline recovery was added.
+                    host_script = HOST / "scripts/gemini-host.py"
+                    host_script.write_text(host_script.read_text().replace("--recover-networks-only", "--unavailable-in-old-release"))
                 original_unit = local_unit if layout == "local" else vendor_unit
                 original_unit.write_text(unit_text)
-                journal = add_network(STATE, 8, 29008)
+                journal = add_network(STATE, 8, 29256)
                 owned_record = journal.read_text()
                 if failure == "cleanup-persistent":
                     mismatched = json.loads(owned_record)

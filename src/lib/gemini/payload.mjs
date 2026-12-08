@@ -366,8 +366,43 @@ export function readPinnedCragGeminiPublicKeySha256(projectRoot) {
   try {
     const raw = readRegularSync(path.join(projectRoot, 'deploy', 'payload.json'), 256 * 1024)
     const release = JSON.parse(raw.toString('utf8'))
-    const sha = release?.geminiDefaultLinuxAmd64?.assets?.['crag-license-public.pem']?.sha256
+    const sha = release?.geminiPublicKeyPin?.['crag-license-public.pem']?.sha256
     return typeof sha === 'string' && HEX64.test(sha) ? sha : null
+  } catch {
+    return null
+  }
+}
+
+export function readPinnedCragGeminiAuthority(projectRoot) {
+  if (!projectRoot || typeof projectRoot !== 'string') return null
+  try {
+    const raw = readRegularSync(path.join(projectRoot, 'deploy', 'payload.json'), 256 * 1024)
+    const release = JSON.parse(raw.toString('utf8'))
+    const gem = release?.geminiPublicKeyPin?.issuer_public_key_pem
+      ? release.geminiPublicKeyPin
+      : release?.geminiDefaultLinuxAmd64
+    const pemText = typeof gem?.issuer_public_key_pem === 'string' ? gem.issuer_public_key_pem : ''
+    const issuerId = typeof gem?.issuer_public_key_id === 'string' ? gem.issuer_public_key_id : ''
+    const payloadKeyId = typeof gem?.payload_key_id === 'string' ? gem.payload_key_id : ''
+    const expectedPemSha =
+      release?.geminiPublicKeyPin?.['crag-license-public.pem']?.sha256 ||
+      release?.geminiDefaultLinuxAmd64?.assets?.['crag-license-public.pem']?.sha256
+    if (!pemText.trim() || !HEX64.test(issuerId) || !HEX64.test(payloadKeyId)) return null
+    const pemBuf = Buffer.from(pemText, 'utf8')
+    if (typeof expectedPemSha === 'string' && HEX64.test(expectedPemSha)) {
+      if (createHash('sha256').update(pemBuf).digest('hex') !== expectedPemSha) return null
+    }
+    const publicKey = createPublicKey(pemBuf)
+    const publicKeyBytes = rawEd25519Bytes(publicKey)
+    if (createHash('sha256').update(publicKeyBytes).digest('hex') !== issuerId) return null
+    return {
+      product: CRAG_GEMINI_PRODUCT,
+      publicKey,
+      publicKeyBytes,
+      issuerId,
+      payloadKeyId,
+      pinned: true,
+    }
   } catch {
     return null
   }

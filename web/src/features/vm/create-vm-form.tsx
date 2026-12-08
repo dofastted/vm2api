@@ -142,6 +142,7 @@ const MEMORY_SHORT: Record<VmMemoryOption, string> = {
   '1g': '1G',
   '1536m': '1.5G',
   '2g': '2G',
+  '3g': '3G',
   '4g': '4G',
   '8g': '8G',
   '16g': '16G',
@@ -249,6 +250,31 @@ export function resolveCreateVmDefaults(input: {
   }
 }
 
+/** 推导有效运行形态：GPT 默认宿主机服务（可选切回容器/KVM），Claude 仅容器/KVM。 */
+export function resolveCreateVmRuntime(input: {
+  platform: Platform
+  defaultRuntime: RuntimeType
+  runtimeOverride: RuntimeType | null
+  kvmBlocked: boolean
+}): RuntimeType {
+  const fallback: RuntimeType =
+    input.platform === 'openai'
+      ? 'host'
+      : input.defaultRuntime === 'host'
+        ? 'docker'
+        : input.defaultRuntime
+  const candidate: RuntimeType =
+    input.runtimeOverride == null
+      ? fallback
+      : input.platform !== 'openai' && input.runtimeOverride === 'host'
+        ? fallback
+        : input.runtimeOverride
+  if (candidate === 'kvm' && input.kvmBlocked) {
+    return input.platform === 'openai' ? 'host' : 'docker'
+  }
+  return candidate
+}
+
 /**
  * 创建槽位的全部草稿状态 + 提交。表单与规格单是同一份草稿的两种呈现，
  * 所以状态放在外层，导入流程把规格单放右栏，弹窗把它省掉。
@@ -287,7 +313,8 @@ export function useCreateVmDraft({
   const createOptions = useQuery(vmCreateOptionsQueryOptions())
   const vmCfg = normalizeVmConfig(createOptions.data?.vm)
   const platform = platformOverride ?? vmCfg.default_platform
-  const preferredRuntime = runtimeOverride ?? vmCfg.default_runtime
+  const preferredRuntime: RuntimeType =
+    runtimeOverride ?? (platform === 'openai' ? 'host' : vmCfg.default_runtime)
   const memory = memoryOverride ?? vmCfg.memory
   const vcpus = vcpusOverride ?? vmCfg.vcpus
   const diskGb = diskOverride ?? vmCfg.disk_gb
@@ -298,7 +325,11 @@ export function useCreateVmDraft({
       : rawPreferredKernel
 
   const typedName = name.trim()
-  const placement = usePlacement(placementKernel, preferredRuntime, nodeId)
+  const placement = usePlacement(
+    placementKernel,
+    preferredRuntime === 'host' ? 'docker' : preferredRuntime,
+    platform === 'openai' ? undefined : nodeId
+  )
   const disabledReason = cragDisabledReason(
     placement,
     createOptions.data?.crag_supported,
@@ -352,12 +383,21 @@ export function useCreateVmDraft({
   const kvmBlocked =
     !placement.nodeId &&
     (kvmAvail.status === 'disabled' || kvmAvail.status === 'unknown')
-  // 宿主不支持时静默回落容器，不提交一个必然 409 的形态。
-  const runtimeType: RuntimeType =
-    preferredRuntime === 'kvm' && kvmBlocked ? 'docker' : preferredRuntime
+  // OpenAI/Codex 默认走宿主机服务（不使用容器 / KVM），也允许按需显式改选 Docker / KVM；
+  // Claude 槽仅支持 Docker / KVM，宿主不支持 KVM 时静默回落容器。
+  const runtimeType = resolveCreateVmRuntime({
+    platform,
+    defaultRuntime: vmCfg.default_runtime,
+    runtimeOverride,
+    kvmBlocked,
+  })
+  const isHostCodex = platform === 'openai' && runtimeType === 'host'
   const kvmPending =
-    runtimeType === 'kvm' && !placement.nodeId && kvmAvail.status === 'loading'
-  const exit = useCreateExit(placement.nodeId)
+    !isHostCodex &&
+    runtimeType === 'kvm' &&
+    !placement.nodeId &&
+    kvmAvail.status === 'loading'
+  const exit = useCreateExit(platform === 'openai' ? '' : placement.nodeId)
   const wantsExit = after !== 'idle'
   const [desktop, setDesktop] = useState(false)
   // 桌面伴生仅管理员可开（后端同口径），且只对 Claude 容器槽有意义。
@@ -370,26 +410,40 @@ export function useCreateVmDraft({
     mutationFn: async () => {
       // 纯非 ASCII 名称（如「测试槽」）清洗后为空：不发 id，让后端自动编号。
       const id = typedName ? vmIdOf(typedName) || undefined : undefined
-      const nodeId = placement.nodeId
+      const nodeId = platform === 'openai' ? '' : placement.nodeId
+      const payload = isHostCodex
+        ? {
+            id,
+            ...(typedName ? { name: typedName } : {}),
+            locale,
+            // 「自动」是纯 UI 哨兵值，不发给后端。
+            region: region === VM_REGION_AUTO ? undefined : region,
+            ...deriveAfter(after),
+            platform,
+            family: 'codex',
+            runtime_type: 'host' as const,
+            ...(wantsExit && exit.proxyId ? { proxy_id: exit.proxyId } : {}),
+          }
+        : {
+            id,
+            ...(typedName ? { name: typedName } : {}),
+            kernel: effectiveKernel,
+            locale,
+            // 「自动」是纯 UI 哨兵值，不发给后端。
+            region: region === VM_REGION_AUTO ? undefined : region,
+            // 并发、权重不在创建时定：后端按设置里的全局默认（Claude / OpenAI 各自）填。
+            ...deriveAfter(after),
+            platform,
+            family: platform === 'openai' ? 'codex' : 'claude',
+            ...(platform === 'anthropic' ? { dataplane } : {}),
+            ...(nodeId ? { node_id: nodeId } : {}),
+            ...(wantsExit && exit.proxyId ? { proxy_id: exit.proxyId } : {}),
+            ...(desktopAllowed && desktop ? { desktop: true } : {}),
+            ...createMachinePayload({ runtimeType, memory, vcpus, diskGb }),
+          }
       const data = await api<CreateVmResponse>('/api/panel/vms/create', {
         method: 'POST',
-        body: JSON.stringify({
-          id,
-          ...(typedName ? { name: typedName } : {}),
-          kernel: effectiveKernel,
-          locale,
-          // 「自动」是纯 UI 哨兵值，不发给后端。
-          region: region === VM_REGION_AUTO ? undefined : region,
-          // 并发、权重不在创建时定：后端按设置里的全局默认（Claude / OpenAI 各自）填。
-          ...deriveAfter(after),
-          platform,
-          family: platform === 'openai' ? 'codex' : 'claude',
-          ...(platform === 'anthropic' ? { dataplane } : {}),
-          ...(nodeId ? { node_id: nodeId } : {}),
-          ...(wantsExit && exit.proxyId ? { proxy_id: exit.proxyId } : {}),
-          ...(desktopAllowed && desktop ? { desktop: true } : {}),
-          ...createMachinePayload({ runtimeType, memory, vcpus, diskGb }),
-        }),
+        body: JSON.stringify(payload),
       })
       return {
         id: data.id || data.vm_id || data.vm?.id || id || '',
@@ -431,7 +485,13 @@ export function useCreateVmDraft({
     isAdmin: me.data?.role === 'admin',
     pinnedAfter,
     platform,
-    setPlatform: (next: Platform) => setPlatformOverride(next),
+    setPlatform: (next: Platform) => {
+      setPlatformOverride(next)
+      setRuntimeOverride((prev) => {
+        if (next === 'openai') return null
+        return prev === 'host' ? null : prev
+      })
+    },
     dataplane,
     setDataplane: (next: CreateVmDataplane) => setDataplaneOverride(next),
     cragDisabledReason: disabledReason,
@@ -470,18 +530,22 @@ export function useCreateVmDraft({
     setDesktop,
     desktopAllowed,
     create,
-    blocked: placement.blocked || kvmPending,
-    placementChecks: preflightChecksFromError(create.error),
+    blocked: isHostCodex
+      ? false
+      : (platform !== 'openai' && placement.blocked) || kvmPending,
+    placementChecks:
+      platform === 'openai' ? [] : preflightChecksFromError(create.error),
   }
 }
 
-/** 规格的一句话：容器只读内存；KVM 带 vCPU 与磁盘。 */
+/** 规格的一句话：宿主机不配容器/KVM 规格；容器只读内存；KVM 带 vCPU 与磁盘。 */
 export function machineLine(
   runtime: RuntimeType,
   memory?: string,
   vcpus?: number,
   diskGb?: number
 ): string {
+  if (runtime === 'host') return '宿主机进程（无需容器 / 虚拟机）'
   const mem = memory
     ? VM_MEMORY_LABELS[memory as VmMemoryOption] || memory
     : '默认内存'
@@ -518,9 +582,33 @@ export function SpecSheet({
 }
 
 export function draftSpecRows(d: CreateVmDraft): SpecRow[] {
-  const node = d.placement.nodeId
-    ? d.placement.nodes.find((n) => n.id === d.placement.nodeId)
-    : null
+  const isHostCodex = d.platform === 'openai' && d.runtimeType === 'host'
+  const node =
+    d.platform !== 'openai' && d.placement.nodeId
+      ? d.placement.nodes.find((n) => n.id === d.placement.nodeId)
+      : null
+  if (isHostCodex) {
+    return [
+      {
+        label: '平台',
+        value: <PlatformChip kind='codex' />,
+      },
+      {
+        label: '形态',
+        value: '宿主机服务（无容器 / KVM）',
+      },
+      {
+        label: '放置',
+        value: '本机',
+      },
+      {
+        label: '名称',
+        value: d.typedName || (
+          <span className='text-muted-foreground'>自动编号</span>
+        ),
+      },
+    ]
+  }
   return [
     {
       label: '平台',
@@ -671,8 +759,9 @@ export function CreateVmForm({
   variant: 'flow' | 'dialog'
   onCancel?: () => void
 }) {
-  const remote = !!d.placement.nodeId
-  const kvm = d.runtimeType === 'kvm'
+  const isHostCodex = d.platform === 'openai' && d.runtimeType === 'host'
+  const remote = d.platform !== 'openai' && !!d.placement.nodeId
+  const kvm = !isHostCodex && d.runtimeType === 'kvm'
   const cragOs = d.cragOsSelected ?? isCragDebian13Kernel(d.kernel)
   const cragOsDisabled =
     d.cragOsDisabledReason ??
@@ -696,11 +785,50 @@ export function CreateVmForm({
             {
               value: 'openai',
               title: <PlatformChip kind='codex' />,
-              detail: 'Codex OAuth 或 auth.json。只能放在本机。',
+              detail:
+                '支持宿主机服务直跑（默认，不使用容器 / KVM），也可按需选择 Docker 或 KVM。',
             },
           ]}
         />
       </Section>
+
+      {d.platform === 'openai' ? (
+        <Section
+          title='形态'
+          hint='推荐直接使用宿主机服务（复用宿主机 Rust Codex 内核，无需容器 / KVM，自动生成独立 Linux 物理机特征）；如确需兼容旧方式也可切换为 Docker 容器或 KVM 虚拟机。'
+        >
+          <ChoiceTiles
+            label='槽位形态'
+            value={d.runtimeType}
+            onChange={d.setRuntime}
+            choices={[
+              {
+                value: 'host',
+                title: '宿主机服务（推荐）',
+                detail:
+                  '不使用容器 / KVM，零容器开销；自动生成独立 Linux 物理机特征并走出口代理。',
+              },
+              {
+                value: 'docker',
+                title: '容器 (Docker)',
+                detail:
+                  '兼容旧形态：创建轻量占位容器，推理仍走宿主机 Codex 内核。',
+              },
+              {
+                value: 'kvm',
+                title: '虚拟机 (KVM)',
+                detail: kvmDetail(d.kvmAvail, false),
+                disabled: d.kvmBlocked,
+              },
+            ]}
+          />
+          {isHostCodex ? (
+            <div className='rounded-md border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 text-xs text-foreground'>
+              宿主机服务模式 · 无需配置容器 / KVM、系统镜像或 CPU / 内存 / 磁盘
+            </div>
+          ) : null}
+        </Section>
+      ) : null}
 
       {d.platform === 'anthropic' ? (
         <Section
@@ -735,152 +863,164 @@ export function CreateVmForm({
         </Section>
       ) : null}
 
-      <Section
-        title='形态'
-        hint='容器轻、快；虚拟机给每个槽一台独立的机器。勾选浏览器桌面会为 Claude 槽创建伴生容器，共享本槽出口；创建后也可在槽位「桌面」页签随时开启或关闭。'
-        action={
-          d.desktopAllowed ? (
-            <label className='flex cursor-pointer items-center gap-2 text-sm font-normal'>
-              <Checkbox
-                checked={d.desktop}
-                onCheckedChange={(v) => d.setDesktop(v === true)}
-                aria-label='创建时启用浏览器桌面'
-              />
-              浏览器桌面
-            </label>
-          ) : null
-        }
-      >
-        <ChoiceTiles
-          label='槽位形态'
-          value={d.runtimeType}
-          onChange={d.setRuntime}
-          choices={[
-            {
-              value: 'docker',
-              title: '容器 (Docker)',
-              detail: '共享宿主内核，秒级开机。规格只读内存。',
-            },
-            {
-              value: 'kvm',
-              title: '虚拟机 (KVM)',
-              detail: kvmDetail(d.kvmAvail, remote),
-              disabled: d.kvmBlocked,
-            },
-          ]}
-        />
-      </Section>
+      {d.platform === 'anthropic' ? (
+        <Section
+          title='形态'
+          hint='容器轻、快；虚拟机给每个槽一台独立的机器。勾选浏览器桌面会为 Claude 槽创建伴生容器，共享本槽出口；创建后也可在槽位「桌面」页签随时开启或关闭。'
+          action={
+            d.desktopAllowed ? (
+              <label className='flex cursor-pointer items-center gap-2 text-sm font-normal'>
+                <Checkbox
+                  checked={d.desktop}
+                  onCheckedChange={(v) => d.setDesktop(v === true)}
+                  aria-label='创建时启用浏览器桌面'
+                />
+                浏览器桌面
+              </label>
+            ) : null
+          }
+        >
+          <ChoiceTiles
+            label='槽位形态'
+            value={d.runtimeType}
+            onChange={d.setRuntime}
+            choices={[
+              {
+                value: 'docker',
+                title: '容器 (Docker)',
+                detail: '共享宿主内核，秒级开机。规格只读内存。',
+              },
+              {
+                value: 'kvm',
+                title: '虚拟机 (KVM)',
+                detail: kvmDetail(d.kvmAvail, remote),
+                disabled: d.kvmBlocked,
+              },
+            ]}
+          />
+        </Section>
+      ) : null}
 
-      <Section title='系统' hint='客体操作系统，决定槽里的发行版与包管理器。'>
-        <ChoiceTiles
-          label='客体系统'
-          value={d.kernel}
-          onChange={d.setKernel}
-          className='grid-cols-2 lg:grid-cols-4'
-          choices={KERNELS.map((k) => {
-            const isCragOs = isCragDebian13Kernel(k.id)
-            return {
-              value: k.id,
-              title: k.name,
-              disabled: isCragOs && cragOsDisabled !== null,
-              detail: isCragOs
-                ? cragOsDisabled || k.feats.slice(0, 2).join(' · ')
-                : k.feats.slice(0, 2).join(' · '),
-            }
-          })}
-        />
-        {cragOs ? (
-          <p role='note' className='text-xs text-[color:var(--status-caution)]'>
-            {CRAG_DEBIAN13_SLOT_NOTICE}
-          </p>
-        ) : null}
-      </Section>
-
-      <Section
-        title='规格'
-        summary={machineLine(d.runtimeType, d.memory, d.vcpus, d.diskGb)}
-        summaryCaution={d.memory === '256m' || d.memory === '512m'}
-        hint={
-          kvm
-            ? '固化到槽位，开机后不变（Max 账号低于 2 GB 时自动提至 2 GB）。'
-            : '容器只用内存上限；vCPU 与磁盘只对虚拟机生效。'
-        }
-        action={
-          d.isAdmin ? (
-            <Link
-              to='/specs'
-              className='text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline'
-            >
-              修改默认值
-            </Link>
-          ) : null
-        }
-      >
-        <div className='flex flex-wrap items-end gap-x-6 gap-y-3'>
-          <div className='space-y-1.5'>
-            <Label id='vm-memory-label'>内存</Label>
-            <Segmented
-              label='槽位内存'
-              value={d.memory as VmMemoryOption}
-              onChange={d.setMemory}
-              options={VM_MEMORY_OPTIONS.map((id) => ({
-                value: id,
-                label: MEMORY_SHORT[id],
-              }))}
+      {!isHostCodex ? (
+        <>
+          <Section
+            title='系统'
+            hint='客体操作系统，决定槽里的发行版与包管理器。'
+          >
+            <ChoiceTiles
+              label='客体系统'
+              value={d.kernel}
+              onChange={d.setKernel}
+              className='grid-cols-2 lg:grid-cols-4'
+              choices={KERNELS.map((k) => {
+                const isCragOs = isCragDebian13Kernel(k.id)
+                return {
+                  value: k.id,
+                  title: k.name,
+                  disabled: isCragOs && cragOsDisabled !== null,
+                  detail: isCragOs
+                    ? cragOsDisabled || k.feats.slice(0, 2).join(' · ')
+                    : k.feats.slice(0, 2).join(' · '),
+                }
+              })}
             />
-          </div>
-          {kvm ? (
-            <>
-              <div className='space-y-1.5'>
-                <Label htmlFor='vm-vcpus'>vCPU</Label>
-                <Select
-                  value={String(d.vcpus)}
-                  onValueChange={(v) => d.setVcpus(Number(v))}
+            {cragOs ? (
+              <p
+                role='note'
+                className='text-xs text-[color:var(--status-caution)]'
+              >
+                {CRAG_DEBIAN13_SLOT_NOTICE}
+              </p>
+            ) : null}
+          </Section>
+
+          <Section
+            title='规格'
+            summary={machineLine(d.runtimeType, d.memory, d.vcpus, d.diskGb)}
+            summaryCaution={d.memory === '256m' || d.memory === '512m'}
+            hint={
+              kvm
+                ? '固化到槽位，开机后不变（Max 账号低于 2 GB 时自动提至 2 GB）。'
+                : '容器只用内存上限；vCPU 与磁盘只对虚拟机生效。'
+            }
+            action={
+              d.isAdmin ? (
+                <Link
+                  to='/specs'
+                  className='text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline'
                 >
-                  <SelectTrigger
-                    id='vm-vcpus'
-                    className='w-24'
-                    aria-label='槽位 vCPU'
-                  >
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {VM_VCPU_OPTIONS.map((n) => (
-                      <SelectItem key={n} value={String(n)}>
-                        {n}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
+                  修改默认值
+                </Link>
+              ) : null
+            }
+          >
+            <div className='flex flex-wrap items-end gap-x-6 gap-y-3'>
               <div className='space-y-1.5'>
-                <Label htmlFor='vm-disk'>磁盘</Label>
-                <div className='flex items-center gap-1.5'>
-                  <Input
-                    id='vm-disk'
-                    type='number'
-                    className='w-24 tabular-nums'
-                    min={VM_DISK_GB_MIN}
-                    max={VM_DISK_GB_MAX}
-                    value={d.diskGb}
-                    onChange={(e) => {
-                      const n = Number(e.target.value)
-                      if (Number.isFinite(n)) d.setDiskGb(n)
-                    }}
-                  />
-                  <span className='text-sm text-muted-foreground'>GB</span>
-                </div>
+                <Label id='vm-memory-label'>内存</Label>
+                <Segmented
+                  label='槽位内存'
+                  value={d.memory as VmMemoryOption}
+                  onChange={d.setMemory}
+                  options={VM_MEMORY_OPTIONS.map((id) => ({
+                    value: id,
+                    label: MEMORY_SHORT[id],
+                  }))}
+                />
               </div>
-            </>
-          ) : null}
-        </div>
-        {d.memory === '256m' || d.memory === '512m' ? (
-          <p className='text-xs text-[color:var(--status-caution)]'>
-            低于 1G：常驻 CLI 与官方初装同时运行时可能被 OOM
-            {kvm ? '，虚拟机系统本身还要占一部分' : ''}。
-          </p>
-        ) : null}
-      </Section>
+              {kvm ? (
+                <>
+                  <div className='space-y-1.5'>
+                    <Label htmlFor='vm-vcpus'>vCPU</Label>
+                    <Select
+                      value={String(d.vcpus)}
+                      onValueChange={(v) => d.setVcpus(Number(v))}
+                    >
+                      <SelectTrigger
+                        id='vm-vcpus'
+                        className='w-24'
+                        aria-label='槽位 vCPU'
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {VM_VCPU_OPTIONS.map((n) => (
+                          <SelectItem key={n} value={String(n)}>
+                            {n}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className='space-y-1.5'>
+                    <Label htmlFor='vm-disk'>磁盘</Label>
+                    <div className='flex items-center gap-1.5'>
+                      <Input
+                        id='vm-disk'
+                        type='number'
+                        className='w-24 tabular-nums'
+                        min={VM_DISK_GB_MIN}
+                        max={VM_DISK_GB_MAX}
+                        value={d.diskGb}
+                        onChange={(e) => {
+                          const n = Number(e.target.value)
+                          if (Number.isFinite(n)) d.setDiskGb(n)
+                        }}
+                      />
+                      <span className='text-sm text-muted-foreground'>GB</span>
+                    </div>
+                  </div>
+                </>
+              ) : null}
+            </div>
+            {d.memory === '256m' || d.memory === '512m' ? (
+              <p className='text-xs text-[color:var(--status-caution)]'>
+                低于 1G：常驻 CLI 与官方初装同时运行时可能被 OOM
+                {kvm ? '，虚拟机系统本身还要占一部分' : ''}。
+              </p>
+            ) : null}
+          </Section>
+        </>
+      ) : null}
 
       <Section
         title='环境'
@@ -918,7 +1058,7 @@ export function CreateVmForm({
         </div>
       </Section>
 
-      {d.placement.visible ? (
+      {d.platform !== 'openai' && d.placement.visible ? (
         <Section title='放置' hint='放到集群节点前会先预检。'>
           <PlacementField
             placement={d.placement}

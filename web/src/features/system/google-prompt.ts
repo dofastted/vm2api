@@ -2,8 +2,36 @@ import { PREVIEW_CALLER_SYSTEM } from '@/lib/persona-template'
 
 type Compat = Record<string, unknown>
 export type CragGeminiPersona = 'official_full' | 'zero'
+export type CragGeminiInboundSystemMode =
+  'default' | 'strict_pure' | 'keyword_replace'
+export type CragGeminiRuleMatchType = 'literal' | 'regex'
+export type CragGeminiRuleAction = 'remove' | 'replace'
+
+export type CragGeminiSystemPromptRule = {
+  id: string
+  enabled: boolean
+  match_type: CragGeminiRuleMatchType
+  pattern: string
+  action: CragGeminiRuleAction
+  replacement: string
+  case_sensitive: boolean
+}
 
 export const CRAGGEMINI_SYSTEM_PROMPT_MAX = 32_768
+export const CRAGGEMINI_INBOUND_SYSTEM_MODES = [
+  'default',
+  'strict_pure',
+  'keyword_replace',
+] as const
+export const CRAGGEMINI_RULE_MAX_COUNT = 64
+export const CRAGGEMINI_RULE_ID_MAX = 64
+export const CRAGGEMINI_RULE_PATTERN_MAX = 512
+export const CRAGGEMINI_RULE_REPLACEMENT_MAX = 2048
+
+const NESTED_QUANTIFIER_RE =
+  /\((?:[^()\\]|\\.)*[+*?]\s*\)(?:[+*?]|\{\d+,?\d*\})|\((?:[^()\\]|\\.)*\{[\d,]+\}\s*\)(?:[+*?]|\{\d+,?\d*\})/
+const BACKREF_RE = /\\[1-9]/
+const LOOKBEHIND_RE = /\(\?<[=!]/
 
 export function cragGeminiPersonaFromCompat(
   compat: Compat | undefined
@@ -30,31 +58,713 @@ export function cragGeminiGlobalPromptFromCompat(
     : ''
 }
 
+export function cragGeminiInboundModeFromCompat(
+  compat: Compat | undefined
+): CragGeminiInboundSystemMode {
+  const raw = String(compat?.craggemini_inbound_system_mode ?? '')
+    .trim()
+    .toLowerCase()
+  if (raw === 'strict_pure' || raw === 'keyword_replace') return raw
+  return 'default'
+}
+
+export function normalizeCragGeminiRule(
+  raw: unknown,
+  index = 0
+): CragGeminiSystemPromptRule {
+  const obj =
+    raw && typeof raw === 'object' && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {}
+  const id =
+    typeof obj.id === 'string' && obj.id.trim()
+      ? obj.id.trim()
+      : `rule-${index + 1}`
+  const match_type: CragGeminiRuleMatchType =
+    obj.match_type === 'regex' ? 'regex' : 'literal'
+  const action: CragGeminiRuleAction =
+    obj.action === 'replace' ? 'replace' : 'remove'
+  const pattern = typeof obj.pattern === 'string' ? obj.pattern : ''
+  const replacement =
+    action === 'remove'
+      ? ''
+      : typeof obj.replacement === 'string'
+        ? obj.replacement
+        : ''
+  return {
+    id,
+    enabled: obj.enabled !== false,
+    match_type,
+    pattern,
+    action,
+    replacement,
+    case_sensitive: obj.case_sensitive === true,
+  }
+}
+
+export function cragGeminiSystemPromptRulesFromCompat(
+  compat: Compat | undefined
+): CragGeminiSystemPromptRule[] {
+  const raw = compat?.craggemini_system_prompt_rules
+  if (!Array.isArray(raw)) return []
+  return raw.map((item, idx) => normalizeCragGeminiRule(item, idx))
+}
+
+export function createEmptyCragGeminiRule(
+  existing: readonly CragGeminiSystemPromptRule[]
+): CragGeminiSystemPromptRule {
+  const used = new Set(existing.map((r) => r.id))
+  let seq = existing.length + 1
+  while (used.has(`rule-${seq}`)) seq += 1
+  return {
+    id: `rule-${seq}`,
+    enabled: true,
+    match_type: 'literal',
+    pattern: '',
+    action: 'remove',
+    replacement: '',
+    case_sensitive: false,
+  }
+}
+
+export function validateCragGeminiRegex(pattern: string): string | null {
+  if (
+    NESTED_QUANTIFIER_RE.test(pattern) ||
+    BACKREF_RE.test(pattern) ||
+    LOOKBEHIND_RE.test(pattern)
+  ) {
+    return '正则表达式包含高风险回溯或不支持的语法'
+  }
+  try {
+    new RegExp(pattern, 'g')
+  } catch {
+    return '正则表达式语法无效'
+  }
+  return null
+}
+
+export function cragGeminiRuleProblem(
+  rule: Partial<CragGeminiSystemPromptRule> | undefined,
+  index: number
+): string | null {
+  const label = `第 ${index + 1} 条规则`
+  if (!rule || typeof rule !== 'object') return `${label}格式无效`
+  const id = typeof rule.id === 'string' ? rule.id.trim() : ''
+  if (!id) return `${label}缺少规则 ID`
+  if (id.length > CRAGGEMINI_RULE_ID_MAX) {
+    return `${label} ID 超过 ${CRAGGEMINI_RULE_ID_MAX} 字符`
+  }
+  const matchType = rule.match_type ?? 'literal'
+  if (matchType !== 'literal' && matchType !== 'regex') {
+    return `${label}匹配方式无效`
+  }
+  const action = rule.action ?? 'remove'
+  if (action !== 'remove' && action !== 'replace') {
+    return `${label}动作类型无效`
+  }
+  const pattern = typeof rule.pattern === 'string' ? rule.pattern : ''
+  if (!pattern.trim()) return `${label}匹配内容不能为空`
+  if (pattern.length > CRAGGEMINI_RULE_PATTERN_MAX) {
+    return `${label}匹配内容超过 ${CRAGGEMINI_RULE_PATTERN_MAX} 字符`
+  }
+  if (matchType === 'regex') {
+    const regexErr = validateCragGeminiRegex(pattern)
+    if (regexErr) return `${label}${regexErr}`
+  }
+  const replacement =
+    typeof rule.replacement === 'string' ? rule.replacement : ''
+  if (replacement.length > CRAGGEMINI_RULE_REPLACEMENT_MAX) {
+    return `${label}替换内容超过 ${CRAGGEMINI_RULE_REPLACEMENT_MAX} 字符`
+  }
+  return null
+}
+
 export function cragGeminiPromptProblem(
   compat: Compat | undefined
 ): string | null {
-  return cragGeminiGlobalPromptFromCompat(compat).length >
+  if (
+    cragGeminiGlobalPromptFromCompat(compat).length >
     CRAGGEMINI_SYSTEM_PROMPT_MAX
-    ? `Google 全局系统提示词超过 ${CRAGGEMINI_SYSTEM_PROMPT_MAX} 字符`
-    : null
+  ) {
+    return `Google 全局系统提示词超过 ${CRAGGEMINI_SYSTEM_PROMPT_MAX} 字符`
+  }
+  const rawMode = compat?.craggemini_inbound_system_mode
+  if (rawMode != null && String(rawMode).trim() !== '') {
+    const mode = String(rawMode).trim().toLowerCase()
+    if (
+      mode !== 'default' &&
+      mode !== 'strict_pure' &&
+      mode !== 'keyword_replace'
+    ) {
+      return `Google 入站系统提示词模式无效：${rawMode}`
+    }
+  }
+  const rawRules = compat?.craggemini_system_prompt_rules
+  if (rawRules != null) {
+    if (!Array.isArray(rawRules)) {
+      return 'Google 系统提示词规则必须是数组'
+    }
+    if (rawRules.length > CRAGGEMINI_RULE_MAX_COUNT) {
+      return `Google 系统提示词规则最多 ${CRAGGEMINI_RULE_MAX_COUNT} 条`
+    }
+    const seenIds = new Set<string>()
+    for (let i = 0; i < rawRules.length; i += 1) {
+      const rule = rawRules[i] as Partial<CragGeminiSystemPromptRule>
+      const problem = cragGeminiRuleProblem(rule, i)
+      if (problem) return problem
+      const id = String(rule.id).trim()
+      if (seenIds.has(id)) return `第 ${i + 1} 条规则 ID 重复：${id}`
+      seenIds.add(id)
+    }
+  }
+  return null
+}
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+export function applyCragGeminiPreviewRules(
+  text: string,
+  rules: readonly CragGeminiSystemPromptRule[]
+): string {
+  let out = text
+  for (const rule of rules) {
+    if (!rule.enabled || !rule.pattern) continue
+    const replacement = rule.action === 'remove' ? '' : rule.replacement
+    if (rule.match_type === 'literal') {
+      if (rule.case_sensitive) {
+        out = out.split(rule.pattern).join(replacement)
+      } else {
+        const re = new RegExp(escapeRegExp(rule.pattern), 'gi')
+        out = out.replace(re, () => replacement)
+      }
+      continue
+    }
+    if (validateCragGeminiRegex(rule.pattern)) continue
+    try {
+      const re = new RegExp(rule.pattern, rule.case_sensitive ? 'g' : 'gi')
+      out = out.replace(re, replacement)
+    } catch {
+      // Ignore invalid regex during live typing; validation blocks save.
+    }
+  }
+  return out
 }
 
 export function buildGoogleRawJsonPayload(
   mode: CragGeminiPersona,
   globalPrompt: string,
-  withCaller: boolean
+  withCaller: boolean,
+  inboundMode: CragGeminiInboundSystemMode = 'default',
+  rules: readonly CragGeminiSystemPromptRule[] = []
 ) {
   const trimmedGlobal = globalPrompt.trim()
+  let callerSystem: string | undefined
+  if (withCaller) {
+    if (inboundMode === 'strict_pure') {
+      callerSystem = undefined
+    } else if (inboundMode === 'keyword_replace') {
+      const filtered = applyCragGeminiPreviewRules(PREVIEW_CALLER_SYSTEM, rules)
+      callerSystem = filtered.trim() ? filtered : undefined
+    } else {
+      callerSystem = PREVIEW_CALLER_SYSTEM
+    }
+  }
+  const activeRules =
+    inboundMode === 'keyword_replace'
+      ? rules.filter((r) => r.enabled && r.pattern.trim())
+      : []
+
   return {
     provider: 'google',
     mode,
+    ...(inboundMode !== 'default' ? { inbound_system_mode: inboundMode } : {}),
+    ...(inboundMode === 'keyword_replace'
+      ? { active_rule_count: activeRules.length }
+      : {}),
     system_prompt: {
       official_base:
         mode === 'official_full'
           ? '<Google 官方系统提示词与工作区规则（锁定原样）>'
           : null,
       ...(trimmedGlobal ? { global_prompt: globalPrompt } : {}),
-      ...(withCaller ? { caller_system: PREVIEW_CALLER_SYSTEM } : {}),
+      ...(callerSystem !== undefined ? { caller_system: callerSystem } : {}),
     },
   }
+}
+
+// ── Gemini WAF 429 前置净化与清洗（SSOT 契约，对应 routing.gemini.waf_sanitizer）──
+
+export type GeminiWafCtfPolicy = 'auto' | 'harness_only' | 'all' | 'off'
+export type GeminiWafTextDataUrlMode = 'attach' | 'omit' | 'keep'
+export type GeminiWafCustomRuleScope = 'all' | 'prompt' | 'tools'
+export type GeminiWafChannel = 'craggemini' | 'google_direct'
+export type GeminiWafNormalizationMode = 'auto' | 'strict' | 'off'
+
+export type GeminiWafCustomRule = {
+  id: string
+  label: string
+  enabled: boolean
+  scope: GeminiWafCustomRuleScope
+  pattern: string
+  replacement: string
+}
+
+export type GeminiWafSanitizerConfig = {
+  enabled: boolean
+  strip_billing_headers: boolean
+  strip_ctf_policy: GeminiWafCtfPolicy
+  rewrite_agent_guidelines: boolean
+  rewrite_codemode: boolean
+  text_data_url_mode: GeminiWafTextDataUrlMode
+  sanitize_tools_description: boolean
+  apply_to_google_direct: boolean
+  custom_rules: GeminiWafCustomRule[]
+}
+
+export type GeminiWafCatalogTrack = {
+  id: 'header' | 'system' | 'anchored'
+  name: string
+  scope: string
+  code_protection: 'fenced_only' | 'fenced_and_inline'
+  description: string
+}
+
+export type GeminiWafCatalogRuleGroup = {
+  id: string
+  track: 'header' | 'system' | 'anchored' | 'payload' | 'invariant'
+  title: string
+  summary: string
+  rule_ids: string[]
+  config_key: string | null
+  channels: GeminiWafChannel[]
+  examples?: string[]
+}
+
+export type GeminiWafCatalogLimits = {
+  max_rules: number
+  max_id_length: number
+  max_label_length: number
+  max_pattern_length: number
+  max_replacement_length: number
+  scopes: GeminiWafCustomRuleScope[]
+  matching_semantics: string
+}
+
+export type GeminiWafCatalog = {
+  version: string
+  tracks: GeminiWafCatalogTrack[]
+  rule_groups: GeminiWafCatalogRuleGroup[]
+  invariants: {
+    google_direct_exempt?: boolean
+    google_direct_zero_antigravity_identity: boolean
+    signed_thought_immutable: boolean
+    kv_cache_prefix_stable: boolean
+    fenced_code_protected: boolean
+    tool_name_and_schema_immutable: boolean
+  }
+  custom_rule_limits: GeminiWafCatalogLimits
+  env_precedence: {
+    text_data_url_mode: string
+    text_data_url_env_active: string | null
+  }
+  relationship_note: string
+}
+
+export type GeminiWafPreviewRequest = {
+  channel?: GeminiWafChannel
+  normalization_mode?: GeminiWafNormalizationMode
+  prompt?: string
+  user_message?: string
+  tool_description?: string
+  tool_name?: string
+  config?: Partial<GeminiWafSanitizerConfig>
+}
+
+export type GeminiWafPreviewCustomMatch = {
+  id: string
+  label: string
+  scope: GeminiWafCustomRuleScope
+  match_count: number
+  locations: ('prompt' | 'user_message' | 'tools')[]
+}
+
+export type GeminiWafPreviewResponse = {
+  read_only: boolean
+  channel: GeminiWafChannel
+  normalization_mode: GeminiWafNormalizationMode
+  effective_config: GeminiWafSanitizerConfig
+  before: {
+    prompt: string
+    user_message: string
+    tool_description: string
+  }
+  after: {
+    prompt: string
+    user_message: string
+    tool_description: string
+  }
+  changed: boolean
+  prompt_changed: boolean
+  user_message_changed: boolean
+  tool_description_changed: boolean
+  rules_applied: string[]
+  custom_matches: GeminiWafPreviewCustomMatch[]
+  invariants: {
+    antigravity_identity_injected: boolean
+    tool_name_untouched: boolean
+    tool_schema_untouched: boolean
+  }
+}
+
+export type GeminiWafQuickPreset = {
+  id: 'header' | 'fingerprint' | 'tools'
+  title: string
+  description: string
+  rule: Omit<GeminiWafCustomRule, 'id' | 'enabled'>
+}
+
+export const GEMINI_WAF_MAX_RULES = 64
+export const GEMINI_WAF_MAX_ID_LENGTH = 64
+export const GEMINI_WAF_MAX_LABEL_LENGTH = 128
+export const GEMINI_WAF_MAX_PATTERN_LENGTH = 8192
+export const GEMINI_WAF_MAX_REPLACEMENT_LENGTH = 16384
+
+export const GEMINI_WAF_CTF_POLICIES = [
+  'auto',
+  'harness_only',
+  'all',
+  'off',
+] as const
+export const GEMINI_WAF_TEXT_DATA_URL_MODES = [
+  'attach',
+  'omit',
+  'keep',
+] as const
+export const GEMINI_WAF_CUSTOM_RULE_SCOPES = ['all', 'prompt', 'tools'] as const
+
+const GEMINI_WAF_RULE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+
+export const DEFAULT_GEMINI_WAF_CONFIG: GeminiWafSanitizerConfig = {
+  enabled: true,
+  strip_billing_headers: true,
+  strip_ctf_policy: 'auto',
+  rewrite_agent_guidelines: true,
+  rewrite_codemode: true,
+  text_data_url_mode: 'attach',
+  sanitize_tools_description: true,
+  apply_to_google_direct: false,
+  custom_rules: [],
+}
+
+export const GEMINI_WAF_QUICK_PRESETS: readonly GeminiWafQuickPreset[] = [
+  {
+    id: 'header',
+    title: '删除伪 Header 行',
+    description: '移除自定义计费或客户端遥测首部行',
+    rule: {
+      label: '删除伪 Header 行',
+      scope: 'prompt',
+      pattern: 'x-custom-billing-header: *',
+      replacement: '',
+    },
+  },
+  {
+    id: 'fingerprint',
+    title: '替换客户端指纹',
+    description: '将易触发风控的客户端自报家门改写为中性表述',
+    rule: {
+      label: '替换客户端指纹',
+      scope: 'prompt',
+      pattern: 'You are * CLI agent*',
+      replacement: 'You are a helpful coding assistant.',
+    },
+  },
+  {
+    id: 'tools',
+    title: '清洗工具描述',
+    description: '仅清洗函数声明 description，不动工具名与参数结构',
+    rule: {
+      label: '清洗工具描述',
+      scope: 'tools',
+      pattern: 'Always invoke * automatically*',
+      replacement: '',
+    },
+  },
+]
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  return value as Record<string, unknown>
+}
+
+export function normalizeGeminiWafCtfPolicy(raw: unknown): GeminiWafCtfPolicy {
+  const val = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+  if (val === 'harness_only' || val === 'all' || val === 'off') return val
+  return 'auto'
+}
+
+export function normalizeGeminiWafTextDataUrlMode(
+  raw: unknown
+): GeminiWafTextDataUrlMode {
+  const val = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+  if (val === 'omit' || val === 'keep') return val
+  return 'attach'
+}
+
+export function normalizeGeminiWafCustomRuleScope(
+  raw: unknown
+): GeminiWafCustomRuleScope {
+  const val = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+  if (val === 'prompt' || val === 'tools') return val
+  return 'all'
+}
+
+export function normalizeGeminiWafCustomRule(
+  raw: unknown,
+  index = 0
+): GeminiWafCustomRule {
+  const obj = asRecord(raw) ?? {}
+  const id =
+    typeof obj.id === 'string' && obj.id.trim()
+      ? obj.id.trim()
+      : `waf-rule-${index + 1}`
+  return {
+    id,
+    label: typeof obj.label === 'string' ? obj.label : '',
+    enabled: obj.enabled !== false,
+    scope: normalizeGeminiWafCustomRuleScope(obj.scope),
+    pattern: typeof obj.pattern === 'string' ? obj.pattern : '',
+    replacement: typeof obj.replacement === 'string' ? obj.replacement : '',
+  }
+}
+
+export function normalizeGeminiWafConfig(
+  raw: unknown
+): GeminiWafSanitizerConfig {
+  const obj = asRecord(raw) ?? {}
+  const customRules = Array.isArray(obj.custom_rules)
+    ? obj.custom_rules.map((item, idx) =>
+        normalizeGeminiWafCustomRule(item, idx)
+      )
+    : []
+  return {
+    enabled: obj.enabled !== false,
+    strip_billing_headers: obj.strip_billing_headers !== false,
+    strip_ctf_policy: normalizeGeminiWafCtfPolicy(obj.strip_ctf_policy),
+    rewrite_agent_guidelines: obj.rewrite_agent_guidelines !== false,
+    rewrite_codemode: obj.rewrite_codemode !== false,
+    text_data_url_mode: normalizeGeminiWafTextDataUrlMode(
+      obj.text_data_url_mode
+    ),
+    sanitize_tools_description: obj.sanitize_tools_description !== false,
+    // Google API Key 直连无条件豁免 WAF（原样透传），忽略历史配置中的 true。
+    apply_to_google_direct: false,
+    custom_rules: customRules,
+  }
+}
+
+export function geminiWafConfigFromRouting(
+  routing: Record<string, unknown> | undefined
+): GeminiWafSanitizerConfig {
+  const gemini = asRecord(routing?.gemini)
+  return normalizeGeminiWafConfig(gemini?.waf_sanitizer)
+}
+
+export function geminiWafRawConfigFromRouting(
+  routing: Record<string, unknown> | undefined
+): unknown {
+  const gemini = asRecord(routing?.gemini)
+  return gemini?.waf_sanitizer
+}
+
+export function geminiWafCatalogFromRouting(
+  routing: Record<string, unknown> | undefined
+): GeminiWafCatalog | null {
+  const raw = asRecord(routing?.gemini_waf_catalog)
+  if (!raw || !Array.isArray(raw.tracks) || !Array.isArray(raw.rule_groups)) {
+    return null
+  }
+  return raw as unknown as GeminiWafCatalog
+}
+
+export function createEmptyGeminiWafCustomRule(
+  existing: readonly GeminiWafCustomRule[],
+  preset?: GeminiWafQuickPreset['rule']
+): GeminiWafCustomRule {
+  const used = new Set(existing.map((r) => r.id))
+  let seq = existing.length + 1
+  while (used.has(`waf-rule-${seq}`)) seq += 1
+  return {
+    id: `waf-rule-${seq}`,
+    label: preset?.label ?? '',
+    enabled: true,
+    scope: preset?.scope ?? 'all',
+    pattern: preset?.pattern ?? '',
+    replacement: preset?.replacement ?? '',
+  }
+}
+
+export function isGeminiWafPureWildcardPattern(pattern: string): boolean {
+  if (!pattern) return true
+  let hasLiteral = false
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i]
+    if (ch === '\\' && i + 1 < pattern.length) {
+      const next = pattern[i + 1]
+      if (
+        next === 'n' ||
+        next === 'r' ||
+        next === 't' ||
+        next === '\\' ||
+        next === '*'
+      ) {
+        hasLiteral = true
+        i += 1
+        continue
+      }
+    }
+    if (ch !== '*') {
+      hasLiteral = true
+    }
+  }
+  return !hasLiteral
+}
+
+export function geminiWafRuleLimits(catalog?: GeminiWafCatalog | null) {
+  const limits = catalog?.custom_rule_limits
+  return {
+    max_rules: limits?.max_rules ?? GEMINI_WAF_MAX_RULES,
+    max_id_length: limits?.max_id_length ?? GEMINI_WAF_MAX_ID_LENGTH,
+    max_label_length: limits?.max_label_length ?? GEMINI_WAF_MAX_LABEL_LENGTH,
+    max_pattern_length:
+      limits?.max_pattern_length ?? GEMINI_WAF_MAX_PATTERN_LENGTH,
+    max_replacement_length:
+      limits?.max_replacement_length ?? GEMINI_WAF_MAX_REPLACEMENT_LENGTH,
+  }
+}
+
+export function geminiWafCustomRuleProblem(
+  rule: Partial<GeminiWafCustomRule> | undefined,
+  index: number,
+  catalog?: GeminiWafCatalog | null
+): string | null {
+  const limits = geminiWafRuleLimits(catalog)
+  const labelPrefix = `第 ${index + 1} 条 WAF 规则`
+  if (!rule || typeof rule !== 'object') return `${labelPrefix}格式无效`
+
+  if (rule.id != null && String(rule.id).trim() !== '') {
+    const id = String(rule.id).trim()
+    if (id.length > limits.max_id_length) {
+      return `${labelPrefix} ID 超过 ${limits.max_id_length} 字符`
+    }
+    if (!GEMINI_WAF_RULE_ID_RE.test(id)) {
+      return `${labelPrefix} ID 仅支持字母、数字、点、下划线和连字符`
+    }
+  }
+
+  const label = typeof rule.label === 'string' ? rule.label : ''
+  if (label.length > limits.max_label_length) {
+    return `${labelPrefix}备注超过 ${limits.max_label_length} 字符`
+  }
+
+  const scope = rule.scope ?? 'all'
+  if (scope !== 'all' && scope !== 'prompt' && scope !== 'tools') {
+    return `${labelPrefix}作用域无效`
+  }
+
+  const pattern = typeof rule.pattern === 'string' ? rule.pattern : ''
+  if (!pattern.trim()) return `${labelPrefix}匹配模式不能为空`
+  if (pattern.length > limits.max_pattern_length) {
+    return `${labelPrefix}匹配模式超过 ${limits.max_pattern_length} 字符`
+  }
+  if (isGeminiWafPureWildcardPattern(pattern)) {
+    return `${labelPrefix}匹配模式不能为纯通配符（*）`
+  }
+
+  const replacement =
+    typeof rule.replacement === 'string' ? rule.replacement : ''
+  if (replacement.length > limits.max_replacement_length) {
+    return `${labelPrefix}替换内容超过 ${limits.max_replacement_length} 字符`
+  }
+
+  return null
+}
+
+export function geminiWafConfigProblem(
+  rawConfig: unknown,
+  catalog?: GeminiWafCatalog | null
+): string | null {
+  if (rawConfig == null) return null
+  const obj = asRecord(rawConfig)
+  if (!obj) return 'WAF 净化配置格式无效'
+
+  const limits = geminiWafRuleLimits(catalog)
+
+  if (obj.strip_ctf_policy != null && String(obj.strip_ctf_policy).trim()) {
+    const policy = String(obj.strip_ctf_policy).trim().toLowerCase()
+    if (
+      policy !== 'auto' &&
+      policy !== 'harness_only' &&
+      policy !== 'all' &&
+      policy !== 'off'
+    ) {
+      return `WAF 安全测试策略值无效：${String(obj.strip_ctf_policy)}`
+    }
+  }
+
+  if (obj.text_data_url_mode != null && String(obj.text_data_url_mode).trim()) {
+    const mode = String(obj.text_data_url_mode).trim().toLowerCase()
+    if (mode !== 'attach' && mode !== 'omit' && mode !== 'keep') {
+      return `WAF 文本 Data URL 模式无效：${String(obj.text_data_url_mode)}`
+    }
+  }
+
+  const rawRules = obj.custom_rules
+  if (rawRules != null) {
+    if (!Array.isArray(rawRules)) return 'WAF 自定义规则必须是数组'
+    if (rawRules.length > limits.max_rules) {
+      return `WAF 自定义规则最多 ${limits.max_rules} 条`
+    }
+    const seenIds = new Set<string>()
+    for (let i = 0; i < rawRules.length; i += 1) {
+      const rule = rawRules[i] as Partial<GeminiWafCustomRule>
+      const problem = geminiWafCustomRuleProblem(rule, i, catalog)
+      if (problem) return problem
+      const id = typeof rule.id === 'string' ? rule.id.trim() : ''
+      if (id) {
+        if (seenIds.has(id)) {
+          return `第 ${i + 1} 条 WAF 规则 ID 重复：${id}`
+        }
+        seenIds.add(id)
+      }
+    }
+  }
+
+  return null
+}
+
+/** 保持 Google 面板文案干净，过滤内部内核/桥接代号。 */
+export function sanitizeGoogleUiText(text: string): string {
+  return text
+    .replace(/\bcraggemini_inbound_system_mode\b/gi, '入站系统提示词模式')
+    .replace(/\bcraggemini_system_prompt_rules\b/gi, '入站关键字规则')
+    .replace(/antigravity[\s-]*官方/gi, 'Google 官方')
+    .replace(/零[\s]*antigravity[\s]*身份/gi, '零官方身份')
+    .replace(/antigravity/gi, 'Google 官方')
+    .replace(/craggemini[\s]*账号通道/gi, 'Google 账号通道')
+    .replace(/craggemini[\s]*通道/gi, 'Google 账号通道')
+    .replace(/craggemini/gi, 'Google 账号通道')
+    .replace(/\bcrag\b/gi, 'Google 账号通道')
+    .replace(/\blibagy_bridge\b/gi, 'Google 桥接层')
+    .replace(/\bmodelapiinterface\b/gi, 'Google 接口')
+    .replace(/\bModelRequest\b/g, '请求体')
+    .replace(/\bagy\b/gi, 'Google')
 }

@@ -12,6 +12,8 @@ import hashlib
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -22,12 +24,17 @@ impl = module_from_spec(spec)
 spec.loader.exec_module(impl)
 
 MANIFEST = ROOT / "deploy/payload.json"
-RELEASE_PREFIX = "https://github.com/dofastted/vm2api/releases/download/"
+RELEASE_PREFIX = "https://dl.vm2api.org/v1/download/craggemini/linux-amd64/"
 
 
-def shipped_tag():
-    with MANIFEST.open(encoding="utf-8") as stream:
-        return json.load(stream)["geminiDefaultLinuxAmd64"]["tag"]
+def legacy_default():
+    return {
+        "tag": "payload-2030.01.02-gemini-9.8.7",
+        "assets": {
+            name: {"size": 1, "sha256": "a" * 64}
+            for name in impl.NATIVE_ASSETS
+        },
+    }
 
 
 def write_manifest(directory, default):
@@ -36,19 +43,38 @@ def write_manifest(directory, default):
     return path
 
 
-def test_derives_the_shipped_tag():
-    """The regression itself: whatever the manifest pins is what gets fetched."""
-    tag = shipped_tag()
-    pins = impl.read_pins(MANIFEST)
-    assert pins["release"] == RELEASE_PREFIX + tag, pins["release"]
-    assert tag.endswith("-" + pins["version"]), (tag, pins["version"])
-    assert set(pins["assets"]) == set(impl.NATIVE_ASSETS), sorted(pins["assets"])
+def test_shipped_manifest_is_local_only_and_keeps_public_key_trust():
+    data = json.loads(MANIFEST.read_text())
+    assert "geminiDefaultLinuxAmd64" not in data
+    pin = data["geminiPublicKeyPin"]
+    assert pin["crag-license-public.pem"] == {
+        "size": 113,
+        "sha256": "f6e3ef3a50fd49abd4ce3519db512af74fc438b47b1bbec83f6602ebe4b3930a",
+    }
+    assert pin["issuer_public_key_id"] == "f9572077c22c290ce6e38df9f89d6da82bae08a84542645f2a9f67dff69e01c4"
+    assert hashlib.sha256(pin["issuer_public_key_pem"].encode("utf-8")).hexdigest() == pin["crag-license-public.pem"]["sha256"]
+    assert "tag" not in pin and "assets" not in pin
+    # The only Gemini metadata is the trust anchor, never a public download descriptor.
+    remainder = {key: value for key, value in data.items() if key != "geminiPublicKeyPin"}
+    assert "gemini" not in json.dumps(remainder).lower()
+
+
+def test_missing_default_exits_with_local_source_guidance_without_traceback():
+    with tempfile.TemporaryDirectory() as directory:
+        result = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "scripts/fetch-default-gemini.py"),
+             "--manifest", str(MANIFEST), "--dest", str(Path(directory) / "payload"),
+             "--subscription-dir", str(Path(directory) / "no-sub")],
+            capture_output=True, text=True, timeout=10,
+        )
+    assert result.returncode == 3, (result.returncode, result.stdout, result.stderr)
+    assert "gemini_purchase_required" in result.stderr, result.stderr
+    assert "Traceback" not in result.stderr, result.stderr
 
 
 def test_follows_the_manifest_to_a_different_version():
     """No constant left to drift: a manifest naming another release is honoured."""
-    with MANIFEST.open(encoding="utf-8") as stream:
-        default = json.load(stream)["geminiDefaultLinuxAmd64"]
+    default = legacy_default()
     moved = dict(default, tag="payload-2030.01.02-gemini-9.8.7")
     with tempfile.TemporaryDirectory() as directory:
         pins = impl.read_pins(write_manifest(directory, moved))
@@ -72,8 +98,7 @@ def test_rejects_tags_that_are_not_release_tags():
     )
     for tag in accepted:
         assert impl.TAG_PATTERN.fullmatch(tag), tag
-    with MANIFEST.open(encoding="utf-8") as stream:
-        default = json.load(stream)["geminiDefaultLinuxAmd64"]
+    default = legacy_default()
     for tag in refused:
         with tempfile.TemporaryDirectory() as directory:
             path = write_manifest(directory, dict(default, tag=tag))
@@ -86,8 +111,7 @@ def test_rejects_tags_that_are_not_release_tags():
 
 def test_still_requires_the_five_pinned_assets():
     """Deriving the tag must not have loosened the asset and digest checks."""
-    with MANIFEST.open(encoding="utf-8") as stream:
-        default = json.load(stream)["geminiDefaultLinuxAmd64"]
+    default = legacy_default()
     short = {name: pin for name, pin in list(default["assets"].items())[:4]}
     broken = dict(default["assets"])
     broken["manifest.json"] = {"size": 11, "sha256": "not-a-digest"}
@@ -504,4 +528,4 @@ def test_download_retries_transient_error_but_not_digest_mismatch():
 for name, case in sorted(globals().items()):
     if name.startswith("test_"):
         case()
-print("fetch-default-gemini pin derivation verified")
+print(f"fetch-default-gemini: {sum(name.startswith('test_') for name in globals())} tests passed")

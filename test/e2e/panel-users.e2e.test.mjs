@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import pg from 'pg'
 import { startGateway, api } from '../harness.mjs'
 
 async function login(gw, username, password) {
@@ -167,13 +168,26 @@ test('deleting a tenant reclaims its assigned VM in the runtime file and SQLite 
     assert.equal(vm.owner_user_id, null)
     assert.equal(vm.origin, 'platform')
     assert.equal(vm.schedulable, true)
-    const db = new DatabaseSync(path.join(gw.project, 'data', 'kin.db'), { readOnly: true })
-    try {
-      const row = db.prepare('SELECT owner_user_id, origin FROM vms WHERE id = ?').get(vm.id)
-      assert.equal(row.owner_user_id, null)
-      assert.equal(row.origin, 'platform')
-    } finally {
-      db.close()
+    if (gw.dbEngine === 'postgres') {
+      const client = new pg.Client({ connectionString: gw.pgUrl })
+      await client.connect()
+      try {
+        const res = await client.query('SELECT owner_user_id, origin FROM vms WHERE id = $1', [vm.id])
+        const row = res.rows[0]
+        assert.equal(row.owner_user_id, null)
+        assert.equal(row.origin, 'platform')
+      } finally {
+        await client.end()
+      }
+    } else {
+      const db = new DatabaseSync(path.join(gw.project, 'data', 'kin.db'), { readOnly: true })
+      try {
+        const row = db.prepare('SELECT owner_user_id, origin FROM vms WHERE id = ?').get(vm.id)
+        assert.equal(row.owner_user_id, null)
+        assert.equal(row.origin, 'platform')
+      } finally {
+        db.close()
+      }
     }
     assert.equal((await panel(gw, 'GET', '/api/panel/me', { cookie: session.cookie })).status, 401)
   } finally {

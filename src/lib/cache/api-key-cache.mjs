@@ -16,7 +16,34 @@ const PREFIX = 'apikey:auth:'
 const DOMAIN_PREFIX = 'apikey:'
 const CACHE_SCHEMA_VERSION = 1
 const DEFAULT_NEG_TTL_MS = 30_000
+const DEFAULT_L1_MAX_ITEMS = 8_192
+const EMBEDDED_DEFAULT_L1_MAX_ITEMS = 1_024
 const DEFAULT_NEG_MAX_ITEMS = 4_096
+const EMBEDDED_DEFAULT_NEG_MAX_ITEMS = 256
+
+function parseIntClamped(raw, fallback, min, max) {
+  if (raw == null || raw === '') return fallback
+  const n = Number.parseInt(String(raw), 10)
+  if (!Number.isFinite(n)) return fallback
+  return Math.max(min, Math.min(max, n))
+}
+
+export function resolveApiKeyCacheLimits({ env = process.env, negMaxItems } = {}) {
+  const isEmbedded = String(env?.KIN_GATEWAY_EMBEDDED || '').trim() === '1'
+  const l1MaxItems = parseIntClamped(
+    env?.VM2API_CACHE_L1_MAX_ITEMS,
+    isEmbedded ? EMBEDDED_DEFAULT_L1_MAX_ITEMS : DEFAULT_L1_MAX_ITEMS,
+    128,
+    200_000,
+  )
+  const resolvedNegMaxItems = parseIntClamped(
+    negMaxItems ?? env?.VM2API_APIKEY_NEG_CACHE_MAX_ITEMS,
+    isEmbedded ? EMBEDDED_DEFAULT_NEG_MAX_ITEMS : DEFAULT_NEG_MAX_ITEMS,
+    64,
+    65_536,
+  )
+  return { l1MaxItems, negMaxItems: resolvedNegMaxItems }
+}
 
 function parseBoolEnv(raw) {
   if (raw == null || raw === '') return false
@@ -36,12 +63,14 @@ export class ApiKeyCache {
       l1TtlMs = null,
       l2TtlMs = null,
       negTtlMs = DEFAULT_NEG_TTL_MS,
-      negMaxItems = DEFAULT_NEG_MAX_ITEMS,
+      negMaxItems,
       version = CACHE_SCHEMA_VERSION,
       pgPool = null,
       enableOutbox,
+      env = process.env,
     } = {},
   ) {
+    const limits = resolveApiKeyCacheLimits({ env, negMaxItems })
     this.cache = cacheClient
     this.ttlMs = Math.max(1_000, Number(ttlMs) || 60_000)
     this.l1TtlMs = Math.max(1_000, Number(l1TtlMs) || Math.min(this.ttlMs, 15_000))
@@ -50,7 +79,7 @@ export class ApiKeyCache {
     this.version = Number(version) || CACHE_SCHEMA_VERSION
     this.pgPool = pgPool
     this.enableOutbox = resolveOutboxEnabled(enableOutbox)
-    this.negCache = new BoundedLruCache(negMaxItems)
+    this.negCache = new BoundedLruCache(limits.negMaxItems)
     this._inflight = new Map() // keyHash -> { promise, invalidated }
 
     if (this.cache?.onInvalidate) {

@@ -1059,7 +1059,7 @@ test('#A07: two admissions racing through kernel init never exceed a cap of 1', 
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test('#A04: the fifth GPT slot is reached after four slots fail over', async () => {
+test('#A04: Codex failover stops at the Web SSOT max_accounts_per_request ceiling (3 total, not 1+3 or 5)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-fifth-'))
   const ids = ['vm-gpt-a', 'vm-gpt-b', 'vm-gpt-c', 'vm-gpt-d', 'vm-gpt-e']
   for (const id of ids) writeGptVm(root, id)
@@ -1079,14 +1079,14 @@ test('#A04: the fifth GPT slot is reached after four slots fail over', async () 
           return { ok: true, status: 200, terminalState: 'verified' }
         },
       },
-      { logBag, routing: { failover: { max_account_switches: 10 } } },
+      { logBag, routing: { failover: { max_account_switches: 10, max_accounts_per_request: 3 } } },
     ),
   )
-  assert.equal(out.status, 200)
-  assert.equal(seen.length, 5)
-  assert.equal(new Set(seen).size, 5)
-  assert.equal(logBag.attempt_count, 5)
-  assert.equal(logBag.vm_id, seen[4])
+  assert.equal(out.status, 429)
+  assert.equal(seen.length, 3)
+  assert.equal(new Set(seen).size, 3)
+  assert.equal(logBag.attempt_count, 3)
+  assert.equal(logBag.vm_id, seen[2])
   fs.rmSync(root, { recursive: true, force: true })
 })
 
@@ -1122,6 +1122,59 @@ test('uncommitted 503 server_error fails over to the next GPT slot', async () =>
   assert.notEqual(seen[0], seen[1])
   assert.equal(logBag.attempt_count, 2)
   fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('uncommitted 503 server_is_overloaded switches to the next GPT slot after same-account retries exhaust', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-503-ovl-'))
+  try {
+    for (const id of ['vm-gpt-a', 'vm-gpt-b']) writeGptVm(root, id)
+    const seen = []
+    const logBag = {}
+    const out = await handleCodexProtocol(
+      codexArgs(
+        root,
+        {
+          ensureCodexKernel: async () => ({ ok: true }),
+          streamCodexKernel: async ({ exec, onEvent }) => {
+            seen.push(exec.vm.id)
+            if (exec.vm.id === 'vm-gpt-a') {
+              return {
+                ok: false,
+                status: 503,
+                committed: false,
+                body: {
+                  error: {
+                    type: 'service_unavailable_error',
+                    code: 'server_is_overloaded',
+                    message: 'Our servers are currently overloaded. Please try again later.',
+                  },
+                },
+              }
+            }
+            await onEvent('data: {"type":"response.completed"}')
+            return { ok: true, status: 200, terminalState: 'verified' }
+          },
+        },
+        {
+          logBag,
+          routing: {
+            failover: {
+              max_same_account_retries: 1,
+              same_account_retry_delay_ms: 0,
+              max_account_switches: 2,
+              max_total_attempts: 6,
+            },
+          },
+        },
+      ),
+    )
+    assert.equal(out.status, 200)
+    assert.deepEqual(seen, ['vm-gpt-a', 'vm-gpt-a', 'vm-gpt-b'])
+    assert.equal(logBag.attempt_count, 3)
+    assert.equal(logBag.codex_failed_over, true)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })
 
 test('uncommitted 500 server_error fails over to the next GPT slot', async () => {
@@ -1211,10 +1264,23 @@ test('buffered Responses JSON returns the hop error without replaying after the 
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test('Codex failover stops at the configured attempt budget', async () => {
+test('Codex failover stops at the configured attempt budget and clamps switches to max_accounts_per_request - 1', async () => {
   assert.deepEqual(codexFailoverBudget({ failover: { max_total_attempts: 3, max_account_switches: 2 } }), {
+    maxAccounts: 3,
     maxAttempts: 3,
     maxSwitches: 2,
+    maxSameAccountRetries: 3,
+  })
+  assert.deepEqual(codexFailoverBudget({ failover: { max_account_switches: 3, max_accounts_per_request: 3 } }), {
+    maxAccounts: 3,
+    maxAttempts: 12,
+    maxSwitches: 2,
+    maxSameAccountRetries: 3,
+  })
+  assert.deepEqual(codexFailoverBudget({ failover: { max_account_switches: 3, max_accounts_per_request: 2 } }), {
+    maxAccounts: 2,
+    maxAttempts: 12,
+    maxSwitches: 1,
     maxSameAccountRetries: 3,
   })
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-budget-'))

@@ -38,6 +38,7 @@ import {
   geminiBusinessEvidenceValid,
   geminiEligibilityNotice,
   geminiEvidenceDetail,
+  geminiGoogleAccountBadge,
   geminiInferenceErrorAction,
   geminiInferenceErrorLabel,
   geminiModelAvailability,
@@ -63,13 +64,18 @@ import {
   slotUnboundLabel,
 } from '@/lib/vm-kind'
 import {
+  availabilityStateOf,
   claudeTier,
+  isRestrictedSchedule,
   localProxyOptsFromProxy,
   poolStatus,
   proxyNamedLabel,
+  restrictionBadgeText,
   scheduleStateLabel,
   seatTitle,
   type ScheduleStateLabel,
+  vmCredDead,
+  vmManuallyOff,
   vmRequestingCount,
 } from '@/lib/vm-status'
 import {
@@ -78,10 +84,10 @@ import {
   vmTodayStats,
   vmWeekOutcome,
 } from '@/lib/vm-usage'
+import { useIsMobile } from '@/hooks/use-mobile'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
-import { StatusMark } from '@/components/status-mark'
 import { GeminiMockBadge, SupplierBadge } from '@/features/afo/supplier-badge'
 import { meQueryOptions } from '@/features/auth/queries'
 import type { GeminiComputerGeo } from '@/features/import/gemini-environments'
@@ -91,6 +97,7 @@ import {
 } from '@/features/import/gemini-identity-section'
 import { NodePoolBadges } from '@/features/pools/node-pool-badges'
 import { ProxyChip } from '@/features/proxies/proxy-chip'
+import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import {
   GeminiCreditsBadge,
   GeminiFamilyMiniStrip,
@@ -107,9 +114,9 @@ import { useVmActions } from '@/features/vm/vm-actions-context'
 import type { VmBatchSelection } from '@/features/vm/vm-batch-model'
 import { HeatQuotaTile } from '@/features/vm/vm-heatmap-matrix'
 import type { VmPageTheme } from '@/features/vm/vm-page-theme'
+import { useVmPerms } from '@/features/vm/vm-perms'
 import {
   emptyZoneCounts,
-  GEMINI_EVIDENCE_ZONES,
   vmWindows,
   type WindowKey,
   type WindowReadout,
@@ -120,6 +127,13 @@ import {
 import { VmRowDetail } from '@/features/vm/vm-row-detail'
 import { schedulingPriorityTextClass } from '@/features/vm/vm-type-visual'
 import { windowTiming } from '@/features/vm/window-timing'
+import {
+  DEFAULT_COL_ORDER,
+  isDefaultColOrder,
+  moveCol,
+  readColOrder,
+  writeColOrder,
+} from './vm-table-columns'
 
 /** 行内点到这些元素时不切换展开。 */
 const ROW_INTERACTIVE =
@@ -130,12 +144,13 @@ export const FIRST_COL_MIN_WIDTH = 200
 export const FIRST_COL_MAX_WIDTH = 960
 export const FIRST_COL_STEP = 16
 export const FIRST_COL_DEFAULT_MIN = 240
+export const FIRST_COL_MOBILE_WIDTH = 156
 
 const SELECTION_COL_WIDTH = 34
 
 /**
- * 尾部数据列（除首列/勾选列/三根弹性列外的固定窄列）的调宽契约：
- * `DATA_COL_KEYS` 是「轨道顺序 ↔ 存储键」的唯一映射，宽度按 sort 键（非轨道
+ * 可移动列的调宽契约：
+ * `DATA_COL_KEYS` 保留尾部「轨道顺序 ↔ 存储键」映射，宽度按列 id（非轨道
  * 下标）存储，勾选形态在模板头部多插的 34px 不影响数据列键位；与首列的
  * `kin.vm.first-col-width` 互不读写对方存储。
  */
@@ -166,6 +181,12 @@ export const DATA_COL_DEFAULTS: readonly string[] = [
   'minmax(62px,auto)',
   'minmax(64px,auto)',
   '56px',
+]
+
+// 保留旧尾部键的序列化相对顺序，新增可调列追加到白名单。
+const RESIZABLE_COL_KEYS = [
+  ...DATA_COL_KEYS,
+  ...DEFAULT_COL_ORDER.filter((id) => !DATA_COL_KEYS.includes(id)),
 ]
 
 function trackMinPx(track: string): number {
@@ -199,7 +220,7 @@ export function readDataColWidths(
     const out: Record<string, number> = {}
     for (const [key, value] of Object.entries(parsed)) {
       const num = Number(value)
-      if (DATA_COL_KEYS.includes(key) && Number.isFinite(num) && num > 0) {
+      if (RESIZABLE_COL_KEYS.includes(key) && Number.isFinite(num) && num > 0) {
         out[key] = clampDataColWidth(num)
       }
     }
@@ -221,7 +242,7 @@ export function writeDataColWidths(
     if (hasAny) {
       storage.setItem(
         DATA_COL_WIDTHS_STORAGE_KEY,
-        JSON.stringify(widths, DATA_COL_KEYS as string[])
+        JSON.stringify(widths, RESIZABLE_COL_KEYS)
       )
     } else {
       storage.removeItem(DATA_COL_WIDTHS_STORAGE_KEY)
@@ -313,74 +334,73 @@ export function nextFirstColWidthForKey(
  * 共享网格轨道：默认首列 `minmax(240px,max-content)` 完整展示信息，
  * 用户拖拽/键盘微调后切为固定像素宽；通过 subgrid 保证表头与所有行严格对齐。
  *
- * - 「次要信息常显」时（`accountCol = true`），账号和出口单独成列（`ACCOUNT_TRACKS`），不再挤在槽位格里。
+ * - 「次要信息常显」时（`accountCol = true`），账号和出口单独成列，不再挤在槽位格里。
  * - 除槽位与用户手动拖拽定宽的列外，其余列按内容定宽（`minmax(min,auto)`），表头不叠字、数据不截断，
  *   屏幕更宽时多余宽度平均分给未固定的列，不再全堆给 5H / 7D / Fable。
- * - 第 3 参 `colWidths` 保持与尾部列拖拽（`kin.vm.col-widths`）完全兼容，与首列存储键互不影响。
+ * - 第 3 参 `colWidths` 兼容原尾部列宽，第 5 参 `order` 同时决定表头、行和轨道顺序。
  */
-const ACCOUNT_TRACKS = [
-  ['minmax(96px,auto)', 96], // 账号
-  ['minmax(96px,auto)', 96], // 出口
-] as const
-const ACCOUNT_COL_MIN = ACCOUNT_TRACKS.reduce((n, [, min]) => n + min, 0)
+const COL_TRACK_DEFAULTS: Readonly<Record<string, string>> = {
+  account: 'minmax(96px,auto)',
+  exit: 'minmax(96px,auto)',
+  sched: 'minmax(170px,auto)',
+  health: 'minmax(190px,auto)',
+  '5h': 'minmax(104px,auto)',
+  '7d': 'minmax(104px,auto)',
+  fable: 'minmax(104px,auto)',
+  ...Object.fromEntries(
+    DATA_COL_KEYS.map((key, i) => [key, DATA_COL_DEFAULTS[i]])
+  ),
+}
 
-const MID_TRACKS = [
-  ['minmax(170px,auto)', 170], // 调度 · 优先级
-  ['minmax(190px,auto)', 190], // 健康 · 24h
-  ['minmax(104px,auto)', 104], // 5H
-  ['minmax(104px,auto)', 104], // 7D
-  ['minmax(104px,auto)', 104], // Fable
-] as const
-const MID_COL_MIN = MID_TRACKS.reduce((n, [, min]) => n + min, 0)
+function visibleColOrder(order: readonly string[], accountCol: boolean) {
+  return order.filter((id) => accountCol || (id !== 'account' && id !== 'exit'))
+}
+
+function colTrack(id: string, colWidths: Readonly<Record<string, number>>) {
+  const width = colWidths[id]
+  return width != null
+    ? `${clampDataColWidth(width)}px`
+    : COL_TRACK_DEFAULTS[id]
+}
 
 export function buildVmTableGridTemplate(
   selection: boolean,
   firstColWidth: number | null,
   colWidths: Readonly<Record<string, number>> = {},
-  accountCol = false
+  accountCol = false,
+  order: readonly string[] = DEFAULT_COL_ORDER,
+  mobile = false
 ): string {
-  const firstTrack =
-    firstColWidth == null
+  const firstTrack = mobile
+    ? `${FIRST_COL_MOBILE_WIDTH}px`
+    : firstColWidth == null
       ? `minmax(${FIRST_COL_DEFAULT_MIN}px,max-content)`
       : `${clampFirstColWidth(firstColWidth)}px`
   const prefix = selection ? '34px 34px' : '34px'
-  const account = accountCol
-    ? ` ${ACCOUNT_TRACKS.map(([t]) => t).join(' ')}`
-    : ''
-  const mid = MID_TRACKS.map(([t]) => t).join(' ')
-  const tail = DATA_COL_KEYS.map((key, i) => {
-    const w = colWidths[key]
-    return w != null ? `${clampDataColWidth(w)}px` : DATA_COL_DEFAULTS[i]
-  })
-  return `${prefix} ${firstTrack}${account} ${mid} ${tail.join(' ')}`
+  const tracks = visibleColOrder(order, accountCol).map((id) =>
+    colTrack(id, colWidths)
+  )
+  return `${prefix} ${firstTrack} ${tracks.join(' ')} 56px`
 }
 
 export function buildVmTableMinWidth(
   selection: boolean,
   firstColWidth: number | null,
   colWidths: Readonly<Record<string, number>> = {},
-  accountCol = false
+  accountCol = false,
+  order: readonly string[] = DEFAULT_COL_ORDER,
+  mobile = false
 ): number {
-  const firstMin =
-    firstColWidth == null
+  const firstMin = mobile
+    ? FIRST_COL_MOBILE_WIDTH
+    : firstColWidth == null
       ? FIRST_COL_DEFAULT_MIN
       : clampFirstColWidth(firstColWidth)
-  const tailMin = DATA_COL_KEYS.reduce(
-    (sum, key, i) =>
-      sum +
-      (colWidths[key] != null
-        ? clampDataColWidth(colWidths[key])
-        : trackMinPx(DATA_COL_DEFAULTS[i])),
+  const columnsMin = visibleColOrder(order, accountCol).reduce(
+    (sum, id) => sum + trackMinPx(colTrack(id, colWidths)),
     0
   )
-  return (
-    34 +
-    (selection ? SELECTION_COL_WIDTH : 0) +
-    firstMin +
-    (accountCol ? ACCOUNT_COL_MIN : 0) +
-    MID_COL_MIN +
-    tailMin
-  )
+  return 34 + (selection ? SELECTION_COL_WIDTH : 0) + firstMin + columnsMin + 56
 }
 
 export function formatGeminiGeoChip(
@@ -435,9 +455,9 @@ function geminiTelemetryBadge(env: NonNullable<Vm['gemini']>): {
   }
 }
 
-/** 悬停才出现的次要信息。 */
+/** 悬停才出现的次要信息；触屏（pointer-coarse）常显以免操作入口不可达。 */
 const SEC =
-  'group-data-[pin=true]/tbl:opacity-100 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100 group-aria-expanded:opacity-100 motion-reduce:transition-none'
+  'group-data-[pin=true]/tbl:opacity-100 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100 group-aria-expanded:opacity-100 pointer-coarse:opacity-100 motion-reduce:transition-none'
 
 const NUM = 'justify-end font-mono tabular-nums'
 const TERT = 'text-[color:var(--text-tertiary)]'
@@ -446,14 +466,12 @@ const STATE_STYLE: Record<
   ScheduleStateLabel,
   { cls: string; icon: typeof CircleCheck }
 > = {
-  开: { cls: 'text-muted-foreground font-medium', icon: CircleCheck },
-  受限: { cls: 'text-[color:var(--status-warn)]', icon: TriangleAlert },
-  关: { cls: TERT, icon: CircleOff },
-  不可调度: { cls: 'text-[color:var(--status-bad)]', icon: Ban },
+  可用: { cls: 'text-muted-foreground font-medium', icon: CircleCheck },
+  不可用: { cls: 'text-[color:var(--status-bad)]', icon: Ban },
 }
 
 const STATE_ICON_FG: Partial<Record<ScheduleStateLabel, string>> = {
-  开: 'text-[color:var(--status-ok)]',
+  可用: 'text-[color:var(--status-ok)]',
 }
 
 function geminiSchedSummary(vm: Vm): {
@@ -519,8 +537,8 @@ function geminiSchedSummary(vm: Vm): {
     environment.quota_status?.reset_at
       ? `最早已知额度恢复时间：${environment.quota_status.reset_at}`
       : null,
-    '授权检查、模型发现与推理完成是不同证据；额度按账号启用模型汇总，API Key 限制另计',
-    '5H/7D 优先显示 Gemini 公共窗口的已用比例，缺少窗口时按模型额度估算',
+    '授权状态、模型列表与真实对话属于不同阶段校验；配额按账号已启用模型汇总，API Key 速率限制另计',
+    '5H / 7D 优先展示 Google 官方共享配额窗口已用比例，缺失时按模型配额推算',
   ]
     .filter(Boolean)
     .join('\n')
@@ -541,21 +559,37 @@ function geminiSchedSummary(vm: Vm): {
 }
 
 function SchedCell({ vm }: { vm: Vm }) {
+  const perms = useVmPerms()
   const level = Number(vm.schedule_level)
   const levelOk = Number.isInteger(level) && level >= 1 && level <= 10
   const manual = vm.schedule_level_mode === 'manual'
   const label = scheduleStateLabel(vm)
+  const restricted = isRestrictedSchedule(vm)
+  const restrictLabel = restrictionBadgeText(vm)
+  const manuallyOff = vmManuallyOff(vm)
   const tone = poolStatus(vm)
-  const breaker = label === '受限' && tone.key === 'circuit'
+  const breaker = restricted && tone.key === 'circuit'
   const style = STATE_STYLE[label]
-  const Icon = breaker ? Zap : style.icon
+  const Icon =
+    label === '不可用' && manuallyOff
+      ? CircleOff
+      : breaker
+        ? Zap
+        : restricted
+          ? TriangleAlert
+          : style.icon
   const geminiSummary = geminiSchedSummary(vm)
+  const googleBadge = vm.gemini ? geminiGoogleAccountBadge(vm.gemini) : null
   const reason = geminiSummary
-    ? geminiSummary.text
-    : label === '受限' || label === '不可调度'
-      ? vm.restriction_text || vm.unschedulable_text || tone.text
-      : label === '关'
-        ? '手动关闭'
+    ? restricted && restrictLabel
+      ? `受限 · ${restrictLabel}`
+      : geminiSummary.text
+    : restricted
+      ? `受限 · ${restrictLabel || tone.text}`
+      : label === '不可用'
+        ? manuallyOff
+          ? '手动关闭'
+          : vm.unschedulable_text || tone.text
         : null
   const reasonTitle = geminiSummary?.title ?? reason ?? undefined
   return (
@@ -563,16 +597,53 @@ function SchedCell({ vm }: { vm: Vm }) {
       <SchedulableSwitch {...vmSchedulableProps(vm)} />
       <span
         className={cn(
-          'inline-flex w-[72px] shrink-0 items-center gap-1 font-semibold',
-          breaker ? 'text-[color:var(--status-caution)]' : style.cls
+          'inline-flex w-[64px] shrink-0 items-center gap-1 font-semibold',
+          label === '不可用' && manuallyOff
+            ? TERT
+            : breaker
+              ? 'text-[color:var(--status-caution)]'
+              : restricted
+                ? 'text-[color:var(--status-warn)]'
+                : style.cls
         )}
+        title={reasonTitle}
       >
         <Icon
-          className={cn('size-3 shrink-0', STATE_ICON_FG[label])}
+          className={cn(
+            'size-3 shrink-0',
+            !restricted && !manuallyOff && STATE_ICON_FG[label]
+          )}
           aria-hidden
         />
         {label}
       </span>
+      {googleBadge ? (
+        <span
+          data-google-account-badge={googleBadge.kind}
+          className={cn(
+            'inline-flex shrink-0 items-center gap-1 rounded-[4px] border px-1.5 py-px text-[10.5px] leading-[1.4] font-semibold',
+            googleBadge.kind === 'verification_required'
+              ? 'border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300'
+              : 'border-red-500/40 bg-red-500/12 text-red-700 dark:text-red-300'
+          )}
+          title={googleBadge.title}
+        >
+          <span>{googleBadge.label}</span>
+          {googleBadge.url && googleBadge.urlLabel ? (
+            <a
+              href={googleBadge.url}
+              target='_blank'
+              rel='noopener noreferrer'
+              data-row-stop=''
+              onClick={(e) => e.stopPropagation()}
+              className='inline-flex items-center gap-0.5 underline underline-offset-2 hover:opacity-80'
+            >
+              {googleBadge.urlLabel}
+              <ExternalLink className='size-2.5 shrink-0' aria-hidden />
+            </a>
+          ) : null}
+        </span>
+      ) : null}
       <span
         className={cn(
           'w-[42px] shrink-0 rounded-[3px] px-1 text-center text-[11px] leading-[1.5] font-bold tabular-nums',
@@ -598,20 +669,36 @@ function SchedCell({ vm }: { vm: Vm }) {
       </span>
       {reason ? (
         <span
+          data-secondary-status=''
           className={cn(
             'max-w-[180px] min-w-0 flex-1 truncate',
-            label === '关'
+            SEC,
+            label === '不可用' && manuallyOff
               ? TERT
-              : breaker || geminiSummary?.warn
-                ? 'text-[color:var(--status-caution)]'
-                : label === '开' && geminiSummary
-                  ? 'text-muted-foreground'
-                  : style.cls
+              : restricted
+                ? breaker
+                  ? 'text-[color:var(--status-caution)]'
+                  : 'text-[color:var(--status-warn)]'
+                : geminiSummary?.warn
+                  ? 'text-[color:var(--status-caution)]'
+                  : label === '可用' && geminiSummary
+                    ? 'text-muted-foreground'
+                    : style.cls
           )}
           title={reasonTitle}
         >
           {reason}
         </span>
+      ) : null}
+      {vm.auto_stop?.state === 'pending' ||
+      vm.auto_stop?.state === 'completed' ? (
+        <AutoStopBadge
+          vmId={vm.id}
+          isGemini={Boolean(vm.gemini)}
+          autoStop={vm.auto_stop}
+          canCancel={Boolean(perms.power || perms.admin)}
+          compact
+        />
       ) : null}
     </>
   )
@@ -959,6 +1046,7 @@ type ColCtx = {
 }
 
 type Col = {
+  id: string
   label: string
   sort?: SortKey
   num?: boolean
@@ -968,15 +1056,26 @@ type Col = {
 
 const COLS: Col[] = [
   {
+    id: 'account',
+    label: '账号',
+    cell: (r, now, ctx) => (
+      <AccountCell vm={r.vm} now={now} theme={ctx.theme} />
+    ),
+  },
+  { id: 'exit', label: '出口', cell: (r) => <ExitCell vm={r.vm} /> },
+  {
+    id: 'sched',
     label: '调度 · 优先级',
     cell: (r) => <SchedCell vm={r.vm} />,
   },
   {
+    id: 'health',
     label: '健康 · 24h',
     sort: 'health',
     cell: (r) => <HealthCell vm={r.vm} />,
   },
   {
+    id: '5h',
     label: '5H',
     sort: '5h',
     cell: (r, now, ctx) => (
@@ -990,6 +1089,7 @@ const COLS: Col[] = [
     ),
   },
   {
+    id: '7d',
     label: '7D',
     sort: '7d',
     cell: (r, now, ctx) => (
@@ -1003,6 +1103,7 @@ const COLS: Col[] = [
     ),
   },
   {
+    id: 'fable',
     label: 'Fable',
     sort: 'fable',
     cell: (r, now, ctx) =>
@@ -1024,12 +1125,14 @@ const COLS: Col[] = [
       ),
   },
   {
+    id: 'today',
     label: '今日请求数',
     sort: 'today',
     num: true,
     cell: (r) => (r.today ? fmtNum(r.today) : <span className={TERT}>0</span>),
   },
   {
+    id: 'seats',
     label: '执行位/在途',
     sort: 'seats',
     num: true,
@@ -1051,6 +1154,7 @@ const COLS: Col[] = [
       ),
   },
   {
+    id: 'queue',
     label: '排队',
     sort: 'queue',
     num: true,
@@ -1066,6 +1170,7 @@ const COLS: Col[] = [
       ),
   },
   {
+    id: 'inflight',
     label: '请求中',
     sort: 'inflight',
     num: true,
@@ -1079,6 +1184,7 @@ const COLS: Col[] = [
       ),
   },
   {
+    id: 'spend',
     label: '7 天窗口花费',
     sort: 'spend',
     num: true,
@@ -1086,6 +1192,7 @@ const COLS: Col[] = [
       r.spend ? <b>{fmtUsd(r.spend, 2)}</b> : <span className={TERT}>—</span>,
   },
   {
+    id: 'tokens',
     label: 'Token',
     sort: 'tokens',
     num: true,
@@ -1093,6 +1200,7 @@ const COLS: Col[] = [
     cell: (r) => (r.tokens ? fmtNum(r.tokens) : '—'),
   },
   {
+    id: 'perReq',
     label: '$/请求',
     sort: 'perReq',
     num: true,
@@ -1100,6 +1208,7 @@ const COLS: Col[] = [
     cell: (r) => (r.perReq == null ? '—' : `$${r.perReq.toFixed(3)}`),
   },
   {
+    id: 'total',
     label: '总费用',
     sort: 'total',
     num: true,
@@ -1122,6 +1231,7 @@ function ProdCell({
   vm,
   now,
   customWidth,
+  mobile = false,
   split = false,
   showSlotCode = true,
   theme = 'default',
@@ -1129,219 +1239,66 @@ function ProdCell({
   vm: Vm
   now: number
   customWidth: boolean
+  mobile?: boolean
   /** 账号、出口在单独的列里时（次要信息常显），这里只留槽位本身。 */
   split?: boolean
   showSlotCode?: boolean
   theme?: VmPageTheme
 }) {
-  const me = useQuery(meQueryOptions())
-  const actions = useVmActions()
-  const isAfoMode =
-    me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
+  const truncatePrimary = customWidth || mobile
   const email = slotRawEmail(vm)
   const code = slotCodeOf(vm)
   const customName = slotCustomName(vm)
   const nonAutoId = !code && vm.id && !isAutoSlotName(vm.id) ? vm.id : ''
   const fallbackPrimary = customName || nonAutoId || slotUnboundLabel(vm)
   const isUnboundPrimary = !email && !customName && !nonAutoId
-
-  if (vm.gemini) {
-    const fullPlan = geminiPlanLabel(vm.gemini.account)
-    const planBadge = compactGeminiPlanBadge(fullPlan)
-    const geo = vm.gemini.computer_profile?.egress?.geo ?? null
-    const geoChip = formatGeminiGeoChip(geo)
-    const geoSource =
-      classifyGeoSource(geo?.source) ??
-      (geo && (geo.city || geo.region || geo.country || geo.iso3166)
-        ? ({ kind: 'measured', label: '实测' } as const)
-        : null)
-    const egressIp = String(
-      vm.gemini.computer_profile?.egress?.request_ip_address ||
-        vm.gemini.computer_profile?.egress?.bound_ip ||
-        ''
-    ).trim()
-    const geoTitle = geoChip
-      ? [
-          formatGeminiGeoLocation(geo),
-          geoSource ? `来源：${geoSource.label}` : null,
-          egressIp ? `出口 IP：${egressIp}` : null,
-        ]
-          .filter(Boolean)
-          .join(' · ')
-      : undefined
-    const telemetry = geminiTelemetryBadge(vm.gemini)
-    const primaryTitle = Array.from(
-      new Set([code, email, customName, vm.id].filter(Boolean))
-    ).join(' · ')
-
-    return (
-      <>
-        <PlatformMark vm={vm} />
-        {showSlotCode && code ? <SlotCodeBadge code={code} /> : null}
-        {email ? (
-          <>
-            <span
-              className={cn(
-                'font-semibold',
-                customWidth ? 'min-w-0 flex-1 truncate' : 'shrink-0'
-              )}
-              title={primaryTitle}
-            >
-              {email}
-            </span>
-            {customName ? (
-              <span
-                className={cn(
-                  'text-[11px] text-muted-foreground',
-                  customWidth ? 'min-w-0 shrink truncate' : 'shrink-0'
-                )}
-                title={`${customName} · ${vm.id}`}
-              >
-                {customName}
-              </span>
-            ) : null}
-          </>
-        ) : (
-          <span
-            className={cn(
-              isUnboundPrimary
-                ? 'font-medium text-muted-foreground'
-                : 'font-semibold',
-              customWidth ? 'min-w-0 flex-1 truncate' : 'shrink-0'
-            )}
-            title={primaryTitle || vm.id}
-          >
-            {fallbackPrimary}
-          </span>
-        )}
-        {planBadge ? (
-          <span
-            className={cn(
-              'shrink-0 rounded-[3px] px-1 font-mono text-[10px] leading-[1.5] font-semibold',
-              tierVisual(vm).badge
-            )}
-            title={fullPlan ?? undefined}
-          >
-            {planBadge}
-          </span>
-        ) : null}
-        <GeminiCreditsBadge vm={vm} compact theme={theme} />
-        {vm.gemini.auth_method === 'api_key' ? (
-          <span
-            className='shrink-0 rounded-[3px] bg-zinc-200 px-1 font-mono text-[10px] leading-[1.5] font-semibold text-zinc-700 dark:bg-zinc-300/20 dark:text-zinc-300'
-            title='认证方式：API Key'
-          >
-            API Key
-          </span>
-        ) : null}
-        {vm.warmup ? (
-          <span
-            className={cn(
-              'shrink-0 rounded-[3px] px-1 font-mono text-[10px] leading-[1.5] font-semibold',
-              vm.warmup.phase === 'abnormal'
-                ? 'bg-red-200 text-red-900 dark:bg-red-400/20 dark:text-red-300'
-                : vm.warmup.phase === 'paused'
-                  ? 'bg-amber-200 text-amber-900 dark:bg-amber-400/20 dark:text-amber-300'
-                  : 'bg-sky-200 text-sky-900 dark:bg-sky-400/20 dark:text-sky-300'
-            )}
-            title={`预热中 · ${vm.warmup.accumulated_minutes}min · 目标 ${vm.warmup.target_rpm} RPM${vm.warmup.last_fatal_at ? ` · 近窗致命错误 ${vm.warmup.last_fatal_at}` : ''}`}
-          >
-            预热
-          </span>
-        ) : null}
-        <NodePoolBadges
-          pools={vm.pools}
-          maxVisible={1}
-          compact
-          className='shrink-0'
-        />
-        <GeminiMockBadge vm={vm} compact />
-        <SupplierBadge
-          vm={vm}
-          compact
-          showUntagged={isAfoMode}
-          onClick={
-            actions.openSupplierTag
-              ? () => actions.openSupplierTag?.(vm)
-              : undefined
-          }
-        />
-        <SubscriptionExpiryBadge
-          vm={vm}
-          now={now}
-          compact
-          onClick={
-            actions.openSubscriptionExpiry
-              ? () => actions.openSubscriptionExpiry?.(vm)
-              : undefined
-          }
-        />
-        {geoChip ? (
-          <span
-            className={cn(
-              'shrink-0 rounded-[3px] border px-1 font-mono text-[10px] leading-[1.5]',
-              geoSource?.kind === 'fallback'
-                ? 'border-dashed border-border/70 text-muted-foreground'
-                : 'border-border/60 bg-muted/50 text-foreground/80'
-            )}
-            title={geoTitle}
-          >
-            {geoChip}
-          </span>
-        ) : null}
-        <span className='shrink-0'>
-          <ProxyChip vm={vm} compact />
-        </span>
-        {telemetry ? (
-          <span
-            className={cn(
-              'shrink-0 rounded-[3px] px-1 text-[10px] leading-[1.5] font-medium',
-              telemetry.enabled
-                ? 'bg-[color:var(--status-ok-bg)] text-[color:var(--status-ok)]'
-                : 'bg-muted text-muted-foreground'
-            )}
-            title={telemetry.title}
-          >
-            {telemetry.label}
-          </span>
-        ) : null}
-      </>
-    )
-  }
-
-  const tier = claudeTier(vm)
-  const plan = tier.label
-  const crag = (vm.resolved_dataplane ?? vm.dataplane) === 'crag'
+  const fullPlan = vm.gemini ? geminiPlanLabel(vm.gemini.account) : null
+  const plan = vm.gemini
+    ? compactGeminiPlanBadge(fullPlan)
+    : claudeTier(vm).label
   const idSummary = Array.from(
     new Set([code, email, customName, vm.id].filter(Boolean))
   ).join(' · ')
-  const primaryTitle = split
-    ? idSummary || vm.id
-    : [idSummary || vm.id, slotAccountSummary(vm, now), slotExitSummary(vm)]
-        .filter(Boolean)
-        .join('\n')
+  const primaryTitle = vm.gemini
+    ? idSummary
+    : split
+      ? idSummary || vm.id
+      : [idSummary || vm.id, slotAccountSummary(vm, now), slotExitSummary(vm)]
+          .filter(Boolean)
+          .join('\n')
   return (
     <>
       <PlatformMark vm={vm} />
       {showSlotCode && code ? <SlotCodeBadge code={code} /> : null}
+      {!mobile && plan && plan !== '—' ? (
+        <span
+          className={cn(
+            'shrink-0 rounded-[3px] px-1 font-mono text-[10px] leading-[1.5] font-semibold',
+            tierVisual(vm).badge
+          )}
+          title={vm.gemini ? (fullPlan ?? undefined) : undefined}
+        >
+          {plan}
+        </span>
+      ) : null}
       {email ? (
         <>
           <span
             className={cn(
               'font-semibold',
-              customWidth ? 'min-w-0 flex-1 truncate' : 'shrink-0'
+              truncatePrimary ? 'min-w-0 flex-1 truncate' : 'shrink-0'
             )}
-            title={primaryTitle}
+            title={vm.gemini ? primaryTitle || vm.id : primaryTitle}
           >
             {email}
           </span>
-          {customName ? (
+          {!mobile && customName ? (
             <span
               className={cn(
                 'text-[11px] text-muted-foreground',
                 customWidth ? 'min-w-0 shrink truncate' : 'shrink-0'
               )}
-              title={primaryTitle}
+              title={vm.gemini ? `${customName} · ${vm.id}` : primaryTitle}
             >
               {customName}
             </span>
@@ -1353,34 +1310,76 @@ function ProdCell({
             isUnboundPrimary
               ? 'font-medium text-muted-foreground'
               : 'font-semibold',
-            customWidth ? 'min-w-0 truncate' : 'shrink-0'
+            truncatePrimary
+              ? cn('min-w-0 truncate', (mobile || vm.gemini) && 'flex-1')
+              : 'shrink-0'
           )}
-          title={primaryTitle}
+          title={vm.gemini ? primaryTitle || vm.id : primaryTitle}
         >
           {fallbackPrimary}
         </span>
       )}
-      {plan && plan !== '—' ? (
+      {/* 多枚次要徽章在浮层内横滚，避免被槽位格裁掉或撑宽首列；窄屏（<md）走展开明细或「次要信息常显」。 */}
+      {!split && !mobile ? (
+        <span
+          data-unpinned-exit-overlay
+          className={cn(
+            'pointer-events-none absolute top-1/2 right-1.5 z-[3] flex max-w-[calc(100%-12px)] -translate-y-1/2 items-center gap-1.5 overflow-x-auto rounded-md bg-[var(--row-bg)] pl-2 shadow-[-10px_0_10px_-2px_var(--row-bg)]',
+            'opacity-0 transition-opacity duration-150 motion-reduce:transition-none',
+            'group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 group-aria-expanded:pointer-events-auto group-aria-expanded:opacity-100',
+            'pointer-coarse:pointer-events-auto pointer-coarse:static pointer-coarse:shrink-0 pointer-coarse:translate-y-0 pointer-coarse:bg-transparent pointer-coarse:pl-1 pointer-coarse:opacity-100 pointer-coarse:shadow-none',
+            !customWidth && 'pointer-coarse:max-w-none'
+          )}
+        >
+          <AccountBadges vm={vm} now={now} theme={theme} />
+          <ExitCell vm={vm} />
+        </span>
+      ) : null}
+    </>
+  )
+}
+
+function AccountBadges({
+  vm,
+  now,
+  theme,
+}: {
+  vm: Vm
+  now: number
+  theme: VmPageTheme
+}) {
+  const me = useQuery(meQueryOptions())
+  const actions = useVmActions()
+  const isAfoMode =
+    me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
+  const crag = (vm.resolved_dataplane ?? vm.dataplane) === 'crag'
+  return (
+    <>
+      {vm.gemini ? (
+        <>
+          <GeminiCreditsBadge vm={vm} compact theme={theme} />
+          {vm.gemini.auth_method === 'api_key' ? (
+            <span
+              className='shrink-0 rounded-[3px] bg-zinc-200 px-1 font-mono text-[10px] leading-[1.5] font-semibold text-zinc-700 dark:bg-zinc-300/20 dark:text-zinc-300'
+              title='认证方式：API Key'
+            >
+              API Key
+            </span>
+          ) : null}
+        </>
+      ) : (
         <span
           className={cn(
             'shrink-0 rounded-[3px] px-1 font-mono text-[10px] leading-[1.5] font-semibold',
-            tierVisual(vm).badge
+            crag
+              ? 'bg-orange-200 text-orange-900 dark:bg-orange-400/20 dark:text-orange-300'
+              : 'bg-zinc-200 text-zinc-700 dark:bg-zinc-300/20 dark:text-zinc-300'
           )}
+          title='当前内核'
         >
-          {plan}
+          {crag ? 'crag' : '默认'}
         </span>
-      ) : null}
-      <span
-        className={cn(
-          'shrink-0 rounded-[3px] px-1 font-mono text-[10px] leading-[1.5] font-semibold',
-          crag
-            ? 'bg-orange-200 text-orange-900 dark:bg-orange-400/20 dark:text-orange-300'
-            : 'bg-zinc-200 text-zinc-700 dark:bg-zinc-300/20 dark:text-zinc-300'
-        )}
-        title='当前内核'
-      >
-        {crag ? 'crag' : '默认'}
-      </span>
+      )}
       {vm.warmup ? (
         <span
           className={cn(
@@ -1423,18 +1422,6 @@ function ProdCell({
             : undefined
         }
       />
-      {!split ? (
-        <span
-          data-unpinned-exit-overlay
-          className={cn(
-            'pointer-events-none absolute top-1/2 right-1.5 z-[3] flex max-w-[calc(100%-12px)] -translate-y-1/2 items-center rounded-md bg-[var(--row-bg)] pl-2 shadow-[-10px_0_10px_-2px_var(--row-bg)]',
-            'opacity-0 transition-opacity duration-150 motion-reduce:transition-none',
-            'group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 group-aria-expanded:pointer-events-auto group-aria-expanded:opacity-100'
-          )}
-        >
-          <ProxyChip vm={vm} compact />
-        </span>
-      ) : null}
     </>
   )
 }
@@ -1443,7 +1430,7 @@ function ProdCell({
  * 「次要信息常显」时，账号（邮箱 · 运行方式 · 凭证 · 机器）和出口各占一列，有表头、上下对齐，
  * 不再挤在槽位格里；内容和原来悬停时出现的一样。不常显时账号与出口摘要放在槽位名的悬停提示里，
  * 出口芯片以不占布局宽度的右侧悬浮层保留（悬停 / 聚焦 / 展开时显示并可点击探测）。
- * Gemini 行的这些信息仍在槽位格里（1.5.008 的排法），这两列留空。
+ * Gemini 的账号徽章与出口地区、遥测也遵循相同的列 / 浮层契约。
  */
 function slotAccountSummary(vm: Vm, now: number): string {
   const email = slotRawEmail(vm)
@@ -1452,7 +1439,12 @@ function slotAccountSummary(vm: Vm, now: number): string {
   const sub = resolveSubscriptionExpiry(vm, now)
   return [
     email || '未绑定邮箱',
-    vm.runtime_type === 'kvm' ? 'kvm' : 'vm',
+    vm.runtime_type === 'host' ||
+    (vm.runtime as { type?: unknown } | undefined)?.type === 'host'
+      ? '宿主机'
+      : vm.runtime_type === 'kvm'
+        ? 'kvm'
+        : 'vm',
     registration === 'none' ? '无凭证' : registration,
     node,
     sub ? `订阅 ${sub.detailText}` : null,
@@ -1473,35 +1465,106 @@ function slotExitSummary(vm: Vm): string {
   return lat ? `出口 · ${named} · ${lat}` : `出口 · ${named}`
 }
 
-function AccountCell({ vm }: { vm: Vm }) {
-  if (vm.gemini) return null
+function AccountCell({
+  vm,
+  now,
+  theme,
+}: {
+  vm: Vm
+  now: number
+  theme: VmPageTheme
+}) {
   const email = slotRawEmail(vm)
   const registration = credentialRegistrationOf(vm)
   const node = vm.node_name || vm.node_id || 'local'
   return (
     <>
-      <span
-        className='max-w-[200px] shrink-0 truncate text-[11.5px] text-muted-foreground'
-        title={email}
-      >
-        {email || '未绑定邮箱'}
-      </span>
-      <span className='flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground'>
-        <span>{vm.runtime_type === 'kvm' ? 'kvm' : 'vm'}</span>
-        <span aria-hidden>·</span>
-        <span>{registration === 'none' ? '无凭证' : registration}</span>
-        <span aria-hidden>·</span>
-        <span className='max-w-[96px] truncate' title={node}>
-          {node}
-        </span>
-      </span>
+      {!vm.gemini ? (
+        <>
+          <span
+            className='max-w-[200px] shrink-0 truncate text-[11.5px] text-muted-foreground'
+            title={email}
+          >
+            {email || '未绑定邮箱'}
+          </span>
+          <span className='flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground'>
+            <span>
+              {vm.runtime_type === 'host' ||
+              (vm.runtime as { type?: unknown } | undefined)?.type === 'host'
+                ? '宿主机'
+                : vm.runtime_type === 'kvm'
+                  ? 'kvm'
+                  : 'vm'}
+            </span>
+            <span aria-hidden>·</span>
+            <span>{registration === 'none' ? '无凭证' : registration}</span>
+            <span aria-hidden>·</span>
+            <span className='max-w-[96px] truncate' title={node}>
+              {node}
+            </span>
+          </span>
+        </>
+      ) : null}
+      <AccountBadges vm={vm} now={now} theme={theme} />
     </>
   )
 }
 
 function ExitCell({ vm }: { vm: Vm }) {
-  if (vm.gemini) return null
-  return <ProxyChip vm={vm} compact />
+  if (!vm.gemini) return <ProxyChip vm={vm} compact />
+  const geo = vm.gemini.computer_profile?.egress?.geo ?? null
+  const geoChip = formatGeminiGeoChip(geo)
+  const geoSource =
+    classifyGeoSource(geo?.source) ??
+    (geo && (geo.city || geo.region || geo.country || geo.iso3166)
+      ? ({ kind: 'measured', label: '实测' } as const)
+      : null)
+  const egressIp = String(
+    vm.gemini.computer_profile?.egress?.request_ip_address ||
+      vm.gemini.computer_profile?.egress?.bound_ip ||
+      ''
+  ).trim()
+  const geoTitle = geoChip
+    ? [
+        formatGeminiGeoLocation(geo),
+        geoSource ? `来源：${geoSource.label}` : null,
+        egressIp ? `出口 IP：${egressIp}` : null,
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : undefined
+  const telemetry = geminiTelemetryBadge(vm.gemini)
+  return (
+    <>
+      <ProxyChip vm={vm} compact />
+      {geoChip ? (
+        <span
+          className={cn(
+            'shrink-0 rounded-[3px] border px-1 font-mono text-[10px] leading-[1.5]',
+            geoSource?.kind === 'fallback'
+              ? 'border-dashed border-border/70 text-muted-foreground'
+              : 'border-border/60 bg-muted/50 text-foreground/80'
+          )}
+          title={geoTitle}
+        >
+          {geoChip}
+        </span>
+      ) : null}
+      {telemetry ? (
+        <span
+          className={cn(
+            'shrink-0 rounded-[3px] px-1 text-[10px] leading-[1.5] font-medium',
+            telemetry.enabled
+              ? 'bg-[color:var(--status-ok-bg)] text-[color:var(--status-ok)]'
+              : 'bg-muted text-muted-foreground'
+          )}
+          title={telemetry.title}
+        >
+          {telemetry.label}
+        </span>
+      ) : null}
+    </>
+  )
 }
 
 type Agg = {
@@ -1517,6 +1580,7 @@ type Agg = {
   unknownQueue: number
   unknownSeats: number
   queued: number
+  restricted: number
   by: Record<VmZone, number>
   top: RowData | null
 }
@@ -1535,6 +1599,7 @@ function aggregate(rows: RowData[]): Agg {
     unknownQueue: 0,
     unknownSeats: 0,
     queued: 0,
+    restricted: 0,
     by: emptyZoneCounts(),
     top: null,
   }
@@ -1551,6 +1616,7 @@ function aggregate(rows: RowData[]): Agg {
     if (r.seatsUsed == null) a.unknownSeats++
     if (r.queue) a.queued++
     a.by[zoneOf(r.vm)]++
+    if (isRestrictedSchedule(r.vm)) a.restricted++
     if (r.spend && (!a.top || r.spend > a.top.spend)) a.top = r
   }
   return a
@@ -1590,7 +1656,7 @@ function Kpi({
   tone?: string
 }) {
   return (
-    <div className='min-w-0 flex-1 border-l px-3 first:border-l-0'>
+    <div className='min-w-0 border-border/60 px-3 py-1.5 max-sm:border-t sm:max-lg:border-t lg:flex-1 lg:border-t-0 lg:border-l lg:py-0 lg:first:border-l-0 sm:max-lg:[&:not(:nth-child(3n+1))]:border-l max-sm:[&:nth-child(-n+2)]:border-t-0 sm:max-lg:[&:nth-child(-n+3)]:border-t-0 max-sm:[&:nth-child(even)]:border-l'>
       <div className='text-[11px] text-muted-foreground'>{k}</div>
       <div className='flex items-baseline gap-2 whitespace-nowrap'>
         <b className={cn('font-mono text-[15px] tabular-nums', tone)}>{v}</b>
@@ -1621,37 +1687,36 @@ function SummaryBar({
   ops?: boolean
 }) {
   const pct = aggPct(a)
-  const geminiZones = GEMINI_EVIDENCE_ZONES.filter((z) => a.by[z.key] > 0)
   return (
     <section
       aria-label='全局汇总'
       data-ops-summary={ops ? 'true' : undefined}
       className={cn(
-        'flex flex-wrap gap-y-2 bg-card',
+        'grid grid-cols-2 bg-card sm:grid-cols-3 lg:flex lg:flex-wrap lg:gap-y-2',
         ops
-          ? 'min-h-[54px] items-center rounded-[6px] border border-border px-1.5 py-2'
-          : 'rounded-lg border border-border/60 py-2'
+          ? 'rounded-[6px] border border-border py-0.5 lg:min-h-[54px] lg:items-center lg:px-1.5 lg:py-2'
+          : 'rounded-lg border border-border/60 py-0.5 lg:py-2'
       )}
     >
       <Kpi
-        k={a.gemini ? '账号总数' : '在池'}
+        k='可用'
         v={
-          a.gemini ? (
-            a.n
-          ) : (
-            <>
-              {a.by.pool}
-              <span className='text-muted-foreground'>/{a.n}</span>
-            </>
-          )
+          <>
+            {a.by.available}
+            <span className='text-muted-foreground'>/{a.n}</span>
+          </>
         }
-        x={
+        x={[
+          a.restricted > 0 ? `含受限 ${a.restricted}` : '',
           a.gemini
             ? a.n === a.gemini
-              ? `Gemini ${a.gemini}`
-              : `Gemini ${a.gemini} · 普通槽 ${a.n - a.gemini}`
-            : `受限 ${a.by.restricted} · 关闭 ${a.by.off} · 未使用 ${a.by.none} · 不可调度 ${a.by.dead}`
-        }
+              ? `Google ${a.gemini}`
+              : `Google ${a.gemini} · 其他 ${a.n - a.gemini}`
+            : '',
+          `不可用 ${a.by.unavailable}`,
+        ]
+          .filter(Boolean)
+          .join(' · ')}
       />
       <Kpi
         k='24h 成功率'
@@ -1701,20 +1766,6 @@ function SummaryBar({
         }
         tone={a.queue ? 'text-[color:var(--status-warn)]' : undefined}
       />
-      {geminiZones.length > 0 ? (
-        <div className='flex w-full flex-wrap items-center gap-x-3 gap-y-1 border-t px-3 pt-2 text-xs'>
-          {geminiZones.map(({ key, label, tone, hint }) => (
-            <span
-              key={key}
-              title={hint}
-              className='inline-flex items-center gap-1.5'
-            >
-              <StatusMark tone={{ key, text: label, cls: tone }} />
-              <b className='font-mono tabular-nums'>{a.by[key]}</b>
-            </span>
-          ))}
-        </div>
-      ) : null}
     </section>
   )
 }
@@ -1780,7 +1831,7 @@ function useFirstColWidth() {
   return [width, setWidth] as const
 }
 
-/** 尾部数据列宽：按 sort 键存取；清空后 removeItem，与首列存储互不干扰。 */
+/** 可移动列宽：按列 id 存取；清空后 removeItem，与首列存储互不干扰。 */
 function useDataColWidths() {
   const [widths, setWidthsState] = useState<Record<string, number>>(() =>
     readDataColWidths()
@@ -1794,7 +1845,76 @@ function useDataColWidths() {
       return out
     })
   }, [])
-  return [widths, setWidth] as const
+  const resetWidths = useCallback(() => {
+    writeDataColWidths({})
+    setWidthsState({})
+  }, [])
+  return [widths, setWidth, resetWidths] as const
+}
+
+function useColOrder() {
+  const [order, setOrderState] = useState(() => readColOrder())
+  const setOrder = (next: string[]) => {
+    writeColOrder(next)
+    setOrderState(next)
+  }
+  return [order, setOrder] as const
+}
+
+/** 所有可移动列表头共用把手，调宽手势不冒泡为换序拖动。 */
+function ColResizer({
+  id,
+  width,
+  resizing,
+  onPointerDown,
+  onReset,
+  onKeyDown,
+}: {
+  id: string
+  width?: number
+  resizing: boolean
+  onPointerDown: (e: ReactPointerEvent<HTMLDivElement>) => void
+  onReset: () => void
+  onKeyDown: (e: KeyboardEvent<HTMLDivElement>) => void
+}) {
+  return (
+    <div
+      role='separator'
+      aria-orientation='vertical'
+      aria-label='拖拽调整该列宽度，双击或按 Home 键恢复默认'
+      aria-valuemin={DATA_COL_MIN_WIDTH}
+      aria-valuemax={DATA_COL_MAX_WIDTH}
+      aria-valuenow={width}
+      tabIndex={0}
+      data-col-resizer={id}
+      draggable={false}
+      onDragStart={(e) => {
+        e.preventDefault()
+        e.stopPropagation()
+      }}
+      title='拖拽调整列宽；双击或按 Home 恢复默认'
+      onPointerDown={onPointerDown}
+      onDoubleClick={(e) => {
+        e.preventDefault()
+        e.stopPropagation()
+        onReset()
+      }}
+      onKeyDown={onKeyDown}
+      className='group/resizer absolute top-0 right-0 z-[3] flex h-full w-2.5 cursor-col-resize touch-none items-center justify-center outline-none select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring'
+    >
+      <span
+        aria-hidden
+        className={cn(
+          'h-4 w-[2px] rounded-full transition-colors duration-150 motion-reduce:transition-none',
+          resizing
+            ? 'h-full bg-primary'
+            : width != null
+              ? 'bg-primary/60 group-hover/resizer:h-full group-hover/resizer:bg-primary group-focus-visible/resizer:h-full group-focus-visible/resizer:bg-primary'
+              : 'bg-border/70 group-hover/resizer:h-full group-hover/resizer:bg-primary group-focus-visible/resizer:h-full group-focus-visible/resizer:bg-primary'
+        )}
+      />
+    </div>
+  )
 }
 
 export function VmTable({
@@ -1817,6 +1937,7 @@ export function VmTable({
   selection?: VmBatchSelection
 }) {
   const isOps = theme === 'ops'
+  const isMobile = useIsMobile()
   const actions = useVmActions()
   const now = useNow()
   const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 } | null>(null)
@@ -1824,12 +1945,19 @@ export function VmTable({
   const [grouped, setGrouped] = useFlag('kin.vm.list-group', false)
   const [pinSec, setPinSec] = useFlag('kin.vm.list-pin-sec', false)
   const [firstColWidth, setFirstColWidth] = useFirstColWidth()
-  const [dataColWidths, setDataColWidth] = useDataColWidths()
+  const [dataColWidths, setDataColWidth, resetDataColWidths] =
+    useDataColWidths()
+  const [colOrder, setColOrder] = useColOrder()
+  const [draggingCol, setDraggingCol] = useState<string | null>(null)
+  const [colDrop, setColDrop] = useState<{
+    id: string
+    side: 'before' | 'after'
+  } | null>(null)
   const [resizing, setResizing] = useState(false)
   const firstColHeaderRef = useRef<HTMLDivElement | null>(null)
   const dragCleanupRef = useRef<(() => void) | null>(null)
   const [collapsed, setCollapsed] = useState<ReadonlySet<VmZone>>(
-    () => new Set<VmZone>(['off', 'none', 'dead'])
+    () => new Set<VmZone>(['unavailable'])
   )
 
   useEffect(() => {
@@ -1859,10 +1987,22 @@ export function VmTable({
               ? geminiModelAvailability(r.vm.gemini).availableCount
               : null
         : SORT_VALUE[sort.key]
-    // 无数据永远排在最后，不随方向翻转。
+    // 维持二态强序：可用在前、受限自动沉底，不可用在后；无数据排在同子组末尾。
     return list
       .map((r, i) => ({ r, i, v: f(r) }))
       .sort((a, b) => {
+        const ua = availabilityStateOf(a.r.vm) === 'unavailable'
+        const ub = availabilityStateOf(b.r.vm) === 'unavailable'
+        if (ua !== ub) return ua ? 1 : -1
+        if (!ua) {
+          const ra = isRestrictedSchedule(a.r.vm)
+          const rb = isRestrictedSchedule(b.r.vm)
+          if (ra !== rb) return ra ? 1 : -1
+        } else {
+          const da = vmCredDead(a.r.vm)
+          const db = vmCredDead(b.r.vm)
+          if (da !== db) return da ? 1 : -1
+        }
         if (a.v == null || b.v == null)
           return a.v == null && b.v == null ? a.i - b.i : a.v == null ? 1 : -1
         return sort.dir * (a.v - b.v) || a.i - b.i
@@ -1946,7 +2086,7 @@ export function VmTable({
     setFirstColWidth(result.next)
   }
 
-  /** 尾部数据列的拖拽/键盘调宽：与首列共用一套 dragCleanup 生命周期。 */
+  /** 可移动列的拖拽/键盘调宽：与首列共用一套 dragCleanup 生命周期。 */
   const onDataColResizePointerDown = (
     key: string,
     e: ReactPointerEvent<HTMLDivElement>
@@ -2049,20 +2189,27 @@ export function VmTable({
     }
   }
 
-  const stickyLeft = 'sticky z-[2] bg-[var(--row-bg)]'
+  const stickyLeft = 'relative bg-[var(--row-bg)] md:sticky md:z-[2]'
   // 账号、出口单独成列只在「次要信息常显」时；不常显时不占槽位格宽度。
   const accountCol = pinSec
+  const visibleCols = visibleColOrder(colOrder, accountCol).map((id) =>
+    COLS.find((c) => c.id === id)!
+  )
   const gridTemplate = buildVmTableGridTemplate(
     Boolean(selection),
     firstColWidth,
     dataColWidths,
-    accountCol
+    accountCol,
+    colOrder,
+    isMobile
   )
   const tableMinWidth = buildVmTableMinWidth(
     Boolean(selection),
     firstColWidth,
     dataColWidths,
-    accountCol
+    accountCol,
+    colOrder,
+    isMobile
   )
   const allRowIds = rows.map((r) => r.vm.id)
   const selectedRowCount = selection
@@ -2071,7 +2218,7 @@ export function VmTable({
   const allSelected =
     allRowIds.length > 0 && selectedRowCount === allRowIds.length
   const someSelected = selectedRowCount > 0 && !allSelected
-  const customWidth = firstColWidth != null
+  const customWidth = !isMobile && firstColWidth != null
 
   return (
     <div className='space-y-2'>
@@ -2090,6 +2237,22 @@ export function VmTable({
           >
             <RotateCcw className='size-3.5' />
             还原首列宽度
+          </Button>
+        ) : null}
+        {!isDefaultColOrder(colOrder) ||
+        Object.keys(dataColWidths).length > 0 ? (
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            className='h-7 gap-1 px-2 text-xs'
+            onClick={() => {
+              setColOrder([...DEFAULT_COL_ORDER])
+              resetDataColWidths()
+            }}
+          >
+            <RotateCcw className='size-3.5' />
+            还原列布局
           </Button>
         ) : null}
         <ToggleBtn
@@ -2133,9 +2296,11 @@ export function VmTable({
         data-vm-table
         data-vm-theme={theme}
         data-pin={pinSec}
-        data-first-col-mode={customWidth ? 'custom' : 'auto'}
+        data-first-col-mode={
+          isMobile ? 'mobile' : customWidth ? 'custom' : 'auto'
+        }
         className={cn(
-          'group/tbl overflow-x-auto border bg-card text-[12.5px]',
+          'group/tbl overflow-x-auto overscroll-y-auto border bg-card text-[12.5px]',
           isOps ? 'rounded-[6px] border-border' : 'rounded-lg border-border/60'
         )}
       >
@@ -2165,7 +2330,7 @@ export function VmTable({
                 role='columnheader'
                 className={cn(
                   stickyLeft,
-                  'left-0 flex items-center justify-center'
+                  'flex items-center justify-center md:left-0'
                 )}
               >
                 <Checkbox
@@ -2183,7 +2348,10 @@ export function VmTable({
             ) : null}
             <div
               role='columnheader'
-              className={cn(stickyLeft, selection ? 'left-[34px]' : 'left-0')}
+              className={cn(
+                stickyLeft,
+                selection ? 'md:left-[34px]' : 'md:left-0'
+              )}
             >
               <span className='sr-only'>详情页</span>
             </div>
@@ -2192,67 +2360,122 @@ export function VmTable({
               role='columnheader'
               className={cn(
                 stickyLeft,
-                selection ? 'left-[68px]' : 'left-[34px]',
-                'flex items-center justify-between border-r border-[color:var(--hairline)] pr-3 pl-2'
+                selection ? 'md:left-[68px]' : 'md:left-[34px]',
+                'flex items-center justify-between border-r border-[color:var(--hairline)]',
+                isMobile ? 'px-1.5' : 'pr-3 pl-2'
               )}
             >
               <span className='truncate'>槽位</span>
-              <div
-                role='separator'
-                aria-orientation='vertical'
-                aria-label='拖拽调整首列宽度，双击或按 Home 键恢复完整显示'
-                aria-valuemin={FIRST_COL_MIN_WIDTH}
-                aria-valuemax={FIRST_COL_MAX_WIDTH}
-                aria-valuenow={firstColWidth ?? undefined}
-                tabIndex={0}
-                data-col-resizer='first'
-                title='拖拽调整首列宽度；双击或按 Home 恢复完整显示'
-                onPointerDown={onResizePointerDown}
-                onDoubleClick={onResizeDoubleClick}
-                onKeyDown={onResizeKeyDown}
-                onClick={(e) => e.stopPropagation()}
-                className='group/resizer absolute top-0 right-0 z-[3] flex h-full w-2.5 cursor-col-resize touch-none items-center justify-center outline-none select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring'
-              >
-                <span
-                  aria-hidden
-                  className={cn(
-                    'h-4 w-[2px] rounded-full transition-colors duration-150 motion-reduce:transition-none',
-                    resizing
-                      ? 'h-full bg-primary'
-                      : customWidth
-                        ? 'bg-primary/60 group-hover/resizer:h-full group-hover/resizer:bg-primary group-focus-visible/resizer:h-full group-focus-visible/resizer:bg-primary'
-                        : 'bg-border/70 group-hover/resizer:h-full group-hover/resizer:bg-primary group-focus-visible/resizer:h-full group-focus-visible/resizer:bg-primary'
-                  )}
-                />
-              </div>
+              {!isMobile ? (
+                <div
+                  role='separator'
+                  aria-orientation='vertical'
+                  aria-label='拖拽调整首列宽度，双击或按 Home 键恢复完整显示'
+                  aria-valuemin={FIRST_COL_MIN_WIDTH}
+                  aria-valuemax={FIRST_COL_MAX_WIDTH}
+                  aria-valuenow={firstColWidth ?? undefined}
+                  tabIndex={0}
+                  data-col-resizer='first'
+                  title='拖拽调整首列宽度；双击或按 Home 恢复完整显示'
+                  onPointerDown={onResizePointerDown}
+                  onDoubleClick={onResizeDoubleClick}
+                  onKeyDown={onResizeKeyDown}
+                  onClick={(e) => e.stopPropagation()}
+                  className='group/resizer absolute top-0 right-0 z-[3] flex h-full w-2.5 cursor-col-resize touch-none items-center justify-center outline-none select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring'
+                >
+                  <span
+                    aria-hidden
+                    className={cn(
+                      'h-4 w-[2px] rounded-full transition-colors duration-150 motion-reduce:transition-none',
+                      resizing
+                        ? 'h-full bg-primary'
+                        : customWidth
+                          ? 'bg-primary/60 group-hover/resizer:h-full group-hover/resizer:bg-primary group-focus-visible/resizer:h-full group-focus-visible/resizer:bg-primary'
+                          : 'bg-border/70 group-hover/resizer:h-full group-hover/resizer:bg-primary group-focus-visible/resizer:h-full group-focus-visible/resizer:bg-primary'
+                    )}
+                  />
+                </div>
+              ) : null}
             </div>
-            {accountCol
-              ? ['账号', '出口'].map((h) => (
-                  <div
-                    key={h}
-                    role='columnheader'
-                    className='flex min-w-0 items-center px-2 whitespace-nowrap'
-                  >
-                    {h}
-                  </div>
-                ))
-              : null}
-            {COLS.map((c, i) => {
+            {visibleCols.map((c) => {
               const active = sort && c.sort === sort.key
               const headerLabel =
-                i === 0 && total.gemini > 0
+                c.id === 'sched' && total.gemini > 0
                   ? colCtx.pureGemini
                     ? 'Gemini 状态'
                     : '调度 · 优先级 / Gemini 状态'
-                  : i === 4 && total.gemini > 0
+                  : c.id === 'fable' && total.gemini > 0
                     ? colCtx.pureGemini
                       ? '模型 · 遥测'
                       : 'Fable / 模型'
                     : c.label
               return (
                 <div
-                  key={c.label}
+                  key={c.id}
                   role='columnheader'
+                  data-col-id={c.id}
+                  draggable
+                  tabIndex={0}
+                  aria-keyshortcuts='Alt+ArrowLeft Alt+ArrowRight'
+                  title='拖动调整列顺序；Alt+←/→ 移动'
+                  onDragStart={(e) => {
+                    if (
+                      (e.target as HTMLElement).closest('[data-col-resizer]')
+                    ) {
+                      e.preventDefault()
+                      return
+                    }
+                    e.dataTransfer.setData('text/plain', c.id)
+                    e.dataTransfer.effectAllowed = 'move'
+                    setDraggingCol(c.id)
+                  }}
+                  onDragOver={(e) => {
+                    if (!draggingCol || draggingCol === c.id) return
+                    e.preventDefault()
+                    e.dataTransfer.dropEffect = 'move'
+                    const rect = e.currentTarget.getBoundingClientRect()
+                    setColDrop({
+                      id: c.id,
+                      side:
+                        e.clientX < rect.left + rect.width / 2
+                          ? 'before'
+                          : 'after',
+                    })
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault()
+                    const from = e.dataTransfer.getData('text/plain')
+                    if (draggingCol === from && colDrop?.id === c.id) {
+                      setColOrder(moveCol(colOrder, from, c.id, colDrop.side))
+                    }
+                    setDraggingCol(null)
+                    setColDrop(null)
+                  }}
+                  onDragEnd={() => {
+                    setDraggingCol(null)
+                    setColDrop(null)
+                  }}
+                  onKeyDown={(e) => {
+                    if (
+                      e.target !== e.currentTarget ||
+                      !e.altKey ||
+                      (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')
+                    )
+                      return
+                    e.preventDefault()
+                    const right = e.key === 'ArrowRight'
+                    const neighbor =
+                      visibleCols[visibleCols.indexOf(c) + (right ? 1 : -1)]
+                    if (neighbor)
+                      setColOrder(
+                        moveCol(
+                          colOrder,
+                          c.id,
+                          neighbor.id,
+                          right ? 'after' : 'before'
+                        )
+                      )
+                  }}
                   aria-sort={
                     active
                       ? sort.dir > 0
@@ -2271,7 +2494,9 @@ export function VmTable({
                       type='button'
                       className='inline-flex items-center gap-0.5 rounded-sm hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring'
                       title='点击排序'
-                      onClick={() => onSort(c.sort!)}
+                      onClick={() => {
+                        if (!draggingCol) onSort(c.sort!)
+                      }}
                     >
                       {headerLabel}
                       {active ? (
@@ -2285,42 +2510,22 @@ export function VmTable({
                   ) : (
                     headerLabel
                   )}
-                  {c.sort && DATA_COL_KEYS.includes(c.sort) ? (
-                    <div
-                      role='separator'
-                      aria-orientation='vertical'
-                      aria-label='拖拽调整该列宽度，双击或按 Home 键恢复默认'
-                      aria-valuemin={DATA_COL_MIN_WIDTH}
-                      aria-valuemax={DATA_COL_MAX_WIDTH}
-                      aria-valuenow={dataColWidths[c.sort] ?? undefined}
-                      tabIndex={0}
-                      data-col-resizer={c.sort}
-                      title='拖拽调整列宽；双击或按 Home 恢复默认'
-                      onPointerDown={(e) =>
-                        onDataColResizePointerDown(c.sort!, e)
-                      }
-                      onDoubleClick={(e) => {
-                        e.preventDefault()
-                        e.stopPropagation()
-                        setDataColWidth(c.sort!, null)
-                      }}
-                      onKeyDown={(e) => onDataColResizeKeyDown(c.sort!, e)}
+                  <ColResizer
+                    id={c.id}
+                    width={dataColWidths[c.id]}
+                    resizing={resizing}
+                    onPointerDown={(e) => onDataColResizePointerDown(c.id, e)}
+                    onReset={() => setDataColWidth(c.id, null)}
+                    onKeyDown={(e) => onDataColResizeKeyDown(c.id, e)}
+                  />
+                  {colDrop?.id === c.id ? (
+                    <span
+                      aria-hidden
                       className={cn(
-                        'group/resizer absolute top-0 right-0 z-[3] flex h-full w-2.5 cursor-col-resize touch-none items-center justify-center outline-none select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring'
+                        'pointer-events-none absolute inset-y-0 z-[4] w-[2px] bg-primary',
+                        colDrop.side === 'before' ? 'left-0' : 'right-0'
                       )}
-                    >
-                      <span
-                        aria-hidden
-                        className={cn(
-                          'h-4 w-[2px] rounded-full transition-colors duration-150 motion-reduce:transition-none',
-                          resizing
-                            ? 'h-full bg-primary'
-                            : dataColWidths[c.sort] != null
-                              ? 'bg-primary/60 group-hover/resizer:h-full group-hover/resizer:bg-primary group-focus-visible/resizer:h-full group-focus-visible/resizer:bg-primary'
-                              : 'bg-border/70 group-hover/resizer:h-full group-hover/resizer:bg-primary group-focus-visible/resizer:h-full group-focus-visible/resizer:bg-primary'
-                        )}
-                      />
-                    </div>
+                    />
                   ) : null}
                 </div>
               )
@@ -2341,7 +2546,7 @@ export function VmTable({
                       isOps ? 'bg-[color:var(--ops-group-bg)]' : 'bg-muted/50'
                     )}
                   >
-                    <div className='sticky left-0 flex h-8 w-max items-center gap-4 px-2.5 text-[11.5px] whitespace-nowrap text-muted-foreground'>
+                    <div className='sticky left-0 flex min-h-8 max-w-[calc(100vw-2rem)] flex-wrap items-center gap-x-3 gap-y-1 px-2.5 py-1 text-[11.5px] text-muted-foreground md:h-8 md:w-max md:max-w-none md:flex-nowrap md:gap-4 md:py-0 md:whitespace-nowrap'>
                       <button
                         type='button'
                         aria-expanded={!isCol}
@@ -2422,9 +2627,7 @@ export function VmTable({
                       const label = vm.gemini
                         ? poolStatus(vm).text
                         : scheduleStateLabel(vm)
-                      const dim = vm.gemini
-                        ? vm.gemini.auth_state === 'disabled'
-                        : label === '关'
+                      const dim = vmManuallyOff(vm)
                       const detailId = `vm-row-detail-${vm.id}`
                       const max = claudeTier(vm).key === 'max'
                       return (
@@ -2465,7 +2668,7 @@ export function VmTable({
                                 role='cell'
                                 className={cn(
                                   stickyLeft,
-                                  'left-0 flex items-center justify-center',
+                                  'flex items-center justify-center md:left-0',
                                   max &&
                                     'shadow-[inset_2px_0_0_var(--tier-max-border)]',
                                   vm.gemini &&
@@ -2492,8 +2695,8 @@ export function VmTable({
                               className={cn(
                                 stickyLeft,
                                 selection
-                                  ? 'left-[34px] flex items-center justify-center'
-                                  : 'left-0 flex items-center justify-center',
+                                  ? 'flex items-center justify-center md:left-[34px]'
+                                  : 'flex items-center justify-center md:left-0',
                                 !selection &&
                                   max &&
                                   'shadow-[inset_2px_0_0_var(--tier-max-border)]',
@@ -2506,7 +2709,12 @@ export function VmTable({
                                 type='button'
                                 size='icon'
                                 variant='ghost'
-                                className='size-6 text-muted-foreground hover:text-foreground'
+                                className={cn(
+                                  'size-6 text-muted-foreground hover:text-foreground pointer-coarse:after:min-w-7',
+                                  isOps
+                                    ? 'pointer-coarse:after:min-h-8'
+                                    : 'pointer-coarse:after:min-h-9'
+                                )}
                                 title='打开详情页（Shift+Enter）'
                                 aria-label={`打开 ${vm.id} 详情页`}
                                 onClick={() => actions.openDetail(vm)}
@@ -2518,8 +2726,9 @@ export function VmTable({
                               role='cell'
                               className={cn(
                                 stickyLeft,
-                                selection ? 'left-[68px]' : 'left-[34px]',
-                                'flex min-w-0 items-center gap-1.5 overflow-hidden border-r border-[color:var(--hairline)] px-2 whitespace-nowrap',
+                                selection ? 'md:left-[68px]' : 'md:left-[34px]',
+                                'flex min-w-0 items-center overflow-hidden border-r border-[color:var(--hairline)] whitespace-nowrap',
+                                isMobile ? 'gap-1 px-1.5' : 'gap-1.5 px-2',
                                 dim && 'opacity-50'
                               )}
                             >
@@ -2527,45 +2736,27 @@ export function VmTable({
                                 vm={vm}
                                 now={now}
                                 customWidth={customWidth}
-                                split={accountCol && !vm.gemini}
+                                mobile={isMobile}
+                                split={accountCol}
                                 showSlotCode={showSlotCode}
                                 theme={theme}
                               />
                             </div>
-                            {accountCol ? (
-                              <>
-                                <div
-                                  role='cell'
-                                  data-account-cell
-                                  className={cn(
-                                    'flex min-w-0 items-center gap-1.5 overflow-hidden px-2 whitespace-nowrap',
-                                    dim && 'opacity-50'
-                                  )}
-                                >
-                                  <AccountCell vm={vm} />
-                                </div>
-                                <div
-                                  role='cell'
-                                  data-exit-cell
-                                  className={cn(
-                                    'flex min-w-0 items-center gap-1.5 overflow-hidden px-2 whitespace-nowrap',
-                                    dim && 'opacity-50'
-                                  )}
-                                >
-                                  <ExitCell vm={vm} />
-                                </div>
-                              </>
-                            ) : null}
-                            {COLS.map((c, i) => (
+                            {visibleCols.map((c) => (
                               <div
-                                key={c.label}
+                                key={c.id}
                                 role='cell'
+                                data-col-id={c.id}
+                                data-account-cell={
+                                  c.id === 'account' || undefined
+                                }
+                                data-exit-cell={c.id === 'exit' || undefined}
                                 className={cn(
                                   'flex min-w-0 items-center gap-[7px] overflow-hidden px-2 whitespace-nowrap',
                                   c.num && NUM,
                                   c.dim && 'text-muted-foreground',
-                                  // 调度列（第一列）保持可读，其余在关闭时淡出。
-                                  dim && i > 0 && 'opacity-50'
+                                  // 调度列保持可读，其余在关闭时淡出。
+                                  dim && c.id !== 'sched' && 'opacity-50'
                                 )}
                               >
                                 {c.cell(r, now, colCtx)}
@@ -2579,7 +2770,12 @@ export function VmTable({
                                 type='button'
                                 size='icon'
                                 variant='ghost'
-                                className='size-6 text-muted-foreground'
+                                className={cn(
+                                  'size-6 text-muted-foreground pointer-coarse:after:min-w-7',
+                                  isOps
+                                    ? 'pointer-coarse:after:min-h-8'
+                                    : 'pointer-coarse:after:min-h-9'
+                                )}
                                 aria-expanded={open}
                                 aria-controls={detailId}
                                 aria-label={`${open ? '收起' : '展开'} ${vm.id} 明细`}
@@ -2594,20 +2790,37 @@ export function VmTable({
                                 />
                               </Button>
                               <span className={SEC}>
-                                <VmActionMenu vm={vm} />
+                                <VmActionMenu
+                                  vm={vm}
+                                  className={cn(
+                                    'pointer-coarse:size-7 pointer-coarse:after:min-w-7',
+                                    isOps
+                                      ? 'pointer-coarse:after:min-h-8'
+                                      : 'pointer-coarse:after:min-h-9'
+                                  )}
+                                />
                               </span>
                             </div>
                           </div>
                           {open ? (
-                            <div className='col-span-full'>
-                              <VmRowDetail
-                                id={detailId}
-                                vm={vm}
-                                accounts={accounts}
-                                now={now}
-                                theme={theme}
-                                onOpenDetail={() => actions.openDetail(vm)}
-                              />
+                            <div
+                              className={cn(
+                                'col-span-full',
+                                isOps
+                                  ? 'bg-[color:var(--ops-drawer-bg)]'
+                                  : 'bg-muted/40'
+                              )}
+                            >
+                              <div className='sticky left-0 max-w-[calc(100vw-2rem)] md:static md:max-w-none'>
+                                <VmRowDetail
+                                  id={detailId}
+                                  vm={vm}
+                                  accounts={accounts}
+                                  now={now}
+                                  theme={theme}
+                                  onOpenDetail={() => actions.openDetail(vm)}
+                                />
+                              </div>
                             </div>
                           ) : null}
                         </div>

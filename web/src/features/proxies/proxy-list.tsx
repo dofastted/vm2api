@@ -19,11 +19,14 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import type { GeminiSeats } from '@/features/import/gemini-operations'
 import type { ProxyBatchSelection } from './proxy-batch-model'
+import { GeminiProxyTable } from './proxy-gemini-table'
 import type { ProxyHover } from './proxy-hover'
 import {
   PROXY_ROW_GRID,
   PROXY_ROW_GRID_SELECT,
+  AnthropicHeader,
   ProxyRow,
   type ProxyRowActions,
   type ProxyRowPending,
@@ -55,6 +58,7 @@ const COLUMNS: { label: string; sort?: ProxySortKey }[] = [
   { label: '地区', sort: 'geo' },
   { label: '状态', sort: 'status' },
   { label: '延迟', sort: 'latency' },
+  { label: 'Anthropic' },
   { label: '席位', sort: 'seats' },
   { label: '已绑槽位' },
   { label: '操作' },
@@ -85,6 +89,7 @@ export function ProxyList({
   toolbarAction,
   batchBar,
   selection,
+  gemini,
 }: {
   /** 已排序全集，用于筛选计数。 */
   all: VmProxySnap[]
@@ -114,6 +119,17 @@ export function ProxyList({
   toolbarAction?: ReactNode
   batchBar?: ReactNode
   selection?: ProxyBatchSelection
+  /**
+   * Gemini 表：每条代理的 Gemini 席位与绑在上面的 Gemini 环境。不给就不显示
+   * （非管理员、旧后端没有 `bind_limit_gemini`、或 Gemini 宿主不可用）。
+   */
+  gemini?: {
+    seats: GeminiSeats
+    /** 按当前筛选算好的行（已排除本地代理）。 */
+    rows: VmProxySnap[]
+    /** 未筛选的全部可用行，用于表头总数。 */
+    all: VmProxySnap[]
+  } | null
 }) {
   const searchRef = useRef<HTMLInputElement>(null)
   const healthFilter = !SEAT_FILTERS.some((f) => f.key === filter)
@@ -298,6 +314,8 @@ export function ProxyList({
                   className={c.sort === 'host' ? 'ms-[18px]' : undefined}
                   onClick={() => onSort(c.sort as ProxySortKey)}
                 />
+              ) : c.label === 'Anthropic' ? (
+                <AnthropicHeader key={c.label} label={c.label} />
               ) : (
                 <span
                   key={c.label}
@@ -353,6 +371,14 @@ export function ProxyList({
           ) : null}
         </div>
       )}
+
+      {gemini && gemini.all.length ? (
+        <GeminiProxyTable
+          rows={gemini.rows}
+          all={gemini.all}
+          seats={gemini.seats}
+        />
+      ) : null}
 
       <p className='border-t px-4 py-2 text-[11px] text-muted-foreground'>
         {rows.length === all.length

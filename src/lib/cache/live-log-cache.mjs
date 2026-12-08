@@ -19,6 +19,8 @@
  * Degrades cleanly to bounded in-process Maps when Redis is unconfigured or unavailable (Fail-Open).
  */
 
+import crypto from 'node:crypto'
+
 const REQ_PREFIX = 'live:req:'
 const INFLIGHT_ZSET = 'live:inflight'
 const SESS_CONC_PREFIX = 'live:sess:conc:'
@@ -175,6 +177,9 @@ if next <= 0 then
 end
 return next
 `
+
+const FINISH_REQUEST_SHA = crypto.createHash('sha1').update(FINISH_REQUEST_LUA).digest('hex')
+const DECR_SESSION_CONC_SHA = crypto.createHash('sha1').update(DECR_SESSION_CONC_LUA).digest('hex')
 
 function envFlagTruthy(val) {
   const s = String(val ?? '')
@@ -489,7 +494,9 @@ export class LiveLogCache {
 
     try {
       const pipe = redis.pipeline()
+      const pipeSupportsEvalSha = typeof pipe.evalsha === 'function'
       const pipeSupportsEval = typeof pipe.eval === 'function'
+      const evalShaOps = []
       let queuedCommands = 0
 
       for (const op of ops) {
@@ -536,12 +543,22 @@ export class LiveLogCache {
             // Unsampled in highConcurrencyMode: never inserted into live:inflight / live:req:*,
             // only atomically decrement session concurrency counter when present.
             if (op.sessionKey) {
-              const concKey = this.cache.redisKey(`${SESS_CONC_PREFIX}${op.sessionKey}`)
-              if (pipeSupportsEval) {
+              const concLogical = `${SESS_CONC_PREFIX}${op.sessionKey}`
+              const concKey = this.cache.redisKey(concLogical)
+              if (pipeSupportsEvalSha) {
+                pipe.evalsha(DECR_SESSION_CONC_SHA, 1, concKey)
+                evalShaOps.push({
+                  cmdIndex: queuedCommands,
+                  script: DECR_SESSION_CONC_LUA,
+                  logicalKeys: [concLogical],
+                  args: [],
+                })
+                queuedCommands += 1
+              } else if (pipeSupportsEval) {
                 pipe.eval(DECR_SESSION_CONC_LUA, 1, concKey)
                 queuedCommands += 1
               } else {
-                deferredSessDecrs.push(`${SESS_CONC_PREFIX}${op.sessionKey}`)
+                deferredSessDecrs.push(concLogical)
               }
             }
           } else {
@@ -563,19 +580,29 @@ export class LiveLogCache {
               String(this.recentTtlMs),
               op.sessionKey ? '1' : '0',
             ]
+            const logicalKeys = [
+              INFLIGHT_ZSET,
+              `${REQ_PREFIX}${op.id}`,
+              sessConcLogical,
+              RECENT_ZSET,
+              `${RECENT_REQ_PREFIX}${op.id}`,
+            ]
             if (recentJson) recentWritesInBatch += 1
-            if (pipeSupportsEval) {
+            if (pipeSupportsEvalSha) {
+              pipe.evalsha(FINISH_REQUEST_SHA, 5, ...keys, ...args)
+              evalShaOps.push({
+                cmdIndex: queuedCommands,
+                script: FINISH_REQUEST_LUA,
+                logicalKeys,
+                args,
+              })
+              queuedCommands += 1
+            } else if (pipeSupportsEval) {
               pipe.eval(FINISH_REQUEST_LUA, 5, ...keys, ...args)
               queuedCommands += 1
             } else {
               deferredLuaFinishes.push({
-                logicalKeys: [
-                  INFLIGHT_ZSET,
-                  `${REQ_PREFIX}${op.id}`,
-                  sessConcLogical,
-                  RECENT_ZSET,
-                  `${RECENT_REQ_PREFIX}${op.id}`,
-                ],
+                logicalKeys,
                 args,
               })
             }
@@ -606,9 +633,17 @@ export class LiveLogCache {
       }
 
       if (queuedCommands > 0) {
-        await pipe.exec()
+        const results = await pipe.exec()
         this._stats.batchesFlushed += 1
         this._stats.pipelinedOps += ops.length
+        if (evalShaOps.length > 0 && Array.isArray(results)) {
+          for (const item of evalShaOps) {
+            const [err] = results[item.cmdIndex] || []
+            if (err && /NOSCRIPT/i.test(String(err?.message || err))) {
+              await this.cache.evalLua(item.script, item.logicalKeys, item.args)
+            }
+          }
+        }
       }
 
       for (const item of deferredLuaFinishes) {
@@ -618,7 +653,8 @@ export class LiveLogCache {
         await this.cache.evalLua(DECR_SESSION_CONC_LUA, [sessKey], [])
       }
     } catch {
-      this.cache.l2Errors += 1
+      if (typeof this.cache._recordRedisFailure === 'function') this.cache._recordRedisFailure()
+      else this.cache.l2Errors += 1
     }
   }
 

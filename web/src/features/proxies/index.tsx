@@ -20,10 +20,13 @@ import { PageHeader } from '@/components/page-header'
 import { SectionSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { meQueryOptions } from '@/features/auth/queries'
+import { geminiInventoryOptions } from '@/features/import/gemini-environments'
+import { anthropicFailureText } from './proxy-anthropic'
 import { ProxyBatchBar } from './proxy-batch-bar'
 import { ProxyBatchDialog } from './proxy-batch-dialog'
 import {
   canUseProxyBatch,
+  probeProxyAnthropic,
   proxyBatchPermissions,
   toggleProxyRangeSelection,
   type ProxyBatchAction,
@@ -31,6 +34,11 @@ import {
 } from './proxy-batch-model'
 import { ProxyBulkActions } from './proxy-bulk-actions'
 import { ProxyEditDialog } from './proxy-edit-dialog'
+import {
+  proxyGeminiRows,
+  proxyPageGeminiSeats,
+  proxyTakesGemini,
+} from './proxy-gemini-seats'
 import { createProxyHover } from './proxy-hover'
 import { ProxyImportPanel } from './proxy-import-panel'
 import { ProxyList } from './proxy-list'
@@ -65,6 +73,7 @@ import {
 import { proxiesQueryOptions, useRefreshProxies } from './queries'
 
 const PROBE_KEY = ['panel', 'proxies', 'probe'] as const
+const ANTHROPIC_KEY = ['panel', 'proxies', 'anthropic'] as const
 const GEO_KEY = ['panel', 'proxies', 'geo'] as const
 const COPY_KEY = ['panel', 'proxies', 'reveal'] as const
 const TOGGLE_KEY = ['panel', 'proxies', 'toggle'] as const
@@ -158,6 +167,21 @@ export function ProxiesPage() {
   const total = Number(tot.total ?? list.length)
   const slotsUsed = Number(tot.slots_used ?? tot.bound ?? 0)
   const slotsCap = Number(tot.slots_cap ?? total * bindLimit)
+  // Gemini 席位：上限来自池配置（旧后端没有 `bind_limit_gemini` 就不显示 Gemini 表），
+  // 占用从 Gemini 环境列表现算、不写在代理上；环境列表只有管理员读得到。
+  const geminiInventory = useQuery({
+    ...geminiInventoryOptions(),
+    enabled: canManage && cfg.bind_limit_gemini != null,
+  })
+  const geminiSeats = useMemo(
+    () =>
+      proxyPageGeminiSeats(
+        canManage,
+        cfg.bind_limit_gemini,
+        geminiInventory.data
+      ),
+    [canManage, cfg.bind_limit_gemini, geminiInventory.data]
+  )
 
   const sorted = useMemo(
     () => sortedProxies(list, sortKey, sortDir),
@@ -183,6 +207,22 @@ export function ProxiesPage() {
     [region, matchesOthers]
   )
   const rows = useMemo(() => sorted.filter(matches), [sorted, matches])
+  const gemini = useMemo(
+    () =>
+      geminiSeats
+        ? {
+            seats: geminiSeats,
+            all: sorted.filter(proxyTakesGemini),
+            rows: proxyGeminiRows(sorted, geminiSeats, {
+              filter,
+              query: deferredQuery,
+              inRegion: (p) => proxyInRegion(p, region),
+              vmName: (id) => vmById.get(id)?.name || '',
+            }),
+          }
+        : null,
+    [geminiSeats, sorted, filter, deferredQuery, region, vmById]
+  )
   const batchPerms = useMemo(
     () => proxyBatchPermissions(me.data?.role),
     [me.data?.role]
@@ -284,6 +324,23 @@ export function ProxiesPage() {
       }),
     onSuccess: async () => {
       toast.success('探测完成')
+      await refresh()
+    },
+    onError: (error: Error) => toast.error(error.message),
+  })
+  const anthropicOne = useMutation({
+    mutationKey: ANTHROPIC_KEY,
+    mutationFn: (id: string) => probeProxyAnthropic(id),
+    onSuccess: async (data) => {
+      const a = data.anthropic
+      if (!a) toast.error('未返回检测结果')
+      else if (a.ok) {
+        toast.success(
+          a.latency_ms != null
+            ? `Anthropic 可达 ${a.latency_ms}ms`
+            : 'Anthropic 可达'
+        )
+      } else toast.warning(`Anthropic 检测失败：${anthropicFailureText(a)}`)
       await refresh()
     },
     onError: (error: Error) => toast.error(error.message),
@@ -399,6 +456,7 @@ export function ProxiesPage() {
   })
 
   const probing = usePendingIds(PROBE_KEY)
+  const anthropicing = usePendingIds(ANTHROPIC_KEY)
   const geoing = usePendingIds(GEO_KEY)
   const copying = usePendingIds(COPY_KEY)
   const toggling = usePendingIds(TOGGLE_KEY)
@@ -411,6 +469,7 @@ export function ProxiesPage() {
     ...(canManage
       ? {
           onProbe: (id: string) => probeOne.mutate(id),
+          onAnthropicProbe: (id: string) => anthropicOne.mutate(id),
           onGeo: (id: string) => geoOne.mutate(id),
           onToggleEnabled: (item: VmProxySnap) => {
             if (!item.id) return
@@ -584,6 +643,7 @@ export function ProxiesPage() {
               dragVm={dragVm}
               pending={{
                 probe: firstOf(probing),
+                anthropic: firstOf(anthropicing),
                 geo: firstOf(geoing),
                 copy: firstOf(copying),
                 toggle: firstOf(toggling),
@@ -644,6 +704,7 @@ export function ProxiesPage() {
                 ) : undefined
               }
               selection={batchSelection}
+              gemini={gemini}
             />
           </div>
         </div>

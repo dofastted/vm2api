@@ -1,14 +1,39 @@
 import { Children, isValidElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import { setSession } from '@/lib/session'
 import { CragGeminiPanel } from './craggemini-panel'
 import {
+  CRAGGEMINI_RULE_MAX_COUNT,
   CRAGGEMINI_SYSTEM_PROMPT_MAX,
+  DEFAULT_GEMINI_WAF_CONFIG,
+  GEMINI_WAF_MAX_LABEL_LENGTH,
+  GEMINI_WAF_MAX_PATTERN_LENGTH,
+  GEMINI_WAF_MAX_REPLACEMENT_LENGTH,
+  GEMINI_WAF_MAX_RULES,
+  applyCragGeminiPreviewRules,
   buildGoogleRawJsonPayload,
   cragGeminiGlobalPromptFromCompat,
+  cragGeminiInboundModeFromCompat,
   cragGeminiPersonaFromCompat,
   cragGeminiPromptProblem,
+  geminiWafCatalogFromRouting,
+  geminiWafConfigFromRouting,
+  geminiWafConfigProblem,
+  isGeminiWafPureWildcardPattern,
+  normalizeGeminiWafConfig,
+  type GeminiWafCatalog,
+  type GeminiWafPreviewResponse,
+  type GeminiWafSanitizerConfig,
 } from './google-prompt'
+import {
+  GoogleWafCatalogSection,
+  GoogleWafConfigControls,
+  GoogleWafPreviewDrawer,
+  GoogleWafPreviewResultView,
+  GoogleWafSanitizerPanel,
+} from './google-waf-panel'
+import { previewGeminiWafSanitizer } from './queries'
 import { SlidingTabs } from './sliding-tabs'
 
 function elements(
@@ -120,5 +145,950 @@ describe('Google system prompt panel', () => {
       `Google 全局系统提示词超过 ${CRAGGEMINI_SYSTEM_PROMPT_MAX} 字符`
     )
     expect(problem).not.toMatch(/crag/i)
+  })
+
+  it('renders strict_pure and keyword_replace inbound modes with clean Google copy and zero forbidden jargon', () => {
+    expect(cragGeminiInboundModeFromCompat(undefined)).toBe('default')
+    expect(
+      cragGeminiInboundModeFromCompat({
+        craggemini_inbound_system_mode: 'strict_pure',
+      })
+    ).toBe('strict_pure')
+    expect(
+      cragGeminiInboundModeFromCompat({
+        craggemini_inbound_system_mode: 'keyword_replace',
+      })
+    ).toBe('keyword_replace')
+
+    const strictHtml = renderToStaticMarkup(
+      <CragGeminiPanel
+        compat={{ craggemini_inbound_system_mode: 'strict_pure' }}
+        onChange={() => {}}
+      />
+    )
+    expect(strictHtml).toContain('严格纯净模式')
+    expect(strictHtml).toContain('data-testid="google-strict-pure-callout"')
+    expect(strictHtml).not.toContain('‹调用方 system›')
+    expect(strictHtml).not.toMatch(
+      /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
+    )
+
+    const keywordHtml = renderToStaticMarkup(
+      <CragGeminiPanel
+        compat={{
+          craggemini_inbound_system_mode: 'keyword_replace',
+          craggemini_system_prompt_rules: [
+            {
+              id: 'rule-1',
+              enabled: true,
+              match_type: 'literal',
+              pattern: 'Claude Code',
+              action: 'replace',
+              replacement: 'Assistant',
+              case_sensitive: false,
+            },
+          ],
+        }}
+        onChange={() => {}}
+      />
+    )
+    expect(keywordHtml).toContain('关键字匹配替换/移除')
+    expect(keywordHtml).toContain('data-testid="google-rules-editor"')
+    expect(keywordHtml).toContain('data-testid="google-rule-row-0"')
+    expect(keywordHtml).toContain('仅生效于请求的 system 提示词')
+    expect(keywordHtml).not.toMatch(
+      /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
+    )
+  })
+
+  it('invokes onChange when switching inbound mode and adding a rule', () => {
+    const onChange = vi.fn()
+    const tree = CragGeminiPanel({
+      compat: {
+        craggemini_persona_preset: 'official_full',
+        craggemini_inbound_system_mode: 'keyword_replace',
+        craggemini_system_prompt_rules: [],
+      },
+      onChange,
+    })
+    const all = elements(tree)
+    const strictBtn = all.find(
+      (el) => el.props['data-testid'] === 'google-inbound-mode-strict_pure'
+    )
+    expect(strictBtn).toBeDefined()
+    ;(strictBtn!.props.onClick as () => void)()
+    expect(onChange).toHaveBeenCalledWith({
+      craggemini_persona_preset: 'official_full',
+      craggemini_inbound_system_mode: 'strict_pure',
+      craggemini_system_prompt_rules: [],
+    })
+
+    const addBtn = all.find(
+      (el) => el.props['data-testid'] === 'google-add-rule-btn'
+    )
+    expect(addBtn).toBeDefined()
+    ;(addBtn!.props.onClick as () => void)()
+    expect(onChange).toHaveBeenCalledWith({
+      craggemini_persona_preset: 'official_full',
+      craggemini_inbound_system_mode: 'keyword_replace',
+      craggemini_system_prompt_rules: [
+        {
+          id: 'rule-1',
+          enabled: true,
+          match_type: 'literal',
+          pattern: '',
+          action: 'remove',
+          replacement: '',
+          case_sensitive: false,
+        },
+      ],
+    })
+  })
+
+  it('validates inbound mode and keyword/regex rules including ReDoS protection and max count', () => {
+    expect(
+      cragGeminiPromptProblem({
+        craggemini_inbound_system_mode: 'bogus_mode',
+      })
+    ).toContain('无效')
+
+    expect(
+      cragGeminiPromptProblem({
+        craggemini_system_prompt_rules: [
+          {
+            id: 'r1',
+            enabled: true,
+            match_type: 'literal',
+            pattern: '',
+            action: 'remove',
+            replacement: '',
+            case_sensitive: false,
+          },
+        ],
+      })
+    ).toContain('匹配内容不能为空')
+
+    expect(
+      cragGeminiPromptProblem({
+        craggemini_system_prompt_rules: [
+          {
+            id: 'r1',
+            enabled: true,
+            match_type: 'regex',
+            pattern: '(a+)+$',
+            action: 'remove',
+            replacement: '',
+            case_sensitive: false,
+          },
+        ],
+      })
+    ).toContain('高风险回溯')
+
+    expect(
+      cragGeminiPromptProblem({
+        craggemini_system_prompt_rules: [
+          {
+            id: 'r1',
+            enabled: true,
+            match_type: 'regex',
+            pattern: '[unclosed',
+            action: 'remove',
+            replacement: '',
+            case_sensitive: false,
+          },
+        ],
+      })
+    ).toContain('语法无效')
+
+    const tooMany = Array.from(
+      { length: CRAGGEMINI_RULE_MAX_COUNT + 1 },
+      (_, i) => ({
+        id: `rule-${i + 1}`,
+        enabled: true,
+        match_type: 'literal' as const,
+        pattern: 'foo',
+        action: 'remove' as const,
+        replacement: '',
+        case_sensitive: false,
+      })
+    )
+    expect(
+      cragGeminiPromptProblem({ craggemini_system_prompt_rules: tooMany })
+    ).toContain(`最多 ${CRAGGEMINI_RULE_MAX_COUNT} 条`)
+  })
+
+  it('applies preview rules safely and reflects inbound mode in raw JSON payload', () => {
+    const out = applyCragGeminiPreviewRules('Hello Claude Code world', [
+      {
+        id: 'r1',
+        enabled: true,
+        match_type: 'literal',
+        pattern: 'claude code',
+        action: 'replace',
+        replacement: '$& Helper',
+        case_sensitive: false,
+      },
+      {
+        id: 'r2',
+        enabled: true,
+        match_type: 'literal',
+        pattern: 'world',
+        action: 'remove',
+        replacement: 'ignored',
+        case_sensitive: true,
+      },
+    ])
+    expect(out).toBe('Hello $& Helper ')
+
+    const strictPayload = buildGoogleRawJsonPayload(
+      'official_full',
+      '',
+      true,
+      'strict_pure',
+      []
+    )
+    expect(strictPayload).toEqual({
+      provider: 'google',
+      mode: 'official_full',
+      inbound_system_mode: 'strict_pure',
+      system_prompt: {
+        official_base: '<Google 官方系统提示词与工作区规则（锁定原样）>',
+      },
+    })
+  })
+})
+
+const SAMPLE_WAF_CATALOG: GeminiWafCatalog = {
+  version: '1',
+  tracks: [
+    {
+      id: 'header',
+      name: 'Header',
+      scope: 'systemInstruction + leading user turns',
+      code_protection: 'fenced_only',
+      description: '剥离计费与遥测伪 Header 及客户端 SDK 介绍句。',
+    },
+    {
+      id: 'system',
+      name: 'System',
+      scope: 'systemInstruction',
+      code_protection: 'fenced_and_inline',
+      description: '改写 Agent 工具指引与敏感特征短语。',
+    },
+    {
+      id: 'anchored',
+      name: 'Anchored',
+      scope: '<system*> / <identity*> anchor blocks',
+      code_protection: 'fenced_and_inline',
+      description: '仅清洗锚定标签块，绝不触碰 <environment*>。',
+    },
+  ],
+  rule_groups: [
+    {
+      id: 'billing_headers',
+      track: 'header',
+      title: '计费与遥测伪 Header',
+      summary: '清理 CRAGGemini 账号通道中的计费归因首部行。',
+      rule_ids: ['strip_billing_headers', 'strip_sdk_intro'],
+      config_key: 'strip_billing_headers',
+      channels: ['craggemini'],
+    },
+    {
+      id: 'agent_guidelines',
+      track: 'system',
+      title: 'Agent 工具指引与语义改写',
+      summary: '温和改写高频工具指引短语并保留指令语义。',
+      rule_ids: ['rewrite_agent_guidelines'],
+      config_key: 'rewrite_agent_guidelines',
+      channels: ['craggemini'],
+    },
+    {
+      id: 'google_direct_zero_antigravity_identity',
+      track: 'invariant',
+      title: 'Google API Key 直连豁免 WAF 与零 Antigravity 身份保证',
+      summary:
+        '直连通道完全豁免 WAF（原样透传），绝不注入 Antigravity 官方身份文案。',
+      rule_ids: [],
+      config_key: 'apply_to_google_direct',
+      channels: ['google_direct'],
+    },
+  ],
+  invariants: {
+    google_direct_exempt: true,
+    google_direct_zero_antigravity_identity: true,
+    signed_thought_immutable: true,
+    kv_cache_prefix_stable: true,
+    fenced_code_protected: true,
+    tool_name_and_schema_immutable: true,
+  },
+  custom_rule_limits: {
+    max_rules: 64,
+    max_id_length: 64,
+    max_label_length: 128,
+    max_pattern_length: 8192,
+    max_replacement_length: 16384,
+    scopes: ['all', 'prompt', 'tools'],
+    matching_semantics:
+      '行内 * 通配（不跨行），大小写不敏感；支持 \\n \\r \\t \\\\ \\* 转义。',
+  },
+  env_precedence: {
+    text_data_url_mode: 'ABV_TEXT_DATA_URL_MODE',
+    text_data_url_env_active: 'omit',
+  },
+  relationship_note:
+    'WAF 429 前置净化（gemini.waf_sanitizer）在入站系统提示词策略（craggemini_inbound_system_mode / craggemini_system_prompt_rules）合并之后运行：仅作用于 CRAGGemini 账号通道；Google API Key 直连完全豁免 WAF（原样透传），绝不注入 Antigravity 身份。',
+}
+
+describe('Google WAF 429 sanitizer UI & validation', () => {
+  it('renders backend SSOT catalog tracks, rule groups, direct-channel exemption badge (read-only), and env override cleanly without forbidden jargon', () => {
+    expect(DEFAULT_GEMINI_WAF_CONFIG.apply_to_google_direct).toBe(false)
+    // Legacy saved apply_to_google_direct: true is always normalized to false
+    expect(
+      normalizeGeminiWafConfig({ apply_to_google_direct: true })
+        .apply_to_google_direct
+    ).toBe(false)
+
+    const routing = {
+      gemini: {
+        waf_sanitizer: {
+          enabled: true,
+          text_data_url_mode: 'attach',
+          apply_to_google_direct: true,
+        },
+      },
+      gemini_waf_catalog: SAMPLE_WAF_CATALOG,
+    }
+    const config = geminiWafConfigFromRouting(routing)
+    const catalog = geminiWafCatalogFromRouting(routing)
+    expect(catalog).toEqual(SAMPLE_WAF_CATALOG)
+    expect(config).toEqual(DEFAULT_GEMINI_WAF_CONFIG)
+    expect(config.apply_to_google_direct).toBe(false)
+
+    const panelHtml = renderToStaticMarkup(
+      <CragGeminiPanel
+        compat={{}}
+        onChange={() => {}}
+        wafConfig={config}
+        wafCatalog={catalog}
+        onWafConfigChange={() => {}}
+      />
+    )
+    expect(panelHtml).toContain('data-testid="google-waf-sanitizer-section"')
+    expect(panelHtml).toContain('data-testid="google-waf-direct-badge"')
+    expect(panelHtml).toContain('data-testid="google-waf-direct-exempt-notice"')
+    expect(panelHtml).toContain('Google API Key 直连已豁免 WAF（原样透传）')
+    expect(panelHtml).not.toContain(
+      'data-testid="google-waf-switch-apply_to_google_direct"'
+    )
+    expect(panelHtml).toContain('data-testid="google-waf-data-url-env-badge"')
+    expect(panelHtml).toContain('环境变量覆盖：omit')
+    expect(panelHtml).toContain('data-testid="google-waf-preset-header"')
+    expect(panelHtml).toContain('data-testid="google-waf-preset-fingerprint"')
+    expect(panelHtml).toContain('data-testid="google-waf-preset-tools"')
+    expect(panelHtml).not.toMatch(
+      /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
+    )
+
+    const catalogHtml = renderToStaticMarkup(
+      <GoogleWafCatalogSection catalog={catalog} config={config} defaultOpen />
+    )
+    expect(catalogHtml).toContain('data-testid="google-waf-catalog-panel"')
+    expect(catalogHtml).toContain('data-testid="google-waf-track-header"')
+    expect(catalogHtml).toContain('data-testid="google-waf-track-system"')
+    expect(catalogHtml).toContain('data-testid="google-waf-track-anchored"')
+    expect(catalogHtml).toContain(
+      'data-testid="google-waf-group-billing_headers"'
+    )
+    expect(catalogHtml).toContain(
+      'data-testid="google-waf-group-google_direct_zero_official_identity"'
+    )
+    expect(catalogHtml).toContain('已豁免（原样透传）')
+    expect(catalogHtml).toContain('入站系统提示词模式')
+    expect(catalogHtml).not.toContain('账号通道 账号通道')
+    expect(catalogHtml).toContain('保护围栏代码块')
+    expect(catalogHtml).toContain('保护围栏与行内代码')
+    expect(catalogHtml).toContain('Google API Key 直连已豁免 WAF（原样透传）')
+    expect(catalogHtml).toContain('签名思考块不可变')
+    expect(catalogHtml).toContain('KV 缓存前缀稳定')
+    expect(catalogHtml).not.toMatch(
+      /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
+    )
+  })
+
+  it('updates core WAF toggles, CTF policy, and text_data_url_mode via onChange and reflects disabled master state', () => {
+    const onChange = vi.fn()
+    const panelTree = GoogleWafSanitizerPanel({
+      config: DEFAULT_GEMINI_WAF_CONFIG,
+      catalog: SAMPLE_WAF_CATALOG,
+      onChange,
+    })
+    const masterSwitch = elements(panelTree).find(
+      (el) => el.props['data-testid'] === 'google-waf-master-switch'
+    )
+    expect(masterSwitch).toBeDefined()
+    ;(masterSwitch!.props.onCheckedChange as (v: boolean) => void)(false)
+    expect(onChange).toHaveBeenLastCalledWith({
+      ...DEFAULT_GEMINI_WAF_CONFIG,
+      enabled: false,
+    })
+
+    const controlsTree = GoogleWafConfigControls({
+      config: DEFAULT_GEMINI_WAF_CONFIG,
+      catalog: SAMPLE_WAF_CATALOG,
+      onChange,
+    })
+    const allControls = elements(controlsTree)
+
+    const billingSwitch = allControls.find(
+      (el) =>
+        el.props['data-testid'] === 'google-waf-switch-strip_billing_headers'
+    )
+    expect(billingSwitch).toBeDefined()
+    ;(billingSwitch!.props.onCheckedChange as (v: boolean) => void)(false)
+    expect(onChange).toHaveBeenLastCalledWith({
+      ...DEFAULT_GEMINI_WAF_CONFIG,
+      strip_billing_headers: false,
+    })
+
+    // Direct channel switch is intentionally removed (Google API Key direct is unconditionally exempt)
+    const directSwitch = allControls.find(
+      (el) =>
+        el.props['data-testid'] === 'google-waf-switch-apply_to_google_direct'
+    )
+    expect(directSwitch).toBeUndefined()
+
+    const codemodeSwitch = allControls.find(
+      (el) => el.props['data-testid'] === 'google-waf-switch-rewrite_codemode'
+    )
+    expect(codemodeSwitch).toBeDefined()
+    ;(codemodeSwitch!.props.onCheckedChange as (v: boolean) => void)(false)
+    expect(onChange).toHaveBeenLastCalledWith({
+      ...DEFAULT_GEMINI_WAF_CONFIG,
+      rewrite_codemode: false,
+    })
+
+    const ctfHarnessBtn = allControls.find(
+      (el) => el.props['data-testid'] === 'google-waf-ctf-harness_only'
+    )
+    expect(ctfHarnessBtn).toBeDefined()
+    ;(ctfHarnessBtn!.props.onClick as () => void)()
+    expect(onChange).toHaveBeenLastCalledWith({
+      ...DEFAULT_GEMINI_WAF_CONFIG,
+      strip_ctf_policy: 'harness_only',
+    })
+
+    const dataUrlOmitBtn = allControls.find(
+      (el) => el.props['data-testid'] === 'google-waf-data-url-omit'
+    )
+    expect(dataUrlOmitBtn).toBeDefined()
+    ;(dataUrlOmitBtn!.props.onClick as () => void)()
+    expect(onChange).toHaveBeenLastCalledWith({
+      ...DEFAULT_GEMINI_WAF_CONFIG,
+      text_data_url_mode: 'omit',
+    })
+
+    const disabledHtml = renderToStaticMarkup(
+      <GoogleWafConfigControls
+        config={{ ...DEFAULT_GEMINI_WAF_CONFIG, enabled: false }}
+        catalog={SAMPLE_WAF_CATALOG}
+        onChange={() => {}}
+      />
+    )
+    expect(disabledHtml).toContain('data-testid="google-waf-disabled-banner"')
+    expect(disabledHtml).toMatch(
+      /<button(?=[^>]*data-testid="google-waf-switch-strip_billing_headers")(?=[^>]*disabled="")/
+    )
+  })
+
+  it('adds, applies quick presets, edits, and deletes custom WAF replacement rules', () => {
+    const onChange = vi.fn()
+    const emptyTree = GoogleWafConfigControls({
+      config: DEFAULT_GEMINI_WAF_CONFIG,
+      catalog: SAMPLE_WAF_CATALOG,
+      onChange,
+    })
+    const emptyEls = elements(emptyTree)
+
+    // 1. Add blank custom rule
+    const addBtn = emptyEls.find(
+      (el) => el.props['data-testid'] === 'google-waf-add-rule-btn'
+    )
+    expect(addBtn).toBeDefined()
+    ;(addBtn!.props.onClick as () => void)()
+    expect(onChange).toHaveBeenLastCalledWith({
+      ...DEFAULT_GEMINI_WAF_CONFIG,
+      custom_rules: [
+        {
+          id: 'waf-rule-1',
+          label: '',
+          enabled: true,
+          scope: 'all',
+          pattern: '',
+          replacement: '',
+        },
+      ],
+    })
+
+    // 2. Add rule via quick template preset ("删除伪 Header 行")
+    const presetHeaderBtn = emptyEls.find(
+      (el) => el.props['data-testid'] === 'google-waf-preset-header'
+    )
+    expect(presetHeaderBtn).toBeDefined()
+    ;(presetHeaderBtn!.props.onClick as () => void)()
+    const afterPreset = onChange.mock.lastCall![0] as GeminiWafSanitizerConfig
+    expect(afterPreset.custom_rules).toEqual([
+      {
+        id: 'waf-rule-1',
+        label: '删除伪 Header 行',
+        enabled: true,
+        scope: 'prompt',
+        pattern: 'x-custom-billing-header: *',
+        replacement: '',
+      },
+    ])
+
+    // 3. Edit rule label, scope, pattern, replacement, enabled, then delete
+    const populatedTree = GoogleWafConfigControls({
+      config: afterPreset,
+      catalog: SAMPLE_WAF_CATALOG,
+      onChange,
+    })
+    const popEls = elements(populatedTree)
+
+    const scopeToolsBtn = popEls.find(
+      (el) => el.props['data-testid'] === 'google-waf-rule-scope-0-tools'
+    )
+    ;(scopeToolsBtn!.props.onClick as () => void)()
+    expect(onChange.mock.lastCall![0].custom_rules[0].scope).toBe('tools')
+
+    const patternInput = popEls.find(
+      (el) => el.props['data-testid'] === 'google-waf-rule-pattern-0'
+    )
+    ;(
+      patternInput!.props.onChange as (e: { target: { value: string } }) => void
+    )({
+      target: { value: 'custom-fingerprint *' },
+    })
+    expect(onChange.mock.lastCall![0].custom_rules[0].pattern).toBe(
+      'custom-fingerprint *'
+    )
+
+    const replacementInput = popEls.find(
+      (el) => el.props['data-testid'] === 'google-waf-rule-replacement-0'
+    )
+    ;(
+      replacementInput!.props.onChange as (e: {
+        target: { value: string }
+      }) => void
+    )({
+      target: { value: 'neutral-assistant' },
+    })
+    expect(onChange.mock.lastCall![0].custom_rules[0].replacement).toBe(
+      'neutral-assistant'
+    )
+
+    const enabledSwitch = popEls.find(
+      (el) => el.props['data-testid'] === 'google-waf-rule-enabled-0'
+    )
+    ;(enabledSwitch!.props.onCheckedChange as (v: boolean) => void)(false)
+    expect(onChange.mock.lastCall![0].custom_rules[0].enabled).toBe(false)
+
+    const deleteBtn = popEls.find(
+      (el) => el.props['data-testid'] === 'google-waf-rule-delete-0'
+    )
+    ;(deleteBtn!.props.onClick as () => void)()
+    expect(onChange.mock.lastCall![0].custom_rules).toEqual([])
+  })
+
+  it('validates custom WAF rules (empty, pure wildcard vs escaped star, length limits, max 64, duplicate IDs)', () => {
+    expect(isGeminiWafPureWildcardPattern('*')).toBe(true)
+    expect(isGeminiWafPureWildcardPattern('***')).toBe(true)
+    expect(isGeminiWafPureWildcardPattern('\\*')).toBe(false)
+    expect(isGeminiWafPureWildcardPattern('foo*')).toBe(false)
+
+    expect(
+      geminiWafConfigProblem({
+        custom_rules: [
+          {
+            id: 'waf-rule-1',
+            label: '',
+            enabled: true,
+            scope: 'all',
+            pattern: '   ',
+            replacement: '',
+          },
+        ],
+      })
+    ).toContain('匹配模式不能为空')
+
+    expect(
+      geminiWafConfigProblem({
+        custom_rules: [
+          {
+            id: 'waf-rule-1',
+            label: '',
+            enabled: true,
+            scope: 'all',
+            pattern: '***',
+            replacement: '',
+          },
+        ],
+      })
+    ).toContain('纯通配符')
+
+    expect(
+      geminiWafConfigProblem({
+        custom_rules: [
+          {
+            id: 'waf-rule-1',
+            label: '',
+            enabled: true,
+            scope: 'all',
+            pattern: '\\*',
+            replacement: '',
+          },
+        ],
+      })
+    ).toBeNull()
+
+    expect(
+      geminiWafConfigProblem({
+        custom_rules: [
+          {
+            id: 'waf-rule-1',
+            label: 'a'.repeat(GEMINI_WAF_MAX_LABEL_LENGTH + 1),
+            enabled: true,
+            scope: 'all',
+            pattern: 'ok',
+            replacement: '',
+          },
+        ],
+      })
+    ).toContain(`备注超过 ${GEMINI_WAF_MAX_LABEL_LENGTH}`)
+
+    expect(
+      geminiWafConfigProblem({
+        custom_rules: [
+          {
+            id: 'waf-rule-1',
+            label: '',
+            enabled: true,
+            scope: 'all',
+            pattern: 'x'.repeat(GEMINI_WAF_MAX_PATTERN_LENGTH + 1),
+            replacement: '',
+          },
+        ],
+      })
+    ).toContain(`匹配模式超过 ${GEMINI_WAF_MAX_PATTERN_LENGTH}`)
+
+    expect(
+      geminiWafConfigProblem({
+        custom_rules: [
+          {
+            id: 'waf-rule-1',
+            label: '',
+            enabled: true,
+            scope: 'all',
+            pattern: 'ok',
+            replacement: 'r'.repeat(GEMINI_WAF_MAX_REPLACEMENT_LENGTH + 1),
+          },
+        ],
+      })
+    ).toContain(`替换内容超过 ${GEMINI_WAF_MAX_REPLACEMENT_LENGTH}`)
+
+    expect(
+      geminiWafConfigProblem({
+        custom_rules: [
+          {
+            id: 'dup-id',
+            label: '',
+            enabled: true,
+            scope: 'all',
+            pattern: 'a',
+            replacement: '',
+          },
+          {
+            id: 'dup-id',
+            label: '',
+            enabled: true,
+            scope: 'all',
+            pattern: 'b',
+            replacement: '',
+          },
+        ],
+      })
+    ).toContain('ID 重复')
+
+    const tooMany = Array.from(
+      { length: GEMINI_WAF_MAX_RULES + 1 },
+      (_, i) => ({
+        id: `waf-rule-${i + 1}`,
+        label: '',
+        enabled: true,
+        scope: 'all' as const,
+        pattern: `pat-${i}`,
+        replacement: '',
+      })
+    )
+    expect(geminiWafConfigProblem({ custom_rules: tooMany })).toContain(
+      `最多 ${GEMINI_WAF_MAX_RULES} 条`
+    )
+
+    // Inline row error renders for invalid draft rule
+    const invalidHtml = renderToStaticMarkup(
+      <GoogleWafConfigControls
+        config={{
+          ...DEFAULT_GEMINI_WAF_CONFIG,
+          custom_rules: [
+            {
+              id: 'waf-rule-1',
+              label: '',
+              enabled: true,
+              scope: 'all',
+              pattern: '',
+              replacement: '',
+            },
+          ],
+        }}
+        catalog={SAMPLE_WAF_CATALOG}
+        onChange={() => {}}
+      />
+    )
+    expect(invalidHtml).toContain('data-testid="google-waf-rule-error-0"')
+    expect(invalidHtml).toContain('匹配模式不能为空')
+  })
+
+  it('renders Dry-Run preview hit rule badges, custom match chips, before/after diff, direct-channel exemption passthrough, and blocks preview on invalid draft', () => {
+    const previewResult: GeminiWafPreviewResponse = {
+      read_only: true,
+      channel: 'craggemini',
+      normalization_mode: 'auto',
+      effective_config: DEFAULT_GEMINI_WAF_CONFIG,
+      before: {
+        prompt: 'x-custom-billing-header: secret\nHello workspace',
+        user_message: '',
+        tool_description: 'Always invoke read_file automatically',
+      },
+      after: {
+        prompt: 'Hello workspace',
+        user_message: '',
+        tool_description: 'Use read_file when needed',
+      },
+      changed: true,
+      prompt_changed: true,
+      user_message_changed: false,
+      tool_description_changed: true,
+      rules_applied: ['strip_billing_headers', 'waf_custom:waf-rule-1'],
+      custom_matches: [
+        {
+          id: 'waf-rule-1',
+          label: '删除伪 Header 行',
+          scope: 'prompt',
+          match_count: 1,
+          locations: ['prompt'],
+        },
+      ],
+      invariants: {
+        antigravity_identity_injected: false,
+        tool_name_untouched: true,
+        tool_schema_untouched: true,
+      },
+    }
+
+    const resultHtml = renderToStaticMarkup(
+      <GoogleWafPreviewResultView result={previewResult} />
+    )
+    expect(resultHtml).toContain('data-testid="google-waf-preview-result"')
+    expect(resultHtml).toContain('已触发净化改写')
+    expect(resultHtml).toContain('未注入官方身份文案')
+    expect(resultHtml).toContain('strip_billing_headers')
+    expect(resultHtml).toContain('waf_custom:waf-rule-1')
+    expect(resultHtml).toContain('删除伪 Header 行')
+    expect(resultHtml).toContain('命中 1 次')
+    expect(resultHtml).toContain(
+      'data-testid="google-waf-preview-before-prompt"'
+    )
+    expect(resultHtml).toContain(
+      'data-testid="google-waf-preview-after-prompt"'
+    )
+    expect(resultHtml).toContain('x-custom-billing-header: secret')
+    expect(resultHtml).toContain('Hello workspace')
+    expect(resultHtml).toContain('data-testid="google-waf-preview-before-tool"')
+    expect(resultHtml).toContain('data-testid="google-waf-preview-after-tool"')
+    expect(resultHtml).not.toMatch(
+      /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
+    )
+
+    // Google API Key direct channel preview renders explicit WAF exemption & 100% passthrough
+    const directPassthroughResult: GeminiWafPreviewResponse = {
+      read_only: true,
+      channel: 'google_direct',
+      normalization_mode: 'auto',
+      effective_config: DEFAULT_GEMINI_WAF_CONFIG,
+      before: {
+        prompt: 'x-anthropic-billing-header: cc_version=2.1\nRaw prompt',
+        user_message: '',
+        tool_description: 'Raw tool description',
+      },
+      after: {
+        prompt: 'x-anthropic-billing-header: cc_version=2.1\nRaw prompt',
+        user_message: '',
+        tool_description: 'Raw tool description',
+      },
+      changed: false,
+      prompt_changed: false,
+      user_message_changed: false,
+      tool_description_changed: false,
+      rules_applied: [],
+      custom_matches: [],
+      invariants: {
+        antigravity_identity_injected: false,
+        tool_name_untouched: true,
+        tool_schema_untouched: true,
+      },
+    }
+    const directResultHtml = renderToStaticMarkup(
+      <GoogleWafPreviewDrawer
+        config={DEFAULT_GEMINI_WAF_CONFIG}
+        catalog={SAMPLE_WAF_CATALOG}
+        defaultOpen
+        defaultChannel='google_direct'
+        initialResult={directPassthroughResult}
+      />
+    )
+    expect(directResultHtml).toContain(
+      'data-testid="google-waf-preview-direct-exempt-hint"'
+    )
+    expect(directResultHtml).toContain('已豁免 WAF（原样透传）')
+    expect(directResultHtml).toContain(
+      'Google API Key 直连已豁免 WAF，所有内容保持原样透传。'
+    )
+    expect(directResultHtml).not.toMatch(
+      /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
+    )
+
+    const invalidPreviewDrawerHtml = renderToStaticMarkup(
+      <GoogleWafPreviewDrawer
+        config={{
+          ...DEFAULT_GEMINI_WAF_CONFIG,
+          custom_rules: [
+            {
+              id: 'waf-rule-1',
+              label: '',
+              enabled: true,
+              scope: 'all',
+              pattern: '*',
+              replacement: '',
+            },
+          ],
+        }}
+        catalog={SAMPLE_WAF_CATALOG}
+        defaultOpen
+      />
+    )
+    expect(invalidPreviewDrawerHtml).toContain(
+      'data-testid="google-waf-preview-panel"'
+    )
+    expect(invalidPreviewDrawerHtml).toContain('请先修正规则校验错误再预览')
+    expect(invalidPreviewDrawerHtml).toMatch(
+      /<button(?=[^>]*data-testid="google-waf-run-preview-btn")(?=[^>]*disabled="")/
+    )
+    expect(invalidPreviewDrawerHtml).not.toMatch(
+      /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
+    )
+  })
+
+  it('posts draft WAF config (including unsaved custom_rules) to POST /api/panel/gemini/waf-sanitizer/preview', async () => {
+    const store = new Map<string, string>()
+    vi.stubGlobal('location', {
+      hostname: 'console.example',
+      protocol: 'https:',
+    })
+    vi.stubGlobal('document', { cookie: '' })
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => store.set(key, value),
+      removeItem: (key: string) => store.delete(key),
+      clear: () => store.clear(),
+    })
+    setSession('test-panel-token')
+
+    const mockResponse: GeminiWafPreviewResponse = {
+      read_only: true,
+      channel: 'craggemini',
+      normalization_mode: 'auto',
+      effective_config: {
+        ...DEFAULT_GEMINI_WAF_CONFIG,
+        custom_rules: [
+          {
+            id: 'waf-rule-1',
+            label: 'Unsaved Rule',
+            enabled: true,
+            scope: 'prompt',
+            pattern: 'secret-header: *',
+            replacement: '',
+          },
+        ],
+      },
+      before: {
+        prompt: 'secret-header: abc\nkeep',
+        user_message: '',
+        tool_description: '',
+      },
+      after: {
+        prompt: 'keep',
+        user_message: '',
+        tool_description: '',
+      },
+      changed: true,
+      prompt_changed: true,
+      user_message_changed: false,
+      tool_description_changed: false,
+      rules_applied: ['waf_custom_rule', 'waf_custom:waf-rule-1'],
+      custom_matches: [
+        {
+          id: 'waf-rule-1',
+          label: 'Unsaved Rule',
+          scope: 'prompt',
+          match_count: 1,
+          locations: ['prompt'],
+        },
+      ],
+      invariants: {
+        antigravity_identity_injected: false,
+        tool_name_untouched: true,
+        tool_schema_untouched: true,
+      },
+    }
+
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ ok: true, data: mockResponse }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    try {
+      const result = await previewGeminiWafSanitizer({
+        channel: 'craggemini',
+        normalization_mode: 'auto',
+        prompt: 'secret-header: abc\nkeep',
+        config: mockResponse.effective_config,
+      })
+      expect(result).toEqual(mockResponse)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const [url, init] = fetchMock.mock.calls[0] as unknown as [
+        string,
+        RequestInit,
+      ]
+      expect(url).toBe('/api/panel/gemini/waf-sanitizer/preview')
+      expect(init.method).toBe('POST')
+      const sent = JSON.parse(String(init.body))
+      expect(sent.config.custom_rules[0].pattern).toBe('secret-header: *')
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

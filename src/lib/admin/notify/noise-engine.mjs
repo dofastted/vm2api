@@ -235,8 +235,9 @@ export function createNoiseEngine({ repo = null } = {}) {
           if (rec) decisions.push(rec)
           continue
         }
-      } else if (existing.state === 'firing') {
-        // Stage 2 & 3: Fingerprint Dedup + Cooldown & Escalation
+      } else if (existing.state === 'firing' && Number(existing.sent_count || 0) > 0) {
+        // Stage 2 & 3: Fingerprint Dedup + Cooldown & Escalation (only after at least 1 delivery;
+        // incidents held back solely by quiet_hours have sent_count === 0 and must fire once DND ends)
         const prevRank = SEVERITY_RANK[existing.severity] ?? 1
         const nextRank = SEVERITY_RANK[sig.severity] ?? 1
         const severityEscalated = nextRank > prevRank

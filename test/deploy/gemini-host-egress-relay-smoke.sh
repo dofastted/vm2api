@@ -6,10 +6,7 @@ set -euo pipefail
 # a host transparent proxy (PREROUTING REDIRECT + OUTPUT REDIRECT) AND survives
 # a strict iptables INPUT DROP policy, while keeping host_input DROP for all
 # other host ports and cleaning up every namespace/nft/iptables resource.
-[[ $# == 1 || $# == 2 ]]
-slot=${2:-0}
-[[ $slot =~ ^(0|[1-9][0-9]{0,2})$ ]]
-(( slot < 256 ))
+[[ $# == 1 ]]
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 egress=$(realpath -- "$1")
 unshare_flags=(-nm)
@@ -17,7 +14,7 @@ if [[ $(id -u) != 0 ]]; then
     unshare_flags=(-Urnm)
 fi
 
-unshare "${unshare_flags[@]}" bash -s -- "$root" "$egress" "$slot" <<'NS'
+unshare "${unshare_flags[@]}" bash -s -- "$root" "$egress" <<'NS'
 set -euo pipefail
 mount --make-rprivate /
 mount -t tmpfs tmpfs /run
@@ -112,7 +109,7 @@ with socket.create_server(("0.0.0.0", 52345)) as server:
 PY
 tproxy_pid=$!
 
-# Mock unrelated host service on :22222 (must remain unreachable from the selected namespace).
+# Mock unrelated host service on :22222 (must remain unreachable from vm2agy0).
 python3 - <<'PY' &
 import socket
 
@@ -130,14 +127,12 @@ trap 'kill "$proxy_pid" "$tproxy_pid" "$host_svc_pid" "${relay_pid:-}" "${egress
 sleep 0.2
 
 helper="$1/scripts/gemini-host-egress.sh"
-slot=$3
-namespace=vm2agy$slot
-gateway=198.18.$((252 + slot / 64)).$((4 * (slot % 64) + 1))
-guest=198.18.$((252 + slot / 64)).$((4 * (slot % 64) + 2))
+gateway=198.18.252.1
+guest=198.18.252.2
 relay_port=41080
 
-bash "$helper" start "$slot" 0 "$gateway" "$relay_port"
-if bash "$helper" start "$slot" 0 "$gateway" "$relay_port"; then exit 1; fi
+bash "$helper" start 0 0 "$gateway" "$relay_port"
+if bash "$helper" start 0 0 "$gateway" "$relay_port"; then exit 1; fi
 
 # Run the exact RELAY_EXEC from scripts/gemini-host.py in host netns.
 relay_script=$(python3 - "$1/scripts/gemini-host.py" <<'PY'
@@ -167,17 +162,17 @@ PY
     sleep .05
 done
 
-# Start real kin-egress inside the selected namespace pointing at the slot gateway relay.
-ip netns exec "$namespace" "$2" --socks "socks5h://$gateway:$relay_port" --listen 127.0.0.1:1080 --dns 127.0.0.1:1053 &
+# Start real kin-egress inside vm2agy0 pointing at the slot gateway relay.
+ip netns exec vm2agy0 "$2" --socks "socks5h://$gateway:$relay_port" --listen 127.0.0.1:1080 --dns 127.0.0.1:1053 &
 egress_pid=$!
 for attempt in {1..40}; do
-    if ip netns exec "$namespace" awk '$2 == "0100007F:0438" && $4 == "0A" { ready = 1 } END { exit !ready }' /proc/net/tcp; then break; fi
+    if ip netns exec vm2agy0 awk '$2 == "0100007F:0438" && $4 == "0A" { ready = 1 } END { exit !ready }' /proc/net/tcp; then break; fi
     sleep .05
 done
 
-# 1. End-to-end SOCKS5 request from the selected namespace through kin-egress -> gateway relay -> host OUTPUT -> tproxy -> SOCKS5.
-ip netns exec "$namespace" nft insert rule inet gemini_out translate ip daddr 203.0.113.7 meta l4proto tcp redirect to :1080
-ip netns exec "$namespace" python3 - <<'PY'
+# 1. End-to-end SOCKS5 request from vm2agy0 through kin-egress -> gateway relay -> host OUTPUT -> tproxy -> SOCKS5.
+ip netns exec vm2agy0 nft insert rule inet gemini_out translate ip daddr 203.0.113.7 meta l4proto tcp redirect to :1080
+ip netns exec vm2agy0 python3 - <<'PY'
 import socket
 
 with socket.create_connection(("203.0.113.7", 443), 3) as connection:
@@ -189,10 +184,10 @@ wait "$tproxy_pid"
 [[ $(cat "$tproxy_hit") == "HIT" ]]
 
 # 2. Host isolation still holds: other host ports & direct tproxy port & direct remote IP remain blocked!
-ip netns exec "$namespace" python3 - "$gateway" <<'PY'
-import socket, sys
+ip netns exec vm2agy0 python3 - <<'PY'
+import socket
 
-for target in ((sys.argv[1], 22222), (sys.argv[1], 52345), ("192.0.2.5", 1080)):
+for target in (("198.18.252.1", 22222), ("198.18.252.1", 52345), ("192.0.2.5", 1080)):
     try:
         socket.create_connection(target, 0.8).close()
     except OSError:
@@ -205,10 +200,10 @@ PY
 kill "$egress_pid" "$relay_pid"
 wait "$egress_pid" || true
 wait "$relay_pid" || true
-bash "$helper" stop "$slot" 0 "$gateway" "$relay_port"
-[[ ! -e /run/netns/$namespace ]]
-if nft list table inet "$namespace" >/dev/null 2>&1; then exit 1; fi
-if iptables -S "VM2API-AGY-IN-$slot" >/dev/null 2>&1; then exit 1; fi
+bash "$helper" stop 0 0 "$gateway" "$relay_port"
+[[ ! -e /run/netns/vm2agy0 ]]
+if nft list table inet vm2agy0 >/dev/null 2>&1; then exit 1; fi
+if iptables -S VM2API-AGY-IN-0 >/dev/null 2>&1; then exit 1; fi
 [[ $(iptables -S INPUT) == $'-P INPUT DROP\n-A INPUT -i lo -j ACCEPT\n-A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT' ]]
 printf '%s\n' 'Gemini namespace relay: transparent proxy traversal, INPUT DROP compatibility, host isolation and cleanup passed.'
 NS

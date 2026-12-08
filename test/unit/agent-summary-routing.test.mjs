@@ -11,6 +11,10 @@ import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
 import { StickyRouter } from '../../src/lib/pool/sticky-router.mjs'
 import { ThinkingOwnerStore } from '../../src/lib/pool/thinking-owner.mjs'
 import { extractCallerSession, sessionIdFromOutboundBody } from '../../src/lib/identity/identity-rewrite.mjs'
+import {
+  computeClaudeCodeFingerprintUtf16,
+  computeFingerprintFromTextUtf16,
+} from '../../src/lib/identity/official-cc-verifier.mjs'
 import { agentBody as rawAgentBody } from '../fixtures/agent-summary.mjs'
 
 const OFFICIAL_AGENT_DEVICE = 'a'.repeat(64)
@@ -499,12 +503,23 @@ for (const mode of ['rebuild', 'passthrough']) {
   })
 }
 
-test('a subagent handback tool isolates only its progress summary while keeping the client verdict', async () => {
+test('a subagent handback tool isolates its progress summary under the 3-core-tool rule', async () => {
   const h = harness({ agentId: 'writer-agent' })
   const handback = { name: 'SubagentHandback', input_schema: { type: 'object' } }
-  const invoke = async (id, summary, extraHeaders, extraTools = []) => {
+  const invoke = async (
+    id,
+    summary,
+    extraHeaders,
+    extraTools = [],
+    systemOverride = null,
+    { dropCoreTools = false } = {},
+  ) => {
     const body = agentBody({ summary })
+    if (dropCoreTools) {
+      body.tools = [{ name: 'Write', input_schema: { type: 'object', properties: { content: { type: 'string' } } } }]
+    }
     body.tools.push(handback, ...extraTools)
+    if (systemOverride) body.system = systemOverride
     const res = await h.invoke(id, body, extraHeaders)
     assert.equal(res.statusCode, 200, JSON.stringify(res.body))
     return h.requests.find((request) => request.requestId === id)
@@ -515,12 +530,93 @@ test('a subagent handback tool isolates only its progress summary while keeping 
     assert.equal(progress.inboundIdentity.sessionId, progress.summarySession)
     assert.equal(progress.skipSessionSeat, false)
     assert.equal(progress.countUsage, true)
-    assert.equal(h.calls[0].attemptMeta.officialTraffic, false)
+    assert.equal(h.calls[0].attemptMeta.officialTraffic, true)
+    // Production shape: UA 2.1.336 with inherited parent billing header cc_version=2.1.333.<fp3>
+    const sampleBody = agentBody({ summary: true })
+    const fp3 = computeClaudeCodeFingerprintUtf16(sampleBody.messages, '2.1.333')
+    const versionMismatchSystem = [
+      { type: 'text', text: `x-anthropic-billing-header: cc_version=2.1.333.${fp3}; cc_entrypoint=cli;` },
+      { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
+    ]
+    const mismatchProgress = await invoke(
+      'progress-ver-mismatch',
+      true,
+      { 'user-agent': 'claude-cli/2.1.336 (external, cli)' },
+      [],
+      versionMismatchSystem,
+    )
+    assert.ok(mismatchProgress.summarySession)
+    assert.equal(mismatchProgress.inboundIdentity.sessionId, mismatchProgress.summarySession)
+    assert.equal(
+      h.calls.find((call) => call.id === 'progress-ver-mismatch').attemptMeta.officialTraffic,
+      false,
+      'original officialCcVerdict must remain untouched downstream',
+    )
+    const badEntrypointSystem = [
+      { type: 'text', text: `x-anthropic-billing-header: cc_version=2.1.333.${fp3}; cc_entrypoint=sdk-cli;` },
+      { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
+    ]
+    assert.equal(
+      (
+        await invoke(
+          'bad-entrypoint',
+          true,
+          { 'user-agent': 'claude-cli/2.1.336 (external, cli)' },
+          [],
+          badEntrypointSystem,
+        )
+      ).summarySession,
+      null,
+    )
+
     assert.equal((await invoke('continue', false)).summarySession, null)
     const unrelatedTool = { name: 'AnotherCustomTool', input_schema: { type: 'object' } }
-    assert.equal((await invoke('other-tool', true, {}, [unrelatedTool])).summarySession, null)
-    assert.equal((await invoke('no-agent', true, { 'x-claude-code-agent-id': '' })).summarySession, null)
+    assert.ok((await invoke('other-tool', true, {}, [unrelatedTool])).summarySession)
+    assert.equal((await invoke('missing-core', true, {}, [], null, { dropCoreTools: true })).summarySession, null)
+    // An official handback with 3 core tools uses the same summary path even without agent-id header.
+    assert.ok((await invoke('no-agent', true, { 'x-claude-code-agent-id': '' })).summarySession)
+    assert.equal((await invoke('no-agent-continue', false, { 'x-claude-code-agent-id': '' })).summarySession, null)
     assert.equal((await invoke('bad-session', true, { 'x-claude-code-session-id': 'mismatch' })).summarySession, null)
+  } finally {
+    h.close()
+  }
+})
+
+test('strict client gate accepts handback and resumed instructions, with invalid requests rejected before dispatch', async () => {
+  const h = harness({ compatibility: { claude_code_only: true } })
+  try {
+    const handback = agentBody()
+    handback.tools.push({ name: 'SubagentHandback', input_schema: { type: 'object' } })
+    assert.equal((await h.invoke('handback', handback)).statusCode, 200)
+    assert.equal(h.requests.at(-1).summarySession, null)
+    assert.equal(h.calls.at(-1).attemptMeta.officialTraffic, true)
+
+    const fixture = JSON.parse(fs.readFileSync(new URL('../fixtures/official-cc-compatibility.json', import.meta.url)))
+    const tc = fixture.localCommands.find((item) => item.name === 'resume_after_three_reminders')
+    const resumed = agentBody()
+    const fp3 = computeFingerprintFromTextUtf16(tc.fingerprintText, '2.1.330')
+    resumed.system = [
+      { type: 'text', text: `x-anthropic-billing-header: cc_version=2.1.330.${fp3}; cc_entrypoint=cli;` },
+      { type: 'text', text: resumed.system },
+    ]
+    resumed.messages = structuredClone(tc.messages)
+    const cliHeaders = { 'user-agent': 'claude-cli/2.1.330 (external, cli)' }
+    assert.equal((await h.invoke('resumed', resumed, cliHeaders)).statusCode, 200)
+    assert.equal(h.calls.at(-1).attemptMeta.officialTraffic, true)
+
+    const missingCore = agentBody()
+    missingCore.tools = [
+      { name: 'Write', input_schema: { type: 'object', properties: { content: { type: 'string' } } } },
+      { name: 'SubagentHandback', input_schema: { type: 'object' } },
+    ]
+    assert.equal((await h.invoke('missing-core', missingCore)).statusCode, 403)
+    const badFp3 = structuredClone(resumed)
+    badFp3.messages = [{ role: 'user', content: 'A different synthetic instruction.' }]
+    assert.equal((await h.invoke('bad-fp3', badFp3, cliHeaders)).statusCode, 403)
+    assert.deepEqual(
+      h.calls.map((call) => call.id),
+      ['handback', 'resumed'],
+    )
   } finally {
     h.close()
   }
@@ -622,6 +718,47 @@ for (const setting of [false, true, 'foreign_only']) {
     }
   })
 }
+
+// Claude Code appends <system-reminder> text to the tool_result turn. That turn
+// still continues the tool loop, so wiping the loop's foreign thinking must
+// also turn thinking off for the hop (attemptMeta.repaired), or the upstream
+// answers "Expected thinking" for the last assistant turn.
+test('CRAG print turns thinking off when the open loop tool_result turn also carries text', async () => {
+  const h = harness({ crag: true, compatibility: { crag_drop_foreign_thinking: true } })
+  const body = agentBody()
+  body.thinking = { type: 'adaptive' }
+  body.messages = [
+    { role: 'user', content: 'Run the check.' },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'thinking', thinking: 'from another account', signature: 'sig-never-recorded-0123456789abcd' },
+        { type: 'tool_use', id: 'toolu_loop_1', name: 'Write', input: { content: 'Draft' } },
+      ],
+    },
+    {
+      role: 'user',
+      content: [
+        { type: 'tool_result', tool_use_id: 'toolu_loop_1', content: 'File written.' },
+        { type: 'text', text: '<system-reminder>The task list is empty.</system-reminder>' },
+      ],
+    },
+  ]
+  try {
+    const response = await h.invoke('loop-reminder', body)
+    assert.equal(response.statusCode, 200, JSON.stringify(response.body))
+    const call = h.calls.find((entry) => entry.id === 'loop-reminder')
+    const turn = call.body.messages.find((message) => message.role === 'assistant')
+    assert.deepEqual(
+      turn.content.map((block) => block.type),
+      ['tool_use'],
+    )
+    assert.equal(call.body.thinking, undefined)
+    assert.equal(call.attemptMeta.repaired, true)
+  } finally {
+    h.close()
+  }
+})
 
 test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark, and strictPassthrough zero-mutation)', async (t) => {
   const http = await import('node:http')
@@ -731,6 +868,24 @@ test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark
       fingerprint: {},
       claude: { account_uuid: 'acct-c', account_tier: 'max', has_access: true, expires_at: futureExp },
     },
+    // Legacy slots: a persisted fingerprint keeps them off the 3-OS machine profile, so no session_id_seed
+    // and the outbound session comes from `attemptEpoch` (the production shape for existing slots).
+    'vm-d': {
+      id: 'vm-d',
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      runtime: makeRuntime('vm-d'),
+      fingerprint: { device_id: 'd'.repeat(64) },
+      claude: { account_uuid: 'acct-d', account_tier: 'max', has_access: true, expires_at: futureExp },
+    },
+    'vm-e': {
+      id: 'vm-e',
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      runtime: makeRuntime('vm-e'),
+      fingerprint: { device_id: 'e'.repeat(64) },
+      claude: { account_uuid: 'acct-e', account_tier: 'max', has_access: true, expires_at: futureExp },
+    },
   }
   const healthObj = {
     ok: true,
@@ -776,7 +931,7 @@ test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark
         lease_ttl_ms: 30_000,
         resolved_pool_id: params.originPoolId || '__default_claude__',
         selected_node: { node_type: 'claude_vm', node_id: p.nodeId, node_key: `claude_vm:${p.nodeId}` },
-        stood_in: false,
+        stood_in: p.stood_in === true,
         prior_node_key: p.priorNodeKey,
         prior_generation: p.priorNodeKey ? 1 : 0,
         sticky_generation: p.stickyGeneration,
@@ -803,6 +958,7 @@ test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark
       nodeKey: `claude_vm:${vm.id}`,
       leaseId: meta.leaseId || null,
       slotIndex: 0,
+      stoodIn: meta.stoodIn === true,
       selectionReason: meta.explain?.affinity?.why || 'sticky',
       priorNodeKey: meta.priorNodeKey || null,
       priorGeneration: meta.priorGeneration || 0,
@@ -827,6 +983,7 @@ test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark
   thinkingStore.record([{ type: 'thinking', thinking: 'plan A', signature: SIG_A }], 'acct-a')
 
   const capturedAttempts = []
+  const finishedLogs = []
   const handler = createHandleProtocol({
     json(res, status, body) {
       res.statusCode = status
@@ -847,7 +1004,9 @@ test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark
     },
     requestLog: {
       start: (req) => ({ request_id: req.id, mode: 'normal', t0: Date.now() }),
-      finish() {},
+      finish: (_ctx, entry) => {
+        finishedLogs.push(entry)
+      },
     },
     stickyRouter: sticky,
     accountQuota: { ingestHeaders() {} },
@@ -1072,6 +1231,85 @@ test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark
       true,
       'strictPassthrough must not rewrite toolu_*',
     )
+
+    // Production shape: legacy slots + `rebuild`. The outbound session shown in the request log must come
+    // from (caller session, slot) only — never from the attempt's wall clock or number — so repeated
+    // switched turns on one slot reuse one ID.
+    routing.compatibility.crag_strict_passthrough = false
+    routing.sticky.outbound_session = 'rebuild'
+    fs.writeFileSync(routingFile, JSON.stringify(routing))
+    const legacyTurn = async (id, plan, body) => {
+      nextAcquirePlan = { priorNodeKey: null, stickyGeneration: 1, resetGeneration: 0, stickyRebound: false, ...plan }
+      const before = capturedAttempts.length
+      const loggedBefore = finishedLogs.length
+      const res = await callMsg(id, body)
+      assert.equal(res.statusCode, 200, JSON.stringify(res.body))
+      assert.equal(capturedAttempts.length, before + 1)
+      res.emit('finish') // the request log persists on the response's 'finish'
+      assert.equal(finishedLogs.length, loggedBefore + 1)
+      const sessionId = finishedLogs[loggedBefore].outbound_session_id
+      assert.ok(sessionId, `${id}: the request log must carry the outbound session id`)
+      return { hop: capturedAttempts[before], sessionId, res }
+    }
+    const historyWith = (toolId) => ({
+      ...agentBody(),
+      stream: false,
+      messages: [
+        { role: 'user', content: 'next step' },
+        { role: 'assistant', content: [{ type: 'tool_use', id: toolId, name: 'Read', input: { file_path: 'x.js' } }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolId, content: 'done' }] },
+      ],
+    })
+    const home = { nodeId: 'vm-d', priorNodeKey: 'claude_vm:vm-d' }
+
+    const home1 = await legacyTurn('l1', { nodeId: 'vm-d' }, { ...agentBody(), stream: false })
+    assert.equal(home1.hop.meta.slotSwitched, false)
+    assert.notEqual(home1.sessionId, OFFICIAL_AGENT_SESSION, 'rebuild mode never forwards the caller session verbatim')
+
+    // The session spills to vm-e as a stand-in, twice in a row.
+    nextToolToEmit = 'toolu_01SlotEIssued555555555555'
+    const standIn = {
+      nodeId: 'vm-e',
+      priorNodeKey: 'claude_vm:vm-d',
+      stickyGeneration: 2,
+      stickyRebound: true,
+      stood_in: true,
+    }
+    const spill1 = await legacyTurn('l2', standIn, { ...agentBody(), stream: false })
+    const spill2 = await legacyTurn('l3', standIn, { ...agentBody(), stream: false })
+    assert.equal(spill1.hop.meta.slotSwitched, true)
+    assert.equal(spill2.hop.meta.slotSwitched, true)
+    assert.equal(spill2.sessionId, spill1.sessionId, 'consecutive stand-in turns must keep one outbound session')
+    assert.notEqual(spill1.sessionId, home1.sessionId, 'another slot must not share the home slot session')
+    const publicToolE = spill1.res.body.content.find((b) => b.type === 'tool_use')?.id
+    assert.ok(publicToolE)
+
+    // Back on the home slot, with vm-e's tool id in the history (foreign tool ids force slotSwitched on every
+    // later turn of this conversation): the home slot keeps the session it already had.
+    nextToolToEmit = 'toolu_01SlotDIssued777777777777'
+    const back1 = await legacyTurn('l4', home, historyWith(publicToolE))
+    const back2 = await legacyTurn('l5', home, historyWith(publicToolE))
+    assert.equal(back1.hop.meta.slotSwitched, true)
+    assert.equal(back2.hop.meta.slotSwitched, true)
+    assert.equal(back1.sessionId, home1.sessionId, 'returning to the home slot must restore its session')
+    assert.equal(back2.sessionId, back1.sessionId, 'repeated switched turns on one slot must keep one session')
+
+    // The same slot gets another login: the old account's session id must not follow it, with or without
+    // foreign tool ids in the history, and the new account keeps one id either way.
+    vms['vm-d'].claude.account_uuid = 'acct-d2'
+    const swapPlain = await legacyTurn('l6', home, { ...agentBody(), stream: false })
+    const swapTools = await legacyTurn('l7', home, historyWith(publicToolE))
+    assert.equal(swapPlain.hop.meta.slotSwitched, false)
+    assert.equal(swapTools.hop.meta.slotSwitched, true)
+    assert.notEqual(swapPlain.sessionId, home1.sessionId, 'a new login on the same slot must get its own session')
+    assert.equal(swapTools.sessionId, swapPlain.sessionId, 'one account keeps one session whatever the history holds')
+    vms['vm-d'].claude.account_uuid = 'acct-d'
+    const swapBack = await legacyTurn('l8', home, historyWith(publicToolE))
+    assert.equal(swapBack.sessionId, home1.sessionId, 'returning to the original login restores its session')
+
+    // A reset_generation bump on the same slot still rotates the session.
+    const reset = await legacyTurn('l9', { ...home, resetGeneration: 1 }, historyWith(publicToolE))
+    assert.notEqual(reset.sessionId, back1.sessionId, 'reset_generation bump must rotate the session on the same slot')
   } finally {
     if (previousKernelBin === undefined) delete process.env.KIN_KERNEL_BIN
     else process.env.KIN_KERNEL_BIN = previousKernelBin

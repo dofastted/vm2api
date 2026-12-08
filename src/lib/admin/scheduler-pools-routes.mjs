@@ -6,7 +6,6 @@
  * Byte-level contract aligned with `web/src/features/pools/api.ts`,
  * `web/src/types/panel-pools.ts`, and PRD v4 (§4.2, §6.3, §7.3 D1-D4).
  */
-import { computeEtag, matchesEtag } from '../cache/cache-client.mjs'
 import { getCacheRuntime, notifyDbTablesMutated } from '../cache/index.mjs'
 import { DB_INSTANCE_ID, getDb as getPrimaryDb, isDbOpen } from '../db/database.mjs'
 import {
@@ -17,7 +16,9 @@ import {
   normalizeProviderScope,
   slugifyPoolName,
 } from '../db/repos/scheduler-pools-repo.mjs'
-import { corsHeadersForRequest } from '../http/cors.mjs'
+import { createSendCachedJson, deriveEtag } from '../http/respond.mjs'
+import { normalizeGeminiRouting } from '../gemini/routing-config.mjs'
+import { DEFAULT_GEMINI_WEIGHT } from '../gemini/slot-prefs.mjs'
 import { resolveCredentialScheduleLevel } from '../pool/credential-weight.mjs'
 import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
 import {
@@ -46,7 +47,7 @@ const MAX_FALLBACK_DEPTH = 3
 
 const VALID_PROVIDER_SCOPES = new Set(['anthropic', 'openai', 'google', 'api', 'mixed'])
 const VALID_POOL_ROLES = new Set(['primary', 'standard', 'overflow', 'downgrade', 'dedicated'])
-const VALID_INTRA_TIER = new Set(['least_inflight_swrr', 'balanced', 'fill', 'ordered'])
+const VALID_INTRA_TIER = new Set(['least_inflight_swrr', 'balanced', 'fill', 'cache_first', 'ordered'])
 const VALID_OVERFLOW_POLICIES = new Set(['spill_immediately', 'wait_then_spill', 'strict'])
 const VALID_PROMPT_MODES = new Set(['official', 'zero_inject', 'override', 'append', 'passthrough', 'inherit_global'])
 const VALID_PROMPT_PRESETS = new Set(['official_full', 'official', 'official_303'])
@@ -447,7 +448,7 @@ function validateAndNormalizePoolInput(body, { existing = null } = {}) {
       : (existing?.session_queue_timeout_ms ?? SCHEDULER_POOL_DEFAULTS.session_queue_timeout_ms)
   const queue_wait_ms =
     raw.queue_wait_ms !== undefined
-      ? parseIntInRange(raw.queue_wait_ms, 0, 60_000, 'queue_wait_ms')
+      ? parseIntInRange(raw.queue_wait_ms, 0, 600_000, 'queue_wait_ms')
       : (existing?.queue_wait_ms ?? SCHEDULER_POOL_DEFAULTS.queue_wait_ms)
   const queue_max =
     raw.queue_max !== undefined
@@ -605,6 +606,70 @@ function normalizeMemberListInput(rawMembers, { vmById, epById } = {}) {
   return out
 }
 
+function mainPoolForNodeType(nodeType, provider = null) {
+  if (nodeType === 'claude_vm') return 'anthropic'
+  if (nodeType === 'codex_vm') return 'openai'
+  if (nodeType === 'gemini_env') return 'google'
+  if (provider === 'anthropic' || provider === 'openai' || provider === 'google') return provider
+  return null
+}
+
+function mainPoolForProviderScope(scope) {
+  if (scope === 'anthropic' || scope === 'openai' || scope === 'google') return scope
+  return null
+}
+
+function resolveMemberTwoState({ liveNode, schedulable, penalty, unschedReason, inflight, maxConcurrency }) {
+  if (liveNode && (liveNode.availability_state === 'available' || liveNode.availability_state === 'unavailable')) {
+    const unavailable = liveNode.availability_state === 'unavailable'
+    return {
+      availability_state: liveNode.availability_state,
+      restricted: unavailable ? false : Boolean(liveNode.restricted),
+      restrict_reasons: unavailable ? [] : Array.isArray(liveNode.restrict_reasons) ? liveNode.restrict_reasons : [],
+      unavailable_reasons: unavailable
+        ? Array.isArray(liveNode.unavailable_reasons)
+          ? liveNode.unavailable_reasons
+          : []
+        : [],
+    }
+  }
+  if (!schedulable) {
+    const r = String(unschedReason || 'disabled').toLowerCase()
+    const mapped =
+      r.includes('ban') || r.includes('suspend')
+        ? 'permanent_ban'
+        : r.includes('auth') || r.includes('oauth') || r.includes('cred')
+          ? 'auth_dead'
+          : r.includes('proxy')
+            ? 'proxy_not_ready'
+            : r.includes('license')
+              ? 'license_invalid'
+              : r.includes('missing') || r.includes('stop') || r.includes('dead') || r.includes('offline')
+                ? 'offline'
+                : 'disabled'
+    return {
+      availability_state: 'unavailable',
+      restricted: false,
+      restrict_reasons: [],
+      unavailable_reasons: [mapped],
+    }
+  }
+  const restrictReasons = []
+  if (penalty) {
+    const pr = String(penalty.reason || '').toLowerCase()
+    restrictReasons.push(pr.includes('quota') ? 'quota_gate_reached' : 'rate_limited_429')
+  }
+  if (maxConcurrency > 0 && inflight >= maxConcurrency) {
+    restrictReasons.push('seats_full')
+  }
+  return {
+    availability_state: 'available',
+    restricted: restrictReasons.length > 0,
+    restrict_reasons: restrictReasons,
+    unavailable_reasons: [],
+  }
+}
+
 function buildEnrichedMember(
   member,
   {
@@ -613,6 +678,7 @@ function buildEnrichedMember(
     accountQuota,
     accountSnap,
     poolSnap,
+    liveNodesByKey = null,
     geminiById,
     geminiPrefs,
     penaltiesByNode,
@@ -623,7 +689,9 @@ function buildEnrichedMember(
 ) {
   const node_key = `${member.node_type}:${member.node_id}`
   const penalty = penaltiesByNode.get(node_key) || null
+  const liveNode = liveNodesByKey?.get?.(node_key) || null
   const slotIdent = slotRegistry?.resolveSlotIdentity?.(member.node_id) || null
+  const resetPriority = routing?.pool?.reset_priority !== false
 
   if (member.node_type === 'claude_vm' || member.node_type === 'codex_vm') {
     const vm = vmById.get(member.node_id) || null
@@ -634,28 +702,36 @@ function buildEnrichedMember(
       vm,
       ...(manualLevel !== undefined ? { manualLevel } : {}),
       unified,
+      resetPriority,
     })
     const base_weight_tier = schedInfo.level
     const effective_weight_tier = member.weight_tier_override ?? base_weight_tier
     const rawWeight = Number(vm?.policy?.weight ?? vm?.weight)
     const baseSub = rawWeight > 0 ? rawWeight : 10
-    const effective_sub_weight = member.sub_weight_override ?? baseSub
-    const seatSnap = poolSnap?.seats?.[member.node_id] || null
+    const effective_sub_weight =
+      member.sub_weight_override ??
+      (Number(liveNode?.effective_sub_weight) > 0 ? Number(liveNode.effective_sub_weight) : baseSub)
+    const seatSnap =
+      (member.node_type === 'codex_vm' ? poolSnap?.codex_seats?.[member.node_id] : poolSnap?.seats?.[member.node_id]) ||
+      poolSnap?.seats?.[member.node_id] ||
+      null
     const slotSnap =
       seatSnap ||
       poolSnap?.slots?.find?.((s) => s.id === member.node_id || s.vm_id === member.node_id) ||
       poolSnap?.vms?.find?.((s) => s.id === member.node_id) ||
       null
-    const inflight = Number(slotSnap?.inflight ?? slotSnap?.in_flight ?? 0) || 0
+    const inflight = Number(liveNode?.in_flight ?? slotSnap?.inflight ?? slotSnap?.in_flight ?? 0) || 0
     const max_concurrency =
       Number(
-        slotSnap?.max_concurrency ??
+        liveNode?.max_concurrency ??
+          slotSnap?.max_concurrency ??
           vm?.policy?.max_concurrency ??
           vm?.policy?.maxConcurrency ??
           vm?.max_concurrency ??
           4,
       ) || 4
-    const active_sessions = Number(slotSnap?.active_sessions ?? slotSnap?.seats_used ?? 0) || 0
+    const active_sessions =
+      Number(liveNode?.active_sessions ?? slotSnap?.active_sessions ?? slotSnap?.seats_used ?? 0) || 0
     let capacityOptions = null
     if (
       vm &&
@@ -669,7 +745,8 @@ function buildEnrichedMember(
     }
     const max_sessions =
       Number(
-        slotSnap?.seats_max ??
+        liveNode?.max_sessions ??
+          slotSnap?.seats_max ??
           slotSnap?.max_sessions ??
           (vm ? effectiveSlotCount(vm, routing, capacityOptions) : null) ??
           vm?.policy?.session_slots ??
@@ -679,7 +756,6 @@ function buildEnrichedMember(
           max_concurrency,
       ) || 4
     const schedulable = Boolean(vm && vm.schedulable !== false && !vm.unschedulable && vm.status !== 'stopped')
-    const healthy = Boolean(schedulable && !penalty)
     const unschedReason = vm
       ? vm.unschedulable
         ? typeof vm.unschedulable === 'object'
@@ -689,16 +765,27 @@ function buildEnrichedMember(
           ? 'schedulable_false'
           : null
       : 'missing_vm'
+    const twoState = resolveMemberTwoState({
+      liveNode,
+      schedulable,
+      penalty,
+      unschedReason,
+      inflight,
+      maxConcurrency: max_concurrency,
+    })
+    const healthy = twoState.availability_state === 'available' && !twoState.restricted
+    const provider = member.node_type === 'codex_vm' ? 'openai' : 'anthropic'
     return {
       ...member,
       node_key,
+      main_pool: liveNode?.main_pool || mainPoolForNodeType(member.node_type, provider),
       slot_code: slotIdent?.slot_code || vm?.slot_code || null,
       slot_seq: slotIdent?.slot_seq ?? vm?.slot_seq ?? null,
       name: vm?.name || member.node_id,
       email: vm?.email || vm?.claude?.email || vm?.codex?.email || acct?.email || slotIdent?.email || null,
-      provider: member.node_type === 'codex_vm' ? 'openai' : 'anthropic',
+      provider,
       plan_tier: vm?.claude?.account_tier || vm?.account_tier || vm?.codex?.plan_type || vm?.plan_type || null,
-      protocol: member.node_type === 'codex_vm' ? 'openai' : 'anthropic',
+      protocol: provider,
       dataplane: vm ? resolveKernelDataplane(vm, routing) : null,
       runtime_kind: runtimeKindOfVm(vm, routing),
       weight_tier_mode: schedInfo.mode === 'auto' ? 'auto_7d_reset' : 'manual',
@@ -713,9 +800,13 @@ function buildEnrichedMember(
       quota_util_7d_pct: unified['7d']?.utilization != null ? Number(unified['7d'].utilization) : null,
       healthy,
       schedulable,
+      availability_state: twoState.availability_state,
+      restricted: twoState.restricted,
+      restrict_reasons: twoState.restrict_reasons,
+      unavailable_reasons: twoState.unavailable_reasons,
       unschedulable_reason: unschedReason,
-      cooldown_until_ms: penalty?.cooldown_until_ms ?? null,
-      cooldown_reason: penalty?.reason ?? null,
+      cooldown_until_ms: penalty?.cooldown_until_ms ?? (Number(liveNode?.node_cooldown_until_ms) || null),
+      cooldown_reason: penalty?.reason ?? liveNode?.node_cooldown_reason ?? null,
       sink_seq: 0,
     }
   }
@@ -723,13 +814,42 @@ function buildEnrichedMember(
   if (member.node_type === 'gemini_env') {
     const env = geminiById.get(member.node_id) || null
     const pref = geminiPrefs?.[member.node_id] || null
+    const geminiRouting = normalizeGeminiRouting(routing?.gemini || {})
     const base_weight_tier = Number(pref?.schedule_level) || 5
     const effective_weight_tier = member.weight_tier_override ?? base_weight_tier
-    const effective_sub_weight = member.sub_weight_override ?? 10
-    const inflight = Number(env?.inflight ?? env?.in_flight ?? 0) || 0
-    const max_concurrency = Number(env?.max_concurrency ?? pref?.max_concurrency ?? 20) || 20
-    const schedulable = env ? env.enabled !== false && env.schedulable !== false : true
-    const healthy = Boolean(schedulable && (!env || env.healthy !== false) && !penalty)
+    const rawGemWeight = Number(pref?.weight ?? env?.weight)
+    const baseSub = rawGemWeight > 0 ? rawGemWeight : DEFAULT_GEMINI_WEIGHT
+    const effective_sub_weight =
+      member.sub_weight_override ??
+      (Number(liveNode?.effective_sub_weight) > 0 ? Number(liveNode.effective_sub_weight) : baseSub)
+    const inflight = Number(liveNode?.in_flight ?? env?.inflight ?? env?.in_flight ?? 0) || 0
+    const max_concurrency =
+      Number(
+        liveNode?.max_concurrency ??
+          env?.max_concurrency ??
+          pref?.max_concurrency ??
+          geminiRouting.pool.max_concurrency_per_account ??
+          20,
+      ) || 20
+    const max_sessions =
+      Number(
+        liveNode?.max_sessions ??
+          env?.max_sessions ??
+          pref?.max_sessions ??
+          geminiRouting.pool.max_sessions_per_account ??
+          max_concurrency,
+      ) || max_concurrency
+    const schedulable = env ? env.enabled !== false && env.schedulable !== false && env.healthy !== false : true
+    const unschedReason = !schedulable ? env?.unschedulable_reason || 'schedulable_false' : null
+    const twoState = resolveMemberTwoState({
+      liveNode,
+      schedulable,
+      penalty,
+      unschedReason,
+      inflight,
+      maxConcurrency: max_concurrency,
+    })
+    const healthy = twoState.availability_state === 'available' && !twoState.restricted
     const geminiEmail =
       env?.email ||
       env?.account?.email ||
@@ -740,6 +860,7 @@ function buildEnrichedMember(
     return {
       ...member,
       node_key,
+      main_pool: liveNode?.main_pool || 'google',
       slot_code: slotIdent?.slot_code || env?.slot_code || pref?.slot_code || null,
       slot_seq: slotIdent?.slot_seq ?? env?.slot_seq ?? null,
       name: pref?.display_name || env?.name || geminiEmail || member.node_id,
@@ -755,15 +876,19 @@ function buildEnrichedMember(
       effective_sub_weight,
       inflight,
       max_concurrency,
-      active_sessions: Number(env?.active_sessions ?? 0) || 0,
-      max_sessions: Number(env?.max_sessions ?? pref?.max_sessions ?? 20) || 20,
+      active_sessions: Number(liveNode?.active_sessions ?? env?.active_sessions ?? 0) || 0,
+      max_sessions,
       quota_util_5h_pct: null,
       quota_util_7d_pct: null,
       healthy,
       schedulable,
-      unschedulable_reason: !schedulable ? 'schedulable_false' : null,
-      cooldown_until_ms: penalty?.cooldown_until_ms ?? null,
-      cooldown_reason: penalty?.reason ?? null,
+      availability_state: twoState.availability_state,
+      restricted: twoState.restricted,
+      restrict_reasons: twoState.restrict_reasons,
+      unavailable_reasons: twoState.unavailable_reasons,
+      unschedulable_reason: unschedReason,
+      cooldown_until_ms: penalty?.cooldown_until_ms ?? (Number(liveNode?.node_cooldown_until_ms) || null),
+      cooldown_reason: penalty?.reason ?? liveNode?.node_cooldown_reason ?? null,
       sink_seq: 0,
     }
   }
@@ -774,13 +899,33 @@ function buildEnrichedMember(
   const effective_weight_tier = member.weight_tier_override ?? base_weight_tier
   const effective_sub_weight = member.sub_weight_override ?? (Number(ep?.weight) > 0 ? Number(ep.weight) : 10)
   const schedulable = Boolean(ep && !ep.disabled)
-  const healthy = Boolean(schedulable && !penalty)
+  const unschedReason = ep ? (ep.disabled ? 'disabled' : null) : 'missing_endpoint'
+  const inflight = Number(liveNode?.in_flight ?? 0) || 0
+  const max_concurrency = Number(liveNode?.max_concurrency ?? ep?.max_concurrency ?? 20) || 20
+  const twoState = resolveMemberTwoState({
+    liveNode,
+    schedulable,
+    penalty,
+    unschedReason,
+    inflight,
+    maxConcurrency: max_concurrency,
+  })
+  const healthy = twoState.availability_state === 'available' && !twoState.restricted
+  const provider =
+    ep?.protocol === 'anthropic'
+      ? 'anthropic'
+      : ep?.protocol === 'openai'
+        ? 'openai'
+        : ep?.protocol === 'google'
+          ? 'google'
+          : 'api_custom'
   return {
     ...member,
     node_key,
+    main_pool: liveNode?.main_pool || mainPoolForNodeType('api_endpoint', provider),
     name: ep?.name || member.node_id,
     email: null,
-    provider: ep?.protocol === 'anthropic' ? 'anthropic' : ep?.protocol === 'openai' ? 'openai' : 'api_custom',
+    provider,
     plan_tier: 'payg',
     protocol: ep?.protocol || 'anthropic',
     dataplane: 'api',
@@ -789,17 +934,21 @@ function buildEnrichedMember(
     base_weight_tier,
     effective_weight_tier,
     effective_sub_weight,
-    inflight: 0,
-    max_concurrency: Number(ep?.max_concurrency ?? 20) || 20,
-    active_sessions: 0,
-    max_sessions: Number(ep?.max_concurrency ?? 20) || 20,
+    inflight,
+    max_concurrency,
+    active_sessions: Number(liveNode?.active_sessions ?? 0) || 0,
+    max_sessions: Number(liveNode?.max_sessions ?? ep?.max_concurrency ?? 20) || 20,
     quota_util_5h_pct: null,
     quota_util_7d_pct: null,
     healthy,
     schedulable,
-    unschedulable_reason: ep ? (ep.disabled ? 'disabled' : null) : 'missing_endpoint',
-    cooldown_until_ms: penalty?.cooldown_until_ms ?? null,
-    cooldown_reason: penalty?.reason ?? null,
+    availability_state: twoState.availability_state,
+    restricted: twoState.restricted,
+    restrict_reasons: twoState.restrict_reasons,
+    unavailable_reasons: twoState.unavailable_reasons,
+    unschedulable_reason: unschedReason,
+    cooldown_until_ms: penalty?.cooldown_until_ms ?? (Number(liveNode?.node_cooldown_until_ms) || null),
+    cooldown_reason: penalty?.reason ?? liveNode?.node_cooldown_reason ?? null,
     sink_seq: 0,
   }
 }
@@ -808,6 +957,15 @@ function enrichPoolView(pool, boundKeys, liveCtx) {
   const enrichedMembers = (pool.members || []).map((m) => buildEnrichedMember(m, liveCtx))
   const total_members = enrichedMembers.length
   const active_members = enrichedMembers.filter((m) => m.enabled !== false && m.member_role === 'active').length
+  const available_members = enrichedMembers.filter(
+    (m) => m.enabled !== false && m.availability_state === 'available',
+  ).length
+  const restricted_members = enrichedMembers.filter(
+    (m) => m.enabled !== false && m.availability_state === 'available' && m.restricted === true,
+  ).length
+  const unavailable_members = enrichedMembers.filter(
+    (m) => m.enabled === false || m.availability_state === 'unavailable',
+  ).length
   const healthy_members = enrichedMembers.filter((m) => m.enabled !== false && m.healthy).length
   const inflight = enrichedMembers.reduce((sum, m) => sum + (Number(m.inflight) || 0), 0)
   const max_concurrency = enrichedMembers
@@ -823,14 +981,19 @@ function enrichPoolView(pool, boundKeys, liveCtx) {
   const vm_ids = enrichedMembers
     .filter((m) => m.node_type === 'claude_vm' || m.node_type === 'codex_vm')
     .map((m) => m.node_id)
+  const main_pool = mainPoolForProviderScope(pool.provider_scope)
 
   return {
     ...pool,
+    main_pool,
     members: enrichedMembers,
     bound_keys,
     vm_ids,
     total_members,
     healthy_members,
+    available_members,
+    restricted_members,
+    unavailable_members,
     inflight,
     max_concurrency,
     bound_keys_count,
@@ -838,6 +1001,9 @@ function enrichPoolView(pool, boundKeys, liveCtx) {
     metrics: {
       total_members,
       healthy_members,
+      available_members,
+      restricted_members,
+      unavailable_members,
       active_members,
       inflight,
       max_concurrency,
@@ -994,6 +1160,7 @@ export function createSchedulerPoolsHandler({
   schedulerRuntime = null,
   writeSSEHeaders = null,
   json,
+  sendCachedJson: injectedSendCachedJson = null,
   readBody,
 }) {
   const resolveDb = () => (typeof getDb === 'function' ? getDb() : apiKeyStore?.db)
@@ -1005,34 +1172,55 @@ export function createSchedulerPoolsHandler({
     }
     return db?.[DB_INSTANCE_ID] || 'isolated'
   }
+  const FILTER_OPTIONS_TABLES = new Set([
+    'api_keys',
+    'users',
+    'groups',
+    'account_groups',
+    'vms',
+    'vm_pools',
+    'vm_pool_members',
+    'accounts',
+    'slot_identities',
+  ])
   const invalidatePoolsCache = (tables = ['scheduler_pools']) => {
-    notifyDbTablesMutated(tables)
+    notifyDbTablesMutated(tables, { skipDashboard: true })
     const cache = getCacheRuntime()
-    cache.dashboard.invalidateNamespace('panel').catch(() => {})
+    const list = Array.isArray(tables) ? tables : tables ? [tables] : []
+    const namespaces = list.some((t) => FILTER_OPTIONS_TABLES.has(String(t || '').toLowerCase()))
+      ? ['panel', 'filter-options']
+      : ['panel']
+    cache.dashboard.invalidateNamespaces(namespaces).catch(() => {})
     cache.entity.invalidatePoolAccess().catch(() => {})
   }
-  const sendCachedJson = (req, res, status, payload, { etag = null, cacheStatus = null } = {}) => {
-    const tag = etag || computeEtag(payload)
-    if (typeof res?.setHeader === 'function') {
-      res.setHeader('ETag', tag)
-      res.setHeader('Cache-Control', 'private, no-cache')
-      if (cacheStatus) res.setHeader('X-Snapshot-Cache', cacheStatus)
-    }
-    const inm = req?.headers?.['if-none-match']
-    if (inm && matchesEtag(inm, tag) && typeof res?.writeHead === 'function' && typeof res?.end === 'function') {
-      res.writeHead(
-        304,
-        corsHeadersForRequest(req, {
-          ETag: tag,
-          'Cache-Control': 'private, no-cache',
-          ...(cacheStatus ? { 'X-Snapshot-Cache': cacheStatus } : {}),
-        }),
-      )
-      res.end()
-      return true
-    }
-    return json(res, status, payload)
-  }
+  const sendCachedJson =
+    typeof injectedSendCachedJson === 'function' ? injectedSendCachedJson : createSendCachedJson({ json })
+  const loadPoolsBaseline = (repo, db, { bypass = false } = {}) =>
+    getCacheRuntime().dashboard.getOrSetSWRWithMeta(
+      'panel',
+      {
+        ep: 'pools',
+        scope: cacheScopeOf(db),
+        project: cfg?.paths?.project || null,
+      },
+      () => {
+        const liveCtx = buildLiveContext(repo)
+        const allBound = repo.listAllBoundKeySummaries()
+        const boundByPool = new Map()
+        for (const b of allBound) {
+          const list = boundByPool.get(b.pool_id) || []
+          list.push(b)
+          boundByPool.set(b.pool_id, list)
+        }
+        const pools = repo.list().map((pool) => enrichPoolView(pool, boundByPool.get(pool.id) || [], liveCtx))
+        const mainPools = liveCtx.liveSnap?.main_pools || liveCtx.poolSnap?.main_pools || null
+        return panel.ok({
+          pools,
+          ...(mainPools ? { main_pools: mainPools } : {}),
+        })
+      },
+      { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
+    )
   const syncRuntimeConfig = async (reason) => {
     const rt = resolveRuntime()
     if (!rt || typeof rt.syncConfigNow !== 'function') return
@@ -1057,11 +1245,14 @@ export function createSchedulerPoolsHandler({
       },
     })
   }
-  const loadVms = () => {
+  // `routing` is what lets an inheriting Codex slot resolve its quota from
+  // routing.codex.quota; without it summarizeVm falls back to the built-in
+  // OPENAI_QUOTA_DEFAULTS and every inheriting member reports max_concurrency 2.
+  const loadVms = (routing = null) => {
     if (typeof getVms === 'function') return getVms() || []
     if (cfg?.paths?.project) {
       try {
-        return listVms(cfg.paths.project) || []
+        return listVms(cfg.paths.project, routing || null) || []
       } catch {
         return []
       }
@@ -1071,13 +1262,20 @@ export function createSchedulerPoolsHandler({
 
   function buildLiveContext(repo) {
     const routing = resolveRouting()
-    const vms = loadVms()
+    const vms = loadVms(routing)
     const vmById = new Map(vms.map((v) => [v.id, v]))
     const endpoints = apiEndpointStore?.listRaw?.() || []
     const epById = new Map(endpoints.map((e) => [e.id, e]))
     const accountSnap = accountQuota ? panel.readAccountSnapshot(accountQuota) : null
     const schedObj = typeof poolScheduler === 'function' ? poolScheduler() : poolScheduler
-    const poolSnap = schedObj?.snapshot?.() || null
+    const liveSnap = resolveRuntime()?.peekLiveSnapshot?.() || null
+    const liveNodesByKey = new Map()
+    if (Array.isArray(liveSnap?.nodes)) {
+      for (const n of liveSnap.nodes) {
+        if (n?.node_key) liveNodesByKey.set(String(n.node_key), n)
+      }
+    }
+    const poolSnap = schedObj?.snapshot?.(liveSnap) || null
     const gSched = typeof geminiScheduler === 'function' ? geminiScheduler() : geminiScheduler
     const geminiList = gSched?.listEnvironments?.() || gSched?.snapshot?.()?.accounts || []
     const geminiById = new Map()
@@ -1100,6 +1298,8 @@ export function createSchedulerPoolsHandler({
       accountQuota,
       accountSnap,
       poolSnap,
+      liveSnap,
+      liveNodesByKey,
       geminiById,
       geminiPrefs,
       penaltiesByNode,
@@ -1113,64 +1313,49 @@ export function createSchedulerPoolsHandler({
     const db = resolveDb()
     const repo = new SchedulerPoolsRepo(db)
 
-    // GET /api/panel/pools
+    // GET /api/panel/pools — single shared unfiltered baseline SWR, filtered in JS to eliminate key fragmentation.
     if (req.method === 'GET' && p === '/api/panel/pools') {
-      const ident = panelIdentity(req)
       const filterScope = url?.searchParams?.get('provider_scope') || null
       const filterRole = url?.searchParams?.get('pool_role') || null
       const filterPrompt = url?.searchParams?.get('system_prompt_mode') || null
       const filterTag = url?.searchParams?.get('plan_tag') || null
       const filterEnabled = url?.searchParams?.get('enabled') || null
       const bypass = url?.searchParams?.get('refresh') === '1'
-      const payload = await getCacheRuntime().dashboard.getOrSetSWR(
-        'panel',
-        {
-          ep: 'pools',
-          scope: cacheScopeOf(db),
-          project: cfg?.paths?.project || null,
-          role: ident.role,
-          provider_scope: filterScope ? normalizeProviderScope(filterScope) : null,
-          pool_role: filterRole,
-          system_prompt_mode: filterPrompt,
-          plan_tag: filterTag,
-          enabled: filterEnabled,
-        },
-        () => {
-          const liveCtx = buildLiveContext(repo)
-          const allBound = repo.listAllBoundKeySummaries()
-          const boundByPool = new Map()
-          for (const b of allBound) {
-            const list = boundByPool.get(b.pool_id) || []
-            list.push(b)
-            boundByPool.set(b.pool_id, list)
-          }
-
-          let pools = repo.list().map((pool) => enrichPoolView(pool, boundByPool.get(pool.id) || [], liveCtx))
-
-          if (filterScope) {
-            const norm = normalizeProviderScope(filterScope)
-            pools = pools.filter((item) => item.provider_scope === norm)
-          }
-          if (filterRole) {
-            pools = pools.filter((item) => item.pool_role === filterRole)
-          }
-          if (filterPrompt) {
-            pools = pools.filter((item) => item.system_prompt_mode === filterPrompt)
-          }
-          if (filterTag) {
-            pools = pools.filter((item) => (item.plan_tags || []).includes(filterTag))
-          }
-          if (filterEnabled === '1' || filterEnabled === 'true') {
-            pools = pools.filter((item) => item.enabled)
-          } else if (filterEnabled === '0' || filterEnabled === 'false') {
-            pools = pools.filter((item) => !item.enabled)
-          }
-
-          return panel.ok({ pools })
-        },
-        { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
-      )
-      return sendCachedJson(req, res, 200, payload)
+      const baseline = await loadPoolsBaseline(repo, db, { bypass })
+      const normScope = filterScope ? normalizeProviderScope(filterScope) : null
+      const hasFilter = Boolean(normScope || filterRole || filterPrompt || filterTag || filterEnabled)
+      if (!hasFilter) {
+        return sendCachedJson(req, res, 200, baseline.value, {
+          etag: baseline.etag,
+          cacheStatus: baseline.cacheStatus,
+        })
+      }
+      let pools = Array.isArray(baseline.value?.data?.pools) ? baseline.value.data.pools : []
+      if (normScope) pools = pools.filter((item) => item.provider_scope === normScope)
+      if (filterRole) pools = pools.filter((item) => item.pool_role === filterRole)
+      if (filterPrompt) pools = pools.filter((item) => item.system_prompt_mode === filterPrompt)
+      if (filterTag) pools = pools.filter((item) => (item.plan_tags || []).includes(filterTag))
+      if (filterEnabled === '1' || filterEnabled === 'true') {
+        pools = pools.filter((item) => item.enabled)
+      } else if (filterEnabled === '0' || filterEnabled === 'false') {
+        pools = pools.filter((item) => !item.enabled)
+      }
+      const mainPools = baseline.value?.data?.main_pools || null
+      const filteredPayload = panel.ok({
+        pools,
+        ...(mainPools ? { main_pools: mainPools } : {}),
+      })
+      const derivedEtag = deriveEtag(baseline.etag, 'f', [
+        normScope || '',
+        filterRole || '',
+        filterPrompt || '',
+        filterTag || '',
+        filterEnabled || '',
+      ])
+      return sendCachedJson(req, res, 200, filteredPayload, {
+        etag: derivedEtag,
+        cacheStatus: baseline.cacheStatus,
+      })
     }
 
     // POST /api/panel/pools
@@ -1229,15 +1414,30 @@ export function createSchedulerPoolsHandler({
       }
     }
 
-    // GET /api/panel/pools/:id
+    // GET /api/panel/pools/:id — reuse shared baseline SWR + conditional ETag.
     const singleMatch = p.match(/^\/api\/panel\/pools\/([^/]+)$/)
     if (req.method === 'GET' && singleMatch) {
       const id = decodeURIComponent(singleMatch[1])
-      const pool = repo.get(id)
-      if (!pool) return json(res, 404, { ok: false, error: { code: 'pool_not_found', message: '分组池不存在' } })
-      const liveCtx = buildLiveContext(repo)
-      const enriched = enrichPoolView(pool, repo.listBoundKeySummariesByPool(id), liveCtx)
-      return json(res, 200, panel.ok({ pool: enriched }))
+      const bypass = url?.searchParams?.get('refresh') === '1'
+      const baseline = await loadPoolsBaseline(repo, db, { bypass })
+      const allPools = Array.isArray(baseline.value?.data?.pools) ? baseline.value.data.pools : []
+      const cachedPool = allPools.find((item) => item.id === id)
+      if (cachedPool) {
+        const derivedEtag = deriveEtag(baseline.etag, 'id', id)
+        return sendCachedJson(req, res, 200, panel.ok({ pool: cachedPool }), {
+          etag: derivedEtag,
+          cacheStatus: baseline.cacheStatus,
+        })
+      }
+      if (baseline.cacheStatus !== 'miss' && baseline.cacheStatus !== 'bypass') {
+        const pool = repo.get(id)
+        if (pool) {
+          const liveCtx = buildLiveContext(repo)
+          const enriched = enrichPoolView(pool, repo.listBoundKeySummariesByPool(id), liveCtx)
+          return sendCachedJson(req, res, 200, panel.ok({ pool: enriched }))
+        }
+      }
+      return json(res, 404, { ok: false, error: { code: 'pool_not_found', message: '分组池不存在' } })
     }
 
     // PATCH /api/panel/pools/:id
@@ -1558,7 +1758,10 @@ export function createSchedulerPoolsHandler({
       const requestedPoolId = String(body?.pool_id || '').trim() || null
       const liveCtx = buildLiveContext(repo)
       const ownerScope = apiKeyKind === 'master' ? PLATFORM_SCOPE : ownerScopeFromApiKey(apiKeyRecord, { apiKeyKind })
-      const geminiOwnerMap = geminiOwnersRepo?.ownerMap?.() || null
+      const geminiOwnerMap =
+        typeof geminiOwnersRepo?.ownerMapAsync === 'function'
+          ? await geminiOwnersRepo.ownerMapAsync()
+          : geminiOwnersRepo?.ownerMap?.() || null
       const geminiList = [...liveCtx.geminiById.values()]
       const apiEndpoints = [...liveCtx.epById.values()]
 

@@ -1,5 +1,5 @@
 /**
- * Dedicated PostgreSQL worker thread backing synchronous DatabaseSync-compatible
+ * Dedicated PostgreSQL worker thread backing synchronous `PgSyncDb`
  * callers (`PgSyncDb`) and off-thread `pg-read-worker` analytics scans.
  *
  * Uses 4-byte SharedArrayBuffer + Atomics.notify paired with MessagePort structured

@@ -16,7 +16,6 @@ const DIRTY_SET_KEY = 'billing:keyusage:dirty'
 const DIRTY_HASH_PREFIX = 'billing:keyusage:delta:'
 const DIRTY_INFLIGHT_PREFIX = 'billing:keyusage:inflight:'
 const DIRTY_INFLIGHT_ZSET_KEY = 'billing:keyusage:inflight_zset'
-const DIRTY_TTL_SEC = 86_400
 const DEFAULT_INFLIGHT_LEASE_MS = 30_000
 const DEFAULT_TTL_MS = 300_000
 const DEFAULT_JITTER_MS = 30_000
@@ -79,7 +78,6 @@ local cacheCreate = tonumber(ARGV[6]) or 0
 local cost = tonumber(ARGV[7]) or 0
 local lastUsedAt = ARGV[8] or ''
 local keyId = ARGV[9]
-local ttlSec = tonumber(ARGV[10]) or 86400
 
 if reqs ~= 0 then redis.call('HINCRBYFLOAT', hashKey, 'requests', reqs) end
 if quotaReqs ~= 0 then redis.call('HINCRBYFLOAT', hashKey, 'quota_requests_used', quotaReqs) end
@@ -94,9 +92,9 @@ if lastUsedAt ~= '' then
     redis.call('HSET', hashKey, 'last_used_at', lastUsedAt)
   end
 end
-redis.call('EXPIRE', hashKey, ttlSec)
+redis.call('PERSIST', hashKey)
 redis.call('SADD', dirtyKey, keyId)
-redis.call('EXPIRE', dirtyKey, ttlSec)
+redis.call('PERSIST', dirtyKey)
 return 1
 `
 
@@ -110,7 +108,6 @@ local inflightZset = KEYS[4]
 local keyId = ARGV[1]
 local nowMs = tonumber(ARGV[2]) or 0
 local leaseUntil = tonumber(ARGV[3]) or 0
-local ttlSec = tonumber(ARGV[4]) or 86400
 
 local existingLease = redis.call('ZSCORE', inflightZset, keyId)
 if existingLease and tonumber(existingLease) > nowMs then
@@ -140,9 +137,9 @@ redis.call('SREM', dirtyKey, keyId)
 
 local vals = redis.call('HGETALL', inflightKey)
 if #vals > 0 then
-  redis.call('EXPIRE', inflightKey, ttlSec)
+  redis.call('PERSIST', inflightKey)
   redis.call('ZADD', inflightZset, leaseUntil, keyId)
-  redis.call('EXPIRE', inflightZset, ttlSec)
+  redis.call('PERSIST', inflightZset)
   return vals
 end
 redis.call('DEL', inflightKey)
@@ -157,7 +154,6 @@ local inflightKey = KEYS[2]
 local dirtyKey = KEYS[3]
 local inflightZset = KEYS[4]
 local keyId = ARGV[1]
-local ttlSec = tonumber(ARGV[2]) or 86400
 
 local vals = redis.call('HGETALL', inflightKey)
 if #vals > 0 then
@@ -176,9 +172,9 @@ if #vals > 0 then
       end
     end
   end
-  redis.call('EXPIRE', deltaKey, ttlSec)
+  redis.call('PERSIST', deltaKey)
   redis.call('SADD', dirtyKey, keyId)
-  redis.call('EXPIRE', dirtyKey, ttlSec)
+  redis.call('PERSIST', dirtyKey)
 end
 redis.call('DEL', inflightKey)
 redis.call('ZREM', inflightZset, keyId)
@@ -380,7 +376,6 @@ export class BillingCache {
           String(norm.cost),
           norm.last_used_at,
           id,
-          String(DIRTY_TTL_SEC),
         ],
       )
       if (res != null) return true
@@ -397,7 +392,7 @@ export class BillingCache {
     for (const keyId of keyIds) {
       const dKey = this.cache.redisKey(`${DIRTY_HASH_PREFIX}${keyId}`)
       const iKey = this.cache.redisKey(`${DIRTY_INFLIGHT_PREFIX}${keyId}`)
-      pipe.eval(RECLAIM_KEY_USAGE_LUA, 4, dKey, iKey, dirtyRedisKey, inflightZsetKey, keyId, String(DIRTY_TTL_SEC))
+      pipe.eval(RECLAIM_KEY_USAGE_LUA, 4, dKey, iKey, dirtyRedisKey, inflightZsetKey, keyId)
     }
     const results = await pipe.exec()
     if (Array.isArray(results)) {
@@ -468,7 +463,6 @@ export class BillingCache {
                 keyId,
                 String(nowMs),
                 String(leaseUntil),
-                String(DIRTY_TTL_SEC),
               )
             } else {
               pipe.hgetall(dKey)

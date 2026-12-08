@@ -262,6 +262,19 @@ function assertToolNameClosureInvariant(body, reverse = {}, label = '') {
           )
         }
       }
+      if (
+        block?.type === 'tool_search_tool_result' &&
+        block.content &&
+        typeof block.content === 'object' &&
+        Array.isArray(block.content.tool_references)
+      ) {
+        for (const ref of block.content.tool_references) {
+          assert.ok(
+            declared.has(ref.tool_name),
+            `${label}: tool_search_tool_result.content ref "${ref.tool_name}" not in declared set`,
+          )
+        }
+      }
     }
   }
   if (body.tool_choice?.type === 'tool') {
@@ -537,7 +550,9 @@ test('SSOT extractThirdPartySystemMessages & foldThirdPartyRoleSystemMessages pr
     { role: 'system', content: 'Ephemeral third-party prompt', clear_at: 7 },
     { role: 'user', content: 'hi' },
   ])
-  assert.deepEqual(clearAtString.moved, [{ type: 'text', text: 'Ephemeral third-party prompt' }])
+  assert.deepEqual(clearAtString.moved, [
+    { type: 'text', text: '<system-reminder>\nEphemeral third-party prompt\n</system-reminder>' },
+  ])
   assert.deepEqual(clearAtString.messages, [
     { role: 'system', content: [], clear_at: 7 },
     { role: 'user', content: 'hi' },
@@ -1220,4 +1235,145 @@ test('leading clear_at text-only system turns stay intact, remain idempotent, an
   })
   assert.equal(stdEffort.messages[1].role, 'user')
   assert.deepEqual(dropEmptySystemControlTurns(structuredClone(stdEffort)), stdEffort)
+})
+
+test('CRAG V6 capabilities match V5 tool-name closure for official MCP ToolSearch and third-party nested tool_search_tool_result', async (t) => {
+  const CRAG_V6_CAPS = [
+    ...HEADLESS_V4_CAPS,
+    'native_shm_dual_plane_v5',
+    'crag_shm_v6',
+    'single_cc_runtime_v6',
+    'version_ceiling_clamp_v1',
+  ]
+  const vm = {
+    id: 'vm-38',
+    node_id: 'node-ph24',
+    dataplane: 'wrap',
+    official_cc_inference: 'cli-hop',
+    timezone: 'Asia/Shanghai',
+    locale: 'en_US.UTF-8',
+  }
+  const routing = {
+    sticky: { outbound_session: 'passthrough' },
+    compatibility: {
+      persona_preset: 'official_full',
+      crag_persona_preset: 'official_full',
+      official_cc_passthrough: false,
+      claude_code_only: false,
+      crag_strict_passthrough: false,
+    },
+  }
+  const invokeV6 = createProtocolHarness(t, {
+    routing,
+    vm,
+    health: {
+      ...makeCragHealth(CRAG_V6_CAPS),
+      transport: 'native_shm',
+      mode: 'v6-single-cc',
+      kernel_generation: 6,
+    },
+  })
+
+  // 1. Official MCP deferred tool + ToolSearch tool_reference keeps exact name (no double prefix, no mcp__crag__)
+  const mcpDeferredBody = {
+    model: 'claude-opus-5-5',
+    max_tokens: 4096,
+    stream: false,
+    tools: [
+      { name: 'ToolSearch', input_schema: { type: 'object' } },
+      { name: 'mcp__multica__hot_topics_daily', defer_loading: true, input_schema: { type: 'object' } },
+    ],
+    messages: [
+      { role: 'user', content: 'fetch daily hot topics' },
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_search_v6',
+            name: 'ToolSearch',
+            input: { query: 'select:mcp__multica__hot_topics_daily' },
+          },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_search_v6',
+            content: [{ type: 'tool_reference', tool_name: 'mcp__multica__hot_topics_daily' }],
+          },
+        ],
+      },
+    ],
+  }
+  const mcpRun = await invokeV6({
+    body: mcpDeferredBody,
+    headers: {
+      authorization: 'Bearer sk-v6-test',
+      'user-agent': 'claude-cli/2.1.321 (external, cli)',
+      'anthropic-version': '2023-06-01',
+    },
+  })
+  assert.equal(mcpRun.res.status, 200, JSON.stringify(mcpRun.res.body))
+  const mcpSent = mcpRun.captured[0].hopBody
+  assertToolNameClosureInvariant(mcpSent, mcpRun.captured[0].attemptMeta.toolNames, 'v6-mcp-toolsearch')
+  assert.ok(mcpSent.tools.some((tool) => tool.name === 'mcp__multica__hot_topics_daily'))
+  assert.equal(JSON.stringify(mcpSent).includes('mcp__crag__'), false)
+
+  // 2. Third-party deferred tool + both tool_result tool_reference and nested tool_search_tool_result.content.tool_references
+  const thirdPartyBody = {
+    model: 'claude-opus-5-5',
+    max_tokens: 4096,
+    stream: false,
+    tools: [
+      { name: 'search_tools', input_schema: { type: 'object' } },
+      { name: 'hot_topics_daily', defer_loading: true, input_schema: { type: 'object' } },
+    ],
+    messages: [
+      { role: 'user', content: 'find topics' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: 'toolu_tp_s', name: 'search_tools', input: { q: 'hot' } },
+          {
+            type: 'tool_search_tool_result',
+            tool_use_id: 'srvtoolu_tp_1',
+            content: {
+              type: 'tool_search_tool_search_result',
+              tool_references: [{ type: 'tool_reference', tool_name: 'hot_topics_daily' }],
+            },
+          },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_tp_s',
+            content: [{ type: 'tool_reference', tool_name: 'hot_topics_daily' }],
+          },
+        ],
+      },
+    ],
+  }
+  const tpRun = await invokeV6({
+    body: thirdPartyBody,
+    headers: {
+      authorization: 'Bearer sk-v6-test',
+      'user-agent': 'third-party-client/1.0',
+      'anthropic-version': '2023-06-01',
+    },
+  })
+  assert.equal(tpRun.res.status, 200, JSON.stringify(tpRun.res.body))
+  const tpSent = tpRun.captured[0].hopBody
+  assertToolNameClosureInvariant(tpSent, tpRun.captured[0].attemptMeta.toolNames, 'v6-third-party-nested')
+  assert.deepEqual(
+    tpSent.tools.map((tool) => tool.name),
+    ['mcp__search_tools', 'mcp__hot_topics_daily'],
+  )
+  assert.equal(tpSent.messages[1].content[1].content.tool_references[0].tool_name, 'mcp__hot_topics_daily')
+  assert.equal(tpSent.messages[2].content[0].content[0].tool_name, 'mcp__hot_topics_daily')
 })

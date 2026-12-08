@@ -733,3 +733,35 @@ test('expired access with oauth_refresh_failed or refresh_outcome_unknown is 无
     assert.equal(av.accept, false, code)
   }
 })
+
+test('evaluateAccount honors block_on_5h=false and block_on_7d=false while keeping 100% hard gate', () => {
+  const skip5 = evaluateAccount({
+    hasRefresh: true,
+    schedulable: true,
+    lastProbe: officialOk,
+    quota: { utilization_5h: 0.92, status_5h: 'allowed_warning', utilization_7d: 0.2, status_7d: 'allowed' },
+    policy: { limit_5h: 0.8, limit_7d: 0.8, block_on_5h: false, block_on_7d: true },
+  })
+  assert.equal(skip5.accept, true)
+  assert.notEqual(skip5.reason, 'quota_5h_safety')
+
+  const skip7 = evaluateAccount({
+    hasRefresh: true,
+    schedulable: true,
+    lastProbe: officialOk,
+    quota: { utilization_5h: 0.2, status_5h: 'allowed', utilization_7d: 0.95, status_7d: 'allowed_warning' },
+    policy: { limit_5h: 0.8, limit_7d: 0.8, block_on_5h: true, block_on_7d: false },
+  })
+  assert.equal(skip7.accept, true)
+  assert.notEqual(skip7.reason, 'quota_7d_safety')
+
+  const hard100 = evaluateAccount({
+    hasRefresh: true,
+    schedulable: true,
+    lastProbe: officialOk,
+    quota: { utilization_5h: 1, status_5h: 'allowed', utilization_7d: 0.2, status_7d: 'allowed' },
+    policy: { limit_5h: 0.8, limit_7d: 0.8, block_on_5h: false, block_on_7d: false },
+  })
+  assert.equal(hard100.accept, false)
+  assert.equal(hard100.reason, 'quota_5h_header')
+})

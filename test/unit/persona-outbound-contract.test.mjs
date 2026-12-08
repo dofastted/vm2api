@@ -443,20 +443,35 @@ for (const preset of ['zero', 'official', 'official_full', 'custom']) {
         model: 'claude-sonnet-5',
       },
     })
-    assert.ok(out.system.some((block) => block.text === 'MID_SYSTEM_CACHE_RULE' && !block.cache_control))
-    const markers = messageMarkers(out)
-    assert.deepEqual(
-      markers.map((marker) => marker.ttl),
-      ['1h', '5m'],
-    )
-    assert.equal(JSON.stringify(out.messages).includes('MID_SYSTEM_CACHE_RULE'), false)
+    if (preset === 'official' || preset === 'official_full') {
+      assert.equal(out.system, undefined)
+      assert.ok(
+        out.messages[0].content.some(
+          (block) =>
+            block.text === '<system-reminder>\nMID_SYSTEM_CACHE_RULE\n</system-reminder>' &&
+            block.cache_control?.ttl === '5m',
+        ),
+      )
+      assert.deepEqual(
+        messageMarkers(out).map((marker) => marker.ttl),
+        ['1h', '5m'],
+      )
+    } else {
+      assert.ok(out.system.some((block) => block.text === 'MID_SYSTEM_CACHE_RULE' && !block.cache_control))
+      const markers = messageMarkers(out)
+      assert.deepEqual(
+        markers.map((marker) => marker.ttl),
+        ['1h', '5m'],
+      )
+      assert.equal(JSON.stringify(out.messages).includes('MID_SYSTEM_CACHE_RULE'), false)
+    }
   })
 }
 
 for (const preset of ['zero', 'official', 'official_full', 'custom']) {
-  // zero and Mode 1 (official, env off by default) do not insert an Environment message;
-  // official_full and custom (falls back to official_full/env on) insert it after the first user.
-  const shift = preset === 'zero' || preset === 'official' ? 0 : 1
+  // zero, official, and official_full (cli-node prompt_spec replace) do not insert an Environment message in Node;
+  // custom falls back to template rendering with env on and inserts it after the first user.
+  const shift = preset === 'custom' ? 1 : 0
   for (const ttl of [undefined, '5m']) {
     test(`CLI ${preset} retains caller 1h and ${ttl ?? 'missing TTL'} through session history edits`, async (t) => {
       clearCachePrefixSessions()
@@ -789,8 +804,8 @@ for (const backend of ['cli', 'api']) {
       const user = out.messages.find((message) => message.role === 'user')
       const content =
         typeof user.content === 'string' ? user.content : user.content.map((block) => block.text || '').join('')
-      // CLI: already relocated as plain leading text, so the template has nothing to wrap.
-      assert.ok(content.startsWith(backend === 'cli' ? rule : `<system-reminder>\n${rule}\n</system-reminder>\n`))
+      // Both CLI and API wrap relocated caller system in <system-reminder>.
+      assert.ok(content.startsWith(`<system-reminder>\n${rule}\n</system-reminder>`))
     })
   }
 }
@@ -814,12 +829,14 @@ for (const preset of ['official', 'official_full']) {
       }))
       messages.push({ role: 'user', content: [text('Continue', null)] })
       const out = await outbound(t, { preset, backend, input: { messages } })
-      // CLI restores two system markers after Node's template budgeting.
-      // API forwarding does not add those markers, so it keeps all four.
-      assert.equal(listCacheMarkers(out).length, backend === 'cli' ? 2 : 4)
+      // Under fixed prompt_spec replacement, CLI `official_full` reserves 2 system
+      // markers (keeping 2 message markers), while CLI `official` reserves 0 system
+      // markers (keeping all 4 message markers). API forwarding keeps all 4.
+      const reservesTwoSystemMarkers = backend === 'cli' && preset === 'official_full'
+      assert.equal(listCacheMarkers(out).length, reservesTwoSystemMarkers ? 2 : 4)
       assert.ok(listCacheMarkers(out).every((marker) => marker.section === 'messages'))
       const expected = structuredClone(messages)
-      if (backend === 'cli') {
+      if (reservesTwoSystemMarkers) {
         delete expected[0].content[0].cache_control
         delete expected[1].content[0].cache_control
       }
@@ -946,7 +963,7 @@ for (const backend of ['cli', 'api']) {
     if (backend === 'cli') {
       // Relocation runs before the persona, so the opt-out has no caller system left to drop.
       assert.equal(JSON.stringify(out).split(rule).length - 1, 1)
-      assert.equal(leadingUserBlocks(out, 1)[0].text, rule)
+      assert.equal(leadingUserBlocks(out, 1)[0].text, `<system-reminder>\n${rule}\n</system-reminder>`)
     } else assert.ok(!JSON.stringify(out).includes(rule))
   })
   run(`${backend} keeps edited official placement without appending a duplicate reminder`, async (t) => {
@@ -959,7 +976,8 @@ for (const backend of ['cli', 'api']) {
       },
     })
     assert.equal(JSON.stringify(out).split(rule).length - 1, 1)
-    if (backend === 'cli') assert.equal(leadingUserBlocks(out, 1)[0].text, rule)
+    if (backend === 'cli')
+      assert.equal(leadingUserBlocks(out, 1)[0].text, `<system-reminder>\n${rule}\n</system-reminder>`)
     else assert.ok(out.system.some((block) => block.text === `Custom: ${rule}`))
   })
 }
@@ -985,7 +1003,12 @@ const officialHeaders = {
 }
 const officialBilling = (messages) =>
   `x-anthropic-billing-header: cc_version=${OFFICIAL_CLI_VERSION}.${computeClaudeCodeFingerprintUtf16(messages, OFFICIAL_CLI_VERSION)}; cc_entrypoint=sdk-cli; cch=0f0f0;`
-const officialInput = (messages, tools) => ({
+const OFFICIAL_CORE_TOOLS = [
+  { name: 'Bash', input_schema: { type: 'object' } },
+  { name: 'Read', input_schema: { type: 'object' } },
+  { name: 'Edit', input_schema: { type: 'object' } },
+]
+const officialInput = (messages, tools = OFFICIAL_CORE_TOOLS) => ({
   system: [
     text(officialBilling(messages), null),
     text("You are Claude Code, Anthropic's official CLI for Claude.", undefined),
@@ -1042,9 +1065,9 @@ for (const backend of ['cli', 'api']) {
   })
 }
 
-unixTest('API official passthrough keeps the caller marker without a TTL', async (t) => {
+unixTest('API official passthrough keeps the caller marker without a TTL on non-fixed preset (zero)', async (t) => {
   const out = await outbound(t, {
-    preset: 'official_full',
+    preset: 'zero',
     backend: 'api',
     headers: officialHeaders,
     compatibility: { official_cc_passthrough: true },
@@ -1054,7 +1077,7 @@ unixTest('API official passthrough keeps the caller marker without a TTL', async
   assert.deepEqual(out.messages.at(-1).content.at(-1).cache_control, control())
 })
 
-test('CLI official passthrough with dynamic boundary keeps omitted caller TTLs intact', async (t) => {
+test('CLI official passthrough with dynamic boundary keeps omitted caller TTLs intact on non-fixed preset (zero)', async (t) => {
   const boundaryMessages = officialHistory(undefined)
   const input = {
     ...officialInput(boundaryMessages),
@@ -1065,7 +1088,7 @@ test('CLI official passthrough with dynamic boundary keeps omitted caller TTLs i
     ],
   }
   const out = await outbound(t, {
-    preset: 'official_full',
+    preset: 'zero',
     backend: 'cli',
     headers: officialHeaders,
     compatibility: { official_cc_passthrough: true, cache_ttl: '1h' },

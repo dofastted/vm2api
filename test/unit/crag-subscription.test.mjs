@@ -37,7 +37,7 @@ function deferred() {
  * A running KVM CRAG slot bound to a host subscription, whose next redeem parks
  * inside the exclusive work body until the test releases it (#1307).
  */
-async function parkedRedeemHost(t, vm) {
+async function parkedRedeemHost(t, vm, { onPublish } = {}) {
   let service, rights
   let mutations = 0
   let copy
@@ -75,6 +75,7 @@ async function parkedRedeemHost(t, vm) {
     publishKvmBinding: async () => {
       copy = readCragSubscriptionFiles(root, vm)
       assert.ok(copy)
+      await onPublish?.()
       return true
     },
   })
@@ -144,6 +145,43 @@ test('an operation outlasting the slot budget yields a retryable denial (#1307)'
   assert.equal(denial.status, 403)
 
   host.release()
+  await redeeming
+  assert.equal(await host.service.admitInference({ vm }), null)
+})
+
+test('admission does not wait for settled rights to be re-delivered to every guest', async (t) => {
+  const vm = {
+    id: 'vm-59',
+    dataplane: 'crag',
+    status: 'running',
+    runtime: { type: 'kvm' },
+    fingerprint: { guest_machine_id: crypto.randomBytes(16).toString('hex') },
+  }
+  // The first publication after the work body is the host-wide re-delivery: park it there.
+  let parkRedelivery = false
+  const redelivering = deferred()
+  const resume = deferred()
+  const host = await parkedRedeemHost(t, vm, {
+    onPublish: async () => {
+      if (!parkRedelivery) return
+      parkRedelivery = false
+      redelivering.resolve()
+      await resume.promise
+    },
+  })
+  parkRedelivery = true
+  const redeeming = host.service.redeem(voucher(), true)
+  await redelivering.promise
+
+  // A 50 ms slot budget used to end in a retryable denial here: admission waited for the
+  // whole operation, re-delivery to every local KVM guest included.
+  assert.equal(
+    await host.service.admitInference({ vm, slotWaitDeadlineMs: Date.now() + 50 }),
+    null,
+    'the slot is admitted while the other guests are still being re-delivered',
+  )
+
+  resume.resolve()
   await redeeming
   assert.equal(await host.service.admitInference({ vm }), null)
 })

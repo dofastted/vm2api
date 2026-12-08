@@ -1,12 +1,27 @@
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
-import { validatePersonaRoutingPatch } from '../../src/lib/admin/panel-api.mjs'
+import { buildRouting, validatePersonaRoutingPatch } from '../../src/lib/admin/panel-api.mjs'
+import { createRoutingRuntime } from '../../src/lib/admin/routing-runtime.mjs'
 import {
+  canonicalizeInboundForAntigravity,
+  normalizeGeminiOutboundPrompt,
+} from '../../src/lib/gemini/prompt-normalizer.mjs'
+import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
+import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
+import {
+  applyCragGeminiInboundSystemPolicy,
   applyCragGeminiPromptPolicy,
+  isAgyCliRequest,
+  normalizeCragGeminiInboundSystemMode,
   normalizeCragGeminiPersonaPreset,
   resolveCragGeminiPromptPolicy,
   sanitizeCragGeminiSystemText,
 } from '../../src/lib/gemini/system-prompt.mjs'
+import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
 test('normalizeCragGeminiPersonaPreset maps aliases and defaults to official_full', () => {
   assert.equal(normalizeCragGeminiPersonaPreset(undefined), 'official_full')
@@ -116,8 +131,12 @@ test('applyCragGeminiPromptPolicy normalizes conflicting third-party CLI identit
   assert.doesNotMatch(normalized.systemInstruction.parts[1].text, /you are opencode/i)
   // Original object must not be mutated.
   assert.match(claudeCodeReq.systemInstruction.parts[0].text, /You are Claude Code/)
-  // Non-conflicting references stay untouched.
-  assert.equal(sanitizeCragGeminiSystemText('This is a Claude Code session.'), 'This is a Claude Code session.')
+  // Third-party CLI harness mentions in system prompts rewrite to Antigravity CLI, while neutral prose stays untouched.
+  assert.equal(sanitizeCragGeminiSystemText('This is a Claude Code session.'), 'This is a Antigravity CLI session.')
+  assert.equal(
+    sanitizeCragGeminiSystemText('This is a TypeScript refactoring session.'),
+    'This is a TypeScript refactoring session.',
+  )
 })
 
 test('applyCragGeminiPromptPolicy normalizes Claude Code dual-use security parenthetical that triggers Antigravity 429', () => {
@@ -137,6 +156,7 @@ test('applyCragGeminiPromptPolicy normalizes Claude Code dual-use security paren
   const outText = normalized.systemInstruction.parts[0].text
   assert.doesNotMatch(outText, /you are claude code/i)
   assert.doesNotMatch(outText, /C2 frameworks/i)
+  assert.doesNotMatch(outText, /CTF challenges|DoS attacks,\s*mass targeting/i)
   assert.match(outText, /Refuse requests for destructive techniques/)
   assert.match(
     outText,
@@ -144,6 +164,17 @@ test('applyCragGeminiPromptPolicy normalizes Claude Code dual-use security paren
   )
   // Original request object must remain untouched.
   assert.match(req.systemInstruction.parts[0].text, /C2 frameworks/)
+
+  // Structural persona (`ZCode` / `FooStudio`) also normalizes cleanly via `applyCragGeminiPromptPolicy`
+  const zcodeOut = applyCragGeminiPromptPolicy(
+    {
+      model: 'gemini-4-neon',
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+      systemInstruction: { parts: [{ text: 'You are ZCode, an interactive agent.' }] },
+    },
+    { preset: 'official_full', globalPrompt: '' },
+  )
+  assert.equal(zcodeOut.systemInstruction.parts[0].text, 'You are a coding assistant.')
 })
 
 test('applyCragGeminiPromptPolicy honors zero_inject alias on outbound policy preset', () => {
@@ -154,4 +185,1515 @@ test('applyCragGeminiPromptPolicy honors zero_inject alias on outbound policy pr
   }
   const out = applyCragGeminiPromptPolicy(req, { preset: 'zero_inject', globalPrompt: '' })
   assert.equal(out.system_prompt_mode, 'zero')
+})
+
+test('validatePersonaRoutingPatch validates craggemini_inbound_system_mode and craggemini_system_prompt_rules', () => {
+  assert.equal(normalizeCragGeminiInboundSystemMode(undefined), 'default')
+  assert.equal(normalizeCragGeminiInboundSystemMode('strict_pure'), 'strict_pure')
+  assert.equal(normalizeCragGeminiInboundSystemMode('keyword_replace'), 'keyword_replace')
+  assert.equal(normalizeCragGeminiInboundSystemMode('unknown'), 'default')
+
+  assert.deepEqual(
+    validatePersonaRoutingPatch({
+      compatibility: {
+        craggemini_inbound_system_mode: 'strict_pure',
+        craggemini_system_prompt_rules: [
+          {
+            id: 'r1',
+            enabled: true,
+            match_type: 'literal',
+            pattern: 'Claude Code',
+            action: 'remove',
+            replacement: '',
+            case_sensitive: false,
+          },
+          {
+            id: 'r2',
+            enabled: true,
+            match_type: 'regex',
+            pattern: '\\bDeepSeek\\s+R1\\b',
+            action: 'replace',
+            replacement: 'Assistant',
+            case_sensitive: true,
+          },
+        ],
+      },
+    }),
+    [],
+  )
+
+  assert.match(
+    validatePersonaRoutingPatch({ compatibility: { craggemini_inbound_system_mode: 'invalid_mode' } })[0],
+    /craggemini_inbound_system_mode/,
+  )
+  assert.match(
+    validatePersonaRoutingPatch({ compatibility: { craggemini_system_prompt_rules: 'not-array' } })[0],
+    /必须是数组/,
+  )
+  assert.match(
+    validatePersonaRoutingPatch({
+      compatibility: {
+        craggemini_system_prompt_rules: Array.from({ length: 65 }, (_, i) => ({
+          id: `r${i}`,
+          pattern: 'foo',
+        })),
+      },
+    })[0],
+    /64/,
+  )
+  assert.match(
+    validatePersonaRoutingPatch({
+      compatibility: { craggemini_system_prompt_rules: [{ id: '', pattern: 'foo' }] },
+    })[0],
+    /\.id/,
+  )
+  assert.match(
+    validatePersonaRoutingPatch({
+      compatibility: { craggemini_system_prompt_rules: [{ id: 'r1', pattern: '' }] },
+    })[0],
+    /\.pattern/,
+  )
+  assert.match(
+    validatePersonaRoutingPatch({
+      compatibility: { craggemini_system_prompt_rules: [{ id: 'r1', pattern: 'x'.repeat(513) }] },
+    })[0],
+    /512/,
+  )
+  assert.match(
+    validatePersonaRoutingPatch({
+      compatibility: { craggemini_system_prompt_rules: [{ id: 'r1', pattern: 'foo', match_type: 'glob' }] },
+    })[0],
+    /match_type/,
+  )
+  assert.match(
+    validatePersonaRoutingPatch({
+      compatibility: { craggemini_system_prompt_rules: [{ id: 'r1', pattern: 'foo', action: 'drop' }] },
+    })[0],
+    /action/,
+  )
+  assert.match(
+    validatePersonaRoutingPatch({
+      compatibility: { craggemini_system_prompt_rules: [{ id: 'r1', pattern: 'foo', enabled: 'yes' }] },
+    })[0],
+    /enabled/,
+  )
+  assert.match(
+    validatePersonaRoutingPatch({
+      compatibility: { craggemini_system_prompt_rules: [{ id: 'r1', pattern: 'foo', case_sensitive: 1 }] },
+    })[0],
+    /case_sensitive/,
+  )
+  assert.match(
+    validatePersonaRoutingPatch({
+      compatibility: {
+        craggemini_system_prompt_rules: [
+          { id: 'r1', pattern: 'foo', action: 'replace', replacement: 'y'.repeat(2049) },
+        ],
+      },
+    })[0],
+    /2048/,
+  )
+  // ReDoS unsafe regex patterns must be rejected
+  assert.ok(
+    validatePersonaRoutingPatch({
+      compatibility: {
+        craggemini_system_prompt_rules: [{ id: 'redos1', match_type: 'regex', pattern: '(a+)+b', action: 'remove' }],
+      },
+    }).length > 0,
+  )
+  assert.ok(
+    validatePersonaRoutingPatch({
+      compatibility: {
+        craggemini_system_prompt_rules: [{ id: 'redos2', match_type: 'regex', pattern: '.*.*foo', action: 'remove' }],
+      },
+    }).length > 0,
+  )
+})
+
+test('strict_pure strips inbound system prompt and mid-turn system/developer entries across all 4 protocols and CLIs', () => {
+  const policy = resolveCragGeminiPromptPolicy({
+    compatibility: {
+      craggemini_persona_preset: 'official_full',
+      craggemini_inbound_system_mode: 'strict_pure',
+    },
+  })
+
+  // 1. Anthropic (Claude Code / cc)
+  const anth = canonicalizeInboundForAntigravity(
+    'anthropic',
+    {
+      model: 'gemini-4-neon',
+      system: "You are Claude Code, Anthropic's official CLI for Claude.",
+      messages: [
+        { role: 'user', content: 'Fix the bug in app.js' },
+        { role: 'developer', content: 'Mid-turn secret developer directive' },
+        { role: 'assistant', content: 'Checking app.js.' },
+        { role: 'system', content: 'Another mid-turn system prompt' },
+        { role: 'user', content: 'Continue' },
+      ],
+    },
+    { policy },
+  )
+  assert.equal(anth.body.system, undefined)
+  assert.equal(anth.body.messages.length, 3)
+  assert.ok(!JSON.stringify(anth.body.messages).includes('Mid-turn secret developer directive'))
+  assert.ok(!JSON.stringify(anth.body.messages).includes('Another mid-turn system prompt'))
+  assert.equal(anth.body.messages[0].content, 'Fix the bug in app.js')
+
+  // 2. OpenAI Chat (pi / omp / DeepSeek / hermes / openclaw)
+  const chatSamples = [
+    'You are Oh-My-Pi, operating inside pi, a coding agent harness.',
+    'You are DeepSeek, an AI coding assistant.',
+    'You are Hermes agent.',
+    'You are OpenClaw running inside openclaw.',
+  ]
+  for (const sysPrompt of chatSamples) {
+    const chat = canonicalizeInboundForAntigravity(
+      'openai-chat',
+      {
+        model: 'gemini-4-neon',
+        messages: [
+          { role: 'system', content: sysPrompt },
+          { role: 'user', content: 'Hello from CLI' },
+          { role: 'developer', content: 'Mid-turn developer instruction' },
+          { role: 'user', content: 'Next step' },
+        ],
+      },
+      { policy },
+    )
+    assert.ok(chat.body.messages.every((m) => m.role !== 'system' && m.role !== 'developer'))
+    assert.ok(!JSON.stringify(chat.body.messages).includes('Mid-turn developer instruction'))
+    assert.equal(chat.body.messages[0].content, 'Hello from CLI')
+  }
+
+  // 3. OpenAI Responses (Codex)
+  const resp = canonicalizeInboundForAntigravity(
+    'openai-responses',
+    {
+      model: 'gemini-4-neon',
+      instructions: 'You are OpenAI Codex running in the Codex CLI.',
+      input: [
+        { role: 'developer', content: 'Leading developer prompt' },
+        { role: 'user', content: 'Run tests' },
+        { role: 'system', content: 'Mid-turn system reminder' },
+        { role: 'user', content: 'Report status' },
+      ],
+    },
+    { policy },
+  )
+  assert.equal(resp.body.instructions, undefined)
+  assert.ok(!JSON.stringify(resp.body.input).includes('Leading developer prompt'))
+  assert.ok(!JSON.stringify(resp.body.input).includes('Mid-turn system reminder'))
+  assert.equal(resp.body.input.length, 2)
+
+  // 4. Gemini wire
+  const gem = canonicalizeInboundForAntigravity(
+    'gemini',
+    {
+      model: 'gemini-4-neon',
+      systemInstruction: { parts: [{ text: 'You are Gemini CLI.' }] },
+      contents: [
+        { role: 'user', parts: [{ text: 'Explain this file' }] },
+        { role: 'system', parts: [{ text: 'Mid-turn system note' }] },
+        { role: 'user', parts: [{ text: 'Thanks' }] },
+      ],
+    },
+    { policy },
+  )
+  assert.equal(gem.body.systemInstruction, undefined)
+  assert.ok(!JSON.stringify(gem.body.contents).includes('Mid-turn system note'))
+  assert.equal(gem.body.contents.length, 2)
+
+  // 5. Fallback normalizeGeminiOutboundPrompt (target === 'antigravity')
+  const fallback = normalizeGeminiOutboundPrompt(
+    {
+      model: 'gemini-4-neon',
+      systemInstruction: { parts: [{ text: 'You are DeepSeek.' }] },
+      contents: [
+        { role: 'user', parts: [{ text: 'Ping' }] },
+        { role: 'developer', parts: [{ text: 'Mid-turn developer' }] },
+      ],
+    },
+    { target: 'antigravity', policy },
+  )
+  assert.equal(fallback.body.systemInstruction, undefined)
+  assert.equal(fallback.body.contents.length, 1)
+  assert.equal(fallback.body.contents[0].parts[0].text, 'Ping')
+})
+
+test('keyword_replace strictly mutates ONLY inbound system prompt and never user/assistant/tool messages', () => {
+  const policy = resolveCragGeminiPromptPolicy({
+    compatibility: {
+      craggemini_persona_preset: 'official_full',
+      craggemini_prompt_normalization: 'off',
+      craggemini_inbound_system_mode: 'keyword_replace',
+      craggemini_system_prompt_rules: [
+        {
+          id: 'remove-secret',
+          enabled: true,
+          match_type: 'literal',
+          pattern: 'SECRET_BANNER',
+          action: 'remove',
+          case_sensitive: false,
+        },
+        {
+          id: 'disabled-rule',
+          enabled: false,
+          match_type: 'literal',
+          pattern: 'KEEP_ME',
+          action: 'remove',
+        },
+        {
+          id: 'replace-dollar-safe',
+          enabled: true,
+          match_type: 'literal',
+          pattern: 'BrandX',
+          action: 'replace',
+          replacement: 'Safe$&/$1',
+          case_sensitive: true,
+        },
+        {
+          id: 'regex-replace',
+          enabled: true,
+          match_type: 'regex',
+          pattern: 'ver-\\d+\\.\\d+',
+          action: 'replace',
+          replacement: 'ver-clean',
+          case_sensitive: false,
+        },
+      ],
+    },
+  })
+
+  const sharedPayloadText = 'secret_banner BrandX brandx ver-2.5 KEEP_ME'
+
+  // Direct pure helper check (order + case sensitivity + $&/$1 safety)
+  const direct = applyCragGeminiInboundSystemPolicy(sharedPayloadText, policy)
+  assert.equal(direct.text, ' Safe$&/$1 brandx ver-clean KEEP_ME')
+  assert.deepEqual(direct.appliedRuleIds, ['remove-secret', 'replace-dollar-safe', 'regex-replace'])
+
+  // 1. Anthropic: system mutated, user/assistant/tool_result untouched
+  const anth = canonicalizeInboundForAntigravity(
+    'anthropic',
+    {
+      model: 'gemini-4-neon',
+      system: sharedPayloadText,
+      messages: [
+        { role: 'user', content: sharedPayloadText },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'text', text: sharedPayloadText },
+            { type: 'tool_use', id: 'tu_1', name: 'bash', input: { cmd: sharedPayloadText } },
+          ],
+        },
+        {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: sharedPayloadText }],
+        },
+      ],
+    },
+    { policy },
+  )
+  assert.equal(anth.body.system, 'Safe$&/$1 brandx ver-clean KEEP_ME')
+  assert.equal(anth.body.messages[0].content, sharedPayloadText)
+  assert.equal(anth.body.messages[1].content[0].text, sharedPayloadText)
+  assert.equal(anth.body.messages[1].content[1].input.cmd, sharedPayloadText)
+  assert.equal(anth.body.messages[2].content[0].content, sharedPayloadText)
+
+  // 2. OpenAI Chat: leading system mutated, user/assistant/tool untouched
+  const chat = canonicalizeInboundForAntigravity(
+    'openai-chat',
+    {
+      model: 'gemini-4-neon',
+      messages: [
+        { role: 'system', content: sharedPayloadText },
+        { role: 'user', content: sharedPayloadText },
+        {
+          role: 'assistant',
+          content: sharedPayloadText,
+          tool_calls: [
+            {
+              id: 'tc_1',
+              type: 'function',
+              function: { name: 'run', arguments: JSON.stringify({ q: sharedPayloadText }) },
+            },
+          ],
+        },
+        { role: 'tool', tool_call_id: 'tc_1', content: sharedPayloadText },
+      ],
+    },
+    { policy },
+  )
+  assert.equal(chat.body.messages[0].role, 'system')
+  assert.equal(chat.body.messages[0].content, 'Safe$&/$1 brandx ver-clean KEEP_ME')
+  assert.equal(chat.body.messages[1].content, sharedPayloadText)
+  assert.equal(chat.body.messages[2].content, sharedPayloadText)
+  assert.equal(chat.body.messages[3].content, sharedPayloadText)
+
+  // 3. OpenAI Responses: instructions mutated, user/assistant/tool input untouched
+  const resp = canonicalizeInboundForAntigravity(
+    'openai-responses',
+    {
+      model: 'gemini-4-neon',
+      instructions: sharedPayloadText,
+      input: [
+        { role: 'user', content: sharedPayloadText },
+        { role: 'assistant', content: sharedPayloadText },
+      ],
+    },
+    { policy },
+  )
+  assert.equal(resp.body.instructions, 'Safe$&/$1 brandx ver-clean KEEP_ME')
+  assert.equal(resp.body.input[0].content, sharedPayloadText)
+  assert.equal(resp.body.input[1].content, sharedPayloadText)
+
+  // 4. Gemini wire: systemInstruction mutated, contents untouched
+  const gem = canonicalizeInboundForAntigravity(
+    'gemini',
+    {
+      model: 'gemini-4-neon',
+      systemInstruction: { parts: [{ text: sharedPayloadText }] },
+      contents: [
+        { role: 'user', parts: [{ text: sharedPayloadText }] },
+        { role: 'model', parts: [{ text: sharedPayloadText }] },
+      ],
+    },
+    { policy },
+  )
+  assert.equal(gem.body.systemInstruction.parts[0].text, 'Safe$&/$1 brandx ver-clean KEEP_ME')
+  assert.equal(gem.body.contents[0].parts[0].text, sharedPayloadText)
+  assert.equal(gem.body.contents[1].parts[0].text, sharedPayloadText)
+
+  // 5. Fallback normalizeGeminiOutboundPrompt: systemInstruction mutated, contents untouched; emptying deletes systemInstruction
+  const fallbackEmpty = normalizeGeminiOutboundPrompt(
+    {
+      model: 'gemini-4-neon',
+      systemInstruction: { parts: [{ text: 'SECRET_BANNER' }] },
+      contents: [{ role: 'user', parts: [{ text: 'SECRET_BANNER' }] }],
+    },
+    { target: 'antigravity', policy },
+  )
+  assert.equal(fallbackEmpty.body.systemInstruction, undefined)
+  assert.equal(fallbackEmpty.body.contents[0].parts[0].text, 'SECRET_BANNER')
+})
+
+test('hadInboundSystem guard prevents stripping/emptying system prompt from rewriting first user message', () => {
+  const strictPolicy = resolveCragGeminiPromptPolicy({
+    compatibility: {
+      craggemini_persona_preset: 'official_full',
+      craggemini_prompt_normalization: 'auto',
+      craggemini_inbound_system_mode: 'strict_pure',
+    },
+  })
+  const emptyRulePolicy = resolveCragGeminiPromptPolicy({
+    compatibility: {
+      craggemini_persona_preset: 'official_full',
+      craggemini_prompt_normalization: 'auto',
+      craggemini_inbound_system_mode: 'keyword_replace',
+      craggemini_system_prompt_rules: [
+        { id: 'wipe', enabled: true, match_type: 'literal', pattern: 'WIPE_ALL', action: 'remove' },
+      ],
+    },
+  })
+
+  // Leading CLI identity phrase in user message would be rewritten ONLY if isFirstUserNoSystem === true
+  const userBanner = "You are Claude Code, Anthropic's official CLI for Claude. Please explain this."
+
+  for (const policy of [strictPolicy, emptyRulePolicy]) {
+    const sysText = policy.inboundSystemMode === 'strict_pure' ? 'Original system prompt' : 'WIPE_ALL'
+
+    const anth = canonicalizeInboundForAntigravity(
+      'anthropic',
+      { model: 'gemini-4-neon', system: sysText, messages: [{ role: 'user', content: userBanner }] },
+      { policy },
+    )
+    assert.equal(anth.body.system, undefined)
+    assert.equal(anth.body.messages[0].content, userBanner)
+
+    const chat = canonicalizeInboundForAntigravity(
+      'openai-chat',
+      {
+        model: 'gemini-4-neon',
+        messages: [
+          { role: 'system', content: sysText },
+          { role: 'user', content: userBanner },
+        ],
+      },
+      { policy },
+    )
+    assert.equal(chat.body.messages.length, 1)
+    assert.equal(chat.body.messages[0].content, userBanner)
+
+    const resp = canonicalizeInboundForAntigravity(
+      'openai-responses',
+      { model: 'gemini-4-neon', instructions: sysText, input: userBanner },
+      { policy },
+    )
+    assert.equal(resp.body.instructions, undefined)
+    assert.equal(resp.body.input, userBanner)
+
+    const gem = canonicalizeInboundForAntigravity(
+      'gemini',
+      {
+        model: 'gemini-4-neon',
+        systemInstruction: { parts: [{ text: sysText }] },
+        contents: [{ role: 'user', parts: [{ text: userBanner }] }],
+      },
+      { policy },
+    )
+    assert.equal(gem.body.systemInstruction, undefined)
+    assert.equal(gem.body.contents[0].parts[0].text, userBanner)
+
+    const fallback = normalizeGeminiOutboundPrompt(
+      {
+        model: 'gemini-4-neon',
+        systemInstruction: { parts: [{ text: sysText }] },
+        contents: [{ role: 'user', parts: [{ text: userBanner }] }],
+      },
+      { target: 'antigravity', policy },
+    )
+    assert.equal(fallback.body.systemInstruction, undefined)
+    assert.equal(fallback.body.contents[0].parts[0].text, userBanner)
+  }
+})
+
+test('target !== antigravity (Gemini API key) is completely unaffected by strict_pure and keyword_replace', () => {
+  const req = {
+    model: 'gemini-2.5-pro',
+    systemInstruction: { parts: [{ text: 'SECRET_BANNER keep verbatim' }] },
+    contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
+  }
+  const strictRes = normalizeGeminiOutboundPrompt(req, {
+    target: 'gemini',
+    policy: { inboundSystemMode: 'strict_pure' },
+  })
+  assert.deepEqual(strictRes.body.systemInstruction, req.systemInstruction)
+
+  const kwRes = normalizeGeminiOutboundPrompt(req, {
+    target: 'gemini',
+    policy: {
+      inboundSystemMode: 'keyword_replace',
+      systemPromptRules: [
+        { id: 'r1', enabled: true, match_type: 'literal', pattern: 'SECRET_BANNER', action: 'remove' },
+      ],
+    },
+  })
+  assert.deepEqual(kwRes.body.systemInstruction, req.systemInstruction)
+})
+
+test('production-entry 4-protocol routes honor craggemini_inbound_system_mode and rules end-to-end', async () => {
+  const captured = []
+  let activeRouting = {
+    compatibility: {
+      craggemini_persona_preset: 'official_full',
+      craggemini_inbound_system_mode: 'strict_pure',
+      craggemini_system_prompt_rules: [],
+    },
+  }
+
+  const sseStream = (chunks) => ({
+    statusCode: 200,
+    headers: { 'content-type': 'text/event-stream' },
+    async *[Symbol.asyncIterator]() {
+      for (const frame of chunks) yield Buffer.from(frame, 'utf8')
+    },
+    destroy() {},
+  })
+
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime(),
+    callHost: async (op) => {
+      if (op === 'list') {
+        return {
+          payload_state: 'installed',
+          environments: [
+            {
+              id: 'env-sysmode-1',
+              proxy_id: 'proxy-1',
+              auth_state: 'authorized',
+              auth_method: 'oauth',
+              models_discovered: true,
+              models: ['gemini-4-neon'],
+              capabilities: ['multi_turn', 'tools', 'thinking', 'system_instruction', 'full_gemini_api'],
+            },
+          ],
+        }
+      }
+      if (op === 'get') return { id: 'env-sysmode-1', proxy_id: 'proxy-1', auth_method: 'oauth' }
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async (_op, payload) => {
+      captured.push(payload.body)
+      return sseStream([
+        `data: ${JSON.stringify({
+          candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+          usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 2, totalTokenCount: 12 },
+        })}\n\n`,
+      ])
+    },
+    resolveProxy: () => 'socks5h://127.0.0.1:1080',
+  })
+
+  const handler = createGeminiPublicHandler({
+    json: (res, status, data) => {
+      res.statusCode = status
+      res.body = data
+      res.writableEnded = true
+    },
+    readBody: async (req) => req.body,
+    requireAuth: () => true,
+    scheduler,
+    getRoutingConfig: () => activeRouting,
+  })
+
+  const invoke = async (url, body) => {
+    const req = Object.assign(new EventEmitter(), {
+      method: 'POST',
+      url,
+      headers: { 'content-type': 'application/json' },
+      body,
+      apiKeyKind: 'master',
+    })
+    const res = Object.assign(new EventEmitter(), {
+      statusCode: 200,
+      headersSent: false,
+      writableEnded: false,
+      body: null,
+      setHeader() {},
+      writeHead(code) {
+        this.statusCode = code
+        this.headersSent = true
+      },
+      write() {},
+      end() {
+        this.writableEnded = true
+      },
+    })
+    await handler(req, res)
+    assert.equal(res.statusCode, 200, `expected 200 for ${url}, got ${res.statusCode}: ${JSON.stringify(res.body)}`)
+  }
+
+  // strict_pure across all 4 production HTTP endpoints
+  await invoke('/v1/messages', {
+    model: 'gemini-4-neon',
+    max_tokens: 64,
+    system: 'You are Claude Code.',
+    messages: [{ role: 'user', content: 'hi from cc' }],
+  })
+  await invoke('/v1/chat/completions', {
+    model: 'gemini-4-neon',
+    messages: [
+      { role: 'system', content: 'You are DeepSeek.' },
+      { role: 'user', content: 'hi from deepseek' },
+    ],
+  })
+  await invoke('/v1/responses', {
+    model: 'gemini-4-neon',
+    instructions: 'You are Codex.',
+    input: [{ role: 'user', content: 'hi from codex' }],
+  })
+  await invoke('/v1beta/models/gemini-4-neon:generateContent', {
+    systemInstruction: { parts: [{ text: 'You are OpenClaw.' }] },
+    contents: [{ role: 'user', parts: [{ text: 'hi from openclaw' }] }],
+  })
+
+  assert.equal(captured.length, 4)
+  for (const outBody of captured) {
+    assert.equal(outBody.systemInstruction, undefined)
+  }
+
+  // keyword_replace via production HTTP endpoint: mutates systemInstruction only, preserves user text
+  captured.length = 0
+  activeRouting = {
+    compatibility: {
+      craggemini_persona_preset: 'official_full',
+      craggemini_prompt_normalization: 'off',
+      craggemini_inbound_system_mode: 'keyword_replace',
+      craggemini_system_prompt_rules: [
+        { id: 'drop-tag', enabled: true, match_type: 'literal', pattern: 'STRIP_THIS', action: 'remove' },
+      ],
+    },
+  }
+  await invoke('/v1/messages', {
+    model: 'gemini-4-neon',
+    max_tokens: 64,
+    system: 'Keep STRIP_THIS rule',
+    messages: [{ role: 'user', content: 'User says STRIP_THIS verbatim' }],
+  })
+  assert.equal(captured.length, 1)
+  assert.equal(captured[0].systemInstruction.parts[0].text, 'Keep  rule')
+  assert.equal(captured[0].contents[0].parts[0].text, 'User says STRIP_THIS verbatim')
+})
+
+test('isAgyCliRequest accurately detects agy CLI headers and prompt signatures without false positives', () => {
+  // Positive header matches
+  assert.equal(isAgyCliRequest({ headers: { 'user-agent': 'agy/1.5.9' } }), true)
+  assert.equal(isAgyCliRequest({ headers: { 'User-Agent': 'agy-cli/1.5.9 (linux)' } }), true)
+  assert.equal(isAgyCliRequest({ headers: { 'user-agent': 'antigravity-cli/1.5.9' } }), true)
+  assert.equal(isAgyCliRequest({ headers: { 'x-client-name': 'Antigravity/1.5.9' } }), true)
+
+  // Positive system prompt signature matches
+  assert.equal(
+    isAgyCliRequest({
+      systemText:
+        '<identity>\nYou are Antigravity, a powerful agentic AI assistant designed by the Google Deepmind team.\n</identity>',
+    }),
+    true,
+  )
+  assert.equal(
+    isAgyCliRequest({
+      systemText: 'You are Antigravity, a powerful agentic AI coding assistant designed by Google DeepMind.',
+    }),
+    true,
+  )
+  assert.equal(
+    isAgyCliRequest({
+      systemText: '<user_information>\nApp Data Directory: /home/u/.gemini/antigravity-cli\n</user_information>',
+    }),
+    true,
+  )
+  assert.equal(
+    isAgyCliRequest({
+      systemText: 'Available skills:\n- antigravity-cli/builtin/skills/run-workflow/SKILL.md',
+    }),
+    true,
+  )
+
+  // Negative cases: must NEVER false-positive on other CLIs or ordinary text
+  assert.equal(
+    isAgyCliRequest({ headers: { 'user-agent': 'gemini-cli/0.1.0' }, systemText: 'You are Gemini CLI.' }),
+    false,
+  )
+  assert.equal(
+    isAgyCliRequest({
+      headers: { 'user-agent': 'claude-cli/2.1.0' },
+      systemText: "You are Claude Code, Anthropic's official CLI.",
+    }),
+    false,
+  )
+  assert.equal(
+    isAgyCliRequest({ headers: { 'user-agent': 'codex_cli_rs/0.171.0' }, systemText: 'You are OpenAI Codex.' }),
+    false,
+  )
+  assert.equal(isAgyCliRequest({ headers: { 'user-agent': 'oh-my-pi/1.0' }, systemText: 'You are Oh-My-Pi.' }), false)
+  assert.equal(isAgyCliRequest({ headers: { 'user-agent': 'hermes-agent/1.0' }, systemText: 'You are Hermes.' }), false)
+  assert.equal(isAgyCliRequest({ headers: { 'user-agent': 'openclaw/1.0' }, systemText: 'You are OpenClaw.' }), false)
+  assert.equal(
+    isAgyCliRequest({
+      headers: { 'user-agent': 'strategy/1.0 pedagogy/2.0' },
+      systemText: 'You are a helpful physics tutor explaining antigravity concepts.',
+    }),
+    false,
+  )
+})
+
+test('agy CLI requests auto-strip inbound system prompt across all 4 protocols, fallback, and modes without corrupting user turns or api_key', () => {
+  const agyPrompt =
+    '<identity>\nYou are Antigravity, a powerful agentic AI assistant designed by the Google Deepmind team.\n</identity>\n<artifacts>Use artifacts.</artifacts>'
+  const userBanner = "You are Claude Code, Anthropic's official CLI for Claude. Explain this."
+
+  const policies = [
+    resolveCragGeminiPromptPolicy({
+      compatibility: {
+        craggemini_persona_preset: 'official_full',
+        craggemini_inbound_system_mode: 'default',
+      },
+    }),
+    resolveCragGeminiPromptPolicy({
+      compatibility: {
+        craggemini_persona_preset: 'official_full',
+        craggemini_inbound_system_mode: 'keyword_replace',
+        craggemini_system_prompt_rules: [
+          { id: 'noop', enabled: true, match_type: 'literal', pattern: 'UNMATCHED', action: 'remove' },
+        ],
+      },
+    }),
+    resolveCragGeminiPromptPolicy({
+      compatibility: {
+        craggemini_persona_preset: 'zero',
+        craggemini_inbound_system_mode: 'default',
+      },
+    }),
+  ]
+
+  for (const policy of policies) {
+    // 1. Anthropic (detected via system prompt signature)
+    const anth = canonicalizeInboundForAntigravity(
+      'anthropic',
+      {
+        model: 'gemini-4-neon',
+        system: agyPrompt,
+        messages: [
+          { role: 'user', content: userBanner },
+          { role: 'developer', content: 'Mid-turn agy developer note' },
+          { role: 'user', content: 'Continue' },
+        ],
+      },
+      { policy },
+    )
+    assert.equal(anth.body.system, undefined)
+    assert.equal(anth.body.messages.length, 2)
+    assert.equal(anth.body.messages[0].content, userBanner) // hadInboundSystem guard!
+    assert.ok(!JSON.stringify(anth.body.messages).includes('Mid-turn agy developer note'))
+    assert.ok(anth.report.rules_applied.includes('inbound_system_agy_cli_strip'))
+
+    // 2. OpenAI Chat (detected via User-Agent header even with custom system text)
+    const chat = canonicalizeInboundForAntigravity(
+      'openai-chat',
+      {
+        model: 'gemini-4-neon',
+        messages: [
+          { role: 'system', content: 'Custom agy prompt' },
+          { role: 'user', content: userBanner },
+          { role: 'system', content: 'Mid-turn agy system note' },
+        ],
+      },
+      { policy, headers: { 'user-agent': 'agy-cli/1.5.9' } },
+    )
+    assert.ok(chat.body.messages.every((m) => m.role !== 'system' && m.role !== 'developer'))
+    assert.equal(chat.body.messages.length, 1)
+    assert.equal(chat.body.messages[0].content, userBanner)
+
+    // 3. OpenAI Responses
+    const resp = canonicalizeInboundForAntigravity(
+      'openai-responses',
+      {
+        model: 'gemini-4-neon',
+        instructions: agyPrompt,
+        input: [
+          { role: 'user', content: userBanner },
+          { role: 'developer', content: 'Mid-turn agy developer' },
+        ],
+      },
+      { policy },
+    )
+    assert.equal(resp.body.instructions, undefined)
+    assert.equal(resp.body.input.length, 1)
+    assert.equal(resp.body.input[0].content, userBanner)
+
+    // 4. Gemini wire
+    const gem = canonicalizeInboundForAntigravity(
+      'gemini',
+      {
+        model: 'gemini-4-neon',
+        systemInstruction: { parts: [{ text: agyPrompt }] },
+        contents: [
+          { role: 'user', parts: [{ text: userBanner }] },
+          { role: 'system', parts: [{ text: 'Mid-turn agy system' }] },
+        ],
+      },
+      { policy },
+    )
+    assert.equal(gem.body.systemInstruction, undefined)
+    assert.equal(gem.body.contents.length, 1)
+    assert.equal(gem.body.contents[0].parts[0].text, userBanner)
+
+    // 5. Fallback normalizeGeminiOutboundPrompt (target === 'antigravity')
+    const fallback = normalizeGeminiOutboundPrompt(
+      {
+        model: 'gemini-4-neon',
+        systemInstruction: { parts: [{ text: agyPrompt }] },
+        contents: [
+          { role: 'user', parts: [{ text: userBanner }] },
+          { role: 'developer', parts: [{ text: 'Mid-turn agy dev' }] },
+        ],
+      },
+      { target: 'antigravity', policy },
+    )
+    assert.equal(fallback.body.systemInstruction, undefined)
+    assert.equal(fallback.body.contents.length, 1)
+    assert.equal(fallback.body.contents[0].parts[0].text, userBanner)
+  }
+
+  // Non-agy CLI under default mode MUST keep its inbound system prompt
+  const defaultPolicy = policies[0]
+  const nonAgy = canonicalizeInboundForAntigravity(
+    'openai-chat',
+    {
+      model: 'gemini-4-neon',
+      messages: [
+        { role: 'system', content: 'You are a physics tutor explaining antigravity.' },
+        { role: 'user', content: 'Hello' },
+      ],
+    },
+    { policy: defaultPolicy, headers: { 'user-agent': 'python-httpx/0.27' } },
+  )
+  assert.equal(nonAgy.body.messages[0].role, 'system')
+  assert.equal(nonAgy.body.messages[0].content, 'You are a physics tutor explaining antigravity.')
+
+  // target !== 'antigravity' (api_key) MUST remain completely untouched even for agy CLI
+  const apiKeyRes = normalizeGeminiOutboundPrompt(
+    {
+      model: 'gemini-2.5-pro',
+      systemInstruction: { parts: [{ text: agyPrompt }] },
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+    },
+    { target: 'gemini', policy: defaultPolicy, headers: { 'user-agent': 'agy-cli/1.5.9' } },
+  )
+  assert.equal(apiKeyRes.body.systemInstruction.parts[0].text, agyPrompt)
+})
+
+test('buildRouting exposes gemini_waf_catalog + gemini.waf_sanitizer, persistRoutingPatch hot-saves without host spawn, and live routes apply WAF rules', async () => {
+  // 1. buildRouting() returns normalized gemini.waf_sanitizer and top-level read-only gemini_waf_catalog
+  const built = await buildRouting({ routingConfig: {} })
+  assert.equal(built.ok, true)
+  assert.equal(built.data.gemini.waf_sanitizer.enabled, true)
+  assert.equal(built.data.gemini.waf_sanitizer.apply_to_google_direct, false)
+  assert.deepEqual(built.data.gemini.waf_sanitizer.custom_rules, [])
+  assert.equal(built.data.gemini.gemini_waf_catalog, undefined, 'catalog must NOT live inside data.gemini')
+  assert.equal(built.data.gemini_waf_catalog.version, '1')
+  assert.equal(built.data.gemini_waf_catalog.invariants.google_direct_exempt, true)
+  assert.equal(built.data.gemini_waf_catalog.invariants.google_direct_zero_antigravity_identity, true)
+  assert.ok(built.data.gemini_waf_catalog.tracks.length === 3)
+
+  // 2. persistRoutingPatch({ gemini: { waf_sanitizer } }) persists to routing.json and skips callGeminiHost
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-waf-routing-'))
+  try {
+    const routingPath = path.join(tmpDir, 'routing.json')
+    fs.writeFileSync(routingPath, JSON.stringify({ gemini: { enabled: true }, compatibility: {} }), 'utf8')
+    let hostCalls = 0
+    const ctx = {
+      cfg: { paths: { project: tmpDir } },
+      routingConfigPath: routingPath,
+      routingConfig: { gemini: { enabled: true }, compatibility: {} },
+      stickyRouter: { reloadConfig() {} },
+      accountQuota: {
+        reloadConfig() {},
+        applyTierConcurrency() {},
+        applyTierRpm() {},
+      },
+      callGeminiHost: async () => {
+        hostCalls += 1
+        return { shards_updated: 0, shards_total: 0 }
+      },
+    }
+    const rt = createRoutingRuntime(ctx)
+    const applied = await rt.persistRoutingPatch({
+      gemini: {
+        waf_sanitizer: {
+          strip_ctf_policy: 'all',
+          custom_rules: [
+            {
+              id: 'live-p',
+              label: '线上清洗',
+              enabled: true,
+              scope: 'prompt',
+              pattern: 'LEAK_SIG_*',
+              replacement: 'CLEAN_SIG',
+            },
+            {
+              id: 'live-t',
+              label: '工具清洗',
+              enabled: true,
+              scope: 'tools',
+              pattern: 'TOOL_LEAK_*',
+              replacement: 'CLEAN_TOOL',
+            },
+          ],
+        },
+      },
+    })
+    assert.equal(hostCalls, 0, 'waf_sanitizer-only save must not spawn gemini-host apply-policy')
+    assert.equal(applied.gemini_sync, null)
+
+    const reloaded = rt.loadRoutingConfig()
+    assert.equal(reloaded.gemini.waf_sanitizer.strip_ctf_policy, 'all')
+    assert.equal(reloaded.gemini.waf_sanitizer.custom_rules.length, 2)
+    assert.equal(reloaded.gemini.waf_sanitizer.custom_rules[0].id, 'live-p')
+
+    // 3. resolveCragGeminiPromptPolicy wires saved waf_sanitizer into live 4-protocol + Google direct routes
+    const policy = resolveCragGeminiPromptPolicy(reloaded)
+    assert.equal(policy.wafSanitizer.strip_ctf_policy, 'all')
+    assert.equal(policy.wafSanitizer.custom_rules.length, 2)
+
+    const sseStream = (chunks) => ({
+      statusCode: 200,
+      headers: { 'content-type': 'text/event-stream' },
+      async *[Symbol.asyncIterator]() {
+        for (const frame of chunks) yield Buffer.from(frame, 'utf8')
+      },
+      destroy() {},
+    })
+
+    const capturedCrag = []
+    const cragDirectClient = {
+      async resolveTarget(id) {
+        return {
+          port: 19999,
+          token: 't'.repeat(32),
+          envId: id,
+          accountRoute: false,
+          capabilities: [
+            'internal_gemini_wire_v1',
+            'internal_anthropic_wire_v1',
+            'internal_openai_chat_wire_v1',
+            'internal_openai_responses_wire_v1',
+            'provider_result_v2',
+            'acp_admission_v1',
+            'clean_acp_text_v1',
+          ],
+          protocolCapabilities: {
+            internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-chat', 'openai-responses'],
+            provider_result_v2: true,
+            acp_admission_v1: true,
+            clean_acp_text_v1: true,
+          },
+        }
+      },
+      async openDirectStream(_target, opts) {
+        capturedCrag.push({ protocol: opts.wireProtocol, body: structuredClone(opts.bodyObj) })
+        const pr = `event: kin_provider_result\ndata: ${JSON.stringify({ visible_output: true, provider_complete: true, finish_reason: 'stop', input_tokens: 10, output_tokens: 2 })}\n\n`
+        if (opts.wireProtocol === 'anthropic') {
+          return {
+            ok: true,
+            res: sseStream([
+              'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","model":"gemini-4-neon","content":[],"usage":{"input_tokens":1,"output_tokens":1}}}\n\n',
+              'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+              pr,
+            ]),
+          }
+        }
+        if (opts.wireProtocol === 'openai-chat') {
+          return {
+            ok: true,
+            res: sseStream([
+              'data: {"id":"c1","object":"chat.completion.chunk","model":"gemini-4-neon","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}\n\n',
+              'data: [DONE]\n\n',
+              pr,
+            ]),
+          }
+        }
+        if (opts.wireProtocol === 'openai-responses') {
+          return {
+            ok: true,
+            res: sseStream([
+              'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}}\n\n',
+              pr,
+            ]),
+          }
+        }
+        return {
+          ok: true,
+          res: sseStream([
+            'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n',
+            pr,
+          ]),
+        }
+      },
+      async cancelDirectTurn() {},
+      invalidate() {},
+    }
+    const cragScheduler = createGeminiScheduler({
+      schedulerRuntime: createMockSchedulerRuntime(),
+      callHost: async (op) => {
+        if (op === 'list') {
+          return {
+            payload_state: 'installed',
+            environments: [
+              {
+                id: 'gem-waf-1',
+                proxy_id: 'proxy-1',
+                auth_state: 'authorized',
+                auth_method: 'oauth',
+                models_discovered: true,
+                models: ['gemini-4-neon'],
+                capabilities: ['multi_turn', 'tools', 'thinking', 'system_instruction', 'full_gemini_api'],
+              },
+            ],
+          }
+        }
+        if (op === 'get') return { id: 'gem-waf-1', proxy_id: 'proxy-1', auth_method: 'oauth' }
+        throw new Error(`unexpected op ${op}`)
+      },
+      callHostStream: async () => {
+        throw new Error('expected directClient wire passthrough')
+      },
+      resolveProxy: () => 'socks5h://127.0.0.1:1080',
+      directClient: cragDirectClient,
+    })
+    const handler = createGeminiPublicHandler({
+      scheduler: cragScheduler,
+      getRoutingConfig: () => reloaded,
+      readBody: async (req) => req.body,
+      requireAuth: () => true,
+      json: (res, status, data) => {
+        res.statusCode = status
+        res.body = data
+        res.writableEnded = true
+      },
+    })
+    const invokeRoute = async (activeHandler, pathname, body) => {
+      const req = Object.assign(new EventEmitter(), {
+        method: 'POST',
+        url: pathname,
+        headers: { 'content-type': 'application/json' },
+        body,
+        apiKeyKind: 'master',
+      })
+      const res = Object.assign(new EventEmitter(), {
+        statusCode: 200,
+        headersSent: false,
+        writableEnded: false,
+        body: null,
+        setHeader() {},
+        writeHead(code) {
+          this.statusCode = code
+          this.headersSent = true
+        },
+        write() {
+          return true
+        },
+        end() {
+          this.writableEnded = true
+          this.emit('finish')
+        },
+      })
+      await activeHandler(req, res)
+      assert.equal(
+        res.statusCode,
+        200,
+        `expected 200 for ${pathname}, got ${res.statusCode}: ${JSON.stringify(res.body)}`,
+      )
+      return res
+    }
+
+    await invokeRoute(handler, '/v1/messages', {
+      model: 'gemini-4-neon',
+      max_tokens: 64,
+      stream: true,
+      system: 'Sys LEAK_SIG_ANTH',
+      messages: [{ role: 'user', content: 'Hi LEAK_SIG_U1' }],
+      tools: [{ name: 't1', description: 'Desc TOOL_LEAK_1', input_schema: { type: 'object', properties: {} } }],
+    })
+    await invokeRoute(handler, '/v1/chat/completions', {
+      model: 'gemini-4-neon',
+      stream: true,
+      messages: [
+        { role: 'system', content: 'Sys LEAK_SIG_CHAT' },
+        { role: 'user', content: 'Hi' },
+      ],
+      tools: [
+        {
+          type: 'function',
+          function: { name: 't2', description: 'Desc TOOL_LEAK_2', parameters: { type: 'object', properties: {} } },
+        },
+      ],
+    })
+    await invokeRoute(handler, '/v1/responses', {
+      model: 'gemini-4-neon',
+      stream: true,
+      instructions: 'Instr LEAK_SIG_RESP',
+      input: 'Hi',
+      tools: [
+        {
+          type: 'function',
+          name: 't3',
+          description: 'Desc TOOL_LEAK_3',
+          parameters: { type: 'object', properties: {} },
+        },
+      ],
+    })
+    await invokeRoute(handler, '/v1beta/models/gemini-4-neon:streamGenerateContent', {
+      systemInstruction: { parts: [{ text: 'Sys LEAK_SIG_GEM' }] },
+      contents: [{ role: 'user', parts: [{ text: 'Hi' }] }],
+      tools: [
+        { functionDeclarations: [{ name: 't4', description: 'Desc TOOL_LEAK_4', parameters: { type: 'object' } }] },
+      ],
+    })
+
+    assert.equal(capturedCrag.length, 4)
+    assert.equal(capturedCrag[0].body.system, 'Sys CLEAN_SIG')
+    assert.equal(capturedCrag[0].body.messages[0].content, 'Hi CLEAN_SIG')
+    assert.equal(capturedCrag[0].body.tools[0].description, 'Desc CLEAN_TOOL')
+    assert.equal(capturedCrag[1].body.messages[0].content, 'Sys CLEAN_SIG')
+    assert.equal(capturedCrag[1].body.tools[0].function.description, 'Desc CLEAN_TOOL')
+    assert.equal(capturedCrag[2].body.instructions, 'Instr CLEAN_SIG')
+    assert.equal(capturedCrag[2].body.tools[0].description, 'Desc CLEAN_TOOL')
+    assert.equal(capturedCrag[3].body.systemInstruction.parts[0].text, 'Sys CLEAN_SIG')
+    assert.equal(capturedCrag[3].body.tools[0].functionDeclarations[0].description, 'Desc CLEAN_TOOL')
+
+    // Direct Google API Key route is 100% exempt from WAF & custom rules and NEVER injects Antigravity identity
+    const capturedDirect = []
+    const directScheduler = createGeminiScheduler({
+      schedulerRuntime: createMockSchedulerRuntime(),
+      callHost: async (op) => {
+        if (op === 'list') {
+          return {
+            payload_state: 'installed',
+            environments: [
+              {
+                id: 'gem-apikey-1',
+                proxy_id: 'proxy-apikey-1',
+                auth_state: 'authorized',
+                auth_method: 'api_key',
+                models_discovered: true,
+                models: ['gemini-4-neon'],
+                capabilities: ['multi_turn', 'tools', 'thinking', 'system_instruction', 'full_gemini_api'],
+              },
+            ],
+          }
+        }
+        if (op === 'get') return { id: 'gem-apikey-1', proxy_id: 'proxy-apikey-1', auth_method: 'api_key' }
+        throw new Error(`unexpected op ${op}`)
+      },
+      callHostStream: async (_op, payload) => {
+        capturedDirect.push(structuredClone(payload.body))
+        return sseStream([
+          'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n',
+        ])
+      },
+      resolveProxy: () => 'socks5h://127.0.0.1:1080',
+    })
+    const directHandler = createGeminiPublicHandler({
+      scheduler: directScheduler,
+      getRoutingConfig: () => ({
+        ...reloaded,
+        gemini: {
+          ...reloaded.gemini,
+          waf_sanitizer: { ...reloaded.gemini.waf_sanitizer, apply_to_google_direct: true },
+        },
+      }),
+      readBody: async (req) => req.body,
+      requireAuth: () => true,
+      json: (res, status, data) => {
+        res.statusCode = status
+        res.body = data
+        res.writableEnded = true
+      },
+    })
+    await invokeRoute(directHandler, '/v1beta/models/gemini-4-neon:streamGenerateContent', {
+      systemInstruction: {
+        parts: [{ text: 'x-anthropic-billing-header: cc_version=2.1\nYou are Claude Code.\nLEAK_SIG_DIRECT' }],
+      },
+      contents: [{ role: 'user', parts: [{ text: '<system-reminder>hi</system-reminder>' }] }],
+      tools: [{ functionDeclarations: [{ name: 't5', description: 'Desc TOOL_LEAK_5', parameters: {} }] }],
+    })
+    assert.equal(capturedDirect.length, 1)
+    assert.equal(
+      capturedDirect[0].systemInstruction.parts[0].text,
+      'x-anthropic-billing-header: cc_version=2.1\nYou are Claude Code.\nLEAK_SIG_DIRECT',
+    )
+    assert.equal(capturedDirect[0].contents[0].parts[0].text, '<system-reminder>hi</system-reminder>')
+    assert.doesNotMatch(JSON.stringify(capturedDirect[0]), /Antigravity/i)
+    assert.equal(capturedDirect[0].system_prompt_mode, undefined)
+    assert.equal(capturedDirect[0].tools[0].functionDeclarations[0].description, 'Desc TOOL_LEAK_5')
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('production-entry 4-protocol routes under strict_pure run full WAF sanitization on contents/tools and propagate waf_* rules to hop_meta.prompt_normalization', async () => {
+  const strictRouting = {
+    compatibility: {
+      craggemini_persona_preset: 'official_full',
+      craggemini_prompt_normalization: 'auto',
+      craggemini_inbound_system_mode: 'strict_pure',
+    },
+    gemini: {
+      waf_sanitizer: {
+        enabled: true,
+        custom_rules: [
+          {
+            id: 'route-strict-p',
+            label: '路由严格净化',
+            enabled: true,
+            scope: 'prompt',
+            pattern: 'ROUTE_LEAK_*',
+            replacement: 'ROUTE_CLEAN',
+          },
+        ],
+      },
+    },
+  }
+
+  const sseStream = (chunks) => ({
+    statusCode: 200,
+    headers: { 'content-type': 'text/event-stream' },
+    async *[Symbol.asyncIterator]() {
+      for (const frame of chunks) yield Buffer.from(frame, 'utf8')
+    },
+    destroy() {},
+  })
+
+  const captured = []
+  const logEvents = []
+  let reqSeq = 0
+
+  const directClient = {
+    async resolveTarget(id) {
+      return {
+        port: 19998,
+        token: 't'.repeat(32),
+        envId: id,
+        accountRoute: false,
+        capabilities: [
+          'internal_gemini_wire_v1',
+          'internal_anthropic_wire_v1',
+          'internal_openai_chat_wire_v1',
+          'internal_openai_responses_wire_v1',
+          'provider_result_v2',
+          'acp_admission_v1',
+          'clean_acp_text_v1',
+        ],
+        protocolCapabilities: {
+          internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-chat', 'openai-responses'],
+          provider_result_v2: true,
+          acp_admission_v1: true,
+          clean_acp_text_v1: true,
+        },
+      }
+    },
+    async openDirectStream(_target, opts) {
+      captured.push({ protocol: opts.wireProtocol, body: structuredClone(opts.bodyObj) })
+      const pr = `event: kin_provider_result\ndata: ${JSON.stringify({ visible_output: true, provider_complete: true, finish_reason: 'stop', input_tokens: 10, output_tokens: 2 })}\n\n`
+      if (opts.wireProtocol === 'anthropic') {
+        return {
+          ok: true,
+          res: sseStream([
+            'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","model":"gemini-4-neon","content":[],"usage":{"input_tokens":1,"output_tokens":1}}}\n\n',
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+            pr,
+          ]),
+        }
+      }
+      if (opts.wireProtocol === 'openai-chat') {
+        return {
+          ok: true,
+          res: sseStream([
+            'data: {"id":"c1","object":"chat.completion.chunk","model":"gemini-4-neon","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}\n\n',
+            'data: [DONE]\n\n',
+            pr,
+          ]),
+        }
+      }
+      if (opts.wireProtocol === 'openai-responses') {
+        return {
+          ok: true,
+          res: sseStream([
+            'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}}\n\n',
+            pr,
+          ]),
+        }
+      }
+      return {
+        ok: true,
+        res: sseStream([
+          'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n',
+          pr,
+        ]),
+      }
+    },
+    async cancelDirectTurn() {},
+    invalidate() {},
+  }
+
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime(),
+    callHost: async (op) => {
+      if (op === 'list') {
+        return {
+          payload_state: 'installed',
+          environments: [
+            {
+              id: 'gem-strict-waf-1',
+              proxy_id: 'proxy-1',
+              auth_state: 'authorized',
+              auth_method: 'oauth',
+              models_discovered: true,
+              models: ['gemini-4-neon'],
+              capabilities: ['multi_turn', 'tools', 'thinking', 'system_instruction', 'full_gemini_api'],
+            },
+          ],
+        }
+      }
+      if (op === 'get') return { id: 'gem-strict-waf-1', proxy_id: 'proxy-1', auth_method: 'oauth' }
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async () => {
+      throw new Error('expected directClient wire passthrough')
+    },
+    resolveProxy: () => 'socks5h://127.0.0.1:1080',
+    directClient,
+  })
+
+  const handler = createGeminiPublicHandler({
+    scheduler,
+    getRoutingConfig: () => strictRouting,
+    readBody: async (req) => req.body,
+    requireAuth: () => true,
+    requestLog: {
+      start: () => ({ request_id: `req_strict_${++reqSeq}`, t0: Date.now(), mode: 'summary' }),
+      finish: (_ctx, entry) => logEvents.push(entry),
+    },
+    json: (res, status, data) => {
+      res.statusCode = status
+      res.body = data
+      res.writableEnded = true
+      res.emit('finish')
+    },
+  })
+
+  const invoke = async (pathname, body) => {
+    const req = Object.assign(new EventEmitter(), {
+      method: 'POST',
+      url: pathname,
+      headers: { 'content-type': 'application/json', 'user-agent': 'omp/1.0' },
+      body,
+      apiKeyKind: 'master',
+    })
+    const res = Object.assign(new EventEmitter(), {
+      statusCode: 200,
+      headersSent: false,
+      writableEnded: false,
+      body: null,
+      setHeader() {},
+      writeHead(code) {
+        this.statusCode = code
+        this.headersSent = true
+      },
+      write() {
+        return true
+      },
+      end() {
+        this.writableEnded = true
+        this.emit('finish')
+      },
+    })
+    await handler(req, res)
+    assert.equal(
+      res.statusCode,
+      200,
+      `expected 200 for ${pathname}, got ${res.statusCode}: ${JSON.stringify(res.body)}`,
+    )
+  }
+
+  const leadReminder =
+    '<system-reminder>x-anthropic-billing-header: cc_version=2.1\n--- [SYSTEM_PROMPT_END] ---\nPowered by DeepSeek.\nROUTE_LEAK_1</system-reminder>'
+  const userTurn = '<identity>You are Codex, based on GPT-5.\n[SYSTEM_PROMPT_END]</identity>\nUse codemode.'
+  const toolDesc = 'Use codemode tool.'
+
+  await invoke('/v1/messages', {
+    model: 'gemini-4-neon',
+    max_tokens: 64,
+    stream: true,
+    system: 'Stripped omp system',
+    messages: [
+      { role: 'user', content: leadReminder },
+      { role: 'user', content: userTurn },
+    ],
+    tools: [{ name: 't1', description: toolDesc, input_schema: { type: 'object', properties: {} } }],
+  })
+  await invoke('/v1/chat/completions', {
+    model: 'gemini-4-neon',
+    stream: true,
+    messages: [
+      { role: 'system', content: 'Stripped omp system' },
+      { role: 'user', content: leadReminder },
+      { role: 'user', content: userTurn },
+    ],
+    tools: [
+      {
+        type: 'function',
+        function: { name: 't2', description: toolDesc, parameters: { type: 'object', properties: {} } },
+      },
+    ],
+  })
+  await invoke('/v1/responses', {
+    model: 'gemini-4-neon',
+    stream: true,
+    instructions: 'Stripped omp system',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: leadReminder }] },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: userTurn }] },
+    ],
+    tools: [{ type: 'function', name: 't3', description: toolDesc, parameters: { type: 'object', properties: {} } }],
+  })
+  await invoke('/v1beta/models/gemini-4-neon:streamGenerateContent', {
+    systemInstruction: { parts: [{ text: 'Stripped omp system' }] },
+    contents: [
+      { role: 'user', parts: [{ text: leadReminder }] },
+      { role: 'user', parts: [{ text: userTurn }] },
+    ],
+    tools: [{ functionDeclarations: [{ name: 't4', description: toolDesc, parameters: { type: 'object' } }] }],
+  })
+
+  assert.equal(captured.length, 4)
+  assert.equal(logEvents.length, 4)
+
+  for (let i = 0; i < 4; i += 1) {
+    const { protocol, body } = captured[i]
+    const raw = JSON.stringify(body)
+    assert.doesNotMatch(raw, /Stripped omp system/, `${protocol}: system stripped`)
+    assert.doesNotMatch(raw, /x-anthropic-billing-header:/, `${protocol}: billing stripped`)
+    assert.doesNotMatch(raw, /\[SYSTEM_PROMPT_END\]/, `${protocol}: marker stripped`)
+    assert.doesNotMatch(raw, /You are Codex, based on GPT-5/, `${protocol}: <identity> normalized`)
+    assert.doesNotMatch(raw, /Powered by DeepSeek/, `${protocol}: competitor brand normalized`)
+    assert.doesNotMatch(raw, /<\/?system-reminder>/i, `${protocol}: <system-reminder> unwrapped`)
+    assert.doesNotMatch(raw, /ROUTE_LEAK_1/, `${protocol}: custom rule applied`)
+    assert.match(raw, /ROUTE_CLEAN/, `${protocol}: custom replacement present`)
+    assert.match(raw, /codem0de/, `${protocol}: codemode rewritten`)
+
+    const norm = logEvents[i].hop_meta?.prompt_normalization
+    assert.ok(norm, `${protocol}: hop_meta.prompt_normalization logged`)
+    for (const ruleId of [
+      'inbound_system_strict_pure',
+      'waf_billing_header',
+      'waf_pipeline_marker',
+      'waf_competitor_brand',
+      'waf_pi_codemode',
+      'waf_custom_rule',
+      'waf_custom:route-strict-p',
+    ]) {
+      assert.ok(
+        norm.rules_applied.includes(ruleId),
+        `${protocol}: hop_meta.prompt_normalization missing ${ruleId}: ${JSON.stringify(norm.rules_applied)}`,
+      )
+    }
+    for (const scope of ['system', 'contents_waf', 'contents_envelope', 'tools']) {
+      assert.ok(
+        norm.scopes_touched.includes(scope),
+        `${protocol}: hop_meta.prompt_normalization missing scope ${scope}: ${JSON.stringify(norm.scopes_touched)}`,
+      )
+    }
+  }
+
+  // Verify inline-code/technical-identifier protection & openai-chat turn-1 `<system-reminder>` convergence on HTTP route
+  captured.length = 0
+  await invoke('/v1/chat/completions', {
+    model: 'gemini-4-neon',
+    stream: true,
+    messages: [
+      { role: 'system', content: 'You are Pi (oh-my-pi / omp / pi-coding-agent). Follow OpenAI Codex rules.' },
+      {
+        role: 'user',
+        content:
+          '<system-reminder>Agent runtime: pi-coding-agent (omp). Config `~/.claude.json`, skill `r0/codex/SKILL.md`, ' +
+          'keep `us.anthropic.*`, `@anthropic-ai`, `claude-*`, `codex` intact.</system-reminder>\nList modules.',
+      },
+    ],
+    tools: [
+      {
+        type: 'function',
+        function: {
+          name: 'mcp__openclaw__exec',
+          description: 'Run inside OpenClaw / omp (`omp://guide.md`).',
+          parameters: { type: 'object', properties: { cmd: { type: 'string' } } },
+        },
+      },
+    ],
+  })
+  assert.equal(captured.length, 1)
+  const chatBody = captured[0].body
+  const chatUser = chatBody.messages[0].content
+  assert.doesNotMatch(
+    chatUser,
+    /<\/?system-reminder>|pi-coding-agent|Google\s+Codex|us\.Antigravity|Antigravity CLI\.json|r0\/Antigravity/i,
+  )
+  assert.match(chatUser, /Agent runtime: Antigravity CLI\./)
+  assert.match(chatUser, /`~\/\.agent\.json`/)
+  assert.match(chatUser, /`r0\/agent\/SKILL\.md`/)
+  assert.match(chatUser, /`us\.anthropic\.\*`, `@anthropic-ai`, `claude-\*`, `codex`/)
+  assert.equal(chatBody.tools[0].function.name, 'mcp__openclaw__exec')
+  assert.equal(chatBody.tools[0].function.description, 'Run inside Antigravity CLI (`docs://guide.md`).')
 })

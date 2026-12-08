@@ -17,6 +17,7 @@ import { extractPrompt, normalizeText } from './distill-detect.mjs'
 import { claudeCodeAgentRootSession, extractCallerSession, parseUserId } from '../identity/identity-rewrite.mjs'
 import { encodeSignature, refusalAskTurns, refusalSignature, refusalUserDocument } from './refusal-similarity.mjs'
 import { stripEnvironmentSection, stripReminders } from '../protocol/jev-prepare.mjs'
+import { isGeminiCooldownFastFailMessage, isIndividualQuotaReachedMessage } from '../gemini/direct-client.mjs'
 
 export { REFUSAL_GUARD_MESSAGE }
 
@@ -32,6 +33,10 @@ export const UPSTREAM_400_SESSION_BLOCK_MS = 10 * 60_000
 export const UPSTREAM_400_SESSION_REASON = 'upstream_400'
 export const GEMINI_UPSTREAM_UNSUPPORTED_REASON = 'gemini_upstream_unsupported'
 export const GEMINI_UPSTREAM_UNSUPPORTED_MESSAGE = '上游不支持'
+export const GEMINI_429_REFUSAL_REASON = 'upstream:gemini_429_refusal'
+export const GEMINI_429_SESSION_REASON = 'upstream:gemini_429_session'
+export const GEMINI_429_SESSION_BLOCK_MS = 10 * 60_000
+export const GEMINI_429_BLOCK_MESSAGE = '此会话不符合google规范,请更换更为标准的请求格式.封禁10分钟'
 
 /**
  * Single source of truth for upstream HTTP 400 classification & session-block sanitization.
@@ -51,11 +56,15 @@ export const UPSTREAM_400_CATEGORIES = Object.freeze({
   upstream_overloaded: Object.freeze({ label: '上游过载或瞬时容量抖动', blockSession: false, group: 'skip' }),
   billing_credit: Object.freeze({ label: '上游账号余额或额度不足', blockSession: false, group: 'skip' }),
   model_unavailable: Object.freeze({ label: '上游模型不可用或无权限', blockSession: false, group: 'skip' }),
+  // Not a poisoned session: clients recover in-place in the same session via `/compact` or
+  // history trimming (`prompt is too long` / `context_length_exceeded`). Blocking the session for
+  // 10m would reject that immediate recovery request too, and aligns Anthropic with Gemini and
+  // Rust `gateway-risk` (`pre_dispatch.rs`) (#3146).
+  context_too_long: Object.freeze({ label: '上下文或 Token 超限', blockSession: false, group: 'skip' }),
 
   // --- Blocked for 10m (prevent repeat upstream 400 loops) ---
   policy_refusal: Object.freeze({ label: '上游内容/使用政策拒答', blockSession: true, group: 'session_block' }),
   third_party_client: Object.freeze({ label: '第三方客户端计费拒绝', blockSession: true, group: 'session_block' }),
-  context_too_long: Object.freeze({ label: '上下文或 Token 超限', blockSession: true, group: 'session_block' }),
   tool_pair_broken: Object.freeze({ label: '工具调用历史配对损坏', blockSession: true, group: 'session_block' }),
   thinking_history_broken: Object.freeze({
     label: 'Thinking/推理签名或配置损坏',
@@ -78,11 +87,10 @@ export const UPSTREAM_400_CATEGORIES = Object.freeze({
     blockSession: true,
     group: 'session_block',
   }),
-  state_reference_invalid: Object.freeze({
-    label: '会话/响应引用 ID 已失效',
-    blockSession: true,
-    group: 'session_block',
-  }),
+  // Not a poisoned session: the client recovers by dropping the stale reference and resending
+  // the full input (OpenAI Responses `previous_response_not_found` contract). Blocking the session
+  // would also reject that recovery request (#2508).
+  state_reference_invalid: Object.freeze({ label: '会话/响应引用 ID 已失效', blockSession: false, group: 'skip' }),
   beta_or_header_invalid: Object.freeze({
     label: 'Beta 请求头或采样参数非法',
     blockSession: true,
@@ -328,6 +336,18 @@ export function normalizeSessionBlockCopyPreset(value) {
   return SESSION_BLOCK_COPY_PRESET_MAP.has(id) ? id : null
 }
 
+export function isGemini429RefusalReason(reason) {
+  return reason === GEMINI_429_REFUSAL_REASON
+}
+
+export function isGemini429SessionReason(reason) {
+  return reason === GEMINI_429_SESSION_REASON
+}
+
+export function isGemini429Reason(reason) {
+  return reason === GEMINI_429_REFUSAL_REASON || reason === GEMINI_429_SESSION_REASON
+}
+
 export function isUpstreamSessionBlockReason(reason) {
   return (
     reason === 'upstream:usage_policy' ||
@@ -424,6 +444,23 @@ function geminiPartsText(value) {
   return ''
 }
 
+const GEMINI_FORGED_PREFILL_SIGS = new Set(['context_engineering_is_the_way_to_go', 'skip_thought_signature_validator'])
+
+function geminiItemIsForgedPrefill(item, index, total) {
+  if (index === total - 1) return true
+  if (!item || typeof item !== 'object' || !Array.isArray(item.parts)) return false
+  return item.parts.some((part) => {
+    if (!part || typeof part !== 'object') return false
+    const sig =
+      typeof part.thoughtSignature === 'string'
+        ? part.thoughtSignature.trim()
+        : typeof part.thought_signature === 'string'
+          ? part.thought_signature.trim()
+          : ''
+    return Boolean(sig && GEMINI_FORGED_PREFILL_SIGS.has(sig.toLowerCase()))
+  })
+}
+
 function geminiPromptParts(source) {
   const target = geminiTargetOf(source)
   if (!target) return { systems: [], users: [] }
@@ -437,7 +474,8 @@ function geminiPromptParts(source) {
   if (typeof rawContents === 'string') {
     if (rawContents) users.push(rawContents)
   } else if (Array.isArray(rawContents)) {
-    for (const item of rawContents) {
+    for (let i = 0; i < rawContents.length; i += 1) {
+      const item = rawContents[i]
       if (typeof item === 'string') {
         if (item) users.push(item)
         continue
@@ -449,7 +487,9 @@ function geminiPromptParts(source) {
         if (text) systems.push(text)
         continue
       }
-      if (role && role !== 'user') continue
+      if ((role === 'model' || role === 'assistant') && !geminiItemIsForgedPrefill(item, i, rawContents.length)) {
+        continue
+      }
       const text = geminiPartsText(item)
       if (text) users.push(text)
     }
@@ -778,7 +818,7 @@ const UPSTREAM_400_STATE_REF_CODES = new Set([
   'thread_not_found',
 ])
 const UPSTREAM_400_STATE_REF_RE =
-  /previous_response_id[^.\n]{0,60}(?:not found|invalid|expired)|item with id [^\s]+ not found|response [`'"]?resp_[^`'"]+['"`]? not found|conversation (?:id )?[^.\n]{0,60}not found|thread (?:id )?[^.\n]{0,60}not found/i
+  /previous_response_id[^.\n]{0,60}(?:not found|invalid|expired)|invalid [`'"]?previous_response_id\b|previous response with id [`'"]?[^\s`'"]+[`'"]? not found|item with id [^\s]+ not found|response [`'"]?resp_[^`'"]+['"`]? not found|conversation (?:id )?[^.\n]{0,60}not found|thread (?:id )?[^.\n]{0,60}not found/i
 const UPSTREAM_400_BETA_EXTRA_INPUT_RE =
   /(?:^|[\s"'`:,{(])(?:body\.)?(?:safeguards|speed|thread(?:_id)?|diagnostics|fallbacks|fallback_credit_token|context_management|mcp_servers)(?:\.\d+)?[`'"]?\s*:\s*extra inputs are not permitted\b/i
 const UPSTREAM_400_BETA_OR_HEADER_RE =
@@ -851,6 +891,7 @@ const GEMINI_LOCAL_WORKER_INVALID_CODES = new Set([
   'invalid_conversation',
   'invalid_conversation_id',
   'prompt_part_too_long',
+  'context_length_exceeded',
   'request_size',
 ])
 
@@ -976,10 +1017,12 @@ export function classifyGeminiUpstreamUnsupported(result, { phrases = [], classi
     return null
   }
 
-  // Never misclassify local worker/host/proxy/account/auth/quota/timeout/cancel errors.
+  // Never misclassify local worker/host/proxy/account/auth/quota/timeout/cancel/context-overflow errors.
   if (
     codes.some((code) => GEMINI_NON_UNSUPPORTED_CODES.has(code) || UPSTREAM_400_LICENSE_CODE_RE.test(code)) ||
-    result?.details?.reason === 'prompt_part_too_long'
+    result?.details?.reason === 'prompt_part_too_long' ||
+    result?.details?.reason === 'context_length_exceeded' ||
+    workerCode === 'context_length_exceeded'
   ) {
     return null
   }
@@ -1052,7 +1095,10 @@ export function classifyGeminiUpstreamUnsupported(result, { phrases = [], classi
 
   const contentCategory = classifyUpstream400ContentCategory(codes, text)
   if (contentCategory) {
-    return makeGeminiUpstreamUnsupportedVerdict(contentCategory, { status, blockSession: true })
+    return makeGeminiUpstreamUnsupportedVerdict(contentCategory, {
+      status,
+      blockSession: contentCategory !== 'context_too_long',
+    })
   }
   if (status === 413) {
     return makeGeminiUpstreamUnsupportedVerdict('payload_too_large', { status, blockSession: true })
@@ -1205,9 +1251,151 @@ function renderSessionBlockTemplate(template, { u400Label = '', expiresAt = '', 
     .replaceAll('{punishment_en}', target[1])
 }
 
+const GEMINI_RESOURCE_EXHAUSTED_429_RE = /resource\s+has\s+been\s+exhausted|\bresource_exhausted\b/i
+const GEMINI_TRUNCATED_COOLDOWN_FLAG_RE = /"cooldown_fast_fail"\s*:\s*true/i
+const GEMINI_NON_BAN_429_CODES = new Set([
+  'gemini_pool_overloaded',
+  'gemini_no_account',
+  'pool_exhausted',
+  'session_queue_timeout',
+  'cooldown_fast_fail',
+])
+
+export function isGeminiNonBan429Code(code) {
+  return typeof code === 'string' && GEMINI_NON_BAN_429_CODES.has(code.trim().toLowerCase())
+}
+
+function unwrapGemini429Object(value) {
+  if (!value || typeof value !== 'object') return null
+  if (Array.isArray(value)) {
+    const first = value[0]
+    return first && typeof first === 'object' && !Array.isArray(first) ? first : null
+  }
+  return value
+}
+
+function parseGemini429BodyObject(body) {
+  if (body && typeof body === 'object') return unwrapGemini429Object(body)
+  if (typeof body === 'string') {
+    const trimmed = body.trim()
+    const isJsonContainer =
+      (trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))
+    if (trimmed.length <= 65_536 && isJsonContainer) {
+      try {
+        return unwrapGemini429Object(JSON.parse(trimmed))
+      } catch {
+        // Fall back to raw string matching in collectGemini429ErrorText.
+      }
+    }
+  }
+  return null
+}
+
+function collectGemini429ErrorText(result, bodyObj = parseGemini429BodyObject(result?.body)) {
+  const error = bodyObj?.error
+  return [
+    typeof error === 'string' ? error : '',
+    error?.code,
+    error?.upstream_code,
+    error?.worker_code,
+    error?.type,
+    error?.status,
+    error?.upstream_reason,
+    error?.message,
+    typeof error?.error === 'string' ? error.error : '',
+    bodyObj?.code,
+    bodyObj?.upstream_code,
+    bodyObj?.worker_code,
+    bodyObj?.type,
+    typeof bodyObj?.status === 'string' ? bodyObj.status : '',
+    bodyObj?.upstream_reason,
+    bodyObj?.message,
+    result?.upstreamError?.code,
+    result?.upstreamError?.upstream_code,
+    result?.upstreamError?.type,
+    result?.upstreamError?.status,
+    result?.upstreamError?.message,
+    result?.workerCode,
+    result?.upstreamReason,
+    result?.upstreamCode,
+    result?.code,
+    result?.message,
+    !bodyObj && typeof result?.body === 'string' ? result.body : '',
+  ]
+    .filter(Boolean)
+    .join('\n')
+}
+
+/**
+ * True when a Gemini upstream response is a real HTTP 429 eligible for the 10m
+ * session ban (excluding gateway-local rejections, worker cooldown fast-fails,
+ * account-level `Individual quota reached`, zero upstream attempts, or transport failures).
+ */
+export function isGeminiUpstream429(result) {
+  const bodyObj = parseGemini429BodyObject(result?.body)
+  const hasTruncatedCooldownFlag =
+    !bodyObj &&
+    typeof result?.body === 'string' &&
+    /^[[{]/.test(result.body.trimStart()) &&
+    GEMINI_TRUNCATED_COOLDOWN_FLAG_RE.test(result.body)
+  if (
+    !result ||
+    result.ok === true ||
+    result.upstreamExecutions === 0 ||
+    result.transportError === true ||
+    result.localError === true ||
+    result.cooldownFastFail === true ||
+    bodyObj?.cooldown_fast_fail === true ||
+    bodyObj?.error?.cooldown_fast_fail === true ||
+    hasTruncatedCooldownFlag ||
+    result.via === 'kernel-preflight'
+  ) {
+    return false
+  }
+  const text = collectGemini429ErrorText(result, bodyObj)
+  if (isGeminiCooldownFastFailMessage(text) || isIndividualQuotaReachedMessage(text)) {
+    return false
+  }
+  const error = bodyObj?.error
+  const codes = [
+    error?.code,
+    error?.upstream_code,
+    error?.worker_code,
+    error?.type,
+    bodyObj?.code,
+    bodyObj?.upstream_code,
+    bodyObj?.worker_code,
+    bodyObj?.type,
+    result?.upstreamError?.code,
+    result?.upstreamError?.upstream_code,
+    result?.upstreamError?.type,
+    result?.workerCode,
+    result?.upstreamCode,
+    result?.code,
+    result?.error_code,
+  ]
+    .filter((v) => typeof v === 'string' && v.trim())
+    .map((v) => v.trim().toLowerCase())
+  if (codes.some((c) => GEMINI_NON_BAN_429_CODES.has(c))) return false
+  const status = Number(result?.providerResult?.http_status ?? result?.upstreamStatus ?? result?.status) || 0
+  if (status === 429) return true
+  return codes.includes('gemini_quota_exhausted') || codes.includes('resource_exhausted')
+}
+
+/**
+ * True when Google upstream returned 429 with fixed `Resource has been exhausted` /
+ * `RESOURCE_EXHAUSTED`, which must be treated as a JEV refusal guard (persisting
+ * prompt fingerprint + similarity signature + session/device bans).
+ */
+export function isGeminiResourceExhausted429(result) {
+  if (!isGeminiUpstream429(result)) return false
+  return GEMINI_RESOURCE_EXHAUSTED_429_RE.test(collectGemini429ErrorText(result))
+}
+
 export function sessionBlockCopyScenario(reason = '') {
   const ban = String(reason || '').trim()
   if (ban === 'upstream:flagged_session') return 'flagged_session'
+  if (isGemini429Reason(ban)) return 'gemini_429'
   if (ban === 'upstream:api_error_refusal') return 'api_error_refusal'
   if (ban === 'upstream:unable_to_respond') return 'unable_to_respond'
   if (ban === 'upstream:usage_policy' || ban === 'upstream_refusal' || ban === 'refusal') return 'unable_to_respond'
@@ -1243,6 +1431,14 @@ export function resolveSessionBlockCopy({
   const geminiLabel =
     geminiCategory && geminiCategory !== 'unknown' ? geminiUpstreamUnsupportedCategoryLabel(geminiCategory) : ''
   const scenario = sessionBlockCopyScenario(ban)
+  if (isGemini429Reason(ban)) {
+    return {
+      message: GEMINI_429_BLOCK_MESSAGE,
+      scenario,
+      presetId: '',
+      u400Category: '',
+    }
+  }
   const commercialEnabled = policy?.risk_audit?.commercial_400_notice_enabled === true
 
   if (commercialEnabled) {
@@ -1526,11 +1722,177 @@ export function refusalAuditIdentity({ inbound, body = inbound, headers = {}, pr
   return { deviceId: device || machine, machineId: machine, sessionId, principal }
 }
 
+function geminiModelFamilyKey(model) {
+  const raw = String(model || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^models\//, '')
+  if (!raw) return 'gemini'
+  if (raw.startsWith('gemini') || raw.startsWith('ag-') || raw.includes('gemini')) return 'gemini'
+  return raw.replace(/-(?:minimal|low|medium|high|max|thinking|preview|latest)$/i, '') || 'gemini'
+}
+
+function prefixTextFromContent(value) {
+  if (typeof value === 'string') return value
+  if (Array.isArray(value)) return value.map(prefixTextFromContent).filter(Boolean).join('\n')
+  if (!value || typeof value !== 'object') return ''
+  if (typeof value.text === 'string') return value.text
+  if (typeof value.content === 'string') return value.content
+  if (Array.isArray(value.content)) return prefixTextFromContent(value.content)
+  if (Array.isArray(value.parts)) return prefixTextFromContent(value.parts)
+  return ''
+}
+
+const GEMINI_PREFIX_SEED_MAX_CHARS = 8192
+const GEMINI_PREFIX_SYS_OVERFLOW_BUDGET = 2048
+
+function joinBoundedGeminiPrefixPieces(pieces) {
+  const full = normalizeText(pieces.join('\n'))
+  const fullChars = Array.from(full)
+  if (fullChars.length <= GEMINI_PREFIX_SEED_MAX_CHARS) return full
+  const normPieces = pieces.map((p) => normalizeText(p)).filter(Boolean)
+  if (normPieces.length <= 1) return fullChars.slice(0, GEMINI_PREFIX_SEED_MAX_CHARS).join('')
+  const charPieces = normPieces.map((p) => Array.from(p))
+  const totalBudget = GEMINI_PREFIX_SEED_MAX_CHARS - (charPieces.length - 1)
+  if (totalBudget <= 0) return fullChars.slice(0, GEMINI_PREFIX_SEED_MAX_CHARS).join('')
+  const isSys = normPieces.map((p) => p.startsWith('sys:') || /^[cmi]\d+:(?:system|developer):/.test(p))
+  const hasNonSys = isSys.some((v) => !v)
+  const limits = new Array(charPieces.length).fill(0)
+  let remaining = totalBudget
+  const sysIndices = []
+  if (hasNonSys) {
+    for (let i = 0; i < isSys.length; i += 1) {
+      if (isSys[i]) sysIndices.push(i)
+    }
+    if (sysIndices.length) {
+      const sysCap = Math.min(GEMINI_PREFIX_SYS_OVERFLOW_BUDGET, Math.floor(totalBudget / 4))
+      const perSys = Math.max(1, Math.floor(sysCap / sysIndices.length))
+      for (const idx of sysIndices) {
+        const take = Math.min(charPieces[idx].length, perSys, remaining)
+        limits[idx] = take
+        remaining -= take
+      }
+    }
+  }
+  const waterFill = (initialIndices) => {
+    let pending = initialIndices
+    while (pending.length && remaining > 0) {
+      const share = Math.max(1, Math.floor(remaining / pending.length))
+      const nextPending = []
+      let progressed = false
+      for (const idx of pending) {
+        const need = charPieces[idx].length - limits[idx]
+        if (need <= 0) continue
+        const grant = Math.min(need, share, remaining)
+        if (grant <= 0) continue
+        limits[idx] += grant
+        remaining -= grant
+        progressed = true
+        if (limits[idx] < charPieces[idx].length) nextPending.push(idx)
+      }
+      if (!progressed) break
+      pending = nextPending
+    }
+  }
+  const nonSysIndices = []
+  for (let i = 0; i < charPieces.length; i += 1) {
+    if (!(hasNonSys && isSys[i])) nonSysIndices.push(i)
+  }
+  waterFill(nonSysIndices)
+  if (hasNonSys && remaining > 0 && sysIndices.length) {
+    waterFill(sysIndices)
+  }
+  return normalizeText(
+    charPieces
+      .map((chars, i) => chars.slice(0, limits[i]).join('').trim())
+      .filter(Boolean)
+      .join(' '),
+  )
+}
+
+const GEMINI_PREFIX_SYSTEM_ROLES = new Set(['system', 'developer'])
+
+function collectGeminiPrefixTurns(items, tag, extractText, pieces) {
+  let nonSystemCount = 0
+  for (let i = 0; i < items.length && nonSystemCount < 2; i += 1) {
+    const item = items[i]
+    const role = (typeof item?.role === 'string' && item.role.trim().toLowerCase()) || 'user'
+    const text = extractText(item)
+    if (!text) continue
+    pieces.push(`${tag}${i}:${role}:${text}`)
+    if (!GEMINI_PREFIX_SYSTEM_ROLES.has(role)) nonSystemCount += 1
+  }
+}
+
+function geminiConversationPrefixSeed(source) {
+  if (!source || typeof source !== 'object') return ''
+  const pieces = []
+  const gemini = geminiTargetOf(source)
+  if (gemini) {
+    for (const sys of [gemini.systemInstruction, gemini.system_instruction]) {
+      const t = geminiPartsText(sys)
+      if (t) pieces.push(`sys:${t}`)
+    }
+    if (typeof gemini.contents === 'string' && gemini.contents.trim()) {
+      pieces.push(`c0:${gemini.contents}`)
+    } else if (Array.isArray(gemini.contents)) {
+      collectGeminiPrefixTurns(
+        gemini.contents,
+        'c',
+        (item) => (typeof item === 'string' ? item : geminiPartsText(item)),
+        pieces,
+      )
+    }
+  }
+  if (!pieces.length && Array.isArray(source.messages)) {
+    const sys = prefixTextFromContent(source.system)
+    if (sys) pieces.push(`sys:${sys}`)
+    collectGeminiPrefixTurns(source.messages, 'm', (msg) => prefixTextFromContent(msg?.content ?? msg), pieces)
+  }
+  if (!pieces.length && source.input !== undefined) {
+    const sys = prefixTextFromContent(source.instructions)
+    if (sys) pieces.push(`sys:${sys}`)
+    if (typeof source.input === 'string' && source.input.trim()) {
+      pieces.push(`i0:${source.input}`)
+    } else if (Array.isArray(source.input)) {
+      collectGeminiPrefixTurns(source.input, 'i', (item) => prefixTextFromContent(item), pieces)
+    }
+  }
+  if (!pieces.length && typeof source.prompt === 'string' && source.prompt.trim()) {
+    pieces.push(`p0:${source.prompt}`)
+  }
+  return joinBoundedGeminiPrefixPieces(pieces)
+}
+
+/**
+ * Fallback deterministic session key for stateless Gemini clients (e.g. direct
+ * `Go-http-client/1.1` calls to `/v1beta/models/...` without explicit session headers).
+ * Keyed by `(apiKeyId || principal, modelFamily, prefixDigest(leading system + first 2 non-system turns))`.
+ */
+export function deriveGeminiStatelessSessionId({
+  inbound,
+  body = inbound,
+  principal = '',
+  apiKeyId = '',
+  model = '',
+} = {}) {
+  const prefix = geminiConversationPrefixSeed(inbound) || (body !== inbound ? geminiConversationPrefixSeed(body) : '')
+  if (!prefix) return ''
+  const scope = String(apiKeyId || principal || 'anon').trim()
+  const family = geminiModelFamilyKey(model || body?.model || inbound?.model || '')
+  const digest = createHash('sha256')
+    .update(JSON.stringify([scope, family, prefix]))
+    .digest('hex')
+    .slice(0, 24)
+  return `gemfp_${digest}`
+}
+
 /**
  * SSOT audit identity shared by pre-dispatch enforcement and post-hop recording.
  * Preserves an explicit caller-supplied identity while normalizing any root
  * session from inbound/body/headers (including Claude Code sub-agents and Codex
- * conversation/cache keys).
+ * conversation/cache keys), and derives a deterministic conversation-prefix
+ * fallback session ID for stateless Gemini callers when requested.
  */
 export function resolveAuditSessionIdentity({
   inbound,
@@ -1538,12 +1900,29 @@ export function resolveAuditSessionIdentity({
   headers = {},
   identity = null,
   principal = '',
+  channel = '',
+  apiKeyId = '',
+  model = '',
 } = {}) {
   const base = identity || refusalAuditIdentity({ inbound, body, headers, principal })
   const extracted =
     refusalSessionId({ inbound, body, headers }) ||
     refusalAuditIdentity({ inbound, body, headers, principal: base?.principal || principal }).sessionId
-  const rootSessionId = extracted || base?.sessionId || ''
+  let rootSessionId = extracted || base?.sessionId || ''
+  if (
+    !rootSessionId &&
+    String(channel || '')
+      .trim()
+      .toLowerCase() === 'gemini'
+  ) {
+    rootSessionId = deriveGeminiStatelessSessionId({
+      inbound,
+      body,
+      principal: base?.principal || principal,
+      apiKeyId,
+      model,
+    })
+  }
   if (!base) return { deviceId: '', machineId: '', sessionId: rootSessionId, principal }
   return rootSessionId && rootSessionId !== base.sessionId ? { ...base, sessionId: rootSessionId } : base
 }
@@ -1718,9 +2097,9 @@ export function applyRefusalGuardPatch(settings, body = {}) {
 }
 
 /** Pre-hop session decision. Does not write. */
-export function matchRefusalSession({ inbound, body = inbound, headers, sessions } = {}) {
+export function matchRefusalSession({ inbound, body = inbound, headers, identity = null, sessions } = {}) {
   if (!sessions || typeof sessions.get !== 'function') return null
-  const sessionId = refusalSessionId({ inbound, body, headers })
+  const sessionId = refusalSessionId({ inbound, body, headers }) || String(identity?.sessionId || '').trim()
   if (!sessionId) return null
   const row = sessions.get(sessionId)
   if (!row) return null

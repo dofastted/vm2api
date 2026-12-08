@@ -5,7 +5,10 @@ import type {
   TwoFactorStatus,
 } from '@/types/panel-auth'
 import type {
+  AutoStopCancelResponse,
   CragLicenseResponse,
+  CredentialLifecycleEventsResponse,
+  CredentialLifecyclesResponse,
   VmActiveHours,
   VmQuotaOverride,
 } from '@/types/panel-vm'
@@ -63,10 +66,45 @@ export function isApiError(error: unknown): error is ApiError {
 type Json =
   Record<string, unknown> | unknown[] | string | number | boolean | null
 
-function authHeaders(): HeadersInit {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
+function normalizeHeaders(
+  input: HeadersInit | undefined
+): Record<string, string> {
+  if (!input) return {}
+  if (input instanceof Headers) {
+    const out: Record<string, string> = {}
+    input.forEach((value, key) => {
+      out[key] = value
+    })
+    return out
   }
+  if (Array.isArray(input)) {
+    const out: Record<string, string> = {}
+    for (const [key, value] of input) out[key] = value
+    return out
+  }
+  return { ...input }
+}
+
+function buildRequestHeaders(
+  base: Record<string, string>,
+  extra: HeadersInit | undefined,
+  body: BodyInit | null | undefined
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    ...base,
+    ...normalizeHeaders(extra),
+  }
+  const hasContentType = Object.keys(headers).some(
+    (key) => key.toLowerCase() === 'content-type'
+  )
+  if (!hasContentType && typeof body === 'string' && body.length > 0) {
+    headers['Content-Type'] = 'application/json'
+  }
+  return headers
+}
+
+function authHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {}
   const token = sessionToken()
   if (token) headers.Authorization = `Bearer ${token}`
   return headers
@@ -142,7 +180,7 @@ export async function panelFetch(
   const res = await fetch(url, {
     ...opts,
     credentials: 'include',
-    headers: { ...authHeaders(), ...(opts.headers || {}) },
+    headers: buildRequestHeaders(authHeaders(), opts.headers, opts.body),
   })
   if (res.status === 401 && isPanelApiPath(path)) expirePanelSession()
   return res
@@ -173,7 +211,7 @@ export async function cragDeviceApi<T>(path: string, opts: RequestInit = {}) {
     ...opts,
     credentials: 'same-origin',
     cache: 'no-store',
-    headers: { 'Content-Type': 'application/json' },
+    headers: buildRequestHeaders({}, opts.headers, opts.body),
   })
   const json: unknown = await res.json().catch(() => ({}))
   if (!res.ok)
@@ -203,6 +241,8 @@ export type VmPatch = {
   allowed_models?: string[]
   auth_scheme?: string
   schedule_level?: number | 'auto' | null
+  /** 同优先级权重（1–100）；null 恢复默认 10。 */
+  weight?: number | null
   /** null = 清除工作时段，恢复 24h 接单。 */
   active_hours?: VmActiveHours | null
   /** Docker 槽在线提升内存（仅上调）。 */
@@ -210,7 +250,10 @@ export type VmPatch = {
   machine?: { memory?: string }
 }
 
-export function startVmWarmup<T = unknown>(id: string, body?: { target_rpm?: number }) {
+export function startVmWarmup<T = unknown>(
+  id: string,
+  body?: { target_rpm?: number }
+) {
   return api<T>(`/api/panel/vms/${encodeURIComponent(id)}/warmup`, {
     method: 'POST',
     body: JSON.stringify(body ?? {}),
@@ -265,6 +308,89 @@ export function getVmKernelSwitch(id: string, signal?: AbortSignal) {
 export function getVmCragLicense(id: string) {
   return api<CragLicenseResponse>(
     `/api/panel/vms/${encodeURIComponent(id)}/crag-license`
+  )
+}
+
+export type CredentialLifecyclesQueryParams = {
+  provider?: string
+  slot_id?: string
+  credential_key?: string
+  status?: string
+  end_reason?: string
+  q?: string
+  since?: string
+  until?: string
+  time_field?: 'loaded_at' | 'ended_at'
+  sort?:
+    'loaded_at_desc' | 'ended_at_desc' | 'total_cost_desc' | 'requests_desc'
+  limit?: number
+  offset?: number
+  include_summary?: boolean | 0 | 1
+}
+
+export type CredentialLifecycleEventsQueryParams = {
+  provider?: string
+  slot_id?: string
+  lifecycle_id?: string
+  credential_key?: string
+  event_type?: string
+  q?: string
+  since?: string
+  until?: string
+  limit?: number
+  offset?: number
+}
+
+function buildSearchParams(
+  entries: Record<string, string | number | boolean | null | undefined>
+): string {
+  const sp = new URLSearchParams()
+  for (const [key, val] of Object.entries(entries)) {
+    if (val === undefined || val === null || val === '') continue
+    sp.set(key, String(val))
+  }
+  const qs = sp.toString()
+  return qs ? `?${qs}` : ''
+}
+
+export function fetchCredentialLifecycles(
+  params: CredentialLifecyclesQueryParams = {},
+  signal?: AbortSignal
+) {
+  const { include_summary, ...rest } = params
+  const qs = buildSearchParams({
+    ...rest,
+    include_summary:
+      include_summary === false || include_summary === 0 ? '0' : '1',
+  })
+  return api<CredentialLifecyclesResponse>(
+    `/api/panel/credentials/lifecycles${qs}`,
+    { signal }
+  )
+}
+
+export function fetchCredentialLifecycleEvents(
+  params: CredentialLifecycleEventsQueryParams = {},
+  signal?: AbortSignal
+) {
+  const qs = buildSearchParams(params)
+  return api<CredentialLifecycleEventsResponse>(
+    `/api/panel/credentials/lifecycles/events${qs}`,
+    { signal }
+  )
+}
+
+export function cancelVmAutoStop(id: string) {
+  return api<AutoStopCancelResponse>(
+    `/api/panel/vms/${encodeURIComponent(id)}/auto-stop/cancel`,
+    { method: 'POST' }
+  )
+}
+
+export function cancelGeminiAutoStop(id: string) {
+  return api<AutoStopCancelResponse>(
+    `/api/panel/gemini/environments/${encodeURIComponent(id)}/auto-stop/cancel`,
+    { method: 'POST' }
   )
 }
 

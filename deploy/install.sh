@@ -26,6 +26,8 @@ CYAN='\033[0;36m'
 NC='\033[0m'
 
 GITHUB_REPO="${VM2API_GITHUB_REPO:-dofastted/vm2api}"
+SQLITE_LAST_TAG="${VM2API_SQLITE_LAST_TAG:-v1.5.160}"
+PG_ONLY_MIN_VERSION="${VM2API_PG_ONLY_MIN_VERSION:-2.0.0}"
 INSTALL_DIR="${VM2API_DIR:-/opt/vm2api}"
 SERVICE_NAME="vm2api"
 DEFAULT_PORT="${PORT:-8787}"
@@ -52,6 +54,8 @@ LOCAL_DATA=0
 PG_DATA_DIR_ARG=""
 REDIS_DATA_DIR_ARG=""
 AUTO_MIGRATE=0
+MIGRATE_PG_EXPLICIT=0
+KEEP_SQLITE=0
 AUTO_INSTALL_DEPS=1
 PG_PORT_EXPLICIT=0
 REDIS_PORT_EXPLICIT=0
@@ -76,6 +80,58 @@ err() { echo -e "${RED}[错误]${NC} $*" >&2; }
 
 is_interactive() {
   [ -e /dev/tty ] && [ -r /dev/tty ] && [ -w /dev/tty ]
+}
+
+semver_ge() {
+  local a="${1#v}" b="${2#v}" a1 a2 a3 b1 b2 b3
+  a="${a%%-*}"
+  b="${b%%-*}"
+  IFS=. read -r a1 a2 a3 <<<"$a"
+  IFS=. read -r b1 b2 b3 <<<"$b"
+  a1="${a1:-0}"; a2="${a2:-0}"; a3="${a3:-0}"
+  b1="${b1:-0}"; b2="${b2:-0}"; b3="${b3:-0}"
+  [[ "$a1" =~ ^[0-9]+$ ]] && [[ "$a2" =~ ^[0-9]+$ ]] && [[ "$a3" =~ ^[0-9]+$ ]] || return 1
+  [[ "$b1" =~ ^[0-9]+$ ]] && [[ "$b2" =~ ^[0-9]+$ ]] && [[ "$b3" =~ ^[0-9]+$ ]] || return 1
+  if [ "$a1" -gt "$b1" ]; then return 0; fi
+  if [ "$a1" -lt "$b1" ]; then return 1; fi
+  if [ "$a2" -gt "$b2" ]; then return 0; fi
+  if [ "$a2" -lt "$b2" ]; then return 1; fi
+  [ "$a3" -ge "$b3" ]
+}
+
+resolve_host_data_dir() {
+  local mode="${1:-}" cf arch
+  cf="$(env_get COMPOSE_FILE)"
+  if [ -n "$cf" ] && printf '%s' "$cf" | grep -Fq 'docker-compose.arm64.yml'; then
+    echo "${INSTALL_DIR}/.local/arm64/data"
+    return
+  fi
+  arch="${HOST_ARCH:-}"
+  if [ -z "$arch" ]; then
+    case "$(uname -m 2>/dev/null || echo amd64)" in
+      aarch64|arm64) arch="arm64" ;;
+      *) arch="amd64" ;;
+    esac
+  fi
+  if [ "$arch" = "arm64" ] && { [ "$mode" = "source" ] || [ -d "${INSTALL_DIR}/.git" ]; }; then
+    echo "${INSTALL_DIR}/.local/arm64/data"
+    return
+  fi
+  echo "${INSTALL_DIR}/data"
+}
+
+has_unmigrated_sqlite() {
+  local mode="${1:-}" data_dir driver
+  data_dir="$(resolve_host_data_dir "$mode")"
+  [ -f "${data_dir}/kin.db" ] || return 1
+  driver="$(env_get VM2API_DB_DRIVER)"
+  if [ "$driver" = "postgres" ]; then
+    return 1
+  fi
+  if [ -n "$(env_get DATABASE_URL)" ] || [ -n "$(env_get VM2API_DATABASE_URL)" ]; then
+    return 1
+  fi
+  return 0
 }
 
 need_root() {
@@ -110,7 +166,7 @@ usage() {
 选项:
   --version vX.Y.Z     指定 tag（可带 -amd64 / -arm64 后缀，须与宿主架构一致）
   --crag-version TAG   指定 CRAG Release：vX.Y.Z 或 payload-YYYY.MM.DD-crag-X.Y.Z[-legacy]（省略为最新正式版）
-  --gemini-payload-source DIR  已解包的 Gemini 签名载荷目录（Linux amd64，需独立配置发行公钥）
+  --gemini-payload-source DIR  已解包的本地 Gemini 签名载荷目录（Linux amd64）
   --dir PATH           安装目录（默认 ${INSTALL_DIR}）
   --db postgres|sqlite 指定数据库引擎（全新安装默认 postgres；升级存量 SQLite 默认保留 sqlite）
   --database-url URL   使用外部/云端 PostgreSQL 连接串（自动跳过本地 PG 容器）
@@ -121,7 +177,9 @@ usage() {
   --local-data         启用 docker-compose.local.yml 将 PG/Redis 持久化到宿主机目录
   --pg-data-dir DIR    指定本地 PG 数据目录（隐含 --local-data）
   --redis-data-dir DIR 指定本地 Redis 数据目录（隐含 --local-data）
-  --auto-migrate       升级存量 SQLite 部署后，自动执行无缝迁移切换至 PostgreSQL
+  --migrate-pg         升级存量 SQLite 部署时，先通过 Migrate-Before-Boot 无损迁移至 PG18 + Redis 8 再切版本（--auto-migrate 等价）
+  --auto-migrate       --migrate-pg 别名
+  --keep-sqlite        升级存量 SQLite 部署时保持 SQLite（锁定在最终兼容版 ${SQLITE_LAST_TAG}，暂不升入 PG-only 版本）
   --no-install-deps    不自动安装缺失的系统依赖，仅检查并报错
   --yes                非交互
   --no-start           只拉代码，不启动控制面或准备 Gemini
@@ -631,7 +689,9 @@ ensure_build_context() {
 }
 
 ensure_env() {
+  local mode="${1:-}"
   local envf="${INSTALL_DIR}/.env"
+  local host_data_dir sqlite_db
   if [ ! -f "$envf" ]; then
     local example="${INSTALL_DIR}/.env.example"
     if [ ! -f "$example" ]; then
@@ -657,11 +717,14 @@ ensure_env() {
   env_set_if_empty REDIS_PASSWORD "$(gen_secret)" || true
   env_set_if_empty VM2API_REDIS_PORT "6379" || true
 
+  host_data_dir="$(resolve_host_data_dir "$mode")"
+  sqlite_db="${host_data_dir}/kin.db"
+
   # Apply explicit PostgreSQL / Redis CLI overrides when provided.
-  # When upgrading an existing unmigrated SQLite install with --auto-migrate, defer writing
+  # When upgrading an existing unmigrated SQLite install with --auto-migrate/--migrate-pg, defer writing
   # DATABASE_URL / REDIS_URL until replace-db-to-pg.sh backs up .env and completes data cutover.
   local defer_pg_cutover=0
-  if [ "$AUTO_MIGRATE" = 1 ] && [ -f "${INSTALL_DIR}/data/kin.db" ] && [ "$(env_get VM2API_DB_DRIVER)" != "postgres" ]; then
+  if [ "$AUTO_MIGRATE" = 1 ] && [ -f "$sqlite_db" ] && [ "$(env_get VM2API_DB_DRIVER)" != "postgres" ]; then
     defer_pg_cutover=1
   fi
 
@@ -674,7 +737,7 @@ ensure_env() {
     fi
     if [ -n "$DATABASE_URL_ARG" ]; then
       env_set DATABASE_URL "$DATABASE_URL_ARG"
-      if [ -z "$DB_DRIVER_ARG" ] && [ ! -f "${INSTALL_DIR}/data/kin.db" ]; then
+      if [ -z "$DB_DRIVER_ARG" ] && [ ! -f "$sqlite_db" ]; then
         DB_DRIVER_ARG="postgres"
       fi
     fi
@@ -685,28 +748,36 @@ ensure_env() {
       env_set VM2API_REDIS_DISABLED "0"
     fi
     if [ "$LOCAL_DATA" = 1 ]; then
-      [ -n "$PG_DATA_DIR_ARG" ] && env_set VM2API_PG_DATA_DIR "$PG_DATA_DIR_ARG"
-      [ -n "$REDIS_DATA_DIR_ARG" ] && env_set VM2API_REDIS_DATA_DIR "$REDIS_DATA_DIR_ARG"
+      if [ -n "$PG_DATA_DIR_ARG" ]; then
+        env_set VM2API_PG_DATA_DIR "$PG_DATA_DIR_ARG"
+      elif [ "$host_data_dir" != "${INSTALL_DIR}/data" ] && [ -z "$(env_get VM2API_PG_DATA_DIR)" ]; then
+        env_set VM2API_PG_DATA_DIR "./.local/arm64/data/postgres"
+      fi
+      if [ -n "$REDIS_DATA_DIR_ARG" ]; then
+        env_set VM2API_REDIS_DATA_DIR "$REDIS_DATA_DIR_ARG"
+      elif [ "$host_data_dir" != "${INSTALL_DIR}/data" ] && [ -z "$(env_get VM2API_REDIS_DATA_DIR)" ]; then
+        env_set VM2API_REDIS_DATA_DIR "./.local/arm64/data/redis"
+      fi
       ensure_compose_file_includes "docker-compose.local.yml"
     fi
   fi
 
-  # 升级保护：若检测到既有 SQLite (data/kin.db) 且 .env 尚未声明 VM2API_DB_DRIVER / DATABASE_URL，
-  # 先保持 sqlite 防止误启空 PG 库，待运维执行 db-migrate / --auto-migrate 完成迁移切换。
+  # 升级保护：若检测到既有 SQLite (kin.db) 且 .env 尚未声明 VM2API_DB_DRIVER / DATABASE_URL，
+  # 先保持 sqlite 防止误启空 PG 库，待运维执行 db-migrate / --migrate-pg 完成迁移切换。
   if [ "$defer_pg_cutover" = 1 ]; then
     env_set VM2API_DB_DRIVER "sqlite"
-    info "检测到既有 SQLite (${INSTALL_DIR}/data/kin.db)，升级控制面完成后将自动执行无缝迁移切换至 PostgreSQL"
+    info "检测到既有 SQLite (${sqlite_db})，将执行 Migrate-Before-Boot 无缝迁移切换至 PostgreSQL 18 + Redis 8"
   elif [ -n "$DB_DRIVER_ARG" ]; then
-    if [ "$DB_DRIVER_ARG" = "postgres" ] && [ -f "${INSTALL_DIR}/data/kin.db" ] && [ "$(env_get VM2API_DB_DRIVER)" != "postgres" ]; then
+    if [ "$DB_DRIVER_ARG" = "postgres" ] && [ -f "$sqlite_db" ] && [ "$(env_get VM2API_DB_DRIVER)" != "postgres" ]; then
       env_set VM2API_DB_DRIVER "sqlite"
-      warn "检测到既有 SQLite (${INSTALL_DIR}/data/kin.db)，暂保持 sqlite 防止误启空 PG 库；请加 --auto-migrate 或运行 replace-db-to-pg.sh 完成迁移"
+      warn "检测到既有 SQLite (${sqlite_db})，暂保持 sqlite 防止误启空 PG 库；请加 --migrate-pg 或运行 replace-db-to-pg.sh 完成迁移"
     else
       env_set VM2API_DB_DRIVER "$DB_DRIVER_ARG"
     fi
   elif [ -z "$(env_get VM2API_DB_DRIVER)" ]; then
-    if [ -f "${INSTALL_DIR}/data/kin.db" ] && [ -z "$(env_get DATABASE_URL)" ] && [ -z "$(env_get VM2API_DATABASE_URL)" ]; then
+    if [ -f "$sqlite_db" ] && [ -z "$(env_get DATABASE_URL)" ] && [ -z "$(env_get VM2API_DATABASE_URL)" ]; then
       env_set VM2API_DB_DRIVER "sqlite"
-      warn "检测到已有 SQLite 数据库 (${INSTALL_DIR}/data/kin.db)，暂保持 VM2API_DB_DRIVER=sqlite 以防数据切换丢失"
+      warn "检测到已有 SQLite 数据库 (${sqlite_db})，暂保持 VM2API_DB_DRIVER=sqlite 以防数据切换丢失"
       info "请运行以下命令平滑迁移并切换至 PostgreSQL："
       info "  sudo bash ${INSTALL_DIR}/deploy/replace-db-to-pg.sh"
     else
@@ -846,7 +917,18 @@ fetch_release_files() {
   local tag="$1"
   mkdir -p "${INSTALL_DIR}/deploy" "${INSTALL_DIR}/scripts"
   info "下载部署文件 ${tag} → ${INSTALL_DIR}"
-  fetch_file "$tag" docker-compose.yml "${INSTALL_DIR}/docker-compose.yml"
+  if [ -f "${INSTALL_DIR}/docker-compose.yml" ]; then
+    fetch_file "$tag" docker-compose.yml "${INSTALL_DIR}/docker-compose.yml.upstream"
+    if cmp -s "${INSTALL_DIR}/docker-compose.yml" "${INSTALL_DIR}/docker-compose.yml.upstream"; then
+      rm -f "${INSTALL_DIR}/docker-compose.yml.upstream"
+    else
+      cp -f "${INSTALL_DIR}/docker-compose.yml" "${INSTALL_DIR}/docker-compose.yml.bak"
+      mv -f "${INSTALL_DIR}/docker-compose.yml.upstream" "${INSTALL_DIR}/docker-compose.yml"
+      warn "docker-compose.yml 已更新（原文件已备份至 docker-compose.yml.bak）；自定义覆盖请使用 docker-compose.override.yml"
+    fi
+  else
+    fetch_file "$tag" docker-compose.yml "${INSTALL_DIR}/docker-compose.yml"
+  fi
   if [ -f "${INSTALL_DIR}/docker-compose.local.yml" ]; then
     fetch_file "$tag" docker-compose.local.yml "${INSTALL_DIR}/docker-compose.local.yml.upstream" 1
     info "保留现有 docker-compose.local.yml（上游参考已保存到 docker-compose.local.yml.upstream）"
@@ -869,7 +951,7 @@ fetch_release_files() {
     fi
   fi
   mkdir -p "${INSTALL_DIR}/vms" "${INSTALL_DIR}/data" "${INSTALL_DIR}/bin" \
-    "${INSTALL_DIR}/share" "${INSTALL_DIR}/src/config"
+    "${INSTALL_DIR}/share" "${INSTALL_DIR}/store" "${INSTALL_DIR}/src/config"
 }
 
 fetch_gemini_host_file() {
@@ -1153,6 +1235,12 @@ prepare_gemini_apparmor() {
   ok "Gemini AppArmor userns profile 已加载并保存: $profile"
 }
 
+GEMINI_DEFAULT_FETCH_FILES=(
+  scripts/fetch-default-gemini.py
+  scripts/fetch-artifact-grant.mjs
+  src/lib/admin/artifact-grant.mjs
+)
+
 prepare_gemini_maintenance() (
   local tag="$1" mode="$2" root=/usr/local/lib/vm2api-gemini-maintenance
   local state=/var/lib/vm2api-gemini config=/etc/vm2api/gemini-maintenance.json
@@ -1189,7 +1277,7 @@ PY
   bundle="$(mktemp -d "${root}/bundles/bundle-${tag}.XXXXXX")" || return 1
   local -a files=(scripts/gemini-maintenance.py scripts/gemini_host_apparmor.py scripts/gemini_agy_patch.py deploy/gemini-maintenance.service.example
     scripts/gemini-host.py scripts/gemini_host_account.py scripts/gemini_host_inference.py
-    scripts/gemini_host_native.py scripts/gemini-host-egress.sh scripts/fetch-default-gemini.py
+    scripts/gemini_host_native.py scripts/gemini-host-egress.sh "${GEMINI_DEFAULT_FETCH_FILES[@]}"
     scripts/install-gemini-payload.mjs src/lib/gemini/payload.mjs deploy/payload.json deploy/gemini-host.service.example)
   for file in "${files[@]}"; do
     if [ "$mode" = source ]; then
@@ -1215,10 +1303,10 @@ PY
 import json, os, re, shutil, stat, subprocess, sys
 from pathlib import Path
 bundle, install = Path(sys.argv[1]), Path(sys.argv[2]).resolve(strict=True)
-descriptor = json.loads((bundle / 'deploy/payload.json').read_bytes())['geminiDefaultLinuxAmd64']
-tag = descriptor['tag']
+descriptor = json.loads((bundle / 'deploy/payload.json').read_bytes()).get('geminiDefaultLinuxAmd64')
+tag = descriptor['tag'] if descriptor is not None else ''
 match = re.fullmatch(r'payload-[0-9]{4}\.[0-9]{2}\.[0-9]{2}-gemini-([0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?)', tag)
-if not match:
+if descriptor is not None and not match:
     raise SystemExit('Invalid pinned Gemini release')
 safe_ver = re.compile(r'[A-Za-z0-9][A-Za-z0-9.-]{0,63}')
 def trusted_agy(agy, directory):
@@ -1254,7 +1342,7 @@ def trusted_agy(agy, directory):
         print(f'Gemini agy version unknown: {agy}: {exc}', file=sys.stderr)
         return None
 def probe_cli_version():
-    declared = descriptor.get('cli_version')
+    declared = (descriptor or {}).get('cli_version')
     if isinstance(declared, str) and safe_ver.fullmatch(declared):
         return declared
     for mpath in (install / 'share/gemini/current/manifest.json', Path('/usr/local/lib/vm2api-gemini/current/manifest.json'), bundle / 'manifest.json'):
@@ -1287,7 +1375,8 @@ def probe_cli_version():
         except (OSError, subprocess.SubprocessError):
             pass
     return 'latest'
-(bundle / 'catalog.json').write_text(json.dumps([{'id': tag, 'version': match[1], 'cli_version': probe_cli_version()}]) + '\n')
+catalog = [{'id': tag, 'version': match[1], 'cli_version': probe_cli_version()}] if match else []
+(bundle / 'catalog.json').write_text(json.dumps(catalog) + '\n')
 (bundle / 'maintenance-config.json').write_text(json.dumps({'install_dir': str(install), 'bundle_dir': str(bundle)}) + '\n')
 PY
   for file in "$config" "$root/scripts/gemini-maintenance.py" "$root/scripts/gemini_host_apparmor.py" "$root/scripts/gemini_agy_patch.py" "$unit"; do
@@ -1413,7 +1502,7 @@ PY
   # Only a successful stop may arm rollback. Retain the effective old command
   # so a failed initial cleanup can be retried before restoring service.
   [ -z "${5:-}" ] || "$5" "$existing_exec_start" || return 1
-  if ! recover_gemini_runtime_networks "$host_dir" "$existing_exec_start"; then
+  if ! recover_gemini_runtime_networks "$host_dir" "$existing_exec_start" "${initial_recovery_bundle:-}"; then
     err "Gemini 首次网络清理失败，原运行文件未替换；恢复阶段将重试严格清理，成功后才恢复原服务状态"
     return 1
   fi
@@ -1423,20 +1512,19 @@ recover_gemini_runtime_networks() {
   local host_dir="$1" exec_start="$2" fallback="${3:-}" state uid file
   local state_pattern='(^|[[:space:]])--state(=|[[:space:]]+)(/[A-Za-z0-9._/-]+)([[:space:]]|$)'
   local uid_pattern='(^|[[:space:]])--uid-base(=|[[:space:]]+)([0-9]{4,5})([[:space:]]|$)'
-  if ! grep -Fq -- '--recover-networks-only' "$host_dir/scripts/gemini-host.py"; then
-    # Before the first replacement an old helper needs no migration cleanup.
-    # After a candidate restart, use the saved newer helper when downgrading.
-    [ -n "$fallback" ] || return 0
-    if ! grep -Fq -- '--recover-networks-only' "$fallback/scripts/gemini-host.py"; then
-      err "Gemini 重启后的网络无法安全清理；请保留备份并手动恢复"
-      return 1
-    fi
-    host_dir="$fallback"
-  fi
   [[ "$exec_start" =~ $state_pattern ]] || return 1
   state="${BASH_REMATCH[3]}"
   [[ "$exec_start" =~ $uid_pattern ]] || return 1
   uid="${BASH_REMATCH[3]}"
+  if ! grep -Fq -- '--recover-networks-only' "$host_dir/scripts/gemini-host.py"; then
+    # Existing 256-slot releases can have live journals but no offline CLI.
+    if [ -z "$fallback" ] && [ ! -e "$state/environments.json" ] && [ ! -L "$state/environments.json" ]; then return 0; fi
+    if [ -z "$fallback" ] || ! grep -Fq -- '--recover-networks-only' "$fallback/scripts/gemini-host.py"; then
+      err "Gemini 网络无法安全清理；缺少支持离线恢复的宿主脚本"
+      return 1
+    fi
+    host_dir="$fallback"
+  fi
   for file in gemini-host.py gemini-host-egress.sh gemini_host_apparmor.py gemini_agy_patch.py; do
     python3 - "$host_dir/scripts/$file" "$state" <<'PYCODE' || return 1
 import stat, sys
@@ -1530,7 +1618,7 @@ prepare_gemini_host() (
     return 0
   fi
   if [ -z "$source" ] && { [ "$HOST_ARCH" != amd64 ] || [ "$(uname -s)" != Linux ]; }; then
-    info "Gemini 自动获取仅支持 Linux amd64，已跳过"
+    info "Gemini 宿主仅支持 Linux amd64，已跳过"
     return 0
   fi
   if [ "$HOST_ARCH" != amd64 ] || [ "$(uname -s)" != Linux ] ||
@@ -1598,7 +1686,7 @@ prepare_gemini_host() (
   fi
 
   local runtime_backup="" rollback_pending=0 was_active=0 was_enabled="" enable_attempted=0
-  local initial_cleanup_pending=0 cleanup_exec_start=""
+  local initial_cleanup_pending=0 cleanup_exec_start="" initial_recovery_bundle=""
   local swapped_old="" agy_replaced=0 payload_exchange_uncertain=0 restart_attempted=0
   finish_gemini_prepare() {
     local result=$? restored=1 restore_file payload_backup_kind=原载荷
@@ -1607,7 +1695,7 @@ prepare_gemini_host() (
       # Never overwrite code underneath a service whose stop was unsuccessful.
       if [ "$payload_exchange_uncertain" = 1 ]; then
         restored=0
-      elif [ "$initial_cleanup_pending" = 1 ] && ! recover_gemini_runtime_networks "$host_dir" "$cleanup_exec_start"; then
+      elif [ "$initial_cleanup_pending" = 1 ] && ! recover_gemini_runtime_networks "$host_dir" "$cleanup_exec_start" "$initial_recovery_bundle"; then
         err "Gemini 严格网络清理重试仍失败；服务保持停止，请排除活跃持有者、归属冲突或清理错误后重新执行 prepare-gemini"
         restored=0
       # The original service is already stopped. Before candidate startup a
@@ -1660,6 +1748,16 @@ prepare_gemini_host() (
   snapshot_gemini_prepare() {
     local saved_file
     runtime_backup="$(mktemp -d "${host_dir}/.prepare-backup.XXXXXX")" || return 1
+    # Keep a trusted copy of the incoming cleanup CLI for first upgrades from
+    # hosts that have network journals but predate --recover-networks-only.
+    if ! grep -Fq -- '--recover-networks-only' "$host_dir/scripts/gemini-host.py" 2>/dev/null &&
+       grep -Fq -- '--recover-networks-only' "$staging/scripts/gemini-host.py"; then
+      initial_recovery_bundle="$runtime_backup/cleanup"
+      (umask 077; mkdir -p -- "$initial_recovery_bundle/scripts") || return 1
+      for saved_file in gemini-host.py gemini-host-egress.sh gemini_host_apparmor.py gemini_agy_patch.py; do
+        cp -- "$staging/scripts/$saved_file" "$initial_recovery_bundle/scripts/$saved_file" || return 1
+      done
+    fi
     for saved_file in "${files[@]:1}"; do
       if [ -e "$host_dir/$saved_file" ] || [ -L "$host_dir/$saved_file" ]; then
         [ -f "$host_dir/$saved_file" ] && [ ! -L "$host_dir/$saved_file" ] || return 1
@@ -1693,12 +1791,14 @@ prepare_gemini_host() (
     fi
     if [ "$use_default" = 0 ]; then
       if [ "$installed" = 1 ]; then
-        err "${tag} 不提供已安装 Gemini 默认载荷所需的配置；已保留原宿主服务和载荷"
-        return 1
-      fi
-      info "${tag} 未提供 Gemini 默认载荷；可选择较新版本或用 --gemini-payload-source 指定签名载荷"
-      if [ "${3:-}" != required ] && [ ! -f "$unit" ]; then
-        return 0
+        # Keep the installed payload and its trusted key; still refresh host scripts, unit and
+        # maintenance so the host stays in step with the upgraded control plane.
+        info "${tag} 不再提供 Gemini 默认载荷；保留已安装的载荷，只更新宿主服务"
+      else
+        info "${tag} 未提供 Gemini 默认载荷；CRAGGemini 载荷不再公开分发，请用 --gemini-payload-source DIR 指定本地签名载荷"
+        if [ "${3:-}" != required ] && [ ! -f "$unit" ]; then
+          return 0
+        fi
       fi
     fi
   fi
@@ -1753,9 +1853,13 @@ prepare_gemini_host() (
   fi
   local default_manifest_sha="" default_pubkey_sha="" pinned_egress_sha=""
   if [ "$use_default" = 1 ]; then
-    file=scripts/fetch-default-gemini.py
-    if ! fetch_gemini_host_file "$tag" "$mode" "$file" "${staging}/${file}" ||
-      ! grep -Fq '@DEFAULT_PAYLOAD_ARGS@' "${staging}/${files[0]}"; then
+    for file in "${GEMINI_DEFAULT_FETCH_FILES[@]}"; do
+      if ! fetch_gemini_host_file "$tag" "$mode" "$file" "${staging}/${file}"; then
+        err "${tag} 缺少 Gemini 默认载荷下载脚本或服务模板配置"
+        return 1
+      fi
+    done
+    if ! grep -Fq '@DEFAULT_PAYLOAD_ARGS@' "${staging}/${files[0]}"; then
       err "${tag} 缺少 Gemini 默认载荷下载脚本或服务模板配置"
       return 1
     fi
@@ -1796,6 +1900,21 @@ PY
       fi
     fi
   fi
+  local crag_data_dir="${INSTALL_DIR}/data"
+  if [ ! -d "$crag_data_dir" ] && [ -d "${INSTALL_DIR}/src/data/crag-gemini-subscription" ]; then
+    crag_data_dir="${INSTALL_DIR}/src/data"
+  fi
+  if [ -f "${INSTALL_DIR}/.env" ]; then
+    local env_data_dir
+    env_data_dir="$(grep -m1 '^KIN_DATA_DIR=' "${INSTALL_DIR}/.env" | cut -d= -f2- | tr -d '\r' | sed -e "s/^['\"]//" -e "s/['\"]$//")" || true
+    if [[ "$env_data_dir" == /* && "$env_data_dir" != *[[:space:]\|]* ]]; then
+      local env_data_clean="${env_data_dir%/}"
+      if { [ "$env_data_clean" != "/opt/vm2api/data" ] || [ "$INSTALL_DIR" = "/opt/vm2api" ] || [ -d "/opt/vm2api/data/crag-gemini-subscription" ]; } &&
+        { [ -d "$env_data_clean" ] || [ -d "$(dirname "$env_data_clean")" ]; }; then
+        crag_data_dir="$env_data_clean"
+      fi
+    fi
+  fi
   if [ "$use_default" = 1 ]; then
     # Use a content-addressed cache directory matching gemini-maintenance.py so upgrading to
     # a newer CRAGGemini release never collides with an earlier defaults/0.3.0 cache.
@@ -1806,6 +1925,9 @@ PY
       install -d -m 700 "${defaults_dir}" || return 1
     fi
     local -a fetch_args=(--manifest "${staging}/deploy/payload.json" --dest "$default_source")
+    if [ -d "${crag_data_dir}/crag-gemini-subscription" ] && grep -Fq -- '--subscription-dir' "${staging}/scripts/fetch-default-gemini.py"; then
+      fetch_args+=(--subscription-dir "${crag_data_dir}/crag-gemini-subscription")
+    fi
     if grep -Fq -- '--reuse-agy' "${staging}/scripts/fetch-default-gemini.py"; then
       local reuse_agy_candidate=""
       if [ -f "${current}/agy" ] && [ ! -L "${current}/agy" ]; then
@@ -1856,21 +1978,6 @@ raise SystemExit(0 if h(sys.argv[1]) == sys.argv[3] and h(sys.argv[2]) != sys.ar
 PY
       }; then
       egress_path="${host_dir}/bin/kin-egress"
-    fi
-  fi
-  local crag_data_dir="${INSTALL_DIR}/data"
-  if [ ! -d "$crag_data_dir" ] && [ -d "${INSTALL_DIR}/src/data/crag-gemini-subscription" ]; then
-    crag_data_dir="${INSTALL_DIR}/src/data"
-  fi
-  if [ -f "${INSTALL_DIR}/.env" ]; then
-    local env_data_dir
-    env_data_dir="$(grep -m1 '^KIN_DATA_DIR=' "${INSTALL_DIR}/.env" | cut -d= -f2- | tr -d '\r' | sed -e "s/^['\"]//" -e "s/['\"]$//")" || true
-    if [[ "$env_data_dir" == /* && "$env_data_dir" != *[[:space:]\|]* ]]; then
-      local env_data_clean="${env_data_dir%/}"
-      if { [ "$env_data_clean" != "/opt/vm2api/data" ] || [ "$INSTALL_DIR" = "/opt/vm2api" ] || [ -d "/opt/vm2api/data/crag-gemini-subscription" ]; } &&
-        { [ -d "$env_data_clean" ] || [ -d "$(dirname "$env_data_clean")" ]; }; then
-        crag_data_dir="$env_data_clean"
-      fi
     fi
   fi
   local crag_host_dir="${crag_data_dir}/crag-gemini-subscription/public"
@@ -2032,17 +2139,16 @@ prepare_arch_env() {
         fi
       fi
     fi
-    return 0
-  fi
-  if [ "$HOST_ARCH" != arm64 ]; then
+  elif [ "$HOST_ARCH" != arm64 ]; then
     env_set_if_empty COMPOSE_FILE "docker-compose.yml:docker-compose.build.yml" || true
-    return 0
+  else
+    if [ ! -f "${INSTALL_DIR}/docker-compose.arm64.yml" ]; then
+      err "该版本没有 ARM64 部署文件 docker-compose.arm64.yml"
+      exit 1
+    fi
+    env_set_if_empty COMPOSE_FILE "docker-compose.yml:docker-compose.arm64.yml" || true
   fi
-  if [ ! -f "${INSTALL_DIR}/docker-compose.arm64.yml" ]; then
-    err "该版本没有 ARM64 部署文件 docker-compose.arm64.yml"
-    exit 1
-  fi
-  env_set_if_empty COMPOSE_FILE "docker-compose.yml:docker-compose.arm64.yml" || true
+  ensure_compose_file_includes "docker-compose.override.yml"
 }
 
 # ARM64 槽位是 linux/amd64 镜像，宿主需要固定版本的 qemu-x86_64 binfmt handler。
@@ -2710,15 +2816,20 @@ cmd_install() {
   tag="${TARGET_VERSION:-$(latest_release_tag)}"
   tag="$(normalize_tag "$tag")"
   info "目标版本 ${tag}（linux/${HOST_ARCH}）"
+  if [ "$DB_DRIVER_ARG" = "sqlite" ] && semver_ge "$tag" "$PG_ONLY_MIN_VERSION"; then
+    err "目标版本 ${tag} 仅支持 PostgreSQL 18 + Redis 8，不再支持 --db sqlite。"
+    info "如需安装最终 SQLite 兼容版，请指定: --version ${SQLITE_LAST_TAG} --db sqlite"
+    exit 1
+  fi
   if [ "$FROM_SOURCE" = 1 ] || [ -d "${INSTALL_DIR}/.git" ]; then
     mode=source
     fresh_clone "$tag"
     ensure_git_safe
-    ensure_env
+    ensure_env "$mode"
   else
     mode=image
     fetch_release_files "$tag"
-    ensure_env
+    ensure_env "$mode"
     set_image_tag "$tag"
   fi
   prepare_arch_env "$mode"
@@ -2737,6 +2848,91 @@ cmd_install() {
   info "以后更新: curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade"
 }
 
+resolve_sqlite_upgrade_choice() {
+  local target_tag="$1" mode="$2"
+  UPGRADE_RESOLVED_TAG="$target_tag"
+  UPGRADE_SQLITE_ACTION="normal"
+
+  if ! has_unmigrated_sqlite "$mode"; then
+    return 0
+  fi
+
+  if [ "$KEEP_SQLITE" = 1 ] && [ "$AUTO_MIGRATE" = 1 ]; then
+    err "--keep-sqlite 与 --migrate-pg / --auto-migrate 不能同时使用"
+    exit 1
+  fi
+  if [ "$KEEP_SQLITE" = 1 ] && [ "$DB_DRIVER_ARG" = "postgres" ]; then
+    err "--keep-sqlite 与 --db postgres 不能同时使用"
+    exit 1
+  fi
+
+  if [ "$AUTO_MIGRATE" = 1 ]; then
+    UPGRADE_SQLITE_ACTION="migrate_pg"
+    return 0
+  fi
+
+  if [ "$KEEP_SQLITE" = 1 ]; then
+    if [ -n "$TARGET_VERSION" ] && semver_ge "$TARGET_VERSION" "$PG_ONLY_MIN_VERSION"; then
+      err "目标版本 ${TARGET_VERSION} 仅支持 PostgreSQL 18 + Redis 8，无法与 --keep-sqlite 同用（如需保持 SQLite 请省略 --version 或指定 <= ${SQLITE_LAST_TAG}）"
+      exit 1
+    fi
+    if semver_ge "$target_tag" "$PG_ONLY_MIN_VERSION"; then
+      UPGRADE_RESOLVED_TAG="$SQLITE_LAST_TAG"
+    fi
+    UPGRADE_SQLITE_ACTION="keep_sqlite"
+    return 0
+  fi
+
+  # When target is >= PG_ONLY_MIN_VERSION and host still runs SQLite, require an explicit choice
+  if semver_ge "$target_tag" "$PG_ONLY_MIN_VERSION"; then
+    local existing_pin=""
+    existing_pin="$(env_get VM2API_LEGACY_SQLITE_PIN)"
+    if is_interactive; then
+      echo ""
+      warn "检测到当前实例仍在使用 SQLite（$(resolve_host_data_dir "$mode")/kin.db），目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
+      echo "请选择本次更新方式："
+      echo "  [1] 迁移到 PostgreSQL 18 + Redis 8 并升级到 ${target_tag}（推荐；不中断运行中的 kin-* 槽位，自动备份 kin.db）"
+      echo "  [2] 保持 SQLite（锁定在最终 SQLite 兼容版 ${SQLITE_LAST_TAG}，日后可随时通过 --migrate-pg 迁移升级）"
+      local choice=""
+      printf "请输入选项 [1/2]（默认 1）: " >/dev/tty
+      read -r choice </dev/tty || choice=""
+      case "$choice" in
+        ""|1)
+          AUTO_MIGRATE=1
+          UPGRADE_SQLITE_ACTION="migrate_pg"
+          return 0
+          ;;
+        2)
+          KEEP_SQLITE=1
+          UPGRADE_RESOLVED_TAG="$SQLITE_LAST_TAG"
+          UPGRADE_SQLITE_ACTION="keep_sqlite"
+          return 0
+          ;;
+        *)
+          err "无效选项: ${choice}，已取消更新"
+          exit 1
+          ;;
+      esac
+    elif [ -n "$existing_pin" ]; then
+      KEEP_SQLITE=1
+      UPGRADE_RESOLVED_TAG="$SQLITE_LAST_TAG"
+      UPGRADE_SQLITE_ACTION="keep_sqlite"
+      warn "非交互模式沿用已保存的 SQLite 锁定策略（VM2API_LEGACY_SQLITE_PIN=${existing_pin} → ${SQLITE_LAST_TAG}）"
+      info "如需迁移至 PG18 + Redis 8 并升级到 ${target_tag}，请执行:"
+      info "  curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version ${target_tag}"
+      return 0
+    else
+      err "检测到未迁移的 SQLite 数据库（$(resolve_host_data_dir "$mode")/kin.db），而目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
+      err "当前为非交互模式，已安全中止（未做任何改动）。请明确选择其一："
+      info "  1) 迁移至 PG18 + Redis 8 并升级到 ${target_tag}:"
+      info "     curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version ${target_tag}"
+      info "  2) 保持 SQLite（锁定在最终 SQLite 兼容版 ${SQLITE_LAST_TAG}）:"
+      info "     curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite"
+      exit 1
+    fi
+  fi
+}
+
 cmd_upgrade() {
   need_root
   require_cmds
@@ -2746,23 +2942,81 @@ cmd_upgrade() {
     err "未安装。先: curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash"
     exit 1
   fi
-  local current tag mode
+  local current tag mode target_image_tag
   current="$(local_version)"
   tag="${TARGET_VERSION:-$(latest_release_tag)}"
   tag="$(normalize_tag "$tag")"
+  mode="$(install_mode)"
+
+  resolve_sqlite_upgrade_choice "$tag" "$mode"
+  tag="$UPGRADE_RESOLVED_TAG"
+
   info "当前 ${current}  →  目标 ${tag}（linux/${HOST_ARCH}）"
   if [ "v${current}" = "$tag" ]; then
     ok "已经是 ${tag}，仍会对齐镜像与部署文件"
   fi
-  mode="$(install_mode)"
+
+  if [ "$UPGRADE_SQLITE_ACTION" = "migrate_pg" ] && [ "$NO_START" = 0 ] && semver_ge "$tag" "$PG_ONLY_MIN_VERSION"; then
+    info "执行 Migrate-Before-Boot：先准备新版本资产并在停服窗口内完成 SQLite → PG18 + Redis 8 校验切换..."
+    if [ "$mode" = source ]; then
+      checkout_tag "$tag"
+      ensure_git_safe
+      ensure_env "$mode"
+      prepare_arch_env "$mode"
+      prepare_arm64_host
+      (cd "${INSTALL_DIR}" && compose build "$SERVICE_NAME")
+    else
+      fetch_release_files "$tag"
+      ensure_env "$mode"
+      prepare_arch_env "$mode"
+      prepare_arm64_host
+      target_image_tag="$(image_tag_for "$tag")"
+      info "预拉取目标控制面镜像 (${target_image_tag})（旧控制面保持运行，暂不切换 .env）..."
+      if ! (cd "${INSTALL_DIR}" && VM2API_IMAGE_TAG="$target_image_tag" compose pull "$SERVICE_NAME"); then
+        err "拉取目标镜像 ${target_image_tag} 失败（原控制面未受影响）"
+        exit 1
+      fi
+    fi
+
+    local -a margs=(--auto-catchup --sqlite-last-tag "$SQLITE_LAST_TAG")
+    [ "$mode" = image ] && margs+=(--target-image-tag "$target_image_tag")
+    [ -n "$DATABASE_URL_ARG" ] && margs+=(--database-url "$DATABASE_URL_ARG")
+    [ -n "$REDIS_URL_ARG" ] && margs+=(--redis-url "$REDIS_URL_ARG")
+    [ "$NO_REDIS" = 1 ] && margs+=(--no-redis)
+    [ -n "$PG_PORT_ARG" ] && margs+=(--pg-port "$PG_PORT_ARG")
+    [ -n "$REDIS_PORT_ARG" ] && margs+=(--redis-port "$REDIS_PORT_ARG")
+    [ "$LOCAL_DATA" = 1 ] && margs+=(--local-data)
+    [ -n "$PG_DATA_DIR_ARG" ] && margs+=(--pg-data-dir "$PG_DATA_DIR_ARG")
+    [ -n "$REDIS_DATA_DIR_ARG" ] && margs+=(--redis-data-dir "$REDIS_DATA_DIR_ARG")
+    [ "$AUTO_INSTALL_DEPS" = 0 ] && margs+=(--no-install-deps)
+    [ "$ASSUME_YES" = 1 ] && margs+=(--yes)
+    cmd_db_migrate "${margs[@]}"
+    prepare_gemini_host "$tag" "$mode" || warn "Gemini 宿主服务未就绪；控制面继续升级，请修复后单独执行 prepare-gemini"
+    if [ "$SYNC_WRAP" = 1 ]; then
+      update_default_crag || { err "CRAG 二进制更新失败，升级未完成"; exit 1; }
+      sync_wrap_cli || { err "槽内 wrap CLI / kernel 同步失败，升级未完成"; exit 1; }
+    else
+      warn "--no-sync-wrap：已跳过槽内 CLI / kernel 同步"
+    fi
+    run_upgrade_vm_maintain || exit 1
+    ok "已完成 SQLite → PostgreSQL 18 + Redis 8 迁移并更新到 $(local_version)"
+    print_login_banner
+    return 0
+  fi
+
   if [ "$mode" = source ]; then
     checkout_tag "$tag"
     ensure_git_safe
-    ensure_env
+    ensure_env "$mode"
   else
     fetch_release_files "$tag"
-    ensure_env
+    ensure_env "$mode"
     set_image_tag "$tag"
+  fi
+  if [ "$UPGRADE_SQLITE_ACTION" = "keep_sqlite" ]; then
+    env_set VM2API_DB_DRIVER "sqlite"
+    env_set VM2API_LEGACY_SQLITE_PIN "$SQLITE_LAST_TAG"
+    info "已保持 SQLite 模式并锁定在最终兼容版 ${tag}（VM2API_LEGACY_SQLITE_PIN=${SQLITE_LAST_TAG}）"
   fi
   prepare_arch_env "$mode"
   echo ""
@@ -2782,14 +3036,13 @@ cmd_upgrade() {
   if [ "$NO_START" = 0 ] && [ "$SYNC_WRAP" = 1 ]; then
     update_default_crag || { err "CRAG 二进制更新失败，升级未完成"; exit 1; }
     sync_wrap_cli || { err "槽内 wrap CLI / kernel 同步失败，升级未完成"; exit 1; }
-
   elif [ "$NO_START" = 1 ]; then
     warn "--no-start：控制面未启动，已跳过槽内 CLI / kernel 同步"
   else
     warn "--no-sync-wrap：已跳过槽内 CLI / kernel 同步"
   fi
-  if [ "$AUTO_MIGRATE" = 1 ] && [ "$NO_START" = 0 ] && [ -f "${INSTALL_DIR}/data/kin.db" ] && [ "$(env_get VM2API_DB_DRIVER)" != "postgres" ]; then
-    info "升级已完成，开始执行 --auto-migrate（SQLite → PostgreSQL 无缝迁移）..."
+  if [ "$UPGRADE_SQLITE_ACTION" = "migrate_pg" ] && [ "$NO_START" = 0 ]; then
+    info "升级已完成，开始执行 --migrate-pg / --auto-migrate（SQLite → PostgreSQL 18 无缝迁移）..."
     local -a margs=()
     [ -n "$DATABASE_URL_ARG" ] && margs+=(--database-url "$DATABASE_URL_ARG")
     [ -n "$REDIS_URL_ARG" ] && margs+=(--redis-url "$REDIS_URL_ARG")
@@ -2804,6 +3057,10 @@ cmd_upgrade() {
     cmd_db_migrate "${margs[@]}"
   fi
   run_upgrade_vm_maintain || exit 1
+  if [ "$UPGRADE_SQLITE_ACTION" = "keep_sqlite" ]; then
+    info "提示：未来任何时候可执行以下命令一键迁移至 PG18 + Redis 8 并解锁后续版本："
+    info "  curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg"
+  fi
   ok "已更新到 $(local_version)"
   print_login_banner
 }
@@ -2911,7 +3168,7 @@ ensure_migrate_script() {
       return 0
     fi
   fi
-  if [ -f "$script" ] && grep -q 'verify_pg_sync_rpc_safety' "$script" 2>/dev/null; then
+  if [ -f "$script" ] && grep -q 'verify_pg_migrator_ready' "$script" 2>/dev/null; then
     echo "$script"
     return 0
   fi
@@ -3047,8 +3304,13 @@ while [ $# -gt 0 ]; do
       LOCAL_DATA=1
       shift 2
       ;;
-    --auto-migrate)
+    --auto-migrate|--migrate-pg)
       AUTO_MIGRATE=1
+      MIGRATE_PG_EXPLICIT=1
+      shift
+      ;;
+    --keep-sqlite)
+      KEEP_SQLITE=1
       shift
       ;;
     --no-install-deps)

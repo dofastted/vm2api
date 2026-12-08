@@ -230,8 +230,8 @@ test('CRAG whitelist fails closed 400 on unrepresentable fields and silently str
   }
 })
 
-test('2.1.321 SSOT spec validates, pairs conditional features atomically with betas, and exposes x-kin-spec-stripped response header', () => {
-  assert.equal(CLAUDE_CODE_SPEC_VERSION, '2.1.321')
+test('2.1.337 SSOT spec validates, pairs conditional features atomically with betas, and exposes x-kin-spec-stripped response header', () => {
+  assert.equal(CLAUDE_CODE_SPEC_VERSION, '2.1.337')
   assert.match(CLAUDE_CODE_SPEC_SHA256, /^[0-9a-f]{64}$/)
   assert.deepEqual(validateClaudeCodeSpec(CLAUDE_CODE_SPEC), [])
 
@@ -522,14 +522,30 @@ test('CRAG whitelist preserves valid 2.1.321 cache_control scope/evict_on_comple
     { capabilities: V3_CAPS },
   )
   assert.doesNotThrow(() => validateCacheBreakpoints(zeroPromptBudget))
+  // 5m TTL strips scope: 'global' (scope: 'global' is only valid on 1h breakpoints)
   assert.deepEqual(zeroPromptBudget.crag_prompt.blocks[0].cache_control, {
     type: 'ephemeral',
     ttl: '5m',
-    scope: 'global',
   })
   assert.deepEqual(zeroPromptBudget.crag_prompt.blocks[1].cache_control, { type: 'ephemeral', ttl: '5m' })
   assert.equal(zeroPromptBudget.messages[0].content[0].cache_control, undefined)
   assert.deepEqual(zeroPromptBudget.messages[0].content[2].cache_control, { type: 'ephemeral', ttl: '5m' })
+
+  // Omitted TTL strips scope: 'global', and monotonic 5m -> 1h downgrade also strips scope: 'global'
+  const downgradedScope = prepareCragRequest(
+    {
+      model: 'claude-sonnet-5-5',
+      tools: [{ name: 'Read', input_schema: { type: 'object' }, cache_control: { type: 'ephemeral', ttl: '5m' } }],
+      system: [
+        { type: 'text', text: 'omitted-ttl', cache_control: { type: 'ephemeral', scope: 'global' } },
+        { type: 'text', text: 'hour-after-5m', cache_control: { type: 'ephemeral', ttl: '1h', scope: 'global' } },
+      ],
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+    { capabilities: V3_CAPS },
+  )
+  assert.deepEqual(downgradedScope.system[0].cache_control, { type: 'ephemeral' })
+  assert.deepEqual(downgradedScope.system[1].cache_control, { type: 'ephemeral', ttl: '5m' })
 })
 
 test('#8 CRAG whitelist keeps thinking.block_binding so thinking-binding-controls can arm', () => {
@@ -821,7 +837,10 @@ test('third-party system relocation + prepareCragPrintBody omits redundant CLI i
   })
   assert.equal(printed.system, undefined)
   assert.equal(printed.crag_prompt, undefined)
-  assert.equal(printed.messages[0].content[0].text, 'You are OpenCode, an autonomous coding agent.')
+  assert.equal(
+    printed.messages[0].content[0].text,
+    '<system-reminder>\nYou are OpenCode, an autonomous coding agent.\n</system-reminder>',
+  )
 })
 
 test('Auto Mode 2.1.330 Path 1: safeguards are capability-gated, strictly rebuilt, and safeguard_results survive SSE assembly', () => {

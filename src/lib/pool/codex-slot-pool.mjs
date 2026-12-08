@@ -140,8 +140,14 @@ export function isCodexSlotParked(vm, now = Date.now(), policy = null) {
   return extraPark(vm, now).limited || evaluateOpenAIQuotaGate(vm, policy || {}, now).limited
 }
 
-export function codexScheduleLevel(vm, now = Date.now(), resetAt = quotaReset7dAt(vm)) {
-  return resolveCredentialScheduleLevel({ vm, manualLevel: vm?.schedule_level_manual ?? undefined, resetAt, now })
+export function codexScheduleLevel(vm, now = Date.now(), resetAt = quotaReset7dAt(vm), options = {}) {
+  return resolveCredentialScheduleLevel({
+    vm,
+    manualLevel: vm?.schedule_level_manual ?? undefined,
+    resetAt,
+    now,
+    ...(options && Object.hasOwn(options, 'resetPriority') ? { resetPriority: options.resetPriority } : {}),
+  })
 }
 
 export function codexAccountStatus(vm, now = Date.now(), policy = null) {
@@ -329,11 +335,7 @@ export function classifyCodexFailure(
     })
   }
 
-  if (
-    status === 429 ||
-    /usage_limit_reached/.test(code) ||
-    CODEX_USAGE_LIMIT_MESSAGE_RE.test(message)
-  ) {
+  if (status === 429 || /usage_limit_reached/.test(code) || CODEX_USAGE_LIMIT_MESSAGE_RE.test(message)) {
     const isUsageLimit = code === 'usage_limit_reached' || CODEX_USAGE_LIMIT_MESSAGE_RE.test(message)
     return attachFailureDecision({
       ...base,
@@ -352,10 +354,14 @@ export function classifyCodexFailure(
   const isTimeout = status === 408 || status === 504 || code === 'upstream_timeout'
   const is502Transport = status === 502 && /upstream_transport|worker_transport|transport/i.test(code)
   const is503Failover =
-    status === 503 && (code === 'no_capacity' || code === 'overloaded' || /server_error|provider_error/i.test(code))
+    status === 503 &&
+    (code === 'no_capacity' ||
+      code === 'overloaded' ||
+      /server_error|provider_error|upstream_error|overloaded_error|server_is_overloaded|internal_error/i.test(code))
   const is5xxFailover =
     (status === 500 || status === 502 || status === 504) &&
-    (code === '' || /server_error|provider_error|upstream_error|overloaded_error|internal_error/i.test(code))
+    (code === '' ||
+      /server_error|provider_error|upstream_error|overloaded_error|server_is_overloaded|internal_error/i.test(code))
   const isTokenCodeFailover = /usage_limit_reached|upstream_auth|no_credential|sticky_unavailable/.test(code)
   const isServer503Same =
     status === 503 &&

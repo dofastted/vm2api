@@ -1,21 +1,78 @@
+use crate::node_state::NodeRuntimeState;
+use dashmap::DashMap;
 use scheduler_proto::{
-    ApiKeyScope, BackendNodeConfig, ConfigSnapshot, NodeKey, PoolBindingMode, PoolConfig, PoolId,
-    PoolRole, PromptPolicySource, ProviderScope, ResolvedPromptPolicy, ScheduleError,
-    SystemPromptMode,
+    ApiKeyScope, BackendNodeConfig, ConfigSnapshot, MainPoolKind, MemberRole, NodeKey,
+    PoolBindingMode, PoolConfig, PoolId, PoolRole, PromptPolicySource, ProviderScope,
+    ResolvedPromptPolicy, ScheduleError, SystemPromptMode,
 };
+use smallvec::SmallVec;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+pub struct TierSlice {
+    pub role_ord: u8,
+    pub weight_tier: u16,
+    pub start: usize,
+    pub end: usize,
+}
+
+pub struct CompiledMember {
+    pub member_idx: usize,
+    pub node_idx: Option<usize>,
+    pub node_rt: Option<Arc<NodeRuntimeState>>,
+    pub effective_weight_tier: u16,
+    pub sub_weight: u32,
+    pub role_ord: u8,
+    pub member_order: i32,
+}
+
+impl std::fmt::Debug for CompiledMember {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledMember")
+            .field("member_idx", &self.member_idx)
+            .field("node_idx", &self.node_idx)
+            .field("effective_weight_tier", &self.effective_weight_tier)
+            .field("sub_weight", &self.sub_weight)
+            .field("role_ord", &self.role_ord)
+            .field("member_order", &self.member_order)
+            .finish()
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct PoolCompiledIndex {
+    pub pool_idx: usize,
+    pub main_pool: Option<MainPoolKind>,
+    pub members: Vec<CompiledMember>,
+    pub tier_slices: SmallVec<[TierSlice; 10]>,
+}
 
 /// Compiled read-optimized view of `ConfigSnapshot` stored inside `ArcSwap`.
-#[derive(Clone, Debug, Default)]
+/// Pre-resolves `NodeRuntimeState` pointers, per-pool tier slices, and reverse `node_pools`
+/// so the acquire & release hot paths never touch `DashMap::entry()`.
+#[derive(Debug, Default)]
 pub struct IndexedSnapshot {
     pub raw: ConfigSnapshot,
     pools_by_id: HashMap<PoolId, usize>,
     nodes_by_key: HashMap<NodeKey, usize>,
+    node_rts: Vec<Option<Arc<NodeRuntimeState>>>,
+    pool_indices: Vec<PoolCompiledIndex>,
+    node_pools: HashMap<NodeKey, SmallVec<[PoolId; 4]>>,
     trusted_downgrade_pools: HashSet<PoolId>,
 }
 
 impl IndexedSnapshot {
     pub fn from_config(raw: ConfigSnapshot) -> Self {
+        let empty = DashMap::new();
+        Self::from_config_with_nodes(raw, &empty)
+    }
+
+    pub fn from_config_with_nodes(
+        raw: ConfigSnapshot,
+        nodes_map: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
+    ) -> Self {
         let mut pools_by_id = HashMap::with_capacity(raw.pools.len());
         let mut trusted_downgrade_pools: HashSet<PoolId> =
             raw.trusted_downgrade_pool_ids.iter().cloned().collect();
@@ -28,14 +85,115 @@ impl IndexedSnapshot {
         }
 
         let mut nodes_by_key = HashMap::with_capacity(raw.nodes.len());
+        let mut node_rts = Vec::with_capacity(raw.nodes.len());
         for (idx, node) in raw.nodes.iter().enumerate() {
             nodes_by_key.insert(node.node_key.clone(), idx);
+            let rt = nodes_map.get(&node.node_key).map(|r| Arc::clone(&r));
+            if let Some(ref rt_arc) = rt {
+                rt_arc.set_cfg_max_concurrency(node.capacity.max_concurrency);
+            }
+            node_rts.push(rt);
+        }
+
+        let mut pool_indices = Vec::with_capacity(raw.pools.len());
+        let mut node_pools: HashMap<NodeKey, SmallVec<[PoolId; 4]>> =
+            HashMap::with_capacity(raw.nodes.len());
+
+        for (pool_idx, pool) in raw.pools.iter().enumerate() {
+            let mut compiled_members = Vec::with_capacity(pool.members.len());
+            for (member_idx, member) in pool.members.iter().enumerate() {
+                if member.enabled {
+                    let pools_list = node_pools.entry(member.node_key.clone()).or_default();
+                    if !pools_list.contains(&pool.id) {
+                        pools_list.push(pool.id.clone());
+                    }
+                }
+                let node_idx = nodes_by_key.get(&member.node_key).copied();
+                let node_rt = node_idx
+                    .and_then(|ni| node_rts.get(ni).and_then(|o| o.clone()))
+                    .or_else(|| nodes_map.get(&member.node_key).map(|r| Arc::clone(&r)));
+                let (effective_weight_tier, sub_weight) =
+                    if let Some(node) = node_idx.and_then(|ni| raw.nodes.get(ni)) {
+                        (
+                            member
+                                .weight_tier_override
+                                .unwrap_or_else(|| node.effective_base_weight_tier())
+                                .clamp(1, 10),
+                            member
+                                .sub_weight_override
+                                .unwrap_or(node.sub_weight)
+                                .clamp(1, 1000),
+                        )
+                    } else {
+                        (
+                            member.weight_tier_override.unwrap_or(5).clamp(1, 10),
+                            member.sub_weight_override.unwrap_or(10).clamp(1, 1000),
+                        )
+                    };
+                let role_ord = match member.member_role {
+                    MemberRole::Active => 0,
+                    MemberRole::Standby => 1,
+                };
+                compiled_members.push(CompiledMember {
+                    member_idx,
+                    node_idx,
+                    node_rt,
+                    effective_weight_tier,
+                    sub_weight,
+                    role_ord,
+                    member_order: member.member_order,
+                });
+            }
+
+            compiled_members.sort_by(|a, b| {
+                a.role_ord
+                    .cmp(&b.role_ord)
+                    .then_with(|| {
+                        Reverse(a.effective_weight_tier).cmp(&Reverse(b.effective_weight_tier))
+                    })
+                    .then_with(|| a.member_order.cmp(&b.member_order))
+                    .then_with(|| {
+                        let ka = &pool.members[a.member_idx].node_key;
+                        let kb = &pool.members[b.member_idx].node_key;
+                        ka.cmp(kb)
+                    })
+            });
+
+            let mut tier_slices = SmallVec::<[TierSlice; 10]>::new();
+            let mut idx = 0usize;
+            while idx < compiled_members.len() {
+                let role_ord = compiled_members[idx].role_ord;
+                let weight_tier = compiled_members[idx].effective_weight_tier;
+                let start = idx;
+                while idx < compiled_members.len()
+                    && compiled_members[idx].role_ord == role_ord
+                    && compiled_members[idx].effective_weight_tier == weight_tier
+                {
+                    idx += 1;
+                }
+                tier_slices.push(TierSlice {
+                    role_ord,
+                    weight_tier,
+                    start,
+                    end: idx,
+                });
+            }
+
+            pool_indices.push(PoolCompiledIndex {
+                pool_idx,
+                main_pool: pool.resolved_main_pool(),
+                members: compiled_members,
+                tier_slices,
+            });
         }
 
         Self {
             raw,
             pools_by_id,
             nodes_by_key,
+            node_rts,
+            pool_indices,
+            node_pools,
             trusted_downgrade_pools,
         }
     }
@@ -51,10 +209,30 @@ impl IndexedSnapshot {
             .and_then(|&idx| self.raw.pools.get(idx))
     }
 
+    pub fn get_pool_compiled(&self, pool_id: &str) -> Option<&PoolCompiledIndex> {
+        self.pools_by_id
+            .get(pool_id)
+            .and_then(|&idx| self.pool_indices.get(idx))
+    }
+
     pub fn get_node(&self, node_key: &str) -> Option<&BackendNodeConfig> {
         self.nodes_by_key
             .get(node_key)
             .and_then(|&idx| self.raw.nodes.get(idx))
+    }
+
+    pub fn get_node_rt(&self, node_key: &str) -> Option<&Arc<NodeRuntimeState>> {
+        self.nodes_by_key
+            .get(node_key)
+            .and_then(|&idx| self.node_rts.get(idx))
+            .and_then(|o| o.as_ref())
+    }
+
+    pub fn pools_for_node(&self, node_key: &str) -> &[PoolId] {
+        self.node_pools
+            .get(node_key)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
     }
 
     /// Fail-Closed pool authorization and liveness validation.

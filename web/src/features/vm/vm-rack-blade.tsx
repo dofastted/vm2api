@@ -24,10 +24,13 @@ import { cn } from '@/lib/utils'
 import {
   claudeTier,
   credentialStatus,
+  isRestrictedSchedule,
   poolStatus,
+  restrictionBadgeText,
   restrictionCopy,
   seatTitle,
   vmFailedAt,
+  vmManuallyOff,
 } from '@/lib/vm-status'
 import { vmTotalCost, vmTotalTokens } from '@/lib/vm-usage'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -35,6 +38,7 @@ import { StatusMark } from '@/components/status-mark'
 import { GeminiMockBadge, SupplierBadge } from '@/features/afo/supplier-badge'
 import { meQueryOptions } from '@/features/auth/queries'
 import { ProxyChip } from '@/features/proxies/proxy-chip'
+import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import {
   GeminiInlineQuotaPanel,
   GeminiProjectChip,
@@ -53,11 +57,7 @@ import { VmActionMenu } from '@/features/vm/vm-action-menu'
 import { useVmActions } from '@/features/vm/vm-actions-context'
 import type { VmPageTheme } from '@/features/vm/vm-page-theme'
 import { useVmPerms } from '@/features/vm/vm-perms'
-import {
-  bladeState,
-  zoneOf,
-  type BladeState,
-} from '@/features/vm/vm-rack-model'
+import { bladeState, type BladeState } from '@/features/vm/vm-rack-model'
 
 export type RackSize = 's' | 'm' | 'l'
 
@@ -136,7 +136,10 @@ export function BladeControls({
 }) {
   return (
     <div
-      className={cn('ms-auto flex items-center gap-0.5', className)}
+      className={cn(
+        'ms-auto flex shrink-0 items-center gap-0.5 pointer-coarse:gap-1.5',
+        className
+      )}
       onClick={(e) => e.stopPropagation()}
       onKeyDown={(e) => e.stopPropagation()}
     >
@@ -218,8 +221,8 @@ export function GeminiSlotStatus({
     environment.quota_status?.reset_at
       ? `最早已知额度恢复时间：${environment.quota_status.reset_at}`
       : null,
-    '授权检查、模型发现与推理完成是不同证据；额度按账号启用模型汇总，API Key 限制另计',
-    '5H/7D 优先显示 Gemini 公共窗口的已用比例，缺少窗口时按模型额度估算',
+    '授权状态、模型列表与真实对话属于不同阶段校验；配额按账号已启用模型汇总，API Key 速率限制另计',
+    '5H / 7D 优先展示 Google 官方共享配额窗口已用比例，缺失时按模型配额推算',
   ]
     .filter(Boolean)
     .join('\n')
@@ -368,7 +371,7 @@ function CalloutAction({
     <button
       type='button'
       onClick={onClick}
-      className='inline-flex h-[26px] items-center gap-1.5 rounded-md border border-current px-2.5 text-xs transition-colors hover:bg-[color:color-mix(in_oklch,currentColor_12%,transparent)] [&_svg]:size-3'
+      className='inline-flex h-[26px] items-center gap-1.5 rounded-md border border-current px-2.5 text-xs transition-colors hover:bg-[color:color-mix(in_oklch,currentColor_12%,transparent)] pointer-coarse:h-9 pointer-coarse:px-3 [&_svg]:size-3'
     >
       {icon}
       {children}
@@ -428,6 +431,16 @@ export function BladeCallout({
             <span className='truncate font-mono text-[11.5px] opacity-90'>
               {status.authorization.text}
             </span>
+          ) : null}
+          {vm.auto_stop?.state === 'pending' ||
+          vm.auto_stop?.state === 'completed' ? (
+            <AutoStopBadge
+              vmId={vm.id}
+              isGemini
+              autoStop={vm.auto_stop}
+              canCancel={Boolean(perms.power || perms.admin)}
+              compact
+            />
           ) : null}
           {lifeLine(vm, accounts)}
         </Callout>
@@ -508,6 +521,15 @@ export function BladeCallout({
           <span className='truncate font-mono text-[11.5px] opacity-90'>
             {note}
           </span>
+        ) : null}
+        {vm.auto_stop?.state === 'pending' ||
+        vm.auto_stop?.state === 'completed' ? (
+          <AutoStopBadge
+            vmId={vm.id}
+            autoStop={vm.auto_stop}
+            canCancel={Boolean(perms.power || perms.admin)}
+            compact
+          />
         ) : null}
         {lifeLine(vm, accounts)}
       </Callout>
@@ -637,7 +659,8 @@ export const VmBlade = memo(function VmBlade({
   const state = bladeState(vm)
   const large = size === 'l'
   const isOps = theme === 'ops'
-  const restricted = zoneOf(vm) === 'restricted'
+  const restricted = isRestrictedSchedule(vm)
+  const restrictedLabel = restrictionBadgeText(vm)
   const cardInteract = onToggleSelect
     ? {
         onClick: (e: MouseEvent<HTMLElement>) => {
@@ -676,7 +699,7 @@ export const VmBlade = memo(function VmBlade({
         isOps &&
           state === 'dead' &&
           'bg-[color:color-mix(in_oklch,var(--status-bad-bg)_28%,var(--card))]',
-        zoneOf(vm) === 'off' && 'opacity-80',
+        vmManuallyOff(vm) && 'opacity-80',
         selected && 'bg-primary/[0.05] ring-2 ring-primary'
       )}
       {...cardInteract}
@@ -734,7 +757,8 @@ export const VmBlade = memo(function VmBlade({
             className='col-span-2 justify-self-start'
             tone={{
               ...poolStatus(vm),
-              label: restrictionCopy(vm) || poolStatus(vm).text,
+              cls: poolStatus(vm).cls === 'ok' ? 'caution' : poolStatus(vm).cls,
+              label: `受限 · ${restrictedLabel || restrictionCopy(vm) || poolStatus(vm).text}`,
             }}
           />
         ) : null}

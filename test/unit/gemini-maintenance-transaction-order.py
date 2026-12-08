@@ -34,6 +34,7 @@ class NormalTransactionOrderTests(unittest.TestCase):
         broker.pending = broker.state / "maintenance.pending"
         broker.runtime_socket = root / "control.sock"
         broker.crag_bundle = True
+        broker.release = None
         broker.pins = {"manifest.json": {"sha256": "a" * 64}}
         broker.current.mkdir(parents=True)
         (broker.current / "manifest.json").write_bytes(b'{"version":"0.3.0"}')

@@ -18,12 +18,14 @@ export function Field({
   return (
     <div
       className={cn(
-        'grid grid-cols-[6.5rem_1fr] items-start gap-x-3 text-sm',
+        'grid grid-cols-1 items-start gap-1 text-sm sm:grid-cols-[6.5rem_1fr] sm:gap-3',
         compact ? 'py-1' : 'py-1.5'
       )}
     >
-      <div className='text-muted-foreground'>{label}</div>
-      <div className='min-w-0 break-all'>{children}</div>
+      <div className='text-xs text-muted-foreground sm:text-sm'>{label}</div>
+      <div className='min-w-0 [overflow-wrap:anywhere] break-words'>
+        {children}
+      </div>
     </div>
   )
 }

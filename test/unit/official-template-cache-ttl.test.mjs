@@ -52,16 +52,19 @@ for (const preset of ['official', 'official_full']) {
     test(`${preset} fills template and message TTL from ${ttl} setting`, (t) => {
       const { rendered, out } = render(t, { preset, ttl })
       const markers = listCacheMarkers(out)
-      // Mode 1 (`official`) default emits only [billing, CLI_IDENTITY] (no harness marker);
-      // Mode 2 (`official_full`) includes the cached harness block in system[].
-      if (preset === 'official_full') assert.ok(markers.some((m) => m.section === 'system'))
-      else
-        assert.equal(
-          markers.some((m) => m.section === 'system'),
-          false,
-        )
+      // Both Mode 1 (`official`, default guidance ON) and Mode 2 (`official_full`, harness + guidance ON)
+      // carry cached system block(s) with the resolved TTL.
+      assert.ok(markers.some((m) => m.section === 'system'))
       assert.equal(markers.filter((m) => m.section === 'messages').length, 2)
       assert.ok(markers.every((m) => m.ttl === ttl))
+      if (ttl === '5m') {
+        assert.equal(
+          out.system.some((block) => block?.cache_control?.scope === 'global'),
+          false,
+        )
+      } else if (preset === 'official_full') {
+        assert.equal(out.system[2].cache_control.scope, 'global')
+      }
       assert.deepEqual(out.system, rendered.system)
       validateCacheBreakpoints(out)
     })

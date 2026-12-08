@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
-  "release": "payload-2026.12.02-cli-node-cache-prefix-v2",
-  "crag_release": "payload-2026.12.02-crag-5.0.3",
+  "release": "payload-2026.12.07-cli-node-2.1.337-ssot",
+  "crag_release": "payload-2026.12.07-crag-6.0.6",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -37,32 +37,17 @@
     "family": "crag",
     "product": "crag-v2",
     "issuer_public_key_id": "9dbb4bc2109f1637e64174d80d659168910843b34dbe4870f70a14af49ccb902",
+    "issuer_public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA1sovI5IFrxepSfwV/2qg2W377vK6UhK7EgS1TshlTXk=\n-----END PUBLIC KEY-----\n",
     "payload_key_id": "835451e266145220a2e75b1f39ff22a0d7b17be48395553a24666b1946e0333a"
   },
-  "geminiDefaultLinuxAmd64": {
-    "tag": "payload-2026.12.03-gemini-0.6.9",
-    "assets": {
-      "craggemini": {
-        "size": 1047368,
-        "sha256": "13a270f50375a46bfbd977d884586b1f7ec0eb98922f96a453cba57db6ab6b00"
-      },
-      "craggemini.payload.enc": {
-        "size": 7438596,
-        "sha256": "d77af72bb1e4540a7cf69a675da8cd139f2dd4d4a70c602c9c9651e52ff2bff1"
-      },
-      "libagy_bridge.so": {
-        "size": 685088,
-        "sha256": "abc088c75a7b52f87b3fc62870eef4b5c18536e3f565fd7a77d8f0881eb0f49a"
-      },
-      "crag-license-public.pem": {
-        "size": 113,
-        "sha256": "f6e3ef3a50fd49abd4ce3519db512af74fc438b47b1bbec83f6602ebe4b3930a"
-      },
-      "manifest.json": {
-        "size": 3149,
-        "sha256": "393e285535e12f5431477e8301ae294e4e9cae4935a53fac2ce32da71c47cf27"
-      }
-    }
+  "geminiPublicKeyPin": {
+    "crag-license-public.pem": {
+      "size": 113,
+      "sha256": "f6e3ef3a50fd49abd4ce3519db512af74fc438b47b1bbec83f6602ebe4b3930a"
+    },
+    "issuer_public_key_id": "f9572077c22c290ce6e38df9f89d6da82bae08a84542645f2a9f67dff69e01c4",
+    "issuer_public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA1CjT6Uvf+iJYmLpEdcnA8od/wb2bU75jByC5ag3QzbY=\n-----END PUBLIC KEY-----\n",
+    "payload_key_id": "d24708771dcfa242e133e6097136b1c734bec2eed850a0f2a9c756d1f46b56f5"
   },
   "files": [
     {
@@ -74,8 +59,8 @@
     {
       "path": "bin/kin-codex-kernel",
       "asset": "kin-codex-kernel",
-      "size": 15782032,
-      "sha256": "443067cf96e92ca4be501e3f652f31e4517653da39fed3971a3629e8baaec80f"
+      "size": 16393488,
+      "sha256": "871b6d61b9b26950d08e8ba16a096e72accf9c72ef31b4dc45940571d7dfd26c"
     },
     {
       "path": "bin/kin-oauth-auth",
@@ -92,8 +77,8 @@
     {
       "path": "bin/kin-worker",
       "asset": "kin-worker",
-      "size": 11604152,
-      "sha256": "2c7732289e18a04180c79ea2d1eb5476b4dc011f924f985c5a39ac1ac4b1948a"
+      "size": 16324262,
+      "sha256": "fdc01d4aefb8bd9b263e763926e771034fd9da3afbef2a3d8507523a50d7331d"
     },
     {
       "path": "bin/kin-egress",
@@ -110,8 +95,8 @@
     {
       "path": "share/wrap-cli/cli-node",
       "asset": "cli-node",
-      "size": 27948444,
-      "sha256": "364314258c1e957d0bec49f4b869dd89dda946476fb48010aec89ea82d86c72b"
+      "size": 27951936,
+      "sha256": "33ce145af30eeb17c274aecd768306f76d6e94e55f3f3603696a83cb77b404d6"
     },
     {
       "path": "share/wrap-cli/kin-kernel.bin",
@@ -153,19 +138,19 @@
       "path": "share/crag/kernels/v2/amd64/LICENSES.txt",
       "asset": "crag-v2-amd64-LICENSES.txt",
       "size": 534,
-      "sha256": "26dd589573b28cbb6f21847d6b00ae43367089799d6204f84a12782fb923480c"
+      "sha256": "eb012881d440f58c9c970b3b9ed07ff4824c25b79d76d68708a02f63cfa8148b"
     },
     {
-      "path": "share/crag/kernels/v2/amd64/claude-code-2.1.321/LICENSE.md",
-      "asset": "crag-v2-amd64-claude-code-2.1.321-LICENSE.md",
+      "path": "share/crag/kernels/v2/amd64/claude-code-2.1.337/LICENSE.md",
+      "asset": "crag-v2-amd64-claude-code-2.1.337-LICENSE.md",
       "size": 147,
       "sha256": "8ce94b9478bb9868f9641f818e06cd722fbe55d4c22e2d2ed11971b20146173a"
     },
     {
-      "path": "share/crag/kernels/v2/amd64/claude-code-2.1.321/claude",
-      "asset": "crag-v2-amd64-claude-code-2.1.321-claude",
-      "size": 341910032,
-      "sha256": "426c33815ca6645a772f722fbff10dbf2cbdb124a8aeab733c1365dbf8bbf61f"
+      "path": "share/crag/kernels/v2/amd64/claude-code-2.1.337/claude",
+      "asset": "crag-v2-amd64-claude-code-2.1.337-claude",
+      "size": 428306920,
+      "sha256": "e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-license-public.pem",
@@ -175,15 +160,15 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v5.0.3-crag-v2",
-      "size": 819256,
-      "sha256": "b43102fe9f70c238d8ea7bfc407ff4f5011217fe029e17c8e0db51746a355810"
+      "asset": "crag-v2-amd64-v6.0.6-crag-v2",
+      "size": 818360,
+      "sha256": "8175ec4afaf1bf1b79cc5a9add325e02f217eb589d695f51abc5343c297ee81e"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v5.0.3-crag-v2.payload.enc",
-      "size": 9091852,
-      "sha256": "49fdfcc0520cbed356f05b9492b682f4a1465aa77829624f63457da3b29ad8a6"
+      "asset": "crag-v2-amd64-v6.0.6-crag-v2.payload.enc",
+      "size": 8947500,
+      "sha256": "b80bbd8aeae15bc7073d7bc5f13705f1186dca636f498c09121241c87e4c4130"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
@@ -193,21 +178,21 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v5.0.3-manifest.json",
-      "size": 3166,
-      "sha256": "e9869cb12215f0e8c570110ff014f619673ba526e7f8672a7354d011d89a8c29"
+      "asset": "crag-v2-amd64-v6.0.6-manifest.json",
+      "size": 3310,
+      "sha256": "293038cd3a1d49fcb96c7cb1c620ad18146c45ed02670707b292dc4ecbdcf937"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
       "asset": "crag-v2-amd64-unpack-note.md",
-      "size": 15874,
-      "sha256": "1f5cce1c9491f03ceeeffcafa80db4bcbff8f5042fa86ef344c97bcf3b62062d"
+      "size": 79,
+      "sha256": "8c2480fe5c7f543ec14e4fc4fe666303c3830db9665e33a327e10f9a5313d264"
     },
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 166905386,
-      "sha256": "65e7686811b0600c1ebff61a7ffcd650cef1f89d082187ac56c4f4e16844be8b"
+      "size": 203360673,
+      "sha256": "aa419e79131eabc706c0fd9795dc46e7b12c890ff50c97534a3513c1b7b4cd16"
     }
   ]
 }

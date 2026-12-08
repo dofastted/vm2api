@@ -2,7 +2,7 @@ import { Link } from '@tanstack/react-router'
 import type { Vm } from '@/types/panel-vm'
 import { fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
-import { slotDisplayTitle } from '@/lib/vm-kind'
+import { isHostRuntimeVm, slotDisplayTitle } from '@/lib/vm-kind'
 import { proxyHostLabel } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
 import { StatusMark } from '@/components/status-mark'
@@ -134,6 +134,7 @@ const SLOT_GRID =
   'grid-cols-[minmax(150px,1.3fr)_minmax(52px,.5fr)_minmax(44px,.45fr)_minmax(130px,1.3fr)_minmax(130px,1.2fr)_minmax(130px,1.2fr)_minmax(40px,.4fr)_minmax(72px,.7fr)_minmax(80px,.7fr)]'
 
 function memText(vm: Vm): string {
+  if (isHostRuntimeVm(vm)) return '宿主机'
   const b = memoryBytes(vm.machine?.memory)
   return b == null ? '—' : `${gib(b, b % 1024 ** 3 === 0 ? 0 : 1)}G`
 }
@@ -264,11 +265,13 @@ function SlotTable({
                     size='sm'
                     disabled={vm.runtime_type !== 'kvm'}
                     title={
-                      vm.runtime_type !== 'kvm'
-                        ? '仅支持 KVM 槽'
-                        : vm.node_id
-                          ? '迁移到其他节点，或在原节点扩内存'
-                          : '本机槽原地扩内存'
+                      isHostRuntimeVm(vm)
+                        ? '宿主机服务槽无需迁移 / 扩容'
+                        : vm.runtime_type !== 'kvm'
+                          ? '仅支持 KVM 槽'
+                          : vm.node_id
+                            ? '迁移到其他节点，或在原节点扩内存'
+                            : '本机槽原地扩内存'
                     }
                     onClick={() => onMigrate(vm)}
                   >

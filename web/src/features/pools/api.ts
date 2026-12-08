@@ -13,6 +13,7 @@ import { parseSseFrames } from '@/features/vm/use-pool-seat-stream'
 import {
   defaultSystemPromptModeForProvider,
   isPromptLockedProvider,
+  normalizeIntraTierStrategy,
   normalizePoolPromptPreset,
   normalizeProviderScope,
   POOL_LOCKED_DEFAULTS,
@@ -51,6 +52,12 @@ function normalizePool(raw: Record<string, unknown>): SchedulerPool {
     enabled: raw.enabled !== false && raw.enabled !== 0,
     exclusive_members: Boolean(raw.exclusive_members),
     provider_scope,
+    main_pool:
+      raw.main_pool === 'anthropic' ||
+      raw.main_pool === 'openai' ||
+      raw.main_pool === 'google'
+        ? raw.main_pool
+        : null,
     plan_tags,
     pool_role:
       (raw.pool_role as SchedulerPool['pool_role']) ||
@@ -61,9 +68,7 @@ function normalizePool(raw: Record<string, unknown>): SchedulerPool {
         ? null
         : String(raw.fallback_pool_id),
     allow_cross_prompt_fallback: Boolean(raw.allow_cross_prompt_fallback),
-    intra_tier_strategy:
-      (raw.intra_tier_strategy as SchedulerPool['intra_tier_strategy']) ||
-      POOL_LOCKED_DEFAULTS.intra_tier_strategy,
+    intra_tier_strategy: normalizeIntraTierStrategy(raw.intra_tier_strategy),
     session_queue_max: Number(
       raw.session_queue_max ?? POOL_LOCKED_DEFAULTS.session_queue_max
     ),

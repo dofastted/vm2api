@@ -1172,6 +1172,398 @@ def test_read_account_timeout_and_periodic_transient_tolerance():
         assert host_mod.OAUTH_ACCOUNT_READ_TIMEOUT >= 35
 
 
+def test_contract_a_oauth_refresh_classification_pre_refresh_debounce_and_enable():
+    # 1. BLOCKING_ACCOUNT_ELIGIBILITIES unified to {'verification_required', 'ineligible'}
+    assert host_mod.BLOCKING_ACCOUNT_ELIGIBILITIES == frozenset(
+        {"verification_required", "ineligible"}
+    )
+
+    fixture_clients = {
+        "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_ID": "cid-consumer",
+        "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_SECRET": "csec-consumer",
+    }
+
+    # 2. refresh_oauth_token error_kind classification:
+    #    - 403 / 502 / unknown 400 -> transient error (never reauth_required)
+    #    - 401 unauthorized_client -> oauth_client_mismatch error (never reauth_required)
+    #    - 400 invalid_grant -> grant_revoked reauth_required
+    for status, payload, exp_state, exp_kind in (
+        (403, {"error": "access_denied"}, "error", "transient"),
+        (502, {"_transport_error": "bad gateway"}, "error", "transient"),
+        (400, {}, "error", "transient"),
+        (401, {"error": "unauthorized_client"}, "error", "oauth_client_mismatch"),
+        (400, {"error": "invalid_grant", "error_description": "Token has been expired or revoked."}, "reauth_required", "grant_revoked"),
+    ):
+        with patch.object(account_mod, "post_form_json", return_value=(status, payload)):
+            r = account_mod.refresh_oauth_token(
+                PROXY, "1//06ContractAToken", oauth_clients=fixture_clients
+            )
+            assert r["state"] == exp_state, (status, payload, r)
+            assert r.get("error_kind") == exp_kind, (status, payload, r)
+
+    # 3. probe_oauth with expired AT and transient refresh failure returns error (never calls probe_oauth_token with expired AT -> false 401)
+    with tempfile.TemporaryDirectory(prefix="gemini-contract-a-") as tmp:
+        profile = Path(tmp) / "p1"
+        cli = profile / "home" / ".gemini" / "antigravity-cli"
+        cli.mkdir(parents=True)
+        expired_doc = {
+            "token": {
+                "access_token": "ya29.expired-at",
+                "refresh_token": "1//06ExpiredRefreshToken",
+                "expiry": "2020-01-01T00:00:00Z",
+            }
+        }
+        token_file = cli / "antigravity-oauth-token"
+        token_file.write_text(json.dumps(expired_doc), encoding="utf-8")
+        os.chmod(token_file, 0o600)
+
+        with (
+            patch.object(account_mod, "post_form_json", return_value=(502, {"_transport_error": "proxy reset"})),
+            patch.object(account_mod, "probe_oauth_token", side_effect=AssertionError("must not probe expired AT after transient refresh error")),
+        ):
+            res = account_mod.probe_oauth(PROXY, str(profile), oauth_clients=fixture_clients)
+            assert res["state"] == "error", res
+            assert res["error_code"] == "gemini_proxy_error"
+
+        # 3b. refresh_profile_oauth_token refreshes expiring AT and writes back atomically
+        with patch.object(
+            account_mod,
+            "post_form_json",
+            return_value=(200, {"access_token": "ya29.pre-refreshed", "expires_in": 3600, "token_type": "Bearer"}),
+        ):
+            ref = account_mod.refresh_profile_oauth_token(
+                PROXY, str(profile), oauth_clients=fixture_clients, skew_seconds=600
+            )
+            assert ref["state"] == "ok" and ref["refreshed"] is True, ref
+            assert isinstance(ref.get("expires_at"), int)
+            saved_doc = json.loads(token_file.read_text(encoding="utf-8"))
+            assert saved_doc["token"]["access_token"] == "ya29.pre-refreshed"
+
+    # 4. Host refresh_account: 500ms 2nd-confirm recovers + periodic debounce + call_models preserved + token-refresh + idempotent enable
+    class ContractAFixtureHost(host_mod.Host):
+        def ensure_payload(self, legacy_install=False):
+            return {"state": "installed", "mode": "legacy"}
+
+        def recover_network(self, env_dir, slot):
+            pass
+
+        def oauth_runtime_issue(self):
+            return None
+
+    with tempfile.TemporaryDirectory(prefix="gemini-host-contract-a-") as tmp:
+        directory = Path(tmp)
+        args = SimpleNamespace(
+            state=directory,
+            uid_base=1000,
+            payload=directory / "payload",
+            payload_source=None,
+            public_key=None,
+            default_public_key=None,
+            default_release_verifier=None,
+            release_verifier=None,
+            egress=directory / "kin-egress",
+        )
+        env_id = "gemini-" + "c" * 24
+        profile_id = "4" * 32
+        env_dir = directory / env_id
+        prof_dir = env_dir / profile_id
+        cli_dir = prof_dir / "home" / ".gemini" / "antigravity-cli"
+        cli_dir.mkdir(parents=True)
+        tok_path = cli_dir / "antigravity-oauth-token"
+        tok_path.write_text(
+            json.dumps(
+                {
+                    "token": {
+                        "access_token": "ya29.initial",
+                        "refresh_token": "1//06ValidRefreshToken",
+                        "expiry": "2030-01-01T00:05:00Z",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(tok_path, 0o600)
+        records = {
+            env_id: {
+                "id": env_id,
+                "name": "contract-a-env",
+                "proxy_id": "px-1",
+                "auth_state": "authorized",
+                "auth_method": "oauth",
+                "profile": profile_id,
+                "call_models": ["gemini-4-neon"],
+                "account": {
+                    "state": "ok",
+                    "checked_at": "2030-01-01T00:00:00+00:00",
+                    "email": "a@example.test",
+                },
+                "updated_at": "2030-01-01T00:00:00+00:00",
+                "slot": 0,
+            }
+        }
+        (directory / "environments.json").write_text(json.dumps(records))
+
+        with (
+            patch.object(host_mod, "check_root_owned"),
+            patch.object(host_mod, "REAUTH_CONFIRM_DELAY_SECS", 0),
+            patch.object(ContractAFixtureHost, "_profile_token_state", return_value=(True, False)),
+            patch.object(
+                ContractAFixtureHost,
+                "_profile_credential_health",
+                return_value={"present": True, "state": "fresh", "has_access": True, "has_refresh": True, "needs_refresh": False, "expires_at": None},
+            ),
+        ):
+            host = ContractAFixtureHost(args)
+            env = host.environments[env_id]
+
+            # 4a. 1st periodic grant_revoked (even after 2nd confirm) is debounced to state="error" while keeping auth_state="authorized"
+            revoked_res = {
+                "state": "reauth_required",
+                "error_kind": "grant_revoked",
+                "error_code": "gemini_oauth_required",
+                "http_status": 401,
+                "checked_at": "2030-01-01T00:05:00+00:00",
+            }
+            with patch.object(host_mod, "read_account", side_effect=[revoked_res, revoked_res]):
+                first = host.refresh_account(env, PROXY, auto_pull_models=False, periodic=True)
+                assert first["auth_state"] == "authorized"
+                assert first["account"]["state"] == "error"
+                assert host.environments[env_id]["call_models"] == ["gemini-4-neon"]
+
+            # 4b. 2nd consecutive periodic grant_revoked transitions to reauth_required AND preserves call_models
+            with patch.object(host_mod, "read_account", side_effect=[revoked_res, revoked_res]):
+                second = host.refresh_account(env, PROXY, auto_pull_models=False, periodic=True)
+                assert second["auth_state"] == "reauth_required"
+                assert host.environments[env_id]["call_models"] == ["gemini-4-neon"]
+
+            # 4c. token-refresh updates expires_at without touching checked_at or call_models and recovers reauth_required
+            prev_checked = host.environments[env_id]["account"]["checked_at"]
+            with patch.object(
+                host_mod,
+                "read_account",
+                return_value={"state": "ok", "refreshed": True, "skipped": False, "expires_at": 1999999999000},
+            ):
+                tref = host.request(
+                    "token-refresh",
+                    {"id": env_id, "proxy_id": "px-1", "proxy_url": PROXY, "periodic": True},
+                )
+                assert tref["ok"] is True and tref["refreshed"] is True
+                assert host.environments[env_id]["auth_state"] == "authorized"
+                assert host.environments[env_id]["account"]["checked_at"] == prev_checked
+                assert host.environments[env_id]["account"]["expires_at"] == 1999999999000
+                assert host.environments[env_id]["call_models"] == ["gemini-4-neon"]
+
+            # 4d. disable + idempotent enable (offline, no proxy required)
+            host._request("disable", {"id": env_id})
+            assert host.environments[env_id]["auth_state"] == "disabled"
+            en1 = host._request("enable", {"id": env_id})
+            assert en1["enabled"] is True and en1["already_enabled"] is False
+            assert en1["environment"]["auth_state"] == "authorized"
+            en2 = host._request("enable", {"id": env_id})
+            assert en2["enabled"] is True and en2["already_enabled"] is True
+
+
+def test_credential_json_export_and_in_place_rt_reauthorization():
+    class RtFixtureHost(host_mod.Host):
+        def ensure_payload(self, legacy_install=False):
+            return {"state": "installed", "mode": "legacy"}
+
+        def recover_network(self, env_dir, slot):
+            pass
+
+        def oauth_runtime_issue(self):
+            return None
+
+    with tempfile.TemporaryDirectory(prefix="gemini-rt-json-export-") as tmp:
+        directory = Path(tmp)
+        args = SimpleNamespace(
+            state=directory,
+            uid_base=os.getuid(),
+            payload=directory / "payload",
+            payload_source=None,
+            public_key=None,
+            default_public_key=None,
+            default_release_verifier=None,
+            release_verifier=None,
+            egress=directory / "kin-egress",
+        )
+        env_id = "gemini-" + "d" * 24
+        api_id = "gemini-" + "e" * 24
+        old_profile = "a" * 32
+        tok_doc = {
+            "token": {
+                "access_token": "ya29.exported-access",
+                "refresh_token": "1//06ExportedRefreshToken12345",
+                "token_type": "Bearer",
+                "expiry": "2030-06-01T00:00:00Z",
+            },
+            "auth_method": "consumer",
+            "oauth_client_key": "consumer",
+        }
+        old_prof_dir = directory / env_id / old_profile
+        cli_dir = old_prof_dir / "home" / ".gemini" / "antigravity-cli"
+        cli_dir.mkdir(parents=True)
+        tok_path = cli_dir / "antigravity-oauth-token"
+        tok_path.write_text(json.dumps(tok_doc), encoding="utf-8")
+        os.chmod(tok_path, 0o600)
+        (directory / api_id).mkdir(parents=True)
+        (directory / api_id / "credential.json").write_text(
+            json.dumps({"api_key": "AIzaSy" + "1" * 33}), encoding="utf-8"
+        )
+        records = {
+            env_id: {
+                "id": env_id,
+                "name": "rt-slot",
+                "proxy_id": "px-1",
+                "auth_state": "reauth_required",
+                "auth_method": "oauth",
+                "profile": old_profile,
+                "account": {
+                    "state": "reauth_required",
+                    "email": "old@example.test",
+                    "project_id": "proj-old",
+                },
+                "updated_at": "2030-01-01T00:00:00+00:00",
+                "slot": 2,
+            },
+            api_id: {
+                "id": api_id,
+                "name": "api-slot",
+                "proxy_id": "px-1",
+                "auth_state": "authorized",
+                "auth_method": "api_key",
+                "account": {"state": "ok"},
+                "updated_at": "2030-01-01T00:00:00+00:00",
+                "slot": 3,
+            },
+        }
+        (directory / "environments.json").write_text(json.dumps(records))
+
+        with (
+            patch.object(host_mod, "check_root_owned"),
+            patch.object(
+                host_mod,
+                "profile_secrets",
+                side_effect=lambda prof, uid, include_raw=False: (
+                    (("ya29.exported-access", "1//06ExportedRefreshToken12345"), (Path(prof) / "home/.gemini/antigravity-cli/antigravity-oauth-token").read_bytes())
+                    if (Path(prof) / "home/.gemini/antigravity-cli/antigravity-oauth-token").is_file()
+                    else None
+                ),
+            ),
+            patch.object(host_mod.os, "chown", lambda *a, **kw: None),
+        ):
+            host = RtFixtureHost(args)
+
+            # 1. Read-only raw JSON export returns full raw token with RT + metadata
+            exported = host._request("credential-json", {"id": env_id})
+            assert exported["id"] == env_id
+            assert exported["format"] == "antigravity_oauth_token"
+            assert exported["has_refresh_token"] is True
+            assert exported["credential"]["token"]["refresh_token"] == "1//06ExportedRefreshToken12345"
+            assert exported["credential"]["token"]["access_token"] == "ya29.exported-access"
+            assert exported["credential"]["email"] == "old@example.test"
+            assert exported["credential"]["project_id"] == "proj-old"
+
+            # 2. API Key env rejects credential-json with 409 gemini_credential_json_oauth_only
+            try:
+                host._request("credential-json", {"id": api_id})
+                raise AssertionError("expected Failure 409 for api_key")
+            except host_mod.Failure as err:
+                assert err.status == 409 and err.code == "gemini_credential_json_oauth_only"
+
+            # 3. authorize-rt rejects invalid RT atomically without mutating existing profile/auth_state
+            try:
+                host._request(
+                    "authorize-rt",
+                    {"id": env_id, "proxy_id": "px-1", "proxy_url": PROXY, "oauth_account": {"refresh_token": "bad-rt"}},
+                )
+                raise AssertionError("expected Failure 400 for invalid RT")
+            except host_mod.Failure as err:
+                assert err.status == 400 and err.code == "gemini_oauth_import_invalid"
+            assert host.environments[env_id]["profile"] == old_profile
+            assert host.environments[env_id]["auth_state"] == "reauth_required"
+
+            # 4. authorize-rt rejects revoked RT without mutating existing profile/auth_state
+            with patch.object(
+                host,
+                "probe_refresh_imported_account",
+                return_value={"account": {"state": "reauth_required", "error_message": "invalid_grant"}},
+            ):
+                try:
+                    host._request(
+                        "authorize-rt",
+                        {
+                            "id": env_id,
+                            "proxy_id": "px-1",
+                            "proxy_url": PROXY,
+                            "oauth_account": {"refresh_token": "1//06RevokedRefreshToken999"},
+                        },
+                    )
+                    raise AssertionError("expected Failure 400 for rejected RT")
+                except host_mod.Failure as err:
+                    assert err.status == 400 and err.code == "gemini_oauth_import_rejected"
+            assert host.environments[env_id]["profile"] == old_profile
+            assert old_prof_dir.is_dir()
+
+            # 5. authorize-rt succeeds in-place on SAME env_id, writes fresh profile, removes old profile, and round-trips export
+            new_token_doc = {
+                "token": {
+                    "access_token": "ya29.new-reauth-access",
+                    "refresh_token": "1//06NewReauthRefreshToken999",
+                    "token_type": "Bearer",
+                    "expiry": "2031-01-01T00:00:00Z",
+                },
+                "auth_method": "consumer",
+                "oauth_client_key": "consumer",
+            }
+            with (
+                patch.object(
+                    host,
+                    "probe_refresh_imported_account",
+                    return_value={
+                        "account": {
+                            "state": "ok",
+                            "email": "new@example.test",
+                            "project_id": "proj-new",
+                            "models": ["gemini-4-neon"],
+                            "checked_at": "2030-01-02T00:00:00+00:00",
+                        },
+                        "token_doc": new_token_doc,
+                    },
+                ),
+                patch.object(host, "_schedule_provision_locked"),
+                patch.object(host, "_schedule_warm_locked"),
+            ):
+                reauthed = host._request(
+                    "authorize-rt",
+                    {
+                        "id": env_id,
+                        "proxy_id": "px-1",
+                        "proxy_url": PROXY,
+                        "oauth_account": {"refresh_token": "1//06NewReauthRefreshToken999"},
+                    },
+                )
+            assert reauthed["id"] == env_id
+            assert host.environments[env_id]["slot"] == 2
+            assert host.environments[env_id]["auth_state"] == "authorized"
+            assert host.environments[env_id]["profile"] != old_profile
+            assert not old_prof_dir.exists()
+            assert host.environments[env_id]["call_models"] == ["gemini-4-neon"]
+
+            re_exported = host._request("credential-json", {"id": env_id})
+            assert re_exported["has_refresh_token"] is True
+            assert re_exported["credential"]["token"]["refresh_token"] == "1//06NewReauthRefreshToken999"
+            assert re_exported["credential"]["email"] == "new@example.test"
+
+            # 6. Missing credential after logout returns 404 gemini_credential_not_found
+            host._request("logout", {"id": env_id})
+            try:
+                host._request("credential-json", {"id": env_id})
+                raise AssertionError("expected Failure 404 after logout")
+            except host_mod.Failure as err:
+                assert err.status == 404 and err.code == "gemini_credential_not_found"
+
+
 if __name__ == "__main__":
     test_account_antigravity_ua_and_auto_onboard()
     test_account_skips_onboard_when_validation_required()
@@ -1183,4 +1575,6 @@ if __name__ == "__main__":
     test_real_account_identity_metadata_and_firebase_redaction()
     test_tier_id_keeps_only_well_formed_google_tier_ids()
     test_read_account_timeout_and_periodic_transient_tolerance()
+    test_contract_a_oauth_refresh_classification_pre_refresh_debounce_and_enable()
+    test_credential_json_export_and_in_place_rt_reauthorization()
     print("OK")

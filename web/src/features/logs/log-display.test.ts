@@ -4,15 +4,23 @@ import { ERROR_CLASS_TONE, errorClassTone } from '@/lib/log-tone'
 import {
   queueWaitMs,
   cacheCostSplit,
+  cacheReadTokenClass,
+  cacheReadTokenStyle,
+  cacheReadTokenTier,
   cacheWriteSplit,
+  type CacheReadTokenTier,
   chainItemName,
   chainItemStatus,
+  clientSessionLabel,
   dedupeUsageLogs,
+  displayInputTokens,
+  displayTotalTokens,
   finalChainItem,
   finalProviderName,
   formatShortDistance,
   isGeminiTierEquivalentModel,
   isInFlightLog,
+  isStickySelectionReason,
   latencySegments,
   livePhaseBadgeClass,
   livePhaseLabel,
@@ -599,6 +607,13 @@ describe('in-flight log helpers and stable row key', () => {
     expect(statusBadgeTooltip(503, null, null, null)).toBe('HTTP 503')
     expect(selectionReasonLabel('failover')).toBe('故障切换')
     expect(selectionReasonLabel('rust-scheduler')).toBe('Rust 调度器')
+    expect(selectionReasonLabel('session_hit')).toBe('粘性会话')
+    expect(selectionReasonLabel('session_hit_after_wait')).toBe(
+      '粘性会话（排队后命中）'
+    )
+    expect(selectionReasonLabel('session_stand_in_hit')).toBe(
+      '粘性会话（替代节点）'
+    )
     expect(terminalStateLabel('failed_retryable')).toBe('可重试失败')
     expect(stopReasonLabel('end_turn')).toContain('正常结束')
     expect(livePhaseLabel('upstream')).toBe('请求中')
@@ -617,5 +632,128 @@ describe('in-flight log helpers and stable row key', () => {
     const apiFilters = filtersToApi(filters, [])
     expect(apiFilters.q).toBe('rate_limit')
     expect(usageLogFiltersQuery(apiFilters).get('q')).toBe('rate_limit')
+  })
+
+  it('labels Gemini requests without a client session as 第三方', () => {
+    const row = {
+      clientSessionId: null,
+      vmId: 'gemini:gemini-1',
+      model: 'gemini-3-flash',
+      originalModel: null,
+    }
+    expect(clientSessionLabel(row)).toBe('第三方')
+    // Rejected before an account was picked.
+    expect(clientSessionLabel({ ...row, vmId: null })).toBe('第三方')
+    expect(clientSessionLabel({ ...row, clientSessionId: 'abc' })).toBe('abc')
+    expect(
+      clientSessionLabel({ ...row, vmId: 'vm-a-01', model: 'claude-opus-5' })
+    ).toBeNull()
+  })
+
+  it.each([
+    ['sticky', true],
+    ['session_hit', true],
+    ['session_hit_after_wait', true],
+    ['session_stand_in_hit', true],
+    ['tier_ranked', false],
+    ['machine_home_hit', false],
+    ['subagent_follow_parent', false],
+    [null, false],
+    [undefined, false],
+    ['', false],
+  ])('classifies sticky selection reason %s as %s', (reason, expected) => {
+    expect(isStickySelectionReason(reason)).toBe(expected)
+  })
+
+  it('computes displayInputTokens and displayTotalTokens including cached and hidden injected prompt tokens', () => {
+    expect(
+      displayInputTokens({
+        inputTokens: 13,
+        cacheCreationInputTokens: 12400,
+        cacheReadInputTokens: 0,
+      })
+    ).toBe(12413)
+    expect(
+      displayInputTokens({
+        inputTokens: 13,
+        cacheCreationInputTokens: 0,
+        cacheReadInputTokens: 0,
+        actualInputTokens: 11813,
+      })
+    ).toBe(11813)
+    expect(
+      displayTotalTokens({
+        totalTokens: 33,
+        inputTokens: 13,
+        outputTokens: 20,
+        cacheCreationInputTokens: 0,
+        cacheReadInputTokens: 0,
+        actualInputTokens: 11813,
+      })
+    ).toBe(11833)
+  })
+})
+
+describe('progressive cache-read token color scale', () => {
+  it.each<[number | null | undefined, CacheReadTokenTier, string]>([
+    [null, 'none', '0'],
+    [undefined, 'none', '0'],
+    [Number.NaN, 'none', '0'],
+    [Number.POSITIVE_INFINITY, 'none', '0'],
+    [Number.NEGATIVE_INFINITY, 'none', '0'],
+    [-1, 'none', '0'],
+    [0, 'none', '0'],
+    [1, 'low', '<100K'],
+    [99_999, 'low', '<100K'],
+    [100_000, 't100k', '100K+'],
+    [199_999, 't100k', '100K+'],
+    [200_000, 't200k', '200K+'],
+    [299_999, 't200k', '200K+'],
+    [300_000, 't300k', '300K+'],
+    [399_999, 't300k', '300K+'],
+    [400_000, 't400k', '400K+'],
+    [499_999, 't400k', '400K+'],
+    [500_000, 't500k', '500K+'],
+    [749_999, 't500k', '500K+'],
+    [750_000, 't750k', '750K+'],
+    [999_999, 't750k', '750K+'],
+    [1_000_000, 't1m', '1M+'],
+    [1_999_999, 't1m', '1M+'],
+    [2_000_000, 't2m', '2M+'],
+    [5_000_000, 't2m', '2M+'],
+  ])(
+    'maps %s cache-read tokens to tier %s (%s)',
+    (tokens, expectedTier, expectedLabel) => {
+      expect(cacheReadTokenTier(tokens)).toBe(expectedTier)
+      const style = cacheReadTokenStyle(tokens)
+      expect(style.tier).toBe(expectedTier)
+      expect(style.label).toBe(expectedLabel)
+      expect(cacheReadTokenClass(tokens)).toBe(style.className)
+    }
+  )
+
+  it('assigns a distinct color class to every progressive tier above none', () => {
+    const representativeTokens = [
+      0, 50_000, 100_000, 200_000, 300_000, 400_000, 500_000, 750_000,
+      1_000_000, 2_000_000,
+    ]
+    const styles = representativeTokens.map((n) => cacheReadTokenStyle(n))
+    const allClasses = styles.map((s) => s.className)
+    expect(new Set(allClasses).size).toBe(10)
+
+    const progressiveStyles = styles.slice(1)
+    expect(new Set(progressiveStyles.map((s) => s.tier)).size).toBe(9)
+    expect(new Set(progressiveStyles.map((s) => s.className)).size).toBe(9)
+
+    // 100K+ tiers carry explicit dark-mode contrast classes; 1M+ tiers add pill highlight.
+    for (const style of styles.slice(2)) {
+      expect(style.className).toContain('dark:text-')
+    }
+    expect(cacheReadTokenClass(400_000)).toContain('text-amber-600')
+    expect(cacheReadTokenClass(500_000)).toContain('text-orange-600')
+    expect(cacheReadTokenClass(750_000)).toContain('text-rose-600')
+    expect(cacheReadTokenClass(1_000_000)).toContain('bg-fuchsia-100/75')
+    expect(cacheReadTokenClass(2_000_000)).toContain('bg-purple-100/85')
+    expect(cacheReadTokenClass(2_000_000)).toContain('ring-1')
   })
 })

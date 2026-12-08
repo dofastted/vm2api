@@ -1,6 +1,6 @@
 [Unit]
 Description=vm2api Gemini host environments
-After=network-online.target
+After=network-online.target docker.service postgresql.service
 Wants=network-online.target
 
 [Service]

@@ -48,6 +48,7 @@ import {
   verifyOfficialClaudeCode,
 } from './official-cc-verifier.mjs'
 import { modelSupportsMidConversationSystem } from '../protocol/anthropic-policy.mjs'
+import { isOfficialCcBoilerplateSystemBlock, isWrappedSystemReminder } from '../protocol/third-party-system.mjs'
 import { validTimezone } from '../core/timezone.mjs'
 import { normalizeCacheTtl, validateCacheBreakpoints } from '../protocol/cache-ttl.mjs'
 import {
@@ -98,8 +99,11 @@ import {
   OFFICIAL_303_AGENT_IDENTITY,
   OFFICIAL_303_HARNESS,
   OFFICIAL_303_ENV_INSTRUCTIONS,
+  OFFICIAL_321_FULL_AGENT_PROMPT,
+  OFFICIAL_321_LEGACY_SYSTEM_TEXTS,
   buildOfficial303Environment,
   officialModelLine,
+  officialPromptShape,
   profileForPreset,
   renderOfficial303Guidance,
   renderOfficial303MainPrompt,
@@ -165,17 +169,20 @@ export const CLAUDE_CODE_SECURITY_MONITOR_MARKERS = Object.freeze([
   '## Output Format',
 ])
 
-/** Panel map: model id → text appended after Environment. Unlisted models add nothing. */
+/** Panel map: model id → text appended after Environment. Explicit entries win; otherwise falls back to officialModelLine. */
 export function modelEnvExtra(compat = {}, model = '') {
-  const map = compat?.model_env_extra
-  if (!map || typeof map !== 'object' || Array.isArray(map)) return ''
   const id = String(model || '')
     .trim()
     .toLowerCase()
   const slash = id.lastIndexOf('/')
   const key = (slash >= 0 ? id.slice(slash + 1) : id).replace(/\[[^\]]*\]$/, '').replace(/-\d{8}$/, '')
-  const text = map[key]
-  return typeof text === 'string' ? text.trim() : ''
+  const map = compat?.model_env_extra
+  if (map && typeof map === 'object' && !Array.isArray(map) && Object.hasOwn(map, key)) {
+    const text = map[key]
+    return typeof text === 'string' ? text.trim() : ''
+  }
+  if (!key) return ''
+  return officialModelLine(model, { oneM: /\[1m\]$/i.test(id) })
 }
 export const CRS_SYSTEM_INTRO = `You are an interactive agent that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.
 
@@ -522,6 +529,8 @@ const KNOWN_OFFICIAL_SYSTEM_TEXTS = new Set(
   [
     CRS_OFFICIAL_AGENT_PROMPT,
     CRS_OFFICIAL_AGENT_PROMPT_303,
+    OFFICIAL_321_FULL_AGENT_PROMPT,
+    ...OFFICIAL_321_LEGACY_SYSTEM_TEXTS,
     CRS_AGENT_EXPANSION,
     CRS_OFFICIAL_CONTINUATION,
     OFFICIAL_303_HARNESS,
@@ -538,10 +547,11 @@ export function hasEnvironmentSection(text) {
   return /^[ \t]*# Environment\b/m.test(String(text ?? ''))
 }
 
-function dropRewriteSourceText(text, { preserveEnvironment = false } = {}) {
+function dropRewriteSourceText(text, { preserveEnvironment = false, stripOfficialBoilerplate = false } = {}) {
   const next = stripLeakyClientText(text)
   if (preserveEnvironment && hasEnvironmentSection(next)) return next
   if (!next || isKnownOfficialSystemText(next)) return ''
+  if (stripOfficialBoilerplate && !hasEnvironmentSection(next) && isOfficialCcBoilerplateSystemBlock(next)) return ''
   return next
 }
 
@@ -952,17 +962,27 @@ export function personaTemplateVars({
     keep_dynamic_boundary: ['official', 'official_full', OFFICIAL_303_PRESET].includes(preset),
     main_prompt_303: () =>
       isPresetGuidanceEnabled(compat, preset)
-        ? renderOfficial303MainPrompt({ cwd: env?.cwd, memoryDir: env?.memoryDir, entrypoint })
+        ? renderOfficial303MainPrompt({
+            cwd: env?.cwd,
+            memoryDir: env?.memoryDir,
+            entrypoint,
+            model: model || env?.modelId,
+          })
         : OFFICIAL_303_HARNESS,
     harness_303: OFFICIAL_303_HARNESS,
     guidance_303: () =>
       isPresetGuidanceEnabled(compat, preset)
-        ? renderOfficial303Guidance({ cwd: env?.cwd, memoryDir: env?.memoryDir, entrypoint })
+        ? renderOfficial303Guidance({
+            cwd: env?.cwd,
+            memoryDir: env?.memoryDir,
+            entrypoint,
+            model: model || env?.modelId,
+          })
         : '',
     env_303: () => (withEnv ? buildOfficial303Environment(env, { model: model || env?.modelId }) : ''),
     env_instructions_303: () =>
       withEnv && presetFlagEnabled(compat, 'persona_env_instructions_presets', preset)
-        ? OFFICIAL_303_ENV_INSTRUCTIONS
+        ? OFFICIAL_303_ENV_INSTRUCTIONS || ''
         : '',
     env_timezone: () =>
       withEnv && presetFlagEnabled(compat, 'persona_timezone_presets', preset) && env?.timezone
@@ -983,10 +1003,13 @@ export function personaTemplateVars({
  * Real template values for the console preview. Billing is left out (the
  * preview drops billing blocks); request-scoped values stay as placeholders.
  */
-export function personaPreviewVars({ timezone = 'UTC', model = 'claude-sonnet-5' } = {}) {
+export function personaPreviewVars({ timezone = 'UTC', model = 'claude-sonnet-5-5' } = {}) {
+  const effectiveModel = String(model || '').trim() || 'claude-sonnet-5-5'
+  const promptShape = officialPromptShape(effectiveModel)
+  const isFull4x = promptShape === 'full'
   const vars = personaTemplateVars({
-    env: { timezone, modelId: model },
-    model,
+    env: { timezone, modelId: effectiveModel },
+    model: effectiveModel,
     withEnv: true,
     compat: {
       persona_guidance_presets: { official_full: true },
@@ -1006,15 +1029,18 @@ export function personaPreviewVars({ timezone = 'UTC', model = 'claude-sonnet-5'
     env_official: vars.env_official(),
     timezone: timezone || vars.timezone,
     model: vars.model,
+    prompt_shape: promptShape,
     cli_version: vars.cli_version,
-    main_prompt_303: renderOfficial303MainPrompt({ cwd: '', entrypoint: 'cli' }),
-    harness_303: vars.harness_303,
-    guidance_303: renderOfficial303Guidance({ cwd: '', entrypoint: 'cli' }),
+    main_prompt_303: isFull4x
+      ? OFFICIAL_321_FULL_AGENT_PROMPT
+      : renderOfficial303MainPrompt({ cwd: '', entrypoint: 'cli', model: effectiveModel }),
+    harness_303: isFull4x ? OFFICIAL_321_FULL_AGENT_PROMPT : vars.harness_303,
+    guidance_303: isFull4x ? '' : renderOfficial303Guidance({ cwd: '', entrypoint: 'cli', model: effectiveModel }),
     env_303: vars.env_303(),
-    env_instructions_303: OFFICIAL_303_ENV_INSTRUCTIONS,
+    env_instructions_303: OFFICIAL_303_ENV_INSTRUCTIONS || '',
     env_timezone: ` - Timezone: ${timezone}`,
     env_locale: ' - Language: en-US',
-    model_sentence: vars.model_sentence(),
+    model_sentence: officialModelLine(effectiveModel, { oneM: /\[1m\]$/i.test(effectiveModel) }),
   }
 }
 
@@ -1972,7 +1998,13 @@ function mergeTemplateCache(body, templateOwned, cacheTtl) {
     }
     if (ttl !== '1h') short = true
     marked.push(block)
-    if (control.ttl == null && ttl != null) replacements.set(block, { ...block, cache_control: { ...control, ttl } })
+    const dropGlobalScope = ttl !== '1h' && control.scope === 'global'
+    if ((control.ttl == null && ttl != null) || dropGlobalScope) {
+      const nextControl = { ...control }
+      if (control.ttl == null && ttl != null) nextControl.ttl = ttl
+      if (dropGlobalScope) delete nextControl.scope
+      replacements.set(block, { ...block, cache_control: nextControl })
+    }
   })
   for (const block of marked.slice(0, Math.max(0, marked.length - available))) {
     replacements.set(block, withoutMarker(block))
@@ -2101,11 +2133,16 @@ function applyTemplatePersona(
     overwrite: blocks.some((block) => block.role === 'system' && extractTemplateVars(block?.text).includes('env_303')),
     forceTimezone: zero || usesEnv,
   })
+  const hasCustomPresetTemplate = Array.isArray(templates?.[preset]) && templates[preset].length > 0
+  const fixedOfficialTemplate =
+    (preset === 'official' || preset === 'official_full') && !cragDirectReplace && !hasCustomPresetTemplate
   const harness = zero
     ? looksLikeOhMyPiSystem(body.system)
       ? extractSystemTexts(body.system).join('\n\n').trim()
       : ''
-    : thirdPartyClientPrompt(body.system, callerOptions)
+    : fixedOfficialTemplate
+      ? ''
+      : thirdPartyClientPrompt(body.system, callerOptions)
   if (harness) env.timezone = requiredTimezone(identity, facts)
   env.timezone = String(env.timezone || '').trim() || requiredTimezone(identity, facts)
   const hasHarnessBlock = (list) =>
@@ -2182,7 +2219,7 @@ function applyTemplatePersona(
   const renderOptions = { blockVars, templateOwned, usedCallerCache: new Set() }
   let system = renderPersonaTemplate(officialBlocks, vars, renderOptions)
 
-  if (preset === 'official' && !cragDirectReplace) {
+  if (preset === 'official' && !cragDirectReplace && !fixedOfficialTemplate) {
     system = insertOfficialCallerAgent(system, callerAgent, cacheTtl == null ? undefined : { type: 'ephemeral' })
     for (const block of system) templateOwned.add(block)
   }
@@ -2196,11 +2233,18 @@ function applyTemplatePersona(
     outMessages = prependBlocksToFirstUserMessage(outMessages, wrapCallerSystemBlocks(renderedCaller, templateOwned))
   } else {
     const callerText = renderPersonaTemplate(callerBlocks, vars)
-      .map((block) => unwrapSystemReminder(block.text))
+      .map((block) => {
+        const inner = unwrapSystemReminder(block.text)
+        if (!inner) return ''
+        return isWrappedSystemReminder(block.text) ? block.text.trimEnd() : inner
+      })
       .filter(Boolean)
       .join('\n\n')
     if (callerText) {
-      outMessages = prependRawToFirstUserMessage(outMessages, `<system-reminder>\n${callerText}\n</system-reminder>\n`)
+      const wrapped = isWrappedSystemReminder(callerText)
+        ? `${callerText.trimEnd()}\n`
+        : `<system-reminder>\n${callerText}\n</system-reminder>\n`
+      outMessages = prependRawToFirstUserMessage(outMessages, wrapped)
     }
   }
   if (cragDirectReplace) {
@@ -2304,12 +2348,13 @@ export function applyCrsUnofficialPersona(
     chosen.preset === OFFICIAL_303_PRESET ? { ...chosen, preset: templatePresetFor(chosen.preset) } : chosen
   const preserveEnvironment =
     personaUsesTemplate(templateSettings) && !isPresetEnvEnabled(templateSettings.switches, templateSettings.preset)
+  const stripOfficialBoilerplate = templateSettings.preset === 'official' || templateSettings.preset === 'official_full'
   const cleaned = {
     ...body,
     system:
       templateSettings.preset === 'zero'
         ? callerSystemBlocksWithoutBilling(body.system, { stripOfficialIdentity: true })
-        : stripLeakySystem(body.system, { preserveEnvironment }),
+        : stripLeakySystem(body.system, { preserveEnvironment, stripOfficialBoilerplate }),
     messages: sanitizeUnofficialMessages(body.messages),
   }
   if (personaUsesTemplate(templateSettings)) {
@@ -2583,6 +2628,7 @@ export function extractPromptSpecInjectedBlocks({
     const guidance = renderOfficial303Guidance({
       cwd: identity?.cwd || '',
       entrypoint,
+      model: model || outbound?.model || '',
     })
     if (guidance && !outboundJoined.includes(guidance.slice(0, 80))) {
       cachedBlocks.push(guidance)

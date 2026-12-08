@@ -79,7 +79,7 @@ const STAGE_RULES: [string, string, RegExp][] = [
   ['cred', '凭证', /^(凭证 |无 OAuth)/],
   ['proxy', '代理', /^(代理 |未绑定 SOCKS5)/],
   ['model', '模型', /^(模型|prompt=)/],
-  ['send', '发起请求', /^(入站 |loopback |\/v1 loopback)/],
+  ['send', '发起请求', /^(入站 |入站请求 |loopback |\/v1 loopback)/],
   ['result', '结果', /^(成功 |失败 |命中槽 |usage |request_id=)/],
 ]
 

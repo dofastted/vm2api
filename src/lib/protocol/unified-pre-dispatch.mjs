@@ -1,4 +1,5 @@
 /**
+ * @deprecated (legacy; planned removal after v1.5.150)
  * Unified pre-dispatch JEV intercept gate (SSOT).
  *
  * Every public inference, generation, search, and Responses WebSocket frame
@@ -14,7 +15,7 @@ import { keyAllowsVm, vmGroupType } from '../admin/key-scope.mjs'
 import { findAccount } from '../admin/panel-api.mjs'
 import { vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
-import { CLIENT_POOL_BUSY_MESSAGE, makePolicyOverloadError } from '../core/errors.mjs'
+import { makePolicyBlockError, POLICY_BLOCK_MESSAGE } from '../core/errors.mjs'
 import {
   REFUSAL_DEVICE_BLOCK_SETTING,
   REFUSAL_GUARD_SETTING,
@@ -24,6 +25,7 @@ import {
   RISK_AUDIT_SETTING,
   refusalAuditIdentity,
   refusalGuardPolicy,
+  resolveAuditSessionIdentity,
   riskPrincipal,
 } from '../core/refusal-guard.mjs'
 import { DB_INSTANCE_ID, getDb, getPgPool, isDbOpen } from '../db/database.mjs'
@@ -33,7 +35,7 @@ import { RefusalSessionBlocksRepo } from '../db/repos/refusal-session-blocks-rep
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { listVms } from '../vm/vm-registry.mjs'
 import { normalizeJevProfile, runProtocolIntercept } from './intercept-gate.mjs'
-import { JEV_SETTING, readJevConfig, scopeAccountFromVm } from './jev-intercept.mjs'
+import { JEV_SETTING, readJevConfig, scopeAccountFromGeminiEnv, scopeAccountFromVm } from './jev-intercept.mjs'
 
 const TRUSTED_DECISION_TAG = Symbol('vm2api.trusted_pre_dispatch')
 const SETTING_MISSING = Symbol('vm2api.setting_missing')
@@ -111,24 +113,30 @@ function settingCacheKey(db, key) {
   return db?.engine === 'postgres' ? String(key) : `${db?.[DB_INSTANCE_ID] || 'sqlite'}:${key}`
 }
 
+function isCachedSettingFound(wrapped) {
+  if (!wrapped || typeof wrapped !== 'object') return false
+  if (wrapped.__missing || wrapped.found === false) return false
+  return wrapped.found === true || Object.hasOwn(wrapped, 'value')
+}
+
 async function loadSettingWrappedAsync(targetDb, repo, key) {
   const pool = targetDb?.pgPool || (targetDb?.engine === 'postgres' ? getPgPool() : null)
   if (pool && typeof pool.query === 'function') {
     try {
       const res = await pool.query('SELECT value FROM settings WHERE key = $1', [key])
       const row = res?.rows?.[0]
-      if (!row) return { __missing: true }
+      if (!row) return { found: false, value: null }
       try {
-        return { value: JSON.parse(row.value) }
+        return { found: true, value: JSON.parse(row.value) }
       } catch {
-        return { __missing: true }
+        return { found: false, value: null }
       }
     } catch {
       // Fall back to sync SettingsRepo if async pool query fails
     }
   }
   const val = repo.get(key, SETTING_MISSING)
-  return val === SETTING_MISSING ? { __missing: true } : { value: val }
+  return val === SETTING_MISSING ? { found: false, value: null } : { found: true, value: val }
 }
 
 /**
@@ -147,9 +155,9 @@ export function readCachedSettingSync(key, fallback = null, { settings = null, d
   }
   const wrapped = ec.entity.getSettingSync(settingCacheKey(targetDb, key), () => {
     const val = repo.get(key, SETTING_MISSING)
-    return val === SETTING_MISSING ? { __missing: true } : { value: val }
+    return val === SETTING_MISSING ? { found: false, value: null } : { found: true, value: val }
   })
-  if (!wrapped || wrapped.__missing) return fallback
+  if (!isCachedSettingFound(wrapped)) return fallback
   return wrapped.value
 }
 
@@ -166,12 +174,12 @@ export async function readCachedSettingAsync(key, fallback = null, { settings = 
   const ec = resolveEntityCache(cache)
   if (!ec || !ec.enabled || typeof ec.entity.getSetting !== 'function') {
     const wrapped = await loadSettingWrappedAsync(targetDb, repo, key)
-    return !wrapped || wrapped.__missing ? fallback : wrapped.value
+    return !isCachedSettingFound(wrapped) ? fallback : wrapped.value
   }
   const wrapped = await ec.entity.getSetting(settingCacheKey(targetDb, key), () =>
     loadSettingWrappedAsync(targetDb, repo, key),
   )
-  if (!wrapped || wrapped.__missing) return fallback
+  if (!isCachedSettingFound(wrapped)) return fallback
   return wrapped.value
 }
 
@@ -193,16 +201,13 @@ export function clientBlockErrorOf(decision) {
       status: Number(decision?.error?.status) || Number(decision?.status) || 400,
       type: err.type || 'api_error',
       code: err.code || 'api_error',
-      message: err.message || CLIENT_POOL_BUSY_MESSAGE,
+      message: err.message || POLICY_BLOCK_MESSAGE,
       details: hasDetails ? err.details : undefined,
       requestId: err.request_id || undefined,
       body: decision.error.body,
     }
   }
-  const fallback = makePolicyOverloadError({
-    requestId: decision?.audit_id || undefined,
-    retryAfterSec: decision?.retry_after_sec,
-  })
+  const fallback = makePolicyBlockError({ requestId: decision?.audit_id || undefined })
   return {
     status: fallback.status,
     type: fallback.body.error.type,
@@ -331,6 +336,24 @@ export function projectCandidateAccounts({
   return accounts
 }
 
+export function projectGeminiCandidateAccounts(geminiEnvs = [], { allowedEnvIds = null, ownerScope = null } = {}) {
+  const allowed =
+    allowedEnvIds instanceof Set ? allowedEnvIds : Array.isArray(allowedEnvIds) ? new Set(allowedEnvIds) : null
+  const accounts = []
+  for (const env of Array.isArray(geminiEnvs) ? geminiEnvs : []) {
+    if (!env || typeof env !== 'object') continue
+    if (env.schedulable === false || env.enabled === false) continue
+    if (env.auth_state && env.auth_state !== 'authorized') continue
+    const envId = String(env.id || env.env_id || '').trim()
+    if (!envId) continue
+    if (allowed && !allowed.has(envId)) continue
+    if (ownerScope && !vmMatchesOwnerScope(env, ownerScope)) continue
+    const account = scopeAccountFromGeminiEnv(env)
+    if (account) accounts.push(account)
+  }
+  return accounts
+}
+
 function sealDecision(decision) {
   Object.defineProperty(decision, TRUSTED_DECISION_TAG, {
     value: true,
@@ -439,7 +462,7 @@ export async function runUnifiedPreDispatch({
     .trim()
     .toLowerCase()
   const effectiveProfile = normalizeJevProfile(poolJevProfile)
-  const resolvedIdentity =
+  const baseIdentity =
     identity ||
     refusalAuditIdentity({
       inbound,
@@ -447,6 +470,19 @@ export async function runUnifiedPreDispatch({
       headers,
       principal: req ? riskPrincipal(req) : '',
     })
+  const resolvedIdentity =
+    effectiveChannel === 'gemini' && !baseIdentity?.sessionId
+      ? resolveAuditSessionIdentity({
+          inbound,
+          body,
+          headers,
+          identity: baseIdentity,
+          principal: baseIdentity?.principal || (req ? riskPrincipal(req) : ''),
+          channel: 'gemini',
+          apiKeyId: req?.apiKeyRecord?.id || '',
+          model: body?.model || inbound?.model || '',
+        })
+      : baseIdentity
   const [resolvedJev, resolvedPolicy] = await Promise.all([
     mandatoryOnly ? null : jev !== undefined ? jev : readRuntimeJevConfigAsync(settings),
     policy || readRuntimeRefusalPolicyAsync(settings),
@@ -457,7 +493,7 @@ export async function runUnifiedPreDispatch({
   const forceGate =
     enforceHardAndJev !== undefined
       ? enforceHardAndJev === true
-      : effectiveChannel === 'gemini' || effectiveChannel === 'search' || effectiveChannel === 'images'
+      : effectiveChannel === 'search' || effectiveChannel === 'images'
   const effectiveSkipDistill =
     skipDistill !== undefined ? skipDistill === true : effectiveChannel === 'search' || effectiveChannel === 'images'
 
@@ -488,6 +524,7 @@ export async function runUnifiedPreDispatch({
     mandatoryOnly,
     skipMandatory,
     backend,
+    channel: effectiveChannel,
     ...(openaiPlatform !== undefined ? { openaiPlatform } : {}),
     ...(fetchImpl !== undefined ? { fetchImpl } : {}),
     ...(now !== undefined ? { now } : {}),

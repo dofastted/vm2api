@@ -18,6 +18,8 @@ import { isContentPolicyErrorCode } from '../core/refusal-guard.mjs'
 import { isPlanLimitMessage, parseLimitResetFromMessage, parseResetMs } from './quota-window.mjs'
 import { attachFailureDecision, isGrantRevokedText } from './unit-decision.mjs'
 
+export const BARE_429_COOLDOWN_MS = 8_000
+
 const ENTITLEMENT_PATTERNS = [
   /extra usage required/i,
   /usage credits? (?:are )?required/i,
@@ -76,6 +78,14 @@ const ORGANIZATION_DISABLED_PATTERNS = [
   /account_deactivated/i,
   /workspace_deactivated/i,
 ]
+
+// Anthropic withholds replies until the account holder passes verification.
+const ACCOUNT_VERIFICATION_PATTERNS = [/portal\.anthropic\.com\/verify/i, /anthropic verification portal/i]
+
+export function isAccountVerificationText(text) {
+  const blob = String(text || '')
+  return ACCOUNT_VERIFICATION_PATTERNS.some((pattern) => pattern.test(blob))
+}
 
 // Static Pydantic / request-schema validation 400s fail the same way on every
 // healthy slot and must not open the unit circuit breaker.
@@ -262,7 +272,7 @@ function refusalCodes(result, code, workerCode) {
   ]
 }
 
-const PROXY_EDGE_403_RE = /<html|<!doctype|cloudflare|cf-ray|just a moment|proxy/i
+const PROXY_EDGE_403_RE = /<html|<!doctype|cloudflare|cf-ray|just a moment|proxy|captcha|turnstile|challenge-platform/i
 
 /** True when a 403 payload looks like an HTML, Cloudflare, or proxy-edge block. */
 export function isProxyEdge403Text(text) {
@@ -562,6 +572,28 @@ function classifyUpstreamResultRaw(
   if (licenseCode === 'license_invalid' && result.license_retried === true && !result.committed) {
     return continueWithoutCooldown({ scope: 'worker', reason: 'license_invalid', retrySameAccount: false })
   }
+  // CRAG V5.1 locks one process to its initial account_uuid and returns 409
+  // principal_identity_drift if credentials.json switched accounts without a
+  // kernel restart. That is a local slot state error (never reached upstream),
+  // not a caller 4xx: fail over immediately via node-scoped circuit without
+  // account-wide cooldown (multiple slots may share the same account_uuid).
+  if (
+    status === 409 &&
+    !result.committed &&
+    (code === 'principal_identity_drift' ||
+      workerCode === 'principal_identity_drift' ||
+      result?.body?.error?.type === 'principal_identity_drift' ||
+      /drifted from locked principal/i.test(message))
+  ) {
+    return {
+      scope: 'worker',
+      action: 'continue',
+      reason: 'principal_identity_drift',
+      cooldownUntil: null,
+      retrySameAccount: false,
+      circuit: true,
+    }
+  }
   if (/Claude native launch failed/i.test(message)) {
     return {
       scope: 'worker',
@@ -625,6 +657,21 @@ function classifyUpstreamResultRaw(
       detail: { status, message: message.slice(0, 500) },
     }
   }
+  // Only the account holder can lift this, so a timed cooldown just re-burns the
+  // slot. Recoverable, so the reason must not contain `verification_required`:
+  // classifyErrorClass maps that to permanent_ban.
+  if (status === 403 && isAccountVerificationText(message)) {
+    return {
+      scope: 'account',
+      action: result.committed ? 'stop' : 'continue',
+      reason: 'account_verification',
+      cooldownUntil: null,
+      retrySameAccount: false,
+      pauseSchedule: true,
+      circuit: true,
+      detail: { status, message: message.slice(0, 500) },
+    }
+  }
   if (isGrantRevokedText(hay) || /authentication_error/i.test(hay) || status === 401) {
     if (isUnconfirmedAuthFailure(result)) {
       return {
@@ -658,8 +705,8 @@ function classifyUpstreamResultRaw(
     }
   }
   // Plan limit arrives as 429, as a kernel 502 provider_error, or (pre-restore)
-  // as 200 + SSE error. The text decides, not the status.
-  if (isPlanLimitMessage(message)) {
+  // as 200 + SSE error. Never let an upstream HTTP 400 body trigger failover.
+  if (status !== 400 && isPlanLimitMessage(message)) {
     return {
       scope: 'account',
       action: 'continue-and-cooldown',
@@ -923,12 +970,13 @@ function classifyUpstreamResultRaw(
     }
     return {
       scope: 'account',
-      action: 'continue',
+      action: 'continue-and-cooldown',
       reason: 'rate_limited_unknown',
-      // Retry-After says when to retry this request, not which models are
-      // exhausted. The usage probe resolves the window without parking
-      // unrelated models on the account.
-      cooldownUntil: null,
+      // Bounded short cooldown stops concurrent requests from hammering a
+      // bare-429 account while never honoring long Retry-After headers or
+      // parking unrelated models for long windows; the usage probe resolves
+      // any deeper quota limit asynchronously.
+      cooldownUntil: now + BARE_429_COOLDOWN_MS,
       retrySameAccount: false,
     }
   }

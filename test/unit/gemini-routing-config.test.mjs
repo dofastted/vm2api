@@ -161,6 +161,28 @@ test('routing-config defaults, validation, merge, and protocol gating', () => {
   assert.equal(disabledUsage.pool.usage_probe_interval_secs, 0)
 })
 
+test('Gemini routing drops legacy account cooldown on load and merge', () => {
+  const saved = { failover: { account_cooldown_ms: 300_000, quota_cooldown_ms: 120_000 } }
+  const normalized = normalizeGeminiRouting(saved)
+  assert.equal(Object.hasOwn(normalized.failover, 'account_cooldown_ms'), false)
+  assert.equal(normalized.failover.quota_cooldown_ms, 120_000)
+
+  const merged = mergeGeminiRouting(saved, { failover: { account_cooldown_ms: 600_000 } })
+  assert.deepEqual(merged.failover, normalized.failover)
+})
+
+test('Gemini routing validation ignores legacy account cooldown even outside its old range', () => {
+  assert.doesNotThrow(() => validateGeminiRoutingPatch({ gemini: { failover: { account_cooldown_ms: 0 } } }))
+})
+
+test('Gemini routing validation still enforces the quota cooldown range', () => {
+  assert.throws(() => validateGeminiRoutingPatch({ gemini: { failover: { quota_cooldown_ms: 4_999 } } }), {
+    code: 'invalid_gemini_failover',
+    message: /gemini\.failover\.quota_cooldown_ms/,
+  })
+  assert.doesNotThrow(() => validateGeminiRoutingPatch({ gemini: { failover: { quota_cooldown_ms: 60_000 } } }))
+})
+
 test('Gemini scheduler honors balanced, fill, round_robin, sticky TTL, and gateway_policy', async () => {
   const envs = [
     {
@@ -506,4 +528,697 @@ test('Gemini usage-probe monitor: dynamic schedule, whitelist, single-flight, co
   assert.equal(manualNonWl.ok, true)
 
   monitor.stop()
+})
+
+test('gemini.waf_sanitizer defaults, fail-closed validation, non-clobbering merge, and preview HTTP endpoint/RBAC', async () => {
+  // 1. Defaults and shipped routing.json alignment
+  const def = normalizeGeminiRouting({})
+  assert.deepEqual(def.waf_sanitizer, {
+    enabled: true,
+    strip_billing_headers: true,
+    strip_ctf_policy: 'auto',
+    rewrite_agent_guidelines: true,
+    rewrite_codemode: true,
+    text_data_url_mode: 'attach',
+    sanitize_tools_description: true,
+    apply_to_google_direct: false,
+    custom_rules: [],
+  })
+  const shippedRouting = JSON.parse(fs.readFileSync(new URL('../../src/config/routing.json', import.meta.url), 'utf8'))
+  assert.deepEqual(shippedRouting.gemini.waf_sanitizer, def.waf_sanitizer)
+
+  // 2. One single-violation counterexample per validation rule (code-standards.md §2 rule 15)
+  const invalidPatches = [
+    { waf_sanitizer: null },
+    { waf_sanitizer: [] },
+    { waf_sanitizer: { enabled: 'yes' } },
+    { waf_sanitizer: { strip_billing_headers: 1 } },
+    { waf_sanitizer: { rewrite_agent_guidelines: 'true' } },
+    { waf_sanitizer: { rewrite_codemode: 0 } },
+    { waf_sanitizer: { sanitize_tools_description: null } },
+    { waf_sanitizer: { apply_to_google_direct: 'false' } },
+    { waf_sanitizer: { strip_ctf_policy: 'strict_all' } },
+    { waf_sanitizer: { text_data_url_mode: 'inline' } },
+    { waf_sanitizer: { custom_rules: 'not-array' } },
+    {
+      waf_sanitizer: {
+        custom_rules: Array.from({ length: 65 }, (_, i) => ({
+          id: `r-${i}`,
+          enabled: true,
+          scope: 'all',
+          pattern: `tok-${i}`,
+          replacement: '',
+        })),
+      },
+    },
+    { waf_sanitizer: { custom_rules: [null] } },
+    { waf_sanitizer: { custom_rules: [{ id: 123, pattern: 'foo' }] } },
+    { waf_sanitizer: { custom_rules: [{ id: 'bad id!', pattern: 'foo' }] } },
+    {
+      waf_sanitizer: {
+        custom_rules: [
+          { id: 'dup-1', pattern: 'foo' },
+          { id: 'dup-1', pattern: 'bar' },
+        ],
+      },
+    },
+    { waf_sanitizer: { custom_rules: [{ label: 123, pattern: 'foo' }] } },
+    { waf_sanitizer: { custom_rules: [{ label: 'x'.repeat(129), pattern: 'foo' }] } },
+    { waf_sanitizer: { custom_rules: [{ enabled: 'yes', pattern: 'foo' }] } },
+    { waf_sanitizer: { custom_rules: [{ scope: 'system', pattern: 'foo' }] } },
+    { waf_sanitizer: { custom_rules: [{ pattern: '' }] } },
+    { waf_sanitizer: { custom_rules: [{ pattern: 'x'.repeat(8193) }] } },
+    { waf_sanitizer: { custom_rules: [{ pattern: '*' }] } },
+    { waf_sanitizer: { custom_rules: [{ pattern: '***' }] } },
+    { waf_sanitizer: { custom_rules: [{ pattern: 'foo', replacement: 42 }] } },
+    { waf_sanitizer: { custom_rules: [{ pattern: 'foo', replacement: 'x'.repeat(16385) }] } },
+  ]
+  for (const patch of invalidPatches) {
+    assert.throws(
+      () => validateGeminiRoutingPatch({ gemini: patch }),
+      { code: 'invalid_gemini_waf_sanitizer' },
+      `expected fail-closed rejection for ${JSON.stringify(patch).slice(0, 120)}`,
+    )
+  }
+
+  // Legacy boolean `apply_to_google_direct: true` is accepted without 400 and normalized to false
+  assert.doesNotThrow(() =>
+    validateGeminiRoutingPatch({
+      gemini: { waf_sanitizer: { apply_to_google_direct: true } },
+    }),
+  )
+  assert.equal(
+    mergeGeminiRouting(DEFAULT_GEMINI_ROUTING, { waf_sanitizer: { apply_to_google_direct: true } }).waf_sanitizer
+      .apply_to_google_direct,
+    false,
+  )
+  assert.equal(
+    normalizeGeminiRouting({ waf_sanitizer: { apply_to_google_direct: true } }).waf_sanitizer.apply_to_google_direct,
+    false,
+  )
+
+  // Valid patch with omitted id, escaped literal star, and empty replacement succeeds
+  assert.doesNotThrow(() =>
+    validateGeminiRoutingPatch({
+      gemini: {
+        waf_sanitizer: {
+          strip_ctf_policy: 'harness_only',
+          text_data_url_mode: 'omit',
+          custom_rules: [
+            { label: '删除自定义头', enabled: true, scope: 'prompt', pattern: 'x-my-*: *', replacement: '' },
+            { id: 'waf-rule-1', enabled: true, scope: 'tools', pattern: 'literal\\*token', replacement: 'safe' },
+          ],
+        },
+      },
+    }),
+  )
+
+  // 3. Partial merge preserves sibling gemini sections & generates collision-free auto IDs
+  const existing = mergeGeminiRouting(DEFAULT_GEMINI_ROUTING, {
+    pool: { strategy: 'fill', accounts_per_daemon: 25 },
+    sticky: { enabled: false, ttl_seconds: 900 },
+  })
+  const merged = mergeGeminiRouting(existing, {
+    waf_sanitizer: {
+      strip_ctf_policy: 'all',
+      custom_rules: [
+        { label: '自动编号', enabled: true, scope: 'prompt', pattern: 'foo*', replacement: 'bar' },
+        { id: 'waf-rule-1', label: '显式编号', enabled: true, scope: 'tools', pattern: 'baz', replacement: '' },
+      ],
+    },
+  })
+  assert.equal(merged.pool.strategy, 'fill')
+  assert.equal(merged.pool.accounts_per_daemon, 25)
+  assert.equal(merged.sticky.enabled, false)
+  assert.equal(merged.waf_sanitizer.strip_ctf_policy, 'all')
+  assert.equal(merged.waf_sanitizer.strip_billing_headers, true)
+  assert.equal(merged.waf_sanitizer.custom_rules.length, 2)
+  assert.equal(
+    merged.waf_sanitizer.custom_rules[0].id,
+    'waf-rule-2',
+    'auto id avoids collision with explicit waf-rule-1',
+  )
+  assert.equal(merged.waf_sanitizer.custom_rules[1].id, 'waf-rule-1')
+
+  // 4. Panel ACL & POST /api/panel/gemini/waf-sanitizer/preview HTTP handler
+  assert.equal(authorizePanelRoute('POST', '/api/panel/gemini/waf-sanitizer/preview', 'admin').ok, true)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/gemini/waf-sanitizer/preview', 'super').ok, false)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/gemini/waf-sanitizer/preview', 'user').ok, false)
+
+  const liveRouting = {
+    compatibility: { craggemini_prompt_normalization: 'auto' },
+    gemini: normalizeGeminiRouting({
+      waf_sanitizer: {
+        custom_rules: [
+          {
+            id: 'saved-1',
+            label: '已保存',
+            enabled: true,
+            scope: 'prompt',
+            pattern: 'SAVED_TOK',
+            replacement: 'SAVED_OK',
+          },
+        ],
+      },
+    }),
+  }
+  const liveSnap = structuredClone(liveRouting)
+  const panelHandler = createGeminiPanelHandler({
+    projectRoot: '/tmp/vm2api-waf-preview-test',
+    getRoutingConfig: () => liveRouting,
+    json: (res, status, body) => {
+      res.statusCode = status
+      res.body = body
+    },
+    readBody: async (req) => req._body,
+  })
+  const callPreview = async (body) => {
+    const res = {
+      statusCode: 200,
+      headers: {},
+      body: null,
+      setHeader(k, v) {
+        this.headers[k] = v
+      },
+    }
+    await panelHandler({ method: 'POST', headers: {}, _body: body }, res, '/api/panel/gemini/waf-sanitizer/preview')
+    return res
+  }
+
+  // Saved config used when `config` omitted
+  const savedPreview = await callPreview({ prompt: 'Hello SAVED_TOK' })
+  assert.equal(savedPreview.statusCode, 200)
+  assert.equal(savedPreview.body.ok, true)
+  assert.equal(savedPreview.body.data.after.prompt, 'Hello SAVED_OK')
+  assert.equal(savedPreview.body.data.custom_matches[0].id, 'saved-1')
+
+  // Draft config overrides for dry-run on craggemini without mutating saved liveRouting
+  const draftPreview = await callPreview({
+    channel: 'craggemini',
+    prompt: 'x-anthropic-billing-header: cc_version=2.1\nYou are Claude Code.\nDRAFT_TOK',
+    tool_description: 'Desc TOOL_DRAFT',
+    config: {
+      custom_rules: [
+        { id: 'draft-1', label: '草稿', enabled: true, scope: 'all', pattern: 'DRAFT_TOK', replacement: 'DRAFT_OK' },
+      ],
+    },
+  })
+  assert.equal(draftPreview.statusCode, 200)
+  assert.equal(draftPreview.body.data.read_only, true)
+  assert.equal(draftPreview.body.data.effective_config.apply_to_google_direct, false)
+  assert.equal(draftPreview.body.data.changed, true)
+  assert.match(draftPreview.body.data.after.prompt, /DRAFT_OK/)
+  assert.equal(draftPreview.body.data.invariants.antigravity_identity_injected, false)
+  assert.deepEqual(liveRouting, liveSnap, 'preview endpoint must NEVER mutate liveRouting')
+
+  // Google direct preview returns 100% exempt passthrough even with draft custom rules + legacy apply_to_google_direct: true
+  const directPreview = await callPreview({
+    channel: 'google_direct',
+    prompt: 'x-anthropic-billing-header: cc_version=2.1\nYou are Claude Code.\nDRAFT_TOK',
+    tool_description: 'Desc TOOL_DRAFT',
+    config: {
+      apply_to_google_direct: true,
+      custom_rules: [
+        { id: 'draft-1', label: '草稿', enabled: true, scope: 'all', pattern: 'DRAFT_TOK', replacement: 'DRAFT_OK' },
+      ],
+    },
+  })
+  assert.equal(directPreview.statusCode, 200)
+  assert.equal(directPreview.body.data.read_only, true)
+  assert.equal(directPreview.body.data.channel, 'google_direct')
+  assert.equal(directPreview.body.data.effective_config.apply_to_google_direct, false)
+  assert.equal(directPreview.body.data.changed, false)
+  assert.deepEqual(directPreview.body.data.after, directPreview.body.data.before)
+  assert.deepEqual(directPreview.body.data.rules_applied, [])
+  assert.deepEqual(directPreview.body.data.custom_matches, [])
+  assert.equal(directPreview.body.data.invariants.antigravity_identity_injected, false)
+  assert.deepEqual(liveRouting, liveSnap, 'direct preview endpoint must NEVER mutate liveRouting')
+
+  // Invalid inputs return 400 with exact error codes
+  const badObj = await callPreview(['not-an-object'])
+  assert.equal(badObj.statusCode, 400)
+  assert.equal(badObj.body.error.code, 'invalid_request')
+
+  const badRule = await callPreview({ prompt: 'hi', config: { custom_rules: [{ pattern: '*' }] } })
+  assert.equal(badRule.statusCode, 400)
+  assert.equal(badRule.body.error.code, 'invalid_gemini_waf_sanitizer')
+})
+
+test('Gemini usage probe monitor aborts underlying hostClient request on timeout and stays compatible with signal-ignoring mocks', async (t) => {
+  // Keep Node 22's event loop alive while awaiting runWithAbortTimeout's unref'd timer.
+  const keepAlive = setTimeout(() => {}, 10_000)
+  t.after(() => clearTimeout(keepAlive))
+  const envs = [
+    {
+      id: 'gem-abort',
+      auth_method: 'oauth',
+      auth_state: 'authorized',
+      proxy_id: 'px-1',
+      status: 'running',
+    },
+  ]
+
+  // 1) hostClient.usageProbe receives AbortSignal and is aborted when timeout elapses
+  let receivedSignal = null
+  const hostMonitor = createGeminiUsageProbeMonitor({
+    getPolicy: () => normalizeGeminiRouting({ pool: { usage_probe_interval_secs: 0, usage_probe_timeout_ms: 5_000 } }),
+    listEnvironments: async () => envs,
+    hostClient: {
+      usageProbe: (_id, opts) => {
+        receivedSignal = opts.signal
+        return new Promise((_resolve, reject) => {
+          opts.signal?.addEventListener(
+            'abort',
+            () => reject(Object.assign(new Error('aborted'), { code: 'ABORT_ERR' })),
+            { once: true },
+          )
+        })
+      },
+    },
+  })
+  const abortedRes = await hostMonitor.probeAccount('gem-abort', { timeoutMs: 40 })
+  assert.equal(abortedRes.ok, false)
+  assert.equal(abortedRes.error, 'gemini_usage_probe_timeout')
+  assert.ok(receivedSignal instanceof AbortSignal, 'hostClient.usageProbe must receive an AbortSignal')
+  assert.equal(receivedSignal.aborted, true, 'signal must be aborted once probe times out')
+  assert.equal(receivedSignal.reason?.code, 'gemini_usage_probe_timeout')
+
+  // 2) Legacy probeOne mock that ignores signal still times out cleanly
+  const legacyMonitor = createGeminiUsageProbeMonitor({
+    getPolicy: () => normalizeGeminiRouting({ pool: { usage_probe_interval_secs: 0, usage_probe_timeout_ms: 5_000 } }),
+    listEnvironments: async () => envs,
+    probeOne: () => new Promise(() => {}),
+  })
+  const legacyRes = await legacyMonitor.probeAccount('gem-abort', { timeoutMs: 40 })
+  assert.equal(legacyRes.ok, false)
+  assert.equal(legacyRes.error, 'gemini_usage_probe_timeout')
+})
+
+test('IMG-1 / IMG-4 / IMG-6: shipped routing.json SSOT, geminiKeyAllowsPath, and real default handleImages -> UDS /internal/v1/accounts/:id/images/*', async (t) => {
+  const http = await import('node:http')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const { EventEmitter } = await import('node:events')
+  const { Readable } = await import('node:stream')
+  const { resolveMaterializeRemoteImages } = await import('../../src/lib/gemini/routing-config.mjs')
+  const { geminiKeyAllowsPath } = await import('../../src/lib/gemini/routes.mjs')
+  const { createHandleProtocol } = await import('../../src/lib/protocol/handle-protocol.mjs')
+
+  // IMG-6 & IMG-4 shipped routing.json SSOT defaults
+  const shipped = JSON.parse(fs.readFileSync(new URL('../../src/config/routing.json', import.meta.url), 'utf8'))
+  assert.equal(shipped.gemini.shm.request_mb, 16)
+  assert.equal(shipped.compatibility.materialize_remote_images, true)
+  assert.equal(resolveMaterializeRemoteImages({}), true)
+  assert.equal(resolveMaterializeRemoteImages({ compatibility: { materialize_remote_images: false } }), false)
+
+  // IMG-1 geminiKeyAllowsPath allows POST /v1/images/{generations,edits} only
+  assert.equal(geminiKeyAllowsPath('/v1/images/generations', 'POST'), true)
+  assert.equal(geminiKeyAllowsPath('/v1/images/edits', 'POST'), true)
+  assert.equal(geminiKeyAllowsPath('/images/generations', 'POST'), true)
+  assert.equal(geminiKeyAllowsPath('/images/edits', 'POST'), true)
+  assert.equal(geminiKeyAllowsPath('/v1/images/generations', 'GET'), false)
+
+  if (process.platform === 'win32') return
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-gem-img-'))
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+  const sockPath = path.join(tmpDir, 'kernel.sock')
+  const token = 'a'.repeat(32)
+  const received = []
+  let failFirstAccount = false
+  const udsServer = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      received.push({ method: req.method, url: req.url, headers: req.headers, body: parsed })
+      if (failFirstAccount && req.url.includes('/gem-img-1/')) {
+        res.writeHead(503, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: { code: 'upstream_unavailable', message: 'busy' } }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          created: 1700000000,
+          data: [{ b64_json: 'iVBORw0KGgo=' }],
+          usage: { input_tokens: 10, output_tokens: 20, total_tokens: 30 },
+        }),
+      )
+    })
+  })
+  await new Promise((resolve) => udsServer.listen(sockPath, resolve))
+  t.after(() => new Promise((resolve) => udsServer.close(resolve)))
+
+  const envs = [
+    {
+      id: 'gem-img-1',
+      name: 'Img1',
+      proxy_id: 'px-1',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      runtime_ready: true,
+      models_discovered: true,
+      max_concurrency: 4,
+      capabilities: ['streaming'],
+      models: ['gemini-3.1-flash-image'],
+    },
+    {
+      id: 'gem-img-2',
+      name: 'Img2',
+      proxy_id: 'px-1',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      runtime_ready: true,
+      models_discovered: true,
+      max_concurrency: 4,
+      capabilities: ['streaming'],
+      models: ['gemini-3.1-flash-image'],
+    },
+  ]
+  let routing = {
+    gemini: normalizeGeminiRouting({}),
+    compatibility: { materialize_remote_images: true },
+  }
+  const mockRt = createMockSchedulerRuntime({ getRoutingConfig: () => routing, maxConcurrency: 4 })
+  const recordedKeyUsages = []
+  const mockApiKeyStore = {
+    acquireAsync: async () => ({ ok: true }),
+    release: () => {},
+    recordUsage: (rec, usage, opts) => {
+      recordedKeyUsages.push({ keyId: rec?.id || null, usage, opts })
+    },
+  }
+  const geminiScheduler = createGeminiScheduler({
+    schedulerRuntime: mockRt,
+    getRoutingConfig: () => routing,
+    apiKeyStore: mockApiKeyStore,
+    groupsRepo: { rateMultiplier: (gid) => (gid === 2 ? 1.5 : 1) },
+    resolveProxy: () => 'socks5h://u:p@192.0.2.11:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload?.id) || null
+      if (op === 'infer-target') {
+        return {
+          direct: true,
+          socket_path: sockPath,
+          token,
+          account_id: payload.id,
+          message_path: `/internal/v1/accounts/${payload.id}/messages`,
+          cancel_path: `/internal/v1/accounts/${payload.id}/cancel`,
+          capabilities: ['anthropic_wire'],
+        }
+      }
+      return {}
+    },
+    callHostStream: async () => {
+      throw new Error('unexpected python fallback')
+    },
+  })
+
+  // Real default wiring in createHandleProtocol (NO mock handleGeminiImages injected!)
+  const logs = []
+  const routeStats = { errors: 0, requests: 0, by_route: {} }
+  const { handleImages } = createHandleProtocol({
+    geminiScheduler,
+    getSchedulerRuntime: () => mockRt,
+    getRoutingConfig: () => routing,
+    cfg: { paths: { project: tmpDir }, limits: { max_body_bytes: 16 * 1024 * 1024 } },
+    groupsRepo: { rateMultiplier: (gid) => (gid === 2 ? 1.5 : 1) },
+    slotRegistry: {
+      resolveSlotIdentity: (slotId) =>
+        slotId === 'gemini:gem-img-1' || slotId === 'gemini:gem-img-2'
+          ? { slot_code: `g-${slotId.slice(-1)}`, email: `${slotId.slice(7)}@gmail.com` }
+          : null,
+    },
+    stats: routeStats,
+    requestLog: {
+      start: () => ({ request_id: 'req-img-test' }),
+      finish: (_ctx, entry) => logs.push(entry),
+      abort: () => {},
+      enabled: true,
+    },
+    requireAuth: async () => true,
+    requireAuthAsync: async () => true,
+    json: (res, status, payload) => {
+      res.statusCode = status
+      res.body = payload
+      res.headersSent = true
+      res.writableEnded = true
+      res.writableFinished = true
+      res.emit?.('finish')
+    },
+  })
+
+  const sendReq = async ({
+    kind,
+    pathName,
+    keyRecord,
+    keyKind = 'managed',
+    rawBuf,
+    contentType = 'application/json',
+  }) => {
+    const req = Readable.from([rawBuf])
+    req.method = 'POST'
+    req.url = pathName
+    req.headers = { 'content-type': contentType }
+    req.apiKeyKind = keyKind
+    req.apiKeyRecord = keyRecord
+    const res = Object.assign(new EventEmitter(), {
+      statusCode: 0,
+      body: null,
+      headers: {},
+      headersSent: false,
+      writableEnded: false,
+      writableFinished: false,
+      setHeader(k, v) {
+        this.headers[k] = v
+      },
+    })
+    await handleImages(req, res, pathName, kind)
+    return res
+  }
+
+  // 1. POST /v1/images/generations with gemini key + nano-banana-2 alias -> UDS /internal/v1/accounts/:id/images/generations
+  const genRes = await sendReq({
+    kind: 'generations',
+    pathName: '/v1/images/generations',
+    keyRecord: { id: 'k-gem', group_id: 2, group_type: 'gemini' },
+    rawBuf: Buffer.from(JSON.stringify({ model: 'nano-banana-2', prompt: 'a tiny star' })),
+  })
+  assert.equal(genRes.statusCode, 200)
+  assert.equal(genRes.body.data[0].b64_json, 'iVBORw0KGgo=')
+  assert.match(received[0].url, /^\/internal\/v1\/accounts\/gem-img-[12]\/images\/generations$/)
+  assert.equal(received[0].headers['x-kin-internal-token'], token)
+  assert.equal(received[0].body.model, 'gemini-3.1-flash-image')
+  const genLog = logs[logs.length - 1]
+  assert.equal(genLog.via, 'gemini-images')
+  assert.match(String(genLog.vm_id), /^gemini:gem-img-[12]$/)
+  assert.equal(genLog.final_account_id, genLog.account_id)
+  assert.equal(genLog.requested_model, 'nano-banana-2')
+  assert.equal(genLog.upstream_model, 'gemini-3.1-flash-image')
+  assert.match(String(genLog.slot_code), /^g-[12]$/)
+  assert.match(String(genLog.usage_account_id), /^gemini:email:gem-img-[12]@gmail\.com$/)
+  assert.equal(routeStats.requests, 1)
+  assert.equal(routeStats.by_route['openai.images'], 1)
+  assert.equal(recordedKeyUsages.length, 1)
+  assert.equal(recordedKeyUsages[0].keyId, 'k-gem')
+  assert.deepEqual(recordedKeyUsages[0].usage, { input_tokens: 10, output_tokens: 20 })
+  assert.equal(recordedKeyUsages[0].opts?.model, 'gemini-3.1-flash-image')
+  assert.equal(recordedKeyUsages[0].opts?.rateMultiplier, 1.5)
+  assert.equal(recordedKeyUsages[0].opts?.via, 'gemini-images')
+  // 2. POST /v1/images/edits multipart GIF89a succeeds for Gemini
+  const gifBytes = Buffer.from('GIF89a\x01\x00\x01\x00')
+  const gemForm = new FormData()
+  gemForm.append('model', 'gemini-3.1-flash-image')
+  gemForm.append('prompt', 'recolor')
+  gemForm.append('image', new Blob([gifBytes]), 'a.gif')
+  const gemFormReq = new Request('http://local/', { method: 'POST', body: gemForm })
+  const editRes = await sendReq({
+    kind: 'edits',
+    pathName: '/v1/images/edits',
+    keyRecord: { id: 'k-all', group_type: 'all' },
+    rawBuf: Buffer.from(await gemFormReq.arrayBuffer()),
+    contentType: gemFormReq.headers.get('content-type'),
+  })
+  assert.equal(editRes.statusCode, 200)
+  assert.match(received[1].url, /^\/internal\/v1\/accounts\/gem-img-[12]\/images\/edits$/)
+  assert.equal(received[1].body.images[0].image_url, `data:image/gif;base64,${gifBytes.toString('base64')}`)
+
+  // 3. POST /v1/images/edits multipart GIF89a still rejected for Codex gpt-image-* models
+  const codexForm = new FormData()
+  codexForm.append('model', 'gpt-image-2.5-flare')
+  codexForm.append('prompt', 'recolor')
+  codexForm.append('image', new Blob([gifBytes]), 'a.gif')
+  const codexFormReq = new Request('http://local/', { method: 'POST', body: codexForm })
+  const codexGifRes = await sendReq({
+    kind: 'edits',
+    pathName: '/v1/images/edits',
+    keyRecord: { id: 'k-all', group_type: 'all' },
+    rawBuf: Buffer.from(await codexFormReq.arrayBuffer()),
+    contentType: codexFormReq.headers.get('content-type'),
+  })
+  assert.equal(codexGifRes.statusCode, 400)
+  assert.equal(codexGifRes.body.error.code, 'invalid_image_edit')
+  assert.match(codexGifRes.body.error.message, /PNG, JPEG or WebP/)
+
+  // 4. gemini key requesting non-Gemini model -> 403 model_not_allowed
+  const crossRes = await sendReq({
+    kind: 'generations',
+    pathName: '/v1/images/generations',
+    keyRecord: { id: 'k-gem', group_type: 'gemini' },
+    rawBuf: Buffer.from(JSON.stringify({ model: 'gpt-image-2.5-flare', prompt: 'nope' })),
+  })
+  assert.equal(crossRes.statusCode, 403)
+  assert.equal(crossRes.body.error.code, 'model_not_allowed')
+
+  // 5. codex key requesting Gemini image model -> 403 gemini_key_required
+  const codexCrossRes = await sendReq({
+    kind: 'generations',
+    pathName: '/v1/images/generations',
+    keyRecord: { id: 'k-codex', group_type: 'codex' },
+    rawBuf: Buffer.from(JSON.stringify({ model: 'gemini-3.1-flash-image', prompt: 'nope' })),
+  })
+  assert.equal(codexCrossRes.statusCode, 403)
+  assert.equal(codexCrossRes.body.error.code, 'gemini_key_required')
+
+  // 6. Failover across accounts when gem-img-1 returns 503
+  failFirstAccount = true
+  const foBefore = received.length
+  const foRes = await sendReq({
+    kind: 'generations',
+    pathName: '/v1/images/generations',
+    keyRecord: { id: 'k-gem', group_type: 'gemini' },
+    rawBuf: Buffer.from(JSON.stringify({ model: 'gemini-3.1-flash-image', prompt: 'retry' })),
+  })
+  failFirstAccount = false
+  assert.equal(foRes.statusCode, 200)
+  assert.ok(received.slice(foBefore).some((r) => r.url.includes('/gem-img-2/images/generations')))
+
+  // 7. materialize_remote_images=false explicitly rejects external URL with 400 unsupported_media_type
+  routing = { ...routing, compatibility: { materialize_remote_images: false } }
+  const noRemoteRes = await sendReq({
+    kind: 'edits',
+    pathName: '/v1/images/edits',
+    keyRecord: { id: 'k-gem', group_type: 'gemini' },
+    rawBuf: Buffer.from(
+      JSON.stringify({
+        model: 'gemini-3.1-flash-image',
+        prompt: 'edit',
+        images: [{ image_url: 'https://93.184.216.34/a.png' }],
+      }),
+    ),
+  })
+  assert.equal(noRemoteRes.statusCode, 400)
+  assert.equal(noRemoteRes.body.error.details?.reason, 'unsupported_media_type')
+
+  // 8. Static pool authorization queries `includeUnschedulable: true` so paused accounts do not falsely 403
+  const catalogCalls = []
+  const pausedLogs = []
+  const pausedStats = { errors: 0, requests: 0, by_route: {} }
+  const pausedRes = await (async () => {
+    const { handleImages: handlePausedImages } = createHandleProtocol({
+      geminiScheduler: {
+        catalog: async (opts) => {
+          catalogCalls.push(opts)
+          return {
+            models: [],
+            accounts: opts?.includeUnschedulable
+              ? [{ id: 'gem-paused-1', auth_method: 'oauth', schedulable: false, models: ['gemini-3.1-flash-image'] }]
+              : [],
+          }
+        },
+        images: async () => {
+          const err = new Error('No schedulable account')
+          err.status = 503
+          err.code = 'gemini_upstream_unavailable'
+          err.accountId = 'gem-paused-1'
+          err.upstreamModel = 'gemini-3.1-flash-image'
+          throw err
+        },
+      },
+      getSchedulerRuntime: () => mockRt,
+      getRoutingConfig: () => routing,
+      cfg: { paths: { project: tmpDir }, limits: { max_body_bytes: 16 * 1024 * 1024 } },
+      groupsRepo: { rateMultiplier: () => 1 },
+      stats: pausedStats,
+      requestLog: {
+        start: () => ({ request_id: 'req-paused' }),
+        finish: (_ctx, entry) => pausedLogs.push(entry),
+        abort: () => {},
+        enabled: true,
+      },
+      requireAuth: async () => true,
+      requireAuthAsync: async () => true,
+      json: (res, status, payload) => {
+        res.statusCode = status
+        res.body = payload
+        res.headersSent = true
+        res.writableEnded = true
+        res.writableFinished = true
+        res.emit?.('finish')
+      },
+    })
+    const req = Readable.from([Buffer.from(JSON.stringify({ model: 'gemini-3.1-flash-image', prompt: 'hi' }))])
+    req.method = 'POST'
+    req.url = '/v1/images/generations'
+    req.headers = { 'content-type': 'application/json' }
+    req.apiKeyKind = 'managed'
+    req.apiKeyRecord = { id: 'k-gem', group_type: 'gemini' }
+    const res = Object.assign(new EventEmitter(), {
+      statusCode: 0,
+      body: null,
+      headers: {},
+      headersSent: false,
+      writableEnded: false,
+      writableFinished: false,
+      setHeader() {},
+    })
+    await handlePausedImages(req, res, '/v1/images/generations', 'generations')
+    return res
+  })()
+  assert.equal(catalogCalls[0]?.includeUnschedulable, true)
+  assert.equal(pausedRes.statusCode, 503)
+  assert.equal(pausedStats.requests, 1)
+  assert.equal(pausedStats.errors, 1)
+  assert.equal(pausedStats.by_route['openai.images'], 1)
+  assert.equal(pausedLogs[0]?.vm_id, 'gemini:gem-paused-1')
+  assert.equal(pausedLogs[0]?.final_account_id, 'gem-paused-1')
+  assert.equal(pausedLogs[0]?.upstream_model, 'gemini-3.1-flash-image')
+  assert.equal(pausedLogs[0]?.error_code, 'gemini_upstream_unavailable')
+
+  // 9. scheduler.stream materializes remote Anthropic image URL before validateAntigravityTargetAdmission
+  routing = { ...routing, compatibility: { materialize_remote_images: true } }
+  let streamMatCalls = 0
+  const streamCheck = await geminiScheduler
+    .stream({
+      model: 'gemini-3.1-flash-image',
+      inboundProtocol: 'anthropic',
+      rawInboundBody: {
+        model: 'gemini-3.1-flash-image',
+        messages: [
+          { role: 'user', content: [{ type: 'image', source: { type: 'url', url: 'https://93.184.216.34/a.png' } }] },
+        ],
+      },
+      materializeRemoteImages: async (_proto, b) => {
+        streamMatCalls += 1
+        return {
+          changed: true,
+          count: 1,
+          body: {
+            ...b,
+            messages: [
+              {
+                role: 'user',
+                content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } }],
+              },
+            ],
+          },
+        }
+      },
+    })
+    .catch((e) => e)
+  assert.equal(streamMatCalls, 1)
+  // Admission passed (error comes only from mock UDS returning JSON instead of SSE stream, NOT 400 unsupported_media_type)
+  assert.notEqual(streamCheck?.details?.reason, 'unsupported_media_type')
 })

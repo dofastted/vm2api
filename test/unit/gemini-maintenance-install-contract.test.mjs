@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -45,6 +45,75 @@ test('prepare_gemini_host bundles gemini_agy_patch.py and verifies patched agy o
     'prepare_gemini_host must check and verify agy eligibility patch status',
   )
 })
+
+test('maintenance bootstrap writes an empty catalog for the shipped local-only descriptor', (t) => {
+  const script = fs.readFileSync(path.join(root, 'deploy/install.sh'), 'utf8')
+  const marker = '  python3 - "$bundle" "$INSTALL_DIR" <<\'PY\' || return 1\n'
+  const body = script.split(marker)[1].split('\nPY\n')[0]
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'maintenance-local-'))
+  t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(dest, 'deploy'))
+  fs.copyFileSync(path.join(root, 'deploy/payload.json'), path.join(dest, 'deploy/payload.json'))
+  const result = spawnSync('python3', ['-B', '-c', body, dest, dest], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  })
+  assert.equal(result.status, 0, result.stderr)
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dest, 'catalog.json'))), [])
+})
+
+for (const installed of [false, true]) {
+  for (const required of [false, true]) {
+    test(`local-only installer guidance: installed=${installed}, required=${required}`, (t) => {
+      const script = fs.readFileSync(path.join(root, 'deploy/install.sh'), 'utf8')
+      const start = script.indexOf('prepare_gemini_host() (')
+      const body = script.slice(start, script.indexOf('\n)', start) + 2)
+      const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-local-install-'))
+      t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
+      if (installed) {
+        fs.mkdirSync(path.join(dest, 'share/gemini/current'), {
+          recursive: true,
+        })
+        fs.writeFileSync(path.join(dest, 'share/gemini/current/manifest.json'), '{"family":"crag","encrypted":true}')
+      }
+      const harness = `
+${body}
+INSTALL_DIR="$1"; NO_START=0; HOST_ARCH=amd64; GEMINI_PAYLOAD_SOURCE=; VM2API_GEMINI_PAYLOAD_SOURCE=
+fixture_manifest="$2"
+env_get() { :; }
+prepare_gemini_maintenance() { :; }
+info() { echo "$*"; }
+err() { echo "$*" >&2; }
+# Reaching the service checks means prepare_gemini_host continued past the payload guidance.
+systemctl() { if [ "$1" = is-active ]; then echo REACHED_SERVICE_CHECKS; exit 0; fi; return 0; }
+fetch_gemini_host_file() {
+  [ "$3" = deploy/payload.json ] || { echo "unexpected fetch: $3" >&2; return 99; }
+  mkdir -p "$(dirname "$4")"
+  cp "$fixture_manifest" "$4"
+}
+prepare_gemini_host v1.5.091 source "$3"
+`
+      const result = spawnSync(
+        'bash',
+        ['-c', harness, 'local-install', dest, path.join(root, 'deploy/payload.json'), required ? 'required' : ''],
+        { encoding: 'utf8' },
+      )
+      assert.equal(result.status, 0, result.stderr)
+      assert.doesNotMatch(result.stderr, /unexpected fetch|Traceback/)
+      if (installed) {
+        // An installed host keeps its payload but still refreshes host scripts on upgrade.
+        assert.match(result.stdout, /保留已安装的载荷，只更新宿主服务/)
+        assert.match(result.stdout, /REACHED_SERVICE_CHECKS/)
+      } else {
+        assert.match(result.stdout, /--gemini-payload-source DIR/)
+        // Explicit prepare-gemini keeps the previous behaviour and continues; a plain upgrade without
+        // a unit stops after the guidance.
+        if (required) assert.match(result.stdout, /REACHED_SERVICE_CHECKS/)
+        else assert.doesNotMatch(result.stdout, /REACHED_SERVICE_CHECKS/)
+      }
+    })
+  }
+}
 
 for (const scenario of [
   'trusted',
@@ -190,9 +259,146 @@ maint_mod = load_mod('gemini_maint_contract', 'scripts/gemini-maintenance.py')
 assert maint_mod.MIN_AGY_VERSION == '1.5.20', maint_mod.MIN_AGY_VERSION
 assert maint_mod.version_order('1.5.9') < maint_mod.version_order(maint_mod.MIN_AGY_VERSION)
 assert maint_mod.version_order('1.5.20') >= maint_mod.version_order(maint_mod.MIN_AGY_VERSION)
+import tempfile
+with tempfile.TemporaryDirectory(prefix='maint-drift-') as td:
+    td_path = pathlib.Path(td)
+    inst = td_path / 'install'
+    bnd = td_path / 'bundle-v1.5.094.AbCdEf'
+    inst.mkdir()
+    bnd.mkdir()
+    (inst / 'VERSION').write_text('1.5.114\\n', encoding='utf-8')
+    m_obj = maint_mod.Maintenance.__new__(maint_mod.Maintenance)
+    m_obj.install = inst
+    m_obj.bundle = bnd
+    assert m_obj.bundle_version() == '1.5.094', m_obj.bundle_version()
+    assert m_obj.control_plane_version() == '1.5.114', m_obj.control_plane_version()
+    assert maint_mod.version_order(m_obj.bundle_version()) < maint_mod.version_order(m_obj.control_plane_version())
 print('PY_CONTRACT_OK')
 `
-  const res = spawnSync('python3', ['-c', pyCheck, root], { encoding: 'utf8', timeout: 15_000 })
+  const res = spawnSync('python3', ['-c', pyCheck, root], {
+    encoding: 'utf8',
+    timeout: 15_000,
+  })
   assert.equal(res.status, 0, res.stderr || res.stdout)
   assert.match(res.stdout, /PY_CONTRACT_OK/)
+})
+
+test('prepare_gemini_maintenance and prepare_gemini_host fetch artifact-grant helpers and pass --subscription-dir', (t) => {
+  const script = fs.readFileSync(path.join(root, 'deploy/install.sh'), 'utf8')
+  const defs = script.split('\nCOMMAND="install"\n')[0]
+  assert.ok(defs.length < script.length, 'installer COMMAND="install" marker must exist')
+
+  for (const rel of [
+    'scripts/fetch-default-gemini.py',
+    'scripts/fetch-artifact-grant.mjs',
+    'src/lib/admin/artifact-grant.mjs',
+  ]) {
+    assert.ok(fs.existsSync(path.join(root, rel)), `${rel} must exist in repo`)
+  }
+
+  const maintStart = script.indexOf('prepare_gemini_maintenance() (')
+  const maintBlock = script.slice(maintStart, script.indexOf('\n)', maintStart))
+  assert.match(maintBlock, /"\$\{GEMINI_DEFAULT_FETCH_FILES\[@\]\}"/)
+
+  const hostStart = script.indexOf('prepare_gemini_host() (')
+  const hostBlock = script.slice(hostStart, script.indexOf('\n)', hostStart))
+  assert.match(hostBlock, /"\$\{GEMINI_DEFAULT_FETCH_FILES\[@\]\}"/)
+  assert.match(hostBlock, /--subscription-dir/)
+
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-grant-install-'))
+  t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
+  const hostDir = path.join(dest, 'host')
+  fs.mkdirSync(hostDir, { mode: 0o700 })
+  fs.mkdirSync(path.join(dest, 'data/crag-gemini-subscription'), { recursive: true })
+  const fetchedLog = path.join(dest, 'fetched.log')
+  const argsLog = path.join(dest, 'fetch_args.log')
+
+  const patchedDefs = defs.replace('local host_dir=/usr/local/lib/vm2api-gemini', 'local host_dir="$TEST_HOST_DIR"')
+  const harness = `
+${patchedDefs}
+INSTALL_DIR="$1"
+TEST_HOST_DIR="$2"
+FETCHED_LOG="$3"
+ARGS_LOG="$4"
+NO_START=0
+HOST_ARCH=amd64
+GEMINI_PAYLOAD_SOURCE=
+VM2API_GEMINI_PAYLOAD_SOURCE=
+env_get() { :; }
+prepare_gemini_maintenance() { :; }
+prepare_gemini_dependencies() { :; }
+gemini_node_supported() { return 0; }
+gemini_apparmor_userns_restricted() { return 1; }
+info() { :; }
+err() { echo "$*" >&2; }
+systemctl() {
+  if [ "$1" = show ]; then
+    echo 255
+    return 0
+  fi
+  return 1
+}
+uname() { echo Linux; }
+fetch_gemini_host_file() {
+  echo "$3" >> "$FETCHED_LOG"
+  mkdir -p "$(dirname "$4")"
+  case "$3" in
+    deploy/gemini-host.service.example)
+      printf '%s\\n' '@DEFAULT_PAYLOAD_ARGS@' > "$4"
+      ;;
+    deploy/payload.json)
+      printf '%s\\n' '{"geminiDefaultLinuxAmd64":{"tag":"payload-2026.12.06-gemini-0.6.15","assets":{"manifest.json":{"sha256":"'"$(printf 'a%.0s' {1..64})"'"},"crag-license-public.pem":{"sha256":"'"$(printf 'b%.0s' {1..64})"'"}}}}' > "$4"
+      ;;
+    scripts/fetch-default-gemini.py)
+      printf '%s\\n' '# --reuse-agy --subscription-dir' > "$4"
+      ;;
+    *)
+      : > "$4"
+      ;;
+  esac
+}
+python3() {
+  if [ "$1" = "-I" ] && [[ "$2" == */scripts/fetch-default-gemini.py ]]; then
+    local staging_root="\${2%/scripts/fetch-default-gemini.py}"
+    [ -f "$staging_root/scripts/fetch-artifact-grant.mjs" ] || { echo "missing fetch-artifact-grant.mjs" >&2; return 1; }
+    [ -f "$staging_root/src/lib/admin/artifact-grant.mjs" ] || { echo "missing artifact-grant.mjs" >&2; return 1; }
+    printf '%s\\n' "\${@:3}" > "$ARGS_LOG"
+    return 42
+  fi
+  command python3 "$@"
+}
+prepare_gemini_host v1.5.146 image required
+`
+  const result = spawnSync('bash', ['-s', '--', dest, hostDir, fetchedLog, argsLog], {
+    input: harness,
+    encoding: 'utf8',
+    timeout: 10_000,
+  })
+  assert.equal(result.status, 1, result.error?.message || result.stderr)
+  const fetched = fs.readFileSync(fetchedLog, 'utf8').trim().split('\n')
+  assert.ok(fetched.includes('scripts/fetch-default-gemini.py'), fetched)
+  assert.ok(fetched.includes('scripts/fetch-artifact-grant.mjs'), fetched)
+  assert.ok(fetched.includes('src/lib/admin/artifact-grant.mjs'), fetched)
+  const fetchArgs = fs.readFileSync(argsLog, 'utf8').trim().split('\n')
+  const subIdx = fetchArgs.indexOf('--subscription-dir')
+  assert.ok(subIdx >= 0, `expected --subscription-dir in ${JSON.stringify(fetchArgs)}`)
+  assert.equal(fetchArgs[subIdx + 1], path.join(dest, 'data/crag-gemini-subscription'))
+})
+
+test('Gemini offline recovery verifies network ownership and restores failed installer transactions', () => {
+  execFileSync('python3', ['-B', fileURLToPath(new URL('./gemini-host-networks.py', import.meta.url))], {
+    timeout: 30_000,
+    stdio: 'pipe',
+  })
+})
+
+test('normal Gemini update and rollback stop and clean before replacing live files', () => {
+  execFileSync(
+    'python3',
+    ['-B', fileURLToPath(new URL('./gemini-maintenance-transaction-order.py', import.meta.url))],
+    {
+      timeout: 30_000,
+      stdio: 'pipe',
+    },
+  )
 })

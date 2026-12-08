@@ -34,10 +34,12 @@ import {
   renderZeroPersonaTemplateText,
 } from './crs-persona.mjs'
 import { CRS_OFFICIAL_CONTINUATION } from './official-cc-system-2.1.241.mjs'
-import { OFFICIAL_303_GUIDANCE } from './official-profiles.mjs'
+import { OFFICIAL_303_GUIDANCE, OFFICIAL_321_ALL_GUIDANCE_CHUNKS } from './official-profiles.mjs'
 import { agentStandingVar, isOfficialIdentityText, templatePresetFor } from './persona-template.mjs'
+import { isOfficialCcBoilerplateSystemBlock, stripBillingLinesFromText } from '../protocol/third-party-system.mjs'
 
 const SYSTEM_REMINDER_RE = /<system-reminder>\n[\s\S]*?<\/system-reminder>\n?/
+const SYSTEM_REMINDER_GLOBAL_RE = /<system-reminder>\s*[\s\S]*?<\/system-reminder>/gi
 
 /** Calibrated so rewrite 3-block (~1668 chars) ≥ observed short-request 554. */
 export const PERSONA_TOKEN_CHAR_DIVISOR = 3
@@ -80,17 +82,61 @@ function firstUserRaw(messages) {
   return ''
 }
 
-function extractParkedReminder(messages) {
+function extractParkedReminders(messages) {
   const raw = firstUserRaw(messages)
-  const m = raw.match(SYSTEM_REMINDER_RE)
-  return m ? m[0].trim() : ''
+  if (!raw) return []
+  const matches = raw.match(SYSTEM_REMINDER_GLOBAL_RE)
+  if (!matches) return []
+  return matches.map((m) => m.trim()).filter(Boolean)
 }
 
-function extractSystemRoleTexts(messages) {
+function unwrapReminderInner(text) {
+  return String(text || '')
+    .trim()
+    .replace(/^<system-reminder>\s*/i, '')
+    .replace(/\s*<\/system-reminder>$/i, '')
+    .trim()
+}
+
+function extractCallerRelocatedKnownTexts(before) {
+  const known = new Set()
+  const addText = (value) => {
+    const trimmed = String(value || '').trim()
+    if (!trimmed) return
+    known.add(trimmed)
+    const stripped = stripBillingLinesFromText(trimmed).trim()
+    if (stripped) known.add(stripped)
+    const unwrapped = unwrapReminderInner(stripped || trimmed)
+    if (unwrapped) known.add(unwrapped)
+  }
+  for (const t of extractSystemTexts(before?.system)) addText(t)
+  for (const t of extractSystemRoleTexts(before?.messages, { includeDeveloper: true })) addText(t)
+  return known
+}
+
+function extractInjectedParkedReminders(before, after) {
+  const afterReminders = extractParkedReminders(after?.messages)
+  if (!afterReminders.length) return []
+  const beforeReminders = new Set(extractParkedReminders(before?.messages))
+  const callerKnown = extractCallerRelocatedKnownTexts(before)
+  const callerKnownArr = [...callerKnown]
+  const injected = []
+  for (const reminder of afterReminders) {
+    if (beforeReminders.has(reminder)) continue
+    const inner = unwrapReminderInner(reminder)
+    if (!inner) continue
+    if (callerKnown.has(reminder) || callerKnown.has(inner)) continue
+    if (callerKnownArr.length > 0 && !stripKnownTexts(inner, callerKnownArr)) continue
+    injected.push(reminder)
+  }
+  return injected
+}
+
+function extractSystemRoleTexts(messages, { includeDeveloper = false } = {}) {
   if (!Array.isArray(messages)) return []
   const out = []
   for (const message of messages) {
-    if (message?.role !== 'system') continue
+    if (message?.role !== 'system' && !(includeDeveloper && message?.role === 'developer')) continue
     out.push(...extractSystemTexts(message.content))
   }
   return out
@@ -112,6 +158,7 @@ function isOfficialPersonaText(text) {
     !t.includes('# Doing tasks')
   )
     return true
+  if (isOfficialCcBoilerplateSystemBlock(t)) return true
   return false
 }
 
@@ -187,9 +234,9 @@ export function injectedOverlayText(before, after) {
     ])
     if (rest && !isOfficialPersonaText(rest)) parts.push(rest)
   }
-  const afterReminder = extractParkedReminder(after.messages)
-  const beforeReminder = extractParkedReminder(before?.messages)
-  if (afterReminder && afterReminder !== beforeReminder) parts.push(afterReminder)
+  for (const reminder of extractInjectedParkedReminders(before, after)) {
+    parts.push(reminder)
+  }
   return parts.join('\n\n')
 }
 
@@ -636,6 +683,7 @@ const OFFICIAL_EXACT_MASK_STRINGS = Object.freeze([
 const OFFICIAL_MULTI_PARAGRAPH_CONSTANTS = Object.freeze([
   OFFICIAL_303_HARNESS,
   OFFICIAL_303_GUIDANCE,
+  ...OFFICIAL_321_ALL_GUIDANCE_CHUNKS,
   OFFICIAL_303_ENV_INSTRUCTIONS,
   CRS_OFFICIAL_AGENT_PROMPT,
   CRS_OFFICIAL_AGENT_PROMPT_303,
@@ -894,6 +942,7 @@ export function createPersonaResponseSseMasker(maskConfig) {
   let pendingEventLine = null
   let suppressNextBlank = false
   let sawEventLine = false
+  let terminalSeen = false
   let lastDataPrefix = 'data:'
 
   const getMasker = (idx) => {
@@ -920,6 +969,15 @@ export function createPersonaResponseSseMasker(maskConfig) {
     lines.push(`${lastDataPrefix} ${JSON.stringify(flushEvent)}`)
     if (emitEventHeader) lines.push('')
     return lines
+  }
+
+  const flushOpenBlocks = (emitEventHeader) => {
+    const out = []
+    const openIndices = Array.from(blockMaskers.keys()).sort((a, b) => a - b)
+    for (const idx of openIndices) {
+      out.push(...flushBlockTail(idx, emitEventHeader))
+    }
+    return out
   }
 
   return {
@@ -1027,18 +1085,25 @@ export function createPersonaResponseSseMasker(maskConfig) {
         return [...extraLines, ...(evLine ? [evLine] : []), rewritten]
       }
 
+      if (payload.type === 'error' || payload.type === 'message_stop') {
+        const extraLines = flushOpenBlocks(Boolean(evLine) || sawEventLine)
+        terminalSeen = true
+        return [...extraLines, ...(evLine ? [evLine] : []), raw]
+      }
+
       return evLine ? [evLine, raw] : [raw]
     },
     flush() {
+      if (terminalSeen) {
+        pendingEventLine = null
+        return []
+      }
       const out = []
       if (pendingEventLine !== null) {
         out.push(pendingEventLine)
         pendingEventLine = null
       }
-      const openIndices = Array.from(blockMaskers.keys()).sort((a, b) => a - b)
-      for (const idx of openIndices) {
-        out.push(...flushBlockTail(idx, sawEventLine))
-      }
+      out.push(...flushOpenBlocks(sawEventLine))
       return out
     },
   }
@@ -1135,13 +1200,11 @@ export function resolvePersonaHideAndMask({
     injectedTexts.push(t)
   }
 
-  // Overlay / parked standing reminder
-  const afterReminder = extractParkedReminder(outbound.messages)
-  const beforeReminder = extractParkedReminder(baseline.messages)
+  // Overlay / parked standing reminder (skip caller system/role=system blocks relocated into <system-reminder>)
   let overlay = 0
-  if (afterReminder && afterReminder !== beforeReminder) {
-    overlay += estimateClaudeInputTokens(afterReminder)
-    injectedTexts.push(afterReminder)
+  for (const reminder of extractInjectedParkedReminders(baseline, outbound)) {
+    overlay += estimateClaudeInputTokens(reminder)
+    injectedTexts.push(reminder)
   }
 
   const standingText = agentStandingVar(settings.switches, preset).trim()

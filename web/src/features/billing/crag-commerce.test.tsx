@@ -1,7 +1,7 @@
 import type { ButtonHTMLAttributes, InputHTMLAttributes } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { api } from '@/lib/api'
+import { api, ApiError } from '@/lib/api'
 import { CragCommerce, type CommerceRules } from './crag-commerce'
 import { normalizeLayout } from './crag-layout'
 
@@ -276,5 +276,184 @@ describe('CragCommerce', () => {
     expect(html).toContain('3 个月')
     expect(html).toContain('首批售罄')
     expect(html).not.toContain('不展示')
+  })
+
+  it('shows one-time access pass and combined checkout for new Gemini hosts, and grandfathered status for existing hosts', async () => {
+    const geminiRules: CommerceRules = {
+      unit_amount_minor: 2000,
+      max_amount_minor: 999900,
+      min_slots: 1,
+      max_slots: 100,
+      min_months: 1,
+      max_months: 12,
+      custom_enabled: true,
+      access_pass: {
+        enabled: true,
+        amount_minor: 10000,
+        bonus_slots: 2,
+        bonus_days: 30,
+        name: 'CRAGGemini 使用权',
+      },
+    }
+
+    // 1. New host (owned: false) -> combined custom checkout automatically includes access pass.
+    vi.mocked(api).mockImplementation(async (path: string) => {
+      if (path === '/api/panel/gemini/crag-shop/access-pass') {
+        return {
+          host_id: 'd'.repeat(64),
+          required: true,
+          owned: false,
+          bonus_slots: 0,
+        }
+      }
+      return {
+        sku: 'custom',
+        months: 1,
+        slot_limit: 3,
+        subtotal_minor: 16000,
+        discount_minor: 2000,
+        amount_minor: 14000,
+        access_pass_amount_minor: 10000,
+        extension_amount_minor: 6000,
+        bonus_slots: 2,
+        bonus_days: 30,
+      }
+    })
+    render({
+      rules: geminiRules,
+      plans: [],
+      sku: 'custom',
+      quoteEndpoint: '/api/panel/gemini/crag-shop/quote',
+      accessPassEndpoint: '/api/panel/gemini/crag-shop/access-pass',
+    })
+    await quote()
+    const afterStatus = render({
+      rules: geminiRules,
+      plans: [],
+      sku: 'custom',
+      quoteEndpoint: '/api/panel/gemini/crag-shop/quote',
+      accessPassEndpoint: '/api/panel/gemini/crag-shop/access-pass',
+    })
+    expect(afterStatus).toContain('首次开通使用权（一次性门槛）')
+    expect(afterStatus).toContain('赠送 2 个槽位 · 30 天有效')
+    expect(afterStatus).toContain('一次结账：使用权 + 加购月度扩展槽位')
+
+    await quote()
+    const quoteCall = vi
+      .mocked(api)
+      .mock.calls.find(([p]) => p === '/api/panel/gemini/crag-shop/quote')
+    expect(quoteCall).toBeDefined()
+    expect(JSON.parse(String(quoteCall?.[1]?.body))).toEqual({
+      sku: 'custom',
+      slots: 1,
+      months: 1,
+      include_access_pass: true,
+    })
+
+    const quotedHtml = render({
+      rules: geminiRules,
+      plans: [],
+      sku: 'custom',
+      quoteEndpoint: '/api/panel/gemini/crag-shop/quote',
+      accessPassEndpoint: '/api/panel/gemini/crag-shop/access-pass',
+    })
+    expect(quotedHtml).toContain('一次性使用权（送 2 槽 · 30 天）')
+    expect(quotedHtml).toContain('优惠（整单抵扣）')
+    expect(quotedHtml).toContain('后续续费仅按扩展槽位锁定原价（¥60）计算')
+
+    lastButton()?.onClick?.({} as never)
+    expect(onOrder).toHaveBeenCalledWith(
+      { sku: 'custom', slots: 1, months: 1, include_access_pass: true },
+      14000,
+      'wxpay'
+    )
+
+    // 2. Grandfathered host (owned: true) -> green banner, standalone extension without include_access_pass.
+    state.values = []
+    vi.mocked(api).mockReset()
+    onOrder.mockReset()
+    vi.mocked(api).mockImplementation(async (path: string) => {
+      if (path === '/api/panel/gemini/crag-shop/access-pass') {
+        return {
+          host_id: 'd'.repeat(64),
+          required: true,
+          owned: true,
+          source: 'legacy_grandfathered',
+          bonus_slots: 0,
+        }
+      }
+      return {
+        sku: 'custom',
+        months: 1,
+        slot_limit: 1,
+        subtotal_minor: 2000,
+        discount_minor: 0,
+        amount_minor: 2000,
+      }
+    })
+    render({
+      rules: geminiRules,
+      plans: [],
+      sku: 'custom',
+      quoteEndpoint: '/api/panel/gemini/crag-shop/quote',
+      accessPassEndpoint: '/api/panel/gemini/crag-shop/access-pass',
+    })
+    await quote()
+    const legacyHtml = render({
+      rules: geminiRules,
+      plans: [],
+      sku: 'custom',
+      quoteEndpoint: '/api/panel/gemini/crag-shop/quote',
+      accessPassEndpoint: '/api/panel/gemini/crag-shop/access-pass',
+    })
+    expect(legacyHtml).toContain('老用户豁免')
+    expect(legacyHtml).not.toContain('首次开通使用权（一次性门槛）')
+
+    await quote()
+    const legacyQuoteCall = vi
+      .mocked(api)
+      .mock.calls.find(([p]) => p === '/api/panel/gemini/crag-shop/quote')
+    expect(JSON.parse(String(legacyQuoteCall?.[1]?.body))).toEqual({
+      sku: 'custom',
+      slots: 1,
+      months: 1,
+    })
+
+    // 3. When access-pass status check fails (e.g. 503 shop_device_unavailable), surface
+    // the actionable diagnostic with retry, do not misclassify as a new user, and do not
+    // fire a broken quote request.
+    state.values = []
+    vi.mocked(api).mockReset()
+    onOrder.mockReset()
+    vi.mocked(api).mockImplementation(async (path: string) => {
+      if (path === '/api/panel/gemini/crag-shop/access-pass') {
+        throw new ApiError('host unavailable', 503, 'shop_device_unavailable')
+      }
+      throw new Error(`unexpected quote call: ${path}`)
+    })
+    render({
+      rules: geminiRules,
+      plans: [],
+      sku: 'custom',
+      quoteEndpoint: '/api/panel/gemini/crag-shop/quote',
+      accessPassEndpoint: '/api/panel/gemini/crag-shop/access-pass',
+    })
+    await quote()
+    const failedHtml = render({
+      rules: geminiRules,
+      plans: [],
+      sku: 'custom',
+      quoteEndpoint: '/api/panel/gemini/crag-shop/quote',
+      accessPassEndpoint: '/api/panel/gemini/crag-shop/access-pass',
+    })
+    expect(failedHtml).toContain('无法读取本机宿主设备 ID')
+    expect(failedHtml).toContain('重试核验')
+    expect(failedHtml).not.toContain('首次开通使用权（一次性门槛）')
+    await quote()
+    expect(
+      vi
+        .mocked(api)
+        .mock.calls.some(([p]) => p === '/api/panel/gemini/crag-shop/quote')
+    ).toBe(false)
   })
 })

@@ -88,7 +88,8 @@
   "inference": {
     "engine": "rust",
     "fallback_to_go": false,
-    "session_slots": 20
+    "session_slots": 20,
+    "mode_b_builder_profile": "auto"
   },
   "codex": {
     "enabled": true,
@@ -163,25 +164,49 @@
     },
     "failover": {
       "max_account_switches": 3,
-      "quota_cooldown_ms": 60000,
-      "account_cooldown_ms": 300000
+      "quota_cooldown_ms": 60000
     },
     "shm": {
       "require_shm": true,
-      "request_mb": 4,
+      "request_mb": 16,
       "response_mb": 16
+    },
+    "waf_sanitizer": {
+      "enabled": true,
+      "strip_billing_headers": true,
+      "strip_ctf_policy": "auto",
+      "rewrite_agent_guidelines": true,
+      "rewrite_codemode": true,
+      "text_data_url_mode": "attach",
+      "sanitize_tools_description": true,
+      "apply_to_google_direct": false,
+      "custom_rules": []
+    }
+  },
+
+  "anthropic": {
+    "brand_sanitizer": {
+      "enabled": true,
+      "replacement_mode": "claude",
+      "clean_competitor_brands": true,
+      "clean_open_source_models": true,
+      "sanitize_tools_description": true,
+      "custom_rules": []
     }
   },
 
   "compatibility": {
     "persona_preset": "official_full",
     "craggemini_persona_preset": "official_full",
+    "craggemini_inbound_system_mode": "default",
+    "craggemini_system_prompt_rules": [],
     "overlay_preset": "off",
     "persona_park": false,
     "cache_ttl": "1h",
     "crag_strict_passthrough": false,
     "preserve_pruned_tool_results": false,
     "tool_result_prune_cache_mib": 32,
+    "materialize_remote_images": true,
     "min_max_tokens": { "enabled": true, "value": 128, "mode": "floor" }
   },
   "official_cc": {
@@ -318,6 +343,11 @@
       "webhook": "",
       "mention_all": false
     }
+  },
+  "dead_slot_reap": {
+    "enabled": true,
+    "delay_sec": 3600,
+    "scan_interval_sec": 30
   },
   "vm": {
     "default_runtime": "docker",

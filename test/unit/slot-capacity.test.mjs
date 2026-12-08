@@ -64,6 +64,20 @@ test('effective slots are the plan target clamped to what the recorded limits ho
   assert.equal(slotsForLimits({ memoryMiB: 256, pids: 128 }), 0)
 })
 
+test('KVM slots are not clamped by the Docker pids limit, only by guest memory', () => {
+  const kvm = (vm) => ({ ...vm, runtime: { type: 'kvm' } })
+  const routing = { inference: { session_slots: 5 } }
+  // No machine.pids_limit is ever recorded for KVM: the 256 fallback must not cap the guest at 2.
+  assert.equal(effectiveSlotCount(kvm(max5({ memory: '4g' })), routing), 5)
+  assert.equal(wrapSlotCount(kvm(max5({ memory: '4g' })), routing), 5)
+  assert.equal(effectiveSlotCount(kvm(max5({ memory: '4g' }))), 12)
+  // Guest memory still bounds it: (2048 − 256) / 320 → 5.
+  assert.equal(effectiveSlotCount(kvm(max20({ memory: '2g' }))), 5)
+  // Docker slots keep the pids clamp until the reconciler records a raise.
+  assert.equal(effectiveSlotCount(max5({ memory: '4g' }), routing), 2)
+  assert.equal(effectiveSlotCount(max5({ memory: '4g', pids_limit: 896 }), routing), 5)
+})
+
 test('disabled capacity keeps the legacy fixed 20 slots and recorded limits', () => {
   configureSlotCapacity({ enabled: false })
   assert.equal(effectiveSlotCount(pro({ memory: '512m' })), 20)

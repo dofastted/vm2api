@@ -33,6 +33,12 @@ function makeRes() {
   return res
 }
 
+// The engine drops a rule once its wall-clock budget (50ms by default) runs out, so on a loaded
+// machine a slow first call can leave a description unrewritten. Tests that check what the rules
+// produce hold that clock still; budgetMs is the engine's maximum, which here only bounds the
+// regex sandbox's own per-exec timeout. The budget tests drive the clock themselves.
+const steadyClock = { now: () => 0, budgetMs: 250 }
+
 test('defaults keep Gemini tool_description_rules disabled at both master and rule levels (#1784)', () => {
   const def = normalizeGeminiRouting({})
   assert.deepEqual(def.tool_description_rules, { enabled: false, rules: [] })
@@ -117,6 +123,7 @@ test('rules rewrite only tool descriptions across all tool shapes and never touc
   const { tools: rewritten, preview } = applyGeminiToolDescriptionRules(originalTools, config, {
     platform: 'gemini',
     environmentId: 'env-01',
+    ...steadyClock,
   })
 
   // Original caller input is never mutated.
@@ -160,6 +167,7 @@ test('rules rewrite only tool descriptions across all tool shapes and never touc
   const second = applyGeminiToolDescriptionRules(rewritten, config, {
     platform: 'gemini',
     environmentId: 'env-01',
+    ...steadyClock,
   })
   assert.deepEqual(second.tools, rewritten)
   assert.equal(second.preview.summary.modified_tool_count, 0)
@@ -173,7 +181,7 @@ test('rules rewrite only tool descriptions across all tool shapes and never touc
       enabled: true,
       rules: [{ id: 'ci-literal', enabled: true, mode: 'literal', flags: 'i', pattern: '[hint]', replacement: 'OK' }],
     },
-    { platform: 'gemini' },
+    { platform: 'gemini', ...steadyClock },
   )
   assert.equal(unicodeRes.tools[0].description, 'İstanbul OK trailing')
   assert.deepEqual(unicodeRes.preview.matched_rule_ids, ['ci-literal'])
@@ -209,6 +217,7 @@ test('scope filters by Gemini environment_id, tool_names, enabled toggles, and r
   const hit = applyGeminiToolDescriptionRules(tools, config, {
     platform: 'gemini',
     environmentId: 'env-gem-1',
+    ...steadyClock,
   })
   assert.deepEqual(hit.preview.matched_rule_ids, ['env-scoped'])
   assert.equal(hit.tools[0].description, 'ALPHA beta')
@@ -218,6 +227,7 @@ test('scope filters by Gemini environment_id, tool_names, enabled toggles, and r
   const otherEnv = applyGeminiToolDescriptionRules(tools, config, {
     platform: 'gemini',
     environmentId: 'env-gem-2',
+    ...steadyClock,
   })
   assert.deepEqual(otherEnv.preview.matched_rule_ids, [])
   assert.equal(otherEnv.preview.summary.modified_tool_count, 0)
@@ -241,7 +251,7 @@ test('scope filters by Gemini environment_id, tool_names, enabled toggles, and r
       enabled: true,
       rules: [{ id: 'lit-dollar', enabled: true, mode: 'literal', pattern: 'price', replacement: '$&-$1' }],
     },
-    { platform: 'gemini' },
+    { platform: 'gemini', ...steadyClock },
   )
   assert.equal(dollar.tools[0].description, '$&-$1 tag')
 })
@@ -303,7 +313,7 @@ test('static ReDoS checks and runtime budgets guard against catastrophic backtra
       enabled: true,
       rules: [{ id: 'expand', enabled: true, mode: 'literal', pattern: 'a', replacement: 'x'.repeat(500) }],
     },
-    { platform: 'gemini' },
+    { platform: 'gemini', ...steadyClock },
   )
   assert.equal(bomb.preview.summary.budget_exceeded, true)
   assert.ok(
@@ -318,7 +328,7 @@ test('static ReDoS checks and runtime budgets guard against catastrophic backtra
       enabled: true,
       rules: [{ id: 'cap', enabled: true, mode: 'literal', pattern: 'a', replacement: 'b' }],
     },
-    { platform: 'gemini' },
+    { platform: 'gemini', ...steadyClock },
   )
   assert.equal(manyMatches.preview.summary.budget_exceeded, true)
 
@@ -329,7 +339,7 @@ test('static ReDoS checks and runtime budgets guard against catastrophic backtra
       enabled: true,
       rules: [{ id: 'zl', enabled: true, mode: 'regex', pattern: '^', flags: 'g', replacement: '' }],
     },
-    { platform: 'gemini' },
+    { platform: 'gemini', ...steadyClock },
   )
   assert.equal(zeroLen.tools[0].description, 'abc')
 
@@ -406,7 +416,9 @@ test('routing-config validates/merges tool_description_rules and live outbound G
   assert.equal(normalized.body.tools[0].functionDeclarations[0].description, 'Read [legacy] file')
 })
 
-test('POST /api/panel/gemini/tool-description-rules/preview is read-only, admin-only, and never calls host (#1784)', async () => {
+test('POST /api/panel/gemini/tool-description-rules/preview is read-only, admin-only, and never calls host (#1784)', async (t) => {
+  // The route takes no clock, so hold the engine's one still for this test (restored afterwards).
+  t.mock.method(performance, 'now', () => 0)
   // ACL: admin only
   assert.equal(authorizePanelRoute('POST', '/api/panel/gemini/tool-description-rules/preview', 'admin').ok, true)
   assert.equal(authorizePanelRoute('POST', '/api/panel/gemini/tool-description-rules/preview', 'user').ok, false)

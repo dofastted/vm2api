@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import type { PersonaPreset } from '@/types/panel-routing'
 import { Check, ChevronDown, RotateCcw, SlidersHorizontal } from 'lucide-react'
 import {
@@ -16,8 +17,10 @@ import {
   type RawBlock,
 } from '@/lib/persona-template'
 import { cn } from '@/lib/utils'
+import { isCodexVm } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
+import { dashboardQueryOptions } from '@/features/overview/queries'
 import {
   type PersonaDrafts,
   personaDraftStoresEmpty,
@@ -40,6 +43,7 @@ import {
   promptSourceText,
   sanitizeTemplateVarNote,
 } from './prompt-presentation'
+import { personaPreviewVarsQueryOptions } from './queries'
 import { SlidingTabs } from './sliding-tabs'
 import { SystemPreview } from './system-preview'
 import { ZeroInjectConfirmDialog } from './zero-inject-warning'
@@ -71,6 +75,22 @@ export function SystemPromptWorkspace({
   const [viewing, setViewing] = useState<PersonaPreset>(active)
   const [editorExpanded, setEditorExpanded] = useState(true)
   const [zeroConfirmOpen, setZeroConfirmOpen] = useState(false)
+  const [previewModel, setPreviewModel] = useState('claude-sonnet-5-5')
+  const dash = useQuery(dashboardQueryOptions())
+  const defaultTimezone = useMemo(() => {
+    const zones = [
+      ...new Set(
+        (dash.data?.vms || [])
+          .filter((vm) => !isCodexVm(vm))
+          .map((vm) => String(vm.timezone || '').trim() || 'UTC')
+      ),
+    ].sort()
+    return zones[0] || 'UTC'
+  }, [dash.data?.vms])
+  const previewVarsQuery = useQuery({
+    ...personaPreviewVarsQueryOptions(defaultTimezone, previewModel),
+    enabled: !dash.isLoading,
+  })
 
   useEffect(() => {
     if (drafts || !Object.keys(compat).length) return
@@ -284,6 +304,7 @@ export function SystemPromptWorkspace({
                   blocks={blocks}
                   compat={compat}
                   server={server}
+                  previewVars={previewVarsQuery.data?.vars}
                   onBlocksChange={(next) =>
                     setDraft(stringifyPersonaTemplate(next))
                   }
@@ -335,7 +356,13 @@ export function SystemPromptWorkspace({
         </aside>
 
         <section aria-label='出站预览' className='min-w-0 xl:sticky xl:top-20'>
-          <SystemPreview preset={viewing} blocks={blocks} compat={compat} />
+          <SystemPreview
+            preset={viewing}
+            blocks={blocks}
+            compat={compat}
+            previewModel={previewModel}
+            onPreviewModelChange={setPreviewModel}
+          />
         </section>
       </div>
 

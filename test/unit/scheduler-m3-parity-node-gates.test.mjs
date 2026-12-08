@@ -173,17 +173,36 @@ test('buildTelemetryBatch: exhaustion_guard stop removes the slot, the new-sessi
     'acct-band': acct('acct-band', 0.9),
     'acct-stop': acct('acct-stop', 0.97),
   }
-  const quota = { exhaustion_guard: true, exhaustion_guard_new_session: 0.85, exhaustion_guard_stop: 0.95 }
+  // Isolate exhaustion_guard: the 5h/7d gates default to on when their keys are missing (#2790).
+  const windowGatesOff = { block_on_5h: false, block_on_7d: false }
+  const quota = {
+    ...windowGatesOff,
+    exhaustion_guard: true,
+    exhaustion_guard_new_session: 0.85,
+    exhaustion_guard_stop: 0.95,
+  }
   const on = telemetryFixture(t, vms, { accounts, routing: { pool: {}, quota } })
   const byKey = new Map(on.buildTelemetryBatch({ now: Date.now() }).map((u) => [u.node_key, u]))
+  // Rust owns exhaustion_guard natively from raw quota_util_5h_pct + ConfigSnapshot.anthropic_quota;
+  // Node telemetry never encodes soft quota guard bands as schedulable=false.
   assert.equal(byKey.get('claude_vm:vm-open').schedulable, true)
-  assert.equal(byKey.get('claude_vm:vm-open').new_sessions_blocked, false)
+  assert.equal(byKey.get('claude_vm:vm-open').quota_util_5h_pct, 50)
   assert.equal(byKey.get('claude_vm:vm-band').schedulable, true)
-  assert.equal(byKey.get('claude_vm:vm-band').new_sessions_blocked, true)
-  assert.equal(byKey.get('claude_vm:vm-stop').schedulable, false)
-  assert.equal(byKey.get('claude_vm:vm-stop').unschedulable_reason, 'quota_guard_stop')
+  assert.equal(byKey.get('claude_vm:vm-band').quota_util_5h_pct, 90)
+  assert.equal(byKey.get('claude_vm:vm-stop').schedulable, true)
+  assert.equal(byKey.get('claude_vm:vm-stop').unschedulable_reason, null)
+  assert.equal(byKey.get('claude_vm:vm-stop').quota_util_5h_pct, 97)
+  const snapOn = on.buildConfigSnapshot({ configVersion: 1 })
+  assert.equal(snapOn.anthropic_quota.quota.exhaustion_guard, true)
+  assert.equal(snapOn.anthropic_quota.quota.exhaustion_guard_new_session, 0.85)
+  assert.equal(snapOn.anthropic_quota.quota.exhaustion_guard_stop, 0.95)
 
-  const off = telemetryFixture(t, vms, { accounts, routing: { pool: {}, quota: { exhaustion_guard: false } } })
+  const off = telemetryFixture(t, vms, {
+    accounts,
+    routing: { pool: {}, quota: { ...windowGatesOff, exhaustion_guard: false } },
+  })
+  const snapOff = off.buildConfigSnapshot({ configVersion: 1 })
+  assert.equal(snapOff.anthropic_quota.quota.exhaustion_guard, false)
   const offByKey = new Map(off.buildTelemetryBatch({ now: Date.now() }).map((u) => [u.node_key, u]))
   assert.equal(offByKey.get('claude_vm:vm-band').new_sessions_blocked, false)
   assert.equal(offByKey.get('claude_vm:vm-stop').schedulable, true)

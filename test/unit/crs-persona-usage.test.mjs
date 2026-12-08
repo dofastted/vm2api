@@ -17,6 +17,7 @@ import {
 } from '../../src/lib/identity/crs-persona.mjs'
 import { DEFAULT_AGENT_STANDING } from '../../src/lib/identity/persona-template.mjs'
 import { resolveSystemPromptSpec } from '../../src/lib/identity/system-prompt-spec.mjs'
+import { dedupAndRelocateSystemForFixedOfficial } from '../../src/lib/protocol/third-party-system.mjs'
 import {
   callerUsageBaseline,
   createPersonaResponseSseMasker,
@@ -140,6 +141,11 @@ test('official Claude Code traffic keeps inbound system only when passthrough is
   const sessionId = '11111111-2222-4333-8444-555555555555'
   const body = {
     system: CRS_OFFICIAL_SYSTEM,
+    tools: [
+      { name: 'Bash', input_schema: { type: 'object' } },
+      { name: 'Read', input_schema: { type: 'object' } },
+      { name: 'Edit', input_schema: { type: 'object' } },
+    ],
     messages: [{ role: 'user', content: 'hello' }],
     metadata: {
       user_id: JSON.stringify({
@@ -715,4 +721,142 @@ test('maskPersonaResponseMessage and SSE masker replace leaked injected blocks a
   assert.ok(streamedText.includes('Keep my custom caller prompt untouched.'))
   assert.ok(streamedText.startsWith('Prefix '))
   assert.ok(streamedText.endsWith(' Suffix'))
+})
+
+test('P1-1: createPersonaResponseSseMasker flushes tail BEFORE midstream event:error and emits zero trailing deltas in flush()', () => {
+  const inbound = {
+    model: 'claude-opus-4-6',
+    system: 'Keep caller system.',
+    messages: [{ role: 'user', content: 'hi' }],
+  }
+  const outbound = applyCrsUnofficialPersona(inbound, {
+    mode: 'official_full',
+    forceConfigured: true,
+    sessionId: 'sess-p1-1-err',
+  })
+  const { responseMask } = resolvePersonaHideAndMask({
+    enabled: true,
+    inbound,
+    outbound,
+    mode: 'official_full',
+    routing: { compatibility: { persona_preset: 'official_full', usage_passthrough_presets: { official_full: true } } },
+    sessionId: 'sess-p1-1-err',
+    model: 'claude-opus-4-6',
+  })
+  const masker = createPersonaResponseSseMasker(responseMask)
+  // Pick a genuine prefix of a mask target so the lookbehind buffer holds it until stop/error/flush.
+  const heldPrefix = responseMask.targets[0].slice(0, 12)
+  const emitted = []
+  const feedLines = (lines) => {
+    for (const raw of lines) {
+      for (const out of masker.transformLine(raw)) emitted.push(out)
+    }
+  }
+  feedLines([
+    'event: message_start',
+    `data: ${JSON.stringify({ type: 'message_start', message: { id: 'm-err', content: [] } })}`,
+    '',
+    'event: content_block_start',
+    `data: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}`,
+    '',
+    'event: content_block_delta',
+    `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: heldPrefix } })}`,
+    '',
+    'event: error',
+    `data: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'midstream reset' } })}`,
+    '',
+  ])
+  const afterFlush = masker.flush()
+  assert.deepEqual(afterFlush, [], 'flush() after terminal event:error must emit zero orphan deltas')
+
+  const dataPayloads = emitted.filter((l) => l.startsWith('data: ')).map((l) => JSON.parse(l.slice(6)))
+  const errorIdx = dataPayloads.findIndex((p) => p.type === 'error')
+  assert.ok(errorIdx > 0, 'error event must be emitted')
+  const tailText = dataPayloads
+    .slice(0, errorIdx)
+    .filter((p) => p.type === 'content_block_delta')
+    .map((p) => p.delta?.text || '')
+    .join('')
+  assert.equal(tailText, heldPrefix, 'buffered text delta must be flushed BEFORE event:error')
+  const afterErrorDeltas = dataPayloads.slice(errorIdx + 1).filter((p) => p.type === 'content_block_delta')
+  assert.equal(afterErrorDeltas.length, 0, 'zero content_block_delta allowed after event:error')
+})
+
+test('relocated caller <system-reminder> blocks under fixed official/official_full are NOT miscounted as gateway overlay or masked', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crs-usage-reloc-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const callerPrompt = 'You are Acme Custom Coding Assistant with private workspace rules.'
+  const roleSysPrompt = 'Role system constraint: always reply with JSON schema.'
+  const inbound = {
+    model: 'claude-sonnet-5-5',
+    system: [{ type: 'text', text: callerPrompt }],
+    messages: [
+      { role: 'system', content: roleSysPrompt },
+      { role: 'user', content: 'Say hello.' },
+    ],
+  }
+  const { body: relocated } = dedupAndRelocateSystemForFixedOfficial(inbound, { officialTraffic: false })
+  for (const preset of ['official', 'official_full']) {
+    const routing = {
+      compatibility: {
+        persona_preset: preset,
+        overlay_preset: 'off',
+        usage_passthrough_presets: { [preset]: true },
+      },
+    }
+    const routingFile = path.join(dir, `routing-${preset}.json`)
+    fs.writeFileSync(routingFile, JSON.stringify(routing))
+    const outbound = applyCrsUnofficialPersona(relocated, {
+      officialClient: false,
+      forceConfigured: true,
+      routingFile,
+      mode: preset,
+      cacheTtl: '1h',
+      model: inbound.model,
+      sessionId: `sess-reloc-${preset}`,
+    })
+    assert.equal(
+      injectedOverlayText(inbound, outbound),
+      '',
+      `${preset}: relocated caller reminders must not be overlay`,
+    )
+    const resolved = resolvePersonaHideAndMask({
+      enabled: true,
+      inbound,
+      outbound,
+      mode: preset,
+      routing,
+      sessionId: `sess-reloc-${preset}`,
+      model: inbound.model,
+    })
+    const targetsJoined = (resolved.responseMask?.targets || []).join('\n')
+    assert.equal(targetsJoined.includes(callerPrompt), false, `${preset}: caller prompt must not be masked`)
+    assert.equal(targetsJoined.includes(roleSysPrompt), false, `${preset}: caller role=system must not be masked`)
+
+    // When a genuine gateway overlay reminder is ALSO injected alongside relocated caller reminders,
+    // ONLY the gateway overlay is counted and masked.
+    const gatewayOverlay = '<system-reminder>\nGATEWAY_STANDING_OVERLAY_RULE_UNIQUE\n</system-reminder>'
+    const outboundWithOverlay = {
+      ...outbound,
+      messages: outbound.messages.map((m, idx) =>
+        idx === 0 && Array.isArray(m.content)
+          ? { ...m, content: [{ type: 'text', text: gatewayOverlay }, ...m.content] }
+          : m,
+      ),
+    }
+    assert.equal(injectedOverlayText(inbound, outboundWithOverlay), gatewayOverlay)
+    const resolvedWithOverlay = resolvePersonaHideAndMask({
+      enabled: true,
+      inbound,
+      outbound: outboundWithOverlay,
+      mode: preset,
+      routing,
+      sessionId: `sess-reloc-ov-${preset}`,
+      model: inbound.model,
+    })
+    const overlayTargets = (resolvedWithOverlay.responseMask?.targets || []).join('\n')
+    assert.equal(overlayTargets.includes('GATEWAY_STANDING_OVERLAY_RULE_UNIQUE'), true)
+    assert.equal(overlayTargets.includes(callerPrompt), false)
+    assert.equal(overlayTargets.includes(roleSysPrompt), false)
+  }
 })

@@ -477,8 +477,8 @@ test('a caller system with a breakpoint still leaves a cacheable system prefix t
     })
     const personaHits = breakpoints(persona)
     assert.ok(
-      personaHits.some((h) => h.where.startsWith('system[') && h.scope === 'global'),
-      'the 303 harness block carries the global system breakpoint',
+      personaHits.some((h) => h.where === 'system[2]' && h.scope === undefined),
+      'the 303 harness block carries the system breakpoint without scope:global under omitted/5m TTL',
     )
     assert.equal(
       persona.messages[0].content,
@@ -534,6 +534,12 @@ test('proxied-official-CC detection is on unless explicitly disabled', () => {
   assert.equal(detectProxiedOfficialCcFromRouting({ compatibility: { detect_proxied_official_cc: false } }), false)
 })
 
+const OFFICIAL_CORE_TOOLS = [
+  { name: 'Bash', input_schema: { type: 'object' } },
+  { name: 'Read', input_schema: { type: 'object' } },
+  { name: 'Edit', input_schema: { type: 'object' } },
+]
+
 test('a real Claude Code body behind a rewritten UA is claimed', () => {
   const fp = computeClaudeCodeFingerprint('hi', '2.1.241')
   assert.equal(
@@ -546,6 +552,7 @@ test('a real Claude Code body behind a rewritten UA is claimed', () => {
         },
         { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
       ],
+      tools: OFFICIAL_CORE_TOOLS,
       metadata: { user_id: OFFICIAL_USER_ID },
       messages: [{ role: 'user', content: 'hi' }],
     }),
@@ -566,6 +573,7 @@ test('a relay that keeps a verified desktop/sdk billing block is claimed even wi
           },
           { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
         ],
+        tools: OFFICIAL_CORE_TOOLS,
         messages: [{ role: 'user', content: 'hi' }],
       },
       { 'user-agent': 'Go-http-client/1.1', 'anthropic-beta': 'claude-code-20250219' },
@@ -690,6 +698,7 @@ test('a claimed body reaches the wire with its own breakpoints and none from us'
       },
     ],
     metadata: { user_id: OFFICIAL_USER_ID },
+    tools: OFFICIAL_CORE_TOOLS,
     messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
   }
   assert.equal(isProxiedOfficialClaudeCode(body), true)

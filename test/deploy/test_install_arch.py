@@ -17,7 +17,8 @@ def run_defs(body, extra_env=None):
     env = os.environ.copy()
     env.update(extra_env or {})
     return subprocess.run(
-        ["bash", "-c", DEFINITIONS + body],
+        ["bash", "-s"],
+        input=DEFINITIONS + body,
         env=env,
         capture_output=True,
         text=True,
@@ -41,7 +42,7 @@ def run_prepare_arch_env(tmp: str, *, host_arch: str, mode: str) -> subprocess.C
         + f"HOST_ARCH={host_arch}\n"
         + f'prepare_arch_env {mode}\n'
     )
-    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10)
+    return subprocess.run(["bash", "-s"], input=script, capture_output=True, text=True, timeout=10)
 
 
 class DockerVersionTests(unittest.TestCase):
@@ -136,6 +137,29 @@ class ArchMappingTests(unittest.TestCase):
                 "docker-compose.yml:docker-compose.arm64.yml",
             )
 
+    def test_prepare_arch_env_includes_compose_override_when_present(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "docker-compose.override.yml").write_text("services: {}\n", encoding="utf-8")
+            envf = Path(tmp) / ".env"
+            envf.write_text("COMPOSE_FILE=docker-compose.yml:docker-compose.local.yml\n", encoding="utf-8")
+            result = run_prepare_arch_env(tmp, host_arch="amd64", mode="image")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                compose_file_in_env(envf),
+                "docker-compose.yml:docker-compose.local.yml:docker-compose.override.yml",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "docker-compose.override.yml").write_text("services: {}\n", encoding="utf-8")
+            envf = Path(tmp) / ".env"
+            envf.write_text("PORT=8787\n", encoding="utf-8")
+            result = run_prepare_arch_env(tmp, host_arch="amd64", mode="source")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                compose_file_in_env(envf),
+                "docker-compose.yml:docker-compose.build.yml:docker-compose.override.yml",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -153,7 +177,7 @@ class ImageTagRollbackTests(unittest.TestCase):
             + f"compose() {{ [ \"$1\" = pull ] && return {0 if pull_ok else 1}; return 0; }}\n"
             + 'set_image_tag "v9.9.9"\nstart_stack\n'
         )
-        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10)
+        return subprocess.run(["bash", "-s"], input=script, capture_output=True, text=True, timeout=10)
 
     def image_tag(self, tmp: str) -> str | None:
         for line in (Path(tmp) / ".env").read_text(encoding="utf-8").splitlines():

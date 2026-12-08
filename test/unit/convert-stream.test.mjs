@@ -729,7 +729,8 @@ test('Step 4 ANT/CHAT/RESP/GEM table-driven canonicalization & fail-closed 400 a
     assert.doesNotMatch(serialized, /cch=deadbeef|You are Claude Code|\x1b\[31m|<identity>|<\/user_information>/)
     assert.match(serialized, /Promise<Identity>/)
     assert.match(serialized, /_client_toolSummary/)
-    assert.match(serialized, /<system-reminder>/)
+    assert.ok(first.calibration.mid_turn_reminder_folded >= 1, `${proto} must fold mid-turn developer reminder`)
+    assert.doesNotMatch(serialized, /<\/?system-reminder>/i, `${proto} must unwrap <system-reminder> shell tags`)
   }
 
   // Default `truncate` policy allows 190,000B & 190,001B (delegated to CRAGGemini layered truncation)
@@ -1593,4 +1594,107 @@ test('Antigravity cache metadata removal also strips markers inside an inline to
     body,
     'idempotent',
   )
+})
+
+test('evaluateRawSseFastPathParity enforces all 10 raw-SSE blockers and capability unlocks', async () => {
+  const { evaluateRawSseFastPathParity } = await import('../../src/lib/protocol/handle-protocol.mjs')
+
+  assert.deepEqual(evaluateRawSseFastPathParity({ stream: true, protocol: 'anthropic.messages', toolNames: {} }), {
+    eligible: true,
+    blockers: [],
+  })
+
+  assert.deepEqual(evaluateRawSseFastPathParity({ stream: false }), {
+    eligible: false,
+    blockers: ['non_streaming_request'],
+  })
+  assert.deepEqual(evaluateRawSseFastPathParity({ protocol: 'openai.chat' }), {
+    eligible: false,
+    blockers: ['protocol_not_anthropic_messages'],
+  })
+  assert.deepEqual(evaluateRawSseFastPathParity({ protocol: 'anthropic.messages', apiNonAnthropic: true }), {
+    eligible: false,
+    blockers: ['protocol_not_anthropic_messages'],
+  })
+  assert.deepEqual(evaluateRawSseFastPathParity({ replayScope: 'sess:1' }), {
+    eligible: false,
+    blockers: ['replay_tracking_active'],
+  })
+  assert.deepEqual(evaluateRawSseFastPathParity({ slotRewrite: { vmId: 'vm-1' } }), {
+    eligible: false,
+    blockers: ['slot_rewrite_active'],
+  })
+  assert.deepEqual(evaluateRawSseFastPathParity({ toolIdKey: 'key-1' }), {
+    eligible: false,
+    blockers: ['tool_id_restore_active'],
+  })
+  assert.deepEqual(evaluateRawSseFastPathParity({ toolNames: { mcp_x: 'x' } }), {
+    eligible: false,
+    blockers: ['tool_name_restore_active'],
+  })
+  assert.deepEqual(evaluateRawSseFastPathParity({ personaResponseMask: { active: true } }), {
+    eligible: false,
+    blockers: ['persona_mask_active'],
+  })
+  assert.deepEqual(evaluateRawSseFastPathParity({ personaHideTokens: 64 }), {
+    eligible: false,
+    blockers: ['persona_token_hide_active'],
+  })
+
+  // strictPassthrough alone (without panelDiagnostics) MUST still block when errorRemapperActive is true
+  assert.deepEqual(
+    evaluateRawSseFastPathParity({ errorRemapperActive: true, strictPassthrough: true, panelDiagnostics: false }),
+    {
+      eligible: false,
+      blockers: ['error_remapper_active'],
+    },
+  )
+  assert.deepEqual(
+    evaluateRawSseFastPathParity({ errorRemapperActive: true, strictPassthrough: true, panelDiagnostics: true }),
+    {
+      eligible: true,
+      blockers: [],
+    },
+  )
+  assert.deepEqual(evaluateRawSseFastPathParity({ redactionEnabled: true }), {
+    eligible: false,
+    blockers: ['redaction_active'],
+  })
+
+  const allCaps = [
+    'protocol_transcode',
+    'replay_tracking',
+    'slot_rewrite',
+    'tool_id_restore',
+    'tool_name_restore',
+    'persona_mask',
+    'persona_token_hide',
+    'error_remapper',
+    'redaction',
+  ]
+  const heavyInputs = {
+    stream: true,
+    protocol: 'openai.responses',
+    apiNonAnthropic: true,
+    replayScope: 'sess:1',
+    slotRewrite: { vmId: 'vm-1' },
+    toolIdKey: 'k1',
+    toolNames: { a: 'b' },
+    personaResponseMask: { active: true },
+    personaHideTokens: 32,
+    errorRemapperActive: true,
+    redactionEnabled: true,
+  }
+  assert.deepEqual(evaluateRawSseFastPathParity({ ...heavyInputs, rustCapabilities: allCaps }), {
+    eligible: true,
+    blockers: [],
+  })
+  assert.deepEqual(evaluateRawSseFastPathParity({ ...heavyInputs, rustCapabilities: new Set(allCaps) }), {
+    eligible: true,
+    blockers: [],
+  })
+  assert.deepEqual(evaluateRawSseFastPathParity({ ...heavyInputs, stream: false, rustCapabilities: allCaps }), {
+    eligible: false,
+    blockers: ['non_streaming_request'],
+  })
 })

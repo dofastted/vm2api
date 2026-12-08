@@ -496,3 +496,72 @@ test('a failed rollback boot reports the underlying admission cause instead of a
   assert.equal(job.phase, 'rollback_failed')
   assert.match(job.error, /license_crag_host_usage_unverified <- slot_limit_reached/)
 })
+
+test('drain fails closed with migration_drain_unavailable when authoritative Rust live snapshot is unreachable', async (t) => {
+  let nowMs = 1_000
+  const { root, args, events } = fixture(t, {
+    now: () => {
+      nowMs += 50_000
+      return nowMs
+    },
+  })
+  args.poolScheduler = {
+    vmInflight: new Map(),
+    totalVmInflight: () => 0,
+    schedulerRuntime: {
+      fetchAuthoritativeLiveSnapshot: async () => ({
+        ok: false,
+        snapshot: null,
+        reason: 'live_snapshot_unavailable',
+      }),
+    },
+  }
+  await startSlotMigration(args).done
+  const job = slotMigrationJob(root, args.id)
+  assert.equal(job.status, 'failed')
+  assert.equal(job.phase, 'failed')
+  assert.match(job.error, /无法从调度器确认在途请求/)
+  assert.equal(events.includes('stop'), false, 'must never stop source slot when live snapshot is unavailable')
+})
+
+test('drain blocks with migration_slots_busy when an active codex_vm lease exists in Rust live snapshot', async (t) => {
+  let nowMs = 1_000
+  const { root, args, events } = fixture(t, {
+    now: () => {
+      nowMs += 50_000
+      return nowMs
+    },
+  })
+  const codexLiveSnap = {
+    ok: true,
+    nodes: [
+      {
+        node_key: 'codex_vm:vm-move',
+        node_type: 'codex_vm',
+        node_id: 'vm-move',
+        in_flight: 1,
+        effective_in_flight: 1,
+      },
+    ],
+  }
+  args.poolScheduler = {
+    vmInflight: new Map(),
+    totalVmInflight: (id, snap) => {
+      const hit = snap?.nodes?.find((n) => n.node_id === id)
+      return Number(hit?.in_flight) || 0
+    },
+    schedulerRuntime: {
+      fetchAuthoritativeLiveSnapshot: async () => ({
+        ok: true,
+        snapshot: codexLiveSnap,
+        reason: null,
+      }),
+    },
+  }
+  await startSlotMigration(args).done
+  const job = slotMigrationJob(root, args.id)
+  assert.equal(job.status, 'failed')
+  assert.equal(job.phase, 'failed')
+  assert.match(job.error, /在途请求未排空/)
+  assert.equal(events.includes('stop'), false, 'must not stop slot while codex_vm lease is active in Rust')
+})

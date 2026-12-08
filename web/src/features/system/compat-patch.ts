@@ -2,7 +2,19 @@ import {
   personaInjectFromPreset,
   personaPresetFromCompat,
 } from '@/lib/persona-template'
-import { cragGeminiPersonaFromCompat } from './google-prompt'
+import {
+  anthropicBrandConfigFromRouting,
+  normalizeAnthropicBrandConfig,
+  type AnthropicBrandSanitizerConfig,
+} from './anthropic-brand'
+import {
+  cragGeminiInboundModeFromCompat,
+  cragGeminiPersonaFromCompat,
+  cragGeminiSystemPromptRulesFromCompat,
+  geminiWafConfigFromRouting,
+  normalizeGeminiWafConfig,
+  type GeminiWafSanitizerConfig,
+} from './google-prompt'
 import { anthropicPresetLabel } from './prompt-presentation'
 
 type Compat = Record<string, unknown>
@@ -16,7 +28,14 @@ export function systemPromptSaveToast(
   if (brand === 'google') {
     const label =
       cragGeminiPersonaFromCompat(compat) === 'zero' ? '0注入' : '官方提示词'
-    return `已保存 · Google · ${label}`
+    const inboundMode = cragGeminiInboundModeFromCompat(compat)
+    const inboundSuffix =
+      inboundMode === 'strict_pure'
+        ? ' · 严格纯净模式'
+        : inboundMode === 'keyword_replace'
+          ? ' · 关键字过滤'
+          : ''
+    return `已保存 · Google · ${label}${inboundSuffix}`
   }
   const label = anthropicPresetLabel(personaPresetFromCompat(compat))
   if (sync && typeof sync.updated === 'number') {
@@ -42,6 +61,23 @@ export function compatibilityPatch(
     persona_preset: preset,
     persona_inject: personaInjectFromPreset(preset, draft.persona_inject),
   }
+  if (
+    Object.prototype.hasOwnProperty.call(
+      draft,
+      'craggemini_inbound_system_mode'
+    )
+  ) {
+    full.craggemini_inbound_system_mode = cragGeminiInboundModeFromCompat(draft)
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(
+      draft,
+      'craggemini_system_prompt_rules'
+    )
+  ) {
+    full.craggemini_system_prompt_rules =
+      cragGeminiSystemPromptRulesFromCompat(draft)
+  }
   delete full.crag_persona_preset
   const out: Compat = {}
   for (const [key, value] of Object.entries(full)) {
@@ -51,4 +87,62 @@ export function compatibilityPatch(
   out.persona_preset = full.persona_preset
   out.persona_inject = full.persona_inject
   return { compatibility: out }
+}
+
+/**
+ * 组装 PUT /api/panel/routing 保存体：
+ * 始终携带 `compatibility` 差分；仅当 `gemini.waf_sanitizer` 或 `anthropic.brand_sanitizer`
+ * 相对服务端快照发生变化时，才分别附加对应子段，避免误写其它子段或多余字段。
+ */
+export function systemPromptSaveBody(
+  draft: Record<string, unknown>,
+  server: Record<string, unknown> | undefined
+): {
+  compatibility: Compat
+  gemini?: { waf_sanitizer: GeminiWafSanitizerConfig }
+  anthropic?: { brand_sanitizer: AnthropicBrandSanitizerConfig }
+} {
+  const body: {
+    compatibility: Compat
+    gemini?: { waf_sanitizer: GeminiWafSanitizerConfig }
+    anthropic?: { brand_sanitizer: AnthropicBrandSanitizerConfig }
+  } = compatibilityPatch(
+    (draft.compatibility as Compat | undefined) || {},
+    server?.compatibility as Compat | undefined
+  )
+  const draftGemini =
+    draft.gemini &&
+    typeof draft.gemini === 'object' &&
+    !Array.isArray(draft.gemini)
+      ? (draft.gemini as Record<string, unknown>)
+      : undefined
+  if (
+    draftGemini &&
+    Object.prototype.hasOwnProperty.call(draftGemini, 'waf_sanitizer')
+  ) {
+    const nextWaf = normalizeGeminiWafConfig(draftGemini.waf_sanitizer)
+    const prevWaf = geminiWafConfigFromRouting(server)
+    if (JSON.stringify(nextWaf) !== JSON.stringify(prevWaf)) {
+      body.gemini = { waf_sanitizer: nextWaf }
+    }
+  }
+  const draftAnthropic =
+    draft.anthropic &&
+    typeof draft.anthropic === 'object' &&
+    !Array.isArray(draft.anthropic)
+      ? (draft.anthropic as Record<string, unknown>)
+      : undefined
+  if (
+    draftAnthropic &&
+    Object.prototype.hasOwnProperty.call(draftAnthropic, 'brand_sanitizer')
+  ) {
+    const nextBrand = normalizeAnthropicBrandConfig(
+      draftAnthropic.brand_sanitizer
+    )
+    const prevBrand = anthropicBrandConfigFromRouting(server)
+    if (JSON.stringify(nextBrand) !== JSON.stringify(prevBrand)) {
+      body.anthropic = { brand_sanitizer: nextBrand }
+    }
+  }
+  return body
 }

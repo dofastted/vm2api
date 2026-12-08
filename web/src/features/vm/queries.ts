@@ -27,7 +27,11 @@ export function vmsListQueryOptions(refetchInterval?: number) {
     queryKey: ['panel', 'vms'] as const,
     queryFn: async () => {
       const data = await api<VmsListResponse>('/api/panel/vms')
-      return { items: data.items || [], pool_queue: data.pool_queue }
+      return {
+        items: data.items || [],
+        pool_queue: data.pool_queue,
+        main_pools: data.main_pools,
+      }
     },
     ...(refetchInterval
       ? { refetchInterval, refetchOnWindowFocus: false }
@@ -128,12 +132,15 @@ export type CragCloudOrder = {
   order_id: string
   product: string
   sku: string
-  order_kind: 'purchase' | 'renewal'
+  order_kind: 'purchase' | 'renewal' | 'access_pass'
   slot_limit: number | 'unlimited'
   months: number
   amount_minor: number
   subtotal_minor: number
   discount_minor: number
+  access_pass_amount_minor?: number
+  renewable?: boolean
+  renewal_amount_minor?: number
   payment_method: string
   gateway_trade_no?: string | null
   code_id?: string | null
@@ -151,9 +158,11 @@ export type CragCloudOrder = {
 
 export type CragCloudVoucher = {
   code_id: string
+  label?: string | null
   sku?: string | null
   slot_limit: number | 'unlimited'
   months?: number | null
+  duration_days?: number | null
   redeemed_at?: number | null
   expires_at?: number | null
   revoked_at?: number | null
@@ -209,6 +218,7 @@ export type GeminiHostStatus = {
   used_slots: number | null
   available_slots: number | null
   reclaim_supported: boolean
+  reclaim_pending_count?: number
   quota_grants?: Array<{
     code_id?: string
     expires_at: number

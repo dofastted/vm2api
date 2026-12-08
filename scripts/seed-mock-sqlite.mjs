@@ -23,9 +23,28 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
-import { createDatabase } from '../src/lib/db/database.mjs'
 import { encryptString } from '../src/lib/db/secure.mjs'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const FROZEN_SQLITE_SCHEMA_PATH = path.resolve(__dirname, '../test/fixtures/sqlite-last-schema.sql')
+
+/**
+ * Create a standalone SQLite database from the frozen SQLITE_LAST_TAG DDL snapshot.
+ * Decoupled from `src/lib/db/database.mjs` so offline migration tests keep working
+ * after Phase 3 removes the SQLite runtime and `src/lib/db/migrations/`.
+ */
+export function createFrozenSqliteDatabase(dbPath) {
+  const db = new DatabaseSync(dbPath)
+  db.exec('PRAGMA journal_mode = WAL')
+  db.exec('PRAGMA synchronous = NORMAL')
+  db.exec('PRAGMA busy_timeout = 5000')
+  db.exec('PRAGMA foreign_keys = ON')
+  db.exec(fs.readFileSync(FROZEN_SQLITE_SCHEMA_PATH, 'utf8'))
+  return db
+}
 
 export const MOCK_DB_SECRET = 'mock-e2e-db-secret-2026'
 
@@ -50,7 +69,7 @@ export function seedMockSqlite({ outPath, usageCount = 400, hashSecret = 'mock-v
     } catch {}
   }
 
-  const db = createDatabase({ dbPath: outPath })
+  const db = createFrozenSqliteDatabase(outPath)
   let nulEmbeddedCount = 0
   const nulBlob = (str) => {
     nulEmbeddedCount += 1
@@ -567,6 +586,48 @@ export function seedMockSqlite({ outPath, usageCount = 400, hashSecret = 'mock-v
       42,
       new Date(nowMs - dayMs).toISOString(),
       nowIso,
+    )
+
+    // 5e. credential_lifecycle_events (084_credential_lifecycle_events_and_meta)
+    const insCredEv = db.prepare(`
+      INSERT INTO credential_lifecycle_events (
+        event_id, idempotency_key, lifecycle_id, credential_key, provider,
+        slot_id, slot_code, email, owner_user_id, event_type, reason, detail, actor, meta_json, created_at
+      ) VALUES (${Array(15).fill('?').join(', ')})
+    `)
+    insCredEv.run(
+      'ev-mock-anthropic-1',
+      'lc-mock-anthropic-1:imported',
+      'lc-mock-anthropic-1',
+      'claude:acct-mock-01',
+      'anthropic',
+      'vm-01',
+      'vm-a-01',
+      'claude1@mock.local',
+      null,
+      'imported',
+      'oauth',
+      null,
+      'admin:root',
+      JSON.stringify({ load_source: 'oauth' }),
+      new Date(nowMs - 3 * dayMs).toISOString(),
+    )
+    insCredEv.run(
+      'ev-mock-anthropic-0-swap',
+      'lc-mock-anthropic-0:ended:swapped',
+      'lc-mock-anthropic-0',
+      'claude:acct-mock-prev',
+      'anthropic',
+      'vm-01',
+      'vm-a-01',
+      'prev@mock.local',
+      null,
+      'swapped',
+      'account_swapped',
+      null,
+      'admin:root',
+      JSON.stringify({ next_lifecycle_id: 'lc-mock-anthropic-1' }),
+      new Date(nowMs - 3 * dayMs).toISOString(),
     )
 
     // 6. vm_pools & 7. vm_pool_members (often empty in prod!)
@@ -1259,6 +1320,53 @@ export function seedMockSqlite({ outPath, usageCount = 400, hashSecret = 'mock-v
       null,
       nowIso,
       nowIso,
+    )
+
+    const insEvidenceFile = db.prepare(`
+      INSERT INTO evidence_files (
+        evidence_id, kind, request_id, account_id, vm_id, session_key, status, error_code, error_class,
+        path, sha256, bytes, raw_bytes, hold, created_at, pinned_until, pinned_at, pin_reason
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+    insEvidenceFile.run(
+      'ev_mock_5',
+      'refusal',
+      'req_mock_5',
+      'acc_mock_1',
+      'vm_mock_1',
+      'sess_mock_5',
+      400,
+      'refusal_guard',
+      'refusal',
+      `${nowIso.slice(0, 10)}/ev_mock_5.json.gz`,
+      'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+      128,
+      512,
+      0,
+      nowIso,
+      null,
+      null,
+      null,
+    )
+    insEvidenceFile.run(
+      'ev_mock_6',
+      'session_snapshot',
+      'req_mock_6',
+      'acc_mock_1',
+      'vm_mock_1',
+      'sess_mock_5',
+      200,
+      null,
+      null,
+      `${nowIso.slice(0, 10)}/ev_mock_6.json.gz`,
+      'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+      256,
+      1024,
+      1,
+      nowIso,
+      new Date(Date.parse(nowIso) + 60 * 86_400_000).toISOString(),
+      nowIso,
+      'auth_event:401',
     )
 
     const insNotifyDelivery = db.prepare(`

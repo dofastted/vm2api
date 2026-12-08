@@ -3,11 +3,18 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { ApiKeyStore, generateApiKey, maskApiKey, makeApiKeyGateError } from '../../src/lib/admin/api-keys.mjs'
+import { ApiKeysRepo } from '../../src/lib/db/repos/api-keys-repo.mjs'
 
-function tmpStore() {
+async function tmpStore(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-keys-'))
-  return new ApiKeyStore({ dataDir: dir })
+  const testDb = await openTestDatabase({ dataDir: dir, prefix: 'api_keys' })
+  t.after(async () => {
+    await testDb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  return new ApiKeyStore({ dataDir: dir, db: testDb.db, writeBehindUsage: false })
 }
 
 test('generateApiKey uses sk-vm- prefix and is long enough', () => {
@@ -23,9 +30,14 @@ test('maskApiKey hides middle', () => {
   assert.ok(!m.includes('a'.repeat(20)))
 })
 
-test('create + authenticate + list mask', () => {
-  const store = tmpStore()
-  const rec = store.create({ name: 'demo', max_concurrency: 3, quota_requests: 10, rpm: 60 })
+test('create + authenticate + list mask', async (t) => {
+  const store = await tmpStore(t)
+  const rec = store.create({
+    name: 'demo',
+    max_concurrency: 3,
+    quota_requests: 10,
+    rpm: 60,
+  })
   assert.equal(rec.name, 'demo')
   assert.equal(rec.max_concurrency, 3)
   assert.equal(rec.quota_requests, 10)
@@ -42,8 +54,8 @@ test('create + authenticate + list mask', () => {
   assert.notEqual(listed[0].key, rec.key)
 })
 
-test('reveal returns the plaintext for copy; rotate swaps it in place', () => {
-  const store = tmpStore()
+test('reveal returns the plaintext for copy; rotate swaps it in place', async (t) => {
+  const store = await tmpStore(t)
   const rec = store.create({ name: 'copyable', max_concurrency: 4 })
   const listed = store.list()[0]
   assert.equal(listed.revealable, true)
@@ -63,8 +75,8 @@ test('reveal returns the plaintext for copy; rotate swaps it in place', () => {
   assert.equal(kept.max_concurrency, 4)
 })
 
-test('reveal reports hash-only rows as unrecoverable', () => {
-  const store = tmpStore()
+test('reveal reports hash-only rows as unrecoverable', async (t) => {
+  const store = await tmpStore(t)
   const rec = store.create({ name: 'legacy' })
   const row = store.getById(rec.id)
   row.key_secret = null
@@ -78,11 +90,11 @@ test('reveal reports hash-only rows as unrecoverable', () => {
   assert.equal(store.authenticate(rec.key).ok, true, 'auth still works off the hash')
 })
 
-test('key_secret is encrypted at rest when KIN_DB_SECRET is set', () => {
+test('key_secret is encrypted at rest when KIN_DB_SECRET is set', async (t) => {
   const prev = process.env.KIN_DB_SECRET
   process.env.KIN_DB_SECRET = 'unit-test-secret'
   try {
-    const store = tmpStore()
+    const store = await tmpStore(t)
     const rec = store.create({ name: 'enc' })
     const row = store.getById(rec.id)
     assert.match(row.key_secret, /^enc:v1:/)
@@ -94,16 +106,23 @@ test('key_secret is encrypted at rest when KIN_DB_SECRET is set', () => {
   }
 })
 
-test('canAccept rejects disabled / expired / quota / concurrency', () => {
-  const store = tmpStore()
-  const rec = store.create({ name: 'lim', max_concurrency: 1, quota_requests: 2, rpm: 0 })
+test('canAccept rejects disabled / expired / quota / concurrency', async (t) => {
+  const store = await tmpStore(t)
+  const rec = store.create({
+    name: 'lim',
+    max_concurrency: 1,
+    quota_requests: 2,
+    rpm: 0,
+  })
   assert.equal(store.canAccept(rec).ok, true)
 
   store.update(rec.id, { status: 'disabled' })
   assert.equal(store.canAccept(store.getById(rec.id)).code, 'api_key_disabled')
   store.update(rec.id, { status: 'active' })
 
-  store.update(rec.id, { expires_at: new Date(Date.now() - 1000).toISOString() })
+  store.update(rec.id, {
+    expires_at: new Date(Date.now() - 1000).toISOString(),
+  })
   assert.equal(store.canAccept(store.getById(rec.id)).code, 'api_key_expired')
   store.update(rec.id, { expires_at: null })
 
@@ -118,9 +137,14 @@ test('canAccept rejects disabled / expired / quota / concurrency', () => {
   assert.equal(store.canAccept(store.getById(rec.id)).code, 'api_key_quota_exhausted')
 })
 
-test('rpm window blocks then recovers', () => {
-  const store = tmpStore()
-  const rec = store.create({ name: 'rpm', max_concurrency: 0, quota_requests: 0, rpm: 2 })
+test('rpm window blocks then recovers', async (t) => {
+  const store = await tmpStore(t)
+  const rec = store.create({
+    name: 'rpm',
+    max_concurrency: 0,
+    quota_requests: 0,
+    rpm: 2,
+  })
   assert.equal(store.acquire(rec).ok, true)
   store.release(rec)
   assert.equal(store.acquire(rec).ok, true)
@@ -129,17 +153,33 @@ test('rpm window blocks then recovers', () => {
   assert.equal(gate.code, 'api_key_rate_limit')
 })
 
-test('user concurrency caps regular users but never the admin operator', () => {
-  const store = tmpStore()
+test('user concurrency caps regular users but never the admin operator', async (t) => {
+  const store = await tmpStore(t)
   const now = new Date().toISOString()
   for (const [id, role] of [
     ['u-admin', 'admin'],
     ['u-user', 'user'],
   ]) {
-    store.users.insert({ id, username: id, password_hash: 'x', role, concurrency: 1, created_at: now, updated_at: now })
+    store.users.insert({
+      id,
+      username: id,
+      password_hash: 'x',
+      role,
+      concurrency: 1,
+      created_at: now,
+      updated_at: now,
+    })
   }
-  const admin = store.create({ name: 'admin-key', max_concurrency: 0, user_id: 'u-admin' })
-  const user = store.create({ name: 'user-key', max_concurrency: 0, user_id: 'u-user' })
+  const admin = store.create({
+    name: 'admin-key',
+    max_concurrency: 0,
+    user_id: 'u-admin',
+  })
+  const user = store.create({
+    name: 'user-key',
+    max_concurrency: 0,
+    user_id: 'u-user',
+  })
 
   for (let i = 0; i < 3; i++) assert.equal(store.acquire(admin).ok, true)
 
@@ -156,8 +196,8 @@ test('user concurrency caps regular users but never the admin operator', () => {
   assert.deepEqual(blocked.detail, { inflight: 1, max: 1 })
 })
 
-test('update reset_quota and remove', () => {
-  const store = tmpStore()
+test('update reset_quota and remove', async (t) => {
+  const store = await tmpStore(t)
   const rec = store.create({ name: 'x', quota_requests: 5 })
   store.recordUsage(rec.id)
   store.recordUsage(rec.id)
@@ -169,8 +209,8 @@ test('update reset_quota and remove', () => {
   assert.equal(store.authenticate(rec.key).ok, false)
 })
 
-test('recordUsage accumulates cache token columns', () => {
-  const store = tmpStore()
+test('recordUsage accumulates cache token columns', async (t) => {
+  const store = await tmpStore(t)
   const rec = store.create({ name: 'cache' })
   store.recordUsage(rec.id, {
     input_tokens: 10,
@@ -178,7 +218,11 @@ test('recordUsage accumulates cache token columns', () => {
     cache_read_input_tokens: 3,
     cache_creation_input_tokens: 7,
   })
-  store.recordUsage(rec.id, { input_tokens: 1, output_tokens: 1, cache_read_tokens: 2 })
+  store.recordUsage(rec.id, {
+    input_tokens: 1,
+    output_tokens: 1,
+    cache_read_tokens: 2,
+  })
   const saved = store.getById(rec.id)
   assert.equal(saved.tokens_in, 11)
   assert.equal(saved.tokens_out, 6)
@@ -186,19 +230,24 @@ test('recordUsage accumulates cache token columns', () => {
   assert.equal(saved.cache_creation_tokens, 7)
 })
 
-test('custom key rejected when duplicate', () => {
-  const store = tmpStore()
+test('custom key rejected when duplicate', async (t) => {
+  const store = await tmpStore(t)
   store.create({ name: 'a', key: 'sk-kin-customkey0001' })
   assert.throws(() => store.create({ name: 'b', key: 'sk-kin-customkey0001' }), /exists/)
 })
 
-test('keys persist in sqlite across store re-open (same dataDir)', () => {
+test('keys persist across store re-open (same database)', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-keys-'))
-  const store = new ApiKeyStore({ dataDir: dir })
+  const testDb = await openTestDatabase({ dataDir: dir, prefix: 'api_keys_persist' })
+  t.after(async () => {
+    await testDb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const store = new ApiKeyStore({ dataDir: dir, db: testDb.db, writeBehindUsage: false })
   const rec = store.create({ name: 'persist', quota_requests: 9 })
   store.recordUsage(rec.id, { input_tokens: 11, output_tokens: 22 })
 
-  const store2 = new ApiKeyStore({ dataDir: dir })
+  const store2 = new ApiKeyStore({ dataDir: dir, db: testDb.db, writeBehindUsage: false })
   const again = store2.getById(rec.id)
   assert.ok(again, 'record should survive re-open')
   assert.equal(again.name, 'persist')
@@ -206,15 +255,18 @@ test('keys persist in sqlite across store re-open (same dataDir)', () => {
   assert.equal(again.tokens_in, 11)
   assert.equal(again.tokens_out, 22)
   assert.equal(store2.authenticate(rec.key).ok, true)
-  assert.ok(fs.existsSync(path.join(dir, 'kin.db')), 'kin.db file exists')
 })
 
-test('group_type all is the default and a platform group keeps its VM list', () => {
-  const store = tmpStore()
+test('group_type all is the default and a platform group keeps its VM list', async (t) => {
+  const store = await tmpStore(t)
   const open = store.create({ name: 'global' })
   assert.equal(store.list()[0].group_type, 'all')
   assert.deepEqual(store.list()[0].allowed_vms, [])
-  const scoped = store.create({ name: 'claude', group_type: 'anthropic', allowed_vms: ['vm-01', 'vm-03'] })
+  const scoped = store.create({
+    name: 'claude',
+    group_type: 'anthropic',
+    allowed_vms: ['vm-01', 'vm-03'],
+  })
   assert.equal(store.getById(scoped.id).group_type, 'anthropic')
   assert.equal(
     store
@@ -231,12 +283,17 @@ test('group_type all is the default and a platform group keeps its VM list', () 
   assert.equal(store.getById(open.id).group_type, 'all')
 })
 
-test('over-limit verdicts unify 402 (spend) vs 429 (RPM/concurrency/requests), metadata, Retry-After, and legacy error.type (#911)', () => {
-  const store = tmpStore()
+test('over-limit verdicts unify 402 (spend) vs 429 (RPM/concurrency/requests), metadata, Retry-After, and legacy error.type (#911)', async (t) => {
+  const store = await tmpStore(t)
   const now = Date.parse('2026-11-24T12:00:00.000Z')
 
   // 1) Total USD quota -> 402 + quota_error + limit_type='usd_quota', no Retry-After
-  const usdKey = store.create({ name: 'usd', quota: 2, rpm: 0, max_concurrency: 0 })
+  const usdKey = store.create({
+    name: 'usd',
+    quota: 2,
+    rpm: 0,
+    max_concurrency: 0,
+  })
   store.recordUsage(usdKey.id, { total_cost: 2.5 })
   const usdGate = store.canAccept(store.getById(usdKey.id), now)
   assert.equal(usdGate.ok, false)
@@ -259,7 +316,12 @@ test('over-limit verdicts unify 402 (spend) vs 429 (RPM/concurrency/requests), m
   assert.equal(usdErr.headers, undefined)
 
   // 2) 5h USD spend window -> 402 + rate_limit_error + reset_at + Retry-After
-  const winKey = store.create({ name: 'win5h', rate_limit_5h: 1, rpm: 0, max_concurrency: 0 })
+  const winKey = store.create({
+    name: 'win5h',
+    rate_limit_5h: 1,
+    rpm: 0,
+    max_concurrency: 0,
+  })
   store.recordUsage(winKey.id, { total_cost: 1.2 })
   const freshWin = store.getById(winKey.id)
   const winStart = Date.parse(freshWin.window_5h_start)
@@ -281,7 +343,12 @@ test('over-limit verdicts unify 402 (spend) vs 429 (RPM/concurrency/requests), m
   assert.equal(winErr.headers['Retry-After'], String(4 * 3600))
 
   // 3) Request-count quota -> 429 + quota_error + limit_type='requests_quota'
-  const reqKey = store.create({ name: 'reqs', quota_requests: 1, rpm: 0, max_concurrency: 0 })
+  const reqKey = store.create({
+    name: 'reqs',
+    quota_requests: 1,
+    rpm: 0,
+    max_concurrency: 0,
+  })
   store.recordUsage(reqKey.id, {})
   const reqGate = store.canAccept(store.getById(reqKey.id), now)
   assert.equal(reqGate.status, 429)
@@ -333,10 +400,16 @@ test('over-limit verdicts unify 402 (spend) vs 429 (RPM/concurrency/requests), m
   store.release(concKey)
 })
 
-test('dual-quota key reports 429 requests_quota when USD cap is raised while requests remain exhausted', () => {
-  const store = tmpStore()
+test('dual-quota key reports 429 requests_quota when USD cap is raised while requests remain exhausted', async (t) => {
+  const store = await tmpStore(t)
   const now = Date.parse('2026-11-24T12:00:00.000Z')
-  const rec = store.create({ name: 'dual', quota: 1, quota_requests: 2, rpm: 0, max_concurrency: 0 })
+  const rec = store.create({
+    name: 'dual',
+    quota: 1,
+    quota_requests: 2,
+    rpm: 0,
+    max_concurrency: 0,
+  })
   store.recordUsage(rec.id, { total_cost: 0.6 })
   store.recordUsage(rec.id, { total_cost: 0.9 })
   assert.equal(store.getById(rec.id).status, 'quota_exhausted')
@@ -364,8 +437,8 @@ test('dual-quota key reports 429 requests_quota when USD cap is raised while req
   assert.equal(err.headers, undefined)
 })
 
-test('lowered RPM computes reset_at and retry_after from the timestamp that frees capacity', () => {
-  const store = tmpStore()
+test('lowered RPM computes reset_at and retry_after from the timestamp that frees capacity', async (t) => {
+  const store = await tmpStore(t)
   const now = Date.parse('2026-11-24T12:00:00.000Z')
   const rec = store.create({ name: 'rpm-lowered', rpm: 4, max_concurrency: 0 })
 
@@ -393,4 +466,169 @@ test('lowered RPM computes reset_at and retry_after from the timestamp that free
   // Still blocked 1ms before reset_at, accepted right at reset_at.
   assert.equal(store.canAccept(lowered, expectedResetMs - 1).ok, false)
   assert.equal(store.canAccept(lowered, expectedResetMs).ok, true)
+})
+
+test('ApiKeysRepo.recordUsage and recordUsageAsync use single-statement atomic CASE SQL without read-modify-write overwrite', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const sqlite = new DatabaseSync(':memory:')
+  sqlite.exec(`
+    CREATE TABLE api_keys (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL DEFAULT '',
+      key TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active',
+      max_concurrency INTEGER DEFAULT 5,
+      quota_requests INTEGER NOT NULL DEFAULT 0,
+      quota_requests_used INTEGER NOT NULL DEFAULT 0,
+      rpm INTEGER DEFAULT 60,
+      expires_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      last_used_at TEXT,
+      requests INTEGER NOT NULL DEFAULT 0,
+      tokens_in INTEGER NOT NULL DEFAULT 0,
+      tokens_out INTEGER NOT NULL DEFAULT 0,
+      cache_read_tokens INTEGER DEFAULT 0,
+      cache_creation_tokens INTEGER DEFAULT 0,
+      key_hash TEXT,
+      key_prefix TEXT,
+      key_suffix TEXT,
+      category TEXT NOT NULL DEFAULT 'general',
+      api_endpoint_id TEXT,
+      note TEXT NOT NULL DEFAULT '',
+      key_secret TEXT,
+      group_type TEXT NOT NULL DEFAULT 'all',
+      allowed_vms TEXT NOT NULL DEFAULT '[]',
+      vm_pool_id TEXT,
+      allowed_models TEXT NOT NULL DEFAULT '[]',
+      permission_tier TEXT,
+      owner_id TEXT,
+      allowed_endpoints TEXT NOT NULL DEFAULT '[]',
+      allowed_gemini_envs TEXT NOT NULL DEFAULT '[]',
+      user_id TEXT,
+      group_id INTEGER,
+      quota REAL NOT NULL DEFAULT 0,
+      quota_used REAL NOT NULL DEFAULT 0,
+      rate_limit_5h REAL NOT NULL DEFAULT 0,
+      usage_5h REAL NOT NULL DEFAULT 0,
+      window_5h_start TEXT,
+      rate_limit_1d REAL NOT NULL DEFAULT 0,
+      usage_1d REAL NOT NULL DEFAULT 0,
+      window_1d_start TEXT,
+      rate_limit_7d REAL NOT NULL DEFAULT 0,
+      usage_7d REAL NOT NULL DEFAULT 0,
+      window_7d_start TEXT,
+      ip_whitelist TEXT,
+      ip_blacklist TEXT,
+      deleted_at TEXT
+    );
+  `)
+  const repo = new ApiKeysRepo(sqlite)
+  const t0 = Date.parse('2026-12-07T00:00:00.000Z')
+  const nowIso = new Date(t0).toISOString()
+  const rec = repo.insert({
+    id: 'k-atomic-1',
+    name: 'atomic-win',
+    key: 'hmac:atomic-1',
+    status: 'active',
+    max_concurrency: 5,
+    quota: 100,
+    rate_limit_5h: 50,
+    rate_limit_1d: 200,
+    created_at: nowIso,
+    updated_at: nowIso,
+  })
+
+  // 1) Initial spend opens 5h/1d/7d windows at t0
+  const r1 = repo.recordUsage(rec.id, {
+    tokens_in: 100,
+    tokens_out: 40,
+    cost: 1.25,
+    nowMs: t0,
+  })
+  assert.equal(r1.usage_5h, 1.25)
+  assert.equal(r1.window_5h_start, nowIso)
+
+  // Simulate a concurrent Rust data-plane increment landing directly in SQLite before next Node call
+  sqlite
+    .prepare(
+      'UPDATE api_keys SET usage_5h = usage_5h + 3.0, usage_1d = usage_1d + 3.0, quota_used = quota_used + 3.0 WHERE id = ?',
+    )
+    .run(rec.id)
+
+  // 1ms before 5h boundary -> must ADD onto the concurrent DB value (1.25 + 3.0 + 0.75 = 5.0), never overwrite!
+  const r2 = repo.recordUsage(rec.id, {
+    cost: 0.75,
+    nowMs: t0 + 5 * 3600_000 - 1,
+  })
+  assert.equal(r2.usage_5h, 5.0)
+  assert.equal(r2.window_5h_start, nowIso)
+
+  // Exact 5h boundary (+18_000_000ms) -> 5h window resets to 2.0 while 1d window keeps accumulating (7.0)
+  const r3 = repo.recordUsage(rec.id, { cost: 2.0, nowMs: t0 + 5 * 3600_000 })
+  assert.equal(r3.usage_5h, 2.0)
+  assert.equal(r3.window_5h_start, new Date(t0 + 5 * 3600_000).toISOString())
+  assert.equal(r3.usage_1d, 7.0)
+  assert.equal(r3.quota_used, 7.0)
+
+  // 2) PgSyncDb (`engine === 'postgres'`) sync path executes PG_RECORD_USAGE_SQL (`$1..$9`, `RETURNING *`) in 1 query
+  const syncPgCalls = []
+  const mutatedSqls = []
+  const fakePgSyncDb = {
+    engine: 'postgres',
+    _recordMutation(sql) {
+      mutatedSqls.push(sql)
+    },
+    prepare(sql) {
+      return {
+        get(...params) {
+          syncPgCalls.push({ op: 'get', sql, params })
+          return { ...r3, id: rec.id, usage_5h: 3.5 }
+        },
+        all() {
+          return []
+        },
+        run() {
+          return { changes: 0 }
+        },
+      }
+    },
+  }
+  const pgSyncRepo = new ApiKeysRepo(fakePgSyncDb)
+  const pgSyncRes = pgSyncRepo.recordUsage(rec.id, {
+    cost: 1.5,
+    nowMs: t0 + 5 * 3600_000 + 500,
+  })
+  assert.equal(syncPgCalls.length, 1, 'PgSyncDb sync recordUsage must execute 1 atomic RETURNING * query')
+  assert.ok(!syncPgCalls[0].sql.includes('julianday'), 'PgSyncDb must never emit SQLite julianday()')
+  assert.match(syncPgCalls[0].sql, /UPDATE api_keys SET[\s\S]*CASE[\s\S]*\$8::text[\s\S]*RETURNING \*/)
+  const { isRoutineApiKeyUsageUpdate } = await import('../../src/lib/db/pg/pg-sync-db.mjs')
+  assert.equal(mutatedSqls.length, 1)
+  assert.equal(
+    isRoutineApiKeyUsageUpdate(mutatedSqls[0]),
+    true,
+    'PG_RECORD_USAGE_SQL must stay classified as api_keys:usage to avoid L1 eviction storms',
+  )
+  assert.equal(pgSyncRes.usage_5h, 3.5)
+
+  // 3) PG `recordUsageAsync` issues a single atomic UPDATE ... CASE ... RETURNING * (zero prior SELECT!)
+  const pgQueries = []
+  const pgRepo = new ApiKeysRepo(sqlite, {
+    pgPool: {
+      async query(sql, params) {
+        pgQueries.push({ sql, params })
+        return { rows: [{ ...r3, id: rec.id, usage_5h: 2.5 }] }
+      },
+    },
+  })
+  const pgRes = await pgRepo.recordUsageAsync(rec.id, {
+    tokens_in: 10,
+    tokens_out: 5,
+    cost: 0.5,
+    nowMs: t0 + 5 * 3600_000 + 1000,
+  })
+  assert.equal(pgQueries.length, 1, 'must execute single atomic UPDATE without prior SELECT')
+  assert.match(pgQueries[0].sql, /UPDATE api_keys SET[\s\S]*CASE[\s\S]*RETURNING \*/)
+  assert.equal(pgRes.usage_5h, 2.5)
+  sqlite.close()
 })

@@ -14,7 +14,7 @@ import net from 'node:net'
 import crypto from 'node:crypto'
 import tls from 'node:tls'
 import { resolveStoreDb } from '../db/database.mjs'
-import { ProxiesRepo } from '../db/repos/proxies-repo.mjs'
+import { ProxiesRepo, proxyColumnValues } from '../db/repos/proxies-repo.mjs'
 import { canBindProxyToVm, normalizeOwnerId, proxyOwnerId, vmOwnerId } from '../admin/resource-owner.mjs'
 import { validTimezone } from '../core/timezone.mjs'
 import { lookupProxyGeo, lookupProxyGeoV6 } from './proxy-geo.mjs'
@@ -30,15 +30,38 @@ import {
 } from './egress.mjs'
 import { normalizeSocksHost, socksEndpoint, socksProxyUrl, socksProxyFamily } from './socks-address.mjs'
 import { proxyBlockedReason } from './proxy-policy.mjs'
+import { ANTHROPIC_PROBE_TARGET, probeAnthropicDirect, probeAnthropicThroughProxy } from './proxy-anthropic-probe.mjs'
 import { canRevealClusterNodes, annotatePublicLocalProxy } from './local-proxy-nodes.mjs'
 
 export const MAX_VMS_PER_PROXY = 5
 export const BIND_LIMIT_MIN = 1
 export const BIND_LIMIT_MAX = 32
+/** Gemini environments per proxy row (`config.bind_limit_gemini`); same range as `bind_limit`. */
+export const GEMINI_BIND_LIMIT_DEFAULT = 1
 export const PROXY_LABEL_MAX = 64
-const PROBE_BATCH_CONCURRENCY = 4
+// Local forwarder rows (127.0.0.1 -> sing-box) are probed one at a time: in parallel, the other probes' SOCKS/TLS
+// handshakes ran on the same event loop while one proxy's round trip was being timed, and that wait was counted as
+// its latency (the panel showed similar links as 250 -> 1300 ms stairs).
+const PROBE_BATCH_CONCURRENCY = 1
 /** Greeting-only remote SOCKS checks share the event loop; stagger avoids pile-ups. */
 const PROBE_REMOTE_STAGGER_MS = 400
+/** Batch size for incremental persistence during detectGeoAll(). */
+const GEO_SAVE_BATCH_SIZE = 50
+
+function encodeProxyRow(p) {
+  return {
+    ...p,
+    bound_vm_id: encodeBoundVmIds(boundVmIdsOf(p)),
+  }
+}
+
+function sameRowValues(a, b) {
+  if (!a || !b || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (!Object.is(a[i], b[i])) return false
+  }
+  return true
+}
 
 export function isRemoteSocksProbeRow(proxy) {
   if (!proxy || isLocalEgressProxy(proxy) || proxy.scheme === 'http') return false
@@ -62,6 +85,9 @@ const DEFAULT_CONFIG = {
   // operator pinned one by hand (vm.timezone_source === 'manual').
   follow_proxy_timezone: true,
   bind_limit: MAX_VMS_PER_PROXY,
+  // Gemini environments per row. Their use is counted from the Gemini host's own environment
+  // list and never stored on the row, so `bind_limit` and `bound_vm_ids` stay Claude-only.
+  bind_limit_gemini: GEMINI_BIND_LIMIT_DEFAULT,
   // Transparent-egress DNS tried first; the other built-ins remain as fallback.
   dns_primary: DNS_PRIMARY_AUTO,
   dns_disable_svcb_https: false,
@@ -444,12 +470,18 @@ export class ProxyPool extends EventEmitter {
     vmNodeOf,
     localExitUrl,
     localExitHealth,
+    // Test seam for the api.anthropic.com check: a stand-in target and the CA
+    // that signs its certificate. Production passes neither, so the target is
+    // api.anthropic.com:443 and verification uses the system trust store.
+    anthropicProbe = {},
+    pgPool = null,
   } = {}) {
     super()
     // One listener per open panel stream.
     this.setMaxListeners(100)
     this.db = resolveStoreDb({ db, dataDir })
-    this.repo = new ProxiesRepo(this.db)
+    this._pgPool = pgPool || null
+    this.repo = new ProxiesRepo(this.db, this._pgPool ? { pgPool: this._pgPool } : undefined)
     this.onDisableVm = onDisableVm // (vmId, reason, proxyId) => void
     this.onDisconnectVm = onDisconnectVm // (vmId, reason, proxyId) => void — experimental tear-down
     this.onEnableVm = onEnableVm // (vmId, reason, proxyId) => void
@@ -471,9 +503,207 @@ export class ProxyPool extends EventEmitter {
     this._bootAt = Date.now()
     this._activeProbes = new WeakMap()
     this._probeSockets = new Map()
+    // api.anthropic.com reachability: informational, in memory, never saved.
+    // Kept out of the proxy rows so no health code path can read or write it.
+    this._anthropicTarget = anthropicProbe.target || ANTHROPIC_PROBE_TARGET
+    this._anthropicCa = anthropicProbe.ca
+    this._anthropicResults = new Map()
+    this._activeAnthropicProbes = new Map()
     // Node exits are not pool rows: px-local's geo is the control plane's, a node slot leaves elsewhere.
     this._exitGeo = new Map()
+    this._byId = new Map()
+    this._byVmId = new Map()
+    this._persistedRows = new Map()
+    this._persistedConfigKey = null
+    this._baselineEpoch = 0
+    this._pgSaveChain = Promise.resolve()
+    this._pgSaveDirty = false
+    this._pgSaveScheduled = false
+    this._pgSaveGeneration = 0
+    this._pgDirtyRetained = false
     this.load()
+  }
+
+  _rebuildIndexes() {
+    this._byId.clear()
+    this._byVmId.clear()
+    for (const p of this.state.proxies) {
+      if (!p?.id) continue
+      this._byId.set(p.id, p)
+      for (const vmId of boundVmIdsOf(p)) {
+        if (!this._byVmId.has(vmId)) this._byVmId.set(vmId, p)
+      }
+    }
+  }
+
+  _indexProxy(p, prevVmIds = null) {
+    if (!p?.id) return
+    if (prevVmIds) {
+      for (const vmId of prevVmIds) {
+        if (this._byVmId.get(vmId)?.id === p.id) this._byVmId.delete(vmId)
+      }
+    }
+    this._byId.set(p.id, p)
+    for (const vmId of boundVmIdsOf(p)) {
+      this._byVmId.set(vmId, p)
+    }
+  }
+
+  _unindexProxy(p) {
+    if (!p?.id) return
+    this._byId.delete(p.id)
+    for (const vmId of boundVmIdsOf(p)) {
+      if (this._byVmId.get(vmId)?.id === p.id) this._byVmId.delete(vmId)
+    }
+  }
+
+  _setBoundVmIds(p, ids) {
+    const prev = boundVmIdsOf(p)
+    const next = setBoundVmIds(p, ids)
+    this._indexProxy(p, prev)
+    return next
+  }
+
+  _rawById(proxyId) {
+    if (!proxyId) return null
+    const id = String(proxyId)
+    const hit = this._byId.get(id)
+    if (hit && hit.id === id) return hit
+    if (this._byId.size !== this.state.proxies.length) {
+      this._rebuildIndexes()
+      return this._byId.get(id) || null
+    }
+    return null
+  }
+
+  _rawByVmId(vmId) {
+    if (!vmId) return null
+    const id = String(vmId)
+    const hit = this._byVmId.get(id)
+    if (hit && this._byId.get(hit.id) === hit && proxyHasVm(hit, id)) return hit
+    if (hit || this._byId.size !== this.state.proxies.length) {
+      this._rebuildIndexes()
+      const refreshed = this._byVmId.get(id)
+      if (refreshed && proxyHasVm(refreshed, id)) return refreshed
+    }
+    return null
+  }
+
+  /** O(1) redacted lookup by proxy id (returns public view, never plaintext credentials). */
+  getById(proxyId) {
+    const p = this._rawById(proxyId)
+    return p ? this.publicProxy(p) : null
+  }
+
+  /** O(1) redacted lookup of the proxy bound to `vmId` (returns public view, never plaintext credentials). */
+  findByVmId(vmId) {
+    const p = this._rawByVmId(vmId)
+    return p ? this.publicProxy(p) : null
+  }
+
+  /** O(1) copy of the effective pool config without snapshotting every proxy row. */
+  getConfig() {
+    return {
+      ...this.state.config,
+      bind_limit: this.bindLimit(),
+      bind_limit_gemini: this.bindLimitFor('gemini'),
+    }
+  }
+
+  _resetPersistedBaseline() {
+    this._baselineEpoch += 1
+    this._persistedConfigKey = JSON.stringify({ ...this.state.config })
+    this._persistedRows.clear()
+    for (const p of this.state.proxies) {
+      if (!p?.id) continue
+      this._persistedRows.set(p.id, proxyColumnValues(encodeProxyRow(p)))
+    }
+    this._pgSaveDirty = false
+    this._pgDirtyRetained = false
+    this._rebuildIndexes()
+  }
+
+  _computePgDiff() {
+    const configSnap = { ...this.state.config }
+    const configKey = JSON.stringify(configSnap)
+    const configChanged = configKey !== this._persistedConfigKey
+    const liveIds = new Set()
+    const upserts = []
+    const upsertVals = []
+    for (const p of this.state.proxies) {
+      if (!p?.id) continue
+      liveIds.add(p.id)
+      const encoded = encodeProxyRow(p)
+      const vals = proxyColumnValues(encoded)
+      if (!sameRowValues(this._persistedRows.get(p.id), vals)) {
+        upserts.push(encoded)
+        upsertVals.push(vals)
+      }
+    }
+    const deleteIds = []
+    for (const id of this._persistedRows.keys()) {
+      if (!liveIds.has(id)) deleteIds.push(id)
+    }
+    return { configSnap, configKey, configChanged, upserts, upsertVals, deleteIds }
+  }
+
+  _schedulePgFlush(repoRef) {
+    if (this._pgSaveScheduled) return
+    this._pgSaveScheduled = true
+    this._pgSaveChain = this._pgSaveChain
+      .then(() => this._flushPgDiff(repoRef))
+      .catch((err) => {
+        console.warn('[proxy-pool] async PG save failed:', err?.message || err)
+      })
+  }
+
+  async _flushPgDiff(repoRef) {
+    let failed = false
+    let startedGen = this._pgSaveGeneration
+    let baselineEpoch = this._baselineEpoch
+    try {
+      while (this._pgSaveDirty) {
+        startedGen = this._pgSaveGeneration
+        baselineEpoch = this._baselineEpoch
+        this._pgSaveDirty = false
+        if (this.repo !== repoRef || this._baselineEpoch !== baselineEpoch) return
+        const { configSnap, configKey, configChanged, upserts, upsertVals, deleteIds } = this._computePgDiff()
+        if (!configChanged && !upserts.length && !deleteIds.length) {
+          this._pgDirtyRetained = false
+          continue
+        }
+        if (configChanged) {
+          await repoRef.setConfigAsync(configSnap)
+          if (this.repo !== repoRef || this._baselineEpoch !== baselineEpoch) return
+          this._persistedConfigKey = configKey
+        }
+        if (deleteIds.length) {
+          await repoRef.deleteByIdsAsync(deleteIds)
+          if (this.repo !== repoRef || this._baselineEpoch !== baselineEpoch) return
+          for (const id of deleteIds) this._persistedRows.delete(id)
+        }
+        if (upserts.length) {
+          await repoRef.upsertManyAsync(upserts)
+          if (this.repo !== repoRef || this._baselineEpoch !== baselineEpoch) return
+          for (let i = 0; i < upserts.length; i += 1) {
+            this._persistedRows.set(upserts[i].id, upsertVals[i])
+          }
+        }
+        this._pgDirtyRetained = false
+      }
+    } catch (err) {
+      failed = true
+      if (this.repo === repoRef && this._baselineEpoch === baselineEpoch) {
+        this._pgDirtyRetained = true
+        if (this._pgSaveGeneration === startedGen) this._pgSaveDirty = false
+      }
+      throw err
+    } finally {
+      this._pgSaveScheduled = false
+      if (this.repo === repoRef && this._pgSaveDirty && (!failed || this._pgSaveGeneration !== startedGen)) {
+        this._schedulePgFlush(repoRef)
+      }
+    }
   }
 
   /** Re-read working set from DB (startup + post-restore). */
@@ -481,9 +711,36 @@ export class ProxyPool extends EventEmitter {
     try {
       this.state.config = { ...DEFAULT_CONFIG, ...(this.repo.getConfig({}) || {}) }
       this.state.proxies = this.repo.loadAll().map(hydrateProxy)
+      this._resetPersistedBaseline()
     } catch {
       this.state = { config: { ...DEFAULT_CONFIG }, proxies: [] }
+      this._baselineEpoch += 1
+      this._persistedRows.clear()
+      this._persistedConfigKey = null
+      this._pgSaveDirty = false
+      this._pgDirtyRetained = false
+      this._rebuildIndexes()
     }
+    // Rows may have been rewritten underneath us (restore, rebind): old answers are stale.
+    this._anthropicResults?.clear()
+  }
+
+  async loadAsync() {
+    try {
+      const [cfg, rows] = await Promise.all([this.repo.getConfigAsync({}), this.repo.loadAllAsync()])
+      this.state.config = { ...DEFAULT_CONFIG, ...(cfg || {}) }
+      this.state.proxies = rows.map(hydrateProxy)
+      this._resetPersistedBaseline()
+    } catch {
+      this.state = { config: { ...DEFAULT_CONFIG }, proxies: [] }
+      this._baselineEpoch += 1
+      this._persistedRows.clear()
+      this._persistedConfigKey = null
+      this._pgSaveDirty = false
+      this._pgDirtyRetained = false
+      this._rebuildIndexes()
+    }
+    this._anthropicResults?.clear()
   }
 
   reload() {
@@ -491,9 +748,11 @@ export class ProxyPool extends EventEmitter {
   }
 
   /** Re-bind to a fresh DB connection (after backup restore) and re-read. */
-  rebind(db) {
+  rebind(db, { pgPool = null } = {}) {
     this.db = db
-    this.repo = new ProxiesRepo(db)
+    this.repo = new ProxiesRepo(db, pgPool ? { pgPool } : undefined)
+    this._pgSaveDirty = false
+    this._pgDirtyRetained = false
     this.load()
   }
 
@@ -503,14 +762,28 @@ export class ProxyPool extends EventEmitter {
       this._savePending = true
       return
     }
-    this.repo.setConfig(this.state.config)
-    this.repo.replaceAll(
-      this.state.proxies.map((p) => ({
-        ...p,
-        bound_vm_id: encodeBoundVmIds(boundVmIdsOf(p)),
-      })),
-    )
+    if (typeof this.repo?._resolvePgPool === 'function' && this.repo._resolvePgPool()) {
+      this._pgSaveDirty = true
+      this._pgSaveGeneration += 1
+      this._schedulePgFlush(this.repo)
+      this.emit('change')
+      return
+    }
+    const configSnap = { ...this.state.config }
+    const proxiesSnap = this.state.proxies.map(encodeProxyRow)
+    this.repo.setConfig(configSnap)
+    this.repo.replaceAll(proxiesSnap)
+    this._resetPersistedBaseline()
     this.emit('change')
+  }
+
+  /** Wait for any in-flight async PostgreSQL persistence to finish (shutdown / tests). */
+  async flush() {
+    for (;;) {
+      const pending = this._pgSaveChain
+      await pending
+      if (this._pgSaveChain === pending) return
+    }
   }
 
   /**
@@ -538,6 +811,12 @@ export class ProxyPool extends EventEmitter {
     return clampBindLimit(this.state.config?.bind_limit, MAX_VMS_PER_PROXY)
   }
 
+  /** Per-row cap for one kind of user: `gemini` reads `bind_limit_gemini`, anything else `bind_limit`. */
+  bindLimitFor(kind) {
+    if (kind === 'gemini') return clampBindLimit(this.state.config?.bind_limit_gemini, GEMINI_BIND_LIMIT_DEFAULT)
+    return this.bindLimit()
+  }
+
   snapshot({ ownerUserId = undefined } = {}) {
     const limit = this.bindLimit()
     const owner = ownerUserId === undefined ? undefined : normalizeOwnerId(ownerUserId)
@@ -551,7 +830,7 @@ export class ProxyPool extends EventEmitter {
     const ok = available.filter((p) => p.enabled && p.status === 'ok').length
     const slotsUsed = proxies.reduce((n, p) => n + boundVmIdsOf(p).length, 0)
     return {
-      config: { ...this.state.config, bind_limit: limit },
+      config: { ...this.state.config, bind_limit: limit, bind_limit_gemini: this.bindLimitFor('gemini') },
       totals: {
         total: proxies.length,
         free: unused,
@@ -625,6 +904,7 @@ export class ProxyPool extends EventEmitter {
       dns_disable_svcb_https: !!p.dns_disable_svcb_https,
       geo: proxyGeoOf(p),
       geo_v6: proxyGeoV6Of(p),
+      anthropic: this._anthropicResultOf(p),
     }
   }
 
@@ -636,11 +916,12 @@ export class ProxyPool extends EventEmitter {
   /** One local row per VPS: `px-local` for the control plane, `px-local-<nodeId>` per node. */
   ensureLocalForNode(nodeId = null) {
     const id = localEgressIdForNode(nodeId)
-    const existing = this.state.proxies.find((p) => p.id === id)
+    const existing = this._rawById(id)
     if (existing) return { ok: true, created: false, proxy: this.publicProxy(existing) }
     const proxy = localEgressRecord(nodeId)
     const after = this.state.proxies.reduce((at, p, i) => (isLocalEgressProxy(p) ? i + 1 : at), 0)
     this.state.proxies.splice(after, 0, proxy)
+    this._indexProxy(proxy)
     this.save()
     return { ok: true, created: true, proxy: this.publicProxy(proxy) }
   }
@@ -662,7 +943,12 @@ export class ProxyPool extends EventEmitter {
       .filter((p) => localEgressNodeId(p.id) && !wanted.has(p.id) && !boundVmIdsOf(p).length)
       .map((p) => p.id)
     if (removed.length) {
-      this.state.proxies = this.state.proxies.filter((p) => !removed.includes(p.id))
+      const removedSet = new Set(removed)
+      this.state.proxies = this.state.proxies.filter((p) => !removedSet.has(p.id))
+      for (const id of removed) {
+        this._byId.delete(id)
+        this._anthropicResults.delete(id)
+      }
       this.save()
     }
     if (created.length || removed.length) this.emit('change')
@@ -714,6 +1000,7 @@ export class ProxyPool extends EventEmitter {
    */
   adoptNodeLocalBindings() {
     const moves = []
+    this._rebuildIndexes()
     this._saveDeferred = true
     try {
       this._adoptNodeLocalBindings(moves)
@@ -851,6 +1138,7 @@ export class ProxyPool extends EventEmitter {
         dns_disable_svcb_https: this.state.config.dns_disable_svcb_https === true,
       }
       this.state.proxies.push(proxy)
+      this._indexProxy(proxy)
       added.push(this.publicProxy(proxy))
     }
     this.save()
@@ -859,9 +1147,10 @@ export class ProxyPool extends EventEmitter {
 
   /**
    * Restore pool↔VM binding after start/restart.
-   * Prefer an existing bind, then the VM's last proxy id, then a free allocate.
+   * Prefer an existing bind, then the VM's last proxy id, then a free allocate
+   * under the same ownership options as `allocateForVm`.
    */
-  ensureBoundToVm(vmId, preferredId = null) {
+  ensureBoundToVm(vmId, preferredId = null, allocation = {}) {
     if (!vmId) return null
     if (this.state.proxies.some((p) => proxyHasVm(p, vmId) && proxyBlockedReason(p, this.state.config.ipv6_enabled)))
       return null
@@ -873,7 +1162,7 @@ export class ProxyPool extends EventEmitter {
       const bound = this.bind(preferredId, vmId)
       if (bound.ok) return this.getProxyForVm(vmId)
     }
-    return this.allocateForVm(vmId)
+    return this.allocateForVm(vmId, allocation)
   }
 
   /** Allocate one healthy proxy with remaining capacity and bind to vmId */
@@ -923,7 +1212,7 @@ export class ProxyPool extends EventEmitter {
       if (!resolved.ok) return resolved
       proxyId = resolved.id
     }
-    const p = this.state.proxies.find((x) => x.id === proxyId)
+    const p = this._rawById(proxyId)
     if (!p) return { ok: false, error: 'proxy_not_found' }
     // Migration moves a slot onto its node row even while that row is marked down.
     if (!force && (!p.enabled || p.status === 'dead')) return { ok: false, error: 'proxy_disabled' }
@@ -934,13 +1223,14 @@ export class ProxyPool extends EventEmitter {
       if (x.id === proxyId) continue
       const ids = boundVmIdsOf(x)
       if (ids.includes(vm))
-        setBoundVmIds(
+        this._setBoundVmIds(
           x,
           ids.filter((id) => id !== vm),
         )
     }
     const ids = boundVmIdsOf(p)
     if (ids.includes(vm)) {
+      this._indexProxy(p)
       this.save()
       return { ok: true, proxy: this.publicProxy(p) }
     }
@@ -948,18 +1238,18 @@ export class ProxyPool extends EventEmitter {
     if (!force && ids.length >= limit) {
       return { ok: false, error: 'proxy_bind_limit', max: limit, bound_vm_ids: ids }
     }
-    setBoundVmIds(p, [...ids, vm])
+    this._setBoundVmIds(p, [...ids, vm])
     this.save()
     return { ok: true, proxy: this.publicProxy(p) }
   }
 
   unbind(proxyId, vmId = null) {
-    const p = this.state.proxies.find((x) => x.id === proxyId)
+    const p = this._rawById(proxyId)
     if (!p) return { ok: false, error: 'proxy_not_found' }
     const ids = boundVmIdsOf(p)
     const target = vmId == null || vmId === '' ? null : String(vmId).trim()
     const removed = target ? ids.filter((id) => id === target) : ids.slice()
-    setBoundVmIds(p, target ? ids.filter((id) => id !== target) : [])
+    this._setBoundVmIds(p, target ? ids.filter((id) => id !== target) : [])
     this.save()
     return { ok: true, proxy: this.publicProxy(p), unbound_vm_ids: removed }
   }
@@ -970,7 +1260,7 @@ export class ProxyPool extends EventEmitter {
     for (const p of this.state.proxies) {
       const ids = boundVmIdsOf(p)
       if (ids.includes(vm))
-        setBoundVmIds(
+        this._setBoundVmIds(
           p,
           ids.filter((id) => id !== vm),
         )
@@ -984,6 +1274,7 @@ export class ProxyPool extends EventEmitter {
     // A result from before an explicit operator action must not undo that action.
     const p = { ...this.state.proxies[index], enabled: !!enabled }
     this.state.proxies[index] = p
+    this._indexProxy(p)
     if (!enabled) {
       p.status = 'dead'
       p.last_error = null
@@ -1001,6 +1292,8 @@ export class ProxyPool extends EventEmitter {
     const idx = this.state.proxies.findIndex((x) => x.id === proxyId)
     if (idx < 0) return { ok: false, error: 'proxy_not_found' }
     const [p] = this.state.proxies.splice(idx, 1)
+    this._unindexProxy(p)
+    this._anthropicResults.delete(p.id)
     this.save()
     return { ok: true, removed: this.publicProxy(p) }
   }
@@ -1104,6 +1397,7 @@ export class ProxyPool extends EventEmitter {
     updated.domain_forward = domainForward
     updated.dns_disable_svcb_https = dnsDisable
     this.state.proxies[this.state.proxies.indexOf(p)] = updated
+    this._indexProxy(updated)
     this.save()
     return {
       ok: true,
@@ -1161,6 +1455,12 @@ export class ProxyPool extends EventEmitter {
     if (patch.ipv6_enabled != null && typeof patch.ipv6_enabled !== 'boolean') {
       return { ok: false, error: 'invalid_ipv6_enabled' }
     }
+    if (patch.bind_limit_gemini != null) {
+      const n = Number(patch.bind_limit_gemini)
+      if (!Number.isInteger(n) || n < BIND_LIMIT_MIN || n > BIND_LIMIT_MAX) {
+        return { ok: false, error: 'invalid_bind_limit_gemini', min: BIND_LIMIT_MIN, max: BIND_LIMIT_MAX }
+      }
+    }
     if (patch.dns_primary != null && !validDnsPrimary(patch.dns_primary)) {
       return {
         ok: false,
@@ -1214,6 +1514,7 @@ export class ProxyPool extends EventEmitter {
       }
       this.state.config.bind_limit = n
     }
+    if (patch.bind_limit_gemini != null) this.state.config.bind_limit_gemini = Number(patch.bind_limit_gemini)
     if (patch.ipv6_enabled != null) this.state.config.ipv6_enabled = patch.ipv6_enabled
     this.save()
     if (patch.ipv6_enabled === false) {
@@ -1327,7 +1628,7 @@ export class ProxyPool extends EventEmitter {
     if (proxy.enabled === false && proxy.status === 'dead' && !proxy.last_error) return { ...socks, scope: 'socks' }
     if (!this._hostEgressVmIds(proxy).length) return { ...socks, scope: 'socks' }
     if (typeof this.egressCheck !== 'function') return { ...socks, scope: 'socks' }
-    let eg = this.egressCheck(proxy)
+    let eg = await this.egressCheck(proxy)
     if (!eg?.ok && !eg?.pending && typeof this.repairEgress === 'function') {
       try {
         await this.repairEgress(proxy, () => stillCurrent() && this._hostEgressVmIds(proxy).length > 0)
@@ -1336,7 +1637,7 @@ export class ProxyPool extends EventEmitter {
       }
       if (!stillCurrent()) return { ok: false, scope: 'pending', error: 'probe_superseded', latency_ms: null }
       if (!this._hostEgressVmIds(proxy).length) return { ...socks, scope: 'socks' }
-      eg = this.egressCheck(proxy)
+      eg = await this.egressCheck(proxy)
     }
     if (eg?.pending) return { ok: false, scope: 'pending', latency_ms: socks.latency_ms, error: eg.reason }
     if (eg?.ok) return { ...socks, scope: 'socks' }
@@ -1660,6 +1961,113 @@ export class ProxyPool extends EventEmitter {
     return { ok: true, proxy: this.publicProxy(current || p), probe: result }
   }
 
+  /**
+   * Is `api.anthropic.com:443` reachable through this proxy? Informational only:
+   * the answer lives in `_anthropicResults`, is never saved, and nothing here
+   * touches status / consecutive_failures / last_error / latency_ms or the VM
+   * cascade, so a failing answer cannot take a proxy (or its slots) offline.
+   *
+   * Resolves `{ ok: false, error: 'proxy_not_found' }`, or `{ ok: true, proxy,
+   * anthropic }` where a refused policy is `anthropic.scope === 'policy'` and a
+   * failed check is `anthropic.ok === false` with a stable `code`.
+   */
+  async probeAnthropicById(proxyId) {
+    const p = this.state.proxies.find((x) => x.id === proxyId)
+    if (!p) return { ok: false, error: 'proxy_not_found' }
+    const anthropic = await this._probeAnthropicOnce(p)
+    const current = this.state.proxies.find((x) => x.id === proxyId)
+    return { ok: true, proxy: this.publicProxy(current || p), anthropic }
+  }
+
+  _anthropicEndpointKey(p) {
+    // Everything that changes which exit is dialed or who it is dialed as. A node's
+    // local row is identified by its own constant scheme/host/port, so where the
+    // node's exit currently listens does not invalidate its answer: the row is the
+    // same row, and the next check simply goes to wherever the exit is now.
+    return [
+      p.scheme || 'socks5',
+      normalizeSocksHost(p.host) || p.host,
+      p.port,
+      p.username || '',
+      p.password || '',
+    ].join('|')
+  }
+
+  /** The stored answer, or null when there is none for the proxy as it is configured now. */
+  _anthropicResultOf(p) {
+    const hit = this._anthropicResults.get(p.id)
+    if (!hit || hit.endpoint !== this._anthropicEndpointKey(p)) return null
+    const { endpoint: _endpoint, ...view } = hit
+    return view
+  }
+
+  /**
+   * `{ proxy }` for the SOCKS front that exits through `nodeId`, or `{ error }`
+   * (a short code, never the URL: it carries the front's secret).
+   */
+  async _nodeExitProxy(nodeId) {
+    const unavailable = (error = 'node_egress_unavailable') => ({ error })
+    try {
+      // A missing `localExitUrl` throws a TypeError here and lands in the catch like any other refusal.
+      const proxy = parseSocks5Line(await this.localExitUrl(nodeId))
+      return proxy ? { proxy } : unavailable()
+    } catch (err) {
+      return unavailable(typeof err?.code === 'string' && err.code ? err.code : undefined)
+    }
+  }
+
+  _probeAnthropicOnce(p) {
+    const pending = this._activeAnthropicProbes.get(p)
+    if (pending) return pending
+    const run = this._runAnthropicProbe(p).finally(() => this._activeAnthropicProbes.delete(p))
+    this._activeAnthropicProbes.set(p, run)
+    return run
+  }
+
+  async _runAnthropicProbe(p) {
+    const blocked = proxyBlockedReason(p, this.state.config.ipv6_enabled)
+    if (blocked) return { ok: false, scope: 'policy', error: blocked, latency_ms: null }
+    const timeoutMs = this.state.config.probe_timeout_ms || 8000
+    const target = this._anthropicTarget
+    const endpoint = this._anthropicEndpointKey(p)
+    // Same cancellation registry as the health probes: closing IPv6 destroys these sockets.
+    const registerSocket = (socket) => {
+      this._probeSockets.set(socket, p)
+      return () => this._probeSockets.delete(socket)
+    }
+    const through = (exit) =>
+      probeAnthropicThroughProxy(exit, { target, timeoutMs, ca: this._anthropicCa, registerSocket })
+    let result
+    if (isLocalEgressProxy(p)) {
+      const nodeId = localEgressNodeId(p.id)
+      if (!nodeId) {
+        // The control plane's own row leaves through this host's default route.
+        result = await probeAnthropicDirect({ target, timeoutMs, ca: this._anthropicCa })
+      } else {
+        // A node's row leaves through that node, so the check goes out the node's
+        // own exit, the same SOCKS front the geo lookup uses. There is no fallback
+        // to this host's route: that would answer for the wrong machine.
+        const exit = await this._nodeExitProxy(nodeId)
+        result = exit.proxy
+          ? await through(exit.proxy)
+          : { ok: false, latency_ms: null, code: 'node_egress_unavailable', error: exit.error, mode: 'proxy' }
+      }
+    } else {
+      result = await through({ ...p, host: normalizeSocksHost(p.host) })
+    }
+    // A policy flip while the check was in flight is the operator's decision,
+    // not evidence about the proxy: answer policy and remember nothing.
+    const reason = proxyBlockedReason(p, this.state.config.ipv6_enabled)
+    if (reason) return { ok: false, scope: 'policy', error: reason, latency_ms: null }
+    // The row was edited or removed mid-flight: the answer belongs to a proxy that no longer exists.
+    const stillThere = this.state.proxies.includes(p) && this._anthropicEndpointKey(p) === endpoint
+    const answer = { ...result, checked_at: new Date().toISOString() }
+    if (!stillThere) return answer
+    this._anthropicResults.set(p.id, { ...answer, endpoint })
+    this.emit('change')
+    return answer
+  }
+
   async probeAll({ onlyEnabled = true } = {}) {
     if (this._probing) return { ok: false, error: 'probe_in_progress' }
     this._probing = true
@@ -1708,8 +2116,8 @@ export class ProxyPool extends EventEmitter {
    * `force` re-queries a row that already has a location; without it a cached
    * hit is returned untouched so bind-time detection stays cheap.
    */
-  async detectGeo(proxyId, { force = false } = {}) {
-    const p = this.state.proxies.find((x) => x.id === proxyId)
+  async detectGeo(proxyId, { force = false, save = true, onDirty = null } = {}) {
+    const p = this._rawById(proxyId)
     if (!p) return { ok: false, error: 'proxy_not_found' }
     const blocked = proxyBlockedReason(p, this.state.config.ipv6_enabled)
     if (blocked) return { ok: false, error: blocked, proxy: this.publicProxy(p) }
@@ -1742,7 +2150,8 @@ export class ProxyPool extends EventEmitter {
     if (!v4Cached) this._applyGeoResult(p, v4Result)
     let v6Result = v6Cached ? { ok: true } : await this.geoV6Lookup(url, { timeoutMs })
     if (!v6Cached) this._applyGeoV6Result(p, v6Result)
-    this.save()
+    if (save) this.save()
+    else onDirty?.()
     const pub = this.publicProxy(p)
     if (!v4Result?.ok) {
       return {
@@ -1765,16 +2174,35 @@ export class ProxyPool extends EventEmitter {
   async detectGeoAll({ onlyEnabled = true, force = false } = {}) {
     const list = this.state.proxies.filter((p) => (onlyEnabled ? p.enabled : true))
     const results = []
-    for (const p of list) {
-      const result = await this.detectGeo(p.id, { force })
-      results.push({
-        id: p.id,
-        ok: !!result.ok,
-        cached: !!result.cached,
-        error: result.ok ? null : result.error || null,
-        geo: result.geo ?? null,
-        geo_v6: result.geo_v6 ?? null,
-      })
+    let dirtySinceSave = 0
+    try {
+      for (const p of list) {
+        let mutated = false
+        const result = await this.detectGeo(p.id, {
+          force,
+          save: false,
+          onDirty: () => {
+            mutated = true
+          },
+        })
+        if (mutated) {
+          dirtySinceSave += 1
+          if (dirtySinceSave >= GEO_SAVE_BATCH_SIZE) {
+            dirtySinceSave = 0
+            this.save()
+          }
+        }
+        results.push({
+          id: p.id,
+          ok: !!result.ok,
+          cached: !!result.cached,
+          error: result.ok ? null : result.error || null,
+          geo: result.geo ?? null,
+          geo_v6: result.geo_v6 ?? null,
+        })
+      }
+    } finally {
+      if (dirtySinceSave > 0) this.save()
     }
     return { ok: true, total: results.length, results }
   }
@@ -1833,13 +2261,13 @@ export class ProxyPool extends EventEmitter {
 
   /** Detected IANA zone of one proxy, '' when unknown. */
   proxyTimezone(proxyId) {
-    const p = this.state.proxies.find((x) => x.id === proxyId)
+    const p = this._rawById(proxyId)
     return p ? validTimezone(p.geo_timezone) : ''
   }
 
   /** Detected IANA zone of whatever proxy currently serves this VM, '' when unknown. */
   timezoneForVm(vmId) {
-    const p = this.state.proxies.find((x) => proxyHasVm(x, vmId))
+    const p = this._rawByVmId(vmId)
     return p ? validTimezone(p.geo_timezone) : ''
   }
 
@@ -1940,14 +2368,10 @@ export class ProxyPool extends EventEmitter {
 
   /** For upstream: get socks URL for a VM */
   getProxyForVm(vmId) {
-    const p = this.state.proxies.find(
-      (x) =>
-        proxyHasVm(x, vmId) &&
-        x.enabled &&
-        x.status !== 'dead' &&
-        !proxyBlockedReason(x, this.state.config.ipv6_enabled),
-    )
-    if (!p) return null
+    const p = this._rawByVmId(vmId)
+    if (!p || !p.enabled || p.status === 'dead' || proxyBlockedReason(p, this.state.config.ipv6_enabled)) {
+      return null
+    }
     return this._withAuth(p)
   }
 
@@ -1963,11 +2387,11 @@ export class ProxyPool extends EventEmitter {
    */
   /** Display name only — safe for panel responses, unlike getProxyByIdWithAuth(). */
   labelOf(proxyId) {
-    return this.state.proxies.find((x) => x.id === proxyId)?.label || null
+    return this._rawById(proxyId)?.label || null
   }
 
   getProxyByIdWithAuth(proxyId) {
-    const p = this.state.proxies.find((x) => x.id === proxyId)
+    const p = this._rawById(proxyId)
     if (!p) return null
     return this._withAuth(p)
   }

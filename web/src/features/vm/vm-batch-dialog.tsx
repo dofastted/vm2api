@@ -257,7 +257,7 @@ export function VmBatchDialog({
       }}
     >
       <DialogContent
-        className='sm:max-w-lg'
+        className='max-h-[90dvh] overflow-y-auto p-4 sm:max-w-lg sm:p-6'
         onEscapeKeyDown={(e) => {
           if (phase === 'running') e.preventDefault()
         }}

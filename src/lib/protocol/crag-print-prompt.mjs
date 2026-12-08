@@ -27,7 +27,6 @@ import {
 } from '../identity/system-prompt-spec.mjs'
 import { DEFAULT_CACHE_TTL, materializeAutomaticCache, repairCacheBreakpoints } from './cache-ttl.mjs'
 import {
-  cragStripSafeguardsForced,
   cragV4TemplateCacheBreakpoints,
   isOnlyOfficialCliIdentitySystem,
   sanitizeCragEnv,
@@ -36,6 +35,7 @@ import {
 import { normalizeImageContentBlocks } from './images.mjs'
 import { needsCragProviderCompatibility } from './kernel-request.mjs'
 import { isEmptyEffortValue } from './log-fields.mjs'
+import { isWrappedSystemReminder } from './third-party-system.mjs'
 /**
  * Print is the CRAG v2 worker only. A live health report wins, then an
  * explicit dataplane on the VM, then the kernel.json that worker was started
@@ -412,9 +412,7 @@ function reminderBlocks(message) {
   for (const block of contentBlocks(message?.content)) {
     const text = textOf(block)
     if (!text.trim()) continue
-    const wrapped = text.trimStart().startsWith(SYSTEM_REMINDER_OPEN)
-      ? text
-      : `${SYSTEM_REMINDER_OPEN}\n${text}\n</system-reminder>`
+    const wrapped = isWrappedSystemReminder(text) ? text : `${SYSTEM_REMINDER_OPEN}\n${text}\n</system-reminder>`
     const part = { type: 'text', text: wrapped }
     if (block && typeof block === 'object' && block.cache_control != null) part.cache_control = block.cache_control
     out.push(part)
@@ -620,12 +618,7 @@ function toSpecCustomBlocks(action, blocks) {
   }
 }
 
-function budgetLegacyCragV4OfficialTemplateCache(
-  body,
-  capabilities,
-  health = null,
-  { routing = null, cacheTtl = null } = {},
-) {
+function budgetCragV4TemplateCache(body, capabilities, health = null, { routing = null, cacheTtl = null } = {}) {
   const reserved = cragV4TemplateCacheBreakpoints(body, capabilities, health)
   if (reserved <= 0) return body
   const totalLimit = Number(routing?.compatibility?.cache_control_limit) || 4
@@ -663,7 +656,6 @@ export function prepareCragPrintBody(
   if (strictPassthrough) {
     const out = { ...(body || {}) }
     stripCallerPromptAlias(out)
-    if (out.safeguards !== undefined && cragStripSafeguardsForced()) delete out.safeguards
     if (isHeadlessBridgeCaps(capabilities) && isPromptSpecV1Caps(capabilities, health)) {
       const cleanSpec =
         sanitizePromptSpec(promptSpec) ||
@@ -715,6 +707,11 @@ export function prepareCragPrintBody(
         officialPassthrough,
         strictPassthrough: false,
         modeOverride: poolApplied ? null : effectivePreset,
+        callerSystemPolicy:
+          (!poolApplied || promptPolicy.mode === 'official') &&
+          (effectivePreset === 'official' || effectivePreset === 'official_full')
+            ? 'replace'
+            : null,
       })
     const attachSpecEnv = (targetSpec) => {
       const env = sanitizeCragEnv(cragEnvFromSpec(targetSpec))
@@ -814,7 +811,7 @@ export function prepareCragPrintBody(
           out.crag_persona_preset = spec.mode === 'official' ? 'official' : 'official_full'
           attachPromptSpec(finalSpec)
           attachSpecEnv(finalSpec)
-          return out
+          return budgetCragV4TemplateCache(out, capabilities, health, { routing, cacheTtl })
         }
         if (spec.mode === 'official') {
           // Legacy CRAG fallback without prompt_spec_v1: render Mode 1 minimal blocks from pre-pool
@@ -853,7 +850,7 @@ export function prepareCragPrintBody(
         }
         out.crag_persona_preset = 'official_full'
         attachSpecEnv(spec)
-        return budgetLegacyCragV4OfficialTemplateCache(out, capabilities, health, { routing, cacheTtl })
+        return budgetCragV4TemplateCache(out, capabilities, health, { routing, cacheTtl })
       }
     }
     // Priority 1: Native CC passthrough never touches system[] or injects persona/prompt/env controls.
@@ -905,11 +902,11 @@ export function prepareCragPrintBody(
     // Priority 4: Mode 1 (`official` — identity-only by default, toggles for core/guidance/env).
     if (spec.mode === 'official') {
       if (promptSpecV1) {
-        if (isOnlyOfficialCliIdentitySystem(out.system)) delete out.system
+        delete out.system
         out.crag_persona_preset = 'official'
         attachPromptSpec(spec)
         attachSpecEnv(spec)
-        return out
+        return budgetCragV4TemplateCache(out, capabilities, health, { routing, cacheTtl })
       }
       // Legacy CRAG V4 fallback (no prompt_spec_v1): compile Mode 1 blocks directly via crag_prompt replace.
       const { blocks, messages: renderedMessages } = renderCragCustomSystemBlocks(out, {
@@ -931,14 +928,13 @@ export function prepareCragPrintBody(
       attachSpecEnv(spec)
       return out
     }
-    // Priority 5: Mode 2 (`official_full`, no custom template) -> CRAG prepends probed official template.
-    // Strip the 1-line placeholder left by relocateThirdPartySystem so CRAG V4 wire.rs
-    // (`!caller_starts_with_official_identity`) actually prepends tui_system_template.
-    if (isOnlyOfficialCliIdentitySystem(out.system)) delete out.system
+    // Priority 5: Mode 2 (`official_full`, no custom template) -> CRAG prepends fixed 2.1.321 template.
+    // Always delete out.system so CRAG V4 never double-counts or retains caller/old-CC blocks.
+    delete out.system
     out.crag_persona_preset = 'official_full'
     attachPromptSpec(spec)
     attachSpecEnv(spec)
-    return budgetLegacyCragV4OfficialTemplateCache(out, capabilities, health, { routing, cacheTtl })
+    return budgetCragV4TemplateCache(out, capabilities, health, { routing, cacheTtl })
   }
   if (needsCragProviderCompatibility(out, capabilities)) {
     if (poolApplied && (promptPolicy.mode === 'override' || promptPolicy.mode === 'append')) {

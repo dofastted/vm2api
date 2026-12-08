@@ -15,8 +15,10 @@ export const geminiCheckLabels: Record<string, string> = {
   systemd: 'systemd 服务管理',
   runtime_service: 'Gemini 运行服务',
   maintenance: '维护状态完整性',
+  host_bundle: '宿主维护组件版本',
   signed_payload: 'CRAGGemini 签名载荷',
   agy_patch: 'Antigravity CLI 资格补丁',
+  agy_version: 'Antigravity CLI 最低版本',
   pinned_egress: '固定出口代理（kin-egress）',
   runtime_tools: '运行工具依赖',
   ipv4_forwarding: 'IPv4 转发',
@@ -82,6 +84,10 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
   gemini_maintenance_unsupported_media_type: '维护请求格式不受支持',
   gemini_maintenance_snapshot_too_large: '维护状态快照超出大小限制',
   gemini_maintenance_failed: '宿主机维护操作失败',
+  gemini_purchase_required:
+    '请先购买或兑换有效的 CRAGGemini 宿主机订阅后再下载或更新',
+  gemini_maintenance_download_unavailable:
+    '云端下载授权服务暂不可用，请稍后重试',
   gemini_maintenance_operation_failed: '宿主机执行维护操作时出错',
   gemini_maintenance_systemd_unavailable:
     '宿主机 systemd 不可用，无法管理 Gemini 服务',
@@ -91,6 +97,10 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
     'Gemini 服务启动失败，已自动恢复原版本',
   gemini_maintenance_incomplete:
     '检测到上次未完成的维护事务，请执行「修复安装」或「恢复推理环境」',
+  gemini_host_bundle_outdated:
+    '宿主机 Gemini 维护与运行脚本版本落后于控制面，请在宿主机执行单组件升级（prepare-gemini）',
+  gemini_maintenance_bundle_outdated:
+    '宿主机 Gemini 维护与运行脚本版本落后于控制面，请在宿主机执行单组件升级（prepare-gemini）',
   gemini_maintenance_lock_invalid:
     '维护锁文件属主或权限异常，请联系宿主机管理员修复',
   gemini_maintenance_journal_invalid: '维护事务日志损坏，请由宿主机管理员核查',
@@ -283,6 +293,47 @@ export function compareGeminiVersions(
   return 0
 }
 
+export function buildGeminiHostUpgradeCommand(
+  controlPlaneVersion?: string | null,
+  installDir?: string | null
+): string {
+  const dir =
+    typeof installDir === 'string' &&
+    /^\/[A-Za-z0-9._/-]{1,240}$/.test(installDir)
+      ? installDir
+      : '/opt/vm2api'
+  const cleanVer = String(controlPlaneVersion || '')
+    .trim()
+    .replace(/^v/, '')
+  if (/^\d{1,9}\.\d{1,9}\.\d{1,9}(?:-rc\.\d{1,9})?$/.test(cleanVer)) {
+    return `curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/v${cleanVer}/deploy/install.sh | sudo bash -s -- prepare-gemini --dir ${dir}`
+  }
+  return `curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install-gemini.sh | sudo bash -s -- --dir ${dir}`
+}
+
+export function isGeminiHostBundleOutdated(
+  snapshot: Pick<
+    MaintenanceSnapshot,
+    'checks' | 'host_bundle_version' | 'control_plane_version'
+  >
+): boolean {
+  if (
+    snapshot.checks.some(
+      (item) =>
+        item.code === 'gemini_host_bundle_outdated' ||
+        item.code === 'gemini_maintenance_bundle_outdated' ||
+        (item.id === 'host_bundle' && item.state !== 'pass')
+    )
+  ) {
+    return true
+  }
+  const cmp = compareGeminiVersions(
+    snapshot.host_bundle_version,
+    snapshot.control_plane_version
+  )
+  return cmp !== null && cmp < 0
+}
+
 export const maintenanceActionLabels = {
   diagnose: '诊断宿主',
   install: '安装运行环境',
@@ -339,6 +390,8 @@ export type MaintenanceSnapshot = {
     finished_at: string | null
   } | null
   supports_remote_releases?: boolean
+  host_bundle_version?: string | null
+  control_plane_version?: string | null
 }
 
 export type MaintenanceStatus =

@@ -1,12 +1,27 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  BARE_429_COOLDOWN_MS,
   CREDENTIAL_ENSURE_COOLDOWN_MS,
   classifyUpstreamResult,
   isPreFirstFrameTransportFailure,
   repairAnthropicRequest,
   shouldContinue,
 } from '../../src/lib/pool/upstream-error-policy.mjs'
+import { normalizeCredentialRefreshConfig } from '../../src/lib/oauth/credential-refresh-monitor.mjs'
+import { classifyErrorClass, vmProxyReady } from '../../src/lib/scheduler/scheduler-runtime.mjs'
+
+test('scheduler classifies only a full runtime queue as kernel_busy', () => {
+  assert.equal(classifyErrorClass({ status: 503, errorCode: 'runtime_queue_full' }), 'kernel_busy')
+  assert.equal(
+    classifyErrorClass({ status: 503, errorCode: 'runtime_queue_full', upstreamType: 'overloaded_error' }),
+    'kernel_busy',
+  )
+  assert.equal(classifyErrorClass({ status: 503, errorCode: 'provider_error' }), 'server5xx')
+  assert.equal(classifyErrorClass({ status: 503, errorCode: 'slot_busy' }), 'server5xx')
+  assert.equal(classifyErrorClass({ status: 504, errorCode: 'runtime_queue_timeout' }), 'timeout')
+  assert.equal(classifyErrorClass({ status: 503, errorCode: 'overloaded' }), 'overloaded529')
+})
 
 test('broken native handoff contracts stop without replaying or cooling an account', () => {
   for (const code of [
@@ -65,7 +80,17 @@ test('a locally rejected CRAG quota hop can move to another slot without cooling
     assert.equal(policy.cooldownUntil, null)
     assert.equal(classifyUpstreamResult({ ...rejected, committed: true }).action, 'stop')
     assert.equal(classifyUpstreamResult({ ...rejected, upstreamExecutions: 1 }).action, 'stop')
+    // Rust gets the same verdict: no node cooldown, not an auth_dead slot.
+    assert.equal(
+      classifyErrorClass({ status: 403, errorCode: code, reason: policy.reason, upstreamType: 'permission_error' }),
+      'kernel_busy',
+    )
   }
+  // A real 403 from the provider is still a credential answer.
+  assert.equal(
+    classifyErrorClass({ status: 403, errorCode: 'permission_error', reason: 'permission_denied' }),
+    'auth_error',
+  )
 })
 
 test('unified account 429 without reset header uses usage window then 30 minutes', () => {
@@ -130,13 +155,13 @@ test('#163: a bare 429 is unknown for every model; the model name never decides 
     )
     assert.equal(policy.reason, 'rate_limited_unknown', model)
     assert.equal(policy.scope, 'account', model)
-    assert.equal(policy.action, 'continue', model)
-    assert.equal(policy.cooldownUntil, null, model)
+    assert.equal(policy.action, 'continue-and-cooldown', model)
+    assert.equal(policy.cooldownUntil, 1000 + BARE_429_COOLDOWN_MS, model)
     assert.equal(policy.circuit, undefined, model)
   }
 })
 
-test('a long Retry-After alone never parks an account or model', () => {
+test('a long Retry-After alone never parks an account or model beyond the bounded bare-429 cooldown', () => {
   for (const model of ['claude-fable-5-2', 'claude-opus-5-5']) {
     const policy = classifyUpstreamResult(
       {
@@ -147,10 +172,58 @@ test('a long Retry-After alone never parks an account or model', () => {
       { model, now: 1000 },
     )
     assert.equal(policy.reason, 'rate_limited_unknown')
-    assert.equal(policy.action, 'continue')
-    assert.equal(policy.cooldownUntil, null)
-    assert.equal(policy.decision.cooldownUntilMs, null)
+    assert.equal(policy.action, 'continue-and-cooldown')
+    assert.equal(policy.cooldownUntil, 1000 + BARE_429_COOLDOWN_MS)
+    assert.equal(policy.decision.cooldownUntilMs, 1000 + BARE_429_COOLDOWN_MS)
   }
+})
+
+test('upstream HTTP 400 matching plan-limit wording stops without failover while non-request exceptions stay intact', () => {
+  const planText400 = classifyUpstreamResult(
+    {
+      status: 400,
+      body: { error: { type: 'invalid_request_error', message: "You've hit your limit · resets 11am" } },
+    },
+    { model: 'claude-sonnet-test', now: 1000 },
+  )
+  assert.equal(planText400.action, 'stop')
+  assert.equal(planText400.scope, 'request')
+  assert.equal(planText400.reason, 'invalid_request')
+  assert.equal(planText400.cooldownUntil, null)
+  assert.equal(shouldContinue(planText400), false)
+
+  // Non-400 (429 / 502) plan-limit text still classifies as account_quota_exhausted.
+  const planText429 = classifyUpstreamResult(
+    {
+      status: 429,
+      body: { error: { type: 'rate_limit_error', message: "You've hit your limit · resets 11am" } },
+    },
+    { model: 'claude-sonnet-test', now: 1000 },
+  )
+  assert.equal(planText429.action, 'continue-and-cooldown')
+  assert.equal(planText429.reason, 'account_quota_exhausted')
+
+  // Non-request-error 400 exceptions stay intact: org disabled, local ensure 400, kernel preflight.
+  const orgDisabled = classifyUpstreamResult(
+    { status: 400, body: { error: { message: 'Your organization has been disabled.' } } },
+    { model: 'claude-sonnet-test', now: 1000 },
+  )
+  assert.equal(orgDisabled.action, 'continue')
+  assert.equal(orgDisabled.reason, 'organization_disabled')
+
+  const ensure400 = classifyUpstreamResult(
+    { status: 400, credential_ensure_failed: true, body: { error: { message: 'token endpoint 400' } } },
+    { model: 'claude-sonnet-test', now: 1000 },
+  )
+  assert.equal(ensure400.action, 'continue-and-cooldown')
+  assert.equal(ensure400.reason, 'credential_refresh_failed')
+
+  const preflight400 = classifyUpstreamResult(
+    { status: 400, body: { error: { code: 'crag_prompt_replace_empty_unsupported', message: 'unsupported' } } },
+    { model: 'claude-sonnet-test', now: 1000 },
+  )
+  assert.equal(preflight400.action, 'continue')
+  assert.equal(preflight400.reason, 'crag_prompt_replace_empty_unsupported')
 })
 
 test('#1139: only a proven Fable window cools the Fable family', () => {
@@ -174,13 +247,18 @@ test('#1139: only a proven Fable window cools the Fable family', () => {
       'fable_rate_limited',
       'continue-and-cooldown',
     ],
-    ['forwarded Retry-After', { ...result, headers: { 'Retry-After': '7' } }, 'rate_limited_unknown', 'continue'],
-    ['no native facts', { status: 429, body }, 'rate_limited_unknown', 'continue'],
+    [
+      'forwarded Retry-After',
+      { ...result, headers: { 'Retry-After': '7' } },
+      'rate_limited_unknown',
+      'continue-and-cooldown',
+    ],
+    ['no native facts', { status: 429, body }, 'rate_limited_unknown', 'continue-and-cooldown'],
     [
       'different error text',
       { ...result, body: { ...body, error: { ...error, message: 'Rate limited' } } },
       'rate_limited_unknown',
-      'continue',
+      'continue-and-cooldown',
     ],
   ]) {
     const policy = classifyUpstreamResult(failure, { model: 'claude-fable-5-2', now: 1000 })
@@ -1050,6 +1128,32 @@ test('disabled organization 400 is an org pause, not an invalid request', () => 
   assert.equal(shouldContinue(policy), true)
 })
 
+test('Anthropic account verification pauses the seat and hops, for every model', () => {
+  const message =
+    "Your account can't receive replies from Claude right now. You can find the next step in the " +
+    'Anthropic Verification Portal: https://portal.anthropic.com/verify?org=00000000-0000-0000-0000-000000000000'
+  for (const model of ['claude-opus-5-5', 'claude-fable-5-2']) {
+    const result = { status: 403, terminalState: 'rejected', body: { error: { type: 'permission_error', message } } }
+    const policy = classifyUpstreamResult(result, { model })
+    assert.equal(policy.reason, 'account_verification')
+    assert.equal(policy.pauseSchedule, true)
+    assert.equal(policy.cooldownUntil, null)
+    assert.deepEqual(policy.detail, { status: 403, message })
+    assert.equal(shouldContinue(policy), true)
+    assert.equal(shouldContinue(classifyUpstreamResult({ ...result, committed: true }, { model })), false)
+  }
+  // Recoverable: must not become a permanent_ban.
+  assert.equal(
+    classifyErrorClass({ status: 403, reason: 'account_verification', upstreamType: 'permission_error' }),
+    'auth_error',
+  )
+  const plain = classifyUpstreamResult({
+    status: 403,
+    body: { error: { type: 'permission_error', message: 'Forbidden' } },
+  })
+  assert.equal(plain.reason, 'permission_denied')
+})
+
 test('a slot that cannot refresh its credential hops instead of blaming the request', () => {
   const now = 1_700_000_000_000
   const policy = classifyUpstreamResult(
@@ -1602,4 +1706,143 @@ test('shared unit-decision primitives cover grant revocations, proxy 403s, and s
   assert.equal(procExit.reason, 'worker_process_exit')
   assert.equal(Boolean(procExit.circuit), false)
   assert.equal(procExit.decision.stateEffect, 'none')
+})
+
+test('CRAG 409 principal_identity_drift fails over as worker error and is not classified as client4xx', () => {
+  const now = 1_700_000_000_000
+  const drifted = {
+    ok: false,
+    status: 409,
+    committed: false,
+    body: {
+      type: 'error',
+      error: {
+        type: 'principal_identity_drift',
+        message:
+          'incoming credential account_uuid (0838af1d-a390-4ac7-87df-f3b91e67bbf5) drifted from locked principal (8be755aa-455e-494a-95fc-5e61c5c2c7d9)',
+      },
+    },
+  }
+  const policy = classifyUpstreamResult(drifted, { now })
+  assert.equal(policy.scope, 'worker')
+  assert.equal(policy.action, 'continue')
+  assert.equal(policy.reason, 'principal_identity_drift')
+  assert.equal(policy.retrySameAccount, false)
+  assert.equal(policy.circuit, true)
+  assert.equal(policy.cooldownUntil, null)
+  assert.equal(shouldContinue(policy), true)
+  assert.equal(
+    classifyErrorClass({ status: 409, errorCode: 'principal_identity_drift', reason: policy.reason }),
+    'server5xx',
+  )
+
+  // Generic upstream 409 (not principal_identity_drift) still stops as a request error.
+  const other409 = classifyUpstreamResult(
+    {
+      ok: false,
+      status: 409,
+      committed: false,
+      body: { type: 'error', error: { type: 'invalid_request_error', message: 'conflict' } },
+    },
+    { now },
+  )
+  assert.equal(other409.action, 'stop')
+  assert.equal(other409.scope, 'request')
+})
+
+test('classifyErrorClass maps 400 credential refresh failures to auth_error without breaking client4xx (#3123)', () => {
+  for (const [errorCode, reason] of [
+    ['refresh_failed', 'credential_refresh_failed'],
+    ['credential_refresh_failed', 'credential_refresh_failed'],
+    ['oauth_refresh_failed', 'oauth_refresh_failed'],
+    ['invalid_refresh_token', ''],
+    ['credential_required', ''],
+  ]) {
+    assert.equal(
+      classifyErrorClass({
+        status: 400,
+        errorCode,
+        reason,
+        upstreamType: 'worker_error',
+      }),
+      'auth_error',
+      `expected auth_error for errorCode=${errorCode} reason=${reason}`,
+    )
+  }
+
+  for (const [errorCode, reason, upstreamType] of [
+    ['invalid_request_error', '', 'invalid_request_error'],
+    ['bad_request', 'bad_request', ''],
+    ['', '', ''],
+  ]) {
+    assert.equal(
+      classifyErrorClass({
+        status: 400,
+        errorCode,
+        reason,
+        upstreamType,
+      }),
+      'client4xx',
+      `expected client4xx for errorCode=${errorCode} reason=${reason}`,
+    )
+  }
+})
+
+test('classifyErrorClass maps proxy-scoped and edge 403 failures to transport instead of auth_error', () => {
+  for (const input of [
+    { status: 403, reason: 'proxy_or_edge_forbidden', scope: 'proxy' },
+    { status: 403, reason: 'proxy_or_edge_forbidden' },
+    { status: 403, errorCode: 'proxy_edge_403' },
+    { status: 403, scope: 'proxy', errorCode: 'forbidden' },
+    { status: 502, reason: 'proxy_transport_failure' },
+  ]) {
+    assert.equal(classifyErrorClass(input), 'transport', JSON.stringify(input))
+  }
+  assert.equal(
+    classifyErrorClass({ status: 403, errorCode: 'permission_error', reason: 'permission_denied' }),
+    'auth_error',
+  )
+  for (const snippet of [
+    'Please complete the captcha check',
+    'cf-turnstile verification required',
+    '/cdn-cgi/challenge-platform/h/b/orchestrate',
+  ]) {
+    const policy = classifyUpstreamResult(
+      { ok: false, status: 403, body: { error: { message: snippet } } },
+      { now: 1_000 },
+    )
+    assert.equal(policy.scope, 'proxy', snippet)
+    assert.equal(policy.reason, 'proxy_or_edge_forbidden', snippet)
+  }
+})
+
+test('vmProxyReady reflects pool dead/disabled/blocked state while preserving single-fail grace', () => {
+  const rows = new Map([
+    ['px-ok', { id: 'px-ok', scheme: 'socks5', enabled: true, status: 'ok', blocked_reason: null }],
+    ['px-fail', { id: 'px-fail', scheme: 'socks5', enabled: true, status: 'fail', blocked_reason: null }],
+    ['px-dead', { id: 'px-dead', scheme: 'socks5', enabled: true, status: 'dead', blocked_reason: null }],
+    ['px-off', { id: 'px-off', scheme: 'socks5', enabled: false, status: 'ok', blocked_reason: null }],
+    ['px-v6', { id: 'px-v6', scheme: 'socks5', enabled: true, status: 'ok', blocked_reason: 'ipv6_disabled' }],
+    ['px-local', { id: 'px-local', scheme: 'local', enabled: true, status: 'dead', blocked_reason: null }],
+    ['px-local-off', { id: 'px-local-off', scheme: 'local', enabled: false, status: 'ok', blocked_reason: null }],
+  ])
+  const pool = { getById: (id) => rows.get(id) || null, findByVmId: () => null }
+  assert.equal(vmProxyReady({ id: 'v1', proxy: { id: 'px-ok' } }, pool, null), true)
+  assert.equal(vmProxyReady({ id: 'v1', proxy: { id: 'px-fail' } }, pool, null), true)
+  assert.equal(vmProxyReady({ id: 'v1', proxy: { id: 'px-dead' } }, pool, null), false)
+  assert.equal(vmProxyReady({ id: 'v1', proxy: { id: 'px-off' } }, pool, null), false)
+  assert.equal(vmProxyReady({ id: 'v1', proxy: { id: 'px-v6' } }, pool, null), false)
+  assert.equal(vmProxyReady({ id: 'v1', proxy: { id: 'px-local' } }, pool, null), true)
+  assert.equal(vmProxyReady({ id: 'v1', proxy: { id: 'px-local-off' } }, pool, null), false)
+  assert.equal(vmProxyReady({ id: 'v1', proxy: { id: 'px-unknown' } }, pool, null), true)
+  assert.equal(vmProxyReady({ id: 'v1', proxy: { id: 'px-ok' } }, pool, 'ipv6_disabled'), false)
+})
+
+test('normalizeCredentialRefreshConfig caps concurrency at 32 while keeping default 3', () => {
+  const n = normalizeCredentialRefreshConfig({ interval_sec: 3, concurrency: 99 })
+  assert.equal(n.enabled, true)
+  assert.equal(n.interval_sec, 60)
+  assert.equal(n.concurrency, 32)
+  assert.equal(n.run_on_start, true)
+  assert.equal(normalizeCredentialRefreshConfig().concurrency, 3)
 })

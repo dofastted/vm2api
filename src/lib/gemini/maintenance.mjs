@@ -1,12 +1,42 @@
+import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
+import { getPurchasedArtifactBroker } from '../admin/artifact-download.mjs'
 
 const ROOT = '/api/panel/gemini/maintenance'
 const ACTIONS = new Set(['diagnose', 'install', 'repair', 'recover', 'update_cli', 'update_native', 'rollback'])
 const MAX_RESPONSE = 256 * 1024
 const failure = (code, status = 503) => Object.assign(new Error(code), { code, status })
 const codeOf = (value) => (typeof value === 'string' && /^gemini_[a-z0-9_]{1,80}$/.test(value) ? value : null)
+const RELEASE_VERSION_RE = /^(\d{1,9})\.(\d{1,9})\.(\d{1,9})(?:-rc\.(\d{1,9}))?$/
 
+function normalizeReleaseVersion(value) {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim().replace(/^v/, '')
+  return RELEASE_VERSION_RE.test(trimmed) ? trimmed : null
+}
+
+function compareReleaseVersion(left, right) {
+  const a = RELEASE_VERSION_RE.exec(left || '')
+  const b = RELEASE_VERSION_RE.exec(right || '')
+  if (!a || !b) return null
+  const tupleA = [Number(a[1]), Number(a[2]), Number(a[3]), a[4] ? 0 : 1, a[4] ? Number(a[4]) : 0]
+  const tupleB = [Number(b[1]), Number(b[2]), Number(b[3]), b[4] ? 0 : 1, b[4] ? Number(b[4]) : 0]
+  for (let i = 0; i < tupleA.length; i++) {
+    if (tupleA[i] !== tupleB[i]) return tupleA[i] < tupleB[i] ? -1 : 1
+  }
+  return 0
+}
+
+function readDefaultControlPlaneVersion() {
+  try {
+    return normalizeReleaseVersion(fs.readFileSync(new URL('../../../VERSION', import.meta.url), 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+const DEFAULT_CONTROL_PLANE_VERSION = readDefaultControlPlaneVersion()
 export function callGeminiMaintenance(operation, body = {}) {
   const socketPath = process.env.KIN_GEMINI_MAINTENANCE_SOCKET || '/run/vm2api-gemini-maintenance/control.sock'
   if (process.platform !== 'linux' || process.arch !== 'x64') throw failure('gemini_maintenance_unsupported_platform')
@@ -18,7 +48,10 @@ export function callGeminiMaintenance(operation, body = {}) {
         socketPath,
         path: '/' + operation,
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(bytes) },
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(bytes),
+        },
         signal: AbortSignal.timeout(8000),
       },
       async (response) => {
@@ -64,7 +97,7 @@ export function callGeminiMaintenance(operation, body = {}) {
   })
 }
 
-function snapshotView(raw) {
+function snapshotView(raw, { controlPlaneVersion = null } = {}) {
   if (
     raw?.available !== true ||
     typeof raw?.service?.installed !== 'boolean' ||
@@ -126,25 +159,87 @@ function snapshotView(raw) {
         compatible: release.compatible === true,
       }
     }),
-    rollback: { available: raw.rollback.available === true, version: label(raw.rollback.version) },
-    checks: raw.checks.map((check) => {
-      if (!label(check.id) || !['pass', 'fail', 'warning'].includes(check.state))
-        throw failure('gemini_maintenance_protocol_error')
-      return { id: check.id, state: check.state, code: codeOf(check.code) }
-    }),
+    rollback: {
+      available: raw.rollback.available === true,
+      version: label(raw.rollback.version),
+    },
+    checks: (() => {
+      const mapped = raw.checks.map((check) => {
+        if (!label(check.id) || !['pass', 'fail', 'warning'].includes(check.state))
+          throw failure('gemini_maintenance_protocol_error')
+        return { id: check.id, state: check.state, code: codeOf(check.code) }
+      })
+      const hostBundleVer = normalizeReleaseVersion(raw.host_bundle_version)
+      const effectiveControlVer =
+        normalizeReleaseVersion(controlPlaneVersion) || normalizeReleaseVersion(raw.control_plane_version)
+      if (hostBundleVer && effectiveControlVer) {
+        const outdated = compareReleaseVersion(hostBundleVer, effectiveControlVer) < 0
+        const idx = mapped.findIndex((item) => item.id === 'host_bundle')
+        const nextCheck = {
+          id: 'host_bundle',
+          state: outdated ? 'warning' : 'pass',
+          code: outdated ? 'gemini_host_bundle_outdated' : null,
+        }
+        if (idx >= 0) {
+          if (outdated || mapped[idx].state === 'pass') mapped[idx] = nextCheck
+        } else {
+          mapped.push(nextCheck)
+        }
+      } else if (
+        !hostBundleVer &&
+        effectiveControlVer &&
+        mapped.some((item) => item.id === 'runtime_service') &&
+        !mapped.some((item) => item.id === 'host_bundle')
+      ) {
+        mapped.push({
+          id: 'host_bundle',
+          state: 'warning',
+          code: 'gemini_host_bundle_outdated',
+        })
+      }
+      return mapped
+    })(),
     job,
     ...(raw.supports_remote_releases === true ? { supports_remote_releases: true } : {}),
+    ...(() => {
+      const hostBundleVer = normalizeReleaseVersion(raw.host_bundle_version)
+      const rawControlVer = normalizeReleaseVersion(raw.control_plane_version)
+      const effectiveControlVer = normalizeReleaseVersion(controlPlaneVersion) || rawControlVer
+      const legacyHostDetected =
+        !hostBundleVer && Boolean(effectiveControlVer) && raw.checks.some((item) => item?.id === 'runtime_service')
+      return {
+        ...(hostBundleVer
+          ? { host_bundle_version: hostBundleVer }
+          : legacyHostDetected
+            ? { host_bundle_version: null }
+            : {}),
+        ...(hostBundleVer || rawControlVer || legacyHostDetected ? { control_plane_version: effectiveControlVer } : {}),
+      }
+    })(),
   }
 }
 
-export function createGeminiMaintenanceHandler({ json, readBody, callMaintenance = callGeminiMaintenance }) {
+export function createGeminiMaintenanceHandler({
+  json,
+  readBody,
+  callMaintenance = callGeminiMaintenance,
+  controlPlaneVersion = DEFAULT_CONTROL_PLANE_VERSION,
+  projectRoot,
+  subscription,
+  getDownloadBroker = getPurchasedArtifactBroker,
+}) {
   return async (req, res, pathname) => {
     res.setHeader('Cache-Control', 'no-store')
     const ok = (data) => json(res, 200, { ok: true, data })
     const fail = (status, code) => json(res, status, { ok: false, error: { code, message: code } })
     const statusRequest = req.method === 'GET' && pathname === ROOT
     try {
-      if (statusRequest) return ok(snapshotView(await callMaintenance('status', {})))
+      if (statusRequest)
+        return ok(
+          snapshotView(await callMaintenance('status', {}), {
+            controlPlaneVersion,
+          }),
+        )
       if (pathname !== `${ROOT}/jobs`) return fail(404, 'not_found')
       if (req.method !== 'POST') return fail(405, 'method_not_allowed')
       const body = await readBody(req, 2048)
@@ -158,7 +253,21 @@ export function createGeminiMaintenanceHandler({ json, readBody, callMaintenance
           (typeof body.release_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(body.release_id)))
       )
         return fail(400, 'gemini_maintenance_invalid_request')
-      return ok(snapshotView(await callMaintenance('jobs', body)))
+      if (['install', 'repair', 'update_cli', 'update_native'].includes(body.action)) {
+        try {
+          await getDownloadBroker(projectRoot, 'craggemini', { subscription })
+        } catch (error) {
+          if (error?.status === 403 || /purchase_required/.test(error?.code || '')) {
+            throw failure('gemini_purchase_required', 403)
+          }
+          throw failure('gemini_maintenance_download_unavailable', 503)
+        }
+      }
+      return ok(
+        snapshotView(await callMaintenance('jobs', body), {
+          controlPlaneVersion,
+        }),
+      )
     } catch (error) {
       const code = codeOf(error?.code) || 'gemini_maintenance_failed'
       if (
@@ -172,7 +281,11 @@ export function createGeminiMaintenanceHandler({ json, readBody, callMaintenance
           'gemini_maintenance_invalid_socket',
         ].includes(code)
       )
-        return ok({ available: false, bootstrap_required: code === 'gemini_maintenance_unavailable', code })
+        return ok({
+          available: false,
+          bootstrap_required: code === 'gemini_maintenance_unavailable',
+          code,
+        })
       return fail(error?.status === 413 ? 413 : [400, 403, 409].includes(error?.status) ? error.status : 503, code)
     }
   }

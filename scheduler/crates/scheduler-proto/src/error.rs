@@ -28,6 +28,31 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unauthorized => "unauthorized",
+            Self::BadRequest => "bad_request",
+            Self::SchedulerNotBootstrapped => "scheduler_not_bootstrapped",
+            Self::ConfigVersionTimeout => "config_version_timeout",
+            Self::PoolUnavailable => "pool_unavailable",
+            Self::PoolForbidden => "pool_forbidden",
+            Self::Forbidden => "forbidden",
+            Self::StandbyDrainForbidden => "standby_drain_forbidden",
+            Self::NodeNotFound => "node_not_found",
+            Self::LeaseNotFound => "lease_not_found",
+            Self::NodeBusy => "node_busy",
+            Self::SessionInFlight => "session_in_flight",
+            Self::SessionQueueFull => "session_queue_full",
+            Self::SessionQueueTimeout => "session_queue_timeout",
+            Self::SessionNodeBusy => "session_node_busy",
+            Self::PoolQueueFull => "pool_queue_full",
+            Self::PoolExhausted => "pool_exhausted",
+            Self::PoisonAbort => "poison_abort",
+            Self::SnapshotRequired => "snapshot_required",
+            Self::InternalError => "internal_error",
+        }
+    }
+
     pub fn http_status_code(&self) -> u16 {
         match self {
             Self::Unauthorized => 401,
@@ -103,6 +128,7 @@ pub enum ScheduleError {
         explain: Box<DecisionExplain>,
     },
     PoolExhausted {
+        retry_after_sec: Option<u64>,
         explain: Box<DecisionExplain>,
     },
     PoisonAbort {
@@ -149,14 +175,26 @@ impl ScheduleError {
             Self::SessionNodeBusy {
                 retry_after_sec, ..
             } => Some(*retry_after_sec),
+            Self::PoolExhausted {
+                retry_after_sec, ..
+            } => Some(retry_after_sec.unwrap_or(1).max(1)),
             Self::SessionInFlight
             | Self::SessionQueueFull
             | Self::SessionQueueTimeout
             | Self::PoolQueueFull { .. }
             | Self::NotBootstrapped
             | Self::ConfigVersionTimeout { .. }
-            | Self::PoolExhausted { .. }
             | Self::NodeBusy { .. } => Some(1),
+            _ => None,
+        }
+    }
+
+    pub fn explain(&self) -> Option<&DecisionExplain> {
+        match self {
+            Self::NodeBusy { explain, .. }
+            | Self::SessionNodeBusy { explain, .. }
+            | Self::PoolQueueFull { explain }
+            | Self::PoolExhausted { explain, .. } => Some(explain),
             _ => None,
         }
     }
@@ -167,7 +205,7 @@ impl ScheduleError {
             Self::NodeBusy { explain, .. }
             | Self::SessionNodeBusy { explain, .. }
             | Self::PoolQueueFull { explain }
-            | Self::PoolExhausted { explain } => (Some(explain.clone()), None, None, None),
+            | Self::PoolExhausted { explain, .. } => (Some(explain.clone()), None, None, None),
             Self::SnapshotRequired {
                 current_epoch,
                 oldest_seq,

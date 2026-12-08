@@ -274,7 +274,7 @@ export function channelBillingMultiplier(pricingKey, opts = null) {
   if (!opts || typeof opts !== 'object') return 1
   const via = typeof opts.via === 'string' ? opts.via.trim().toLowerCase() : ''
   const authMethod = typeof opts.authMethod === 'string' ? opts.authMethod.trim().toLowerCase() : ''
-  const isGeminiOAuth = via === 'craggemini' || authMethod === 'oauth'
+  const isGeminiOAuth = via === 'craggemini' || via === 'gemini-images' || authMethod === 'oauth'
   if (!isGeminiOAuth) return 1
   return GEMINI_OAUTH_MODEL_MULTIPLIERS[pricingKey] ?? 1
 }

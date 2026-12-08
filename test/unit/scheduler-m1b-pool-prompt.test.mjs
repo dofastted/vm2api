@@ -2007,7 +2007,11 @@ test('L1-06: Gemini pre-dispatch (routes + Bypass #3/#4), official_cc_passthroug
           { type: 'text', text: `x-anthropic-billing-header: cc_version=${ccVer}.${fp3}; cc_entrypoint=cli;` },
           { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
         ],
-        tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+        tools: [
+          { name: 'Bash', input_schema: { type: 'object' } },
+          { name: 'Read', input_schema: { type: 'object' } },
+          { name: 'Edit', input_schema: { type: 'object' } },
+        ],
         messages: [{ role: 'user', content: officialDistillUser }],
         metadata: {
           user_id: JSON.stringify({

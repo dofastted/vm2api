@@ -10,6 +10,7 @@ import {
   OFFICIAL_303_HARNESS,
   OFFICIAL_303_IDENTITY,
   OFFICIAL_303_MAIN_PROMPT,
+  OFFICIAL_321_ALL_GUIDANCE_CHUNKS,
   OFFICIAL_PROFILES,
   classifySystemText,
   isBillingText,
@@ -392,7 +393,8 @@ export function checkCallerPlacement(outBody, inbound, { officialCaller, protoco
         OFFICIAL_303_MAIN_PROMPT.includes(para) ||
         OFFICIAL_303_HARNESS.includes(para) ||
         OFFICIAL_303_GUIDANCE.includes(para) ||
-        OFFICIAL_303_IDENTITY.includes(para)
+        OFFICIAL_303_IDENTITY.includes(para) ||
+        OFFICIAL_321_ALL_GUIDANCE_CHUNKS.some((chunk) => typeof chunk === 'string' && chunk.includes(para))
       ) {
         skipped++
         continue

@@ -39,6 +39,7 @@ import { activeCragManifestForSlot, supportsSlotMachineProfileKernel } from '../
 import {
   credentialModeFromOauth,
   canOfficialCc,
+  canOfficialUsage,
   isOfficialSetupTokenMode,
   isSetupTokenMode,
 } from './credential-mode.mjs'
@@ -53,7 +54,7 @@ import {
 } from '../identity/slot-computer.mjs'
 import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
 import { scheduleOfficialCcBootstrap } from './official-cc-bootstrap.mjs'
-import { normalizeTiers } from '../pool/quota-tiers.mjs'
+import { syncTierConcurrencyIfInherited } from '../pool/quota-tiers.mjs'
 import { slotHost } from '../vm/slot-host.mjs'
 import { slotHome } from '../vm/slot-identity.mjs'
 import { writeSlotSeedFiles } from '../vm/slot-seed.mjs'
@@ -180,6 +181,7 @@ export function createImportCommit(ctx) {
                 authMethod: active.auth_method,
                 externalAccountId: targetAccId || null,
                 email: discoveredEmail,
+                ownerUserId: updatedVm?.owner_user_id || null,
               })
             }
           } catch (err) {
@@ -218,17 +220,14 @@ export function createImportCommit(ctx) {
           warn(`persistAccountTier(${vmId})`, err)
         }
         try {
-          const vm = getVm(ctx.cfg.paths.project, vmId)
-          if (vm && !vm.policy?.concurrencyOverride) {
-            const routingConfig = routing()
-            const next = Number(
-              normalizeTiers(routingConfig.tiers, routingConfig.quota, routingConfig.concurrency)[stats.account_tier]
-                ?.max_concurrency ?? 2,
-            )
-            if (Number(vm.policy?.maxConcurrency) !== next) {
-              ctx.applyVmConcurrency(vmId, next, { override: false })
-            }
-          }
+          syncTierConcurrencyIfInherited({
+            vm: getVm(ctx.cfg.paths.project, vmId),
+            vmId,
+            tier: stats.account_tier,
+            routingConfig: routing(),
+            accountQuota: ctx.accountQuota,
+            applyVmConcurrency: ctx.applyVmConcurrency,
+          })
         } catch (err) {
           warn(`applyVmConcurrency(${vmId})`, err)
         }
@@ -245,6 +244,8 @@ export function createImportCommit(ctx) {
     name,
     skipOfficialCc = false,
     fromNativeLogin = false,
+    actor = null,
+    loadSource = null,
   }) {
     const prevUuid = existing.claude?.account_uuid || existing.account_uuid || null
     const prevEmail =
@@ -311,11 +312,12 @@ export function createImportCommit(ctx) {
     }
     // The native login terminal has already authenticated in the live guest. Saving its grant
     // must not depend on (or restart) an inference worker that may still be waiting for credentials.
+    const probeKernelHealth = typeof ctx.rustKernelHealth === 'function' ? ctx.rustKernelHealth : rustKernelHealth
     let liveKernelHealth = null
     if (!fromNativeLogin && process.env.KIN_CRS_MOCK !== '1') {
       const desynced = isSlotProxyDesynced(existing, ctx.cfg.paths.project)
       const legacy = slotHost(existing).native || isCodexVm(existing)
-      liveKernelHealth = legacy ? null : await rustKernelHealth(workerExec)
+      liveKernelHealth = legacy ? null : await probeKernelHealth(workerExec)
       const ready = legacy
         ? !!existing.runtime?.worker_socket && fs.existsSync(existing.runtime.worker_socket)
         : rustKernelReachable(liveKernelHealth) || rustKernelBusy(liveKernelHealth)
@@ -340,7 +342,7 @@ export function createImportCommit(ctx) {
         }
         workerExec.vm = existing
         if (!legacy) {
-          liveKernelHealth = await rustKernelHealth(workerExec).catch(() => liveKernelHealth)
+          liveKernelHealth = await probeKernelHealth(workerExec).catch(() => liveKernelHealth)
         }
       }
     }
@@ -403,7 +405,12 @@ export function createImportCommit(ctx) {
           type: importedCredential.type || importedCredential.mode,
           oauth_registration: setupRegistration ? 'console' : 'oauth',
         },
-        { acceptLiveGrant: true, operatorImport: true },
+        {
+          acceptLiveGrant: true,
+          operatorImport: true,
+          lifecycleTracker: ctx.lifecycleTracker || null,
+          actor: actor || 'operator',
+        },
       )
       try {
         const accountId = importedCredential.account_uuid || existing.claude?.account_uuid || vmId
@@ -477,6 +484,9 @@ export function createImportCommit(ctx) {
           authMethod: mode,
           externalAccountId: existing.claude?.account_uuid || importedCredential.account_uuid || null,
           email,
+          ownerUserId: existing.owner_user_id || null,
+          loadSource: loadSource || source || oauth?.source || (fromNativeLogin ? 'native_login' : 'oauth_import'),
+          actor: actor || 'operator',
           state: 'ok',
           isHealthy: existing.schedulable !== false,
           slotCode: ensuredSlot?.slot_code || null,
@@ -559,34 +569,47 @@ export function createImportCommit(ctx) {
       }
       const clientSync = await syncClaudeClientCredentials(workerExec)
       if (!clientSync.ok) return clientSync
-      if (accountSwapped && !fromNativeLogin && process.env.KIN_CRS_MOCK !== '1') {
+      let kernelHealthForSwap = liveKernelHealth
+      if (accountSwapped && !kernelHealthForSwap && !slotHost(existing).native && process.env.KIN_CRS_MOCK !== '1') {
+        // Native login avoids probing/starting idle workers on initial login,
+        // but when swapping accounts on a live CRAG kernel its PrincipalController
+        // stays locked to the previous account_uuid until reset + restarted.
+        kernelHealthForSwap = await probeKernelHealth(workerExec, { timeoutMs: 800 }).catch(() => null)
+      }
+      const livePrincipalUuid = String(
+        kernelHealthForSwap?.principal_account_uuid || kernelHealthForSwap?.principal?.principal_account_uuid || '',
+      ).trim()
+      const principalDrifted = Boolean(
+        livePrincipalUuid && nextUuid && livePrincipalUuid.toLowerCase() !== String(nextUuid).trim().toLowerCase(),
+      )
+      const liveKernelUp = rustKernelReachable(kernelHealthForSwap) || rustKernelBusy(kernelHealthForSwap)
+      if ((accountSwapped || principalDrifted) && !slotHost(existing).native && process.env.KIN_CRS_MOCK !== '1') {
         const notifyReset =
           typeof ctx.notifyRustKernelSlotReset === 'function'
             ? ctx.notifyRustKernelSlotReset
             : notifyRustKernelSlotReset
         const restartKernel = typeof ctx.restartRustKernel === 'function' ? ctx.restartRustKernel : restartRustKernel
-        try {
-          const resetRes = await notifyReset(workerExec, { wipeDisk: true, health: liveKernelHealth })
-          if (resetRes && resetRes.ok === false && !resetRes.skipped) {
+        if (liveKernelUp || !fromNativeLogin) {
+          try {
+            const resetRes = await notifyReset(workerExec, { wipeDisk: true, health: kernelHealthForSwap })
+            if (resetRes && resetRes.ok === false && !resetRes.skipped) {
+              console.warn(
+                `[import-commit] vm=${vmId} notifyRustKernelSlotReset failed after account swap: ${resetRes.error || resetRes.status || 'unknown'}`,
+              )
+            }
+          } catch (err) {
             console.warn(
-              `[import-commit] vm=${vmId} notifyRustKernelSlotReset failed after account swap: ${resetRes.error || resetRes.status || 'unknown'}`,
+              `[import-commit] vm=${vmId} notifyRustKernelSlotReset threw after account swap: ${err?.message || err}`,
             )
           }
-        } catch (err) {
-          console.warn(
-            `[import-commit] vm=${vmId} notifyRustKernelSlotReset threw after account swap: ${err?.message || err}`,
-          )
         }
-        const needsKernelRestart =
-          (kernelSupportsMachineProfile || kernelCfgRes?.changed === true) &&
-          (rustKernelReachable(liveKernelHealth) || rustKernelBusy(liveKernelHealth))
-        if (needsKernelRestart) {
+        if (liveKernelUp) {
           const activeJobs =
             wrapHopInflight(workerExec) +
-            Number(liveKernelHealth?.active || 0) +
-            Number(liveKernelHealth?.waiting || 0) +
-            Number(liveKernelHealth?.active_requests || 0)
-          if (rustKernelBusy(liveKernelHealth) || activeJobs > 0) {
+            Number(kernelHealthForSwap?.active || 0) +
+            Number(kernelHealthForSwap?.waiting || 0) +
+            Number(kernelHealthForSwap?.active_requests || 0)
+          if (rustKernelBusy(kernelHealthForSwap) || activeJobs > 0) {
             requestKernelReloadWhenIdle(workerExec, {
               restart: (exec) => restartKernel(exec, { routing: routing(), timeoutMs: 15_000 }),
               requireLiveKernel: true,
@@ -634,6 +657,9 @@ export function createImportCommit(ctx) {
               email: importedCredential.email,
             },
           })
+      if (skipCc && canOfficialUsage(mode) && typeof ctx.probeUsageOne === 'function') {
+        Promise.resolve(ctx.probeUsageOne(vmId)).catch(() => {})
+      }
       return { ok: true, existing, client_sync: clientSync, official_cc_bootstrap: officialCc }
     }
     if (warmupStarted) {

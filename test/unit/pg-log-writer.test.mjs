@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import pg from 'pg'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { applyPgMigrations, PG_MIGRATIONS_DIR } from '../../src/lib/db/pg/migrations-runner.mjs'
 import {
   buildMultiRowInsert,
@@ -84,7 +84,12 @@ function createTransactionalMockPool(handler) {
 
 function parsePgTableColumnTypes(tableName) {
   const typeMap = new Map()
-  const files = ['001_init.sql', '006_log_error_details_and_hop_correlation.sql', '007_usage_logs_advisor_billing.sql']
+  const files = [
+    '001_init.sql',
+    '006_log_error_details_and_hop_correlation.sql',
+    '007_usage_logs_advisor_billing.sql',
+    '022_usage_logs_scheduler_session.sql',
+  ]
   for (const f of files) {
     const sql = fs.readFileSync(path.join(PG_MIGRATIONS_DIR, f), 'utf8')
     const createRe = new RegExp(`CREATE TABLE IF NOT EXISTS ${tableName}\\s*\\(([\\s\\S]*?)\\);`, 'i')
@@ -174,33 +179,6 @@ test('PG migrations 011, 012, and 017 optimize usage_logs/request_attempts/risk/
   )
   assert.match(sql015, /ALTER TABLE jev_usage_totals SET \(fillfactor = 70\);/i)
 
-  // Verify SQLite migration 076 aligns indexes identically with PG 015
-  const sqliteDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-sqlite-076-idx-'))
-  try {
-    const sqliteDb = createDatabase({ dbPath: path.join(sqliteDir, 'kin.db') })
-    try {
-      const idxNames = new Set(
-        sqliteDb
-          .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
-          .all()
-          .map((r) => r.name),
-      )
-      assert.equal(idxNames.has('idx_refusal_guards_model'), false, 'SQLite 076 must drop idx_refusal_guards_model')
-      assert.equal(
-        idxNames.has('idx_usage_logs_upstream_400'),
-        false,
-        'SQLite 076 must drop superseded idx_usage_logs_upstream_400',
-      )
-      assert.equal(idxNames.has('idx_refusal_device_blocks_expires'), true)
-      assert.equal(idxNames.has('idx_refusal_guards_expires'), true)
-      assert.equal(idxNames.has('idx_usage_logs_upstream_risk'), true)
-    } finally {
-      sqliteDb.close()
-    }
-  } finally {
-    fs.rmSync(sqliteDir, { recursive: true, force: true })
-  }
-
   // Verify applyPgMigrations loads and applies 011, 012, and 015 cleanly and idempotently via mock client
   const appliedVersions = new Map()
   const executedSql = []
@@ -248,9 +226,8 @@ test('PG migrations 011, 012, and 017 optimize usage_logs/request_attempts/risk/
   assert.deepEqual(second, [])
 })
 
-test('USAGE_LOG_COLUMNS, REQUEST_ATTEMPT_COLUMNS, and PG UNNEST types stay in 100% parity with live schema & DDL', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-pg-log-cols-'))
-  const db = createDatabase({ dbPath: path.join(dir, 'kin.db') })
+test('USAGE_LOG_COLUMNS, REQUEST_ATTEMPT_COLUMNS, and PG UNNEST types stay in 100% parity with live schema & DDL', async () => {
+  const { db, close } = await openTestDatabase({ prefix: 'test_pg_log_cols' })
   try {
     const usageCols = db
       .prepare('PRAGMA table_info(usage_logs)')
@@ -274,21 +251,20 @@ test('USAGE_LOG_COLUMNS, REQUEST_ATTEMPT_COLUMNS, and PG UNNEST types stay in 10
       .sort()
     assert.deepEqual([...REQUEST_DEBUG_COLUMNS].sort(), debugCols)
   } finally {
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
+    await close()
   }
 
   // Exact column-by-column PG DDL type verification (prevents PG 18 UNNEST cast mismatches)
-  assert.equal(USAGE_LOG_COLUMNS.length, 76)
-  assert.equal(USAGE_LOG_COLUMN_TYPES.length, 76)
+  assert.equal(USAGE_LOG_COLUMNS.length, 77)
+  assert.equal(USAGE_LOG_COLUMN_TYPES.length, 77)
   const usageDdlTypes = parsePgTableColumnTypes('usage_logs')
   for (let i = 0; i < USAGE_LOG_COLUMNS.length; i += 1) {
     const col = USAGE_LOG_COLUMNS[i]
     assert.equal(USAGE_LOG_COLUMN_TYPES[i], usageDdlTypes.get(col), `usage_logs.${col} UNNEST type must match PG DDL`)
   }
 
-  assert.equal(REQUEST_ATTEMPT_COLUMNS.length, 28)
-  assert.equal(REQUEST_ATTEMPT_COLUMN_TYPES.length, 28)
+  assert.equal(REQUEST_ATTEMPT_COLUMNS.length, 29)
+  assert.equal(REQUEST_ATTEMPT_COLUMN_TYPES.length, 29)
   const attemptDdlTypes = parsePgTableColumnTypes('request_attempts')
   for (let i = 0; i < REQUEST_ATTEMPT_COLUMNS.length; i += 1) {
     const col = REQUEST_ATTEMPT_COLUMNS[i]
@@ -334,7 +310,7 @@ test('usageLogToRow preserves field aliases, nullability, JSON serialization, an
   assert.equal(byCol.advisor_usage, JSON.stringify([{ model: 'haiku', tokens: 10 }]))
 })
 
-test('PgLogWriter batches usage_logs via fixed-76-param UNNEST INSERT with scalable defaults', async () => {
+test('PgLogWriter batches usage_logs via fixed-77-param UNNEST INSERT with scalable defaults', async () => {
   const pool = createMockPool()
   const writer = createPgLogWriter(pool, { flushIntervalMs: 5000 })
   assert.equal(writer.batchSize, 256)
@@ -370,9 +346,9 @@ test('PgLogWriter batches usage_logs via fixed-76-param UNNEST INSERT with scala
   assert.equal(pool.calls.length, 1)
   assert.match(
     pool.calls[0].sql,
-    /^INSERT INTO usage_logs \(id, request_id, .*\) SELECT \* FROM UNNEST\(\$1::text\[\], \$2::text\[\], .*\$76::text\[\]\) ON CONFLICT \(request_id\) DO NOTHING$/,
+    /^INSERT INTO usage_logs \(id, request_id, .*\) SELECT \* FROM UNNEST\(\$1::text\[\], \$2::text\[\], .*\$77::text\[\]\) ON CONFLICT \(request_id\) DO NOTHING$/,
   )
-  // Fixed 76 array parameters regardless of row count
+  // Fixed 77 array parameters regardless of row count
   assert.equal(pool.calls[0].params.length, USAGE_LOG_COLUMNS.length)
   assert.deepEqual(pool.calls[0].params[0], ['log_a', 'log_b'])
   assert.deepEqual(pool.calls[0].params[1], ['req_a', 'req_b'])
@@ -391,16 +367,16 @@ test('PgLogWriter batches usage_logs via fixed-76-param UNNEST INSERT with scala
   await writer.close()
 })
 
-test('PgLogWriter UNNEST breaks the 65535 PG bind-parameter limit (1000 usage_logs rows = 76 params in 1 SQL)', async () => {
+test('PgLogWriter UNNEST breaks the 65535 PG bind-parameter limit (1000 usage_logs rows = 77 params in 1 SQL)', async () => {
   const pool = createMockPool()
   const writer = createPgLogWriter(pool, { batchSize: 1000, flushIntervalMs: 5000 })
   for (let i = 0; i < 1000; i += 1) {
     writer.enqueueUsageLog({ id: `l_${i}`, request_id: `r_${i}`, ts: '2026-11-28T10:00:00.000Z', status: 200 })
   }
   const st = await writer.flush()
-  // 1000 * 76 = 76,000 VALUES params (>65,535 PG limit), yet UNNEST needs only 76 params in 1 query!
+  // 1000 * 77 = 77,000 VALUES params (>65,535 PG limit), yet UNNEST needs only 77 params in 1 query!
   assert.equal(pool.calls.length, 1)
-  assert.equal(pool.calls[0].params.length, 76)
+  assert.equal(pool.calls[0].params.length, 77)
   assert.equal(pool.calls[0].params[0].length, 1000)
   assert.equal(st.flushed, 1000)
   await writer.close()
@@ -429,7 +405,7 @@ test('PgLogWriter auto-flushes on batchSize threshold and on flushIntervalMs tim
 
 test('PgLogWriter legacy VALUES mode chunks multi-row INSERTs below maxParamsPerQuery and buildUnnestInsert validates types', async () => {
   const pool = createMockPool()
-  // 76 cols * 3 rows = 228 <= 256, so 5 rows with maxParamsPerQuery=256 splits into 3 + 2
+  // 77 cols * 3 rows = 231 <= 256, so 5 rows with maxParamsPerQuery=256 splits into 3 + 2
   const writer = createPgLogWriter(pool, {
     useUnnest: false,
     batchSize: 10,
@@ -449,7 +425,7 @@ test('PgLogWriter legacy VALUES mode chunks multi-row INSERTs below maxParamsPer
   assert.throws(() => buildUnnestInsert('t', ['a', 'b'], ['text'], [['x', 'y']]), TypeError)
 })
 
-test('PgLogWriter coalesces same-batch begin+complete request_attempts into fixed-28-param UNNEST upsert', async () => {
+test('PgLogWriter coalesces same-batch begin+complete request_attempts into fixed-29-param UNNEST upsert', async () => {
   const pool = createMockPool()
   const writer = createPgLogWriter(pool, { batchSize: 128, flushIntervalMs: 5000 })
   const isoCooldown = '2026-11-28T12:00:00.000Z'
@@ -498,9 +474,9 @@ test('PgLogWriter coalesces same-batch begin+complete request_attempts into fixe
   assert.equal(pool.calls.length, 1)
   assert.match(
     pool.calls[0].sql,
-    /^INSERT INTO request_attempts \(.*\) SELECT \* FROM UNNEST\(\$1::text\[\], \$2::integer\[\], .*\$28::text\[\]\) ON CONFLICT \(request_id, attempt_no\) DO UPDATE SET/s,
+    /^INSERT INTO request_attempts \(.*\) SELECT \* FROM UNNEST\(\$1::text\[\], \$2::integer\[\], .*\$29::text\[\]\) ON CONFLICT \(request_id, attempt_no\) DO UPDATE SET/s,
   )
-  // Fixed 28 column arrays, each holding 2 coalesced rows
+  // Fixed 29 column arrays, each holding 2 coalesced rows
   assert.equal(pool.calls[0].params.length, REQUEST_ATTEMPT_COLUMNS.length)
   assert.equal(pool.calls[0].params[0].length, 2)
 

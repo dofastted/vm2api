@@ -16,6 +16,7 @@ import {
   importTypeFor,
   oauthFlavorFor,
   resolveImportMethod,
+  setupTokenAuthLinkHint,
   type ImportKind,
   type ImportMethod,
 } from '@/lib/cred-type'
@@ -485,7 +486,7 @@ function ClaudeCredentialPanel({
           </div>
           <Hint>
             {kind === 'setup-token'
-              ? `申请完整 OAuth 权限，经 platform 换票并开通身份权限。浏览器须走 ${proxyHint || '同一槽出口'}，支持粘贴 code#state 或完整回调链接。以 Setup Token 模式运行，不跑官方初装。`
+              ? setupTokenAuthLinkHint(proxyHint, true)
               : `浏览器须走 ${proxyHint || '同一槽出口'}，支持粘贴 code#state 或完整回调链接。换票后采集身份。`}
           </Hint>
         </div>
@@ -493,7 +494,7 @@ function ClaudeCredentialPanel({
         <div className='space-y-2'>
           <Hint>
             {kind === 'setup-token'
-              ? `连接形式：生成完整 OAuth 权限授权链接。浏览器须走 ${proxyHint || '同一槽出口'}，拿到授权结果后经槽出口向 platform 换票并开通权限；落盘后以 Setup Token 模式运行。`
+              ? setupTokenAuthLinkHint(proxyHint, false)
               : `换票经槽 SOCKS5，浏览器须走 ${proxyHint || '同一 SOCKS5'}。`}
           </Hint>
           <Button

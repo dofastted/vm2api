@@ -1,6 +1,12 @@
 # Experimental native ARM64 control plane; Docker slot guests remain amd64.
 # docker compose -f docker-compose.yml -f docker-compose.arm64.yml up -d --build
 services:
+  postgres:
+    platform: linux/arm64
+
+  redis:
+    platform: linux/arm64
+
   vm2api:
     image: ${VM2API_ARM64_IMAGE:-vm2api-arm64-control:local}
     platform: linux/arm64
@@ -19,4 +25,5 @@ services:
       - ./.local/arm64/data:/opt/vm2api/data
       - ./.local/arm64/bin:/opt/vm2api/bin
       - ./.local/arm64/share:/opt/vm2api/share
+      - ./.local/arm64/store:/opt/vm2api/store
       - ./.local/arm64/config:/opt/vm2api/src/config

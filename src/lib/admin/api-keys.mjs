@@ -37,6 +37,8 @@ const DEFAULT_USAGE_FLUSH_INTERVAL_MS = 1_500
 const DEFAULT_USAGE_FLUSH_BATCH_SIZE = 200
 const DEFAULT_USAGE_FLUSH_MAX_BATCHES_PER_TICK = 16
 const USAGE_FLUSH_ERROR_LOG_THROTTLE_MS = 30_000
+const DEFAULT_MAX_KEY_SNAPSHOTS = 4_096
+const RPM_BUCKET_PRUNE_THRESHOLD = 1_024
 // USD spend windows open on the first spend recorded by ApiKeysRepo.
 const RATE_WINDOWS = [
   { name: '5h', limit: 'rate_limit_5h', usage: 'usage_5h', start: 'window_5h_start', ms: 5 * 3600_000 },
@@ -142,13 +144,25 @@ export function plainApiKey(rec) {
 
 export function publicKeyView(rec, { reveal = false } = {}) {
   if (!rec) return null
-  const plain = plainApiKey(rec)
-  const masked = plain ? maskApiKey(plain) : `${rec.key_prefix || KEY_PREFIX}…${rec.key_suffix || 'hidden'}`
+  const hasInlinePlain = Boolean(rec._plain_key) || Boolean(rec.key && !String(rec.key).startsWith(HASH_MARKER))
+  let plain = null
+  let masked
+  let revealable
+  if (reveal || hasInlinePlain || !rec.key_prefix || !rec.key_suffix) {
+    plain = plainApiKey(rec)
+    masked = plain ? maskApiKey(plain) : `${rec.key_prefix || KEY_PREFIX}…${rec.key_suffix || 'hidden'}`
+    revealable = !!plain
+  } else {
+    revealable = Boolean(rec.key_secret)
+    masked = revealable
+      ? `${String(rec.key_prefix).slice(0, 8)}…${rec.key_suffix}`
+      : `${rec.key_prefix}…${rec.key_suffix}`
+  }
   return {
     id: rec.id,
     name: rec.name,
     key: reveal && plain ? plain : masked,
-    revealable: !!plain,
+    revealable,
     key_prefix: rec.key_prefix || String(plain || KEY_PREFIX).slice(0, 10),
     status: rec.status,
     user_id: rec.user_id ?? null,
@@ -200,10 +214,13 @@ export class ApiKeyStore {
     writeBehindUsage,
     usageFlushIntervalMs = DEFAULT_USAGE_FLUSH_INTERVAL_MS,
     pgPool = null,
+    maxKeySnapshots = DEFAULT_MAX_KEY_SNAPSHOTS,
   } = {}) {
     this.db = resolveStoreDb({ db, dataDir })
-    this.repo = new ApiKeysRepo(this.db)
-    this.groups = new GroupsRepo(this.db)
+    this._pgPool = pgPool || null
+    const repoOpts = this._pgPool ? { pgPool: this._pgPool } : undefined
+    this.repo = new ApiKeysRepo(this.db, repoOpts)
+    this.groups = new GroupsRepo(this.db, repoOpts)
     this.hashSecret = String(
       hashSecret ||
         process.env.VM2API_API_KEY_HASH_SECRET ||
@@ -219,10 +236,9 @@ export class ApiKeyStore {
     this.inflightOwner = new Map() // keyId → userId
     this._redisSlots = new Map() // keyId → Array<{ reqToken, userId, hasKeySlot, hasUserSlot }>
     this.rpmBuckets = new Map() // id → number[] timestamps ms
-    this.users = new UsersRepo(this.db)
+    this.users = new UsersRepo(this.db, repoOpts)
     this._explicitWriteBehind = typeof writeBehindUsage === 'boolean' ? writeBehindUsage : null
     this._usageFlushIntervalMs = Math.max(50, Number(usageFlushIntervalMs) || DEFAULT_USAGE_FLUSH_INTERVAL_MS)
-    this._pgPool = pgPool || null
     this._usageTimer = null
     this._usageFlusherActive = false
     this._usageTickInFlight = false
@@ -231,10 +247,44 @@ export class ApiKeyStore {
     this._lastUsageFlushErrorAt = 0
     this._lastUsageFlushWarnAt = 0
     this._flushChain = Promise.resolve()
-    this._keySnapshots = new Map() // keyId → latest known record snapshot
+    this._maxKeySnapshots = Math.max(1, Number(maxKeySnapshots) || DEFAULT_MAX_KEY_SNAPSHOTS)
+    this._keySnapshots = new Map() // keyId → latest known record snapshot (bounded LRU)
     this._pendingUsage = new Map() // keyId → local unflushed delta overlay
     this._batchUpdateStmt = null
     this._prepareBatchUpdate()
+  }
+
+  _setKeySnapshot(id, rec) {
+    if (!id) return
+    if (this._keySnapshots.has(id)) {
+      this._keySnapshots.delete(id)
+    } else if (this._keySnapshots.size >= this._maxKeySnapshots) {
+      const oldest = this._keySnapshots.keys().next().value
+      if (oldest !== undefined) this._keySnapshots.delete(oldest)
+    }
+    this._keySnapshots.set(id, rec)
+  }
+
+  _pruneExpiredRpmBuckets(now = Date.now()) {
+    const cutoff = now - 60_000
+    for (const [id, arr] of this.rpmBuckets) {
+      if (!arr || arr.length === 0 || arr[arr.length - 1] <= cutoff) {
+        this.rpmBuckets.delete(id)
+      }
+    }
+  }
+
+  _recordRpmTimestamp(id, now) {
+    if (this.rpmBuckets.size >= RPM_BUCKET_PRUNE_THRESHOLD) {
+      this._pruneExpiredRpmBuckets(now)
+    }
+    let arr = this.rpmBuckets.get(id)
+    if (!arr) {
+      arr = [now]
+      this.rpmBuckets.set(id, arr)
+    } else {
+      arr.push(now)
+    }
   }
 
   _prepareBatchUpdate() {
@@ -347,11 +397,7 @@ export class ApiKeyStore {
   async _loadOwnerAsync(userId) {
     if (!userId) return null
     try {
-      const cache = getCacheRuntime()
-      if (cache?.client?.enabled) {
-        return await cache.entity.getPanelUserById(this._entityScopeKey(userId), () => this.users.getById(userId))
-      }
-      return this.users.getById(userId)
+      return await this.users.getByIdAsync(userId)
     } catch {
       return null
     }
@@ -461,11 +507,13 @@ export class ApiKeyStore {
   }
 
   /** Re-bind to a fresh DB connection (after backup restore). */
-  rebind(db) {
+  rebind(db, { pgPool = this._pgPool } = {}) {
     this.db = db
-    this.repo = new ApiKeysRepo(db)
-    this.groups = new GroupsRepo(db)
-    this.users = new UsersRepo(db)
+    this._pgPool = pgPool || null
+    const repoOpts = this._pgPool ? { pgPool: this._pgPool } : undefined
+    this.repo = new ApiKeysRepo(db, repoOpts)
+    this.groups = new GroupsRepo(db, repoOpts)
+    this.users = new UsersRepo(db, repoOpts)
     this._keySnapshots.clear()
     this._pendingUsage.clear()
     this._prepareBatchUpdate()
@@ -504,8 +552,29 @@ export class ApiKeyStore {
     })
   }
 
+  async listAsync({ reveal = false } = {}) {
+    const pgPool = this._resolvePgPool()
+    const [rawList, pools] = await Promise.all([
+      this.repo.listAsync(),
+      new VmPoolsRepo(this.db, pgPool ? { pgPool } : undefined).listAsync().catch(() => []),
+    ])
+    const names = new Map()
+    for (const pool of pools) names.set(pool.id, pool.name)
+    return rawList.map((raw) => {
+      const k = this._overlayDbRecord(raw)
+      const v = publicKeyView(k, { reveal })
+      v.inflight = this.inflight.get(k.id) || 0
+      if (v.vm_pool_id) v.vm_pool_name = names.get(v.vm_pool_id) || null
+      return v
+    })
+  }
+
   getById(id) {
     return this._overlayDbRecord(this.repo.getById(id))
+  }
+
+  async getByIdAsync(id) {
+    return this._overlayDbRecord(await this.repo.getByIdAsync(id))
   }
 
   _loadByTokenOrHash(token, hash) {
@@ -521,6 +590,26 @@ export class ApiKeyStore {
         rec.key_secret = maybeEncrypt(token)
         rec.key = HASH_MARKER + hash
         const updated = this.repo.update(rec)
+        return this._overlayDbRecord(updated)
+      }
+    }
+    return null
+  }
+
+  async _loadByTokenOrHashAsync(token, hash) {
+    const indexed = await this.repo.getByHashAsync(hash)
+    if (indexed) return this._overlayDbRecord(indexed)
+    // Only inspect legacy non-hashed rows so invalid keys never scan modern hashed rows.
+    const legacyRows = await this.repo.listLegacyPlaintextAsync()
+    for (const rec of legacyRows) {
+      if (String(rec.key || '').startsWith(HASH_MARKER)) continue
+      if (timingSafeEqualStr(token, rec.key)) {
+        rec.key_hash = hash
+        rec.key_prefix = String(token).slice(0, 10)
+        rec.key_suffix = String(token).slice(-4)
+        rec.key_secret = maybeEncrypt(token)
+        rec.key = HASH_MARKER + hash
+        const updated = await this.repo.updateAsync(rec)
         return this._overlayDbRecord(updated)
       }
     }
@@ -547,7 +636,7 @@ export class ApiKeyStore {
       return { ok: false, reason: 'user_disabled' }
     }
     const groupRate = this._loadGroupRateSync(rec.group_id)
-    this._keySnapshots.set(rec.id, rec)
+    this._setKeySnapshot(rec.id, rec)
     return {
       ok: true,
       record: attachAuthProjection(rec, {
@@ -568,7 +657,7 @@ export class ApiKeyStore {
     const hash = this._hash(token)
     const cacheKey = this._cacheKey(hash)
     const apiKeyCache = getCacheRuntime().apiKeys
-    const rawRec = await apiKeyCache.get(cacheKey, () => this._loadByTokenOrHash(token, hash))
+    const rawRec = await apiKeyCache.get(cacheKey, () => this._loadByTokenOrHashAsync(token, hash))
     if (!rawRec) return { ok: false, reason: 'invalid' }
     const rec = this._mergePendingSnapshot(rawRec)
     const owner = rec.user_id ? await this._loadOwnerAsync(rec.user_id) : null
@@ -576,7 +665,7 @@ export class ApiKeyStore {
       return { ok: false, reason: 'user_disabled' }
     }
     const groupRate = await this._loadGroupRateAsync(rec.group_id)
-    this._keySnapshots.set(rec.id, rec)
+    this._setKeySnapshot(rec.id, rec)
     return {
       ok: true,
       record: attachAuthProjection(rec, {
@@ -588,21 +677,17 @@ export class ApiKeyStore {
     }
   }
 
-  create(input = {}) {
+  _buildCreateRecord(input = {}) {
     const name =
       String(input.name || 'default')
         .trim()
         .slice(0, 100) || 'default'
-    let key = input.key ? String(input.key).trim() : generateApiKey()
+    const key = input.key ? String(input.key).trim() : generateApiKey()
     if (key.length < 16) throw Object.assign(new Error('key too short'), { code: 'key_too_short' })
     if (!/^[A-Za-z0-9_-]+$/.test(key)) {
       throw Object.assign(new Error('key has invalid characters'), { code: 'key_invalid' })
     }
     const keyHash = this._hash(key)
-    if (this.repo.getByHash(keyHash) || this.repo.getByKey(key)) {
-      throw Object.assign(new Error('key already exists'), { code: 'key_exists' })
-    }
-
     const multiTier = normalizeMultiTierKeyConfig(input, { partial: false })
     const category = multiTier.category
     const rec = {
@@ -656,14 +741,34 @@ export class ApiKeyStore {
     if (rec.expires_at && Number.isNaN(Date.parse(rec.expires_at))) {
       throw Object.assign(new Error('invalid expires_at'), { code: 'invalid_expires_at' })
     }
+    return { key, keyHash, rec }
+  }
+
+  create(input = {}) {
+    const { key, keyHash, rec } = this._buildCreateRecord(input)
+    if (this.repo.getByHash(keyHash) || this.repo.getByKey(key)) {
+      throw Object.assign(new Error('key already exists'), { code: 'key_exists' })
+    }
     const stored = this.repo.insert(rec)
     this._invalidateHash(keyHash, 'created')
     return { ...stored, key, _plain_key: key }
   }
 
-  update(id, patch = {}) {
-    const rec = this.repo.getById(id)
-    if (!rec) return null
+  async createAsync(input = {}) {
+    const { key, keyHash, rec } = this._buildCreateRecord(input)
+    const [existingByHash, existingByKey] = await Promise.all([
+      this.repo.getByHashAsync(keyHash),
+      this.repo.getByKeyAsync(key),
+    ])
+    if (existingByHash || existingByKey) {
+      throw Object.assign(new Error('key already exists'), { code: 'key_exists' })
+    }
+    const stored = await this.repo.insertAsync(rec)
+    this._invalidateHash(keyHash, 'created')
+    return { ...stored, key, _plain_key: key }
+  }
+
+  _applyUpdatePatch(id, rec, patch = {}) {
     if (patch.name != null) rec.name = String(patch.name).trim().slice(0, 100) || rec.name
     if (patch.status != null) {
       const st = String(patch.status).toLowerCase()
@@ -719,7 +824,10 @@ export class ApiKeyStore {
       rec.allowed_models = JSON.stringify(normalizeKeyAllowedModels(patch.allowed_models))
     }
     rec.updated_at = nowIso()
-    const updated = this.repo.update(rec)
+    return rec
+  }
+
+  _afterUpdate(id, rec, patch) {
     this._keySnapshots.delete(id)
     this._invalidateHash(rec.key_hash, 'updated')
     if (
@@ -733,6 +841,23 @@ export class ApiKeyStore {
         .entity.invalidatePoolAccess(id)
         .catch(() => {})
     }
+  }
+
+  update(id, patch = {}) {
+    const rec = this.repo.getById(id)
+    if (!rec) return null
+    this._applyUpdatePatch(id, rec, patch)
+    const updated = this.repo.update(rec)
+    this._afterUpdate(id, rec, patch)
+    return this._overlayDbRecord(updated)
+  }
+
+  async updateAsync(id, patch = {}) {
+    const rec = await this.repo.getByIdAsync(id)
+    if (!rec) return null
+    this._applyUpdatePatch(id, rec, patch)
+    const updated = await this.repo.updateAsync(rec)
+    this._afterUpdate(id, rec, patch)
     return this._overlayDbRecord(updated)
   }
 
@@ -742,6 +867,14 @@ export class ApiKeyStore {
    */
   reveal(id) {
     const rec = this.repo.getById(id)
+    if (!rec) return null
+    const key = plainApiKey(rec)
+    if (!key) return { ok: false, code: 'key_not_recoverable' }
+    return { ok: true, id: rec.id, name: rec.name, key }
+  }
+
+  async revealAsync(id) {
+    const rec = await this.repo.getByIdAsync(id)
     if (!rec) return null
     const key = plainApiKey(rec)
     if (!key) return { ok: false, code: 'key_not_recoverable' }
@@ -771,10 +904,29 @@ export class ApiKeyStore {
     return { ...stored, key, _plain_key: key }
   }
 
-  remove(id) {
-    const prev = this.repo.getById(id)
-    const removed = this.repo.remove(id)
-    if (!removed) return false
+  async rotateAsync(id) {
+    const rec = await this.repo.getByIdAsync(id)
+    if (!rec) return null
+    const key = generateApiKey()
+    const keyHash = this._hash(key)
+    if (await this.repo.getByHashAsync(keyHash)) {
+      throw Object.assign(new Error('key already exists'), { code: 'key_exists' })
+    }
+    const prevHash = rec.key_hash
+    rec.key = HASH_MARKER + keyHash
+    rec.key_hash = keyHash
+    rec.key_prefix = key.slice(0, 10)
+    rec.key_suffix = key.slice(-4)
+    rec.key_secret = maybeEncrypt(key)
+    rec.updated_at = nowIso()
+    const stored = await this.repo.updateAsync(rec)
+    this._keySnapshots.delete(id)
+    this._invalidateHash(prevHash, 'rotated')
+    this._invalidateHash(keyHash, 'rotated')
+    return { ...stored, key, _plain_key: key }
+  }
+
+  _cleanupRemovedKey(id, prev) {
     const keyInflight = this.inflight.get(id) || 0
     const ownerId = prev?.user_id || this.inflightOwner.get(id) || null
     if (keyInflight > 0 && ownerId) {
@@ -800,6 +952,21 @@ export class ApiKeyStore {
     const cache = getCacheRuntime()
     cache.billing.invalidateApiKey(id).catch(() => {})
     cache.entity.invalidatePoolAccess(id).catch(() => {})
+  }
+
+  remove(id) {
+    const prev = this.repo.getById(id)
+    const removed = this.repo.remove(id)
+    if (!removed) return false
+    this._cleanupRemovedKey(id, prev)
+    return true
+  }
+
+  async removeAsync(id) {
+    const prev = await this.repo.getByIdAsync(id)
+    const removed = await this.repo.removeAsync(id)
+    if (!removed) return false
+    this._cleanupRemovedKey(id, prev)
     return true
   }
 
@@ -810,9 +977,17 @@ export class ApiKeyStore {
 
   _rpmState(id, now = Date.now()) {
     const windowMs = 60_000
-    let arr = this.rpmBuckets.get(id) || []
+    let arr = this.rpmBuckets.get(id)
+    if (!arr || arr.length === 0) {
+      if (arr) this.rpmBuckets.delete(id)
+      return { count: 0, timestamps: [] }
+    }
     arr = arr.filter((t) => now - t < windowMs)
-    this.rpmBuckets.set(id, arr)
+    if (arr.length === 0) {
+      this.rpmBuckets.delete(id)
+    } else {
+      this.rpmBuckets.set(id, arr)
+    }
     return { count: arr.length, timestamps: arr }
   }
 
@@ -1197,9 +1372,7 @@ export class ApiKeyStore {
       this.inflightOwner.set(id, rec.user_id)
       this.userInflight.set(rec.user_id, (this.userInflight.get(rec.user_id) || 0) + 1)
     }
-    const arr = this.rpmBuckets.get(id) || []
-    arr.push(now)
-    this.rpmBuckets.set(id, arr)
+    this._recordRpmTimestamp(id, now)
     return { ok: true }
   }
 
@@ -1296,9 +1469,7 @@ export class ApiKeyStore {
       this.inflightOwner.set(id, effective.user_id)
       this.userInflight.set(effective.user_id, (this.userInflight.get(effective.user_id) || 0) + 1)
     }
-    const arr = this.rpmBuckets.get(id) || []
-    arr.push(now)
-    this.rpmBuckets.set(id, arr)
+    this._recordRpmTimestamp(id, now)
 
     if (hasKeySlot || hasUserSlot) {
       let slots = this._redisSlots.get(id)
@@ -1450,7 +1621,7 @@ export class ApiKeyStore {
         cost,
       })
       if (finalRec) {
-        this._keySnapshots.set(id, finalRec)
+        this._setKeySnapshot(id, finalRec)
         if (finalRec.key_hash) {
           const ck = this._cacheKey(finalRec.key_hash)
           if (cache.apiKeys.getSync(ck).hit) {
@@ -1518,7 +1689,7 @@ export class ApiKeyStore {
       const hadPending = this._pendingUsage.has(id)
       const persisted = this._applyDeltaSyncImmediate(id, delta, { forceExhausted: usdHit })
       const authoritative = hadPending ? nextRec : persisted || nextRec
-      this._keySnapshots.set(id, authoritative)
+      this._setKeySnapshot(id, authoritative)
       if (authoritative?.key_hash) {
         const ck = this._cacheKey(authoritative.key_hash)
         const wasCached = cache.apiKeys.getSync(ck).hit
@@ -1543,7 +1714,7 @@ export class ApiKeyStore {
     }
 
     // Normal hot path: update L1/snapshot in-place and accumulate into dirty set
-    this._keySnapshots.set(id, nextRec)
+    this._setKeySnapshot(id, nextRec)
     this._addLocalPendingUsage(id, delta, nextRec)
     if (nextRec.key_hash) {
       const ck = this._cacheKey(nextRec.key_hash)
@@ -1748,7 +1919,7 @@ export class ApiKeyStore {
         for (const row of rows) {
           const prevSnap = this._keySnapshots.get(row.id)
           const merged = this._overlayDbRecord(row)
-          this._keySnapshots.set(row.id, merged)
+          this._setKeySnapshot(row.id, merged)
           if (merged?.key_hash) {
             if (prevSnap?.status === 'active' && merged.status === 'quota_exhausted') {
               this._invalidateHash(merged.key_hash, 'quota_exhausted')
@@ -1801,6 +1972,15 @@ export class ApiKeyStore {
 
   snapshot() {
     const keys = this.list({ reveal: false })
+    return {
+      total: keys.length,
+      active: keys.filter((k) => k.status === 'active').length,
+      keys,
+    }
+  }
+
+  async snapshotAsync() {
+    const keys = await this.listAsync({ reveal: false })
     return {
       total: keys.length,
       active: keys.filter((k) => k.status === 'active').length,

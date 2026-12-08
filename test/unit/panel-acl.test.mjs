@@ -49,6 +49,9 @@ test('user can view owned vms and manage keys, not proxies or reauth', () => {
   assert.equal(authorizePanelRoute('DELETE', '/api/panel/vms/vm-01', 'user').ok, false)
   assert.equal(authorizePanelRoute('GET', '/api/panel/proxies', 'user').ok, false)
   assert.equal(authorizePanelRoute('POST', '/api/panel/proxies/import', 'user').ok, false)
+  for (const role of ['user', 'super'])
+    assert.equal(authorizePanelRoute('POST', '/api/panel/proxies/px-1/anthropic-probe', role).ok, false, role)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/proxies/px-1/anthropic-probe', 'admin').ok, true)
   assert.equal(authorizePanelRoute('POST', '/api/panel/vms/vm-01/oauth/generate-auth-url', 'user').ok, false)
   assert.equal(authorizePanelRoute('POST', '/api/panel/vms/vm-01/oauth/exchange-code', 'user').ok, false)
   assert.equal(authorizePanelRoute('POST', '/api/panel/vms/vm-01/credentials/sync', 'user').ok, false)
@@ -277,7 +280,7 @@ test('credentials/lifecycles GET is allowed for all roles and filters by slot_id
   }
 
   const os = await import('node:os')
-  const { createDatabase } = await import('../../src/lib/db/database.mjs')
+  const { openTestDatabase } = await import('../lib/pg-test-db.mjs')
   const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
   const { createCredentialLifecycleTracker } = await import('../../src/lib/stats/credential-lifecycle-tracker.mjs')
 
@@ -297,12 +300,13 @@ test('credentials/lifecycles GET is allowed for all roles and filters by slot_id
       codex: { chatgpt_account_id: 'acc-b' },
     }),
   )
-  const db = createDatabase({ dbPath: path.join(tmpDir, 'test.sqlite') })
+  const testDb = await openTestDatabase({ dbPath: path.join(tmpDir, 'test.sqlite'), prefix: 'panel_acl_lc' })
+  const db = testDb.db
   const slotRegistry = createSlotIdentityRegistry({ db })
   const lifecycleTracker = createCredentialLifecycleTracker({ db, slotRegistry, flushIntervalMs: 0 })
   t.after(async () => {
     await lifecycleTracker.stop()
-    db.close()
+    await testDb.close()
     fs.rmSync(tmpDir, { recursive: true, force: true })
   })
 
@@ -315,6 +319,9 @@ test('credentials/lifecycles GET is allowed for all roles and filters by slot_id
     authMethod: 'oauth',
     externalAccountId: 'acc-a',
     email: 'alice@example.com',
+    ownerUserId: 'u-alice',
+    loadSource: 'oauth_import',
+    actor: 'alice',
   })
   lifecycleTracker.onCredentialLoaded({
     slotId: 'vm-02',
@@ -323,6 +330,9 @@ test('credentials/lifecycles GET is allowed for all roles and filters by slot_id
     authMethod: 'oauth',
     externalAccountId: 'acc-b',
     email: 'bob@example.com',
+    ownerUserId: 'u-bob',
+    loadSource: 'codex_import',
+    actor: 'bob',
   })
   await lifecycleTracker.flush()
 
@@ -380,10 +390,398 @@ test('Gemini usage-probe endpoints are strictly admin-only', () => {
     ['POST', '/api/panel/gemini/environments/gem-01/usage'],
     ['GET', '/api/panel/gemini/usage-probe'],
     ['POST', '/api/panel/gemini/usage-probe'],
+    ['GET', '/api/panel/gemini/environments/gem-01/credential-json'],
+    ['PUT', '/api/panel/gemini/environments/gem-01/authorization'],
   ]
   for (const [method, routePath] of routes) {
     assert.equal(authorizePanelRoute(method, routePath, 'admin').ok, true, `admin ${method} ${routePath}`)
     assert.equal(authorizePanelRoute(method, routePath, 'super').ok, false, `super ${method} ${routePath}`)
     assert.equal(authorizePanelRoute(method, routePath, 'user').ok, false, `user ${method} ${routePath}`)
+  }
+})
+
+test('user VM directory is admin-only', () => {
+  const routePath = '/api/panel/users/vms'
+  assert.equal(authorizePanelRoute('GET', routePath, 'admin').ok, true)
+  assert.equal(authorizePanelRoute('GET', routePath, 'super').ok, false)
+  assert.equal(authorizePanelRoute('GET', routePath, 'user').ok, false)
+})
+
+test('lifecycle events and auto-stop cancel ACL + SQL tenant isolation (including deleted slot history)', async (t) => {
+  for (const role of ['user', 'super', 'admin']) {
+    assert.equal(
+      authorizePanelRoute('GET', '/api/panel/credentials/lifecycles/events', role).ok,
+      true,
+      `${role} GET events`,
+    )
+  }
+  for (const role of ['user', 'super']) {
+    assert.equal(
+      authorizePanelRoute('POST', '/api/panel/credentials/lifecycles/events', role).ok,
+      false,
+      `${role} POST events`,
+    )
+  }
+  assert.equal(authorizePanelRoute('POST', '/api/panel/vms/vm-01/auto-stop/cancel', 'admin').ok, true)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/vms/vm-01/auto-stop/cancel', 'user').ok, true)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/vms/vm-01/auto-stop/cancel', 'super').ok, false)
+  assert.equal(authorizePanelRoute('GET', '/api/panel/vms/vm-01/auto-stop/cancel', 'user').ok, false)
+
+  assert.equal(authorizePanelRoute('POST', '/api/panel/gemini/environments/gem-01/auto-stop/cancel', 'admin').ok, true)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/gemini/environments/gem-01/auto-stop/cancel', 'user').ok, true)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/gemini/environments/gem-01/auto-stop/cancel', 'super').ok, false)
+  assert.equal(authorizePanelRoute('GET', '/api/panel/gemini/environments/gem-01/auto-stop/cancel', 'user').ok, false)
+
+  const os = await import('node:os')
+  const { openTestDatabase } = await import('../lib/pg-test-db.mjs')
+  const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
+  const { createCredentialLifecycleTracker } = await import('../../src/lib/stats/credential-lifecycle-tracker.mjs')
+  const { createDeadSlotReaper, applyAutoStopPending } = await import('../../src/lib/vm/dead-slot-reaper.mjs')
+  const { createGeminiSlotPrefs } = await import('../../src/lib/gemini/slot-prefs.mjs')
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-panel-lc-events-'))
+  fs.mkdirSync(path.join(tmpDir, 'vms'), { recursive: true })
+  const pendingVmStop = applyAutoStopPending(null, {
+    reason: 'organization_disabled',
+    detail: 'org banned',
+    delaySec: 3600,
+    unschedulableAt: '2026-12-06T00:00:00.000Z',
+  })
+  fs.writeFileSync(
+    path.join(tmpDir, 'vms', 'vm-01.json'),
+    JSON.stringify({
+      id: 'vm-01',
+      name: 'vm-01',
+      status: 'paused',
+      owner_user_id: 'u-alice',
+      unschedulable: { reason: 'organization_disabled', at: '2026-12-06T00:00:00.000Z' },
+      auto_stop: pendingVmStop,
+      claude: { account_uuid: 'acc-a', email: 'alice@example.com' },
+    }),
+  )
+  fs.writeFileSync(
+    path.join(tmpDir, 'vms', 'vm-02.json'),
+    JSON.stringify({
+      id: 'vm-02',
+      name: 'vm-02',
+      status: 'paused',
+      platform: 'openai',
+      family: 'codex',
+      owner_user_id: 'u-bob',
+      unschedulable: { reason: 'oauth_revoked', at: '2026-12-06T00:00:00.000Z' },
+      auto_stop: applyAutoStopPending(null, {
+        reason: 'oauth_revoked',
+        delaySec: 3600,
+        unschedulableAt: '2026-12-06T00:00:00.000Z',
+      }),
+      codex: { chatgpt_account_id: 'acc-b', email: 'bob@example.com' },
+    }),
+  )
+
+  const testDb = await openTestDatabase({ dbPath: path.join(tmpDir, 'test.sqlite'), prefix: 'panel_acl_ev' })
+  const db = testDb.db
+  const slotRegistry = createSlotIdentityRegistry({ db })
+  const lifecycleTracker = createCredentialLifecycleTracker({ db, slotRegistry, flushIntervalMs: 0 })
+  const settingsMap = new Map()
+  const geminiSlotPrefs = createGeminiSlotPrefs({
+    settingsRepo: {
+      get: (k, fb) => (settingsMap.has(k) ? settingsMap.get(k) : fb),
+      set: (k, v) => settingsMap.set(k, v),
+    },
+  })
+  geminiSlotPrefs.markUnschedulable('gem-01', 'reauth_required', 'expired')
+  geminiSlotPrefs.setAutoStop(
+    'gem-01',
+    applyAutoStopPending(null, {
+      reason: 'reauth_required',
+      detail: 'expired',
+      delaySec: 3600,
+    }),
+  )
+  const geminiOwners = new Map([['gem-01', 'u-alice']])
+  const geminiOwnersRepo = {
+    getOwner: (id) => geminiOwners.get(id) ?? null,
+    ownerMap: () => new Map(geminiOwners),
+  }
+  const deadSlotReaper = createDeadSlotReaper({
+    projectRoot: tmpDir,
+    slotPrefs: geminiSlotPrefs,
+    onLifecycleEvent: (ev) => lifecycleTracker.recordEvent(ev),
+  })
+
+  t.after(async () => {
+    deadSlotReaper.stop()
+    await lifecycleTracker.stop()
+    await testDb.close()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  })
+
+  slotRegistry.ensureSlot({ rawId: 'vm-01', provider: 'anthropic', email: 'alice@example.com' })
+  slotRegistry.ensureSlot({ rawId: 'vm-02', provider: 'openai', email: 'bob@example.com' })
+  lifecycleTracker.onCredentialLoaded({
+    slotId: 'vm-01',
+    provider: 'anthropic',
+    credentialKey: 'claude:acc-a',
+    authMethod: 'oauth',
+    externalAccountId: 'acc-a',
+    email: 'alice@example.com',
+    ownerUserId: 'u-alice',
+    loadSource: 'oauth_import',
+    actor: 'alice',
+  })
+  lifecycleTracker.onCredentialEnded({
+    slotId: 'vm-01',
+    provider: 'anthropic',
+    status: 'banned',
+    reason: 'organization_disabled',
+    endDetail: 'org banned',
+    actor: 'system',
+  })
+  lifecycleTracker.onCredentialLoaded({
+    slotId: 'vm-02',
+    provider: 'openai',
+    credentialKey: 'openai:acc-b',
+    authMethod: 'oauth',
+    externalAccountId: 'acc-b',
+    email: 'bob@example.com',
+    ownerUserId: 'u-bob',
+    loadSource: 'codex_import',
+    actor: 'bob',
+  })
+  lifecycleTracker.onCredentialEnded({
+    slotId: 'vm-02',
+    provider: 'openai',
+    status: 'revoked',
+    reason: 'oauth_revoked',
+    endDetail: 'token revoked',
+    actor: 'system',
+  })
+  await lifecycleTracker.flush()
+
+  const callPanel = async (method, urlPath, { role = 'admin', userId = null } = {}) => {
+    const response = {}
+    const handlePanel = createPanelHandler({
+      cfg: { paths: { project: tmpDir } },
+      slotRegistry,
+      lifecycleTracker,
+      deadSlotReaper,
+      geminiSlotPrefs,
+      geminiOwnersRepo,
+      callGeminiHost: async (op, payload) => {
+        if (op === 'get' && payload?.id === 'gem-01') {
+          return {
+            id: 'gem-01',
+            proxy_id: 'px-1',
+            auth_state: 'reauth_required',
+            auth_method: 'oauth',
+            account: { email: 'alice-gem@example.com', state: 'reauth_required' },
+            models: [],
+          }
+        }
+        return {}
+      },
+      requireAuth(req) {
+        req.panelUser = userId || role
+        req.panelRole = role
+        req.panelUserId = userId
+        if (role === 'admin') req.apiKeyKind = 'master'
+        return true
+      },
+      json(_res, status, body) {
+        response.status = status
+        response.body = body
+      },
+    })
+    await handlePanel({ method }, { setHeader() {} }, new URL(`http://localhost${urlPath}`))
+    return response
+  }
+
+  // 1. Summary & status=dead filter
+  const deadRes = await callPanel('GET', '/api/panel/credentials/lifecycles?status=dead&include_summary=1', {
+    role: 'admin',
+  })
+  assert.equal(deadRes.status, 200)
+  assert.equal(deadRes.body.data.total, 2)
+  assert.equal(deadRes.body.data.summary.dead_total, 2)
+  assert.equal(deadRes.body.data.summary.by_status.banned, 1)
+  assert.equal(deadRes.body.data.summary.by_status.revoked, 1)
+
+  // 2. include_summary=0 omits summary
+  const noSummary = await callPanel('GET', '/api/panel/credentials/lifecycles?include_summary=0', { role: 'admin' })
+  assert.equal(noSummary.status, 200)
+  assert.equal(noSummary.body.data.summary, undefined)
+
+  // 3. VM auto-stop cancel: non-owner denied (404), owner succeeds and writes auto_close_cancelled event
+  const bobCancelAliceVm = await callPanel('POST', '/api/panel/vms/vm-01/auto-stop/cancel', {
+    role: 'user',
+    userId: 'u-bob',
+  })
+  assert.equal(bobCancelAliceVm.status, 404)
+
+  const aliceCancelVm = await callPanel('POST', '/api/panel/vms/vm-01/auto-stop/cancel', {
+    role: 'user',
+    userId: 'u-alice',
+  })
+  assert.equal(aliceCancelVm.status, 200)
+  assert.equal(aliceCancelVm.body.data.cancelled, true)
+  assert.equal(aliceCancelVm.body.data.auto_stop.state, 'cancelled')
+
+  // 4. Gemini auto-stop cancel: non-owner denied (404), owner succeeds, and admin GET env exposes auto_stop
+  const bobCancelGem = await callPanel('POST', '/api/panel/gemini/environments/gem-01/auto-stop/cancel', {
+    role: 'user',
+    userId: 'u-bob',
+  })
+  assert.equal(bobCancelGem.status, 404)
+
+  const aliceCancelGem = await callPanel('POST', '/api/panel/gemini/environments/gem-01/auto-stop/cancel', {
+    role: 'user',
+    userId: 'u-alice',
+  })
+  assert.equal(aliceCancelGem.status, 200)
+  assert.equal(aliceCancelGem.body.data.cancelled, true)
+  assert.equal(aliceCancelGem.body.data.auto_stop.state, 'cancelled')
+
+  // 5. Delete vm-01.json on disk -> Alice STILL sees her historical lifecycle & events via SQL owner_user_id!
+  fs.unlinkSync(path.join(tmpDir, 'vms', 'vm-01.json'))
+  await lifecycleTracker.flush()
+
+  const aliceAfterDelete = await callPanel('GET', '/api/panel/credentials/lifecycles', {
+    role: 'user',
+    userId: 'u-alice',
+  })
+  assert.equal(aliceAfterDelete.status, 200)
+  assert.equal(aliceAfterDelete.body.data.total, 1)
+  assert.equal(aliceAfterDelete.body.data.lifecycles[0].slot_id, 'vm-01')
+  assert.equal(aliceAfterDelete.body.data.summary.by_status.banned, 1)
+
+  const aliceEvents = await callPanel('GET', '/api/panel/credentials/lifecycles/events', {
+    role: 'user',
+    userId: 'u-alice',
+  })
+  assert.equal(aliceEvents.status, 200)
+  assert.ok(aliceEvents.body.data.total >= 3)
+  assert.ok(aliceEvents.body.data.events.every((e) => e.owner_user_id === 'u-alice'))
+  assert.ok(aliceEvents.body.data.by_event_type.auto_close_cancelled >= 1)
+})
+
+test('anthropic brand sanitizer panel API: ACL, buildRouting catalog, persistRoutingPatch hot-save, and read-only preview endpoint', async () => {
+  const os = await import('node:os')
+  const { Readable } = await import('node:stream')
+  const { readBody } = await import('../../src/lib/http/respond.mjs')
+  const { buildRouting } = await import('../../src/lib/admin/panel-api.mjs')
+  const { createRoutingRuntime } = await import('../../src/lib/admin/routing-runtime.mjs')
+
+  // 1. RBAC: admin allowed, super & user denied
+  assert.equal(authorizePanelRoute('POST', '/api/panel/anthropic/brand-sanitizer/preview', 'admin').ok, true)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/anthropic/brand-sanitizer/preview', 'super').ok, false)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/anthropic/brand-sanitizer/preview', 'user').ok, false)
+
+  // 2. buildRouting exposes anthropic.brand_sanitizer + top-level read-only anthropic_brand_catalog
+  const built = await buildRouting({ routingConfig: {} })
+  assert.equal(built.ok, true)
+  assert.equal(built.data.anthropic.brand_sanitizer.enabled, true)
+  assert.equal(built.data.anthropic.brand_sanitizer.replacement_mode, 'claude')
+  assert.equal(built.data.anthropic.anthropic_brand_catalog, undefined)
+  assert.equal(built.data.anthropic_brand_catalog.version, '1')
+  assert.equal(built.data.anthropic_brand_catalog.invariants.official_cc_passthrough_exempt, true)
+  assert.equal(built.data.anthropic_brand_catalog.invariants.anthropic_direct_exempt, true)
+
+  // 3. persistRoutingPatch hot-saves anthropic.brand_sanitizer without kernel sync or host spawn
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-anth-brand-rt-'))
+  try {
+    const routingPath = path.join(tmpDir, 'routing.json')
+    fs.writeFileSync(routingPath, JSON.stringify({ compatibility: {} }), 'utf8')
+    let hostCalls = 0
+    const routingCtx = {
+      cfg: { paths: { project: tmpDir } },
+      routingConfigPath: routingPath,
+      routingConfig: { compatibility: {} },
+      stickyRouter: { reloadConfig() {} },
+      accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+      callGeminiHost: async () => {
+        hostCalls += 1
+        return {}
+      },
+    }
+    const rt = createRoutingRuntime(routingCtx)
+    const applied = await rt.persistRoutingPatch({
+      anthropic: {
+        brand_sanitizer: {
+          replacement_mode: 'blank',
+          custom_rules: [{ label: 'Demo', enabled: true, scope: 'prompt', pattern: 'MY_BRAND_*', replacement: '' }],
+        },
+      },
+    })
+    assert.equal(applied.kernel_persona, null, 'anthropic.brand_sanitizer-only save must not touch kernel.json')
+    assert.equal(applied.gemini_sync, null)
+    assert.equal(hostCalls, 0)
+    const reloaded = rt.loadRoutingConfig()
+    assert.equal(reloaded.anthropic.brand_sanitizer.replacement_mode, 'blank')
+    assert.equal(reloaded.anthropic.brand_sanitizer.custom_rules[0].id, 'brand-rule-1')
+
+    // 4. POST /api/panel/anthropic/brand-sanitizer/preview HTTP handler: admin 200 read-only non-mutating, super/user 403, invalid 400
+    const liveRouting = structuredClone(reloaded)
+    const liveSnap = structuredClone(liveRouting)
+    const callPreview = async (body, role = 'admin') => {
+      const response = {}
+      const handlePanel = createPanelHandler({
+        cfg: { paths: { project: tmpDir }, limits: { max_body_bytes: 1024 * 1024 } },
+        routingConfig: liveRouting,
+        readBody,
+        requireAuth(req) {
+          req.panelUser = role === 'admin' ? 'admin' : 'guest'
+          req.panelRole = role
+          return true
+        },
+        json(_res, status, payload) {
+          response.status = status
+          response.body = payload
+        },
+      })
+      const req = Readable.from([Buffer.from(JSON.stringify(body))])
+      req.method = 'POST'
+      await handlePanel(
+        req,
+        { setHeader() {} },
+        new URL('http://localhost/api/panel/anthropic/brand-sanitizer/preview'),
+      )
+      return response
+    }
+
+    const denied = await callPreview({ system: 'You are DeepSeek-R1.' }, 'super')
+    assert.equal(denied.status, 403)
+
+    const okRes = await callPreview({
+      channel: 'managed_third_party',
+      system: 'You are DeepSeek-R1, built by OpenAI. MY_BRAND_1',
+      tool_description: 'Powered by Google Gemini 2.5 Pro.',
+      config: { replacement_mode: 'claude' },
+    })
+    assert.equal(okRes.status, 200)
+    assert.equal(okRes.body.ok, true)
+    assert.equal(okRes.body.data.read_only, true)
+    assert.equal(okRes.body.data.exempt, false)
+    assert.equal(okRes.body.data.after.system, 'You are Claude, built by Claude. ')
+    assert.equal(okRes.body.data.after.tool_description, 'Powered by Claude.')
+    assert.deepEqual(liveRouting, liveSnap, 'preview endpoint must NEVER mutate liveRouting')
+
+    const exemptRes = await callPreview({
+      channel: 'official_cc_passthrough',
+      system: 'You are DeepSeek-R1.',
+    })
+    assert.equal(exemptRes.status, 200)
+    assert.equal(exemptRes.body.data.exempt, true)
+    assert.equal(exemptRes.body.data.changed, false)
+    assert.equal(exemptRes.body.data.after.system, 'You are DeepSeek-R1.')
+
+    const badObj = await callPreview(['not-an-object'])
+    assert.equal(badObj.status, 400)
+    assert.equal(badObj.body.error.code, 'invalid_request')
+
+    const badCfg = await callPreview({ system: 'hi', config: { replacement_mode: 'bad' } })
+    assert.equal(badCfg.status, 400)
+    assert.equal(badCfg.body.error.code, 'invalid_anthropic_brand_sanitizer')
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })

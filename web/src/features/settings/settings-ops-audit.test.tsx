@@ -170,6 +170,8 @@ describe('P2-11 & P3-05: TelemetryPane card separation, retroactive warning, and
   it('splits immediate slot switches from deferred global policy card and warns on retroactive opt-in', () => {
     const html = renderWithClient(
       <TelemetryPane
+        auditRetention={7}
+        onAuditRetentionChange={() => {}}
         interval={600}
         defaultEnabled={true}
         disableNonessentialTraffic={false}
@@ -194,12 +196,14 @@ describe('P2-11 & P3-05: TelemetryPane card separation, retroactive warning, and
       }
     )
 
-    expect(html).toContain('槽位遥测开关')
+    expect(html).toContain('实例遥测开关')
     expect(html).toContain('即时生效')
     expect(html).toContain('全局遥测策略')
+    expect(html).toContain('CRAG 上传回执保留时间')
+    expect(html).toContain('1 个月（30 天）')
     expect(html).toContain('需底部保存')
-    expect(html).toContain('默认开启遥测（保存时同步现有 Claude 槽）')
-    expect(html).toContain('当前有 1 个现有 Claude 槽处于关闭状态')
+    expect(html).toContain('默认开启遥测（保存时同步现有 Claude 实例）')
+    expect(html).toContain('当前有 1 个现有 Claude 实例处于关闭状态')
     expect(html).not.toContain('>新建槽默认开启<')
   })
 
@@ -223,6 +227,7 @@ describe('P2-12: NotifyPane console placeholder and email SMTP channel', () => {
             telegram: false,
             wecom: false,
             feishu: false,
+            dingtalk: true,
             any: true,
           },
         })
@@ -230,6 +235,11 @@ describe('P2-12: NotifyPane console placeholder and email SMTP channel', () => {
     )
     expect(html).toContain('placeholder="https://panel.example.com/cc"')
     expect(html).toContain('邮件已就绪')
+    expect(html).toContain('钉钉已就绪')
+    expect(html).toContain('钉钉群自定义机器人')
+    expect(html).toContain('aria-label="钉钉 Webhook"')
+    expect(html).toContain('aria-label="钉钉加签密钥"')
+    expect(html).toContain('aria-label="钉钉 @所有人"')
     expect(html).toContain('邮件通知（SMTP）')
     expect(html).toContain('aria-label="SMTP 服务器"')
     expect(html).toContain('aria-label="SMTP 端口"')

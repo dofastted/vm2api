@@ -6,6 +6,7 @@
  */
 
 import { getDb } from '../database.mjs'
+import { notifyPrimaryTablesMutated, resolveRepoPgPool } from '../pg/repo-helper.mjs'
 
 function normalizeOwner(value) {
   const s = String(value || '').trim()
@@ -13,8 +14,9 @@ function normalizeOwner(value) {
 }
 
 export class GeminiOwnersRepo {
-  constructor(db = getDb()) {
+  constructor(db = getDb(), { pgPool = null } = {}) {
     this.db = db
+    this._pgPool = pgPool
     this._get = db.prepare('SELECT env_id, owner_user_id, created_at FROM gemini_environment_owners WHERE env_id = ?')
     this._list = db.prepare('SELECT env_id, owner_user_id, created_at FROM gemini_environment_owners')
     this._listByOwner = db.prepare(
@@ -73,6 +75,88 @@ export class GeminiOwnersRepo {
     if (!owner) return []
     try {
       return this._listByOwner.all(owner).map((r) => String(r.env_id))
+    } catch {
+      return []
+    }
+  }
+
+  _resolvePgPool() {
+    return resolveRepoPgPool(this.db, this._pgPool)
+  }
+
+  async getOwnerAsync(envId) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.getOwner(envId)
+    const id = String(envId || '').trim()
+    if (!id) return null
+    try {
+      const { rows } = await pgPool.query(
+        'SELECT env_id, owner_user_id, created_at FROM gemini_environment_owners WHERE env_id = $1',
+        [id],
+      )
+      return normalizeOwner(rows[0]?.owner_user_id)
+    } catch {
+      return null
+    }
+  }
+
+  async setOwnerAsync(envId, ownerUserId) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.setOwner(envId, ownerUserId)
+    const id = String(envId || '').trim()
+    if (!id) return null
+    const owner = normalizeOwner(ownerUserId)
+    if (!owner) {
+      await pgPool.query('DELETE FROM gemini_environment_owners WHERE env_id = $1', [id])
+      notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
+      return null
+    }
+    await pgPool.query(
+      `INSERT INTO gemini_environment_owners (env_id, owner_user_id, created_at)
+       VALUES ($1, $2, $3)
+       ON CONFLICT(env_id) DO UPDATE SET owner_user_id = excluded.owner_user_id`,
+      [id, owner, new Date().toISOString()],
+    )
+    notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
+    return owner
+  }
+
+  async removeAsync(envId) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.remove(envId)
+    const id = String(envId || '').trim()
+    if (!id) return false
+    const res = await pgPool.query('DELETE FROM gemini_environment_owners WHERE env_id = $1', [id])
+    const removed = (res.rowCount || 0) > 0
+    if (removed) notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
+    return removed
+  }
+
+  async ownerMapAsync() {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.ownerMap()
+    const out = new Map()
+    try {
+      const { rows } = await pgPool.query('SELECT env_id, owner_user_id, created_at FROM gemini_environment_owners')
+      for (const row of rows) {
+        const owner = normalizeOwner(row?.owner_user_id)
+        if (row?.env_id && owner) out.set(String(row.env_id), owner)
+      }
+    } catch {}
+    return out
+  }
+
+  async listEnvIdsByOwnerAsync(ownerUserId) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.listEnvIdsByOwner(ownerUserId)
+    const owner = normalizeOwner(ownerUserId)
+    if (!owner) return []
+    try {
+      const { rows } = await pgPool.query(
+        'SELECT env_id, owner_user_id, created_at FROM gemini_environment_owners WHERE owner_user_id = $1',
+        [owner],
+      )
+      return rows.map((r) => String(r.env_id))
     } catch {
       return []
     }

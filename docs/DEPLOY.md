@@ -96,7 +96,7 @@ sudo bash /opt/vm2api/deploy/install.sh changelog
 
 保留 `.env` / `vms/` / `data/`。一键更新会把新版 `share/wrap-cli`（包括 `kin-kernel.bin`、`kin-kernel`、`cli-node`；`cc-node` 已退役）同步到本机槽并重启槽内 dataplane；集群槽使用同一份二进制及原生遥测策略重建槽位镜像并换容器，不改凭证和指纹。如需暂时跳过可加 `--no-sync-wrap`。管理台 **设置 → 关于** 可复制同一条命令、看 changelog。指定版本：`--version v1.5.006`。槽位重建可选「保留原数据」或「重建新特征」。
 
-在 Ubuntu 24.04 等使用 apt 的 Linux amd64 宿主上，一键安装和升级会补齐缺少的 Gemini 宿主依赖，并自动准备 [Gemini 默认组件](gemini-host.md)。管理员在「导入 → Gemini」输入兑换码激活；已有 Gemini 载荷不会被替换。`--no-start` 不安装依赖，也不下载或启动 Gemini。
+Gemini 宿主仅支持本地签名载荷，通过 `--gemini-payload-source DIR` 提供，配套 Antigravity CLI 固定为 `1.5.20`，见 [Gemini 宿主机候选](gemini-host.md)。CRAGGemini 载荷不再公开分发；未提供本地来源时，一键安装和升级会提示该参数并跳过载荷准备。管理员在「导入 → Gemini」输入兑换码激活。`--no-start` 不准备或启动 Gemini。
 
 首次登录后，在「用户」中找到当前管理员，点击「改密码」设置至少 8 位的新密码。默认密码管理员也会写入用户列表；修改后数据库密码优先，重启或更新不会被 `.env` 中的旧密码覆盖。
 
@@ -259,11 +259,11 @@ location / {
 }
 ```
 
-`Connection ""` 会剥掉 Upgrade，终端或 Responses WS 握手拿不到 101。生产机的 Go 前门在 `:8787`、Node 在 `:8788` 时，上述两个 WebSocket location 必须 `proxy_pass` 到 Node；若自定义反代拆分了 API 路由而非统一 `location /`，还需将 `/v1beta/` 一并转发到网关，避免 Google Gemini SDK 请求落到静态页返回 405/HTML。终端症状和核对命令见 [nginx-shell.md](nginx-shell.md)。
+`Connection ""` 会剥掉 Upgrade，终端或 Responses WS 握手拿不到 101。网关前门（如 `kin-gateway`）在 `:8787`、托管 Node 在 `:8788` 时，上述两个 WebSocket location 必须 `proxy_pass` 到托管 Node；若自定义反代拆分了 API 路由而非统一 `location /`，还需将 `/v1beta/` 一并转发到网关，避免 Google Gemini SDK 请求落到静态页返回 405/HTML。终端症状和核对命令见 [nginx-shell.md](nginx-shell.md)。
 
 ## 本机 Node（备选）
 
-`npm run fetch:payload` 拉 `bin/kin-{kernel,codex-kernel,oauth-auth,computer,worker,egress,slot-gate}` 与 `share/`（控制面容器构建传 `--skip-os` 跳过 `share/os/crag-debian13`，本机或 KVM 宿主机如需 Debian 13 客体基础资产请勿传 `--skip-os` 或单跑 `--crag-debian13`）；从源码编译控制面组件：`npm run build:scheduler`（Rust 1.86.0，`bin/kin-scheduler`，或以 `KIN_SCHEDULER_BIN` 指定路径）、`npm run build:proto-front`（Go 1.25，`bin/kin-proto-front`），以及 `bin/kin-api-kernel`、`bin/kin-redact`；再执行 `npm ci`、`pnpm -C web install --frozen-lockfile && npm run build:web`，以及占位 `vms/active.json`。systemd 单元名通常为 `vm2api.service`（执行 `node src/server.mjs` 并引用同目录 `.env`）。细节见 [BUILD.md](BUILD.md)。
+`npm run fetch:payload` 拉 `bin/kin-{kernel,codex-kernel,oauth-auth,computer,worker,egress,slot-gate}` 与 `share/`（其中 `kin-worker`/`kin-egress`/`kin-slot-gate` 为长期保留的 Go 基础设施；控制面容器构建传 `--skip-os` 跳过 `share/os/crag-debian13`，本机或 KVM 宿主机如需 Debian 13 客体基础资产请勿传 `--skip-os` 或单跑 `--crag-debian13`）；从源码编译控制面组件：`npm run build:scheduler`（Rust 1.86.0，`bin/kin-scheduler`，或以 `KIN_SCHEDULER_BIN` 指定路径；按需 `npm run build:gateway`），以及过渡期 Go 辅助 `bin/kin-api-kernel`、`bin/kin-redact`（默认关闭；早期 Legacy `protofront` 已移除）；再执行 `npm ci`、`pnpm -C web install --frozen-lockfile && npm run build:web`，以及占位 `vms/active.json`。systemd 单元名通常为 `vm2api.service`（执行 `node src/server.mjs` 并引用同目录 `.env`）。Node 旧调度残余、协议转换/整流链、旧风控前置及本地缓存业务代码已归为 Legacy，计划在 `1.5.15`（`v1.5.150` 系列）版本之后全面下线。细节见 [BUILD.md](BUILD.md)。
 
 > **注意**：`kin-scheduler` 仅随 Docker 控制面镜像预编译，不随 `deploy/payload.json` 或 GitHub Release 附件分发。本机 Node / systemd 部署若缺少可执行 `bin/kin-scheduler`，控制面虽能启动（`/health` 返回 `200`），但所有推理数据面将按 fail-closed 统一返回 `503`（`scheduler_unavailable`）。
 

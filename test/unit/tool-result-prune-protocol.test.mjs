@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { claudeLargeColdQuotaGate } from '../../src/lib/scheduler/node-gates.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
 import { buildRouting, validatePersonaRoutingPatch } from '../../src/lib/admin/panel-api.mjs'
 import { ToolResultPruneCache } from '../../src/lib/protocol/tool-result-prune-cache.mjs'
@@ -55,11 +56,22 @@ function payload(protocol, content, next = false) {
   }
 }
 
-async function fixture(t, { enabled = true, failSeed = false, cacheMib, toolPruneCache } = {}) {
+async function fixture(
+  t,
+  {
+    enabled = true,
+    failSeed = false,
+    cacheMib,
+    toolPruneCache,
+    onQuotaRequest,
+    usage,
+    sessionMode = 'passthrough',
+  } = {},
+) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tool-prune-protocol-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const routing = {
-    sticky: { outbound_session: 'passthrough' },
+    sticky: { outbound_session: sessionMode },
     compatibility: {
       persona_preset: 'official_full',
       overlay_preset: 'off',
@@ -119,6 +131,7 @@ async function fixture(t, { enabled = true, failSeed = false, cacheMib, toolPrun
     groupsRepo: { rateMultiplier: () => 1 },
     failoverRunner: {
       run(opts) {
+        onQuotaRequest?.(opts.quotaRequest)
         return runner.run({
           ...opts,
           callAttempt({ body }) {
@@ -141,7 +154,7 @@ async function fixture(t, { enabled = true, failSeed = false, cacheMib, toolPrun
                 model: body.model,
                 content: [{ type: 'text', text: 'OK' }],
                 stop_reason: 'end_turn',
-                usage: { input_tokens: 20000, output_tokens: 10 },
+                usage: usage || { input_tokens: 20000, output_tokens: 10 },
               },
             }
           },
@@ -284,4 +297,36 @@ test('routing tool_result_prune_cache_mib applies live to ToolResultPruneCache a
   })
   assert.equal(presentedCustom.data.compatibility.preserve_pruned_tool_results, true)
   assert.equal(presentedCustom.data.compatibility.tool_result_prune_cache_mib, 128)
+})
+
+test('a verified large cache read protects a short continuation across outbound session IDs', async (t) => {
+  const protocol = 'anthropic.messages'
+  const first = payload(protocol, 'tail')
+  first.messages[0].content = 'history'.repeat(50000)
+  const follow = structuredClone(first)
+  follow.messages.push({ role: 'assistant', content: 'OK' }, { role: 'user', content: 'Continue.' })
+  let observed
+  const f = await fixture(t, {
+    sessionMode: 'rebuild',
+    enabled: false,
+    usage: { input_tokens: 7, cache_read_input_tokens: 110000, output_tokens: 1 },
+    onQuotaRequest: (quotaRequest) => {
+      observed = ['fixture-slot', 'other-account'].map((accountId) =>
+        claudeLargeColdQuotaGate({
+          vm: { id: 'fixture-slot' },
+          account: { unified: { account_tier: 'pro', headers: { '5h': { utilization: 0.87, status: 'allowed' } } } },
+          accountId,
+          routing: { quota: { block_on_5h: true }, tiers: { pro: { limit_5h: 0.9 } } },
+          quotaRequest,
+        }),
+      )
+    },
+  })
+  assert.equal((await f.request(first, protocol, 'quota-guard-test')).statusCode, 200)
+  assert.equal(observed[0], 'quota_guard_request_too_large')
+  assert.equal((await f.request(follow, protocol, 'quota-guard-test')).statusCode, 200)
+  assert.equal(observed[0], null)
+  assert.equal(observed[1], 'quota_guard_request_too_large')
+  await f.request(follow, protocol, 'unrelated-key')
+  assert.equal(observed[0], 'quota_guard_request_too_large')
 })

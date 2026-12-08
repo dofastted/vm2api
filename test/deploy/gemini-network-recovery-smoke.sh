@@ -43,10 +43,10 @@ for slot in (0, 8, 255):
     directory = parent / identifier / ('.net-' + 'a' * 16)
     directory.mkdir(parents=True)
     gateway = f'198.18.{252 + slot // 64}.{4 * (slot % 64) + 1}'
-    subprocess.run(['bash', str(helper), 'start', str(slot), '29008', gateway, '41080'], check=True)
+    subprocess.run(['bash', str(helper), 'start', str(slot), '29256', gateway, '41080'], check=True)
     info = Path(f'/run/netns/vm2agy{slot}').stat()
     (journals / f'{scope}-{slot}.json').write_text(json.dumps({
-        'directory': str(directory), 'uid': 29008, 'namespace': [info.st_dev, info.st_ino],
+        'directory': str(directory), 'uid': 29256, 'namespace': [info.st_dev, info.st_ino],
     }))
     if slot:
         envs[identifier] = {'id': identifier, 'slot': slot}

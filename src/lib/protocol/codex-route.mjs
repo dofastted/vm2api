@@ -10,6 +10,17 @@ export { isCodexVm, normalizeVmKind } from '../vm/vm-kind.mjs'
 
 export const DEFAULT_CODEX_USER_AGENT = 'auto'
 export const CODEX_UPSTREAM_TRANSPORTS = Object.freeze(['prefer_websocket', 'http'])
+export const CODEX_POOL_STRATEGIES = Object.freeze(['balanced', 'fill', 'cache_first'])
+const LEGACY_CODEX_POOL_STRATEGIES = new Set(['least_inflight_swrr', 'round_robin'])
+
+export function normalizeCodexPoolStrategy(raw) {
+  if (raw == null || raw === '') return null
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  if (value === 'fill') return 'fill'
+  if (value === 'cache_first') return 'cache_first'
+  if (value === 'balanced' || LEGACY_CODEX_POOL_STRATEGIES.has(value)) return 'balanced'
+  return null
+}
 
 export const DEFAULT_CODEX_ROUTING = Object.freeze({
   enabled: true,
@@ -39,6 +50,9 @@ export const DEFAULT_CODEX_ROUTING = Object.freeze({
     openai_compatible: 'allow',
     claude_code: 'reject',
     unknown: 'allow',
+  },
+  pool: {
+    strategy: null,
   },
   quota: normalizeOpenAIQuotaPolicy(),
 })
@@ -135,6 +149,19 @@ export function validateInferenceWebsocketPatch(body = {}) {
   if (Object.prototype.hasOwnProperty.call(codex, 'analytics')) {
     validateEnabledToggle(codex.analytics, 'codex.analytics', 'invalid_codex_analytics')
   }
+  if (Object.prototype.hasOwnProperty.call(codex, 'pool') && codex.pool !== undefined) {
+    if (!asObject(codex.pool)) throw typedError('codex.pool 必须是对象', 'invalid_codex_pool')
+    if (
+      Object.prototype.hasOwnProperty.call(codex.pool, 'strategy') &&
+      codex.pool.strategy != null &&
+      codex.pool.strategy !== ''
+    ) {
+      const strat = typeof codex.pool.strategy === 'string' ? codex.pool.strategy.trim().toLowerCase() : ''
+      if (!CODEX_POOL_STRATEGIES.includes(strat) && !LEGACY_CODEX_POOL_STRATEGIES.has(strat)) {
+        throw typedError('codex.pool.strategy 必须是 balanced、fill 或 cache_first', 'invalid_codex_pool')
+      }
+    }
+  }
   if (Object.prototype.hasOwnProperty.call(codex, 'model_mappings')) {
     validateCodexModelMappingsPatch(codex.model_mappings)
   }
@@ -180,6 +207,9 @@ export function normalizeCodexRouting(raw = {}) {
       anthropic_to_codex: src.convert?.anthropic_to_codex === true,
     },
     clients,
+    pool: {
+      strategy: normalizeCodexPoolStrategy(asObject(src.pool)?.strategy),
+    },
     quota: normalizeOpenAIQuotaPolicy(src.quota),
     model_mappings: normalizeCodexModelMappings(src.model_mappings),
   }

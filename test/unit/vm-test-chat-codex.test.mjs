@@ -308,3 +308,121 @@ test('syncCodexCatalog refreshes OAuth on 401 then merges GPT ids', async (t) =>
   assert.equal(saved.accounts[0].access_token, 'at-rotated')
   assert.equal(saved.accounts[0].refresh_token, 'rt-rotated')
 })
+
+test('ABI 2 shared single-writer: runVmTestChat never refreshes RT or writes codex-credentials.json on 401', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-test-chat-abi2-sw-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  seedCodexVm(root)
+  fs.mkdirSync(path.join(root, 'src', 'config'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'src', 'config', 'routing.json'), '{}')
+  const credPath = path.join(root, 'vms', 'vm-codex-01', 'codex-credentials.json')
+  const beforeRaw = fs.readFileSync(credPath, 'utf8')
+  let loopbackHits = 0
+  let oauthCalls = 0
+  const srv = http.createServer((_req, res) => {
+    loopbackHits += 1
+    res.writeHead(502, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ error: { type: 'api_error', code: 'upstream_transport', message: '401 Unauthorized' } }))
+  })
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => srv.close(resolve)))
+  const baseUrl = `http://127.0.0.1:${srv.address().port}`
+
+  const result = await runVmTestChat({
+    projectRoot: root,
+    vmId: 'vm-codex-01',
+    model: 'gpt-5.4',
+    prompt: 'hello',
+    baseUrl,
+    apiKey: 'master-test',
+    codexKernelOps: { forceShared: true },
+    fetchImpl: async (url) => {
+      if (String(url).includes('/oauth/token')) oauthCalls += 1
+      throw new Error(`unexpected Node OAuth fetch: ${url}`)
+    },
+  })
+  assert.equal(result.ok, false)
+  assert.equal(loopbackHits, 1, 'ABI 2 shared mode must not retry after Node-side RT refresh')
+  assert.equal(oauthCalls, 0, 'ABI 2 shared mode must never call Node refreshCodexAccessToken')
+  assert.equal(fs.readFileSync(credPath, 'utf8'), beforeRaw, 'codex-credentials.json must not be modified by Node')
+})
+
+test('ABI 2 shared single-writer: syncCodexCatalog delegates 401 refresh to shared kernel and never writes codex-credentials.json from Node', async (t) => {
+  withDb(t)
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-sync-codex-abi2-sw-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  seedCodexVm(root)
+  const credPath = path.join(root, 'vms', 'vm-codex-01', 'codex-credentials.json')
+  const beforeRaw = fs.readFileSync(credPath, 'utf8')
+  let modelGets = 0
+  let oauthCalls = 0
+  const kernelRefreshes = []
+
+  const result = await syncCodexCatalog({
+    projectRoot: root,
+    vmId: 'vm-codex-01',
+    rotate: true,
+    catalogClientVersion: '0.158.0',
+    codexKernelOps: {
+      forceShared: true,
+      upsertSharedCodexAccount: async (vm) => ({
+        ok: true,
+        mode: 'shared',
+        ref: vm.id,
+        envGeneration: 5,
+        socketPath: '/tmp/shared.sock',
+        tokenPath: '/tmp/shared.token',
+        token: 'tok',
+      }),
+      refreshCodexAccountCredential: async (_target, ref, payload) => {
+        kernelRefreshes.push({ ref, env_generation: payload.env_generation })
+        return { ok: true, access_token: 'at-from-kernel' }
+      },
+    },
+    fetchImpl: async (url, init) => {
+      const href = String(url)
+      if (href.includes('/oauth/token')) {
+        oauthCalls += 1
+        throw new Error('Node must never call /oauth/token in ABI 2 shared mode')
+      }
+      modelGets += 1
+      if (modelGets === 1) {
+        return { ok: false, status: 401, json: async () => ({}) }
+      }
+      assert.equal(init?.headers?.authorization, 'Bearer at-from-kernel')
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ models: [{ slug: 'gpt-5.7' }] }),
+      }
+    },
+  })
+  assert.equal(result.ok, true)
+  assert.ok(result.ids.includes('gpt-5.7'))
+  assert.equal(oauthCalls, 0)
+  assert.deepEqual(kernelRefreshes, [{ ref: 'vm-codex-01', env_generation: 5 }])
+  assert.equal(fs.readFileSync(credPath, 'utf8'), beforeRaw, 'Node must never write codex-credentials.json directly')
+
+  // When shared kernel is unavailable in ABI 2 mode, fail cleanly without falling back to Node RT refresh.
+  const unavailable = await syncCodexCatalog({
+    projectRoot: root,
+    vmId: 'vm-codex-01',
+    rotate: true,
+    catalogClientVersion: '0.158.0',
+    codexKernelOps: {
+      forceShared: true,
+      upsertSharedCodexAccount: async () => ({ ok: false, reason: 'binary_missing' }),
+    },
+    fetchImpl: async (url) => {
+      if (String(url).includes('/oauth/token')) {
+        oauthCalls += 1
+        throw new Error('Node must never call /oauth/token when shared kernel is unavailable')
+      }
+      return { ok: false, status: 401, json: async () => ({}) }
+    },
+  })
+  assert.equal(unavailable.ok, false)
+  assert.equal(unavailable.error, 'binary_missing')
+  assert.equal(oauthCalls, 0)
+  assert.equal(fs.readFileSync(credPath, 'utf8'), beforeRaw)
+})

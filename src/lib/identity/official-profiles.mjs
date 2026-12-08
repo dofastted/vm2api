@@ -2,60 +2,84 @@
  * Official Claude Code outbound profiles: the reference every outbound shape is
  * compared against. Data plus small lookups only; no request mutation here.
  *
- * Named official presets use 2.1.303. Empty and legacy presets retain 2.1.296.
+ * Named official presets use 2.1.337 (aliased under legacy '2.1.321' / '2.1.303' keys for compatibility).
+ * Empty and legacy presets retain 2.1.296.
  */
 import { createRequire } from 'node:module'
 import { officialProjectSlug, sanitizeInboundCwd } from './official-cc-system-2.1.241.mjs'
 import { OFFICIAL_303_PRESET } from './persona-template.mjs'
 
 const require = createRequire(import.meta.url)
-const FIXTURE_303 = require('./official-cc-system-2.1.303.json')
+const FIXTURE_337 = require('./official-cc-system-2.1.337.json')
+const FIXTURE_321 = require('./official-cc-system-2.1.321.json')
 
 export { OFFICIAL_303_PRESET }
 
-export const OFFICIAL_303_IDENTITY = FIXTURE_303.identity_cli
+export const OFFICIAL_303_IDENTITY = FIXTURE_337.identity_cli
 export const OFFICIAL_303_AGENT_IDENTITY = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
 /** Harness ends before guidance. `{{memory_dir}}` lives in guidance and is filled per slot. */
-export const OFFICIAL_303_HARNESS = FIXTURE_303.harness
-export const OFFICIAL_303_GUIDANCE = FIXTURE_303.guidance
+export const OFFICIAL_303_HARNESS = FIXTURE_337.harness
+export const OFFICIAL_303_GUIDANCE = FIXTURE_337.guidance
 /** Harness plus guidance, the previous single main block. */
 export const OFFICIAL_303_MAIN_PROMPT = `${OFFICIAL_303_HARNESS}${OFFICIAL_303_GUIDANCE}`
-export const OFFICIAL_303_ENV_INTRO = FIXTURE_303.environment_intro
-export const OFFICIAL_303_ENV_UNTRUSTED = FIXTURE_303.environment_untrusted
-export const OFFICIAL_303_ENV_INSTRUCTIONS = FIXTURE_303.environment_instructions
-export const OFFICIAL_PROFILES = Object.freeze({
-  '2.1.303': Object.freeze({
-    cliVersion: FIXTURE_303.meta.cli_version,
-    stainlessPackageVersion: FIXTURE_303.meta.stainless_package_version,
-    buildTime: FIXTURE_303.meta.build_time,
-    gitSha: FIXTURE_303.meta.git_sha,
-    topLevelOrder: Object.freeze([
-      'model',
-      'messages',
-      'system',
-      'tools',
-      'metadata',
-      'max_tokens',
-      'thinking',
-      'output_config',
-      'stream',
-    ]),
-    system: Object.freeze([
-      Object.freeze({ slot: 'billing', cache: false }),
-      Object.freeze({ slot: 'identity', cache: false }),
-      Object.freeze({ slot: 'harness', cache: true, scope: 'global' }),
-      Object.freeze({ slot: 'guidance', cache: true }),
-    ]),
-    messages: Object.freeze({
-      reminder: 'first_user_head',
-      marker: 'last_two_users',
-      environment: 'tail_system_message',
-    }),
-    environmentFallback: 'merge_into_main',
-    maxMarkers: 4,
-    ttlSource: 'panel',
-    autoFill: Object.freeze([]),
+export const OFFICIAL_303_ENV_INTRO = FIXTURE_337.environment_intro
+export const OFFICIAL_303_ENV_UNTRUSTED = FIXTURE_337.environment_untrusted
+export const OFFICIAL_303_ENV_INSTRUCTIONS = FIXTURE_337.environment_instructions
+export const OFFICIAL_321_FULL_AGENT_PROMPT = FIXTURE_337.full_agent_prompt
+export const OFFICIAL_321_MODEL_GUIDANCE_DELTAS = Object.freeze(FIXTURE_337.model_guidance_deltas || {})
+/** Legacy 2.1.321 exact system blocks retained for inbound dedup/stripping during client migration. */
+export const OFFICIAL_321_LEGACY_SYSTEM_TEXTS = Object.freeze([FIXTURE_321.harness, FIXTURE_321.full_agent_prompt])
+/** All official 2.1.337 (+ legacy 2.1.321) guidance & model-delta chunks for whitelist stripping / leak masking. */
+export const OFFICIAL_321_ALL_GUIDANCE_CHUNKS = Object.freeze([
+  FIXTURE_337.guidance_base,
+  FIXTURE_337.guidance,
+  ...Object.values(FIXTURE_337.model_guidance_deltas || {}).flatMap((delta) =>
+    [delta?.prefix, delta?.after_confirm, delta?.suffix].filter((s) => typeof s === 'string' && s.trim()),
+  ),
+  FIXTURE_337.full_agent_prompt,
+  FIXTURE_321.harness,
+  FIXTURE_321.guidance_base,
+  FIXTURE_321.guidance,
+  FIXTURE_321.full_agent_prompt,
+])
+
+const PROFILE_2_1_337 = Object.freeze({
+  cliVersion: FIXTURE_337.meta.cli_version,
+  stainlessPackageVersion: FIXTURE_337.meta.stainless_package_version,
+  buildTime: FIXTURE_337.meta.build_time,
+  gitSha: FIXTURE_337.meta.git_sha,
+  topLevelOrder: Object.freeze([
+    'model',
+    'messages',
+    'system',
+    'tools',
+    'metadata',
+    'max_tokens',
+    'thinking',
+    'output_config',
+    'stream',
+  ]),
+  system: Object.freeze([
+    Object.freeze({ slot: 'billing', cache: false }),
+    Object.freeze({ slot: 'identity', cache: false }),
+    Object.freeze({ slot: 'harness', cache: true, scope: 'global' }),
+    Object.freeze({ slot: 'guidance', cache: true }),
+  ]),
+  messages: Object.freeze({
+    reminder: 'first_user_head',
+    marker: 'last_two_users',
+    environment: 'tail_system_message',
   }),
+  environmentFallback: 'merge_into_main',
+  maxMarkers: 4,
+  ttlSource: 'panel',
+  autoFill: Object.freeze([]),
+})
+
+export const OFFICIAL_PROFILES = Object.freeze({
+  '2.1.337': PROFILE_2_1_337,
+  '2.1.321': PROFILE_2_1_337,
+  '2.1.303': PROFILE_2_1_337,
   '2.1.296': Object.freeze({
     cliVersion: '2.1.296',
     stainlessPackageVersion: '0.128.0',
@@ -109,15 +133,19 @@ const FULL_PROMPT_OPUS = new Set([
   'claude-opus-4-7',
 ])
 
+/** 2.1.321 moved Sonnet 5.5 and Haiku 5.5 onto the lean prompt bundle alongside Opus 5.5. */
+const LEAN_5_5_MODELS = new Set(['claude-sonnet-5-5', 'claude-haiku-5-5'])
+
 /**
- * Official 2.1.303 `he(model)`: Sonnet, Haiku, Claude 3 and Opus 4.0–4.7 keep the
- * full prompt; Mythos 5 and every other model get the lean prompt. Remote flags,
- * client data and CLAUDE_CODE_SIMPLE_SYSTEM_PROMPT are not replicated.
+ * Official 2.1.321 prompt shape: Sonnet 5 / 4.x, Haiku 4.x, Claude 3 and Opus 4.0–4.7 keep the
+ * full prompt; Claude 5.5 (Opus / Sonnet / Haiku), Fable 5.x, Mythos 5.x, Opus 5 / 4.8 and every
+ * newer model get the lean prompt. Remote flags, client data and CLAUDE_CODE_SIMPLE_SYSTEM_PROMPT
+ * are not replicated.
  */
 export function officialPromptShape(model = '') {
   const id = canonicalPromptModel(model)
   if (!id) return 'full'
-  if (id === 'claude-mythos-5') return 'lean'
+  if (id === 'claude-mythos-5' || LEAN_5_5_MODELS.has(id)) return 'lean'
   if (id.includes('claude-3-') || id.includes('haiku') || id.includes('sonnet') || FULL_PROMPT_OPUS.has(id)) {
     return 'full'
   }
@@ -168,11 +196,31 @@ export function officialModelLine(model = '', { oneM = false } = {}) {
 const INTERACTIVE_GUIDANCE_BULLET =
   ' - If you need the user to run a shell command themselves (e.g., an interactive login like `gcloud auth login`), suggest they type `! <command>` in the prompt \u2014 the `!` prefix runs the command in this session so its output lands directly in the conversation.\n'
 
+const CONFIRM_ANCHOR = 'use a generic client name or ask the user.'
+
+function resolveGuidanceTemplate(model = '') {
+  const id = model ? canonicalPromptModel(model) : ''
+  const delta =
+    id && Object.hasOwn(OFFICIAL_321_MODEL_GUIDANCE_DELTAS, id) ? OFFICIAL_321_MODEL_GUIDANCE_DELTAS[id] : null
+  if (!delta) return OFFICIAL_303_GUIDANCE
+  let text = FIXTURE_337.guidance_base
+  if (delta.prefix) text = `${delta.prefix}\n\n${text}`
+  if (delta.after_confirm) {
+    const idx = text.indexOf(CONFIRM_ANCHOR)
+    if (idx >= 0) {
+      const pos = idx + CONFIRM_ANCHOR.length
+      text = `${text.slice(0, pos)}\n\n${delta.after_confirm}${text.slice(pos)}`
+    }
+  }
+  if (delta.suffix) text = `${text}\n\n${delta.suffix}`
+  return text
+}
+
 /** `cli` keeps the interactive `!` bullet. `sdk-cli` is the --print capture and drops it. */
-export function renderOfficial303Guidance({ cwd = '', memoryDir = '', entrypoint = 'cli' } = {}) {
+export function renderOfficial303Guidance({ cwd = '', memoryDir = '', entrypoint = 'cli', model = '' } = {}) {
   const home = sanitizeInboundCwd(cwd)
   const slug = officialProjectSlug(home)
-  let text = OFFICIAL_303_GUIDANCE
+  let text = resolveGuidanceTemplate(model)
   const resolvedMemoryDir =
     typeof memoryDir === 'string' && memoryDir.trim()
       ? memoryDir.trim()
@@ -185,8 +233,8 @@ export function renderOfficial303Guidance({ cwd = '', memoryDir = '', entrypoint
   return text
 }
 
-export function renderOfficial303MainPrompt({ cwd = '', memoryDir = '', entrypoint = 'cli' } = {}) {
-  return `${OFFICIAL_303_HARNESS}${renderOfficial303Guidance({ cwd, memoryDir, entrypoint })}`
+export function renderOfficial303MainPrompt({ cwd = '', memoryDir = '', entrypoint = 'cli', model = '' } = {}) {
+  return `${OFFICIAL_303_HARNESS}${renderOfficial303Guidance({ cwd, memoryDir, entrypoint, model })}`
 }
 
 /**

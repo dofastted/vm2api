@@ -161,6 +161,11 @@ describe('capacity', () => {
         vm({ id: 'c', runtime_type: 'docker', machine: { memory: '1g' } })
       )
     ).toBe(G)
+    expect(
+      slotQuotaBytes(
+        vm({ id: 'h', runtime_type: 'host', runtime: { type: 'host' } })
+      )
+    ).toBe(0)
   })
 
   it('counts room by quota, with the system share taken from measured use', () => {
@@ -227,20 +232,20 @@ describe('slots', () => {
     expect(tierSummary([])).toBe('空')
   })
 
-  it('buckets slots the way the pool view does', () => {
-    expect(slotBucket(vm({ id: 'on' }))).toBe('on')
+  it('buckets slots into two states (available / unavailable) while preserving restricted tag', () => {
+    expect(slotBucket(vm({ id: 'on' }))).toBe('available')
     const seats = vm({
       id: 'seats',
       schedule_state: 'restricted',
       restriction_scope: 'new_session',
       restriction_text: '席位满',
     })
-    expect(slotBucket(seats)).toBe('restricted')
-    expect(slotStatusTone(seats).text).toBe('受限 · 席位满')
+    expect(slotBucket(seats)).toBe('available')
+    expect(slotStatusTone(seats).text).toBe('可用 · 受限（席位满）')
     expect(
       slotBucket(vm({ id: 'off', schedule_state: 'off', schedulable: false }))
-    ).toBe('stopped')
-    expect(slotStatusTone(vm({ id: 'ok' })).text).toBe('接单中')
+    ).toBe('unavailable')
+    expect(slotStatusTone(vm({ id: 'ok' })).text).toBe('可用')
   })
 })
 
@@ -342,9 +347,8 @@ describe('machines', () => {
       online: 3,
       offline: 0,
       slots: 3,
-      on: 3,
-      restricted: 0,
-      stopped: 0,
+      available: 3,
+      unavailable: 0,
     })
   })
 
