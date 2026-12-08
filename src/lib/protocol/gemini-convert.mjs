@@ -2527,6 +2527,10 @@ function parseOpenAIResponsesInbound(body, { headers }) {
         if (compactionText.trim() && !isPlaceholderText(compactionText)) {
           out.push({ kind: 'text', text: compactionText.trim(), signature: '' })
         }
+      } else if (part.type === 'encrypted_content') {
+        // Opaque ciphertext that clients replay inside messages from another provider's turn. Gemini can neither read
+        // nor verify it, so skip it like unreadable compaction state; a message left empty is dropped by the caller.
+        continue
       } else {
         throw makeProtocolError(400, 'gemini_invalid_request', `Unsupported Responses part type: ${String(part.type)}`)
       }

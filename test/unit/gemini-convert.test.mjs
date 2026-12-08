@@ -4503,3 +4503,38 @@ test('Responses replay only carries Gemini-compatible reasoning encrypted_conten
       assert.equal(partWhere(body, isSummary).thoughtSignature, sig)
   }
 })
+
+test('Responses replay skips encrypted_content message parts instead of rejecting the request', () => {
+  const fernetToken = `gAAAAABo${Buffer.from('synthetic fernet-style message part fixture').toString('base64url')}`
+  const ir = parseInboundToGemini('openai-responses', {
+    model: 'gemini-4-carbon',
+    input: [
+      { role: 'user', content: 'Summarize the plan.' },
+      {
+        type: 'message',
+        role: 'assistant',
+        content: [
+          { type: 'encrypted_content', encrypted_content: fernetToken },
+          { type: 'output_text', text: 'Here is the plan.' },
+        ],
+      },
+      // A message that carries nothing but ciphertext is dropped rather than sent with no parts.
+      { type: 'message', role: 'assistant', content: [{ type: 'encrypted_content', encrypted_content: fernetToken }] },
+      { role: 'user', content: 'Continue.' },
+    ],
+  })
+  const assistant = ir.messages.filter((m) => m.role === 'assistant')
+  assert.equal(assistant.length, 1)
+  assert.deepEqual(
+    assistant[0].parts.map((p) => [p.kind, p.text]),
+    [['text', 'Here is the plan.']],
+  )
+  for (const target of ['gemini', 'antigravity']) {
+    const body = buildGeminiRequest(ir, { target })
+    assert.equal(JSON.stringify(body).includes(fernetToken), false)
+    assert.equal(
+      body.contents.every((c) => c.parts.length > 0),
+      true,
+    )
+  }
+})
