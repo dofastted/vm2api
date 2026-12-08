@@ -210,7 +210,8 @@ export function buildRecreatedVmRecord(prev, generated, { mode = 'traits' } = {}
     : 20
   const maxRpm = Number.isFinite(Number(policy.maxRpm)) ? Math.max(0, Math.min(1e6, Number(policy.maxRpm))) : 0
   const rpmOverride = policy.rpmOverride === true
-  const weight = Number.isFinite(Number(policy.weight)) ? Math.max(1, Math.min(100, Number(policy.weight))) : 1
+  const rawWeight = policy.weight == null || policy.weight === '' ? Number.NaN : Number(policy.weight)
+  const weight = Number.isFinite(rawWeight) ? Math.max(1, Math.min(100, rawWeight)) : 10
   const priority = manualScheduleLevelOf(prev)
   const activeHours = activeHoursOf({ policy })
   const allowed = Array.isArray(policy.allowed_models)

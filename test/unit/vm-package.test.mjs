@@ -1583,3 +1583,46 @@ test('regression: POST /vms/package forwards Gemini via integration, handles fla
   )
   assert.equal(bigRes._out.status, 413)
 })
+
+test('vm package export and create default unset slot weight to 10 while preserving explicit weight 1', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-weight-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+
+  const exportedDefault = buildVmPackage({
+    vm: {
+      id: 'vm-c-def-w',
+      name: 'Default Weight',
+      platform: 'openai',
+      family: 'codex',
+      runtime: { type: 'host' },
+      policy: {},
+    },
+  })
+  assert.equal(exportedDefault.vm.policy.weight, 10)
+
+  const exportedOne = buildVmPackage({
+    vm: {
+      id: 'vm-one-w',
+      name: 'Explicit One',
+      platform: 'anthropic',
+      family: 'claude',
+      policy: { weight: 1 },
+    },
+  })
+  assert.equal(exportedOne.vm.policy.weight, 1)
+
+  const strippedDoc = structuredClone(exportedDefault)
+  delete strippedDoc.vm.policy.weight
+  const parsed = parseVmPackage(strippedDoc)
+  assert.equal(parsed.ok, true, JSON.stringify(parsed))
+  const committed = await commitVmPackage({
+    projectRoot: root,
+    parsed,
+    mode: 'create',
+    proxyPool: { unbindVm: async () => null },
+    bringUp: false,
+  })
+  assert.equal(committed.ok, true, JSON.stringify(committed))
+  const saved = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${committed.vm.id}.json`), 'utf8'))
+  assert.equal(saved.policy.weight, 10)
+})

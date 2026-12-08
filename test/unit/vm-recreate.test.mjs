@@ -535,3 +535,17 @@ test('traits mode recreate rotates machine_profile, persists profile_generation/
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('buildRecreatedVmRecord defaults missing, null, or empty weight to 10 while keeping explicit weight 1', () => {
+  const base = {
+    id: 'vm-09',
+    name: '09',
+    kernel: 'debian-12',
+    timezone: 'UTC',
+    locale: 'en_US.UTF-8',
+  }
+  assert.equal(buildRecreatedVmRecord({ ...base }).policy.weight, 10)
+  assert.equal(buildRecreatedVmRecord({ ...base, policy: { weight: null } }).policy.weight, 10)
+  assert.equal(buildRecreatedVmRecord({ ...base, policy: { weight: '' } }).policy.weight, 10)
+  assert.equal(buildRecreatedVmRecord({ ...base, policy: { weight: 1 } }).policy.weight, 1)
+})

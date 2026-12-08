@@ -228,6 +228,7 @@ const POOL_RATE_LIMITED_CODES = new Set(['pool_rate_limited'])
 const POOL_UNAVAILABLE_CODES = new Set([
   ErrorCode.POOL_UNAVAILABLE,
   ErrorCode.SLOT_OAUTH_UNAVAILABLE,
+  'pool_exhausted',
   'account_pool_exhausted',
   'api_pool_exhausted',
   'no_available_accounts',
@@ -908,9 +909,10 @@ export function classify503Subcategory({
   if (
     errCode === 'no_available_account' ||
     errCode === ErrorCode.POOL_UNAVAILABLE ||
+    errCode === 'pool_exhausted' ||
     errCode === 'account_pool_exhausted' ||
     errCode === 'api_pool_exhausted' ||
-    /no eligible.*accounts? remain|no available account/i.test(combinedMsg)
+    /no eligible.*(?:accounts? remain|available node in pool)|no available account/i.test(combinedMsg)
   ) {
     return {
       subCategory: errCode === 'no_available_account' ? ErrorCode.NO_AVAILABLE_ACCOUNT : ErrorCode.POOL_UNAVAILABLE,
@@ -1733,6 +1735,7 @@ const STRICT_LOCAL_GATEWAY_CODES = new Set([
   ErrorCode.CLUSTER_DELIVERY_UNCONFIRMED,
   ErrorCode.CLUSTER_SLOT_RECONNECTING,
   'slot_busy',
+  'pool_exhausted',
   'account_pool_exhausted',
   'api_pool_exhausted',
   'pool_overloaded',

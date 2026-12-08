@@ -599,6 +599,7 @@ test('Fable pool quota keeps its 429 and model-specific message at the client bo
 
 test('poolErrorKind separates capacity from nothing-eligible and leaves upstream errors alone', () => {
   assert.equal(poolErrorKind('pool_overloaded'), 'overloaded')
+  assert.equal(poolErrorKind('pool_exhausted'), 'unavailable')
   assert.equal(poolErrorKind('account_pool_exhausted'), 'unavailable')
   assert.equal(poolErrorKind('api_pool_exhausted'), 'unavailable')
   assert.equal(poolErrorKind('upstream_error', 'No eligible Claude accounts remain'), 'unavailable')
@@ -1579,4 +1580,67 @@ test('P1-1: sanitizeUpstreamTransportErrorMessage and mapUpstreamError strip Bun
   assert.ok(!/verbose:\s*true/i.test(mapped.body.error.message))
   assert.ok(!/ECONNRESET/i.test(mapped.body.error.message))
   assert.match(mapped.body.error.message, /interrupted|retry/i)
+})
+
+test('Rust scheduler 503 pool_exhausted maps to local 503 pool_unavailable across mapUpstreamError, passthroughUpstreamError, and classify503Subcategory', async () => {
+  const { classify503Subcategory } = await import('../../src/lib/core/errors.mjs')
+  const schedulerExhausted = {
+    type: 'error',
+    error: {
+      type: 'overloaded_error',
+      code: 'pool_exhausted',
+      message: 'No healthy slots',
+    },
+  }
+  const mapped = mapUpstreamError(503, schedulerExhausted)
+  assert.equal(mapped.status, 503)
+  assert.equal(mapped.body.error.code, 'pool_unavailable')
+  assert.equal(mapped.body.error.message, CLIENT_POOL_UNAVAILABLE_MESSAGE)
+
+  const strictMapped = passthroughUpstreamError(503, schedulerExhausted)
+  assert.equal(strictMapped.status, 503)
+  assert.equal(strictMapped.body.error.code, 'pool_unavailable')
+  assert.equal(strictMapped.body.error.message, CLIENT_POOL_UNAVAILABLE_MESSAGE)
+
+  const countTokensFallback = rewritePoolErrorForClient({
+    status: 503,
+    body: {
+      type: 'error',
+      error: { type: 'overloaded_error', code: 'pool_exhausted', message: 'pool_exhausted' },
+    },
+  })
+  assert.equal(countTokensFallback.status, 503)
+  assert.equal(countTokensFallback.body.error.code, 'pool_unavailable')
+  assert.equal(countTokensFallback.body.error.message, CLIENT_POOL_UNAVAILABLE_MESSAGE)
+
+  // E3 single-rule counterexample: code='pool_exhausted' alone (neutral message) must classify as pool_unavailable.
+  const codeOnlySub = classify503Subcategory({
+    status: 503,
+    code: 'pool_exhausted',
+    message: 'upstream generic 503',
+  })
+  assert.equal(codeOnlySub.subCategory, 'pool_unavailable')
+  assert.equal(codeOnlySub.source, 'pool_scheduler')
+  assert.equal(codeOnlySub.scope, 'pool')
+  assert.equal(codeOnlySub.circuit, false)
+
+  // E4 single-rule counterexample: 'no eligible available node in pool' message alone (neutral code) must classify as pool_unavailable.
+  const msgOnlySub = classify503Subcategory({
+    status: 503,
+    code: 'upstream_error',
+    message: 'no eligible available node in pool',
+  })
+  assert.equal(msgOnlySub.subCategory, 'pool_unavailable')
+  assert.equal(msgOnlySub.source, 'pool_scheduler')
+  assert.equal(msgOnlySub.scope, 'pool')
+  assert.equal(msgOnlySub.circuit, false)
+
+  // Negative control: neither code nor message matches -> remains upstream_provider.
+  const controlSub = classify503Subcategory({
+    status: 503,
+    code: 'upstream_error',
+    message: 'upstream generic 503',
+  })
+  assert.notEqual(controlSub.subCategory, 'pool_unavailable')
+  assert.equal(controlSub.source, 'upstream_provider')
 })
