@@ -104,8 +104,8 @@ use gateway_proto::{
     SanitizerPrefixCommit, SessionIdentityInput, SseMode, SseProcessorConfig, SseStreamProcessor,
     SseTransformOptions, SseTransformPlan, blocked_client_for, claude_code_only_from_routing,
     compute_policy_digest, compute_segment_digest, evaluate_inbound_gates,
-    evaluate_raw_sse_fast_path_parity, materialize_cached_segment,
-    outbound_session_mode_from_routing, parse_anthropic_inbound,
+    evaluate_raw_sse_fast_path_parity, is_official_auxiliary_request, is_session_side_call,
+    materialize_cached_segment, outbound_session_mode_from_routing, parse_anthropic_inbound,
     resolve_scheduler_session_identity, session_context_discriminator, uuid_from_seed,
 };
 use gateway_risk::{
@@ -126,9 +126,9 @@ use gateway_store::{
 use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{HeaderMap, StatusCode};
 use scheduler_proto::{
-    AcquireRequest, ApiKeyScope, ClientSystemPolicy, ErrorClass, FailureReport, ModelFamily,
-    NodeKey, NodeType, PoolBindingMode, PoolId, PromptPolicySource, QuotaHeaders, ReleaseOutcome,
-    ResolvedPromptPolicy, SystemPromptMode,
+    AcquireRequest, ApiKeyScope, ClientSystemPolicy, ErrorClass, FailureReport, HeartbeatRequest,
+    ModelFamily, NodeKey, NodeType, PoolBindingMode, PoolId, PromptPolicySource, QuotaHeaders,
+    ReleaseOutcome, ResolvedPromptPolicy, SystemPromptMode,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -185,6 +185,12 @@ impl Drop for UnifiedInflightGuard {
     }
 }
 
+/// Periodic in-process lease renewal interval for active streaming pumps.
+/// Production `lease_ttl_ms` (120s) yields 30s; short-TTL tests clamp down to 25ms.
+pub(crate) fn stream_lease_heartbeat_interval(lease_ttl_ms: u64) -> Duration {
+    Duration::from_millis((lease_ttl_ms / 4).clamp(25, 30_000))
+}
+
 #[derive(Clone, Debug)]
 struct UnifiedSchedulerIdentityResolution {
     effective_pre_session_id: Option<CompactString>,
@@ -213,7 +219,21 @@ fn resolve_unified_scheduler_identity(
         headers: &ctx.headers,
         body_json: inbound_body_json,
     });
+    // Exempt Claude Code `OfficialAuxiliary` / `summary_fork` / mid-turn side-calls from
+    // `SessionGate` FIFO serialization (matching Node `handle-protocol.mjs` / `sticky-router.mjs`)
+    // so concurrent title/compaction/WebFetch/summary calls never time out behind a long main turn.
+    let is_auxiliary_or_side_call = ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesWs
+        && (matches!(
+            facts.client_origin,
+            ClientOrigin::OfficialClaudeCode {
+                tier: OfficialCcOriginTier::OfficialAuxiliary,
+                ..
+            }
+        ) || resolved.session_id_source.as_deref() == Some("summary_fork")
+            || is_official_auxiliary_request(inbound_body_json, None)
+            || is_session_side_call(inbound_body_json));
     let is_ephemeral_probe = is_anthropic_count_tokens
+        || is_auxiliary_or_side_call
         || (ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesWs
             && resolved.is_ephemeral_probe);
     let has_stable_session = matches!(
@@ -3917,7 +3937,7 @@ impl FailoverRunner {
                 || is_ephemeral_probe
                 || !has_stable_scheduler_session
                 || codex_skip_session_gate;
-            let continuing_node_keys = if !skip_session_gate
+            let continuing_node_keys = if has_stable_scheduler_session
                 && model_family == ModelFamily::Claude
                 && !session_id.is_empty()
             {
@@ -5826,6 +5846,7 @@ impl FailoverRunner {
                             client_ip: ctx.client_ip.clone(),
                         };
 
+                        let hb_engine = Arc::clone(self.engine());
                         tokio::spawn(async move {
                             let mut inflight_guard = inflight_guard;
                             let mut truncated = false;
@@ -5840,11 +5861,31 @@ impl FailoverRunner {
                                     tokio::time::MissedTickBehavior::Delay,
                                 );
                                 let _ = keepalive_interval.tick().await;
+                                let mut lease_heartbeat = tokio::time::interval(
+                                    stream_lease_heartbeat_interval(hb_engine.lease_ttl_ms()),
+                                );
+                                lease_heartbeat.set_missed_tick_behavior(
+                                    tokio::time::MissedTickBehavior::Delay,
+                                );
+                                let _ = lease_heartbeat.tick().await;
 
                                 loop {
                                     tokio::select! {
+                                        biased;
+                                        _ = tx_watch.closed() => {
+                                            drop(up_stream);
+                                            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+                                            return;
+                                        }
+                                        _ = lease_heartbeat.tick() => {
+                                            let _ = hb_engine.heartbeat(HeartbeatRequest {
+                                                controller_epoch: CompactString::default(),
+                                                lease_ids: vec![lease_guard.lease_id().clone()],
+                                            });
+                                        }
                                         _ = keepalive_interval.tick() => {
                                             if tx_watch.send(Bytes::from_static(b": keepalive\n\n")).await.is_err() {
+                                                drop(up_stream);
                                                 let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                                                 return;
                                             }
@@ -6258,6 +6299,7 @@ impl FailoverRunner {
                         client_ip: ctx.client_ip.clone(),
                     };
 
+                    let hb_engine = Arc::clone(self.engine());
                     tokio::spawn(async move {
                         let mut inflight_guard = inflight_guard;
                         let mut debug_resp_tap = log_cfg.is_debug().then(|| {
@@ -6319,9 +6361,27 @@ impl FailoverRunner {
                             keepalive_interval
                                 .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                             let _ = keepalive_interval.tick().await;
+                            let mut lease_heartbeat = tokio::time::interval(
+                                stream_lease_heartbeat_interval(hb_engine.lease_ttl_ms()),
+                            );
+                            lease_heartbeat
+                                .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                            let _ = lease_heartbeat.tick().await;
 
                             loop {
                                 tokio::select! {
+                                    biased;
+                                    _ = tx.closed() => {
+                                        drop(up_stream);
+                                        let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+                                        return;
+                                    }
+                                    _ = lease_heartbeat.tick() => {
+                                        let _ = hb_engine.heartbeat(HeartbeatRequest {
+                                            controller_epoch: CompactString::default(),
+                                            lease_ids: vec![lease_guard.lease_id().clone()],
+                                        });
+                                    }
                                     _ = keepalive_interval.tick() => {
                                         let mut hb = BytesMut::new();
                                         encoder.keepalive(&mut hb);
@@ -6331,6 +6391,7 @@ impl FailoverRunner {
                                                 tap.push_bytes(&frozen);
                                             }
                                             if tx.send(frozen).await.is_err() {
+                                                drop(up_stream);
                                                 let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                                                 return;
                                             }
@@ -11100,5 +11161,110 @@ mod tests {
             restored,
             Some(("call_deadbeef0123456789abcdef012345", long_tool_b))
         );
+    }
+
+    #[test]
+    fn bug_q4_unified_identity_exempts_official_auxiliary_and_side_calls_from_session_gate() {
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("key_cc_1"),
+            owner_id: Some(CompactString::const_new("user_1")),
+            ..ApiKeyAuthRecord::default()
+        };
+        let main_sid = "11111111-2222-4333-8444-555555555555";
+
+        // 1. OfficialAuxiliary tier carrying the main session_id MUST be ephemeral (bypasses SessionGate)
+        //    while keeping the main session_id for read-only sticky affinity.
+        let aux_body = json!({
+            "model": "claude-haiku-4-5",
+            "metadata": { "user_id": format!("user_{}_account_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee_session_{main_sid}", "a".repeat(64)) },
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.337; cc_entrypoint=cli;"},
+                {"type": "text", "text": "Summarize this web page content accurately."}
+            ],
+            "messages": [{"role": "user", "content": "Fetch and summarize https://example.com/docs/long-reference-guide-with-over-64-characters"}]
+        });
+        let aux_ctx = UnifiedRequestContext {
+            request_id: CompactString::const_new("gw_aux_1"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(serde_json::to_vec(&aux_body).unwrap()),
+            api_key: api_key.clone(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+        let mut aux_facts =
+            gateway_ir::RoutingFacts::new(WireProtocol::Anthropic, "claude-haiku-4-5", false);
+        aux_facts.session_key = Some(main_sid.to_owned());
+        aux_facts.client_origin = ClientOrigin::OfficialClaudeCode {
+            tier: OfficialCcOriginTier::OfficialAuxiliary,
+            version: None,
+        };
+        let aux_res = resolve_unified_scheduler_identity(
+            &aux_ctx,
+            &aux_facts,
+            &PoolId::const_new("__virtual_claude__"),
+            None,
+            &aux_body,
+            None,
+            false,
+        );
+        assert!(aux_res.is_ephemeral_probe);
+        assert_eq!(aux_res.effective_pre_session_id.as_deref(), Some(main_sid));
+
+        // 2. CC mid-turn side-call (0 tools, billing header + CC banner, <=120 chars) carrying main session_id
+        //    MUST be ephemeral even when client_origin is OfficialDirect.
+        let side_body = json!({
+            "model": "claude-haiku-4-5",
+            "metadata": { "user_id": format!("user_{}_account_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee_session_{main_sid}", "a".repeat(64)) },
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.337; cc_entrypoint=cli;"},
+                {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}
+            ],
+            "messages": [{"role": "user", "content": "Please generate a concise 4-word title summarizing this active coding conversation."}]
+        });
+        let mut side_facts =
+            gateway_ir::RoutingFacts::new(WireProtocol::Anthropic, "claude-haiku-4-5", false);
+        side_facts.session_key = Some(main_sid.to_owned());
+        side_facts.client_origin = ClientOrigin::OfficialClaudeCode {
+            tier: OfficialCcOriginTier::OfficialDirect,
+            version: None,
+        };
+        let side_res = resolve_unified_scheduler_identity(
+            &aux_ctx,
+            &side_facts,
+            &PoolId::const_new("__virtual_claude__"),
+            None,
+            &side_body,
+            None,
+            false,
+        );
+        assert!(side_res.is_ephemeral_probe);
+        assert_eq!(side_res.effective_pre_session_id.as_deref(), Some(main_sid));
+
+        // 3. Regular CC main turn (with tools) carrying main session_id MUST stay serialized (`is_ephemeral_probe == false`).
+        let main_body = json!({
+            "model": "claude-opus-4-6",
+            "metadata": { "user_id": format!("user_{}_account_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee_session_{main_sid}", "a".repeat(64)) },
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.337; cc_entrypoint=cli;"},
+                {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}
+            ],
+            "tools": [{"name": "Bash", "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "Investigate the session FIFO queue timeout bug."}]
+        });
+        let main_res = resolve_unified_scheduler_identity(
+            &aux_ctx,
+            &side_facts,
+            &PoolId::const_new("__virtual_claude__"),
+            None,
+            &main_body,
+            None,
+            false,
+        );
+        assert!(!main_res.is_ephemeral_probe);
+        assert!(main_res.has_stable_session);
     }
 }

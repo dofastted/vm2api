@@ -1058,20 +1058,36 @@ impl SchedulerEngine {
         }
 
         // 3. Entry Atomic FIFO SessionGate (BEFORE any candidate filtering or slot reservation!)
+        //    Empty/whitespace `session_id` bypasses SessionGate (matching sticky/recent-session
+        //    guards) so sessionless requests never serialize an entire `(pool, model_family)`.
+        let has_session_id = !req.session_id.trim().is_empty();
         let gate_key = ScopedSessionKey::new(&start_pool.id, req.model_family, &req.session_id);
         let mut gate_wait_ms = 0u64;
         let gate_guard: Option<GateHoldGuard> =
-            if !dry_run && !req.is_ephemeral_probe && !req.skip_session_gate {
+            if !dry_run && !req.is_ephemeral_probe && !req.skip_session_gate && has_session_id {
                 let t_gate = Instant::now();
-                let g = self
+                let timeout_ms = if start_pool.session_queue_timeout_ms == 0 {
+                    scheduler_proto::DEFAULT_SESSION_QUEUE_TIMEOUT_MS
+                } else {
+                    start_pool.session_queue_timeout_ms
+                };
+                let g = match self
                     .session_gates
-                    .acquire(
-                        &gate_key,
-                        false,
-                        start_pool.session_queue_max,
-                        start_pool.session_queue_timeout_ms,
-                    )
-                    .await?;
+                    .acquire(&gate_key, false, start_pool.session_queue_max, timeout_ms)
+                    .await
+                {
+                    Ok(g) => g,
+                    Err(ScheduleError::SessionQueueTimeout) => {
+                        self.log_session_queue_timeout(
+                            &req,
+                            &gate_key,
+                            timeout_ms,
+                            t_gate.elapsed().as_millis() as u64,
+                        );
+                        return Err(ScheduleError::SessionQueueTimeout);
+                    }
+                    Err(err) => return Err(err),
+                };
                 gate_wait_ms = t_gate.elapsed().as_millis() as u64;
                 Some(g)
             } else {
@@ -1312,6 +1328,73 @@ impl SchedulerEngine {
         }
     }
 
+    fn log_session_queue_timeout(
+        &self,
+        req: &AcquireRequest,
+        gate_key: &ScopedSessionKey,
+        timeout_ms: u64,
+        wait_ms: u64,
+    ) {
+        let now = self.now_ms();
+        let (gate_busy, queue_depth) = self.session_gates.peek(gate_key);
+        let holder = self.leases.iter().find_map(|entry| {
+            let lease = entry.value();
+            if lease
+                .gate_hold
+                .as_ref()
+                .is_some_and(|(gk, _)| gk == gate_key)
+            {
+                Some((
+                    lease.lease_id.clone(),
+                    lease.request_id.clone(),
+                    lease.node_key.clone(),
+                    lease.committed,
+                    now.saturating_sub(lease.created_at_ms),
+                    lease.expires_at_ms.saturating_sub(now),
+                ))
+            } else {
+                None
+            }
+        });
+        match holder {
+            Some((
+                holder_lease_id,
+                holder_request_id,
+                holder_node_key,
+                holder_committed,
+                holder_age_ms,
+                holder_ttl_left_ms,
+            )) => {
+                tracing::warn!(
+                    request_id = %req.request_id,
+                    gate_key = %gate_key,
+                    timeout_ms,
+                    wait_ms,
+                    gate_busy,
+                    queue_depth,
+                    holder_lease_id = %holder_lease_id,
+                    holder_request_id = %holder_request_id,
+                    holder_node_key = %holder_node_key,
+                    holder_committed,
+                    holder_age_ms,
+                    holder_ttl_left_ms,
+                    "session FIFO queue wait timed out"
+                );
+            }
+            None => {
+                tracing::warn!(
+                    request_id = %req.request_id,
+                    gate_key = %gate_key,
+                    timeout_ms,
+                    wait_ms,
+                    gate_busy,
+                    queue_depth,
+                    "session FIFO queue wait timed out (no active holder lease in leases map)"
+                );
+            }
+        }
+    }
+
     fn unbind_session_stick_for_node(&self, session_key: &ScopedSessionKey, node_key: &NodeKey) {
         let removed = self
             .session_sticks
@@ -1439,7 +1522,11 @@ impl SchedulerEngine {
         );
         explain.session_gate.wait_ms = gate_wait_ms;
 
-        if dry_run && !req.is_ephemeral_probe && !req.skip_session_gate {
+        if dry_run
+            && !req.is_ephemeral_probe
+            && !req.skip_session_gate
+            && !req.session_id.trim().is_empty()
+        {
             let gk = ScopedSessionKey::new(&start_pool.id, req.model_family, &req.session_id);
             let (busy, depth) = self.session_gates.peek(&gk);
             explain.set_gate_peek(busy, depth);
@@ -2432,6 +2519,7 @@ impl SchedulerEngine {
             effective_weight_tier,
             sub_weight,
             member_role: member.member_role,
+            is_ephemeral_probe: req.is_ephemeral_probe,
             is_probe_one,
             stood_in,
             preserve_machine_home,
@@ -2497,7 +2585,7 @@ impl SchedulerEngine {
                 &slot.lease_id,
                 &slot.session_key,
                 slot.parent_session_key.as_ref(),
-                false,
+                slot.is_ephemeral_probe,
                 slot.is_probe_one,
             );
         }
@@ -2780,7 +2868,7 @@ impl SchedulerEngine {
                             &unclaimed_slot.lease_id,
                             &unclaimed_slot.session_key,
                             unclaimed_slot.parent_session_key.as_ref(),
-                            false,
+                            unclaimed_slot.is_ephemeral_probe,
                             unclaimed_slot.is_probe_one,
                         );
                     }
