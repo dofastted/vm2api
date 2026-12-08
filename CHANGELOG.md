@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.0.98 — 2026-12-09 · Gemini RT 导入对齐 VM 代理设置并 fail-closed；Anthropic 双出口容器重建、API Direct SOCKS5 远程 DNS 与导入代理闸（#3559, #3562）
+
+- **Gemini AFO/面板 RT 导入对齐 VM 代理与 Antigravity-Manager 协议**（#3559）：
+  - 改前：`POST /environments` 仅认 `oauth_account`，非字符串 `proxy_id` 会滑入自动分配；`POST /:id/import` 丢失现有 VM 的平台/出口设置并可能在异常路径泄漏席位；`PUT /:id/authorization` 换代理前就改写 `data/computers/<id>`。
+  - 改后：`oauth-import.mjs` 统一载荷提取（支持顶层 `rt` / `refresh_token` / `raw_json` / `oauth_account`，忽略空白可选字段并剥离顶层 OS `platform`）；所有入口对 `proxy_id` fail-closed 校验，并沿用当前 VM 的平台/代理/地理设置；`PUT /:id/authorization`、`PUT /:id/proxy`、`PATCH /:id` 改为先计算、原子提交宿主机后再落盘；`gemini_host_account.py` 与 `gemini-host.py` 强制 `urlsplit` 代理校验与 `socks5h://` 归一化，对齐 `Antigravity-Manager` 的 Native OAuth/Hub UA 与 `Daily -> Sandbox (-> Prod)` 回退，429 全链路短路拦截并熔断 429/ineligible 的后台刷新与预热。
+  - 未改 / 延后：`deploy/gemini-host.service.example` 与 `scripts/gemini-maintenance.py` 仍钉选既有 `bin/kin-egress`，待独立签名 payload PR 统一切换；`gemini_host_account.py` 底层 HTTP 客户端仍是 `curl`。
+- **Anthropic 双出口引擎一致性与凭据导入代理闸**（#3562）：
+  - 远端共享出口容器：`ensureRemoteSharedEgress` 把 `pushed.sha256 || binaryDigest` 传给 `remoteEgressContainer`，在 `KIN_EGRESS_ENGINE` 于 Go `kin-egress` 与 Rust `kin-proxy` 间切换、或共享出口二进制升级时使 `kin.egress.cfg` 失效并重建容器，而不是向旧 Go 二进制发 `SIGHUP`（它不认识 Rust 专有的 `egress.json` 字段）。
+  - Rust API Direct：`PoolKey::normalize` 把不区分大小写的 `socks5://` 归一为 `socks5h://`，消除 Anthropic API Direct 通道的宿主 DNS 泄漏，并合并 `socks5://` 与 `socks5h://` 的客户端池条目。
+  - 凭据导入 fail-closed：`POST /api/panel/vms/import`（及转发的 `POST /api/integration/v1/vms/import`）的 `apikey`、`sessionKey`、`sub2api` 导出、`access_token`(+`refresh_token`) 分支统一检查槽位代理，缺失/停用/不可用时返回结构化 `400`（`proxy_required` / `proxy_unavailable` / `ipv6_disabled`），不再用宿主 IP 直连 `enrichOauthIdentity` 或把凭据落到没有可用代理的 VM 上。
+  - 影响提示：此前无代理也能导入的 Anthropic 凭据，升级后会被拒绝并返回 `proxy_required`。
+- **验证**：
+  - 两个 PR 各自在合入前通过 GitHub Actions；本次在合并后的 `origin/dev` `8ba9bb717` 上复核：见本版发版提交与 `dev→main` PR 正文中的命令与结果。
+  - 未验证：真实 Google OAuth / `daily-cloudcode-pa` 实网导入与 `ph24` 端到端；真实多出口引擎切换下的远端容器重建。
+
 ## 2.0.97 — 2026-12-09 · Rust 调度器修复 SWRR 单账号轰炸，新增粘性占座执行位，会话溢出改临时替身，在途阶段与 `request_attempts` 全路径上报（#3554）
 
 - **修复同层新会话反复打向单一账号，并让已成功对话保持粘性占座**（#3554）：
