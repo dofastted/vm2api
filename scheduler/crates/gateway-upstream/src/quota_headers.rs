@@ -273,6 +273,40 @@ fn is_grant_revoked(text_lower: &str) -> bool {
         || text_lower.contains("oauth_revoked")
 }
 
+pub(crate) fn is_google_permanent_ban_text(text_lower: &str) -> bool {
+    text_lower.contains("tos_violation")
+        || text_lower.contains("account_suspended")
+        || text_lower.contains("account_tos_disabled")
+        || text_lower.contains("gemini_account_ineligible")
+        || text_lower.contains("account_ineligible")
+        || text_lower.contains("terms of service")
+        || text_lower.contains("service has been disabled in this account")
+        || text_lower.contains("违反服务条款")
+        || text_lower.contains("因违反服务条款已停用")
+        || text_lower.contains("account has been suspended")
+        || text_lower.contains("account is suspended")
+        || text_lower.contains("account suspended")
+        || text_lower.contains("account has been disabled")
+        || text_lower.contains("account is disabled")
+        || text_lower.contains("account has been banned")
+        || text_lower.contains("account is banned")
+}
+
+pub(crate) fn is_permanent_ban_text(text_lower: &str) -> bool {
+    is_org_disabled(text_lower)
+        || is_grant_revoked(text_lower)
+        || is_google_permanent_ban_text(text_lower)
+}
+
+fn is_google_auth_dead_403(text_lower: &str) -> bool {
+    is_google_permanent_ban_text(text_lower)
+        || text_lower.contains("validation_required")
+        || text_lower.contains("gemini_account_verification_required")
+        || text_lower.contains("verification_required")
+        || text_lower.contains("reauth_required")
+        || text_lower.contains("permission_denied")
+}
+
 fn is_unconfirmed_auth_failure(text_lower: &str) -> bool {
     text_lower.contains("upstream_stream_incomplete")
         || text_lower.contains("\"request_id\":null")
@@ -375,6 +409,7 @@ pub fn parse_passive_upstream_signals(
             && !is_proxy_edge_403(&text_lower)
             && !is_license_error_text(&text_lower)
             && (is_grant_revoked(&text_lower)
+                || is_google_auth_dead_403(&text_lower)
                 || text_lower.contains("authentication_error")
                 || text_lower.contains("permission_error")
                 || text_lower.contains("forbidden")
@@ -438,7 +473,7 @@ pub fn classify_upstream_http_response(
     }
 
     if signals.auth_dead {
-        let error_class = if is_org_disabled(&text_lower) || is_grant_revoked(&text_lower) {
+        let error_class = if is_permanent_ban_text(&text_lower) {
             ErrorClass::PermanentBan
         } else {
             ErrorClass::AuthError

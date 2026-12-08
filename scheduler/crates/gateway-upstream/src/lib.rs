@@ -538,6 +538,129 @@ mod tests {
         assert_eq!(vm1.unschedulable_reason.as_deref(), Some("auth_dead"));
     }
 
+    #[test]
+    fn google_403_auth_dead_and_permanent_ban_bodies_lock_dataplane_and_classify_correctly() {
+        use scheduler_proto::ErrorClass;
+
+        let headers = HeaderMap::new();
+        let now = 1_750_000_000_000u64;
+
+        // 1. VALIDATION_REQUIRED 403 -> auth_dead + AuthError
+        let verify_cls = classify_upstream_http_response(
+            StatusCode::FORBIDDEN,
+            &headers,
+            Some(
+                r#"{"error":{"code":403,"message":"VALIDATION_REQUIRED","status":"PERMISSION_DENIED"}}"#,
+            ),
+            now,
+        );
+        assert!(verify_cls.auth_dead);
+        assert_eq!(verify_cls.error_class, ErrorClass::AuthError);
+
+        // 2. TOS_VIOLATION / ACCOUNT_SUSPENDED / gemini_account_ineligible / plain-text TOS 403 -> auth_dead + PermanentBan
+        for body in [
+            r#"{"error":{"reason":"TOS_VIOLATION","message":"Account disabled"}}"#,
+            r#"{"error":{"code":"gemini_account_ineligible","reason":"ACCOUNT_SUSPENDED"}}"#,
+            r#"{"code":"account_tos_disabled"}"#,
+            r#"{"error":{"code":403,"message":"This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.","status":"PERMISSION_DENIED"}}"#,
+            r#"{"error":{"message":"该账号因违反服务条款已停用"}}"#,
+            r#"{"error":{"message":"This account has been suspended"}}"#,
+        ] {
+            let cls =
+                classify_upstream_http_response(StatusCode::FORBIDDEN, &headers, Some(body), now);
+            assert!(cls.auth_dead, "body should trigger auth_dead: {body}");
+            assert_eq!(
+                cls.error_class,
+                ErrorClass::PermanentBan,
+                "confirmed ban body must classify as PermanentBan: {body}"
+            );
+        }
+
+        // 3. Proxy edge HTML 403 must NOT falsely lock credentials
+        let edge_cls = classify_upstream_http_response(
+            StatusCode::FORBIDDEN,
+            &headers,
+            Some("<!doctype html><html>Cloudflare Just a moment</html>"),
+            now,
+        );
+        assert!(!edge_cls.auth_dead);
+
+        // 4. apply_upstream_response_telemetry locks GeminiEnv against ControlPlane overwrite
+        let engine = SchedulerEngine::new(EngineOptions::default());
+        let g1 = BackendNodeConfig {
+            node_key: CompactString::const_new("gemini_env:g1"),
+            node_type: NodeType::GeminiEnv,
+            node_id: CompactString::const_new("g1"),
+            provider: Provider::Google,
+            protocol: Some(CompactString::const_new("google")),
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 5,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 4,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+        };
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-gem"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![g1],
+                pools: vec![],
+                ..Default::default()
+            },
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            daily_session_creations: vec![],
+        });
+        engine.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
+
+        let resp = apply_upstream_response_telemetry(
+            &engine,
+            CompactString::const_new("gemini_env:g1"),
+            StatusCode::FORBIDDEN,
+            &headers,
+            Some(r#"{"error":{"reason":"TOS_VIOLATION"}}"#),
+        )
+        .expect("Google 403 TOS_VIOLATION must emit dataplane auth_dead telemetry");
+        assert_eq!(resp.updated, 1);
+
+        engine.update_telemetry_from(
+            TelemetrySource::ControlPlane,
+            TelemetryBatchRequest {
+                source: TelemetrySource::ControlPlane,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("gemini_env:g1"),
+                    schedulable: Some(true),
+                    ..Default::default()
+                }],
+            },
+        );
+        let live = engine.live_snapshot();
+        let node = live
+            .nodes
+            .iter()
+            .find(|n| n.node_key.as_str() == "gemini_env:g1")
+            .unwrap();
+        assert!(!node.schedulable);
+        assert_eq!(node.unschedulable_reason.as_deref(), Some("auth_dead"));
+    }
+
     #[tokio::test]
     async fn crag_uds_streaming_and_pool_reuse() {
         let sock_guard = unique_uds_path("stream");
