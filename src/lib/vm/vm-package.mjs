@@ -785,7 +785,7 @@ function personaOf(value) {
 function policyFromVm(vm, codex) {
   const policy = vm?.policy && typeof vm.policy === 'object' ? vm.policy : {}
   const out = {
-    weight: integer(policy.weight, 1, 100) ? policy.weight : 1,
+    weight: integer(policy.weight, 1, 100) ? policy.weight : 10,
   }
   if (integer(policy.maxConcurrency, codex ? 1 : 0, 256)) {
     out.maxConcurrency = policy.maxConcurrency
@@ -2297,7 +2297,7 @@ export async function commitVmPackage({
           concurrencyOverride: false,
           maxRpm: 0,
           rpmOverride: false,
-          weight: 1,
+          weight: 10,
           inflight: 0,
         },
         ...(generated ? { fingerprint: applyGeneratedFingerprint({}, generated) } : {}),
