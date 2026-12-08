@@ -1395,43 +1395,44 @@ describe('PR #2472 review regressions & approved architectural invariants (M2/M4
   })
 
   it('M5: auto-generated pepper persists across DB reopen, differs across fresh installs, and env overrides', async () => {
-    const { closeDatabase, openDatabase } = await import('../../src/lib/db/database.mjs')
+    const { closeDatabaseAsync, openDatabaseAsync } = await import('../../src/lib/db/database.mjs')
+    const { withPgTestSchema } = await import('../lib/pg-test-db.mjs')
     const { resolveMachineProfilePepper, resetCachedMachineProfilePepperForTest } = await import(
       '../../src/lib/identity/slot-machine-profile.mjs'
     )
     const prevEnv = process.env.KIN_MACHINE_PROFILE_PEPPER
     delete process.env.KIN_MACHINE_PROFILE_PEPPER
-    const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-pepper-a-'))
-    const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-pepper-b-'))
     try {
-      const dbA1 = openDatabase({ dbPath: path.join(dirA, 'a.sqlite') })
-      const pA1 = resolveMachineProfilePepper({ db: dbA1 })
-      assert.match(pA1, /^[0-9a-f]{64}$/)
-      closeDatabase()
+      await withPgTestSchema(async (schemaUrlA) => {
+        const dbA1 = await openDatabaseAsync({ driver: 'postgres', connectionString: schemaUrlA })
+        const pA1 = resolveMachineProfilePepper({ db: dbA1 })
+        assert.match(pA1, /^[0-9a-f]{64}$/)
+        await closeDatabaseAsync()
 
-      // Reopen same DB -> identical persisted pepper
-      const dbA2 = openDatabase({ dbPath: path.join(dirA, 'a.sqlite') })
-      const pA2 = resolveMachineProfilePepper({ db: dbA2 })
-      assert.equal(pA2, pA1, 'auto-generated pepper must survive DB reopen')
-      closeDatabase()
+        // Reopen same DB -> identical persisted pepper
+        const dbA2 = await openDatabaseAsync({ driver: 'postgres', connectionString: schemaUrlA })
+        const pA2 = resolveMachineProfilePepper({ db: dbA2 })
+        assert.equal(pA2, pA1, 'auto-generated pepper must survive DB reopen')
+        await closeDatabaseAsync()
 
-      // Fresh install DB -> distinct pepper
-      const dbB = openDatabase({ dbPath: path.join(dirB, 'b.sqlite') })
-      const pB = resolveMachineProfilePepper({ db: dbB })
-      assert.match(pB, /^[0-9a-f]{64}$/)
-      assert.notEqual(pB, pA1, 'fresh install must generate a distinct pepper')
-      closeDatabase()
+        // Fresh install DB -> distinct pepper
+        await withPgTestSchema(async (schemaUrlB) => {
+          const dbB = await openDatabaseAsync({ driver: 'postgres', connectionString: schemaUrlB })
+          const pB = resolveMachineProfilePepper({ db: dbB })
+          assert.match(pB, /^[0-9a-f]{64}$/)
+          assert.notEqual(pB, pA1, 'fresh install must generate a distinct pepper')
+          await closeDatabaseAsync()
+        })
 
-      // Env var wins over DB
-      process.env.KIN_MACHINE_PROFILE_PEPPER = 'operator-pinned-cluster-pepper'
-      assert.equal(resolveMachineProfilePepper(), 'operator-pinned-cluster-pepper')
-      resetCachedMachineProfilePepperForTest()
+        // Env var wins over DB
+        process.env.KIN_MACHINE_PROFILE_PEPPER = 'operator-pinned-cluster-pepper'
+        assert.equal(resolveMachineProfilePepper(), 'operator-pinned-cluster-pepper')
+        resetCachedMachineProfilePepperForTest()
+      })
     } finally {
-      closeDatabase()
+      await closeDatabaseAsync().catch(() => {})
       if (prevEnv === undefined) delete process.env.KIN_MACHINE_PROFILE_PEPPER
       else process.env.KIN_MACHINE_PROFILE_PEPPER = prevEnv
-      fs.rmSync(dirA, { recursive: true, force: true })
-      fs.rmSync(dirB, { recursive: true, force: true })
     }
   })
 
@@ -1537,15 +1538,15 @@ describe('PR #2472 review regressions & approved architectural invariants (M2/M4
   })
 
   it('P2-1: SettingsRepo.setIfAbsent is first-writer-wins and resolveMachineProfilePepper caches per DB handle', async () => {
-    const { closeDatabase, openDatabase } = await import('../../src/lib/db/database.mjs')
+    const { openTestDatabase } = await import('../lib/pg-test-db.mjs')
     const { SettingsRepo } = await import('../../src/lib/db/repos/settings-repo.mjs')
     const { MACHINE_PROFILE_PEPPER_SETTINGS_KEY, resolveMachineProfilePepper, resetCachedMachineProfilePepperForTest } =
       await import('../../src/lib/identity/slot-machine-profile.mjs')
     const prevEnv = process.env.KIN_MACHINE_PROFILE_PEPPER
     delete process.env.KIN_MACHINE_PROFILE_PEPPER
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-pepper-race-'))
+    const handle = await openTestDatabase({ prefix: 'pepper_race' })
     try {
-      const db = openDatabase({ dbPath: path.join(dir, 'race.sqlite') })
+      const db = handle.db
       const repo1 = new SettingsRepo(db)
       const repo2 = new SettingsRepo(db)
       const firstVal = '11'.repeat(32)
@@ -1573,11 +1574,10 @@ describe('PR #2472 review regressions & approved architectural invariants (M2/M4
       assert.equal(resolveMachineProfilePepper({ db }), firstVal)
       assert.equal(prepareCalls, callsAfterFirst, 'cached DB pepper must not re-prepare SettingsRepo statements')
     } finally {
-      closeDatabase()
+      await handle.close()
       resetCachedMachineProfilePepperForTest()
       if (prevEnv === undefined) delete process.env.KIN_MACHINE_PROFILE_PEPPER
       else process.env.KIN_MACHINE_PROFILE_PEPPER = prevEnv
-      fs.rmSync(dir, { recursive: true, force: true })
     }
   })
 
