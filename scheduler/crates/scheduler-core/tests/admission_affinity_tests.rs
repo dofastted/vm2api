@@ -983,6 +983,7 @@ async fn scenario_b_machine_home_full_spills_immediately_and_preserves_home_bind
             pools: vec![PoolConfig {
                 id: CompactString::const_new("pool_1"),
                 intra_tier_strategy: IntraTierStrategy::CacheFirst,
+                unbound_idle_first_window_seconds: 0,
                 members: vec![
                     member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 1),
                     member_cfg("claude_vm:vm2", NodeType::ClaudeVm, "vm2", 2),
@@ -1210,14 +1211,15 @@ async fn scenario_c_default_d2_spill_immediately_skips_machine_stage_and_preserv
     release_ok(&eng, &r1_turn2.lease_id);
     release_ok(&eng, &ro.lease_id);
 
-    // Session stick updated to vm2 (generation=2), while machine home stays vm1!
+    // Transient busy spill acts as a temporary stand-in (preserving home pin vm1 & machine home vm1)!
     let ss = eng.query_sticky(&StickyQuery {
         scope_kind: Some(StickyScopeKind::Session),
         session_id: Some(CompactString::const_new("s1")),
         ..Default::default()
     });
-    assert_eq!(ss.bindings[0].node_key, "claude_vm:vm2");
-    assert_eq!(ss.bindings[0].generation, 2);
+    assert_eq!(ss.bindings[0].node_key, "claude_vm:vm1");
+    assert_eq!(ss.bindings[0].generation, 1);
+    assert!(r1_turn2.keep_session_pin);
 
     let ms = eng.query_sticky(&StickyQuery {
         scope_kind: Some(StickyScopeKind::Machine),
@@ -1225,6 +1227,22 @@ async fn scenario_c_default_d2_spill_immediately_skips_machine_stage_and_preserv
         ..Default::default()
     });
     assert_eq!(ms.bindings[0].node_key, "claude_vm:vm1");
+
+    // Once vm1 is free, S1 returns directly to its home node vm1!
+    let r1_turn3 = eng
+        .acquire(base_req(
+            "r1_t3",
+            "pool_1",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s1",
+            Some("m1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r1_turn3.selected_node.node_key, "claude_vm:vm1");
+    assert_eq!(r1_turn3.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    release_ok(&eng, &r1_turn3.lease_id);
 }
 
 #[tokio::test]
@@ -3419,18 +3437,34 @@ async fn session_affinity_first_false_preserves_pin_after_stood_in_spill() {
     assert_eq!(r3.selected_node.node_key, "claude_vm:vm1");
     release_ok(&eng, &r3.lease_id);
 
-    // 2. session_affinity_first = true (default) -> commit on spillover node vm2 moves pin to vm2.
-    let mut hold_req2 = base_req(
-        "r-hold2",
+    // 2. session_affinity_first = true (default) -> commit on spillover node vm2 moves pin to vm2
+    //    when home node vm1 is temporarily unavailable (e.g. rate-limit cooldown), whereas transient
+    //    busy spill always preserves the home pin as a temporary stand-in.
+    let mut cd_req = base_req(
+        "r-cd-trigger",
         "pool_1",
         "claude-opus-4-6",
         ModelFamily::Claude,
-        "s-other2",
+        "s-cd-trigger",
         None,
     );
-    hold_req2.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
-    let holder2 = eng.acquire(hold_req2).await.unwrap();
-    assert_eq!(holder2.selected_node.node_key, "claude_vm:vm1");
+    cd_req.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let cd_lease = eng.acquire(cd_req).await.unwrap();
+    assert_eq!(cd_lease.selected_node.node_key, "claude_vm:vm1");
+    eng.release(ReleaseRequest {
+        lease_id: cd_lease.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::RateLimit429),
+        error_signature: None,
+        error_message: Some("rate limited".to_owned()),
+        retry_after_sec: Some(60),
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+        exit_id: None,
+    });
 
     let r4 = eng
         .acquire(base_req(
@@ -3448,7 +3482,11 @@ async fn session_affinity_first_false_preserves_pin_after_stood_in_spill() {
         lease_id: r4.lease_id.clone(),
     });
     release_ok(&eng, &r4.lease_id);
-    release_ok(&eng, &holder2.lease_id);
+    eng.unrest(UnrestRequest {
+        node_key: CompactString::const_new("claude_vm:vm1"),
+        model_scope: None,
+        permanent_only: false,
+    });
 
     let r5 = eng
         .acquire(base_req(
@@ -4431,19 +4469,32 @@ async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_and_clears_o
     );
     release_ok(&eng, &t5_verify.lease_id);
 
-    // Turn 6: ungated capacity spill off vm1 & vm3 onto vm2 re-pins s_home to vm2 and clears stand_in_node (was vm3)
-    let hold_vm1 = eng
-        .acquire(base_req(
-            "hold_vm1",
-            "pool_standin",
-            "claude-sonnet-4",
-            ModelFamily::Claude,
-            "s_occupy_vm1",
-            None,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(hold_vm1.selected_node.node_key, "claude_vm:vm1");
+    // Turn 6: ungated spill due to home node cooldown migrates pinned_node to vm2 and clears stand_in_node (was vm3)
+    let mut cd_vm1_req = base_req(
+        "cd_vm1",
+        "pool_standin",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_cd_vm1",
+        None,
+    );
+    cd_vm1_req.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let cd_vm1 = eng.acquire(cd_vm1_req).await.unwrap();
+    assert_eq!(cd_vm1.selected_node.node_key, "claude_vm:vm1");
+    eng.release(ReleaseRequest {
+        lease_id: cd_vm1.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::RateLimit429),
+        error_signature: None,
+        error_message: Some("rate limited".to_owned()),
+        retry_after_sec: Some(60),
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+        exit_id: None,
+    });
     let mut hold_vm3_t6_req = base_req(
         "hold_vm3_t6",
         "pool_standin",
@@ -4473,7 +4524,11 @@ async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_and_clears_o
         lease_id: t6.lease_id.clone(),
     });
     release_ok(&eng, &t6.lease_id);
-    release_ok(&eng, &hold_vm1.lease_id);
+    eng.unrest(UnrestRequest {
+        node_key: CompactString::const_new("claude_vm:vm1"),
+        model_scope: None,
+        permanent_only: false,
+    });
     release_ok(&eng, &hold_vm3_t6.lease_id);
 
     let sticks_after_t6 = eng.query_sticky(&StickyQuery {
