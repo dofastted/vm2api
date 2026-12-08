@@ -22,6 +22,7 @@ import { createSendCachedJson, deriveEtag } from '../http/respond.mjs'
 import { normalizeGeminiRouting } from '../gemini/routing-config.mjs'
 import { DEFAULT_GEMINI_WEIGHT, GEMINI_SLOT_PREFS_KEY } from '../gemini/slot-prefs.mjs'
 import { resolveCredentialScheduleLevel } from '../pool/credential-weight.mjs'
+import { toPercentUsed } from '../pool/quota-window.mjs'
 import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
 import {
   SchedulerApiError,
@@ -812,8 +813,8 @@ function buildEnrichedMember(
       max_concurrency,
       active_sessions,
       max_sessions,
-      quota_util_5h_pct: unified['5h']?.utilization != null ? Number(unified['5h'].utilization) : null,
-      quota_util_7d_pct: unified['7d']?.utilization != null ? Number(unified['7d'].utilization) : null,
+      quota_util_5h_pct: toPercentUsed(unified['5h']?.utilization),
+      quota_util_7d_pct: toPercentUsed(unified['7d']?.utilization),
       healthy,
       schedulable,
       availability_state: twoState.availability_state,
@@ -1977,14 +1978,28 @@ export function createSchedulerPoolsHandler({
               stood_in: Boolean(rustExplain.stood_in),
             }
           : null
+        const memberRoleByKey = new Map(
+          (Array.isArray(resolvedPool?.members) ? resolvedPool.members : []).map((m) => [
+            `${m.node_type}:${m.node_id}`,
+            m.member_role || 'active',
+          ]),
+        )
         const order = (exp.order || []).map((o) => {
           const parsed = parseNodeKey(o.node)
           const meta = nodeMetaOf(o.node)
           const maxConc = Number(o.max_conc) || 0
           const inFlight = Number(o.in_flight) || 0
+          const live = liveCtx.liveNodesByKey?.get?.(String(o.node)) || null
           return {
             node_key: o.node,
             node: o.node,
+            member_role: o.member_role || memberRoleByKey.get(String(o.node)) || 'active',
+            restricted: Boolean(o.restricted ?? live?.restricted),
+            restrict_reasons: Array.isArray(o.restrict_reasons)
+              ? o.restrict_reasons
+              : Array.isArray(live?.restrict_reasons)
+                ? live.restrict_reasons
+                : [],
             node_type: parsed?.node_type,
             node_id: parsed?.node_id,
             name: meta.name,
@@ -2009,6 +2024,7 @@ export function createSchedulerPoolsHandler({
         const excluded = (exp.excluded || []).map((ex) => ({
           node_key: ex.node,
           node: ex.node,
+          name: nodeMetaOf(ex.node).name,
           pool_id: ex.pool_id,
           reason: ex.reason,
           detail: ex.detail || '',

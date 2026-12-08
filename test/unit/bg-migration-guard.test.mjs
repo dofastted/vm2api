@@ -698,3 +698,102 @@ test('live PG18 accepts 028_panel_sessions.sql via migration-guard CLI and appli
     { baseUrl: PG_URL },
   )
 })
+
+test('listPgMigrationFiles fails closed before pool.connect on duplicate prefixes, and applyPgMigrations destroys failed probe clients and skips unacquired unlock', async () => {
+  const { PG_MIGRATIONS_DIR, applyPgMigrations, listPgMigrationFiles } = await import(
+    '../../src/lib/db/pg/migrations-runner.mjs'
+  )
+  assert.ok(listPgMigrationFiles(PG_MIGRATIONS_DIR).length >= 28)
+
+  // 1. Duplicate numeric prefix fails closed before checking out any client from pool.
+  const dupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-dup-mig-'))
+  try {
+    fs.writeFileSync(path.join(dupDir, '026_alpha.sql'), 'SELECT 1;\n')
+    fs.writeFileSync(path.join(dupDir, '026_beta_notx.sql'), 'SELECT 1;\n')
+    let connectCalls = 0
+    const shouldNotConnectPool = {
+      async connect() {
+        connectCalls += 1
+        throw new Error('pool.connect must not run when migration prefixes collide')
+      },
+    }
+    await assert.rejects(
+      () => applyPgMigrations(shouldNotConnectPool, { migrationsDir: dupDir }),
+      /duplicate pg migration version prefix "026".*026_alpha\.sql vs 026_beta_notx\.sql/,
+    )
+    assert.equal(connectCalls, 0)
+  } finally {
+    fs.rmSync(dupDir, { recursive: true, force: true })
+  }
+
+  // 2. Transient 57P03 probe error after pool.connect() destroys the checked-out client (`release(true)`),
+  //    and failed advisory lock acquisition never emits `pg_advisory_unlock`.
+  const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-empty-mig-'))
+  try {
+    const released = []
+    let connectCount = 0
+    const mockPool = {
+      async connect() {
+        connectCount += 1
+        const id = connectCount
+        if (id <= 2) {
+          return {
+            async query() {
+              const err = new Error('the database system is starting up')
+              err.code = '57P03'
+              throw err
+            },
+            release(destroy) {
+              released.push({ id, destroy })
+            },
+          }
+        }
+        return {
+          async query(sql) {
+            if (String(sql).includes('pg_try_advisory_lock')) return { rows: [{ locked: true }] }
+            return { rows: [] }
+          },
+          release(destroy) {
+            released.push({ id, destroy })
+          },
+        }
+      },
+    }
+    assert.deepEqual(await applyPgMigrations(mockPool, { migrationsDir: emptyDir, maxAttempts: 4, baseDelayMs: 1 }), [])
+    assert.deepEqual(released, [
+      { id: 1, destroy: true },
+      { id: 2, destroy: true },
+      { id: 3, destroy: undefined },
+    ])
+
+    const lockFailQueries = []
+    let lockFailReleased = false
+    const lockFailPool = {
+      async connect() {
+        return {
+          async query(sql) {
+            const text = String(sql)
+            lockFailQueries.push(text)
+            if (text === 'SELECT 1') return { rows: [{ '?column?': 1 }] }
+            if (text.includes('pg_try_advisory_lock')) throw new Error('advisory lock query failed')
+            return { rows: [] }
+          },
+          release() {
+            lockFailReleased = true
+          },
+        }
+      },
+    }
+    await assert.rejects(
+      () => applyPgMigrations(lockFailPool, { migrationsDir: emptyDir, maxAttempts: 1, baseDelayMs: 1 }),
+      /advisory lock query failed/,
+    )
+    assert.equal(lockFailReleased, true)
+    assert.equal(
+      lockFailQueries.some((q) => q.includes('pg_advisory_unlock')),
+      false,
+    )
+  } finally {
+    fs.rmSync(emptyDir, { recursive: true, force: true })
+  }
+})

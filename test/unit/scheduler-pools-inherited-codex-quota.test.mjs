@@ -588,3 +588,165 @@ test('PG18 GET /api/panel/pools, /pools/:id, and /pools/:id/keys execute 0 Atomi
   assert.equal(waitCalls, 0, 'PG18 pools GET routes must execute 0 Atomics.wait')
   assert.equal(prepareCalls, 0, 'PG18 pools GET routes must execute 0 sync db.prepare')
 })
+
+test('PG18 pool members convert 0..1 quota utilization ratios to percents and /scheduler/explain enriches resolved member_role, live restrictions, and excluded names', {
+  skip: !getTestPgUrl(),
+}, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-pools-pct-explain-'))
+  const pg = await openTestDatabase({ global: true, prefix: 'kin_pools_pct_exp' })
+  t.after(async () => {
+    await pg.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const vms = [
+    {
+      id: 'vm-crag-1',
+      name: 'Claude CRAG 1',
+      platform: 'anthropic',
+      dataplane: 'crag',
+      runtime_kind: 'crag',
+      status: 'running',
+      schedulable: true,
+      policy: { max_concurrency: 6, weight: 20, priority: 3 },
+      claude: { account_tier: 'max_20x', email: 'crag1@example.test' },
+    },
+    {
+      id: 'vm-legacy-1',
+      name: 'Claude Standby 1',
+      platform: 'anthropic',
+      dataplane: 'crag',
+      runtime_kind: 'crag',
+      status: 'running',
+      schedulable: true,
+      policy: { max_concurrency: 4, weight: 10 },
+      claude: { account_tier: 'pro', email: 'legacy1@example.test' },
+    },
+  ]
+  const accountSnap = {
+    accounts: [
+      {
+        id: 'vm-crag-1',
+        vm_id: 'vm-crag-1',
+        email: 'crag1@example.test',
+        unified: { '5h': { utilization: 0.42 }, '7d': { utilization: 0.875 } },
+      },
+      {
+        id: 'vm-legacy-1',
+        vm_id: 'vm-legacy-1',
+        email: 'legacy1@example.test',
+        unified: { '5h': { utilization: 65 }, '7d': {} },
+      },
+    ],
+  }
+  const accountQuota = {
+    snapshot: () => accountSnap,
+    snapshotAsync: async () => accountSnap,
+    findForVm: (vm) => accountSnap.accounts.find((a) => a.vm_id === vm.id) || null,
+  }
+  let fallbackPoolId = null
+  const schedulerRuntime = {
+    configVersion: 7,
+    peekLiveSnapshot: () => ({
+      nodes: [
+        {
+          node_key: 'claude_vm:vm-legacy-1',
+          availability_state: 'available',
+          restricted: true,
+          restrict_reasons: ['rate_limited_429'],
+        },
+      ],
+    }),
+    explainDispatch: async ({ originPoolId }) => ({
+      resolved_pool_id: fallbackPoolId || originPoolId,
+      selected_node: { node_key: 'claude_vm:vm-legacy-1' },
+      explain: {
+        origin_pool_id: originPoolId,
+        resolved_pool_id: fallbackPoolId || originPoolId,
+        fallback_chain: [originPoolId, fallbackPoolId].filter(Boolean),
+        order: [
+          {
+            node: 'claude_vm:vm-legacy-1',
+            tier: 5,
+            sub_weight: 10,
+            sub_bucket: 0,
+            in_flight: 1,
+            max_conc: 4,
+            active_sessions: 1,
+            max_sessions: 4,
+            sunk: false,
+          },
+        ],
+        excluded: [
+          {
+            node: 'claude_vm:vm-crag-1',
+            pool_id: originPoolId,
+            reason: 'quota_gate_reached',
+            detail: '5h exhausted',
+          },
+        ],
+      },
+    }),
+  }
+  const apiKeyStore = new ApiKeyStore({ dataDir: dir, db: pg.db })
+  const handler = createSchedulerPoolsHandler({
+    getDb: () => apiKeyStore.db,
+    pgPool: pg.pgPool,
+    getVms: () => vms,
+    apiKeyStore,
+    apiEndpointStore: { listRaw: () => [], list: () => [], get: () => null },
+    geminiScheduler: { listEnvironments: () => [] },
+    accountQuota,
+    schedulerRuntime,
+    json: (_res, status, payload) => ({ status, body: payload }),
+    readBody,
+  })
+  const call = async (method, urlPath, body = null) => {
+    const chunks = body == null ? [] : [Buffer.from(JSON.stringify(body))]
+    const req = Readable.from(chunks)
+    req.method = method
+    req.url = urlPath
+    req.headers = { 'content-type': 'application/json' }
+    req._testAuth = { role: 'admin', user: 'admin', userId: 'u-admin' }
+    const u = new URL(`http://localhost${urlPath}`)
+    return handler(req, {}, u.pathname, u)
+  }
+
+  const fbCreated = await call('POST', '/api/panel/pools', {
+    name: 'Fallback Anthropic Pool',
+    provider_scope: 'anthropic',
+    members: [{ node_type: 'claude_vm', node_id: 'vm-legacy-1', member_role: 'standby', enabled: true }],
+  })
+  assert.equal(fbCreated.status, 201)
+  fallbackPoolId = fbCreated.body.data.pool.id
+
+  const primaryCreated = await call('POST', '/api/panel/pools', {
+    name: 'Primary Anthropic Pool',
+    provider_scope: 'anthropic',
+    fallback_pool_id: fallbackPoolId,
+    members: [{ node_type: 'claude_vm', node_id: 'vm-crag-1', member_role: 'active', enabled: true }],
+  })
+  assert.equal(primaryCreated.status, 201)
+  const primary = primaryCreated.body.data.pool
+  assert.equal(primary.members[0].quota_util_5h_pct, 42)
+  assert.equal(primary.members[0].quota_util_7d_pct, 87.5)
+
+  const fbDetail = await call('GET', `/api/panel/pools/${fallbackPoolId}`)
+  assert.equal(fbDetail.status, 200)
+  assert.equal(fbDetail.body.data.pool.members[0].quota_util_5h_pct, 65)
+  assert.equal(fbDetail.body.data.pool.members[0].quota_util_7d_pct, null)
+
+  const explained = await call('POST', '/api/panel/scheduler/explain', {
+    pool_id: primary.id,
+    model: 'claude-sonnet-4-5',
+    protocol: 'anthropic',
+  })
+  assert.equal(explained.status, 200)
+  const data = explained.body.data
+  assert.equal(data.resolved_pool_id, fallbackPoolId)
+  assert.equal(data.order.length, 1)
+  assert.equal(data.order[0].member_role, 'standby')
+  assert.equal(data.order[0].restricted, true)
+  assert.deepEqual(data.order[0].restrict_reasons, ['rate_limited_429'])
+  assert.equal(data.excluded.length, 1)
+  assert.equal(data.excluded[0].name, 'Claude CRAG 1')
+})

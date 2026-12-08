@@ -1562,7 +1562,7 @@ function environmentView(
         if (r) restrictReasons.add(String(r))
       }
     }
-    if (quotaStatus.state === 'exhausted' || quotaStatus.state === 'partial') {
+    if (quotaStatus.state === 'exhausted') {
       restrictReasons.add('quota_gate_reached')
     }
     if (restriction && !restriction.permanent) {
