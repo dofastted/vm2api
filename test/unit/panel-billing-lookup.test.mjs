@@ -256,12 +256,22 @@ test('RequestLogStore.totalsAsync reads daily+hourly rollup + tail only after v2
   const executed = []
   let rollupVersion = null
   let watermark = '2026-07-02T14:37:12.000Z'
+  let v2Watermark = null
   const mockPool = {
     async query(sql, params = []) {
       const text = String(sql)
       executed.push({ sql: text, params })
       if (/FROM usage_dashboard_aggregation_watermark/i.test(text)) {
-        return { rows: [{ last_aggregated_at: watermark, rollup_version: rollupVersion, pruned_val: null }] }
+        return {
+          rows: [
+            {
+              last_aggregated_at: watermark,
+              rollup_version: rollupVersion,
+              pruned_val: null,
+              v2_watermark: v2Watermark != null ? JSON.stringify(v2Watermark) : null,
+            },
+          ],
+        }
       }
       return {
         rows: [
@@ -295,9 +305,17 @@ test('RequestLogStore.totalsAsync reads daily+hourly rollup + tail only after v2
   const rawDataSql = executed.find((q) => !/usage_dashboard_aggregation_watermark/i.test(q.sql))
   assert.ok(rawDataSql && /FROM usage_logs\s*$/i.test(rawDataSql.sql.trim()))
 
-  // Once v2 backfill completes: must read usage_dashboard_daily + usage_dashboard_hourly + bounded tail.
+  // F02 blue-green guard: version = 2 without covering v2_watermark must still fall back to raw usage_logs.
   executed.length = 0
   rollupVersion = '2'
+  v2Watermark = '2026-07-02T12:00:00.000Z'
+  await store.totalsAsync({ useCache: false })
+  const laggedSql = executed.find((q) => !/usage_dashboard_aggregation_watermark/i.test(q.sql))
+  assert.ok(laggedSql && !/usage_dashboard_daily/i.test(laggedSql.sql))
+
+  // Once v2 backfill completes AND v2_watermark covers shared watermark: must read daily + hourly + tail.
+  executed.length = 0
+  v2Watermark = watermark
   const aggOut = await store.totalsAsync({ useCache: false })
   assert.equal(aggOut.requests, 10)
   assert.equal(aggOut.cache_read_cost, 0.03)
