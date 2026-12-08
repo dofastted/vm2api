@@ -82,6 +82,34 @@ const emptyPending = {
 }
 
 describe('Proxy batch UI components', () => {
+  it('shows only exportable count and disables copy while pending or local-only', () => {
+    const render = (selected: VmProxySnap[], copying = false) =>
+      wrap(
+        <ProxyBatchBar
+          visibleProxies={sampleProxies}
+          selectedProxies={selected}
+          hiddenSelectedCount={0}
+          perms={proxyBatchPermissions('admin')}
+          onSelectIds={() => undefined}
+          onClear={() => undefined}
+          onTrigger={() => undefined}
+          onExit={() => undefined}
+          onCopy={() => undefined}
+          copying={copying}
+        />
+      )
+    const copyButton = (html: string, label = '复制地址') =>
+      html
+        .match(/<button\b[^>]*>[\s\S]*?<\/button>/g)
+        ?.find((button) => button.includes(label))
+    expect(copyButton(render(sampleProxies))).toContain('复制地址 (2)')
+    expect(copyButton(render(sampleProxies))).not.toContain('disabled=""')
+    expect(copyButton(render([sampleProxies[0]]))).toContain('disabled=""')
+    expect(copyButton(render(sampleProxies, true), '复制中…')).toContain(
+      'disabled=""'
+    )
+  })
+
   it('renders admin batch bar counts, quick-select buttons, and action buttons', () => {
     const html = wrap(
       <ProxyBatchBar
