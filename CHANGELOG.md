@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.86 — 2026-12-08 · Web 测试：Wrap CLI 模板帮助文案断言跟随现行 UI（#3479）
+
+- **修复基线上一条过期的 Web 文案断言**（#3479，仅测试，无运行时改动）：
+  - 改前：`web/src/features/vm/wrap-template-copy.test.tsx` 断言源码包含“用此槽的 Wrap CLI 文件替换现有模板。”，而 UI 源码 `detail-ops-tab.tsx:413` 现行文案是“用当前实例的 Wrap CLI 文件替换现有模板。”，该测试在 `origin/dev` 基线上就是红的，会拖累所有动 `web/` 的 PR。
+  - 改后：断言改为现行文案；仍保留对操作名“设为 Wrap CLI 模板”、`aria-describedby='wrap-template-help'`、不含旧术语“晋升母本”的检查。不改 UI 文案。
+- **验证**：
+  - 基线 `origin/dev` 上 `vitest run src/features/vm/wrap-template-copy.test.tsx` FAIL（`expected … to contain '用此槽的…'`），合并 PR 后 PASS（1/1）；核对 UI 源码现行文案确为“用当前实例的…”，断言跟随现行 UI，不是迁就错误实现；Web `test:ci`（9 文件）143/143。
+  - 说明：Web 全量 `vitest` 在基线上另有 2 个失败文件（`legacy-official-template.test.ts` 加载失败、`settings-routing-audit.test.tsx` 一条断言），本版不修，仍为已知基线红测。
+  - 未验证：Web 全量 `vitest`、`pnpm -C web build`。
+
 ## 2.0.85 — 2026-12-08 · Rust `kin-gateway` 修复 Gemini 0% 缓存、跨协议会话对齐与实时流式日志加载（#3511）
 
 - **修复 Rust 统一数据面三项线上回归，与 Node SSOT 1:1 对齐**（#3511）：
