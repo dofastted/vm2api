@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.0.103 — 2026-12-09 · PG18 数据层小修：粘性绑定按条件精确删除、备份数值列归一化、通知事件首次出现时间保留、拒绝证据清理加固、VM 记录解码补列（#3564, #3565, #3577, #3590, #3363）
+
+- **`VmsRepo._decode` 补 `owner_user_id` 与 `origin`**（#3564）：这两列写入时已落库，但同步与异步读取的解码没带出；补上后租户归属与来源在读取侧可见。手破 2 项全部被拦下。
+- **`StickyRepo.removeByAccount` 不再误删空列的粘性绑定**（#3565）：
+  - 改前：只传 `vmId` 或只传 `accountId` 时，缺省一侧回退成空串后执行 `DELETE ... WHERE account_id = ? OR vm_id = ?`，会连带删掉 `account_id = ''` 或 `vm_id = ''` 的无关行。
+  - 改后：按传入条件分别用 `account_id = ?`、`vm_id = ?` 或两者 `OR`，ID 先 `trim`；`removeByAccountAsync`、`removeByFilterAsync` 同步改写并对 `LIKE` 做 `% _ \` 转义。
+  - 说明：`removeByAccountAsync` 与 `removeByFilterAsync` 在 dev 上没有调用方，实际生效的是同步 `removeByAccount`（`sticky-router.mjs` 调用）。
+  - 已知缺口：手破 2 项拦下 1 项，存活 1 项——ID 的 `trim` 没有用例。
+- **`BackupRepo` 的 `size_bytes` / `db_bytes` 写入前归一化**（#3577）：小数或空串写入 PG BIGINT 会报 `22P02`，改为空/非有限数存 `null`、其余取整。`pg-pool.mjs` 已为 INT8 配置类型解析器，读取侧归一化是冗余的，真正起作用的是写入侧。已知缺口：手破 3 项拦下 1 项（异步写入），存活 2 项（读取侧冗余；同步写入路径没有触发 `22P02` 的用例）。
+- **`NotifyAuditRepo` 保留事件首次出现时间并拒绝空白指纹**（#3590）：冲突更新原先写 `excluded.first_seen_at`，调用方不显式传值时每次 upsert 都会把首次出现时间刷成“现在”，空白指纹会被存成字符串 `'undefined'`；改为 `COALESCE(显式值, 已有值)`，指纹先 `trim`，`last_sent_value` / `sent_count` 做有限数与取整归一化。已知缺口：手破 2 项拦下 1 项，存活 1 项——同步 upsert 的空白指纹守卫没有用例。
+- **拒绝证据清理加固**（#3363）：`attempts_json` 只在以 `[` 开头时展开，`attempt_no` / `id` 先用正则判断再转 `bigint`，子查询排除空串 `request_id`，部分表的回退路径把被钉住的证据并入保留集合。`evidence_files.request_id` 在迁移 023 里已是 `NOT NULL`，所以 PR 描述里的“NULL 毒化 `NOT IN`”在 PG 上不会发生，这是防御性加固。已知缺口：手破 2 项拦下 1 项，存活 1 项——非数字 `attempt_no` 没有用例。
+- **验证**：
+  - 验证树为上一版的验证树再合入这 5 个 PR（无冲突，相对上一版 9 个文件）：`node --check` + `biome format` 通过；`npm run test:ci` 13 个核心文件通过；`impact-tests` 关联 11 个文件 0 失败（PG18 + Redis 8）；`backup-service` 17/17、`notify` 56/56、`pg-redis-cache-e2e` 6 通过 1 跳过、`refusal-evidence-logs` 9/9。
+  - 未验证：`ph24` 真实数据；Node 22 容器复跑；Rust、Web、Go 未改动。
+
 ## 2.0.102 — 2026-12-09 · Gemini 提示词规整热修、错误类型保留与本机 socket 重置故障转移，池等待上限对齐面板，修复网关 e2e 缓存预置竞态（#3545, #3543, #3551, #3484, #3477）
 
 - **修复默认 `contents` 放置下 Responses 数组 `input` 请求的 `ReferenceError`**（#3545）：
