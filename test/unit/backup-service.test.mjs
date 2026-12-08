@@ -729,3 +729,42 @@ test('resolvePgTool & restorePgSnapshotJob pass --schema=public and --single-tra
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('VmsRepo._decode preserves owner_user_id and origin across sync and async PG18 reads', async () => {
+  const tdb = await openTestDatabase({ prefix: 'vm2api_vms_decode' })
+  try {
+    const repo = new VmsRepo(tdb.db, { pgPool: tdb.pgPool })
+    const created = await repo.upsertFromVmJsonAsync({
+      id: 'vm-tenant-owned',
+      name: 'Tenant Slot',
+      status: 'running',
+      owner_user_id: 'tenant-u1',
+      origin: 'user_created',
+      claude: { email: 't1@example.com' },
+    })
+    assert.equal(created.owner_user_id, 'tenant-u1')
+    assert.equal(created.origin, 'user_created')
+
+    const fetchedAsync = await repo.getAsync('vm-tenant-owned')
+    assert.equal(fetchedAsync.owner_user_id, 'tenant-u1')
+    assert.equal(fetchedAsync.origin, 'user_created')
+
+    const fetchedSync = repo.get('vm-tenant-owned')
+    assert.equal(fetchedSync.owner_user_id, 'tenant-u1')
+    assert.equal(fetchedSync.origin, 'user_created')
+
+    repo.upsertFromVmJson({
+      id: 'vm-platform',
+      name: 'Platform Slot',
+      status: 'stopped',
+      claude: { email: 'plat@example.com' },
+    })
+    const byId = Object.fromEntries((await repo.listAsync()).map((r) => [r.id, r]))
+    assert.equal(byId['vm-tenant-owned'].owner_user_id, 'tenant-u1')
+    assert.equal(byId['vm-tenant-owned'].origin, 'user_created')
+    assert.equal(byId['vm-platform'].owner_user_id, null)
+    assert.equal(byId['vm-platform'].origin, 'platform')
+  } finally {
+    await tdb.close()
+  }
+})
