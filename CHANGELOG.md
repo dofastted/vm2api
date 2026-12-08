@@ -1,5 +1,43 @@
 # Changelog
 
+## 2.0.84 — 2026-12-08 · Gemini system 策略安全加固、SSOT 管线统一与 `contents` 落位模式（#3508）
+
+- **Node & Rust 数据面加固 Gemini `systemInstruction` 策略并新增 `routing.compatibility.craggemini_system_placement`（`system_prompt_append` / `contents`）**（#3508）：
+  - 改前：①`preserve_third_party_system` 模式下仅靠 `normalizeCraggeminiSystemPolicy` 把未显式写出的配置落成默认值，存在绕过或与 WAF 身份清洗次序不一致的风险；②CRAGGemini 仅支持通过 `.systemPrompt.append` 拼接系统提示词，无法在保留 `.systemPrompt.append` 的同时按配置把用户 `systemInstruction` 落位进 `contents`（参考 Anthropic 行为）且缺乏跨 Node/Rust 的统一管线与 24 向量黄金夹具。
+  - 改后：在 Node 与 Rust (`gateway-sanitize` / `gateway-proto` / `gateway-upstream` / `gateway-bin`) 统一 `Classify → Policy → WAF → Place` 四步管线并确保 WAF 先行剥离第三方身份字段；新增 SSOT 配置项 `routing.compatibility.craggemini_system_placement`（默认 `system_prompt_append`，可选 `contents`）及对应管理端 API 与 Web UI 配置项；新增先分类后 WAF 与先 WAF 后分类对比单测（A/B/C）及 24 向量跨语言黄金夹具，Node 与 Rust 语义 1:1 对齐。
+- **验证**：
+  - 在 `origin/dev` rebase 后头 `c43dda758`（合入提交 `262c46ee6`）上全绿：`cargo +1.86.0 fmt --check`、`cargo +1.86.0 clippy --workspace --all-targets -- -D warnings`、`cargo +1.86.0 test --workspace --locked`、`npm run build:scheduler`、`node --check`、8 组针对性单测（242/242）、`npm run test:ci`（13/13）、`pnpm -C web test:ci`（9/9 = 143）、`features/system/`（4/4 = 66）、`pnpm -C web typecheck` 与 `pnpm -C web build`。
+  - 未验证：上线前真实线上 Gemini 上游流量回放（随 `v2.0.84` 发布至 `claudeify` 与 `ph24` 后做健康与配置核验）。
+
+## 2.0.83 — 2026-12-08 · Responses→Gemini 转换：跨提供方历史里的外来密文不再让请求失败（#3409）
+
+- **OpenAI Responses 历史转 Gemini 时，容忍另一提供方回合留下的密文**（#3409）：
+  - 改前：①消息内容里 `type: "encrypted_content"` 的块被当作未知类型，直接 400 `Unsupported Responses part type`，切到 Gemini 后会话无法继续；②`reasoning` 项的 `encrypted_content` 不论来源都被当作 Gemini `thoughtSignature` 挂到后续调用，OpenAI 的 Fernet 密文或 `anthropic-thinking-v1:` 信封会原样作为签名发往上游，Gemini 无法校验。
+  - 改后：①`encrypted_content` 内容块被跳过（同无法读取的 compaction 状态；只剩密文的消息整条不发）；②只有“是 base64 且不以 `gAAAAA` 开头”的值才作为待挂签名，外来密文被丢弃并清空更早的待挂签名；空/缺失密文不会覆盖待挂的 Gemini 签名。Gemini 自身签名往返与既有夹具不变。
+  - 已知边界（如实）：识别依据是“Fernet 前缀恒为 `gAAAAA`、含 `:` 等字符的信封不是 base64”两个确定特征；**其他提供方恰好是合法 base64 且不以 `gAAAAA` 开头的密文仍会被当作签名挂上去**（改前是全部误挂，改后是已知两类被剔除，属严格改善，不引入新的拒绝）。无该情形的反例用例。
+  - 手破 5 项在新头（含作者追加的空密文用例 `035190e3b`）上**全部被拦下**；首轮验收时存活的“空密文清空旧签名”已被该用例守住。
+- **验证**：
+  - 在最新 `origin/dev` `50fa42c34` 合并树上：`node --check` / `biome format`、`npm run test:ci`（13 文件）、`gemini-convert.test.mjs` 72/72、关联 17 个测试文件通过；dev 自验证基线以来与 `gemini-convert` 无交集。
+  - 未验证：真实 Gemini 上游回放跨提供方历史；其他提供方“合法 base64 密文”的反例；`ph24`。
+
+## 2.0.82 — 2026-12-08 · Gemini 宿主：`agy models` 为模型来源时保留上游出图模型（#3405）
+
+- **Gemini 宿主账号的 `call_models` 在 `agy models` 之外保留上游目录里的出图模型**（#3405）：
+  - 改前：宿主用 `agy models` 的结果覆盖账号的 `call_models` 与 `account.models`，而 `agy models` 只列文本/Agent 模型；上游账户读取里的出图模型（如 `gemini-3.1-flash-image`）不会被加回，`infer-target` 又只接受 `call_models` 里的模型，于是账号有出图能力、出图请求却失败。
+  - 改后：新增 `_is_image_output_model` / `_upstream_image_models`（只认 `gemini-*-image*` 命名、通过 `MODEL` 合法名校验、且不命中 `_BLOCKED_UPSTREAM_MODEL_RE`）。首次拉取：把上游目录列出的出图模型并入 `models` 并同步 `model_catalog`；`models_source == agy_models` 的保留分支：文本模型仍以 `agy models` 为准，出图模型随这次上游读取更新（先剔除旧的再并入新的）。
+  - 已知缺口：手破 8 项拦下 6 项；存活 2 项——`MODEL.fullmatch` 合法名校验（冗余，后面的 `_IMAGE_OUTPUT_MODEL_RE.fullmatch` 更严）与**不读 `quotas` 里的模型（真缺口：代码与说明都写“`models` 或 `quotas`”，但没有只出现在 `quotas` 里的出图模型用例）**。
+- **验证**：
+  - 在最新 `origin/dev` `6695f86fe` 合并树上：`py_compile`、`python3 test/unit/gemini-host-evidence.py`（原生 Linux）rc=0、`node --test test/unit/gemini-host.test.mjs` 57/57；dev 自该基线以来与 `gemini-host*` 无交集。
+  - 未验证：真实 Gemini 账号与真实 `agy` 拉取目录并发起出图请求；`ph24`。本 PR 只改仓库内开源宿主脚本，不涉及闭源 CRAGGemini 载荷与钉选。
+
+## 2.0.81 — 2026-12-08 · Rust 数据面 CRAG License KVM-only 校验、嵌套 `vm.runtime.*` 路径与 `Blocked` 日志补齐（#3497）
+
+- **Rust `kin-gateway` CRAG License 校验、嵌套运行时路径与 `Blocked` 可观测性对齐 Node SSOT**（#3497）：
+  - 改前：`VmRuntimeRecord` 与 `runtime_view.rs` 未解析 `is_kvm` 与独立 `guest_machine_id`，`crag_license.rs::load_verified_device` 对非 KVM（Docker）槽位也会比对 `guest_machine_id`/32 位 `fingerprint_machine_id`；Claude CRAG 槽位未读嵌套 `vm.runtime.kernel_socket`，且 `worker_token_file` 缺省回退至 `vms/<id>/worker/config.json` 导致 `crag_uds.rs` 无法落回 `run/internal.token`；`unified.rs` 捕获 `GatewayError::Blocked` 漏写 `usage_logs` 与 Redis `live:recent`。
+  - 改后：`models.rs`/`runtime_view.rs` 按 `src/lib/vm/runtime-kind.mjs` 解析 `is_kvm` 与 `guest_machine_id`，`crag_license.rs` 仅在 KVM 槽位校验 `guest_machine_id`（Docker 槽位跳过指纹 ID 交叉比对）；非 Codex 槽位补读 `vm.runtime.kernel_socket` 并按 `socket_dir/internal.token` → `vms/<id>/run/internal.token` → `vms/<id>/run/worker.token` → `None` 回退；`unified.rs` 在 `GatewayError::Blocked` 分支补齐对齐 `#3490` 规范的 `UsageLogRow`（`final_state = blocked`、`upstream_type = NULL`）并写入 sideband observability 与 `log_sink().enqueue_usage()`。
+- **验证**：
+  - WSL `cargo +1.86.0 fmt --check`、`cargo +1.86.0 clippy --workspace --all-targets -- -D warnings`、`cargo +1.86.0 test --workspace --locked`（669/669 PASS）及 4 项手破验证；PR `#3497` GitHub Actions `changes`/`rust`/`ci` 全绿。
+
 ## 2.0.80 — 2026-12-08 · Rust 数据面 `usage_logs` 字段全量对齐 Node SSOT 与管理端链路标签（#3490）
 
 - **Rust `kin-gateway` `usage_logs`（与 `request_attempts`）17 项字段与 Node SSOT 1:1 对齐**（#3490）：

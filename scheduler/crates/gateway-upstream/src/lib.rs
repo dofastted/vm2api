@@ -6726,4 +6726,207 @@ mod tests {
             "expected FallbackToNode when afo gemini_mock=true, got {outcome:?}"
         );
     }
+
+    #[tokio::test]
+    async fn unified_blocked_crag_license_writes_usage_log_and_live_recent() {
+        use http::{HeaderMap, StatusCode};
+        use serde_json::json;
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        let snap = ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: CompactString::const_new("claude_vm:vm-blocked-1"),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::const_new("vm-blocked-1"),
+                provider: Provider::Anthropic,
+                protocol: None,
+                owner_id: Some(CompactString::const_new("user_blocked_403")),
+                plan_tier: None,
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 10,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 4,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_claude__"),
+                members: vec![PoolMemberConfig {
+                    node_key: CompactString::const_new("claude_vm:vm-blocked-1"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-blocked-1"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: Some(10),
+                    sub_weight_override: None,
+                    member_order: 1,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-blocked-403"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: snap,
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            ..Default::default()
+        });
+
+        let mut fleet = MockFleetStore::default();
+        fleet.vms.insert(
+            "vm-blocked-1".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm-blocked-1"),
+                node_key: CompactString::const_new("claude_vm:vm-blocked-1"),
+                status: CompactString::const_new("running"),
+                dataplane: CompactString::const_new("crag"),
+                account_id: Some(CompactString::const_new("acc-blocked-1")),
+                schedulable: true,
+                proxy_ready: true,
+                ..VmRuntimeRecord::default()
+            }),
+        );
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let log_sink = Arc::new(MockLogSink::default());
+
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_arc),
+            Arc::clone(&log_sink) as Arc<dyn LogSink>,
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::denied(
+                    "license_binding_mismatch",
+                ))),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("key_blocked_403"),
+            owner_id: Some(CompactString::const_new("user_blocked_403")),
+            rate_multiplier: 1.5,
+            ..ApiKeyAuthRecord::default()
+        };
+        let out = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_unified_blocked_403"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-sonnet-4-6",
+                        "max_tokens": 32,
+                        "stream": false,
+                        "messages": [{ "role": "user", "content": "hi" }]
+                    }))
+                    .unwrap(),
+                ),
+                api_key,
+                client_ip: Some(CompactString::const_new("198.51.100.7")),
+                device_id: Some(CompactString::const_new("dev-blocked-403")),
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("expected Immediate 403 blocked response");
+        };
+        assert_eq!(resp.status, StatusCode::FORBIDDEN);
+
+        let usage_rows = log_sink.usage.lock().unwrap();
+        assert_eq!(
+            usage_rows.len(),
+            1,
+            "GatewayError::Blocked must enqueue exactly one UsageLogRow (also bridged to live:recent)"
+        );
+        let row = &usage_rows[0];
+        assert_eq!(row.request_id, "req_unified_blocked_403");
+        assert_eq!(row.log_mode.as_deref(), Some("normal"));
+        assert_eq!(row.protocol.as_deref(), Some("anthropic.messages"));
+        assert_eq!(row.status, Some(403));
+        assert_eq!(row.error_code.as_deref(), Some("license_binding_mismatch"));
+        assert_eq!(row.final_state.as_deref(), Some("blocked"));
+        assert_eq!(row.vm_id.as_deref(), Some("vm-blocked-1"));
+        assert_eq!(row.account_id.as_deref(), Some("acc-blocked-1"));
+        assert_eq!(row.via.as_deref(), Some("crag-uds"));
+        assert_eq!(row.upstream_type, None);
+        assert_eq!(row.user_id.as_deref(), Some("user_blocked_403"));
+        assert_eq!(row.ip_address.as_deref(), Some("198.51.100.7"));
+        assert_eq!(row.inbound_device_id.as_deref(), Some("dev-blocked-403"));
+
+        let projected = gateway_store::format_live_recent_from_usage_log(row, engine.now_ms());
+        let parsed: serde_json::Value = serde_json::from_str(&projected.payload_json).unwrap();
+        assert_eq!(parsed["status"], 403);
+        assert_eq!(parsed["error_code"], "license_binding_mismatch");
+        assert_eq!(parsed["owner_user_id"], "user_blocked_403");
+        assert_eq!(parsed["in_flight"], false);
+    }
+
+    #[test]
+    fn crag_uds_resolves_nested_runtime_socket_and_internal_token_fallback() {
+        let tmp = std::env::temp_dir().join(format!(
+            "gateway-upstream-crag-uds-nested-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let custom_run = tmp.join("run-root").join("vm-crag-1");
+        std::fs::create_dir_all(&custom_run).unwrap();
+        std::fs::create_dir_all(tmp.join("vms").join("vm-crag-1").join("worker")).unwrap();
+        std::fs::write(
+            tmp.join("vms")
+                .join("vm-crag-1")
+                .join("worker")
+                .join("config.json"),
+            r#"{"legacy":true}"#,
+        )
+        .unwrap();
+
+        let expected_sock = custom_run.join("kernel.sock");
+        let expected_tok = custom_run.join("internal.token");
+        let raw = serde_json::json!({
+            "id": "vm-crag-1",
+            "status": "running",
+            "runtime": {
+                "type": "docker",
+                "kernel_socket": expected_sock.to_string_lossy()
+            }
+        });
+        let vm = gateway_store::parse_vm_runtime_record(&tmp, &raw).expect("parsed vm");
+        assert_eq!(vm.worker_token_file, None);
+
+        let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(MockFleetStore::default());
+        let client = CragUdsClient::new(
+            tmp.clone(),
+            fleet,
+            Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+        );
+        let sock = client.resolve_socket_path(&vm);
+        assert_eq!(sock, expected_sock);
+        assert_eq!(client.resolve_token_path(&vm, &sock), expected_tok);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

@@ -10,6 +10,7 @@ import {
 import {
   DEFAULT_GEMINI_WAF_CONFIG,
   cragGeminiPersonaFromCompat,
+  cragGeminiSystemPlacementFromCompat,
 } from './google-prompt'
 
 describe('system prompt save body', () => {
@@ -237,6 +238,115 @@ describe('system prompt save body', () => {
     })
     expect(keywordToast).toBe('已保存 · Google · 0注入 · 关键字过滤')
     expect(keywordToast).not.toMatch(/crag|antigravity|agy/i)
+  })
+
+  it('serializes craggemini_system_placement diff-only in compatibilityPatch, preserves it under strict_pure, and formats Google toast cleanly', () => {
+    expect(cragGeminiSystemPlacementFromCompat(undefined)).toBe(
+      'system_prompt_append'
+    )
+    expect(
+      cragGeminiSystemPlacementFromCompat({
+        craggemini_system_placement: 'user_attachment',
+      })
+    ).toBe('contents')
+
+    const server = {
+      persona_preset: 'official_full',
+      craggemini_persona_preset: 'official_full',
+      craggemini_inbound_system_mode: 'default',
+      craggemini_system_placement: 'system_prompt_append',
+    }
+
+    // Unchanged default placement is omitted from diff-only patch
+    expect(compatibilityPatch(server, server).compatibility).toEqual({
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+    })
+
+    // Switching system_prompt_append -> contents sends only the changed placement key
+    expect(
+      compatibilityPatch(
+        { ...server, craggemini_system_placement: 'contents' },
+        server
+      ).compatibility
+    ).toEqual({
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+      craggemini_system_placement: 'contents',
+    })
+
+    // Switching contents -> system_prompt_append sends system_prompt_append
+    const serverContents = {
+      ...server,
+      craggemini_system_placement: 'contents',
+    }
+    expect(
+      compatibilityPatch(
+        {
+          ...serverContents,
+          craggemini_system_placement: 'system_prompt_append',
+        },
+        serverContents
+      ).compatibility
+    ).toEqual({
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+      craggemini_system_placement: 'system_prompt_append',
+    })
+
+    // Switching inbound mode to strict_pure preserves unchanged contents placement on server
+    expect(
+      compatibilityPatch(
+        { ...serverContents, craggemini_inbound_system_mode: 'strict_pure' },
+        serverContents
+      ).compatibility
+    ).toEqual({
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+      craggemini_inbound_system_mode: 'strict_pure',
+    })
+
+    // Legacy alias in draft normalizes to canonical 'contents'
+    expect(
+      compatibilityPatch(
+        { ...server, craggemini_system_placement: 'user_attachment' },
+        server
+      ).compatibility
+    ).toEqual({
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+      craggemini_system_placement: 'contents',
+    })
+
+    const contentsDefaultToast = systemPromptSaveToast('google', {
+      craggemini_persona_preset: 'official_full',
+      craggemini_inbound_system_mode: 'default',
+      craggemini_system_placement: 'contents',
+    })
+    expect(contentsDefaultToast).toBe(
+      '已保存 · Google · 官方提示词 · 首条用户消息内嵌'
+    )
+    expect(contentsDefaultToast).not.toMatch(/crag|antigravity|agy/i)
+
+    const contentsKeywordToast = systemPromptSaveToast('google', {
+      craggemini_persona_preset: 'zero',
+      craggemini_inbound_system_mode: 'keyword_replace',
+      craggemini_system_placement: 'contents',
+    })
+    expect(contentsKeywordToast).toBe(
+      '已保存 · Google · 0注入 · 关键字过滤 · 首条用户消息内嵌'
+    )
+    expect(contentsKeywordToast).not.toMatch(/crag|antigravity|agy/i)
+
+    // strict_pure overrides contents so toast omits placement suffix
+    const strictOverriddenToast = systemPromptSaveToast('google', {
+      craggemini_persona_preset: 'official_full',
+      craggemini_inbound_system_mode: 'strict_pure',
+      craggemini_system_placement: 'contents',
+    })
+    expect(strictOverriddenToast).toBe(
+      '已保存 · Google · 官方提示词 · 严格纯净模式'
+    )
   })
 
   it('includes gemini.waf_sanitizer in systemPromptSaveBody only when changed and never leaks sibling gemini fields or catalog', () => {

@@ -1036,7 +1036,8 @@ fn parse_responses_full(
                 | "previous_response_id"
                 | "include"
                 | "stream"
-        ) {
+        ) || super::is_reserved_internal_extra_key(k.as_str())
+        {
             continue;
         }
         req.passthrough.extra_fields.insert(k.clone(), v.clone());

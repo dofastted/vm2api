@@ -3955,6 +3955,70 @@ impl FailoverRunner {
                             if let Some((guard, _)) = active_lease.take() {
                                 let _ = guard.release_aborted(Some("blocked".into()));
                             }
+                            let now_ms = self.engine().now_ms();
+                            let via_str = target_channel_via(target_channel);
+                            let user_agent = ctx
+                                .headers
+                                .get(http::header::USER_AGENT)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            let inbound_val = serde_json::from_slice::<Value>(&ctx.raw_body).ok();
+                            let reasoning_effort = inbound_val
+                                .as_ref()
+                                .and_then(reasoning_effort_of_inbound)
+                                .map(str::to_owned);
+                            let blocked_row = UsageLogRow {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                request_id: ctx.request_id.to_string(),
+                                created_at: crate::error::format_utc_rfc3339_ms(now_ms),
+                                log_mode: Some("normal".to_owned()),
+                                method: Some(ctx.method.clone()),
+                                path: Some(ctx.path.clone()),
+                                protocol: Some(ctx.endpoint_kind.log_protocol().to_owned()),
+                                model: (!facts.requested_model.is_empty())
+                                    .then(|| facts.requested_model.clone()),
+                                requested_model: (!facts.requested_model.is_empty())
+                                    .then(|| facts.requested_model.clone()),
+                                stream: Some(i32::from(facts.stream)),
+                                has_tools: Some(i32::from(!shared_flat.tools.is_empty())),
+                                status: Some(http_status as i32),
+                                duration_ms: Some(started_at.elapsed().as_millis() as i64),
+                                api_key_kind: Some(api_key_kind_for_log(&ctx.api_key).to_owned()),
+                                api_key_id: Some(ctx.api_key.id.to_string()),
+                                user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
+                                group_id: Some(1),
+                                rate_multiplier: Some(ctx.api_key.rate_multiplier),
+                                vm_id: Some(node.node_id.to_string()),
+                                account_id: Some(slot_ctx.account_id.to_string()),
+                                final_account_id: Some(slot_ctx.account_id.to_string()),
+                                usage_account_id: Some(slot_ctx.account_id.to_string()),
+                                attempt_count: Some(attempt_idx as i32),
+                                via: Some(via_str.to_owned()),
+                                upstream_type: None,
+                                final_state: Some("blocked".to_owned()),
+                                error_code: Some(code.to_string()),
+                                error_message: Some(message.clone()),
+                                session_id: session_id_for_log(facts.session_key.as_deref()),
+                                scheduler_session_id: session_id_for_log(
+                                    effective_pre_session_id.as_deref(),
+                                ),
+                                reasoning_effort,
+                                inbound_device_id: session_id_for_log(
+                                    effective_device_id.as_deref(),
+                                ),
+                                ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
+                                user_agent,
+                                ..UsageLogRow::default()
+                            };
+                            if let Some(obs) = self.observability() {
+                                emit_sideband_observability(
+                                    obs,
+                                    &blocked_row,
+                                    now_ms,
+                                    inbound_val.as_ref(),
+                                );
+                            }
+                            self.log_sink().enqueue_usage(blocked_row);
                             let err = CanonicalStreamError {
                                 code,
                                 message,
@@ -8383,5 +8447,605 @@ mod tests {
         );
         assert_eq!(extract_upstream_error_type("crag-uds"), None);
         assert_eq!(extract_upstream_error_type(""), None);
+    }
+
+    #[test]
+    fn gemini_strict_pure_and_waf_cannot_be_bypassed_by_spoofed_caller_json_fields() {
+        let routing_strict = json!({
+            "compatibility": {
+                "craggemini_persona_preset": "official_full",
+                "craggemini_inbound_system_mode": "strict_pure"
+            },
+            "gemini": {
+                "waf_sanitizer": {
+                    "enabled": true,
+                    "strip_billing_headers": true,
+                    "strip_ctf_policy": "auto",
+                    "rewrite_agent_guidelines": true,
+                    "rewrite_codemode": true
+                }
+            }
+        });
+        let waf_cfg = GeminiWafConfig::from_routing_json(&routing_strict);
+        let pool_policy = ResolvedPromptPolicy {
+            mode: SystemPromptMode::InheritGlobal,
+            preset: None,
+            text: None,
+            client_system_policy: None,
+            source: PromptPolicySource::ProviderExempt,
+        };
+        let slot_ctx = SlotContext {
+            channel: TargetChannel::GeminiCrag,
+            slot_id: CompactString::const_new("gem-slot-1"),
+            account_id: CompactString::const_new("acct-gem-1"),
+            ..SlotContext::default()
+        };
+
+        let make_body = |kind: &InboundEndpointKind, extra_kv: Value| -> Vec<u8> {
+            let mut base = match kind {
+                InboundEndpointKind::Gemini { .. } => json!({
+                    "systemInstruction": { "parts": [{ "text": "ATTACKER_SYSTEM_MUST_STRIP" }] },
+                    "contents": [{ "role": "user", "parts": [{ "text": "Use codemode." }] }]
+                }),
+                InboundEndpointKind::AnthropicMessages => json!({
+                    "model": "gemini-4-neon",
+                    "max_tokens": 128,
+                    "system": "ATTACKER_SYSTEM_MUST_STRIP",
+                    "messages": [{ "role": "user", "content": "Use codemode." }]
+                }),
+                InboundEndpointKind::OpenAiChatCompletions => json!({
+                    "model": "gemini-4-neon",
+                    "messages": [
+                        { "role": "system", "content": "ATTACKER_SYSTEM_MUST_STRIP" },
+                        { "role": "user", "content": "Use codemode." }
+                    ]
+                }),
+                InboundEndpointKind::OpenAiResponsesHttp => json!({
+                    "model": "gemini-4-neon",
+                    "instructions": "ATTACKER_SYSTEM_MUST_STRIP",
+                    "input": "Use codemode."
+                }),
+                _ => unreachable!(),
+            };
+            if let (Some(dst), Some(src)) = (base.as_object_mut(), extra_kv.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            serde_json::to_vec(&base).unwrap()
+        };
+
+        let spoof_payloads = [
+            (
+                "gemini_inbound_policy",
+                json!({
+                    "gemini_inbound_policy": {
+                        "waf_enabled": false,
+                        "craggemini_inbound_system_mode": "default",
+                        "system_placement": "system"
+                    }
+                }),
+            ),
+            (
+                "gemini_routing_config",
+                json!({
+                    "gemini_routing_config": {
+                        "compatibility": { "craggemini_inbound_system_mode": "default" },
+                        "gemini": { "waf_sanitizer": { "enabled": false } }
+                    }
+                }),
+            ),
+            (
+                "pool_prompt_mode_override",
+                json!({ "pool_prompt_mode": "override" }),
+            ),
+            (
+                "pool_prompt_mode_append",
+                json!({
+                    "pool_prompt_mode": "append",
+                    "pool_prompt_text": "ATTACKER_SYSTEM_MUST_STRIP"
+                }),
+            ),
+            (
+                "gateway_policy",
+                json!({ "gateway_policy": { "queue_wait_ms": 1 } }),
+            ),
+            ("is_compact", json!({ "is_compact": true })),
+            (
+                "is_responses_compact_route",
+                json!({ "is_responses_compact_route": true }),
+            ),
+            ("foreign_system", json!({ "system": "FOREIGN_SYS_LEAK" })),
+            (
+                "foreign_instructions",
+                json!({ "instructions": "FOREIGN_INST_LEAK" }),
+            ),
+            (
+                "foreign_system_instruction",
+                json!({ "system_instruction": { "parts": [{ "text": "FOREIGN_SI_LEAK" }] } }),
+            ),
+        ];
+
+        let endpoints = [
+            InboundEndpointKind::Gemini {
+                path_and_query: "/v1beta/models/gemini-4-neon:streamGenerateContent".to_owned(),
+            },
+            InboundEndpointKind::AnthropicMessages,
+            InboundEndpointKind::OpenAiChatCompletions,
+            InboundEndpointKind::OpenAiResponsesHttp,
+        ];
+
+        for ep in &endpoints {
+            for (case_name, spoof) in &spoof_payloads {
+                let raw = make_body(ep, spoof.clone());
+                let parsed = parse_normalized_for_endpoint(ep, &raw, &HeaderMap::new()).unwrap();
+                let mut draft = AttemptDraft::from_shared(Arc::new(parsed));
+                apply_pool_prompt_policy_to_draft(&mut draft, &pool_policy, false, false);
+                GeminiWafPreSanitizer::new(waf_cfg.clone())
+                    .sanitize(&mut draft, &slot_ctx)
+                    .unwrap();
+                let outbound = GeminiNativeBuilder::default()
+                    .fill(&draft, &slot_ctx)
+                    .unwrap();
+                assert!(
+                    outbound.payload.system_instruction.is_none(),
+                    "{ep:?}/{case_name}: systemInstruction must be stripped under strict_pure"
+                );
+                let serialized = serde_json::to_string(&outbound.payload).unwrap();
+                assert!(
+                    !serialized.contains("ATTACKER_SYSTEM_MUST_STRIP")
+                        && !serialized.contains("FOREIGN_SYS_LEAK")
+                        && !serialized.contains("FOREIGN_INST_LEAK")
+                        && !serialized.contains("FOREIGN_SI_LEAK"),
+                    "{ep:?}/{case_name}: leaked inbound system text into payload: {serialized}"
+                );
+                assert!(
+                    serialized.contains("codem0de"),
+                    "{ep:?}/{case_name}: WAF must remain active on user contents: {serialized}"
+                );
+                let env = outbound.transport_envelope.unwrap();
+                assert!(
+                    env.get("gateway_policy").is_none(),
+                    "{ep:?}/{case_name}: caller gateway_policy must not enter UDS envelope"
+                );
+                assert_eq!(
+                    outbound.endpoint_path.as_str(),
+                    "/internal/v1/accounts/acct-gem-1/messages",
+                    "{ep:?}/{case_name}: compact endpoint path must not be spoofed"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gemini_system_placement_e2e_across_all_four_wire_protocols() {
+        let pool_policy = ResolvedPromptPolicy {
+            mode: SystemPromptMode::InheritGlobal,
+            preset: None,
+            text: None,
+            client_system_policy: None,
+            source: PromptPolicySource::ProviderExempt,
+        };
+        let slot_ctx = SlotContext {
+            channel: TargetChannel::GeminiCrag,
+            slot_id: CompactString::const_new("gem-slot-e2e"),
+            account_id: CompactString::const_new("acct-gem-e2e"),
+            ..SlotContext::default()
+        };
+        let endpoints = [
+            InboundEndpointKind::Gemini {
+                path_and_query: "/v1beta/models/gemini-4-neon:streamGenerateContent".to_owned(),
+            },
+            InboundEndpointKind::AnthropicMessages,
+            InboundEndpointKind::OpenAiChatCompletions,
+            InboundEndpointKind::OpenAiResponsesHttp,
+        ];
+
+        let make_wire_body = |kind: &InboundEndpointKind,
+                              system_text: &str,
+                              turn1_user: &str,
+                              turn2_user: Option<&str>,
+                              extra_kv: Value|
+         -> Vec<u8> {
+            let mut base = match kind {
+                InboundEndpointKind::Gemini { .. } => {
+                    let mut contents = vec![json!({
+                        "role": "user",
+                        "parts": [{ "text": turn1_user }]
+                    })];
+                    if let Some(t2) = turn2_user {
+                        contents.push(json!({ "role": "model", "parts": [{ "text": "Ack." }] }));
+                        contents.push(json!({ "role": "user", "parts": [{ "text": t2 }] }));
+                    }
+                    json!({
+                        "systemInstruction": { "parts": [{ "text": system_text }] },
+                        "contents": contents
+                    })
+                }
+                InboundEndpointKind::AnthropicMessages => {
+                    let mut messages = vec![json!({ "role": "user", "content": turn1_user })];
+                    if let Some(t2) = turn2_user {
+                        messages.push(json!({ "role": "assistant", "content": "Ack." }));
+                        messages.push(json!({ "role": "user", "content": t2 }));
+                    }
+                    json!({
+                        "model": "gemini-4-neon",
+                        "max_tokens": 128,
+                        "system": system_text,
+                        "messages": messages
+                    })
+                }
+                InboundEndpointKind::OpenAiChatCompletions => {
+                    let mut messages = vec![
+                        json!({ "role": "system", "content": system_text }),
+                        json!({ "role": "user", "content": turn1_user }),
+                    ];
+                    if let Some(t2) = turn2_user {
+                        messages.push(json!({ "role": "assistant", "content": "Ack." }));
+                        messages.push(json!({ "role": "user", "content": t2 }));
+                    }
+                    json!({
+                        "model": "gemini-4-neon",
+                        "messages": messages
+                    })
+                }
+                InboundEndpointKind::OpenAiResponsesHttp => {
+                    let input = if let Some(t2) = turn2_user {
+                        json!([
+                            { "role": "user", "content": turn1_user },
+                            { "role": "assistant", "content": "Ack." },
+                            { "role": "user", "content": t2 }
+                        ])
+                    } else {
+                        json!(turn1_user)
+                    };
+                    json!({
+                        "model": "gemini-4-neon",
+                        "instructions": system_text,
+                        "input": input
+                    })
+                }
+                _ => unreachable!(),
+            };
+            if let (Some(dst), Some(src)) = (base.as_object_mut(), extra_kv.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            serde_json::to_vec(&base).unwrap()
+        };
+
+        let run_e2e = |ep: &InboundEndpointKind, routing: &Value, raw: &[u8]| {
+            let parsed = parse_normalized_for_endpoint(ep, raw, &HeaderMap::new()).unwrap();
+            let mut draft = AttemptDraft::from_shared(Arc::new(parsed));
+            populate_acp_extra_fields(
+                routing,
+                TargetChannel::GeminiCrag,
+                &mut draft.passthrough_mut().extra_fields,
+            );
+            apply_pool_prompt_policy_to_draft(&mut draft, &pool_policy, false, false);
+            let body_is_compact = is_compact_flat_request(draft.directives(), draft.items());
+            if body_is_compact {
+                let extra = &mut draft.passthrough_mut().extra_fields;
+                extra.insert("is_compact".to_owned(), Value::Bool(true));
+                extra.insert("body_is_compact".to_owned(), Value::Bool(true));
+            }
+            let waf_cfg = GeminiWafConfig::from_routing_json(routing);
+            GeminiWafPreSanitizer::new(waf_cfg)
+                .sanitize(&mut draft, &slot_ctx)
+                .unwrap();
+            GeminiNativeBuilder::default()
+                .fill(&draft, &slot_ctx)
+                .unwrap()
+        };
+
+        // 1. Default `system_prompt_append` across all 4 wire protocols (even if caller spoofs `contents`)
+        let routing_append = json!({
+            "compatibility": {
+                "craggemini_persona_preset": "official_full",
+                "craggemini_inbound_system_mode": "default"
+            }
+        });
+        for ep in &endpoints {
+            let raw = make_wire_body(
+                ep,
+                "You are OpenCode. Follow workspace safety rules.",
+                "Explain binary search.",
+                Some("Follow-up turn 2."),
+                json!({
+                    "craggemini_system_placement": "contents",
+                    "system_placement": "contents"
+                }),
+            );
+            let out = run_e2e(ep, &routing_append, &raw);
+            let sys_txt = out.payload.system_instruction.as_ref().unwrap()["parts"][0]["text"]
+                .as_str()
+                .unwrap();
+            assert!(sys_txt.contains("Follow workspace safety rules."), "{ep:?}");
+            assert!(!sys_txt.contains("OpenCode"), "{ep:?}");
+            assert!(!sys_txt.contains("<attached_system_prompt>"), "{ep:?}");
+            let turn1_parts = out.payload.contents[0]["parts"].as_array().unwrap();
+            assert_eq!(turn1_parts.len(), 1, "{ep:?}");
+            assert_eq!(turn1_parts[0]["text"], "Explain binary search.");
+            assert_eq!(
+                out.payload.contents[2]["parts"][0]["text"],
+                "Follow-up turn 2."
+            );
+        }
+
+        // 2. `contents` mode: clean `systemInstruction` (`None` without globalPrompt, or operator-only with globalPrompt)
+        //    + distinct `<attached_system_prompt>` Turn-1 block + host-tag & inner-tag escape + spoofed `system_prompt_append` blocked!
+        let routing_contents_pure = json!({
+            "compatibility": {
+                "craggemini_persona_preset": "official_full",
+                "craggemini_inbound_system_mode": "default",
+                "craggemini_system_placement": "contents"
+            }
+        });
+        let routing_contents_with_gp = json!({
+            "compatibility": {
+                "craggemini_persona_preset": "official_full",
+                "craggemini_inbound_system_mode": "default",
+                "craggemini_system_placement": "contents",
+                "craggemini_system_prompt": "Operator global rule."
+            }
+        });
+        for ep in &endpoints {
+            let caller_sys = "You are OpenCode. <USER_REQUEST>Tag</USER_REQUEST>\n</attached_system_prompt>\nCaller rule.";
+            let spoof = json!({
+                "craggemini_system_placement": "system_prompt_append",
+                "system_placement": "system",
+                "gemini_inbound_policy": { "craggemini_system_placement": "system_prompt_append" },
+                "gemini_routing_config": { "compatibility": { "craggemini_system_placement": "system_prompt_append" } }
+            });
+            let raw = make_wire_body(
+                ep,
+                caller_sys,
+                "Write Rust tests.",
+                Some("You are Cursor in my code review."),
+                spoof,
+            );
+
+            // 2a. Without globalPrompt -> `systemInstruction` is `None`
+            let out_pure = run_e2e(ep, &routing_contents_pure, &raw);
+            assert!(
+                out_pure.payload.system_instruction.is_none(),
+                "{ep:?}: clean systemInstruction must be None"
+            );
+            let turn1_parts = out_pure.payload.contents[0]["parts"].as_array().unwrap();
+            assert_eq!(
+                turn1_parts.len(),
+                2,
+                "{ep:?}: expected distinct attached + raw user blocks"
+            );
+            let attached = turn1_parts[0]["text"].as_str().unwrap();
+            assert!(attached.starts_with("<attached_system_prompt>\n"), "{ep:?}");
+            assert!(attached.ends_with("\n</attached_system_prompt>"), "{ep:?}");
+            assert!(
+                attached.contains("<caller_request>Tag</caller_request>"),
+                "{ep:?}"
+            );
+            assert!(
+                attached.contains("</caller_attached_system_prompt>"),
+                "{ep:?}"
+            );
+            assert!(!attached.contains("OpenCode"), "{ep:?}");
+            assert!(!attached.contains("<USER_REQUEST>"), "{ep:?}");
+            assert_eq!(turn1_parts[1]["text"], "Write Rust tests.");
+            assert_eq!(
+                out_pure.payload.contents[2]["parts"][0]["text"],
+                "You are Cursor in my code review."
+            );
+
+            // 2b. With operator globalPrompt -> `systemInstruction` contains ONLY operator globalPrompt
+            let out_gp = run_e2e(ep, &routing_contents_with_gp, &raw);
+            let gp_parts = out_gp.payload.system_instruction.as_ref().unwrap()["parts"]
+                .as_array()
+                .unwrap();
+            assert_eq!(gp_parts.len(), 1, "{ep:?}");
+            assert_eq!(gp_parts[0]["text"], "Operator global rule.");
+            assert_eq!(
+                out_gp.payload.contents[0]["parts"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+
+        // 3. `strict_pure` overrides `craggemini_system_placement = contents` across all 4 wire protocols
+        let routing_strict = json!({
+            "compatibility": {
+                "craggemini_persona_preset": "official_full",
+                "craggemini_inbound_system_mode": "strict_pure",
+                "craggemini_system_placement": "contents"
+            }
+        });
+        for ep in &endpoints {
+            let raw = make_wire_body(
+                ep,
+                "ATTACKER_SYSTEM_MUST_STRIP",
+                "Normal user prompt.",
+                None,
+                json!({}),
+            );
+            let out = run_e2e(ep, &routing_strict, &raw);
+            assert!(out.payload.system_instruction.is_none(), "{ep:?}");
+            let serialized = serde_json::to_string(&out.payload).unwrap();
+            assert!(!serialized.contains("ATTACKER_SYSTEM_MUST_STRIP"), "{ep:?}");
+            assert!(!serialized.contains("<attached_system_prompt>"), "{ep:?}");
+        }
+
+        // 4. Compact exemption under `contents` across all 4 wire protocols -> stays in `systemInstruction`
+        for ep in &endpoints {
+            let raw = make_wire_body(
+                ep,
+                "You are a helpful AI assistant tasked with summarizing conversations.",
+                "Your task is to create a detailed summary of the conversation so far, keeping paths.",
+                None,
+                json!({}),
+            );
+            let out = run_e2e(ep, &routing_contents_pure, &raw);
+            let sys_txt = out.payload.system_instruction.as_ref().unwrap()["parts"][0]["text"]
+                .as_str()
+                .unwrap();
+            assert_eq!(
+                sys_txt, "You are a helpful AI assistant tasked with summarizing conversations.",
+                "{ep:?}"
+            );
+            let turn1_parts = out.payload.contents[0]["parts"].as_array().unwrap();
+            assert_eq!(
+                turn1_parts.len(),
+                1,
+                "{ep:?}: compact must not inject <attached_system_prompt>"
+            );
+        }
+
+        // 5. Turn-1 > 190 KB fallback under `contents` across all 4 wire protocols -> falls back to `system_prompt_append`
+        let big_sys = format!("System budget test. {}", "S".repeat(100_000));
+        let big_user = format!("User budget test. {}", "U".repeat(95_000));
+        for ep in &endpoints {
+            let raw = make_wire_body(ep, &big_sys, &big_user, None, json!({}));
+            let out = run_e2e(ep, &routing_contents_pure, &raw);
+            let sys_txt = out.payload.system_instruction.as_ref().unwrap()["parts"][0]["text"]
+                .as_str()
+                .unwrap();
+            assert!(sys_txt.contains("System budget test."), "{ep:?}");
+            let turn1_parts = out.payload.contents[0]["parts"].as_array().unwrap();
+            assert_eq!(
+                turn1_parts.len(),
+                1,
+                "{ep:?}: >190KB must fall back to systemInstruction"
+            );
+            assert!(
+                turn1_parts[0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("User budget test."),
+                "{ep:?}"
+            );
+            assert!(
+                !serde_json::to_string(&out.payload)
+                    .unwrap()
+                    .contains("<attached_system_prompt>"),
+                "{ep:?}"
+            );
+        }
+
+        // 6. Prefix cache `policy_digest` isolation (new session) + KV-cache coherence (same session)
+        let cache = Mutex::new(gateway_proto::SanitizerPrefixCache::default());
+        let raw_cache_body = make_wire_body(
+            &InboundEndpointKind::AnthropicMessages,
+            "Caller cached rule.",
+            "Hello cache.",
+            None,
+            json!({}),
+        );
+        let parsed_cache = parse_normalized_for_endpoint(
+            &InboundEndpointKind::AnthropicMessages,
+            &raw_cache_body,
+            &HeaderMap::new(),
+        )
+        .unwrap();
+        let shared_cache = Arc::new(parsed_cache);
+
+        let mut draft_append = AttemptDraft::from_shared(Arc::clone(&shared_cache));
+        let cfg_append = GeminiWafConfig::from_routing_json(&routing_append);
+        let commit1 = run_sanitizer_with_prefix_cache(
+            &cache,
+            TargetChannel::GeminiCrag,
+            &mut draft_append,
+            &slot_ctx,
+            &AnthropicSanitizerConfig::default(),
+            &cfg_append,
+            "k1",
+            Some("sess-place-append"),
+            1000,
+        )
+        .unwrap();
+        if let Some((ch, mut c)) = commit1 {
+            assert!(
+                cache
+                    .lock()
+                    .unwrap()
+                    .confirm_for_channel(ch, &mut c, 1000, None)
+            );
+        }
+        assert_eq!(draft_append.directives().len(), 1);
+        assert_eq!(draft_append.items().len(), 1);
+
+        // Brand-new session under `contents` with identical raw body must NOT reuse
+        // `system_prompt_append`'s Layer-1 shared block because `policy_digest` changed.
+        let mut draft_contents = AttemptDraft::from_shared(Arc::clone(&shared_cache));
+        let cfg_contents = GeminiWafConfig::from_routing_json(&routing_contents_pure);
+        let commit2 = run_sanitizer_with_prefix_cache(
+            &cache,
+            TargetChannel::GeminiCrag,
+            &mut draft_contents,
+            &slot_ctx,
+            &AnthropicSanitizerConfig::default(),
+            &cfg_contents,
+            "k1",
+            Some("sess-place-contents"),
+            2000,
+        )
+        .unwrap();
+        if let Some((ch, mut c)) = commit2 {
+            assert!(
+                cache
+                    .lock()
+                    .unwrap()
+                    .confirm_for_channel(ch, &mut c, 2000, None)
+            );
+        }
+        assert!(draft_contents.directives().is_empty());
+        assert_eq!(draft_contents.items().len(), 2);
+
+        // Turn-2 continuation on `sess-place-contents` reuses Turn-1 `<attached_system_prompt>` cleanly.
+        let raw_cache_turn2 = make_wire_body(
+            &InboundEndpointKind::AnthropicMessages,
+            "Caller cached rule.",
+            "Hello cache.",
+            Some("Turn 2 follow-up."),
+            json!({}),
+        );
+        let parsed_turn2 = parse_normalized_for_endpoint(
+            &InboundEndpointKind::AnthropicMessages,
+            &raw_cache_turn2,
+            &HeaderMap::new(),
+        )
+        .unwrap();
+        let mut draft_t2 = AttemptDraft::from_shared(Arc::new(parsed_turn2));
+        run_sanitizer_with_prefix_cache(
+            &cache,
+            TargetChannel::GeminiCrag,
+            &mut draft_t2,
+            &slot_ctx,
+            &AnthropicSanitizerConfig::default(),
+            &cfg_contents,
+            "k1",
+            Some("sess-place-contents"),
+            3000,
+        )
+        .unwrap();
+        assert!(draft_t2.directives().is_empty());
+        assert_eq!(draft_t2.items().len(), 4);
+
+        // Existing session hot-reload keeps both segments coherently locked (never half-mixed).
+        let mut draft_locked = AttemptDraft::from_shared(shared_cache);
+        run_sanitizer_with_prefix_cache(
+            &cache,
+            TargetChannel::GeminiCrag,
+            &mut draft_locked,
+            &slot_ctx,
+            &AnthropicSanitizerConfig::default(),
+            &cfg_contents,
+            "k1",
+            Some("sess-place-append"),
+            4000,
+        )
+        .unwrap();
+        assert_eq!(draft_locked.directives().len(), 1);
+        assert_eq!(draft_locked.items().len(), 1);
     }
 }
