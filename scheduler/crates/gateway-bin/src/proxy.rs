@@ -1095,7 +1095,7 @@ fn classify_inbound_http_route(method: &Method, uri: &Uri) -> Option<InboundEndp
         "/v1/messages/count_tokens" | "/messages/count_tokens" => {
             Some(InboundEndpointKind::AnthropicCountTokens)
         }
-        "/v1/chat/completions" | "/chat/completions" | "/v1/completions" | "/completions" => {
+        "/v1/chat/completions" | "/chat/completions" => {
             Some(InboundEndpointKind::OpenAiChatCompletions)
         }
         "/v1/responses" | "/responses" => Some(InboundEndpointKind::OpenAiResponsesHttp),
@@ -1254,6 +1254,10 @@ async fn handle_anthropic_shadow(
         let bytes_clone = raw_bytes.clone();
         tokio::spawn(async move {
             let routing = dp.fleet_store.routing();
+            let shadow_tail_text = gateway_proto::wire::anthropic::AnthropicWireParser
+                .extract_facts(&bytes_clone, &headers)
+                .map(|f| f.tail_text_8kb)
+                .unwrap_or_default();
             let inbound = match parse_anthropic_inbound(bytes_clone) {
                 Ok(parsed) => parsed,
                 Err(e) => {
@@ -1306,7 +1310,7 @@ async fn handle_anthropic_shadow(
                     device_id,
                     client_ip: extract_client_ip(&headers),
                     headers: flatten_headers_lowercase(&headers),
-                    messages_tail_text: String::new(),
+                    messages_tail_text: shadow_tail_text,
                 };
                 match dp.pre_dispatch.evaluate(&input).await {
                     Ok(PreDispatchDecision::Allow) => "allow",
@@ -2688,6 +2692,136 @@ async fn handle_agent_sessions_http(
     }
 }
 
+fn is_responses_websocket_enabled(routing_raw: &serde_json::Value) -> bool {
+    let root = routing_raw
+        .get("routing")
+        .filter(|v| v.is_object())
+        .unwrap_or(routing_raw);
+    let ws_ok = root
+        .get("websocket")
+        .and_then(|w| w.get("enabled"))
+        .and_then(serde_json::Value::as_bool)
+        != Some(false);
+    let codex_ws_ok = root
+        .get("codex")
+        .and_then(|c| c.get("websocket"))
+        .and_then(|w| w.get("enabled"))
+        .and_then(serde_json::Value::as_bool)
+        != Some(false);
+    ws_ok && codex_ws_ok
+}
+
+fn codex_upstream_transport_is_http(routing_raw: &serde_json::Value) -> bool {
+    if !is_responses_websocket_enabled(routing_raw) {
+        return true;
+    }
+    let root = routing_raw
+        .get("routing")
+        .filter(|v| v.is_object())
+        .unwrap_or(routing_raw);
+    root.get("codex")
+        .and_then(|c| c.get("upstream_transport"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http"))
+}
+
+fn ws_response_failed_frame(code: &str, message: impl Into<String>) -> String {
+    json!({
+        "type": "response.failed",
+        "sequence_number": 0,
+        "response": {
+            "object": "response",
+            "status": "failed",
+            "error": {
+                "code": code,
+                "message": message.into(),
+            }
+        }
+    })
+    .to_string()
+}
+
+async fn authenticate_ws_turn(
+    dp: &GatewayDataPlane,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    raw_token: &str,
+) -> Result<ApiKeyAuthRecord, (&'static str, String)> {
+    if raw_token.is_empty() {
+        return Err(("authentication_error", "Missing API key".to_owned()));
+    }
+    let api_key = match dp.auth_store.authenticate_api_key(raw_token).await {
+        Ok(Some(rec)) => rec,
+        Ok(None) => return Err(("authentication_error", "Invalid API key".to_owned())),
+        Err(e) => {
+            warn!(error = %e, "AuthStore error on Responses WebSocket turn");
+            return Err((
+                "auth_store_unavailable",
+                "Auth store unavailable".to_owned(),
+            ));
+        }
+    };
+    if let Some(limiter) = rate_limiter {
+        if limiter.check_authenticated(&api_key).is_err() {
+            return Err((
+                "gateway_rate_limit",
+                "Gateway rate limit exceeded. Retry later.".to_owned(),
+            ));
+        }
+    }
+    let now_ms = current_time_ms();
+    match check_api_key_quota(&api_key, now_ms) {
+        QuotaCheckVerdict::Allowed => {}
+        QuotaCheckVerdict::StatusDisabled { status } => {
+            return Err(("api_key_disabled", format!("API key status is {status}")));
+        }
+        QuotaCheckVerdict::Expired { expires_at } => {
+            return Err((
+                "api_key_expired",
+                format!("API key expired at {expires_at}"),
+            ));
+        }
+        QuotaCheckVerdict::RequestsQuotaExhausted { limit, used } => {
+            return Err((
+                "api_key_quota_exhausted",
+                format!("API key request quota exhausted ({used}/{limit})"),
+            ));
+        }
+        QuotaCheckVerdict::UsdQuotaExhausted { .. } => {
+            return Err(("quota_exhausted", "API key quota exhausted".to_owned()));
+        }
+        QuotaCheckVerdict::WindowExceeded { window, .. } => {
+            return Err((
+                "rate_limit_exceeded",
+                format!("API key {window} spend limit exceeded"),
+            ));
+        }
+    }
+    let rpm_limit = api_key.effective_rpm();
+    if rpm_limit > 0 {
+        match dp
+            .auth_store
+            .check_and_incr_rpm(api_key.id.as_str(), rpm_limit, now_ms)
+            .await
+        {
+            Ok(res) if res.allowed => {}
+            Ok(res) => {
+                return Err((
+                    "api_key_rate_limit",
+                    format!("API key rate limit exceeded ({}/min)", res.limit),
+                ));
+            }
+            Err(e) => {
+                warn!(error = %e, "AuthStore RPM check error on Responses WebSocket turn");
+                return Err((
+                    "rate_limiter_unavailable",
+                    "Rate limiter unavailable".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(api_key)
+}
+
 async fn handle_responses_websocket(
     state: &GatewayHttpState,
     req: Request,
@@ -2702,8 +2836,19 @@ async fn handle_responses_websocket(
         );
     };
 
+    if !is_responses_websocket_enabled(&dp.fleet_store.routing().raw) {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            403,
+            "websocket_disabled",
+            "Responses WebSocket is disabled",
+        );
+    }
+
     let (mut parts, _body) = req.into_parts();
-    let api_key = match authenticate_and_check_quota(
+    let raw_token =
+        extract_api_key_token_with_uri(&parts.headers, Some(&parts.uri)).unwrap_or_default();
+    if let Err(resp) = authenticate_and_check_quota(
         &dp,
         state.rate_limiter.as_ref(),
         &parts.headers,
@@ -2712,9 +2857,8 @@ async fn handle_responses_websocket(
     )
     .await
     {
-        Ok(rec) => rec,
-        Err(resp) => return resp,
-    };
+        return resp;
+    }
 
     let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
         Ok(u) => u,
@@ -2724,25 +2868,40 @@ async fn handle_responses_websocket(
     let headers = parts.headers;
     let path = parts.uri.path().to_owned();
     let platforms = to_enabled_target_platforms(state.dataplane_platforms);
+    let rate_limiter = state.rate_limiter.clone();
 
     ws.on_upgrade(move |socket| async move {
-        run_responses_ws_session(socket, dp, headers, path, api_key, platforms, inflight).await;
+        run_responses_ws_session(
+            socket,
+            dp,
+            headers,
+            path,
+            raw_token,
+            rate_limiter,
+            platforms,
+            inflight,
+        )
+        .await;
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "WebSocket session task owns socket, dataplane, auth token, rate limiter, and inflight guard"
+)]
 async fn run_responses_ws_session(
     mut socket: WebSocket,
     dp: GatewayDataPlane,
     headers: http::HeaderMap,
     path: String,
-    api_key: ApiKeyAuthRecord,
+    raw_token: String,
+    rate_limiter: Option<GatewayRateLimiter>,
     enabled_platforms: EnabledTargetPlatforms,
     _inflight: InflightGuard,
 ) {
     let client_ip = extract_client_ip(&headers);
     let device_id = extract_device_id(&headers, None);
     let mut turn_counter: u64 = 0;
-
     while let Some(Ok(msg)) = socket.recv().await {
         let frame_bytes: Vec<u8> = match msg {
             WsMessage::Text(utf8) => utf8.as_bytes().to_vec(),
@@ -2781,6 +2940,35 @@ async fn run_responses_ws_session(
         }
 
         turn_counter += 1;
+        let routing_snap = dp.fleet_store.routing();
+        if !is_responses_websocket_enabled(&routing_snap.raw) {
+            let fail_frame =
+                ws_response_failed_frame("websocket_disabled", "Responses WebSocket is disabled");
+            if socket
+                .send(WsMessage::Text(fail_frame.into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
+
+        let live_key = match authenticate_ws_turn(&dp, rate_limiter.as_ref(), &raw_token).await {
+            Ok(rec) => rec,
+            Err((code, msg)) => {
+                let fail_frame = ws_response_failed_frame(code, msg);
+                if socket
+                    .send(WsMessage::Text(fail_frame.into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+
         let parsed_res = OpenAiResponsesWireParser.parse_normalized(&frame_bytes, &headers);
         let mut parsed = match parsed_res {
             Ok(p) => p,
@@ -2813,6 +3001,20 @@ async fn run_responses_ws_session(
         // and store warmup directives/items in `PreviousResponseStore` for Turn 2 continuation!
         if parsed.passthrough.extra_fields.get("generate") == Some(&serde_json::Value::Bool(false))
         {
+            if codex_upstream_transport_is_http(&routing_snap.raw) {
+                let fail_frame = ws_response_failed_frame(
+                    "unsupported_prewarm",
+                    "generate=false warmup requires upstream WebSocket",
+                );
+                if socket
+                    .send(WsMessage::Text(fail_frame.into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
             dp.failover
                 .previous_responses()
                 .expand_into_request(&mut parsed);
@@ -2841,10 +3043,10 @@ async fn run_responses_ws_session(
         let conc_permit = match dp
             .auth_store
             .acquire_key_and_user_concurrency(
-                api_key.id.as_str(),
-                api_key.max_concurrency.unwrap_or(0),
-                api_key.owner_id.as_deref(),
-                api_key.effective_owner_max_concurrency(),
+                live_key.id.as_str(),
+                live_key.max_concurrency.unwrap_or(0),
+                live_key.owner_id.as_deref(),
+                live_key.effective_owner_max_concurrency(),
             )
             .await
         {
@@ -2886,7 +3088,7 @@ async fn run_responses_ws_session(
             path: path.clone(),
             headers: headers.clone(),
             raw_body: Bytes::from(frame_bytes),
-            api_key: api_key.clone(),
+            api_key: live_key,
             client_ip: client_ip.clone(),
             device_id: device_id.clone(),
             enabled_platforms,
