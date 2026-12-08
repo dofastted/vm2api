@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.0.62 — 2026-12-08 · CRAG V6 6.0.7 + Claude Code 2.1.337 全栈对齐、Config 1/2 提示词锁与 Gemini WAF 剥离（#3408, #3404）
+
+本版本为模块 1 发布，覆盖 CRAG V6 `6.0.7` 延续载荷升级与 Rust / Node / Web 全栈 Claude Code `2.1.337` 协议对齐。
+
+- **Rust 推理数据面 CC `2.1.337` 对齐与 Gemini WAF/ACP 修复**（#3408）：
+  - 对齐 Claude Code `2.1.337` 原生 compaction / subagent / advisor 协议特征与动态 UTC 日期目录；
+  - Config 1/2 池策略强制锁定 `official_passthrough=false`，同时合入 `#3316` 的 `gemini_native` / `gemini_waf` 剥离与 `acp_admission_v1` 字段补齐。
+- **Node/Web CC `2.1.337` 对齐与 CRAG `6.0.7` 载荷钉选**（#3404）：
+  - `deploy/payload.json` 与 `src/lib/admin/kernel-catalog.mjs` 钉选至已签发延续载荷 `payload-2026.12.08-crag-6.0.7`（CRAG V6 `6.0.7`，内嵌 Claude Code `2.1.337`，无密钥轮换）；
+  - 对齐 Node/Web 侧 SSE tool IDs、boilerplate 剥离、subagent headers 与锁定版本文案；
+  - 修复 `src/lib/oauth/guest-oauth-helper.mjs` 非 native 槽位默认向 `bin/kin-oauth-auth` 透传 `claude-code/2.1.337`，并迁移 `slot-machine-env.test.mjs` 遗留 SQLite 子测至 PG18。
+- **载荷与数据库**：无新增数据库迁移；`deploy/payload.json` 更新 CRAG V6 载荷至 `payload-2026.12.08-crag-6.0.7`（sha256 与签名校验通过），`cli-node` 继续钉选 `2.1.337`，`crag-debian13` 继续钉选 `1.1.0`。
+- **验证**：
+  - `#3408`：`cargo +1.86.0 fmt --check` / `clippy --workspace --all-targets -- -D warnings` / `test --workspace --locked` 全绿，GitHub Actions `rust` / `backend` / `ci` 全绿；
+  - `#3404`：本地 236/236 定向 Node/PG18 测试（含真实 `bin/kin-oauth-auth` 20/20）、Web `test:ci` 143/143 与 `tsc -b` 全绿，GitHub Actions `backend` / `web` / `ci` 全绿；
+  - 发布前执行 `node scripts/fetch-payload.mjs --dest /tmp/rel-payload-cache --skip-os --check` 校验延续载荷清单。
+
 ## 2.0.61 — 2026-12-08 · Go worker OAuth 原子日志、FromEnv/URL 校验与阻断分片读取修复（#3385）
 
 这一版只含 1 个 Go `worker/` OAuth 持久化、配置解析与出站协议处理修复合并（#3385）。

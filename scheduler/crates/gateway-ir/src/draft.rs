@@ -79,6 +79,9 @@ pub struct AttemptIdMap {
     /// `placeholder -> raw_sensitive_secret` (never printed in `Debug` output).
     redaction_placeholder_to_secret: HashMap<String, String>,
     redaction_secret_to_placeholder: HashMap<String, String>,
+    /// Active per-slot Feistel tool-ID seed (never printed in `Debug` output), used as fallback
+    /// when unmapping brand-new Turn-1 upstream `toolu_01*`/`srvtoolu_01*`/`mcptoolu_01*` IDs.
+    tool_id_seed: Option<String>,
 }
 
 impl fmt::Debug for AttemptIdMap {
@@ -93,6 +96,7 @@ impl fmt::Debug for AttemptIdMap {
                 "redaction_entries",
                 &format_args!("<{} redacted>", self.redaction_placeholder_to_secret.len()),
             )
+            .field("has_tool_id_seed", &self.tool_id_seed.is_some())
             .finish()
     }
 }
@@ -109,6 +113,19 @@ impl AttemptIdMap {
             && self.virtual_paths.is_empty()
             && self.git_shas.is_empty()
             && self.redaction_placeholder_to_secret.is_empty()
+            && self.tool_id_seed.is_none()
+    }
+
+    pub fn set_tool_id_seed(&mut self, seed: impl Into<String>) {
+        let s = seed.into();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            self.tool_id_seed = Some(trimmed.to_owned());
+        }
+    }
+
+    pub fn tool_id_seed(&self) -> Option<&str> {
+        self.tool_id_seed.as_deref()
     }
 
     // --- Tool Call IDs (e.g. Feistel `toolu_*` / cross-protocol sanitized IDs) ---

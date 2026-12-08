@@ -699,6 +699,13 @@ pub fn parse_vm_runtime_record(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
+    let persona_preset = obj
+        .get("persona_preset")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
     Some(VmRuntimeRecord {
         vm_id: CompactString::from(id),
         node_key,
@@ -717,6 +724,7 @@ pub fn parse_vm_runtime_record(
         schedulable,
         fingerprint_machine_id,
         virtual_cwd,
+        persona_preset,
     })
 }
 
@@ -900,4 +908,30 @@ async fn load_api_endpoints_pg(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_vm_runtime_record_extracts_per_vm_persona_preset() {
+        let with_preset = serde_json::json!({
+            "id": "vm-c1",
+            "type": "claude_vm",
+            "persona_preset": "official"
+        });
+        let rec = parse_vm_runtime_record(Path::new("/tmp/vms/vm-c1.json"), &with_preset)
+            .expect("vm record");
+        assert_eq!(rec.persona_preset.as_deref(), Some("official"));
+
+        let without_preset = serde_json::json!({
+            "id": "vm-default",
+            "type": "claude_vm",
+            "persona_preset": "   "
+        });
+        let rec2 = parse_vm_runtime_record(Path::new("/tmp/vms/vm-default.json"), &without_preset)
+            .expect("vm record");
+        assert_eq!(rec2.persona_preset, None);
+    }
 }

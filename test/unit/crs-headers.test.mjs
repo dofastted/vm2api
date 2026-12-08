@@ -544,3 +544,84 @@ test('2.1.337 x-claude-1p-request-class forwards only for verified official traf
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('N2: non-verified fallback propagates x-claude-code-parent-session-id (and subagent request-class when paired) without persisting to disk', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-cc-subagent-fallback-'))
+  try {
+    const identity = {
+      userAgent: 'claude-cli/2.1.337 (external, cli)',
+      callerSessionId: 'slot-session-sub',
+      fingerprint: { x_app: 'cli', stainless_os: 'Linux' },
+    }
+    const parentSid = '11111111-1111-4111-8111-111111111111'
+    const reqHeaders = {
+      'user-agent': 'Go-http-client/2.0',
+      'X-Claude-Code-Parent-Session-Id': parentSid,
+      'x-claude-code-request-class': 'subagent',
+      'x-claude-1p-request-class': 'subagent',
+      'x-claude-code-agent-id': 'spoof-agent-should-drop',
+    }
+    assert.equal(extractClaudeCodeHeaders(reqHeaders)['x-claude-code-parent-session-id'], parentSid)
+
+    // With identity (non-verified fallback)
+    const fallbackWithIdentity = resolveCrsHeaders(reqHeaders, dir, identity, 'claude-sonnet-5-5')
+    assert.equal(fallbackWithIdentity['x-claude-code-parent-session-id'], parentSid)
+    assert.equal(fallbackWithIdentity['x-claude-code-request-class'], 'subagent')
+    assert.equal(fallbackWithIdentity['x-claude-1p-request-class'], 'subagent')
+    assert.equal(fallbackWithIdentity['x-claude-code-agent-id'], undefined)
+
+    // Without identity (non-verified fallback)
+    const fallbackNoIdentity = resolveCrsHeaders(reqHeaders, dir, null, 'claude-sonnet-5-5')
+    assert.equal(fallbackNoIdentity['x-claude-code-parent-session-id'], parentSid)
+    assert.equal(fallbackNoIdentity['x-claude-code-request-class'], 'subagent')
+    assert.equal(fallbackNoIdentity['x-claude-1p-request-class'], 'subagent')
+
+    // Non-subagent request-class values (e.g. spoofed 'main') are NOT admitted on non-verified fallback
+    const spoofedMain = resolveCrsHeaders(
+      {
+        'user-agent': 'Go-http-client/2.0',
+        'x-claude-code-parent-session-id': parentSid,
+        'x-claude-1p-request-class': 'main',
+        'x-claude-code-request-class': 'main',
+      },
+      dir,
+      identity,
+      'claude-sonnet-5-5',
+    )
+    assert.equal(spoofedMain['x-claude-code-parent-session-id'], parentSid)
+    assert.equal(spoofedMain['x-claude-1p-request-class'], undefined)
+    assert.equal(spoofedMain['x-claude-code-request-class'], undefined)
+
+    // Control characters in parent-session-id are rejected
+    const badParent = resolveCrsHeaders(
+      {
+        'user-agent': 'Go-http-client/2.0',
+        'x-claude-code-parent-session-id': `${parentSid}\r\nx-evil: 1`,
+        'x-claude-1p-request-class': 'subagent',
+      },
+      dir,
+      identity,
+      'claude-sonnet-5-5',
+    )
+    assert.equal(badParent['x-claude-code-parent-session-id'], undefined)
+    assert.equal(badParent['x-claude-1p-request-class'], undefined)
+
+    // Never persisted to kin-cc-headers.json even on verified official traffic
+    resolveCrsHeaders(
+      {
+        'user-agent': 'claude-cli/2.1.337 (external, cli)',
+        'anthropic-version': '2023-06-01',
+        'anthropic-beta': 'claude-code-20250219',
+        'x-claude-code-parent-session-id': parentSid,
+      },
+      dir,
+      identity,
+      'claude-sonnet-5-5',
+      { officialTraffic: true },
+    )
+    const stored = loadStoredHeaders(dir)
+    assert.equal(stored?.['x-claude-code-parent-session-id'], undefined)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

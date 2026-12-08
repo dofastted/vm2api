@@ -200,6 +200,16 @@ impl FlatStreamEvent {
                     *text = restore_mapped_text(id_map, text);
                 }
             }
+            Self::SealedThinking {
+                sealed:
+                    SealedBlob::Opaque {
+                        proto: crate::model::VendorProto::Anthropic,
+                        payload,
+                    },
+                ..
+            } => {
+                restore_anthropic_opaque_tool_ids(payload, id_map);
+            }
             _ => {}
         }
     }
@@ -209,6 +219,30 @@ fn restore_mapped_text(id_map: &AttemptIdMap, text: &str) -> String {
     let unmasked = id_map.unmask_redacted_text(text);
     let path_restored = id_map.restore_virtual_paths_in_text(&unmasked);
     id_map.restore_git_shas_in_text(&path_restored)
+}
+
+fn restore_anthropic_opaque_tool_ids(val: &mut Value, id_map: &AttemptIdMap) {
+    match val {
+        Value::Object(map) => {
+            for key in ["id", "tool_use_id", "parent_tool_use_id"] {
+                if let Some(Value::String(s)) = map.get_mut(key) {
+                    let restored = id_map.to_client_tool_id(s);
+                    if restored != s.as_str() {
+                        *s = restored.to_owned();
+                    }
+                }
+            }
+            if let Some(content) = map.get_mut("content") {
+                restore_anthropic_opaque_tool_ids(content, id_map);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                restore_anthropic_opaque_tool_ids(item, id_map);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Aggregated non-streaming response produced by [`FlatResultCollector`].
@@ -222,6 +256,8 @@ pub struct CollectedFlatResponse {
     pub stop_reason: FlatStopReason,
     pub stop_sequence: Option<String>,
     pub usage: FlatUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_iterations: Option<Vec<Value>>,
 }
 
 #[derive(Debug)]
@@ -260,6 +296,7 @@ pub struct FlatResultCollector {
     slots: BTreeMap<u32, BlockAccumulator>,
     search_results: Vec<(Option<String>, Value)>,
     usage: FlatUsage,
+    usage_iterations: Option<Vec<Value>>,
     stop_reason: Option<FlatStopReason>,
     stop_sequence: Option<String>,
     terminal_error: Option<CanonicalStreamError>,
@@ -268,6 +305,16 @@ pub struct FlatResultCollector {
 impl FlatResultCollector {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Record Anthropic `usage.iterations` (e.g. advisor iterations) without overwriting
+    /// a previously captured non-empty array with an empty one.
+    pub fn set_usage_iterations(&mut self, iterations: Option<Vec<Value>>) {
+        if let Some(iters) = iterations {
+            if !iters.is_empty() {
+                self.usage_iterations = Some(iters);
+            }
+        }
     }
 
     pub fn push(&mut self, event: FlatStreamEvent) {
@@ -539,6 +586,7 @@ impl FlatResultCollector {
             stop_reason,
             stop_sequence: self.stop_sequence,
             usage: self.usage,
+            usage_iterations: self.usage_iterations,
         })
     }
 }

@@ -3304,22 +3304,21 @@ fn resolve_crag_prompt_sections(
     routing_raw: &serde_json::Value,
     mode: CragPromptSpecMode,
 ) -> CragPromptSectionsSpec {
-    let compat = routing_raw.get("compatibility");
-    let env_enabled = compat
-        .and_then(|c| c.get("persona_env_enabled"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(mode == CragPromptSpecMode::OfficialFull);
+    let resolved = gateway_platform::cc_native::CcPromptSectionsConfig::from_routing_compat(
+        routing_raw,
+        mode.as_str(),
+    );
     CragPromptSectionsSpec {
-        core_prompt: true,
-        behavior_guidance: mode == CragPromptSpecMode::OfficialFull,
+        core_prompt: resolved.core_prompt,
+        behavior_guidance: resolved.behavior_guidance,
         environment: CragEnvironmentSectionSpec {
-            enabled: env_enabled,
-            instructions: env_enabled,
-            timezone: env_enabled,
-            locale: env_enabled,
-            model_extra: env_enabled,
-            timezone_value: None,
-            locale_value: None,
+            enabled: resolved.environment.enabled,
+            instructions: resolved.environment.instructions,
+            timezone: resolved.environment.timezone,
+            locale: resolved.environment.locale,
+            model_extra: resolved.environment.model_extra,
+            timezone_value: resolved.environment.timezone_value,
+            locale_value: resolved.environment.locale_value,
         },
     }
 }
