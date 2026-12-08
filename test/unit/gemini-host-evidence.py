@@ -635,6 +635,19 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             "quota_group": "gemini",
         }
 
+        # A quota-only image model must survive both an agy pull and an upstream refresh.
+        host.environments[OAUTH]["call_models"] = agy_models.copy()
+        host.environments[OAUTH]["account"]["models"] = agy_models.copy()
+        quota_only = pull_agy_models(agy_models)
+        assert quota_only["models"] == with_image, quota_only["models"]
+        assert host.environments[OAUTH]["call_models"] == with_image
+        assert image_model in {row["id"] for row in host.environments[OAUTH]["account"]["model_catalog"]}
+
+        quota_only = refresh_upstream({"models": [MODEL], "quotas": upstream_quotas})
+        assert quota_only["models"] == with_image, quota_only["models"]
+        assert host.environments[OAUTH]["call_models"] == with_image
+        assert image_model in {row["id"] for row in host.environments[OAUTH]["account"]["model_catalog"]}
+
         # Refresh keeps the agy text list and the image model the upstream read still lists.
         kept = refresh_upstream({"models": [MODEL, image_model, "gemini-legacy-from-api"], "quotas": upstream_quotas})
         assert kept["models"] == with_image, kept["models"]
