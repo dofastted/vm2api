@@ -3763,4 +3763,17 @@ mod inbound_waf_parity_tests {
         assert!(!no_platform.official, "{:?}", no_platform.fail_reasons);
         assert_ne!(no_platform.tier, OfficialCcTier::OfficialDirect);
     }
+
+    #[test]
+    fn find_id_reminder_close_handles_multibyte_utf8_attrs() {
+        let haystack =
+            "body </system-reminder 中—文🎉> rest </system-reminder id=\"0123456789abcdef\">";
+        let found = find_id_reminder_close(haystack, "0123456789abcdef");
+        assert!(found.is_some());
+        let no_match = find_id_reminder_close(
+            "DE.md — 全局配置（公共层） </system-reminder a—全局>",
+            "0123456789abcdef",
+        );
+        assert!(no_match.is_none());
+    }
 }

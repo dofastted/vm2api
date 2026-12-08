@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.0.78 — 2026-12-08 · Rust 数据面 UTF-8 切片防护收口与 observability_flusher panic 隔离（#3469）
+
+- **补齐剩余 UTF-8 多字节切片边界防护并为 `observability_flusher` 加上 `catch_unwind`**（#3469）：
+  - 改前：`gateway-upstream/src/pricing.rs` 的 `strip_preview_suffix`、`gateway-bin/src/p2_routes.rs` 的 `parse_iso_timestamp` 时区偏移解析直接按字节下标切 `&str`；`gateway-bin/src/wiring.rs` 中 `observability_flusher` 和 `gateway-store/src/observability.rs` 中单条证据序列化/脱敏未包 `catch_unwind`，异常 panic 会直接终止后台证据落盘循环。
+  - 改后：上述切片统一改用字节视图或 `.get(..)?` 边界检查，保留 `#3472` 的 `normalize_evidence_day` 路径穿越校验，并为 `observability_flusher` 及单条证据序列化/脱敏增加 `catch_unwind` 隔离与多字节 UTF-8 回归测试。
+- **验证**：
+  - WSL `cargo +1.86.0 fmt --check`、`cargo +1.86.0 clippy --workspace --all-targets -- -D warnings`、6 个相关 crate 单测（含 `gateway-upstream` 109/109、`gateway-bin`/`gateway-platform`/`gateway-proto`/`gateway-store`/`gateway-risk`）及 GitHub Actions `rust` / `ci` 全绿。
+
 ## 2.0.77 — 2026-12-08 · Rust 数据面剩余 UTF-8 多字节字符串切片 panic 清理与证据日期目录校验（#3472）
 
 - **清除 Rust 工作区剩余 6 处按字节下标切片 `&str` 的 panic，并校验证据日期目录格式**（#3472）：

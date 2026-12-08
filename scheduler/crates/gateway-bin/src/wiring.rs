@@ -902,7 +902,21 @@ impl WiredGatewayRuntime {
                             if *rx.borrow() {
                                 break;
                             }
-                            let _ = obs.flush().await;
+                            match futures_util::FutureExt::catch_unwind(
+                                std::panic::AssertUnwindSafe(obs.flush()),
+                            )
+                            .await
+                            {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(err)) => {
+                                    warn!(error = %err, "observability_flusher flush failed");
+                                }
+                                Err(_) => {
+                                    tracing::error!(
+                                        "observability_flusher caught panic during flush; continuing"
+                                    );
+                                }
+                            }
                         }
                     }
                 }
