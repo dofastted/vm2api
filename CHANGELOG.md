@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.50 — 2026-12-08 · Rust 代码围栏与 `<pasted_content>` 栈配对、Persona 带 ID 提醒/推理 token 保留及跨池回退 SSOT 修复（#3364）
+
+这一版只含 1 个纯 Rust IR / 协议 / 调度器边界修复合并（#3364）。
+
+- **代码围栏保护、Persona 提醒/计费掩码与跨池提示词回退 SSOT 修复（4 文件）**（#3364）：
+  - `scheduler/crates/gateway-ir/src/protection.rs` & `model.rs`：区分 CommonMark 行首缩进多行围栏（`is_fence_line_start` / `find_closing_fence`）与含反引号 info string 的同行反引号跨度，防止散文内联三反引号吞噬后续文本；`<pasted_content>` 改为大小写不敏感扫描并用显式 ID 栈正确配对嵌套与裸闭合标签。
+  - `scheduler/crates/gateway-proto/src/persona.rs`：新增 `match_reminder_open_tag` / `find_matching_reminder_close` 识别 CC 2.1.337+ 带 16–32 位 hex `id` 的 `<system-reminder>`；`hide_persona_usage_in_place` 按扣减 delta 维护 `total_tokens` 避免抹除 Gemini `thoughts_token_count` 等额外推理分项；`billing_prefix_match` 改为零分配字节比较。
+  - `scheduler/crates/scheduler-core/src/snapshot.rs`：`effective_pool_prompt_mode` 对 `ProviderScope::Openai | ProviderScope::Google` 统一返回 `SystemPromptMode::Passthrough`，与 `resolve_prompt_policy` 单一真源对齐（0 新增测试文件）。
+- **载荷与数据库**：本版无新增数据库迁移，无 `deploy/payload.json` 变更（继续钉选 `payload-2026.12.07-cli-node-2.1.337-ssot`、CRAG `payload-2026.12.07-crag-6.0.6` 与 `crag-debian13 1.1.0`），无 Node、Web 或 Go 改动。
+- **验证**：
+  - `#3364` 合并前完成 `cargo +1.86.0 fmt --check`、`clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（全工作区 **492/492 passed**）及 `protection.rs` / `snapshot.rs` 双路 Broken-by-hand 验证。
+
 ## 2.0.49 — 2026-12-08 · Rust 风控主体键与 Node SSOT 对齐、永久会话封禁保护及预调度双作用域回退修复（#3326）
 
 这一版只含 1 个纯 Rust 风控存储与预调度对齐修复合并（#3326）。
