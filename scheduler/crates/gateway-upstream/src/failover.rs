@@ -787,6 +787,7 @@ impl FailoverRunner {
                 vm_id: None,
                 started_at_ms: request_started_ms,
                 phase: CompactString::const_new("acquiring"),
+                ..InflightMeta::default()
             },
         );
 

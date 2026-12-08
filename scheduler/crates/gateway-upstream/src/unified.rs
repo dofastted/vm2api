@@ -68,9 +68,7 @@ use gateway_platform::cc_native::{
 use gateway_platform::codex_oauth::{
     CodexKernelEnvelopeConfig, CodexOAuthBuilder, ResponsesUpstreamEventDecoder,
 };
-use gateway_platform::gemini_native::{
-    GeminiNativeBuilder, GeminiUpstreamEventDecoder, derive_scoped_gemini_conversation_id,
-};
+use gateway_platform::gemini_native::{GeminiNativeBuilder, GeminiUpstreamEventDecoder};
 use gateway_platform::{DecodeError, PlatformBuilder, UnfitFeatureKey, UpstreamEventDecoder};
 use gateway_proto::wire::anthropic::{
     AnthropicCountTokensWireParser, AnthropicResponseRenderer, AnthropicStreamEncoder,
@@ -98,10 +96,12 @@ use gateway_proto::wire::{
 use gateway_proto::{
     BuildSegmentRecordInput, CacheTtl as ProtoCacheTtl, InboundGateOutcome, OfficialCcTier,
     PreparePrefixRequest, PreparedSanitizerPrefix, RawSseGateInput, SanitizerChannel,
-    SanitizerPrefixCommit, SseMode, SseProcessorConfig, SseStreamProcessor, SseTransformOptions,
-    SseTransformPlan, blocked_client_for, claude_code_only_from_routing, compute_policy_digest,
-    compute_segment_digest, evaluate_inbound_gates, evaluate_raw_sse_fast_path_parity,
-    materialize_cached_segment, parse_anthropic_inbound, uuid_from_seed,
+    SanitizerPrefixCommit, SessionIdentityInput, SseMode, SseProcessorConfig, SseStreamProcessor,
+    SseTransformOptions, SseTransformPlan, blocked_client_for, claude_code_only_from_routing,
+    compute_policy_digest, compute_segment_digest, evaluate_inbound_gates,
+    evaluate_raw_sse_fast_path_parity, materialize_cached_segment,
+    outbound_session_mode_from_routing, parse_anthropic_inbound,
+    resolve_scheduler_session_identity, session_context_discriminator, uuid_from_seed,
 };
 use gateway_risk::{
     GEMINI_429_BLOCK_MESSAGE, PreDispatchDecision, PreDispatchInput,
@@ -115,7 +115,7 @@ use gateway_sanitize::codex::CodexPreSanitizer;
 use gateway_sanitize::gemini_waf::{GeminiWafConfig, GeminiWafPreSanitizer};
 use gateway_sanitize::redactor::{NativeRedactor, RedactorConfig, SseRedactionRestorer};
 use gateway_store::{
-    ApiEndpointRecord, ApiKeyAuthRecord, BillingDelta, FleetSnapshotStore,
+    ApiEndpointRecord, ApiKeyAuthRecord, BillingDelta, FleetSnapshotStore, InflightMeta, LogSink,
     NO_ELIGIBLE_NODE_SENTINEL, RiskPrincipal, UsageLogRow,
 };
 use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
@@ -130,6 +130,115 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+/// RAII guard for unified data-plane live inflight tracking (`vm2api:live:inflight` +
+/// `vm2api:live:req:{id}`), mirroring Node `RequestLogger` + legacy `failover::InflightGuard`.
+/// Tracks `routing` -> `acquiring` -> `streaming` phase transitions and guarantees
+/// `LogSink::clear_inflight` on completion, error, abort, or task drop.
+struct UnifiedInflightGuard {
+    log_sink: Arc<dyn LogSink>,
+    request_id: CompactString,
+    meta: InflightMeta,
+    cleared: bool,
+}
+
+impl UnifiedInflightGuard {
+    fn start(log_sink: Arc<dyn LogSink>, meta: InflightMeta) -> Self {
+        let request_id = meta.request_id.clone();
+        log_sink.mark_inflight(request_id.as_str(), &meta);
+        Self {
+            log_sink,
+            request_id,
+            meta,
+            cleared: false,
+        }
+    }
+
+    fn update_phase(&mut self, mutate: impl FnOnce(&mut InflightMeta)) {
+        if self.cleared {
+            return;
+        }
+        mutate(&mut self.meta);
+        self.log_sink
+            .mark_inflight(self.request_id.as_str(), &self.meta);
+    }
+
+    fn clear_now(&mut self) {
+        if !self.cleared {
+            self.cleared = true;
+            self.log_sink.clear_inflight(self.request_id.as_str());
+        }
+    }
+}
+
+impl Drop for UnifiedInflightGuard {
+    fn drop(&mut self) {
+        self.clear_now();
+    }
+}
+
+#[derive(Clone, Debug)]
+struct UnifiedSchedulerIdentityResolution {
+    effective_pre_session_id: Option<CompactString>,
+    session_id_source: Option<CompactString>,
+    parent_session_id: Option<CompactString>,
+    is_ephemeral_probe: bool,
+    has_stable_session: bool,
+}
+
+fn resolve_unified_scheduler_identity(
+    ctx: &UnifiedRequestContext,
+    facts: &gateway_ir::RoutingFacts,
+    origin_pool_id: &PoolId,
+    effective_device_id: Option<&CompactString>,
+    inbound_body_json: &Value,
+    inbound_parent_session_id: Option<&CompactString>,
+    is_anthropic_count_tokens: bool,
+) -> UnifiedSchedulerIdentityResolution {
+    let resolved = resolve_scheduler_session_identity(&SessionIdentityInput {
+        request_id: ctx.request_id.as_str(),
+        pool_id: origin_pool_id.as_str(),
+        api_key_id: ctx.api_key.id.as_str(),
+        machine_id: effective_device_id.map(CompactString::as_str),
+        explicit_metadata_session_id: facts.session_key.as_deref().unwrap_or(""),
+        explicit_parent_session_id: inbound_parent_session_id.map(CompactString::as_str),
+        headers: &ctx.headers,
+        body_json: inbound_body_json,
+    });
+    let is_ephemeral_probe = is_anthropic_count_tokens
+        || (ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesWs
+            && resolved.is_ephemeral_probe);
+    let has_stable_session = matches!(
+        resolved.session_id_source.as_deref(),
+        Some("explicit" | "subagent" | "derived_multi_turn" | "derived_first_turn")
+    );
+    let effective_pre_session_id = if has_stable_session {
+        Some(resolved.session_id)
+    } else {
+        Some(CompactString::from(uuid::Uuid::new_v4().to_string()))
+    };
+    let session_id_source = resolved
+        .session_id_source
+        .or_else(|| Some(CompactString::const_new("generated_random")));
+    let parent_session_id = resolved
+        .parent_session_id
+        .or_else(|| inbound_parent_session_id.cloned());
+    UnifiedSchedulerIdentityResolution {
+        effective_pre_session_id,
+        session_id_source,
+        parent_session_id,
+        is_ephemeral_probe,
+        has_stable_session,
+    }
+}
+
+fn inbound_body_has_tools(val: &Value) -> bool {
+    match val.get("tools") {
+        Some(Value::Array(arr)) => !arr.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+        _ => false,
+    }
+}
 
 const MAX_PREV_RESPONSES: usize = 2_048;
 const PREV_RESPONSE_TTL: Duration = Duration::from_secs(30 * 60);
@@ -3153,8 +3262,30 @@ impl FailoverRunner {
             }
         }
 
-        // Step 1d: Zero-slot-hold `PreDispatchGate` using C4 bounded `tail_text_8kb` +
-        // `#3111` stateless `gemfp_<24hex>` derivation for Google routes without an explicit session!
+        // Step 1d: Unified `resolveSchedulerIdentity` across ALL protocols (Anthropic, OpenAI, Gemini)
+        // + `#3111` stateless `gemfp_<24hex>` strictly for Gemini refusal-guard ban keys +
+        // live `UnifiedInflightGuard` (`routing` phase) + zero-slot-hold `PreDispatchGate`!
+        let inbound_body_json =
+            serde_json::from_slice::<Value>(&ctx.raw_body).unwrap_or(Value::Null);
+        let inbound_parent_session_id =
+            extract_inbound_parent_session_id(&ctx.headers, &ctx.raw_body);
+        let is_anthropic_count_tokens =
+            ctx.endpoint_kind == InboundEndpointKind::AnthropicCountTokens;
+        let sched_identity = resolve_unified_scheduler_identity(
+            &ctx,
+            &facts,
+            &origin_pool_id,
+            effective_device_id.as_ref(),
+            &inbound_body_json,
+            inbound_parent_session_id.as_ref(),
+            is_anthropic_count_tokens,
+        );
+        let effective_pre_session_id = sched_identity.effective_pre_session_id;
+        let effective_session_id_source = sched_identity.session_id_source;
+        let effective_parent_session_id = sched_identity.parent_session_id;
+        let is_ephemeral_probe = sched_identity.is_ephemeral_probe;
+        let has_stable_scheduler_session = sched_identity.has_stable_session;
+
         let gemini_prefix_seed = if model_family == ModelFamily::Gemini {
             derive_gemini_prefix_seed_from_json(&ctx.raw_body)
                 .unwrap_or_else(|| facts.tail_text_8kb.clone())
@@ -3180,7 +3311,8 @@ impl FailoverRunner {
         } else {
             facts.requested_model.clone()
         };
-        let effective_pre_session_id: Option<CompactString> = facts
+        // Keep `gemfp_<24hex>` strictly for Gemini refusal-guard ban keys (NOT `scheduler_session_id`).
+        let gemini_ban_session_id: Option<CompactString> = facts
             .session_key
             .as_deref()
             .filter(|s| !s.is_empty())
@@ -3200,6 +3332,42 @@ impl FailoverRunner {
                 }
             });
 
+        let inflight_user_agent = ctx
+            .headers
+            .get(http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let mut inflight_guard = UnifiedInflightGuard::start(
+            Arc::clone(self.log_sink()),
+            InflightMeta {
+                request_id: ctx.request_id.clone(),
+                api_key_id: (!ctx.api_key.id.is_empty()).then(|| ctx.api_key.id.clone()),
+                owner_id: ctx.api_key.owner_id.clone(),
+                protocol: CompactString::from(ctx.endpoint_kind.log_protocol()),
+                model: CompactString::from(facts.requested_model.as_str()),
+                session_id: facts
+                    .session_key
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(CompactString::from)
+                    .or_else(|| effective_pre_session_id.clone()),
+                vm_id: None,
+                started_at_ms: self.engine().now_ms(),
+                phase: CompactString::const_new("routing"),
+                attempt_count: 0,
+                ttft_ms: None,
+                account_id: None,
+                outbound_session_id: None,
+                vm_owner_user_id: None,
+                stream: Some(facts.stream),
+                has_tools: Some(inbound_body_has_tools(&inbound_body_json)),
+                method: Some(CompactString::from(ctx.method.as_str())),
+                path: Some(CompactString::from(ctx.path.as_str())),
+                user_agent: inflight_user_agent,
+                client_ip: ctx.client_ip.clone(),
+            },
+        );
+
         let mut flat_hdrs = BTreeMap::new();
         for (k, v) in &ctx.headers {
             if let Ok(s) = v.to_str() {
@@ -3218,7 +3386,11 @@ impl FailoverRunner {
             api_key: &ctx.api_key,
             resolved_pool_id: Some(origin_pool_id.clone()),
             pool_jev_profile,
-            session_id: effective_pre_session_id.clone(),
+            session_id: if model_family == ModelFamily::Gemini {
+                gemini_ban_session_id.clone()
+            } else {
+                effective_pre_session_id.clone()
+            },
             device_id: effective_device_id.clone(),
             client_ip: ctx.client_ip.clone(),
             headers: flat_hdrs,
@@ -3304,8 +3476,6 @@ impl FailoverRunner {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let inbound_parent_session_id =
-            extract_inbound_parent_session_id(&ctx.headers, &ctx.raw_body);
         let materialize_images_cfg = routing_snap
             .raw
             .get("compatibility")
@@ -3314,13 +3484,9 @@ impl FailoverRunner {
             .unwrap_or(true);
 
         let mut shared_flat_opt: Option<Arc<NormalizedFlatRequest>> = None;
-        let session_id = facts
-            .session_key
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(CompactString::from)
-            .or_else(|| effective_pre_session_id.clone())
-            .unwrap_or_else(|| CompactString::from(format!("ephem_{}", ctx.request_id)));
+        let session_id = effective_pre_session_id
+            .clone()
+            .unwrap_or_else(|| CompactString::from(uuid::Uuid::new_v4().to_string()));
 
         let eff_cfg = self.config().resolve_with_routing(&routing_snap.raw);
         let account_cap = eff_cfg.effective_account_cap();
@@ -3354,8 +3520,6 @@ impl FailoverRunner {
         let mut active_lease: Option<(LeaseGuard, scheduler_proto::AcquireResponse)> = None;
         let mut last_canonical_err: Option<CanonicalStreamError> = None;
 
-        let is_anthropic_count_tokens =
-            ctx.endpoint_kind == InboundEndpointKind::AnthropicCountTokens;
         let pinned_node_key = if panel_diagnostics {
             resolve_pinned_node_key(&ctx.headers, model_family, self.fleet_store().as_ref())
         } else {
@@ -3436,7 +3600,8 @@ impl FailoverRunner {
             }
             let skip_session_gate = is_anthropic_count_tokens
                 || panel_diagnostics
-                || facts.session_key.is_none()
+                || is_ephemeral_probe
+                || !has_stable_scheduler_session
                 || codex_skip_session_gate;
             let continuing_node_keys = if !skip_session_gate
                 && model_family == ModelFamily::Claude
@@ -3475,12 +3640,9 @@ impl FailoverRunner {
                     effective_device_id.clone()
                 },
                 session_id: session_id.clone(),
-                session_id_source: facts
-                    .session_key
-                    .as_ref()
-                    .map(|_| CompactString::const_new("unified")),
-                parent_session_id: inbound_parent_session_id.clone(),
-                is_ephemeral_probe: is_anthropic_count_tokens || facts.session_key.is_none(),
+                session_id_source: effective_session_id_source.clone(),
+                parent_session_id: effective_parent_session_id.clone(),
+                is_ephemeral_probe,
                 no_queue: is_anthropic_count_tokens,
                 is_admin_diagnostic: panel_diagnostics,
                 pin_node_key: pinned_node_key.clone(),
@@ -3645,6 +3807,13 @@ impl FailoverRunner {
                 .as_ref()
                 .and_then(|v| v.account_id.clone())
                 .unwrap_or_else(|| node.node_id.clone());
+            inflight_guard.update_phase(|m| {
+                m.phase = CompactString::const_new("acquiring");
+                m.vm_id = Some(node.node_id.clone());
+                m.account_id = Some(account_id.clone());
+                m.vm_owner_user_id = vm_rec.as_ref().and_then(|v| v.owner_id.clone());
+                m.attempt_count = attempt_idx as u32;
+            });
             let sticky_switched = acquired
                 .prior_node_key
                 .as_ref()
@@ -3803,6 +3972,17 @@ impl FailoverRunner {
                     if let Some(ref oscope) = gemini_owner_scope_str {
                         extra.insert("owner_scope".to_owned(), Value::String(oscope.clone()));
                     }
+                    if let Some(ref sched_sid) = effective_pre_session_id {
+                        if !sched_sid.is_empty() {
+                            extra.insert(
+                                "scheduler_session_id".to_owned(),
+                                Value::String(sched_sid.to_string()),
+                            );
+                        }
+                    }
+                    if is_ephemeral_probe {
+                        extra.insert("is_ephemeral_probe".to_owned(), Value::Bool(true));
+                    }
                     populate_acp_extra_fields(&routing_snap.raw, target_channel, extra);
                 }
 
@@ -3919,6 +4099,8 @@ impl FailoverRunner {
                         &eff_cfg,
                         &routing_snap.raw,
                         effective_pre_session_id.as_deref(),
+                        acquired.stood_in,
+                        acquired.reset_generation,
                     )
                     .await;
 
@@ -4064,6 +4246,12 @@ impl FailoverRunner {
                 let attempt_outbound_session_id = attempt_meta.outbound_session_id;
                 let attempt_reasoning_effort = attempt_meta.reasoning_effort;
                 let attempt_has_tools = attempt_meta.has_tools;
+                inflight_guard.update_phase(|m| {
+                    m.outbound_session_id = attempt_outbound_session_id
+                        .as_deref()
+                        .map(CompactString::from);
+                    m.has_tools = Some(attempt_has_tools);
+                });
 
                 // Handle non-2xx upstream HTTP status.
                 if !up_status.is_success() {
@@ -4204,7 +4392,7 @@ impl FailoverRunner {
                             self.record_and_render_gemini_429_stop_loss(
                                 inbound_proto,
                                 &ctx,
-                                effective_pre_session_id.clone(),
+                                gemini_ban_session_id.clone(),
                                 effective_device_id.clone(),
                                 &gemini_ban_model,
                                 &gemini_prefix_seed,
@@ -4800,7 +4988,7 @@ impl FailoverRunner {
                                 self.record_and_render_gemini_429_stop_loss(
                                     inbound_proto,
                                     &ctx,
-                                    effective_pre_session_id.clone(),
+                                    gemini_ban_session_id.clone(),
                                     effective_device_id.clone(),
                                     &gemini_ban_model,
                                     &gemini_prefix_seed,
@@ -4992,6 +5180,10 @@ impl FailoverRunner {
                         let (lease_guard, _) = active_lease.take().expect("active lease present");
                         let _ = lease_guard.commit();
                         let raw_first_byte_ms = started_at.elapsed().as_millis() as i64;
+                        inflight_guard.update_phase(|m| {
+                            m.phase = CompactString::const_new("streaming");
+                            m.ttft_ms = Some(raw_first_byte_ms);
+                        });
 
                         let mut resp_headers = HeaderMap::new();
                         resp_headers.insert(
@@ -5042,6 +5234,7 @@ impl FailoverRunner {
                         };
 
                         tokio::spawn(async move {
+                            let mut inflight_guard = inflight_guard;
                             let mut truncated = false;
                             let mut protocol_error = match pre_commit_remainder {
                                 Some(chunk) => processor.push_chunk(&chunk).await.err(),
@@ -5270,6 +5463,7 @@ impl FailoverRunner {
                                 },
                             )
                             .await;
+                            inflight_guard.clear_now();
                         });
 
                         return Ok(UnifiedExecutionOutcome::Stream(GatewayStreamResponse {
@@ -5324,7 +5518,7 @@ impl FailoverRunner {
                                     self.record_and_render_gemini_429_stop_loss(
                                         inbound_proto,
                                         &ctx,
-                                        effective_pre_session_id.clone(),
+                                        gemini_ban_session_id.clone(),
                                         effective_device_id.clone(),
                                         &gemini_ban_model,
                                         &gemini_prefix_seed,
@@ -5357,6 +5551,10 @@ impl FailoverRunner {
                     let (lease_guard, _) = active_lease.take().expect("active lease present");
                     let _ = lease_guard.commit();
                     let generic_first_byte_ms = started_at.elapsed().as_millis() as i64;
+                    inflight_guard.update_phase(|m| {
+                        m.phase = CompactString::const_new("streaming");
+                        m.ttft_ms = Some(generic_first_byte_ms);
+                    });
 
                     let mut encoder = make_client_stream_encoder(&ctx.endpoint_kind);
                     encoder.set_service_tier(decoder.upstream_service_tier());
@@ -5419,6 +5617,7 @@ impl FailoverRunner {
                     };
 
                     tokio::spawn(async move {
+                        let mut inflight_guard = inflight_guard;
                         let mut restorer = SseRedactionRestorer::new();
                         let mut usage = FlatUsage::default();
                         let mut extra_billing = ExtraBillingUsage::default();
@@ -5693,6 +5892,7 @@ impl FailoverRunner {
                             },
                         )
                         .await;
+                        inflight_guard.clear_now();
                     });
 
                     return Ok(UnifiedExecutionOutcome::Stream(GatewayStreamResponse {
@@ -5752,6 +5952,8 @@ impl FailoverRunner {
             eff_cfg,
             routing_raw,
             None,
+            false,
+            0,
         )
         .await
     }
@@ -5810,6 +6012,8 @@ impl FailoverRunner {
         eff_cfg: &FailoverConfig,
         routing_raw: &Value,
         fallback_session_seed: Option<&str>,
+        stood_in: bool,
+        reset_generation: u64,
     ) -> Result<
         (
             StatusCode,
@@ -5855,6 +6059,30 @@ impl FailoverRunner {
                     .get("compatibility")
                     .and_then(|c| c.get("eager_tool_streaming"))
                     .and_then(Value::as_bool);
+                let outbound_session_mode = outbound_session_mode_from_routing(routing_raw);
+                let base_epoch = format!(
+                    "{}:{}",
+                    if stood_in { "standin" } else { "vm" },
+                    slot_ctx.slot_id
+                );
+                let acct_epoch = format!("{base_epoch}:{}", slot_ctx.account_id);
+                let outbound_epoch = if reset_generation > 0 {
+                    format!("{acct_epoch}:rg{reset_generation}")
+                } else {
+                    acct_epoch
+                };
+                let slot_epoch = vm_rec
+                    .map_or(0, |v| v.slot_epoch)
+                    .saturating_add(reset_generation);
+                let user_agent = ctx
+                    .headers
+                    .get(http::header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok());
+                let client_discriminator = session_context_discriminator(
+                    ctx.client_ip.as_deref(),
+                    user_agent,
+                    Some(ctx.api_key.id.as_str()),
+                );
                 let build_opts = CcNativeBuildOptions {
                     emit_fixed_system_on_crag: http_mock.is_some(),
                     eager_tool_streaming: explicit_eager,
@@ -5863,6 +6091,18 @@ impl FailoverRunner {
                         effective_preset_for_sections,
                     )),
                     zero_billing: Some(CcZeroBillingConfig::from_routing_compat(routing_raw)),
+                    outbound_session_mode: Some(outbound_session_mode.to_owned()),
+                    session_id_seed: vm_rec
+                        .and_then(|v| v.session_id_seed.as_ref())
+                        .map(|s| s.to_string()),
+                    slot_epoch,
+                    outbound_epoch: Some(outbound_epoch),
+                    scheduler_session_id: fallback_session_seed
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    strict_passthrough: slot_ctx.official_passthrough && !slot_ctx.fixed_official,
+                    client_discriminator: Some(client_discriminator),
                     ..CcNativeBuildOptions::default()
                 };
                 let outbound = CcNativeBuilder::new()
@@ -6146,34 +6386,12 @@ impl FailoverRunner {
                         .dispatch_gemini(vm_rec, &fallback, fb_timeout, idle_timeout)
                         .await?;
                 }
-                let outbound_session_id = envelope_conv_id
-                    .or_else(|| {
-                        resp.headers
-                            .get("x-craggemini-conversation-id")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| session_id_for_log(Some(s)))
-                    })
-                    .or_else(|| {
-                        let seed = draft
-                            .facts()
-                            .session_key
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .or_else(|| {
-                                fallback_session_seed
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                            })?;
-                        let extra = &draft.passthrough().extra_fields;
-                        Some(derive_scoped_gemini_conversation_id(
-                            extra.get("owner_scope").and_then(Value::as_str),
-                            extra.get("pool_id").and_then(Value::as_str),
-                            extra.get("api_key_id").and_then(Value::as_str),
-                            slot_ctx.account_id.as_str(),
-                            seed,
-                        ))
-                    });
+                let outbound_session_id = envelope_conv_id.or_else(|| {
+                    resp.headers
+                        .get("x-craggemini-conversation-id")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| session_id_for_log(Some(s)))
+                });
                 let attempt_meta = DispatchedAttemptMeta {
                     upstream_model: upstream_model.clone(),
                     outbound_session_id,
@@ -9047,5 +9265,212 @@ mod tests {
         .unwrap();
         assert_eq!(draft_locked.directives().len(), 1);
         assert_eq!(draft_locked.items().len(), 1);
+    }
+
+    #[test]
+    fn unified_scheduler_identity_sets_non_ephemeral_sticky_and_gate_for_stateless_anthropic_and_gemini()
+     {
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("key_stateless_1"),
+            owner_id: Some(CompactString::const_new("user_1")),
+            ..ApiKeyAuthRecord::default()
+        };
+
+        // 1. Stateless Anthropic multi-turn request -> `is_ephemeral_probe == false`,
+        //    `has_stable_session == true` (`skip_session_gate == false`), deterministic UUIDv4.
+        let anth_body = json!({
+            "model": "claude-sonnet-4-6",
+            "system": "You are a helpful coding assistant for project Helios.",
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "user", "content": "Inspect unified.rs sticky routing."},
+                {"role": "assistant", "content": "Looking at unified.rs."},
+                {"role": "user", "content": "Fix skip_session_gate."}
+            ]
+        });
+        let anth_ctx = UnifiedRequestContext {
+            request_id: CompactString::const_new("gw_anth_1"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(serde_json::to_vec(&anth_body).unwrap()),
+            api_key: api_key.clone(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+        let anth_facts =
+            gateway_ir::RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-4-6", true);
+        let anth_res = resolve_unified_scheduler_identity(
+            &anth_ctx,
+            &anth_facts,
+            &PoolId::const_new("__virtual_claude__"),
+            None,
+            &anth_body,
+            None,
+            false,
+        );
+        assert!(!anth_res.is_ephemeral_probe);
+        assert!(anth_res.has_stable_session);
+        assert_eq!(
+            anth_res.session_id_source.as_deref(),
+            Some("derived_multi_turn")
+        );
+        let anth_sid = anth_res.effective_pre_session_id.as_deref().unwrap();
+        assert!(!anth_sid.starts_with("ephem_"));
+        assert!(!anth_sid.starts_with("gemfp_"));
+        assert_eq!(anth_sid.len(), 36);
+
+        // 2. Stateless Gemini multi-turn request -> `is_ephemeral_probe == false`,
+        //    `has_stable_session == true` (`skip_session_gate == false`), pure UUIDv4 (NOT `gemfp_`).
+        let gem_body = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "Explain how CRAGGemini ACP session reuse achieves prompt cache hits."}]},
+                {"role": "model", "parts": [{"text": "CRAGGemini reuses ACP sessions by conversation_id."}]},
+                {"role": "user", "parts": [{"text": "Verify Turn 2 cache_read_tokens."}]}
+            ]
+        });
+        let gem_ctx = UnifiedRequestContext {
+            request_id: CompactString::const_new("gw_gem_1"),
+            endpoint_kind: InboundEndpointKind::Gemini {
+                path_and_query: "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+                    .to_owned(),
+            },
+            method: "POST".to_owned(),
+            path: "/v1beta/models/gemini-2.5-pro:streamGenerateContent".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(serde_json::to_vec(&gem_body).unwrap()),
+            api_key,
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+        let gem_facts = gateway_ir::RoutingFacts::new(WireProtocol::Gemini, "gemini-2.5-pro", true);
+        let gem_res = resolve_unified_scheduler_identity(
+            &gem_ctx,
+            &gem_facts,
+            &PoolId::const_new("__virtual_gemini__"),
+            None,
+            &gem_body,
+            None,
+            false,
+        );
+        assert!(!gem_res.is_ephemeral_probe);
+        assert!(gem_res.has_stable_session);
+        assert_eq!(
+            gem_res.session_id_source.as_deref(),
+            Some("derived_multi_turn")
+        );
+        let gem_sid = gem_res.effective_pre_session_id.as_deref().unwrap();
+        assert!(!gem_sid.starts_with("gemfp_"));
+        assert!(!gem_sid.starts_with("ephem_"));
+        assert_eq!(gem_sid.len(), 36);
+
+        // 3. True short Gemini probe without tools -> `is_ephemeral_probe == true`, `has_stable_session == false`.
+        let probe_body = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+        });
+        let probe_res = resolve_unified_scheduler_identity(
+            &gem_ctx,
+            &gem_facts,
+            &PoolId::const_new("__virtual_gemini__"),
+            None,
+            &probe_body,
+            None,
+            false,
+        );
+        assert!(probe_res.is_ephemeral_probe);
+        assert!(!probe_res.has_stable_session);
+        assert_eq!(
+            probe_res.session_id_source.as_deref(),
+            Some("generated_random")
+        );
+    }
+
+    #[test]
+    fn unified_inflight_guard_tracks_routing_acquiring_streaming_and_clears_on_drop() {
+        #[derive(Default)]
+        struct RecordingLogSink {
+            marks: Mutex<Vec<(String, InflightMeta)>>,
+            clears: Mutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LogSink for RecordingLogSink {
+            fn enqueue_usage(&self, _row: UsageLogRow) {}
+            fn enqueue_attempt(&self, _row: gateway_store::RequestAttemptRow) {}
+            fn enqueue_debug(&self, _row: gateway_store::RequestDebugRow) {}
+            fn mark_inflight(&self, req_id: &str, meta: &InflightMeta) {
+                self.marks
+                    .lock()
+                    .unwrap()
+                    .push((req_id.to_owned(), meta.clone()));
+            }
+            fn clear_inflight(&self, req_id: &str) {
+                self.clears.lock().unwrap().push(req_id.to_owned());
+            }
+            async fn drain(
+                &self,
+                _timeout: Duration,
+            ) -> Result<gateway_store::DrainStats, gateway_store::StoreError> {
+                Ok(gateway_store::DrainStats::default())
+            }
+        }
+
+        let sink = Arc::new(RecordingLogSink::default());
+        {
+            let mut guard = UnifiedInflightGuard::start(
+                Arc::clone(&sink) as Arc<dyn LogSink>,
+                InflightMeta {
+                    request_id: CompactString::const_new("gw_stream_live_1"),
+                    api_key_id: Some(CompactString::const_new("key_1")),
+                    owner_id: Some(CompactString::const_new("usr_1")),
+                    protocol: CompactString::const_new("anthropic.messages"),
+                    model: CompactString::const_new("claude-sonnet-4-6"),
+                    session_id: Some(CompactString::const_new("sess_1")),
+                    started_at_ms: 1_796_612_400_000,
+                    phase: CompactString::const_new("routing"),
+                    stream: Some(true),
+                    method: Some(CompactString::const_new("POST")),
+                    path: Some(CompactString::const_new("/v1/messages")),
+                    ..InflightMeta::default()
+                },
+            );
+            guard.update_phase(|m| {
+                m.phase = CompactString::const_new("acquiring");
+                m.vm_id = Some(CompactString::const_new("vm_7"));
+                m.account_id = Some(CompactString::const_new("acct_7"));
+                m.vm_owner_user_id = Some(CompactString::const_new("usr_vm"));
+                m.attempt_count = 1;
+            });
+            guard.update_phase(|m| {
+                m.outbound_session_id = Some(CompactString::const_new("out_sess_7"));
+                m.has_tools = Some(true);
+            });
+            guard.update_phase(|m| {
+                m.phase = CompactString::const_new("streaming");
+                m.ttft_ms = Some(285);
+            });
+            assert!(sink.clears.lock().unwrap().is_empty());
+        } // Drop automatically triggers `clear_inflight` once!
+
+        let marks = sink.marks.lock().unwrap();
+        assert_eq!(marks.len(), 4);
+        assert_eq!(marks[0].1.phase, "routing");
+        assert_eq!(marks[1].1.phase, "acquiring");
+        assert_eq!(marks[1].1.vm_id.as_deref(), Some("vm_7"));
+        assert_eq!(marks[1].1.account_id.as_deref(), Some("acct_7"));
+        assert_eq!(marks[1].1.attempt_count, 1);
+        assert_eq!(
+            marks[2].1.outbound_session_id.as_deref(),
+            Some("out_sess_7")
+        );
+        assert_eq!(marks[2].1.has_tools, Some(true));
+        assert_eq!(marks[3].1.phase, "streaming");
+        assert_eq!(marks[3].1.ttft_ms, Some(285));
+
+        let clears = sink.clears.lock().unwrap();
+        assert_eq!(clears.as_slice(), &["gw_stream_live_1"]);
     }
 }
