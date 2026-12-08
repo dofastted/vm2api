@@ -133,12 +133,46 @@ function normalizeModelIds(raw: unknown): string[] {
   return out
 }
 
+const DEFAULT_PROBE_PROMPTS = [
+  'hi',
+  'hello',
+  'ping',
+  'pong',
+  'test',
+  'ok',
+  'check',
+  'alive',
+  'ready',
+  'status',
+  'health',
+  '健康',
+  '你好',
+  '测试',
+  '在吗',
+] as const
+
 function hasExplicitPlatformBlocks(probe: Obj): boolean {
   return (
     (probe.anthropic != null && typeof probe.anthropic === 'object') ||
     (probe.openai != null && typeof probe.openai === 'object') ||
-    (probe.google != null && typeof probe.google === 'object')
+    (probe.google != null && typeof probe.google === 'object') ||
+    (probe.cache_default != null && typeof probe.cache_default === 'object') ||
+    Object.prototype.hasOwnProperty.call(probe, 'realtime_probe')
   )
+}
+
+function normalizePromptTags(raw: unknown): string[] {
+  const src = Array.isArray(raw) ? raw : [...DEFAULT_PROBE_PROMPTS]
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of src) {
+    const s = String(item ?? '').trim()
+    const key = s.toLowerCase()
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    out.push(s)
+  }
+  return out.length > 0 ? out : [...DEFAULT_PROBE_PROMPTS]
 }
 
 function readPlatformDraft(probe: Obj, meta: PlatformMeta): PlatformDraft {
@@ -407,12 +441,353 @@ export function HealthPane(props: HealthPaneProps) {
           </SettingRow>
         </CardContent>
       </Card>
+      <ProbeDefaultsAndMatchCard
+        probe={probe}
+        onProbeReplace={onHealthProbeChange}
+      />
       <PlatformHealthCacheSection
         probe={probe}
         onProbeReplace={onHealthProbeChange}
       />
       <SignatureRepairCard failover={failover} />
     </>
+  )
+}
+
+function ProbeDefaultsAndMatchCard({
+  probe,
+  onProbeReplace,
+}: {
+  probe: Obj
+  onProbeReplace: (next: Obj) => void
+}) {
+  const [newPrompt, setNewPrompt] = useState('')
+  const cacheDefault = obj(probe.cache_default)
+  const usage = obj(cacheDefault.usage)
+  const match = obj(probe.match)
+
+  const defaultEnabled = cacheDefault.enabled === true
+  const realtimeEnabled = probe.realtime_probe !== false
+  const preferLiveSnapshot = cacheDefault.prefer_live_snapshot !== false
+  const defaultText = String(cacheDefault.text ?? 'ok')
+  const pongText = String(cacheDefault.pong_text ?? 'pong')
+  const inputTokens = Number(usage.input_tokens ?? 8)
+  const outputTokens = Number(usage.output_tokens ?? 2)
+
+  const matchMaxTokens = Number(match.max_tokens ?? 48)
+  const matchMaxChars = Number(match.max_prompt_chars ?? 80)
+  const instructionalProbes = match.instructional_probes !== false
+  const prompts = normalizePromptTags(match.prompts)
+
+  const anyPlatformEnabled =
+    obj(probe.anthropic).enabled === true ||
+    obj(probe.openai).enabled === true ||
+    obj(probe.google).enabled === true
+
+  const updateProbe = (patch: Obj) => {
+    const nextCacheDefault =
+      patch.cache_default && typeof patch.cache_default === 'object'
+        ? obj(patch.cache_default)
+        : cacheDefault
+    onProbeReplace({
+      ...probe,
+      ...patch,
+      enabled: anyPlatformEnabled || nextCacheDefault.enabled === true,
+    })
+  }
+
+  const updateCacheDefault = (patch: Obj) => {
+    updateProbe({
+      cache_default: {
+        enabled: defaultEnabled,
+        text: defaultText,
+        pong_text: pongText,
+        prefer_live_snapshot: preferLiveSnapshot,
+        usage: { input_tokens: inputTokens, output_tokens: outputTokens },
+        ...cacheDefault,
+        ...patch,
+      },
+    })
+  }
+
+  const updateMatch = (patch: Obj) => {
+    updateProbe({
+      match: {
+        max_tokens: matchMaxTokens,
+        max_prompt_chars: matchMaxChars,
+        prompts,
+        instructional_probes: instructionalProbes,
+        ...match,
+        ...patch,
+      },
+    })
+  }
+
+  const addPromptKeyword = () => {
+    const token = newPrompt.trim()
+    if (!token) return
+    updateMatch({ prompts: normalizePromptTags([...prompts, token]) })
+    setNewPrompt('')
+  }
+
+  const removePromptKeyword = (target: string) => {
+    const next = prompts.filter(
+      (item) => item.toLowerCase() !== target.toLowerCase()
+    )
+    if (next.length > 0) updateMatch({ prompts: next })
+  }
+
+  const pureDefaultMode = defaultEnabled && !realtimeEnabled
+
+  return (
+    <Card>
+      <CardHeader className='flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between'>
+        <div className='space-y-1'>
+          <div className='flex flex-wrap items-center gap-2'>
+            <CardTitle>探针检测与缓存结果默认值</CardTitle>
+            <Badge variant={defaultEnabled ? 'default' : 'secondary'}>
+              {defaultEnabled ? '全局默认值：已启用' : '全局默认值：已关闭'}
+            </Badge>
+            <Badge variant={realtimeEnabled ? 'outline' : 'secondary'}>
+              {realtimeEnabled ? '实时探测：已开启' : '实时探测：已关闭'}
+            </Badge>
+          </div>
+          <p className='text-xs text-muted-foreground'>
+            覆盖 Anthropic / OpenAI / Google
+            三端，支持自定义健康与探活默认返回值（如 ping/pong
+            自动应答、常规探活回 ok），并可独立关闭后台定时实时探测。
+          </p>
+        </div>
+        <Button
+          type='button'
+          size='sm'
+          variant={pureDefaultMode ? 'secondary' : 'outline'}
+          onClick={() =>
+            updateProbe({
+              realtime_probe: false,
+              cache_default: {
+                enabled: true,
+                text: defaultText.trim() || 'ok',
+                pong_text: pongText.trim() || 'pong',
+                prefer_live_snapshot: preferLiveSnapshot,
+                usage: {
+                  input_tokens: inputTokens,
+                  output_tokens: outputTokens,
+                },
+                ...cacheDefault,
+              },
+            })
+          }
+        >
+          {pureDefaultMode
+            ? '已处于纯默认模式（关实时探测）'
+            : '一键启用全局默认值（关实时探测）'}
+        </Button>
+      </CardHeader>
+      <CardContent className='divide-y'>
+        <SettingRow
+          label='全局启用健康+探针缓存默认值'
+          desc='开启后所有平台（Anthropic、OpenAI、Google）收到健康与探针请求时，在无实时快照或实时探测关闭的情况下直接返回完整本地默认响应（含合规 ID 与 usage），不再透传上游或报 503。'
+        >
+          <Switch
+            checked={defaultEnabled}
+            onCheckedChange={(checked) =>
+              updateCacheDefault({ enabled: checked })
+            }
+            aria-label='全局启用健康与探针缓存默认值'
+          />
+        </SettingRow>
+
+        <SettingRow
+          label='启用实时探测'
+          desc='控制后台定时与启动时主动向真实上游发送探活；关闭后仅停止自动实时探测，不影响已启用缓存与默认值的本地应答，仍可手动点击「立即探测」。'
+        >
+          <Switch
+            checked={realtimeEnabled}
+            onCheckedChange={(checked) =>
+              updateProbe({ realtime_probe: checked })
+            }
+            aria-label='启用实时探测'
+          />
+        </SettingRow>
+
+        <SettingRow
+          label='优先回放有效实时快照'
+          desc='当存在未过期的实时探测快照时优先回放；对「Reply with pong」等明确指定返回词的探针仍会自动应答 pong 默认值。'
+        >
+          <Switch
+            checked={preferLiveSnapshot}
+            onCheckedChange={(checked) =>
+              updateCacheDefault({ prefer_live_snapshot: checked })
+            }
+            aria-label='优先回放有效实时快照'
+          />
+        </SettingRow>
+
+        <div className='grid gap-4 py-3.5 sm:grid-cols-2 lg:grid-cols-4'>
+          <label className='space-y-1.5 text-xs'>
+            <span className='block font-medium text-foreground'>
+              常规探针默认文本
+            </span>
+            <Input
+              value={defaultText}
+              maxLength={200}
+              aria-label='常规探针默认文本'
+              onChange={(event) =>
+                updateCacheDefault({ text: event.target.value })
+              }
+            />
+          </label>
+          <label className='space-y-1.5 text-xs'>
+            <span className='block font-medium text-foreground'>
+              Ping/Pong 探针回复文本
+            </span>
+            <Input
+              value={pongText}
+              maxLength={200}
+              aria-label='Ping/Pong 探针回复文本'
+              onChange={(event) =>
+                updateCacheDefault({ pong_text: event.target.value })
+              }
+            />
+          </label>
+          <label className='space-y-1.5 text-xs'>
+            <span className='block font-medium text-foreground'>
+              默认 Input Tokens
+            </span>
+            <DeferredIntInput
+              min={0}
+              max={100000}
+              fallback={8}
+              value={inputTokens}
+              onCommit={(next) =>
+                updateCacheDefault({
+                  usage: { input_tokens: next, output_tokens: outputTokens },
+                })
+              }
+              aria-label='默认 Input Tokens'
+            />
+          </label>
+          <label className='space-y-1.5 text-xs'>
+            <span className='block font-medium text-foreground'>
+              默认 Output Tokens
+            </span>
+            <DeferredIntInput
+              min={0}
+              max={100000}
+              fallback={2}
+              value={outputTokens}
+              onCommit={(next) =>
+                updateCacheDefault({
+                  usage: { input_tokens: inputTokens, output_tokens: next },
+                })
+              }
+              aria-label='默认 Output Tokens'
+            />
+          </label>
+        </div>
+
+        <div className='space-y-3 py-3.5'>
+          <div className='flex flex-wrap items-center justify-between gap-3'>
+            <div>
+              <p className='text-sm font-medium text-foreground'>
+                探针检测规则与关键词
+              </p>
+              <p className='text-xs text-muted-foreground'>
+                仅匹配单轮无工具、无系统提示词且不超限的轻探活；开启指令式探活可识别「Reply
+                with pong」「请回复 pong」等句子，正常对话不会被误判。
+              </p>
+            </div>
+            <label className='flex items-center gap-2 text-xs text-muted-foreground'>
+              <Switch
+                checked={instructionalProbes}
+                onCheckedChange={(checked) =>
+                  updateMatch({ instructional_probes: checked })
+                }
+                aria-label='识别指令式探活'
+              />
+              <span>识别指令式探活（如 Reply with pong）</span>
+            </label>
+          </div>
+
+          <div className='grid gap-4 sm:grid-cols-2'>
+            <label className='space-y-1.5 text-xs'>
+              <span className='block font-medium text-foreground'>
+                探针 max_tokens 上限
+              </span>
+              <DeferredIntInput
+                min={1}
+                max={4096}
+                fallback={48}
+                value={matchMaxTokens}
+                onCommit={(next) => updateMatch({ max_tokens: next })}
+                aria-label='探针 max_tokens 上限'
+              />
+            </label>
+            <label className='space-y-1.5 text-xs'>
+              <span className='block font-medium text-foreground'>
+                提示词字符数上限
+              </span>
+              <DeferredIntInput
+                min={1}
+                max={512}
+                fallback={80}
+                value={matchMaxChars}
+                onCommit={(next) => updateMatch({ max_prompt_chars: next })}
+                aria-label='提示词字符数上限'
+              />
+            </label>
+          </div>
+
+          <div className='flex flex-wrap items-center gap-1.5'>
+            {prompts.map((item) => (
+              <Badge
+                key={item}
+                variant='outline'
+                className='gap-1 font-mono text-[11px] font-normal'
+              >
+                <span>{item}</span>
+                {prompts.length > 1 ? (
+                  <button
+                    type='button'
+                    className='rounded-sm hover:text-destructive focus:ring-1 focus:ring-ring focus:outline-none'
+                    aria-label={`移除探针词 ${item}`}
+                    onClick={() => removePromptKeyword(item)}
+                  >
+                    <X className='size-3' aria-hidden />
+                  </button>
+                ) : null}
+              </Badge>
+            ))}
+          </div>
+
+          <div className='flex max-w-md gap-2'>
+            <Input
+              value={newPrompt}
+              placeholder='添加探针关键词，如 pong'
+              aria-label='添加探针关键词'
+              onChange={(event) => setNewPrompt(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault()
+                  addPromptKeyword()
+                }
+              }}
+            />
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              disabled={!newPrompt.trim()}
+              onClick={addPromptKeyword}
+            >
+              <Plus className='mr-1 size-3.5' aria-hidden />
+              添加
+            </Button>
+          </div>
+        </div>
+      </CardContent>
+    </Card>
   )
 }
 
@@ -466,9 +841,10 @@ function PlatformHealthCacheSection({
       nextDrafts.anthropic.enabled ||
       nextDrafts.openai.enabled ||
       nextDrafts.google.enabled
+    const cacheDefaultEnabled = obj(probe.cache_default).enabled === true
     onProbeReplace({
       ...probe,
-      enabled: anyEnabled,
+      enabled: anyEnabled || cacheDefaultEnabled,
       interval_sec: nextDrafts.anthropic.interval_sec,
       cache_ttl_sec: nextDrafts.anthropic.cache_ttl_sec,
       max_stale_sec: nextDrafts.anthropic.cache_ttl_sec,
@@ -502,11 +878,14 @@ function PlatformHealthCacheSection({
       <Card>
         <CardHeader className='flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between'>
           <div className='space-y-1'>
-            <div className='flex items-center gap-2'>
+            <div className='flex flex-wrap items-center gap-2'>
               <CardTitle>多平台健康缓存探测</CardTitle>
               <Badge variant={enabledCount > 0 ? 'default' : 'secondary'}>
                 已启用 {enabledCount}/3 平台
               </Badge>
+              {probe.realtime_probe === false ? (
+                <Badge variant='secondary'>实时探测已关闭</Badge>
+              ) : null}
             </div>
             <p className='text-xs text-muted-foreground'>
               Anthropic、OpenAI、Google

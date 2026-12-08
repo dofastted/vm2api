@@ -819,3 +819,76 @@ test('Google probe excludes quota-exhausted models and never records a bogus gem
   monitor.stop()
   emptyMonitor.stop()
 })
+
+test('createGeminiPublicHandler serves Google & ag-* probes from global cache_default when realtime_probe is off', async () => {
+  let schedulerCalls = 0
+  const finishedLogs = []
+  const monitor = createHealthProbeMonitor({
+    config: {
+      cache_default: { enabled: true, text: 'ok', pong_text: 'pong' },
+      realtime_probe: false,
+    },
+    runGeminiProbe: async () => {
+      throw new Error('realtime probe must not execute automatically when realtime_probe is false')
+    },
+  })
+  assert.deepEqual(monitor.start({ immediate: true }), {
+    started: false,
+    reason: 'realtime_probe_disabled',
+  })
+
+  const handler = createGeminiPublicHandler({
+    json: sendJson,
+    readBody: async (req) => req.body,
+    scheduler: {
+      catalog: async () => ({
+        accounts: [{ id: 'env-a' }],
+        models: [{ id: 'gemini-2.5-flash' }, { id: 'ag-claude-sonnet-4-6' }],
+      }),
+      stream: async () => {
+        schedulerCalls += 1
+        throw new Error('should not schedule probe')
+      },
+    },
+    requestLog: {
+      start: () => ({ request_id: 'req-gem-default-1', t0: Date.now() }),
+      finish: (_ctx, bag) => finishedLogs.push(bag),
+    },
+    getHealthMonitor: () => monitor,
+  })
+
+  {
+    const req = new EventEmitter()
+    req.method = 'POST'
+    req.url = '/v1beta/models/gemini-2.5-flash:generateContent'
+    req.headers = { 'user-agent': 'curl/8.5.0' }
+    req.apiKeyKind = 'managed'
+    req.apiKeyRecord = { id: 'k1', group_type: 'gemini' }
+    req.body = { contents: [{ role: 'user', parts: [{ text: 'Reply with pong' }] }] }
+    const res = makeRes()
+    await handler(req, res)
+    assert.equal(res.statusCode, 200)
+    const data = res.bodyJson()
+    assert.equal(data.modelVersion, 'gemini-2.5-flash')
+    assert.equal(data.candidates[0].content.parts[0].text, 'pong')
+    assert.equal(schedulerCalls, 0)
+    assert.equal(finishedLogs.at(-1).via, HEALTH_VIA_CACHE)
+  }
+
+  {
+    const req = new EventEmitter()
+    req.method = 'POST'
+    req.url = '/v1beta/models/ag-claude-sonnet-4-6:streamGenerateContent?alt=sse'
+    req.headers = { 'user-agent': 'curl/8.5.0' }
+    req.apiKeyKind = 'managed'
+    req.apiKeyRecord = { id: 'k1', group_type: 'gemini' }
+    req.body = { contents: [{ role: 'user', parts: [{ text: 'pong' }] }] }
+    const res = makeRes()
+    await handler(req, res)
+    assert.equal(res.statusCode, 200)
+    assert.match(res.bodyText(), /"text":"ok"/)
+    assert.equal(schedulerCalls, 0)
+  }
+
+  monitor.stop()
+})

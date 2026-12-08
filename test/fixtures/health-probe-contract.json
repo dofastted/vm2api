@@ -1,0 +1,307 @@
+{
+  "schema_version": 1,
+  "default_contract": {
+    "enabled": false,
+    "realtime_probe": true,
+    "cache_default": {
+      "enabled": false,
+      "text": "ok",
+      "pong_text": "pong",
+      "prefer_live_snapshot": true,
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 2
+      },
+      "model_fallback": {
+        "anthropic": "claude-haiku-4-5-20251001",
+        "openai": "gpt-5.4",
+        "google": "gemini-2.5-flash"
+      }
+    },
+    "match": {
+      "max_tokens": 48,
+      "max_prompt_chars": 80,
+      "prompts": [
+        "hi",
+        "hello",
+        "ping",
+        "pong",
+        "test",
+        "ok",
+        "check",
+        "alive",
+        "ready",
+        "status",
+        "health",
+        "健康",
+        "你好",
+        "测试",
+        "在吗"
+      ],
+      "instructional_probes": true,
+      "require_no_system": true,
+      "require_no_tools": true,
+      "require_single_user": true,
+      "skip_official": true,
+      "allow_missing_max_tokens": true,
+      "sub2api_account_test": true
+    },
+    "real_max_tokens": 64
+  },
+  "probe_shape_cases": [
+    {
+      "name": "anthropic short pong",
+      "protocol": "anthropic.messages",
+      "headers": { "user-agent": "curl/8.5" },
+      "body": {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 16,
+        "messages": [{ "role": "user", "content": "pong" }]
+      },
+      "expect_match": true,
+      "expect_reply_text": "ok"
+    },
+    {
+      "name": "anthropic short ping replies pong",
+      "protocol": "anthropic.messages",
+      "headers": { "user-agent": "curl/8.5" },
+      "body": {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 16,
+        "messages": [{ "role": "user", "content": "ping" }]
+      },
+      "expect_match": true,
+      "expect_reply_text": "pong"
+    },
+    {
+      "name": "anthropic instructional reply with pong",
+      "protocol": "anthropic.messages",
+      "headers": { "user-agent": "curl/8.5" },
+      "body": {
+        "model": "claude-haiku-4-5-20251001",
+        "max_tokens": 32,
+        "messages": [
+          {
+            "role": "user",
+            "content": [{ "type": "text", "text": "Reply with exactly one word, pong." }]
+          }
+        ]
+      },
+      "expect_match": true,
+      "expect_reply_text": "pong"
+    },
+    {
+      "name": "anthropic instructional chinese pong",
+      "protocol": "anthropic.messages",
+      "headers": { "user-agent": "curl/8.5" },
+      "body": {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 16,
+        "messages": [{ "role": "user", "content": "请回复 pong" }]
+      },
+      "expect_match": true,
+      "expect_reply_text": "pong"
+    },
+    {
+      "name": "anthropic chinese alive probe",
+      "protocol": "anthropic.messages",
+      "headers": { "user-agent": "curl/8.5" },
+      "body": {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 16,
+        "messages": [{ "role": "user", "content": "在吗" }]
+      },
+      "expect_match": true,
+      "expect_reply_text": "ok"
+    },
+    {
+      "name": "openai chat pong without max_tokens",
+      "protocol": "openai.chat",
+      "headers": { "user-agent": "openai-node/4" },
+      "body": {
+        "model": "gpt-5.4",
+        "messages": [{ "role": "user", "content": "pong" }]
+      },
+      "expect_match": true,
+      "expect_reply_text": "ok"
+    },
+    {
+      "name": "openai chat instructional reply pong",
+      "protocol": "openai.chat",
+      "headers": { "user-agent": "openai-node/4" },
+      "body": {
+        "model": "gpt-5.4",
+        "max_completion_tokens": 16,
+        "messages": [{ "role": "user", "content": "Reply with \"pong\"." }]
+      },
+      "expect_match": true,
+      "expect_reply_text": "pong"
+    },
+    {
+      "name": "openai responses short pong array input",
+      "protocol": "openai.responses",
+      "headers": { "user-agent": "codex-probe/1" },
+      "body": {
+        "model": "gpt-5.4",
+        "input": [
+          {
+            "role": "user",
+            "content": [{ "type": "input_text", "text": "Reply with pong" }]
+          }
+        ]
+      },
+      "expect_match": true,
+      "expect_reply_text": "pong"
+    },
+    {
+      "name": "openai responses connectivity check string input",
+      "protocol": "openai.responses",
+      "headers": { "user-agent": "curl/8.5" },
+      "body": {
+        "model": "gpt-5.4",
+        "input": "connectivity check"
+      },
+      "expect_match": true,
+      "expect_reply_text": "ok"
+    },
+    {
+      "name": "google gemini reply with pong",
+      "protocol": "google.gemini",
+      "headers": { "user-agent": "google-genai/1.0" },
+      "body": {
+        "model": "gemini-2.5-flash",
+        "contents": [
+          { "role": "user", "parts": [{ "text": "Reply with pong" }] }
+        ],
+        "generationConfig": { "maxOutputTokens": 16 }
+      },
+      "expect_match": true,
+      "expect_reply_text": "pong"
+    },
+    {
+      "name": "google gemini short check without maxOutputTokens",
+      "protocol": "google.gemini",
+      "headers": { "user-agent": "curl/8.5" },
+      "body": {
+        "model": "gemini-2.5-flash",
+        "contents": [
+          { "role": "user", "parts": [{ "text": "check" }] }
+        ]
+      },
+      "expect_match": true,
+      "expect_reply_text": "ok"
+    },
+    {
+      "name": "counterexample real prompt mentioning ping pong rejected",
+      "protocol": "anthropic.messages",
+      "headers": { "user-agent": "curl/8.5" },
+      "body": {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 16,
+        "messages": [{ "role": "user", "content": "Write a ping-pong game in Rust" }]
+      },
+      "expect_match": false
+    },
+    {
+      "name": "counterexample question about pong rejected",
+      "protocol": "openai.chat",
+      "headers": { "user-agent": "curl/8.5" },
+      "body": {
+        "model": "gpt-5.4",
+        "messages": [{ "role": "user", "content": "Why did pong fail?" }]
+      },
+      "expect_match": false
+    },
+    {
+      "name": "counterexample system prompt present rejected",
+      "protocol": "anthropic.messages",
+      "headers": { "user-agent": "curl/8.5" },
+      "body": {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 16,
+        "system": "Be helpful",
+        "messages": [{ "role": "user", "content": "pong" }]
+      },
+      "expect_match": false
+    },
+    {
+      "name": "counterexample tools present rejected",
+      "protocol": "openai.chat",
+      "headers": { "user-agent": "curl/8.5" },
+      "body": {
+        "model": "gpt-5.4",
+        "tools": [{ "type": "function", "function": { "name": "bash" } }],
+        "messages": [{ "role": "user", "content": "pong" }]
+      },
+      "expect_match": false
+    },
+    {
+      "name": "counterexample multi-turn rejected",
+      "protocol": "anthropic.messages",
+      "headers": { "user-agent": "curl/8.5" },
+      "body": {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 16,
+        "messages": [
+          { "role": "user", "content": "ping" },
+          { "role": "assistant", "content": "pong" },
+          { "role": "user", "content": "pong" }
+        ]
+      },
+      "expect_match": false
+    },
+    {
+      "name": "counterexample max_tokens exceeds threshold rejected",
+      "protocol": "anthropic.messages",
+      "headers": { "user-agent": "curl/8.5" },
+      "body": {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 64,
+        "messages": [{ "role": "user", "content": "pong" }]
+      },
+      "expect_match": false
+    },
+    {
+      "name": "counterexample multimodal image part rejected",
+      "protocol": "anthropic.messages",
+      "headers": { "user-agent": "curl/8.5" },
+      "body": {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              { "type": "text", "text": "pong" },
+              { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AA==" } }
+            ]
+          }
+        ]
+      },
+      "expect_match": false
+    },
+    {
+      "name": "counterexample real probe bypass header rejected",
+      "protocol": "anthropic.messages",
+      "headers": { "user-agent": "curl/8.5", "x-kin-health-real": "1" },
+      "body": {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 16,
+        "messages": [{ "role": "user", "content": "pong" }]
+      },
+      "expect_match": false
+    },
+    {
+      "name": "counterexample verified official CC rejected",
+      "protocol": "anthropic.messages",
+      "headers": { "user-agent": "claude-cli/2.1.63" },
+      "official_traffic": true,
+      "body": {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 16,
+        "messages": [{ "role": "user", "content": "pong" }]
+      },
+      "expect_match": false
+    }
+  ]
+}

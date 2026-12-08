@@ -1,9 +1,14 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { isClientStream } from '../../src/lib/protocol/convert.mjs'
 import { setActiveCodexRuntimeStore } from '../../src/lib/pool/codex-runtime-store.mjs'
+import { createRoutingRuntime } from '../../src/lib/admin/routing-runtime.mjs'
 import {
   normalizeHealthProbeConfig,
+  analyzeProbePrompt,
   isHealthShape,
   isSnapshotValid,
   decideHealthIntercept,
@@ -1014,4 +1019,151 @@ test('selectHealthProbeTargets uses unified readVmTempPark and merged Codex runt
     selectHealthProbeTargets(codexVms, cfg, now, 'openai').map((v) => v.id),
     ['codex-live-ok'],
   )
+})
+
+const CONTRACT_FIXTURE_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..',
+  'fixtures',
+  'health-probe-contract.json',
+)
+const CONTRACT_FIXTURE = JSON.parse(fs.readFileSync(CONTRACT_FIXTURE_PATH, 'utf8'))
+
+test('shared golden contract fixture: factory defaults and pong/instructional probe shapes', () => {
+  const dc = CONTRACT_FIXTURE.default_contract
+  assert.equal(DEFAULT_HEALTH_PROBE.enabled, dc.enabled)
+  assert.equal(DEFAULT_HEALTH_PROBE.realtime_probe, dc.realtime_probe)
+  assert.equal(DEFAULT_HEALTH_PROBE.cache_default.enabled, dc.cache_default.enabled)
+  assert.equal(DEFAULT_HEALTH_PROBE.cache_default.text, dc.cache_default.text)
+  assert.equal(DEFAULT_HEALTH_PROBE.cache_default.pong_text, dc.cache_default.pong_text)
+  assert.equal(DEFAULT_HEALTH_PROBE.match.max_tokens, dc.match.max_tokens)
+  assert.equal(DEFAULT_HEALTH_PROBE.match.max_prompt_chars, dc.match.max_prompt_chars)
+  assert.equal(DEFAULT_HEALTH_PROBE.real.max_tokens, dc.real_max_tokens)
+  for (const p of dc.match.prompts) {
+    assert.ok(DEFAULT_HEALTH_PROBE.match.prompts.includes(p), `missing default prompt: ${p}`)
+  }
+
+  const globalCfg = normalizeHealthProbeConfig({ cache_default: { enabled: true }, realtime_probe: false })
+  assert.equal(globalCfg.enabled, true)
+  assert.equal(globalCfg.cache_default.enabled, true)
+  assert.equal(globalCfg.realtime_probe, false)
+  // Orthogonal global cache_default activation never mutates per-platform active probe switches.
+  assert.equal(globalCfg.anthropic.enabled, false)
+  assert.equal(globalCfg.openai.enabled, false)
+  assert.equal(globalCfg.google.enabled, false)
+
+  for (const c of CONTRACT_FIXTURE.probe_shape_cases) {
+    const matched = isHealthShape(c.headers, c.body, globalCfg, c.protocol, {
+      ...(typeof c.official_traffic === 'boolean' ? { officialTraffic: c.official_traffic } : {}),
+    })
+    assert.equal(matched, c.expect_match, `isHealthShape mismatch for case: ${c.name}`)
+    if (c.expect_match && c.expect_reply_text) {
+      const decision = decideHealthIntercept({
+        headers: c.headers,
+        body: c.body,
+        cfg: globalCfg,
+        protocol: c.protocol,
+        officialTraffic: c.official_traffic,
+      })
+      assert.equal(decision.action, 'cache', `expected cache action for ${c.name}`)
+      assert.equal(decision.via, HEALTH_VIA_CACHE)
+      assert.equal(decision.source, 'default')
+      assert.equal(decision.snapshot.text, c.expect_reply_text, `wrong reply text for ${c.name}`)
+      assert.doesNotMatch(decision.snapshot.body.id, /msg_health_/)
+
+      const rendered = synthesizeProtocolResponse(c.protocol, c.body, decision.snapshot, globalCfg)
+      assert.ok(rendered, `expected JSON response for ${c.protocol} (${c.name})`)
+      const sse = formatHealthSse(c.protocol, c.body, decision.snapshot, globalCfg)
+      assert.ok(sse.includes(c.expect_reply_text), `expected SSE to contain ${c.expect_reply_text} for ${c.name}`)
+    }
+  }
+})
+
+test('global cache_default + realtime_probe=false disables background probing and adapts live vs default', async () => {
+  let upstreamCalls = 0
+  const monitor = createHealthProbeMonitor({
+    config: {
+      cache_default: { enabled: true, text: 'ok', pong_text: 'pong' },
+      realtime_probe: false,
+      anthropic: { enabled: true, interval_sec: 30 },
+      openai: { enabled: true, interval_sec: 30 },
+    },
+    listTargets: () => [{ id: 'vm-1', status: 'running', schedulable: true, has_token: true }],
+    runChat: async () => {
+      upstreamCalls += 1
+      return {
+        ok: true,
+        status: 200,
+        vm_id: 'vm-1',
+        model: 'claude-haiku-4-5',
+        text: 'upstream-ok',
+        body: {
+          ...cachedBody,
+          content: [{ type: 'text', text: 'upstream-ok' }],
+        },
+      }
+    },
+  })
+
+  const startRes = monitor.start({ immediate: true })
+  assert.deepEqual(startRes, { started: false, reason: 'realtime_probe_disabled' })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(upstreamCalls, 0)
+  assert.equal(monitor.getSnapshots().anthropic.realtime_probe, false)
+  assert.equal(monitor.getSnapshots().anthropic.cache_default_enabled, true)
+
+  // Manual single-shot probe still works on demand and populates live snapshot.
+  await monitor.runRealProbe({ platform: 'anthropic' })
+  assert.equal(upstreamCalls, 1)
+
+  // Non-instructional probe replays valid live snapshot; explicit pong instruction returns pong.
+  const dHi = monitor.decide(unofficial, hiBody, 'anthropic.messages')
+  assert.equal(dHi.action, 'cache')
+  assert.equal(dHi.source, 'snapshot')
+  assert.equal(dHi.snapshot.text, 'upstream-ok')
+
+  const dPongInstr = monitor.decide(
+    unofficial,
+    { model: 'claude-haiku-4-5', max_tokens: 32, messages: [{ role: 'user', content: 'Reply with pong' }] },
+    'anthropic.messages',
+  )
+  assert.equal(dPongInstr.action, 'cache')
+  assert.equal(dPongInstr.source, 'default')
+  assert.equal(dPongInstr.snapshot.text, 'pong')
+
+  // OpenAI Completions without max_tokens also returns default cached response.
+  const dCmp = monitor.decide(unofficial, { model: 'gpt-5.4', prompt: 'pong' }, 'openai.completions')
+  assert.equal(dCmp.action, 'cache')
+  assert.equal(dCmp.source, 'default')
+  assert.equal(dCmp.snapshot.text, 'ok')
+  const cmpJson = synthesizeProtocolResponse('openai.completions', { model: 'gpt-5.4', prompt: 'pong' }, dCmp.snapshot)
+  assert.equal(cmpJson.choices[0].text, 'ok')
+
+  // Analyze helper guard check: long user message mentioning pong is never classified as probe.
+  assert.equal(
+    analyzeProbePrompt('Explain how ping and pong frames work in HTTP/2.', DEFAULT_HEALTH_PROBE.match).matched,
+    false,
+  )
+
+  // Routing runtime orthogonal patch check: enabling cache_default + realtime_probe=false preserves anthropic.enabled=false.
+  let savedRouting = { health_probe: normalizeHealthProbeConfig({}) }
+  const runtime = createRoutingRuntime({
+    getRoutingConfig: () => savedRouting,
+    setRoutingConfig: (next) => {
+      savedRouting = next
+    },
+    getHealthMonitor: () => monitor,
+  })
+  runtime.applyHealthProbeRoutingBody(
+    { health_probe: { enabled: true, cache_default: { enabled: true }, realtime_probe: false } },
+    savedRouting.health_probe,
+  )
+  assert.equal(savedRouting.health_probe.enabled, true)
+  assert.equal(savedRouting.health_probe.cache_default.enabled, true)
+  assert.equal(savedRouting.health_probe.realtime_probe, false)
+  assert.equal(savedRouting.health_probe.anthropic.enabled, false)
+  assert.equal(savedRouting.health_probe.openai.enabled, false)
+  assert.equal(savedRouting.health_probe.google.enabled, false)
+
+  monitor.stop()
 })

@@ -243,15 +243,18 @@ GPT 模型以账号返回的 `/backend-api/codex/models` 为准，新增 ID 不�
 
 ## 健康探测缓存
 
-`routing.health_probe`：
+`routing.health_probe`（Node 网关与 Rust `kin-gateway` 共用契约，`test/fixtures/health-probe-contract.json`）：
 
-- **`enabled` 默认 `false`**：不开就没有定时探测、也没有缓存回放，第三方探活按普通推理落到真实槽位
+- **出厂默认全关（`enabled` / `cache_default.enabled` 与各平台 `enabled` 均为 `false`）**：未启用时既不做定时主动探测，也不拦截入站探活
+- **正交开关**：
+  - `cache_default.enabled`（默认 `false`）：全局启用「健康+探针返回默认值」，同时覆盖 Anthropic / OpenAI / Google 三端；无有效实时快照、实时探测关闭或模型未单列时，均由本地生成完整默认值（合法 `msg_01...` / `chatcmpl-...` / `resp_...` ID、`usage` 与 JSON/SSE/WS 终态）应答，不再报 503 或落入真实调度池
+  - `realtime_probe`（默认 `true`，仅对 `enabled: true` 的平台生效）：控制后台定时与启动时主动向真实上游发起探测；置为 `false` 即停止所有自动实时探测（面板「立即探测」仍可按需手动触发）
+  - `anthropic` / `openai` / `google`：三平台继续独立配置实时探测 `enabled`、`interval_sec`、`cache_ttl_sec`、`all_models`、`models`
 - **`probe_all_slots` 默认 `false`**：关闭时定时探测在首个成功槽后停止（early-stop）；开启后每个间隔对所有可调度槽各探一次（`concurrency` 上限、工作时段、冷却、凭证排除仍生效），列表顺序中首个成功仍写入缓存
-- 开启后才做定时真实 Messages（默认 10min）。hello 通过 `personaMode=overwrite` 生成完整 agent_prompt + continuation + Environment，并携带官方 UA / metadata 经站点 `/v1/messages` 官方通道钉槽发送
-- 匹配的第三方短请求（`hi`/`hello`/`ping`/`test`/`健康`，无 system/tools、小 `max_tokens`）在占并发前回放缓存的官方 Messages 体（真实 `id` / `content` / `usage`），不本地合成 `msg_health_*`
-- `cache_ttl_sec` 默认 900；`cache_models` 空=拦全部入站模型
-- 无有效缓存且 `fail_closed` 时 503
-- 设置页「探测」可热改；`GET/POST /api/panel/health-probe`
+- **探针匹配与自适应默认回复（`match` + `cache_default`）**：默认短词含 `hi` / `hello` / `ping` / `pong` / `test` / `ok` / `check` / `alive` / `ready` / `status` / `health` / `健康` / `你好` / `测试` / `在吗`（`max_tokens <= 48`、`max_prompt_chars <= 80`，OpenAI/Gemini 缺省 token 上限也匹配），开启 `instructional_probes: true` 时进一步识别无系统词、无工具、单轮纯文本的指令式探活（如 `Reply with pong`、`Reply with exactly one word, pong.`、`请回复 pong`）；`ping` 及要求回复 `pong` 的探针默认回 `cache_default.pong_text`（`"pong"`），其余回 `cache_default.text`（`"ok"`），有效实时快照存在且 `prefer_live_snapshot: true` 时优先回放实时快照（明确要求回复 `pong` 时强制应答 `pong`）
+- `cache_ttl_sec` 默认 900（Google 默认 5400）；`cache_models` 空=拦全部入站模型；官方 Claude Code、`x-kin-health-real: 1` 及包含系统提示词/工具/多轮/多模态附件的正常对话绝不命中
+- 仅开启实时缓存且未开启 `cache_default.enabled` 时，若全池无可用凭证且 `fail_closed: true` 才回 503
+- 设置页「探测」可热改所有开关、默认回复文本与探针关键词；`GET/POST /api/panel/health-probe`
 
 ## 身份出站
 

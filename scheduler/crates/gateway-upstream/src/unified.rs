@@ -62,6 +62,10 @@ use gateway_platform::codex_oauth::{
 };
 use gateway_platform::gemini_native::{GeminiNativeBuilder, GeminiUpstreamEventDecoder};
 use gateway_platform::{DecodeError, PlatformBuilder, UnfitFeatureKey, UpstreamEventDecoder};
+use gateway_proto::health_probe::{
+    HEALTH_VIA_CACHE, HealthProbeProtocol, decide_health_probe_intercept,
+    render_health_probe_http_response, render_health_probe_ws_frames,
+};
 use gateway_proto::wire::anthropic::{
     AnthropicCountTokensWireParser, AnthropicResponseRenderer, AnthropicStreamEncoder,
     AnthropicWireParser, assemble_native_anthropic_message_from_sse, detect_warmup_intercept,
@@ -2572,6 +2576,63 @@ pub fn summarize_schedule_error(
 
 impl FailoverRunner {
     #[allow(clippy::too_many_arguments)]
+    fn record_short_circuit_usage_log(
+        &self,
+        ctx: &UnifiedRequestContext,
+        facts: &gateway_ir::RoutingFacts,
+        via: &str,
+        input_tokens: i64,
+        output_tokens: i64,
+        started_at: Instant,
+    ) {
+        let now_ms = self.engine().now_ms();
+        let inbound_proto = ctx.endpoint_kind.wire_protocol();
+        let api_key_kind = if ctx.api_key.is_master_session() {
+            "master"
+        } else if ctx.api_key.id.starts_with("__panel:") {
+            "panel"
+        } else {
+            "managed"
+        };
+        let usage_row = UsageLogRow {
+            id: uuid::Uuid::new_v4().to_string(),
+            request_id: ctx.request_id.to_string(),
+            created_at: crate::error::format_utc_rfc3339_ms(now_ms),
+            log_mode: Some("rust_dataplane".to_owned()),
+            method: Some(ctx.method.clone()),
+            path: Some(ctx.path.clone()),
+            protocol: Some(inbound_proto.as_str().to_owned()),
+            model: (!facts.requested_model.is_empty()).then(|| facts.requested_model.clone()),
+            requested_model: (!facts.requested_model.is_empty())
+                .then(|| facts.requested_model.clone()),
+            stream: Some(i32::from(facts.stream)),
+            status: Some(200),
+            upstream_status: Some(200),
+            duration_ms: Some(started_at.elapsed().as_millis() as i64),
+            api_key_kind: Some(api_key_kind.to_owned()),
+            api_key_id: Some(ctx.api_key.id.to_string()),
+            user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
+            via: Some(via.to_owned()),
+            upstream_type: Some(via.to_owned()),
+            final_state: Some(via.to_owned()),
+            attempt_count: Some(0),
+            input_tokens,
+            output_tokens,
+            ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
+            user_agent: ctx
+                .headers
+                .get(http::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned),
+            ..UsageLogRow::default()
+        };
+        if let Some(obs) = self.observability() {
+            emit_sideband_observability(obs, &usage_row, now_ms, None);
+        }
+        self.log_sink().enqueue_usage(usage_row);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn record_schedule_rejection(
         &self,
         ctx: &UnifiedRequestContext,
@@ -2990,6 +3051,116 @@ impl FailoverRunner {
             }
         }
 
+        // Step 1c2b: Global `health_probe.cache_default` short-circuit (`src/lib/admin/health-probe.mjs`).
+        // Answers short health/probe turns (including `pong` and instructional probes) before slot acquisition.
+        if !panel_diagnostics {
+            let probe_target = match &ctx.endpoint_kind {
+                InboundEndpointKind::AnthropicMessages => Some((
+                    HealthProbeProtocol::AnthropicMessages,
+                    None,
+                    facts.stream,
+                    false,
+                    false,
+                )),
+                InboundEndpointKind::OpenAiChatCompletions => {
+                    let is_legacy_completions =
+                        ctx.path == "/v1/completions" || ctx.path == "/completions";
+                    Some((
+                        if is_legacy_completions {
+                            HealthProbeProtocol::OpenAiCompletions
+                        } else {
+                            HealthProbeProtocol::OpenAiChat
+                        },
+                        None,
+                        facts.stream,
+                        false,
+                        false,
+                    ))
+                }
+                InboundEndpointKind::OpenAiResponsesHttp => Some((
+                    HealthProbeProtocol::OpenAiResponses,
+                    None,
+                    facts.stream,
+                    false,
+                    false,
+                )),
+                InboundEndpointKind::OpenAiResponsesWs => Some((
+                    HealthProbeProtocol::OpenAiResponses,
+                    None,
+                    true,
+                    false,
+                    true,
+                )),
+                InboundEndpointKind::Gemini { path_and_query } => {
+                    let (gem_parser, alt_sse, is_count_tokens) =
+                        parse_gemini_endpoint_path(path_and_query);
+                    (!is_count_tokens).then_some((
+                        HealthProbeProtocol::GoogleGemini,
+                        gem_parser.default_model,
+                        gem_parser.default_stream || facts.stream,
+                        alt_sse,
+                        false,
+                    ))
+                }
+                InboundEndpointKind::AnthropicCountTokens
+                | InboundEndpointKind::OpenAiResponsesCompact
+                | InboundEndpointKind::OpenAiResponsesInputTokens => None,
+            };
+
+            if let Some((hp_proto, model_hint, stream, gemini_alt_sse, is_ws)) = probe_target {
+                if let Ok(raw_json) = serde_json::from_slice::<Value>(&ctx.raw_body) {
+                    let official_traffic =
+                        matches!(facts.client_origin, ClientOrigin::OfficialClaudeCode { .. })
+                            .then_some(true);
+                    if let Some(decision) = decide_health_probe_intercept(
+                        &ctx.headers,
+                        &raw_json,
+                        &routing_snap.raw,
+                        hp_proto,
+                        model_hint.as_deref(),
+                        official_traffic,
+                    ) {
+                        self.record_short_circuit_usage_log(
+                            &ctx,
+                            &facts,
+                            HEALTH_VIA_CACHE,
+                            decision.input_tokens as i64,
+                            decision.output_tokens as i64,
+                            started_at,
+                        );
+                        if is_ws {
+                            if let Ok(frames) = render_health_probe_ws_frames(&decision) {
+                                let (tx, rx) = mpsc::channel(frames.len().max(4));
+                                for frame in frames {
+                                    let _ = tx.try_send(frame);
+                                }
+                                let mut headers = HeaderMap::new();
+                                headers.insert(
+                                    CONTENT_TYPE,
+                                    HeaderValue::from_static("application/json; charset=utf-8"),
+                                );
+                                return Ok(UnifiedExecutionOutcome::Stream(
+                                    GatewayStreamResponse {
+                                        status: StatusCode::OK,
+                                        headers,
+                                        body_rx: rx,
+                                        selected_node: None,
+                                    },
+                                ));
+                            }
+                        } else if let Ok(rendered) = render_health_probe_http_response(
+                            hp_proto,
+                            &decision,
+                            stream,
+                            gemini_alt_sse,
+                        ) {
+                            return Ok(UnifiedExecutionOutcome::Immediate(rendered));
+                        }
+                    }
+                }
+            }
+        }
+
         // Step 1c3: Anthropic `warmup-intercept` short-circuit (`src/lib/protocol/warmup-intercept.mjs`).
         // Answers warmup / title / haiku-ping probes before account selection without consuming a slot or quota.
         if ctx.endpoint_kind == InboundEndpointKind::AnthropicMessages
@@ -3007,51 +3178,14 @@ impl FailoverRunner {
                 let verified_official =
                     matches!(facts.client_origin, ClientOrigin::OfficialClaudeCode { .. });
                 if let Some(warmup_kind) = detect_warmup_intercept(&raw_json, verified_official) {
-                    let now_ms = self.engine().now_ms();
-                    let api_key_kind = if ctx.api_key.is_master_session() {
-                        "master"
-                    } else if ctx.api_key.id.starts_with("__panel:") {
-                        "panel"
-                    } else {
-                        "managed"
-                    };
-                    let usage_row = UsageLogRow {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        request_id: ctx.request_id.to_string(),
-                        created_at: crate::error::format_utc_rfc3339_ms(now_ms),
-                        log_mode: Some("rust_dataplane".to_owned()),
-                        method: Some(ctx.method.clone()),
-                        path: Some(ctx.path.clone()),
-                        protocol: Some(inbound_proto.as_str().to_owned()),
-                        model: (!facts.requested_model.is_empty())
-                            .then(|| facts.requested_model.clone()),
-                        requested_model: (!facts.requested_model.is_empty())
-                            .then(|| facts.requested_model.clone()),
-                        stream: Some(i32::from(facts.stream)),
-                        status: Some(200),
-                        upstream_status: Some(200),
-                        duration_ms: Some(started_at.elapsed().as_millis() as i64),
-                        api_key_kind: Some(api_key_kind.to_owned()),
-                        api_key_id: Some(ctx.api_key.id.to_string()),
-                        user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
-                        via: Some("warmup-intercept".to_owned()),
-                        upstream_type: Some("warmup-intercept".to_owned()),
-                        final_state: Some("warmup-intercept".to_owned()),
-                        attempt_count: Some(0),
-                        input_tokens: 10,
-                        output_tokens: warmup_kind.mock_output_tokens() as i64,
-                        ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
-                        user_agent: ctx
-                            .headers
-                            .get(http::header::USER_AGENT)
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::to_owned),
-                        ..UsageLogRow::default()
-                    };
-                    if let Some(obs) = self.observability() {
-                        emit_sideband_observability(obs, &usage_row, now_ms, None);
-                    }
-                    self.log_sink().enqueue_usage(usage_row);
+                    self.record_short_circuit_usage_log(
+                        &ctx,
+                        &facts,
+                        "warmup-intercept",
+                        10,
+                        warmup_kind.mock_output_tokens() as i64,
+                        started_at,
+                    );
 
                     if facts.stream {
                         let sse = format_warmup_sse(warmup_kind, &facts.requested_model);

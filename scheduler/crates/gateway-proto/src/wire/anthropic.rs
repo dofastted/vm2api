@@ -4634,7 +4634,7 @@ impl WarmupInterceptKind {
     }
 }
 
-fn generate_warmup_message_id() -> String {
+pub fn generate_warmup_message_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
