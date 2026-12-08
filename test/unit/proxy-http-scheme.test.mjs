@@ -8,6 +8,7 @@ import { once } from 'node:events'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { reloadSharedEgress } from '../../src/lib/vm/egress.mjs'
 import { ProxyPool, parseSocks5Fields, parseSocks5Line } from '../../src/lib/vm/proxy-pool.mjs'
+import { ProxiesRepo, proxyColumnValues } from '../../src/lib/db/repos/proxies-repo.mjs'
 import { resolveImportProxy } from '../../src/lib/vm/proxy-resolve.mjs'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { socksProxyUrl } from '../../src/lib/vm/socks-address.mjs'
@@ -573,4 +574,129 @@ test('PUT /api/panel/proxies/config reloads persisted eg-shared helper when DNS 
     ['100.64.0.2', '100.64.0.3'],
     'in-lock reload must preserve routes added while waiting for the lock',
   )
+})
+
+test('ProxiesRepo.replaceAll/replaceAllAsync deduplicate IDs and coerce PG18 NOT NULL name + INTEGER columns', async (t) => {
+  const fakePg = makeFakePgPool()
+  const fakeRepo = new ProxiesRepo(makeStubDb(), { pgPool: fakePg })
+
+  await fakeRepo.replaceAllAsync([
+    null,
+    { id: '   ', host: '10.9.0.1', port: 1080 },
+    {
+      id: 'px-b',
+      host: '10.9.0.2',
+      port: '1081',
+      scheme: 'socks5',
+      latency_ms: 42.9,
+      consecutive_failures: -3,
+    },
+    { id: 10, scheme: 'local', name: null, latency_ms: Number.NaN },
+    {
+      id: ' px-b ',
+      host: '10.9.0.9',
+      port: 8080,
+      scheme: 'http',
+      latency_ms: 18.7,
+      consecutive_failures: 2.8,
+    },
+  ])
+
+  const inserts = fakePg.queries.filter((q) => /^INSERT INTO proxies\b/i.test(q.sql))
+  assert.equal(inserts.length, 1, 'deduplicated 2 rows fit in a single chunk')
+  const colCount = inserts[0].params.length / 2
+  // Sorted ascending: '10' before 'px-b'
+  assert.equal(inserts[0].params[0], '10')
+  assert.equal(inserts[0].params[9], '10', 'missing name/host/port falls back to non-null string id')
+  assert.equal(inserts[0].params[colCount + 0], 'px-b')
+  assert.equal(inserts[0].params[colCount + 1], 'http', 'duplicate trimmed id keeps latest entry')
+  assert.equal(inserts[0].params[colCount + 3], 8080)
+  assert.equal(inserts[0].params[colCount + 13], 2)
+  assert.equal(inserts[0].params[colCount + 14], 18)
+
+  const namelessVals = proxyColumnValues({ id: null, name: null })
+  assert.equal(namelessVals[0], null)
+  assert.equal(namelessVals[9], '', 'name column is always a non-null string for PG18')
+
+  // Real PG18 roundtrip: duplicate IDs, float latency_ms, and null name without host/port succeed without 23505/23502/22P02
+  const testDb = await openTestDatabase({
+    prefix: 'proxies_repo_replace',
+    global: false,
+  })
+  t.after(async () => {
+    await testDb.close()
+  })
+  const pgRepo = new ProxiesRepo(testDb.db, { pgPool: testDb.pgPool })
+  await pgRepo.replaceAllAsync([
+    {
+      id: 'px-2',
+      host: '10.8.0.2',
+      port: 1080,
+      scheme: 'socks5',
+      latency_ms: 95.6,
+    },
+    {
+      id: 'px-1',
+      scheme: 'local',
+      name: null,
+      latency_ms: 12.4,
+      consecutive_failures: '3',
+    },
+    {
+      id: 'px-2',
+      host: '10.8.0.22',
+      port: 8888,
+      scheme: 'http',
+      latency_ms: 33.9,
+    },
+  ])
+  const loadedAsync = await pgRepo.loadAllAsync()
+  assert.deepEqual(
+    loadedAsync.map((r) => ({
+      id: r.id,
+      scheme: r.scheme,
+      port: r.port,
+      name: r.name,
+      latency_ms: r.latency_ms,
+      consecutive_failures: r.consecutive_failures,
+    })),
+    [
+      {
+        id: 'px-1',
+        scheme: 'local',
+        port: null,
+        name: 'px-1',
+        latency_ms: 12,
+        consecutive_failures: 3,
+      },
+      {
+        id: 'px-2',
+        scheme: 'http',
+        port: 8888,
+        name: '10.8.0.22:8888',
+        latency_ms: 33,
+        consecutive_failures: 0,
+      },
+    ],
+  )
+
+  // Sync replaceAll also deduplicates and handles null/empty safely against real PG18
+  pgRepo.replaceAll([
+    { id: 7, scheme: 'local', name: null },
+    {
+      id: '7',
+      host: '10.8.0.7',
+      port: 1087,
+      scheme: 'socks5',
+      latency_ms: 7.8,
+    },
+  ])
+  const loadedSync = pgRepo.loadAll()
+  assert.equal(loadedSync.length, 1)
+  assert.equal(loadedSync[0].id, '7')
+  assert.equal(loadedSync[0].host, '10.8.0.7')
+  assert.equal(loadedSync[0].latency_ms, 7)
+
+  await pgRepo.replaceAllAsync(null)
+  assert.deepEqual(await pgRepo.loadAllAsync(), [])
 })
