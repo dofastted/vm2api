@@ -288,6 +288,8 @@ export class VmsRepo {
       claude_code_version: row.claude_code_version,
       timezone: row.timezone,
       locale: row.locale,
+      owner_user_id: row.owner_user_id ?? null,
+      origin: row.origin ?? null,
       encrypted: !!row.encrypted,
       file_mtime_ms: row.file_mtime_ms,
       synced_at: row.synced_at,
