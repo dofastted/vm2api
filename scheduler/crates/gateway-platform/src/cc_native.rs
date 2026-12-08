@@ -3373,8 +3373,8 @@ fn strip_1m_model_suffix(raw_model: &str) -> (String, bool) {
 
 fn match_leading_pasted_open(s: &str) -> Option<(usize, &str)> {
     const OPEN_PREFIX: &str = "<pasted_content";
-    if !s.is_char_boundary(OPEN_PREFIX.len())
-        || !s[..OPEN_PREFIX.len()].eq_ignore_ascii_case(OPEN_PREFIX)
+    if s.len() < OPEN_PREFIX.len()
+        || !s.as_bytes()[..OPEN_PREFIX.len()].eq_ignore_ascii_case(OPEN_PREFIX.as_bytes())
     {
         return None;
     }
@@ -3386,7 +3386,7 @@ fn match_leading_pasted_open(s: &str) -> Option<(usize, &str)> {
     if ws_trimmed.len() == after_tag.len() {
         return None;
     }
-    if !ws_trimmed.is_char_boundary(4) || !ws_trimmed[..4].eq_ignore_ascii_case("id=\"") {
+    if ws_trimmed.len() < 4 || !ws_trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"id=\"") {
         return None;
     }
     let id_and_rest = &ws_trimmed[4..];
@@ -3420,8 +3420,8 @@ fn find_pasted_content_close(haystack: &str, open_id: &str) -> Option<(usize, us
                 return Some((tag_start, tag_end));
             }
             if !open_id.is_empty()
-                && attr.is_char_boundary(4)
-                && attr[..4].eq_ignore_ascii_case("id=\"")
+                && attr.len() >= 4
+                && attr.as_bytes()[..4].eq_ignore_ascii_case(b"id=\"")
             {
                 if let Some(val) = attr[4..].strip_suffix('"') {
                     if val.eq_ignore_ascii_case(open_id) {
@@ -6834,5 +6834,19 @@ mod tests {
             strip_1m_model_suffix("claude-模型[1M]"),
             ("claude-模型".to_owned(), true)
         );
+    }
+
+    #[test]
+    fn pasted_content_helpers_handle_multibyte_utf8() {
+        assert!(match_leading_pasted_open("DE.md — 全局配置（公共层）").is_none());
+        assert!(match_leading_pasted_open("<pasted_content 中—文🎉>").is_none());
+        assert!(
+            find_pasted_content_close(
+                "body </pasted_content a—全局> rest </pasted_content id=\"deadbeef\">",
+                "deadbeef"
+            )
+            .is_some()
+        );
+        assert!(find_pasted_content_close("body </pasted_content 中—文🎉>", "deadbeef").is_none());
     }
 }

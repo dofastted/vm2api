@@ -438,9 +438,15 @@ fn parse_iso_timestamp(raw: &str) -> Option<(i64, u64)> {
         };
         let tz_body = &tail[1..];
         let (th, tm): (i64, i64) = if tz_body.len() == 5 && tz_body.as_bytes()[2] == b':' {
-            (tz_body[0..2].parse().ok()?, tz_body[3..5].parse().ok()?)
+            (
+                tz_body.get(0..2)?.parse().ok()?,
+                tz_body.get(3..5)?.parse().ok()?,
+            )
         } else if tz_body.len() == 4 {
-            (tz_body[0..2].parse().ok()?, tz_body[2..4].parse().ok()?)
+            (
+                tz_body.get(0..2)?.parse().ok()?,
+                tz_body.get(2..4)?.parse().ok()?,
+            )
         } else {
             return None;
         };
@@ -4446,5 +4452,12 @@ mod tests {
         assert!(search_extracted.contains("additional search query"));
         assert!(search_extracted.contains("command search term"));
         assert!(search_extracted.contains("opened target"));
+    }
+
+    #[test]
+    fn parse_iso_timestamp_handles_multibyte_utf8_timezone() {
+        assert!(parse_iso_timestamp("2026-12-08T10:42:00+0—:0").is_none());
+        assert!(parse_iso_timestamp("2026-12-08T10:42:00+0—").is_none());
+        assert!(parse_iso_timestamp("2026-12-08T10:42:00+08:00").is_some());
     }
 }

@@ -1216,8 +1216,38 @@ impl GatewayObservabilityStore {
             .join(format!("{evidence_id}.json.gz"));
 
         let (body_raw, trim_val) =
-            serialize_evidence_body(&input.inbound_body_json, self.max_body_bytes);
-        let summary_redacted = redact_json_value(&input.summary_json, false);
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                serialize_evidence_body(&input.inbound_body_json, self.max_body_bytes)
+            })) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    tracing::error!(
+                        evidence_id = %evidence_id,
+                        kind = %input.kind,
+                        "evidence body redaction/serialization panicked; skipping item"
+                    );
+                    self.counters
+                        .evidence_failed
+                        .fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+            };
+        let summary_redacted = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            redact_json_value(&input.summary_json, false)
+        })) {
+            Ok(val) => val,
+            Err(_) => {
+                tracing::error!(
+                    evidence_id = %evidence_id,
+                    kind = %input.kind,
+                    "evidence summary redaction panicked; skipping item"
+                );
+                self.counters
+                    .evidence_failed
+                    .fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        };
         let summary_raw =
             serde_json::to_string(&summary_redacted).unwrap_or_else(|_| "{}".to_string());
 
@@ -2479,6 +2509,28 @@ mod tests {
         assert_eq!(
             normalize_evidence_day("2026-12-08T10:42:00.000Z"),
             "2026-12-08"
+        );
+    }
+
+    #[test]
+    fn redact_secret_tokens_handles_multibyte_utf8_at_byte_boundaries() {
+        let cases = [
+            "DE.md — 全局配置（公共层）",
+            "中文测试🎉🚀—长字符串跨越字节偏移3和4和7以及15",
+            "a🎉b🚀c—d全局配置（公共层）sk-ant-abcdefgh12345678",
+            "Bearer 中文令牌不够长但是跨越边界12345678",
+        ];
+        for s in cases {
+            let redacted = redact_secret_tokens_in_str(s);
+            assert!(!redacted.is_empty());
+        }
+        assert_eq!(
+            redact_secret_tokens_in_str("DE.md — 全局配置（公共层）"),
+            "DE.md — 全局配置（公共层）"
+        );
+        assert_eq!(
+            redact_secret_tokens_in_str("DE.md — Bearer abcd1234efgh 全局配置"),
+            "DE.md — Bearer [redacted] 全局配置"
         );
     }
 }

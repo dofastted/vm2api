@@ -414,9 +414,8 @@ fn strip_preview_suffix(s: &str) -> &str {
     // Match `/-preview(?:-\d{2}-\d{2})?$/`
     let bytes = s.as_bytes();
     if bytes.len() >= 14 {
-        let tail14 = &s[bytes.len() - 14..];
-        let tb = tail14.as_bytes();
-        if tail14.starts_with("-preview-")
+        let tb = &bytes[bytes.len() - 14..];
+        if tb.starts_with(b"-preview-")
             && tb[9].is_ascii_digit()
             && tb[10].is_ascii_digit()
             && tb[11] == b'-'
@@ -4363,5 +4362,17 @@ mod tests {
         assert!(!should_force_sync_flush_for_request(&key, 0.0, 1, 1000));
         key.quota_requests_used = 9;
         assert!(should_force_sync_flush_for_request(&key, 0.0, 1, 1000));
+    }
+
+    #[test]
+    fn strip_preview_suffix_handles_multibyte_utf8() {
+        assert_eq!(
+            strip_preview_suffix("DE.md — 全局配置（公共层）"),
+            "DE.md — 全局配置（公共层）"
+        );
+        assert_eq!(
+            strip_preview_suffix("中文模型🎉-preview-05-06"),
+            "中文模型🎉"
+        );
     }
 }
