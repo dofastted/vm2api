@@ -113,12 +113,64 @@ export function sessionContextDiscriminator({ clientIp = '', userAgent = '', api
   return `${ip}:${ua}:${key}`
 }
 
-const SYSTEM_REMINDER_BLOCK_RE = /<system-reminder>[\s\S]*?<\/system-reminder>/gi
+const SYSTEM_REMINDER_OPEN_RE = /^<system-reminder(?:\s+id="([0-9a-f]{16,32})")?\s*>/i
 
-/** Nothing but <system-reminder> blocks: client-injected context (date, cwd, rules), not the conversation. */
+function findMatchingSystemReminderClose(str, fromIndex, expectedId) {
+  const prefix = '</system-reminder'
+  let searchPos = fromIndex
+  while (searchPos < str.length) {
+    const lt = str.indexOf('<', searchPos)
+    if (lt < 0 || lt + prefix.length >= str.length) return null
+    if (str.slice(lt, lt + prefix.length).toLowerCase() !== prefix) {
+      searchPos = lt + 1
+      continue
+    }
+    const rest = str.slice(lt + prefix.length)
+    if (!expectedId) {
+      if (rest.startsWith('>')) {
+        return lt + prefix.length + 1
+      }
+    } else {
+      const m = /^\s+id="([0-9a-f]{16,32})"\s*>/i.exec(rest)
+      if (m && m[1].toLowerCase() === expectedId.toLowerCase()) {
+        return lt + prefix.length + m[0].length
+      }
+    }
+    searchPos = lt + 1
+  }
+  return null
+}
+
+function stripSystemReminderBlocks(text) {
+  const str = String(text ?? '')
+  if (!str.includes('<')) return str
+  let out = ''
+  let last = 0
+  let pos = 0
+  while (pos < str.length) {
+    const lt = str.indexOf('<', pos)
+    if (lt < 0) break
+    const openMatch = SYSTEM_REMINDER_OPEN_RE.exec(str.slice(lt))
+    if (openMatch) {
+      const innerStart = lt + openMatch[0].length
+      const closeEnd = findMatchingSystemReminderClose(str, innerStart, openMatch[1] || null)
+      if (closeEnd !== null) {
+        out += str.slice(last, lt)
+        pos = closeEnd
+        last = pos
+        continue
+      }
+    }
+    pos = lt + 1
+  }
+  if (last === 0) return str
+  return out + str.slice(last)
+}
+
+/** Nothing but <system-reminder> blocks (bare or CC 2.1.337+ hex-ID): client-injected context, not the conversation. */
 export function isSystemReminderOnly(text) {
   const t = String(text ?? '').trim()
-  return t !== '' && t.replace(SYSTEM_REMINDER_BLOCK_RE, '').trim() === ''
+  return t !== '' && stripSystemReminderBlocks(t).trim() === ''
 }
 
 /**

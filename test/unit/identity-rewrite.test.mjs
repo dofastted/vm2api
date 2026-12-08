@@ -6,6 +6,9 @@ import {
   derivePurifiedParentSessionId,
   extractCallerSession,
   extractFirstUserIdentity,
+  extractFirstUserAnchor,
+  firstUserIdentityText,
+  isSystemReminderOnly,
   normalizeSessionUserAgent,
   outboundSessionMode,
   rebuildOutboundSession,
@@ -801,4 +804,77 @@ test('extractCallerSession & resolveSchedulerIdentity honor client_metadata keys
   })
   assert.equal(wsShortProbeIdent.sessionId, 'ws-chain-uuid-2')
   assert.equal(wsShortProbeIdent.isEphemeralProbe, false)
+})
+
+test('isSystemReminderOnly and resolveSchedulerIdentity strip CC 2.1.337+ hex-ID <system-reminder> blocks with strict ID pairing', () => {
+  // Nested bare <system-reminder> inside hex-ID reminder must close only on matching hex-ID closer.
+  const hexNested =
+    '<system-reminder id="0123456789abcdef0123">Today is 2026-12-08\n<system-reminder>nested</system-reminder> trailing context</system-reminder id="0123456789abcdef0123">'
+  // Case-insensitive hex-ID match (16..32 hex chars).
+  const hexMixedCase =
+    '<system-reminder id="FEDCBA9876543210FEDC">Updated turn 2 git status</system-reminder id="fedcba9876543210fedc">'
+
+  assert.equal(isSystemReminderOnly(hexNested), true)
+  assert.equal(isSystemReminderOnly(`${hexNested}\n${hexMixedCase}`), true)
+  assert.equal(isSystemReminderOnly(`${hexNested}\nActual user prompt`), false)
+
+  // Single-rule counterexamples: mismatched hex-ID closer, bare closer for hex opener, or hex closer for bare opener must NOT strip.
+  assert.equal(
+    isSystemReminderOnly(
+      '<system-reminder id="0123456789abcdef0123">payload</system-reminder id="fedcba9876543210fedc">',
+    ),
+    false,
+  )
+  assert.equal(isSystemReminderOnly('<system-reminder id="0123456789abcdef0123">payload</system-reminder>'), false)
+  assert.equal(isSystemReminderOnly('<system-reminder>payload</system-reminder id="0123456789abcdef0123">'), false)
+
+  assert.equal(firstUserIdentityText([hexNested, 'Refactor connection pool']), 'Refactor connection pool')
+
+  const turn1 = {
+    model: 'claude-sonnet-4-6',
+    tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: hexNested },
+          { type: 'text', text: 'Investigate the pool timeout' },
+        ],
+      },
+    ],
+  }
+  const turn2 = {
+    model: 'claude-sonnet-4-6',
+    tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: hexMixedCase },
+          { type: 'text', text: 'Investigate the pool timeout' },
+        ],
+      },
+      { role: 'assistant', content: 'Checking...' },
+      { role: 'user', content: 'Any update?' },
+    ],
+  }
+
+  assert.deepEqual(extractFirstUserAnchor(turn1), { isMultiTurn: false, anchor: 'Investigate the pool timeout' })
+  assert.deepEqual(extractFirstUserAnchor(turn2), { isMultiTurn: true, anchor: 'Investigate the pool timeout' })
+
+  const id1 = resolveSchedulerIdentity({
+    inbound: turn1,
+    poolId: 'pool-main',
+    apiKeyId: 'ak-1',
+    headers: { 'x-machine-id': 'mach-1' },
+  })
+  const id2 = resolveSchedulerIdentity({
+    inbound: turn2,
+    poolId: 'pool-main',
+    apiKeyId: 'ak-1',
+    headers: { 'x-machine-id': 'mach-1' },
+  })
+  assert.equal(id1.sessionId, id2.sessionId)
+  assert.equal(id1.sessionSource, 'derived_first_turn')
+  assert.equal(id2.sessionSource, 'derived_multi_turn')
 })
