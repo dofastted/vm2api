@@ -89,6 +89,44 @@ describe('sessionDisplay', () => {
     ).toBe('IDLE')
   })
 
+  it('keeps actively streaming sessions LIVE past 60s and over prior failed turns', () => {
+    const streaming = {
+      lastStatus: 529,
+      lastAt: '2026-10-04T00:05:00.000Z',
+      in_progress: true,
+      inflight_count: 2,
+    }
+    expect(sessionDisplay(streaming, now)).toMatchObject({
+      label: 'LIVE',
+      tooltip: '有请求进行中 ×2',
+      pulse: true,
+    })
+    expect(
+      sessionDisplay(
+        {
+          lastStatus: null,
+          lastAt: '2026-10-04T00:05:00.000Z',
+          inflightCount: 1,
+        },
+        now
+      )
+    ).toMatchObject({
+      label: 'LIVE',
+      tooltip: '有请求进行中',
+    })
+    expect(
+      sessionDisplay(
+        {
+          lastStatus: null,
+          lastAt: '2026-10-04T00:05:00.000Z',
+          in_progress: false,
+          inflight_count: 2,
+        },
+        now
+      ).label
+    ).toBe('IDLE')
+  })
+
   it('falls back to IDLE for an unparsable timestamp', () => {
     expect(sessionDisplay({ lastStatus: 200, lastAt: '' }, now).label).toBe(
       'IDLE'
