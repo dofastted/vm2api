@@ -269,6 +269,39 @@ pub fn is_retryable_mid_stream_sse_error(payload: &Value) -> bool {
     MID_STREAM_TRUNCATION_MSG_RE.is_match(raw_msg)
 }
 
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|win| win.eq_ignore_ascii_case(n))
+}
+
+fn is_crag_license_invalid_sse(obj: &Map<String, Value>) -> bool {
+    let err_obj = obj.get("error").and_then(Value::as_object);
+    for candidate in [
+        err_obj.and_then(|e| e.get("code")).and_then(Value::as_str),
+        err_obj.and_then(|e| e.get("type")).and_then(Value::as_str),
+        obj.get("code").and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if candidate.trim() == "license_invalid" {
+            return true;
+        }
+    }
+    let msg = err_obj
+        .and_then(|e| e.get("message"))
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("error").and_then(Value::as_str))
+        .or_else(|| obj.get("message").and_then(Value::as_str))
+        .or_else(|| obj.get("raw").and_then(Value::as_str))
+        .unwrap_or("");
+    contains_ascii_case_insensitive(msg, "the license or encrypted package is invalid")
+}
+
 /// Remap an upstream SSE `error` event in-place when `remap_errors` is active.
 /// Returns `true` if `event` was mutated.
 pub fn remap_sse_error_event_in_place(
@@ -283,21 +316,28 @@ pub fn remap_sse_error_event_in_place(
     if obj.get("type").and_then(Value::as_str) != Some("error") && !obj.contains_key("error") {
         return false;
     }
-    // Mask internal license_invalid unless panel diagnostics are enabled.
-    let is_license_invalid = obj
-        .get("error")
-        .and_then(|e| e.get("code"))
-        .and_then(Value::as_str)
-        == Some("license_invalid");
-    if !panel_diagnostics && is_license_invalid {
-        obj.insert("type".to_owned(), Value::String("error".to_owned()));
-        obj.insert(
-            "error".to_owned(),
-            serde_json::json!({
-                "type": "overloaded_error",
-                "message": "Service temporarily unavailable; please retry"
-            }),
+    // Mask internal CRAG license_invalid (from error.code, error.type, or canonical message)
+    // unless panel diagnostics are enabled — even under strict_passthrough.
+    if !panel_diagnostics && is_crag_license_invalid_sse(obj) {
+        let req_id = obj
+            .get("error")
+            .and_then(|e| e.get("request_id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mut masked_err = Map::new();
+        masked_err.insert(
+            "type".to_owned(),
+            Value::String("overloaded_error".to_owned()),
         );
+        masked_err.insert(
+            "message".to_owned(),
+            Value::String("Service temporarily unavailable; please retry".to_owned()),
+        );
+        if let Some(rid) = req_id {
+            masked_err.insert("request_id".to_owned(), Value::String(rid));
+        }
+        obj.insert("type".to_owned(), Value::String("error".to_owned()));
+        obj.insert("error".to_owned(), Value::Object(masked_err));
         return true;
     }
     if strict_passthrough {
@@ -500,5 +540,57 @@ mod tests {
         assert_eq!(parsed[3]["type"], "message_stop");
         assert!(tracker.is_finished());
         assert!(tracker.open_indices().is_empty());
+    }
+
+    #[test]
+    fn remap_sse_error_masks_license_invalid_from_type_or_message_under_strict_passthrough() {
+        let mut by_type = json!({
+            "type": "error",
+            "error": {
+                "type": "license_invalid",
+                "message": "CRAG registration invalid",
+                "request_id": "req_lic_1"
+            }
+        });
+        assert!(remap_sse_error_event_in_place(
+            &mut by_type,
+            true,
+            true,
+            false
+        ));
+        assert_eq!(by_type["error"]["type"], "overloaded_error");
+        assert_eq!(by_type["error"]["request_id"], "req_lic_1");
+        assert!(
+            !by_type["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("CRAG")
+        );
+
+        let mut by_msg = json!({
+            "type": "error",
+            "error": {
+                "type": "api_error",
+                "message": "The license or encrypted package is invalid (slot vm-9)"
+            }
+        });
+        assert!(remap_sse_error_event_in_place(
+            &mut by_msg,
+            false,
+            true,
+            false
+        ));
+        assert_eq!(by_msg["error"]["type"], "overloaded_error");
+
+        // Panel diagnostics keeps raw license_invalid intact for operator troubleshooting.
+        let mut diag = json!({
+            "type": "error",
+            "error": {
+                "type": "license_invalid",
+                "message": "The license or encrypted package is invalid"
+            }
+        });
+        assert!(!remap_sse_error_event_in_place(&mut diag, true, true, true));
+        assert_eq!(diag["error"]["type"], "license_invalid");
     }
 }
