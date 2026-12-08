@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.94 — 2026-12-09 · Rust 数据面修复带属性 `<system-reminder>` 会话锚点碰撞与会话 FIFO 队列超时根因（#3544, #3539）
+
+- **修复 `.codebuddy` Gemini 流量中带属性 `<system-reminder>` 导致的 `scheduler_session_id` 碰撞**（#3544）：
+  - 改前：`scheduler/crates/gateway-proto/src/session_identity.rs` 的 `match_system_reminder_open` 仅接受裸 `<system-reminder>` 或 CC 2.1.337+ 十六进制 `<system-reminder id="16..32hex">`，拒配 `.codebuddy` 在 `contents[0].parts[0]` 前置的 `<system-reminder data-role="memory">` / `<system-reminder data-role="compact-summary">`，导致不同并发任务落入同一个 `scheduler_session_id` 并反复覆写 CRAGGemini ACP 会话（0% 缓存命中）。
+  - 改后：`match_system_reminder_open` 支持任意单行属性（拒绝换行与嵌套 `<`），无十六进制 `id="..."` 时按裸 `</system-reminder>` 闭合（同时保留 CC 2.1.337+ 十六进制 `id="..."` 精确配对闭合），`find_system_reminder_close` 兼容 `</system-reminder >` 可选空白；新增 `.codebuddy` Gemini `data-role="memory"` / `data-role="compact-summary"` 会话隔离、多轮稳定性与边界单测。
+- **消除调度器与网关会话 FIFO 队列超时根因**（#3539）：
+  - 覆盖队列核心、客户端断连即时释放 `SessionGate`、活跃流心跳续租、Claude Code 主轮次并发侧调不阻塞以及各协议无锚点系统提示词隔离与短探针判定。
+- **验证**：
+  - `cargo +1.86.0 fmt --check`、`cargo +1.86.0 clippy -p gateway-proto --all-targets -- -D warnings`、`cargo +1.86.0 test -p gateway-proto --locked`（95 passed / 0 failed）；PR #3544 与 PR #3539 GitHub CI 全绿。
+
 ## 2.0.93 — 2026-12-09 · Rust 数据面 `request_log_debug` 默认上限对齐 Node 的 4 MiB，并支持 `VM2API_PG_LOG_MAX_DEBUG_BYTES`（#3290）
 
 - **Rust `kin-gateway` 的请求日志调试负载上限与 Node `PgLogWriter`（#3233）对齐**（#3290）：
