@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.0.102 — 2026-12-09 · Gemini 提示词规整热修、错误类型保留与本机 socket 重置故障转移，池等待上限对齐面板，修复网关 e2e 缓存预置竞态（#3545, #3543, #3551, #3484, #3477）
+
+- **修复默认 `contents` 放置下 Responses 数组 `input` 请求的 `ReferenceError`**（#3545）：
+  - 改前：`insertAttachedPromptIntoTurn1` 调用的 `isRespOutputType` 只是 `canonicalizeInboundForAntigravity` 里的局部常量，默认 `craggemini_system_placement=contents`（#3523）下，带数组 `input` 的 Responses 请求会在该函数外抛 `ReferenceError`，被映射成 503→429。
+  - 改后：`isRespCallType` / `isRespOutputType` 提到模块级，Turn-1 停止集合由 4 种调用类型扩为 7 种（新增 `shell_call`、`apply_patch_call`、`tool_search_call` 及对应输出）。
+  - 已知缺口：手破 3 项全部存活——新增的 3 种调用类型没有各自的单规则反例用例；主修复（不再抛错）已被用例拦住。
+- **内部 503→429 改写时保留 `overloaded_error` 类型**（#3543）：
+  - 改前：`publicError()` 把本地过载 503 改写为 429 时，`mapped.body.error.type` 已是 `overloaded_error`，但 `routes.mjs` 重新封装协议错误体的 4 个出口没有把它传给 `formatGeminiProtocolError` 的类型参数，非 Gemini 协议（Anthropic / OpenAI Chat / Responses）的 `error.type` 退回泛化类型。
+  - 改后：`formatGeminiProtocolError` / `formatGeminiProtocolStreamError` 新增可选第 6 参数 `errorType`，4 个出口透传；状态码与响应体不变，Google 原生输出不变。
+  - 影响提示：这类场景下客户端看到的 `error.type` 变为 `overloaded_error`。
+  - 手破 3 项全部被拦下。
+- **本机 socket 重置按桥断开处理并为单账号临时会话重试一次**（#3551）：
+  - 改前：预提交阶段无状态码、无响应体的原始 `ECONNRESET` / `EPIPE` 被当成上游故障，账号被记惩罚，单账号池直接失败。
+  - 改后：`localSocketResetFailure` 把这类错误改写为 502 `gemini_inference_failed` + `bridgeDisconnected`，`attemptUpstreamStatus` 记 `null`，跨账号故障转移不扣惩罚；无管理员钉选、无其他可切换账号、未输出内容、会话为临时、最多一次、未超预算时，做一次同账号重试；带 HTTP 状态或响应体的重置不改写。
+  - 影响提示：单账号临时会话遇到本机 socket 重置会多一次同账号重试。
+  - 已知缺口：手破 7 项拦下 2 项，存活 5 项——重试的 5 个防护条件（临时会话、次数上限、无其他账号、未输出内容、上游状态记 `null`）没有各自的单规则反例用例。
+- **池等待超时上限对齐面板的 5 分钟**（#3484）：`pool-scheduler.mjs` 的 `WAIT_TIMEOUT_MAX_MS` 由 120000 改为 300000，与面板 `SESSION_QUEUE_TIMEOUT_MAX_MS` 一致，此前设置超过 2 分钟会被静默截断；手破 2 项全部被拦下。
+- **修复网关 e2e 认证缓存失效用例的预置竞态**（#3477，仅测试）：计费刷盘会让认证条目失效、L1 TTL 也可能在数据库断言期间过期，用例偶发 `invalidated:0`；在发起 UDS 失效请求前重新预置一次认证条目。
+- **验证**：
+  - 在 `origin/dev` `91a85bb44` 上合入这 5 个 PR 的合并树（无冲突，10 个文件）：`node --check` + `biome format`、`cargo +1.86.0 fmt --check` 通过；`cargo +1.86.0 test -p gateway-bin --test e2e_gateway_integration` 19/19；`npm run test:ci` 13 个核心文件通过；`impact-tests` 关联 59 个文件 0 失败（PG18 + Redis 8）。`gemini-system-prompt` 23/23、`gemini-convert` 73/73、`gemini-scheduling-status` 33/33、`pool-scheduler` 16/16。
+  - 未验证：`ph24` 与真实 Gemini 流量；Node 22 容器复跑；Web 与 Go `worker/` 未改动。
+
 ## 2.0.101 — 2026-12-09 · 无状态 v2/Gemini 完整 JSON 包导入导出、CodeBuddy 缓存与会话 TTL 固定、健康探测默认缓存与实时开关、SOCKS5 域名 DoH 回落及源码升级运维态/OS 资产同步修复（#3501, #3566, #3574, #3457, #3555, #3591）
 
 - **无状态 v2 与 Gemini 完整 JSON 槽位包导出/导入**（#3591）：
