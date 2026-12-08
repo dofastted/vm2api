@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.99 — 2026-12-09 · 通知修复：识别 OpenAI 账号与套餐、吊销 30 秒确认窗口、宿主机真实 CPU/内存与多磁盘、TG 播报格式（#3569）
+
+- **修复通知的账号识别、播报频率与宿主机监控**（#3569）：
+  - 改前：通知对 OpenAI/Codex 账号识别不全（`normalizeVmKind` 不认 `codex_vm` / `openai_oauth` / `codex` 对象结构，快照丢失 `platform` / `plan` / `email` / `issue_at`）；P0 事件强制 `repeat_on_cooldown=true`，`platform_pool_empty` 在冷却期反复播报，开启 `operationalSnapshot` 后新旧两条链路重复发送；宿主机 CPU/内存按 `load1 / cores` 与 `os.freemem()` 估算，多磁盘监控把 `/dev/loop*` 与只读挂载算进去、`localDisk` 缺失时报错；凭证吊销/不可用在瞬时抖动时就立刻播报。
+  - 改后：`vm-kind.mjs` 识别 `codex_vm` / `openai_oauth` / `codex`，`enrichVm` 透传 `chatgpt_plan_type` / `refresh_error_at` / `revoked_at`，快照在没有 `raw_vms` 时也能准确识别 OpenAI 与套餐；移除 `noise-engine.mjs` 对 P0 的强制 `repeat_on_cooldown`，`platform_pool_empty` 改为 `debounce_sec: 30` 且不在冷却期重复，启用 `operationalSnapshot` 时由 7 阶段 `noiseEngine` 统一承载，不再新旧双线重发；`readLocalHostStats` 与 `parseNodeHost` 按 `/proc/stat` 差值与 `/proc/meminfo` 的 `MemAvailable` 计算真实 CPU/内存，`server.mjs` 传入 `localDisks()`（排除 `/dev/loop*` 与非根只读挂载），`localDisk` 缺失时安全降级；凭证吊销/不可用新增默认 30 秒确认队列，窗内定时复核，恢复则取消播报，满 30 秒仍确认不可用后单次播报；TG 播报隐藏槽位前缀名，展示「平台 · 套餐 · 邮箱」、吊销/失效时间点（按配置时区）、各调度池入池账号列表与节点多磁盘百分比。
+  - 影响提示：吊销/不可用类通知现在最多晚 30 秒发出，换取不再为瞬时抖动播报；`platform_pool_empty` 冷却期内不再重复。
+  - 已知缺口：本轮在合并后的 dev 上手破 4 项，拦下 1 项（P0 强制 `repeat_on_cooldown`），存活 3 项——30 秒确认窗口的默认值、`debounce_sec` 默认 120、CPU `/proc/stat` 差值的初始样本；现有用例都显式传参，没有盯住这些默认值。作者在 PR 里另有 1 项手破（账号标签拼接）被拦下。
+- **验证**：
+  - 在合并后的 `origin/dev` `85d00f177` 上：`node --check` + `biome format`（改动的 `.mjs`）通过；`npm run test:ci` 13 个核心文件、`impact-tests --base v2.0.98` 关联 56 个文件 0 失败（PG18 + Redis 8）；`notify.test.mjs`、`notify-platform-snapshot.test.mjs`、`cluster-local-status.test.mjs`、`cluster-node-host.test.mjs` 共 79 项全过（PR 正文所称 `notify.test.mjs` 50/55 的 5 个失败是其环境没有 PG，PG18 下全过）。
+  - 未验证：真实 TG 播报与 `ph24` 线上节点；多磁盘在真实挂载布局下的表现；Web 与 Rust 未改动故未重跑。
+
 ## 2.0.98 — 2026-12-09 · Gemini RT 导入对齐 VM 代理设置并 fail-closed；Anthropic 双出口容器重建、API Direct SOCKS5 远程 DNS 与导入代理闸（#3559, #3562）
 
 - **Gemini AFO/面板 RT 导入对齐 VM 代理与 Antigravity-Manager 协议**（#3559）：
