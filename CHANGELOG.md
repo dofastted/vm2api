@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.96 — 2026-12-09 · Gemini 用量/计费 ID 归一：Rust 写入规范 `gemini:<id>`，Node/PG18 与前端合并历史裸 ID 行并补齐 Gemini 计费拆分（#3548）
+
+- **统一 Gemini `usage_logs` 的 `vm_id` / `usage_account_id`，读侧合并历史行**（#3548）：
+  - 改前：Rust 数据面（`unified.rs` / `p2_routes.rs`）把 Gemini 节点 `vm_id` 写成裸 `node_id`（如 `celly131417`），与 `credential_lifecycles` 及 Node 写入的 `gemini:<id>` 撕裂；`upstream_model` 未命中价目表时不回退 `requested_model`；Node/PG18 聚合（`usage-logs-repo`、`statistics-repo`、`dashboard-aggregator`、`usage-logs-view`、`indexGeminiBillingAccountsAsync`）把裸 ID 行与规范行拆成两行或丢弃；`GET /api/panel/gemini/environments/:id/stats` 的 `costByModel` 误按邮箱型 `account_id` 过滤；前端 Gemini 用量视图漏 `requests`，`/billing` 与概览缺少 Gemini 拆分。
+  - 改后：`gateway-store` 提供 `canonical_gemini_vm_id` / `canonical_gemini_usage_account_id`，Rust 所有 Gemini 写入点统一 `vm_id = gemini:<env_id>`、`usage_account_id = gemini:email:/sub:/slot:`，并回退 `requested_model` 定价；Node 新增 `canonicalUsageVmIdSql` / `vmIdMatchCond` 合并历史裸 ID 与规范行并累加周期与 `health_24h`；stats 路由移除误过滤；Web 聚合 `gemini:<id>` 多行、尊重后端 `lifetime_usage` 回退，`/billing` 与概览 `BillingStrip` 新增 Gemini 平台拆分、筛选与独立卡片。
+  - 影响提示：不迁移历史数据，靠读侧合并；升级后历史裸 ID 行与规范行在计费与统计页合并为一行，金额不变、行数减少。
+  - 已知缺口：本轮手破 3 项拦下 2 项，存活 1 项——`split.ts` 对 `gemini:` 前缀的裸 ID 回退查找无用例；作者另列 3 项被拦下。
+- **验证**：
+  - 在 `origin/dev` `f3a15dfa2`（v2.0.95）合并树上：`cargo +1.86.0 fmt --check`、`clippy --workspace --all-targets --locked -- -D warnings`、`test --workspace --locked --no-fail-fast`（724 passed / 0 failed）；`npm run test:ci` 13 个核心文件与 `impact-tests` 48 个关联文件全部通过（PG18 + Redis 8）；Web `tsc -b` 与 `prettier --check` 通过，`vitest` 1722/1723（唯一失败为基线上同样超时的 `user-concurrency-copy`）。
+  - 首轮 Rust 全量曾在 `e2e_gateway_integration` 的缓存失效用例失败（`invalidated:0`），单跑与复跑通过，属 #3477 修复的预置竞态，与本 PR 无关。
+  - 未验证：`ph24` 历史数据读侧合并；浏览器 E2E；ARM64。
+
 ## 2.0.95 — 2026-12-09 · 用量探测与凭据刷新并发时不再把健康槽位误停放为 `oauth_revoked`（#3463）
 
 - **修复用量探测与凭据轮换并发导致的槽位误停放**（#3463，Fixes #3460）：
