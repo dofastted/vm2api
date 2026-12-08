@@ -45,6 +45,26 @@ pub struct ApiKeyAuthRecord {
     pub window_1d: WindowQuotaState,
     pub window_7d: WindowQuotaState,
     pub max_concurrency: Option<u32>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub quota_requests: i64,
+    #[serde(default)]
+    pub quota_requests_used: i64,
+    #[serde(default)]
+    pub rpm: u32,
+    #[serde(default)]
+    pub owner_max_concurrency: Option<u32>,
+    #[serde(default)]
+    pub key_name: Option<CompactString>,
+    #[serde(default)]
+    pub key_prefix: Option<CompactString>,
+    #[serde(default)]
+    pub key_suffix: Option<CompactString>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub last_used_at: Option<String>,
 }
 
 fn strip_cc_1m_suffix(raw: &str) -> &str {
@@ -262,6 +282,66 @@ impl ApiKeyAuthRecord {
             .unwrap_or_default()
     }
 
+    pub fn policy_i64(&self, key: &str) -> Option<i64> {
+        self.tier_policy
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .and_then(|o| o.get(key))
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+    }
+
+    pub fn effective_expires_at(&self) -> Option<&str> {
+        self.expires_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.policy_str("expires_at"))
+    }
+
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        let Some(raw) = self.effective_expires_at() else {
+            return false;
+        };
+        crate::auth::parse_iso_to_ms(raw).is_some_and(|exp_ms| exp_ms <= now_ms)
+    }
+
+    pub fn effective_quota_requests(&self) -> i64 {
+        if self.quota_requests > 0 {
+            self.quota_requests
+        } else {
+            self.policy_i64("quota_requests").unwrap_or(0).max(0)
+        }
+    }
+
+    pub fn effective_quota_requests_used(&self) -> i64 {
+        if self.quota_requests_used > 0 {
+            self.quota_requests_used
+        } else {
+            self.policy_i64("quota_requests_used").unwrap_or(0).max(0)
+        }
+    }
+
+    pub fn effective_rpm(&self) -> u32 {
+        if self.rpm > 0 {
+            self.rpm
+        } else {
+            self.policy_i64("rpm")
+                .map(|v| v.clamp(0, u32::MAX as i64) as u32)
+                .unwrap_or(0)
+        }
+    }
+
+    /// Owner user concurrency cap (`users.concurrency`, 0/None = unlimited; admin/master = None).
+    pub fn effective_owner_max_concurrency(&self) -> u32 {
+        if self.id.as_str() == "__master__"
+            || self.id.starts_with("__panel:")
+            || self.is_master_or_admin_role()
+        {
+            return 0;
+        }
+        self.owner_max_concurrency.unwrap_or(0)
+    }
+
     /// 1:1 port of `ownerScopeFromRequest` + `ownerScopeFromApiKey` + `ownerIdForRustScope`
     /// (`src/lib/admin/resource-owner.mjs:122-160` & `src/lib/scheduler/scheduler-runtime.mjs:1000-1032`).
     pub fn resolve_scheduler_owner_scope(
@@ -416,6 +496,27 @@ impl ApiKeyAuthRecord {
             out.push(CompactString::from(req_trimmed));
         }
         out
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RpmCheckResult {
+    pub allowed: bool,
+    pub current: u32,
+    pub limit: u32,
+    pub retry_after_sec: u64,
+    pub reset_at_ms: u64,
+}
+
+impl RpmCheckResult {
+    pub fn allowed_unlimited(now_ms: u64) -> Self {
+        Self {
+            allowed: true,
+            current: 0,
+            limit: 0,
+            retry_after_sec: 0,
+            reset_at_ms: now_ms,
+        }
     }
 }
 
@@ -887,6 +988,66 @@ pub struct ViolationEvent {
     pub rule_id: Option<CompactString>,
     pub detail: Option<String>,
     pub occurred_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct KeyUsagePeriodSpec {
+    pub name: String,
+    pub since: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct KeyUsagePeriodModel {
+    pub model: Option<String>,
+    pub requests: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub total_tokens: i64,
+    pub cost: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct KeyUsagePeriodBucket {
+    pub since: String,
+    pub requests: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub total_tokens: i64,
+    pub cost: f64,
+    pub models: Vec<KeyUsagePeriodModel>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct KeyRecentCursor {
+    pub created_at: String,
+    pub id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct KeyRecentRequestRow {
+    pub id: String,
+    pub request_id: Option<String>,
+    pub created_at: String,
+    pub model: Option<String>,
+    pub status: Option<i64>,
+    pub error_code: Option<String>,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub actual_cost: Option<f64>,
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct KeyRecentRequestsPage {
+    pub items: Vec<KeyRecentRequestRow>,
+    pub has_more: bool,
+    pub next: Option<KeyRecentCursor>,
 }
 
 #[cfg(test)]

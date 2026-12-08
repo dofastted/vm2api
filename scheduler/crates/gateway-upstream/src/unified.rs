@@ -35,7 +35,7 @@ use crate::lease_guard::LeaseGuard;
 use crate::media_materialize::{RemoteImageMaterializeOptions, materialize_remote_image_sources};
 use crate::pricing::{
     AdvisorIterationUsage, ImageUsageInput, PriceCatalog, PricingChannelContext,
-    UnifiedPricingInput, advisor_usage_from_iterations_json, should_force_sync_flush,
+    UnifiedPricingInput, advisor_usage_from_iterations_json, should_force_sync_flush_for_request,
 };
 use crate::quota_headers::{
     apply_upstream_response_telemetry, classify_upstream_http_response, to_scheduler_quota_headers,
@@ -64,9 +64,9 @@ use gateway_platform::gemini_native::{GeminiNativeBuilder, GeminiUpstreamEventDe
 use gateway_platform::{DecodeError, PlatformBuilder, UnfitFeatureKey, UpstreamEventDecoder};
 use gateway_proto::wire::anthropic::{
     AnthropicCountTokensWireParser, AnthropicResponseRenderer, AnthropicStreamEncoder,
-    AnthropicWireParser, assemble_native_anthropic_message_from_sse,
-    finalize_native_anthropic_json, record_anthropic_signature_owner,
-    render_anthropic_count_tokens,
+    AnthropicWireParser, assemble_native_anthropic_message_from_sse, detect_warmup_intercept,
+    finalize_native_anthropic_json, format_warmup_sse, record_anthropic_signature_owner,
+    render_anthropic_count_tokens, warmup_mock_message,
 };
 use gateway_proto::wire::error_localize::{is_context_length_exceeded_message, write_error_as};
 use gateway_proto::wire::gemini::{
@@ -1476,7 +1476,7 @@ fn estimate_flat_request_input_tokens(req: &NormalizedFlatRequest) -> u64 {
     ((total_chars as u64).div_ceil(4)).max(1)
 }
 
-fn build_redactor_from_routing(routing: &Value) -> (bool, NativeRedactor) {
+pub fn build_redactor_from_routing(routing: &Value) -> (bool, NativeRedactor) {
     let Some(red_obj) = routing.get("redaction").and_then(Value::as_object) else {
         return (false, NativeRedactor::default_configured());
     };
@@ -2969,6 +2969,99 @@ impl FailoverRunner {
                     inbound_proto,
                     &err,
                 )));
+            }
+        }
+
+        // Step 1c3: Anthropic `warmup-intercept` short-circuit (`src/lib/protocol/warmup-intercept.mjs`).
+        // Answers warmup / title / haiku-ping probes before account selection without consuming a slot or quota.
+        if ctx.endpoint_kind == InboundEndpointKind::AnthropicMessages
+            && model_family != ModelFamily::Openai
+            && !prefer_virtual_api_pool
+            && key_cat != "api"
+            && routing_snap
+                .raw
+                .get("health_probe")
+                .and_then(|hp| hp.get("intercept_warmup"))
+                .and_then(Value::as_bool)
+                != Some(false)
+        {
+            if let Ok(raw_json) = serde_json::from_slice::<Value>(&ctx.raw_body) {
+                let verified_official =
+                    matches!(facts.client_origin, ClientOrigin::OfficialClaudeCode { .. });
+                if let Some(warmup_kind) = detect_warmup_intercept(&raw_json, verified_official) {
+                    let now_ms = self.engine().now_ms();
+                    let api_key_kind = if ctx.api_key.is_master_session() {
+                        "master"
+                    } else if ctx.api_key.id.starts_with("__panel:") {
+                        "panel"
+                    } else {
+                        "managed"
+                    };
+                    let usage_row = UsageLogRow {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        request_id: ctx.request_id.to_string(),
+                        created_at: crate::error::format_utc_rfc3339_ms(now_ms),
+                        log_mode: Some("rust_dataplane".to_owned()),
+                        method: Some(ctx.method.clone()),
+                        path: Some(ctx.path.clone()),
+                        protocol: Some(inbound_proto.as_str().to_owned()),
+                        model: (!facts.requested_model.is_empty())
+                            .then(|| facts.requested_model.clone()),
+                        requested_model: (!facts.requested_model.is_empty())
+                            .then(|| facts.requested_model.clone()),
+                        stream: Some(i32::from(facts.stream)),
+                        status: Some(200),
+                        upstream_status: Some(200),
+                        duration_ms: Some(started_at.elapsed().as_millis() as i64),
+                        api_key_kind: Some(api_key_kind.to_owned()),
+                        api_key_id: Some(ctx.api_key.id.to_string()),
+                        user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
+                        via: Some("warmup-intercept".to_owned()),
+                        upstream_type: Some("warmup-intercept".to_owned()),
+                        final_state: Some("warmup-intercept".to_owned()),
+                        attempt_count: Some(0),
+                        input_tokens: 10,
+                        output_tokens: warmup_kind.mock_output_tokens() as i64,
+                        ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
+                        user_agent: ctx
+                            .headers
+                            .get(http::header::USER_AGENT)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned),
+                        ..UsageLogRow::default()
+                    };
+                    if let Some(obs) = self.observability() {
+                        emit_sideband_observability(obs, &usage_row, now_ms, None);
+                    }
+                    self.log_sink().enqueue_usage(usage_row);
+
+                    if facts.stream {
+                        let sse = format_warmup_sse(warmup_kind, &facts.requested_model);
+                        let mut headers = http::HeaderMap::new();
+                        headers.insert(
+                            http::header::CONTENT_TYPE,
+                            http::HeaderValue::from_static("text/event-stream; charset=utf-8"),
+                        );
+                        headers.insert(
+                            http::header::CACHE_CONTROL,
+                            http::HeaderValue::from_static("no-cache"),
+                        );
+                        headers.insert(
+                            http::header::CONNECTION,
+                            http::HeaderValue::from_static("keep-alive"),
+                        );
+                        return Ok(UnifiedExecutionOutcome::Immediate(RenderedClientResponse {
+                            status: StatusCode::OK,
+                            headers,
+                            body: Bytes::from(sse.into_bytes()),
+                        }));
+                    }
+                    let mock = warmup_mock_message(warmup_kind, &facts.requested_model);
+                    let body = Bytes::from(serde_json::to_vec(&mock).unwrap_or_default());
+                    return Ok(UnifiedExecutionOutcome::Immediate(
+                        RenderedClientResponse::json(StatusCode::OK, body),
+                    ));
+                }
             }
         }
 
@@ -6459,8 +6552,13 @@ async fn record_usage_and_billing_standalone(
         now_ms as i64,
     );
 
-    if cost.actual_cost > 0.0 || in_tok > 0 || out_tok > 0 {
-        let force_sync = should_force_sync_flush(&ctx.api_key, cost.actual_cost, now_ms);
+    if cost.actual_cost > 0.0
+        || in_tok > 0
+        || out_tok > 0
+        || ctx.api_key.effective_quota_requests() > 0
+    {
+        let force_sync =
+            should_force_sync_flush_for_request(&ctx.api_key, cost.actual_cost, 1, now_ms);
         let _ = auth_store
             .record_billing_delta(BillingDelta {
                 api_key_id: ctx.api_key.id.clone(),
