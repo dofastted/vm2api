@@ -1010,6 +1010,13 @@ resolve_native_memory_tier() {
 detect_pg_wal_compression() {
   local pg_major="${1:-}"
   local pg_cfg_bin="${2:-}"
+  if [[ "$pg_major" =~ ^[0-9]+$ ]] && [ "$pg_major" -lt 15 ]; then
+    case "${PG_WAL_COMPRESSION:-}" in
+      ''|lz4|pglz|zstd) printf 'on\n' ;;
+      *) printf '%s\n' "$PG_WAL_COMPRESSION" ;;
+    esac
+    return 0
+  fi
   if [ -n "${PG_WAL_COMPRESSION:-}" ]; then
     printf '%s\n' "$PG_WAL_COMPRESSION"
     return 0
@@ -1115,58 +1122,37 @@ maxmemory ${redis_maxmem}
 maxmemory-policy ${redis_policy}
 EOF
 }
+# Read pg_lsclusters --no-header from stdin. Retain the single-cluster
+# custom-port case, but never relocate an arbitrary cluster on a shared host.
+select_debian_pg_cluster() {
+  local port="$1" required_major="$2" ver name configured rest
+  local selected="" only="" matches=0 count=0
+  while read -r ver name configured rest; do
+    [[ "$ver" =~ ^[0-9]+$ && -n "$name" && "$configured" =~ ^[0-9]+$ ]] || return 1
+    count=$((count + 1))
+    only="$ver $name $configured"
+    if [ "$configured" = "$port" ]; then
+      matches=$((matches + 1))
+      selected="$only"
+    fi
+  done
+  if [ "$matches" = 0 ] && [ "$count" = 1 ]; then selected="$only"
+  elif [ "$matches" != 1 ]; then return 1
+  fi
+  [ -z "$required_major" ] || [ "${selected%% *}" = "$required_major" ] || return 1
+  printf '%s\n' "$selected"
+}
 # --- Native PG/Redis tuning helpers (end) ---
 
+# Confirm the server reached by the same local socket and port used for DDL.
+verify_native_pg_identity() {
+  local expected="$1" port="$2" actual
+  actual="$(su - postgres -c "psql -X -w -p $port -d postgres -Atqc 'SHOW config_file'")" || return 1
+  [ -f "$actual" ] && [ "$expected" -ef "$actual" ]
+}
+
 apply_native_pg_conf() {
-  local pg_port="$1"
-  local pg_conf_dir="" pg_major=""
-
-  if [ -d /etc/postgresql ]; then
-    if [ "$USE_PGDG_PG18" = 1 ] && [ -f /etc/postgresql/18/main/postgresql.conf ]; then
-      pg_conf_dir="/etc/postgresql/18/main"
-      pg_major="18"
-    else
-      local ver_dir ver
-      while IFS= read -r ver; do
-        [ -n "$ver" ] || continue
-        if [ -f "/etc/postgresql/${ver}/main/postgresql.conf" ]; then
-          pg_conf_dir="/etc/postgresql/${ver}/main"
-          pg_major="$ver"
-          break
-        fi
-        for ver_dir in "/etc/postgresql/${ver}"/*; do
-          if [ -f "${ver_dir}/postgresql.conf" ]; then
-            pg_conf_dir="$ver_dir"
-            pg_major="$ver"
-            break 2
-          fi
-        done
-      done < <(find /etc/postgresql -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | grep -E '^[0-9]+$' | sort -rn)
-    fi
-  fi
-
-  if [ -z "$pg_conf_dir" ]; then
-    local candidate
-    for candidate in /var/lib/pgsql/data /var/lib/postgresql/data; do
-      if [ -f "${candidate}/postgresql.conf" ]; then
-        pg_conf_dir="$candidate"
-        if [ -r "${candidate}/PG_VERSION" ]; then
-          pg_major="$(tr -dc '0-9' < "${candidate}/PG_VERSION" | head -c 4)"
-        fi
-        break
-      fi
-    done
-  fi
-
-  if [ -z "$pg_conf_dir" ]; then
-    warn "未找到原生 PostgreSQL postgresql.conf，跳过 99-vm2api.conf 调优 drop-in 下发"
-    return 1
-  fi
-  if [ -z "$pg_major" ] && command -v postgres >/dev/null 2>&1; then
-    pg_major="$(postgres -V 2>/dev/null | grep -oE '[0-9]+' | head -n1 || true)"
-  fi
-  pg_major="${pg_major:-16}"
-
+  local pg_port="$1" pg_conf_dir="$2" pg_major="$3"
   local mem_gb wal_comp enable_pgss=1 pg_cfg_bin="" pkglibdir=""
   mem_gb="$(detect_host_mem_gb)"
   wal_comp="$(detect_pg_wal_compression "$pg_major")"
@@ -1295,25 +1281,52 @@ provision_native_pg_redis() {
   fi
   # RHEL/CentOS style initdb if cluster not initialized yet
   if command -v postgresql-setup >/dev/null 2>&1 && [ ! -f /var/lib/pgsql/data/PG_VERSION ]; then
-    postgresql-setup --initdb || true
+    postgresql-setup --initdb
   fi
-  local pg_conf_applied=0
-  if apply_native_pg_conf "$PG_PORT"; then
-    pg_conf_applied=1
+  local pg_conf_dir="" pg_major="" pg_cluster="" configured_port="" selection listing candidate required_major=""
+  [[ "$PG_PORT" =~ ^[0-9]+$ ]] && [ "$PG_PORT" -ge 1 ] && [ "$PG_PORT" -le 65535 ] || { err "无效 PostgreSQL 端口: $PG_PORT"; return 1; }
+  if [ -d /etc/postgresql ] && command -v pg_lsclusters >/dev/null 2>&1; then
+    if [ "$USE_PGDG_PG18" = 1 ]; then required_major=18; fi
+    listing="$(pg_lsclusters --no-header)" || return 1
+    selection="$(select_debian_pg_cluster "$PG_PORT" "$required_major" <<< "$listing")" || {
+      err "无法唯一确认端口 $PG_PORT 对应的目标集群。请用 pg_lsclusters 核对并指定 --pg-port。"
+      return 1
+    }
+    read -r pg_major pg_cluster configured_port <<< "$selection"
+    pg_conf_dir="/etc/postgresql/$pg_major/$pg_cluster"
+  else
+    for candidate in /var/lib/pgsql/data /var/lib/postgresql/data; do
+      if [ -f "$candidate/postgresql.conf" ]; then
+        [ -z "$pg_conf_dir" ] || { err "发现多个原生 PostgreSQL 数据目录，无法确定目标"; return 1; }
+        pg_conf_dir="$candidate"
+        pg_major="$(cat "$candidate/PG_VERSION")" || return 1
+      fi
+    done
   fi
-  if command -v systemctl >/dev/null 2>&1; then
+  [[ "$pg_major" =~ ^[0-9]+$ ]] && [ -f "$pg_conf_dir/postgresql.conf" ] || {
+    err "无法确认 PostgreSQL 版本或配置文件。手工维护的实例请使用 --database-url。"
+    return 1
+  }
+  if is_local_port_in_use "$PG_PORT"; then
+    if { [ -n "$configured_port" ] && [ "$configured_port" != "$PG_PORT" ]; } ||
+        ! verify_native_pg_identity "$pg_conf_dir/postgresql.conf" "$PG_PORT"; then
+      err "端口 $PG_PORT 正在使用，但服务身份与目标集群不符；未修改数据库配置。"
+      return 1
+    fi
+  fi
+  apply_native_pg_conf "$PG_PORT" "$pg_conf_dir" "$pg_major"
+  if [ -n "$pg_cluster" ]; then
+    # pg_ctlcluster targets precisely one cluster, unlike the postgresql umbrella service.
+    if pg_ctlcluster "$pg_major" "$pg_cluster" status >/dev/null 2>&1; then
+      pg_ctlcluster "$pg_major" "$pg_cluster" restart
+    else
+      pg_ctlcluster "$pg_major" "$pg_cluster" start
+    fi
+  elif command -v systemctl >/dev/null 2>&1; then
     systemctl enable postgresql >/dev/null 2>&1 || true
-    if [ "$pg_conf_applied" = 1 ]; then
-      systemctl restart postgresql
-    else
-      systemctl start postgresql
-    fi
-  elif command -v service >/dev/null 2>&1; then
-    if [ "$pg_conf_applied" = 1 ]; then
-      service postgresql restart
-    else
-      service postgresql start
-    fi
+    systemctl restart postgresql
+  else
+    service postgresql restart
   fi
 
   local pg_ready=0
@@ -1329,6 +1342,10 @@ provision_native_pg_redis() {
     return 1
   fi
 
+  if ! verify_native_pg_identity "$pg_conf_dir/postgresql.conf" "$PG_PORT"; then
+    err "端口 $PG_PORT 的活动 PostgreSQL 配置与选定集群不符；未执行角色或数据库变更。"
+    return 1
+  fi
   info "初始化原生 PostgreSQL 角色与数据库 (${PG_USER} / ${PG_DB} on port ${PG_PORT})..."
   local esc_user esc_db esc_pass
   esc_user="${PG_USER//\'/\'\'}"

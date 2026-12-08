@@ -24,8 +24,29 @@ services:
       # PostgreSQL 18 默认 PGDATA 为 /var/lib/postgresql/18/docker，显式固定避免匿名卷丢失数据
       PGDATA: /var/lib/postgresql/data
       TZ: ${TZ:-UTC}
+      PG_IO_METHOD: ${PG_IO_METHOD:-worker}
+      PG_IO_WORKERS: ${PG_IO_WORKERS:-4}
+      PG_WAL_COMPRESSION: ${PG_WAL_COMPRESSION:-}
     command:
-      - postgres
+      - /bin/sh
+      - -ec
+      - |
+        version=$$(postgres -V)
+        version=$${version##*PostgreSQL) }
+        major=$${version%%.*}
+        case "$$major" in ''|*[!0-9]*) echo "Unknown PostgreSQL version: $$version" >&2; exit 1;; esac
+        wal=$$PG_WAL_COMPRESSION
+        if [ "$$major" -lt 15 ]; then
+          case "$$wal" in ''|pglz|lz4|zstd) wal=on;; esac
+        elif [ -z "$$wal" ]; then
+          case "$$(pg_config --configure)" in *--with-lz4*) wal=lz4;; *) wal=pglz;; esac
+        fi
+        set -- "$$@" -c "wal_compression=$$wal"
+        if [ "$$major" -ge 18 ]; then
+          set -- "$$@" -c "io_method=$$PG_IO_METHOD" -c "io_workers=$$PG_IO_WORKERS"
+        fi
+        exec docker-entrypoint.sh postgres "$$@"
+      - vm2api-postgres
       - -c
       - max_connections=${PG_MAX_CONNECTIONS:-200}
       - -c
@@ -39,8 +60,6 @@ services:
       - -c
       - wal_buffers=${PG_WAL_BUFFERS:-16MB}
       - -c
-      - wal_compression=${PG_WAL_COMPRESSION:-lz4}
-      - -c
       - checkpoint_completion_target=${PG_CHECKPOINT_COMPLETION_TARGET:-0.9}
       - -c
       - max_wal_size=${PG_MAX_WAL_SIZE:-1GB}
@@ -48,11 +67,6 @@ services:
       - idle_in_transaction_session_timeout=${PG_IDLE_IN_TX_TIMEOUT_MS:-60000}
       - -c
       - random_page_cost=${PG_RANDOM_PAGE_COST:-1.1}
-      # PG18 异步 I/O 默认保持 worker（勿默认 io_uring，Docker 默认 seccomp 会拒绝 io_uring_setup）
-      - -c
-      - io_method=${PG_IO_METHOD:-worker}
-      - -c
-      - io_workers=${PG_IO_WORKERS:-4}
       - -c
       - log_min_duration_statement=${PG_LOG_MIN_DURATION_MS:-200}
       - -c
