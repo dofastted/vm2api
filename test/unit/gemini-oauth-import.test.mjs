@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  extractGeminiOAuthImportCandidate,
+  hasGeminiOAuthImportInput,
   normalizeGeminiOAuthImport,
   normalizeGeminiOAuthImportList,
   normalizeGeminiRefreshToken,
@@ -461,5 +463,82 @@ test('normalizeGeminiOAuthImport supports schema_version 2 export, relaxed types
       email_address: 'alias2@gmail.com',
     }),
     { refresh_token: '1//06AliasEmail_222222', principal_email: 'alias2@gmail.com' },
+  )
+})
+
+test('normalizeGeminiOAuthImport supports rt alias and SSOT input extraction helpers', () => {
+  assert.deepEqual(normalizeGeminiOAuthImport({ rt: '1//06ShortRtAlias_abc123', email: 'rt@example.test' }), {
+    refresh_token: '1//06ShortRtAlias_abc123',
+    principal_email: 'rt@example.test',
+  })
+  assert.equal(normalizeGeminiOAuthImport({ rt: 'not-a-valid-rt' }), null)
+
+  assert.equal(hasGeminiOAuthImportInput({ name: 'plain', proxy_id: 'px-1' }), false)
+  assert.equal(hasGeminiOAuthImportInput({ refresh_token: '1//06TopLevel_123456' }), true)
+  assert.equal(hasGeminiOAuthImportInput({ refreshToken: '1//06CamelTop_123456' }), true)
+  assert.equal(hasGeminiOAuthImportInput({ rt: '1//06RtTop_123456' }), true)
+  assert.equal(hasGeminiOAuthImportInput({ raw_json: '{"refresh_token":"1//06Raw_123456"}' }), true)
+  assert.equal(hasGeminiOAuthImportInput({ oauth_account: '1//06Wrapped_123456' }), true)
+  assert.equal(hasGeminiOAuthImportInput({ accounts: [{ refresh_token: '1//06Arr_123456' }] }), true)
+
+  assert.equal(
+    extractGeminiOAuthImportCandidate({ raw_json: '1//06RawWins_123456', oauth_account: '1//06Other_123456' }),
+    '1//06RawWins_123456',
+  )
+  assert.equal(
+    extractGeminiOAuthImportCandidate({ oauth_account: '1//06OAuthWins_123456', rt: '1//06Other_123456' }),
+    '1//06OAuthWins_123456',
+  )
+  const topLevel = { name: 'env-1', rt: '1//06TopLevelExtract_123456' }
+  assert.equal(extractGeminiOAuthImportCandidate(topLevel), topLevel)
+  assert.equal(extractGeminiOAuthImportCandidate({ name: 'no-cred' }), null)
+  assert.deepEqual(extractGeminiOAuthImportCandidate({ name: 'no-cred' }, { fallbackToBody: true }), {
+    name: 'no-cred',
+  })
+
+  // Blank optional form fields must NOT hijack interactive OAuth or empty-env creation,
+  // and blank oauth_account falls through to top-level refresh_token/rt.
+  assert.equal(hasGeminiOAuthImportInput({ attempt_id: 'a1b2c3d4', code: '4/0AXcode', raw_json: '', rt: '   ' }), false)
+  assert.equal(hasGeminiOAuthImportInput({ name: 'empty-env', proxy_id: 'px-1', oauth_account: '' }), false)
+  assert.equal(hasGeminiOAuthImportInput({ mode: 'refresh_token', refresh_token: '' }), true)
+  assert.deepEqual(
+    normalizeGeminiOAuthImport(
+      extractGeminiOAuthImportCandidate({ oauth_account: '', refresh_token: '1//06FallbackRt_123456' }),
+    ),
+    { refresh_token: '1//06FallbackRt_123456' },
+  )
+
+  // VM OS platform (`windows`/`linux`) on top-level request body must NOT trip provider filtering,
+  // while non-Gemini provider tags (`anthropic`, `claude`) remain strictly rejected.
+  assert.deepEqual(
+    normalizeGeminiOAuthImport(
+      extractGeminiOAuthImportCandidate({
+        name: 'win-env',
+        proxy_id: 'px-1',
+        platform: 'windows',
+        refresh_token: '1//06WinPlatformRt_123456',
+      }),
+    ),
+    { refresh_token: '1//06WinPlatformRt_123456' },
+  )
+  assert.deepEqual(
+    normalizeGeminiOAuthImport(
+      extractGeminiOAuthImportCandidate({
+        name: 'linux-env',
+        proxy_id: 'px-1',
+        platform: 'linux',
+        rt: '1//06LinuxPlatformRt_123456',
+      }),
+    ),
+    { refresh_token: '1//06LinuxPlatformRt_123456' },
+  )
+  assert.equal(
+    normalizeGeminiOAuthImport(
+      extractGeminiOAuthImportCandidate({
+        platform: 'anthropic',
+        refresh_token: '1//06WrongProviderRt_123456',
+      }),
+    ),
+    null,
   )
 })

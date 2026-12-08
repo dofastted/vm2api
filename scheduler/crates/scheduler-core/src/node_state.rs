@@ -71,6 +71,13 @@ pub struct RecentStickSlot {
     pub expires_at_ms: u64,
 }
 
+#[derive(Clone, Debug)]
+pub struct HeldSeatEntry {
+    pub last_seen_ms: u64,
+    pub held_until_ms: u64,
+    pub is_primary: bool,
+}
+
 /// Cache-line aligned hot atomic state read lock-free in Stage 0 and CAS-reserved on fast path.
 #[repr(align(64))]
 #[derive(Debug)]
@@ -79,6 +86,9 @@ pub struct AtomicNodeFast {
     pub packed_cap: AtomicU64,
     pub active_sessions_count: AtomicU32,
     pub active_primary_sessions_count: AtomicU32,
+    pub occupied_seats_count: AtomicU32,
+    pub oldest_idle_held_ms: AtomicU64,
+    pub earliest_held_expiry_ms: AtomicU64,
     pub rpm_count: AtomicU32,
     pub rpm_oldest_ms: AtomicU64,
     pub node_cooldown_until_ms: AtomicU64,
@@ -98,6 +108,9 @@ impl Default for AtomicNodeFast {
             packed_cap: AtomicU64::new(pack_cap_word(0, 0, u16::MAX, FLAG_COLD_INSPECT)),
             active_sessions_count: AtomicU32::new(0),
             active_primary_sessions_count: AtomicU32::new(0),
+            occupied_seats_count: AtomicU32::new(0),
+            oldest_idle_held_ms: AtomicU64::new(0),
+            earliest_held_expiry_ms: AtomicU64::new(0),
             rpm_count: AtomicU32::new(0),
             rpm_oldest_ms: AtomicU64::new(0),
             node_cooldown_until_ms: AtomicU64::new(0),
@@ -192,10 +205,17 @@ impl AtomicNodeFast {
         } else {
             cap.max_concurrency.min(cached_max as u32)
         };
+        let active_sessions = self.active_sessions_count.load(Ordering::Acquire);
+        let occupied_seats = self
+            .occupied_seats_count
+            .load(Ordering::Acquire)
+            .max(active_sessions);
         NodeMetricsSnapshot {
             in_flight: (in_f as u32).saturating_add(ext as u32),
             max_concurrency: eff_max,
-            active_sessions: self.active_sessions_count.load(Ordering::Acquire),
+            active_sessions,
+            occupied_seats,
+            oldest_idle_held_ms: self.oldest_idle_held_ms.load(Ordering::Acquire),
             max_sessions: cap.max_sessions,
             active_primary_sessions: self.active_primary_sessions_count.load(Ordering::Acquire),
             max_primary_sessions: cap.max_primary_sessions.unwrap_or(0),
@@ -257,6 +277,8 @@ pub struct NodeMutable {
     pub active_sessions: HashMap<ScopedSessionKey, u32>,
     pub active_primary_sessions: HashMap<ScopedSessionKey, u32>,
     pub active_subagents: HashMap<ScopedSessionKey, u32>,
+    /// Sticky execution seats held across turns until idle TTL expiry (evictable via LRU when full).
+    pub held_seats: HashMap<ScopedSessionKey, HeldSeatEntry>,
     pub rpm_ring: VecDeque<u64>,
     /// Bounded top-4 most recent distinct sticky sessions on this node (for O(1) idle-first check).
     pub recent_sessions: SmallVec<[RecentStickSlot; 4]>,
@@ -316,6 +338,7 @@ impl Default for NodeMutable {
             active_sessions: HashMap::new(),
             active_primary_sessions: HashMap::new(),
             active_subagents: HashMap::new(),
+            held_seats: HashMap::new(),
             rpm_ring: VecDeque::new(),
             recent_sessions: SmallVec::new(),
             sink_seq: 0,
@@ -410,6 +433,13 @@ impl NodeMutable {
             .store(self.active_sessions.len() as u32, Ordering::Release);
         fast.active_primary_sessions_count
             .store(self.active_primary_sessions.len() as u32, Ordering::Release);
+        let (occ_count, oldest_idle, earliest_exp) = self.held_seat_summary_unpruned();
+        fast.occupied_seats_count
+            .store(occ_count, Ordering::Release);
+        fast.oldest_idle_held_ms
+            .store(oldest_idle, Ordering::Release);
+        fast.earliest_held_expiry_ms
+            .store(earliest_exp, Ordering::Release);
         fast.rpm_count
             .store(self.rpm_ring.len() as u32, Ordering::Release);
         fast.rpm_oldest_ms.store(
@@ -740,6 +770,153 @@ impl NodeMutable {
         became_freer
     }
 
+    pub fn prune_expired_held_seats(&mut self, now_ms: u64) -> bool {
+        let before = self.held_seats.len();
+        if before == 0 {
+            return false;
+        }
+        self.held_seats.retain(|_, h| h.held_until_ms > now_ms);
+        self.held_seats.len() != before
+    }
+
+    pub fn upsert_held_seat(
+        &mut self,
+        session_key: ScopedSessionKey,
+        is_primary: bool,
+        now_ms: u64,
+        hold_ttl_ms: u64,
+    ) {
+        if hold_ttl_ms == 0 || session_key.session_id.is_empty() {
+            return;
+        }
+        self.prune_expired_held_seats(now_ms);
+        let held_until_ms = now_ms.saturating_add(hold_ttl_ms);
+        self.held_seats
+            .entry(session_key)
+            .and_modify(|h| {
+                h.last_seen_ms = h.last_seen_ms.max(now_ms);
+                h.held_until_ms = h.held_until_ms.max(held_until_ms);
+                h.is_primary = h.is_primary || is_primary;
+            })
+            .or_insert(HeldSeatEntry {
+                last_seen_ms: now_ms,
+                held_until_ms,
+                is_primary,
+            });
+    }
+
+    pub fn remove_held_seat(&mut self, session_key: &ScopedSessionKey) -> bool {
+        self.held_seats.remove(session_key).is_some()
+    }
+
+    pub fn remove_held_seats_for_session_id(&mut self, session_id: &str) -> bool {
+        if session_id.is_empty() || self.held_seats.is_empty() {
+            return false;
+        }
+        let before = self.held_seats.len();
+        self.held_seats
+            .retain(|k, _| k.session_id.as_str() != session_id);
+        self.held_seats.len() != before
+    }
+
+    pub fn has_seat_for(&self, session_key: &ScopedSessionKey, now_ms: u64) -> bool {
+        self.active_sessions.contains_key(session_key)
+            || self
+                .held_seats
+                .get(session_key)
+                .is_some_and(|h| h.held_until_ms > now_ms)
+    }
+
+    pub fn occupied_seat_count_at(&self, now_ms: u64) -> u32 {
+        let mut total = self.active_sessions.len() as u32;
+        for (sk, h) in &self.held_seats {
+            if h.held_until_ms > now_ms && !self.active_sessions.contains_key(sk) {
+                total = total.saturating_add(1);
+            }
+        }
+        total
+    }
+
+    pub fn occupied_primary_seat_count_at(&self, now_ms: u64) -> u32 {
+        let mut total = self.active_primary_sessions.len() as u32;
+        for (sk, h) in &self.held_seats {
+            if h.is_primary
+                && h.held_until_ms > now_ms
+                && !self.active_primary_sessions.contains_key(sk)
+            {
+                total = total.saturating_add(1);
+            }
+        }
+        total
+    }
+
+    pub fn oldest_idle_held_last_seen_ms(&self, now_ms: u64) -> u64 {
+        self.held_seats
+            .iter()
+            .filter(|(sk, h)| h.held_until_ms > now_ms && !self.active_sessions.contains_key(*sk))
+            .map(|(_, h)| h.last_seen_ms)
+            .min()
+            .unwrap_or(0)
+    }
+
+    pub fn has_evictable_idle_held_seat(&self, now_ms: u64, primary_only: bool) -> bool {
+        self.held_seats.iter().any(|(sk, h)| {
+            h.held_until_ms > now_ms
+                && !self.active_sessions.contains_key(sk)
+                && (!primary_only || h.is_primary)
+        })
+    }
+
+    pub fn evict_oldest_idle_held_seat(
+        &mut self,
+        now_ms: u64,
+        primary_only: bool,
+    ) -> Option<ScopedSessionKey> {
+        let victim = self
+            .held_seats
+            .iter()
+            .filter(|(sk, h)| {
+                h.held_until_ms > now_ms
+                    && !self.active_sessions.contains_key(*sk)
+                    && (!primary_only || h.is_primary)
+            })
+            .min_by(|(ka, ha), (kb, hb)| {
+                ha.last_seen_ms
+                    .cmp(&hb.last_seen_ms)
+                    .then_with(|| ha.held_until_ms.cmp(&hb.held_until_ms))
+                    .then_with(|| ka.session_id.cmp(&kb.session_id))
+            })
+            .map(|(k, _)| k.clone())?;
+        self.held_seats.remove(&victim);
+        Some(victim)
+    }
+
+    fn held_seat_summary_unpruned(&self) -> (u32, u64, u64) {
+        let mut total = self.active_sessions.len() as u32;
+        let mut oldest_idle = u64::MAX;
+        let mut earliest_exp = u64::MAX;
+        for (sk, h) in &self.held_seats {
+            earliest_exp = earliest_exp.min(h.held_until_ms);
+            if !self.active_sessions.contains_key(sk) {
+                total = total.saturating_add(1);
+                oldest_idle = oldest_idle.min(h.last_seen_ms);
+            }
+        }
+        (
+            total,
+            if oldest_idle == u64::MAX {
+                0
+            } else {
+                oldest_idle
+            },
+            if earliest_exp == u64::MAX {
+                0
+            } else {
+                earliest_exp
+            },
+        )
+    }
+
     pub fn prune_rpm(&mut self, now_ms: u64) {
         let cutoff = now_ms.saturating_sub(60_000);
         while let Some(&front) = self.rpm_ring.front() {
@@ -807,6 +984,8 @@ impl NodeMutable {
             in_flight: self.effective_in_flight(),
             max_concurrency: self.effective_max_concurrency(cap),
             active_sessions: self.active_sessions.len() as u32,
+            occupied_seats: self.occupied_seat_count_at(now_ms),
+            oldest_idle_held_ms: self.oldest_idle_held_last_seen_ms(now_ms),
             max_sessions: cap.max_sessions,
             active_primary_sessions: self.active_primary_sessions.len() as u32,
             max_primary_sessions: cap.max_primary_sessions.unwrap_or(0),
@@ -820,10 +999,13 @@ impl NodeMutable {
     }
 
     pub fn snapshot_metrics(&self, cap: &NodeCapacityConfig) -> NodeMetricsSnapshot {
+        let (occupied_seats, oldest_idle_held_ms, _) = self.held_seat_summary_unpruned();
         NodeMetricsSnapshot {
             in_flight: self.effective_in_flight(),
             max_concurrency: self.effective_max_concurrency(cap),
             active_sessions: self.active_sessions.len() as u32,
+            occupied_seats,
+            oldest_idle_held_ms,
             max_sessions: cap.max_sessions,
             active_primary_sessions: self.active_primary_sessions.len() as u32,
             max_primary_sessions: cap.max_primary_sessions.unwrap_or(0),
@@ -900,6 +1082,8 @@ pub struct NodeMetricsSnapshot {
     pub in_flight: u32,
     pub max_concurrency: u32,
     pub active_sessions: u32,
+    pub occupied_seats: u32,
+    pub oldest_idle_held_ms: u64,
     pub max_sessions: u32,
     pub active_primary_sessions: u32,
     pub max_primary_sessions: u32,
@@ -928,7 +1112,14 @@ impl NodeMetricsSnapshot {
             && (self.max_rpm == 0 || self.recent_rpm < self.max_rpm)
     }
 
-    /// Load ratio in basis points (0..=10_000), combining concurrency & active sessions.
+    /// True when the node has both a free in-flight concurrency slot AND an unoccupied execution seat
+    /// (neither in-flight nor held by an idle sticky session).
+    #[inline]
+    pub fn has_free_seat(&self) -> bool {
+        self.has_free_slot() && (self.max_sessions == 0 || self.occupied_seats < self.max_sessions)
+    }
+
+    /// Load ratio in basis points (0..=10_000), combining concurrency & occupied execution seats.
     #[inline]
     pub fn load_ratio_bps(&self) -> u32 {
         let conc_bps = if self.max_concurrency == 0 {
@@ -939,18 +1130,28 @@ impl NodeMetricsSnapshot {
         let sess_bps = if self.max_sessions == 0 {
             0
         } else {
-            ((self.active_sessions as u64 * 10_000) / self.max_sessions as u64).min(10_000) as u32
+            ((self.occupied_seats.max(self.active_sessions) as u64 * 10_000)
+                / self.max_sessions as u64)
+                .min(10_000) as u32
         };
         conc_bps.max(sess_bps)
     }
 
-    /// Weighted load score (`in_flight * 1_000_000 / sub_weight`) for `Balanced` strategy.
-    /// Zero in-flight yields `0` on all peers so serial traffic distributes in exact `sub_weight` SWRR ratio;
-    /// concurrent load balances proportionally to `sub_weight` without 10% load-band truncation.
+    /// Weighted in-flight load score (`in_flight * 1_000_000 / sub_weight`).
     #[inline]
     pub fn weighted_load_score(&self, sub_weight: u32) -> u64 {
         let w = sub_weight.max(1) as u64;
         (self.in_flight as u64).saturating_mul(1_000_000) / w
+    }
+
+    /// Weighted seat+concurrency load score (`max(in_flight, occupied_seats) * 1_000_000 / sub_weight`)
+    /// for `Balanced` strategy so accounts with fewer occupied execution seats receive new sessions
+    /// proportionally to `sub_weight` even between HTTP turns.
+    #[inline]
+    pub fn weighted_seat_load_score(&self, sub_weight: u32) -> u64 {
+        let w = sub_weight.max(1) as u64;
+        let load = self.in_flight.max(self.occupied_seats) as u64;
+        load.saturating_mul(1_000_000) / w
     }
 
     /// Quota headroom in basis points (0..=10_000, higher is healthier).

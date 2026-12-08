@@ -589,7 +589,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
               {codex ? null : (
                 <KnobRow
                   label='执行位上限'
-                  desc='默认控制同时占用的物理执行位数（回合结束即让位）；开启家族模式时，主会话与子代理共同占用本 VM 的物理执行位。'
+                  desc='控制每台 VM 的物理执行位数。已成功对话在空闲窗口内保持粘性占座，新会话优先分配到有空闲执行位的实例，全池满座时按最久未活动（LRU）挤出空闲占座；开启家族模式时，主会话与子代理共同占用本 VM 的执行位。'
                   inheritedText={String(inherited?.session_slots ?? '—')}
                   own={draft.seats.own}
                   onOwnChange={(own) =>

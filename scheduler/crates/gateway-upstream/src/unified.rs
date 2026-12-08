@@ -125,7 +125,7 @@ use gateway_sanitize::gemini_waf::{GeminiWafConfig, GeminiWafPreSanitizer};
 use gateway_sanitize::redactor::{NativeRedactor, RedactorConfig, SseRedactionRestorer};
 use gateway_store::{
     ApiEndpointRecord, ApiKeyAuthRecord, BillingDelta, FleetSnapshotStore, InflightMeta, LogSink,
-    NO_ELIGIBLE_NODE_SENTINEL, RiskPrincipal, UsageLogRow,
+    NO_ELIGIBLE_NODE_SENTINEL, RequestAttemptRow, RiskPrincipal, UsageLogRow,
 };
 use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{HeaderMap, StatusCode};
@@ -1828,8 +1828,110 @@ enum UnifiedAttemptFailureAction {
     ReturnImmediate(RenderedClientResponse),
 }
 
+struct UnifiedAttemptLogCtx<'a> {
+    log_sink: &'a Arc<dyn LogSink>,
+    log_enabled: bool,
+    request_id: &'a str,
+    vm_id: &'a str,
+    account_id: &'a str,
+    model: &'a str,
+    selection_reason: Option<&'a str>,
+    hop_started_ms: u64,
+    now_ms: u64,
+    queue_wait_ms: Option<i64>,
+    scheduling_ms: Option<i64>,
+    upstream_status: Option<i32>,
+    upstream_type: Option<String>,
+    error_scope: &'static str,
+}
+
+fn emit_unified_pre_commit_attempt(
+    ctx: &UnifiedAttemptLogCtx<'_>,
+    attempt_no: i32,
+    hop_ms: u64,
+    pending: &PendingAttemptFailure,
+    action: &UnifiedAttemptFailureAction,
+) {
+    if !ctx.log_enabled {
+        return;
+    }
+    let (action_str, terminal_state) = match action {
+        UnifiedAttemptFailureAction::RetrySameSlot => ("retry_same_slot", "retry"),
+        UnifiedAttemptFailureAction::SwitchToNextNode => ("switch", "switch"),
+        UnifiedAttemptFailureAction::ReturnImmediate(_) => ("stop", "failed"),
+    };
+    ctx.log_sink.enqueue_attempt(RequestAttemptRow {
+        request_id: ctx.request_id.to_owned(),
+        attempt_no: attempt_no.max(1),
+        vm_id: Some(ctx.vm_id.to_owned()),
+        account_id: Some(ctx.account_id.to_owned()),
+        model: Some(ctx.model.to_owned()),
+        selection_reason: ctx.selection_reason.map(str::to_owned),
+        started_at: Some(crate::error::format_utc_rfc3339_ms(ctx.hop_started_ms)),
+        completed_at: Some(crate::error::format_utc_rfc3339_ms(ctx.now_ms)),
+        upstream_status: ctx
+            .upstream_status
+            .or_else(|| (pending.canonical.status > 0).then_some(pending.canonical.status as i32)),
+        error_scope: Some(ctx.error_scope.to_owned()),
+        action: Some(action_str.to_owned()),
+        downstream_committed: Some(0),
+        terminal_state: Some(terminal_state.to_owned()),
+        latency_ms: Some(hop_ms as i64),
+        queue_wait_ms: ctx.queue_wait_ms,
+        scheduling_ms: ctx.scheduling_ms,
+        error_code: Some(pending.canonical.code.to_string()),
+        upstream_type: ctx.upstream_type.clone(),
+        ..RequestAttemptRow::default()
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn resolve_unified_pre_commit_failure(
+    pending: &PendingAttemptFailure,
+    is_home_node: bool,
+    allow_queue: bool,
+    hop_ms: u64,
+    attempt_count: u32,
+    total_hops: usize,
+    max_attempts: usize,
+    distinct_nodes_count: usize,
+    effective_node_cap: usize,
+    started_at: Instant,
+    deadline: Instant,
+    eff_cfg: &FailoverConfig,
+    home_same_account_retries: &mut usize,
+    active_lease: &mut Option<(LeaseGuard, scheduler_proto::AcquireResponse)>,
+    exit_id: Option<String>,
+    inbound_proto: WireProtocol,
+    attempt_log: Option<&UnifiedAttemptLogCtx<'_>>,
+) -> UnifiedAttemptFailureAction {
+    let action = resolve_unified_pre_commit_failure_inner(
+        pending,
+        is_home_node,
+        allow_queue,
+        hop_ms,
+        attempt_count,
+        total_hops,
+        max_attempts,
+        distinct_nodes_count,
+        effective_node_cap,
+        started_at,
+        deadline,
+        eff_cfg,
+        home_same_account_retries,
+        active_lease,
+        exit_id,
+        inbound_proto,
+    )
+    .await;
+    if let Some(log_ctx) = attempt_log {
+        emit_unified_pre_commit_attempt(log_ctx, total_hops as i32, hop_ms, pending, &action);
+    }
+    action
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_unified_pre_commit_failure_inner(
     pending: &PendingAttemptFailure,
     is_home_node: bool,
     allow_queue: bool,
@@ -4290,6 +4392,9 @@ impl FailoverRunner {
                 .as_ref()
                 .and_then(|v| v.account_id.clone())
                 .unwrap_or_else(|| node.node_id.clone());
+            let attempt_selection_reason = Some(format!("{:?}", acquired.explain.affinity.why));
+            let attempt_queue_wait_ms = Some(acquired.session_gate_wait_ms as i64);
+            let attempt_scheduling_ms = Some((acquired.explain.decide_us / 1000) as i64);
             let logged_vm_id = canonical_logged_vm_id(target_channel, node.node_id.as_str());
             let logged_usage_account_id = canonical_logged_usage_account_id(
                 target_channel,
@@ -4297,7 +4402,11 @@ impl FailoverRunner {
                 account_id.as_str(),
             );
             inflight_guard.update_phase(|m| {
-                m.phase = CompactString::const_new("acquiring");
+                m.phase = if attempt_idx > 1 {
+                    CompactString::const_new("retrying")
+                } else {
+                    CompactString::const_new("upstream")
+                };
                 m.vm_id = Some(CompactString::from(logged_vm_id.as_str()));
                 m.account_id = Some(account_id.clone());
                 m.vm_owner_user_id = vm_rec.as_ref().and_then(|v| v.owner_id.clone());
@@ -4406,9 +4515,39 @@ impl FailoverRunner {
             let is_home_node = home_node_key
                 .as_ref()
                 .is_some_and(|hk| *hk == node.node_key);
+            let mut hop_in_slot = 0usize;
             loop {
                 total_hops += 1;
+                hop_in_slot += 1;
                 let hop_started_at = Instant::now();
+                let hop_started_ms = self.engine().now_ms();
+                if hop_in_slot > 1 {
+                    inflight_guard.update_phase(|m| {
+                        m.phase = CompactString::const_new("retrying");
+                        m.attempt_count = total_hops as u32;
+                    });
+                }
+                let make_attempt_log = |upstream_status: Option<i32>,
+                                        upstream_type: Option<String>,
+                                        error_scope: &'static str|
+                 -> UnifiedAttemptLogCtx<'_> {
+                    UnifiedAttemptLogCtx {
+                        log_sink: self.log_sink(),
+                        log_enabled: !log_cfg.is_off(),
+                        request_id: ctx.request_id.as_str(),
+                        vm_id: node.node_id.as_str(),
+                        account_id: account_id.as_str(),
+                        model: facts.requested_model.as_str(),
+                        selection_reason: attempt_selection_reason.as_deref(),
+                        hop_started_ms,
+                        now_ms: self.engine().now_ms(),
+                        queue_wait_ms: attempt_queue_wait_ms,
+                        scheduling_ms: attempt_scheduling_ms,
+                        upstream_status,
+                        upstream_type,
+                        error_scope,
+                    }
+                };
                 slot_ctx.sticky_rejected_betas =
                     self.sticky_rejected_betas_for(account_id.as_str());
                 let chosen_sub_key = if matches!(target_channel, TargetChannel::ApiDirect(_)) {
@@ -4438,6 +4577,7 @@ impl FailoverRunner {
                                 cooldown_scope: None,
                                 retry_same_account: false,
                             };
+                            let attempt_log = make_attempt_log(Some(503), None, "upstream");
                             match resolve_unified_pre_commit_failure(
                                 &pending,
                                 is_home_node,
@@ -4455,6 +4595,7 @@ impl FailoverRunner {
                                 &mut active_lease,
                                 attempt_exit_id.clone(),
                                 inbound_proto,
+                                Some(&attempt_log),
                             )
                             .await
                             {
@@ -4766,6 +4907,28 @@ impl FailoverRunner {
                                         inbound_val.as_ref(),
                                     );
                                 }
+                                self.log_sink().enqueue_attempt(RequestAttemptRow {
+                                    request_id: ctx.request_id.to_string(),
+                                    attempt_no: total_hops as i32,
+                                    vm_id: Some(node.node_id.to_string()),
+                                    account_id: Some(slot_ctx.account_id.to_string()),
+                                    model: Some(facts.requested_model.clone()),
+                                    selection_reason: attempt_selection_reason.clone(),
+                                    started_at: Some(crate::error::format_utc_rfc3339_ms(
+                                        hop_started_ms,
+                                    )),
+                                    completed_at: Some(crate::error::format_utc_rfc3339_ms(now_ms)),
+                                    upstream_status: Some(rendered_err.status.as_u16() as i32),
+                                    error_scope: Some("request".to_owned()),
+                                    action: Some("stop".to_owned()),
+                                    downstream_committed: Some(0),
+                                    terminal_state: Some("blocked".to_owned()),
+                                    latency_ms: Some(hop_started_at.elapsed().as_millis() as i64),
+                                    queue_wait_ms: attempt_queue_wait_ms,
+                                    scheduling_ms: attempt_scheduling_ms,
+                                    error_code: Some(code.to_string()),
+                                    ..RequestAttemptRow::default()
+                                });
                                 self.log_sink().enqueue_usage(blocked_row);
                             }
                             return Ok(UnifiedExecutionOutcome::Immediate(rendered_err));
@@ -4826,6 +4989,7 @@ impl FailoverRunner {
                                 cooldown_scope: None,
                                 retry_same_account: true,
                             };
+                            let attempt_log = make_attempt_log(None, None, "transport");
                             match resolve_unified_pre_commit_failure(
                                 &pending,
                                 is_home_node,
@@ -4843,6 +5007,7 @@ impl FailoverRunner {
                                 &mut active_lease,
                                 attempt_exit_id.clone(),
                                 inbound_proto,
+                                Some(&attempt_log),
                             )
                             .await
                             {
@@ -5114,6 +5279,15 @@ impl FailoverRunner {
                         cooldown_scope: is_individual_quota.then(|| CompactString::const_new("*")),
                         retry_same_account: class.retry_same_account,
                     };
+                    let attempt_log = make_attempt_log(
+                        Some(up_status.as_u16() as i32),
+                        extract_upstream_error_type(&err_text),
+                        if class.retryable {
+                            "upstream"
+                        } else {
+                            "request"
+                        },
+                    );
                     let resp = match resolve_unified_pre_commit_failure(
                         &pending,
                         is_home_node,
@@ -5131,6 +5305,7 @@ impl FailoverRunner {
                         &mut active_lease,
                         attempt_exit_id.clone(),
                         inbound_proto,
+                        Some(&attempt_log),
                     )
                     .await
                     {
@@ -5482,6 +5657,11 @@ impl FailoverRunner {
                                         reasoning_effort: attempt_reasoning_effort.clone(),
                                         has_tools: attempt_has_tools,
                                         attempt_count: attempt_idx as i32,
+                                        attempt_no: total_hops as i32,
+                                        selection_reason: attempt_selection_reason.clone(),
+                                        attempt_started_ms: Some(hop_started_ms),
+                                        queue_wait_ms: attempt_queue_wait_ms,
+                                        scheduling_ms: attempt_scheduling_ms,
                                         stop_reason: flat_stop_reason_to_log(&native.stop_reason),
                                         first_byte_ms: Some(total_ms),
                                         first_token_ms: Some(total_ms),
@@ -5502,6 +5682,11 @@ impl FailoverRunner {
                                     quota_hdrs.clone(),
                                     true,
                                 );
+                                let attempt_log = make_attempt_log(
+                                    Some(up_status.as_u16() as i32),
+                                    None,
+                                    "stream",
+                                );
                                 match resolve_unified_pre_commit_failure(
                                     &pending,
                                     is_home_node,
@@ -5519,6 +5704,7 @@ impl FailoverRunner {
                                     &mut active_lease,
                                     attempt_exit_id.clone(),
                                     inbound_proto,
+                                    Some(&attempt_log),
                                 )
                                 .await
                                 {
@@ -5660,6 +5846,11 @@ impl FailoverRunner {
                                     reasoning_effort: attempt_reasoning_effort.clone(),
                                     has_tools: attempt_has_tools,
                                     attempt_count: attempt_idx as i32,
+                                    attempt_no: total_hops as i32,
+                                    selection_reason: attempt_selection_reason.clone(),
+                                    attempt_started_ms: Some(hop_started_ms),
+                                    queue_wait_ms: attempt_queue_wait_ms,
+                                    scheduling_ms: attempt_scheduling_ms,
                                     stop_reason: flat_stop_reason_to_log(&collected.stop_reason),
                                     first_byte_ms: Some(total_ms),
                                     first_token_ms: Some(total_ms),
@@ -5718,6 +5909,8 @@ impl FailoverRunner {
                                 quota_hdrs.clone(),
                                 true,
                             );
+                            let attempt_log =
+                                make_attempt_log(Some(up_status.as_u16() as i32), None, "stream");
                             match resolve_unified_pre_commit_failure(
                                 &pending,
                                 is_home_node,
@@ -5735,6 +5928,7 @@ impl FailoverRunner {
                                 &mut active_lease,
                                 attempt_exit_id.clone(),
                                 inbound_proto,
+                                Some(&attempt_log),
                             )
                             .await
                             {
@@ -5913,6 +6107,8 @@ impl FailoverRunner {
                                 cooldown_scope: None,
                                 retry_same_account: true,
                             };
+                            let attempt_log =
+                                make_attempt_log(Some(up_status.as_u16() as i32), None, "stream");
                             match resolve_unified_pre_commit_failure(
                                 &pending,
                                 is_home_node,
@@ -5930,6 +6126,7 @@ impl FailoverRunner {
                                 &mut active_lease,
                                 attempt_exit_id.clone(),
                                 inbound_proto,
+                                Some(&attempt_log),
                             )
                             .await
                             {
@@ -5986,6 +6183,11 @@ impl FailoverRunner {
                         let device_id_clone = effective_device_id.as_ref().map(|s| s.to_string());
                         let reasoning_effort_clone = attempt_reasoning_effort.clone();
                         let attempt_count_val = attempt_idx as i32;
+                        let attempt_no_val = total_hops as i32;
+                        let selection_reason_clone = attempt_selection_reason.clone();
+                        let attempt_started_ms_val = hop_started_ms;
+                        let queue_wait_ms_val = attempt_queue_wait_ms;
+                        let scheduling_ms_val = attempt_scheduling_ms;
                         let req_service_tier_clone = serde_json::from_slice::<Value>(&ctx.raw_body)
                             .ok()
                             .and_then(|v| {
@@ -6268,6 +6470,11 @@ impl FailoverRunner {
                                     reasoning_effort: reasoning_effort_clone,
                                     has_tools: attempt_has_tools,
                                     attempt_count: attempt_count_val,
+                                    attempt_no: attempt_no_val,
+                                    selection_reason: selection_reason_clone,
+                                    attempt_started_ms: Some(attempt_started_ms_val),
+                                    queue_wait_ms: queue_wait_ms_val,
+                                    scheduling_ms: scheduling_ms_val,
                                     stop_reason,
                                     first_byte_ms: Some(raw_first_byte_ms),
                                     first_token_ms: Some(raw_first_byte_ms),
@@ -6352,6 +6559,11 @@ impl FailoverRunner {
                                     quota_hdrs.clone(),
                                     true,
                                 );
+                                let attempt_log = make_attempt_log(
+                                    Some(up_status.as_u16() as i32),
+                                    None,
+                                    "stream",
+                                );
                                 match resolve_unified_pre_commit_failure(
                                     &pending,
                                     is_home_node,
@@ -6369,6 +6581,7 @@ impl FailoverRunner {
                                     &mut active_lease,
                                     attempt_exit_id.clone(),
                                     inbound_proto,
+                                    Some(&attempt_log),
                                 )
                                 .await
                                 {
@@ -6436,6 +6649,11 @@ impl FailoverRunner {
                     let device_id_clone = effective_device_id.as_ref().map(|s| s.to_string());
                     let reasoning_effort_clone = attempt_reasoning_effort.clone();
                     let attempt_count_val = attempt_idx as i32;
+                    let attempt_no_val = total_hops as i32;
+                    let selection_reason_clone = attempt_selection_reason.clone();
+                    let attempt_started_ms_val = hop_started_ms;
+                    let queue_wait_ms_val = attempt_queue_wait_ms;
+                    let scheduling_ms_val = attempt_scheduling_ms;
                     let initial_service_tier = decoder
                         .upstream_service_tier()
                         .map(|s| s.to_string())
@@ -6775,6 +6993,11 @@ impl FailoverRunner {
                                 reasoning_effort: reasoning_effort_clone,
                                 has_tools: attempt_has_tools,
                                 attempt_count: attempt_count_val,
+                                attempt_no: attempt_no_val,
+                                selection_reason: selection_reason_clone,
+                                attempt_started_ms: Some(attempt_started_ms_val),
+                                queue_wait_ms: queue_wait_ms_val,
+                                scheduling_ms: scheduling_ms_val,
                                 stop_reason: observed_stop_reason,
                                 first_byte_ms: Some(generic_first_byte_ms),
                                 first_token_ms: first_token_ms.or(Some(generic_first_byte_ms)),
@@ -8273,6 +8496,11 @@ struct UnifiedUsageLogMeta {
     reasoning_effort: Option<String>,
     has_tools: bool,
     attempt_count: i32,
+    attempt_no: i32,
+    selection_reason: Option<String>,
+    attempt_started_ms: Option<u64>,
+    queue_wait_ms: Option<i64>,
+    scheduling_ms: Option<i64>,
     stop_reason: Option<String>,
     first_byte_ms: Option<i64>,
     first_token_ms: Option<i64>,
@@ -8419,6 +8647,7 @@ async fn record_usage_and_billing_standalone(
     } else {
         meta.final_state
     };
+    let attempt_error_code = meta.error_code.clone();
     let logged_vm_id = canonical_logged_vm_id(target_channel, slot_id);
     let logged_usage_account_id =
         canonical_logged_usage_account_id(target_channel, slot_id, account_id);
@@ -8516,6 +8745,38 @@ async fn record_usage_and_billing_standalone(
     if let Some(obs) = observability {
         emit_sideband_observability(obs, &usage_row, now_ms, inbound_val.as_ref());
     }
+    log_sink.enqueue_attempt(RequestAttemptRow {
+        request_id: ctx.request_id.to_string(),
+        attempt_no: meta.attempt_no.max(meta.attempt_count).max(1),
+        vm_id: Some(slot_id.to_owned()),
+        account_id: Some(account_id.to_owned()),
+        model: Some(req_model.to_owned()),
+        selection_reason: meta.selection_reason.clone(),
+        started_at: Some(crate::error::format_utc_rfc3339_ms(
+            meta.attempt_started_ms
+                .unwrap_or_else(|| now_ms.saturating_sub(duration_ms.max(0) as u64)),
+        )),
+        completed_at: Some(crate::error::format_utc_rfc3339_ms(now_ms)),
+        upstream_status: Some(200),
+        error_scope: attempt_error_code.is_some().then(|| "stream".to_owned()),
+        action: Some(
+            if attempt_error_code.is_some() {
+                "stop"
+            } else {
+                "complete"
+            }
+            .to_owned(),
+        ),
+        downstream_committed: Some(1),
+        terminal_state: Some(final_state.to_owned()),
+        ttft_ms: meta.first_byte_ms,
+        latency_ms: Some(duration_ms),
+        queue_wait_ms: meta.queue_wait_ms,
+        scheduling_ms: meta.scheduling_ms,
+        error_code: attempt_error_code,
+        upstream_type: None,
+        ..RequestAttemptRow::default()
+    });
     log_sink.enqueue_usage(usage_row);
 }
 
@@ -9273,17 +9534,23 @@ mod tests {
 
     struct CaptureLogSink {
         usage_rows: std::sync::Mutex<Vec<UsageLogRow>>,
+        attempt_rows: std::sync::Mutex<Vec<RequestAttemptRow>>,
     }
 
     impl CaptureLogSink {
         fn new() -> Self {
             Self {
                 usage_rows: std::sync::Mutex::new(Vec::new()),
+                attempt_rows: std::sync::Mutex::new(Vec::new()),
             }
         }
 
         fn take_usage_rows(&self) -> Vec<UsageLogRow> {
             std::mem::take(&mut *self.usage_rows.lock().unwrap())
+        }
+
+        fn take_attempt_rows(&self) -> Vec<RequestAttemptRow> {
+            std::mem::take(&mut *self.attempt_rows.lock().unwrap())
         }
     }
 
@@ -9293,7 +9560,9 @@ mod tests {
             self.usage_rows.lock().unwrap().push(row);
         }
 
-        fn enqueue_attempt(&self, _row: gateway_store::RequestAttemptRow) {}
+        fn enqueue_attempt(&self, row: gateway_store::RequestAttemptRow) {
+            self.attempt_rows.lock().unwrap().push(row);
+        }
         fn enqueue_debug(&self, _row: gateway_store::RequestDebugRow) {}
         fn mark_inflight(&self, _request_id: &str, _meta: &gateway_store::InflightMeta) {}
         fn clear_inflight(&self, _request_id: &str) {}
@@ -9587,6 +9856,72 @@ mod tests {
         assert_eq!(r_gem.reasoning_effort.as_deref(), Some("medium"));
         assert_eq!(r_gem.model_mismatch, Some(0));
 
+        let attempts = log_sink.take_attempt_rows();
+        assert_eq!(
+            attempts.len(),
+            3,
+            "unified dataplane must emit request_attempts rows for every completed attempt"
+        );
+        assert_eq!(attempts[0].request_id, "req-crag-200");
+        assert_eq!(attempts[0].attempt_no, 1);
+        assert_eq!(attempts[0].vm_id.as_deref(), Some("vm-a-01"));
+        assert_eq!(attempts[0].account_id.as_deref(), Some("acct-claude-1"));
+        assert_eq!(attempts[0].upstream_status, Some(200));
+        assert_eq!(attempts[0].downstream_committed, Some(1));
+        assert_eq!(attempts[0].action.as_deref(), Some("complete"));
+        assert_eq!(attempts[0].terminal_state.as_deref(), Some("verified"));
+        assert_eq!(attempts[0].ttft_ms, Some(320));
+        assert_eq!(attempts[0].latency_ms, Some(1600));
+
+        // Pre-commit switch failure also emits a structured request_attempts row.
+        let pending = PendingAttemptFailure {
+            canonical: CanonicalStreamError {
+                code: CompactString::const_new("upstream_529"),
+                message: "overloaded".to_owned(),
+                status: 529,
+                retryable: true,
+                is_context_length_exceeded: false,
+            },
+            error_class: ErrorClass::Overloaded529,
+            retry_after_sec: Some(5),
+            quota_headers: None,
+            cooldown_scope: None,
+            retry_same_account: false,
+        };
+        let fail_ctx = UnifiedAttemptLogCtx {
+            log_sink: &log_sink_dyn,
+            log_enabled: true,
+            request_id: "req-failover-1",
+            vm_id: "vm-a-01",
+            account_id: "acct-claude-1",
+            model: "claude-opus-4-7",
+            selection_reason: Some("Some(SessionHit)"),
+            hop_started_ms: 1_790_000_000_000,
+            now_ms: 1_790_000_000_450,
+            queue_wait_ms: Some(12),
+            scheduling_ms: Some(3),
+            upstream_status: Some(529),
+            upstream_type: Some("overloaded_error".to_owned()),
+            error_scope: "upstream",
+        };
+        emit_unified_pre_commit_attempt(
+            &fail_ctx,
+            1,
+            450,
+            &pending,
+            &UnifiedAttemptFailureAction::SwitchToNextNode,
+        );
+        let fail_attempts = log_sink.take_attempt_rows();
+        assert_eq!(fail_attempts.len(), 1);
+        assert_eq!(fail_attempts[0].request_id, "req-failover-1");
+        assert_eq!(fail_attempts[0].upstream_status, Some(529));
+        assert_eq!(fail_attempts[0].action.as_deref(), Some("switch"));
+        assert_eq!(fail_attempts[0].downstream_committed, Some(0));
+        assert_eq!(
+            fail_attempts[0].selection_reason.as_deref(),
+            Some("Some(SessionHit)")
+        );
+        assert_eq!(fail_attempts[0].error_code.as_deref(), Some("upstream_529"));
         // 4. Raw custom Gemini env ID (production `node.node_id` shape without `gemini:` prefix,
         //    e.g. `celly131417`) MUST be canonicalized to `gemini:<id>` and `gemini:slot:<id>` /
         //    `gemini:email:<lower>`, and fallback to `req_model` pricing if `up_model` is unknown.
