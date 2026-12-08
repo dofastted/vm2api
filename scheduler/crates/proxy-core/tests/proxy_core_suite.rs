@@ -2901,3 +2901,282 @@ async fn probe_pass_cancel_releases_half_open_ticket_for_queued_and_unpolled_tas
 
     drop((stall1, stall2));
 }
+
+#[tokio::test]
+async fn per_route_overrides_shared_exit_isolation_and_panel_defaults() {
+    // 1. Panel `DEFAULT_CONFIG` default alignment (Rule 17 SSOT).
+    let probe_def = ProbeConfig::default();
+    assert!(!probe_def.enabled, "probe.enabled must default to false");
+    assert_eq!(probe_def.interval_ms, 600_000);
+    assert_eq!(probe_def.timeout_ms, 8_000);
+    let fsm_def = FsmConfig::default();
+    assert_eq!(fsm_def.cooldown_threshold, 2);
+    assert_eq!(fsm_def.boot_grace_ms, 600_000);
+
+    // 2. Deserialization of Node-translated panel config JSON (including single-exit fail-closed fields).
+    let raw_single = r#"{
+        "proxy_id": "px-panel-1",
+        "proxy_url": "socks5h://127.0.0.1:1080",
+        "listen_tcp": "127.0.0.1:0",
+        "listen_dns": "127.0.0.1:0",
+        "tls_probe_required": true,
+        "manually_disabled": true,
+        "policy_blocked": true,
+        "tenant_id": "user-42",
+        "probe": { "enabled": false, "interval_ms": 1800000, "timeout_ms": 5000 },
+        "fsm": { "cooldown_threshold": 4, "boot_grace_ms": 300000 }
+    }"#;
+    let parsed_single: Config = serde_json::from_str(raw_single).unwrap();
+    assert!(!parsed_single.probe.enabled);
+    assert_eq!(parsed_single.probe.interval_ms, 1_800_000);
+    assert_eq!(parsed_single.probe.timeout_ms, 5_000);
+    assert_eq!(parsed_single.fsm.cooldown_threshold, 4);
+    assert_eq!(parsed_single.fsm.boot_grace_ms, 300_000);
+    assert!(parsed_single.tls_probe_required);
+    assert!(parsed_single.manually_disabled);
+    assert!(parsed_single.policy_blocked);
+    assert_eq!(parsed_single.tenant_id.as_deref(), Some("user-42"));
+    let eng_single = ProxyEngine::new(parsed_single).unwrap();
+    let def_exit = eng_single.snapshot().default_exit.clone().unwrap();
+    assert!(def_exit.fsm.is_manually_disabled());
+    assert!(
+        eng_single
+            .snapshot()
+            .route_for_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
+            .unwrap()
+            .route_policy_blocked
+    );
+
+    // 3. Shared `exit_id` isolation for BOTH `dns_empty_types` and `domain_forward`.
+    let echo = spawn_echo_server().await;
+    let dns_hits = Arc::new(AtomicUsize::new(0));
+    let dns_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dns_addr = dns_ln.local_addr().unwrap();
+    let dns_hits_c = Arc::clone(&dns_hits);
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = dns_ln.accept().await {
+            let hits = Arc::clone(&dns_hits_c);
+            tokio::spawn(async move {
+                let mut hdr = [0u8; 2];
+                if c.read_exact(&mut hdr).await.is_err() {
+                    return;
+                }
+                let mut q = vec![0u8; usize::from(u16::from_be_bytes(hdr))];
+                if c.read_exact(&mut q).await.is_err() {
+                    return;
+                }
+                hits.fetch_add(1, Ordering::Relaxed);
+                let parsed = parse_dns_message(&q).unwrap();
+                let qn = &parsed.questions[0].name_lower;
+                let qt = parsed.questions[0].qtype;
+                let reply = if qt == DNS_TYPE_A {
+                    build_dns_a_reply(parsed.header.id, qn, Ipv4Addr::new(203, 0, 113, 55), 120)
+                } else {
+                    // Build a minimal NOERROR reply with 1 synthetic RR of the queried type (64/65).
+                    let mut out = Vec::new();
+                    out.extend_from_slice(&parsed.header.id.to_be_bytes());
+                    out.extend_from_slice(&0x8180u16.to_be_bytes());
+                    out.extend_from_slice(&1u16.to_be_bytes());
+                    out.extend_from_slice(&1u16.to_be_bytes());
+                    out.extend_from_slice(&0u16.to_be_bytes());
+                    out.extend_from_slice(&0u16.to_be_bytes());
+                    encode_dns_name(qn, &mut out).unwrap();
+                    out.extend_from_slice(&qt.to_be_bytes());
+                    out.extend_from_slice(&1u16.to_be_bytes());
+                    encode_dns_name(qn, &mut out).unwrap();
+                    out.extend_from_slice(&qt.to_be_bytes());
+                    out.extend_from_slice(&1u16.to_be_bytes());
+                    out.extend_from_slice(&120u32.to_be_bytes());
+                    out.extend_from_slice(&3u16.to_be_bytes());
+                    out.extend_from_slice(&[0x00, 0x01, 0x00]);
+                    out
+                };
+                let mut frame = Vec::with_capacity(2 + reply.len());
+                frame.extend_from_slice(&(reply.len() as u16).to_be_bytes());
+                frame.extend_from_slice(&reply);
+                let _ = c.write_all(&frame).await;
+            });
+        }
+    });
+
+    let socks_hits = Arc::new(AtomicUsize::new(0));
+    let seen_targets = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let socks_dns = spawn_mock_socks5(
+        None,
+        Arc::clone(&socks_hits),
+        Some(Arc::clone(&seen_targets)),
+        Some(dns_addr),
+    )
+    .await;
+    let socks_tcp = spawn_mock_socks5(
+        None,
+        Arc::clone(&socks_hits),
+        Some(Arc::clone(&seen_targets)),
+        Some(echo),
+    )
+    .await;
+
+    // Routes A, B, C share the exact same `exit_id` ("px-shared-dns").
+    let ip_a = IpAddr::V4(Ipv4Addr::new(10, 88, 0, 1));
+    let ip_b = IpAddr::V4(Ipv4Addr::new(10, 88, 0, 2));
+    let ip_c = IpAddr::V4(Ipv4Addr::new(10, 88, 0, 3));
+    let dns_engine = ProxyEngine::new(Config {
+        listen_tcp: "127.0.0.1:0".to_owned(),
+        dns_upstream: dns_addr.to_string(),
+        // Top-level blocks HTTPS (65) only; routes override independently.
+        dns_empty_types: vec![65],
+        domain_forward: false,
+        allow_loopback_targets: true,
+        routes: vec![
+            Route {
+                vm_ip: ip_a.to_string(),
+                proxy_id: Some("px-shared-dns".to_owned()),
+                proxy_url: format!("socks5h://{socks_dns}"),
+                domain_forward: Some(true),
+                dns_empty_types: Some(vec![64, 65]),
+                ..Default::default()
+            },
+            Route {
+                vm_ip: ip_b.to_string(),
+                proxy_id: Some("px-shared-dns".to_owned()),
+                proxy_url: format!("socks5h://{socks_dns}"),
+                domain_forward: Some(false),
+                dns_empty_types: Some(vec![]), // explicitly opts OUT of top-level [65]
+                ..Default::default()
+            },
+            Route {
+                vm_ip: ip_c.to_string(),
+                proxy_id: Some("px-shared-dns".to_owned()),
+                proxy_url: format!("socks5h://{socks_dns}"),
+                // None => inherits top-level domain_forward=false, dns_empty_types=[65].
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        dns_engine.snapshot().exits.len(),
+        1,
+        "all 3 routes share 1 ExitState"
+    );
+
+    // B populates cache for HTTPS (65) on `shared.example.`; A must STILL get empty reply (evaluated BEFORE cache).
+    let q_https = build_dns_query(0x5101, &[("shared.example.", 65)], false, false);
+    let rb =
+        parse_dns_message(&dns_engine.resolve_dns(&q_https, Some(ip_b)).await.unwrap()).unwrap();
+    assert_eq!(rb.header.rcode, DNS_RCODE_NOERROR);
+    assert_eq!(rb.header.ancount, 1, "route B explicitly allows HTTPS (65)");
+
+    let ra =
+        parse_dns_message(&dns_engine.resolve_dns(&q_https, Some(ip_a)).await.unwrap()).unwrap();
+    assert_eq!(ra.header.rcode, DNS_RCODE_NOERROR);
+    assert_eq!(
+        ra.header.ancount, 0,
+        "route A must empty HTTPS (65) even after route B warmed shared cache"
+    );
+
+    // C inherits top-level [65]: HTTPS (65) empty, SVCB (64) allowed; A blocks SVCB (64).
+    let rc_https =
+        parse_dns_message(&dns_engine.resolve_dns(&q_https, Some(ip_c)).await.unwrap()).unwrap();
+    assert_eq!(
+        rc_https.header.ancount, 0,
+        "route C inherits top-level [65]"
+    );
+    let q_svcb = build_dns_query(0x5102, &[("shared.example.", 64)], false, false);
+    let rc_svcb =
+        parse_dns_message(&dns_engine.resolve_dns(&q_svcb, Some(ip_c)).await.unwrap()).unwrap();
+    assert_eq!(rc_svcb.header.ancount, 1, "route C allows SVCB (64)");
+    let ra_svcb =
+        parse_dns_message(&dns_engine.resolve_dns(&q_svcb, Some(ip_a)).await.unwrap()).unwrap();
+    assert_eq!(ra_svcb.header.ancount, 0, "route A blocks SVCB (64)");
+
+    // Reverse order: A queries cold HTTPS (65) first (empty, never cached); B still gets upstream answer.
+    let q_cold = build_dns_query(0x5103, &[("cold.example.", 65)], false, false);
+    assert_eq!(
+        parse_dns_message(&dns_engine.resolve_dns(&q_cold, Some(ip_a)).await.unwrap())
+            .unwrap()
+            .header
+            .ancount,
+        0
+    );
+    assert_eq!(
+        parse_dns_message(&dns_engine.resolve_dns(&q_cold, Some(ip_b)).await.unwrap())
+            .unwrap()
+            .header
+            .ancount,
+        1
+    );
+
+    // Domain-forward DNS observe isolation on shared exit:
+    // B (`domain_forward: false`) queries `other.test.` -> 203.0.113.55; must NOT populate shared domain_table.
+    let q_other = build_dns_query(0x5104, &[("other.test.", DNS_TYPE_A)], false, false);
+    let _ = dns_engine.resolve_dns(&q_other, Some(ip_b)).await.unwrap();
+    let shared_exit = dns_engine
+        .snapshot()
+        .exits
+        .get("px-shared-dns")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        shared_exit.domain_table.len(),
+        0,
+        "route with domain_forward=false must not populate shared exit domain_table"
+    );
+    // A (`domain_forward: true`) queries `api.test.` -> 203.0.113.55; observes cleanly without ambiguity.
+    let q_api = build_dns_query(0x5105, &[("api.test.", DNS_TYPE_A)], false, false);
+    let _ = dns_engine.resolve_dns(&q_api, Some(ip_a)).await.unwrap();
+    assert_eq!(shared_exit.domain_table.len(), 1);
+
+    // TCP rewrite isolation on shared exit: A rewrites 203.0.113.55:80 -> api.test:80; B keeps literal IP.
+    let tcp_engine = ProxyEngine::new(Config {
+        listen_tcp: "127.0.0.1:0".to_owned(),
+        domain_forward: false,
+        routes: vec![
+            Route {
+                vm_ip: ip_a.to_string(),
+                proxy_id: Some("px-shared-tcp".to_owned()),
+                proxy_url: format!("socks5h://{socks_tcp}"),
+                domain_forward: Some(true),
+                ..Default::default()
+            },
+            Route {
+                vm_ip: ip_b.to_string(),
+                proxy_id: Some("px-shared-tcp".to_owned()),
+                proxy_url: format!("socks5h://{socks_tcp}"),
+                domain_forward: Some(false),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    })
+    .unwrap();
+    let tcp_exit = tcp_engine
+        .snapshot()
+        .exits
+        .get("px-shared-tcp")
+        .unwrap()
+        .clone();
+    tcp_exit.domain_table.observe(
+        &build_dns_a_reply(1, "api.test.", Ipv4Addr::new(203, 0, 113, 55), 120),
+        tcp_engine.clock.now_ms(),
+    );
+    seen_targets.lock().clear();
+
+    for (src, expected_target) in [(ip_a, "api.test:80"), (ip_b, "203.0.113.55:80")] {
+        let (mut cli, srv) = tcp_pair().await;
+        let eng_c = Arc::clone(&tcp_engine);
+        let h =
+            tokio::spawn(
+                async move { forward_tcp_direct(&eng_c, srv, src, "203.0.113.55:80").await },
+            );
+        cli.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        cli.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        drop(cli);
+        let _ = h.await.unwrap();
+        let last = seen_targets.lock().last().cloned().unwrap();
+        assert_eq!(last, expected_target, "src={src} dial target mismatch");
+    }
+}

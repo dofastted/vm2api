@@ -492,8 +492,9 @@ pub async fn forward_resolved_target(
     };
     let mut half_open_guard = HalfOpenGuard::new(&resolved.exit, admission.acquired_half_open);
 
-    // Per-exit `domain_forward` rewrite (fail-closed on ambiguous multi-domain IP!).
-    let dial_dest = if snap.domain_forward {
+    // Per-route (falling back to top-level) `domain_forward` rewrite
+    // (fail-closed on ambiguous multi-domain IP; disabled routes never rewrite even on shared exit).
+    let dial_dest = if resolved.domain_forward {
         match resolved.exit.domain_table.rewrite(dest, now_ms) {
             Ok(rewritten) => rewritten,
             Err(err @ ProxyError::AmbiguousDomain { .. }) => {
