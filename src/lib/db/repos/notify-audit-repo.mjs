@@ -51,6 +51,12 @@ function parseJsonSafe(raw) {
   }
 }
 
+function normalizeFiniteNumber(raw) {
+  if (raw == null || raw === '') return null
+  const n = Number(raw)
+  return Number.isFinite(n) ? n : null
+}
+
 function mapIncidentRow(row) {
   if (!row) return null
   return {
@@ -62,7 +68,7 @@ function mapIncidentRow(row) {
     first_seen_at: row.first_seen_at,
     last_seen_at: row.last_seen_at,
     last_sent_at: row.last_sent_at || null,
-    last_sent_value: row.last_sent_value == null ? null : Number(row.last_sent_value),
+    last_sent_value: normalizeFiniteNumber(row.last_sent_value),
     sent_count: Number(row.sent_count || 0),
     resolved_at: row.resolved_at || null,
     meta: parseJsonSafe(row.meta_json),
@@ -324,7 +330,8 @@ export class NotifyAuditRepo {
   }
 
   getIncidentState(fingerprint) {
-    if (!fingerprint) return null
+    const fp = fingerprint == null ? '' : String(fingerprint).trim()
+    if (!fp) return null
     const db = this._conn()
     const row = db
       .prepare(
@@ -333,7 +340,7 @@ export class NotifyAuditRepo {
          FROM notify_incident_state
          WHERE fingerprint = ?`,
       )
-      .get(String(fingerprint))
+      .get(fp)
     return mapIncidentRow(row)
   }
 
@@ -365,8 +372,11 @@ export class NotifyAuditRepo {
   }
 
   upsertIncidentState(state = {}) {
+    const fingerprint = state?.fingerprint == null ? '' : String(state.fingerprint).trim()
+    if (!fingerprint) return null
     const db = this._conn()
     const nowIso = new Date().toISOString()
+    const explicitFirstSeenAt = state.first_seen_at ? String(state.first_seen_at) : null
     const metaJson =
       state.meta == null ? (typeof state.meta_json === 'string' ? state.meta_json : null) : JSON.stringify(state.meta)
     db.prepare(
@@ -379,7 +389,7 @@ export class NotifyAuditRepo {
         severity = excluded.severity,
         platform = excluded.platform,
         state = excluded.state,
-        first_seen_at = excluded.first_seen_at,
+        first_seen_at = COALESCE(?, notify_incident_state.first_seen_at),
         last_seen_at = excluded.last_seen_at,
         last_sent_at = excluded.last_sent_at,
         last_sent_value = excluded.last_sent_value,
@@ -387,26 +397,28 @@ export class NotifyAuditRepo {
         resolved_at = excluded.resolved_at,
         meta_json = excluded.meta_json`,
     ).run(
-      String(state.fingerprint),
+      fingerprint,
       String(state.event_type || 'unknown'),
       String(state.severity || 'p1'),
       String(state.platform || 'all'),
       String(state.state || 'pending_debounce'),
-      state.first_seen_at || nowIso,
+      explicitFirstSeenAt || nowIso,
       state.last_seen_at || nowIso,
       state.last_sent_at || null,
-      state.last_sent_value == null ? null : Number(state.last_sent_value),
-      Math.max(0, Number(state.sent_count || 0) || 0),
+      normalizeFiniteNumber(state.last_sent_value),
+      Math.max(0, Math.round(Number(state.sent_count || 0) || 0)),
       state.resolved_at || null,
       metaJson,
+      explicitFirstSeenAt,
     )
-    return this.getIncidentState(state.fingerprint)
+    return this.getIncidentState(fingerprint)
   }
 
   deleteIncidentState(fingerprint) {
-    if (!fingerprint) return false
+    const fp = fingerprint == null ? '' : String(fingerprint).trim()
+    if (!fp) return false
     const db = this._conn()
-    const info = db.prepare(`DELETE FROM notify_incident_state WHERE fingerprint = ?`).run(String(fingerprint))
+    const info = db.prepare(`DELETE FROM notify_incident_state WHERE fingerprint = ?`).run(fp)
     return Number(info?.changes || 0) > 0
   }
 
@@ -576,15 +588,16 @@ export class NotifyAuditRepo {
   }
 
   async getIncidentStateAsync(fingerprint) {
-    if (!fingerprint) return null
+    const fp = fingerprint == null ? '' : String(fingerprint).trim()
+    if (!fp) return null
     const pgPool = this._resolvePgPool()
-    if (!pgPool) return this.getIncidentState(fingerprint)
+    if (!pgPool) return this.getIncidentState(fp)
     const { rows } = await pgPool.query(
       `SELECT fingerprint, event_type, severity, platform, state, first_seen_at, last_seen_at,
               last_sent_at, last_sent_value, sent_count, resolved_at, meta_json
        FROM notify_incident_state
        WHERE fingerprint = $1`,
-      [String(fingerprint)],
+      [fp],
     )
     return mapIncidentRow(rows[0])
   }
@@ -615,9 +628,12 @@ export class NotifyAuditRepo {
   }
 
   async upsertIncidentStateAsync(state = {}) {
+    const fingerprint = state?.fingerprint == null ? '' : String(state.fingerprint).trim()
+    if (!fingerprint) return null
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.upsertIncidentState(state)
     const nowIso = new Date().toISOString()
+    const explicitFirstSeenAt = state.first_seen_at ? String(state.first_seen_at) : null
     const metaJson =
       state.meta == null ? (typeof state.meta_json === 'string' ? state.meta_json : null) : JSON.stringify(state.meta)
     const { rows } = await pgPool.query(
@@ -630,7 +646,7 @@ export class NotifyAuditRepo {
         severity = excluded.severity,
         platform = excluded.platform,
         state = excluded.state,
-        first_seen_at = excluded.first_seen_at,
+        first_seen_at = COALESCE($13, notify_incident_state.first_seen_at),
         last_seen_at = excluded.last_seen_at,
         last_sent_at = excluded.last_sent_at,
         last_sent_value = excluded.last_sent_value,
@@ -640,18 +656,19 @@ export class NotifyAuditRepo {
       RETURNING fingerprint, event_type, severity, platform, state, first_seen_at, last_seen_at,
                 last_sent_at, last_sent_value, sent_count, resolved_at, meta_json`,
       [
-        String(state.fingerprint),
+        fingerprint,
         String(state.event_type || 'unknown'),
         String(state.severity || 'p1'),
         String(state.platform || 'all'),
         String(state.state || 'pending_debounce'),
-        state.first_seen_at || nowIso,
+        explicitFirstSeenAt || nowIso,
         state.last_seen_at || nowIso,
         state.last_sent_at || null,
-        state.last_sent_value == null ? null : Number(state.last_sent_value),
-        Math.max(0, Number(state.sent_count || 0) || 0),
+        normalizeFiniteNumber(state.last_sent_value),
+        Math.max(0, Math.round(Number(state.sent_count || 0) || 0)),
         state.resolved_at || null,
         metaJson,
+        explicitFirstSeenAt,
       ],
     )
     notifyPrimaryTablesMutated(this._conn(), ['notify_incident_state'])
@@ -659,10 +676,11 @@ export class NotifyAuditRepo {
   }
 
   async deleteIncidentStateAsync(fingerprint) {
-    if (!fingerprint) return false
+    const fp = fingerprint == null ? '' : String(fingerprint).trim()
+    if (!fp) return false
     const pgPool = this._resolvePgPool()
-    if (!pgPool) return this.deleteIncidentState(fingerprint)
-    const res = await pgPool.query('DELETE FROM notify_incident_state WHERE fingerprint = $1', [String(fingerprint)])
+    if (!pgPool) return this.deleteIncidentState(fp)
+    const res = await pgPool.query('DELETE FROM notify_incident_state WHERE fingerprint = $1', [fp])
     const removed = Number(res.rowCount || 0) > 0
     if (removed) notifyPrimaryTablesMutated(this._conn(), ['notify_incident_state'])
     return removed
