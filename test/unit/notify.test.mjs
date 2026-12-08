@@ -5,7 +5,7 @@ import { createHmac } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { NotifyAuditRepo } from '../../src/lib/db/repos/notify-audit-repo.mjs'
 import {
@@ -1323,107 +1323,103 @@ test('3-platform snapshot (incl. Gemini), today_revoked SSOT dedup, and Anthropi
   db.close()
 })
 
-test('NotifyAuditRepo SQLite read/write, efficiency KPI math, and cursor pagination', async () => {
-  const { DatabaseSync } = await import('node:sqlite')
-  const fs = await import('node:fs')
+test('NotifyAuditRepo PG18 read/write, efficiency KPI math, and cursor pagination', async () => {
   const { NotifyAuditRepo } = await import('../../src/lib/db/repos/notify-audit-repo.mjs')
+  const { db, pgPool, close } = await openTestDatabase({ prefix: 'notify_audit' })
+  try {
+    const repo = new NotifyAuditRepo(db, { pgPool })
+    const now = Date.parse('2026-12-03T10:00:00Z')
+    await repo.recordDeliveryAsync({
+      created_at: '2026-12-03T09:10:00.000Z',
+      category: 'incident',
+      event_type: 'anthropic_400_burst',
+      severity: 'p1',
+      platform: 'anthropic',
+      fingerprint: 'fp1',
+      decision: 'sent',
+      channel: 'telegram',
+      title: 'Alert 1',
+      latency_ms: 120,
+    })
+    await repo.recordDeliveryAsync({
+      created_at: '2026-12-03T09:15:00.000Z',
+      category: 'incident',
+      event_type: 'anthropic_400_burst',
+      severity: 'p1',
+      platform: 'anthropic',
+      fingerprint: 'fp1',
+      decision: 'suppressed_debounce',
+      channel: 'all',
+      reason: 'debounce',
+    })
+    await repo.recordDeliveryAsync({
+      created_at: '2026-12-03T09:20:00.000Z',
+      category: 'incident',
+      event_type: 'anthropic_400_burst',
+      severity: 'p1',
+      platform: 'anthropic',
+      fingerprint: 'fp1',
+      decision: 'suppressed_dedup',
+      channel: 'all',
+      reason: 'dedup',
+    })
+    await repo.recordDeliveryAsync({
+      created_at: '2026-12-03T09:25:00.000Z',
+      category: 'incident',
+      event_type: 'server_resource_high',
+      severity: 'p2',
+      platform: 'system',
+      fingerprint: 'fp2',
+      decision: 'merged',
+      channel: 'all',
+      merged_count: 2,
+    })
+    await repo.recordDeliveryAsync({
+      created_at: '2026-12-03T09:30:00.000Z',
+      category: 'daily',
+      event_type: 'report_daily',
+      severity: 'info',
+      platform: 'all',
+      fingerprint: 'report:daily',
+      decision: 'failed',
+      channel: 'telegram',
+      error_message: 'timeout',
+    })
 
-  const db = new DatabaseSync(':memory:')
-  const sql = fs.readFileSync(new URL('../../src/lib/db/migrations/080_notify_audit.sql', import.meta.url), 'utf8')
-  db.exec(sql)
+    await repo.upsertIncidentStateAsync({
+      fingerprint: 'fp1',
+      event_type: 'anthropic_400_burst',
+      severity: 'p1',
+      platform: 'anthropic',
+      state: 'firing',
+      first_seen_at: '2026-12-03T09:05:00.000Z',
+      last_seen_at: '2026-12-03T09:20:00.000Z',
+      last_sent_at: '2026-12-03T09:10:00.000Z',
+      last_sent_value: 25,
+      sent_count: 1,
+    })
 
-  const repo = new NotifyAuditRepo(db)
-  const now = Date.parse('2026-12-03T10:00:00Z')
-  repo.recordDelivery({
-    created_at: '2026-12-03T09:10:00.000Z',
-    category: 'incident',
-    event_type: 'anthropic_400_burst',
-    severity: 'p1',
-    platform: 'anthropic',
-    fingerprint: 'fp1',
-    decision: 'sent',
-    channel: 'telegram',
-    title: 'Alert 1',
-    latency_ms: 120,
-  })
-  repo.recordDelivery({
-    created_at: '2026-12-03T09:15:00.000Z',
-    category: 'incident',
-    event_type: 'anthropic_400_burst',
-    severity: 'p1',
-    platform: 'anthropic',
-    fingerprint: 'fp1',
-    decision: 'suppressed_debounce',
-    channel: 'all',
-    reason: 'debounce',
-  })
-  repo.recordDelivery({
-    created_at: '2026-12-03T09:20:00.000Z',
-    category: 'incident',
-    event_type: 'anthropic_400_burst',
-    severity: 'p1',
-    platform: 'anthropic',
-    fingerprint: 'fp1',
-    decision: 'suppressed_dedup',
-    channel: 'all',
-    reason: 'dedup',
-  })
-  repo.recordDelivery({
-    created_at: '2026-12-03T09:25:00.000Z',
-    category: 'incident',
-    event_type: 'server_resource_high',
-    severity: 'p2',
-    platform: 'system',
-    fingerprint: 'fp2',
-    decision: 'merged',
-    channel: 'all',
-    merged_count: 2,
-  })
-  repo.recordDelivery({
-    created_at: '2026-12-03T09:30:00.000Z',
-    category: 'daily',
-    event_type: 'report_daily',
-    severity: 'info',
-    platform: 'all',
-    fingerprint: 'report:daily',
-    decision: 'failed',
-    channel: 'telegram',
-    error_message: 'timeout',
-  })
+    const eff = await repo.getEfficiencyAsync({ range: '24h', now })
+    assert.equal(eff.kpi.total_evaluated, 5)
+    assert.equal(eff.kpi.sent, 1)
+    assert.equal(eff.kpi.failed, 1)
+    assert.equal(eff.kpi.noise_reduced, 3)
+    assert.equal(eff.kpi.noise_reduction_rate, 0.6)
+    assert.equal(eff.kpi.delivery_success_rate, 0.5)
+    assert.equal(eff.kpi.active_incidents, 1)
+    assert.equal(eff.series.length, 24)
 
-  repo.upsertIncidentState({
-    fingerprint: 'fp1',
-    event_type: 'anthropic_400_burst',
-    severity: 'p1',
-    platform: 'anthropic',
-    state: 'firing',
-    first_seen_at: '2026-12-03T09:05:00.000Z',
-    last_seen_at: '2026-12-03T09:20:00.000Z',
-    last_sent_at: '2026-12-03T09:10:00.000Z',
-    last_sent_value: 25,
-    sent_count: 1,
-  })
+    const suppressedOnly = await repo.listDeliveriesAsync({ decision: 'suppressed', limit: 10 })
+    assert.equal(suppressedOnly.items.length, 2)
 
-  const eff = repo.getEfficiency({ range: '24h', now })
-  assert.equal(eff.kpi.total_evaluated, 5)
-  assert.equal(eff.kpi.sent, 1)
-  assert.equal(eff.kpi.failed, 1)
-  assert.equal(eff.kpi.noise_reduced, 3)
-  assert.equal(eff.kpi.noise_reduction_rate, 0.6)
-  assert.equal(eff.kpi.delivery_success_rate, 0.5)
-  assert.equal(eff.kpi.active_incidents, 1)
-  assert.equal(eff.series.length, 24)
-
-  const suppressedOnly = repo.listDeliveries({ decision: 'suppressed', limit: 10 })
-  assert.equal(suppressedOnly.items.length, 2)
-
-  const page1 = repo.listDeliveries({ limit: 2 })
-  assert.equal(page1.items.length, 2)
-  assert.equal(page1.has_more, true)
-  const page2 = repo.listDeliveries({ limit: 2, cursor: page1.next_cursor })
-  assert.equal(page2.items.length, 2)
-
-  db.close()
+    const page1 = await repo.listDeliveriesAsync({ limit: 2 })
+    assert.equal(page1.items.length, 2)
+    assert.equal(page1.has_more, true)
+    const page2 = await repo.listDeliveriesAsync({ limit: 2, cursor: page1.next_cursor })
+    assert.equal(page2.items.length, 2)
+  } finally {
+    await close()
+  }
 })
 
 test('Telegram client: HTML escaping, <=4096 chunking, 429 retry_after, and proxy credential redaction', async () => {
@@ -1779,46 +1775,41 @@ test('quiet-hour suppressed incident fires once after DND ends, snapshot works w
   dbNoSlotIdent.close()
 
   // 3. NotifyAuditRepo.listDeliveries composite cursor preserves all rows sharing identical created_at
-  const auditDb = new DatabaseSync(':memory:')
-  const migSql = fs.readFileSync(path.resolve('src/lib/db/migrations/080_notify_audit.sql'), 'utf8')
-  auditDb.exec(migSql)
-  const repo = new NotifyAuditRepo(auditDb)
-  const sameTs = '2026-12-03T10:00:00.000Z'
-  for (const id of ['deliv-1', 'deliv-2', 'deliv-3', 'deliv-4', 'deliv-5']) {
-    repo.recordDelivery({
-      id,
-      created_at: sameTs,
-      category: 'incident',
-      event_type: 'platform_pool_low',
-      severity: 'p1',
-      platform: 'anthropic',
-      fingerprint: `fp:${id}`,
-      decision: 'suppressed_debounce',
-      channel: 'all',
-    })
+  const { db: auditDb, pgPool: auditPgPool, close: closeAudit } = await openTestDatabase({ prefix: 'notify_cursor' })
+  try {
+    const repo = new NotifyAuditRepo(auditDb, { pgPool: auditPgPool })
+    const sameTs = '2026-12-03T10:00:00.000Z'
+    for (const id of ['deliv-1', 'deliv-2', 'deliv-3', 'deliv-4', 'deliv-5']) {
+      await repo.recordDeliveryAsync({
+        id,
+        created_at: sameTs,
+        category: 'incident',
+        event_type: 'platform_pool_low',
+        severity: 'p1',
+        platform: 'anthropic',
+        fingerprint: `fp:${id}`,
+        decision: 'suppressed_debounce',
+        channel: 'all',
+      })
+    }
+    const collectedIds = []
+    let cursor = ''
+    while (true) {
+      const page = await repo.listDeliveriesAsync({ limit: 2, cursor })
+      collectedIds.push(...page.items.map((x) => x.id))
+      if (!page.has_more) break
+      cursor = page.next_cursor
+    }
+    assert.deepEqual(collectedIds, ['deliv-5', 'deliv-4', 'deliv-3', 'deliv-2', 'deliv-1'])
+  } finally {
+    await closeAudit()
   }
-  const collectedIds = []
-  let cursor = ''
-  while (true) {
-    const page = repo.listDeliveries({ limit: 2, cursor })
-    collectedIds.push(...page.items.map((x) => x.id))
-    if (!page.has_more) break
-    cursor = page.next_cursor
-  }
-  assert.deepEqual(collectedIds, ['deliv-5', 'deliv-4', 'deliv-3', 'deliv-2', 'deliv-1'])
-  auditDb.close()
 })
 
 test('period stats read the real migrated usage_logs schema (created_at, not ts)', async () => {
-  // Earlier cases build usage_logs by hand; this one runs every migration so a
-  // column rename in the real schema cannot hide behind a hand-made table.
-  const fs = await import('node:fs')
-  const os = await import('node:os')
-  const path = await import('node:path')
-  const { createDatabase } = await import('../../src/lib/db/database.mjs')
+  // Runs real PG18 migrations so a column rename cannot hide behind a hand-made table.
   const { queryPeriodStats, queryPeriodStatsAsync } = await import('../../src/lib/admin/notify/snapshot.mjs')
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-real-schema-'))
-  const db = createDatabase({ dataDir: tmp })
+  const { db, close } = await openTestDatabase({ prefix: 'notify_real_schema' })
   try {
     const at = (minutesAgo) => new Date(Date.parse('2026-12-03T04:00:00Z') - minutesAgo * 60_000).toISOString()
     const insert = db.prepare(
@@ -1835,8 +1826,7 @@ test('period stats read the real migrated usage_logs schema (created_at, not ts)
       assert.equal(stats.cost_total, 3)
     }
   } finally {
-    db.close()
-    fs.rmSync(tmp, { recursive: true, force: true })
+    await close()
   }
 })
 
@@ -2045,10 +2035,9 @@ test('quota notify cooldown is scoped per account and per group pool', async () 
   assert.deepEqual(sent, ['account_quota_5h:vm-a', 'account_quota_5h:vm-b'])
 })
 
-test('createSchedulerPoolSnapshot uses real migrated SQLite SchedulerPoolsRepo.list(), logs errors, and fires pool_quota_5h through monitor', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-notify-pool-snap-'))
+test('createSchedulerPoolSnapshot uses real migrated PG18 SchedulerPoolsRepo.list(), logs errors, and fires pool_quota_5h through monitor', async () => {
+  const { close } = await openTestDatabase({ prefix: 'notify_pool_snap', global: true })
   try {
-    openDatabase({ dataDir: tmpDir })
     const poolsRepo = new SchedulerPoolsRepo()
     const auditRepo = new NotifyAuditRepo()
 
@@ -2141,8 +2130,7 @@ test('createSchedulerPoolSnapshot uses real migrated SQLite SchedulerPoolsRepo.l
       `expected pool-scoped audit fingerprint, got: ${JSON.stringify(audits.map((r) => r.fingerprint))}`,
     )
   } finally {
-    closeDatabase()
-    fs.rmSync(tmpDir, { recursive: true, force: true })
+    await close()
   }
 })
 
@@ -2194,9 +2182,8 @@ test('quota limit notifications are edge-triggered even after cooldown expires w
 })
 
 test('group pool quota cooldown and audit fingerprints are isolated per pool_id', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-notify-dual-pool-'))
+  const { close } = await openTestDatabase({ prefix: 'notify_dual_pool', global: true })
   try {
-    openDatabase({ dataDir: tmpDir })
     const auditRepo = new NotifyAuditRepo()
     const sent = []
     let now = 1_700_000_000_000
@@ -2252,8 +2239,7 @@ test('group pool quota cooldown and audit fingerprints are isolated per pool_id'
     assert.ok(fingerprints.has('pool_quota_5h:pool-a'))
     assert.ok(fingerprints.has('pool_quota_5h:pool-b'))
   } finally {
-    closeDatabase()
-    fs.rmSync(tmpDir, { recursive: true, force: true })
+    await close()
   }
 })
 
