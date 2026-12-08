@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.75 — 2026-12-08 · API 密钥达限即时落库不再整行覆盖，请求数/消费窗口达限时驱逐缓存并广播（#3310）
+
+- **API 密钥额度/窗口达限路径的两处修复**（#3310）：
+  - 改前：①`ApiKeyStore._applyDeltaSyncImmediate` 在 USD 额度耗尽时用整行 `repo.update({...rec, status:'quota_exhausted'})`，读行与写行之间并发的管理员编辑或异步用量增量会被旧快照覆盖；②Write-Behind 即时落库分支对请求数上限与 5h/1d/7d 消费窗口上限命中时 `status` 仍为 `active`，既不驱逐缓存、还先 `putSync`，兄弟实例的 L1/L2 继续命中“未超限”的旧缓存，存在超额透支窗口。
+  - 改后：`ApiKeysRepo` 新增 `markQuotaExhausted`（单列条件更新 `WHERE status='active' AND deleted_at IS NULL`，PG 下 `RETURNING *` 并发出完整 `api_keys` 状态变更通知）；`ApiKeyStore` 新增 `_isQuotaOrWindowCapReached`，USD / 请求数 / 消费窗口任一命中，即时分支、直写分支与 `flushPendingUsage` 批量分支统一驱逐 L1+L2 并广播失效，不再 `putSync`；调用方 `nowMs` 透传到 `recordUsage`。不改计费口径。
+  - 已知缺口：手破 8 项拦下 4 项——第二个修复（请求数/窗口达限驱逐缓存）被完整守住；第一个修复（整行覆盖竞态）真实但窗口很窄，PR 的并发用例在 `recordUsage` 之前改库，对新旧写法不敏感，没有交错执行的用例（手破 K1 存活）；另 `status='active'` 条件、非 Write-Behind 直写分支的达限失效、`nowMs` 透传无专用用例。
+- **验证**：
+  - 在 `origin/dev` `3832f8d96` 合并树上：`node --check` / `biome format`、`npm run test:ci`（13 文件）、`api-keys.test.mjs` 20/20（PG18 实库，0 跳过）、关联 26 个测试文件全部通过。
+  - 未验证：多实例 + 真实 Redis 的跨节点失效端到端；Node 22 容器复跑；`ph24` 金丝雀。上线后观察请求数/消费窗口达限时兄弟实例立即拦截（402/429），无多扣或漏拦。
+
 ## 2.0.74 — 2026-12-08 · 池故障转移：CRAG 本地运行时队列满/超时下 `keep_session_home` 等待与 504 签名保留（#3402）
 
 - **CRAG 本地运行时队列拒绝（503 `runtime_queue_full` / 504 `runtime_queue_timeout`）不再让 `keep_session_home` 会话首跳终败或外溢，504 队列超时签名正确上报**（#3402）：
