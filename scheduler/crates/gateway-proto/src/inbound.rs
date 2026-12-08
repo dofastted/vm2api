@@ -937,6 +937,11 @@ fn verify_direct_claude_code_headers_map(
     }
 }
 
+/// Public direct official Claude Code header check (`verifyDirectClaudeCodeHeaders` parity).
+pub fn verify_direct_claude_code_headers(headers: &HeaderMap, require_code_beta: bool) -> bool {
+    verify_direct_claude_code_headers_map(&normalize_headers(headers), require_code_beta).ok
+}
+
 pub fn text_matches_clone_signature(raw_text: &str) -> Option<&'static str> {
     let text = strip_invisible_unicode(raw_text);
     if text.trim().is_empty() {

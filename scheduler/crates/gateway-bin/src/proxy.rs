@@ -945,7 +945,16 @@ fn handle_leader_health(state: &GatewayHttpState) -> Response {
             "capabilities": gateway_capabilities_json(),
             "limitations": gateway_limitations_json(),
             "stats": stats_json,
-            "health_probe": serde_json::Value::Null,
+            "health_probe": state.dataplane.as_ref().map_or(serde_json::Value::Null, |dp| {
+                let hp = gateway_proto::health_probe::HealthProbeConfig::from_routing_json(
+                    &dp.fleet_store.routing().raw,
+                );
+                json!({
+                    "enabled": hp.enabled,
+                    "realtime_probe": hp.realtime_probe,
+                    "cache_default_enabled": hp.cache_default.enabled,
+                })
+            }),
             "api_kernel": {
                 "bin": api_kernel_bin,
                 "socket": api_kernel_socket,

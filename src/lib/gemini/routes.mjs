@@ -7662,7 +7662,13 @@ export function createGeminiPublicHandler({
     }
 
     const healthMonitor = typeof getHealthMonitor === 'function' ? getHealthMonitor() : null
-    if (healthMonitor && !panelDiagnostics && protocol !== 'gemini-session' && isGeminiSeriesId(targetModel)) {
+    const hpCfg = healthMonitor?.getConfig?.()
+    if (
+      healthMonitor &&
+      !panelDiagnostics &&
+      protocol !== 'gemini-session' &&
+      (isGeminiSeriesId(targetModel) || hpCfg?.cache_default?.enabled === true)
+    ) {
       const canonicalProtocol = logProtocolName(protocol)
       const healthBody =
         body && typeof body === 'object' && !Array.isArray(body)
