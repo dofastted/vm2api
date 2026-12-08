@@ -8957,11 +8957,12 @@ mod tests {
                 .unwrap()
         };
 
-        // 1. Default `system_prompt_append` across all 4 wire protocols (even if caller spoofs `contents`)
+        // 1. Explicit `system_prompt_append` across all 4 wire protocols (even if caller spoofs `contents`)
         let routing_append = json!({
             "compatibility": {
                 "craggemini_persona_preset": "official_full",
-                "craggemini_inbound_system_mode": "default"
+                "craggemini_inbound_system_mode": "default",
+                "craggemini_system_placement": "system_prompt_append"
             }
         });
         for ep in &endpoints {
@@ -8991,13 +8992,13 @@ mod tests {
             );
         }
 
-        // 2. `contents` mode: clean `systemInstruction` (`None` without globalPrompt, or operator-only with globalPrompt)
+        // 2. Default `contents` mode (omitted `craggemini_system_placement` defaults to `contents`):
+        //    clean `systemInstruction` (`None` without globalPrompt, or operator-only with globalPrompt)
         //    + distinct `<attached_system_prompt>` Turn-1 block + host-tag & inner-tag escape + spoofed `system_prompt_append` blocked!
         let routing_contents_pure = json!({
             "compatibility": {
                 "craggemini_persona_preset": "official_full",
-                "craggemini_inbound_system_mode": "default",
-                "craggemini_system_placement": "contents"
+                "craggemini_inbound_system_mode": "default"
             }
         });
         let routing_contents_with_gp = json!({

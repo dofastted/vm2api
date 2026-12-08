@@ -101,18 +101,18 @@ const SYSTEM_PLACEMENT_OPTIONS: readonly {
   description: string
 }[] = [
   {
+    value: 'contents',
+    label: '首条用户消息内嵌（contents · 默认）',
+    shortLabel: 'contents 内嵌',
+    description:
+      '默认策略：经 WAF 净化后以内嵌 <attached_system_prompt> 放入首条用户消息前部，保持官方 systemInstruction 纯净；首轮超 190 KB 或 compact 自动回退 .systemPrompt.append。',
+  },
+  {
     value: 'system_prompt_append',
     label: '系统提示词追加（.systemPrompt.append）',
     shortLabel: '.systemPrompt.append',
     description:
       '写入 .systemPrompt.append，兼容旧行为且支持最大 4 MB；全局系统提示词与调用方 system 均保留在系统提示词槽位。',
-  },
-  {
-    value: 'contents',
-    label: '首条用户消息内嵌（contents）',
-    shortLabel: 'contents 内嵌',
-    description:
-      '经 WAF 净化后以内嵌 <attached_system_prompt> 放入首条用户消息前部，保持官方 systemInstruction 纯净；首轮超 190 KB 或 compact 自动回退 .systemPrompt.append。',
   },
 ]
 
