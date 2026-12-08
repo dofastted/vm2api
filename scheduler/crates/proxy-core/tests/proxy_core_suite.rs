@@ -3180,3 +3180,209 @@ async fn per_route_overrides_shared_exit_isolation_and_panel_defaults() {
         assert_eq!(last, expected_target, "src={src} dial target mismatch");
     }
 }
+
+#[tokio::test]
+async fn default_dns_upstreams_include_domain_doh_and_fallback_when_socks5_refuses_ip_connect() {
+    let default_upstreams = Config::default().resolved_dns_upstreams();
+    assert_eq!(
+        default_upstreams,
+        vec![
+            "https://1.1.1.1/dns-query",
+            "https://8.8.8.8/dns-query",
+            "8.8.8.8:53",
+            "1.1.1.1:53",
+            "https://cloudflare-dns.com/dns-query",
+            "https://dns.google/dns-query",
+        ]
+    );
+
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cert = rustls_pki_types::CertificateDer::from(TEST_CERT_DER.to_vec());
+    let key = rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(
+        TEST_KEY_DER.to_vec(),
+    ));
+    let srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+
+    let doh_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let doh_addr = doh_ln.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = doh_ln.accept().await {
+            let acc = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut c) = acc.accept(tcp).await else {
+                    return;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                let head_end = loop {
+                    let Ok(n) = c.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let cl: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let mut body = buf[head_end..].to_vec();
+                while body.len() < cl {
+                    let Ok(n) = c.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&tmp[..n]);
+                }
+                let parsed = parse_dns_message(&body[..cl]).unwrap();
+                let reply = build_dns_a_reply(
+                    parsed.header.id,
+                    &parsed.questions[0].name_lower,
+                    Ipv4Addr::new(198, 51, 100, 99),
+                    120,
+                );
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    reply.len()
+                );
+                let _ = c.write_all(hdr.as_bytes()).await;
+                let _ = c.write_all(&reply).await;
+            });
+        }
+    });
+
+    // Mock SOCKS5 proxy that rejects all raw IP-literal CONNECTs (ATYP 0x01/0x04 -> reply 0x05)
+    // and only forwards ATYP 0x03 domain CONNECTs to the DoH listener.
+    let socks_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks_addr = socks_ln.local_addr().unwrap();
+    let ip_refusals = Arc::new(AtomicUsize::new(0));
+    let domain_hits = Arc::new(AtomicUsize::new(0));
+    let ip_ref_c = Arc::clone(&ip_refusals);
+    let dom_hit_c = Arc::clone(&domain_hits);
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = socks_ln.accept().await {
+            let ip_ref = Arc::clone(&ip_ref_c);
+            let dom_hit = Arc::clone(&dom_hit_c);
+            tokio::spawn(async move {
+                let mut g = [0u8; 2];
+                if c.read_exact(&mut g).await.is_err() {
+                    return;
+                }
+                let mut methods = vec![0u8; usize::from(g[1])];
+                if c.read_exact(&mut methods).await.is_err() {
+                    return;
+                }
+                if c.write_all(&[0x05, 0x00]).await.is_err() {
+                    return;
+                }
+                let mut hdr = [0u8; 4];
+                if c.read_exact(&mut hdr).await.is_err() {
+                    return;
+                }
+                match hdr[3] {
+                    0x01 => {
+                        let mut skip = [0u8; 6];
+                        let _ = c.read_exact(&mut skip).await;
+                        ip_ref.fetch_add(1, Ordering::Relaxed);
+                        let _ = c
+                            .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                            .await;
+                    }
+                    0x03 => {
+                        let mut len = [0u8; 1];
+                        if c.read_exact(&mut len).await.is_err() {
+                            return;
+                        }
+                        let mut name = vec![0u8; usize::from(len[0])];
+                        if c.read_exact(&mut name).await.is_err() {
+                            return;
+                        }
+                        let mut pbuf = [0u8; 2];
+                        if c.read_exact(&mut pbuf).await.is_err() {
+                            return;
+                        }
+                        if name.as_slice() != b"localhost" {
+                            let _ = c
+                                .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                                .await;
+                            return;
+                        }
+                        dom_hit.fetch_add(1, Ordering::Relaxed);
+                        let Ok(mut up) = tokio::net::TcpStream::connect(doh_addr).await else {
+                            let _ = c
+                                .write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                                .await;
+                            return;
+                        };
+                        let _ = c
+                            .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                            .await;
+                        let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
+                    }
+                    _ => {}
+                }
+            });
+        }
+    });
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls_pki_types::CertificateDer::from(TEST_CA_DER.to_vec()))
+        .unwrap();
+    let engine = ProxyEngine::with_options(
+        Config {
+            listen_tcp: "127.0.0.1:0".to_owned(),
+            proxy_url: format!("socks5://{socks_addr}"),
+            dns_upstream: format!(
+                "https://1.1.1.1/dns-query,1.1.1.1:53,https://localhost:{}/dns-query",
+                doh_addr.port()
+            ),
+            allow_loopback_targets: true,
+            ..Default::default()
+        },
+        EngineOptions {
+            tls_roots: Some(roots),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let q = build_dns_query(
+        0x6202,
+        &[("domain-doh.example.com.", DNS_TYPE_A)],
+        false,
+        false,
+    );
+    let r = engine.resolve_dns(&q, None).await.unwrap();
+    let p = parse_dns_message(&r).unwrap();
+    assert_eq!(p.header.id, 0x6202);
+    assert_eq!(p.answers.len(), 1);
+    assert_eq!(
+        ip_refusals.load(Ordering::Relaxed),
+        2,
+        "expected both IP-literal upstreams to be rejected with SOCKS5 0x05"
+    );
+    assert_eq!(
+        domain_hits.load(Ordering::Relaxed),
+        1,
+        "expected fallback to hostname DoH via ATYP 0x03"
+    );
+}
