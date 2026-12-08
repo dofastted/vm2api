@@ -1266,6 +1266,7 @@ async function consumePassthroughStreamResponse(
     onEarlyStop = null,
     wantStream = true,
     onRawSseFrame = null,
+    onLocalToolDrain = null,
     onCommit = null,
     signal,
     startedAt = null,
@@ -1290,6 +1291,7 @@ async function consumePassthroughStreamResponse(
         localToolDrain: headerProviderResult.local_tool_drain === true,
       }
     : null
+  if (meta?.localToolDrain) onLocalToolDrain?.()
   let usage = usageFromProviderResult(headerProviderResult)
   let mergedGeminiRawUsage = null
   let providerResponseId =
@@ -1633,6 +1635,7 @@ async function consumePassthroughStreamResponse(
         awaitingToolResults: parsed.awaiting_tool_results === true || meta?.awaitingToolResults === true,
         localToolDrain: parsed.local_tool_drain === true || meta?.localToolDrain === true,
       }
+      if (meta.localToolDrain) onLocalToolDrain?.()
       usage = overlayProviderUsage(usage, parsed)
       return
     }
@@ -2750,6 +2753,7 @@ async function consumePassthroughStreamResponse(
         awaitingToolResults: parsed.meta.awaiting_tool_results === true || meta?.awaitingToolResults === true,
         localToolDrain: parsed.meta.local_tool_drain === true || meta?.localToolDrain === true,
       }
+      if (meta.localToolDrain) onLocalToolDrain?.()
     }
     if (typeof chunk.responseId === 'string' && chunk.responseId) geminiResponseId = chunk.responseId
     if (typeof chunk.modelVersion === 'string' && chunk.modelVersion.trim()) {
@@ -3449,6 +3453,7 @@ async function consumeStreamResponse(
     onEvent,
     signal,
     onEarlyStop = null,
+    onLocalToolDrain = null,
     startedAt = null,
     now = () => Date.now(),
     streamPoolPolicy,
@@ -3462,6 +3467,7 @@ async function consumeStreamResponse(
   let sawChunk = false
   let earlyStopped = false
   let streamProviderResult = parseProviderResultHeader(response.headers)
+  if (streamProviderResult?.local_tool_drain === true) onLocalToolDrain?.()
   let observedUsage = usageFromProviderResult(streamProviderResult)
   let pendingProviderUsage = null
   const emit = (event) => {
@@ -3472,6 +3478,9 @@ async function consumeStreamResponse(
     if (event?.kind === 'provider_result') {
       streamProviderResult = mergeStreamProviderResult(streamProviderResult, event.providerResult)
       pendingProviderUsage = usageFromProviderResult(event.providerResult) ? event.providerResult : null
+      if (streamProviderResult?.local_tool_drain === true) onLocalToolDrain?.()
+    } else if (event?.kind === 'meta' && event.meta?.localToolDrain === true) {
+      onLocalToolDrain?.()
     } else if (event?.kind === 'usage') {
       observedUsage = pendingProviderUsage ? overlayProviderUsage(observedUsage, pendingProviderUsage) : event.usage
       pendingProviderUsage = null
@@ -5057,6 +5066,7 @@ export function createGeminiScheduler({
       schedulerRuntime: callSchedulerRuntime = null,
       requestLog: callRequestLog = null,
       onResetStream = null,
+      onLocalToolDrain = null,
       onOutboundBody = null,
       onRawSseFrame = null,
       onSchedulerSession = null,
@@ -6436,6 +6446,12 @@ export function createGeminiScheduler({
               }
             }
 
+            const notifyLocalToolDrain =
+              target === 'antigravity' &&
+              (effectiveContBinding?.accountId === id || continuationCallIds.length > 0) &&
+              typeof onLocalToolDrain === 'function'
+                ? onLocalToolDrain
+                : null
             let collected
             if (streamResponse && passthroughProtocol) {
               collected = await consumePassthroughStreamResponse(streamResponse, {
@@ -6448,6 +6464,7 @@ export function createGeminiScheduler({
                 onEarlyStop: cancelActiveInferEarly,
                 wantStream,
                 onRawSseFrame,
+                onLocalToolDrain: notifyLocalToolDrain,
                 onCommit: markCommitted,
                 signal,
                 startedAt: turnStartedAt,
@@ -6467,6 +6484,7 @@ export function createGeminiScheduler({
                 startedAt: turnStartedAt,
                 now,
                 onEarlyStop: cancelActiveInferEarly,
+                onLocalToolDrain: notifyLocalToolDrain,
                 streamPoolPolicy: attemptPoolPolicy,
                 streamSilenceGraceMs,
                 onEvent: (event) => {
