@@ -9650,13 +9650,20 @@ export function createPanelHandler(ctx) {
             return json(res, 200, panel.ok(committed))
           }
 
-          const slotProxy = requireSlotProxy(existing, body)
           const wantsApiKey =
             looksLikeConsoleApiKey(apiKeyRaw || sessionKey || accessToken) ||
             String(requestedType).toLowerCase() === 'apikey' ||
             String(requestedType).toLowerCase() === 'console'
-          if ((sessionKey || wantsApiKey) && !slotProxy.ok) {
-            return json(res, slotProxy.status, { ok: false, error: { message: slotProxy.message } })
+          const hasSub2apiExport = isSub2apiAccountExport(exportDoc)
+          if (!wantsApiKey && !sessionKey && !hasSub2apiExport && !accessToken) {
+            return json(res, 400, { ok: false, error: { message: 'sessionKey or access_token required' } })
+          }
+          const slotProxy = requireSlotProxy(existing, body)
+          if (!slotProxy.ok) {
+            return json(res, slotProxy.status, {
+              ok: false,
+              error: { code: slotProxy.resolved?.reason || 'proxy_required', message: slotProxy.message },
+            })
           }
           const proxyUrl = slotProxy.proxyUrl
           let oauth = null
@@ -9694,7 +9701,7 @@ export function createPanelHandler(ctx) {
               oauth.mode = 'setup-token'
               oauth.oauth_registration = 'console'
             }
-          } else if (isSub2apiAccountExport(exportDoc)) {
+          } else if (hasSub2apiExport) {
             oauth = sub2apiAccountToOauth(exportDoc, existing)
           } else if (accessToken) {
             const inference =
