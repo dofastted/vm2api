@@ -943,9 +943,9 @@ export class ClusterManager {
     return link.client
   }
 
-  docker(id) {
+  docker(id, opts) {
     this.assertLinuxNode(id, 'Docker 操作')
-    return sshDocker(this.client(id))
+    return sshDocker(this.client(id), opts)
   }
 
   /** True while the management link is up. */

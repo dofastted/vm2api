@@ -43,7 +43,12 @@ export function ImportPage() {
           <TabsTrigger value='package'>导入 JSON 包</TabsTrigger>
           {isAdmin ? <TabsTrigger value='gemini'>Gemini</TabsTrigger> : null}
         </TabsList>
-        <TabsContent value='onboard'>
+        {/* forceMount：保活「上线一台」内的原生授权终端与流程状态，切换标签页时不卸载断联 */}
+        <TabsContent
+          value='onboard'
+          forceMount
+          className='data-[state=inactive]:hidden'
+        >
           <QueryGate
             loading={dash.isLoading}
             error={dash.error}
