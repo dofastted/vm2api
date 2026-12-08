@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // fakeHTTPProxy answers one CONNECT with reply and then echoes tunnelled bytes.
@@ -106,5 +107,70 @@ func TestNewHTTPDefaultsPortAndRejectsHTTPS(t *testing.T) {
 	socks, err := New("socks5h://proxy.example:1080", time.Second)
 	if err != nil || socks.HTTP {
 		t.Fatalf("socks5h must stay SOCKS: %+v %v", socks, err)
+	}
+}
+
+func TestHTTPDialerRejectsControlCharsAndEmptyHostBeforeWriting(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	receivedBytes := make(chan int, 16)
+	go func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+				buf, _ := io.ReadAll(c)
+				if len(buf) > 0 {
+					receivedBytes <- len(buf)
+				}
+			}(conn)
+		}
+	}()
+
+	dialer, err := New("http://"+ln.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badTargets := []string{
+		":443",
+		"example.com:",
+		"evil.com\r\nX-Injected: 1:443",
+		"evil.com\nHost: internal:443",
+		"evil.com :443",
+		"evil.com\x00:443",
+		"evil.com\x7f:443",
+	}
+	for _, target := range badTargets {
+		conn, dialErr := dialer.DialContext(context.Background(), "tcp", target)
+		if dialErr == nil {
+			_ = conn.Close()
+			t.Fatalf("target %q unexpectedly succeeded", target)
+		}
+	}
+	select {
+	case n := <-receivedBytes:
+		t.Fatalf("proxy received %d bytes for invalid CONNECT target", n)
+	default:
+	}
+}
+
+func TestTruncatePreservesUTF8Boundaries(t *testing.T) {
+	sample := "HTTP/1.1 502 上游网关连接失败"
+	for n := 0; n <= len(sample)+4; n++ {
+		got := truncate(sample, n)
+		if len(got) > n {
+			t.Fatalf("n=%d: len(%q)=%d exceeds limit", n, got, len(got))
+		}
+		if !utf8.ValidString(got) {
+			t.Fatalf("n=%d: truncate split UTF-8 rune: %q", n, got)
+		}
 	}
 }

@@ -23,8 +23,8 @@ func (d *Dialer) kind() string {
 // httpConnect opens a CONNECT tunnel to target. The response head is read one
 // byte at a time so no tunnelled bytes are consumed past the blank line.
 func (d *Dialer) httpConnect(conn net.Conn, target string) error {
-	if _, _, err := net.SplitHostPort(target); err != nil {
-		return fmt.Errorf("split target address: %w", err)
+	if err := validateConnectTarget(target); err != nil {
+		return err
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n", target, target)
@@ -77,9 +77,42 @@ func readResponseHead(r io.Reader) (string, error) {
 	return "", errors.New("response head exceeds 16 KiB")
 }
 
-func truncate(s string, n int) string {
-	if len(s) > n {
-		return s[:n]
+func validateConnectTarget(target string) error {
+	if hasControlOrSpace(target) {
+		return fmt.Errorf("invalid target address %q", truncate(target, 64))
 	}
-	return s
+	host, port, err := net.SplitHostPort(target)
+	if err != nil {
+		return fmt.Errorf("split target address: %w", err)
+	}
+	if host == "" || port == "" || hasControlOrSpace(host) || hasControlOrSpace(port) {
+		return fmt.Errorf("invalid target address %q", truncate(target, 64))
+	}
+	return nil
+}
+
+func hasControlOrSpace(s string) bool {
+	for i := range len(s) {
+		if s[i] <= 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func truncate(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if len(s) <= n {
+		return s
+	}
+	end := 0
+	for i := range s {
+		if i > n {
+			return s[:end]
+		}
+		end = i
+	}
+	return s[:end]
 }

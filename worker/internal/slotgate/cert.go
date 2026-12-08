@@ -19,7 +19,8 @@ import (
 // pair is replaced; the control plane re-reads and re-pins it over SSH.
 func loadOrCreateCert(dir string) (tls.Certificate, error) {
 	keyPath, certPath := filepath.Join(dir, "key.pem"), filepath.Join(dir, "cert.pem")
-	if cert, err := tls.LoadX509KeyPair(certPath, keyPath); err == nil {
+	now := time.Now()
+	if cert, err := tls.LoadX509KeyPair(certPath, keyPath); err == nil && validCachedCert(cert, now) {
 		return cert, nil
 	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -30,7 +31,6 @@ func loadOrCreateCert(dir string) (tls.Certificate, error) {
 	if err != nil {
 		return tls.Certificate{}, err
 	}
-	now := time.Now()
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject:      pkix.Name{CommonName: "kin-slot-gate"},
@@ -66,7 +66,9 @@ func writeAtomic(path string, data []byte, mode os.FileMode) error {
 	}
 	defer os.Remove(tmp.Name())
 	if err = tmp.Chmod(mode); err == nil {
-		_, err = tmp.Write(data)
+		if _, err = tmp.Write(data); err == nil {
+			err = tmp.Sync()
+		}
 	}
 	if cerr := tmp.Close(); err == nil {
 		err = cerr
@@ -75,4 +77,15 @@ func writeAtomic(path string, data []byte, mode os.FileMode) error {
 		return err
 	}
 	return os.Rename(tmp.Name(), path)
+}
+
+func validCachedCert(cert tls.Certificate, now time.Time) bool {
+	if len(cert.Certificate) == 0 {
+		return false
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return false
+	}
+	return !now.Before(leaf.NotBefore) && now.Before(leaf.NotAfter)
 }

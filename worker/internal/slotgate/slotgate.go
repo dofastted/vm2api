@@ -52,6 +52,8 @@ type Server struct {
 	tls   *tls.Config
 	slots chan struct{}
 	wg    sync.WaitGroup
+	mu    sync.Mutex
+	conns map[net.Conn]struct{}
 }
 
 func New(cfg Config) (*Server, error) {
@@ -76,6 +78,7 @@ func New(cfg Config) (*Server, error) {
 		token: sha256.Sum256([]byte(cfg.Token)),
 		tls:   &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13},
 		slots: make(chan struct{}, MaxConns),
+		conns: make(map[net.Conn]struct{}),
 	}, nil
 }
 
@@ -92,9 +95,14 @@ func (s *Server) Serve(ctx context.Context) error {
 }
 
 func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
-	stop := context.AfterFunc(ctx, func() { ln.Close() })
-	defer stop()
+	defer ln.Close()
 	defer s.wg.Wait()
+	defer s.closeActiveConns()
+	stop := context.AfterFunc(ctx, func() {
+		_ = ln.Close()
+		s.closeActiveConns()
+	})
+	defer stop()
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -113,18 +121,27 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 			conn.Close()
 			continue
 		}
+		if !s.trackConn(ctx, conn) {
+			<-s.slots
+			conn.Close()
+			if ctx.Err() != nil {
+				return nil
+			}
+			continue
+		}
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
 			defer func() { <-s.slots }()
-			s.handle(conn)
+			defer s.untrackConn(conn)
+			s.handle(ctx, conn)
 		}()
 	}
 }
 
 // handle runs the TLS handshake and preface under one deadline, so a client
 // that stalls in either is dropped after prefaceTimeout.
-func (s *Server) handle(conn net.Conn) {
+func (s *Server) handle(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(prefaceTimeout))
 	br := bufio.NewReaderSize(conn, prefaceMax)
@@ -147,6 +164,10 @@ func (s *Server) handle(conn net.Conn) {
 		return
 	}
 	defer target.Close()
+	if !s.trackConn(ctx, target) {
+		return
+	}
+	defer s.untrackConn(target)
 	if _, err = io.WriteString(conn, "OK\n"); err != nil {
 		return
 	}
@@ -200,4 +221,35 @@ func splice(client net.Conn, clientReader io.Reader, target net.Conn) {
 	go pipe(client, target)
 	<-done
 	<-done
+}
+
+func (s *Server) trackConn(ctx context.Context, conn net.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ctx.Err() != nil {
+		return false
+	}
+	if s.conns == nil {
+		s.conns = make(map[net.Conn]struct{})
+	}
+	s.conns[conn] = struct{}{}
+	return true
+}
+
+func (s *Server) untrackConn(conn net.Conn) {
+	s.mu.Lock()
+	delete(s.conns, conn)
+	s.mu.Unlock()
+}
+
+func (s *Server) closeActiveConns() {
+	s.mu.Lock()
+	conns := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
 }
