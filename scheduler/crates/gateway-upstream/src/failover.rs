@@ -52,8 +52,8 @@ use http::{HeaderMap, StatusCode};
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::{
     AcquireRequest, AcquireResponse, AffinityWhy, ApiKeyScope, ErrorClass, FailureReport,
-    ModelFamily, NodeKey, NodeType, PoolBindingMode, PoolId, QuotaHeaders, ReleaseOutcome,
-    ScheduleError,
+    HeartbeatRequest, ModelFamily, NodeKey, NodeType, PoolBindingMode, PoolId, QuotaHeaders,
+    ReleaseOutcome, ScheduleError,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -2213,7 +2213,15 @@ impl FailoverRunner {
         let parent_session_id = resolved_session
             .parent_session_id
             .or_else(|| req.parent_session_id.clone());
-        let skip_session_gate = resolved_session.session_id_source.is_none();
+        let is_auxiliary_or_side_call = ctx.is_official_auxiliary()
+            || resolved_session.session_id_source.as_deref() == Some("summary_fork")
+            || gateway_proto::is_official_auxiliary_request(
+                &req.body_json,
+                ctx.official_verdict.as_ref(),
+            )
+            || gateway_proto::is_session_side_call(&req.body_json);
+        let is_ephemeral_probe = resolved_session.is_ephemeral_probe || is_auxiliary_or_side_call;
+        let skip_session_gate = resolved_session.session_id_source.is_none() || is_ephemeral_probe;
         let now_ms = self.engine.now_ms();
         let keep_pin_on_model_gate = crate::unified::keep_pin_on_model_gate_enabled(routing_raw);
         let mut model_gated_node_keys = crate::unified::collect_model_gated_nodes_for_request(
@@ -2233,7 +2241,8 @@ impl FailoverRunner {
                 exclude_nodes.push(nk.clone());
             }
         }
-        let continuing_node_keys = if !skip_session_gate && !resolved_session.session_id.is_empty()
+        let continuing_node_keys = if resolved_session.session_id_source.is_some()
+            && !resolved_session.session_id.is_empty()
         {
             self.engine.continuing_node_keys_for_session(
                 resolved_session.session_id.as_str(),
@@ -2267,7 +2276,7 @@ impl FailoverRunner {
             session_id: resolved_session.session_id,
             session_id_source: resolved_session.session_id_source,
             parent_session_id,
-            is_ephemeral_probe: resolved_session.is_ephemeral_probe,
+            is_ephemeral_probe,
             no_queue: false,
             is_admin_diagnostic: false,
             pin_node_key: None,
@@ -3398,6 +3407,11 @@ async fn run_committed_stream_pump(
 ) {
     let mut downstream_aborted = false;
     let mut stream_err: Option<UpstreamStreamError> = None;
+    let mut lease_heartbeat = tokio::time::interval(
+        crate::unified::stream_lease_heartbeat_interval(engine.lease_ttl_ms()),
+    );
+    lease_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let _ = lease_heartbeat.tick().await;
 
     loop {
         tokio::select! {
@@ -3405,6 +3419,12 @@ async fn run_committed_stream_pump(
             _ = tx_watch.closed() => {
                 downstream_aborted = true;
                 break;
+            }
+            _ = lease_heartbeat.tick() => {
+                let _ = engine.heartbeat(HeartbeatRequest {
+                    controller_epoch: CompactString::default(),
+                    lease_ids: vec![guard.lease_id().clone()],
+                });
             }
             next = upstream_body.next_chunk() => {
                 match next {

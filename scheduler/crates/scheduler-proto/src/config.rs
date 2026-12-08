@@ -27,8 +27,10 @@ fn default_session_queue_max() -> u32 {
     16
 }
 
-fn default_session_queue_timeout_ms() -> u64 {
-    60_000
+pub const DEFAULT_SESSION_QUEUE_TIMEOUT_MS: u64 = 60_000;
+
+pub fn default_session_queue_timeout_ms() -> u64 {
+    DEFAULT_SESSION_QUEUE_TIMEOUT_MS
 }
 
 fn default_queue_wait_ms() -> u64 {

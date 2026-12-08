@@ -802,7 +802,7 @@ where
             }
             Ok(true)
         }
-        "cachedContent" | "cached_content" => {
+        "conversation_id" | "session_id" | "thread_id" | "prompt_cache_key" => {
             if let Some(s) = map.next_value::<Option<String>>()? {
                 let trimmed = s.trim();
                 if !trimmed.is_empty() && out.session_key.is_none() {
@@ -1125,13 +1125,20 @@ fn parse_gemini_full(
         req.passthrough.gemini_safety_settings = Some(ss_val.clone());
     }
 
-    let body_session = obj
-        .get("cachedContent")
-        .or_else(|| obj.get("cached_content"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let body_session = [
+        "conversation_id",
+        "session_id",
+        "thread_id",
+        "prompt_cache_key",
+    ]
+    .iter()
+    .find_map(|k| {
+        obj.get(*k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
 
     for (k, v) in obj {
         if matches!(
@@ -2911,5 +2918,44 @@ mod tests {
             .map(|d| d.text.as_str())
             .collect();
         assert_eq!(custom, vec!["Prefer concise diffs."]);
+    }
+
+    #[test]
+    fn gemini_cached_content_does_not_poison_session_key() {
+        let parser = GeminiWireParser::new(Some("gemini-2.5-pro".to_owned()), false);
+        let headers = HeaderMap::new();
+        let raw = serde_json::to_vec(&json!({
+            "cachedContent": "cachedContents/shared-corpus-99",
+            "contents": [
+                {"role": "user", "parts": [{"text": "Compare Q1 and Q2 revenue."}]}
+            ]
+        }))
+        .unwrap();
+        let facts = parser.extract_facts(&raw, &headers).unwrap();
+        assert_eq!(
+            facts.session_key, None,
+            "shared Gemini `cachedContent` must not become facts.session_key"
+        );
+        let parsed = parser.parse_normalized(&raw, &headers).unwrap();
+        assert_eq!(parsed.facts.session_key, None);
+        assert_eq!(
+            parsed.passthrough.extra_fields.get("cachedContent"),
+            Some(&json!("cachedContents/shared-corpus-99"))
+        );
+
+        let raw_snake = serde_json::to_vec(&json!({
+            "cached_content": "cachedContents/shared-corpus-99",
+            "contents": [
+                {"role": "user", "parts": [{"text": "Compare Q3 and Q4 revenue."}]}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            parser
+                .extract_facts(&raw_snake, &headers)
+                .unwrap()
+                .session_key,
+            None
+        );
     }
 }

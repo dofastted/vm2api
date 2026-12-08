@@ -1130,3 +1130,136 @@ async fn daily_session_gate_survives_cross_day_restart_hydration_and_drains_delt
         .expect("cross-day hydrated continuation must bypass daily_session_limit");
     assert_eq!(a_cont.selected_node.node_key.as_str(), "claude_vm:vm1");
 }
+
+#[tokio::test]
+async fn empty_or_whitespace_session_id_bypasses_session_gate_and_runs_concurrently() {
+    let engine = build_two_node_engine();
+
+    let r1 = engine
+        .acquire(make_req("req_empty_1", "pool_1", ModelFamily::Claude, ""))
+        .await
+        .expect("first empty session_id acquire must succeed");
+    let r2 = tokio::time::timeout(
+        Duration::from_millis(200),
+        engine.acquire(make_req("req_empty_2", "pool_1", ModelFamily::Claude, "")),
+    )
+    .await
+    .expect("empty session_id must NOT serialize in SessionGate")
+    .expect("second empty session_id acquire must succeed concurrently");
+
+    let r3 = engine
+        .acquire(make_req("req_ws_1", "pool_1", ModelFamily::Claude, "   "))
+        .await
+        .expect("first whitespace session_id acquire must succeed");
+    let r4 = tokio::time::timeout(
+        Duration::from_millis(200),
+        engine.acquire(make_req("req_ws_2", "pool_1", ModelFamily::Claude, "   ")),
+    )
+    .await
+    .expect("whitespace session_id must NOT serialize in SessionGate")
+    .expect("second whitespace session_id acquire must succeed concurrently");
+
+    assert_eq!(
+        engine.health().active_session_gates,
+        0,
+        "empty/whitespace session_id must never create SessionGate entries"
+    );
+
+    let exp = engine
+        .explain(make_req("req_exp_empty", "pool_1", ModelFamily::Claude, ""))
+        .await
+        .unwrap();
+    assert!(!exp.explain.session_gate.busy_at_peek);
+
+    for lid in [r1.lease_id, r2.lease_id, r3.lease_id, r4.lease_id] {
+        engine.release(ReleaseRequest {
+            lease_id: lid,
+            outcome: ReleaseOutcome::Ok,
+            http_status: None,
+            error_class: None,
+            error_signature: None,
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+            cooldown_scope: None,
+            exit_id: None,
+        });
+    }
+    assert_eq!(engine.health().active_leases, 0);
+    assert_eq!(engine.health().active_session_gates, 0);
+}
+
+#[tokio::test]
+async fn zero_session_queue_timeout_falls_back_to_default_and_waits_cleanly() {
+    let engine = build_two_node_engine();
+    let mut snap = engine.config_snapshot().raw.clone();
+    snap.config_version = 2;
+    snap.pools[0].session_queue_timeout_ms = 0;
+    assert!(
+        engine
+            .sync_config(ConfigSyncRequest {
+                config_version: 2,
+                config_snapshot: snap,
+            })
+            .applied
+    );
+
+    let sid = "550e8400-e29b-41d4-a716-446655440099";
+    let mut req1 = make_req("req_z1", "pool_1", ModelFamily::Claude, sid);
+    req1.min_config_version = 2;
+    let r1 = engine.acquire(req1).await.unwrap();
+
+    let eng2 = Arc::clone(&engine);
+    let mut req2 = make_req("req_z2", "pool_1", ModelFamily::Claude, sid);
+    req2.min_config_version = 2;
+    let h2 = tokio::spawn(async move { eng2.acquire(req2).await });
+
+    let gk = ScopedSessionKey::new("pool_1", ModelFamily::Claude, sid);
+    while engine.session_gates.peek(&gk).1 < 1 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !h2.is_finished(),
+        "session_queue_timeout_ms=0 must fall back to default 60s instead of instant 0ms timeout"
+    );
+
+    engine.release(ReleaseRequest {
+        lease_id: r1.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        http_status: None,
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+        exit_id: None,
+    });
+
+    let r2 = tokio::time::timeout(Duration::from_secs(2), h2)
+        .await
+        .expect("R2 must wake after R1 releases")
+        .unwrap()
+        .expect("R2 must succeed with default fallback timeout");
+    assert!(r2.session_gate_wait_ms >= 20);
+    engine.release(ReleaseRequest {
+        lease_id: r2.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        http_status: None,
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+        exit_id: None,
+    });
+    assert_eq!(engine.health().active_session_gates, 0);
+}
