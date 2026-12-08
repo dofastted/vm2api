@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.92 — 2026-12-08 · Rust 调度器修复不可用 Google 凭证调度、粘性解绑与 403 TOS 误回滚（#3526）
+
+- **修复 Rust 调度器与数据面在 Google 凭证不可用与异常 403 下的 4 项核心缺陷**（#3526）：
+  - **不可用 Google 凭证阻断准入与 403 TOS 永久封禁识别**：`quota_headers.rs` 的 `is_google_permanent_ban_text` 对齐 Node `error-policy.mjs` 补齐英文/中文 TOS 停用与封禁文案（`terms of service` / `service has been disabled in this account` / `account has been suspended|disabled|banned` 等），`PendingAttemptFailure::from_canonical` 保留 401/403 `PermanentBan` 归类；`admission.rs` 禁止 `AuthDead` 节点进入 `probeOne`；Node `scheduler.mjs` / `routes.mjs` / `scheduler-runtime.mjs` 保持 `disabled`/`reauth_required`/`verification_required`/`ineligible` 跨遥测周期维持不可调度。
+  - **节点不可调度时立即断开粘性会话**：`scheduler-core`（`engine.rs` / `affinity.rs`）在节点转入 `schedulable=false` / `auth_dead` / `permanent_ban` / `auth_error` 时立即驱逐并持久化删除其粘性绑定，同时保留 `session_latest_stick` 供后续 `prior_node_key` 与 `affinity.notes` 诊断；`unified.rs` 在 `is_home_node` 命中 `PermanentBan` / `AuthError` 时允许跨槽切换而非滞留死槽。
+  - **修复 403 `AuthError` 误入 `poison_tracker` 回滚冷却**：`scheduler-core/src/health.rs` 将 `ErrorClass::AuthError` 排除出 `poison_eligible`，防止多个异常/被封 Google 账号返回相同 403 时触发 `PoisonAbort` 中断请求并回滚冷却。
+  - **被动配额检查防误复活**：`src/lib/gemini/scheduler.mjs`（`unrestAfterHealthyCheck`）在被动检查返回 `state: 'ok'` 时不再清空 `account_tos_disabled` / `account_suspended` / `permanent_ban` 或活跃 `http_5xx` / `timeout` 冷却与下沉，同时保留可恢复 `auth_error`（如 `VALIDATION_REQUIRED` 验证后）的自动恢复。
+- **验证**：
+  - `origin/dev`（`7d135f380` → 合入提交 `404b37119`）上全绿：`cargo +1.86.0 fmt --check`、`cargo +1.86.0 clippy --workspace --all-targets -- -D warnings`、`cargo +1.86.0 test --workspace --locked`、`npm run build:scheduler`、`npm run test:ci`（13/13）、`gemini-scheduling-status.test.mjs` + `scheduler-m3-runtime.test.mjs` + `scheduler-m3-parity-session-home.test.mjs` + `scheduler-m3-parity-node-gates.test.mjs`（73/73）、PR #3526 GitHub CI（`changes` / `backend` / `rust` / `ci`）全绿，并完成 3 项手破验证（去掉 `AuthError` 毒请求排除、去掉 Google TOS 明文匹配、去掉被动检查 `http_5` 冷却保护均被回归单测拦下）。
+
 ## 2.0.91 — 2026-12-08 · Rust 数据面修复 Gemini 工具续轮缓存失效、多会话锚点碰撞与 55B 长工具映射（#3532）
 
 - **修复 Rust `kin-gateway` 下 Gemini 工具调用流量 0% 缓存命中与并发会话碰撞的两项核心缺陷**（#3532）：
