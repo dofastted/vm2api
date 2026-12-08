@@ -117,3 +117,10 @@ test('NODE_HOST_COMMAND runs on Linux and parses', { skip: process.platform !== 
   assert.ok(host && host.cpu_count >= 1 && host.mem_total > 0)
   assert.ok(host.disk_total > 0 && host.disk_pct >= 0)
 })
+
+test('parseNodeHost computes real CPU percentage from /proc/stat delta when cpustat0/cpustat1 exist', () => {
+  const withCpu = ['cpustat0 1000 0 500 8500 0 0 0 0 0 0', SAMPLE, 'cpustat1 1150 0 550 8800 0 0 0 0 0 0'].join('\n')
+  const host = parseNodeHost(withCpu)
+  // delta total = 500, delta idle = 300 -> busy = 200/500 = 40%
+  assert.equal(host.cpu_pct, 40)
+})
