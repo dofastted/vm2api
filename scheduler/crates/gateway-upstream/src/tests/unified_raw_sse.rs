@@ -68,6 +68,7 @@ fn raw_sse_runner(
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        ..Default::default()
     });
 
     let mut fleet = MockFleetStore {

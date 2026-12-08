@@ -602,6 +602,7 @@ async fn three_main_pools_two_state_live_summary_and_codex_manual_clock_recovery
             },
         ],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     let live = eng.live_snapshot();
@@ -802,6 +803,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     let ant_req = |rid: &str, model: &str, sid: &str| {
@@ -1118,6 +1120,7 @@ async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one()
             ..Default::default()
         }],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     let gem_req = |rid: &str, model: &str, group: &str, bypass: bool, excl: Vec<&str>| {
@@ -1376,6 +1379,7 @@ async fn anthropic_draining_band_soft_sinks_new_sessions_blocks_new_past_limit_a
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     let mk_req = |rid: &str, sid: &str, exclude: Vec<&str>| AcquireRequest {
@@ -1735,6 +1739,7 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
             },
         ],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     let mk_pool_req = |rid: &str, pool_id: &str, model: &str, fam: ModelFamily, sid: &str| {
@@ -2081,6 +2086,7 @@ async fn per_slot_concurrency_and_rpm_exceed_tier_defaults_without_clamping() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     let mk_req = |rid: &str, sid: &str| AcquireRequest {
@@ -2185,4 +2191,94 @@ async fn per_slot_concurrency_and_rpm_exceed_tier_defaults_without_clamping() {
             exit_id: None,
         });
     }
+}
+
+#[test]
+fn codex_vm_honors_per_node_quota_override_limits_and_block_flags() {
+    let policy = CodexQuotaPolicy {
+        limit_5h: 0.90,
+        limit_7d: 0.95,
+    };
+    let mut node = codex_node("c_ov", None, None);
+    node.quota_override = Some(scheduler_proto::NodeQuotaOverride {
+        limit_5h: Some(0.60),
+        limit_7d: Some(0.95),
+        block_on_5h: Some(true),
+        block_on_7d: Some(true),
+        weekly_split: None,
+        daily_session_limit: None,
+    });
+    let pool = pool_with(node.clone());
+    let snap = IndexedSnapshot::from_config(ConfigSnapshot {
+        config_version: 1,
+        pools: vec![pool.clone()],
+        nodes: vec![node],
+        codex_quota: policy,
+        ..Default::default()
+    });
+    let nodes: DashMap<NodeKey, Arc<NodeRuntimeState>> = DashMap::new();
+    let rt = Arc::new(NodeRuntimeState::new());
+    rt.apply_telemetry_synced(&NodeTelemetryUpdate {
+        node_key: NodeKey::from("codex_vm:c_ov"),
+        quota_util_5h_pct: Some(65.0),
+        quota_util_7d_pct: Some(20.0),
+        ..Default::default()
+    });
+    nodes.insert(NodeKey::from("codex_vm:c_ov"), Arc::clone(&rt));
+
+    let req = AcquireRequest {
+        request_id: CompactString::const_new("r_ov"),
+        attempt_no: 1,
+        controller_epoch: CompactString::const_new("ep"),
+        min_config_version: 1,
+        origin_pool_id: pool.id.clone(),
+        jev_downgrade_pool_id: None,
+        api_key_scope: ApiKeyScope::default(),
+        model: CompactString::const_new("gpt-5.3-codex"),
+        model_family: ModelFamily::Openai,
+        protocol: CompactString::const_new("openai"),
+        machine_id: None,
+        session_id: CompactString::const_new("s_ov"),
+        session_id_source: None,
+        parent_session_id: None,
+        is_ephemeral_probe: false,
+        no_queue: false,
+        is_admin_diagnostic: false,
+        pin_node_key: None,
+        exclude_nodes: vec![],
+        keep_pin_on_model_gate: false,
+        model_gated_node_keys: vec![],
+        skip_session_gate: false,
+        session_affinity_first: true,
+        continuing_node_keys: vec![],
+        quota_group: None,
+        is_large_cold: false,
+        estimated_uncached_tokens: None,
+        is_fable_model: false,
+        model_group: None,
+        bypass_model_group_quota: false,
+    };
+
+    // 65% >= override limit_5h (60%) must exclude node even though global limit_5h is 90%.
+    let (admitted, excluded) = filter_members(&snap, &pool, &req, &nodes, 1_000_000);
+    assert!(admitted.is_empty());
+    assert_eq!(excluded.len(), 1);
+
+    // Live telemetry override setting block_on_5h=false must re-admit the node while 7d < 95%.
+    rt.apply_telemetry_synced(&NodeTelemetryUpdate {
+        node_key: NodeKey::from("codex_vm:c_ov"),
+        quota_override: Some(Some(scheduler_proto::NodeQuotaOverride {
+            limit_5h: Some(0.60),
+            limit_7d: Some(0.95),
+            block_on_5h: Some(false),
+            block_on_7d: Some(true),
+            weekly_split: None,
+            daily_session_limit: None,
+        })),
+        ..Default::default()
+    });
+    let (admitted_relaxed, excluded_relaxed) =
+        filter_members(&snap, &pool, &req, &nodes, 1_000_000);
+    assert_eq!(admitted_relaxed.len(), 1);
+    assert!(excluded_relaxed.is_empty());
 }

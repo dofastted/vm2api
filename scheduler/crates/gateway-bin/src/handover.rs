@@ -47,7 +47,8 @@ pub async fn drain_and_persist_scheduler_state(
             + drained.sticky_deletes.len()
             + drained.penalty_upserts.len()
             + drained.penalty_deletes.len()
-            + drained.sticky_reset_watermarks.len();
+            + drained.sticky_reset_watermarks.len()
+            + drained.daily_session_creations.len();
         if batch_items == 0 {
             break;
         }

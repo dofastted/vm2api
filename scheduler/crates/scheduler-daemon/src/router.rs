@@ -12,10 +12,11 @@ use scheduler_core::SchedulerEngine;
 use scheduler_proto::{
     AcquireRequest, AcquireResponse, BootstrapRequest, BootstrapResponse, CacheInvalidateRequest,
     CacheInvalidateResponse, CommitRequest, CommitResponse, ConfigSyncRequest, ConfigSyncResponse,
-    DrainRequest, DrainResponse, ExplainResponse, HealthResponse, HeartbeatRequest,
-    HeartbeatResponse, LiveSnapshotResponse, ReleaseRequest, ReleaseResponse, ScheduleError,
-    SchedulerEvent, StickyDeleteResponse, StickyListResponse, StickyQuery, SwitchRequest,
-    TelemetryBatchRequest, TelemetryBatchResponse, UnrestRequest, UnrestResponse,
+    ContinuingNodesQuery, ContinuingNodesResponse, DrainRequest, DrainResponse, ExplainResponse,
+    HealthResponse, HeartbeatRequest, HeartbeatResponse, LiveSnapshotResponse, ReleaseRequest,
+    ReleaseResponse, ScheduleError, SchedulerEvent, StickyDeleteResponse, StickyListResponse,
+    StickyQuery, SwitchRequest, TelemetryBatchRequest, TelemetryBatchResponse, UnrestRequest,
+    UnrestResponse,
 };
 use serde::Deserialize;
 use std::convert::Infallible;
@@ -93,6 +94,10 @@ pub fn build_router_with_cache_sink(
         .route(
             "/internal/v1/sticky",
             get(handle_get_sticky).delete(handle_delete_sticky),
+        )
+        .route(
+            "/internal/v1/daily-session/continuing",
+            get(handle_get_daily_continuing),
         )
         .route("/internal/v1/admin/unrest", post(handle_unrest))
         .route(
@@ -201,6 +206,25 @@ async fn handle_get_sticky(
     Query(query): Query<StickyQuery>,
 ) -> Json<StickyListResponse> {
     Json(state.engine.query_sticky(&query))
+}
+
+async fn handle_get_daily_continuing(
+    State(state): State<AppState>,
+    Query(query): Query<ContinuingNodesQuery>,
+) -> Json<ContinuingNodesResponse> {
+    let continuing_node_keys = state.engine.continuing_node_keys_for_session(
+        query.session_id.as_str(),
+        query
+            .platform
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    );
+    Json(ContinuingNodesResponse {
+        ok: true,
+        session_id: query.session_id,
+        continuing_node_keys,
+    })
 }
 
 async fn handle_delete_sticky(

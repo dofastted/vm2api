@@ -81,6 +81,7 @@ fn build_two_node_engine() -> Arc<SchedulerEngine> {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     engine
 }
@@ -850,6 +851,7 @@ async fn engine_no_queue_serializes_same_session_and_skips_capacity_waits() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     let sid_a = "550e8400-e29b-41d4-a716-4466554400aa";
@@ -929,4 +931,202 @@ async fn engine_no_queue_serializes_same_session_and_skips_capacity_waits() {
     );
     release_ok(&engine, rb.lease_id);
     assert_eq!(engine.health().active_session_gates, 0);
+}
+
+#[tokio::test]
+async fn daily_session_gate_survives_cross_day_restart_hydration_and_drains_deltas() {
+    let day1_ms: u64 = 1_765_065_600_000; // 2025-12-07T00:00:00Z
+    let day2_ms: u64 = day1_ms + 86_400_000; // 2025-12-08T00:00:00Z
+
+    let mut quota = scheduler_proto::AnthropicQuotaPolicy::default();
+    quota.quota.daily_session_gate.enabled = true;
+    quota.quota.daily_session_gate.reset_timezone = CompactString::const_new("UTC");
+    quota
+        .quota
+        .daily_session_gate
+        .tier_limits
+        .insert(CompactString::const_new("max_5x"), 1);
+
+    let node = BackendNodeConfig {
+        node_key: CompactString::const_new("claude_vm:vm1"),
+        node_type: NodeType::ClaudeVm,
+        node_id: CompactString::const_new("vm1"),
+        provider: Provider::Anthropic,
+        protocol: None,
+        owner_id: None,
+        plan_tier: Some(CompactString::const_new("max")),
+        weight_tier_mode: WeightTierMode::Manual,
+        weight_tier: 4,
+        auto_weight_tier: None,
+        sub_weight: 10,
+        supported_models: vec![],
+        capacity: NodeCapacityConfig {
+            max_concurrency: 16,
+            max_sessions: 16,
+            ..Default::default()
+        },
+        enabled: true,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: Some(CompactString::const_new("acc-vm1")),
+    };
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("pool_daily"),
+        members: vec![PoolMemberConfig {
+            node_key: node.node_key.clone(),
+            node_type: NodeType::ClaudeVm,
+            node_id: node.node_id.clone(),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            member_order: 0,
+        }],
+        ..Default::default()
+    };
+
+    let build_boot = |creations: Vec<scheduler_proto::DailySessionCreationDto>| BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool.clone()],
+            nodes: vec![node.clone()],
+            anthropic_quota: Some(quota.clone()),
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: creations,
+    };
+
+    let eng1 = SchedulerEngine::with_clock(
+        scheduler_core::EngineOptions::default(),
+        Arc::new(scheduler_core::ManualClock::new(day1_ms)),
+    );
+    eng1.bootstrap(build_boot(vec![]));
+
+    // Day 1: commit "sess-day1" and verify DirtyDeltaRing drains DailySessionCreationDto.
+    let a1 = eng1
+        .acquire(make_req(
+            "r_d1",
+            "pool_daily",
+            ModelFamily::Claude,
+            "sess-day1",
+        ))
+        .await
+        .expect("day 1 acquire");
+    eng1.commit(CommitRequest {
+        lease_id: a1.lease_id.clone(),
+    });
+    eng1.release(ReleaseRequest {
+        lease_id: a1.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        http_status: Some(200),
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+        exit_id: None,
+    });
+
+    let drained = eng1
+        .drain_persistence(scheduler_proto::DrainRequest {
+            max_items: 100,
+            ack_batch_id: None,
+            ack_only: false,
+        })
+        .unwrap();
+    assert_eq!(drained.daily_session_creations.len(), 1);
+    let dto = drained.daily_session_creations[0].clone();
+    assert_eq!(dto.platform.as_str(), "anthropic");
+    assert_eq!(dto.account_key.as_str(), "acc-vm1");
+    assert_eq!(dto.day_key.as_str(), "2025-12-07");
+    assert_eq!(dto.session_id.as_str(), "sess-day1");
+    assert_eq!(dto.vm_id.as_str(), "vm1");
+
+    // ACK clears daily_session_creations delta cleanly.
+    let acked = eng1
+        .drain_persistence(scheduler_proto::DrainRequest {
+            max_items: 100,
+            ack_batch_id: drained.batch_id,
+            ack_only: true,
+        })
+        .unwrap();
+    assert_eq!(acked.remaining, 0);
+
+    // Day 2 after restart: boot fresh engine with hydrated DB creation from Day 1.
+    let eng2 = SchedulerEngine::with_clock(
+        scheduler_core::EngineOptions::default(),
+        Arc::new(scheduler_core::ManualClock::new(day2_ms)),
+    );
+    eng2.bootstrap(build_boot(vec![dto]));
+
+    assert_eq!(
+        eng2.continuing_node_keys_for_session("sess-day1", Some("anthropic")),
+        vec![CompactString::const_new("claude_vm:vm1")]
+    );
+
+    // Consume Day 2's daily new-session budget (1/1) with "sess-day2".
+    let a2 = eng2
+        .acquire(make_req(
+            "r_d2",
+            "pool_daily",
+            ModelFamily::Claude,
+            "sess-day2",
+        ))
+        .await
+        .expect("day 2 first new session succeeds");
+    eng2.commit(CommitRequest {
+        lease_id: a2.lease_id.clone(),
+    });
+    eng2.release(ReleaseRequest {
+        lease_id: a2.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        http_status: Some(200),
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+        exit_id: None,
+    });
+
+    // Brand-new "sess-new" is blocked by daily_session_limit (1/1).
+    let err_new = eng2
+        .acquire(make_req(
+            "r_new",
+            "pool_daily",
+            ModelFamily::Claude,
+            "sess-new",
+        ))
+        .await
+        .expect_err("brand-new session on day 2 must be blocked at limit=1");
+    assert_eq!(err_new.code(), ErrorCode::PoolExhausted);
+
+    // Cross-day continuation "sess-day1" MUST be admitted even when daily_session_limit is full!
+    let a_cont = eng2
+        .acquire(make_req(
+            "r_cont",
+            "pool_daily",
+            ModelFamily::Claude,
+            "sess-day1",
+        ))
+        .await
+        .expect("cross-day hydrated continuation must bypass daily_session_limit");
+    assert_eq!(a_cont.selected_node.node_key.as_str(), "claude_vm:vm1");
 }
