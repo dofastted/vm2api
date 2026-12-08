@@ -6090,8 +6090,25 @@ test('Gemini public route marks zero-token local_tool_drain hops with X-VM2API-L
             ]),
           }
         }
-        if (callIndex === 4) {
-          // Attempt 1 of Turn 4: sends X-Kin-Provider-Result local_tool_drain=true header then fails pre-commit on bridge disconnect
+        const drainCallFrame = (callId, name) =>
+          `data: ${JSON.stringify({
+            candidates: [
+              {
+                index: 0,
+                content: { role: 'model', parts: [{ functionCall: { id: callId, name, args: {} } }] },
+                finishReason: 'STOP',
+              },
+            ],
+            modelVersion: 'gemini-4-carbon-high',
+          })}\n\n`
+        const drainProviderResult = JSON.stringify({
+          conversation_id: convId,
+          awaiting_tool_results: true,
+          local_tool_drain: true,
+        })
+        if (callIndex === 4 || callIndex >= 8) {
+          // Turn 4 attempt 1, and every attempt of the error-path turn: X-Kin-Provider-Result says local_tool_drain=true,
+          // then the bridge disconnects before the first frame (pre-commit failure).
           const failing = new Readable({
             read() {
               this.destroy(
@@ -6105,15 +6122,25 @@ test('Gemini public route marks zero-token local_tool_drain hops with X-VM2API-L
             },
           })
           failing.statusCode = 200
-          failing.headers = {
-            'content-type': 'text/event-stream',
-            'x-kin-provider-result': JSON.stringify({
-              conversation_id: convId,
-              awaiting_tool_results: true,
-              local_tool_drain: true,
-            }),
-          }
+          failing.headers = { 'content-type': 'text/event-stream', 'x-kin-provider-result': drainProviderResult }
           return { ok: true, res: failing }
+        }
+        if (callIndex === 6) {
+          // Drain signalled only by the X-Kin-Provider-Result response header.
+          return {
+            ok: true,
+            res: sseStream([drainCallFrame('call_d_6', 'Read')], { 'x-kin-provider-result': drainProviderResult }),
+          }
+        }
+        if (callIndex === 7) {
+          // Drain signalled only by a kin_provider_result SSE frame.
+          return {
+            ok: true,
+            res: sseStream([
+              `event: kin_provider_result\ndata: ${drainProviderResult}\n\n`,
+              drainCallFrame('call_d_7', 'Grep'),
+            ]),
+          }
         }
         return {
           ok: true,
@@ -6226,4 +6253,34 @@ test('Gemini public route marks zero-token local_tool_drain hops with X-VM2API-L
   assert.equal(res4.statusCode, 200)
   assert.equal(res4.headers['x-vm2api-local-tool-drain'], undefined)
   assert.match(res4.bodyText(), /All files inspected\./)
+
+  const continuation = (callId, name) => ({
+    tools,
+    contents: [
+      { role: 'user', parts: [{ text: 'inspect repo' }] },
+      { role: 'model', parts: [{ functionCall: { id: callId, name, args: {} } }] },
+      { role: 'user', parts: [{ functionResponse: { id: callId, name, response: { ok: true } } }] },
+    ],
+  })
+  const streamUrl = '/v1beta/models/gemini-4-carbon-high:streamGenerateContent?alt=sse'
+
+  // Drain signalled only by the X-Kin-Provider-Result response header.
+  const res5 = drainMakeRes()
+  await handler(drainMakeReq({ url: streamUrl, body: continuation('call_d_3', 'Glob') }), res5)
+  assert.equal(res5.statusCode, 200)
+  assert.equal(res5.headers['x-vm2api-local-tool-drain'], '1')
+  assert.match(res5.bodyText(), /"id":"call_d_6"/)
+
+  // Drain signalled only by a kin_provider_result SSE frame.
+  const res6 = drainMakeRes()
+  await handler(drainMakeReq({ url: streamUrl, body: continuation('call_d_6', 'Read') }), res6)
+  assert.equal(res6.statusCode, 200)
+  assert.equal(res6.headers['x-vm2api-local-tool-drain'], '1')
+  assert.match(res6.bodyText(), /"id":"call_d_7"/)
+
+  // Every attempt fails before the first frame after the drain header was seen: the error response must not carry it.
+  const res7 = drainMakeRes()
+  await handler(drainMakeReq({ url: streamUrl, body: continuation('call_d_7', 'Grep') }), res7)
+  assert.ok(res7.statusCode >= 500, `expected an error status, got ${res7.statusCode}`)
+  assert.equal(res7.headers['x-vm2api-local-tool-drain'], undefined)
 })
