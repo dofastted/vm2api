@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.0.71 — 2026-12-08 · Rust Claude 4.5/4.8 Adaptive Thinking 判定与 `clear_thinking_20251015` 门控修复（#3456）
+
+- **Rust `cc_native` Claude 4.5/4.8 模型能力判定与上下文清理门控修复**（#3456）：
+  - 在 `scheduler/crates/gateway-platform/src/cc_native.rs` 引入 `is_claude_5_plus` 与 `is_claude_4_6_to_4_9`，修复原先 `model_lower.contains("-5")` 将 `claude-haiku-4-5-*` / `sonnet-4-5` / `opus-4-5` 误判为 Claude 5.x 注入 `thinking: adaptive`（触发上游 `400 adaptive thinking is not supported on this model`）的问题，同时补齐 `claude-opus-4-8`/`4-9` 的 adaptive thinking 与 64k 上限支持；
+  - 将默认 `clear_thinking_20251015` 注入严格门控在 `thinking_active` 下，避免未开启 thinking 时触发上游 `400 clear_thinking_20251015 requires thinking to be enabled or adaptive`。
+- **验证**：
+  - `cargo fmt --check`、`cargo clippy -p gateway-platform --all-targets -- -D warnings`、`cargo test -p gateway-platform --locked`（36/36 PASS）；GitHub Actions `changes`/`rust`/`ci` 全绿。
+
 ## 2.0.70 — 2026-12-08 · Claude Desktop / Cowork `local-agent` 官方非核心工具集白名单与跨端对齐（#3451，Supersedes #3332）
 
 - **Desktop / Cowork `local-agent` 官方工具集放行与伪装防御**（#3451，接管并入 #3332 测试）：
