@@ -38,4 +38,41 @@ describe('billing platform split', () => {
     const out = splitBilling([row('vm-g', 3)], 'key', vms)
     expect(out.rows[0].kind).toBeNull()
   })
+
+  it('classifies Gemini slots into the Gemini bucket with or without loaded inventory', () => {
+    const geminiVm = {
+      id: 'celly131417',
+      gemini: { id: 'celly131417' },
+    } as Vm
+    const mapWithGemini = new Map<string, Vm>([
+      ...vms,
+      ['celly131417', geminiVm],
+      ['gemini:celly131417', geminiVm],
+    ])
+    const geminiRow: BillingItem = {
+      vm_id: 'gemini:celly131417',
+      requests: 1600,
+      ok: 1580,
+      fail: 20,
+      tokens_in: 500_000,
+      tokens_out: 120_000,
+      cost_usd: 18.75,
+    }
+    const loaded = splitBilling(
+      [row('vm-c', 2), geminiRow],
+      'vm',
+      mapWithGemini
+    )
+    expect(loaded.rows[1].kind).toBe('gemini')
+    expect(loaded.rows[1].vm?.id).toBe('celly131417')
+    expect(loaded.gemini.requests).toBe(1600)
+    expect(loaded.gemini.cost_usd).toBe(18.75)
+    expect(loaded.claude.cost_usd).toBe(2)
+
+    const unloaded = splitBilling([geminiRow], 'vm', new Map())
+    expect(unloaded.rows[0].kind).toBe('gemini')
+    expect(unloaded.gemini.requests).toBe(1600)
+    expect(unloaded.gemini.cost_usd).toBe(18.75)
+    expect(unloaded.claude.cost_usd).toBe(0)
+  })
 })
