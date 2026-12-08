@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.82 — 2026-12-08 · Gemini 宿主：`agy models` 为模型来源时保留上游出图模型（#3405）
+
+- **Gemini 宿主账号的 `call_models` 在 `agy models` 之外保留上游目录里的出图模型**（#3405）：
+  - 改前：宿主用 `agy models` 的结果覆盖账号的 `call_models` 与 `account.models`，而 `agy models` 只列文本/Agent 模型；上游账户读取里的出图模型（如 `gemini-3.1-flash-image`）不会被加回，`infer-target` 又只接受 `call_models` 里的模型，于是账号有出图能力、出图请求却失败。
+  - 改后：新增 `_is_image_output_model` / `_upstream_image_models`（只认 `gemini-*-image*` 命名、通过 `MODEL` 合法名校验、且不命中 `_BLOCKED_UPSTREAM_MODEL_RE`）。首次拉取：把上游目录列出的出图模型并入 `models` 并同步 `model_catalog`；`models_source == agy_models` 的保留分支：文本模型仍以 `agy models` 为准，出图模型随这次上游读取更新（先剔除旧的再并入新的）。
+  - 已知缺口：手破 8 项拦下 6 项；存活 2 项——`MODEL.fullmatch` 合法名校验（冗余，后面的 `_IMAGE_OUTPUT_MODEL_RE.fullmatch` 更严）与**不读 `quotas` 里的模型（真缺口：代码与说明都写“`models` 或 `quotas`”，但没有只出现在 `quotas` 里的出图模型用例）**。
+- **验证**：
+  - 在最新 `origin/dev` `6695f86fe` 合并树上：`py_compile`、`python3 test/unit/gemini-host-evidence.py`（原生 Linux）rc=0、`node --test test/unit/gemini-host.test.mjs` 57/57；dev 自该基线以来与 `gemini-host*` 无交集。
+  - 未验证：真实 Gemini 账号与真实 `agy` 拉取目录并发起出图请求；`ph24`。本 PR 只改仓库内开源宿主脚本，不涉及闭源 CRAGGemini 载荷与钉选。
+
 ## 2.0.81 — 2026-12-08 · Rust 数据面 CRAG License KVM-only 校验、嵌套 `vm.runtime.*` 路径与 `Blocked` 日志补齐（#3497）
 
 - **Rust `kin-gateway` CRAG License 校验、嵌套运行时路径与 `Blocked` 可观测性对齐 Node SSOT**（#3497）：
