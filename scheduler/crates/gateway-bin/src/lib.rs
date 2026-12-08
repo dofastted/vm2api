@@ -1142,4 +1142,324 @@ mod tests {
             48 * MIB
         );
     }
+
+    #[tokio::test]
+    async fn readonly_models_usage_count_tokens_and_unified_node_fallback_preserve_rpm_budget() {
+        use crate::config::DataplanePlatforms;
+        use async_trait::async_trait;
+        use axum::Router;
+        use axum::routing::post;
+        use gateway_store::{
+            ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, RpmCheckResult,
+            StoreError,
+        };
+        use std::collections::HashMap;
+        use tower::ServiceExt;
+
+        struct InMemoryRpmAuth {
+            inner: Arc<dyn AuthStore>,
+            keys: HashMap<String, ApiKeyAuthRecord>,
+        }
+
+        #[async_trait]
+        impl AuthStore for InMemoryRpmAuth {
+            async fn authenticate_api_key(
+                &self,
+                raw_key: &str,
+            ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+                Ok(self.keys.get(raw_key).cloned())
+            }
+
+            async fn acquire_concurrency(
+                &self,
+                key_id: &str,
+                max: u32,
+            ) -> Result<ConcurrencyPermit, StoreError> {
+                self.inner.acquire_concurrency(key_id, max).await
+            }
+
+            async fn acquire_key_and_user_concurrency(
+                &self,
+                key_id: &str,
+                key_max: u32,
+                user_id: Option<&str>,
+                user_max: u32,
+            ) -> Result<ConcurrencyPermit, StoreError> {
+                self.inner
+                    .acquire_key_and_user_concurrency(key_id, key_max, user_id, user_max)
+                    .await
+            }
+
+            async fn check_and_incr_rpm(
+                &self,
+                key_id: &str,
+                limit: u32,
+                now_ms: u64,
+            ) -> Result<RpmCheckResult, StoreError> {
+                self.inner.check_and_incr_rpm(key_id, limit, now_ms).await
+            }
+
+            async fn check_rpm_peek(
+                &self,
+                key_id: &str,
+                limit: u32,
+                now_ms: u64,
+            ) -> Result<RpmCheckResult, StoreError> {
+                self.inner.check_rpm_peek(key_id, limit, now_ms).await
+            }
+
+            async fn peek_rpm_count(&self, key_id: &str, now_ms: u64) -> u32 {
+                self.inner.peek_rpm_count(key_id, now_ms).await
+            }
+
+            async fn rollback_rpm(&self, key_id: &str, reset_at_ms: u64) {
+                self.inner.rollback_rpm(key_id, reset_at_ms).await;
+            }
+
+            async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError> {
+                self.inner.record_billing_delta(delta).await
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "kin-gw-rpm-peek-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_dir = tmp.join("data");
+        let _ = std::fs::create_dir_all(&data_dir);
+        let cfg = GatewayConfig {
+            project_root: tmp.clone(),
+            data_dir,
+            routing_file: tmp.join("config").join("routing.json"),
+            db_driver: gateway_store::DbBackend::Postgres,
+            database_url: Some("postgresql://vm2api:test@127.0.0.1:1/vm2api".to_owned()),
+            pg_connect_timeout_ms: 1_000,
+            redis_url: None,
+            redis_state_url: None,
+            ..GatewayConfig::default()
+        };
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        let mut runtime = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
+            .await
+            .unwrap();
+
+        let inner_auth = Arc::clone(&runtime.dataplane.auth_store);
+        let mut keys = HashMap::new();
+        keys.insert(
+            "sk-rpm1-all".to_owned(),
+            ApiKeyAuthRecord {
+                id: "ak_rpm1_all".into(),
+                status: "active".into(),
+                tier_policy: Some(json!({ "group_type": "all" })),
+                rpm: 1,
+                ..ApiKeyAuthRecord::default()
+            },
+        );
+        keys.insert(
+            "sk-rpm1-gem".to_owned(),
+            ApiKeyAuthRecord {
+                id: "ak_rpm1_gem".into(),
+                status: "active".into(),
+                tier_policy: Some(json!({ "group_type": "gemini" })),
+                rpm: 1,
+                ..ApiKeyAuthRecord::default()
+            },
+        );
+
+        let auth_store: Arc<dyn AuthStore> = Arc::new(InMemoryRpmAuth {
+            inner: inner_auth,
+            keys,
+        });
+        let mut dp = runtime.dataplane.clone();
+        dp.auth_store = Arc::clone(&auth_store);
+
+        // Mock hosted Node server verifying RPM is 0 when `FallbackToNode` hands off the request.
+        let auth_for_node = Arc::clone(&auth_store);
+        let node_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let auth = Arc::clone(&auth_for_node);
+                async move {
+                    let now_ms = crate::proxy::current_time_ms();
+                    let rpm_seen = auth.peek_rpm_count("ak_rpm1_gem", now_ms).await;
+                    axum::Json(json!({ "via": "node-chat-fallback", "rpm_seen": rpm_seen }))
+                }
+            }),
+        );
+        let node_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_addr = node_listener.local_addr().unwrap();
+        let node_srv = tokio::spawn(async move {
+            let _ = axum::serve(node_listener, node_app).await;
+        });
+
+        let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
+        let app = build_gateway_router(
+            GatewayHttpState::new(
+                handover,
+                DataplaneMode::All,
+                node_addr.to_string(),
+                Some(dp),
+            )
+            .with_dataplane_platforms(DataplanePlatforms {
+                anthropic: true,
+                codex: true,
+                gemini: false,
+                api: false,
+            }),
+        );
+
+        // 1. Repeated read-only & count_tokens calls must consume 0 RPM on an `rpm=1` key.
+        for _ in 0..2 {
+            let r_models = app
+                .clone()
+                .oneshot(
+                    http::Request::builder()
+                        .method(Method::GET)
+                        .uri("/v1/models")
+                        .header("x-api-key", "sk-rpm1-all")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_models.status(), StatusCode::OK);
+
+            let r_usage = app
+                .clone()
+                .oneshot(
+                    http::Request::builder()
+                        .method(Method::GET)
+                        .uri("/v1/usage?platform=claude")
+                        .header("x-api-key", "sk-rpm1-all")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_usage.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+            let r_input_tok = app
+                .clone()
+                .oneshot(
+                    http::Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/responses/input_tokens")
+                        .header("x-api-key", "sk-rpm1-all")
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"model":"gpt-5","input":"hello world"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_input_tok.status(), StatusCode::OK);
+
+            let r_gem_ct = app
+                .clone()
+                .oneshot(
+                    http::Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1beta/models/gemini-2.5-flash:countTokens")
+                        .header("x-api-key", "sk-rpm1-all")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            // `gemini=false` falls back to Node, or returns 200 when enabled; either way 0 RPM burned.
+            assert_ne!(r_gem_ct.status(), StatusCode::TOO_MANY_REQUESTS);
+
+            let r_ct_off = app
+                .clone()
+                .oneshot(
+                    http::Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/messages/count_tokens")
+                        .header("x-api-key", "sk-rpm1-all")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_ct_off.status(), StatusCode::NOT_FOUND);
+        }
+        let now_ms = crate::proxy::current_time_ms();
+        assert_eq!(auth_store.peek_rpm_count("ak_rpm1_all", now_ms).await, 0);
+
+        // 2. Unified HTTP `FallbackToNode` (`group_type=gemini` on `/v1/chat/completions` with
+        //    `codex=true, gemini=false`) must roll back RPM before proxying to hosted Node.
+        let r_fb = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header("x-api-key", "sk-rpm1-gem")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_fb.status(), StatusCode::OK);
+        let fb_json: Value =
+            serde_json::from_slice(&r_fb.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(fb_json["via"], "node-chat-fallback");
+        assert_eq!(fb_json["rpm_seen"], 0);
+
+        // 3. Once the `rpm=1` slot is actually consumed, read-only & count_tokens routes enforce
+        //    `429 api_key_rate_limit` + `Retry-After` (matching Node `canAcceptAsync`).
+        let acq = auth_store
+            .check_and_incr_rpm("ak_rpm1_all", 1, crate::proxy::current_time_ms())
+            .await
+            .unwrap();
+        assert!(acq.allowed && acq.current == 1);
+
+        for req in [
+            http::Request::builder()
+                .method(Method::GET)
+                .uri("/v1/models")
+                .header("x-api-key", "sk-rpm1-all")
+                .body(Body::empty())
+                .unwrap(),
+            http::Request::builder()
+                .method(Method::GET)
+                .uri("/v1/usage?platform=claude")
+                .header("x-api-key", "sk-rpm1-all")
+                .body(Body::empty())
+                .unwrap(),
+            http::Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses/input_tokens")
+                .header("x-api-key", "sk-rpm1-all")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"model":"gpt-5","input":"hello"}"#))
+                .unwrap(),
+        ] {
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert!(resp.headers().get("retry-after").is_some());
+            let body: Value =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(body["error"]["code"], "api_key_rate_limit");
+        }
+
+        node_srv.abort();
+        runtime
+            .stop_background_jobs_graceful(Duration::from_secs(2))
+            .await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
