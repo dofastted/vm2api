@@ -244,6 +244,26 @@ test('every shipped PostgreSQL migration classifies without throwing', () => {
   }
 })
 
+test('027_dashboard_cost_breakdown_and_account_rollup.sql is strictly blue-green additive at 5M rows', () => {
+  const migName = '027_dashboard_cost_breakdown_and_account_rollup.sql'
+  const sql = fs.readFileSync(path.join(PG_MIG_DIR, migName), 'utf8')
+  const stmts = splitStatements(sql)
+  assert.equal(stmts.length, 10, '8 single-action ADD COLUMN + 1 CREATE TABLE + 1 CREATE INDEX')
+  for (const s of stmts) {
+    assert.doesNotMatch(s, /^\s*(UPDATE|INSERT|DELETE|DROP|DO)\b/i, `disallowed DML/DDL: ${s}`)
+    assert.doesNotMatch(s, /^ALTER TABLE\s+IF EXISTS\b/i, `table IF EXISTS disallowed: ${s}`)
+  }
+  const verdict = checkAdditive({
+    engine: 'postgres',
+    files: [{ name: migName, sql }],
+    tableExists: (t) => t !== 'usage_dashboard_hourly_accounts',
+    rowCount: () => 5_000_000,
+    indexMaxRows: 100_000,
+  })
+  assert.equal(verdict.additive, true, JSON.stringify(verdict.reasons))
+  assert.deepEqual(verdict.reasons, [])
+})
+
 // bg-deploy.sh 的调用方式：脚本经 stdin 交给 node，迁移文件名作参数
 function runCli(root, names, env = {}) {
   const baseEnv = { ...process.env }
@@ -365,6 +385,26 @@ test('CLI inspects live PostgreSQL 18 pg-migrations and enforces additive, row-l
       })
       assert.equal(newTblRes.status, 0, newTblRes.stdout + newTblRes.stderr)
       assert.equal(JSON.parse(newTblRes.stdout).additive, true)
+
+      // Shipped 027 migration must exit 0 via live CLI even with existing large hourly/daily tables and maxRows=0
+      const mig026Name = '027_dashboard_cost_breakdown_and_account_rollup.sql'
+      const mig026Client = new pg.Client({ connectionString: schemaUrl })
+      await mig026Client.connect()
+      try {
+        await mig026Client.query('CREATE TABLE usage_dashboard_hourly (bucket_start TIMESTAMPTZ PRIMARY KEY)')
+        await mig026Client.query('CREATE TABLE usage_dashboard_daily (bucket_date DATE PRIMARY KEY)')
+      } finally {
+        await mig026Client.end()
+      }
+      const mig026Res = runCli(ROOT, [mig026Name], {
+        VM2API_DB_DRIVER: 'postgres',
+        DATABASE_URL: schemaUrl,
+        BG_MIGRATION_INDEX_MAX_ROWS: '0',
+      })
+      assert.equal(mig026Res.status, 0, mig026Res.stdout + mig026Res.stderr)
+      const mig026Out = JSON.parse(mig026Res.stdout)
+      assert.equal(mig026Out.additive, true)
+      assert.deepEqual(mig026Out.reasons, [])
 
       // Invalid BG_MIGRATION_INDEX_MAX_ROWS fails closed with exit 1
       for (const bad of ['-2', '-1', 'abc', '1.5', '   ']) {

@@ -520,9 +520,13 @@ import {
   normalizeRange,
 } from '../db/repos/statistics-repo.mjs'
 
-/** Tenants always see their own rows; other roles may narrow by `user_id`. */
+/** Tenants always see their own rows; missing tenant ID fails closed instead of widening to admin scope. */
 function logsOwner(req, u) {
-  return panelIdentity(req).role === 'user' ? req.panelUserId : u.searchParams.get('user_id') || null
+  if (panelIdentity(req).role === 'user') {
+    const uid = String(req.panelUserId || '').trim()
+    return uid || '__missing_tenant_id__'
+  }
+  return u.searchParams.get('user_id') || null
 }
 
 const LOCAL_PROXY_MISMATCH_MESSAGE = '本地代理只能绑定到它所在 VPS 上的槽位'
@@ -615,7 +619,7 @@ function usageLogFilters(req, u) {
     start_time: get('start_time'),
     end_time: get('end_time'),
     q: get('q'),
-    owner_user_id: isUser ? req.panelUserId : null,
+    owner_user_id: isUser ? String(req.panelUserId || '').trim() || '__missing_tenant_id__' : null,
   }
 }
 
@@ -4598,13 +4602,17 @@ export function createPanelHandler(ctx) {
       const readView = async (method, ...args) =>
         (await readUsage('view', method, args)) ?? usageLogsView()[method](...args)
       const tenantId = () => (panelIdentity(req).role === 'user' ? req.panelUserId : null)
+      const useNativePgView = () => getDbEngine() === 'postgres' && Boolean(getPgPool())
       if (req.method === 'GET' && p === '/api/panel/usage-logs') {
         const u = new URL(req.url, 'http://x')
         const filters = usageLogFilters(req, u)
         const view = usageLogsView()
         const data =
           typeof view.listBatchAsync === 'function'
-            ? await view.listBatchAsync(filters, { baseLoader: (f) => readView('listBatch', f) })
+            ? await view.listBatchAsync(
+                filters,
+                useNativePgView() ? {} : { baseLoader: (f) => readView('listBatch', f) },
+              )
             : await readView('listBatch', filters)
         return json(res, 200, panel.ok(data))
       }
@@ -4621,7 +4629,14 @@ export function createPanelHandler(ctx) {
             filters,
             muted: requestLog?.mutedErrorClasses || [],
           },
-          async () => panel.ok(await readView('summary', filters)),
+          async () => {
+            const view = usageLogsView()
+            return panel.ok(
+              useNativePgView() && typeof view.summaryAsync === 'function'
+                ? await view.summaryAsync(filters)
+                : await readView('summary', filters),
+            )
+          },
           { ttlMs: 15_000, bypass },
         )
         return sendCachedJson(req, res, 200, snap.value, { etag: snap.etag, cacheStatus: snap.cacheStatus })
@@ -4633,7 +4648,9 @@ export function createPanelHandler(ctx) {
         if (typeof view.filterOptionsAsync === 'function') {
           const entry = await view.filterOptionsAsync(
             { owner_user_id: tenantId(), bypass },
-            { baseLoader: (o) => readView('filterOptions', o), withMeta: true },
+            useNativePgView()
+              ? { withMeta: true }
+              : { baseLoader: (o) => readView('filterOptions', o), withMeta: true },
           )
           return sendCachedJson(req, res, 200, panel.ok(entry.value), {
             etag: entry.etag,
@@ -4647,7 +4664,13 @@ export function createPanelHandler(ctx) {
         const u = new URL(req.url, 'http://x')
         const q = u.searchParams.get('q') || ''
         const limit = u.searchParams.get('limit')
-        return json(res, 200, panel.ok(await readView('sessionSuggestions', { q, limit, owner_user_id: tenantId() })))
+        const opts = { q, limit, owner_user_id: tenantId() }
+        const view = usageLogsView()
+        const data =
+          useNativePgView() && typeof view.sessionSuggestionsAsync === 'function'
+            ? await view.sessionSuggestionsAsync(opts)
+            : await readView('sessionSuggestions', opts)
+        return json(res, 200, panel.ok(data))
       }
       if (req.method === 'GET' && p === '/api/panel/usage-logs/active-sessions') {
         const u = new URL(req.url, 'http://x')
@@ -4655,12 +4678,11 @@ export function createPanelHandler(ctx) {
         const limit = u.searchParams.get('limit')
         const bypass = u.searchParams.get('refresh') === '1'
         const view = usageLogsView()
-        const useNativePg = getDbEngine() === 'postgres' && Boolean(getPgPool())
         const data =
           typeof view.activeSessionsAsync === 'function'
             ? await view.activeSessionsAsync(
                 { minutes, limit, owner_user_id: tenantId(), bypass },
-                useNativePg ? {} : { baseLoader: (o) => readView('activeSessions', o) },
+                useNativePgView() ? {} : { baseLoader: (o) => readView('activeSessions', o) },
               )
             : await readView('activeSessions', { minutes, limit, owner_user_id: tenantId() })
         return sendCachedJson(req, res, 200, panel.ok(data))
@@ -4675,7 +4697,7 @@ export function createPanelHandler(ctx) {
           typeof view.overviewAsync === 'function'
             ? await view.overviewAsync(
                 { tz, owner_user_id: owner, bypass },
-                { baseLoader: (o) => readView('overview', o) },
+                useNativePgView() ? {} : { baseLoader: (o) => readView('overview', o) },
               )
             : await readView('overview', { tz, owner_user_id: owner })
         return sendCachedJson(req, res, 200, panel.ok(data))

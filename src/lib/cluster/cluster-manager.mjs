@@ -429,11 +429,11 @@ export class ClusterManager {
     }
   }
 
-  _view(node, directLinks = this.repo.directLinks()) {
+  _view(node, directLinks = this.repo.directLinks(), platform = null) {
     const link = this.links.get(node.id)
     return {
       ...node,
-      platform: this.nodePlatform(node.id),
+      platform: platform ?? this.nodePlatform(node.id),
       link: link ? { ...link.snapshot(), host_key: link.hostKey } : { state: 'idle' },
       health: this._healthView(node.id),
       memory_pressure: hostMemoryPressureOf(node.id),
@@ -446,6 +446,30 @@ export class ClusterManager {
   list() {
     const directLinks = this.repo.directLinks()
     return this.repo.list().map((node) => this._view(node, directLinks))
+  }
+
+  async listAsync() {
+    const [directLinks, nodes] = await Promise.all([
+      typeof this.repo.directLinksAsync === 'function' ? this.repo.directLinksAsync() : this.repo.directLinks(),
+      typeof this.repo.listAsync === 'function' ? this.repo.listAsync({ includePlatform: true }) : this.repo.list(),
+    ])
+    return Promise.all(
+      nodes.map(async (node) => {
+        let platform
+        if (Object.hasOwn(node, 'platform')) {
+          platform = node.platform === 'darwin' ? 'darwin' : 'linux'
+        } else if (typeof this.repo.platformAsync === 'function') {
+          try {
+            platform = (await this.repo.platformAsync(node.id)) === 'darwin' ? 'darwin' : 'linux'
+          } catch {
+            platform = 'linux'
+          }
+        } else {
+          platform = this.nodePlatform(node.id)
+        }
+        return this._view(node, directLinks, platform)
+      }),
+    )
   }
 
   get(id) {
@@ -1159,11 +1183,14 @@ export class ClusterManager {
     const fresh = this._local && Date.now() - this._localAt < LOCAL_STATUS_TTL_MS
     if (fresh && !refresh) return this._local
     if (!this._localInflight) {
-      this._localInflight = collectLocalStatus({
-        listen: this.listen,
-        containerName: this.containerName,
-        observer: this._natObserver(),
-      })
+      this._localInflight = this._natObserverAsync()
+        .then((observer) =>
+          collectLocalStatus({
+            listen: this.listen,
+            containerName: this.containerName,
+            observer,
+          }),
+        )
         .then((status) => {
           this._local = status
           this._localAt = Date.now()
@@ -1176,14 +1203,23 @@ export class ClusterManager {
     return this._localInflight
   }
 
-  /** A jumped node sees the jump host as SSH_CLIENT, so only direct ready nodes can observe our public address. */
-  _natObserver() {
-    for (const node of this.repo.list()) {
+  _pickNatObserver(nodes) {
+    for (const node of nodes) {
       if (node.jump_node_id) continue
       const link = this.links.get(node.id)
       if (link?.state === 'ready' && link.client) return { node, client: link.client }
     }
     return null
+  }
+
+  /** A jumped node sees the jump host as SSH_CLIENT, so only direct ready nodes can observe our public address. */
+  _natObserver() {
+    return this._pickNatObserver(this.repo.list())
+  }
+
+  async _natObserverAsync() {
+    const nodes = typeof this.repo.listAsync === 'function' ? await this.repo.listAsync() : this.repo.list()
+    return this._pickNatObserver(nodes)
   }
 
   issueShellTicket(id) {

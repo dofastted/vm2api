@@ -242,13 +242,22 @@ export class ClusterNodesRepo {
     return resolveRepoPgPool(this.db, this._pgPool)
   }
 
-  async listAsync() {
+  async listAsync({ includePlatform = false } = {}) {
     const pgPool = this._resolvePgPool()
-    if (!pgPool) return this.list()
-    const { rows } = await pgPool.query(
-      `SELECT ${PUBLIC_COLUMNS.join(', ')} FROM cluster_nodes ORDER BY created_at, id`,
-    )
-    return rows.map((row) => ({ ...row }))
+    if (!pgPool) {
+      const rows = this.list()
+      if (!includePlatform) return rows
+      return rows.map((row) => {
+        let platform = null
+        try {
+          platform = this.platform(row.id)
+        } catch {}
+        return { ...row, platform }
+      })
+    }
+    const cols = includePlatform ? [...PUBLIC_COLUMNS, 'platform'] : PUBLIC_COLUMNS
+    const { rows } = await pgPool.query(`SELECT ${cols.join(', ')} FROM cluster_nodes ORDER BY created_at, id`)
+    return rows.map((row) => (includePlatform ? { ...row, platform: row.platform ?? null } : { ...row }))
   }
 
   async getAsync(id) {
