@@ -22,7 +22,6 @@ import {
   isProtocolWarmup,
   responseInterruptAcceptedFrame,
 } from '../../src/lib/protocol/responses-ws.mjs'
-import { buildResponsesInProgressKeepalive } from '../../src/lib/protocol/stream-keepalive.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '../..')
@@ -358,19 +357,6 @@ test('SSE bridge emits JSON frames and never treats [DONE] as completed', () => 
   assert.equal(bridge.frames.length, 1)
   assert.equal(bridge.terminal, null)
   assert.equal(bridge.snapshot().id, 'resp_1')
-})
-
-test('SSE bridge forwards the Codex keepalive event without touching the response', () => {
-  const bridge = createSseJsonBridge()
-  bridge.push('event: response.created\ndata: {"type":"response.created","response":{"id":"resp_1","output":[]}}\n\n')
-  bridge.push(buildResponsesInProgressKeepalive())
-  bridge.finish()
-  assert.deepEqual(
-    bridge.frames.map((frame) => frame.type),
-    ['response.created', 'response.in_progress'],
-  )
-  assert.equal(bridge.terminal, null)
-  assert.deepEqual(bridge.snapshot(), { id: 'resp_1', output: [], incompleteReason: null })
 })
 
 test('disabled gates reject the handshake with zero upstream hops', async () => {

@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createResponseHeadersSseFilter } from '../../src/lib/protocol/handle-protocol.mjs'
+import { createSseJsonBridge } from '../../src/lib/protocol/responses-ws.mjs'
 import {
   buildClaudeCodeNoopDeltaKeepalive,
   buildPingKeepalive,
@@ -108,6 +109,19 @@ test('Codex Responses keepalive is a response.in_progress event, not a comment',
   const dataLines = chunk.split('\n').filter((line) => line.startsWith('data:'))
   assert.equal(dataLines.length, 1)
   assert.deepEqual(parseSseDataLine(dataLines[0]), { type: 'response.in_progress' })
+})
+
+test('Responses WebSocket SSE bridge forwards the Codex keepalive event without touching the response', () => {
+  const bridge = createSseJsonBridge()
+  bridge.push('event: response.created\ndata: {"type":"response.created","response":{"id":"resp_1","output":[]}}\n\n')
+  bridge.push(buildResponsesInProgressKeepalive())
+  bridge.finish()
+  assert.deepEqual(
+    bridge.frames.map((frame) => frame.type),
+    ['response.created', 'response.in_progress'],
+  )
+  assert.equal(bridge.terminal, null)
+  assert.deepEqual(bridge.snapshot(), { id: 'resp_1', output: [], incompleteReason: null })
 })
 
 test('Codex keepalive is limited to the Responses protocol and other clients keep the comment', () => {
