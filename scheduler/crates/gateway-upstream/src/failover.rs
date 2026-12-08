@@ -11,6 +11,11 @@ use crate::crag_uds::{
 use crate::craggemini_client::CragGeminiClient;
 use crate::error::{GatewayError, UpstreamStreamError, format_utc_rfc3339_ms};
 use crate::lease_guard::LeaseGuard;
+use crate::log_fields::{
+    api_key_kind_for_log, compute_model_mismatch, extract_device_id_from_body,
+    extract_session_id_from_anthropic_body, extract_upstream_error_type,
+    resolve_anthropic_logged_reasoning_effort, session_id_for_log,
+};
 use crate::pricing::{
     ImageUsageInput, PriceCatalog, PricingChannelContext, UnifiedCostBreakdown,
     UnifiedPricingInput, advisor_usage_from_iterations_json, should_force_sync_flush,
@@ -393,6 +398,7 @@ struct LastErrorResponse {
     via: &'static str,
     error_code: Option<String>,
     error_message: Option<String>,
+    upstream_type: Option<String>,
 }
 
 struct PumpMetadata {
@@ -403,6 +409,8 @@ struct PumpMetadata {
     stream: bool,
     has_tools: bool,
     session_id: Option<String>,
+    outbound_session_id: Option<String>,
+    reasoning_effort: Option<String>,
     device_id: Option<String>,
     client_ip: Option<String>,
     user_agent: Option<String>,
@@ -727,6 +735,8 @@ impl FailoverRunner {
                         stream: req.stream,
                         has_tools: req.tools_present,
                         session_id: non_empty(&req.session_id),
+                        outbound_session_id: None,
+                        reasoning_effort: None,
                         device_id: ctx.device_id.as_deref(),
                         client_ip: ctx.client_ip.as_deref(),
                         user_agent: user_agent.as_deref(),
@@ -737,6 +747,7 @@ impl FailoverRunner {
                         vm_id: None,
                         account_id: None,
                         via: "pre-dispatch",
+                        upstream_type: None,
                         attempt_count: 0,
                         final_state: "blocked",
                         stop_reason: None,
@@ -802,6 +813,8 @@ impl FailoverRunner {
                     stream: req.stream,
                     has_tools: req.tools_present,
                     session_id: non_empty(&req.session_id),
+                    outbound_session_id: None,
+                    reasoning_effort: None,
                     device_id: ctx.device_id.as_deref(),
                     client_ip: ctx.client_ip.as_deref(),
                     user_agent: user_agent.as_deref(),
@@ -812,6 +825,7 @@ impl FailoverRunner {
                     vm_id: None,
                     account_id: None,
                     via: "rust-scheduler",
+                    upstream_type: None,
                     attempt_count: 0,
                     final_state: "scheduler_rejected",
                     stop_reason: None,
@@ -916,7 +930,7 @@ impl FailoverRunner {
                         terminal_state: Some("blocked".to_owned()),
                         latency_ms: Some(attempt_started_at.elapsed().as_millis() as i64),
                         error_code: Some("crag_license_denied".to_owned()),
-                        upstream_type: Some("crag-uds".to_owned()),
+                        upstream_type: None,
                         ..Default::default()
                     });
                     let fail = FailureReport {
@@ -938,6 +952,8 @@ impl FailoverRunner {
                         stream: req.stream,
                         has_tools: req.tools_present,
                         session_id: non_empty(&req.session_id),
+                        outbound_session_id: None,
+                        reasoning_effort: None,
                         device_id: ctx.device_id.as_deref(),
                         client_ip: ctx.client_ip.as_deref(),
                         user_agent: user_agent.as_deref(),
@@ -948,6 +964,7 @@ impl FailoverRunner {
                         vm_id: Some(selected.node_id.as_str()),
                         account_id: Some(account_key.as_str()),
                         via: "crag-uds",
+                        upstream_type: None,
                         attempt_count: attempt_no as i32,
                         final_state: "blocked",
                         stop_reason: None,
@@ -1123,6 +1140,7 @@ impl FailoverRunner {
                     exit_id: exit_id.clone(),
                 };
 
+                let upstream_err_type = extract_upstream_error_type(body_text.as_ref());
                 self.emit_attempt_log(RequestAttemptRow {
                     request_id: ctx.request_id.to_string(),
                     attempt_no: attempt_no as i32,
@@ -1146,7 +1164,7 @@ impl FailoverRunner {
                     terminal_state: Some("rejected".to_owned()),
                     latency_ms: Some(hop_ms as i64),
                     error_code: Some(class.reason.to_string()),
-                    upstream_type: Some(upstream.via.to_owned()),
+                    upstream_type: upstream_err_type.clone(),
                     ..Default::default()
                 });
 
@@ -1161,11 +1179,21 @@ impl FailoverRunner {
                     via: upstream.via,
                     error_code: Some(class.reason.to_string()),
                     error_message: Some(error_message_truncated),
+                    upstream_type: upstream_err_type,
                 };
 
                 // Non-retryable (e.g. upstream 400 or refusal intercept): stop immediately!
                 if !class.retryable {
                     let _ = guard.release_failure(ReleaseOutcome::Error, failure, None);
+                    let routing_snap = self.fleet_store.routing();
+                    let (outbound_sid, logged_effort) = extract_anthropic_prepared_log_meta(
+                        &upstream.prepared.body_bytes,
+                        &req.body_json,
+                        &upstream.upstream_model,
+                        non_empty(&req.session_id),
+                        Some(&routing_snap.raw),
+                    );
+                    drop(routing_snap);
                     self.emit_usage_log(UsageLogParams {
                         request_id: &ctx.request_id,
                         api_key: &ctx.api_key,
@@ -1174,6 +1202,8 @@ impl FailoverRunner {
                         stream: req.stream,
                         has_tools: req.tools_present,
                         session_id: non_empty(&req.session_id),
+                        outbound_session_id: outbound_sid.as_deref(),
+                        reasoning_effort: logged_effort.as_deref(),
                         device_id: ctx.device_id.as_deref(),
                         client_ip: ctx.client_ip.as_deref(),
                         user_agent: user_agent.as_deref(),
@@ -1184,6 +1214,7 @@ impl FailoverRunner {
                         vm_id: err_resp.vm_id.as_deref(),
                         account_id: err_resp.account_id.as_deref(),
                         via: err_resp.via,
+                        upstream_type: err_resp.upstream_type.as_deref(),
                         attempt_count: attempt_no as i32,
                         final_state: if class.refusal { "refusal" } else { "rejected" },
                         stop_reason: if class.refusal { Some("refusal") } else { None },
@@ -1336,6 +1367,15 @@ impl FailoverRunner {
                             quota_headers,
                         );
 
+                        let routing_snap = self.fleet_store.routing();
+                        let (outbound_sid, logged_effort) = extract_anthropic_prepared_log_meta(
+                            &upstream.prepared.body_bytes,
+                            &req.body_json,
+                            billing_model,
+                            non_empty(&req.session_id),
+                            Some(&routing_snap.raw),
+                        );
+                        drop(routing_snap);
                         self.emit_attempt_log(RequestAttemptRow {
                             request_id: ctx.request_id.to_string(),
                             attempt_no: attempt_no as i32,
@@ -1351,7 +1391,7 @@ impl FailoverRunner {
                             terminal_state: Some("verified".to_owned()),
                             ttft_ms: Some(ttft_ms as i64),
                             latency_ms: Some(ttft_ms as i64),
-                            upstream_type: Some(upstream.via.to_owned()),
+                            upstream_type: None,
                             ..Default::default()
                         });
                         self.emit_usage_log(UsageLogParams {
@@ -1362,6 +1402,8 @@ impl FailoverRunner {
                             stream: false,
                             has_tools: req.tools_present,
                             session_id: non_empty(&req.session_id),
+                            outbound_session_id: outbound_sid.as_deref(),
+                            reasoning_effort: logged_effort.as_deref(),
                             device_id: ctx.device_id.as_deref(),
                             client_ip: ctx.client_ip.as_deref(),
                             user_agent: user_agent.as_deref(),
@@ -1372,8 +1414,9 @@ impl FailoverRunner {
                             vm_id: upstream.vm_id.as_deref(),
                             account_id: upstream.account_id.as_deref(),
                             via: upstream.via,
+                            upstream_type: None,
                             attempt_count: attempt_no as i32,
-                            final_state: "completed",
+                            final_state: "verified",
                             stop_reason: meta.stop_reason.as_deref(),
                             error_code: None,
                             error_message: None,
@@ -1544,7 +1587,7 @@ impl FailoverRunner {
                     terminal_state: Some("incomplete".to_owned()),
                     latency_ms: Some(hop_ms as i64),
                     error_code: Some(stream_err.kind.code().to_owned()),
-                    upstream_type: Some(upstream.via.to_owned()),
+                    upstream_type: None,
                     ..Default::default()
                 });
 
@@ -1608,6 +1651,15 @@ impl FailoverRunner {
                 let ttft_ms = attempt_started_at.elapsed().as_millis() as u64;
                 let _ = guard.commit();
 
+                let routing_snap = self.fleet_store.routing();
+                let (outbound_sid, logged_effort) = extract_anthropic_prepared_log_meta(
+                    &upstream.prepared.body_bytes,
+                    &req.body_json,
+                    &upstream.upstream_model,
+                    non_empty(&req.session_id),
+                    Some(&routing_snap.raw),
+                );
+                drop(routing_snap);
                 let pump_meta = PumpMetadata {
                     request_id: ctx.request_id.clone(),
                     api_key: ctx.api_key.clone(),
@@ -1616,7 +1668,13 @@ impl FailoverRunner {
                     stream: true,
                     has_tools: req.tools_present,
                     session_id: non_empty(&req.session_id).map(str::to_owned),
-                    device_id: ctx.device_id.as_deref().map(str::to_owned),
+                    outbound_session_id: outbound_sid,
+                    reasoning_effort: logged_effort,
+                    device_id: ctx
+                        .device_id
+                        .as_deref()
+                        .map(str::to_owned)
+                        .or_else(|| extract_device_id_from_body(Some(&req.body_json))),
                     client_ip: ctx.client_ip.as_deref().map(str::to_owned),
                     user_agent,
                     node_key: node_key.clone(),
@@ -1704,7 +1762,7 @@ impl FailoverRunner {
                     terminal_state: Some("incomplete".to_owned()),
                     latency_ms: Some(hop_ms as i64),
                     error_code: Some("empty_response".to_owned()),
-                    upstream_type: Some(upstream.via.to_owned()),
+                    upstream_type: None,
                     ..Default::default()
                 });
                 match self
@@ -1800,6 +1858,15 @@ impl FailoverRunner {
                 },
                 quota_headers,
             );
+            let routing_snap = self.fleet_store.routing();
+            let (outbound_sid, logged_effort) = extract_anthropic_prepared_log_meta(
+                &upstream.prepared.body_bytes,
+                &req.body_json,
+                &upstream.upstream_model,
+                non_empty(&req.session_id),
+                Some(&routing_snap.raw),
+            );
+            drop(routing_snap);
             self.emit_attempt_log(RequestAttemptRow {
                 request_id: ctx.request_id.to_string(),
                 attempt_no: attempt_no as i32,
@@ -1822,7 +1889,7 @@ impl FailoverRunner {
                 ),
                 ttft_ms: Some(ttft_ms as i64),
                 latency_ms: Some(ttft_ms as i64),
-                upstream_type: Some(upstream.via.to_owned()),
+                upstream_type: None,
                 ..Default::default()
             });
             self.emit_usage_log(UsageLogParams {
@@ -1833,6 +1900,8 @@ impl FailoverRunner {
                 stream: true,
                 has_tools: req.tools_present,
                 session_id: non_empty(&req.session_id),
+                outbound_session_id: outbound_sid.as_deref(),
+                reasoning_effort: logged_effort.as_deref(),
                 device_id: ctx.device_id.as_deref(),
                 client_ip: ctx.client_ip.as_deref(),
                 user_agent: user_agent.as_deref(),
@@ -1843,8 +1912,9 @@ impl FailoverRunner {
                 vm_id: upstream.vm_id.as_deref(),
                 account_id: upstream.account_id.as_deref(),
                 via: upstream.via,
+                upstream_type: None,
                 attempt_count: attempt_no as i32,
-                final_state: "completed",
+                final_state: "verified",
                 stop_reason: outcome.stop_reason.as_deref(),
                 error_code: None,
                 error_message: None,
@@ -2637,6 +2707,8 @@ impl FailoverRunner {
                 stream: req.stream,
                 has_tools: req.tools_present,
                 session_id: non_empty(&req.session_id),
+                outbound_session_id: None,
+                reasoning_effort: None,
                 device_id: ctx.device_id.as_deref(),
                 client_ip: ctx.client_ip.as_deref(),
                 user_agent,
@@ -2647,6 +2719,7 @@ impl FailoverRunner {
                 vm_id: last.vm_id.as_deref(),
                 account_id: last.account_id.as_deref(),
                 via: last.via,
+                upstream_type: last.upstream_type.as_deref(),
                 attempt_count: attempt_no as i32,
                 final_state: "exhausted",
                 stop_reason: None,
@@ -2676,6 +2749,8 @@ impl FailoverRunner {
             stream: req.stream,
             has_tools: req.tools_present,
             session_id: non_empty(&req.session_id),
+            outbound_session_id: None,
+            reasoning_effort: None,
             device_id: ctx.device_id.as_deref(),
             client_ip: ctx.client_ip.as_deref(),
             user_agent,
@@ -2686,6 +2761,7 @@ impl FailoverRunner {
             vm_id: None,
             account_id: None,
             via: "rust-scheduler",
+            upstream_type: None,
             attempt_count: attempt_no as i32,
             final_state: "exhausted",
             stop_reason: None,
@@ -2739,6 +2815,7 @@ impl FailoverRunner {
             id: Uuid::new_v4().to_string(),
             request_id: p.request_id.to_string(),
             created_at: format_utc_rfc3339_ms(p.now_ms),
+            log_mode: Some("normal".to_owned()),
             method: Some("POST".to_owned()),
             path: Some("/v1/messages".to_owned()),
             protocol: Some("anthropic.messages".to_owned()),
@@ -2746,7 +2823,7 @@ impl FailoverRunner {
             stream: Some(i32::from(p.stream)),
             status: Some(p.status),
             duration_ms: Some(p.duration_ms),
-            api_key_kind: Some("managed".to_owned()),
+            api_key_kind: Some(api_key_kind_for_log(p.api_key).to_owned()),
             api_key_id: Some(p.api_key.id.to_string()),
             vm_id: p.vm_id.map(str::to_owned),
             account_id: p.account_id.map(str::to_owned),
@@ -2764,8 +2841,12 @@ impl FailoverRunner {
             cache_creation_1h_tokens: cost.map(|c| c.cache_creation_1h_tokens as i64).unwrap_or(0),
             requested_model: Some(p.model.to_string()),
             upstream_model: p.upstream_model.map(str::to_owned),
+            model_mismatch: p
+                .upstream_model
+                .and_then(|up| compute_model_mismatch(p.model.as_str(), up)),
             first_token_ms: p.ttft_ms,
             first_byte_ms: p.ttft_ms,
+            generation_ms: p.ttft_ms.map(|ttft| p.duration_ms.saturating_sub(ttft)),
             stop_reason: p.stop_reason.map(str::to_owned),
             attempt_count: Some(p.attempt_count),
             final_state: Some(p.final_state.to_owned()),
@@ -2794,13 +2875,19 @@ impl FailoverRunner {
             service_tier: cost.and_then(|c| c.service_tier.clone()),
             speed: cost.map(|c| c.speed.clone()),
             long_context: cost.map(|c| i32::from(c.long_context)),
-            session_id: p.session_id.map(str::to_owned),
+            session_id: session_id_for_log(p.session_id),
+            outbound_session_id: p.outbound_session_id.map(str::to_owned),
             scheduler_session_id: p.session_id.map(str::to_owned),
-            inbound_device_id: p.device_id.map(str::to_owned),
+            reasoning_effort: p.reasoning_effort.map(str::to_owned),
+            inbound_device_id: p
+                .device_id
+                .map(str::to_owned)
+                .or_else(|| extract_device_id_from_body(p.inbound_body_json)),
+            group_id: Some(1),
             upstream_status: p.upstream_status,
             intercept: p.intercept.map(str::to_owned),
             jev_state: p.jev_state.map(str::to_owned),
-            upstream_type: Some(p.via.to_owned()),
+            upstream_type: p.upstream_type.map(str::to_owned),
             ..Default::default()
         };
         if let Some(ref obs) = self.observability {
@@ -2830,6 +2917,8 @@ struct UsageLogParams<'a> {
     stream: bool,
     has_tools: bool,
     session_id: Option<&'a str>,
+    outbound_session_id: Option<&'a str>,
+    reasoning_effort: Option<&'a str>,
     device_id: Option<&'a str>,
     client_ip: Option<&'a str>,
     user_agent: Option<&'a str>,
@@ -2840,6 +2929,7 @@ struct UsageLogParams<'a> {
     vm_id: Option<&'a str>,
     account_id: Option<&'a str>,
     via: &'a str,
+    upstream_type: Option<&'a str>,
     attempt_count: i32,
     final_state: &'a str,
     stop_reason: Option<&'a str>,
@@ -3078,7 +3168,7 @@ async fn run_committed_stream_pump(
             } else {
                 "completed"
             },
-            "completed",
+            "verified",
             None,
             None,
         )
@@ -3112,14 +3202,16 @@ async fn run_committed_stream_pump(
         ttft_ms: Some(meta.ttft_ms as i64),
         latency_ms: Some(latency_ms),
         error_code: err_code.clone(),
-        upstream_type: Some(meta.via.to_owned()),
+        upstream_type: None,
         ..Default::default()
     });
 
+    let model_mismatch = compute_model_mismatch(meta.model.as_str(), meta.upstream_model.as_str());
     let usage_row = UsageLogRow {
         id: Uuid::new_v4().to_string(),
         request_id: meta.request_id.to_string(),
         created_at: format_utc_rfc3339_ms(now_ms),
+        log_mode: Some("normal".to_owned()),
         method: Some("POST".to_owned()),
         path: Some("/v1/messages".to_owned()),
         protocol: Some("anthropic.messages".to_owned()),
@@ -3127,7 +3219,7 @@ async fn run_committed_stream_pump(
         stream: Some(i32::from(meta.stream)),
         status: Some(meta.status.as_u16() as i32),
         duration_ms: Some(total_duration_ms),
-        api_key_kind: Some("managed".to_owned()),
+        api_key_kind: Some(api_key_kind_for_log(&meta.api_key).to_owned()),
         api_key_id: Some(meta.api_key.id.to_string()),
         vm_id: meta.vm_id.clone(),
         account_id: meta.account_id.clone(),
@@ -3145,8 +3237,10 @@ async fn run_committed_stream_pump(
         cache_creation_1h_tokens: cost.cache_creation_1h_tokens as i64,
         requested_model: Some(meta.model.to_string()),
         upstream_model: Some(meta.upstream_model),
+        model_mismatch,
         first_token_ms: Some(meta.ttft_ms as i64),
         first_byte_ms: Some(meta.ttft_ms as i64),
+        generation_ms: Some(latency_ms.saturating_sub(meta.ttft_ms as i64)),
         stop_reason: outcome.stop_reason.map(|s| s.to_string()),
         attempt_count: Some(meta.attempt_no as i32),
         final_state: Some(final_state.to_owned()),
@@ -3170,12 +3264,15 @@ async fn run_committed_stream_pump(
         service_tier: cost.service_tier.clone(),
         speed: Some(cost.speed.clone()),
         long_context: Some(i32::from(cost.long_context)),
-        session_id: meta.session_id.clone(),
+        session_id: session_id_for_log(meta.session_id.as_deref()),
+        outbound_session_id: meta.outbound_session_id,
         scheduler_session_id: meta.session_id,
+        reasoning_effort: meta.reasoning_effort,
         inbound_device_id: meta.device_id,
+        group_id: Some(1),
         upstream_status: Some(meta.status.as_u16() as i32),
         jev_state: meta.jev_state,
-        upstream_type: Some(meta.via.to_owned()),
+        upstream_type: None,
         ..Default::default()
     };
     if let Some(ref obs) = observability {
@@ -3233,6 +3330,33 @@ fn flatten_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
 
 fn non_empty(s: &CompactString) -> Option<&str> {
     if s.is_empty() { None } else { Some(s.as_str()) }
+}
+
+fn extract_anthropic_prepared_log_meta(
+    prepared_bytes: &[u8],
+    inbound: &serde_json::Value,
+    model: &str,
+    fallback_session: Option<&str>,
+    routing_raw: Option<&serde_json::Value>,
+) -> (Option<String>, Option<String>) {
+    let prepared_val = serde_json::from_slice::<serde_json::Value>(prepared_bytes).ok();
+    let outbound_sid = extract_session_id_from_anthropic_body(prepared_val.as_ref())
+        .or_else(|| extract_session_id_from_anthropic_body(Some(inbound)))
+        .or_else(|| session_id_for_log(fallback_session));
+    let out_messages = prepared_val
+        .as_ref()
+        .and_then(|v| v.get("messages"))
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice);
+    let logged_effort = resolve_anthropic_logged_reasoning_effort(
+        prepared_val.as_ref().and_then(|v| v.get("output_config")),
+        out_messages,
+        prepared_val.as_ref().and_then(|v| v.get("thinking")),
+        Some(inbound),
+        model,
+        routing_raw,
+    );
+    (outbound_sid, logged_effort)
 }
 
 fn truncate_str(s: &str, max_bytes: usize) -> &str {

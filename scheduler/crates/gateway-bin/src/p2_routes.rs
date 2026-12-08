@@ -32,9 +32,9 @@ use gateway_store::{
 };
 use gateway_upstream::{
     ImageUsageInput, InboundEndpointKind, LeaseGuard, PricingChannelContext, UnifiedPricingInput,
-    build_redactor_from_routing, classify_model_family_and_virtual_pool,
-    emit_sideband_observability, format_utc_rfc3339_ms, should_force_sync_flush_for_request,
-    summarize_schedule_error,
+    build_redactor_from_routing, classify_model_family_and_virtual_pool, compute_model_mismatch,
+    emit_sideband_observability, extract_upstream_error_type, format_utc_rfc3339_ms,
+    should_force_sync_flush_for_request, summarize_schedule_error,
 };
 use scheduler_proto::{
     AcquireRequest, ApiKeyScope, ErrorClass, FailureReport, ModelFamily, NodeKey, NodeType,
@@ -3212,17 +3212,25 @@ async fn record_action_billing_and_log(
             .await;
     }
 
+    let upstream_type = if status < 300 {
+        None
+    } else {
+        error_message
+            .as_deref()
+            .and_then(extract_upstream_error_type)
+    };
     let row = UsageLogRow {
         id: format!("{request_id}_{}", P2_SEQ.fetch_add(1, Ordering::Relaxed)),
         request_id: request_id.to_string(),
         created_at: format_utc_rfc3339_ms(now_ms),
-        log_mode: Some("rust_dataplane".to_owned()),
+        log_mode: Some("normal".to_owned()),
         method: Some(method.to_owned()),
         path: Some(path.to_owned()),
         protocol: Some(protocol.to_owned()),
         model: (!req_model.is_empty()).then(|| req_model.to_owned()),
         requested_model: (!req_model.is_empty()).then(|| req_model.to_owned()),
         upstream_model: (!up_model.is_empty()).then(|| up_model.to_owned()),
+        model_mismatch: compute_model_mismatch(req_model, up_model),
         stream: Some(0),
         status: Some(status as i32),
         upstream_status: Some(status as i32),
@@ -3230,12 +3238,13 @@ async fn record_action_billing_and_log(
         api_key_kind: Some(api_key_kind_label(api_key).to_owned()),
         api_key_id: Some(api_key.id.to_string()),
         user_id: api_key.owner_id.as_ref().map(|s| s.to_string()),
+        group_id: Some(1),
         vm_id: vm_id.map(str::to_owned),
         account_id: account_id.map(str::to_owned),
         final_account_id: account_id.map(str::to_owned),
         usage_account_id: account_id.map(str::to_owned),
         via: Some(via.to_owned()),
-        upstream_type: Some(via.to_owned()),
+        upstream_type,
         final_state: Some(
             if status < 300 {
                 "verified"
