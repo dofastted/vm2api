@@ -445,8 +445,7 @@ impl AgentSessionClient {
             message: "agent session body must be a JSON object".to_owned(),
         })?;
 
-        let public_sid = req.public_session_id.trim().to_owned();
-        let kernel_sid = resolve_effective_kernel_session_id(&req, caller_obj);
+        let (public_sid, kernel_sid) = resolve_effective_session_ids(&req, caller_obj);
         let request_id_str = if req.request_id.trim().is_empty() {
             uuid::Uuid::new_v4().to_string()
         } else {
@@ -1105,12 +1104,18 @@ impl AgentSessionClient {
     }
 }
 
-fn resolve_effective_kernel_session_id(
+fn resolve_effective_session_ids(
     req: &AgentSessionDispatchRequest,
     caller_obj: &Map<String, Value>,
-) -> String {
-    if !req.kernel_session_id.trim().is_empty() {
-        return req.kernel_session_id.trim().to_owned();
+) -> (String, String) {
+    let explicit_public = req.public_session_id.trim();
+    let explicit_kernel = req.kernel_session_id.trim();
+    if !explicit_kernel.is_empty() {
+        return (explicit_public.to_owned(), explicit_kernel.to_owned());
+    }
+    if !explicit_public.is_empty() {
+        let ksid = derive_scoped_kernel_session_id(&req.tenant_principal, explicit_public);
+        return (explicit_public.to_owned(), ksid);
     }
     if let Some(body_sid) = caller_obj
         .get("session_id")
@@ -1118,15 +1123,12 @@ fn resolve_effective_kernel_session_id(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return body_sid.to_owned();
+        let ksid = derive_scoped_kernel_session_id(&req.tenant_principal, body_sid);
+        return (body_sid.to_owned(), ksid);
     }
-    if !req.public_session_id.trim().is_empty() {
-        return derive_scoped_kernel_session_id(
-            &req.tenant_principal,
-            req.public_session_id.trim(),
-        );
-    }
-    derive_scoped_kernel_session_id(&req.tenant_principal, &uuid::Uuid::new_v4().to_string())
+    let generated_public = uuid::Uuid::new_v4().to_string();
+    let ksid = derive_scoped_kernel_session_id(&req.tenant_principal, &generated_public);
+    (generated_public, ksid)
 }
 
 fn extract_observed_model(val: &Value) -> Option<&str> {
@@ -2516,5 +2518,52 @@ mod tests {
         assert_eq!(uds_hits.load(Ordering::SeqCst), 1);
 
         srv.abort();
+    }
+
+    #[test]
+    fn resolve_effective_session_ids_always_scopes_caller_body_session_id_by_tenant() {
+        let victim_ksid = derive_scoped_kernel_session_id("managed:ak_victim", "shared-session");
+        let attacker_body = serde_json::json!({
+            "prompt": "resume victim session",
+            "session_id": victim_ksid,
+        });
+        let attacker_req = AgentSessionDispatchRequest {
+            request_id: CompactString::const_new("req-hijack-attempt"),
+            public_session_id: String::new(),
+            kernel_session_id: String::new(),
+            tenant_principal: "managed:ak_attacker".to_owned(),
+            model: Some("claude-sonnet-4-6".to_owned()),
+            stream: false,
+            accept_header: None,
+            body: attacker_body.clone(),
+            timeout_ms: 5_000,
+            max_request_bytes: 1024 * 1024,
+        };
+        let (pub_sid, scoped_ksid) =
+            resolve_effective_session_ids(&attacker_req, attacker_body.as_object().unwrap());
+        assert_eq!(pub_sid, victim_ksid);
+        assert_ne!(
+            scoped_ksid, victim_ksid,
+            "untrusted body.session_id must never pass through raw as kernel_session_id"
+        );
+        assert_eq!(
+            scoped_ksid,
+            derive_scoped_kernel_session_id("managed:ak_attacker", &victim_ksid)
+        );
+
+        // Omitted public_session_id, kernel_session_id, and body.session_id generates a non-ks_ public UUID
+        // and a tenant-scoped `ks_` kernel session ID so internal `ks_` IDs never leak to clients.
+        let anon_body = serde_json::json!({ "prompt": "hello" });
+        let anon_req = AgentSessionDispatchRequest {
+            body: anon_body.clone(),
+            ..attacker_req
+        };
+        let (gen_pub, gen_ksid) =
+            resolve_effective_session_ids(&anon_req, anon_body.as_object().unwrap());
+        assert!(!gen_pub.is_empty() && !gen_pub.starts_with("ks_"));
+        assert_eq!(
+            gen_ksid,
+            derive_scoped_kernel_session_id("managed:ak_attacker", &gen_pub)
+        );
     }
 }
