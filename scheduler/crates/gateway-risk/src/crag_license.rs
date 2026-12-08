@@ -1568,20 +1568,63 @@ fn try_shared_universal(
     Ok(Some(verdict))
 }
 
-fn read_slot_guest_machine_id(project_root: &Path, vm_id: &str) -> Option<String> {
-    let vm_json = project_root.join("vms").join(format!("{vm_id}.json"));
-    let meta = fs::symlink_metadata(&vm_json).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 512 * 1024 {
-        return None;
+fn is_kvm_runtime_type(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.eq_ignore_ascii_case("kvm")
+        || trimmed.eq_ignore_ascii_case("qemu")
+        || trimmed.eq_ignore_ascii_case("libvirt")
+}
+
+fn normalize_guest_machine_id(raw: &str) -> Option<String> {
+    let norm = raw.trim().replace('-', "").to_ascii_lowercase();
+    if norm.len() == 32 && norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(norm)
+    } else {
+        None
     }
-    let text = fs::read_to_string(&vm_json).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&text).ok()?;
-    val.get("fingerprint")
-        .and_then(|f| f.get("guest_machine_id"))
+}
+
+/// Read `(is_kvm, guest_machine_id)` from `vms/<vm_id>.json` without following symlinks,
+/// matching `isKvmRuntime` (`runtime-kind.mjs`) and `kvmGuestId` (`crag-license.mjs`).
+fn read_slot_vm_meta(project_root: &Path, vm_id: &str) -> (bool, Option<String>) {
+    let vm_json = project_root.join("vms").join(format!("{vm_id}.json"));
+    let Ok(meta) = fs::symlink_metadata(&vm_json) else {
+        return (false, None);
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 512 * 1024 {
+        return (false, None);
+    }
+    let Ok(text) = fs::read_to_string(&vm_json) else {
+        return (false, None);
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return (false, None);
+    };
+    let is_kvm = val
+        .get("runtime")
+        .and_then(|r| r.get("type"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.replace('-', "").to_ascii_lowercase())
+        .or_else(|| {
+            val.get("runtime_type")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .is_some_and(is_kvm_runtime_type);
+    let guest_mid = val
+        .get("fingerprint")
+        .and_then(|f| f.get("guest_machine_id"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            val.get("machine_profile")
+                .and_then(|m| m.get("guest_machine_id"))
+                .and_then(|v| v.as_str())
+        })
+        .map(|s| s.trim().replace('-', "").to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    (is_kvm, guest_mid)
 }
 
 fn load_verified_device(
@@ -1599,22 +1642,27 @@ fn load_verified_device(
     if machine.len() != 32 || !machine.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(CragLicenseVerdict::denied("license_unconfigured"));
     }
-    if let Some(guest_mid) = read_slot_guest_machine_id(project_root, vm.vm_id.as_str()) {
-        if guest_mid != machine.to_ascii_lowercase() {
-            return Err(CragLicenseVerdict::denied("license_binding_mismatch"));
-        }
-    } else if let Some(ref fp_mid) = vm.fingerprint_machine_id {
-        let norm_fp = fp_mid.trim().replace('-', "").to_ascii_lowercase();
-        // `VmRuntimeRecord.fingerprint_machine_id` is populated from `fingerprint.machine_id` /
-        // `machine_profile.machine_id`, which on 3-OS persona / official-CC slots is a 64-hex
-        // HMAC/SHA-256 identity distinct from the 32-hex Linux guest `/etc/machine-id`
-        // (`fingerprint.guest_machine_id`, see `src/lib/vm/crag-license.mjs:212-261`).
-        // Only cross-check when `fp_mid` is itself a 32-hex Linux machine-id.
-        if norm_fp.len() == 32
-            && norm_fp.bytes().all(|b| b.is_ascii_hexdigit())
-            && norm_fp != machine.to_ascii_lowercase()
-        {
-            return Err(CragLicenseVerdict::denied("license_binding_mismatch"));
+    let (disk_is_kvm, disk_guest_mid) = read_slot_vm_meta(project_root, vm.vm_id.as_str());
+    // Parity with `deviceContext` in `src/lib/vm/crag-license.mjs:246-260`:
+    // Docker slots bind `vms/<id>/machine-id` directly into `/etc/machine-id` and only verify
+    // `machine-id` against `device.json.machine_id_hash`. Only KVM guests cross-check
+    // `fingerprint.guest_machine_id` (falling back to legacy 32-hex `fingerprint_machine_id`).
+    if vm.is_kvm || disk_is_kvm {
+        let candidate_guest = vm
+            .guest_machine_id
+            .as_deref()
+            .map(|s| s.trim().replace('-', "").to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .or(disk_guest_mid)
+            .or_else(|| {
+                vm.fingerprint_machine_id
+                    .as_deref()
+                    .and_then(normalize_guest_machine_id)
+            });
+        match candidate_guest {
+            Some(guest_mid) if guest_mid == machine.to_ascii_lowercase() => {}
+            Some(_) => return Err(CragLicenseVerdict::denied("license_binding_mismatch")),
+            None => return Err(CragLicenseVerdict::denied("license_unconfigured")),
         }
     }
     let expected_hash = sha256_hex(machine.as_bytes());
@@ -2220,13 +2268,26 @@ mod tests {
             Some("license_expired")
         );
 
-        // Wrong vm.fingerprint_machine_id -> license_binding_mismatch
+        // Docker slot (`is_kvm = false`) skips fingerprint machine-id cross-check (Node SSOT parity).
         vm.fingerprint_machine_id =
             Some(CompactString::const_new("11111111111111111111111111111111"));
+        assert_eq!(
+            verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT),
+            CragLicenseVerdict::Allowed
+        );
+        // KVM slot (`is_kvm = true`) enforces guest machine-id binding.
+        vm.is_kvm = true;
         assert_eq!(
             verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT).code(),
             Some("license_binding_mismatch")
         );
+        vm.guest_machine_id = Some(CompactString::const_new("a1b2c3d4e5f60718293a4b5c6d7e8f90"));
+        assert_eq!(
+            verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT),
+            CragLicenseVerdict::Allowed
+        );
+        vm.is_kvm = false;
+        vm.guest_machine_id = None;
         vm.fingerprint_machine_id = None;
 
         // Host subscription with matching vs mismatched host machine-id file
@@ -2746,18 +2807,40 @@ mod tests {
             ..VmRuntimeRecord::default()
         };
 
-        // Without `vms/vm-13.json`: 64-hex persona machine_id must not falsely fail against 32-hex guest machine-id.
+        // 1. Docker slot (`is_kvm = false`): both 64-hex CC telemetry `fingerprint.machine_id`
+        //    and stale/differing 32-hex `guest_machine_id` are ignored (Docker binds `/etc/machine-id`
+        //    directly from `vms/<id>/machine-id`, matching `deviceContext` in `crag-license.mjs`).
         assert_eq!(
             verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT),
             CragLicenseVerdict::Allowed
         );
 
-        // With `vms/vm-13.json` carrying matching 32-hex `fingerprint.guest_machine_id` AND 64-hex `fingerprint.machine_id` -> Allowed.
         let vm_json = tmp.join("vms").join("vm-13.json");
         fs::write(
             &vm_json,
             serde_json::json!({
                 "id": "vm-13",
+                "runtime": { "type": "docker" },
+                "fingerprint": {
+                    "guest_machine_id": "11111111111111111111111111111111",
+                    "machine_id": "86a3d36488091877a1ea46a9cc91d4d6148cd35727dbee34ddfcde766152bd08"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT),
+            CragLicenseVerdict::Allowed
+        );
+
+        // 2. KVM slot (`runtime.type = "kvm"` on disk, even if `vm.is_kvm` wasn't set by caller):
+        //    matching `fingerprint.guest_machine_id` + 64-hex `fingerprint.machine_id` -> Allowed.
+        fs::write(
+            &vm_json,
+            serde_json::json!({
+                "id": "vm-13",
+                "runtime": { "type": "kvm" },
                 "fingerprint": {
                     "guest_machine_id": guest_mid,
                     "machine_id": "86a3d36488091877a1ea46a9cc91d4d6148cd35727dbee34ddfcde766152bd08"
@@ -2771,11 +2854,12 @@ mod tests {
             CragLicenseVerdict::Allowed
         );
 
-        // Tampered `fingerprint.guest_machine_id` in `vms/vm-13.json` -> license_binding_mismatch.
+        // 3. KVM slot with tampered `fingerprint.guest_machine_id` -> license_binding_mismatch.
         fs::write(
             &vm_json,
             serde_json::json!({
                 "id": "vm-13",
+                "runtime": { "type": "kvm" },
                 "fingerprint": {
                     "guest_machine_id": "11111111111111111111111111111111",
                     "machine_id": "86a3d36488091877a1ea46a9cc91d4d6148cd35727dbee34ddfcde766152bd08"
@@ -2789,13 +2873,26 @@ mod tests {
             Some("license_binding_mismatch")
         );
 
-        // Legacy slot (no `vms/vm-13.json`) with mismatched 32-hex `fingerprint_machine_id` -> still rejected.
+        // 4. KVM slot without `guest_machine_id` and only 64-hex `fingerprint_machine_id` -> license_unconfigured.
         fs::remove_file(&vm_json).unwrap();
+        vm.is_kvm = true;
+        assert_eq!(
+            verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT).code(),
+            Some("license_unconfigured")
+        );
+
+        // 5. Legacy KVM slot (no `vms/vm-13.json`) with mismatched 32-hex `fingerprint_machine_id` -> license_binding_mismatch.
         vm.fingerprint_machine_id =
             Some(CompactString::const_new("11111111111111111111111111111111"));
         assert_eq!(
             verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT).code(),
             Some("license_binding_mismatch")
+        );
+        // Matching `vm.guest_machine_id` takes precedence over stale `fingerprint_machine_id`.
+        vm.guest_machine_id = Some(CompactString::const_new(guest_mid));
+        assert_eq!(
+            verifier.check_slot(&tmp, &vm, VEC_ISSUED_AT),
+            CragLicenseVerdict::Allowed
         );
 
         let _ = fs::remove_dir_all(&tmp);

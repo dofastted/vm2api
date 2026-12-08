@@ -585,6 +585,14 @@ pub struct VmRuntimeRecord {
     pub owner_id: Option<CompactString>,
     pub schedulable: bool,
     pub fingerprint_machine_id: Option<CompactString>,
+    /// Linux guest `/etc/machine-id` recorded in `fingerprint.guest_machine_id`
+    /// (distinct from 64-hex CC telemetry `fingerprint.machine_id`).
+    #[serde(default)]
+    pub guest_machine_id: Option<CompactString>,
+    /// Whether this slot runs on a KVM hypervisor (`runtime.type` / `runtime_type`
+    /// in `kvm | qemu | libvirt`), matching `isKvmRuntime` in `src/lib/vm/runtime-kind.mjs`.
+    #[serde(default)]
+    pub is_kvm: bool,
     #[serde(default)]
     pub virtual_cwd: Option<String>,
     #[serde(default)]
