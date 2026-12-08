@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
   "release": "payload-2026.12.07-cli-node-2.1.337-ssot",
-  "crag_release": "payload-2026.12.07-crag-6.0.6",
+  "crag_release": "payload-2026.12.08-crag-6.0.7",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -160,15 +160,15 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v6.0.6-crag-v2",
-      "size": 818360,
-      "sha256": "8175ec4afaf1bf1b79cc5a9add325e02f217eb589d695f51abc5343c297ee81e"
+      "asset": "crag-v2-amd64-v6.0.7-crag-v2",
+      "size": 818376,
+      "sha256": "90fb3f43c37ffa066ce0d8074050e8467470e021846c0153eebdb9ccd985d434"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v6.0.6-crag-v2.payload.enc",
-      "size": 8947500,
-      "sha256": "b80bbd8aeae15bc7073d7bc5f13705f1186dca636f498c09121241c87e4c4130"
+      "asset": "crag-v2-amd64-v6.0.7-crag-v2.payload.enc",
+      "size": 9006900,
+      "sha256": "ef23b1625220d1ad9bbbfd6840ad7e2a921e9395b60f4ae556763b789d3aa8a6"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
@@ -178,9 +178,9 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v6.0.6-manifest.json",
+      "asset": "crag-v2-amd64-v6.0.7-manifest.json",
       "size": 3310,
-      "sha256": "293038cd3a1d49fcb96c7cb1c620ad18146c45ed02670707b292dc4ecbdcf937"
+      "sha256": "5f26e23d000c60325020b11f464f29a8ad1417f7de909909a91973263b48ad9f"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
@@ -191,8 +191,8 @@
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 203360673,
-      "sha256": "aa419e79131eabc706c0fd9795dc46e7b12c890ff50c97534a3513c1b7b4cd16"
+      "size": 203419742,
+      "sha256": "f305926b177d2bcbf9126c64a29077caf0a60a3757faa1a7408315933b40ea64"
     }
   ]
 }

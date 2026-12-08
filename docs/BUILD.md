@@ -88,12 +88,14 @@ npm ci
 pnpm -C web install --frozen-lockfile
 
 npm run fetch:payload     # bin/kin-{kernel,codex-kernel,oauth-auth,computer,worker,egress,slot-gate}、share/wrap-cli、share/crag（传 --skip-os 可跳过 share/os/crag-debian13；传 --crag-debian13 仅拉 OS 资产）
-npm run build:scheduler   # bin/kin-scheduler（Rust 1.86.0，等价于 cd scheduler && cargo build --release --locked --bin kin-scheduler）
+npm run build:scheduler   # bin/kin-scheduler（Rust 1.86.0，等价于 cd scheduler && cargo +1.86.0 build --release --locked --bin kin-scheduler）
 npm run build:gateway     # bin/kin-gateway（可选实验 Rust 网关，默认关闭）
 CGO_ENABLED=0 go build -trimpath -o bin/kin-api-kernel ./api-kernel/cmd/kin-api-kernel
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/kin-redact ./redact/cmd/kin-redact
 npm run build:web         # web/dist
 ```
+
+> **本地 Rust 共享编译缓存（推荐）**：安装 `mise`（`>= 2026.9.2`）并执行 `mise use --global --tool-option mr_boxington=true rust mr-boxington` 后，进入 `scheduler/` 会自动读取 [`scheduler/mise.toml`](../scheduler/mise.toml)（锁定 Rust `1.86.0` 并启用 `mr-boxington`/`mbx` 共享缓存与托管 `target` 软链接，跨 worktree 复用产物并按预算自动 GC）。请勿手动设置 `CARGO_TARGET_DIR` 覆盖托管目录；需要手动清理当前工作区可执行 `mbx clean`，单次绕过用 `MBX_DISABLE=1 cargo ...`；在 `mise` 下手动切换工具链请用 `cargo +1.86.0`（或 `MISE_RUST_VERSION=1.86.0`），不要依赖 `RUSTUP_TOOLCHAIN`。未安装 `mise` 时直接使用 `rustup` 的 `cargo +1.86.0` 即可。
 
 `bin/kin-scheduler`（及可选 `bin/kin-gateway`）、`bin/kin-api-kernel` 与 `bin/kin-redact` 为开源自编控制面二进制，不随 `deploy/payload.json` 或 GitHub Release 附件分发：Docker 部署由镜像多阶段构建自动编入并在启动时同步到 `bin/`；本机 Node / systemd 部署必须先按上文自编（也可用 `KIN_SCHEDULER_BIN`、`KIN_GATEWAY_BIN`、`KIN_API_KERNEL_BIN`、`KIN_REDACT_BIN` 指定绝对路径）。早期 Legacy 实验 `protofront/`（`kin-proto-front`）已从仓库移除；Node 旧调度残余、协议转换/整流链、旧风控前置及本地缓存业务代码亦已归为 Legacy，计划在 `1.5.15`（`v1.5.150` 系列）版本之后全面下线。缺少可执行 `kin-scheduler` 时，全部推理数据面按 fail-closed 返回 `503`（`/health` 仍返回 `200`）。
 

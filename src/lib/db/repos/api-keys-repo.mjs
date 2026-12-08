@@ -214,6 +214,19 @@ const SQLITE_RECORD_USAGE_SQL = `
   WHERE id = ?9 AND deleted_at IS NULL
 `
 
+const PG_MARK_QUOTA_EXHAUSTED_SQL = `
+  UPDATE api_keys
+  SET status = 'quota_exhausted', updated_at = $1::text
+  WHERE id = $2 AND status = 'active' AND deleted_at IS NULL
+  RETURNING *
+`
+
+const SQLITE_MARK_QUOTA_EXHAUSTED_SQL = `
+  UPDATE api_keys
+  SET status = 'quota_exhausted', updated_at = ?1
+  WHERE id = ?2 AND status = 'active' AND deleted_at IS NULL
+`
+
 export class ApiKeysRepo {
   constructor(db = getDb(), { pgPool = null } = {}) {
     this.db = db
@@ -229,6 +242,9 @@ export class ApiKeysRepo {
     `)
     this._delete = db.prepare('DELETE FROM api_keys WHERE id = ?')
     this._recordUsage = db.prepare(this._isPostgresDb ? PG_RECORD_USAGE_SQL : SQLITE_RECORD_USAGE_SQL)
+    this._markQuotaExhausted = db.prepare(
+      this._isPostgresDb ? PG_MARK_QUOTA_EXHAUSTED_SQL : SQLITE_MARK_QUOTA_EXHAUSTED_SQL,
+    )
   }
 
   _resolvePgPool() {
@@ -383,6 +399,24 @@ export class ApiKeysRepo {
     }
     const info = this._recordUsage.run(...params)
     if (!info?.changes) return null
+    return this.getById(id)
+  }
+
+  /**
+   * Atomically transition `status` from `'active'` to `'quota_exhausted'` without
+   * a full-row `UPDATE` that could clobber concurrent async usage flushes or admin edits.
+   */
+  markQuotaExhausted(id, { nowMs = Date.now() } = {}) {
+    const now = new Date(Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now()).toISOString()
+    if (this._isPostgresDb) {
+      const row = this._markQuotaExhausted.get(now, id)
+      if (row) {
+        this.db._recordMutation?.(PG_MARK_QUOTA_EXHAUSTED_SQL)
+        return rowToRec(row)
+      }
+      return this.getById(id)
+    }
+    this._markQuotaExhausted.run(now, id)
     return this.getById(id)
   }
 

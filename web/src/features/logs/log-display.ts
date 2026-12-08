@@ -348,6 +348,108 @@ export function actualCacheRate(row: UsageLogRow): number | null {
   return total > 0 ? row.cacheReadInputTokens / total : null
 }
 
+export type CacheReadTokenTier =
+  | 'none'
+  | 'low'
+  | 't100k'
+  | 't200k'
+  | 't300k'
+  | 't400k'
+  | 't500k'
+  | 't750k'
+  | 't1m'
+  | 't2m'
+
+export interface CacheReadTokenStyle {
+  tier: CacheReadTokenTier
+  className: string
+  label: string
+}
+
+const CACHE_READ_TOKEN_STYLES: Record<CacheReadTokenTier, CacheReadTokenStyle> =
+  {
+    none: {
+      tier: 'none',
+      label: '0',
+      className: 'text-muted-foreground',
+    },
+    low: {
+      tier: 'low',
+      label: '<100K',
+      className: 'text-foreground/80',
+    },
+    t100k: {
+      tier: 't100k',
+      label: '100K+',
+      className: 'text-teal-600 dark:text-teal-400',
+    },
+    t200k: {
+      tier: 't200k',
+      label: '200K+',
+      className: 'text-sky-600 dark:text-sky-400 font-medium',
+    },
+    t300k: {
+      tier: 't300k',
+      label: '300K+',
+      className: 'text-indigo-600 dark:text-indigo-400 font-medium',
+    },
+    t400k: {
+      tier: 't400k',
+      label: '400K+',
+      className: 'text-amber-600 dark:text-amber-400 font-semibold',
+    },
+    t500k: {
+      tier: 't500k',
+      label: '500K+',
+      className: 'text-orange-600 dark:text-orange-400 font-semibold',
+    },
+    t750k: {
+      tier: 't750k',
+      label: '750K+',
+      className: 'text-rose-600 dark:text-rose-400 font-semibold',
+    },
+    t1m: {
+      tier: 't1m',
+      label: '1M+',
+      className:
+        'text-fuchsia-700 dark:text-fuchsia-300 font-bold rounded bg-fuchsia-100/75 px-1 dark:bg-fuchsia-950/55',
+    },
+    t2m: {
+      tier: 't2m',
+      label: '2M+',
+      className:
+        'text-purple-800 dark:text-purple-200 font-bold rounded bg-purple-100/85 px-1 ring-1 ring-purple-400/50 dark:bg-purple-950/70 dark:ring-purple-500/50',
+    },
+  }
+
+/** 按缓存读取 token 数量返回单调递进的视觉档位（SSOT）。 */
+export function cacheReadTokenTier(
+  tokens: number | null | undefined
+): CacheReadTokenTier {
+  if (tokens == null || !Number.isFinite(tokens) || tokens <= 0) return 'none'
+  if (tokens < 100_000) return 'low'
+  if (tokens < 200_000) return 't100k'
+  if (tokens < 300_000) return 't200k'
+  if (tokens < 400_000) return 't300k'
+  if (tokens < 500_000) return 't400k'
+  if (tokens < 750_000) return 't500k'
+  if (tokens < 1_000_000) return 't750k'
+  if (tokens < 2_000_000) return 't1m'
+  return 't2m'
+}
+
+/** 返回缓存读取 token 档位、可读标签及高对比度（明暗双主题 AA）样式类。 */
+export function cacheReadTokenStyle(
+  tokens: number | null | undefined
+): CacheReadTokenStyle {
+  return CACHE_READ_TOKEN_STYLES[cacheReadTokenTier(tokens)]
+}
+
+/** 返回缓存读取 token 对应的 Tailwind 颜色样式类。 */
+export function cacheReadTokenClass(tokens: number | null | undefined): string {
+  return cacheReadTokenStyle(tokens).className
+}
+
 /**
  * 面板展示用「实际输入 Token」：包含未缓存输入、缓存写入、缓存读取，
  * 以及后端从上游原始 usage 还原的注入提示词 token（仅展示，不动计费）。
@@ -657,6 +759,9 @@ const VIA_LABELS: Record<string, string> = {
   'go-worker-pool': 'Go 调度池 (go-worker-pool)',
   'rust-kernel': 'Rust 内核 (rust-kernel)',
   'crag-kernel': 'CRAG 内核 (crag-kernel)',
+  'crag-uds': 'CRAG 内核 (crag-uds)',
+  'codex-uds': 'Codex 内核 (codex-uds)',
+  'api-direct': 'API 直连 (api-direct)',
   craggemini: 'CRAGGemini (craggemini)',
   'crag-gemini': 'CRAGGemini (crag-gemini)',
   gemini_api_key: 'Gemini API Key (gemini_api_key)',

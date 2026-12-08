@@ -3,11 +3,12 @@
  * Usage reaching this module is treated as DISJOINT after normalizeUsage:
  * input_tokens excludes cache read/write.
  */
+import { UNPRICED_MODEL } from '../db/repos/usage-log-preds.mjs'
 import { extractOpenaiUsage, isOpenaiWireUsage } from '../protocol/openai-usage.mjs'
 import { resolvePrice } from './price-catalog.mjs'
 
 export const PRICING_CURRENCY = 'USD'
-export const UNPRICED_MODEL = 'unpriced'
+export { UNPRICED_MODEL }
 
 /** Response `usage.speed` is authoritative; request `speed` is the fallback. */
 export function billedSpeed(usage = {}) {
@@ -274,7 +275,7 @@ export function channelBillingMultiplier(pricingKey, opts = null) {
   if (!opts || typeof opts !== 'object') return 1
   const via = typeof opts.via === 'string' ? opts.via.trim().toLowerCase() : ''
   const authMethod = typeof opts.authMethod === 'string' ? opts.authMethod.trim().toLowerCase() : ''
-  const isGeminiOAuth = via === 'craggemini' || authMethod === 'oauth'
+  const isGeminiOAuth = via === 'craggemini' || via === 'gemini-images' || authMethod === 'oauth'
   if (!isGeminiOAuth) return 1
   return GEMINI_OAUTH_MODEL_MULTIPLIERS[pricingKey] ?? 1
 }

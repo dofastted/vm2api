@@ -28,8 +28,10 @@ import {
   DATA_COL_MAX_WIDTH,
   DATA_COL_MIN_WIDTH,
   DATA_COL_WIDTHS_STORAGE_KEY,
+  FIRST_COL_DEFAULT_MIN,
   FIRST_COL_MAX_WIDTH,
   FIRST_COL_MIN_WIDTH,
+  FIRST_COL_MOBILE_WIDTH,
   FIRST_COL_STORAGE_KEY,
   formatGeminiGeoChip,
   nextDataColWidthForKey,
@@ -64,6 +66,10 @@ import {
   writeColOrder,
 } from './vm-table-columns'
 
+let mockIsMobile = false
+vi.mock('@/hooks/use-mobile', () => ({
+  useIsMobile: () => mockIsMobile,
+}))
 vi.mock('./vm-actions-context', () => ({
   useVmActions: () => ({
     openSupplierTag: vi.fn(),
@@ -461,7 +467,8 @@ describe('VM row interaction and health', () => {
         <VmSchedulingEditor vm={vm} />
       </QueryClientProvider>
     )
-    expect(editor).toContain('默认控制同时占用的物理执行位数')
+    expect(editor).toContain('控制每台 VM 的物理执行位数')
+    expect(editor).toContain('已成功对话在空闲窗口内保持粘性占座')
     expect(editor).toContain('跟随 · 6')
     expect(editor).toMatch(/<select[^>]*aria-label="每会话子代理上限"/)
     expect(editor).toContain('<option value="20">20</option>')
@@ -3194,5 +3201,88 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     expect(verifyDetail).toContain(
       'href="https://accounts.google.com/v3/signin/challenge?id=ui1"'
     )
+  })
+
+  it('caps the first column to a compact truncating track on mobile without changing desktop layout', () => {
+    expect(
+      buildVmTableGridTemplate(false, null, {}, false, DEFAULT_COL_ORDER, true)
+    ).toMatch(new RegExp(`^34px ${FIRST_COL_MOBILE_WIDTH}px `))
+    expect(
+      buildVmTableGridTemplate(true, 420, {}, false, DEFAULT_COL_ORDER, true)
+    ).toMatch(new RegExp(`^34px 34px ${FIRST_COL_MOBILE_WIDTH}px `))
+    expect(
+      buildVmTableMinWidth(false, null, {}, false, DEFAULT_COL_ORDER, true)
+    ).toBe(
+      buildVmTableMinWidth(false, null) -
+        (FIRST_COL_DEFAULT_MIN - FIRST_COL_MOBILE_WIDTH)
+    )
+    expect(
+      buildVmTableGridTemplate(false, null, {}, false, DEFAULT_COL_ORDER, false)
+    ).toMatch(/^34px minmax\(240px,max-content\) /)
+
+    const sampleVm: Partial<Vm> = {
+      id: 'vm-01',
+      name: 'us-east-claude-max-01',
+      email: 'alpha.very-long-account-name@example.com',
+      has_token: true,
+      subscription_type: 'max',
+      proxy: {
+        id: 'px-1',
+        host: '198.51.100.10',
+        port: 1080,
+        label: 'us-east-resi-01',
+        status: 'ok',
+        latency_ms: 42,
+      },
+    }
+
+    const desktopHtml = render(sampleVm)
+    expect(desktopHtml).toContain('data-first-col-mode="auto"')
+    expect(desktopHtml).toContain(
+      'grid-template-columns:34px minmax(240px,max-content)'
+    )
+    expect(desktopHtml).toContain('data-unpinned-exit-overlay="true"')
+    expect(desktopHtml).toContain('data-col-resizer="first"')
+
+    mockIsMobile = true
+    try {
+      const mobileHtml = withStorage({ [FIRST_COL_STORAGE_KEY]: '420' }, () =>
+        render(sampleVm)
+      )
+      expect(mobileHtml).toContain('data-first-col-mode="mobile"')
+      expect(mobileHtml).toContain(
+        `grid-template-columns:34px ${FIRST_COL_MOBILE_WIDTH}px `
+      )
+      expect(mobileHtml).not.toContain('minmax(240px,max-content)')
+      expect(mobileHtml).toContain('data-slot-code="vm-01"')
+      expect(mobileHtml).toMatch(
+        /class="font-semibold min-w-0 flex-1 truncate"[^>]*>alpha\.very-long-account-name@example\.com<\/span>/
+      )
+      expect(mobileHtml).not.toContain('data-unpinned-exit-overlay')
+      expect(mobileHtml).not.toContain('data-col-resizer="first"')
+      expect(mobileHtml).not.toContain('还原首列宽度')
+
+      const mobileOpsSelectionHtml = renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <VmTable
+            vms={[{ id: 'vm-01', name: 'only-custom-name' }]}
+            theme='ops'
+            selection={{
+              selectedIds: new Set(),
+              onToggle: () => undefined,
+              onToggleMany: () => undefined,
+            }}
+          />
+        </QueryClientProvider>
+      )
+      expect(mobileOpsSelectionHtml).toContain(
+        `grid-template-columns:34px 34px ${FIRST_COL_MOBILE_WIDTH}px `
+      )
+      expect(mobileOpsSelectionHtml).toMatch(
+        /class="font-semibold min-w-0 truncate flex-1"[^>]*>only-custom-name<\/span>/
+      )
+    } finally {
+      mockIsMobile = false
+    }
   })
 })

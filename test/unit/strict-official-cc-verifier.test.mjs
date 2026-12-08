@@ -1461,3 +1461,113 @@ test('Windows PowerShell mode satisfies shell core-tool requirement alongside Ba
   assert.equal(spoofedRes.tier, 'spoofed_cc')
   assert.ok(spoofedRes.failReasons.includes('fp3_mismatch'))
 })
+
+test('Desktop Chat & Cowork local-agent accepts official-only non-core toolsets while keeping spoofer boundaries (#3054)', () => {
+  for (const name of ['ArtifactCheck', 'ArtifactComments', 'ArtifactData']) {
+    assert.equal(OFFICIAL_CLAUDE_CODE_TOOL_NAMES.has(name), true, name)
+    assert.equal(isOfficialClaudeToolName(name, { name }), true, name)
+  }
+  assert.equal(isOfficialClaudeToolName('mcp__OpenClaw__exec', { name: 'mcp__OpenClaw__exec' }), false)
+  assert.equal(detectCloneHarness({}, { tools: [{ name: 'mcp__OpenClaw__exec' }] }), 'openclaw')
+
+  const userText = 'Explain this system diagram and draft a summary artifact.'
+  const desktopChatTools = [
+    { name: 'Agent', input_schema: { type: 'object' } },
+    { name: 'Artifact', input_schema: { type: 'object' } },
+    { name: 'ArtifactCheck', input_schema: { type: 'object' } },
+    { name: 'ArtifactComments', input_schema: { type: 'object' } },
+    { name: 'ArtifactData', input_schema: { type: 'object' } },
+    { name: 'AskUserQuestion', input_schema: { type: 'object' } },
+    { name: 'DeferredToolPlaceholder', input_schema: { type: 'object' } },
+    { name: 'TodoWrite', input_schema: { type: 'object' } },
+    { name: 'ToolSearch', input_schema: { type: 'object' } },
+    { name: 'WebFetch', input_schema: { type: 'object' } },
+    { name: 'WebSearch', input_schema: { type: 'object' } },
+    { name: 'mcp__cowork__list_files', input_schema: { type: 'object' } },
+  ]
+  assert.equal(hasStandardOfficialCoreTools(desktopChatTools), false)
+
+  const directHeaders = makeDirectHeaders({
+    'user-agent': 'claude-cli/2.1.335 (external, local-agent, agent-sdk/0.3.335)',
+    'x-stainless-os': 'Windows',
+    'anthropic-client-platform': 'desktop_app',
+    'anthropic-client-version': '1.2.3',
+  })
+  const directBody = {
+    model: 'claude-opus-5-5',
+    max_tokens: 32000,
+    stream: true,
+    system: [
+      { type: 'text', text: billingLine('2.1.335', userText, 'local-agent') },
+      { type: 'text', text: "You are a Claude agent, built on Anthropic's Claude Agent SDK." },
+      {
+        type: 'text',
+        text: '<application_details>\nClaude is powering Cowork mode on desktop.\n</application_details>',
+      },
+    ],
+    tools: desktopChatTools,
+    metadata: { user_id: VALID_USER_ID },
+    messages: [{ role: 'user', content: [{ type: 'text', text: userText }] }],
+  }
+
+  const directVerdict = verifyOfficialClaudeCode(directHeaders, directBody)
+  assert.equal(directVerdict.official, true, JSON.stringify(directVerdict))
+  assert.equal(directVerdict.tier, 'official_direct')
+  assert.equal(
+    isClaudeCodeFamilyRequest(directHeaders, directBody, { routing: { compatibility: { claude_code_only: true } } }),
+    true,
+  )
+  assert.equal(
+    isClaudeCodeFamilyRequest(
+      directHeaders,
+      { ...directBody, tools: [] },
+      { routing: { compatibility: { claude_code_only: true } } },
+    ),
+    false,
+  )
+  assert.equal(
+    isClaudeCodeFamilyRequest(
+      makeDirectHeaders({ 'user-agent': 'claude-cli/2.1.335 (external, cli)' }),
+      {
+        ...directBody,
+        system: [
+          { type: 'text', text: billingLine('2.1.335', userText, 'cli') },
+          { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+        ],
+      },
+      { routing: { compatibility: { claude_code_only: true } } },
+    ),
+    false,
+  )
+
+  // Proxied Tier 3a Cowork local-agent without Bash/Read/Edit also passes when verified
+  const proxiedHeaders = {
+    'user-agent': 'Go-http-client/2.0',
+    'anthropic-version': '2023-06-01',
+    'anthropic-beta': 'claude-code-20250219',
+  }
+  const proxiedVerdict = verifyOfficialClaudeCode(proxiedHeaders, directBody, { detectProxiedOfficialCc: true })
+  assert.equal(proxiedVerdict.official, true, JSON.stringify(proxiedVerdict))
+  assert.equal(proxiedVerdict.tier, 'official_proxied')
+
+  // Spoofer / non-official tool mixed into Desktop local-agent tools MUST fail closed with missing_standard_tools
+  const pollutedDirect = verifyOfficialClaudeCode(directHeaders, {
+    ...directBody,
+    tools: [...desktopChatTools, { name: 'read_file', input_schema: { type: 'object' } }],
+  })
+  assert.equal(pollutedDirect.official, false)
+  assert.equal(pollutedDirect.tier, 'spoofed_cc')
+  assert.ok(pollutedDirect.failReasons.includes('missing_standard_tools'))
+
+  const pollutedProxied = verifyOfficialClaudeCode(
+    proxiedHeaders,
+    {
+      ...directBody,
+      tools: [...desktopChatTools, { name: 'bash_exec', input_schema: { type: 'object' } }],
+    },
+    { detectProxiedOfficialCc: true },
+  )
+  assert.equal(pollutedProxied.official, false)
+  assert.equal(pollutedProxied.tier, 'third_party')
+  assert.ok(pollutedProxied.failReasons.includes('missing_standard_tools'))
+})

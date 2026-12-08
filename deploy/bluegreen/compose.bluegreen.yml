@@ -7,6 +7,8 @@ services:
     stop_grace_period: 3700s
     environment:
       PORT: "${BG_PORT}"
+      # kin-gateway 内嵌 Node 按颜色隔离 loopback 端口（18788/18789），避免与宿主 PORT 及另一颜色冲突
+      KIN_NODE_INTERNAL_PORT: "1${BG_PORT}"
       VM2API_CONTAINER_NAME: ${BG_NAME:-vm2api}-${BG_COLOR}
       KIN_BG_COLOR: "${BG_COLOR}"
       KIN_SHUTDOWN_DRAIN_TIMEOUT_MS: "${BG_DRAIN_MS:-3600000}"

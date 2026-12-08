@@ -3,6 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import http from 'node:http'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import {
@@ -62,6 +63,7 @@ test('only successful native login exposes its fresh private grant', async () =>
   const bin = path.join(root, 'claude')
   const config = path.join(root, 'login')
   const launch = nativeLoginLaunch(bin, config)
+  assert.ok(launch.env.includes('CLAUDE_CODE_FULL_SIGN_IN_LINK=1'))
   assert.equal(
     launch.env.some((pair) => pair.startsWith('CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=')),
     false,
@@ -362,4 +364,52 @@ test('auth readiness stages and resolves dynamic 2.1.337 Claude binary on fresh 
     resolveAuthLoginClaude({ id: 'vm-node', node_id: 'node-a', runtime: { arch } }, { projectRoot: root }),
     '/opt/kin-live/crag-v2/claude-code-2.1.337/claude',
   )
+})
+
+test('assertAuthLoginReady passes a 30s timeoutMs to execCapture instead of the 10s default', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-auth-login-timeout-'))
+  const arch = process.arch === 'arm64' ? 'arm64' : 'amd64'
+  seedEncryptedPackage(root, { arch, claudeVersion: '2.1.337' })
+  const sockets = new Set()
+  const engine = http.createServer(async (req, res) => {
+    for await (const _chunk of req) {
+      // drain
+    }
+    res.setHeader('content-type', 'application/json')
+    if (req.url === '/containers/kin-99/exec') {
+      res.writeHead(201).end(JSON.stringify({ Id: 'c'.repeat(64) }))
+    } else if (req.url === `/exec/${'c'.repeat(64)}/start`) {
+      res.writeHead(200).end()
+    } else if (req.url === `/exec/${'c'.repeat(64)}/json`) {
+      res.writeHead(200).end(JSON.stringify({ Running: false, ExitCode: 0 }))
+    } else {
+      res.writeHead(404).end('{}')
+    }
+  })
+  engine.on('connection', (socket) => {
+    sockets.add(socket)
+    socket.on('close', () => sockets.delete(socket))
+  })
+  await new Promise((resolve) => engine.listen(0, '127.0.0.1', resolve))
+  const origConnect = net.connect
+  t.mock.method(net, 'connect', (...args) =>
+    args[0] === '/var/run/docker.sock' ? origConnect(engine.address().port, '127.0.0.1') : origConnect(...args),
+  )
+  const delays = []
+  const origSetTimeout = globalThis.setTimeout
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...rest) => {
+    delays.push(ms)
+    return origSetTimeout(fn, ms, ...rest)
+  })
+  t.after(async () => {
+    for (const s of sockets) s.destroy()
+    await new Promise((resolve) => engine.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  const vm = { id: 'vm-99', dataplane: 'wrap', runtime: { arch } }
+  const bin = await assertAuthLoginReady(root, vm, { inspect: () => ({ running: true }) })
+  assert.equal(bin, '/home/kincli/.kin/crag-v2/claude-code-2.1.337/claude')
+  assert.ok(delays.includes(30_000), `expected 30000ms execCapture timeout, got ${JSON.stringify(delays)}`)
+  assert.equal(delays.includes(10_000), false, `must not fall back to 10000ms default: ${JSON.stringify(delays)}`)
 })

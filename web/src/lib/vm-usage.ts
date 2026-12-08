@@ -60,11 +60,68 @@ export function billingRowSlot(
   return vm.account_uuid === row.account_id ? vm : undefined
 }
 
+function mergeUsageAccountRows(rows: UsageAccountRow[]): UsageAccountRow {
+  if (rows.length === 1) return rows[0]
+  const out: UsageAccountRow = { ...rows[0] }
+  const sumNum = (pick: (r: UsageAccountRow) => unknown) =>
+    rows.reduce((acc, r) => acc + num(pick(r)), 0)
+  out.requests = sumNum((r) => r.requests)
+  out.total_cost = sumNum((r) => r.total_cost)
+  out.total_tokens = sumNum((r) => r.total_tokens)
+  out.today_cost = sumNum((r) => r.today?.total_cost ?? r.today_cost)
+  out.today_requests = sumNum((r) => r.today?.requests ?? r.today_requests)
+  out.today_tokens = sumNum((r) => r.today_tokens)
+  out.today_input_tokens = sumNum(
+    (r) => r.today?.input_tokens ?? r.today_input_tokens
+  )
+  out.today_output_tokens = sumNum(
+    (r) => r.today?.output_tokens ?? r.today_output_tokens
+  )
+  out.today_cache_read_tokens = sumNum(
+    (r) => r.today?.cache_read_tokens ?? r.today_cache_read_tokens
+  )
+  out.today_cache_creation_tokens = sumNum(
+    (r) => r.today?.cache_creation_tokens ?? r.today_cache_creation_tokens
+  )
+  out.window_5h_cost = sumNum((r) => r.window_5h_cost)
+  out.window_5h_requests = sumNum((r) => r.window_5h_requests)
+  out.window_5h_tokens = sumNum((r) => r.window_5h_tokens)
+  out.window_7d_cost = sumNum((r) => r.window_7d_cost)
+  out.window_7d_requests = sumNum((r) => r.window_7d_requests)
+  out.window_7d_success = sumNum((r) => r.window_7d_success)
+  out.window_7d_errors = sumNum((r) => r.window_7d_errors)
+  out.window_7d_tokens = sumNum((r) => r.window_7d_tokens)
+  out.today = {
+    requests: out.today_requests,
+    total_cost: out.today_cost,
+    input_tokens: out.today_input_tokens,
+    output_tokens: out.today_output_tokens,
+    cache_read_tokens: out.today_cache_read_tokens,
+    cache_creation_tokens: out.today_cache_creation_tokens,
+  }
+  return out
+}
+
 export function usageAccountForVm(
   vm: Vm | null | undefined,
   accounts: UsageAccountRow[] | undefined
 ): UsageAccountRow | null {
   if (!vm || !accounts?.length) return null
+  if (vm.gemini) {
+    const rawId = String(vm.id || '')
+    const bareId = rawId.startsWith('gemini:')
+      ? rawId.slice('gemini:'.length)
+      : rawId
+    const canonicalId = bareId ? `gemini:${bareId}` : ''
+    const matched = accounts.filter(
+      (a) =>
+        a.vm_id === bareId ||
+        a.vm_id === canonicalId ||
+        a.account_id === bareId ||
+        a.account_id === canonicalId
+    )
+    return matched.length ? mergeUsageAccountRows(matched) : null
+  }
   if (vm.account_uuid) {
     const byUuid = accounts.find((a) => a.account_id === vm.account_uuid)
     if (byUuid) return byUuid
@@ -251,9 +308,23 @@ export function vmWindowTokens(
   }
 }
 
+function hasLifecycleUsage(
+  lc: CredentialLifecycleSummary | null | undefined
+): boolean {
+  if (!lc) return false
+  return (
+    num(lc.requests) > 0 || num(lc.total_cost) > 0 || num(lc.total_tokens) > 0
+  )
+}
+
+function shouldUseLifecycleTotals(vm: Vm): boolean {
+  if (vm.credential_lifecycle == null) return false
+  return hasLifecycleUsage(vm.credential_lifecycle) || !vm.lifetime_usage
+}
+
 export function vmTotalCost(vm: Vm, accounts?: UsageAccountRow[]): number {
-  if (vm.credential_lifecycle != null) {
-    return num(vm.credential_lifecycle.total_cost)
+  if (shouldUseLifecycleTotals(vm)) {
+    return num(vm.credential_lifecycle?.total_cost)
   }
   if (vm.lifetime_usage) return num(vm.lifetime_usage.cost)
   return Math.max(
@@ -264,8 +335,8 @@ export function vmTotalCost(vm: Vm, accounts?: UsageAccountRow[]): number {
 
 /** 累计 token，与 `vmTotalCost` 同源同取舍。 */
 export function vmTotalTokens(vm: Vm, accounts?: UsageAccountRow[]): number {
-  if (vm.credential_lifecycle != null) {
-    return num(vm.credential_lifecycle.total_tokens)
+  if (shouldUseLifecycleTotals(vm)) {
+    return num(vm.credential_lifecycle?.total_tokens)
   }
   if (vm.lifetime_usage) return num(vm.lifetime_usage.tokens)
   return Math.max(
@@ -276,8 +347,8 @@ export function vmTotalTokens(vm: Vm, accounts?: UsageAccountRow[]): number {
 
 /** 累计请求数，与 `vmTotalCost` 同源同取舍。 */
 export function vmTotalRequests(vm: Vm, accounts?: UsageAccountRow[]): number {
-  if (vm.credential_lifecycle != null) {
-    return num(vm.credential_lifecycle.requests)
+  if (shouldUseLifecycleTotals(vm)) {
+    return num(vm.credential_lifecycle?.requests)
   }
   if (vm.lifetime_usage?.requests != null) {
     return num(vm.lifetime_usage.requests)
@@ -342,7 +413,7 @@ export function vmCostLedger(
 ): VmLedgerRow[] {
   const cost = vmWindowCosts(vm, accounts)
   const tok = vmWindowTokens(vm, accounts)
-  const hasLifecycle = vm.credential_lifecycle != null
+  const hasLifecycle = shouldUseLifecycleTotals(vm)
   return [
     { key: '5h', label: '5H', cost: cost.h5, tokens: tok.h5 },
     { key: '7d', label: '7D', cost: cost.d7, tokens: tok.d7 },

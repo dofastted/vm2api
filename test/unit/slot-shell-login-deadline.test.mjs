@@ -112,8 +112,8 @@ function buildLoginHarness(t, { vmId = 'vm-01', runtime = 'docker', stallInspect
   return { root, engine, sockets, probe }
 }
 
-async function openLoginShell(t, harness, { importOauth }) {
-  const shell = createSlotShell({ projectRoot: harness.root, logger: { warn() {} }, importOauth })
+async function openLoginShell(t, harness, { importOauth, heartbeatIntervalMs } = {}) {
+  const shell = createSlotShell({ projectRoot: harness.root, logger: { warn() {} }, importOauth, heartbeatIntervalMs })
   const panel = http.createServer()
   panel.on('upgrade', (req, socket, head) => shell.handleUpgrade(req, socket, head))
   for (const server of [harness.engine, panel]) {
@@ -495,4 +495,138 @@ test('interactive shell applies high-water backpressure when client cannot drain
   ws.close(1000)
   await once(ws, 'close')
   await until(() => shell.liveShellTokens().length === 0)
+})
+
+test('client ping replies with pong and valid client frames reset missedPongs without protocol pong', async (t) => {
+  const { shell, intervals, open } = await fixture(t)
+  const { ws, closed, first } = await open({ autoPong: false })
+  await first
+  let appPongs = 0
+  ws.on('message', (raw, isBinary) => {
+    if (isBinary) return
+    try {
+      if (JSON.parse(String(raw)).t === 'pong') appPongs += 1
+    } catch {}
+  })
+  // Exceed both default (3) and login (20) missed-pong limits at 30ms interval
+  // while sending only application-level frames (no RFC 6455 pong).
+  for (let i = 0; i < 24; i += 1) {
+    if (i % 3 === 0) ws.send(JSON.stringify({ t: 'ping' }))
+    else if (i % 3 === 1) ws.send(JSON.stringify({ t: 'r', c: 80, r: 24 }))
+    else ws.send(JSON.stringify({ t: 'd', d: '' }))
+    await delay(30)
+  }
+  assert.equal(ws.readyState, WebSocket.OPEN, 'valid client frames must keep the login socket alive')
+  assert.ok(appPongs >= 6, `expected application pong replies, got ${appPongs}`)
+  const echoed = once(ws, 'message', { signal: AbortSignal.timeout(1000) })
+  ws.send(JSON.stringify({ t: 'd', d: 'still-alive\r' }))
+  assert.equal(String((await echoed)[0]), 'still-alive\r')
+  ws.close(1000)
+  await closed
+  await until(() => shell.liveShellTokens().length === 0)
+  assert.equal(intervals.size, 0)
+})
+
+test('login shell tolerates far more missed pongs than interactive shell before reaping', async (t) => {
+  const { shell, open } = await fixture(t)
+  const quietLogin = await open({ autoPong: false })
+  await quietLogin.first
+  // At 30ms interval, 3 missed pongs would kill the socket by ~120ms; login tolerates 20 (~600ms).
+  await delay(210)
+  assert.equal(quietLogin.ws.readyState, WebSocket.OPEN, 'login shell must survive brief missed-pong windows')
+  await Promise.race([
+    quietLogin.closed,
+    delay(1500).then(() => assert.fail('login shell must still reap after 20 missed pongs')),
+  ])
+  await until(() => shell.liveShellTokens().length === 0)
+})
+
+test('heartbeat stays active during login commit onEnd and clears before ws.close', async (t) => {
+  process.env.KIN_LOGIN_COMMIT_DEADLINE_MS = '30000'
+  t.after(() => delete process.env.KIN_LOGIN_COMMIT_DEADLINE_MS)
+  const intervals = new Set()
+  const origSetInterval = globalThis.setInterval
+  const origClearInterval = globalThis.clearInterval
+  t.mock.method(globalThis, 'setInterval', (...args) => {
+    const timer = origSetInterval(...args)
+    intervals.add(timer)
+    return timer
+  })
+  t.mock.method(globalThis, 'clearInterval', (timer) => {
+    intervals.delete(timer)
+    return origClearInterval(timer)
+  })
+  const harness = buildLoginHarness(t)
+  let releaseImport
+  const importStarted = new Promise((resolve) => {
+    releaseImport = resolve
+  })
+  let finishImport
+  const { ws } = await openLoginShell(t, harness, {
+    heartbeatIntervalMs: 30,
+    importOauth: async () => {
+      releaseImport()
+      await new Promise((resolve) => {
+        finishImport = resolve
+      })
+      return { ok: true, official_cc_bootstrap: null }
+    },
+  })
+  const frames = []
+  let protoPingsDuringCommit = 0
+  let inCommit = false
+  ws.on('ping', () => {
+    if (inCommit) protoPingsDuringCommit += 1
+  })
+  ws.on('message', (raw) => frames.push(JSON.parse(String(raw))))
+  const closed = once(ws, 'close')
+  await importStarted
+  inCommit = true
+  // During the commit wait, protocol pings must keep firing and app-level ping must get pong.
+  ws.send(JSON.stringify({ t: 'ping' }))
+  await delay(140)
+  assert.ok(protoPingsDuringCommit >= 2, `expected protocol pings during commit, got ${protoPingsDuringCommit}`)
+  assert.ok(
+    frames.some((f) => f.t === 'pong'),
+    'expected app-level pong reply while login commit is running',
+  )
+  inCommit = false
+  finishImport()
+  await closed
+  assert.ok(frames.some((f) => f.t === 'login' && f.ok === true))
+  assert.ok(frames.some((f) => f.t === 'exit' && f.code === 0))
+  assert.equal(intervals.size, 0, 'heartbeat interval must be cleared once commit closes WS')
+})
+
+test('login commit passes remaining-budget timeoutMs (capped at 30s) to inspectExec and capture', async (t) => {
+  process.env.KIN_LOGIN_COMMIT_DEADLINE_MS = '45000'
+  t.after(() => delete process.env.KIN_LOGIN_COMMIT_DEADLINE_MS)
+  const delays = []
+  const origSetTimeout = globalThis.setTimeout
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...rest) => {
+    delays.push(ms)
+    return origSetTimeout(fn, ms, ...rest)
+  })
+  const harness = buildLoginHarness(t)
+  const { ws } = await openLoginShell(t, harness, {
+    importOauth: async () => ({ ok: true, official_cc_bootstrap: null }),
+  })
+  const frames = []
+  ws.on('message', (raw) => frames.push(JSON.parse(String(raw))))
+  const deadline = Date.now() + 10_000
+  while (Date.now() < deadline) {
+    if (frames.some((f) => f.t === 'login' || f.t === 'error')) break
+    await delay(50)
+  }
+  assert.ok(frames.some((f) => f.t === 'login' && f.ok === true))
+  // inspectExec + readNativeLoginOauth capture both use stepTimeoutMs() (~30_000), not default 10_000.
+  assert.ok(
+    delays.some((ms) => ms === 30_000),
+    `expected 30000ms commit step timeout, got ${JSON.stringify(delays)}`,
+  )
+  assert.equal(
+    delays.filter((ms) => ms === 30_000).length >= 2,
+    true,
+    `expected both inspectExec and readNativeLoginOauth to receive 30000ms timeout, got ${JSON.stringify(delays)}`,
+  )
 })

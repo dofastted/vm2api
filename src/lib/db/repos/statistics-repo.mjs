@@ -11,6 +11,7 @@
  */
 
 import { getDb } from '../database.mjs'
+import { canonicalUsageVmIdSql } from '../pg/dashboard-aggregator.mjs'
 import { isPrimaryDb, resolveRepoPgPool } from '../pg/repo-helper.mjs'
 import { reportTimezone, zonedDayStartMs, zonedParts, zonedWallToMs } from '../../core/timezone.mjs'
 import {
@@ -44,7 +45,8 @@ const DAY_MS = 86_400_000
 const LEADERBOARD_DEFAULT = 20
 const LEADERBOARD_MAX = 100
 
-const DIMENSION_COLUMN = { user: 'user_id', key: 'api_key_id', model: 'model', vm: 'vm_id' }
+const CANONICAL_VM_ID_SQL = canonicalUsageVmIdSql('vm_id', 'via')
+const DIMENSION_COLUMN = { user: 'user_id', key: 'api_key_id', model: 'model', vm: CANONICAL_VM_ID_SQL }
 
 const TOKENS_SQL = TOTAL_TOKENS_SQL
 
@@ -450,7 +452,7 @@ export class StatisticsRepo {
     const geminiIds = this._ownedGeminiVmIds(owner)
     if (geminiIds.length) {
       return {
-        sql: `(vm_id IN (SELECT id FROM vms WHERE owner_user_id = ?) OR vm_id IN (${geminiIds.map(() => '?').join(', ')}))`,
+        sql: `(vm_id IN (SELECT id FROM vms WHERE owner_user_id = ?) OR ${CANONICAL_VM_ID_SQL} IN (${geminiIds.map(() => '?').join(', ')}))`,
         params: [owner, ...geminiIds],
       }
     }
@@ -465,7 +467,7 @@ export class StatisticsRepo {
     if (geminiIds.length) {
       const pGemini = `$${startIndex + 1}`
       return {
-        sql: `(vm_id IN (SELECT id FROM vms WHERE owner_user_id = ${pOwner}) OR vm_id = ANY(${pGemini}::text[]))`,
+        sql: `(vm_id IN (SELECT id FROM vms WHERE owner_user_id = ${pOwner}) OR ${CANONICAL_VM_ID_SQL} = ANY(${pGemini}::text[]))`,
         params: [owner, geminiIds],
       }
     }

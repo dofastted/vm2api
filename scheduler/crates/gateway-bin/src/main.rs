@@ -1,14 +1,15 @@
 #[cfg(unix)]
-use gateway_bin::start_embedded_scheduler_uds_with_services;
+use gateway_bin::start_embedded_scheduler_uds_with_all_services;
 use gateway_bin::{
     DataplaneMode, GatewayConfig, GatewayHttpState, GatewayRateLimiter, GatewayRole,
-    GatewayStatsCollector, HandoverCoordinator, NodeSupervisor, SpecReloadCoordinator,
-    WiredGatewayRuntime, build_gateway_router,
+    GatewayRuntimeMeta, GatewayStatsCollector, HandoverCoordinator, NodeSupervisor,
+    SpecReloadCoordinator, WiredGatewayRuntime, build_gateway_router,
 };
 use gateway_proto::{SpecRegistry, global_spec_registry};
 use scheduler_core::{EngineOptions, SchedulerEngine};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tracing::{info, warn};
@@ -22,7 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_target(false)
         .init();
 
-    let cfg = GatewayConfig::from_env();
+    let cfg = GatewayConfig::from_env()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(cfg.worker_threads)
@@ -94,9 +95,11 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
         background_tasks: Arc::new(bg_tasks.clone()),
     };
 
+    let restoring_flag = Arc::new(AtomicBool::new(false));
+
     // 2. Start in-process `scheduler-daemon` UDS server before spawning hosted Node child.
     #[cfg(unix)]
-    let scheduler_host = start_embedded_scheduler_uds_with_services(
+    let scheduler_host = start_embedded_scheduler_uds_with_all_services(
         Arc::clone(&engine),
         cfg.scheduler_socket.clone(),
         Some(cfg.scheduler_token_file.clone()),
@@ -105,6 +108,7 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
         cache_sink,
         Some(stats_collector.clone()),
         Some(spec_reload.clone()),
+        Some(Arc::clone(&restoring_flag)),
         5_000,
     )
     .await
@@ -150,8 +154,11 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
         cfg.rate_refill_per_sec,
         cfg.rate_capacity_explicit,
     ))
+    .with_max_body_bytes(cfg.max_body_bytes)
     .with_internal_stats(cfg.internal_token.clone(), stats_collector)
-    .with_spec_reload(cfg.internal_token.clone(), spec_reload);
+    .with_spec_reload(cfg.internal_token.clone(), spec_reload)
+    .with_restoring(restoring_flag)
+    .with_runtime_meta(GatewayRuntimeMeta::from_config(&cfg));
     let router = build_gateway_router(http_state);
 
     let addr: SocketAddr = format!("{}:{}", cfg.listen_host, cfg.listen_port).parse()?;
@@ -165,6 +172,9 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
         db_driver = ?cfg.db_driver,
         pg_pool_max = cfg.pg_pool_max,
         redis_configured = cfg.redis_url.is_some(),
+        redis_state_separate = wired
+            .as_ref()
+            .is_some_and(|w| w.store.cache.has_separate_state_redis()),
         background_tasks = ?bg_tasks,
         "kin-gateway listening"
     );

@@ -4,6 +4,7 @@ import { copyDefaults, copyLabels } from './crag-catalog'
 import { PreviewCanvas } from './crag-preview'
 import {
   ancestorOrigin,
+  type PreviewDraft,
   parseDraftMessage,
   validOrigin,
 } from './crag-preview-protocol'
@@ -223,6 +224,145 @@ describe('CRAG draft boundary', () => {
     for (const origin of ['null', '*', 'file://', 'https://admin.example/path'])
       expect(validOrigin(origin)).toBe(false)
     expect(validOrigin('http://localhost:8080')).toBe(true)
+  })
+})
+
+describe('selected access-pass checkout preview', () => {
+  const fixed = {
+    ...plan,
+    sku: 'fixed',
+    name: '固定月卡',
+    amount_minor: 50000,
+    renewable: true,
+  }
+  const rules = {
+    unit_amount_minor: 2000,
+    max_amount_minor: 999900,
+    max_slots: 100,
+    max_months: 12,
+    custom_enabled: true,
+    custom_renewable: true,
+    access_pass: {
+      enabled: true,
+      amount_minor: 10000,
+      bonus_slots: 2,
+      bonus_days: 30,
+    },
+  }
+  function render({
+    plans = [fixed],
+    commerce = rules,
+    selected = 'fixed',
+    viewerMode = 'new',
+  }: {
+    plans?: PreviewDraft['plans']
+    commerce?: NonNullable<PreviewDraft['commerce']>
+    selected?: string | null
+    viewerMode?: 'new' | 'grandfathered'
+  } = {}) {
+    const html = renderToStaticMarkup(
+      <PreviewCanvas
+        draft={{ plans, commerce }}
+        product='craggemini'
+        selected={selected}
+        viewerMode={viewerMode}
+        onPick={vi.fn()}
+      />
+    )
+    const quote = html.match(
+      /aria-label="一次性授权与扩展槽位报价预览"[\s\S]*?<\/div>/
+    )?.[0]
+    expect(quote).toBeDefined()
+    return { html, quote: quote! }
+  }
+
+  it.each([true, false])(
+    'uses the fixed price when custom_enabled=%s',
+    (custom_enabled) => {
+      const commerce = { ...rules, custom_enabled }
+      const { quote } = render({ commerce })
+      expect(quote).toContain('固定月卡')
+      expect(quote).toContain('¥600')
+      expect(quote).not.toContain('¥120')
+      expect(quote).toContain('套餐锁定原价（¥500）')
+      const oldQuote = render({ commerce, viewerMode: 'grandfathered' }).quote
+      expect(oldQuote).toContain('老用户豁免（¥0）')
+      expect(oldQuote).toContain('¥500')
+      expect(oldQuote).not.toContain('¥600')
+    }
+  )
+
+  it.each([
+    { plan: { ...fixed, remaining: 0 }, sku: 'fixed' },
+    { plan: { ...fixed, amount_minor: null }, sku: 'fixed' },
+    { plan: { ...fixed, enabled: false }, sku: 'fixed' },
+    { plan: fixed, sku: 'removed' },
+  ])(
+    'does not quote unavailable or unfinished selections: %j',
+    ({ plan, sku }) => {
+      const { quote } = render({ plans: [plan], selected: sku })
+      expect(quote).not.toContain('应付（预览）')
+      expect(quote).not.toContain('锁定原价')
+    }
+  )
+
+  it('defaults to the first in-stock SKU and highlights the SKU being quoted', () => {
+    const { html, quote } = render({
+      selected: null,
+      plans: [{ ...fixed, sku: 'empty', remaining: 0 }, fixed],
+    })
+    expect(html).toContain('data-sku="fixed" data-active="true"')
+    expect(quote).toContain('¥600')
+    const custom = render({ selected: null, plans: [] })
+    expect(custom.html).toContain('data-sku="custom" data-active="true"')
+    expect(custom.quote).toContain('¥120')
+  })
+
+  it('does not re-sell a hidden pass in the grandfathered view', () => {
+    const view = {
+      selected: 'access_pass',
+      viewerMode: 'grandfathered',
+    } as const
+    const { quote, html } = render({
+      ...view,
+      commerce: { ...rules, custom_enabled: false },
+    })
+    expect(html).toContain('data-sku="fixed" data-active="true"')
+    expect(quote).toContain('¥500')
+    expect(quote).not.toContain('首次开通应付')
+    expect(
+      render({
+        ...view,
+        plans: [],
+        commerce: { ...rules, custom_enabled: false },
+      }).quote
+    ).not.toContain('应付（预览）')
+  })
+
+  it('compares each buyer total to the order cap, permitting exact equality', () => {
+    const atCap = render({ commerce: { ...rules, max_amount_minor: 60000 } })
+    expect(atCap.quote).toContain('¥600')
+    const overCap = render({ commerce: { ...rules, max_amount_minor: 59999 } })
+    expect(overCap.quote).not.toContain('新用户首次合并结账应付')
+    expect(overCap.quote).toContain('超过订单上限')
+    expect(overCap.quote).toContain('¥500')
+    const oldOver = render({
+      viewerMode: 'grandfathered',
+      commerce: { ...rules, max_amount_minor: 49999 },
+    })
+    expect(oldOver.quote).not.toContain('应付（预览）')
+  })
+
+  it('does not promise renewal for a nonrenewable selection', () => {
+    const fixedQuote = render({ plans: [{ ...fixed, renewable: false }] }).quote
+    const customQuote = render({
+      selected: 'custom',
+      commerce: { ...rules, custom_renewable: false },
+    }).quote
+    for (const quote of [fixedQuote, customQuote]) {
+      expect(quote).not.toContain('锁定原价')
+      expect(quote).toContain('不支持续费')
+    }
   })
 })
 
@@ -474,6 +614,7 @@ describe('draft canvas shared presentation', () => {
     expect(grandfatheredHtml).toContain('已享永久授权（老用户豁免）')
     expect(grandfatheredHtml).toContain('老用户豁免（¥0）')
     expect(grandfatheredHtml).toContain('已解锁 · CF 专线（预览）')
+    expect(grandfatheredHtml).toContain('v0.6.18（最新）')
     expect(grandfatheredHtml).not.toContain('新用户首次必选 · 一次性永久授权')
     expect(grandfatheredHtml).not.toContain('立即开通一次性授权')
 

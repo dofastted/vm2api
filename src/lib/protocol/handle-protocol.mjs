@@ -267,6 +267,7 @@ import {
   pinConversationCacheTtl,
   repairCacheBreakpoints,
   resolveCacheTtl,
+  validateCacheBreakpoints,
 } from './cache-ttl.mjs'
 import { needsCragProviderCompatibility } from './kernel-request.mjs'
 import {
@@ -2829,6 +2830,9 @@ export function createHandleProtocol(deps) {
         inboundToolReverse = standard.reverse
       }
       if (!apiGemini && !strictPassthroughAtIngress) {
+        if (protocol === 'anthropic.messages') {
+          validateCacheBreakpoints(inbound, { allowThinkingStrip: true })
+        }
         validateBetweenToolsThinking(ctx.body)
         validateToolChoice(ctx.body)
       }
@@ -6202,6 +6206,8 @@ export function createHandleProtocol(deps) {
         originPoolId: geminiPoolAccess.originPool?.id || geminiPoolAccess.effectivePool?.id || null,
         schedulerRuntime: getSchedulerRuntime(req),
         inboundIdentity: imagesIdentity,
+        slotRegistry: deps.slotRegistry || null,
+        lifecycleTracker: deps.lifecycleTracker || null,
       })
     }
     if (parsedFromMultipart) {

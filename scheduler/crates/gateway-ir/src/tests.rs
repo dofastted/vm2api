@@ -361,6 +361,8 @@ fn invariants_3_4_5_enforce_last_is_turn_undefined_scrub_global_scope_and_readon
             },
             detail: None,
             filename: None,
+            context: None,
+            citations: None,
         }),
         block_boundary: true,
         cache_ttl: None,
@@ -579,6 +581,8 @@ fn flat_text_visitor_protects_fences_pasted_content_and_skips_non_text_assets() 
             },
             detail: None,
             filename: None,
+            context: None,
+            citations: None,
         }),
         block_boundary: true,
         cache_ttl: None,
@@ -795,6 +799,8 @@ fn flat_stream_event_and_result_collector_preserve_zero_arg_tools_and_detect_tru
                 },
                 detail: None,
                 filename: None,
+                context: None,
+                citations: None,
             },
         },
         FlatStreamEvent::KeepAlive,
@@ -869,4 +875,126 @@ fn flat_stream_event_and_result_collector_preserve_zero_arg_tools_and_detect_tru
         errored.finish(),
         Err(IrError::StreamError { status: 529, .. })
     ));
+}
+
+#[test]
+fn reverse_mappings_restore_git_shas_without_cyclic_double_rewrite_and_collector_preserves_sealed_thinking()
+ {
+    let mut id_map = AttemptIdMap::new();
+    // Cyclic / chained collisions across SHAs, virtual paths, and redaction placeholders.
+    id_map.record_git_sha("bbbb2222", "aaaa1111");
+    id_map.record_git_sha("cccc3333", "bbbb2222");
+    id_map.record_path_mapping("/tmp/work", "/srv/slot/workspace");
+    id_map.record_path_mapping("/Users/alice/real", "/tmp/work");
+    id_map.record_redaction("[REDACTED_OUTER_1]", "literal-[REDACTED_INNER_2]-payload");
+    id_map.record_redaction("[REDACTED_INNER_2]", "SHOULD_NOT_EXPAND");
+
+    // Wildcard tool param fallback + stale overwrite cleanup.
+    id_map.record_tool_param_name("*", "toolSummary", "_kin_tool_summary");
+    id_map.record_tool_param_name("bash", "cwd", "workdir_old");
+    id_map.record_tool_param_name("bash", "cwd", "workdir_new");
+    assert_eq!(
+        id_map.to_upstream_tool_param("read_file", "toolSummary"),
+        "_kin_tool_summary"
+    );
+    assert_eq!(
+        id_map.to_client_tool_param("read_file", "_kin_tool_summary"),
+        "toolSummary"
+    );
+    assert_eq!(
+        id_map.to_client_tool_param("bash", "workdir_old"),
+        "workdir_old"
+    );
+    assert_eq!(id_map.to_client_tool_param("bash", "workdir_new"), "cwd");
+
+    let mut events = vec![
+        FlatStreamEvent::MessageStart {
+            message_id: "msg_r14".to_owned(),
+            model: "claude-sonnet-4-6".to_owned(),
+            role: FlatRole::Assistant,
+        },
+        FlatStreamEvent::ThinkingStart { index: 0 },
+        FlatStreamEvent::ThinkingDelta {
+            index: 0,
+            text: "Inspecting /srv/slot/workspace/lib.rs at aaaa1111".to_owned(),
+        },
+        FlatStreamEvent::ThinkingSignature {
+            index: 0,
+            signature: VendorSignature::new(
+                VendorProto::Anthropic,
+                Some(CompactString::const_new("acct-r14")),
+                "sig_think_0",
+            ),
+        },
+        FlatStreamEvent::SealedThinking {
+            index: 0,
+            sealed: SealedBlob::AnthropicRedactedThinking {
+                data: "enc_blob".to_owned(),
+                origin_account_id: None,
+            },
+        },
+        FlatStreamEvent::TextDelta {
+            index: 1,
+            text: "Commits aaaa1111 -> bbbb2222, secret=[REDACTED_OUTER_1]".to_owned(),
+        },
+        FlatStreamEvent::ToolCallStart {
+            index: 2,
+            call_id: "call_up".to_owned(),
+            name: "git_show".to_owned(),
+            signature: None,
+        },
+        FlatStreamEvent::ToolCallArgsDelta {
+            index: 2,
+            call_id: None,
+            partial_json: r#"{"rev":"aaaa1111","cwd":"/srv/slot/workspace"}"#.to_owned(),
+        },
+        FlatStreamEvent::ToolCallEnd {
+            index: 2,
+            call_id: None,
+        },
+        FlatStreamEvent::Stop {
+            reason: FlatStopReason::ToolUse,
+            stop_sequence: None,
+        },
+    ];
+
+    for ev in &mut events {
+        ev.apply_reverse_mappings(&id_map);
+    }
+
+    let mut collector = FlatResultCollector::new();
+    collector.extend_events(events);
+    let collected = collector.finish().expect("collector finishes cleanly");
+
+    assert_eq!(collected.blocks.len(), 3);
+    match &collected.blocks[0] {
+        FlatBlock::Thinking {
+            text,
+            signature,
+            sealed,
+        } => {
+            assert_eq!(
+                text.as_deref(),
+                Some("Inspecting /tmp/work/lib.rs at bbbb2222")
+            );
+            assert!(signature.is_some());
+            assert!(sealed.is_some());
+        }
+        other => panic!("expected Thinking block with text+signature+sealed, got {other:?}"),
+    }
+    match &collected.blocks[1] {
+        FlatBlock::Text { text, .. } => {
+            assert_eq!(
+                text,
+                "Commits bbbb2222 -> cccc3333, secret=literal-[REDACTED_INNER_2]-payload"
+            );
+        }
+        other => panic!("expected Text block, got {other:?}"),
+    }
+    match &collected.blocks[2] {
+        FlatBlock::ToolCall { args_json, .. } => {
+            assert_eq!(args_json, r#"{"rev":"bbbb2222","cwd":"/tmp/work"}"#);
+        }
+        other => panic!("expected ToolCall block, got {other:?}"),
+    }
 }

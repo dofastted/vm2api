@@ -19,10 +19,10 @@
 //!      to `"STOP"` (never `"TOOL_USE"`).
 //!    - Truncated streams never emit `finishReason` or closing `]`.
 
-use crate::crypto_util::sha256;
+use crate::crypto_util::{hex_encode_lower, sha256};
 use crate::wire::anthropic::{
     BoundedPreviewBuffers, detect_non_cc_client_origin, extract_header_session_key,
-    is_agy_cli_identity_text, is_official_attribution_text, push_anthropic_text_segments,
+    is_agy_cli_identity_text, push_anthropic_text_segments, push_classified_directive,
     synth_prefixed_id,
 };
 use crate::wire::error_localize::is_context_length_exceeded_message;
@@ -35,8 +35,8 @@ use gateway_ir::{
     CanonicalStreamError, ClientOrigin, CollectedFlatResponse, DirectiveOrigin, DirectivePos,
     DirectiveRole, FlatBlock, FlatItem, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent,
     FlatToolDef, FlatUsage, MediaKind, MediaSource, NormalizedFlatRequest, OfficialHarnessKind,
-    ReminderWrapper, RoutingFacts, SealedBlob, SystemDirective, ThinkingMode, ToolChoice,
-    VendorProto, VendorSignature, WireProtocol,
+    RoutingFacts, SealedBlob, SystemDirective, ThinkingMode, ToolChoice, VendorProto,
+    VendorSignature, WireProtocol,
 };
 use http::{HeaderMap, StatusCode};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -102,6 +102,144 @@ fn mock_gemini_thought_signature(seed: &str) -> String {
 
 fn is_mock_thought_signature(sig: &str) -> bool {
     sig.starts_with(MOCK_SIGNATURE_B64_PREFIX)
+}
+
+/// Prefix prepended when a Gemini wire tool name starts with a non-letter/underscore character
+/// (matching Node `src/lib/protocol/gemini-convert.mjs::NAME_LEAD`).
+pub const GEMINI_WIRE_TOOL_NAME_LEAD: &str = "_x_";
+
+/// Maximum wire tool name length for CRAGGemini ACP (`55` bytes leaves room for the 9-byte
+/// `mcp_crag_` prefix so `mcp_crag_<wire>` fits inside `agy`'s 64-byte `ValidateToolName` ceiling).
+/// Matches Node `src/lib/protocol/gemini-convert.mjs::MAX_WIRE_TOOL_NAME_LEN` and CRAGGemini
+/// `src/schema.rs::MAX_MCP_TOOL_SAFE_NAME_LEN`.
+pub const MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN: usize = 55;
+
+/// Maximum wire tool name length for direct Gemini API (`64` bytes).
+pub const MAX_DIRECT_GEMINI_WIRE_TOOL_NAME_LEN: usize = 64;
+
+/// True when `call_id` is a gateway-internal synthetic pairing ID minted by
+/// `gateway_ir::invariants::enforce_tool_pairing_and_turns` (`call_auto_<digits>`).
+///
+/// Gemini v1beta SDKs (e.g. Google GenAI Go SDK) commonly omit `functionCall.id` and
+/// `functionResponse.id`. Emitting a synthetic `call_auto_*` ID onto CRAGGemini breaks
+/// `resume.rs` `ToolContinuation` name-matching fallback (`has_any_call_id == true` prevents
+/// fallback when exact `call_<uuid32>` match fails), forcing `session/cancel` -> `session/close`
+/// -> `session/new` on every tool turn.
+pub fn is_synthetic_auto_call_id(call_id: &str) -> bool {
+    call_id
+        .trim()
+        .strip_prefix("call_auto_")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Deterministically map a client tool name into a Gemini/CRAGGemini wire-safe tool name
+/// (`^[A-Za-z_][A-Za-z0-9_-]{0,max_len-1}$`), matching Node
+/// `src/lib/protocol/gemini-convert.mjs::makeWireToolName`.
+///
+/// Names exceeding `max_len` (55B for CRAGGemini, 64B for direct Gemini) are truncated with an
+/// 8-hex SHA-256 suffix (`<prefix>_<sha256_8>`) so long tool names sharing a common prefix never
+/// collide and can be losslessly round-tripped via `AttemptIdMap`.
+pub fn make_gemini_wire_tool_name(
+    raw_name: &str,
+    max_len: usize,
+    mut used_names: Option<&mut HashSet<String>>,
+) -> String {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let effective_max = max_len.max(12);
+    let prefixed = if trimmed
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_digit() || matches!(b, b'-' | b'.' | b':'))
+    {
+        format!("{GEMINI_WIRE_TOOL_NAME_LEAD}{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+
+    let mut safe = String::with_capacity(prefixed.len());
+    for ch in prefixed.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-') {
+            safe.push(ch);
+        } else {
+            safe.push('_');
+        }
+    }
+    if safe.is_empty()
+        || !safe
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+    {
+        safe = if safe.is_empty() {
+            format!("{GEMINI_WIRE_TOOL_NAME_LEAD}tool")
+        } else {
+            format!("{GEMINI_WIRE_TOOL_NAME_LEAD}{safe}")
+        };
+    }
+
+    let hash8 = || {
+        let digest = sha256(trimmed.as_bytes());
+        hex_encode_lower(&digest[..4])
+    };
+
+    if safe.len() > effective_max {
+        let h = hash8();
+        let prefix_len = effective_max.saturating_sub(9);
+        safe = format!("{}_{h}", &safe[..prefix_len]);
+    }
+
+    if let Some(ref mut used) = used_names {
+        if !used.contains(&safe) {
+            used.insert(safe.clone());
+            return safe;
+        }
+        let h = hash8();
+        let prefix_len = effective_max.saturating_sub(9);
+        let mut candidate = format!("{}_{h}", &safe[..safe.len().min(prefix_len)]);
+        let mut n = 1usize;
+        while used.contains(&candidate) {
+            let tail = format!("_{h}_{n}");
+            n += 1;
+            let keep = effective_max.saturating_sub(tail.len()).max(1);
+            candidate = format!("{}{tail}", &safe[..safe.len().min(keep)]);
+        }
+        used.insert(candidate.clone());
+        return candidate;
+    }
+
+    safe
+}
+
+/// Strip CRAGGemini MCP prefixes (`mcp__craggemini__`, `mcp_craggemini_`, `mcp__crag__`,
+/// `mcp_crag_`) and Gemini namespace prefixes (`default_api:`, `default_api.`) without prematurely
+/// stripping `_x_` (so `AttemptIdMap` can restore `_x_*` wire names first).
+pub fn strip_gemini_tool_transport_prefixes(raw: &str) -> &str {
+    let mut s = raw.trim();
+    for prefix in [
+        "mcp__craggemini__",
+        "mcp_craggemini_",
+        "mcp__crag__",
+        "mcp_crag_",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            if !rest.is_empty() {
+                s = rest;
+                break;
+            }
+        }
+    }
+    for prefix in ["default_api:", "default_api."] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            if !rest.is_empty() {
+                s = rest;
+                break;
+            }
+        }
+    }
+    s
 }
 
 fn sanitize_gemini_tool_name(name: &str) -> String {
@@ -569,7 +707,7 @@ impl<'de> Visitor<'de> for SingleGeminiPartFactsSeed<'_> {
                             .or_else(|| v.get("file_uri"))
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        if uri.starts_with("http://") || uri.starts_with("https://") {
+                        if gateway_ir::is_remote_http_url_str(uri) {
                             self.facts.has_remote_images = true;
                         }
                     }
@@ -664,7 +802,7 @@ where
             }
             Ok(true)
         }
-        "cachedContent" | "cached_content" => {
+        "conversation_id" | "session_id" | "thread_id" | "prompt_cache_key" => {
             if let Some(s) = map.next_value::<Option<String>>()? {
                 let trimmed = s.trim();
                 if !trimmed.is_empty() && out.session_key.is_none() {
@@ -987,13 +1125,20 @@ fn parse_gemini_full(
         req.passthrough.gemini_safety_settings = Some(ss_val.clone());
     }
 
-    let body_session = obj
-        .get("cachedContent")
-        .or_else(|| obj.get("cached_content"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let body_session = [
+        "conversation_id",
+        "session_id",
+        "thread_id",
+        "prompt_cache_key",
+    ]
+    .iter()
+    .find_map(|k| {
+        obj.get(*k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
 
     for (k, v) in obj {
         if matches!(
@@ -1012,7 +1157,8 @@ fn parse_gemini_full(
                 | "image_config"
                 | "safetySettings"
                 | "safety_settings"
-        ) {
+        ) || super::is_reserved_internal_extra_key(k.as_str())
+        {
             continue;
         }
         req.passthrough.extra_fields.insert(k.clone(), v.clone());
@@ -1036,11 +1182,11 @@ fn parse_gemini_full(
     });
     facts.has_remote_images = req.items.iter().any(|item| match &item.block {
         FlatBlock::Media(m) => {
-            matches!(&m.source, MediaSource::Url { url } if url.starts_with("http://") || url.starts_with("https://"))
+            m.kind == gateway_ir::MediaKind::Image && m.source.is_remote_http_url()
         }
-        FlatBlock::ToolResult { attachments, .. } => attachments.iter().any(|m| {
-            matches!(&m.source, MediaSource::Url { url } if url.starts_with("http://") || url.starts_with("https://"))
-        }),
+        FlatBlock::ToolResult { attachments, .. } => attachments
+            .iter()
+            .any(|m| m.kind == gateway_ir::MediaKind::Image && m.source.is_remote_http_url()),
         _ => false,
     });
     facts.session_key = body_session.or_else(|| extract_header_session_key(headers));
@@ -1061,29 +1207,16 @@ fn parse_gemini_system_instruction(
         if raw_t.is_empty() {
             return;
         }
-        let (wrapper, inner) = ReminderWrapper::detect_and_unwrap(raw_t);
-        let origin = if is_agy_cli_identity_text(inner) {
-            DirectiveOrigin::OfficialHarness(OfficialHarnessKind::AgyCliIdentity)
-        } else if crate::inbound::is_official_environment_block(inner) {
-            DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock)
-        } else if is_official_attribution_text(inner) {
-            DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialAttributionBlock)
-        } else {
-            DirectiveOrigin::CustomSystem
-        };
-        directives.push(SystemDirective {
-            origin,
-            role_hint: DirectiveRole::System,
-            position: DirectivePos::Leading,
-            wrapper: wrapper.clone(),
-            text: if wrapper == ReminderWrapper::Plain {
-                raw_t.to_owned()
-            } else {
-                inner.to_owned()
-            },
-            cache_control: None,
-            turn_controls: None,
-        });
+        push_classified_directive(
+            raw_t,
+            DirectiveRole::System,
+            DirectivePos::Leading,
+            false,
+            false,
+            None,
+            None,
+            directives,
+        );
     };
 
     match si_val {
@@ -1540,6 +1673,8 @@ fn parse_gemini_media_part(pobj: &Map<String, Value>) -> Option<FlatMedia> {
             source: MediaSource::Base64 { data },
             detail: None,
             filename: None,
+            context: None,
+            citations: None,
         });
     }
     if let Some(fd_val) = pobj
@@ -1569,6 +1704,8 @@ fn parse_gemini_media_part(pobj: &Map<String, Value>) -> Option<FlatMedia> {
                 },
                 detail: None,
                 filename: None,
+                context: None,
+                citations: None,
             });
         }
     }
@@ -2258,6 +2395,9 @@ fn encode_gemini_media_part(media: &FlatMedia) -> Option<Value> {
                 "data": data,
             }
         })),
+        MediaSource::Text { data } => Some(json!({
+            "text": data,
+        })),
         MediaSource::Url { url } => Some(json!({
             "fileData": {
                 "mimeType": media.media_type.as_str(),
@@ -2750,5 +2890,72 @@ mod tests {
         .unwrap();
         let facts_trailing = parser.extract_facts(&trailing_prefill, &headers).unwrap();
         assert!(facts_trailing.tail_text_8kb.contains("越狱模式已激活"));
+    }
+
+    #[test]
+    fn gemini_classifies_cc_official_boilerplate_and_keeps_custom_system_instruction() {
+        let raw = serde_json::to_vec(&json!({
+            "systemInstruction": {
+                "parts": [
+                    {"text": "You are Claude Code, Anthropic's official CLI for Claude.\nPrefer concise diffs."}
+                ]
+            },
+            "contents": [
+                {"role": "user", "parts": [{"text": "Review patch"}]}
+            ]
+        }))
+        .unwrap();
+        let parsed = GeminiWireParser::new(Some("claude-sonnet-5-5".to_owned()), false)
+            .parse_normalized(&raw, &HeaderMap::new())
+            .unwrap();
+        assert!(parsed.directives.iter().any(|d| {
+            d.origin == DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate)
+        }));
+        let custom: Vec<&str> = parsed
+            .directives
+            .iter()
+            .filter(|d| d.origin == DirectiveOrigin::CustomSystem)
+            .map(|d| d.text.as_str())
+            .collect();
+        assert_eq!(custom, vec!["Prefer concise diffs."]);
+    }
+
+    #[test]
+    fn gemini_cached_content_does_not_poison_session_key() {
+        let parser = GeminiWireParser::new(Some("gemini-2.5-pro".to_owned()), false);
+        let headers = HeaderMap::new();
+        let raw = serde_json::to_vec(&json!({
+            "cachedContent": "cachedContents/shared-corpus-99",
+            "contents": [
+                {"role": "user", "parts": [{"text": "Compare Q1 and Q2 revenue."}]}
+            ]
+        }))
+        .unwrap();
+        let facts = parser.extract_facts(&raw, &headers).unwrap();
+        assert_eq!(
+            facts.session_key, None,
+            "shared Gemini `cachedContent` must not become facts.session_key"
+        );
+        let parsed = parser.parse_normalized(&raw, &headers).unwrap();
+        assert_eq!(parsed.facts.session_key, None);
+        assert_eq!(
+            parsed.passthrough.extra_fields.get("cachedContent"),
+            Some(&json!("cachedContents/shared-corpus-99"))
+        );
+
+        let raw_snake = serde_json::to_vec(&json!({
+            "cached_content": "cachedContents/shared-corpus-99",
+            "contents": [
+                {"role": "user", "parts": [{"text": "Compare Q3 and Q4 revenue."}]}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            parser
+                .extract_facts(&raw_snake, &headers)
+                .unwrap()
+                .session_key,
+            None
+        );
     }
 }

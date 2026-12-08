@@ -25,11 +25,13 @@ import { codexKernelTracked } from '../transport/codex-kernel-supervisor.mjs'
 import {
   egressListening,
   ensureProxyEgress,
+  reloadSharedEgress,
   hasBoundExit,
   inspectEgressProcessAsync,
   isLocalEgressProxy,
   localEgressStatus,
 } from './egress.mjs'
+import { isSharedModeVm, sharedEgressId } from './shared-egress.mjs'
 import { proxyBlockedReason } from './proxy-policy.mjs'
 import { vmOwnerId } from '../admin/resource-owner.mjs'
 import { AfoBackendModeStore } from '../afo/backend-mode.mjs'
@@ -778,6 +780,8 @@ export function createSlotBridgeHealer({
       return result.ok || result.pending
     })
   const startEgress = ops.ensureProxyEgress || ((proxy) => ensureProxyEgress(projectRoot, proxy))
+  const startSharedEgress =
+    ops.reloadSharedEgress || ops.ensureSharedEgress || (() => reloadSharedEgress(projectRoot, { nodeId: '' }))
   const getCluster = ops.cluster || cluster
   const lastAttempt = new Map()
   const due = (key) => {
@@ -806,8 +810,20 @@ export function createSlotBridgeHealer({
         continue
       }
       // Watchdog targets are panel summaries; kin-egress needs the record's credentialed proxy.
-      const proxy = (ops.getVm || getVm)(projectRoot, vm.id)?.proxy
+      const rec = (ops.getVm || getVm)(projectRoot, vm.id)
+      const proxy = rec?.proxy
       if (isCodexVm(vm) || !hasBoundExit(proxy) || isLocalEgressProxy(proxy) || proxyBlockedReason(proxy)) continue
+      if (isSharedModeVm(rec || vm)) {
+        const sharedId = sharedEgressId('')
+        if (seenProxies.has(sharedId)) continue
+        seenProxies.add(sharedId)
+        if ((await egressAlive(sharedId)) || !due(`egress:${sharedId}`)) continue
+        const result = await startSharedEgress(rec || vm)
+        if (result?.skipped) logger.warn(`[bridge-heal] kin-egress ${sharedId} was down; no persisted routes to reload`)
+        else if (result?.ok) logger.warn(`[bridge-heal] kin-egress ${sharedId} was down; restarted`)
+        else logger.warn(`[bridge-heal] kin-egress ${sharedId} restart failed: ${result?.error || 'unknown'}`)
+        continue
+      }
       if (seenProxies.has(proxy.id)) continue
       seenProxies.add(proxy.id)
       if ((await egressAlive(proxy.id)) || !due(`egress:${proxy.id}`)) continue

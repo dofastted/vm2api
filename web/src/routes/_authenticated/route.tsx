@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   createFileRoute,
   redirect,
@@ -32,6 +32,7 @@ export const Route = createFileRoute('/_authenticated')({
 
 function Authenticated() {
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
   const onKernelPage = useRouterState({
     select: (state) => state.location.pathname === '/wrap',
   })
@@ -44,9 +45,10 @@ function Authenticated() {
   useEffect(() => {
     if (meQuery.error instanceof ApiError && meQuery.error.status === 401) {
       signOut()
+      queryClient.removeQueries({ queryKey: meQueryOptions().queryKey })
       navigate({ to: '/login' })
     }
-  }, [meQuery.error, signOut, navigate])
+  }, [meQuery.error, signOut, queryClient, navigate])
   if (meQuery.error instanceof ApiError && meQuery.error.status === 401) {
     return null
   }

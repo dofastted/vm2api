@@ -43,11 +43,78 @@ pub fn risk_subject_key(principal: &str, kind: &str, value: &str) -> Option<Stri
     Some(format!("risk:{}", sha256_hex(json.as_bytes())))
 }
 
-fn principal_id(p: &RiskPrincipal) -> &str {
+/// Format `RiskPrincipal` into Node's `riskPrincipal(req)` SSOT string
+/// (`src/lib/core/refusal-guard.mjs:1930-1935`: `user:<id>` | `key:<id>` | `platform`)
+/// so SHA-256 subject keys in `refusal_device_blocks` match across Node and Rust.
+pub fn canonical_principal_id(p: &RiskPrincipal) -> CompactString {
+    if let Some(owner) = p
+        .owner_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "__platform__")
+    {
+        if owner.starts_with("user:") || owner.starts_with("key:") || owner == "platform" {
+            return CompactString::from(owner);
+        }
+        return CompactString::from(format!("user:{owner}"));
+    }
+    if let Some(key) = p
+        .api_key_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if key.starts_with("key:") || key.starts_with("user:") || key == "platform" {
+            return CompactString::from(key);
+        }
+        return CompactString::from(format!("key:{key}"));
+    }
+    CompactString::const_new("platform")
+}
+
+fn legacy_principal_id(p: &RiskPrincipal) -> &str {
     p.owner_id
         .as_deref()
-        .or(p.api_key_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            p.api_key_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("")
+}
+
+fn parse_snapshot_ban_steps(settings: &BTreeMap<String, serde_json::Value>) -> Option<Vec<u64>> {
+    let arr = settings
+        .get("risk_audit_policy")
+        .and_then(|v| v.get("ban_steps"))
+        .and_then(|v| v.as_array())?;
+    if arr.is_empty() || arr.len() > 10 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let mins = item
+            .as_u64()
+            .or_else(|| item.as_i64().filter(|&n| n >= 0).map(|n| n as u64))?;
+        if mins > 525_600 {
+            return None;
+        }
+        if idx + 1 < arr.len() {
+            if mins == 0 {
+                return None;
+            }
+            if idx > 0 && mins < out[idx - 1] {
+                return None;
+            }
+        } else if mins != 0 {
+            return None;
+        }
+        out.push(mins);
+    }
+    Some(out)
 }
 
 #[derive(Clone, Debug)]
@@ -165,12 +232,6 @@ impl RiskSnapshotStore {
         let now_ms = current_time_ms();
         let now_iso_str = ms_to_iso(now_ms);
         let loaded = match &self.db {
-            StoreDatabase::Sqlite(sqlite) => {
-                let iso = now_iso_str.clone();
-                sqlite
-                    .read(move |conn| load_risk_state_sqlite(conn, &iso, now_ms))
-                    .await?
-            }
             StoreDatabase::Postgres(pool) => load_risk_state_pg(pool, &now_iso_str, now_ms).await?,
         };
 
@@ -194,10 +255,53 @@ impl RiskSnapshotStore {
         Ok(snap)
     }
 
-    fn lookup_ban_in_memory(&self, principal: &RiskPrincipal, now_ms: u64) -> Option<BanRecord> {
-        let p_id = principal_id(principal);
+    fn effective_ban_steps_min(&self) -> Vec<u64> {
+        let snap = self.snapshot.load();
+        parse_snapshot_ban_steps(&snap.settings).unwrap_or_else(|| self.ban_steps_min.clone())
+    }
 
-        // 1. Direct permanent session block (`refusal_session_blocks`)
+    fn lookup_ban_in_memory(&self, principal: &RiskPrincipal, now_ms: u64) -> Option<BanRecord> {
+        let canonical_p = canonical_principal_id(principal);
+        let legacy_p = legacy_principal_id(principal);
+
+        // 1. Hashed device key (+ alias indirection + legacy unprefixed principal + legacy raw device_id)
+        if let Some(dev) = principal
+            .device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            for candidate in [
+                Some(canonical_p.as_str()),
+                (legacy_p != canonical_p.as_str()).then_some(legacy_p),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(alias) = risk_subject_key(candidate, "device", dev) {
+                    let resolved = self
+                        .device_aliases
+                        .get(&alias)
+                        .map(|e| e.value().clone())
+                        .unwrap_or(alias);
+                    if let Some(entry) = self.device_bans.get(&resolved) {
+                        let rec = entry.value();
+                        if rec.expires_at_ms.map(|e| e > now_ms).unwrap_or(true) {
+                            return Some(rec.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(entry) = self.device_bans.get(dev) {
+                let rec = entry.value();
+                if rec.expires_at_ms.map(|e| e > now_ms).unwrap_or(true) {
+                    return Some(rec.clone());
+                }
+            }
+        }
+
+        // 2. Direct permanent session block (`refusal_session_blocks`) and tenant-scoped
+        //    session block in `refusal_device_blocks` (`subject_kind='session'`).
         if let Some(sess) = principal
             .session_id
             .as_deref()
@@ -210,41 +314,20 @@ impl RiskSnapshotStore {
                     return Some(rec.clone());
                 }
             }
-            // Also check hashed session key in `refusal_device_blocks` (`subject_kind='session'`)
-            if let Some(skey) = risk_subject_key(p_id, "session", sess) {
-                if let Some(entry) = self.device_bans.get(&skey) {
-                    let rec = entry.value();
-                    if rec.expires_at_ms.map(|e| e > now_ms).unwrap_or(true) {
-                        return Some(rec.clone());
+            for candidate in [
+                Some(canonical_p.as_str()),
+                (legacy_p != canonical_p.as_str()).then_some(legacy_p),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(skey) = risk_subject_key(candidate, "session", sess) {
+                    if let Some(entry) = self.device_bans.get(&skey) {
+                        let rec = entry.value();
+                        if rec.expires_at_ms.map(|e| e > now_ms).unwrap_or(true) {
+                            return Some(rec.clone());
+                        }
                     }
-                }
-            }
-        }
-
-        // 2. Hashed device key (+ alias indirection + legacy raw device_id)
-        if let Some(dev) = principal
-            .device_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if let Some(alias) = risk_subject_key(p_id, "device", dev) {
-                let resolved = self
-                    .device_aliases
-                    .get(&alias)
-                    .map(|e| e.value().clone())
-                    .unwrap_or(alias);
-                if let Some(entry) = self.device_bans.get(&resolved) {
-                    let rec = entry.value();
-                    if rec.expires_at_ms.map(|e| e > now_ms).unwrap_or(true) {
-                        return Some(rec.clone());
-                    }
-                }
-            }
-            if let Some(entry) = self.device_bans.get(dev) {
-                let rec = entry.value();
-                if rec.expires_at_ms.map(|e| e > now_ms).unwrap_or(true) {
-                    return Some(rec.clone());
                 }
             }
         }
@@ -280,17 +363,34 @@ impl RiskDataStore for RiskSnapshotStore {
             current_time_ms()
         };
         let now_iso_str = ms_to_iso(now_ms);
-        let p_id = principal_id(&event.principal);
-        let reason = event
-            .detail
+        let p_id = canonical_principal_id(&event.principal);
+        let raw_reason = {
+            let kind_trimmed = event.kind.as_str().trim();
+            if !kind_trimmed.is_empty() {
+                kind_trimmed
+            } else {
+                event
+                    .detail
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("refusal_guard")
+            }
+        };
+        let reason: String = raw_reason.chars().take(160).collect();
+        let opt_sess = event
+            .principal
+            .session_id
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(event.kind.as_str())
-            .chars()
-            .take(160)
-            .collect::<String>();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| {
+                risk_subject_key(p_id.as_str(), "session", s).map(|skey| (skey, s.to_string()))
+            });
 
-        // Prefer device-level escalating ban if device_id is present; otherwise fall back to session block.
+        // Prefer device-level escalating ban if device_id is present (while also persisting
+        // the permanent tenant-scoped session block so poisoned sessions stay blocked after
+        // temporary strike-1/2 device cooldowns expire); otherwise persist tenant-scoped session block.
         if let Some(dev) = event
             .principal
             .device_id
@@ -298,7 +398,7 @@ impl RiskDataStore for RiskSnapshotStore {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let Some(alias_key) = risk_subject_key(p_id, "device", dev) else {
+            let Some(alias_key) = risk_subject_key(p_id.as_str(), "device", dev) else {
                 return Ok(None);
             };
             let device_key = self
@@ -310,83 +410,13 @@ impl RiskDataStore for RiskSnapshotStore {
             let req_id = event.request_id.to_string();
             let fp = event.rule_id.as_deref().map(ToString::to_string);
             let identity_val = dev.to_string();
-            let sess_val = event
-                .principal
-                .session_id
-                .as_deref()
-                .map(ToString::to_string);
-            let steps = self.ban_steps_min.clone();
+            let sess_val = opt_sess.as_ref().map(|(_, s)| s.clone());
+            let sess_pair = opt_sess.clone();
+            let steps = self.effective_ban_steps_min();
 
             // Read authoritative prior violation count inside the DB transaction so
             // escalation is lossless across cache invalidations and sibling instances.
             let (_next_violations, expires_at_ms) = match &self.db {
-                StoreDatabase::Sqlite(sqlite) => {
-                    let dk = device_key.clone();
-                    let at = now_iso_str.clone();
-                    let why = reason.clone();
-                    sqlite
-                        .write(move |conn| {
-                            let tx = conn
-                                .transaction_with_behavior(
-                                    rusqlite::TransactionBehavior::Immediate,
-                                )
-                                .map_err(|e| StoreError::Database(e.to_string()))?;
-                            let prior: i64 = tx
-                                .query_row(
-                                    "SELECT violations FROM refusal_device_blocks WHERE device_id = ?1",
-                                    rusqlite::params![&dk],
-                                    |r| r.get(0),
-                                )
-                                .unwrap_or(0);
-                            let next_v = (prior.max(0) as u32) + 1;
-                            let step_idx = (next_v as usize)
-                                .saturating_sub(1)
-                                .min(steps.len().saturating_sub(1));
-                            let minutes = steps[step_idx];
-                            let exp_ms = if minutes == 0 {
-                                None
-                            } else {
-                                Some(now_ms + minutes * 60_000)
-                            };
-                            let exp_iso = exp_ms.map(ms_to_iso);
-
-                            tx.execute(
-                                "INSERT INTO refusal_device_blocks (
-                                    device_id, first_seen_at, last_seen_at, hit_count,
-                                    source_request_id, fingerprint, reason,
-                                    subject_kind, identity_value, session_id, violations, expires_at
-                                 ) VALUES (?1, ?2, ?2, 0, ?3, ?4, ?5, 'device', ?6, ?7, ?8, ?9)
-                                 ON CONFLICT(device_id) DO UPDATE SET
-                                    last_seen_at = excluded.last_seen_at,
-                                    source_request_id = excluded.source_request_id,
-                                    fingerprint = excluded.fingerprint,
-                                    reason = excluded.reason,
-                                    session_id = COALESCE(excluded.session_id, refusal_device_blocks.session_id),
-                                    violations = MAX(refusal_device_blocks.violations, excluded.violations),
-                                    expires_at = CASE
-                                      WHEN refusal_device_blocks.expires_at IS NULL THEN NULL
-                                      WHEN excluded.expires_at IS NULL THEN NULL
-                                      ELSE excluded.expires_at
-                                    END",
-                                rusqlite::params![
-                                    dk,
-                                    at,
-                                    req_id,
-                                    fp,
-                                    why,
-                                    identity_val,
-                                    sess_val,
-                                    next_v as i64,
-                                    exp_iso,
-                                ],
-                            )
-                            .map_err(|e| StoreError::Database(e.to_string()))?;
-                            tx.commit()
-                                .map_err(|e| StoreError::Database(e.to_string()))?;
-                            Ok((next_v, exp_ms))
-                        })
-                        .await?
-                }
                 StoreDatabase::Postgres(pool) => {
                     let mut client = pool
                         .get()
@@ -450,12 +480,44 @@ impl RiskDataStore for RiskSnapshotStore {
                     )
                     .await
                     .map_err(|e| StoreError::Database(e.to_string()))?;
+
+                    if let Some((ref skey, ref sraw)) = sess_pair {
+                        tx.execute(
+                            "INSERT INTO refusal_device_blocks (
+                                device_id, first_seen_at, last_seen_at, hit_count,
+                                source_request_id, fingerprint, reason,
+                                subject_kind, identity_value, session_id, violations, expires_at
+                             ) VALUES ($1, $2, $2, 0, $3, $4, $5, 'session', $6, $6, $7, NULL)
+                             ON CONFLICT(device_id) DO UPDATE SET
+                                last_seen_at = EXCLUDED.last_seen_at,
+                                source_request_id = EXCLUDED.source_request_id,
+                                fingerprint = COALESCE(EXCLUDED.fingerprint, refusal_device_blocks.fingerprint),
+                                reason = EXCLUDED.reason,
+                                violations = GREATEST(refusal_device_blocks.violations, EXCLUDED.violations),
+                                expires_at = NULL",
+                            &[&skey, &now_iso_str, &req_id, &fp, &reason, &sraw, &v_i32],
+                        )
+                        .await
+                        .map_err(|e| StoreError::Database(e.to_string()))?;
+                    }
+
                     tx.commit()
                         .await
                         .map_err(|e| StoreError::Database(e.to_string()))?;
                     (next_v, exp_ms)
                 }
             };
+
+            if let Some((skey, _)) = opt_sess {
+                let sess_ban = BanRecord {
+                    scope: CompactString::const_new("session"),
+                    key: CompactString::from(skey.as_str()),
+                    reason: reason.clone(),
+                    http_status: 400,
+                    expires_at_ms: None,
+                };
+                self.device_bans.insert(skey, sess_ban);
+            }
 
             let ban = BanRecord {
                 scope: CompactString::const_new("device"),
@@ -466,7 +528,10 @@ impl RiskDataStore for RiskSnapshotStore {
             };
             self.device_bans.insert(device_key, ban.clone());
             self.bans_warm.store(true, Ordering::Release);
-            let prefixes = vec!["risk:bans:device:".to_string()];
+            let prefixes = vec![
+                "risk:bans:device:".to_string(),
+                "risk:bans:session:".to_string(),
+            ];
             let _ = self
                 .cache
                 .invalidate_prefixes_async(&prefixes, Some("self_record_violation"))
@@ -477,37 +542,11 @@ impl RiskDataStore for RiskSnapshotStore {
             return Ok(Some(ban));
         }
 
-        if let Some(sess) = event
-            .principal
-            .session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let sess_id = sess.to_string();
+        if let Some((session_key, sess_raw)) = opt_sess {
             let req_id = event.request_id.to_string();
+            let fp = event.rule_id.as_deref().map(ToString::to_string);
             let why = reason.clone();
             match &self.db {
-                StoreDatabase::Sqlite(sqlite) => {
-                    let sid = sess_id.clone();
-                    let at = now_iso_str.clone();
-                    sqlite
-                        .write(move |conn| {
-                            conn.execute(
-                                "INSERT INTO refusal_session_blocks (
-                                    session_id, first_seen_at, last_seen_at, hit_count,
-                                    source_request_id, reason
-                                 ) VALUES (?1, ?2, ?2, 0, ?3, ?4)
-                                 ON CONFLICT(session_id) DO UPDATE SET
-                                    last_seen_at = excluded.last_seen_at,
-                                    reason = COALESCE(refusal_session_blocks.reason, excluded.reason)",
-                                rusqlite::params![sid, at, req_id, why],
-                            )
-                            .map_err(|e| StoreError::Database(e.to_string()))?;
-                            Ok(())
-                        })
-                        .await?;
-                }
                 StoreDatabase::Postgres(pool) => {
                     let client = pool
                         .get()
@@ -515,14 +554,18 @@ impl RiskDataStore for RiskSnapshotStore {
                         .map_err(|e| StoreError::Database(e.to_string()))?;
                     client
                         .execute(
-                            "INSERT INTO refusal_session_blocks (
-                                session_id, first_seen_at, last_seen_at, hit_count,
-                                source_request_id, reason
-                             ) VALUES ($1, $2, $2, 0, $3, $4)
-                             ON CONFLICT(session_id) DO UPDATE SET
+                            "INSERT INTO refusal_device_blocks (
+                                device_id, first_seen_at, last_seen_at, hit_count,
+                                source_request_id, fingerprint, reason,
+                                subject_kind, identity_value, session_id, violations, expires_at
+                             ) VALUES ($1, $2, $2, 0, $3, $4, $5, 'session', $6, $6, 1, NULL)
+                             ON CONFLICT(device_id) DO UPDATE SET
                                 last_seen_at = EXCLUDED.last_seen_at,
-                                reason = COALESCE(refusal_session_blocks.reason, EXCLUDED.reason)",
-                            &[&sess_id, &now_iso_str, &req_id, &why],
+                                source_request_id = EXCLUDED.source_request_id,
+                                fingerprint = COALESCE(EXCLUDED.fingerprint, refusal_device_blocks.fingerprint),
+                                reason = EXCLUDED.reason,
+                                expires_at = NULL",
+                            &[&session_key, &now_iso_str, &req_id, &fp, &why, &sess_raw],
                         )
                         .await
                         .map_err(|e| StoreError::Database(e.to_string()))?;
@@ -531,14 +574,17 @@ impl RiskDataStore for RiskSnapshotStore {
 
             let ban = BanRecord {
                 scope: CompactString::const_new("session"),
-                key: CompactString::from(sess_id.as_str()),
+                key: CompactString::from(session_key.as_str()),
                 reason,
                 http_status: 400,
                 expires_at_ms: None,
             };
-            self.session_bans.insert(sess_id, ban.clone());
+            self.device_bans.insert(session_key, ban.clone());
             self.bans_warm.store(true, Ordering::Release);
-            let prefixes = vec!["risk:bans:session:".to_string()];
+            let prefixes = vec![
+                "risk:bans:device:".to_string(),
+                "risk:bans:session:".to_string(),
+            ];
             let _ = self
                 .cache
                 .invalidate_prefixes_async(&prefixes, Some("self_record_violation"))
@@ -570,8 +616,8 @@ impl RiskDataStore for RiskSnapshotStore {
         } else {
             current_time_ms()
         };
-        let p_id = principal_id(principal);
-        let Some(subject_key) = risk_subject_key(p_id, "session", sess) else {
+        let p_id = canonical_principal_id(principal);
+        let Some(subject_key) = risk_subject_key(p_id.as_str(), "session", sess) else {
             return Ok(None);
         };
         let now_iso_str = ms_to_iso(ts_ms);
@@ -581,53 +627,14 @@ impl RiskDataStore for RiskSnapshotStore {
         let req_id_str = request_id.trim().to_owned();
         let sess_owned = sess.to_owned();
 
-        match &self.db {
-            StoreDatabase::Sqlite(sqlite) => {
-                let dk = subject_key.clone();
-                let at = now_iso_str.clone();
-                let exp = exp_iso_str.clone();
-                let why = clipped_reason.clone();
-                let rid = req_id_str.clone();
-                let sv = sess_owned.clone();
-                sqlite
-                    .write(move |conn| {
-                        conn.execute(
-                            "INSERT INTO refusal_device_blocks (
-                                device_id, first_seen_at, last_seen_at, hit_count,
-                                source_request_id, fingerprint, reason,
-                                subject_kind, identity_value, session_id, violations, expires_at
-                             ) VALUES (?1, ?2, ?2, 0, ?3, NULL, ?4, 'session', ?5, ?5, 1, ?6)
-                             ON CONFLICT(device_id) DO UPDATE SET
-                                last_seen_at = CASE
-                                  WHEN refusal_device_blocks.expires_at IS NULL THEN refusal_device_blocks.last_seen_at
-                                  ELSE excluded.last_seen_at
-                                END,
-                                source_request_id = CASE
-                                  WHEN refusal_device_blocks.expires_at IS NULL THEN refusal_device_blocks.source_request_id
-                                  ELSE excluded.source_request_id
-                                END,
-                                reason = CASE
-                                  WHEN refusal_device_blocks.expires_at IS NULL THEN refusal_device_blocks.reason
-                                  ELSE excluded.reason
-                                END,
-                                expires_at = CASE
-                                  WHEN refusal_device_blocks.expires_at IS NULL THEN NULL
-                                  ELSE excluded.expires_at
-                                END",
-                            rusqlite::params![dk, at, rid, why, sv, exp],
-                        )
-                        .map_err(|e| StoreError::Database(e.to_string()))?;
-                        Ok(())
-                    })
-                    .await?;
-            }
+        let (persisted_reason, persisted_exp_iso): (String, Option<String>) = match &self.db {
             StoreDatabase::Postgres(pool) => {
                 let client = pool
                     .get()
                     .await
                     .map_err(|e| StoreError::Database(e.to_string()))?;
-                client
-                    .execute(
+                let row = client
+                    .query_one(
                         "INSERT INTO refusal_device_blocks (
                             device_id, first_seen_at, last_seen_at, hit_count,
                             source_request_id, fingerprint, reason,
@@ -649,7 +656,8 @@ impl RiskDataStore for RiskSnapshotStore {
                             expires_at = CASE
                               WHEN refusal_device_blocks.expires_at IS NULL THEN NULL
                               ELSE EXCLUDED.expires_at
-                            END",
+                            END
+                         RETURNING reason, expires_at",
                         &[
                             &subject_key,
                             &now_iso_str,
@@ -661,15 +669,21 @@ impl RiskDataStore for RiskSnapshotStore {
                     )
                     .await
                     .map_err(|e| StoreError::Database(e.to_string()))?;
+                let r_opt: Option<String> = row.get(0);
+                let e_opt: Option<String> = row.get(1);
+                (r_opt.unwrap_or(clipped_reason), e_opt)
             }
-        }
+        };
 
+        let effective_exp_ms = persisted_exp_iso
+            .as_deref()
+            .map(|iso| parse_iso_to_ms(iso).unwrap_or(expires_at_ms));
         let ban = BanRecord {
             scope: CompactString::const_new("session"),
             key: CompactString::from(subject_key.as_str()),
-            reason: clipped_reason,
+            reason: persisted_reason,
             http_status: 400,
-            expires_at_ms: Some(expires_at_ms),
+            expires_at_ms: effective_exp_ms,
         };
         self.device_bans.insert(subject_key, ban.clone());
         self.bans_warm.store(true, Ordering::Release);
@@ -698,141 +712,6 @@ fn parse_distill_rules(val: serde_json::Value) -> Vec<serde_json::Value> {
         serde_json::Value::Null => Vec::new(),
         other => vec![other],
     }
-}
-
-fn load_risk_state_sqlite(
-    conn: &rusqlite::Connection,
-    now_iso_str: &str,
-    now_ms: u64,
-) -> Result<LoadedRiskState, StoreError> {
-    let mut settings = BTreeMap::new();
-    let mut distill_rules = Vec::new();
-    let mut jev_config = serde_json::Value::Null;
-
-    if let Ok(mut stmt) = conn.prepare("SELECT key, value FROM settings") {
-        if let Ok(rows) =
-            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        {
-            for (k, raw_v) in rows.flatten() {
-                let parsed = serde_json::from_str::<serde_json::Value>(&raw_v)
-                    .unwrap_or(serde_json::Value::String(raw_v));
-                if REFUSAL_POLICY_SETTING_KEYS.contains(&k.as_str()) {
-                    settings.insert(k, parsed);
-                } else if k == DISTILL_RULES_SETTING_KEY {
-                    distill_rules = parse_distill_rules(parsed);
-                } else if k == JEV_INTERCEPT_SETTING_KEY {
-                    jev_config = parsed;
-                }
-            }
-        }
-    }
-
-    let mut refusal_guards = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT fingerprint, model, first_seen_at, last_seen_at, hit_count,
-                source_request_id, error_message, preview, expires_at, signature
-         FROM refusal_guards
-         WHERE expires_at IS NULL OR expires_at > ?1",
-    ) {
-        if let Ok(rows) = stmt.query_map(rusqlite::params![now_iso_str], |r| {
-            Ok(serde_json::json!({
-                "fingerprint": r.get::<_, String>(0)?,
-                "model": r.get::<_, String>(1)?,
-                "first_seen_at": r.get::<_, String>(2)?,
-                "last_seen_at": r.get::<_, String>(3)?,
-                "hit_count": r.get::<_, i64>(4)?,
-                "source_request_id": r.get::<_, Option<String>>(5)?,
-                "error_message": r.get::<_, Option<String>>(6)?,
-                "preview": r.get::<_, Option<String>>(7)?,
-                "expires_at": r.get::<_, Option<String>>(8)?,
-                "signature": r.get::<_, Option<String>>(9)?,
-            }))
-        }) {
-            for row in rows.flatten() {
-                refusal_guards.push(row);
-            }
-        }
-    }
-
-    let mut device_bans = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT device_id, subject_kind, reason, expires_at
-         FROM refusal_device_blocks
-         WHERE expires_at IS NULL OR expires_at > ?1",
-    ) {
-        if let Ok(rows) = stmt.query_map(rusqlite::params![now_iso_str], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?
-                    .unwrap_or_else(|| "device".to_string()),
-                r.get::<_, Option<String>>(2)?
-                    .unwrap_or_else(|| "refusal_guard".to_string()),
-                r.get::<_, Option<String>>(3)?,
-            ))
-        }) {
-            for (device_id, scope, reason, expires_at) in rows.flatten() {
-                let expires_at_ms = expires_at.as_deref().and_then(parse_iso_to_ms);
-                device_bans.push((
-                    device_id.clone(),
-                    BanRecord {
-                        scope: CompactString::from(scope),
-                        key: CompactString::from(device_id),
-                        reason,
-                        http_status: 400,
-                        expires_at_ms,
-                    },
-                ));
-            }
-        }
-    }
-
-    let mut device_aliases = Vec::new();
-    if let Ok(mut stmt) = conn.prepare("SELECT alias_key, device_key FROM risk_device_aliases") {
-        if let Ok(rows) =
-            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        {
-            for pair in rows.flatten() {
-                device_aliases.push(pair);
-            }
-        }
-    }
-
-    let mut session_bans = Vec::new();
-    if let Ok(mut stmt) = conn.prepare("SELECT session_id, reason FROM refusal_session_blocks") {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?
-                    .unwrap_or_else(|| "refusal".to_string()),
-            ))
-        }) {
-            for (sid, reason) in rows.flatten() {
-                session_bans.push((
-                    sid.clone(),
-                    BanRecord {
-                        scope: CompactString::const_new("session"),
-                        key: CompactString::from(sid),
-                        reason,
-                        http_status: 400,
-                        expires_at_ms: None,
-                    },
-                ));
-            }
-        }
-    }
-
-    Ok(LoadedRiskState {
-        snapshot: RefusalPolicySnapshot {
-            settings,
-            refusal_guards,
-            distill_rules,
-            jev_config,
-            loaded_at_ms: now_ms,
-        },
-        device_bans,
-        session_bans,
-        device_aliases,
-    })
 }
 
 async fn load_risk_state_pg(
@@ -975,4 +854,279 @@ async fn load_risk_state_pg(
         session_bans,
         device_aliases,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::GatewayCacheConfig;
+    use crate::db::{PgPool, build_pg_pool};
+
+    struct RiskTestPg {
+        base_url: String,
+        schema: String,
+        pool: PgPool,
+    }
+
+    impl RiskTestPg {
+        async fn open() -> Option<Self> {
+            let base_url = ["TEST_PG_URL", "VM2API_TEST_PG_URL"].iter().find_map(|k| {
+                std::env::var(k)
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            })?;
+            let schema = format!(
+                "risk_test_{}_{}",
+                std::process::id(),
+                current_time_ms() % 1_000_000
+            );
+            let admin = build_pg_pool(&base_url, 2).expect("build admin pg pool");
+            let client = admin.get().await.expect("connect admin pg");
+            client
+                .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+                .await
+                .expect("create isolated risk test schema");
+            drop(client);
+            admin.close();
+
+            let sep = if base_url.contains('?') { '&' } else { '?' };
+            let url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+            let pool = build_pg_pool(&url, 4).expect("build risk test pg pool");
+            let c = pool.get().await.expect("get risk test pg client");
+            c.batch_execute(
+                "CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS refusal_guards (
+                    fingerprint TEXT PRIMARY KEY,
+                    model TEXT NOT NULL,
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    hit_count BIGINT NOT NULL DEFAULT 0,
+                    source_request_id TEXT,
+                    error_message TEXT,
+                    preview TEXT,
+                    expires_at TEXT,
+                    signature TEXT
+                );
+                CREATE TABLE IF NOT EXISTS refusal_device_blocks (
+                    device_id TEXT PRIMARY KEY,
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    hit_count BIGINT NOT NULL DEFAULT 0,
+                    source_request_id TEXT,
+                    fingerprint TEXT,
+                    reason TEXT,
+                    subject_kind TEXT NOT NULL DEFAULT 'device',
+                    identity_value TEXT,
+                    session_id TEXT,
+                    violations INTEGER NOT NULL DEFAULT 1,
+                    expires_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS risk_device_aliases (
+                    alias_key TEXT PRIMARY KEY,
+                    device_key TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS refusal_session_blocks (
+                    session_id TEXT PRIMARY KEY,
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    hit_count BIGINT NOT NULL DEFAULT 0,
+                    source_request_id TEXT,
+                    reason TEXT
+                );",
+            )
+            .await
+            .expect("create risk test tables");
+            Some(Self {
+                base_url,
+                schema,
+                pool,
+            })
+        }
+
+        async fn cleanup(self) {
+            self.pool.close();
+            if let Ok(admin) = build_pg_pool(&self.base_url, 2) {
+                if let Ok(client) = admin.get().await {
+                    let _ = client
+                        .batch_execute(&format!(
+                            "DROP SCHEMA IF EXISTS \"{}\" CASCADE",
+                            self.schema
+                        ))
+                        .await;
+                }
+                admin.close();
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_principal_matches_node_risk_principal_ssot() {
+        let user_p = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("u_42")),
+            api_key_id: Some(CompactString::const_new("ak_1")),
+            ..Default::default()
+        };
+        assert_eq!(canonical_principal_id(&user_p).as_str(), "user:u_42");
+
+        let key_p = RiskPrincipal {
+            owner_id: None,
+            api_key_id: Some(CompactString::const_new("ak_1")),
+            ..Default::default()
+        };
+        assert_eq!(canonical_principal_id(&key_p).as_str(), "key:ak_1");
+
+        let plat_sentinel = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("__platform__")),
+            api_key_id: Some(CompactString::const_new("ak_plat")),
+            ..Default::default()
+        };
+        assert_eq!(
+            canonical_principal_id(&plat_sentinel).as_str(),
+            "key:ak_plat"
+        );
+
+        let anon = RiskPrincipal::default();
+        assert_eq!(canonical_principal_id(&anon).as_str(), "platform");
+    }
+
+    #[tokio::test]
+    async fn record_violation_preserves_canonical_kind_uses_dynamic_ban_steps_and_protects_permanent_session()
+     {
+        let Some(pg) = RiskTestPg::open().await else {
+            return;
+        };
+        let now_ms = current_time_ms();
+        let legacy_dev_key = risk_subject_key("u_99", "device", "dev-legacy-1").unwrap();
+        let node_dev_key = risk_subject_key("user:u_99", "device", "dev-node-1").unwrap();
+
+        {
+            let client = pg.pool.get().await.unwrap();
+            client
+                .execute(
+                    "INSERT INTO settings (key, value) VALUES ('risk_audit_policy', $1)",
+                    &[&r#"{"ban_steps":[30,0]}"#],
+                )
+                .await
+                .unwrap();
+            client
+                .execute(
+                    "INSERT INTO refusal_device_blocks (
+                        device_id, first_seen_at, last_seen_at, hit_count, reason, subject_kind, violations, expires_at
+                     ) VALUES ($1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, 'jev:abuse', 'device', 3, NULL)",
+                    &[&legacy_dev_key],
+                )
+                .await
+                .unwrap();
+            client
+                .execute(
+                    "INSERT INTO refusal_device_blocks (
+                        device_id, first_seen_at, last_seen_at, hit_count, reason, subject_kind, violations, expires_at
+                     ) VALUES ($1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, 'jev:nsfw', 'device', 3, NULL)",
+                    &[&node_dev_key],
+                )
+                .await
+                .unwrap();
+        }
+
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let store = RiskSnapshotStore::new(
+            StoreDatabase::Postgres(pg.pool.clone()),
+            cache,
+            RiskStoreConfig::default(),
+        );
+        store.refresh_all().await.unwrap();
+
+        // Both Node-formatted (`user:u_99`) and legacy unprefixed (`u_99`) bans resolve on read.
+        let node_found = store
+            .find_device_or_session_ban(&RiskPrincipal {
+                owner_id: Some(CompactString::const_new("u_99")),
+                device_id: Some(CompactString::const_new("dev-node-1")),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .expect("Node-written ban must resolve");
+        assert_eq!(node_found.reason, "jev:nsfw");
+
+        let legacy_found = store
+            .find_device_or_session_ban(&RiskPrincipal {
+                owner_id: Some(CompactString::const_new("u_99")),
+                device_id: Some(CompactString::const_new("dev-legacy-1")),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .expect("Legacy Rust ban must still resolve");
+        assert_eq!(legacy_found.reason, "jev:abuse");
+
+        // Strike 1 uses dynamic `ban_steps = [30, 0]` (30m instead of default 10m),
+        // keeps canonical `kind` ("upstream:usage_policy") over raw `detail`,
+        // and also writes a permanent tenant-scoped session block.
+        let p_a = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("tenant-a")),
+            device_id: Some(CompactString::const_new("dev-strike-1")),
+            session_id: Some(CompactString::const_new("shared-sess-id")),
+            ..Default::default()
+        };
+        let strike1 = store
+            .record_violation(ViolationEvent {
+                request_id: CompactString::const_new("req-s1"),
+                principal: p_a.clone(),
+                kind: CompactString::const_new("upstream:usage_policy"),
+                detail: Some("Raw upstream body text that must not clobber reason".to_owned()),
+                occurred_at_ms: now_ms,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(strike1.scope.as_str(), "device");
+        assert_eq!(strike1.reason, "upstream:usage_policy");
+        assert_eq!(strike1.expires_at_ms, Some(now_ms + 30 * 60_000));
+
+        // Follow-up temporary `record_session_ban` must NOT downgrade the permanent session block in memory!
+        let after_temp = store
+            .record_session_ban(
+                &p_a,
+                "shared-sess-id",
+                "req-s1",
+                "upstream:usage_policy",
+                10 * 60_000,
+                now_ms,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_temp.expires_at_ms, None);
+        assert_eq!(after_temp.reason, "upstream:usage_policy");
+
+        // Even after the 30m device cooldown expires (or from another device), the poisoned session stays permanently blocked for tenant-a...
+        let sess_after_expiry = store
+            .lookup_ban_in_memory(&p_a, now_ms + 31 * 60_000)
+            .expect(
+                "poisoned session must stay permanently blocked after 30m device strike expires",
+            );
+        assert_eq!(sess_after_expiry.scope.as_str(), "session");
+        assert_eq!(sess_after_expiry.expires_at_ms, None);
+
+        // ...while tenant-b using the same session_id string is NOT cross-tenant poisoned!
+        let p_b = RiskPrincipal {
+            owner_id: Some(CompactString::const_new("tenant-b")),
+            session_id: Some(CompactString::const_new("shared-sess-id")),
+            ..Default::default()
+        };
+        assert!(
+            store
+                .find_device_or_session_ban(&p_b)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store.close();
+        pg.cleanup().await;
+    }
 }

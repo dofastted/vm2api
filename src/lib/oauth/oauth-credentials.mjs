@@ -123,7 +123,8 @@ function runSerializedCredentialLock(localKey, key, fn, opts = {}) {
   if (signal?.aborted) {
     return Promise.reject(makeRefreshAbortError(signal))
   }
-  const cacheClient = opts?.cacheClient || getCacheRuntime()?.client || null
+  const cacheRuntime = opts?.cacheClient ? null : getCacheRuntime()
+  const cacheClient = opts?.cacheClient || cacheRuntime?.stateClient || cacheRuntime?.client || null
   const prev = credentialRefreshTail.get(localKey) || Promise.resolve()
   let release
   const gate = new Promise((resolve) => {
@@ -149,7 +150,8 @@ function runSerializedCredentialLock(localKey, key, fn, opts = {}) {
       let renewTimer = null
       const lockName = `oauth_refresh:${key}`
       try {
-        if (useDistributed && cacheClient?.hasRedis && typeof cacheClient.acquireDistributedLock === 'function') {
+        const lockRedisReady = Boolean(cacheClient?.hasLockRedis ?? cacheClient?.hasRedis)
+        if (useDistributed && lockRedisReady && typeof cacheClient.acquireDistributedLock === 'function') {
           let res = null
           try {
             res = await cacheClient.acquireDistributedLock(lockName, { ttlMs, waitMs, retryDelayMs })
