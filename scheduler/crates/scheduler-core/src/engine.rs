@@ -195,6 +195,11 @@ impl SchedulerEngine {
         self.config.load().get_pool(pool_id).is_some()
     }
 
+    #[inline]
+    pub fn config_snapshot(&self) -> Arc<IndexedSnapshot> {
+        self.config.load_full()
+    }
+
     fn next_lease_id(&self) -> LeaseId {
         let seq = self.lease_seq.fetch_add(1, Ordering::Relaxed);
         CompactString::from(format!(
@@ -503,6 +508,10 @@ impl SchedulerEngine {
             telemetry_loaded += 1;
         }
 
+        // 6. Hydrate persisted daily session creations (cross-day session continuation)
+        self.daily_ledger
+            .hydrate_creations(&req.daily_session_creations, &daily_tz, now);
+
         self.bootstrapped.store(true, Ordering::Release);
         self.config_notify.notify_waiters();
         self.try_handoff_all_waiting_pools();
@@ -631,6 +640,62 @@ impl SchedulerEngine {
             penalties_loaded += 1;
         }
         (sticky_loaded, penalties_loaded)
+    }
+
+    /// Hydrate persisted `vm_daily_session_creations` rows directly from DB without marking dirty.
+    pub fn hydrate_daily_session_creations(
+        &self,
+        creations: &[scheduler_proto::DailySessionCreationDto],
+        now_ms: u64,
+    ) -> usize {
+        let now = if now_ms == 0 { self.now_ms() } else { now_ms };
+        let snap = self.config.load();
+        let tz = snap
+            .raw
+            .anthropic_quota
+            .as_ref()
+            .map(|q| q.quota.daily_session_gate.reset_timezone.as_str())
+            .unwrap_or("UTC");
+        self.daily_ledger.hydrate_creations(creations, tz, now)
+    }
+
+    /// Resolve all configured `NodeKey`s where `session_id` was committed within the 7-day
+    /// daily-session retention window (server-verified cross-day continuation).
+    pub fn continuing_node_keys_for_session(
+        &self,
+        session_id: &str,
+        platform: Option<&str>,
+    ) -> Vec<NodeKey> {
+        let now = self.now_ms();
+        let entries = self
+            .daily_ledger
+            .committed_entries_for_session(session_id, platform, now);
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let snap = self.config.load();
+        let mut out: Vec<NodeKey> = Vec::new();
+        for (plat, acc_key, vm_id) in entries {
+            let mut matched_cfg = false;
+            for node in &snap.raw.nodes {
+                if platform_for_node_type(node.node_type).eq_ignore_ascii_case(plat.as_str())
+                    && DailySessionLedger::account_key(node) == acc_key
+                {
+                    if !out.contains(&node.node_key) {
+                        out.push(node.node_key.clone());
+                    }
+                    matched_cfg = true;
+                }
+            }
+            if !matched_cfg && !vm_id.is_empty() {
+                if let Some(nk) = format_node_key_for_platform(plat.as_str(), vm_id.as_str()) {
+                    if !out.contains(&nk) {
+                        out.push(nk);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// `/internal/v1/config/sync`: Atomic higher-version snapshot replacement via `ArcSwap`.
@@ -2894,13 +2959,20 @@ impl SchedulerEngine {
                 .as_ref()
                 .map(|q| q.quota.daily_session_gate.reset_timezone.as_str())
                 .unwrap_or("UTC");
-            self.daily_ledger.commit(
+            let platform = platform_for_node_type(lease_snapshot.node_type);
+            if let Some(dto) = self.daily_ledger.commit_with_record(
+                platform,
                 acc_key,
+                lease_snapshot.node_id.as_str(),
                 &lease_snapshot.lease_id,
                 &lease_snapshot.session_key.session_id,
                 tz,
                 now,
-            );
+            ) {
+                if !lease_snapshot.is_ephemeral_probe {
+                    self.delta_ring.record_daily_session_creation(dto);
+                }
+            }
         }
 
         if !lease_snapshot.is_ephemeral_probe {
@@ -3990,4 +4062,33 @@ fn infer_node_type_from_key(node_key: &str) -> Option<NodeType> {
     } else {
         None
     }
+}
+
+fn platform_for_node_type(node_type: NodeType) -> &'static str {
+    match node_type {
+        NodeType::ClaudeVm => "anthropic",
+        NodeType::CodexVm => "openai",
+        NodeType::GeminiEnv => "gemini",
+        NodeType::ApiEndpoint => "api",
+    }
+}
+
+fn format_node_key_for_platform(platform: &str, vm_id: &str) -> Option<NodeKey> {
+    if vm_id.is_empty() {
+        return None;
+    }
+    let prefix = if platform.eq_ignore_ascii_case("anthropic")
+        || platform.eq_ignore_ascii_case("claude")
+    {
+        "claude_vm"
+    } else if platform.eq_ignore_ascii_case("openai") || platform.eq_ignore_ascii_case("codex") {
+        "codex_vm"
+    } else if platform.eq_ignore_ascii_case("gemini") || platform.eq_ignore_ascii_case("google") {
+        "gemini_env"
+    } else if platform.eq_ignore_ascii_case("api") {
+        "api_endpoint"
+    } else {
+        return None;
+    };
+    Some(NodeKey::from(format!("{prefix}:{vm_id}")))
 }

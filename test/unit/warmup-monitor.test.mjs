@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { createRoutingRuntime } from '../../src/lib/admin/routing-runtime.mjs'
-import { openCaseDatabase } from '../lib/pg-test-db.mjs'
+import { closeDatabase, openDatabase } from '../../src/lib/db/database.mjs'
 import { translateSqliteToPg } from '../../src/lib/db/pg/sql-compat.mjs'
 import { createImportCommit } from '../../src/lib/oauth/import-commit.mjs'
 import { AccountQuota } from '../../src/lib/pool/account-quota.mjs'
@@ -249,8 +249,9 @@ test('SQL errors emit structured warnings and skip graduation rather than silent
 test('graduation restores tier RPM via inheritVmScheduling, clears rpm_override, and syncs Rust scheduler', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-warmup-grad-e2e-'))
   fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
-  const db = await openCaseDatabase(t, { global: true })
+  const db = openDatabase({ dataDir: path.join(root, 'data') })
   t.after(() => {
+    closeDatabase()
     fs.rmSync(root, { recursive: true, force: true })
   })
 
@@ -345,10 +346,11 @@ test('graduation restores tier RPM via inheritVmScheduling, clears rpm_override,
   assert.equal(afterSnap.nodes.find((n) => n.node_id === 'vm-pro-1')?.capacity?.max_rpm, 90)
 })
 
-test('setMaxRpmForVm clears rpm_override when override is false', async (t) => {
+test('setMaxRpmForVm clears rpm_override when override is false', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-warmup-rpm-clear-'))
-  const db = await openCaseDatabase(t, { global: true })
+  const db = openDatabase({ dataDir: path.join(root, 'data') })
   t.after(() => {
+    closeDatabase()
     fs.rmSync(root, { recursive: true, force: true })
   })
   const quota = new AccountQuota({ db })
@@ -500,8 +502,9 @@ test('import-commit warmup respects opt-in default, restarts on swap, preserves 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-warmup-import-'))
   const priorMock = process.env.KIN_CRS_MOCK
   process.env.KIN_CRS_MOCK = '1'
-  const db = await openCaseDatabase(t, { global: true })
+  const db = openDatabase({ dataDir: path.join(root, 'data') })
   t.after(() => {
+    closeDatabase()
     fs.rmSync(root, { recursive: true, force: true })
     if (priorMock === undefined) delete process.env.KIN_CRS_MOCK
     else process.env.KIN_CRS_MOCK = priorMock

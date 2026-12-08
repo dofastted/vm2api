@@ -1,6 +1,6 @@
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 import { classifierFixture } from '../fixtures/auto-mode.mjs'
 import { officialMessagesBody } from '../../src/lib/protocol/anthropic-messages.mjs'
 import {
@@ -18,8 +18,8 @@ import {
   ensureUnofficialAdaptiveThinking,
 } from '../../src/lib/protocol/thinking.mjs'
 
-const databaseFixture = await openTestDatabase({ global: true })
-after(() => databaseFixture.close())
+openDatabase({ dbPath: ':memory:' })
+after(() => closeDatabase())
 const classifierContext = { purpose: 'auto_mode_classifier', format: 'xml', stage: 'xml_s1' }
 const exec = { homeDir: '', vm: { claude: { mode: 'setup-token', scope: 'user:inference' } } }
 

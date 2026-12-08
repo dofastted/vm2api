@@ -12,7 +12,16 @@ import { DB_INSTANCE_ID, getDb, getPgPool, isDbOpen } from '../database.mjs'
 import { resolveRepoPgPool } from '../pg/repo-helper.mjs'
 import { readAll, usagePoolEnabled } from '../sqlite-pool.mjs'
 import { sanitizePgParams, translateSqliteToPg } from '../pg/sql-compat.mjs'
-import { resetWatermarkBefore, runDashboardAggregation } from '../pg/dashboard-aggregator.mjs'
+import {
+  FABLE_PRED_SQL,
+  LIFETIME_ACCOUNT_SQL,
+  UNPRICED_PRED_SQL,
+  VALID_ISO_TS_SQL,
+  markDashboardUsageDirty,
+  readDashboardRollupStateAsync,
+  resetWatermarkBefore,
+  runDashboardAggregation,
+} from '../pg/dashboard-aggregator.mjs'
 import { USAGE_LOG_COLUMNS, usageLogToRow } from '../pg/pg-log-writer.mjs'
 import {
   archiveReferencedRefusalEvidence,
@@ -79,30 +88,26 @@ const PRUNED_THROUGH_KEY = 'usage_logs_pruned_through'
 const BILLING_STATS_CACHE_TTL_MS = 10_000
 const BILLING_BACKFILL_INTERVAL_MS = 60_000
 const MAX_INLINE_ALIGNED_WINDOWS = 250
-const VALID_ISO_TS_SQL =
-  "(created_at IS NOT NULL AND LENGTH(created_at) >= 19 AND created_at >= '0000-01-01T00:00:00' AND created_at < '9999-12-31T23:59:59Z' AND SUBSTR(created_at, 5, 1) = '-' AND SUBSTR(created_at, 8, 1) = '-' AND SUBSTR(created_at, 11, 1) = 'T')"
-const FABLE_PRED_SQL = "LOWER(COALESCE(NULLIF(TRIM(upstream_model), ''), TRIM(model), '')) LIKE '%fable%'"
-const UNPRICED_PRED_SQL = `pricing_model = '${UNPRICED_MODEL}' AND (${TOTAL_TOKENS_SQL}) > 0`
-const LIFETIME_ACCOUNT_SQL = `COALESCE(NULLIF(usage_account_id, ''),
-  NULLIF(NULLIF(COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, '')), COALESCE(vm_id, '')), '—'))`
+const ROLLUP_HOUR_MS = 3_600_000
 
 function posSql(col) {
   return `GREATEST(COALESCE(${col}, 0), 0)`
 }
 
-function buildAlignedWindowValuesCte(name, cols, rows, params) {
+function buildAlignedWindowValuesCte(name, cols, rows, params, { pgNative = false } = {}) {
   if (!rows.length) return null
   const tuples = rows.map((row, idx) => {
     const placeholders = row.map((val) => {
       params.push(val)
-      return idx === 0 ? 'CAST(? AS TEXT)' : '?'
+      const ph = pgNative ? `$${params.length}` : '?'
+      return idx === 0 ? `CAST(${ph} AS TEXT)` : ph
     })
     return `(${placeholders.join(', ')})`
   })
   return `${name}(${cols.join(', ')}) AS MATERIALIZED (VALUES ${tuples.join(', ')})`
 }
 
-function buildAlignedWindowJoins(accountWindows, { fiveHStart, sevenDStart, now }) {
+function buildAlignedWindowJoins(accountWindows, { fiveHStart, sevenDStart, now, pgNative = false, params = null }) {
   const list = Array.isArray(accountWindows) ? accountWindows : []
   const exactRules = []
   const exactSeen = new Set()
@@ -110,16 +115,22 @@ function buildAlignedWindowJoins(accountWindows, { fiveHStart, sevenDStart, now 
   const accSeen = new Set()
   const vmRules = []
   const vmSeen = new Set()
+  const boundaryInstantsMs = []
+  const fiveHMs = Date.parse(fiveHStart)
+  const sevenDMs = Date.parse(sevenDStart)
   let hasCustomW5 = false
   let hasCustomW7 = false
   let hasCustomFable = false
 
   for (const w of list) {
-    const w5 = new Date(extraWindowSince(w?.reset_5h, WINDOW_5H_MS, now) ?? Date.parse(fiveHStart)).toISOString()
-    const w7 = new Date(extraWindowSince(w?.reset_7d, WINDOW_7D_MS, now) ?? Date.parse(sevenDStart)).toISOString()
-    const wf = w?.reset_7d_oi
-      ? new Date(extraWindowSince(w.reset_7d_oi, WINDOW_7D_MS, now) ?? Date.parse(sevenDStart)).toISOString()
-      : null
+    const w5Ms = extraWindowSince(w?.reset_5h, WINDOW_5H_MS, now) ?? fiveHMs
+    const w7Ms = extraWindowSince(w?.reset_7d, WINDOW_7D_MS, now) ?? sevenDMs
+    const wfMs = w?.reset_7d_oi ? (extraWindowSince(w.reset_7d_oi, WINDOW_7D_MS, now) ?? sevenDMs) : null
+    const w5 = new Date(w5Ms).toISOString()
+    const w7 = new Date(w7Ms).toISOString()
+    const wf = wfMs != null ? new Date(wfMs).toISOString() : null
+    boundaryInstantsMs.push(w5Ms, w7Ms)
+    if (wfMs != null) boundaryInstantsMs.push(wfMs)
     if (w5 !== fiveHStart) hasCustomW5 = true
     if (w7 !== sevenDStart) hasCustomW7 = true
     if (wf != null) hasCustomFable = true
@@ -141,41 +152,55 @@ function buildAlignedWindowJoins(accountWindows, { fiveHStart, sevenDStart, now 
     }
   }
 
+  const pushTextParam = (target, val) => {
+    target.push(val)
+    return pgNative ? `CAST($${target.length} AS TEXT)` : 'CAST(? AS TEXT)'
+  }
+
   if (!hasCustomW5 && !hasCustomW7 && !hasCustomFable) {
+    const w5Target = pgNative && params ? params : []
+    const w7Target = pgNative && params ? params : []
     return {
       ctes: [],
       joins: [],
       cteParams: [],
-      w5Expr: 'CAST(? AS TEXT)',
-      w5Params: [fiveHStart],
-      w7Expr: 'CAST(? AS TEXT)',
-      w7Params: [sevenDStart],
+      w5Expr: pushTextParam(w5Target, fiveHStart),
+      w5Params: pgNative && params ? [] : w5Target,
+      w7Expr: pushTextParam(w7Target, sevenDStart),
+      w7Params: pgNative && params ? [] : w7Target,
       wfExpr: null,
       wantFable: false,
+      boundaryInstantsMs,
     }
   }
 
   const ctes = []
   const joins = []
-  const cteParams = []
-  const exactCte = buildAlignedWindowValuesCte('win_exact', ['acc', 'vm', 'w5', 'w7', 'wf'], exactRules, cteParams)
+  const cteParams = pgNative && params ? params : []
+  const exactCte = buildAlignedWindowValuesCte('win_exact', ['acc', 'vm', 'w5', 'w7', 'wf'], exactRules, cteParams, {
+    pgNative,
+  })
   if (exactCte) {
     ctes.push(exactCte)
     joins.push("LEFT JOIN win_exact we ON we.acc = base.account_id AND we.vm = COALESCE(base.vm_id, '')")
   }
-  const accCte = buildAlignedWindowValuesCte('win_acc', ['acc', 'w5', 'w7', 'wf'], accRules, cteParams)
+  const accCte = buildAlignedWindowValuesCte('win_acc', ['acc', 'w5', 'w7', 'wf'], accRules, cteParams, { pgNative })
   if (accCte) {
     ctes.push(accCte)
     joins.push('LEFT JOIN win_acc wa ON wa.acc = base.account_id')
   }
-  const vmCte = buildAlignedWindowValuesCte('win_vm', ['vm', 'w5', 'w7', 'wf'], vmRules, cteParams)
+  const vmCte = buildAlignedWindowValuesCte('win_vm', ['vm', 'w5', 'w7', 'wf'], vmRules, cteParams, { pgNative })
   if (vmCte) {
     ctes.push(vmCte)
     joins.push('LEFT JOIN win_vm wv ON wv.vm = base.vm_id')
   }
 
-  const w5Parts = [exactCte && 'we.w5', accCte && 'wa.w5', vmCte && 'wv.w5', 'CAST(? AS TEXT)'].filter(Boolean)
-  const w7Parts = [exactCte && 'we.w7', accCte && 'wa.w7', vmCte && 'wv.w7', 'CAST(? AS TEXT)'].filter(Boolean)
+  const w5Target = pgNative && params ? params : []
+  const w7Target = pgNative && params ? params : []
+  const w5Fallback = pushTextParam(w5Target, fiveHStart)
+  const w7Fallback = pushTextParam(w7Target, sevenDStart)
+  const w5Parts = [exactCte && 'we.w5', accCte && 'wa.w5', vmCte && 'wv.w5', w5Fallback].filter(Boolean)
+  const w7Parts = [exactCte && 'we.w7', accCte && 'wa.w7', vmCte && 'wv.w7', w7Fallback].filter(Boolean)
   const wfBranches = [
     exactCte && 'WHEN we.w5 IS NOT NULL THEN we.wf',
     accCte && 'WHEN wa.w5 IS NOT NULL THEN wa.wf',
@@ -185,20 +210,24 @@ function buildAlignedWindowJoins(accountWindows, { fiveHStart, sevenDStart, now 
   return {
     ctes,
     joins,
-    cteParams,
+    cteParams: pgNative && params ? [] : cteParams,
     w5Expr: `COALESCE(${w5Parts.join(', ')})`,
-    w5Params: [fiveHStart],
+    w5Params: pgNative && params ? [] : w5Target,
     w7Expr: `COALESCE(${w7Parts.join(', ')})`,
-    w7Params: [sevenDStart],
+    w7Params: pgNative && params ? [] : w7Target,
     wfExpr: hasCustomFable ? `CASE ${wfBranches.join(' ')} ELSE CAST(NULL AS TEXT) END` : null,
     wantFable: hasCustomFable,
+    boundaryInstantsMs,
   }
 }
 
-function rollupBucketColumnsSql(prefix, filterExpr, { clampPositive = false } = {}) {
+function rollupBucketColumnsSql(prefix, filterExpr, { clampPositive = false, sumReqCount = false } = {}) {
   const num = (col) => (clampPositive ? `GREATEST(${col}, 0)` : col)
+  const reqExpr = sumReqCount
+    ? `COALESCE(SUM(req_count) FILTER (WHERE ${filterExpr}), 0)`
+    : `COUNT(*) FILTER (WHERE ${filterExpr})`
   return `
-      COUNT(*) FILTER (WHERE ${filterExpr}) AS ${prefix}_requests,
+      ${reqExpr} AS ${prefix}_requests,
       COALESCE(SUM(is_success) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_success,
       COALESCE(SUM(is_error) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_errors,
       COALESCE(SUM(${num('input_tokens')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_input_tokens,
@@ -469,6 +498,7 @@ export class UsageLogsRepo {
     this._billingStatsCache = new Map()
     this._billingStatsInflight = new Map()
     this._billingBackfillAt = 0
+    this._billingBackfillInflight = null
     this._coverageMetaCache = { schemaRow: undefined, originRow: null, prunedRow: null, fetchedAt: 0 }
     this._coverageMetaGen = 0
     this._insert = db.prepare(`
@@ -1058,6 +1088,255 @@ export class UsageLogsRepo {
     }
   }
 
+  async _applyPgRepriceUpdatesAsync(pool, updates, { writeActualCost = false, onlyNullPricing = false } = {}) {
+    if (!updates.length) return 0
+    // Sort by primary key `id` to keep lock acquisition order deterministic and prevent PG 40P01 deadlocks.
+    updates.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    const ids = []
+    const inputCosts = []
+    const outputCosts = []
+    const cacheReadCosts = []
+    const cacheCreationCosts = []
+    const webSearchCosts = []
+    const imageCosts = []
+    const advisorCosts = []
+    const totalCosts = []
+    const actualCosts = []
+    const pricingModels = []
+    const priceSources = []
+    const priceVersions = []
+    const longContexts = []
+    for (const u of updates) {
+      ids.push(u.id)
+      inputCosts.push(u.input_cost)
+      outputCosts.push(u.output_cost)
+      cacheReadCosts.push(u.cache_read_cost)
+      cacheCreationCosts.push(u.cache_creation_cost)
+      webSearchCosts.push(u.web_search_cost)
+      imageCosts.push(u.image_cost)
+      advisorCosts.push(u.advisor_cost)
+      totalCosts.push(u.total_cost)
+      if (writeActualCost) actualCosts.push(u.actual_cost ?? null)
+      pricingModels.push(u.pricing_model)
+      priceSources.push(u.price_source)
+      priceVersions.push(u.price_version)
+      longContexts.push(u.long_context)
+    }
+    const whereExtra = onlyNullPricing ? ' AND u.pricing_model IS NULL' : ''
+    if (writeActualCost) {
+      const res = await pool.query(
+        `
+          UPDATE usage_logs AS u
+             SET input_cost = v.input_cost,
+                 output_cost = v.output_cost,
+                 cache_read_cost = v.cache_read_cost,
+                 cache_creation_cost = v.cache_creation_cost,
+                 web_search_cost = v.web_search_cost,
+                 image_cost = v.image_cost,
+                 advisor_cost = v.advisor_cost,
+                 total_cost = v.total_cost,
+                 actual_cost = v.actual_cost,
+                 pricing_model = v.pricing_model,
+                 price_source = v.price_source,
+                 price_version = v.price_version,
+                 long_context = v.long_context
+            FROM UNNEST(
+              $1::text[],
+              $2::double precision[],
+              $3::double precision[],
+              $4::double precision[],
+              $5::double precision[],
+              $6::double precision[],
+              $7::double precision[],
+              $8::double precision[],
+              $9::double precision[],
+              $10::double precision[],
+              $11::text[],
+              $12::text[],
+              $13::text[],
+              $14::integer[]
+            ) AS v(
+              id,
+              input_cost,
+              output_cost,
+              cache_read_cost,
+              cache_creation_cost,
+              web_search_cost,
+              image_cost,
+              advisor_cost,
+              total_cost,
+              actual_cost,
+              pricing_model,
+              price_source,
+              price_version,
+              long_context
+            )
+           WHERE u.id = v.id${whereExtra}
+        `,
+        [
+          ids,
+          inputCosts,
+          outputCosts,
+          cacheReadCosts,
+          cacheCreationCosts,
+          webSearchCosts,
+          imageCosts,
+          advisorCosts,
+          totalCosts,
+          actualCosts,
+          pricingModels,
+          priceSources,
+          priceVersions,
+          longContexts,
+        ],
+      )
+      return Number(res?.rowCount || 0)
+    }
+    const res = await pool.query(
+      `
+          UPDATE usage_logs AS u
+             SET input_cost = v.input_cost,
+                 output_cost = v.output_cost,
+                 cache_read_cost = v.cache_read_cost,
+                 cache_creation_cost = v.cache_creation_cost,
+                 web_search_cost = v.web_search_cost,
+                 image_cost = v.image_cost,
+                 advisor_cost = v.advisor_cost,
+                 total_cost = v.total_cost,
+                 pricing_model = v.pricing_model,
+                 price_source = v.price_source,
+                 price_version = v.price_version,
+                 long_context = v.long_context
+            FROM UNNEST(
+              $1::text[],
+              $2::double precision[],
+              $3::double precision[],
+              $4::double precision[],
+              $5::double precision[],
+              $6::double precision[],
+              $7::double precision[],
+              $8::double precision[],
+              $9::double precision[],
+              $10::text[],
+              $11::text[],
+              $12::text[],
+              $13::integer[]
+            ) AS v(
+              id,
+              input_cost,
+              output_cost,
+              cache_read_cost,
+              cache_creation_cost,
+              web_search_cost,
+              image_cost,
+              advisor_cost,
+              total_cost,
+              pricing_model,
+              price_source,
+              price_version,
+              long_context
+            )
+           WHERE u.id = v.id${whereExtra}
+        `,
+      [
+        ids,
+        inputCosts,
+        outputCosts,
+        cacheReadCosts,
+        cacheCreationCosts,
+        webSearchCosts,
+        imageCosts,
+        advisorCosts,
+        totalCosts,
+        pricingModels,
+        priceSources,
+        priceVersions,
+        longContexts,
+      ],
+    )
+    return Number(res?.rowCount || 0)
+  }
+
+  /**
+   * Non-blocking singleflight cost backfill for `pricing_model IS NULL` rows on PostgreSQL.
+   * Uses native async `pgPool` + id-sorted `UNNEST` batch `UPDATE` (zero `Atomics.wait`),
+   * rewinds the dashboard aggregation watermark when rows change, and invalidates billing cache.
+   */
+  backfillMissingCostsAsync({ limit = 4000, pgPool = null, awaitAggregation = false, invalidateCache = false } = {}) {
+    if (this._billingBackfillInflight) return this._billingBackfillInflight
+    const promise = (async () => {
+      const isPg = this.db?.engine === 'postgres'
+      const pool = pgPool || (isPg ? this._resolvePgPool() : null)
+      if (!isPg || !pool || typeof pool.query !== 'function') {
+        return this.backfillMissingCosts({ limit })
+      }
+      const cap = Math.max(1, Math.min(20000, Number(limit) || 4000))
+      const res = await pool.query(
+        `
+        SELECT id, created_at, model, upstream_model, requested_model,
+               input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+               cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
+               rate_multiplier, service_tier, speed, protocol, via, image_model, image_usage,
+               advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
+               web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
+               price_source, price_version, long_context
+        FROM usage_logs
+        WHERE pricing_model IS NULL
+        LIMIT $1
+        `,
+        [cap],
+      )
+      const rows = res?.rows || []
+      if (!rows.length) return 0
+      const batch = this._computeRepriceBatch(rows, { writeActualCost: true })
+      if (batch.updates.length) {
+        const updatedIds = new Set(batch.updates.map((u) => u.id))
+        let minCreatedMs = Infinity
+        let hasInvalidTs = false
+        for (const r of rows) {
+          if (!updatedIds.has(String(r.id))) continue
+          const ms = Date.parse(String(r.created_at || ''))
+          if (!Number.isFinite(ms)) {
+            hasInvalidTs = true
+            break
+          }
+          if (ms < minCreatedMs) minCreatedMs = ms
+        }
+        const affected = await this._applyPgRepriceUpdatesAsync(pool, batch.updates, {
+          writeActualCost: true,
+          onlyNullPricing: true,
+        })
+        if (affected > 0) {
+          const rewindIso = hasInvalidTs || !Number.isFinite(minCreatedMs) ? null : new Date(minCreatedMs).toISOString()
+          await resetWatermarkBefore(pool, rewindIso).catch(() => {})
+          markDashboardUsageDirty()
+          if (invalidateCache) this.invalidateBillingCache()
+          if (awaitAggregation) {
+            await runDashboardAggregation(pool).catch(() => {})
+          }
+        }
+      }
+      return batch.rows
+    })().finally(() => {
+      if (this._billingBackfillInflight === promise) {
+        this._billingBackfillInflight = null
+      }
+    })
+    this._billingBackfillInflight = promise
+    return promise
+  }
+
+  _scheduleBillingBackfillAsync(cacheNow = Date.now()) {
+    if (cacheNow - this._billingBackfillAt < BILLING_BACKFILL_INTERVAL_MS) return null
+    if (this._billingBackfillInflight) return this._billingBackfillInflight
+    if (this.db?.engine !== 'postgres') return null
+    const pool = this._resolvePgPool()
+    if (!pool || typeof pool.query !== 'function') return null
+    this._billingBackfillAt = cacheNow
+    const task = this.backfillMissingCostsAsync({ pgPool: pool }).catch(() => 0)
+    return task
+  }
+
   /**
    * Fill official cost on rows that predate the billing columns, re-pricing with the
    * stored service_tier / speed. Rows the pricer cannot price are marked 'unpriced'
@@ -1213,98 +1492,7 @@ export class UsageLogsRepo {
 
       const part = this._computeRepriceBatch(rows, { writeActualCost: false })
       if (part.updates.length) {
-        // Sort by primary key `id` to keep lock acquisition order deterministic and prevent PG 40P01 deadlocks.
-        part.updates.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-        const ids = []
-        const inputCosts = []
-        const outputCosts = []
-        const cacheReadCosts = []
-        const cacheCreationCosts = []
-        const webSearchCosts = []
-        const imageCosts = []
-        const advisorCosts = []
-        const totalCosts = []
-        const pricingModels = []
-        const priceSources = []
-        const priceVersions = []
-        const longContexts = []
-        for (const u of part.updates) {
-          ids.push(u.id)
-          inputCosts.push(u.input_cost)
-          outputCosts.push(u.output_cost)
-          cacheReadCosts.push(u.cache_read_cost)
-          cacheCreationCosts.push(u.cache_creation_cost)
-          webSearchCosts.push(u.web_search_cost)
-          imageCosts.push(u.image_cost)
-          advisorCosts.push(u.advisor_cost)
-          totalCosts.push(u.total_cost)
-          pricingModels.push(u.pricing_model)
-          priceSources.push(u.price_source)
-          priceVersions.push(u.price_version)
-          longContexts.push(u.long_context)
-        }
-        await pool.query(
-          `
-          UPDATE usage_logs AS u
-             SET input_cost = v.input_cost,
-                 output_cost = v.output_cost,
-                 cache_read_cost = v.cache_read_cost,
-                 cache_creation_cost = v.cache_creation_cost,
-                 web_search_cost = v.web_search_cost,
-                 image_cost = v.image_cost,
-                 advisor_cost = v.advisor_cost,
-                 total_cost = v.total_cost,
-                 pricing_model = v.pricing_model,
-                 price_source = v.price_source,
-                 price_version = v.price_version,
-                 long_context = v.long_context
-            FROM UNNEST(
-              $1::text[],
-              $2::double precision[],
-              $3::double precision[],
-              $4::double precision[],
-              $5::double precision[],
-              $6::double precision[],
-              $7::double precision[],
-              $8::double precision[],
-              $9::double precision[],
-              $10::text[],
-              $11::text[],
-              $12::text[],
-              $13::integer[]
-            ) AS v(
-              id,
-              input_cost,
-              output_cost,
-              cache_read_cost,
-              cache_creation_cost,
-              web_search_cost,
-              image_cost,
-              advisor_cost,
-              total_cost,
-              pricing_model,
-              price_source,
-              price_version,
-              long_context
-            )
-           WHERE u.id = v.id
-        `,
-          [
-            ids,
-            inputCosts,
-            outputCosts,
-            cacheReadCosts,
-            cacheCreationCosts,
-            webSearchCosts,
-            imageCosts,
-            advisorCosts,
-            totalCosts,
-            pricingModels,
-            priceSources,
-            priceVersions,
-            longContexts,
-          ],
-        )
+        await this._applyPgRepriceUpdatesAsync(pool, part.updates, { writeActualCost: false })
       }
 
       out.rows += part.rows
@@ -1875,21 +2063,19 @@ export class UsageLogsRepo {
   }
 
   async _readRowsAsync(sql, params = []) {
-    if (isDbOpen() && this.db === getDb()) {
-      if (this.db?.engine === 'postgres') {
-        const pgPool = getPgPool()
-        if (pgPool) {
-          const translated = translateSqliteToPg(sql)
-          if (translated.special?.kind === 'noop') return []
-          if (translated.special?.kind === 'static') return translated.special.rows
-          const res = await pgPool.query(translated.sql, sanitizePgParams(params))
-          return res.rows
-        }
-      } else if (usagePoolEnabled()) {
-        try {
-          return await readAll(sql, params)
-        } catch {}
+    if (this.db?.engine === 'postgres') {
+      const pgPool = this._resolvePgPool()
+      if (pgPool) {
+        const translated = translateSqliteToPg(sql)
+        if (translated.special?.kind === 'noop') return []
+        if (translated.special?.kind === 'static') return translated.special.rows
+        const res = await pgPool.query(translated.sql, sanitizePgParams(params))
+        return res.rows
       }
+    } else if (isDbOpen() && this.db === getDb() && usagePoolEnabled()) {
+      try {
+        return await readAll(sql, params)
+      } catch {}
     }
     return this.db.prepare(sql).all(...params)
   }
@@ -1947,16 +2133,9 @@ export class UsageLogsRepo {
       const existing = cacheable ? this._billingStatsInflight.get(inflightKey) : null
       if (existing) return existing
       const promise = (async () => {
-        const cacheNow = Date.now()
-        if (cacheNow - this._billingBackfillAt >= BILLING_BACKFILL_INTERVAL_MS) {
-          this._billingBackfillAt = cacheNow
-          try {
-            const pending = await this._readRowAsync(
-              'SELECT 1 AS ok FROM usage_logs WHERE pricing_model IS NULL LIMIT 1',
-            )
-            if (pending) this.backfillMissingCosts()
-          } catch {}
-        }
+        // Trigger historical NULL-pricing repair off the synchronous GET path via detached
+        // singleflight async PG update (zero Atomics.wait / zero added GET latency).
+        void this._scheduleBillingBackfillAsync(Date.now())
         const value = await this._computeBillingStatsAsync({
           accountWindows,
           now: cacheable ? Date.now() : now,
@@ -2106,6 +2285,245 @@ export class UsageLogsRepo {
     `
     const params = [...win.cteParams, todayStart, ...win.w5Params, ...win.w7Params]
     return { sql, params, wantFable }
+  }
+
+  /**
+   * Native PostgreSQL 18 billing rollup backed by `usage_dashboard_hourly_accounts`
+   * for all sealed, unpruned, whole-hour UTC buckets, plus narrow `usage_logs` range
+   * scans ONLY for:
+   *   1. Tail slice `[floorHour(watermark), +inf)`.
+   *   2. Pruned-boundary head slice `(-inf, ceilHour(pruned_through))` when retention ran.
+   *   3. Partial UTC hours containing non-whole-hour window boundaries (`reset_5h`,
+   *      `reset_7d`, `reset_7d_oi`, rolling `5h`/`7d`, or `todayStart`), plus any sealed
+   *      hour with `has_negative = 1` when `aligned = true` (preserving exact per-row
+   *      `GREATEST(col, 0)` clamping).
+   *
+   * Preserves #3285 `VALUES ... AS MATERIALIZED` hash joins and `scoped AS MATERIALIZED`
+   * with `FILTER (WHERE ...)` so PG18 LLVM JIT never explodes at 120+ windows.
+   */
+  _billingRollupFromAccountAggQuery({
+    accountWindows = null,
+    todayStart,
+    fiveHStart,
+    sevenDStart,
+    now,
+    sealedHourMs,
+    prunedThroughMs = null,
+  }) {
+    if (!Number.isFinite(sealedHourMs)) return null
+    const unprunedHourMs = prunedThroughMs != null ? Math.ceil(prunedThroughMs / ROLLUP_HOUR_MS) * ROLLUP_HOUR_MS : null
+    if (unprunedHourMs != null && unprunedHourMs >= sealedHourMs) return null
+
+    const aligned = Array.isArray(accountWindows) && accountWindows.length > 0
+    const params = []
+    const addParam = (val) => {
+      params.push(val)
+      return `$${params.length}`
+    }
+
+    const win = aligned
+      ? buildAlignedWindowJoins(accountWindows, { fiveHStart, sevenDStart, now, pgNative: true, params })
+      : {
+          ctes: [],
+          joins: [],
+          w5Expr: `CAST(${addParam(fiveHStart)} AS TEXT)`,
+          w7Expr: `CAST(${addParam(sevenDStart)} AS TEXT)`,
+          wfExpr: null,
+          wantFable: false,
+          boundaryInstantsMs: [],
+        }
+    const wantFable = aligned && win.wantFable
+
+    const minRollupMs = unprunedHourMs ?? -Infinity
+    const splitSet = new Set()
+    const candidateMs = [
+      Date.parse(todayStart),
+      Date.parse(fiveHStart),
+      Date.parse(sevenDStart),
+      ...win.boundaryInstantsMs,
+    ]
+    for (const ms of candidateMs) {
+      if (!Number.isFinite(ms)) continue
+      if (((ms % ROLLUP_HOUR_MS) + ROLLUP_HOUR_MS) % ROLLUP_HOUR_MS === 0) continue
+      const h = Math.floor(ms / ROLLUP_HOUR_MS) * ROLLUP_HOUR_MS
+      if (h >= minRollupMs && h < sealedHourMs) splitSet.add(h)
+    }
+    const splitHourIsos = [...splitSet].sort((a, b) => a - b).map((h) => new Date(h).toISOString())
+
+    const sealedHourIso = new Date(sealedHourMs).toISOString()
+    const unprunedHourIso = unprunedHourMs != null ? new Date(unprunedHourMs).toISOString() : null
+    // Separate text vs timestamptz parameters prevent PG 42P08 parameter type deduction conflicts.
+    const sealedTsPh = `${addParam(sealedHourIso)}::timestamptz`
+    const sealedTextPh = `${addParam(sealedHourIso)}::text`
+    const unprunedTsPh = unprunedHourIso ? `${addParam(unprunedHourIso)}::timestamptz` : null
+    const unprunedTextPh = unprunedHourIso ? `${addParam(unprunedHourIso)}::text` : null
+    const todayTextPh = `CAST(${addParam(todayStart)} AS TEXT)`
+
+    const needSplitCte = aligned || splitHourIsos.length > 0
+    const ctes = [...win.ctes]
+    if (needSplitCte) {
+      const splitParts = []
+      if (splitHourIsos.length > 0) {
+        splitParts.push(`SELECT unnest(${addParam(splitHourIsos)}::timestamptz[]) AS b`)
+      }
+      if (aligned) {
+        const negConds = ['has_negative = 1', `bucket_start < ${sealedTsPh}`]
+        if (unprunedTsPh) negConds.push(`bucket_start >= ${unprunedTsPh}`)
+        splitParts.push(
+          `SELECT DISTINCT bucket_start AS b FROM usage_dashboard_hourly_accounts WHERE ${negConds.join(' AND ')}`,
+        )
+      }
+      ctes.push(`split_hours(bucket_start, lo_iso, hi_iso) AS MATERIALIZED (
+        SELECT
+          b AS bucket_start,
+          to_char(b AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS lo_iso,
+          to_char((b + INTERVAL '1 hour') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS hi_iso
+        FROM (
+          ${splitParts.join('\n          UNION\n          ')}
+        ) s(b)
+      )`)
+    }
+
+    const rollupConds = [`r.bucket_start < ${sealedTsPh}`]
+    if (unprunedTsPh) rollupConds.push(`r.bucket_start >= ${unprunedTsPh}`)
+    if (needSplitCte) {
+      rollupConds.push('NOT EXISTS (SELECT 1 FROM split_hours sh WHERE sh.bucket_start = r.bucket_start)')
+    }
+
+    const rawSelect = (whereSql) => `
+        SELECT
+          COALESCE(NULLIF(u.final_account_id, ''), NULLIF(u.account_id, ''), u.vm_id, '—') AS account_id,
+          NULLIF(u.vm_id, '') AS vm_id,
+          ${LIFETIME_ACCOUNT_SQL} AS lifetime_account_id,
+          u.created_at,
+          CASE WHEN ${VALID_ISO_TS_SQL} THEN 1 ELSE 0 END AS valid_ts,
+          1::bigint AS req_count,
+          CASE WHEN ${SLA_SUCCESS_PRED} THEN 1::bigint ELSE 0::bigint END AS is_success,
+          CASE WHEN ${SLA_ERROR_PRED} THEN 1::bigint ELSE 0::bigint END AS is_error,
+          CASE WHEN ${UNPRICED_PRED_SQL} THEN 1::bigint ELSE 0::bigint END AS is_unpriced,
+          ${wantFable ? `CASE WHEN ${FABLE_PRED_SQL} THEN 1 ELSE 0 END AS is_fable,` : ''}
+          COALESCE(u.input_tokens, 0)::bigint AS input_tokens,
+          COALESCE(u.output_tokens, 0)::bigint AS output_tokens,
+          COALESCE(u.cache_read_tokens, 0)::bigint AS cache_read_tokens,
+          COALESCE(u.cache_creation_tokens, 0)::bigint AS cache_creation_tokens,
+          (${PROMPT_TOKENS_SQL})::bigint AS prompt_tokens,
+          COALESCE(u.input_cost, 0)::double precision AS input_cost,
+          COALESCE(u.output_cost, 0)::double precision AS output_cost,
+          COALESCE(u.cache_read_cost, 0)::double precision AS cache_read_cost,
+          COALESCE(u.cache_creation_cost, 0)::double precision AS cache_creation_cost,
+          COALESCE(u.total_cost, 0)::double precision AS total_cost
+        FROM usage_logs u
+        WHERE ${whereSql}`
+
+    const baseBranches = [
+      `
+        SELECT
+          r.account_id,
+          NULLIF(r.vm_id, '') AS vm_id,
+          NULLIF(r.lifetime_account_id, '') AS lifetime_account_id,
+          to_char(r.bucket_start AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at,
+          1 AS valid_ts,
+          r.total_requests::bigint AS req_count,
+          r.sla_success::bigint AS is_success,
+          r.sla_errors::bigint AS is_error,
+          r.unpriced::bigint AS is_unpriced,
+          ${wantFable ? 'r.is_fable::int AS is_fable,' : ''}
+          r.input_tokens::bigint AS input_tokens,
+          r.output_tokens::bigint AS output_tokens,
+          r.cache_read_tokens::bigint AS cache_read_tokens,
+          r.cache_creation_tokens::bigint AS cache_creation_tokens,
+          r.prompt_tokens::bigint AS prompt_tokens,
+          r.input_cost::double precision AS input_cost,
+          r.output_cost::double precision AS output_cost,
+          r.cache_read_cost::double precision AS cache_read_cost,
+          r.cache_creation_cost::double precision AS cache_creation_cost,
+          r.total_cost::double precision AS total_cost
+        FROM usage_dashboard_hourly_accounts r
+        WHERE ${rollupConds.join(' AND ')}`,
+    ]
+    if (needSplitCte) {
+      baseBranches.push(`
+        SELECT s.*
+        FROM split_hours sh
+        CROSS JOIN LATERAL (${rawSelect('u.created_at >= sh.lo_iso AND u.created_at < sh.hi_iso')}
+        ) s`)
+    }
+    baseBranches.push(rawSelect(`u.created_at >= ${sealedTextPh}`))
+    if (unprunedTextPh) {
+      baseBranches.push(rawSelect(`u.created_at < ${unprunedTextPh}`))
+    }
+
+    const fableCols = wantFable
+      ? `,
+      COALESCE(SUM(req_count) FILTER (WHERE in_wf), 0) AS wf_requests,
+      COALESCE(SUM(GREATEST(input_tokens, 0)) FILTER (WHERE in_wf), 0) AS wf_input_tokens,
+      COALESCE(SUM(GREATEST(output_tokens, 0)) FILTER (WHERE in_wf), 0) AS wf_output_tokens,
+      COALESCE(SUM(GREATEST(cache_read_tokens, 0)) FILTER (WHERE in_wf), 0) AS wf_cache_read_tokens,
+      COALESCE(SUM(GREATEST(cache_creation_tokens, 0)) FILTER (WHERE in_wf), 0) AS wf_cache_creation_tokens,
+      COALESCE(SUM(GREATEST(total_cost, 0)) FILTER (WHERE in_wf), 0) AS wf_total_cost,
+      COALESCE(SUM(is_unpriced) FILTER (WHERE in_wf), 0) AS wf_unpriced`
+      : ''
+
+    const ctePrefix = ctes.length ? `${ctes.join(',\n      ')},\n      ` : ''
+    const winJoinSql = win.joins.length ? `\n        ${win.joins.join('\n        ')}` : ''
+
+    const sql = `
+      WITH ${ctePrefix}base AS (${baseBranches.join('\n        UNION ALL')}
+      ),
+      scoped AS MATERIALIZED (
+        SELECT
+          base.account_id,
+          base.vm_id,
+          base.lifetime_account_id,
+          base.req_count,
+          base.is_success,
+          base.is_error,
+          base.is_unpriced,
+          base.input_tokens,
+          base.output_tokens,
+          base.cache_read_tokens,
+          base.cache_creation_tokens,
+          base.prompt_tokens,
+          base.input_cost,
+          base.output_cost,
+          base.cache_read_cost,
+          base.cache_creation_cost,
+          base.total_cost,
+          (base.valid_ts = 1 AND base.created_at >= ${todayTextPh}) AS in_today,
+          (base.valid_ts = 1 AND base.created_at >= (${win.w5Expr})) AS in_w5,
+          (base.valid_ts = 1 AND base.created_at >= (${win.w7Expr})) AS in_w7${
+            wantFable
+              ? `,\n          (base.valid_ts = 1 AND base.is_fable = 1 AND (${win.wfExpr}) IS NOT NULL AND base.created_at >= (${win.wfExpr})) AS in_wf`
+              : ''
+          }
+        FROM base${winJoinSql}
+      )
+      SELECT
+        account_id,
+        vm_id,
+        lifetime_account_id,
+        COALESCE(SUM(req_count), 0) AS all_requests,
+        COALESCE(SUM(is_success), 0) AS all_success,
+        COALESCE(SUM(is_error), 0) AS all_errors,
+        COALESCE(SUM(input_tokens), 0) AS all_input_tokens,
+        COALESCE(SUM(output_tokens), 0) AS all_output_tokens,
+        COALESCE(SUM(cache_read_tokens), 0) AS all_cache_read_tokens,
+        COALESCE(SUM(cache_creation_tokens), 0) AS all_cache_creation_tokens,
+        COALESCE(SUM(prompt_tokens), 0) AS all_prompt_tokens,
+        COALESCE(SUM(input_cost), 0) AS all_input_cost,
+        COALESCE(SUM(output_cost), 0) AS all_output_cost,
+        COALESCE(SUM(cache_read_cost), 0) AS all_cache_read_cost,
+        COALESCE(SUM(cache_creation_cost), 0) AS all_cache_creation_cost,
+        COALESCE(SUM(total_cost), 0) AS all_total_cost,
+        COALESCE(SUM(is_unpriced), 0) AS all_unpriced,
+        ${rollupBucketColumnsSql('today', 'in_today', { sumReqCount: true })},
+        ${rollupBucketColumnsSql('w5', 'in_w5', { clampPositive: aligned, sumReqCount: true })},
+        ${rollupBucketColumnsSql('w7', 'in_w7', { clampPositive: aligned, sumReqCount: true })}${fableCols}
+      FROM scoped
+      GROUP BY account_id, vm_id, lifetime_account_id
+      ORDER BY all_total_cost DESC
+    `
+    return { sql, params, wantFable, splitHours: splitHourIsos.length }
   }
 
   _unpackBillingRollupRows(rows, { aligned = false, wantFable = false } = {}) {
@@ -2452,11 +2870,27 @@ export class UsageLogsRepo {
     let prunedRow
 
     if (useSqlRollup) {
-      const rollup = this._billingRollupQuery({ accountWindows, todayStart, fiveHStart, sevenDStart, now })
+      const pgPool = this.db?.engine === 'postgres' ? this._resolvePgPool() : null
+      const rollupState = pgPool ? await readDashboardRollupStateAsync(pgPool) : null
+      const aggRollup =
+        pgPool && rollupState?.ready
+          ? this._billingRollupFromAccountAggQuery({
+              accountWindows,
+              todayStart,
+              fiveHStart,
+              sevenDStart,
+              now,
+              sealedHourMs: rollupState.sealedHourMs,
+              prunedThroughMs: rollupState.prunedThroughMs,
+            })
+          : null
+      const rollup = aggRollup || this._billingRollupQuery({ accountWindows, todayStart, fiveHStart, sevenDStart, now })
       let rawRollupRows
       ;[lifetimeRows, rawRollupRows, healthRows, originRow, schemaRow, prunedRow] = await Promise.all([
         this._readRowsAsync('SELECT account_id, total_cost, total_tokens FROM account_lifetime_usage_archive'),
-        this._readRowsAsync(rollup.sql, rollup.params),
+        aggRollup
+          ? pgPool.query(aggRollup.sql, aggRollup.params).then((r) => r.rows)
+          : this._readRowsAsync(rollup.sql, rollup.params),
         this._readRowsAsync(healthQuery.sql, healthQuery.params),
         readOriginRow(),
         readSchemaRow(),

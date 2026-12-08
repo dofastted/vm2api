@@ -8,10 +8,6 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
-
-useGlobalTestDatabase()
-
 const vms = [{ id: 'vm-01' }, { id: 'vm-02' }, { id: 'vm-03' }]
 
 function open() {

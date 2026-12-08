@@ -7,10 +7,6 @@ import net from 'node:net'
 import { ProxyPool, MAX_VMS_PER_PROXY, clampBindLimit } from '../../src/lib/vm/proxy-pool.mjs'
 import { reconcileProxyScheduleHold, bindVmProxy, persistVmTimezone } from '../../src/lib/vm/vm-registry.mjs'
 
-import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
-
-useGlobalTestDatabase()
-
 function tmpDir(prefix = 'kin-px-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
 }
@@ -21,7 +17,7 @@ function makePool() {
   return pool
 }
 
-test('proxy pool persists custom dns_primary and rejects invalid URLs without changing it', async (t) => {
+test('proxy pool persists custom dns_primary and rejects invalid URLs without changing it', (t) => {
   const dir = tmpDir()
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const pool = new ProxyPool({ dataDir: dir })
@@ -42,13 +38,12 @@ test('proxy pool persists custom dns_primary and rejects invalid URLs without ch
     assert.equal(result.error, 'invalid_dns_primary', invalid)
     assert.equal(pool.snapshot().config.dns_primary, primary)
   }
-  await pool.flush()
   const reopened = new ProxyPool({ dataDir: dir })
   reopened.stopScheduler()
   assert.equal(reopened.snapshot().config.dns_primary, primary)
 })
 
-test('DNS type suppression persists both toggle states and rejects non-booleans', async (t) => {
+test('DNS type suppression persists both toggle states and rejects non-booleans', (t) => {
   const dir = tmpDir()
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const pool = new ProxyPool({ dataDir: dir })
@@ -61,12 +56,10 @@ test('DNS type suppression persists both toggle states and rejects non-booleans'
     assert.equal(pool.snapshot().config.dns_disable_svcb_https, true)
     assert.equal(pool.snapshot().config.dns_primary, 'auto')
   }
-  await pool.flush()
   const reopened = new ProxyPool({ dataDir: dir })
   reopened.stopScheduler()
   assert.equal(reopened.snapshot().config.dns_disable_svcb_https, true)
   assert.equal(reopened.updateConfig({ dns_disable_svcb_https: false }).ok, true)
-  await reopened.flush()
   const disabled = new ProxyPool({ dataDir: dir })
   disabled.stopScheduler()
   assert.equal(disabled.snapshot().config.dns_disable_svcb_https, false)
@@ -725,7 +718,7 @@ test('local egress probe stays direct when kin-egress is down', async () => {
   assert.equal(disabled.length, 0)
 })
 
-test('the SVCB/HTTPS override lives on each proxy and the pool switch applies it in bulk', async (t) => {
+test('the SVCB/HTTPS override lives on each proxy and the pool switch applies it in bulk', (t) => {
   const dir = tmpDir()
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const pool = new ProxyPool({ dataDir: dir })
@@ -778,7 +771,6 @@ test('the SVCB/HTTPS override lives on each proxy and the pool switch applies it
   const added = pool.snapshot().proxies.find((p) => p.host === '10.0.0.3')
   assert.equal(added.dns_disable_svcb_https, true)
 
-  await pool.flush()
   const reopened = new ProxyPool({ dataDir: dir })
   reopened.stopScheduler()
   assert.equal(reopened.getProxyByIdWithAuth(a.id).dns_disable_svcb_https, false)

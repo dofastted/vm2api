@@ -96,6 +96,23 @@ fn is_disallowed_ipv6(v6: Ipv6Addr) -> bool {
         }
         return is_disallowed_ipv4(embedded_ipv4(segs[6], segs[7]));
     }
+    // ::ffff:0:0:0/96 (RFC 2765 / RFC 6145 SIIT IPv4-translated addresses)
+    if segs[0] == 0
+        && segs[1] == 0
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0xFFFF
+        && segs[5] == 0
+    {
+        return is_disallowed_ipv4(embedded_ipv4(segs[6], segs[7]));
+    }
+    // RFC 5214 ISATAP interface identifier (`::0:5efe:w.x.y.z` or `::200:5efe:w.x.y.z`)
+    if (segs[4] & 0xFDFF) == 0
+        && segs[5] == 0x5EFE
+        && is_disallowed_ipv4(embedded_ipv4(segs[6], segs[7]))
+    {
+        return true;
+    }
     // 64:ff9b::/96 (NAT64 well-known prefix)
     if segs[0] == 0x0064
         && segs[1] == 0xFF9B
@@ -398,7 +415,7 @@ fn inspect_image_header(bytes: &[u8]) -> Result<ImageMetadata, String> {
             if marker == 0xd9 || marker == 0xda {
                 break;
             }
-            if matches!(marker, 0x01 | 0xd0..=0xd7) {
+            if matches!(marker, 0x00 | 0x01 | 0xd0..=0xd7) {
                 continue;
             }
             if i + 2 > bytes.len() {
@@ -901,6 +918,8 @@ mod tests {
                 },
                 detail: None,
                 filename: None,
+                context: None,
+                citations: None,
             }),
             block_boundary: true,
             cache_ttl: None,
@@ -1001,6 +1020,8 @@ mod tests {
                     source: MediaSource::Url { url },
                     detail: None,
                     filename: None,
+                    context: None,
+                    citations: None,
                 }),
                 block_boundary: true,
                 cache_ttl: None,
@@ -1099,5 +1120,32 @@ mod tests {
         assert!(is_disallowed_ipv6("100::1".parse().unwrap()));
         assert!(is_disallowed_ipv6("2001:2::1".parse().unwrap()));
         assert!(!is_disallowed_ipv6("2606:4700:4700::1111".parse().unwrap()));
+
+        // SIIT IPv4-translated (`::ffff:0:w.x.y.z`) and ISATAP (`*:5efe:w.x.y.z`) private/loopback/IMDS targets
+        assert!(is_disallowed_ipv6("::ffff:0:127.0.0.1".parse().unwrap()));
+        assert!(is_disallowed_ipv6(
+            "::ffff:0:169.254.169.254".parse().unwrap()
+        ));
+        assert!(!is_disallowed_ipv6(
+            "::ffff:0:93.184.216.34".parse().unwrap()
+        ));
+        assert!(is_disallowed_ipv6(
+            "2001:470:1f06::5efe:127.0.0.1".parse().unwrap()
+        ));
+        assert!(is_disallowed_ipv6(
+            "2001:470:1f06::200:5efe:169.254.169.254".parse().unwrap()
+        ));
+        assert!(!is_disallowed_ipv6(
+            "2001:470:1f06::200:5efe:93.184.216.34".parse().unwrap()
+        ));
+
+        // JPEG `FF 00` byte-stuffing before SOF0 must not desynchronize dimension inspection.
+        let jpeg_with_stuffed_ff00 = [
+            0xff, 0xd8, 0xff, 0x00, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x20, 0x00, 0x40, 0x01,
+            0x01, 0x11, 0x00, 0xff, 0xd9,
+        ];
+        let meta = validate_image_dimensions(&jpeg_with_stuffed_ff00, 8000).unwrap();
+        assert_eq!(meta.media_type, "image/jpeg");
+        assert_eq!((meta.width, meta.height), (64, 32));
     }
 }

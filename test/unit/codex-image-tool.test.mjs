@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { handleCodexProtocol, imageGenUsageFromSseLine } from '../../src/lib/protocol/handle-codex.mjs'
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 import { loadGptModelPolicy, saveGptModelPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
@@ -17,9 +17,8 @@ const IMAGE_GEN = {
 
 let root
 
-let databaseFixture
-beforeEach(async () => {
-  databaseFixture = await openTestDatabase({ global: true })
+beforeEach(() => {
+  openDatabase({ dbPath: ':memory:' })
   loadGptModelPolicy({ force: true })
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-image-'))
   const dir = path.join(root, 'vms')
@@ -41,8 +40,8 @@ beforeEach(async () => {
   )
 })
 
-afterEach(async () => {
-  await databaseFixture.close()
+afterEach(() => {
+  closeDatabase()
   loadGptModelPolicy({ force: true })
   fs.rmSync(root, { recursive: true, force: true })
 })

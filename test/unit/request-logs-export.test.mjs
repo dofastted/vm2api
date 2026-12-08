@@ -3,16 +3,15 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { closeDatabase, openDatabase } from '../../src/lib/db/database.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-log-export-'))
-const fixture = await openTestDatabase({ global: true })
-const { db } = fixture
-test.after(async () => {
-  await fixture.close()
+const db = openDatabase({ dbPath: path.join(root, 'logs.db') })
+test.after(() => {
+  closeDatabase()
   fs.rmSync(root, { recursive: true, force: true })
 })
 

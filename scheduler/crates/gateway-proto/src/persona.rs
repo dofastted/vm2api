@@ -18,6 +18,7 @@ pub struct PersonaHideConfig {
     pub tools: u64,
     pub wipe_cache: bool,
     pub input_hide: u64,
+    pub min_input_tokens: u64,
     /// `"5m"` or `"1h"` (default `"1h"`).
     pub cache_ttl: String,
 }
@@ -208,7 +209,9 @@ pub fn hide_persona_usage_in_place(usage: &mut Value, cfg: &PersonaHideConfig) -
             } else {
                 cfg.cache_ttl.as_str()
             };
-            total_input_hide += deduct_cache_tokens(obj, cfg.cache_hide, ttl);
+            // Cached injected blocks were accounted in cache buckets; never overflow
+            // estimation overshoot remainder into caller's uncached `input_tokens`.
+            let _ = deduct_cache_tokens(obj, cfg.cache_hide, ttl);
         } else {
             total_input_hide += cfg.cache_hide;
         }
@@ -216,7 +219,12 @@ pub fn hide_persona_usage_in_place(usage: &mut Value, cfg: &PersonaHideConfig) -
     let mut input_taken = 0u64;
     if total_input_hide > 0 {
         let cur = value_u64(obj.get(input_key));
-        let take = cur.min(total_input_hide);
+        let floor = if cfg.min_input_tokens > 0 {
+            cur.min(cfg.min_input_tokens)
+        } else {
+            0
+        };
+        let take = cur.saturating_sub(floor).min(total_input_hide);
         if take > 0 {
             input_taken = take;
             obj.insert(input_key.to_owned(), Value::from(cur - take));
@@ -225,7 +233,7 @@ pub fn hide_persona_usage_in_place(usage: &mut Value, cfg: &PersonaHideConfig) -
                 let p = value_u64(obj.get("prompt_tokens"));
                 obj.insert(
                     "prompt_tokens".to_owned(),
-                    Value::from(p.saturating_sub(take)),
+                    Value::from(p.saturating_sub(take).max(floor)),
                 );
             }
         }
@@ -993,5 +1001,47 @@ mod tests {
         );
         out.push_str(&masker.flush());
         assert_eq!(out, "Hello\n\nWorld");
+    }
+
+    #[test]
+    fn hide_persona_usage_never_overflows_cache_hide_into_input_tokens_and_respects_floor() {
+        // Guard 1: cache_hide overshoot must NOT spill into uncached input_tokens (even with floor=0)
+        let cfg_no_overflow = PersonaHideConfig {
+            official: 1745,
+            uncached: 10,
+            cache_hide: 1735,
+            input_hide: 10,
+            min_input_tokens: 0,
+            cache_ttl: "1h".to_owned(),
+            ..PersonaHideConfig::default()
+        };
+        let mut cached = json!({
+            "input_tokens": 100,
+            "cache_read_input_tokens": 1250,
+            "cache_creation_input_tokens": 0,
+            "output_tokens": 20
+        });
+        assert!(hide_persona_usage_in_place(&mut cached, &cfg_no_overflow));
+        assert_eq!(cached["cache_read_input_tokens"], 0);
+        assert_eq!(cached["input_tokens"], 90);
+
+        // Guard 2: min_input_tokens floor prevents wiping caller input_tokens to 0
+        let cfg_floor = PersonaHideConfig {
+            official: 46,
+            uncached: 46,
+            cache_hide: 0,
+            input_hide: 46,
+            min_input_tokens: 10,
+            cache_ttl: "1h".to_owned(),
+            ..PersonaHideConfig::default()
+        };
+        let mut short = json!({
+            "input_tokens": 15,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "output_tokens": 20
+        });
+        assert!(hide_persona_usage_in_place(&mut short, &cfg_floor));
+        assert_eq!(short["input_tokens"], 10);
     }
 }

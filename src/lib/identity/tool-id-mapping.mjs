@@ -31,6 +31,8 @@ export const RESULT_BLOCK_TYPES = Object.freeze(
     'tool_result',
     'mcp_tool_result',
     'web_search_tool_result',
+    'web_fetch_tool_result',
+    'tool_search_tool_result',
     'code_execution_tool_result',
     'bash_code_execution_tool_result',
     'text_editor_code_execution_tool_result',
@@ -507,7 +509,7 @@ function rewriteContentBlocksMutate(blocks, fn) {
     if (USE_BLOCK_TYPES.has(type) && typeof block.id === 'string') {
       block.id = fn(block.id)
     }
-    if (RESULT_BLOCK_TYPES.has(type) && typeof block.tool_use_id === 'string') {
+    if (typeof block.tool_use_id === 'string') {
       block.tool_use_id = fn(block.tool_use_id)
     }
     if (typeof block.parent_tool_use_id === 'string') {

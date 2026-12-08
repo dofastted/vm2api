@@ -2720,28 +2720,64 @@ pub fn is_official_cc_boilerplate_system_block(raw_text: &str) -> bool {
     }
     if t.starts_with("You are an agent working with the user toward their goals")
         || t.starts_with("You are an interactive agent that helps users")
-        || t.starts_with(
-            "You are an interactive CLI tool that helps users with software engineering tasks",
-        )
+        || t.starts_with("You are an interactive CLI tool that helps users")
         || t.starts_with("Help the user complete the current request.")
         || (t.contains("# Doing tasks") && t.contains("# Tone and style"))
         || (t.contains("# System") && t.contains("# Doing tasks"))
         || (t.contains("# Harness")
-            && t.contains("Tools run behind a user-selected permission mode"))
+            && (t.contains("Tools run behind a user-selected permission mode")
+                || t.contains("mid-conversation system turns")
+                || t.contains("Text you output outside of tool use is displayed to the user")
+                || t.contains("Github-flavored markdown in a terminal")
+                || t.contains("dedicated file/search tools over shell commands")))
+        || t.contains("Text inside <pasted_content> tags was pasted into the message by the user")
+        || t.starts_with(
+            "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges",
+        )
     {
         return true;
     }
     if t.starts_with("When you use a pronoun for someone")
         || t.starts_with("# Reporting outcomes")
         || t.contains("Write code that reads like the surrounding code")
+        || t.contains(
+            "You must treat information you learn about the user and their project as private",
+        )
+        || t.contains(
+            "For actions that are hard to reverse or outward-facing, confirm first unless durably authorized",
+        )
+        || t.contains("This iteration of Claude is Claude Fable 5.2")
+        || t.contains("Claude Fable 5.2 and Claude Mythos 5.2 share the same underlying model")
+        || (t.starts_with("This iteration of Claude is Claude ")
+            && t.contains("Anthropic's Claude "))
+        || (t.contains("# Finishing work")
+            && t.contains("Ending your turn means your work stops there until asked to continue"))
+        || (t.contains("# Memory, notes and feedback")
+            && t.contains("This adds to the Memory section and takes precedence over it"))
+        || (t.contains("The reasoning effort setting changes how much you think before you act.")
+            && t.contains("Ending your turn stops all work until the user replies"))
         || (t.contains("# Session-specific guidance")
             && (t.contains("# Memory")
                 || t.contains("# Context management")
                 || t.contains("When you use a pronoun for someone")
-                || t.contains("# Communicating with the user")))
-        || (t.contains("You have a persistent file-based memory at ")
-            && t.contains("# Context management"))
-        || (t.starts_with("# Context management") && t.contains("When the conversation grows long"))
+                || t.contains("# Communicating with the user")
+                || t.contains("invoke it via Skill")
+                || t.contains("user-invocable skills")))
+        || ((t.starts_with("# Memory")
+            || t.contains("You have a persistent file-based memory at ")
+            || t.contains("You have a persistent, file-based memory"))
+            && (t.contains("# Context management")
+                || t.contains("MEMORY.md")
+                || t.contains("write to it directly with the Write tool")
+                || t.contains("persistent, file-based memory system at ")
+                || t.contains("persistent file-based memory at ")))
+        || (t.contains("# Context management") && t.contains("When the conversation grows long"))
+        || t.contains(
+            "When you have enough information to act, act. Do not re-derive facts already established",
+        )
+        || (t.starts_with("# Environment")
+            && (t.contains("The most recent Claude models are the Claude ")
+                || t.contains("Claude Code is available as a CLI in the terminal")))
     {
         return true;
     }

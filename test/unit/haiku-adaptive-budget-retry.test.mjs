@@ -1,6 +1,6 @@
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 import { mapUpstreamError } from '../../src/lib/core/errors.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
 import { createFailoverMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
@@ -12,9 +12,9 @@ import { prepareCliHopBody, prepareOutboundEnvelope } from '../../src/lib/protoc
 import { MIN_THINKING_BUDGET, normalizeThinkingForModel } from '../../src/lib/protocol/thinking.mjs'
 import { finalizeWorkerPayload } from '../../src/lib/transport/go-worker-client.mjs'
 
-const databaseFixture = await openTestDatabase({ global: true })
+openDatabase({ dbPath: ':memory:' })
 resetModelPolicy()
-after(() => databaseFixture.close())
+after(() => closeDatabase())
 
 const MODEL = 'claude-haiku-4-5-20251001'
 const ADAPTIVE_UNSUPPORTED = {

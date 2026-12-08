@@ -1,4 +1,3 @@
-import { createCragTestRoot } from '../lib/crag-test-root.mjs'
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
@@ -18,7 +17,7 @@ const SLOTS = 30
 const PROBE_MS = 200
 
 function redeemedHost(t, isSlotEnabled) {
-  const root = createCragTestRoot('crag-status-latency-')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-status-latency-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const machineIdFile = path.join(root, 'machine-id')
   fs.writeFileSync(machineIdFile, crypto.randomBytes(16).toString('hex'), {

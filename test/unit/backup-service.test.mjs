@@ -6,8 +6,7 @@ import path from 'node:path'
 import zlib from 'node:zlib'
 import { EventEmitter } from 'node:events'
 import { spawnSync } from 'node:child_process'
-import { getDb } from '../../src/lib/db/database.mjs'
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { openDatabase, closeDatabase, getDb, getDbPath } from '../../src/lib/db/database.mjs'
 import { BackupRepo } from '../../src/lib/db/repos/backup-repo.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { VmsRepo } from '../../src/lib/db/repos/vms-repo.mjs'
@@ -26,7 +25,7 @@ import { ensureRedaction, publishRedactionForTests, redactionStatus } from '../.
 import { stopVmWatch, initVmDbSync } from '../../src/lib/vm/vm-db-sync.mjs'
 import { setVmWriteHook } from '../../src/lib/vm/vm-file.mjs'
 
-let root, dataDir, configDir, svc, fixture
+let root, dataDir, configDir, svc
 
 function seedVm(id = 'vm-b1') {
   const vmsDir = path.join(root, 'vms')
@@ -47,22 +46,22 @@ function seedVm(id = 'vm-b1') {
   fs.writeFileSync(path.join(vmsDir, 'active.json'), JSON.stringify({ active_vm: id }))
 }
 
-beforeEach(async () => {
+beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-bak-'))
   dataDir = path.join(root, 'data')
   configDir = path.join(root, 'config')
   fs.mkdirSync(configDir, { recursive: true })
   fs.writeFileSync(path.join(configDir, 'routing.json'), JSON.stringify({ sticky: { enabled: true } }))
-  fixture = await openTestDatabase({ global: true })
+  openDatabase({ dataDir })
   svc = new BackupService({ dataDir, projectRoot: root, configDir })
 })
 
-afterEach(async () => {
+afterEach(() => {
   svc.stopScheduler()
   stopVmWatch()
   setVmWriteHook(null)
   publishRedactionForTests(null)
-  await fixture.close()
+  closeDatabase()
   fs.rmSync(root, { recursive: true, force: true })
   delete process.env.KIN_BACKUP_DISABLED
   delete process.env.KIN_BACKUP_INTERVAL_HOURS
@@ -92,14 +91,12 @@ test('createBackup produces tar.gz with manifest + db + vms + config, records ok
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-bak-x-'))
   spawnSync('tar', ['-xzf', rec.file_path, '-C', tmp])
   assert.ok(fs.existsSync(path.join(tmp, 'manifest.json')))
+  assert.ok(fs.existsSync(path.join(tmp, 'db', 'kin.db')))
   assert.ok(fs.existsSync(path.join(tmp, 'vms', 'vm-b1.json')))
   assert.ok(fs.existsSync(path.join(tmp, 'config', 'routing.json')))
   const manifest = JSON.parse(fs.readFileSync(path.join(tmp, 'manifest.json'), 'utf8'))
-  assert.equal(manifest.version, 2)
-  assert.equal(manifest.engine, 'postgres')
-  const entry = { pg_dump_custom: 'db/kin.pgdump', pg_logical_ndjson_gz: 'db/kin.pg.ndjson.gz' }[manifest.format]
-  assert.ok(entry)
-  assert.equal(manifest.sha256s[entry], sha256File(path.join(tmp, entry)))
+  assert.equal(manifest.version, 1)
+  assert.ok(manifest.sha256s['db/kin.db'])
   fs.rmSync(tmp, { recursive: true, force: true })
 })
 
@@ -148,6 +145,8 @@ test('restoreBackup rolls data back and creates pre_restore record', async () =>
   assert.equal(keys.getById(lost.id), null, 'post-backup key rolled back')
   assert.equal(new SettingsRepo(getDb()).get('marker'), null)
 
+  // old db file kept on disk as safety net
+  assert.ok(fs.existsSync(path.join(dataDir, 'kin.db.pre-restore')))
   // pre_restore archive file kept on disk for manual recovery
   const preFiles = fs.readdirSync(path.join(dataDir, 'backups'))
   assert.ok(preFiles.length >= 2, 'manual + pre_restore archives on disk')
@@ -383,20 +382,88 @@ function listRestoreTmpDirs() {
   return fs.readdirSync(tmpBase).filter((name) => name.startsWith('kin-restore-'))
 }
 
-test('P2-14: PostgreSQL mode preflight rejects SQLite backups, corrupt inner snapshots, and missing pg_restore before pre_restore', async () => {
-  seedVm()
-  new SettingsRepo(getDb()).set('preflight_sentinel', 'intact')
-  const legacyDb = Buffer.from('SQLite format 3\0')
-  const sqliteTar = registerSyntheticBackup({
-    id: 'bak_sqlite_tar',
-    fileName: 'kin-backup-legacy.tar.gz',
-    content: buildTarArchive({ 'db/kin.db': legacyDb, 'manifest.json': JSON.stringify({ version: 1 }) }),
+test('P2-14: SQLite mode preflight rejects PG backups before pre_restore and keeps kin.db intact', async () => {
+  new SettingsRepo(getDb()).set('sqlite_sentinel', 'intact')
+  const dbPath = getDbPath()
+  const originalDbPrefix = fs.readFileSync(dbPath).subarray(0, 16)
+
+  let preRestoreCalls = 0
+  const origCreateBackup = svc.createBackup.bind(svc)
+  svc.createBackup = async (opts) => {
+    if (opts?.kind === 'pre_restore') preRestoreCalls += 1
+    return origCreateBackup(opts)
+  }
+
+  // 1. Standalone .pg.ndjson.gz (must NOT be gunzipped over kin.db!)
+  const ndjsonGz = zlib.gzipSync(Buffer.from('{"type":"meta","engine":"postgres","tables":[]}\n', 'utf8'))
+  const recNdjson = registerSyntheticBackup({
+    id: 'bak_pg_ndjson',
+    fileName: 'kin-backup-2026-11-26.pg.ndjson.gz',
+    content: ndjsonGz,
     includes: null,
   })
+  await assert.rejects(svc.restoreBackup(recNdjson.id), (err) => {
+    assert.equal(err.code, 'backup_incompatible')
+    return true
+  })
+
+  // 2. Standalone .pgdump
+  const recPgdump = registerSyntheticBackup({
+    id: 'bak_pg_dump',
+    fileName: 'kin-backup-2026-11-26.pgdump',
+    content: Buffer.from('PGDMP-fake-custom-dump', 'utf8'),
+    includes: null,
+  })
+  await assert.rejects(svc.restoreBackup(recPgdump.id), (err) => {
+    assert.equal(err.code, 'backup_incompatible')
+    return true
+  })
+
+  // 3. PG .tar.gz with includes=null (orphan archive containing only db/kin.pgdump)
+  const pgDumpBytes = Buffer.from('PGDMP-inside-tar', 'utf8')
+  const pgTarBuf = buildTarArchive({
+    'db/kin.pgdump': pgDumpBytes,
+    'manifest.json': JSON.stringify({ version: 2, engine: 'postgres', format: 'pg_dump_custom' }),
+  })
+  const recPgTar = registerSyntheticBackup({
+    id: 'bak_pg_tar_orphan',
+    fileName: 'kin-backup-2026-11-26-pg.tar.gz',
+    content: pgTarBuf,
+    includes: null,
+  })
+  await assert.rejects(svc.restoreBackup(recPgTar.id), (err) => {
+    assert.equal(err.code, 'backup_incompatible')
+    return true
+  })
+
+  // 4. PG .tar.gz with declared includes.engine='postgres'
+  const recPgDeclared = registerSyntheticBackup({
+    id: 'bak_pg_tar_declared',
+    fileName: 'kin-backup-2026-11-26-pg-declared.tar.gz',
+    content: pgTarBuf,
+    kind: 'manual',
+    includes: { db: true, engine: 'postgres', format: 'pg_dump_custom', vms: 0, config: 0 },
+  })
+  await assert.rejects(svc.restoreBackup(recPgDeclared.id), (err) => {
+    assert.equal(err.code, 'backup_incompatible')
+    return true
+  })
+
+  assert.equal(preRestoreCalls, 0, 'must not create pre_restore before preflight passes')
+  assert.equal(svc.list().filter((r) => r.kind === 'pre_restore').length, 0)
+  assert.equal(svc.isRestoring, false)
+  assert.deepEqual(listRestoreTmpDirs(), [], 'preflight temp dirs must be cleaned up')
+  assert.equal(new SettingsRepo(getDb()).get('sqlite_sentinel'), 'intact')
+  assert.deepEqual(fs.readFileSync(dbPath).subarray(0, 16), originalDbPrefix)
+})
+
+test('P2-14: PostgreSQL mode preflight rejects SQLite backups, corrupt inner snapshots, and missing pg_restore before pre_restore', async () => {
+  seedVm()
+  const sqliteTar = await svc.createBackup({ kind: 'manual' })
   const sqliteDbGz = registerSyntheticBackup({
     id: 'bak_sqlite_dbgz',
     fileName: 'kin-backup-2026-11-26.db.gz',
-    content: zlib.gzipSync(legacyDb),
+    content: zlib.gzipSync(fs.readFileSync(getDbPath())),
     includes: null,
   })
   const standalonePgDump = registerSyntheticBackup({
@@ -483,7 +550,6 @@ test('P2-14: PostgreSQL mode preflight rejects SQLite backups, corrupt inner sna
 
   assert.equal(preRestoreCalls, 0, 'none of the failing preflight cases may create a pre_restore backup')
   assert.equal(pgSvc.isRestoring, false)
-  assert.equal(new SettingsRepo(getDb()).get('preflight_sentinel'), 'intact')
   assert.deepEqual(listRestoreTmpDirs(), [], 'all preflight staging dirs must be removed')
 
   // When preflight succeeds but createBackup(pre_restore) subsequently fails, staging tmp is still cleaned up.

@@ -57,10 +57,6 @@ import { applyClaudeSSELineToMessage, createClaudeMessageAssembler } from '../..
 import { costColumnsFromUsage, normalizeUsage } from '../../src/lib/admin/pricing.mjs'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 
-import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
-
-useGlobalTestDatabase()
-
 const unixTest = process.platform === 'win32' ? test.skip : test
 
 const sha = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex')
@@ -1298,7 +1294,7 @@ unixTest(
 //     zero (0注入) & official_full without legacy crag_prompt.mode
 // ---------------------------------------------------------------------------
 
-test('Phase B-R: headless bridge preserves explicitly admitted passthrough; fixed official ingress renders the slot persona', async (t) => {
+test('Phase B-R: default crag_strict_passthrough=false + officialPassthrough=true + headless_claude_bridge_v1 preserves native system[] and mid-conv role:"system" verbatim (unit + handleProtocol)', async (t) => {
   const nativeMessages = [
     { role: 'user', content: [{ type: 'text', text: 'Inspect the repo.' }] },
     {
@@ -1534,12 +1530,17 @@ test('Phase B-R: headless bridge preserves explicitly admitted passthrough; fixe
     },
   )
   assert.equal(nativeRun.meta.strictPassthrough, false)
-  // Fixed official presets render the slot's system prompt even when passthrough is requested.
-  assert.equal(nativeRun.meta.officialPassthrough, false)
-  assert.equal(nativeRun.payload.gated.system, undefined)
-  assert.ok(nativeRun.payload.gated.crag_prompt || nativeRun.payload.gated.crag_persona_preset)
-  assert.ok(JSON.stringify(nativeRun.payload.gated.messages).includes('Mid-conversation environment update'))
-  assert.ok(JSON.stringify(nativeRun.payload.gated.messages).includes('Continue.'))
+  assert.equal(nativeRun.payload.gated.system.length, 3, 'all 3 non-billing native TUI system blocks survive intact')
+  assert.equal(nativeRun.payload.gated.system[0].text, CRS_OFFICIAL_CLI_SYSTEM)
+  assert.equal(nativeRun.payload.gated.system[1].text, nativeHarnessText)
+  assert.deepEqual(nativeRun.payload.gated.system[1].cache_control, { type: 'ephemeral', ttl: '1h', scope: 'global' })
+  assert.equal(nativeRun.payload.gated.messages[1].role, 'system')
+  assert.equal(nativeRun.payload.gated.messages[1].clear_at, 'tool_uses')
+  assert.deepEqual(nativeRun.payload.gated.diagnostics, { previous_message_id: 'msg_01prev' })
+  assert.deepEqual(nativeRun.payload.gated.request_tags, ['tui-native'])
+  assert.equal('crag_prompt' in nativeRun.payload.gated, false)
+  assert.equal(nativeRun.payload.headers['x-claude-code-session-id'], '11111111-1111-4111-8111-111111111111')
+  assert.equal(nativeRun.payload.headers['user-agent'], 'claude-cli/2.1.321 (external, cli)')
 
   // Third-party zero (0注入) preset on headless_claude_bridge_v1: a third-party agent prompt in
   // system[] draws the subscription 400 ("Third-party apps now draw from your extra usage") even
@@ -1572,7 +1573,7 @@ test('Phase B-R: headless bridge preserves explicitly admitted passthrough; fixe
       ...routing,
       compatibility: {
         ...routing.compatibility,
-        persona_preset: 'zero',
+        crag_persona_preset: 'zero',
       },
     },
   )
@@ -1587,7 +1588,7 @@ test('Phase B-R: headless bridge preserves explicitly admitted passthrough; fixe
         cache_control: { type: 'ephemeral', ttl: '1h' },
       },
     ]
-    const zeroCompat = { ...routing.compatibility, persona_preset: 'zero' }
+    const zeroCompat = { ...routing.compatibility, crag_persona_preset: 'zero' }
     const userOnly = [{ type: 'text', text: 'Review my patch.' }]
     const thirdPartyRequest = () => ({
       model: 'claude-sonnet-5-5',
@@ -1616,7 +1617,7 @@ test('Phase B-R: headless bridge preserves explicitly admitted passthrough; fixe
     )
     assert.deepEqual(firstTurn.payload.gated.messages[0].content[0], {
       type: 'text',
-      text: `<system-reminder>\n${callerSystem[0].text}\n</system-reminder>`,
+      text: callerSystem[0].text,
       cache_control: callerSystem[0].cache_control,
     })
     assert.equal(
@@ -1694,7 +1695,7 @@ test('Phase B-R: headless bridge preserves explicitly admitted passthrough; fixe
       },
       {
         ...routing,
-        compatibility: { ...routing.compatibility, official_cc_passthrough: false, persona_preset: 'zero' },
+        compatibility: { ...routing.compatibility, official_cc_passthrough: false, crag_persona_preset: 'zero' },
       },
     )
     assert.equal(appendRun.meta.officialTraffic, true)
@@ -1728,13 +1729,13 @@ test('Phase B-R: headless bridge preserves explicitly admitted passthrough; fixe
       { authorization: 'Bearer sk-vm-3p', 'user-agent': 'claude-cli/2.1.321 (external, cli)', 'x-app': 'cli' },
       {
         ...routing,
-        compatibility: { ...routing.compatibility, official_cc_passthrough: false, persona_preset: 'zero' },
+        compatibility: { ...routing.compatibility, official_cc_passthrough: false, crag_persona_preset: 'zero' },
       },
     )
     assert.equal(spoofRun.meta.officialTraffic, false)
     assert.equal('system' in spoofRun.payload.gated, false)
     assert.deepEqual(spoofRun.payload.gated.messages[0].content, [
-      { type: 'text', text: `<system-reminder>\n${hermes}\n</system-reminder>` },
+      { type: 'text', text: hermes },
       { type: 'text', text: 'Review my patch.' },
     ])
   }
@@ -1744,11 +1745,7 @@ test('Phase B-R: headless bridge preserves explicitly admitted passthrough; fixe
   assert.equal('system' in zeroRun.payload.gated, false, '0 system blocks injected; caller prompt relocated')
   assert.equal(zeroRun.payload.gated.messages.length, 1)
   assert.deepEqual(zeroRun.payload.gated.messages[0].content, [
-    {
-      type: 'text',
-      text: `<system-reminder>\n${hugePrompt}\n</system-reminder>`,
-      cache_control: { type: 'ephemeral', ttl: '1h' },
-    },
+    { type: 'text', text: hugePrompt, cache_control: { type: 'ephemeral', ttl: '1h' } },
     { type: 'text', text: 'Review my patch.' },
   ])
   assert.equal(zeroRun.payload.headers, undefined, 'third-party UA is not forwarded')
@@ -1765,9 +1762,7 @@ test('Phase B-R: headless bridge preserves explicitly admitted passthrough; fixe
   assert.equal('crag_prompt' in fullPrinted, false)
   assert.equal(fullPrinted.crag_persona_preset, 'official_full')
   assert.equal('crag_prompt_version' in fullPrinted, false)
-  assert.equal(fullPrinted.system, undefined)
-  // The fixed official_full preset replaces the caller system; ordinary turns are retained.
-  assert.deepEqual(fullPrinted.messages, [{ role: 'user', content: 'hi' }])
+  assert.deepEqual(fullPrinted.system, zeroSystem)
 
   // Legacy TUI gateCragBody strips headless-only internal fields so old CRAG 3.1.24 never sees them
   const legacyPayload = prepareWorkerPayload({
@@ -2278,7 +2273,7 @@ test('Phase B-R3 Item 2: headless_claude_bridge_v1 custom persona_templates dire
   assert.ok(Array.isArray(DEFAULT_PERSONA_TEMPLATES.zero))
 })
 
-test('Phase B-R3 Item 3: persona_env/timezone/locale_presets control crag_env generation, whitelist validation, legacy stripping & fixed official rendering', async (t) => {
+test('Phase B-R3 Item 3: persona_env/timezone/locale_presets control crag_env generation, whitelist validation, legacy stripping & officialPassthrough omission', async (t) => {
   // 1. sanitizeCragEnv & crag-whitelist.mjs validation
   assert.deepEqual(
     sanitizeCragEnv({ timezone: 'Asia/Shanghai', locale: 'zh-CN', inject_if_missing: true, unknown: 'drop' }),
@@ -2533,7 +2528,7 @@ test('Phase B-R3 Item 3: persona_env/timezone/locale_presets control crag_env ge
   )
   assert.equal('crag_env' in envDisabledRes, false)
 
-  // The fixed official_full preset uses the configured slot environment for this request too.
+  // Native CC officialPassthrough === true -> NEVER attaches crag_env even when all switches are true
   const nativeEnvSession = '11111111-1111-4111-8111-111111111111'
   const nativeEnvMessages = [{ role: 'user', content: 'hi' }]
   const nativeEnvFp3 = computeClaudeCodeFingerprintUtf16(nativeEnvMessages, '2.1.321')
@@ -2583,8 +2578,9 @@ test('Phase B-R3 Item 3: persona_env/timezone/locale_presets control crag_env ge
       'x-claude-code-session-id': nativeEnvSession,
     },
   )
-  assert.deepEqual(nativeRes.crag_env, bothRes.crag_env)
-  assert.ok(nativeRes.crag_prompt || nativeRes.crag_persona_preset)
+  assert.equal('crag_env' in nativeRes, false)
+  assert.equal('crag_persona_preset' in nativeRes, false)
+  assert.equal('crag_prompt' in nativeRes, false)
 })
 
 unixTest(

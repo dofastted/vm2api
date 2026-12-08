@@ -1,4 +1,7 @@
-use crate::api_direct::{ApiDirectBodyStream, ApiDirectClient, ApiDirectRequest, UpstreamTlsMode};
+use crate::api_direct::{
+    ApiDirectBodyStream, ApiDirectClient, ApiDirectRequest, UpstreamTlsMode,
+    is_api_content_policy_error_text,
+};
 use crate::codex_uds::CodexUdsClient;
 use crate::crag_uds::{
     CragBodyStream, CragCallerSystemPolicy, CragCallerSystemSpec, CragDispatchRequest,
@@ -41,6 +44,7 @@ use scheduler_core::SchedulerEngine;
 use scheduler_proto::{
     AcquireRequest, AcquireResponse, ApiKeyScope, ErrorClass, FailureReport, ModelFamily, NodeKey,
     NodeType, PoolBindingMode, PoolId, QuotaHeaders, ReleaseOutcome, ScheduleError,
+    TelemetryBatchRequest, TelemetrySource,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -671,11 +675,28 @@ impl FailoverRunner {
             .is_some_and(|s| s.eq_ignore_ascii_case("fast"));
 
         // 1. PreDispatchGate strictly BEFORE acquiring any scheduler lease.
+        let requested_pool_hdr = ctx
+            .headers
+            .get("x-vm2api-pool")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let pre_pool_id = ctx
+            .api_key
+            .resolve_requested_pool_id(requested_pool_hdr)
+            .unwrap_or_else(|| ctx.origin_pool_id.clone());
+        let pool_jev_profile = self
+            .engine
+            .config_snapshot()
+            .get_pool(pre_pool_id.as_str())
+            .map(|p| p.jev_profile);
         let pre_input = PreDispatchInput {
             request_id: ctx.request_id.clone(),
             protocol: CompactString::const_new("anthropic.messages"),
             model: req.model.clone(),
             api_key: &ctx.api_key,
+            resolved_pool_id: Some(pre_pool_id),
+            pool_jev_profile,
             session_id: if req.session_id.is_empty() {
                 None
             } else {
@@ -817,6 +838,7 @@ impl FailoverRunner {
         let mut attempt_no: u32 = 1;
         let mut switches_used: usize = 0;
         let mut excluded_nodes: Vec<NodeKey> = Vec::new();
+        let mut attempt_model_gated_nodes: Vec<NodeKey> = Vec::new();
         let mut attempted_accounts: HashSet<CompactString> = HashSet::new();
         let mut same_account_retries: HashMap<CompactString, usize> = HashMap::new();
         let mut last_error_response: Option<LastErrorResponse> = None;
@@ -1002,6 +1024,7 @@ impl FailoverRunner {
                             max_total_attempts,
                             &eff_cfg,
                             &mut excluded_nodes,
+                            &mut attempt_model_gated_nodes,
                             &attempted_accounts,
                             &mut same_account_retries,
                             &ctx,
@@ -1204,6 +1227,7 @@ impl FailoverRunner {
                         max_total_attempts,
                         &eff_cfg,
                         &mut excluded_nodes,
+                        &mut attempt_model_gated_nodes,
                         &attempted_accounts,
                         &mut same_account_retries,
                         &ctx,
@@ -1410,6 +1434,7 @@ impl FailoverRunner {
                                 max_total_attempts,
                                 &eff_cfg,
                                 &mut excluded_nodes,
+                                &mut attempt_model_gated_nodes,
                                 &attempted_accounts,
                                 &mut same_account_retries,
                                 &ctx,
@@ -1538,6 +1563,7 @@ impl FailoverRunner {
                         max_total_attempts,
                         &eff_cfg,
                         &mut excluded_nodes,
+                        &mut attempt_model_gated_nodes,
                         &attempted_accounts,
                         &mut same_account_retries,
                         &ctx,
@@ -1696,6 +1722,7 @@ impl FailoverRunner {
                         max_total_attempts,
                         &eff_cfg,
                         &mut excluded_nodes,
+                        &mut attempt_model_gated_nodes,
                         &attempted_accounts,
                         &mut same_account_retries,
                         &ctx,
@@ -1863,6 +1890,29 @@ impl FailoverRunner {
         attempt_no: u32,
         exclude_nodes: Vec<NodeKey>,
     ) -> AcquireRequest {
+        let routing_snap = self.fleet_store.routing();
+        self.build_acquire_request_with_context(
+            ctx,
+            req,
+            jev_downgrade_pool_id,
+            attempt_no,
+            exclude_nodes,
+            &[],
+            &routing_snap.raw,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_acquire_request_with_context(
+        &self,
+        ctx: &AnthropicRequestContext,
+        req: &AnthropicInboundRequest,
+        jev_downgrade_pool_id: Option<PoolId>,
+        attempt_no: u32,
+        mut exclude_nodes: Vec<NodeKey>,
+        attempt_model_gated: &[NodeKey],
+        routing_raw: &serde_json::Value,
+    ) -> AcquireRequest {
         let (pool_binding_mode, default_pool_id, allowed_pool_ids) = ctx
             .api_key
             .resolve_scheduler_pool_scope(&ctx.origin_pool_id);
@@ -1898,6 +1948,34 @@ impl FailoverRunner {
             .parent_session_id
             .or_else(|| req.parent_session_id.clone());
         let skip_session_gate = resolved_session.session_id_source.is_none();
+        let now_ms = self.engine.now_ms();
+        let keep_pin_on_model_gate = crate::unified::keep_pin_on_model_gate_enabled(routing_raw);
+        let mut model_gated_node_keys = crate::unified::collect_model_gated_nodes_for_request(
+            self.fleet_store.as_ref(),
+            req.model.as_str(),
+            None,
+            ModelFamily::Claude,
+            now_ms,
+        );
+        for nk in attempt_model_gated {
+            if !model_gated_node_keys.contains(nk) {
+                model_gated_node_keys.push(nk.clone());
+            }
+        }
+        for nk in &model_gated_node_keys {
+            if !exclude_nodes.contains(nk) {
+                exclude_nodes.push(nk.clone());
+            }
+        }
+        let continuing_node_keys = if !skip_session_gate && !resolved_session.session_id.is_empty()
+        {
+            self.engine.continuing_node_keys_for_session(
+                resolved_session.session_id.as_str(),
+                Some("anthropic"),
+            )
+        } else {
+            vec![]
+        };
 
         AcquireRequest {
             request_id: ctx.request_id.clone(),
@@ -1928,11 +2006,11 @@ impl FailoverRunner {
             is_admin_diagnostic: false,
             pin_node_key: None,
             exclude_nodes,
-            keep_pin_on_model_gate: false,
-            model_gated_node_keys: vec![],
+            keep_pin_on_model_gate,
+            model_gated_node_keys,
             skip_session_gate,
             session_affinity_first: true,
-            continuing_node_keys: vec![],
+            continuing_node_keys,
             quota_group: None,
             is_large_cold: req.is_large_cold,
             estimated_uncached_tokens: req.estimated_uncached_tokens,
@@ -2248,11 +2326,125 @@ impl FailoverRunner {
                     stream_idle_timeout: Duration::from_millis(idle_ms),
                 };
 
-                let mut resp = self
-                    .api_direct_client
-                    .dispatch_anthropic_with_rejected_betas(&endpoint, &api_req, &sticky_betas)
-                    .await
-                    .map_err(DispatchError::Transport)?;
+                let mut excluded_sub_keys: HashSet<String> = HashSet::new();
+                let max_sub_key_retries = endpoint.api_key_entries.len().min(8);
+                let mut sub_key_retries = 0usize;
+                let mut resp = loop {
+                    let now_ms = self.engine.now_ms();
+                    let Some(chosen_key) = self.api_direct_client.select_sub_key(
+                        &endpoint,
+                        &excluded_sub_keys,
+                        now_ms,
+                    ) else {
+                        return Err(DispatchError::Transport(UpstreamStreamError::new(
+                            crate::error::UpstreamTransportKind::Protocol,
+                            format!("api endpoint '{}' has no ready sub-keys", endpoint.id),
+                        )));
+                    };
+                    match self
+                        .api_direct_client
+                        .dispatch_anthropic_with_selected_key(
+                            &endpoint,
+                            &api_req,
+                            &sticky_betas,
+                            &chosen_key,
+                        )
+                        .await
+                    {
+                        Ok(mut r) => {
+                            if !r.status.is_success()
+                                && (!endpoint.api_key_entries.is_empty()
+                                    || matches!(
+                                        r.status,
+                                        StatusCode::UNAUTHORIZED
+                                            | StatusCode::FORBIDDEN
+                                            | StatusCode::TOO_MANY_REQUESTS
+                                    ))
+                            {
+                                let err_bytes = r
+                                    .body
+                                    .collect_bounded(MAX_ERROR_BODY_BYTES)
+                                    .await
+                                    .unwrap_or_default();
+                                let body_text = String::from_utf8_lossy(&err_bytes);
+                                let retry_sec = classify_upstream_http_response(
+                                    r.status,
+                                    &r.headers,
+                                    Some(body_text.as_ref()),
+                                    now_ms,
+                                )
+                                .retry_after_sec;
+                                let cooled = self
+                                    .api_direct_client
+                                    .mark_sub_key_cooldown(
+                                        &endpoint,
+                                        chosen_key.key_id.as_deref(),
+                                        r.status,
+                                        retry_sec,
+                                        Some(body_text.as_ref()),
+                                        now_ms,
+                                    )
+                                    .await;
+                                if cooled.is_some()
+                                    && !self.api_direct_client.has_ready_sub_key(
+                                        &endpoint,
+                                        &HashSet::new(),
+                                        now_ms,
+                                    )
+                                {
+                                    let upd = self
+                                        .api_direct_client
+                                        .build_endpoint_telemetry_update(&endpoint, now_ms);
+                                    let _ = self.engine.update_telemetry_from(
+                                        TelemetrySource::DataPlane,
+                                        TelemetryBatchRequest {
+                                            source: TelemetrySource::DataPlane,
+                                            nodes: vec![upd],
+                                        },
+                                    );
+                                }
+                                let can_retry_sub_key = r.status == StatusCode::UNAUTHORIZED
+                                    || r.status == StatusCode::TOO_MANY_REQUESTS
+                                    || r.status.is_server_error()
+                                    || (r.status == StatusCode::FORBIDDEN
+                                        && !is_api_content_policy_error_text(body_text.as_ref()));
+                                if can_retry_sub_key {
+                                    if let Some(kid) = chosen_key.key_id.as_ref() {
+                                        excluded_sub_keys.insert(kid.clone());
+                                        if sub_key_retries < max_sub_key_retries
+                                            && self.api_direct_client.has_ready_sub_key(
+                                                &endpoint,
+                                                &excluded_sub_keys,
+                                                now_ms,
+                                            )
+                                        {
+                                            sub_key_retries += 1;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                r.body = ApiDirectBodyStream::from_bytes(err_bytes);
+                            }
+                            break r;
+                        }
+                        Err(err) => {
+                            if let Some(kid) = chosen_key.key_id.as_ref() {
+                                excluded_sub_keys.insert(kid.clone());
+                                if sub_key_retries < max_sub_key_retries
+                                    && self.api_direct_client.has_ready_sub_key(
+                                        &endpoint,
+                                        &excluded_sub_keys,
+                                        now_ms,
+                                    )
+                                {
+                                    sub_key_retries += 1;
+                                    continue;
+                                }
+                            }
+                            return Err(DispatchError::Transport(err));
+                        }
+                    }
+                };
                 attach_spec_stripped_header(&mut resp.headers, &prepared.stripped_top_level_fields);
 
                 Ok(DispatchedUpstream {
@@ -2292,6 +2484,7 @@ impl FailoverRunner {
         max_total_attempts: usize,
         eff_cfg: &FailoverConfig,
         excluded_nodes: &mut Vec<NodeKey>,
+        attempt_model_gated: &mut Vec<NodeKey>,
         attempted_accounts: &HashSet<CompactString>,
         same_account_retries: &mut HashMap<CompactString, usize>,
         ctx: &AnthropicRequestContext,
@@ -2339,12 +2532,23 @@ impl FailoverRunner {
         if !next_exclude.contains(node_key) {
             next_exclude.push(node_key.clone());
         }
-        let next_acquire = self.build_acquire_request(
+        if crate::unified::is_upstream_model_gate_error(
+            failure.http_status,
+            failure.error_signature.as_deref().unwrap_or(""),
+            failure.error_message.as_deref().unwrap_or(""),
+        ) && !attempt_model_gated.contains(node_key)
+        {
+            attempt_model_gated.push(node_key.clone());
+        }
+        let routing_raw = self.fleet_store.routing().raw.clone();
+        let next_acquire = self.build_acquire_request_with_context(
             ctx,
             req,
             jev_downgrade_pool_id.clone(),
             attempt_no + 1,
             next_exclude.clone(),
+            attempt_model_gated,
+            &routing_raw,
         );
 
         match guard.switch_to(failure, next_acquire).await {
@@ -2373,12 +2577,14 @@ impl FailoverRunner {
                     if sleep_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
                     }
-                    let reacquire_req = self.build_acquire_request(
+                    let reacquire_req = self.build_acquire_request_with_context(
                         ctx,
                         req,
                         jev_downgrade_pool_id,
                         attempt_no + 1,
                         excluded_nodes.clone(),
+                        attempt_model_gated,
+                        &routing_raw,
                     );
                     if let Ok(reacquired) = self.engine.acquire(reacquire_req).await {
                         let new_guard = LeaseGuard::with_node(
@@ -3304,22 +3510,21 @@ fn resolve_crag_prompt_sections(
     routing_raw: &serde_json::Value,
     mode: CragPromptSpecMode,
 ) -> CragPromptSectionsSpec {
-    let compat = routing_raw.get("compatibility");
-    let env_enabled = compat
-        .and_then(|c| c.get("persona_env_enabled"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(mode == CragPromptSpecMode::OfficialFull);
+    let resolved = gateway_platform::cc_native::CcPromptSectionsConfig::from_routing_compat(
+        routing_raw,
+        mode.as_str(),
+    );
     CragPromptSectionsSpec {
-        core_prompt: true,
-        behavior_guidance: mode == CragPromptSpecMode::OfficialFull,
+        core_prompt: resolved.core_prompt,
+        behavior_guidance: resolved.behavior_guidance,
         environment: CragEnvironmentSectionSpec {
-            enabled: env_enabled,
-            instructions: env_enabled,
-            timezone: env_enabled,
-            locale: env_enabled,
-            model_extra: env_enabled,
-            timezone_value: None,
-            locale_value: None,
+            enabled: resolved.environment.enabled,
+            instructions: resolved.environment.instructions,
+            timezone: resolved.environment.timezone,
+            locale: resolved.environment.locale,
+            model_extra: resolved.environment.model_extra,
+            timezone_value: resolved.environment.timezone_value,
+            locale_value: resolved.environment.locale_value,
         },
     }
 }

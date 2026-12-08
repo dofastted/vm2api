@@ -5,14 +5,12 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
-import { openCaseDatabase, useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+import { createDatabase } from '../../src/lib/db/database.mjs'
 import { deriveCodexSurfaceStableId } from '../../src/lib/oauth/codex-oauth.mjs'
 import { stopSharedCodexKernel } from '../../src/lib/transport/codex-kernel-supervisor.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 import { verifyCragV2Tree } from '../../src/lib/vm/wrap-cli-runtime.mjs'
 import { seedEncryptedPackage } from '../fixtures/crag-license.mjs'
-
-useGlobalTestDatabase()
 
 function makeCreateHandler(project, body, proxyPool, accountQuota, extra = {}) {
   if (extra.missing !== 'crag') seedEncryptedPackage(project)
@@ -602,8 +600,9 @@ test('create enables the browser desktop only for an admin docker slot', async (
 test('POST /vms/create persists slot_code/slot_seq and defaults name to slot_code while keeping explicit names', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-create-slotcode-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const { createDatabase } = await import('../../src/lib/db/database.mjs')
   const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
-  const db = await openCaseDatabase(t)
+  const db = createDatabase({ dbPath: path.join(root, 'create.sqlite') })
   t.after(() => db.close())
   const slotRegistry = createSlotIdentityRegistry({ db })
 
@@ -657,7 +656,7 @@ test('POST /vms/create persists slot_code/slot_seq and defaults name to slot_cod
 
 test('Codex host create defaults to runtime.type=host, creates unified computer profile, exposes detail & health, and supports fingerprint/reset + migrate-host + Strategy 2A proxy rebind', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-host-panel-'))
-  const db = await openCaseDatabase(t)
+  const db = createDatabase({ dbPath: ':memory:' })
   const proxyPool = new ProxyPool({
     db,
     geoLookup: async () => ({ ok: false, error: 'offline_test' }),

@@ -1,16 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { ProxyPool, isRemoteSocksProbeRow } from '../../src/lib/vm/proxy-pool.mjs'
-import { getDb } from '../../src/lib/db/database.mjs'
-import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
-
-useGlobalTestDatabase()
+import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 
 function makePool(t) {
-  const pool = new ProxyPool({ db: getDb() })
+  const pool = new ProxyPool({ db: openDatabase({ dbPath: ':memory:' }) })
   pool.updateConfig({ enabled: false })
   t.after(() => {
     pool.stopScheduler()
+    closeDatabase()
   })
   return pool
 }

@@ -189,13 +189,17 @@ impl CodexPreSanitizer {
     /// `conversation_id` / `session_id` from `passthrough.extra_fields`.
     pub fn apply_rebuild_mode(draft: &mut AttemptDraft, outbound_session_id: impl Into<String>) {
         let session_id = outbound_session_id.into();
+        let trimmed = session_id.trim();
         let pt = draft.passthrough_mut();
-        if !session_id.trim().is_empty() {
-            pt.prompt_cache_key = Some(session_id);
+        if !trimmed.is_empty() {
+            pt.prompt_cache_key = Some(trimmed.to_owned());
+        } else {
+            pt.prompt_cache_key = None;
         }
         pt.extra_fields.remove("conversation_id");
         pt.extra_fields.remove("session_id");
         pt.extra_fields.remove("codex_session_mode");
+        pt.extra_fields.remove("session_mode");
         pt.extra_fields.remove("outbound_session_id");
     }
 
@@ -215,9 +219,17 @@ impl CodexPreSanitizer {
             || ctx.slot_switched;
 
         if !is_rebuild {
+            let has_internal_ctrl = ["codex_session_mode", "session_mode", "outbound_session_id"]
+                .iter()
+                .any(|k| draft.passthrough().extra_fields.contains_key(*k));
+            if has_internal_ctrl {
+                let pt = draft.passthrough_mut();
+                pt.extra_fields.remove("codex_session_mode");
+                pt.extra_fields.remove("session_mode");
+                pt.extra_fields.remove("outbound_session_id");
+            }
             return;
         }
-
         let resolved_outbound = self
             .outbound_session_id
             .as_deref()
@@ -269,9 +281,7 @@ impl CodexPreSanitizer {
             .or_else(|| (!ctx.slot_id.is_empty()).then(|| ctx.slot_id.to_string()));
 
         let pt = draft.passthrough_mut();
-        if let Some(outbound_id) = resolved_outbound {
-            pt.prompt_cache_key = Some(outbound_id);
-        }
+        pt.prompt_cache_key = resolved_outbound;
         pt.extra_fields.remove("conversation_id");
         pt.extra_fields.remove("session_id");
         pt.extra_fields.remove("codex_session_mode");
@@ -737,5 +747,73 @@ mod tests {
             .sanitize(&mut clean_draft, &ctx)
             .unwrap();
         assert!(clean_draft.is_unmodified());
+    }
+
+    #[test]
+    fn passthrough_strips_internal_session_control_keys_and_empty_rebuild_clears_raw_cache_key() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            "gpt-5.4",
+            true,
+        ));
+        req.items.push(FlatItem::user_text(0, "Hello"));
+        req.passthrough.prompt_cache_key = Some("caller-raw-cache-key".to_owned());
+        req.passthrough
+            .extra_fields
+            .insert("codex_session_mode".to_owned(), json!("passthrough"));
+        req.passthrough
+            .extra_fields
+            .insert("session_mode".to_owned(), json!("passthrough"));
+        req.passthrough
+            .extra_fields
+            .insert("outbound_session_id".to_owned(), json!("internal-sid"));
+        req.after_parse();
+
+        let shared = Arc::new(req);
+
+        // 1. Passthrough mode keeps caller `prompt_cache_key` but strips internal control keys.
+        let mut pt_draft = AttemptDraft::from_shared(Arc::clone(&shared));
+        let ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-vm-1");
+        CodexPreSanitizer::new()
+            .sanitize(&mut pt_draft, &ctx)
+            .unwrap();
+        assert_eq!(
+            pt_draft.passthrough().prompt_cache_key.as_deref(),
+            Some("caller-raw-cache-key")
+        );
+        for key in ["codex_session_mode", "session_mode", "outbound_session_id"] {
+            assert!(
+                !pt_draft.passthrough().extra_fields.contains_key(key),
+                "internal key {key} must not leak in passthrough mode"
+            );
+        }
+
+        // 2. Rebuild / slot-switched mode with no derivable session anchor clears raw `prompt_cache_key`
+        //    and removes `session_mode`.
+        let mut rb_draft = AttemptDraft::from_shared(Arc::clone(&shared));
+        CodexPreSanitizer::apply_rebuild_mode(&mut rb_draft, "   ");
+        assert!(rb_draft.passthrough().prompt_cache_key.is_none());
+        assert!(
+            !rb_draft
+                .passthrough()
+                .extra_fields
+                .contains_key("session_mode")
+        );
+
+        let mut sw_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            "gpt-5.4",
+            true,
+        ));
+        sw_req.items.push(FlatItem::user_text(0, "Switched"));
+        sw_req.passthrough.prompt_cache_key = Some("caller-raw-cache-key".to_owned());
+        sw_req.after_parse();
+        let mut sw_draft = AttemptDraft::from_shared(Arc::new(sw_req));
+        let mut empty_slot_ctx = SlotContext::new(TargetChannel::CodexOAuth, "");
+        empty_slot_ctx.slot_switched = true;
+        CodexPreSanitizer::new()
+            .sanitize(&mut sw_draft, &empty_slot_ctx)
+            .unwrap();
+        assert!(sw_draft.passthrough().prompt_cache_key.is_none());
     }
 }

@@ -21,7 +21,7 @@ import {
   registerLocalCacheClearer,
 } from '../../src/lib/cache/index.mjs'
 import { SCHED_REV_KEY, SCHED_SNAPSHOT_KEY, SchedulerSnapshotCache } from '../../src/lib/cache/scheduler-cache.mjs'
-import { openCaseDatabase } from '../lib/pg-test-db.mjs'
+import { createDatabase } from '../../src/lib/db/database.mjs'
 import { RefusalGuardsRepo } from '../../src/lib/db/repos/refusal-guards-repo.mjs'
 import { isRoutineApiKeyUsageUpdate, isRoutineRefusalHitUpdate } from '../../src/lib/db/pg/pg-sync-db.mjs'
 
@@ -1182,14 +1182,14 @@ test('isRoutineApiKeyUsageUpdate and onDbTablesMutated prevent L1 invalidation s
   }
 })
 
-test('invalidateAllCaches clears all domain prefixes, L2 epochs, dashboard.snapshotCache, liveLogs, and RefusalGuardsRepo snapshots', async (t) => {
+test('invalidateAllCaches clears all domain prefixes, L2 epochs, dashboard.snapshotCache, liveLogs, and RefusalGuardsRepo snapshots', async () => {
   await closeCacheRuntime()
   const sharedRedis = createMockRedis()
   const rt = await initCacheRuntime({ redisConfig: null })
   attachMockRedis(rt.client, sharedRedis)
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-inv-all-'))
-  const db = await openCaseDatabase(t)
+  const db = createDatabase({ dataDir: tmpDir })
   let customClearCalls = 0
   const unregister = registerLocalCacheClearer(() => {
     customClearCalls += 1

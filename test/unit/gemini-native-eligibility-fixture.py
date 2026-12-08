@@ -96,8 +96,7 @@ account = {
     "auth_state": "authorized",
     "auth_method": "oauth",
     "models_discovered": True,
-    "models": ["gemini-4-neon"],
-    "capabilities": list(host.NATIVE_CAPABILITIES),
+    "models": ["gemini-3.8-flash"],
 }
 run_id = "b" * 32
 runs = []
@@ -105,12 +104,6 @@ runs = []
 
 class Fixture:
     finish_inference = staticmethod(host.Host.finish_inference)
-
-    def stream_infer(self, body, handler):
-        run = self.request("test-chat", body)
-        result = self.request("test-chat-status", {"id": body["id"], **run})
-        error = result["error"]
-        raise host.Failure(403, code=error["code"], message=error.get("message"))
 
     def request(self, operation, body):
         if operation == "list":
@@ -188,7 +181,7 @@ class Fixture:
             assert diagnostic.descriptor is None
             assert not diagnostic._thread.is_alive()
             return result
-        raise host.Failure(404)
+        raise AssertionError("unexpected host operation")
 
 
 stop = False

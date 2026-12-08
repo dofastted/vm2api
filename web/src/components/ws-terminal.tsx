@@ -12,6 +12,7 @@ import '@xterm/xterm/css/xterm.css'
 import { api } from '@/lib/api'
 import {
   captureLoginAuthUrl,
+  formatTerminalCloseNote,
   loginAuthUrl,
   parseTerminalFrame,
   type LoginCommit,
@@ -39,6 +40,8 @@ export type SlashCommand = {
 const RED = '\x1b[31m'
 const DIM = '\x1b[2m'
 const RESET = '\x1b[0m'
+const HEARTBEAT_INTERVAL_MS = 15_000
+const PING_FRAME = JSON.stringify({ t: 'ping' })
 
 /** 调用方指令 + 内置 `/help` `/clear`；没有调用方指令时不启用快捷指令。 */
 function withBuiltins(own: SlashCommand[]): SlashCommand[] {
@@ -253,7 +256,26 @@ export const WsTerminal = forwardRef<
     setNote('')
 
     let ws: WebSocket | null = null
+    let heartbeatTimer: ReturnType<typeof setInterval> | null = null
     let disposed = false
+    const stopHeartbeat = () => {
+      if (heartbeatTimer !== null) {
+        clearInterval(heartbeatTimer)
+        heartbeatTimer = null
+      }
+    }
+    const sendPing = () => {
+      if (disposed || ws?.readyState !== WebSocket.OPEN) return
+      ws.send(PING_FRAME)
+    }
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') sendPing()
+    }
+    const onOnline = () => {
+      sendPing()
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    window.addEventListener('online', onOnline)
     pendingMessagesRef.current = []
     const send = (msg: unknown) => {
       const input = msg as { t?: string; d?: string }
@@ -318,6 +340,8 @@ export const WsTerminal = forwardRef<
           connectedRef.current = true
           onConnectionRef.current?.(true)
           setPhase('open')
+          stopHeartbeat()
+          heartbeatTimer = setInterval(sendPing, HEARTBEAT_INTERVAL_MS)
           for (const payload of pendingMessagesRef.current) ws?.send(payload)
           pendingMessagesRef.current = []
           if (!officialLogin) term.focus()
@@ -340,6 +364,7 @@ export const WsTerminal = forwardRef<
             return
           }
           const msg = parseTerminalFrame(e.data)
+          if (msg?.t === 'pong') return
           if (
             msg?.t === 'exit' &&
             !(officialLogin && (framedError || loginConfirmed))
@@ -365,15 +390,15 @@ export const WsTerminal = forwardRef<
         }
         ws.onclose = (event) => {
           if (disposed) return
+          stopHeartbeat()
           connectedRef.current = false
           onConnectionRef.current?.(false)
           pendingMessagesRef.current = []
-          if (officialLogin && !framedError && !loginConfirmed) {
-            setNote(
-              (previous) =>
-                previous ||
-                (event.wasClean ? '授权未确认' : '终端连接中断，请重新连接')
-            )
+          if (!framedError && !(officialLogin && loginConfirmed)) {
+            const closeNote = formatTerminalCloseNote(event, !!officialLogin)
+            if (closeNote) {
+              setNote((previous) => previous || closeNote)
+            }
           }
           setPhase('closed')
         }
@@ -389,6 +414,9 @@ export const WsTerminal = forwardRef<
       connectedRef.current = false
       onConnectionRef.current?.(false)
       disposed = true
+      stopHeartbeat()
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      window.removeEventListener('online', onOnline)
       cancelAnimationFrame(initialFit)
       observer.disconnect()
       onData.dispose()

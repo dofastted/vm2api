@@ -199,7 +199,7 @@ export async function assertAuthLoginReady(
   })
   const present = cliExists
     ? await cliExists(bin, vm)
-    : (await execCapture(host.dockerApi(), container, Cmd, { user: User })).exitCode === 0
+    : (await execCapture(host.dockerApi(), container, Cmd, { user: User, timeoutMs: 30_000 })).exitCode === 0
   if (!present) throw fail('claude_cli_missing', 'CRAG 包内原生 Claude Code 不存在或不可执行，请先同步客户端')
   return bin
 }
@@ -220,6 +220,7 @@ export function nativeLoginLaunch(bin, configDir) {
       `CLAUDE_CONFIG_DIR=${configDir}`,
       'KIN_AUTH_LOGIN=1',
       'BROWSER=true',
+      'CLAUDE_CODE_FULL_SIGN_IN_LINK=1',
       'CLAUDE_CODE_USE_BEDROCK=0',
       'CLAUDE_CODE_USE_VERTEX=0',
       'CLAUDE_CODE_USE_FOUNDRY=0',

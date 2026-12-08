@@ -267,6 +267,7 @@ async fn all_14_internal_v1_endpoints_full_lifecycle_contract() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     };
     let (st, br) = send_router(
         &app,
@@ -505,6 +506,7 @@ async fn bootstrap_accepts_sticky_payload_larger_than_axum_default_2mib() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     };
     let body = serde_json::to_value(&boot).unwrap();
     let size = serde_json::to_vec(&body).unwrap().len();
@@ -542,6 +544,7 @@ async fn standby_drain_returns_http_403_standby_drain_forbidden() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     };
     let (st, _) = send_router(
         &app,
@@ -579,6 +582,7 @@ async fn sse_events_endpoint_replays_valid_cursor() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     let r = eng.acquire(make_acquire("rs1", "ss1", None)).await.unwrap();
     eng.release(ReleaseRequest {
@@ -682,6 +686,7 @@ async fn live_tcp_client_abort_mid_session_gate_wait_unblocks_next_waiter() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     let running = start_server(
         DaemonConfig {
@@ -795,6 +800,7 @@ async fn background_reaper_task_reclaims_expired_lease_automatically() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     let running = start_server(
         DaemonConfig {
@@ -846,6 +852,7 @@ async fn unix_domain_socket_0600_keepalive_and_cleanup() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     let running = start_server(
@@ -942,6 +949,7 @@ fn stress_500_concurrency_acquire_p99_and_zero_ghost_leases() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     // Run server and client on separate multi-thread runtimes (mirroring real sidecar isolation).
@@ -1164,6 +1172,7 @@ async fn http_acquire_no_queue_waits_in_session_gate_fifo_and_enforces_session_q
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
 
@@ -1309,6 +1318,7 @@ async fn http_acquire_returns_403_on_unauthorized_pool_and_forbidden_pin() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     let app = build_router(eng, Arc::new(TEST_TOKEN.to_owned()));
 
@@ -1352,6 +1362,7 @@ async fn http_switch_returns_404_missing_lease_and_422_poison_abort() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
 
@@ -1440,6 +1451,7 @@ async fn http_delete_sticky_via_query_and_invalid_json_returns_400() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     let r = eng
         .acquire(make_acquire("r1", "s1", Some("m1")))
@@ -1498,6 +1510,7 @@ async fn http_events_evicted_after_512_returns_409_snapshot_required() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     // Emit >512 events via unrest calls
     for _ in 0..520 {
@@ -1534,6 +1547,7 @@ async fn http_live_snapshot_requires_auth_and_returns_engine_state() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     let r = eng
         .acquire(make_acquire("r-live", "sess-live", None))
@@ -1601,6 +1615,7 @@ async fn http_sticky_delete_record_reset_and_acquire_ssot_fields() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
 
@@ -1735,6 +1750,7 @@ fn s2_stress_12k_sticky_and_saturated_200_waiter_burst_zero_leaks() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     assert_eq!(boot.sticky_loaded, 12_000);
 
@@ -2157,4 +2173,101 @@ async fn cache_invalidate_route_enforces_token_and_invokes_sink() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(body["ok"], true);
     assert_eq!(body["invalidated"], 0);
+}
+
+#[tokio::test]
+async fn daily_session_continuing_http_endpoint_returns_hydrated_nodes() {
+    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let node = BackendNodeConfig {
+        node_key: CompactString::const_new("claude_vm:vm-cont"),
+        node_type: NodeType::ClaudeVm,
+        node_id: CompactString::const_new("vm-cont"),
+        provider: Provider::Anthropic,
+        protocol: None,
+        owner_id: None,
+        plan_tier: None,
+        weight_tier_mode: WeightTierMode::Manual,
+        weight_tier: 4,
+        auto_weight_tier: None,
+        sub_weight: 10,
+        supported_models: vec![],
+        capacity: NodeCapacityConfig {
+            max_concurrency: 4,
+            max_sessions: 4,
+            ..Default::default()
+        },
+        enabled: true,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
+    };
+    let mut quota = scheduler_proto::AnthropicQuotaPolicy::default();
+    quota.quota.daily_session_gate.enabled = true;
+    quota
+        .quota
+        .daily_session_gate
+        .tier_limits
+        .insert(CompactString::const_new("default"), 2);
+
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_cont"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_cont"),
+                members: vec![PoolMemberConfig {
+                    node_key: node.node_key.clone(),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: node.node_id.clone(),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    member_order: 0,
+                }],
+                ..Default::default()
+            }],
+            nodes: vec![node],
+            anthropic_quota: Some(quota),
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![scheduler_proto::DailySessionCreationDto {
+            platform: CompactString::const_new("anthropic"),
+            account_key: CompactString::const_new("claude_vm:vm-cont"),
+            day_key: CompactString::const_new("2026-12-07"),
+            session_id: CompactString::const_new("sess-http-cont"),
+            vm_id: CompactString::const_new("vm-cont"),
+            created_at_ms: now.saturating_sub(3_600_000),
+        }],
+    });
+
+    let app = build_router(eng, Arc::new(TEST_TOKEN.to_owned()));
+    let (st, body) = send_router(
+        &app,
+        Method::GET,
+        "/internal/v1/daily-session/continuing?session_id=sess-http-cont&platform=anthropic",
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["session_id"], "sess-http-cont");
+    assert_eq!(
+        body["continuing_node_keys"],
+        serde_json::json!(["claude_vm:vm-cont"])
+    );
 }

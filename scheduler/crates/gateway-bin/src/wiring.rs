@@ -47,7 +47,12 @@ pub struct GatewayStatsResponse {
     pub redis_configured: bool,
     pub redis_connected: bool,
     pub redis_circuit_open: bool,
+    pub redis_state_configured: bool,
+    pub redis_state_connected: bool,
+    pub redis_state_circuit_open: bool,
+    pub redis_state_separate: bool,
     pub l2_errors: u64,
+    pub state_l2_errors: u64,
     pub log_queue_depth: usize,
     pub log_inflight: usize,
     pub billing_pending: usize,
@@ -98,7 +103,12 @@ impl GatewayStatsCollector {
             redis_configured: store_stats.redis_configured,
             redis_connected: store_stats.redis_connected,
             redis_circuit_open: store_stats.redis_circuit_open,
+            redis_state_configured: store_stats.redis_state_configured,
+            redis_state_connected: store_stats.redis_state_connected,
+            redis_state_circuit_open: store_stats.redis_state_circuit_open,
+            redis_state_separate: store_stats.redis_state_separate,
             l2_errors: store_stats.l2_errors,
+            state_l2_errors: store_stats.state_l2_errors,
             log_queue_depth: store_stats.log_queue_depth,
             log_inflight: store_stats.log_inflight,
             billing_pending: store_stats.billing_pending,
@@ -212,9 +222,25 @@ impl SpecReloadCoordinator {
     }
 
     /// Reload `SpecRegistry` fail-closed across the 3 tiers and push `POST /internal/v1/spec/reload`
-    /// to every active CRAG slot over its UDS socket.
+    /// to every active CRAG slot over its UDS socket. Verifies each slot's returned `ok`,
+    /// `spec_revision`, and `protocol_spec_sha256` against the gateway's active spec, and never
+    /// reports `ok: true, reloaded: true` when an explicit override fails or any slot reload fails.
     pub async fn reload_and_fanout(&self, override_path: Option<&Path>) -> SpecReloadApiResponse {
         let outcome = self.registry.reload_with_override_path(override_path);
+        if outcome.explicit_override_failed {
+            return SpecReloadApiResponse {
+                ok: false,
+                reloaded: false,
+                claude_version: outcome.claude_version,
+                spec_revision: outcome.spec_revision,
+                spec_sha256: outcome.spec_sha256,
+                source_tier: outcome.source_tier,
+                effective_path: outcome.effective_path.map(|p| p.display().to_string()),
+                fallback_warnings: outcome.fallback_warnings,
+                crag_slots: CragSlotReloadSummary::default(),
+            };
+        }
+
         if self.sync_global_registry {
             global_spec_registry().store_loaded((*self.registry.current()).clone());
         }
@@ -234,8 +260,40 @@ impl SpecReloadCoordinator {
                     .reload_spec_for_vm(&vm, outcome.effective_path.as_deref())
                     .await
                 {
-                    Ok(_) => {
-                        crag_slots.reloaded += 1;
+                    Ok(slot_resp) => {
+                        let rev_mismatch = !outcome.spec_revision.trim().is_empty()
+                            && slot_resp.spec_revision.trim() != outcome.spec_revision.trim();
+                        let hash_mismatch = !outcome.spec_sha256.trim().is_empty()
+                            && !slot_resp
+                                .protocol_spec_sha256
+                                .trim()
+                                .eq_ignore_ascii_case(outcome.spec_sha256.trim());
+                        if !slot_resp.ok || rev_mismatch || hash_mismatch {
+                            let reason = if !slot_resp.ok {
+                                "slot returned ok=false".to_owned()
+                            } else if hash_mismatch {
+                                format!(
+                                    "slot spec sha256 mismatch: expected {}, got {}",
+                                    outcome.spec_sha256, slot_resp.protocol_spec_sha256
+                                )
+                            } else {
+                                format!(
+                                    "slot spec revision mismatch: expected {}, got {}",
+                                    outcome.spec_revision, slot_resp.spec_revision
+                                )
+                            };
+                            warn!(
+                                vm_id = %vm.vm_id,
+                                error = %reason,
+                                "crag slot spec reload verification failed during gateway fanout"
+                            );
+                            crag_slots.failed.push(CragSlotReloadFailure {
+                                vm_id: vm.vm_id.to_string(),
+                                error: reason,
+                            });
+                        } else {
+                            crag_slots.reloaded += 1;
+                        }
                     }
                     Err(err) => {
                         warn!(
@@ -252,9 +310,10 @@ impl SpecReloadCoordinator {
             }
         }
 
+        let all_slots_ok = crag_slots.failed.is_empty();
         SpecReloadApiResponse {
-            ok: true,
-            reloaded: true,
+            ok: all_slots_ok,
+            reloaded: all_slots_ok,
             claude_version: outcome.claude_version,
             spec_revision: outcome.spec_revision,
             spec_sha256: outcome.spec_sha256,
@@ -296,6 +355,7 @@ fn watched_spec_paths(project_root: &Path) -> Vec<PathBuf> {
     }
     paths.push(project_root.join(OVERRIDE_SPEC_REL_PATH));
     paths.push(project_root.join(CLOUD_SPEC_REL_PATH));
+    paths.push(project_root.join(gateway_proto::LEGACY_CLOUD_SPEC_REL_PATH));
     paths
 }
 
@@ -410,9 +470,10 @@ pub async fn refresh_price_catalog_from_db(
     store: &SchedulerPersistenceStore,
     catalog: &PriceCatalog,
 ) -> bool {
+    let seq = catalog.begin_refresh();
     match store.load_price_settings().await {
         Ok((overrides, models_dev)) => {
-            catalog.update_from_settings_json(overrides.as_ref(), models_dev.as_ref());
+            catalog.commit_settings_json(seq, overrides.as_ref(), models_dev.as_ref());
             true
         }
         Err(e) => {
@@ -598,6 +659,12 @@ impl WiredGatewayRuntime {
                 .load_reset_watermarks(now_ms)
                 .await
                 .unwrap_or_default();
+            let daily_since_ms = now_ms.saturating_sub(7 * 24 * 3_600 * 1_000);
+            let daily_creations = store
+                .scheduler_store
+                .load_daily_session_creations(daily_since_ms)
+                .await
+                .unwrap_or_default();
             if !stickies.is_empty() || !penalties.is_empty() || !watermarks.is_empty() {
                 let (s_cnt, p_cnt) =
                     engine.hydrate_persisted_state(&stickies, &penalties, &watermarks);
@@ -606,6 +673,13 @@ impl WiredGatewayRuntime {
                     penalties_loaded = p_cnt,
                     watermarks_loaded = watermarks.len(),
                     "hydrated scheduler persisted state from DB at startup"
+                );
+            }
+            if !daily_creations.is_empty() {
+                let d_cnt = engine.hydrate_daily_session_creations(&daily_creations, now_ms);
+                info!(
+                    daily_creations_loaded = d_cnt,
+                    "hydrated daily session ledger from DB at startup"
                 );
             }
         }
@@ -627,8 +701,11 @@ impl WiredGatewayRuntime {
             )
             .with_direct_dialer(Arc::clone(&direct_dialer)),
         );
-        let api_direct_client =
-            Arc::new(ApiDirectClient::default().with_spec_registry(Arc::clone(&spec_registry)));
+        let api_direct_client = Arc::new(
+            ApiDirectClient::default()
+                .with_spec_registry(Arc::clone(&spec_registry))
+                .with_runtime_view(Arc::clone(&store.runtime_view)),
+        );
         let codex_client = Arc::new(
             CodexUdsClient::new(
                 cfg.project_root.clone(),
@@ -718,6 +795,7 @@ impl WiredGatewayRuntime {
             let handle = tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(1));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut ticks: u64 = 0;
                 loop {
                     tokio::select! {
                         _ = rx.changed() => {
@@ -729,12 +807,21 @@ impl WiredGatewayRuntime {
                             if *rx.borrow() {
                                 break;
                             }
+                            ticks = ticks.wrapping_add(1);
                             if eng.health().role != Role::Standby {
                                 let _ = drain_and_persist_scheduler_state(
                                     &eng,
                                     Some(sched_store.as_ref()),
                                     "bg_flusher",
                                 ).await;
+                                if ticks % 3600 == 0 {
+                                    let cutoff = SystemTime::now()
+                                        .duration_since(UNIX_EPOCH)
+                                        .map(|d| d.as_millis() as u64)
+                                        .unwrap_or(0)
+                                        .saturating_sub(7 * 24 * 3_600 * 1_000);
+                                    let _ = sched_store.prune_daily_session_creations(cutoff).await;
+                                }
                             }
                         }
                     }
@@ -762,7 +849,10 @@ impl WiredGatewayRuntime {
             let eng = Arc::clone(&engine);
             let mut rx = shutdown_tx.subscribe();
             let handle = tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_secs(5));
+                let mut ticker = tokio::time::interval_at(
+                    tokio::time::Instant::now() + Duration::from_secs(5),
+                    Duration::from_secs(5),
+                );
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tokio::select! {
@@ -850,7 +940,7 @@ impl WiredGatewayRuntime {
             }
         }
 
-        // 3. Redis 8 Pub/Sub invalidation subscriber + circuit-breaker reconnect supervisor.
+        // 3. Redis 8 Pub/Sub invalidation subscriber (cache Redis) + dual-slot reconnect supervisor.
         if let Some(ref redis_url) = cfg.redis_url {
             let redis_sub = spawn_redis_invalidation_subscriber(
                 redis_url.clone(),
@@ -859,7 +949,8 @@ impl WiredGatewayRuntime {
             );
             bg_tasks.push(("redis_invalidation_subscriber", redis_sub));
             task_names.push("redis_invalidation_subscriber");
-
+        }
+        if store.cache.is_redis_configured() || store.cache.is_state_redis_configured() {
             let redis_sup =
                 spawn_redis_reconnect_supervisor(Arc::clone(&store.cache), shutdown_tx.subscribe());
             bg_tasks.push(("redis_reconnect_supervisor", redis_sup));

@@ -7,10 +7,13 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tracing::{info, warn};
+
+static CAP_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CapabilityFile {
     pub transport: String,
@@ -68,6 +71,7 @@ pub async fn start_server(
         let bound_inode = file_identity(&sock_path);
         let my_pid = std::process::id();
 
+        let mut bound_cap_id = None;
         if let Some(cap_path) = &cfg.cap_file {
             if let Err(err) = write_cap_file(
                 cap_path,
@@ -85,12 +89,14 @@ pub async fn start_server(
                 remove_socket_if_same_inode(&sock_path, bound_inode);
                 return Err(err);
             }
+            bound_cap_id = cap_file_identity(cap_path);
         }
 
         let (reap_stop_tx, reaper_handle) = spawn_reaper(Arc::clone(&engine), reap_interval);
         info!(socket = %sock_path.display(), "kin-scheduler listening on UDS");
         let cleanup_path = sock_path.clone();
         let cleanup_cap = cfg.cap_file.clone();
+        let cleanup_token = cfg.token.clone();
         let join_handle = tokio::spawn(async move {
             let res = axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
@@ -102,7 +108,7 @@ pub async fn start_server(
             let _ = reaper_handle.await;
             remove_socket_if_same_inode(&cleanup_path, bound_inode);
             if let Some(cap_path) = cleanup_cap.as_deref() {
-                remove_cap_file_if_owned(cap_path, my_pid);
+                remove_cap_file_if_owned(cap_path, my_pid, &cleanup_token, bound_cap_id);
             }
             res
         });
@@ -126,6 +132,7 @@ pub async fn start_server(
         .map_err(|e| format!("failed to read local_addr: {e}"))?;
     let my_pid = std::process::id();
 
+    let mut bound_cap_id = None;
     if let Some(cap_path) = &cfg.cap_file {
         write_cap_file(
             cap_path,
@@ -139,11 +146,13 @@ pub async fn start_server(
                 pid: my_pid,
             },
         )?;
+        bound_cap_id = cap_file_identity(cap_path);
     }
 
     let (reap_stop_tx, reaper_handle) = spawn_reaper(Arc::clone(&engine), reap_interval);
     info!(addr = %local_addr, "kin-scheduler listening on TCP");
     let cleanup_cap = cfg.cap_file.clone();
+    let cleanup_token = cfg.token.clone();
     let join_handle = tokio::spawn(async move {
         let res = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
@@ -154,7 +163,7 @@ pub async fn start_server(
         let _ = reap_stop_tx.send(());
         let _ = reaper_handle.await;
         if let Some(cap_path) = cleanup_cap.as_deref() {
-            remove_cap_file_if_owned(cap_path, my_pid);
+            remove_cap_file_if_owned(cap_path, my_pid, &cleanup_token, bound_cap_id);
         }
         res
     });
@@ -202,7 +211,7 @@ fn write_private_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     #[cfg(unix)]
     set_mode_0600(path)?;
     file.write_all(bytes)
-        .and_then(|()| file.flush())
+        .and_then(|()| file.sync_all())
         .map_err(|e| format!("failed to write cap-file '{}': {e}", path.display()))
 }
 
@@ -215,10 +224,14 @@ fn write_cap_file(path: &Path, cap: &CapabilityFile) -> Result<(), String> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("scheduler.cap.json");
-    let tmp_path = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    let seq = CAP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
     let json =
         serde_json::to_vec_pretty(cap).map_err(|e| format!("failed to serialize cap-file: {e}"))?;
-    write_private_bytes(&tmp_path, &json)?;
+    if let Err(err) = write_private_bytes(&tmp_path, &json) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     if let Err(e) = fs::rename(&tmp_path, path) {
         warn!(error = %e, "atomic cap-file rename failed; falling back to direct write");
         let write_res = write_private_bytes(path, &json);
@@ -228,12 +241,34 @@ fn write_cap_file(path: &Path, cap: &CapabilityFile) -> Result<(), String> {
     Ok(())
 }
 
-fn remove_cap_file_if_owned(path: &Path, expected_pid: u32) {
+fn cap_file_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        file_identity(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn remove_cap_file_if_owned(
+    path: &Path,
+    expected_pid: u32,
+    expected_token: &str,
+    expected_inode: Option<(u64, u64)>,
+) {
+    if let Some(exp_ino) = expected_inode {
+        if cap_file_identity(path) != Some(exp_ino) {
+            return;
+        }
+    }
     let Ok(raw) = fs::read_to_string(path) else {
         return;
     };
     if let Ok(parsed) = serde_json::from_str::<CapabilityFile>(&raw) {
-        if parsed.pid == expected_pid {
+        if parsed.pid == expected_pid && parsed.token == expected_token {
             let _ = fs::remove_file(path);
         }
     }
@@ -341,6 +376,102 @@ mod tests {
         assert_eq!(surviving_cap.token, "tok_secret_b");
 
         drop(successor_listener);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_write_cap_file_uses_distinct_tmp_paths_and_leaves_no_tmp_files() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ksd-cap-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let cap_path = dir.join("scheduler.cap.json");
+
+        std::thread::scope(|scope| {
+            for i in 0..8u32 {
+                let p = cap_path.clone();
+                scope.spawn(move || {
+                    write_cap_file(
+                        &p,
+                        &CapabilityFile {
+                            transport: "tcp".to_owned(),
+                            socket_path: None,
+                            addr: Some(format!("127.0.0.1:{}", 18000 + i)),
+                            host: Some("127.0.0.1".to_owned()),
+                            port: Some((18000 + i) as u16),
+                            token: format!("tok-{i}"),
+                            pid: std::process::id(),
+                        },
+                    )
+                    .unwrap();
+                });
+            }
+        });
+
+        let parsed: CapabilityFile =
+            serde_json::from_str(&fs::read_to_string(&cap_path).unwrap()).unwrap();
+        assert!(parsed.token.starts_with("tok-"));
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover .tmp files: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn in_process_restart_preserves_same_pid_successor_cap_file() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ksd-inproc-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let cap_path = dir.join("scheduler.cap.json");
+
+        let srv_a = start_server(
+            DaemonConfig {
+                socket_path: None,
+                listen_addr: Some("127.0.0.1:0".to_owned()),
+                token: "tok_inproc_a".to_owned(),
+                cap_file: Some(cap_path.clone()),
+                lease_ttl_ms: 5_000,
+                reap_interval_ms: 100,
+            },
+            Arc::new(SchedulerEngine::new(EngineOptions::default())),
+        )
+        .await
+        .unwrap();
+
+        // Start a second server instance in the SAME process (`same pid`) writing `cap_path`
+        // before `srv_a` shuts down.
+        let srv_b = start_server(
+            DaemonConfig {
+                socket_path: None,
+                listen_addr: Some("127.0.0.1:0".to_owned()),
+                token: "tok_inproc_b".to_owned(),
+                cap_file: Some(cap_path.clone()),
+                lease_ttl_ms: 5_000,
+                reap_interval_ms: 100,
+            },
+            Arc::new(SchedulerEngine::new(EngineOptions::default())),
+        )
+        .await
+        .unwrap();
+
+        let _ = srv_a.shutdown_tx.send(());
+        srv_a.join_handle.await.unwrap().unwrap();
+
+        let surviving: CapabilityFile =
+            serde_json::from_str(&fs::read_to_string(&cap_path).unwrap()).unwrap();
+        assert_eq!(surviving.token, "tok_inproc_b");
+
+        let _ = srv_b.shutdown_tx.send(());
+        srv_b.join_handle.await.unwrap().unwrap();
+        assert!(!cap_path.exists(), "srv_b must clean up its own cap-file");
         let _ = fs::remove_dir_all(&dir);
     }
 }

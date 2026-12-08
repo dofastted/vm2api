@@ -238,9 +238,13 @@ const AUX_GEMINI_OWNERS_KEY = `${AUX_CACHE_PREFIX}gemini_owners`
  * resolves which node platforms have dynamic quota/busy state owned by the
  * embedded Rust dataplane so Node's control-plane telemetry omits those fields.
  */
+function isEmbeddedRustGateway(env = process.env) {
+  return String(env?.KIN_GATEWAY_EMBEDDED || '').trim() === '1'
+}
+
 export function resolveRustDataplaneOwnedPlatforms(env = process.env) {
   const off = { anthropic: false, codex: false, gemini: false, api: false }
-  if (String(env?.KIN_GATEWAY_EMBEDDED || '').trim() !== '1') return off
+  if (!isEmbeddedRustGateway(env)) return off
   const platformsRaw = String(env?.KIN_RUST_DATAPLANE_PLATFORMS || '')
     .trim()
     .toLowerCase()
@@ -1896,7 +1900,7 @@ export class SchedulerRuntime {
         isStandby,
         drainIntervalMs: this.#drainIntervalMs,
         onBootstrap: (ctx) => this.#buildBootstrapPayload(ctx),
-        onDrain: (batch) => this.#persistDrainBatch(batch),
+        onDrain: isEmbeddedRustGateway() ? null : (batch) => this.#persistDrainBatch(batch),
         onError: (err, info) => {
           this.#onError?.(err, info)
         },
@@ -2300,6 +2304,7 @@ export class SchedulerRuntime {
 
   #pushDailySessionsUsedTelemetry(vm, nodeKey, now = Date.now()) {
     if (!nodeKey || this.#client?.stopped) return
+    if (resolveRustDataplaneOwnedPlatforms().anthropic) return
     const dailyGate = this.#resolveDailySessionGate()
     if (!dailyGate) return
     const targets = this.#resolveClaudeSiblingVms(vm, nodeKey)
@@ -2328,6 +2333,7 @@ export class SchedulerRuntime {
   }
 
   #trackDailySessionLease(res, req) {
+    if (resolveRustDataplaneOwnedPlatforms().anthropic) return
     const dailyGate = this.#resolveDailySessionGate()
     if (!dailyGate || !res?.lease_id) return
     if (!shouldGateSchedulerLease(req, res)) return
@@ -3955,7 +3961,7 @@ export class SchedulerRuntime {
   }
 
   async promoteToLeader({ rebootstrap = true, startDrain = true } = {}) {
-    await this.#client.promoteToLeader({ rebootstrap, startDrain })
+    await this.#client.promoteToLeader({ rebootstrap, startDrain: startDrain && !isEmbeddedRustGateway() })
     this.#resetTelemetryTracking()
     if (this.#started) {
       this.#startTelemetryLoop()
@@ -3982,9 +3988,13 @@ export class SchedulerRuntime {
     } catch {}
     this.#unsubLocalClearer = null
     if (this.#ownsClient) {
-      return this.#client.shutdown({ drain: drain && !this.isStandby, stopProcess, timeoutMs })
+      return this.#client.shutdown({
+        drain: drain && !this.isStandby && !isEmbeddedRustGateway(),
+        stopProcess,
+        timeoutMs,
+      })
     }
-    if (drain && !this.isStandby) {
+    if (drain && !this.isStandby && !isEmbeddedRustGateway()) {
       await this.drainPersistenceNow().catch((err) => {
         this.#onError?.(err, { phase: 'shutdown_drain' })
       })
@@ -4111,6 +4121,7 @@ export class SchedulerRuntime {
     const activeHoursRes = evaluateActiveHours(activeHoursOf(vm), now, vm.timezone)
     const activeHoursWindow = buildActiveHoursWindow(vm, now)
     const memLevel = this.#hostMemoryPressure?.levelForVm?.(vm) ?? hostMemoryLevelForVm(vm)
+    const omitDynamicQuota = resolveRustDataplaneOwnedPlatforms().codex
     const update = {
       node_key: formatNodeKey('codex_vm', vm.id),
       schedulable,
@@ -4118,15 +4129,19 @@ export class SchedulerRuntime {
       active_hours_ok: Boolean(activeHoursRes.active),
       active_hours_window: activeHoursWindow,
       host_memory_pressure: memLevel === HOST_PRESSURE_CRITICAL,
-      new_sessions_blocked: false,
       proxy_ready: vmProxyReady(vm, this.#resolveProxyPool(), blockedProxy),
       crag_license_ok: true,
       external_in_flight: 0,
       model_allowlist: normalizeModelAllowlist(vm),
-      quota_reset_5h_at_ms: reset5hMs,
-      quota_reset_7d_at_ms: reset7dMs,
-      ...(u5 != null ? { quota_util_5h_pct: u5 } : {}),
-      ...(u7 != null ? { quota_util_7d_pct: u7 } : {}),
+      ...(!omitDynamicQuota
+        ? {
+            new_sessions_blocked: false,
+            quota_reset_5h_at_ms: reset5hMs,
+            quota_reset_7d_at_ms: reset7dMs,
+            ...(u5 != null ? { quota_util_5h_pct: u5 } : {}),
+            ...(u7 != null ? { quota_util_7d_pct: u7 } : {}),
+          }
+        : {}),
       ...tempUnschedulableTelemetryFields(vm, now),
     }
     this.#lastPushedTelemetryByKey.delete(update.node_key)
@@ -4287,6 +4302,7 @@ export class SchedulerRuntime {
 
   async drainPersistenceNow() {
     if (this.isStandby) return { skipped: 'standby', batches: 0, remaining: 0 }
+    if (isEmbeddedRustGateway()) return { skipped: 'embedded_rust_gateway', batches: 0, remaining: 0 }
     return this.#client.drainAll({ onDrain: (batch) => this.#persistDrainBatch(batch) })
   }
 
@@ -5154,7 +5170,7 @@ export class SchedulerRuntime {
       this.#dailySessionLeases.delete(id)
     }
     const commitRes = await this.#client.commit(id, opts)
-    if (entry) {
+    if (entry && !resolveRustDataplaneOwnedPlatforms().anthropic) {
       const dailyGate = this.#resolveDailySessionGate()
       if (dailyGate) {
         const now = Date.now()

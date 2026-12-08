@@ -1448,6 +1448,9 @@ impl ResponsesUpstreamEventDecoder {
 
     fn close_tool_slot(&mut self, slot_idx: usize, out: &mut Vec<FlatStreamEvent>) {
         if self.tool_slots[slot_idx].closed_on_stream {
+            if self.open_tool_slot == Some(slot_idx) {
+                self.open_tool_slot = None;
+            }
             return;
         }
         self.ensure_tool_started(slot_idx, out);
@@ -1485,14 +1488,39 @@ impl ResponsesUpstreamEventDecoder {
         close_slot: bool,
         out: &mut Vec<FlatStreamEvent>,
     ) -> bool {
-        let Some(full) = full_args else {
-            if close_slot && self.open_tool_slot == Some(slot_idx) {
-                self.close_tool_slot(slot_idx, out);
-                self.flush_waiting_tools(false, out);
-            } else if close_slot && self.open_tool_slot.is_none() {
-                self.close_tool_slot(slot_idx, out);
-            } else if close_slot {
+        if self.tool_slots[slot_idx].closed_on_stream {
+            if let Some(full) = full_args {
+                let streamed = &self.tool_slots[slot_idx].streamed_raw_args;
+                if !streamed.is_empty() && full != streamed {
+                    self.terminated = true;
+                    out.push(FlatStreamEvent::Error(CanonicalStreamError {
+                        code: CompactString::const_new("tool_arguments_mismatch"),
+                        message: "Upstream tool arguments disagree with the streamed prefix"
+                            .to_owned(),
+                        status: 502,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    }));
+                    return false;
+                }
+            }
+            if close_slot {
                 self.tool_slots[slot_idx].done_upstream = true;
+                if self.open_tool_slot == Some(slot_idx) {
+                    self.open_tool_slot = None;
+                }
+                self.flush_waiting_tools(false, out);
+            }
+            return true;
+        }
+
+        let Some(full) = full_args else {
+            if close_slot {
+                self.tool_slots[slot_idx].done_upstream = true;
+                if self.open_tool_slot == Some(slot_idx) || self.open_tool_slot.is_none() {
+                    self.close_tool_slot(slot_idx, out);
+                    self.flush_waiting_tools(false, out);
+                }
             }
             return true;
         };
@@ -1821,6 +1849,7 @@ impl UpstreamEventDecoder for ResponsesUpstreamEventDecoder {
                 {
                     if let Some(open_idx) = self.open_tool_slot {
                         self.close_tool_slot(open_idx, out);
+                        self.flush_waiting_tools(false, out);
                     }
                     self.ensure_message_started(out);
                     let t_idx = self.bind_text_slot(&[idx_key, id_key]);
@@ -1861,6 +1890,7 @@ impl UpstreamEventDecoder for ResponsesUpstreamEventDecoder {
                 {
                     if let Some(open_idx) = self.open_tool_slot {
                         self.close_tool_slot(open_idx, out);
+                        self.flush_waiting_tools(false, out);
                     }
                     self.ensure_message_started(out);
                     let r_idx = self.bind_reasoning_slot(&[idx_key, id_key], item_id);
@@ -2276,6 +2306,8 @@ mod tests {
                         },
                         detail: Some(CompactString::const_new("high")),
                         filename: None,
+                        context: None,
+                        citations: None,
                     }],
                     is_error: false,
                     loaded_tools: Vec::new(),
@@ -2660,6 +2692,108 @@ mod tests {
         assert_eq!(
             input_sys_kept[0]["content"][0]["text"],
             "Follow repository rules strictly."
+        );
+    }
+
+    #[test]
+    fn responses_decoder_streams_sequential_multi_tool_calls_immediately_after_output_item_done() {
+        let mut dec = ResponsesUpstreamEventDecoder::new();
+        let mut out = Vec::new();
+
+        for chunk in [
+            json!({
+                "type": "response.created",
+                "response": {"id": "resp_mt_1", "model": "gpt-5.4"}
+            }),
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {"id": "fc_0", "type": "function_call", "call_id": "call_0", "name": "read_file"}
+            }),
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "item_id": "fc_0",
+                "delta": "{\"path\":\"a.rs\"}"
+            }),
+            json!({
+                "type": "response.function_call_arguments.done",
+                "output_index": 0,
+                "item_id": "fc_0",
+                "arguments": "{\"path\":\"a.rs\"}"
+            }),
+            // OpenAI emits `output_item.done` immediately after `function_call_arguments.done`;
+            // this must NOT re-pin `open_tool_slot` to the already-closed slot 0.
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "fc_0",
+                    "type": "function_call",
+                    "call_id": "call_0",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"a.rs\"}"
+                }
+            }),
+        ] {
+            dec.decode_chunk(None, &chunk.to_string(), &mut out)
+                .unwrap();
+        }
+
+        assert!(
+            out.iter().any(|e| matches!(
+                e,
+                FlatStreamEvent::ToolCallEnd { call_id: Some(cid), .. } if cid == "call_0"
+            )),
+            "first tool call must close cleanly"
+        );
+
+        out.clear();
+        // Second tool call must stream immediately BEFORE `response.completed` arrives.
+        for chunk in [
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": {"id": "fc_1", "type": "function_call", "call_id": "call_1", "name": "read_file"}
+            }),
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 1,
+                "item_id": "fc_1",
+                "delta": "{\"path\":\"b.rs\"}"
+            }),
+            json!({
+                "type": "response.function_call_arguments.done",
+                "output_index": 1,
+                "item_id": "fc_1",
+                "arguments": "{\"path\":\"b.rs\"}"
+            }),
+        ] {
+            dec.decode_chunk(None, &chunk.to_string(), &mut out)
+                .unwrap();
+        }
+
+        assert!(
+            out.iter().any(|e| matches!(
+                e,
+                FlatStreamEvent::ToolCallStart { call_id, .. } if call_id == "call_1"
+            )),
+            "second tool call must start immediately without waiting for response.completed"
+        );
+        assert!(
+            out.iter().any(|e| matches!(
+                e,
+                FlatStreamEvent::ToolCallArgsDelta { call_id: Some(cid), partial_json, .. }
+                    if cid == "call_1" && partial_json == "{\"path\":\"b.rs\"}"
+            )),
+            "second tool call delta must stream live"
+        );
+        assert!(
+            out.iter().any(|e| matches!(
+                e,
+                FlatStreamEvent::ToolCallEnd { call_id: Some(cid), .. } if cid == "call_1"
+            )),
+            "second tool call must close before response.completed"
         );
     }
 }

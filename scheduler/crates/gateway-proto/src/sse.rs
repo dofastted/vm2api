@@ -66,6 +66,21 @@ pub struct StreamOutcome {
     pub usage: TokenUsage,
     pub stop_reason: Option<CompactString>,
     pub error_class: Option<ErrorClass>,
+    /// Captured non-empty `usage.iterations` array (e.g. advisor iterations) for billing on raw SSE passthrough.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_iterations: Option<Vec<Value>>,
+    /// Captured `usage.server_tool_use.web_search_requests` for billing on raw SSE passthrough.
+    #[serde(default)]
+    pub web_search_requests: u32,
+    /// Captured `usage.cache_creation.ephemeral_5m_input_tokens` for accurate billing on raw SSE passthrough.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_5m_tokens: Option<u64>,
+    /// Captured `usage.cache_creation.ephemeral_1h_input_tokens` for accurate billing on raw SSE passthrough.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_1h_tokens: Option<u64>,
+    /// Captured `usage.service_tier` for accurate billing on raw SSE passthrough.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<CompactString>,
 }
 
 // --- Extended runtime configuration (optional, zero breakage to `SseStreamProcessor::new`) ---
@@ -76,6 +91,7 @@ pub struct SseProcessorConfig {
     pub strict_passthrough: bool,
     pub panel_diagnostics: bool,
     pub tool_id_seed: Option<String>,
+    pub origin_account_id: Option<CompactString>,
     pub persona_hide: Option<PersonaHideConfig>,
     pub persona_mask: Option<PersonaResponseMaskConfig>,
     pub max_buffer_bytes: Option<usize>,
@@ -260,6 +276,7 @@ pub struct SseStreamProcessor {
     outbound_headers: Option<Value>,
     tool_indices: HashSet<usize>,
     tool_json: HashMap<usize, String>,
+    thinking_sig_bufs: HashMap<usize, String>,
     saw_message_stop: bool,
     saw_error: bool,
     recovered_thinking_only: bool,
@@ -297,6 +314,7 @@ impl SseStreamProcessor {
             outbound_headers: None,
             tool_indices: HashSet::new(),
             tool_json: HashMap::new(),
+            thinking_sig_bufs: HashMap::new(),
             saw_message_stop: false,
             saw_error: false,
             recovered_thinking_only: false,
@@ -540,7 +558,23 @@ impl SseStreamProcessor {
         // Populate authoritative usage & stop_reason from native handoff or observed events.
         let auth_usage = self.handoff.authoritative_usage();
         if auth_usage != TokenUsage::default() {
-            self.outcome.usage = auth_usage;
+            if auth_usage.input_tokens > 0 || self.outcome.usage.input_tokens == 0 {
+                self.outcome.usage.input_tokens = auth_usage.input_tokens;
+            }
+            if auth_usage.output_tokens > 0 || self.outcome.usage.output_tokens == 0 {
+                self.outcome.usage.output_tokens = auth_usage.output_tokens;
+            }
+            if auth_usage.cache_read_input_tokens > 0
+                || self.outcome.usage.cache_read_input_tokens == 0
+            {
+                self.outcome.usage.cache_read_input_tokens = auth_usage.cache_read_input_tokens;
+            }
+            if auth_usage.cache_creation_input_tokens > 0
+                || self.outcome.usage.cache_creation_input_tokens == 0
+            {
+                self.outcome.usage.cache_creation_input_tokens =
+                    auth_usage.cache_creation_input_tokens;
+            }
         }
         if self.outcome.stop_reason.is_none() {
             self.outcome.stop_reason = self.handoff.authoritative_stop_reason();
@@ -549,8 +583,16 @@ impl SseStreamProcessor {
         Ok(self.outcome)
     }
 
-    fn has_stateful_transforms(&self) -> bool {
-        matches!(self.plan, SseTransformPlan::StatefulTransform(_))
+    fn has_delta_transforms(&self) -> bool {
+        let plan_modifies_deltas = match &self.plan {
+            SseTransformPlan::RawFastPath => false,
+            SseTransformPlan::StatefulTransform(opts) => {
+                !opts.tool_name_restore.is_empty()
+                    || !opts.tool_id_restore.is_empty()
+                    || opts.strip_slot_markers
+            }
+        };
+        plan_modifies_deltas
             || self.config.tool_id_seed.is_some()
             || self
                 .config
@@ -585,11 +627,14 @@ impl SseStreamProcessor {
         }
 
         // --- ZERO-JSON-PARSE RAW FAST PATH for `content_block_delta` & `ping` ---
-        if !self.has_stateful_transforms() {
+        if !self.has_delta_transforms() {
             if meta.event_name == Some("ping") {
                 return self.emit_public_frame(raw_frame, false).await;
             }
+            let needs_sig_track = self.config.origin_account_id.is_some()
+                && frame_str.contains("\"signature_delta\"");
             if meta.event_name == Some("content_block_delta")
+                && !needs_sig_track
                 && (!self.config.native_handoff || self.tool_indices.is_empty())
             {
                 return self.emit_public_frame(raw_frame, true).await;
@@ -615,6 +660,9 @@ impl SseStreamProcessor {
             match event_type.as_str() {
                 "kin_provider_result" => {
                     self.handoff.observe_result(&event);
+                    if let Some(u) = event.get("usage") {
+                        self.merge_observed_token_usage(u);
+                    }
                 }
                 "kin_outbound_headers" => {
                     self.outbound_headers = Some(event);
@@ -633,6 +681,9 @@ impl SseStreamProcessor {
                 _ => {
                     if meta.event_name == Some("kin_provider_result") {
                         self.handoff.observe_result(&event);
+                        if let Some(u) = event.get("usage") {
+                            self.merge_observed_token_usage(u);
+                        }
                     } else if meta.event_name == Some("kin_outbound_headers") {
                         self.outbound_headers = Some(event);
                     }
@@ -663,14 +714,49 @@ impl SseStreamProcessor {
                     .and_then(Value::as_u64)
                     .and_then(|v| usize::try_from(v).ok())
                 {
-                    if event
-                        .get("content_block")
-                        .and_then(|cb| cb.get("type"))
-                        .and_then(Value::as_str)
-                        == Some("tool_use")
-                    {
-                        self.tool_indices.insert(idx);
-                        self.tool_json.insert(idx, String::new());
+                    if let Some(cb) = event.get("content_block").and_then(Value::as_object) {
+                        let cb_type = cb.get("type").and_then(Value::as_str).unwrap_or("");
+                        if cb_type == "tool_use" {
+                            self.tool_indices.insert(idx);
+                            self.tool_json.insert(idx, String::new());
+                        }
+                        if let Some(ref acct) = self.config.origin_account_id {
+                            match cb_type {
+                                "thinking" => {
+                                    let sig = cb
+                                        .get("signature")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_owned();
+                                    self.thinking_sig_bufs.insert(idx, sig);
+                                }
+                                "redacted_thinking" => {
+                                    if let Some(data) = cb
+                                        .get("data")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        crate::wire::anthropic::record_anthropic_signature_owner(
+                                            data,
+                                            acct.as_str(),
+                                        );
+                                    }
+                                }
+                                "tool_use" | "server_tool_use" | "mcp_tool_use" => {
+                                    if let Some(sig) = cb
+                                        .get("signature")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        crate::wire::anthropic::record_anthropic_signature_owner(
+                                            sig,
+                                            acct.as_str(),
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
             }
@@ -680,19 +766,46 @@ impl SseStreamProcessor {
                     .and_then(Value::as_u64)
                     .and_then(|v| usize::try_from(v).ok())
                 {
-                    if self.tool_indices.contains(&idx)
-                        && event
-                            .get("delta")
-                            .and_then(|d| d.get("type"))
-                            .and_then(Value::as_str)
-                            == Some("input_json_delta")
-                    {
+                    let delta_type = event
+                        .get("delta")
+                        .and_then(|d| d.get("type"))
+                        .and_then(Value::as_str);
+                    if self.tool_indices.contains(&idx) && delta_type == Some("input_json_delta") {
                         if let Some(partial) = event
                             .get("delta")
                             .and_then(|d| d.get("partial_json"))
                             .and_then(Value::as_str)
                         {
                             self.tool_json.entry(idx).or_default().push_str(partial);
+                        }
+                    } else if self.config.origin_account_id.is_some()
+                        && delta_type == Some("signature_delta")
+                    {
+                        if let Some(sig_part) = event
+                            .get("delta")
+                            .and_then(|d| d.get("signature"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.thinking_sig_bufs
+                                .entry(idx)
+                                .or_default()
+                                .push_str(sig_part);
+                        }
+                    }
+                }
+            }
+            "content_block_stop" => {
+                if let (Some(acct), Some(idx)) = (
+                    self.config.origin_account_id.as_deref(),
+                    event
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok()),
+                ) {
+                    if let Some(sig) = self.thinking_sig_bufs.remove(&idx) {
+                        if !sig.is_empty() {
+                            crate::wire::anthropic::record_anthropic_signature_owner(&sig, acct);
                         }
                     }
                 }
@@ -722,6 +835,13 @@ impl SseStreamProcessor {
             }
             "message_stop" => {
                 self.saw_message_stop = true;
+                if let Some(acct) = self.config.origin_account_id.as_deref() {
+                    for (_, sig) in self.thinking_sig_bufs.drain() {
+                        if !sig.is_empty() {
+                            crate::wire::anthropic::record_anthropic_signature_owner(&sig, acct);
+                        }
+                    }
+                }
             }
             "error" => {
                 self.saw_error = true;
@@ -801,16 +921,59 @@ impl SseStreamProcessor {
 
     fn merge_observed_token_usage(&mut self, u: &Value) {
         if let Some(v) = u.get("input_tokens").and_then(Value::as_u64) {
-            self.outcome.usage.input_tokens = v;
+            if v > 0 || self.outcome.usage.input_tokens == 0 {
+                self.outcome.usage.input_tokens = v;
+            }
         }
         if let Some(v) = u.get("output_tokens").and_then(Value::as_u64) {
-            self.outcome.usage.output_tokens = v;
+            if v > 0 || self.outcome.usage.output_tokens == 0 {
+                self.outcome.usage.output_tokens = v;
+            }
         }
         if let Some(v) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
-            self.outcome.usage.cache_read_input_tokens = v;
+            if v > 0 || self.outcome.usage.cache_read_input_tokens == 0 {
+                self.outcome.usage.cache_read_input_tokens = v;
+            }
         }
         if let Some(v) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
-            self.outcome.usage.cache_creation_input_tokens = v;
+            if v > 0 || self.outcome.usage.cache_creation_input_tokens == 0 {
+                self.outcome.usage.cache_creation_input_tokens = v;
+            }
+        }
+        if let Some(cc) = u.get("cache_creation").and_then(Value::as_object) {
+            if let Some(v) = cc.get("ephemeral_5m_input_tokens").and_then(Value::as_u64) {
+                if v > 0 || self.outcome.cache_creation_5m_tokens.is_none() {
+                    self.outcome.cache_creation_5m_tokens = Some(v);
+                }
+            }
+            if let Some(v) = cc.get("ephemeral_1h_input_tokens").and_then(Value::as_u64) {
+                if v > 0 || self.outcome.cache_creation_1h_tokens.is_none() {
+                    self.outcome.cache_creation_1h_tokens = Some(v);
+                }
+            }
+        }
+        if let Some(st) = u
+            .get("service_tier")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.outcome.service_tier = Some(CompactString::from(st));
+        }
+        if let Some(iters) = u.get("iterations").and_then(Value::as_array) {
+            if !iters.is_empty() {
+                self.outcome.usage_iterations = Some(iters.clone());
+            }
+        }
+        if let Some(ws) = u
+            .get("server_tool_use")
+            .and_then(|s| s.get("web_search_requests"))
+            .and_then(Value::as_u64)
+        {
+            self.outcome.web_search_requests = self
+                .outcome
+                .web_search_requests
+                .max(ws.min(u32::MAX as u64) as u32);
         }
     }
 
@@ -1097,5 +1260,52 @@ mod tests {
         assert!(combined.contains("\"type\":\"content_block_stop\",\"index\":0"));
         assert!(combined.contains("\"stop_reason\":\"max_tokens\""));
         assert!(combined.contains("event: message_stop"));
+    }
+
+    #[tokio::test]
+    async fn stateful_error_remapper_preserves_raw_official_sse_frames_and_accurate_usage() {
+        let (tx, mut rx) = mpsc::channel(32);
+        let cfg = SseProcessorConfig {
+            native_handoff: false,
+            strict_passthrough: false,
+            origin_account_id: Some(CompactString::const_new("acct-raw-1")),
+            ..SseProcessorConfig::default()
+        };
+        let mut proc = SseStreamProcessor::with_config(
+            SseMode::Realtime,
+            SseTransformPlan::StatefulTransform(SseTransformOptions {
+                remap_errors: true,
+                ..SseTransformOptions::default()
+            }),
+            cfg,
+            tx,
+        );
+
+        let raw_start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_raw_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"container\":null,\"stop_details\":null,\"usage\":{\"input_tokens\":1384,\"cache_creation_input_tokens\":500,\"cache_read_input_tokens\":0,\"cache_creation\":{\"ephemeral_5m_input_tokens\":100,\"ephemeral_1h_input_tokens\":400},\"output_tokens\":1,\"service_tier\":\"standard\",\"inference_geo\":\"not_available\"}}}\n\n";
+        let raw_cite = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"citations_delta\",\"citation\":{\"type\":\"page_location\",\"cited_text\":\"Token-XYZ-991\"}}}\n\n";
+        let raw_delta = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":0,\"output_tokens\":27},\"context_management\":{\"applied_edits\":[]}}\n\n";
+        let raw_stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+        let full = format!("{raw_start}{raw_cite}{raw_delta}{raw_stop}");
+        proc.push_chunk(full.as_bytes()).await.unwrap();
+        let outcome = proc.finish().await.unwrap();
+
+        let mut forwarded = String::new();
+        while let Ok(chunk) = rx.try_recv() {
+            forwarded.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+        assert_eq!(
+            forwarded, full,
+            "untouched official Anthropic SSE frames must pass through verbatim byte-for-byte"
+        );
+        assert_eq!(
+            outcome.usage.input_tokens, 1384,
+            "message_delta input_tokens: 0 must not clobber message_start input_tokens"
+        );
+        assert_eq!(outcome.usage.output_tokens, 27);
+        assert_eq!(outcome.usage.cache_creation_input_tokens, 500);
+        assert_eq!(outcome.cache_creation_5m_tokens, Some(100));
+        assert_eq!(outcome.cache_creation_1h_tokens, Some(400));
+        assert_eq!(outcome.service_tier.as_deref(), Some("standard"));
     }
 }

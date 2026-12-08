@@ -2355,7 +2355,10 @@ impl AnthropicPreSanitizer {
     }
 
     fn apply_feistel_tool_ids(&self, draft: &mut AttemptDraft, seed: &str) {
+        draft.id_map.set_tool_id_seed(seed);
+
         let mut pending: Vec<(usize, String, String)> = Vec::new();
+        let mut opaque_indices: Vec<usize> = Vec::new();
         for (idx, item) in draft.items().iter().enumerate() {
             match &item.block {
                 FlatBlock::ToolCall { call_id, .. } | FlatBlock::ToolResult { call_id, .. } => {
@@ -2363,6 +2366,16 @@ impl AnthropicPreSanitizer {
                     if mapped != *call_id {
                         pending.push((idx, call_id.clone(), mapped));
                     }
+                }
+                FlatBlock::Thinking {
+                    sealed:
+                        Some(SealedBlob::Opaque {
+                            proto: VendorProto::Anthropic,
+                            ..
+                        }),
+                    ..
+                } => {
+                    opaque_indices.push(idx);
                 }
                 _ => {}
             }
@@ -2381,6 +2394,28 @@ impl AnthropicPreSanitizer {
                 }
             }
             for (_, orig_id, mapped_id) in pending {
+                draft.id_map.record_tool_id(orig_id, mapped_id);
+            }
+        }
+        if !opaque_indices.is_empty() {
+            let mut recorded_pairs: Vec<(String, String)> = Vec::new();
+            {
+                let items_mut = draft.items_mut();
+                for idx in opaque_indices {
+                    if let FlatBlock::Thinking {
+                        sealed:
+                            Some(SealedBlob::Opaque {
+                                proto: VendorProto::Anthropic,
+                                payload,
+                            }),
+                        ..
+                    } = &mut items_mut[idx].block
+                    {
+                        map_anthropic_opaque_tool_ids_in_place(payload, seed, &mut recorded_pairs);
+                    }
+                }
+            }
+            for (orig_id, mapped_id) in recorded_pairs {
                 draft.id_map.record_tool_id(orig_id, mapped_id);
             }
         }
@@ -2794,6 +2829,35 @@ impl PlatformPreSanitizer for AnthropicPreSanitizer {
 // ============================================================================
 // Internal Structural Utilities
 // ============================================================================
+
+fn map_anthropic_opaque_tool_ids_in_place(
+    val: &mut Value,
+    seed: &str,
+    recorded_pairs: &mut Vec<(String, String)>,
+) {
+    match val {
+        Value::Object(map) => {
+            for key in ["id", "tool_use_id", "parent_tool_use_id"] {
+                if let Some(Value::String(s)) = map.get_mut(key) {
+                    let mapped = map_tool_use_id_for_account(seed, s);
+                    if mapped != *s {
+                        recorded_pairs.push((s.clone(), mapped.clone()));
+                        *s = mapped;
+                    }
+                }
+            }
+            if let Some(content) = map.get_mut("content") {
+                map_anthropic_opaque_tool_ids_in_place(content, seed, recorded_pairs);
+            }
+        }
+        Value::Array(arr) => {
+            for elem in arr {
+                map_anthropic_opaque_tool_ids_in_place(elem, seed, recorded_pairs);
+            }
+        }
+        _ => {}
+    }
+}
 
 fn compute_open_tool_loop_start(items: &[FlatItem]) -> usize {
     if items.is_empty() {
@@ -3790,5 +3854,220 @@ mod tests {
             )
         });
         assert!(!has_foreign_opaque);
+    }
+
+    #[test]
+    fn advisor_opaque_feistel_forward_and_sse_restorer_turn1_and_turn2_roundtrip() {
+        use crate::redactor::SseRedactionRestorer;
+        use gateway_ir::FlatStreamEvent;
+        use gateway_proto::tool_id::{map_tool_use_id_for_account, unmap_tool_use_id_from_account};
+
+        let seed = "a".repeat(64);
+        let client_srv_id = "srvtoolu_01ABCDEFGHIJKLMNOPQRSTUV";
+        let expected_up_srv_id = map_tool_use_id_for_account(&seed, client_srv_id);
+        assert_ne!(expected_up_srv_id, client_srv_id);
+        assert!(expected_up_srv_id.starts_with("srvtoolu_01"));
+
+        // 1. Turn 1: fresh upstream `srvtoolu_01*` minted on a brand-new conversation (not yet in
+        //    `draft.id_map.tool_ids`) MUST be Feistel-unmapped symmetrically across `server_tool_use`,
+        //    `advisor_tool_result`, and `advisor_redacted_result` by `SseRedactionRestorer`!
+        let mut req_t1 = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req_t1.items.push(FlatItem::user_text(0, "Check design"));
+        req_t1.after_parse();
+
+        let mut draft_t1 = AttemptDraft::from_shared(Arc::new(req_t1));
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-adv");
+        ctx.tool_id_seed = Some(seed.clone().into());
+        AnthropicPreSanitizer.sanitize(&mut draft_t1, &ctx).unwrap();
+        assert_eq!(draft_t1.id_map.tool_id_seed(), Some(seed.as_str()));
+
+        let fresh_up_srv_id = "srvtoolu_01ZYXWVUTSRQPONMLKJIHGFE";
+        let expected_client_t1_id = unmap_tool_use_id_from_account(&seed, fresh_up_srv_id);
+        assert_ne!(expected_client_t1_id, fresh_up_srv_id);
+
+        let mut restorer = SseRedactionRestorer::new();
+        let mut flushed = Vec::new();
+        let mut ev_stu = FlatStreamEvent::SealedThinking {
+            index: 0,
+            sealed: SealedBlob::Opaque {
+                proto: VendorProto::Anthropic,
+                payload: json!({
+                    "type": "server_tool_use",
+                    "id": fresh_up_srv_id,
+                    "name": "advisor",
+                    "input": {}
+                }),
+            },
+        };
+        let mut ev_res = FlatStreamEvent::SealedThinking {
+            index: 1,
+            sealed: SealedBlob::Opaque {
+                proto: VendorProto::Anthropic,
+                payload: json!({
+                    "type": "advisor_tool_result",
+                    "tool_use_id": fresh_up_srv_id,
+                    "content": [
+                        {"type": "advisor_result", "text": "Use RwLock.", "parent_tool_use_id": fresh_up_srv_id}
+                    ]
+                }),
+            },
+        };
+        let mut ev_red = FlatStreamEvent::SealedThinking {
+            index: 2,
+            sealed: SealedBlob::Opaque {
+                proto: VendorProto::Anthropic,
+                payload: json!({
+                    "type": "advisor_redacted_result",
+                    "tool_use_id": fresh_up_srv_id,
+                    "encrypted_content": "enc_payload"
+                }),
+            },
+        };
+        restorer.restore_stream_event(&mut ev_stu, &draft_t1.id_map, &mut flushed);
+        restorer.restore_stream_event(&mut ev_res, &draft_t1.id_map, &mut flushed);
+        restorer.restore_stream_event(&mut ev_red, &draft_t1.id_map, &mut flushed);
+
+        match &ev_stu {
+            FlatStreamEvent::SealedThinking {
+                sealed: SealedBlob::Opaque { payload, .. },
+                ..
+            } => assert_eq!(payload["id"], expected_client_t1_id),
+            other => panic!("unexpected {other:?}"),
+        }
+        match &ev_res {
+            FlatStreamEvent::SealedThinking {
+                sealed: SealedBlob::Opaque { payload, .. },
+                ..
+            } => {
+                assert_eq!(payload["tool_use_id"], expected_client_t1_id);
+                assert_eq!(
+                    payload["content"][0]["parent_tool_use_id"],
+                    expected_client_t1_id
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match &ev_red {
+            FlatStreamEvent::SealedThinking {
+                sealed: SealedBlob::Opaque { payload, .. },
+                ..
+            } => assert_eq!(payload["tool_use_id"], expected_client_t1_id),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // 2. Turn 2: client echoes `expected_client_t1_id` in history; forward Feistel maps it
+        //    back to the EXACT upstream `fresh_up_srv_id` across `server_tool_use`,
+        //    `advisor_tool_result` (incl. nested `content`), and `advisor_redacted_result`, and
+        //    records it in `draft.id_map`!
+        let mut req_t2 = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req_t2.items.push(FlatItem::user_text(0, "Check design"));
+        req_t2.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({
+                        "type": "server_tool_use",
+                        "id": expected_client_t1_id,
+                        "name": "advisor",
+                        "input": {}
+                    }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req_t2.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({
+                        "type": "advisor_tool_result",
+                        "tool_use_id": expected_client_t1_id,
+                        "content": [
+                            {"type": "advisor_result", "text": "Use RwLock.", "parent_tool_use_id": expected_client_t1_id}
+                        ]
+                    }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req_t2.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({
+                        "type": "advisor_redacted_result",
+                        "tool_use_id": expected_client_t1_id,
+                        "encrypted_content": "enc_payload"
+                    }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req_t2.items.push(FlatItem::user_text(2, "Proceed"));
+        req_t2.after_parse();
+
+        let mut draft_t2 = AttemptDraft::from_shared(Arc::new(req_t2));
+        AnthropicPreSanitizer.sanitize(&mut draft_t2, &ctx).unwrap();
+
+        match &draft_t2.items()[1].block {
+            FlatBlock::Thinking {
+                sealed: Some(SealedBlob::Opaque { payload, .. }),
+                ..
+            } => assert_eq!(payload["id"], fresh_up_srv_id),
+            other => panic!("unexpected {other:?}"),
+        }
+        match &draft_t2.items()[2].block {
+            FlatBlock::Thinking {
+                sealed: Some(SealedBlob::Opaque { payload, .. }),
+                ..
+            } => {
+                assert_eq!(payload["tool_use_id"], fresh_up_srv_id);
+                assert_eq!(payload["content"][0]["parent_tool_use_id"], fresh_up_srv_id);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match &draft_t2.items()[3].block {
+            FlatBlock::Thinking {
+                sealed: Some(SealedBlob::Opaque { payload, .. }),
+                ..
+            } => assert_eq!(payload["tool_use_id"], fresh_up_srv_id),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(
+            draft_t2.id_map.to_client_tool_id(fresh_up_srv_id),
+            expected_client_t1_id
+        );
     }
 }

@@ -9,7 +9,7 @@
  */
 import fs from 'node:fs'
 import http from 'node:http'
-import { resolveCacheConfig, resolveRedisConfig } from '../db/pg/config.mjs'
+import { isSameRedisConfig, resolveCacheConfig, resolveRedisConfig, resolveRedisStateConfig } from '../db/pg/config.mjs'
 import { ALL_CACHE_PREFIXES, MultiTierCacheClient, createSnapshotCache } from './cache-client.mjs'
 import { ApiKeyCache } from './api-key-cache.mjs'
 import { BillingCache } from './billing-cache.mjs'
@@ -84,6 +84,57 @@ export function notifyRustGatewayCacheInvalidate(prefixes, reason = 'node_cache_
   }
 }
 
+/**
+ * Embedded gateway parity bridge for `backupService.isRestoring` (`src/server.mjs:2669`):
+ * syncs restore-in-progress state to Rust `kin-gateway` via `KIN_SCHEDULER_SOCK`
+ * `POST /internal/v1/gateway/restoring` so Rust enforces 429 `restore_in_progress`.
+ */
+export function notifyRustGatewayRestoring(restoring) {
+  if (process.env.KIN_GATEWAY_EMBEDDED !== '1') return Promise.resolve(false)
+  const socketPath = String(process.env.KIN_SCHEDULER_SOCK || '').trim()
+  if (!socketPath) return Promise.resolve(false)
+  const body = Buffer.from(JSON.stringify({ restoring: Boolean(restoring) }), 'utf8')
+  const headers = {
+    'content-type': 'application/json',
+    'content-length': String(body.byteLength),
+  }
+  const token = resolveGatewaySchedulerToken()
+  if (token) headers['x-kin-internal-token'] = token
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (ok) => {
+      if (settled) return
+      settled = true
+      resolve(ok)
+    }
+    try {
+      const req = http.request(
+        {
+          socketPath,
+          path: '/internal/v1/gateway/restoring',
+          method: 'POST',
+          headers,
+          timeout: 500,
+        },
+        (res) => {
+          res.resume()
+          finish(res.statusCode >= 200 && res.statusCode < 300)
+        },
+      )
+      req.on('error', () => finish(false))
+      req.on('timeout', () => {
+        try {
+          req.destroy()
+        } catch {}
+        finish(false)
+      })
+      req.end(body)
+    } catch {
+      finish(false)
+    }
+  })
+}
+
 let runtime = null
 const localCacheClearers = new Set()
 
@@ -105,22 +156,30 @@ function runLocalCacheClearers(ctx) {
   }
 }
 
-function createRuntime({ redisConfig, cacheConfig, pgPool = null } = {}) {
+function createRuntime({ redisConfig, redisStateConfig, cacheConfig, pgPool = null } = {}) {
   const cfg = cacheConfig || resolveCacheConfig()
   const rCfg = redisConfig !== undefined ? redisConfig : resolveRedisConfig()
+  const rsCfg = redisStateConfig !== undefined ? redisStateConfig : resolveRedisStateConfig()
+  const hasSeparateState = Boolean(rsCfg) && !isSameRedisConfig(rCfg, rsCfg)
   const client = new MultiTierCacheClient({ redisConfig: rCfg, cacheConfig: cfg })
+  const stateClient = hasSeparateState
+    ? new MultiTierCacheClient({ redisConfig: rsCfg, cacheConfig: cfg, enablePubSub: false })
+    : client
+  if (hasSeparateState) {
+    client.setLockClient(stateClient)
+  }
   const apiKeys = new ApiKeyCache(client, {
     ttlMs: cfg.apiKeyTtlMs,
     l1TtlMs: Math.min(cfg.apiKeyTtlMs, 15_000),
     l2TtlMs: Math.max(cfg.apiKeyTtlMs, 300_000),
     pgPool,
   })
-  const billing = new BillingCache(client, { ttlMs: cfg.billingTtlMs })
-  const concurrency = new ConcurrencyCache(client)
+  const billing = new BillingCache(client, { stateClient, ttlMs: cfg.billingTtlMs })
+  const concurrency = new ConcurrencyCache(stateClient)
   const scheduler = new SchedulerCache(client, { ttlMs: cfg.schedulerTtlMs, pgPool })
-  const dashboard = new DashboardCache(client, { ttlMs: cfg.dashboardTtlMs })
+  const dashboard = new DashboardCache(client, { stateClient, ttlMs: cfg.dashboardTtlMs })
   const entity = new EntityCache(client)
-  const liveLogs = new LiveLogCache(client, { listCacheTtlMs: cfg.liveListCacheTtlMs })
+  const liveLogs = new LiveLogCache(client, { stateClient, listCacheTtlMs: cfg.liveListCacheTtlMs })
 
   // Keep local domain caches & snapshots coherent when another instance broadcasts invalidation
   client.onInvalidate((payload) => {
@@ -293,6 +352,7 @@ function createRuntime({ redisConfig, cacheConfig, pgPool = null } = {}) {
 
   return {
     client,
+    stateClient,
     apiKeys,
     billing,
     concurrency,
@@ -307,7 +367,15 @@ function createRuntime({ redisConfig, cacheConfig, pgPool = null } = {}) {
     /** SSOT full cache invalidation (all prefixes, snapshotCache, liveLogs, and local snapshots). */
     invalidateAllCaches,
     stats() {
-      return client.stats()
+      const base = client.stats()
+      if (stateClient === client) {
+        return { ...base, dual_redis: false }
+      }
+      return {
+        ...base,
+        dual_redis: true,
+        l2_redis_state: stateClient.stats().l2_redis,
+      }
     },
   }
 }
@@ -319,17 +387,32 @@ export function getCacheRuntime() {
   return runtime
 }
 
-export async function initCacheRuntime({ pgPool = null, redisConfig, cacheConfig } = {}) {
+export async function initCacheRuntime({ pgPool = null, redisConfig, redisStateConfig, cacheConfig } = {}) {
   if (runtime) {
     runtime.apiKeys.setPgPool(pgPool)
     runtime.scheduler.setPgPool(pgPool)
+    const connects = []
     if (pgPool && !runtime.client.pgPool) {
-      await runtime.client.connect({ pgPool })
+      connects.push(runtime.client.connect({ pgPool }))
     }
+    if (
+      runtime.stateClient &&
+      runtime.stateClient !== runtime.client &&
+      runtime.stateClient.redisConfig &&
+      !runtime.stateClient.redis &&
+      !runtime.stateClient._closed
+    ) {
+      connects.push(runtime.stateClient.connect())
+    }
+    if (connects.length) await Promise.all(connects)
     return runtime
   }
-  runtime = createRuntime({ redisConfig, cacheConfig, pgPool })
-  await runtime.client.connect({ pgPool })
+  runtime = createRuntime({ redisConfig, redisStateConfig, cacheConfig, pgPool })
+  if (runtime.stateClient !== runtime.client) {
+    await Promise.all([runtime.client.connect({ pgPool }), runtime.stateClient.connect()])
+  } else {
+    await runtime.client.connect({ pgPool })
+  }
   return runtime
 }
 
@@ -341,7 +424,11 @@ export async function closeCacheRuntime() {
     await closing.liveLogs?.flushPending?.()
   } catch {}
   closing.liveLogs?.clearLocal()
-  await closing.client.close()
+  if (closing.stateClient && closing.stateClient !== closing.client) {
+    await Promise.allSettled([closing.client.close(), closing.stateClient.close()])
+  } else {
+    await closing.client.close()
+  }
 }
 
 export function snapshotCacheMetrics() {

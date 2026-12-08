@@ -161,6 +161,8 @@ pub struct AnthropicApiDirectPayload {
     pub stop_sequences: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_management: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_config: Option<Value>,
     pub stream: bool,
@@ -268,6 +270,7 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
         }
 
         let output_config = build_anthropic_direct_output_config(draft);
+        let context_management = draft.passthrough().anthropic_context_management.clone();
 
         let payload = AnthropicApiDirectPayload {
             model,
@@ -281,6 +284,7 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
             top_k,
             stop_sequences: draft.params().stop_sequences.clone(),
             thinking,
+            context_management: context_management.clone(),
             output_config,
             stream: draft.facts().stream,
         };
@@ -291,6 +295,12 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
+        let direct_betas = build_anthropic_direct_betas(draft, context_management.as_ref());
+        if !direct_betas.is_empty() {
+            if let Ok(val) = HeaderValue::from_str(&direct_betas.join(",")) {
+                headers.insert("anthropic-beta", val);
+            }
+        }
 
         Ok(OutboundRequest {
             payload,
@@ -308,6 +318,81 @@ fn ephemeral_cache_json(ttl: CacheTtl) -> Value {
     })
 }
 
+fn build_anthropic_direct_betas(
+    draft: &AttemptDraft,
+    context_management: Option<&Value>,
+) -> Vec<&'static str> {
+    let mut betas: Vec<&'static str> = Vec::new();
+    let mut wants_compact_20260112 = false;
+    let mut wants_compact_20260904 = false;
+
+    if let Some(cm) = context_management {
+        betas.push("context-management-2025-06-27");
+        if let Some(edits) = cm.get("edits").and_then(Value::as_array) {
+            for edit in edits {
+                if let Some(ty) = edit.get("type").and_then(Value::as_str) {
+                    if ty.eq_ignore_ascii_case("compact_20260904")
+                        || ty.starts_with("compact_20260904")
+                    {
+                        wants_compact_20260904 = true;
+                    } else if ty.starts_with("compact_") {
+                        wants_compact_20260112 = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut has_compaction_history = false;
+    let mut has_advisor_history = false;
+    for item in draft.items() {
+        if let FlatBlock::Thinking {
+            sealed:
+                Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload,
+                }),
+            ..
+        } = &item.block
+        {
+            match payload.get("type").and_then(Value::as_str).unwrap_or("") {
+                "compaction" => has_compaction_history = true,
+                "advisor_tool_result" | "advisor_redacted_result" => has_advisor_history = true,
+                "server_tool_use"
+                    if payload.get("name").and_then(Value::as_str) == Some("advisor") =>
+                {
+                    has_advisor_history = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if wants_compact_20260904 {
+        betas.push("compact-2026-09-04");
+    } else if wants_compact_20260112 || has_compaction_history {
+        betas.push("compact-2026-01-12");
+    }
+
+    let has_advisor_tool = has_advisor_history
+        || draft.tools().iter().any(|t| {
+            t.server_tool_type
+                .as_deref()
+                .is_some_and(|st| st.starts_with("advisor_"))
+        });
+    if has_advisor_tool {
+        betas.push("advisor-tool-2026-03-01");
+    }
+
+    let wants_structured_outputs = draft.params().response_format.is_some()
+        || draft.tools().iter().any(|t| t.strict == Some(true));
+    if wants_structured_outputs {
+        betas.push("structured-outputs-2025-12-15");
+    }
+
+    betas
+}
+
 fn build_anthropic_direct_tools(
     draft: &AttemptDraft,
     cache_budget_used: &mut usize,
@@ -319,7 +404,13 @@ fn build_anthropic_direct_tools(
     for tool in draft.tools() {
         if let Some(srv_ty) = tool.server_tool_type.as_deref() {
             if let Some(spec) = &tool.raw_server_spec {
-                out.push(spec.clone());
+                let mut cloned = spec.clone();
+                if srv_ty.starts_with("advisor_") {
+                    if let Some(obj) = cloned.as_object_mut() {
+                        obj.remove("input_schema");
+                    }
+                }
+                out.push(cloned);
             } else if srv_ty.starts_with("web_search") {
                 out.push(json!({
                     "type": "web_search_20250305",
@@ -853,6 +944,15 @@ fn flat_media_to_anthropic_block(media: &FlatMedia) -> Option<Map<String, Value>
                     );
                 }
             }
+            if let Some(title) = media.filename.as_deref().filter(|s| !s.is_empty()) {
+                obj.insert("title".to_owned(), Value::String(title.to_owned()));
+            }
+            if let Some(context) = media.context.as_deref().filter(|s| !s.is_empty()) {
+                obj.insert("context".to_owned(), Value::String(context.to_owned()));
+            }
+            if let Some(citations) = media.citations.as_ref().filter(|v| !v.is_null()) {
+                obj.insert("citations".to_owned(), citations.clone());
+            }
             Some(obj)
         }
         MediaKind::Audio | MediaKind::Video => None,
@@ -932,6 +1032,8 @@ pub enum OpenAiApiDirectPayload {
         #[serde(skip_serializing_if = "Option::is_none")]
         response_format: Option<Value>,
         stream: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stream_options: Option<Value>,
     },
     Responses {
         model: String,
@@ -1027,6 +1129,20 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                 };
 
                 let reasoning_effort = resolve_openai_direct_effort(draft);
+                let stream = draft.facts().stream;
+                let stream_options = if stream {
+                    let mut so = draft
+                        .passthrough()
+                        .extra_fields
+                        .get("stream_options")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    so.insert("include_usage".to_owned(), Value::Bool(true));
+                    Some(Value::Object(so))
+                } else {
+                    None
+                };
 
                 let payload = OpenAiApiDirectPayload::ChatCompletions {
                     model,
@@ -1040,9 +1156,9 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                     stop: draft.params().stop_sequences.clone(),
                     reasoning_effort,
                     response_format: draft.params().response_format.clone(),
-                    stream: draft.facts().stream,
+                    stream,
+                    stream_options,
                 };
-
                 Ok(OutboundRequest {
                     payload,
                     headers,
@@ -1812,6 +1928,7 @@ pub struct OpenAiChatUpstreamEventDecoder {
     terminated: bool,
     emitted_stop: bool,
     saw_done_marker: bool,
+    pending_stop_reason: Option<FlatStopReason>,
     saw_tool_call: bool,
     next_flat_index: u32,
     thinking_flat_index: Option<u32>,
@@ -2190,12 +2307,15 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
             self.flush_all_tools(out);
             if self.message_started && !self.emitted_stop {
                 self.emitted_stop = true;
+                let mut reason = self
+                    .pending_stop_reason
+                    .take()
+                    .unwrap_or(FlatStopReason::EndTurn);
+                if self.saw_tool_call && reason == FlatStopReason::EndTurn {
+                    reason = FlatStopReason::ToolUse;
+                }
                 out.push(FlatStreamEvent::Stop {
-                    reason: if self.saw_tool_call {
-                        FlatStopReason::ToolUse
-                    } else {
-                        FlatStopReason::EndTurn
-                    },
+                    reason,
                     stop_sequence: None,
                 });
             }
@@ -2205,6 +2325,7 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
 
         let chunk: Value = serde_json::from_str(trimmed)?;
         if let Some(err_val) = chunk.get("error").filter(|e| !e.is_null()) {
+            self.pending_stop_reason = None;
             self.flush_held_text_lead(out);
             self.flush_all_tools(out);
             out.push(FlatStreamEvent::Error(extract_chat_stream_error(err_val)));
@@ -2303,11 +2424,8 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
                     self.flush_held_text_lead(out);
                     self.flush_all_tools(out);
                     if !self.emitted_stop {
-                        self.emitted_stop = true;
-                        out.push(FlatStreamEvent::Stop {
-                            reason: map_chat_finish_reason(finish_reason, self.saw_tool_call),
-                            stop_sequence: None,
-                        });
+                        self.pending_stop_reason =
+                            Some(map_chat_finish_reason(finish_reason, self.saw_tool_call));
                     }
                 }
             }
@@ -2321,13 +2439,30 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
     }
 
     fn finish(&mut self, out: &mut Vec<FlatStreamEvent>) -> Result<(), DecodeError> {
-        // If `finish_reason` already arrived (some OpenAI-compatible relays omit `data: [DONE]`),
-        // flush any buffered state cleanly. If neither `finish_reason` nor `[DONE]` arrived, leave
-        // `Stop` un-emitted so downstream detects TCP stream truncation (`#22` Iron Rule 6).
-        if self.emitted_stop && !self.terminated {
-            self.flush_held_text_lead(out);
-            self.flush_all_tools(out);
-            self.terminated = true;
+        // Defer `FlatStreamEvent::Stop` until `[DONE]` or clean EOF so trailing `usage` chunks
+        // (and same-chunk `usage` fields) always precede `Stop` for downstream stream encoders.
+        // If neither `finish_reason` nor `[DONE]` arrived, leave `Stop` un-emitted so downstream
+        // detects TCP stream truncation (`#22` Iron Rule 6).
+        if !self.terminated {
+            if let Some(mut reason) = self.pending_stop_reason.take() {
+                self.flush_held_text_lead(out);
+                self.flush_all_tools(out);
+                if !self.emitted_stop {
+                    self.emitted_stop = true;
+                    if self.saw_tool_call && reason == FlatStopReason::EndTurn {
+                        reason = FlatStopReason::ToolUse;
+                    }
+                    out.push(FlatStreamEvent::Stop {
+                        reason,
+                        stop_sequence: None,
+                    });
+                }
+                self.terminated = true;
+            } else if self.emitted_stop {
+                self.flush_held_text_lead(out);
+                self.flush_all_tools(out);
+                self.terminated = true;
+            }
         }
         Ok(())
     }
@@ -3214,6 +3349,10 @@ mod tests {
         assert_eq!(raw_only["max_tokens"], json!(2048));
         assert_eq!(raw_only["stream"], json!(false));
         assert_eq!(raw_only["response_format"]["type"], "json_object");
+        assert!(
+            raw_only.get("stream_options").is_none(),
+            "non-streaming ChatCompletions must omit stream_options"
+        );
 
         let msgs_only = raw_only["messages"].as_array().unwrap();
         // [0] system, [1] user("Run ls"), [2] assistant(tool_calls), [3] tool(tool_call_id, content) — NO [4] empty user!
@@ -3269,6 +3408,12 @@ mod tests {
             .fill(&AttemptDraft::from_shared(Arc::new(req_mixed)), &ctx)
             .unwrap();
         let raw_mixed = serde_json::to_value(&out_mixed.payload).unwrap();
+        assert_eq!(raw_mixed["stream"], json!(true));
+        assert_eq!(
+            raw_mixed["stream_options"],
+            json!({"include_usage": true}),
+            "streaming ChatCompletions must request include_usage so upstream emits usage chunk"
+        );
         let msgs_mixed = raw_mixed["messages"].as_array().unwrap();
         assert_eq!(msgs_mixed.len(), 4);
         assert_eq!(msgs_mixed[2]["role"], "tool");
@@ -3468,10 +3613,56 @@ mod tests {
         }
         dec.finish(&mut events).unwrap();
 
+        // `FlatStreamEvent::Usage` MUST precede `FlatStreamEvent::Stop` so live downstream
+        // `ClientStreamEncoder`s (Anthropic / OpenAI Chat / Responses / Gemini) serialize final
+        // token counts into their terminal frames rather than dropping trailing usage after `Stop`.
+        let usage_pos = events
+            .iter()
+            .position(|e| matches!(e, FlatStreamEvent::Usage(_)))
+            .expect("expected Usage event");
+        let stop_pos = events
+            .iter()
+            .position(|e| matches!(e, FlatStreamEvent::Stop { .. }))
+            .expect("expected Stop event");
+        assert!(
+            usage_pos < stop_pos,
+            "Usage (pos {usage_pos}) must precede Stop (pos {stop_pos})"
+        );
+
+        use bytes::BytesMut;
+        use gateway_proto::wire::ClientStreamEncoder;
+        use gateway_proto::wire::anthropic::AnthropicStreamEncoder;
+        use gateway_proto::wire::openai_chat::OpenAiChatStreamEncoder;
+
+        let mut anth_enc = AnthropicStreamEncoder::new();
+        let mut anth_out = BytesMut::new();
+        let mut chat_enc = OpenAiChatStreamEncoder::new();
+        let mut chat_out = BytesMut::new();
+        for ev in &events {
+            anth_enc.encode(ev.clone(), &mut anth_out).unwrap();
+            chat_enc.encode(ev.clone(), &mut chat_out).unwrap();
+        }
+        anth_enc.finish(&mut anth_out).unwrap();
+        chat_enc.finish(&mut chat_out).unwrap();
+
+        let anth_sse = std::str::from_utf8(&anth_out).unwrap();
+        assert!(
+            anth_sse.contains("\"input_tokens\":400")
+                && anth_sse.contains("\"cache_read_input_tokens\":600")
+                && anth_sse.contains("\"output_tokens\":120"),
+            "AnthropicStreamEncoder must receive trailing Chat usage before Stop: {anth_sse}"
+        );
+        let chat_sse = std::str::from_utf8(&chat_out).unwrap();
+        assert!(
+            chat_sse.contains("\"prompt_tokens\":1000")
+                && chat_sse.contains("\"completion_tokens\":120")
+                && chat_sse.ends_with("data: [DONE]\n\n"),
+            "OpenAiChatStreamEncoder must receive trailing Chat usage before Stop: {chat_sse}"
+        );
+
         let mut collector = FlatResultCollector::new();
         collector.extend_events(events);
         let collected = collector.finish().unwrap();
-
         assert_eq!(collected.stop_reason, FlatStopReason::ToolUse);
         // Iron Rule 6: 1000 prompt_tokens - 600 cached_tokens = 400 uncached input_tokens
         assert_eq!(collected.usage.input_tokens, Some(400));
@@ -3527,6 +3718,8 @@ mod tests {
                 },
                 detail: None,
                 filename: Some("notes.txt".to_owned()),
+                context: None,
+                citations: None,
             }),
             block_boundary: true,
             cache_ttl: None,
@@ -3646,6 +3839,160 @@ mod tests {
         assert_eq!(
             gem_json["contents"][0]["parts"][0],
             json!({ "text": "plain text doc body" })
+        );
+    }
+
+    #[test]
+    fn anthropic_api_direct_replays_opaque_compaction_advisor_forwards_context_mgmt_and_betas() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            true,
+        ));
+        req.items.push(FlatItem::user_text(0, "Check architecture"));
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({
+                        "type": "compaction",
+                        "content": "Earlier summary"
+                    }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({
+                        "type": "server_tool_use",
+                        "id": "srvtoolu_direct_1",
+                        "name": "advisor",
+                        "input": {}
+                    }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({
+                        "type": "advisor_tool_result",
+                        "tool_use_id": "srvtoolu_direct_1",
+                        "content": {"type": "advisor_result", "text": "Confirmed."}
+                    }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem::user_text(2, "Continue"));
+        let mut adv = FlatToolDef::function("advisor", None, json!({"type": "object"}));
+        adv.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
+        adv.raw_server_spec = Some(json!({
+            "type": "advisor_20260301",
+            "name": "advisor",
+            "model": "claude-opus-4-6",
+            "input_schema": {"type": "object"}
+        }));
+        req.tools.push(adv);
+        req.passthrough.anthropic_context_management = Some(json!({
+            "edits": [{"type": "compact_20260112"}]
+        }));
+        req.params.response_format =
+            Some(json!({"type": "json_schema", "schema": {"type": "object"}}));
+        req.after_parse();
+
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Anthropic), "ep-anth");
+        let out = AnthropicApiDirectBuilder::default()
+            .fill(&draft, &ctx)
+            .unwrap();
+        let body = serde_json::to_value(&out.payload).unwrap();
+
+        let asst_blocks = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(asst_blocks[0]["type"], "compaction");
+        assert_eq!(asst_blocks[1]["type"], "server_tool_use");
+        assert_eq!(asst_blocks[2]["type"], "advisor_tool_result");
+        assert_eq!(
+            body["context_management"]["edits"][0]["type"],
+            "compact_20260112"
+        );
+        assert!(body["tools"][0].get("input_schema").is_none());
+        let betas = out.headers.get("anthropic-beta").unwrap().to_str().unwrap();
+        assert!(betas.contains("context-management-2025-06-27"));
+        assert!(betas.contains("compact-2026-01-12"));
+        assert!(betas.contains("advisor-tool-2026-03-01"));
+        assert!(betas.contains("structured-outputs-2025-12-15"));
+    }
+
+    #[test]
+    fn openai_chat_decoder_preserves_same_chunk_and_no_done_relay_usage_without_masking_truncation()
+    {
+        // 1. Relay omitting `[DONE]` after `finish_reason` + trailing usage chunk still emits `Usage -> Stop` in `finish()`.
+        let mut dec = OpenAiChatUpstreamEventDecoder::new();
+        let mut events = Vec::new();
+        dec.decode_chunk(
+            None,
+            &json!({"id": "c1", "model": "gpt-4.1", "choices": [{"index": 0, "delta": {"content": "Hi"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 50, "completion_tokens": 7}}).to_string(),
+            &mut events,
+        )
+        .unwrap();
+        dec.finish(&mut events).unwrap();
+
+        let usage_pos = events
+            .iter()
+            .position(|e| matches!(e, FlatStreamEvent::Usage(_)))
+            .expect("expected Usage event");
+        let stop_pos = events
+            .iter()
+            .position(|e| matches!(e, FlatStreamEvent::Stop { .. }))
+            .expect("expected Stop event");
+        assert!(usage_pos < stop_pos);
+
+        // 2. Truncated stream (neither `finish_reason` nor `[DONE]`) MUST NOT fabricate `Stop`.
+        let mut trunc_dec = OpenAiChatUpstreamEventDecoder::new();
+        let mut trunc_events = Vec::new();
+        trunc_dec
+            .decode_chunk(
+                None,
+                &json!({"id": "c2", "model": "gpt-4.1", "choices": [{"index": 0, "delta": {"content": "partial"}}]}).to_string(),
+                &mut trunc_events,
+            )
+            .unwrap();
+        trunc_dec.finish(&mut trunc_events).unwrap();
+        assert!(
+            !trunc_events
+                .iter()
+                .any(|e| matches!(e, FlatStreamEvent::Stop { .. })),
+            "truncated Chat stream without finish_reason or [DONE] must not emit Stop"
         );
     }
 }

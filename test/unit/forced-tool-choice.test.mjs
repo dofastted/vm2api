@@ -1,7 +1,7 @@
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import os from 'node:os'
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 import { toClaudeMessages } from '../../src/lib/protocol/convert.mjs'
 import { officialMessagesBody } from '../../src/lib/protocol/anthropic-messages.mjs'
 import { prepareAnthropicRequest } from '../../src/lib/protocol/anthropic-policy.mjs'
@@ -10,8 +10,8 @@ import { getCapabilities, normalizePolicy, validateToolChoice } from '../../src/
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { finalizeWorkerPayload } from '../../src/lib/transport/go-worker-client.mjs'
 
-const databaseFixture = await openTestDatabase({ global: true })
-after(() => databaseFixture.close())
+openDatabase({ dbPath: ':memory:' })
+after(() => closeDatabase())
 const schema = { type: 'object', properties: { value: { type: 'integer' } }, required: ['value'] }
 const tools = [
   { name: 'chosen', input_schema: schema },

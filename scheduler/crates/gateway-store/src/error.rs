@@ -12,6 +12,8 @@ pub enum StoreError {
     Serde(#[from] serde_json::Error),
     #[error("concurrency limit exceeded for api key {key_id} (max={max})")]
     ConcurrencyLimitExceeded { key_id: String, max: u32 },
+    #[error("user concurrency limit exceeded for user {user_id} (max={max})")]
+    UserConcurrencyLimitExceeded { user_id: String, max: u32 },
     #[error("not found: {0}")]
     NotFound(String),
     #[error("configuration error: {0}")]

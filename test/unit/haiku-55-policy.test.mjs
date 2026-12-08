@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import {
   applyModelRequestRules,
@@ -46,8 +46,8 @@ test('haiku 5.5 is in the panel seed and keeps forced tool choice', () => {
   assert.deepEqual(blocked.thinking, { type: 'adaptive' })
 })
 
-test('loading old Haiku 5.5 seed migrates only the old 1M defaults to 100K', async () => {
-  const databaseFixture = await openTestDatabase({ global: true })
+test('loading old Haiku 5.5 seed migrates only the old 1M defaults to 100K', () => {
+  openDatabase({ dbPath: ':memory:' })
   try {
     const repo = new SettingsRepo()
     repo.set('model_policy', {
@@ -72,12 +72,12 @@ test('loading old Haiku 5.5 seed migrates only the old 1M defaults to 100K', asy
     assert.equal(row.params.max_tokens_cap, 100000)
     assert.equal(row.params.default_effort, 'medium')
   } finally {
-    await databaseFixture.close()
+    closeDatabase()
   }
 })
 
-test('a panel effort edit is what Node reads back', async () => {
-  const databaseFixture = await openTestDatabase({ global: true })
+test('a panel effort edit is what Node reads back', () => {
+  openDatabase({ dbPath: ':memory:' })
   try {
     const seed = seedDefaultPolicy()
     seed.models['claude-haiku-5-5'].params.default_effort = 'high'
@@ -97,12 +97,12 @@ test('a panel effort edit is what Node reads back', async () => {
     })
     assert.equal(body.output_config, undefined)
   } finally {
-    await databaseFixture.close()
+    closeDatabase()
   }
 })
 
-test('logged effort uses the caller value, then the panel or catalog default', async () => {
-  const databaseFixture = await openTestDatabase({ global: true })
+test('logged effort uses the caller value, then the panel or catalog default', () => {
+  openDatabase({ dbPath: ':memory:' })
   try {
     saveModelPolicy(seedDefaultPolicy())
     loadModelPolicy({ force: true })
@@ -121,6 +121,6 @@ test('logged effort uses the caller value, then the panel or catalog default', a
     loadModelPolicy({ force: true })
     assert.equal(loggedReasoningEffort({ model: 'claude-sonnet-5' }), null)
   } finally {
-    await databaseFixture.close()
+    closeDatabase()
   }
 })

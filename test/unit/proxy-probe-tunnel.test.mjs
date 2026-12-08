@@ -9,16 +9,13 @@ import { fileURLToPath } from 'node:url'
 import { ProxyPool, isLocalForwarderHost } from '../../src/lib/vm/proxy-pool.mjs'
 import { createNodeEgressSocks } from '../../src/lib/cluster/node-egress-socks.mjs'
 import { ANTHROPIC_PROBE_TARGET, probeAnthropicThroughProxy } from '../../src/lib/vm/proxy-anthropic-probe.mjs'
-import { getDb } from '../../src/lib/db/database.mjs'
-import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 
 /**
  * A row on 127.0.0.1 is a local forwarder: its listener stays up while the node
  * behind it dies, so the probe must CONNECT a real target instead of stopping
  * at the SOCKS5 greeting.
  */
-useGlobalTestDatabase()
-
 const CONNECT_OK = Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
 const CONNECT_REFUSED = Buffer.from([5, 5, 0, 1, 0, 0, 0, 0, 0, 0])
 const TLS_FIXTURE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'fixtures', 'tls')
@@ -37,10 +34,11 @@ function closeServer(t, server) {
 }
 
 function makePool(t, options = {}) {
-  const pool = new ProxyPool({ db: getDb(), ...options })
+  const pool = new ProxyPool({ db: openDatabase({ dbPath: ':memory:' }), ...options })
   pool.updateConfig({ enabled: false })
   t.after(() => {
     pool.stopScheduler()
+    closeDatabase()
   })
   return pool
 }

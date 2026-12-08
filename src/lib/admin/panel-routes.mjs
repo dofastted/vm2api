@@ -13,13 +13,13 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import {
   verifyPanelLogin,
-  createPanelSession,
+  createPanelSessionAsync,
   extractPanelToken,
   panelSessionCookie,
   panelCookieSecure,
   clearPanelSessionCookie,
-  revokePanelSession,
-  revokePanelSessionsForUser,
+  revokePanelSessionAsync,
+  revokeUserSessionsAsync,
   getPanelAdmin,
 } from '../core/security.mjs'
 import {
@@ -520,9 +520,13 @@ import {
   normalizeRange,
 } from '../db/repos/statistics-repo.mjs'
 
-/** Tenants always see their own rows; other roles may narrow by `user_id`. */
+/** Tenants always see their own rows; missing tenant ID fails closed instead of widening to admin scope. */
 function logsOwner(req, u) {
-  return panelIdentity(req).role === 'user' ? req.panelUserId : u.searchParams.get('user_id') || null
+  if (panelIdentity(req).role === 'user') {
+    const uid = String(req.panelUserId || '').trim()
+    return uid || '__missing_tenant_id__'
+  }
+  return u.searchParams.get('user_id') || null
 }
 
 const LOCAL_PROXY_MISMATCH_MESSAGE = '本地代理只能绑定到它所在 VPS 上的槽位'
@@ -615,7 +619,7 @@ function usageLogFilters(req, u) {
     start_time: get('start_time'),
     end_time: get('end_time'),
     q: get('q'),
-    owner_user_id: isUser ? req.panelUserId : null,
+    owner_user_id: isUser ? String(req.panelUserId || '').trim() || '__missing_tenant_id__' : null,
   }
 }
 
@@ -2812,7 +2816,7 @@ export function createPanelHandler(ctx) {
     // ========== Panel login (public) ==========
     // Hands out the session cookie. Shared by the password-only path and by the
     // second step of two-factor sign-in, which has no password to replay.
-    const grantPanelSession = (authed, { password = '' } = {}) => {
+    const grantPanelSession = async (authed, { password = '' } = {}) => {
       let buyerId = authed?.id
       if (authed.source === 'env' && password) {
         try {
@@ -2820,7 +2824,7 @@ export function createPanelHandler(ctx) {
         } catch {}
       }
       const buyer = buyerId ? { id: buyerId } : authed.source === 'env' ? { configuredAdmin: true } : undefined
-      const token = createPanelSession(authed.username, { role: authed.role, buyer })
+      const token = await createPanelSessionAsync(authed.username, { role: authed.role, buyer, userId: buyerId })
       const secure = panelCookieSecure(req)
       res.setHeader('Set-Cookie', panelSessionCookie(token, { secure }))
       const me = { user: authed.username, role: authed.role }
@@ -2912,7 +2916,7 @@ export function createPanelHandler(ctx) {
     }
     if (req.method === 'POST' && p === '/api/panel/logout') {
       const tok = extractPanelToken(req)
-      if (tok) revokePanelSession(tok)
+      if (tok) await revokePanelSessionAsync(tok)
       const secure = panelCookieSecure(req)
       res.setHeader('Set-Cookie', clearPanelSessionCookie({ secure }))
       return json(res, 200, { ok: true })
@@ -3011,7 +3015,7 @@ export function createPanelHandler(ctx) {
             const body = await readBody(req, 4096).catch(() => ({}))
             const result = confirmTwoFactorSetup(self, body?.code || body?.totp || body?.otp || '')
             // Other sessions were opened without a second factor; make them re-authenticate.
-            revokePanelSessionsForUser(self, { exceptToken: extractPanelToken(req) })
+            await revokeUserSessionsAsync(self, { exceptToken: extractPanelToken(req) })
             return json(res, 200, panel.ok({ ...twoFactorStatus(self), ...result }))
           }
           if (req.method === 'POST' && p === '/api/panel/2fa/disable') {
@@ -3390,9 +3394,9 @@ export function createPanelHandler(ctx) {
           if (!rec) return json(res, 404, { ok: false, error: { message: 'user not found' } })
           // Sessions cache the role from login time, so a role or enable change must log them out.
           if (before && (before.role !== rec.role || !!before.enabled !== !!rec.enabled)) {
-            revokePanelSessionsForUser(rec.username)
+            await revokeUserSessionsAsync(rec.username)
           } else if (body?.password) {
-            revokePanelSessionsForUser(rec.username, { exceptToken: extractPanelToken(req) })
+            await revokeUserSessionsAsync(rec.username, { exceptToken: extractPanelToken(req) })
           }
           return json(res, 200, panel.ok({ item: publicUserView(rec) }))
         } catch (e) {
@@ -3413,7 +3417,7 @@ export function createPanelHandler(ctx) {
               ? await panelUsers.removeAsync(id, { actorId: req.panelUserId })
               : panelUsers.remove(id, { actorId: req.panelUserId })
           if (!ok) return json(res, 404, { ok: false, error: { message: 'user not found' } })
-          if (existing?.username) revokePanelSessionsForUser(existing.username)
+          if (existing?.username) await revokeUserSessionsAsync(existing.username)
           return json(res, 200, { ok: true, deleted: id })
         } catch (e) {
           const status = e.code === 'last_admin' || e.code === 'self_delete' ? 409 : 400
@@ -3433,7 +3437,7 @@ export function createPanelHandler(ctx) {
         const reset = await disableTwoFactorAsync(target.username)
         // Sessions predating the reset keep a second factor the account no
         // longer has; make the user sign in again.
-        revokePanelSessionsForUser(target.username)
+        await revokeUserSessionsAsync(target.username)
         return json(res, 200, panel.ok({ username: target.username, reset }))
       }
       if (req.method === 'GET' && p === '/api/panel/vm-pools') {
@@ -4600,13 +4604,17 @@ export function createPanelHandler(ctx) {
       const readView = async (method, ...args) =>
         (await readUsage('view', method, args)) ?? usageLogsView()[method](...args)
       const tenantId = () => (panelIdentity(req).role === 'user' ? req.panelUserId : null)
+      const useNativePgView = () => getDbEngine() === 'postgres' && Boolean(getPgPool())
       if (req.method === 'GET' && p === '/api/panel/usage-logs') {
         const u = new URL(req.url, 'http://x')
         const filters = usageLogFilters(req, u)
         const view = usageLogsView()
         const data =
           typeof view.listBatchAsync === 'function'
-            ? await view.listBatchAsync(filters, { baseLoader: (f) => readView('listBatch', f) })
+            ? await view.listBatchAsync(
+                filters,
+                useNativePgView() ? {} : { baseLoader: (f) => readView('listBatch', f) },
+              )
             : await readView('listBatch', filters)
         return json(res, 200, panel.ok(data))
       }
@@ -4623,7 +4631,14 @@ export function createPanelHandler(ctx) {
             filters,
             muted: requestLog?.mutedErrorClasses || [],
           },
-          async () => panel.ok(await readView('summary', filters)),
+          async () => {
+            const view = usageLogsView()
+            return panel.ok(
+              useNativePgView() && typeof view.summaryAsync === 'function'
+                ? await view.summaryAsync(filters)
+                : await readView('summary', filters),
+            )
+          },
           { ttlMs: 15_000, bypass },
         )
         return sendCachedJson(req, res, 200, snap.value, { etag: snap.etag, cacheStatus: snap.cacheStatus })
@@ -4635,7 +4650,9 @@ export function createPanelHandler(ctx) {
         if (typeof view.filterOptionsAsync === 'function') {
           const entry = await view.filterOptionsAsync(
             { owner_user_id: tenantId(), bypass },
-            { baseLoader: (o) => readView('filterOptions', o), withMeta: true },
+            useNativePgView()
+              ? { withMeta: true }
+              : { baseLoader: (o) => readView('filterOptions', o), withMeta: true },
           )
           return sendCachedJson(req, res, 200, panel.ok(entry.value), {
             etag: entry.etag,
@@ -4649,7 +4666,13 @@ export function createPanelHandler(ctx) {
         const u = new URL(req.url, 'http://x')
         const q = u.searchParams.get('q') || ''
         const limit = u.searchParams.get('limit')
-        return json(res, 200, panel.ok(await readView('sessionSuggestions', { q, limit, owner_user_id: tenantId() })))
+        const opts = { q, limit, owner_user_id: tenantId() }
+        const view = usageLogsView()
+        const data =
+          useNativePgView() && typeof view.sessionSuggestionsAsync === 'function'
+            ? await view.sessionSuggestionsAsync(opts)
+            : await readView('sessionSuggestions', opts)
+        return json(res, 200, panel.ok(data))
       }
       if (req.method === 'GET' && p === '/api/panel/usage-logs/active-sessions') {
         const u = new URL(req.url, 'http://x')
@@ -4657,12 +4680,11 @@ export function createPanelHandler(ctx) {
         const limit = u.searchParams.get('limit')
         const bypass = u.searchParams.get('refresh') === '1'
         const view = usageLogsView()
-        const useNativePg = getDbEngine() === 'postgres' && Boolean(getPgPool())
         const data =
           typeof view.activeSessionsAsync === 'function'
             ? await view.activeSessionsAsync(
                 { minutes, limit, owner_user_id: tenantId(), bypass },
-                useNativePg ? {} : { baseLoader: (o) => readView('activeSessions', o) },
+                useNativePgView() ? {} : { baseLoader: (o) => readView('activeSessions', o) },
               )
             : await readView('activeSessions', { minutes, limit, owner_user_id: tenantId() })
         return sendCachedJson(req, res, 200, panel.ok(data))
@@ -4677,7 +4699,7 @@ export function createPanelHandler(ctx) {
           typeof view.overviewAsync === 'function'
             ? await view.overviewAsync(
                 { tz, owner_user_id: owner, bypass },
-                { baseLoader: (o) => readView('overview', o) },
+                useNativePgView() ? {} : { baseLoader: (o) => readView('overview', o) },
               )
             : await readView('overview', { tz, owner_user_id: owner })
         return sendCachedJson(req, res, 200, panel.ok(data))

@@ -15,10 +15,6 @@ import {
   stopProxyEgress,
 } from '../../src/lib/vm/egress.mjs'
 
-import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
-
-useGlobalTestDatabase()
-
 const NODES = { 'vm-ctrl': null, 'vm-a1': 'node-a', 'vm-a2': 'node-a', 'vm-b1': 'node-b' }
 
 function makePool(t, opts = {}) {
@@ -219,19 +215,17 @@ test('an operator-disabled node row stays disabled through link changes', async 
   assert.equal(row.status, 'dead')
 })
 
-test('migration persists once for the whole batch', async (t) => {
+test('migration persists once for the whole batch', (t) => {
   const pool = makePool(t)
   pool.ensureLocal()
   pool.state.proxies.find((p) => p.id === 'px-local').bound_vm_ids = ['vm-a1', 'vm-a2', 'vm-b1']
-  await pool.flush()
   let writes = 0
-  const upsert = pool.repo.upsertManyAsync.bind(pool.repo)
-  pool.repo.upsertManyAsync = (rows) => {
+  const replaceAll = pool.repo.replaceAll.bind(pool.repo)
+  pool.repo.replaceAll = (rows) => {
     writes += 1
-    return upsert(rows)
+    return replaceAll(rows)
   }
   assert.equal(pool.adoptNodeLocalBindings().length, 3)
-  await pool.flush()
   assert.equal(writes, 1)
 })
 

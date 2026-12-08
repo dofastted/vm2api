@@ -167,6 +167,12 @@ func validateEndpoint(raw, productionHost string, allowTest bool) error {
 	if u.Scheme != "https" && !(allowTest && u.Scheme == "http") {
 		return errors.New("endpoint must use https")
 	}
+	if u.Hostname() == "" {
+		return errors.New("endpoint host is required")
+	}
+	if u.User != nil {
+		return errors.New("endpoint must not include userinfo")
+	}
 	if !allowTest && !strings.EqualFold(u.Hostname(), productionHost) {
 		return fmt.Errorf("endpoint host must be %s", productionHost)
 	}
@@ -180,12 +186,15 @@ func FromEnv() (Config, error) {
 		CredentialPath:   os.Getenv("KIN_CREDENTIAL_PATH"),
 		ProxyURL:         os.Getenv("KIN_PROXY_URL"),
 		ProxyRequired:    envBool("KIN_PROXY_REQUIRED", true),
+		EgressMode:       os.Getenv("KIN_EGRESS_MODE"),
 		AnthropicBaseURL: os.Getenv("KIN_ANTHROPIC_BASE_URL"),
 		OAuthTokenURL:    os.Getenv("KIN_OAUTH_TOKEN_URL"),
 		InternalToken:    os.Getenv("KIN_WORKER_INTERNAL_TOKEN"),
 		DeliveryMode:     os.Getenv("KIN_STREAM_DELIVERY_MODE"),
 		TestEndpoints:    envBool("KIN_WORKER_TEST_ENDPOINTS", false),
 		RuntimeKind:      os.Getenv("KIN_RUNTIME_KIND"),
+		OAuthUserAgent:   os.Getenv("KIN_OAUTH_USER_AGENT"),
+		CLIVersion:       os.Getenv("KIN_CLI_VERSION"),
 	}
 	cfg.RefreshSkewSecs = envInt("KIN_REFRESH_SKEW_SECONDS", 300)
 	cfg.RequestTimeoutSec = envInt("KIN_WORKER_REQUEST_TIMEOUT_SECONDS", DefaultRequestTimeoutSecs)

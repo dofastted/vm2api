@@ -22,9 +22,10 @@
 use crate::{BuildError, DecodeError, OutboundRequest, PlatformBuilder, UpstreamEventDecoder};
 use compact_str::CompactString;
 use gateway_ir::{
-    AttemptDraft, AttemptIdMap, CanonicalStreamError, DirectivePos, FlatBlock, FlatMedia, FlatRole,
-    FlatStopReason, FlatStreamEvent, FlatUsage, MediaKind, MediaSource, SealedBlob, SlotContext,
-    TargetChannel, ThinkingMode, ToolChoice, VendorProto, VendorSignature,
+    AttemptDraft, AttemptIdMap, CanonicalStreamError, DirectiveOrigin, DirectivePos, FlatBlock,
+    FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent, FlatUsage, MediaKind, MediaSource,
+    ReminderWrapper, SealedBlob, SlotContext, TargetChannel, ThinkingMode, ToolChoice, VendorProto,
+    VendorSignature,
 };
 use http::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -219,20 +220,29 @@ impl PlatformBuilder for GeminiNativeBuilder {
             ));
         }
 
-        let system_prompt_mode = resolve_system_prompt_mode(ctx);
+        let system_prompt_mode = resolve_system_prompt_mode(draft, ctx);
 
         // 1. Leading directives -> `systemInstruction.parts[]`; `AfterItem(idx)` -> mid-turn map
         let mut sys_parts: Vec<Value> = Vec::new();
         let mut mid_turn_reminders: HashMap<usize, Vec<String>> = HashMap::new();
 
         for dir in draft.directives() {
+            // Defense-in-depth (`BUG-G1`): never forward or wrap inbound `OfficialHarness`
+            // directives (or WAF-stripped empty / empty-envelope directives) onto `GeminiCrag`.
+            if is_crag && matches!(dir.origin, DirectiveOrigin::OfficialHarness(_)) {
+                continue;
+            }
             let trimmed = dir.text.trim();
             if trimmed.is_empty() {
                 continue;
             }
+            let (_, unwrapped_inner) = ReminderWrapper::detect_and_unwrap(trimmed);
+            if unwrapped_inner.trim().is_empty() {
+                continue;
+            }
             match dir.position {
                 DirectivePos::Leading => {
-                    let rendered = if dir.wrapper == gateway_ir::ReminderWrapper::Plain {
+                    let rendered = if dir.wrapper == ReminderWrapper::Plain {
                         dir.text.clone()
                     } else {
                         dir.wrapper.wrap_idempotent(&dir.text, false)
@@ -243,9 +253,10 @@ impl PlatformBuilder for GeminiNativeBuilder {
                     ));
                 }
                 DirectivePos::AfterItem(idx) => {
-                    let wrapped =
-                        gateway_ir::ReminderWrapper::wrap_bare_idempotent(&dir.text, false);
-                    mid_turn_reminders.entry(idx).or_default().push(wrapped);
+                    let wrapped = ReminderWrapper::wrap_bare_idempotent(&dir.text, false);
+                    if !wrapped.trim().is_empty() {
+                        mid_turn_reminders.entry(idx).or_default().push(wrapped);
+                    }
                 }
             }
         }
@@ -648,16 +659,7 @@ impl PlatformBuilder for GeminiNativeBuilder {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("req_gemini_flat");
-            let supports_acp_admission_v1 = extra
-                .get("acp_admission_v1")
-                .and_then(Value::as_bool)
-                .or_else(|| {
-                    extra
-                        .get("target_protocol_capabilities")
-                        .and_then(|c| c.get("acp_admission_v1"))
-                        .and_then(Value::as_bool)
-                })
-                .unwrap_or(false);
+            let supports_acp_admission_v1 = draft_supports_acp_admission_v1(draft);
 
             let mut env_obj = Map::new();
             env_obj.insert(
@@ -734,16 +736,132 @@ impl PlatformBuilder for GeminiNativeBuilder {
 // Builder Helpers
 // ============================================================================
 
-fn resolve_system_prompt_mode(ctx: &SlotContext) -> &'static str {
-    match ctx
+fn extract_acp_admission_from_lookup<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> Option<bool> {
+    if let Some(v) = get("acp_admission_v1").and_then(Value::as_bool) {
+        return Some(v);
+    }
+    if let Some(v) = get("target_protocol_capabilities")
+        .and_then(|c| c.get("acp_admission_v1"))
+        .and_then(Value::as_bool)
+    {
+        return Some(v);
+    }
+    if let Some(v) = get("acp_policy")
+        .and_then(|p| p.get("acp_admission_v1"))
+        .and_then(Value::as_bool)
+    {
+        return Some(v);
+    }
+    if let Some(v) = get("acp_spec")
+        .and_then(|s| s.get("acp_admission_v1"))
+        .and_then(Value::as_bool)
+    {
+        return Some(v);
+    }
+    if let Some(gem) = get("gemini").and_then(Value::as_object) {
+        if let Some(v) = gem
+            .get("acp_admission_v1")
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                gem.get("acp_spec")
+                    .and_then(|s| s.get("acp_admission_v1"))
+                    .and_then(Value::as_bool)
+            })
+            .or_else(|| {
+                gem.get("acp_policy")
+                    .and_then(|p| p.get("acp_admission_v1"))
+                    .and_then(Value::as_bool)
+            })
+        {
+            return Some(v);
+        }
+    }
+    if get("capabilities")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("acp_admission_v1")))
+    {
+        return Some(true);
+    }
+    None
+}
+
+fn draft_supports_acp_admission_v1(draft: &AttemptDraft) -> bool {
+    let extra = &draft.passthrough().extra_fields;
+    if let Some(flag) = extract_acp_admission_from_lookup(|k| extra.get(k)) {
+        return flag;
+    }
+    for key in ["gemini_inbound_policy", "gemini_routing_config"] {
+        if let Some(val) = extra.get(key) {
+            let root = val.get("routing").filter(|v| v.is_object()).unwrap_or(val);
+            if let Some(obj) = root.as_object() {
+                if let Some(flag) = extract_acp_admission_from_lookup(|k| obj.get(k)) {
+                    return flag;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_zero_preset_str(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "zero" | "0" | "replace" | "zero-inject" | "zero_inject" | "override"
+    )
+}
+
+fn resolve_system_prompt_mode(draft: &AttemptDraft, ctx: &SlotContext) -> &'static str {
+    if let Some(preset) = ctx
         .persona_preset
         .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
-        Some("zero" | "0" | "replace" | "zero-inject") => "zero",
-        _ => "official_full",
+        return if is_zero_preset_str(preset) {
+            "zero"
+        } else {
+            "official_full"
+        };
     }
+    let extra = &draft.passthrough().extra_fields;
+    if let Some(pool_mode) = extra.get("pool_prompt_mode").and_then(Value::as_str) {
+        if is_zero_preset_str(pool_mode) {
+            return "zero";
+        }
+    }
+    if let Some(preset) = extra
+        .get("craggemini_persona_preset")
+        .or_else(|| extra.get("persona_preset"))
+        .and_then(Value::as_str)
+    {
+        return if is_zero_preset_str(preset) {
+            "zero"
+        } else {
+            "official_full"
+        };
+    }
+    for key in ["gemini_inbound_policy", "gemini_routing_config"] {
+        if let Some(val) = extra.get(key) {
+            let root = val.get("routing").filter(|v| v.is_object()).unwrap_or(val);
+            let preset = root
+                .get("compatibility")
+                .and_then(|c| {
+                    c.get("craggemini_persona_preset")
+                        .or_else(|| c.get("persona_preset"))
+                })
+                .or_else(|| root.get("craggemini_persona_preset"))
+                .or_else(|| root.get("persona_preset"))
+                .and_then(Value::as_str);
+            if let Some(p) = preset {
+                return if is_zero_preset_str(p) {
+                    "zero"
+                } else {
+                    "official_full"
+                };
+            }
+        }
+    }
+    "official_full"
 }
 
 fn normalize_gemini_model_and_effort(raw: &str) -> (String, Option<String>) {
@@ -1720,6 +1838,7 @@ pub struct GeminiUpstreamEventDecoder {
     saw_tool_call: bool,
     saw_finish_reason: bool,
     saw_terminal_error: bool,
+    pending_finish_reason: Option<String>,
     emitted_stop: bool,
     cum_prompt_tokens: u64,
     cum_candidates_tokens: u64,
@@ -1749,6 +1868,20 @@ impl GeminiUpstreamEventDecoder {
         let idx = self.next_block_index;
         self.next_block_index += 1;
         idx
+    }
+
+    fn emit_pending_stop(&mut self, out: &mut Vec<FlatStreamEvent>) {
+        if self.emitted_stop || self.saw_terminal_error {
+            return;
+        }
+        if let Some(fr) = self.pending_finish_reason.take() {
+            self.emitted_stop = true;
+            let reason = map_gemini_finish_reason(&fr, self.saw_tool_call);
+            out.push(FlatStreamEvent::Stop {
+                reason,
+                stop_sequence: None,
+            });
+        }
     }
 
     fn ensure_message_start(&mut self, chunk: &Value, out: &mut Vec<FlatStreamEvent>) {
@@ -1952,16 +2085,12 @@ impl GeminiUpstreamEventDecoder {
             self.emit_normalized_usage(usage_obj, out);
         }
 
-        // 5. `finishReason` -> canonical `FlatStreamEvent::Stop`
+        // 5. Defer `finishReason` -> canonical `FlatStreamEvent::Stop` until `[DONE]` or `finish()`
+        //    so any trailing usage-only `usageMetadata` frame precedes `Stop` for downstream encoders.
         if let Some(fr) = frame_finish_reason {
             self.saw_finish_reason = true;
             if !self.emitted_stop {
-                self.emitted_stop = true;
-                let reason = map_gemini_finish_reason(&fr, self.saw_tool_call);
-                out.push(FlatStreamEvent::Stop {
-                    reason,
-                    stop_sequence: None,
-                });
+                self.pending_finish_reason = Some(fr);
             }
         }
 
@@ -2092,6 +2221,8 @@ impl GeminiUpstreamEventDecoder {
                             },
                             detail: None,
                             filename: None,
+                            context: None,
+                            citations: None,
                         },
                     });
                 }
@@ -2331,7 +2462,14 @@ impl UpstreamEventDecoder for GeminiUpstreamEventDecoder {
         out: &mut Vec<FlatStreamEvent>,
     ) -> Result<(), DecodeError> {
         let trimmed = data.trim();
-        if trimmed.is_empty() || trimmed == "[DONE]" {
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if trimmed == "[DONE]" {
+            if !self.json_stream_buf.trim().is_empty() {
+                self.drain_complete_json_objects(event, out)?;
+            }
+            self.emit_pending_stop(out);
             return Ok(());
         }
         if trimmed.starts_with(':') {
@@ -2351,7 +2489,14 @@ impl UpstreamEventDecoder for GeminiUpstreamEventDecoder {
                     cur_event = Some(ev.trim());
                 } else if let Some(d) = l.strip_prefix("data:") {
                     let d_trim = d.trim();
-                    if d_trim.is_empty() || d_trim == "[DONE]" {
+                    if d_trim.is_empty() {
+                        continue;
+                    }
+                    if d_trim == "[DONE]" {
+                        if !self.json_stream_buf.trim().is_empty() {
+                            self.drain_complete_json_objects(cur_event, out)?;
+                        }
+                        self.emit_pending_stop(out);
                         continue;
                     }
                     self.json_stream_buf.push_str(d_trim);
@@ -2390,6 +2535,7 @@ impl UpstreamEventDecoder for GeminiUpstreamEventDecoder {
             ));
         }
 
+        self.emit_pending_stop(out);
         Ok(())
     }
 }
@@ -2538,6 +2684,8 @@ mod tests {
                     },
                     detail: None,
                     filename: None,
+                    context: None,
+                    citations: None,
                 }],
                 is_error: false,
                 loaded_tools: Vec::new(),
@@ -2747,6 +2895,71 @@ mod tests {
             .unwrap();
         let err = truncated_dec.finish(&mut trunc_events).unwrap_err();
         assert!(matches!(err, DecodeError::MalformedFrame(_)));
+
+        // 3. Trailing usage-only frame arriving AFTER `finishReason` frame must emit `Usage`
+        //    BEFORE `Stop` so live `AnthropicStreamEncoder` / `GeminiStreamEncoder` include final tokens.
+        let mut trailing_dec = GeminiUpstreamEventDecoder::new(
+            Some(CompactString::const_new("acct-2")),
+            "gemini-3-pro",
+        );
+        let mut trailing_events = Vec::new();
+        trailing_dec
+            .decode_chunk(
+                None,
+                r#"{"responseId":"resp_2","modelVersion":"gemini-3-pro","candidates":[{"content":{"role":"model","parts":[{"text":"Done."}]},"finishReason":"STOP"}]}"#,
+                &mut trailing_events,
+            )
+            .unwrap();
+        trailing_dec
+            .decode_chunk(
+                None,
+                r#"{"usageMetadata":{"promptTokenCount":500,"cachedContentTokenCount":300,"candidatesTokenCount":25,"thoughtsTokenCount":15}}"#,
+                &mut trailing_events,
+            )
+            .unwrap();
+        trailing_dec.finish(&mut trailing_events).unwrap();
+
+        let u_pos = trailing_events
+            .iter()
+            .position(|e| matches!(e, FlatStreamEvent::Usage(_)))
+            .expect("expected Usage event");
+        let s_pos = trailing_events
+            .iter()
+            .position(|e| matches!(e, FlatStreamEvent::Stop { .. }))
+            .expect("expected Stop event");
+        assert!(u_pos < s_pos, "Usage ({u_pos}) must precede Stop ({s_pos})");
+
+        use bytes::BytesMut;
+        use gateway_proto::wire::ClientStreamEncoder;
+        use gateway_proto::wire::anthropic::AnthropicStreamEncoder;
+        use gateway_proto::wire::gemini::GeminiStreamEncoder;
+
+        let mut anth_enc = AnthropicStreamEncoder::new();
+        let mut anth_out = BytesMut::new();
+        let mut gem_enc = GeminiStreamEncoder::new(true);
+        let mut gem_out = BytesMut::new();
+        for ev in &trailing_events {
+            anth_enc.encode(ev.clone(), &mut anth_out).unwrap();
+            gem_enc.encode(ev.clone(), &mut gem_out).unwrap();
+        }
+        anth_enc.finish(&mut anth_out).unwrap();
+        gem_enc.finish(&mut gem_out).unwrap();
+
+        let anth_sse = std::str::from_utf8(&anth_out).unwrap();
+        assert!(
+            anth_sse.contains("\"input_tokens\":200")
+                && anth_sse.contains("\"cache_read_input_tokens\":300")
+                && anth_sse.contains("\"output_tokens\":40"),
+            "AnthropicStreamEncoder must encode trailing Gemini usageMetadata: {anth_sse}"
+        );
+        let gem_sse = std::str::from_utf8(&gem_out).unwrap();
+        assert!(
+            gem_sse.contains("\"promptTokenCount\":500")
+                && gem_sse.contains("\"cachedContentTokenCount\":300")
+                && gem_sse.contains("\"candidatesTokenCount\":25")
+                && gem_sse.contains("\"thoughtsTokenCount\":15"),
+            "GeminiStreamEncoder must encode trailing Gemini usageMetadata: {gem_sse}"
+        );
     }
 
     #[test]
@@ -2964,5 +3177,185 @@ mod tests {
                 other => panic!("expected single Error event for {raw_obj}, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn builder_drops_waf_stripped_after_item_and_official_harness_without_double_prompt() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gemini-2.5-pro",
+            true,
+        ));
+        req.directives.push(SystemDirective {
+            origin: DirectiveOrigin::OfficialHarness(
+                gateway_ir::OfficialHarnessKind::AgyCliIdentity,
+            ),
+            role_hint: gateway_ir::DirectiveRole::System,
+            position: DirectivePos::Leading,
+            wrapper: ReminderWrapper::Plain,
+            text: "<identity>You are Antigravity, designed by Google Deepmind.</identity>"
+                .to_owned(),
+            cache_control: None,
+            turn_controls: None,
+        });
+        req.directives
+            .push(SystemDirective::custom_leading("Custom instruction kept."));
+        // Empty after WAF strip + empty `<system-reminder>` + explicit OfficialHarness AfterItem
+        // + valid non-empty Custom AfterItem (placed after assistant item 1 so `after_parse` preserves mid-turn split).
+        req.items.push(FlatItem::user_text(0, "Hello"));
+        req.items
+            .push(FlatItem::assistant_text(1, "Assistant reply."));
+        req.items.push(FlatItem::user_text(2, "Follow-up"));
+        req.directives.push(SystemDirective {
+            origin: DirectiveOrigin::MidTurnContext,
+            role_hint: gateway_ir::DirectiveRole::Developer,
+            position: DirectivePos::AfterItem(1),
+            wrapper: ReminderWrapper::Plain,
+            text: "   ".to_owned(),
+            cache_control: None,
+            turn_controls: None,
+        });
+        req.directives.push(SystemDirective {
+            origin: DirectiveOrigin::MidTurnContext,
+            role_hint: gateway_ir::DirectiveRole::Developer,
+            position: DirectivePos::AfterItem(1),
+            wrapper: ReminderWrapper::Plain,
+            text: "<system-reminder>   </system-reminder>".to_owned(),
+            cache_control: None,
+            turn_controls: None,
+        });
+        req.directives.push(SystemDirective {
+            origin: DirectiveOrigin::OfficialHarness(
+                gateway_ir::OfficialHarnessKind::TopSystemBoilerplate,
+            ),
+            role_hint: gateway_ir::DirectiveRole::System,
+            position: DirectivePos::AfterItem(1),
+            wrapper: ReminderWrapper::Plain,
+            text: "You are Claude Code, Anthropic's official CLI for Claude.".to_owned(),
+            cache_control: None,
+            turn_controls: None,
+        });
+        req.directives.push(SystemDirective {
+            origin: DirectiveOrigin::MidTurnContext,
+            role_hint: gateway_ir::DirectiveRole::Developer,
+            position: DirectivePos::AfterItem(1),
+            wrapper: ReminderWrapper::Plain,
+            text: "Custom mid-turn developer note.".to_owned(),
+            cache_control: None,
+            turn_controls: None,
+        });
+        req.after_parse();
+
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let mut ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-1");
+        ctx.account_id = CompactString::const_new("acct-1");
+
+        let out = GeminiNativeBuilder::default().fill(&draft, &ctx).unwrap();
+        let sys_parts = out
+            .payload
+            .system_instruction
+            .as_ref()
+            .and_then(|s| s["parts"].as_array())
+            .unwrap();
+        assert_eq!(sys_parts.len(), 1);
+        assert_eq!(sys_parts[0]["text"], "Custom instruction kept.");
+
+        // `AfterItem(1)` non-empty custom note attaches as `<system-reminder>` in `"user"` role after `model`,
+        // merged cleanly before Turn 2 user text; stripped/empty/OfficialHarness `AfterItem` directives are absent!
+        let parts = out.payload.contents[2]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            parts[0]["text"],
+            "<system-reminder>\nCustom mid-turn developer note.\n</system-reminder>"
+        );
+        assert_eq!(parts[1]["text"], "Follow-up");
+    }
+
+    #[test]
+    fn builder_omits_system_prompt_mode_when_acp_admission_v1_supported_and_honors_pool_zero_inject()
+     {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-2.5-pro",
+            true,
+        ));
+        req.directives
+            .push(SystemDirective::custom_leading("Caller system."));
+        req.items.push(FlatItem::user_text(0, "Hi"));
+        req.passthrough.extra_fields.insert(
+            "pool_prompt_mode".to_owned(),
+            Value::String("zero_inject".to_owned()),
+        );
+        req.after_parse();
+
+        // 1. Legacy slot (no `acp_admission_v1`) + `pool_prompt_mode: "zero_inject"` -> emits `system_prompt_mode: "zero"`
+        let draft_legacy = AttemptDraft::from_shared(Arc::new(req.clone()));
+        let mut ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-1");
+        ctx.account_id = CompactString::const_new("acct-1");
+        let out_legacy = GeminiNativeBuilder::default()
+            .fill(&draft_legacy, &ctx)
+            .unwrap();
+        assert_eq!(
+            out_legacy.transport_envelope.unwrap()["system_prompt_mode"],
+            "zero"
+        );
+
+        // 2. `acp_admission_v1 = true` via `target_protocol_capabilities` -> MUST omit `system_prompt_mode` even in `"zero"`!
+        let mut draft_acp = AttemptDraft::from_shared(Arc::new(req));
+        draft_acp.passthrough_mut().extra_fields.insert(
+            "target_protocol_capabilities".to_owned(),
+            json!({ "acp_admission_v1": true }),
+        );
+        ctx.persona_preset = Some(CompactString::const_new("zero"));
+        let out_acp = GeminiNativeBuilder::default()
+            .fill(&draft_acp, &ctx)
+            .unwrap();
+        assert!(
+            out_acp
+                .transport_envelope
+                .unwrap()
+                .get("system_prompt_mode")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn builder_preserves_downgraded_custom_system_from_mixed_agy_while_dropping_pure_official_harness()
+     {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gemini-2.5-pro",
+            true,
+        ));
+        req.directives.push(SystemDirective {
+            origin: DirectiveOrigin::OfficialHarness(
+                gateway_ir::OfficialHarnessKind::AgyCliIdentity,
+            ),
+            role_hint: gateway_ir::DirectiveRole::System,
+            position: DirectivePos::Leading,
+            wrapper: ReminderWrapper::Plain,
+            text: "<identity>You are Antigravity, designed by Google Deepmind.</identity>"
+                .to_owned(),
+            cache_control: None,
+            turn_controls: None,
+        });
+        req.directives
+            .push(SystemDirective::custom_leading("CUSTOM_KEEP_JSON_RULE"));
+        req.items.push(FlatItem::user_text(0, "Hello"));
+        req.after_parse();
+
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let mut ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-1");
+        ctx.account_id = CompactString::const_new("acct-1");
+
+        let out = GeminiNativeBuilder::default().fill(&draft, &ctx).unwrap();
+        let sys_parts = out
+            .payload
+            .system_instruction
+            .as_ref()
+            .and_then(|s| s["parts"].as_array())
+            .unwrap();
+        assert_eq!(sys_parts.len(), 1);
+        assert_eq!(sys_parts[0]["text"], "CUSTOM_KEEP_JSON_RULE");
     }
 }

@@ -18,9 +18,7 @@ import { listQuotaFromHeaders } from '../../src/lib/pool/quota-window.mjs'
 import { RateLimitService } from '../../src/lib/pool/rate-limit-service.mjs'
 import { resolveUsageWindows } from '../../src/lib/protocol/user-count-tokens.mjs'
 import { AccountRuntimeRepo } from '../../src/lib/db/repos/account-runtime-repo.mjs'
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
-import { createPgSyncDb } from '../../src/lib/db/pg/pg-sync-db.mjs'
-import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
+import { createDatabase } from '../../src/lib/db/database.mjs'
 
 const ORG = '11111111-1111-4111-8111-111111111111'
 const BASE = Math.floor(Date.now() / 1000) * 1000
@@ -34,14 +32,12 @@ const RESET_5H_OLD = String(Math.floor((BASE + 2.5 * 3600_000) / 1000))
 const RESET_7D_OLD = String(Math.floor((BASE + 57 * 3600_000) / 1000))
 const RESET_7D_OFFICIAL = new Date(Number(RESET_7D_OLD) * 1000).toISOString()
 
-async function makeFixture(t, { vmId = 'vm-1', accountUuid = 'acc-1', schedulable = false } = {}) {
+function makeFixture(t, { vmId = 'vm-1', accountUuid = 'acc-1', schedulable = false } = {}) {
   resetClaudeResetLeasesForTest()
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-reset-sync-'))
   const dataDir = path.join(root, 'data')
   fs.mkdirSync(dataDir, { recursive: true })
-  const fixture = await openTestDatabase()
-  t.after(() => fixture.close())
-  const { db, schemaUrl } = fixture
+  const db = createDatabase({ dataDir })
   const runtimeRepo = new AccountRuntimeRepo(db)
   const quota = new AccountQuota({
     db,
@@ -80,7 +76,7 @@ async function makeFixture(t, { vmId = 'vm-1', accountUuid = 'acc-1', schedulabl
     } catch {}
     fs.rmSync(root, { recursive: true, force: true })
   })
-  return { root, dataDir, schemaUrl, db, runtimeRepo, quota, cfg: { paths: { project: root } }, writeVm }
+  return { root, dataDir, db, runtimeRepo, quota, cfg: { paths: { project: root } }, writeVm }
 }
 
 function scriptedTransport({
@@ -155,7 +151,7 @@ function officialZeroProbe(atMs, { includeFable = false } = {}) {
 }
 
 test('#1723 full reset reconciles stale headers on valid official 0% without touching vm.schedulable', async (t) => {
-  const { root, cfg, quota } = await makeFixture(t, { schedulable: false })
+  const { root, cfg, quota } = makeFixture(t, { schedulable: false })
   seedPreResetHeaders(quota, 'acc-1', { u5: 0.84, u7: 0.76, now: T0 })
 
   const cache = createUsageCache({ now: () => T0, jitter: false })
@@ -225,7 +221,7 @@ test('#1723 full reset reconciles stale headers on valid official 0% without tou
 test('#1723 partial resets only invalidate cleared windows (session, weekly, Fable)', async (t) => {
   // 1. Session-only reset: 5h reconciles to 0%, 7d keeps 0.76 under low-reading guard.
   {
-    const { cfg, quota } = await makeFixture(t, { vmId: 'vm-sess', accountUuid: 'acc-sess' })
+    const { cfg, quota } = makeFixture(t, { vmId: 'vm-sess', accountUuid: 'acc-sess' })
     seedPreResetHeaders(quota, 'acc-sess', { u5: 0.84, u7: 0.76, now: T0 })
     const { transport } = scriptedTransport({ clears: ['five_hour'] })
     const res = await buildClaudeResetRedeem({
@@ -253,7 +249,7 @@ test('#1723 partial resets only invalidate cleared windows (session, weekly, Fab
 
   // 2. Weekly-only reset: 7d reconciles to 0%, 5h keeps 0.84.
   {
-    const { cfg, quota } = await makeFixture(t, { vmId: 'vm-week', accountUuid: 'acc-week' })
+    const { cfg, quota } = makeFixture(t, { vmId: 'vm-week', accountUuid: 'acc-week' })
     seedPreResetHeaders(quota, 'acc-week', { u5: 0.84, u7: 0.76, now: T0 })
     const { transport } = scriptedTransport({ clears: ['seven_day'] })
     await buildClaudeResetRedeem({
@@ -279,7 +275,7 @@ test('#1723 partial resets only invalidate cleared windows (session, weekly, Fab
 
   // 3. Fable-only reset: 7d_oi reconciles to 0% & lifts fableWindowLimited, 5h/7d untouched.
   {
-    const { cfg, quota } = await makeFixture(t, { vmId: 'vm-fable', accountUuid: 'acc-fable' })
+    const { cfg, quota } = makeFixture(t, { vmId: 'vm-fable', accountUuid: 'acc-fable' })
     seedPreResetHeaders(quota, 'acc-fable', { u5: 0.84, u7: 0.76, uOi: 1, statusOi: 'rejected', now: T0 })
     const seeded = quota.repo.get('acc-fable')
     seeded.unified.fable = { limited: true, utilization: 1, reset: RESET_7D_OLD, ok: true }
@@ -319,7 +315,7 @@ test('#1723 partial resets only invalidate cleared windows (session, weekly, Fab
 test('#1723 non-reset outcomes and failed/incomplete probes never clear or fabricate 0%', async (t) => {
   // Non-reset outcomes do not register a boundary or clear headers.
   for (const outcome of ['already_used', 'not_limited', 'cooldown', 'ineligible', 'unavailable']) {
-    const { cfg, quota } = await makeFixture(t, { vmId: `vm-${outcome}`, accountUuid: `acc-${outcome}` })
+    const { cfg, quota } = makeFixture(t, { vmId: `vm-${outcome}`, accountUuid: `acc-${outcome}` })
     seedPreResetHeaders(quota, `acc-${outcome}`, { u5: 0.9, u7: 0.76, now: T0 })
     const { transport } = scriptedTransport({ claim: { result: outcome } })
     await buildClaudeResetRedeem({
@@ -338,7 +334,7 @@ test('#1723 non-reset outcomes and failed/incomplete probes never clear or fabri
   }
 
   // Confirmed reset + failed probe / missing window / missing timing stays conservative (no fabricated 0% or gate bypass).
-  const { cfg, quota } = await makeFixture(t, { vmId: 'vm-fail', accountUuid: 'acc-fail' })
+  const { cfg, quota } = makeFixture(t, { vmId: 'vm-fail', accountUuid: 'acc-fail' })
   seedPreResetHeaders(quota, 'acc-fail', { u5: 0.92, u7: 0.88, now: T0 })
   assert.equal(quota.canAccept('acc-fail', { now: T0 }).ok, false)
 
@@ -396,7 +392,7 @@ test('#1723 non-reset outcomes and failed/incomplete probes never clear or fabri
 })
 
 test('#1723 race 1 (t0->t3): late pre-reset headers, 429, and probes cannot restore old 84%/76%', async (t) => {
-  const { cfg, quota, runtimeRepo } = await makeFixture(t)
+  const { cfg, quota, runtimeRepo } = makeFixture(t)
   const rateLimit = new RateLimitService({ runtimeRepo, accountQuota: quota })
   seedPreResetHeaders(quota, 'acc-1', { u5: 0.84, u7: 0.76, now: T0 })
 
@@ -485,7 +481,7 @@ test('#1723 race 1 (t0->t3): late pre-reset headers, 429, and probes cannot rest
 })
 
 test('#1723 race 2: replay and lagging low official probe cannot wipe post-reset consumption', async (t) => {
-  const { root, cfg, quota } = await makeFixture(t)
+  const { root, cfg, quota } = makeFixture(t)
   seedPreResetHeaders(quota, 'acc-1', { u5: 0.84, u7: 0.76, now: T0 })
   const preResetGens = quota.resetGenerations('acc-1')
 
@@ -574,8 +570,8 @@ test('#1723 race 2: replay and lagging low official probe cannot wipe post-reset
   assert.equal(quota.canAccept('acc-1', { now: T5 }).ok, true)
 })
 
-test('#1723 normal un-reset account preserves low-reading guard', async (t) => {
-  const { quota } = await makeFixture(t)
+test('#1723 normal un-reset account preserves low-reading guard', (t) => {
+  const { quota } = makeFixture(t)
   seedPreResetHeaders(quota, 'acc-1', { u5: 0.84, u7: 0.76, now: T0 })
   quota.ingestOAuthUsage('acc-1', officialZeroProbe(T2), { startedAt: T2, now: T2 })
   const listed = listQuotaFromHeaders(quota.repo.get('acc-1').unified, { now: T2 })
@@ -584,7 +580,7 @@ test('#1723 normal un-reset account preserves low-reading guard', async (t) => {
 })
 
 test('#1723 slot account rebinding prevents old receipt from affecting the new account', async (t) => {
-  const { cfg, quota, writeVm } = await makeFixture(t, { vmId: 'vm-1', accountUuid: 'acc-A' })
+  const { cfg, quota, writeVm } = makeFixture(t, { vmId: 'vm-1', accountUuid: 'acc-A' })
   seedPreResetHeaders(quota, 'acc-A', { u5: 0.84, u7: 0.76, now: T0 })
 
   // vm-1 (bound to acc-A) redeems op-rebind.
@@ -625,7 +621,7 @@ test('#1723 slot account rebinding prevents old receipt from affecting the new a
 })
 
 test('#1723 persisted reset boundaries survive restart for reconciliation, replay, and late responses', async (t) => {
-  const { cfg, schemaUrl, db, quota } = await makeFixture(t)
+  const { cfg, dataDir, db, quota } = makeFixture(t)
   seedPreResetHeaders(quota, 'acc-1', { u5: 0.84, u7: 0.76, now: T0 })
   const preResetGens = quota.resetGenerations('acc-1')
 
@@ -640,8 +636,8 @@ test('#1723 persisted reset boundaries survive restart for reconciliation, repla
   })
   db.close()
 
-  // Simulate process restart by opening a fresh PostgreSQL handle and AccountQuota instance.
-  const reopenedDb = await createPgSyncDb(resolvePgConfig({ connectionString: schemaUrl }))
+  // Simulate process restart by opening a fresh SQLite handle and AccountQuota instance.
+  const reopenedDb = createDatabase({ dataDir })
   try {
     const restartedQuota = new AccountQuota({
       db: reopenedDb,
@@ -712,7 +708,7 @@ test('#1723 persisted reset boundaries survive restart for reconciliation, repla
 test('#1758 blocker 1 & minor 1: FailoverRunner skips applyCooldown on pre-reset account_quota_exhausted and fable_rate_limited 429s', async (t) => {
   // 1a. Pre-reset account_quota_exhausted 429 must not lock account or evict sessions.
   {
-    const { cfg, quota, runtimeRepo } = await makeFixture(t)
+    const { cfg, quota, runtimeRepo } = makeFixture(t)
     runtimeRepo.upsert({ account_id: 'acc-1', vm_id: 'vm-1', status: 'ready' })
     const rateLimitService = new RateLimitService({ runtimeRepo, accountQuota: quota })
     const cooldownCalls = []
@@ -784,7 +780,7 @@ test('#1758 blocker 1 & minor 1: FailoverRunner skips applyCooldown on pre-reset
 
   // 1b. Pre-reset fable_rate_limited 429 must not apply Fable model cooldown after 7d_oi reset.
   {
-    const { cfg, quota, runtimeRepo } = await makeFixture(t, { vmId: 'vm-f1', accountUuid: 'acc-f1' })
+    const { cfg, quota, runtimeRepo } = makeFixture(t, { vmId: 'vm-f1', accountUuid: 'acc-f1' })
     runtimeRepo.upsert({ account_id: 'acc-f1', vm_id: 'vm-f1', status: 'ready' })
     const rateLimitService = new RateLimitService({ runtimeRepo, accountQuota: quota })
     const cooldownCalls = []
@@ -846,7 +842,7 @@ test('#1758 blocker 1 & minor 1: FailoverRunner skips applyCooldown on pre-reset
 
   // Minor #1: When parsed.window is null, infer '7d' from 7d-status or representative-claim before '5h'.
   {
-    const { cfg, quota, runtimeRepo } = await makeFixture(t, { vmId: 'vm-7d', accountUuid: 'acc-7d' })
+    const { cfg, quota, runtimeRepo } = makeFixture(t, { vmId: 'vm-7d', accountUuid: 'acc-7d' })
     runtimeRepo.upsert({ account_id: 'acc-7d', vm_id: 'vm-7d', status: 'ready' })
     const rateLimitService = new RateLimitService({ runtimeRepo, accountQuota: quota })
     const preResetGens = quota.resetGenerations('acc-7d')
@@ -958,7 +954,7 @@ test('#1758 blocker 2: usage-cache epoch invalidates in-flight pre-reset probes 
 
   // 2b. Cached/shared probe keeps fetch-start timing so post-reset caller cannot stamp it post-reset.
   {
-    const { cfg, quota } = await makeFixture(t, { vmId: 'vm-u2', accountUuid: 'acc-u2' })
+    const { cfg, quota } = makeFixture(t, { vmId: 'vm-u2', accountUuid: 'acc-u2' })
     seedPreResetHeaders(quota, 'acc-u2', { u5: 0.84, u7: 0.76, now: T0 })
     // Put a pre-reset stale entry in usageCache (simulated at T0 without clear to test timing defense-in-depth).
     const cache = createUsageCache({ now: () => T0, jitter: false })
@@ -1012,7 +1008,7 @@ test('#1758 blocker 2: usage-cache epoch invalidates in-flight pre-reset probes 
 test('#1758 blocker 3: post-reset reconciliation clears pre-reset rate_limit_reset_at but preserves overload and post-reset 429s', async (t) => {
   // 3a. Pre-reset 429 sets future rate_limit_reset_at -> reset -> valid 0% official probe lifts it.
   {
-    const { cfg, quota, runtimeRepo } = await makeFixture(t)
+    const { cfg, quota, runtimeRepo } = makeFixture(t)
     runtimeRepo.upsert({ account_id: 'acc-1', vm_id: 'vm-1', status: 'ready' })
     const rateLimit = new RateLimitService({ runtimeRepo, accountQuota: quota })
 
@@ -1058,7 +1054,7 @@ test('#1758 blocker 3: post-reset reconciliation clears pre-reset rate_limit_res
 
   // 3b. Active overload_until (529) prevents clearing.
   {
-    const { cfg, quota, runtimeRepo } = await makeFixture(t, { vmId: 'vm-ov', accountUuid: 'acc-ov' })
+    const { cfg, quota, runtimeRepo } = makeFixture(t, { vmId: 'vm-ov', accountUuid: 'acc-ov' })
     runtimeRepo.upsert({ account_id: 'acc-ov', vm_id: 'vm-ov', status: 'ready' })
     runtimeRepo.updateWindow('acc-ov', {
       vmId: 'vm-ov',
@@ -1086,7 +1082,7 @@ test('#1758 blocker 3: post-reset reconciliation clears pre-reset rate_limit_res
 
   // 3c. Post-reset 429 (rate_limited_at > reset boundary) is NOT cleared by reconciling an earlier reset.
   {
-    const { cfg, quota, runtimeRepo } = await makeFixture(t, { vmId: 'vm-post429', accountUuid: 'acc-post429' })
+    const { cfg, quota, runtimeRepo } = makeFixture(t, { vmId: 'vm-post429', accountUuid: 'acc-post429' })
     runtimeRepo.upsert({ account_id: 'acc-post429', vm_id: 'vm-post429', status: 'ready' })
     const { transport } = scriptedTransport({ clears: ['five_hour'] })
     await buildClaudeResetRedeem({
@@ -1115,7 +1111,7 @@ test('#1758 blocker 3: post-reset reconciliation clears pre-reset rate_limit_res
 test('#1758 minors 2, 3, 4: per-window 429 reconcile, stale official/allocation guard, and import-commit timing', async (t) => {
   // Minor #2: 5h 429 must not prematurely reconcile 7d when 7d utilization is absent.
   {
-    const { cfg, quota } = await makeFixture(t, { vmId: 'vm-m2', accountUuid: 'acc-m2' })
+    const { cfg, quota } = makeFixture(t, { vmId: 'vm-m2', accountUuid: 'acc-m2' })
     seedPreResetHeaders(quota, 'acc-m2', { u5: 0.84, u7: 0.76, now: T0 })
     const { transport } = scriptedTransport({ clears: ['five_hour', 'seven_day'] })
     await buildClaudeResetRedeem({
@@ -1146,7 +1142,7 @@ test('#1758 minors 2, 3, 4: per-window 429 reconcile, stale official/allocation 
   // Minor #3: open header reconciliation clears stale pre-reset limited official window;
   // healOfficialOverwriteExtra ignores pre-reset header allocations.
   {
-    const { cfg, quota } = await makeFixture(t, { vmId: 'vm-m3', accountUuid: 'acc-m3' })
+    const { cfg, quota } = makeFixture(t, { vmId: 'vm-m3', accountUuid: 'acc-m3' })
     // Seed pre-reset 84% header allocation + limited official 100%.
     seedPreResetHeaders(quota, 'acc-m3', { u5: 0.84, u7: 0.76, now: T0 })
     const seeded = quota.repo.get('acc-m3')
@@ -1185,7 +1181,7 @@ test('#1758 minors 2, 3, 4: per-window 429 reconcile, stale official/allocation 
     assert.equal(afterOpen.unified['5h'].utilization, 0.05)
 
     // Pre-reset 84% allocation at T0 must not heal a post-reset 100% official reading at T3.
-    const { cfg: cfg3b, quota: quota3b } = await makeFixture(t, { vmId: 'vm-m3b', accountUuid: 'acc-m3b' })
+    const { cfg: cfg3b, quota: quota3b } = makeFixture(t, { vmId: 'vm-m3b', accountUuid: 'acc-m3b' })
     seedPreResetHeaders(quota3b, 'acc-m3b', { u5: 0.84, u7: 0.2, now: T0 })
     const { transport: t3b } = scriptedTransport({ clears: ['five_hour'] })
     await buildClaudeResetRedeem({
@@ -1220,7 +1216,7 @@ test('#1758 minors 2, 3, 4: per-window 429 reconcile, stale official/allocation 
 
   // Minor #4: officialCcStatsHandler captures startedAt & resetGenerations before stats arrive.
   {
-    const { cfg, quota } = await makeFixture(t, { vmId: 'vm-m4', accountUuid: 'acc-m4' })
+    const { cfg, quota } = makeFixture(t, { vmId: 'vm-m4', accountUuid: 'acc-m4' })
     seedPreResetHeaders(quota, 'acc-m4', { u5: 0.84, u7: 0.76, now: T0 })
     const { officialCcStatsHandler } = createImportCommit({
       cfg,
@@ -1258,11 +1254,7 @@ test('#1758 minors 2, 3, 4: per-window 429 reconcile, stale official/allocation 
 })
 
 test('#1776 legacy 1.4.168 receipt without account_id never contaminates rebound slot account', async (t) => {
-  const { dataDir, cfg, quota, writeVm } = await makeFixture(t, {
-    vmId: 'vm-1',
-    accountUuid: 'acc-B',
-    schedulable: true,
-  })
+  const { dataDir, cfg, quota, writeVm } = makeFixture(t, { vmId: 'vm-1', accountUuid: 'acc-B', schedulable: true })
   const opKey = claudeResetOperationId('vm-1', 'legacy-168-op')
   const orgKey = claudeResetOrgId(ORG)
   fs.writeFileSync(

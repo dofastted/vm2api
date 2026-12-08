@@ -338,7 +338,7 @@ export function repairCacheBreakpoints(
 }
 
 /** Validate Anthropic/CRAG cache_control breakpoints (budget <= 4, 1h before 5m, no thinking markers). */
-export function validateCacheBreakpoints(body) {
+export function validateCacheBreakpoints(body, { allowThinkingStrip = false } = {}) {
   let count = 0
   let short = false
   const invalid = (message) => {
@@ -351,6 +351,7 @@ export function validateCacheBreakpoints(body) {
     const control = node.cache_control
     if (control == null) continue
     if (isThinkingNode(node)) {
+      if (allowThinkingStrip) continue
       invalid('Cache breakpoints are not allowed on thinking blocks.')
     }
     if (!isCleanCacheControl(control)) {

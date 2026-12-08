@@ -19,9 +19,10 @@ use std::sync::LazyLock;
 pub const SCHEDULER_SESSION_SEED: &str = "kin-scheduler-session:";
 pub const AGENT_SESSION_SEED: &str = "kin-claude-code-agent:";
 pub const STABLE_SESSION_SEED: &str = "kin-stable-session:";
+pub const BODY_AGENT_ID_PREFIX: &str = "body:";
 
 const SHORT_PROBE_MAX_CHARS: usize = 64;
-
+const CODEX_WINDOW_HEADER_KEY: &str = "x-codex-window-id";
 const CALLER_SESSION_HEADER_KEYS: &[&str] = &[
     "x-session-id",
     "x-conversation-id",
@@ -38,10 +39,12 @@ const CALLER_SESSION_BODY_KEYS: &[&str] = &[
     "prompt_cache_key",
 ];
 
-static SYSTEM_REMINDER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?is)<system-reminder>.*?</system-reminder>").unwrap());
+static BILLING_HEADER_PREFIX_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^\s*x-anthropic-billing-header\s*:[^\r\n]*").unwrap());
 static BILLING_HEADER_LINE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?im)^\s*x-anthropic-billing-header\s*:[^\r\n]*$").unwrap());
+static SUBAGENT_BILLING_FLAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:^|[\s:;])cc_is_subagent=true\s*(?:;|$)").unwrap());
 static DYNAMIC_DATE_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?im)^\s*(?:today'?s\s+date\s+is|current\s+(?:local\s+)?(?:date|time)|the\s+current\s+(?:local\s+)?(?:date|time)(?:\s+is)?)\s*[:\-]?[^\r\n]*$",
@@ -107,26 +110,135 @@ pub fn uuid_from_seed(seed: &str) -> CompactString {
     ))
 }
 
-/// Derive a deterministic sub-agent session UUID from a root session + agent id.
+/// Derive a deterministic sub-agent session UUID from a root session + agent id,
+/// matching Node `src/lib/identity/identity-rewrite.mjs::agentSessionId`.
 pub fn derive_agent_session_id(root_session: &str, agent_id: &str) -> CompactString {
-    let seed = format!(
-        "{AGENT_SESSION_SEED}{}\0{}",
-        root_session.trim(),
-        agent_id.trim()
-    );
+    let root = root_session.trim();
+    let agent = agent_id.trim();
+    if root.is_empty() || agent.is_empty() {
+        return CompactString::from(root);
+    }
+    let seed = format!("{AGENT_SESSION_SEED}{root}#{agent}");
     uuid_from_seed(&seed)
 }
 
-/// True when `text` consists solely of `<system-reminder>...</system-reminder>` blocks.
+fn match_system_reminder_open(s: &str) -> Option<(usize, Option<&str>)> {
+    const PREFIX: &str = "<system-reminder";
+    if s.len() <= PREFIX.len()
+        || !s.as_bytes()[..PREFIX.len()].eq_ignore_ascii_case(PREFIX.as_bytes())
+    {
+        return None;
+    }
+    let rest = &s[PREFIX.len()..];
+    if rest.starts_with('>') {
+        return Some((PREFIX.len() + 1, None));
+    }
+    let first = rest.as_bytes()[0];
+    if !first.is_ascii_whitespace() {
+        return None;
+    }
+    let trimmed = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    if trimmed.len() < 4 || !trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"id=\"") {
+        return None;
+    }
+    let after_id = &trimmed[4..];
+    let quote_pos = after_id.find('"')?;
+    let id = &after_id[..quote_pos];
+    if !(16..=32).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let after_quote =
+        after_id[quote_pos + 1..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+    if !after_quote.starts_with('>') {
+        return None;
+    }
+    let consumed = s.len() - after_quote.len() + 1;
+    Some((consumed, Some(id)))
+}
+
+fn find_system_reminder_close(s: &str, expected_id: Option<&str>) -> Option<(usize, usize)> {
+    const CLOSE_PREFIX: &str = "</system-reminder";
+    let bytes = s.as_bytes();
+    let mut search_from = 0usize;
+    while search_from + CLOSE_PREFIX.len() < bytes.len() {
+        let Some(rel_lt) = bytes[search_from..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        let pos = search_from + rel_lt;
+        if pos + CLOSE_PREFIX.len() >= bytes.len() {
+            break;
+        }
+        if !bytes[pos..pos + CLOSE_PREFIX.len()].eq_ignore_ascii_case(CLOSE_PREFIX.as_bytes()) {
+            search_from = pos + 1;
+            continue;
+        }
+        let rest = &s[pos + CLOSE_PREFIX.len()..];
+        if expected_id.is_none() && rest.starts_with('>') {
+            return Some((pos, pos + CLOSE_PREFIX.len() + 1));
+        }
+        if let Some(want_id) = expected_id {
+            if rest.as_bytes()[0].is_ascii_whitespace() {
+                let trimmed = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+                if trimmed.len() >= 4 && trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"id=\"") {
+                    let after_id = &trimmed[4..];
+                    if let Some(qpos) = after_id.find('"') {
+                        let got_id = &after_id[..qpos];
+                        let after_q = after_id[qpos + 1..]
+                            .trim_start_matches(|c: char| c.is_ascii_whitespace());
+                        if got_id.eq_ignore_ascii_case(want_id) && after_q.starts_with('>') {
+                            let end = s.len() - after_q.len() + 1;
+                            return Some((pos, end));
+                        }
+                    }
+                }
+            }
+        }
+        search_from = pos + 1;
+    }
+    None
+}
+
+fn strip_system_reminders(text: &str, replacement: &str) -> String {
+    if !text.as_bytes().contains(&b'<') {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some(rel_lt) = bytes[pos..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        let idx = pos + rel_lt;
+        if let Some((open_len, open_id)) = match_system_reminder_open(&text[idx..]) {
+            let inner_start = idx + open_len;
+            if let Some((_, close_rel_end)) =
+                find_system_reminder_close(&text[inner_start..], open_id)
+            {
+                out.push_str(&text[last..idx]);
+                out.push_str(replacement);
+                pos = inner_start + close_rel_end;
+                last = pos;
+                continue;
+            }
+        }
+        pos = idx + 1;
+    }
+    if last == 0 {
+        return text.to_owned();
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// True when `text` consists solely of `<system-reminder>` blocks (bare or CC 2.1.337+ hex-ID).
 pub fn is_system_reminder_only(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return false;
     }
-    SYSTEM_REMINDER_RE
-        .replace_all(trimmed, "")
-        .trim()
-        .is_empty()
+    strip_system_reminders(trimmed, "").trim().is_empty()
 }
 
 /// Extract `(is_multi_turn, first_user_anchor)` from an Anthropic `messages` payload.
@@ -226,7 +338,7 @@ pub fn normalize_static_system_text(body: &Value) -> String {
     if raw.trim().is_empty() {
         return String::new();
     }
-    let s = SYSTEM_REMINDER_RE.replace_all(&raw, " ");
+    let s = strip_system_reminders(&raw, " ");
     let s = BILLING_HEADER_LINE_RE.replace_all(&s, " ");
     let s = DYNAMIC_DATE_LINE_RE.replace_all(&s, " ");
     let s = ISO_TIMESTAMP_RE.replace_all(&s, " ");
@@ -313,6 +425,57 @@ fn header_non_empty<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+fn is_claude_code_subagent_body(body: &Value) -> bool {
+    let Some(sys) = body.get("system") else {
+        return false;
+    };
+    let check_block = |text: &str| -> Option<bool> {
+        let m = BILLING_HEADER_PREFIX_RE.find(text)?;
+        Some(SUBAGENT_BILLING_FLAG_RE.is_match(m.as_str()))
+    };
+    match sys {
+        Value::String(s) => check_block(s).unwrap_or(false),
+        Value::Array(arr) => {
+            for item in arr {
+                let text = item
+                    .as_str()
+                    .or_else(|| item.get("text").and_then(Value::as_str))
+                    .unwrap_or("");
+                if let Some(is_sub) = check_block(text) {
+                    return is_sub;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn resolve_claude_code_agent_id(
+    headers: &HeaderMap,
+    body: &Value,
+    first_user_anchor: &str,
+) -> Option<CompactString> {
+    if let Some(h) = header_non_empty(headers, "x-claude-code-agent-id") {
+        return Some(CompactString::from(h));
+    }
+    if !is_claude_code_subagent_body(body) {
+        return None;
+    }
+    let instruction = first_user_anchor.trim();
+    if instruction.is_empty() || is_system_reminder_only(instruction) {
+        return None;
+    }
+    let digest = sha256(instruction.as_bytes());
+    let mut out = String::with_capacity(BODY_AGENT_ID_PREFIX.len() + 16);
+    out.push_str(BODY_AGENT_ID_PREFIX);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Some(CompactString::from(out))
+}
+
 fn extract_explicit_caller_session(
     explicit_metadata_session_id: &str,
     headers: &HeaderMap,
@@ -321,6 +484,11 @@ fn extract_explicit_caller_session(
     let meta = explicit_metadata_session_id.trim();
     if !meta.is_empty() {
         return Some(CompactString::from(meta));
+    }
+    for key in CALLER_SESSION_HEADER_KEYS {
+        if let Some(v) = header_non_empty(headers, key) {
+            return Some(CompactString::from(v));
+        }
     }
     for key in CALLER_SESSION_BODY_KEYS {
         if let Some(v) = body.get(*key).and_then(Value::as_str) {
@@ -340,10 +508,21 @@ fn extract_explicit_caller_session(
             }
         }
     }
-    for key in CALLER_SESSION_HEADER_KEYS {
-        if let Some(v) = header_non_empty(headers, key) {
-            return Some(CompactString::from(v));
+    if let Some(client_meta) = body.get("client_metadata").and_then(Value::as_object) {
+        for key in CALLER_SESSION_BODY_KEYS
+            .iter()
+            .chain(CALLER_SESSION_HEADER_KEYS.iter())
+        {
+            if let Some(v) = client_meta.get(*key).and_then(Value::as_str) {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    return Some(CompactString::from(trimmed));
+                }
+            }
         }
+    }
+    if let Some(v) = header_non_empty(headers, CODEX_WINDOW_HEADER_KEY) {
+        return Some(CompactString::from(v));
     }
     None
 }
@@ -353,7 +532,6 @@ fn extract_explicit_caller_session(
 pub fn resolve_scheduler_session_identity(
     input: &SessionIdentityInput<'_>,
 ) -> ResolvedSessionIdentity {
-    let agent_id = header_non_empty(input.headers, "x-claude-code-agent-id");
     let explicit_root = extract_explicit_caller_session(
         input.explicit_metadata_session_id,
         input.headers,
@@ -362,11 +540,12 @@ pub fn resolve_scheduler_session_identity(
     let is_ephemeral_probe = is_short_probe_request(input.body_json);
     let (is_multi_turn, first_user_anchor) = extract_first_user_anchor(input.body_json);
     let system_fp = static_system_fingerprint(input.body_json);
+    let agent_id = resolve_claude_code_agent_id(input.headers, input.body_json, &first_user_anchor);
 
     if let Some(root) = explicit_root {
         if let Some(aid) = agent_id {
             return ResolvedSessionIdentity {
-                session_id: derive_agent_session_id(&root, aid),
+                session_id: derive_agent_session_id(&root, &aid),
                 parent_session_id: Some(root),
                 session_id_source: Some(CompactString::const_new("subagent")),
                 generated: false,
@@ -404,7 +583,7 @@ pub fn resolve_scheduler_session_identity(
         let base_session = uuid_from_seed(&seed);
         if let Some(aid) = agent_id {
             return ResolvedSessionIdentity {
-                session_id: derive_agent_session_id(&base_session, aid),
+                session_id: derive_agent_session_id(&base_session, &aid),
                 parent_session_id: Some(base_session),
                 session_id_source: Some(CompactString::const_new("subagent")),
                 generated: true,
@@ -645,5 +824,104 @@ mod tests {
         assert_eq!(sub.session_id_source.as_deref(), Some("subagent"));
         assert_eq!(sub.parent_session_id.as_deref(), Some("sess-explicit-123"));
         assert_ne!(sub.session_id, "sess-explicit-123");
+    }
+
+    #[test]
+    fn cc_2_1_337_hex_id_reminders_and_subagent_body_derivation_match_node_ssot() {
+        // 1. Subagent UUID matches Node `uuidFromSeed("kin-claude-code-agent:" + root + "#" + agent)`
+        let expected = uuid_from_seed("kin-claude-code-agent:sess-root-1#agent-42");
+        assert_eq!(derive_agent_session_id("sess-root-1", "agent-42"), expected);
+
+        // 2. CC 2.1.337+ `<system-reminder id="<hex>">` in both `system` and `messages[0]`
+        //    stays stable across turns and never hijacks `first_user_anchor`.
+        let headers = HeaderMap::new();
+        let turn1 = json!({
+            "model": "claude-sonnet-4-6",
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.337; cch=aaaa1;"},
+                {"type": "text", "text": "Static workspace policy.\n<system-reminder id=\"0123456789abcdef0123\">turn 1 git status A</system-reminder id=\"0123456789abcdef0123\">"}
+            ],
+            "tools": [{"name": "Bash", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "<system-reminder id=\"fedcba9876543210fedc\">Today's date is 2026-12-08\n<system-reminder>nested</system-reminder></system-reminder id=\"fedcba9876543210fedc\">"},
+                    {"type": "text", "text": "Explain the retry policy"}
+                ]}
+            ]
+        });
+        let turn2 = json!({
+            "model": "claude-sonnet-4-6",
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.337; cch=bbbb2;"},
+                {"type": "text", "text": "Static workspace policy.\n<system-reminder id=\"abcdef0123456789abcd\">turn 2 git status B</system-reminder id=\"abcdef0123456789abcd\">"}
+            ],
+            "tools": [{"name": "Bash", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "<system-reminder id=\"11223344556677889900\">Today's date is 2026-12-09</system-reminder id=\"11223344556677889900\">"},
+                    {"type": "text", "text": "Explain the retry policy"}
+                ]},
+                {"role": "assistant", "content": "It uses exponential backoff."},
+                {"role": "user", "content": "Show the constants."}
+            ]
+        });
+        let r1 = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-cc-1",
+            pool_id: "pool-main",
+            api_key_id: "ak-1",
+            machine_id: Some("mach-1"),
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &turn1,
+        });
+        let r2 = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-cc-2",
+            pool_id: "pool-main",
+            api_key_id: "ak-1",
+            machine_id: Some("mach-1"),
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &turn2,
+        });
+        assert_eq!(r1.first_user_anchor, "Explain the retry policy");
+        assert_eq!(r1.static_system_fingerprint, r2.static_system_fingerprint);
+        assert_eq!(r1.session_id, r2.session_id);
+
+        // 3. Headerless subagent hop (`cc_is_subagent=true;` in billing line) derives distinct subagent session
+        let mut sub_headers = HeaderMap::new();
+        sub_headers.insert(
+            HeaderName::from_static("x-session-id"),
+            HeaderValue::from_static("sess-main-shared"),
+        );
+        let sub_body = json!({
+            "model": "claude-sonnet-4-6",
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.337; cc_entrypoint=cli; cc_is_subagent=true; cch=12345;"}
+            ],
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "<system-reminder id=\"00112233445566778899\">subagent context</system-reminder id=\"00112233445566778899\">"},
+                    {"type": "text", "text": "Audit worker/internal/egress"}
+                ]}
+            ]
+        });
+        let sub_res = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-sub-body",
+            pool_id: "pool-main",
+            api_key_id: "ak-1",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &sub_headers,
+            body_json: &sub_body,
+        });
+        assert_eq!(sub_res.session_id_source.as_deref(), Some("subagent"));
+        assert_eq!(
+            sub_res.parent_session_id.as_deref(),
+            Some("sess-main-shared")
+        );
+        assert_ne!(sub_res.session_id, "sess-main-shared");
     }
 }

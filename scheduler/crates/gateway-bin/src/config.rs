@@ -1,10 +1,11 @@
 use gateway_store::{
     DEFAULT_PG_CONNECT_TIMEOUT_MS, DEFAULT_PG_POOL_MAX, DEFAULT_REDIS_COMMAND_TIMEOUT_MS,
-    DEFAULT_REDIS_CONNECT_TIMEOUT_MS, DEFAULT_REDIS_KEY_PREFIX, DbBackend, StoreConfig,
+    DEFAULT_REDIS_CONNECT_TIMEOUT_MS, DEFAULT_REDIS_KEY_PREFIX, DbBackend, StoreConfig, StoreError,
     resolve_db_driver_from_env, resolve_pg_connect_timeout_ms_from_env,
     resolve_pg_database_url_from_env, resolve_pg_pool_max_from_env,
     resolve_redis_command_timeout_ms_from_env, resolve_redis_connect_timeout_ms_from_env,
-    resolve_redis_key_prefix_from_env, resolve_redis_url_from_env,
+    resolve_redis_key_prefix_from_env, resolve_redis_state_url_from_env,
+    resolve_redis_url_from_env,
 };
 use scheduler_proto::NodeType;
 use serde::{Deserialize, Serialize};
@@ -190,6 +191,7 @@ pub struct GatewayConfig {
     pub db_driver: DbBackend,
     pub database_url: Option<String>,
     pub redis_url: Option<String>,
+    pub redis_state_url: Option<String>,
     pub pg_pool_max: usize,
     pub pg_connect_timeout_ms: u64,
     pub redis_key_prefix: String,
@@ -230,9 +232,10 @@ impl Default for GatewayConfig {
             internal_token: generate_ephemeral_token(),
             dataplane_mode: DataplaneMode::Off,
             dataplane_platforms: DataplanePlatforms::off(),
-            db_driver: DbBackend::Sqlite,
+            db_driver: DbBackend::Postgres,
             database_url: None,
             redis_url: None,
+            redis_state_url: None,
             pg_pool_max: DEFAULT_PG_POOL_MAX,
             pg_connect_timeout_ms: DEFAULT_PG_CONNECT_TIMEOUT_MS,
             redis_key_prefix: DEFAULT_REDIS_KEY_PREFIX.to_owned(),
@@ -253,7 +256,7 @@ impl Default for GatewayConfig {
 }
 
 impl GatewayConfig {
-    pub fn from_env() -> Self {
+    pub fn from_env() -> Result<Self, StoreError> {
         let project_root = std::env::var("KIN_PROJECT_ROOT")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -331,7 +334,8 @@ impl GatewayConfig {
         }
         let database_url = resolve_pg_database_url_from_env();
         let redis_url = resolve_redis_url_from_env();
-        let db_driver = resolve_db_driver_from_env(database_url.as_deref());
+        let redis_state_url = resolve_redis_state_url_from_env();
+        let db_driver = resolve_db_driver_from_env()?;
         let pg_pool_max = resolve_pg_pool_max_from_env();
         let pg_connect_timeout_ms = resolve_pg_connect_timeout_ms_from_env();
         let redis_key_prefix = resolve_redis_key_prefix_from_env();
@@ -373,7 +377,7 @@ impl GatewayConfig {
         );
         let max_body_bytes = parse_max_body_env(std::env::var("KIN_MAX_BODY").ok().as_deref());
 
-        Self {
+        Ok(Self {
             project_root,
             data_dir,
             listen_host,
@@ -392,6 +396,7 @@ impl GatewayConfig {
             db_driver,
             database_url,
             redis_url,
+            redis_state_url,
             pg_pool_max,
             pg_connect_timeout_ms,
             redis_key_prefix,
@@ -408,7 +413,7 @@ impl GatewayConfig {
             rate_refill_per_sec,
             rate_capacity_explicit,
             max_body_bytes,
-        }
+        })
     }
 
     pub fn to_store_config(&self) -> StoreConfig {
@@ -418,6 +423,7 @@ impl GatewayConfig {
             db_driver: self.db_driver,
             database_url: self.database_url.clone(),
             redis_url: self.redis_url.clone(),
+            redis_state_url: self.redis_state_url.clone(),
             routing_file: self.routing_file.clone(),
             pg_pool_max: self.pg_pool_max,
             pg_connect_timeout_ms: self.pg_connect_timeout_ms,

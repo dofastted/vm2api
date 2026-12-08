@@ -1,5 +1,10 @@
 const AUTH_URL =
-  /https:\/\/(?:claude\.com\/cai|claude\.ai)\/oauth\/authorize\?[^\s\p{Cc}<>"']+/gu
+  /https:\/\/(?:claude\.com\/cai|claude\.ai|platform\.claude\.com)\/oauth\/authorize\?[^\s\p{Cc}<>"']+/gu
+// eslint-disable-next-line no-control-regex
+const OSC8_LINK = /\x1b\]8;[^;\x07\x1b]*;([^\x07\x1b]+)(?:\x07|\x1b\\)/g
+// eslint-disable-next-line no-control-regex
+const ANSI_CSI = /\x1b\[[0-?]*[ -/]*[@-~]/g
+const SHORT_AUTH_TOKEN = /^[A-Za-z0-9_-]{44,}$/
 const CALLBACK_ORIGINS: Record<string, true> = {
   'https://platform.claude.com': true,
   'https://console.anthropic.com': true,
@@ -7,16 +12,55 @@ const CALLBACK_ORIGINS: Record<string, true> = {
 const CODE_PART = /^[A-Za-z0-9._~+/%=-]+$/
 const URL_TAIL = 4096
 
+function isAllowedAuthOriginPath(parsed: URL): boolean {
+  if (parsed.username || parsed.password) return false
+  if (
+    parsed.origin === 'https://claude.com' &&
+    parsed.pathname === '/cai/oauth/authorize'
+  ) {
+    return true
+  }
+  return (
+    (parsed.origin === 'https://claude.ai' ||
+      parsed.origin === 'https://platform.claude.com') &&
+    parsed.pathname === '/oauth/authorize'
+  )
+}
+
+function isValidAuthUrl(candidate: string): boolean {
+  if (!candidate || /[\s\p{Cc}<>"']/u.test(candidate)) return false
+  let parsed: URL
+  try {
+    parsed = new URL(candidate)
+  } catch {
+    return false
+  }
+  if (!isAllowedAuthOriginPath(parsed)) return false
+  if (parsed.searchParams.get('state')) return true
+  const firstToken = parsed.search.slice(1).split('&')[0] || ''
+  return !firstToken.includes('=') && SHORT_AUTH_TOKEN.test(firstToken)
+}
+
 /** The manual authorize URL Claude prints or copies. */
 export function loginAuthUrl(raw = '', complete = true): string {
   const text = raw.replace(/&\r?\n[ \t]*(?=[\w-]+=)/g, '&')
+  let oscUrl = ''
+  for (const match of text.matchAll(OSC8_LINK)) {
+    const candidate = match[1]
+    if (isValidAuthUrl(candidate)) oscUrl = candidate
+  }
+  if (oscUrl) return oscUrl
+
+  const plain = text
+    .replace(ANSI_CSI, '')
+    .replace(/&\r?\n[ \t]*(?=[\w-]+=)/g, '&')
   let url = ''
-  for (const match of text.matchAll(AUTH_URL)) {
+  for (const match of plain.matchAll(AUTH_URL)) {
     // A WebSocket boundary is not a URL boundary. Wait for the next chunk.
-    if (!complete && (match.index ?? 0) + match[0].length === text.length)
+    if (!complete && (match.index ?? 0) + match[0].length === plain.length)
       continue
     const candidate = match[0].replace(/[)\]}>.,]+$/, '')
-    if (!new URL(candidate).searchParams.get('state')) continue
+    if (!isValidAuthUrl(candidate)) continue
     url = candidate
   }
   return url
@@ -74,6 +118,7 @@ export type LoginCommit = {
 }
 
 type TerminalFrame =
+  | { t: 'pong' }
   | { t: 'exit'; code?: number | null }
   | { t: 'error'; message: string }
   | { t: 'login'; result: LoginCommit }
@@ -87,6 +132,7 @@ export function parseTerminalFrame(raw: string): TerminalFrame | null {
     return null
   }
   if (!value || typeof value !== 'object' || !('t' in value)) return null
+  if (value.t === 'pong') return { t: 'pong' }
   if (value.t === 'error') {
     return {
       t: 'error',
@@ -125,4 +171,29 @@ export function parseTerminalFrame(raw: string): TerminalFrame | null {
       },
     },
   }
+}
+
+/** Format WebSocket close diagnostics without exposing raw protocol internals. */
+export function formatTerminalCloseNote(
+  event: { code?: number; reason?: string; wasClean?: boolean },
+  officialLogin = false
+): string {
+  const code =
+    typeof event.code === 'number' && event.code > 0 ? event.code : null
+  const reason = typeof event.reason === 'string' ? event.reason.trim() : ''
+  const detail =
+    code !== null
+      ? reason
+        ? `code ${code}：${reason}`
+        : `code ${code}`
+      : reason
+  if (officialLogin) {
+    const base = event.wasClean ? '授权未确认' : '终端连接中断，请重新连接'
+    return detail ? `${base}（${detail}）` : base
+  }
+  if (!event.wasClean) {
+    return detail ? `终端连接中断（${detail}）` : '终端连接中断'
+  }
+  if (code !== null && code !== 1000) return detail
+  return reason
 }

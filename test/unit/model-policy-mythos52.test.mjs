@@ -1,6 +1,6 @@
 import test, { after, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import {
   familyOfModelId,
@@ -31,8 +31,8 @@ const model = 'claude-mythos-5-2'
 const dotted = 'claude-mythos-5.2'
 const fable = 'claude-fable-5-2'
 
-const databaseFixture = await openTestDatabase({ global: true })
-after(() => databaseFixture.close())
+openDatabase({ dbPath: ':memory:' })
+after(() => closeDatabase())
 beforeEach(() => {
   new SettingsRepo().set('model_policy', seedDefaultPolicy())
   loadModelPolicy({ force: true })

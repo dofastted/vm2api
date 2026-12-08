@@ -5,10 +5,6 @@ import os from 'node:os'
 import path from 'node:path'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 
-import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
-
-useGlobalTestDatabase()
-
 function makePool() {
   const pool = new ProxyPool({ dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'kin-px-upd-')) })
   pool.stopScheduler()
@@ -141,7 +137,7 @@ test('snapshot 回归：列表接口永不返回账密', () => {
   assert.doesNotMatch(s, /alice|s3cret|socks5:\/\//, 'GET /proxies 的载荷不得含账密')
 })
 
-test('update: 只改代理名称不动连接字段，也不要求重载槽位；重开后名称仍在', async () => {
+test('update: 只改代理名称不动连接字段，也不要求重载槽位；重开后名称仍在', () => {
   const pool = makePool()
   const p = seed(pool)
   const r = pool.update(p.id, { label: '  东京-2 号机  ' })
@@ -149,7 +145,6 @@ test('update: 只改代理名称不动连接字段，也不要求重载槽位；
   assert.equal(r.connection_changed, false)
   assert.equal(r.proxy.label, '东京-2 号机')
   assert.equal(p.raw, 'socks5://alice:s3cret@1.2.3.4:1080', '只改名称不应改写 raw')
-  await pool.flush()
   pool.load()
   assert.equal(pool.state.proxies[0].label, '东京-2 号机')
   assert.equal(pool.snapshot().proxies[0].label, '东京-2 号机')
@@ -220,15 +215,13 @@ test('importLines: defaultScheme 只作用于未写协议的行', () => {
   assert.equal(pool.importLines('1.1.1.1:8080').added, 1)
 })
 
-test('update: 从库加载后改 scheme，重开仍是新协议（protocol 列不被旧值覆盖）', async () => {
+test('update: 从库加载后改 scheme，重开仍是新协议（protocol 列不被旧值覆盖）', () => {
   const pool = makePool()
   seed(pool)
-  await pool.flush()
   pool.load()
   const p = pool.state.proxies[0]
   assert.equal(p.protocol, 'socks5', '前提：库里加载的行带 protocol 列')
   assert.equal(pool.update(p.id, { scheme: 'http' }).ok, true)
-  await pool.flush()
   pool.load()
   assert.equal(pool.state.proxies[0].scheme, 'http')
 })

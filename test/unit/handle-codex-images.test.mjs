@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { Readable } from 'node:stream'
 import { handleCodexImages } from '../../src/lib/protocol/handle-codex.mjs'
 import { CODEX_IMAGE_EDITS_URL, CODEX_IMAGE_GENERATIONS_URL } from '../../src/lib/protocol/codex-models.mjs'
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 import { loadGptModelPolicy, saveGptModelPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
@@ -128,15 +128,14 @@ async function images({ kind = 'generations', body, headers = {}, ops = {} } = {
   return { res, logBag, stats }
 }
 
-let databaseFixture
-beforeEach(async () => {
-  databaseFixture = await openTestDatabase({ global: true })
+beforeEach(() => {
+  openDatabase({ dbPath: ':memory:' })
   loadGptModelPolicy({ force: true })
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-images-'))
 })
 
-afterEach(async () => {
-  await databaseFixture.close()
+afterEach(() => {
+  closeDatabase()
   loadGptModelPolicy({ force: true })
   fs.rmSync(root, { recursive: true, force: true })
 })
@@ -470,11 +469,8 @@ test('images parks explicit 401/403 revocation, handles org disable, and rewrite
     return responses[idx] || upstream(200, { created: 1, data: [] })
   }
   const { res } = await images({ ops: { fetchImpl } })
-  // The endpoint must stop at the three-account cap even though a fourth slot would succeed.
-  assert.equal(res.statusCode, 403)
-  assert.equal(res.body.error.code, 'workspace_deactivated')
-  assert.equal(new Set(seen).size, 3)
-  assert.equal(seen.length, 3)
+  assert.equal(res.statusCode, 200)
+  assert.equal(seen.length, 4)
   assert.equal(getVm(root, seen[0]).unschedulable?.reason, 'oauth_revoked')
   assert.equal(getVm(root, seen[1]).unschedulable?.reason, 'oauth_revoked')
   assert.equal(getVm(root, seen[2]).unschedulable?.reason, 'organization_disabled')

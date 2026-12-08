@@ -9,7 +9,8 @@ use gateway_store::{ApiKeyAuthRecord, WindowQuotaState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const BUILTIN_PRICE_SOURCE: &str = "builtin";
 pub const BUILTIN_PRICE_VERSION: &str = "builtin-2026-10-14";
@@ -629,12 +630,29 @@ fn active_window_used(win: &WindowQuotaState, duration_ms: u64, now_ms: u64) -> 
 }
 
 /// Determine whether `BillingDelta::force_sync_flush` must be set to prevent quota oversell:
-/// - Request-count quota `quota_requests > 0 && quota_requests_used + 1 >= quota_requests`; OR
-/// - Total `quota_limit > 0 && quota_used + cost_usd >= quota_limit`; OR
+/// - Total `quota_limit > 0 && quota_used + cost_usd >= quota_limit`;
+/// - Request-count quota `quota_requests > 0 && quota_requests_used + requests >= quota_requests`; OR
 /// - Any active rolling spend window (`5h`, `1d`, `7d`) with `limit > 0` reaches >= 95% of `limit`.
 pub fn should_force_sync_flush(api_key: &ApiKeyAuthRecord, cost_usd: f64, now_ms: u64) -> bool {
-    let (req_limit, req_used) = gateway_store::extract_request_quota(api_key);
-    if req_limit > 0 && req_used.saturating_add(1) >= req_limit {
+    should_force_sync_flush_for_request(api_key, cost_usd, 1, now_ms)
+}
+
+/// Request-aware variant of [`should_force_sync_flush`] accounting for `quota_requests` caps.
+pub fn should_force_sync_flush_for_request(
+    api_key: &ApiKeyAuthRecord,
+    cost_usd: f64,
+    requests: u64,
+    now_ms: u64,
+) -> bool {
+    let req_limit = api_key.effective_quota_requests();
+    let req_delta = i64::try_from(requests).unwrap_or(i64::MAX);
+    if req_limit > 0
+        && req_delta > 0
+        && api_key
+            .effective_quota_requests_used()
+            .saturating_add(req_delta)
+            >= req_limit
+    {
         return true;
     }
     if !cost_usd.is_finite() || cost_usd <= 0.0 {
@@ -2975,9 +2993,25 @@ fn group_advisor_usage(entries: &[AdvisorIterationUsage]) -> Vec<AdvisorIteratio
         .collect()
 }
 
+fn snapshot_from_settings_json(
+    overrides_json: Option<&serde_json::Value>,
+    models_dev_json: Option<&serde_json::Value>,
+) -> PriceCatalogSnapshot {
+    let overrides_raw = overrides_json
+        .and_then(|v| v.as_object())
+        .map(|obj| obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    PriceCatalogSnapshot {
+        overrides_raw,
+        models_dev_raw: models_dev_json.cloned(),
+    }
+}
+
 /// Thread-safe three-layer price catalog (`override > models.dev > builtin`).
 pub struct PriceCatalog {
     compiled: ArcSwap<CompiledCatalog>,
+    refresh_seq: AtomicU64,
+    commit_lock: Mutex<()>,
 }
 
 impl Default for PriceCatalog {
@@ -2992,10 +3026,14 @@ impl PriceCatalog {
             compiled: ArcSwap::from_pointee(CompiledCatalog::from_snapshot(
                 PriceCatalogSnapshot::default(),
             )),
+            refresh_seq: AtomicU64::new(0),
+            commit_lock: Mutex::new(()),
         }
     }
 
     pub fn update_snapshot(&self, snapshot: PriceCatalogSnapshot) {
+        let _guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.refresh_seq.fetch_add(1, Ordering::SeqCst);
         self.compiled
             .store(Arc::new(CompiledCatalog::from_snapshot(snapshot)));
     }
@@ -3004,19 +3042,35 @@ impl PriceCatalog {
         Arc::clone(&self.compiled.load().raw)
     }
 
+    /// Reserve a monotonic refresh sequence token before an async DB read so an older
+    /// overlapping refresh cannot clobber a newer `PriceCatalog` snapshot.
+    pub fn begin_refresh(&self) -> u64 {
+        self.refresh_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Commit settings JSON read for `seq` if no newer refresh or manual update superseded it.
+    pub fn commit_settings_json(
+        &self,
+        seq: u64,
+        overrides_json: Option<&serde_json::Value>,
+        models_dev_json: Option<&serde_json::Value>,
+    ) -> bool {
+        let _guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.refresh_seq.load(Ordering::SeqCst) != seq {
+            return false;
+        }
+        let snapshot = snapshot_from_settings_json(overrides_json, models_dev_json);
+        self.compiled
+            .store(Arc::new(CompiledCatalog::from_snapshot(snapshot)));
+        true
+    }
+
     pub fn update_from_settings_json(
         &self,
         overrides_json: Option<&serde_json::Value>,
         models_dev_json: Option<&serde_json::Value>,
     ) {
-        let overrides_raw = overrides_json
-            .and_then(|v| v.as_object())
-            .map(|obj| obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-            .unwrap_or_default();
-        self.update_snapshot(PriceCatalogSnapshot {
-            overrides_raw,
-            models_dev_raw: models_dev_json.cloned(),
-        });
+        self.update_snapshot(snapshot_from_settings_json(overrides_json, models_dev_json));
     }
 
     fn resolve_layers_in(
@@ -4274,6 +4328,7 @@ mod tests {
             window_1d: WindowQuotaState::default(),
             window_7d: WindowQuotaState::default(),
             max_concurrency: None,
+            ..Default::default()
         };
         assert!(!should_force_sync_flush(&rec, 0.0, 1_700_000_000_000));
         rec.tier_policy = Some(json!({
@@ -4282,5 +4337,31 @@ mod tests {
         }));
         // Even on $0.00 / unpriced requests, hitting `quota_requests` must force a synchronous flush.
         assert!(should_force_sync_flush(&rec, 0.0, 1_700_000_000_000));
+    }
+
+    #[test]
+    fn stale_refresh_sequence_does_not_clobber_newer_override_snapshot() {
+        let cat = PriceCatalog::new();
+        let stale_seq = cat.begin_refresh();
+        let newer_seq = cat.begin_refresh();
+        let overrides = json!({
+            "anthropic/claude-sonnet-4-6": {"input": 10.0, "output": 40.0, "cache_read": 1.0}
+        });
+        assert!(cat.commit_settings_json(newer_seq, Some(&overrides), None));
+        assert!(!cat.commit_settings_json(stale_seq, None, None));
+        let resolved = cat.resolve_price("claude-sonnet-4-6", 0).unwrap();
+        assert_eq!(resolved.source, "override");
+    }
+
+    #[test]
+    fn p2_should_force_sync_flush_on_quota_requests_cap() {
+        let mut key = ApiKeyAuthRecord {
+            quota_requests: 10,
+            quota_requests_used: 8,
+            ..Default::default()
+        };
+        assert!(!should_force_sync_flush_for_request(&key, 0.0, 1, 1000));
+        key.quota_requests_used = 9;
+        assert!(should_force_sync_flush_for_request(&key, 0.0, 1, 1000));
     }
 }

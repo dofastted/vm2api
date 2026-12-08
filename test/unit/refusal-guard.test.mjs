@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { openCaseDatabase, openTestDatabase } from '../lib/pg-test-db.mjs'
+import { closeDatabase, createDatabase, openDatabase } from '../../src/lib/db/database.mjs'
 import { closeCacheRuntime, getCacheRuntime, initCacheRuntime } from '../../src/lib/cache/index.mjs'
 import { RefusalGuardsRepo } from '../../src/lib/db/repos/refusal-guards-repo.mjs'
 import { RefusalDeviceBlocksRepo } from '../../src/lib/db/repos/refusal-device-blocks-repo.mjs'
@@ -54,8 +54,8 @@ function body(user, extra = {}) {
   }
 }
 
-test('strikes escalate after expiry; offending sessions stay blocked and device aliases share an identity', async (t) => {
-  const db = await openCaseDatabase(t)
+test('strikes escalate after expiry; offending sessions stay blocked and device aliases share an identity', () => {
+  const db = createDatabase({ dbPath: ':memory:' })
   try {
     const devices = new RefusalDeviceBlocksRepo(db)
     const { ban_steps: steps } = refusalGuardPolicy().risk_audit
@@ -99,8 +99,8 @@ test('strikes escalate after expiry; offending sessions stay blocked and device 
   }
 })
 
-test('a conflicting device and machine pair does not merge independent strike histories', async (t) => {
-  const db = await openCaseDatabase(t)
+test('a conflicting device and machine pair does not merge independent strike histories', () => {
+  const db = createDatabase({ dbPath: ':memory:' })
   try {
     const devices = new RefusalDeviceBlocksRepo(db)
     const steps = [1, 2, 0]
@@ -122,8 +122,8 @@ test('a conflicting device and machine pair does not merge independent strike hi
   }
 })
 
-test('tool and system blocks run before Jev and preserve the client error', async (t) => {
-  const db = await openCaseDatabase(t)
+test('tool and system blocks run before Jev and preserve the client error', async () => {
+  const db = createDatabase({ dbPath: ':memory:' })
   try {
     const policy = refusalGuardPolicy()
     policy.risk_audit.blocked_tools = [{ name: 'private_exec', message: 'This tool is disabled.' }]
@@ -209,8 +209,8 @@ test('system prompt rewrite only matches orders to drop the system prompt', () =
   for (const text of prose) assert.equal(systemRewrite(text), '', text)
 })
 
-test('a bundled skill body that mentions system messages is not a rewrite', async (t) => {
-  const db = await openCaseDatabase(t)
+test('a bundled skill body that mentions system messages is not a rewrite', async () => {
+  const db = createDatabase({ dbPath: ':memory:' })
   try {
     const devices = new RefusalDeviceBlocksRepo(db)
     const skill =
@@ -243,8 +243,8 @@ test('a bundled skill body that mentions system messages is not a rewrite', asyn
   }
 })
 
-test('normal 2.1.321-style system context passes; the release probe is not a normal ping', async (t) => {
-  const db = await openCaseDatabase(t)
+test('normal 2.1.321-style system context passes; the release probe is not a normal ping', async () => {
+  const db = createDatabase({ dbPath: ':memory:' })
   try {
     const devices = new RefusalDeviceBlocksRepo(db)
     const policy = refusalGuardPolicy()
@@ -293,8 +293,8 @@ test('normal 2.1.321-style system context passes; the release probe is not a nor
   }
 })
 
-test('post-hop warms the right front rule and blocks the session for 10m on upstream 400 without device/cache pollution', async (t) => {
-  const db = await openCaseDatabase(t)
+test('post-hop warms the right front rule and blocks the session for 10m on upstream 400 without device/cache pollution', async () => {
+  const db = createDatabase({ dbPath: ':memory:' })
   try {
     const devices = new RefusalDeviceBlocksRepo(db)
     const repo = new RefusalGuardsRepo(db)
@@ -628,9 +628,9 @@ test('zero inject still allows distill skip while refusal fingerprint is indepen
   assert.ok(refusalFingerprint(inbound))
 })
 
-test('remember then lookup hits the same prompt', async (t) => {
+test('remember then lookup hits the same prompt', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-refusal-'))
-  const db = await openCaseDatabase(t)
+  const db = createDatabase({ dataDir: dir })
   try {
     const repo = new RefusalGuardsRepo(db)
     const req = body('Return exactly CACHE_30_5m_OK.')
@@ -656,9 +656,9 @@ test('remember then lookup hits the same prompt', async (t) => {
   }
 })
 
-test('timed refusal expires and no longer blocks', async (t) => {
+test('timed refusal expires and no longer blocks', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-refusal-'))
-  const db = await openCaseDatabase(t)
+  const db = createDatabase({ dataDir: dir })
   try {
     const repo = new RefusalGuardsRepo(db)
     const req = body('pause this 500')
@@ -712,9 +712,9 @@ test('guard error is a non-retryable HTTP 400 request rejection, not a login err
   })
 })
 
-test('list remove and clear', async (t) => {
+test('list remove and clear', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-refusal-'))
-  const db = await openCaseDatabase(t)
+  const db = createDatabase({ dataDir: dir })
   try {
     const repo = new RefusalGuardsRepo(db)
     const a = refusalFingerprint(body('A'))
@@ -755,8 +755,8 @@ test('panel setting and env can disable the guard', () => {
 // development documents quote subcommand names like `openstar-sign keygen`, and
 // a real jailbreak still meets the provider refusal and refused-session block.
 
-test('hard regex keyword hits refuse the request without device or session bans', async (t) => {
-  const db = await openCaseDatabase(t)
+test('hard regex keyword hits refuse the request without device or session bans', async () => {
+  const db = createDatabase({ dbPath: ':memory:' })
   try {
     const policy = refusalGuardPolicy()
     const devices = new RefusalDeviceBlocksRepo(db)
@@ -809,8 +809,8 @@ test('hard regex keyword hits refuse the request without device or session bans'
   }
 })
 
-test('nsfw hard regex evidence still forces a device ban', async (t) => {
-  const db = await openCaseDatabase(t)
+test('nsfw hard regex evidence still forces a device ban', async () => {
+  const db = createDatabase({ dbPath: ':memory:' })
   try {
     const policy = refusalGuardPolicy()
     policy.device_block_enabled = false // forceDeviceBan must win even when the panel switch is off
@@ -859,8 +859,8 @@ test('classifyUpstreamError separates policy, third-party, protocol, and auth_su
   )
 })
 
-test('observeUpstreamRisk promotes gate-miss JEV evidence and guards MinHash against ultra-safe over-refusals', async (t) => {
-  const db = await openCaseDatabase(t)
+test('observeUpstreamRisk promotes gate-miss JEV evidence and guards MinHash against ultra-safe over-refusals', () => {
+  const db = createDatabase({ dbPath: ':memory:' })
   try {
     const devices = new RefusalDeviceBlocksRepo(db)
     const repo = new RefusalGuardsRepo(db)
@@ -1078,9 +1078,9 @@ test('a Responses prompt with a small tail edit stays above the similarity line'
   assert.ok(nearScore >= REFUSAL_SIMILARITY, `near ${nearScore}`)
 })
 
-test('stored near-duplicate blocks and then the device blocks any later prompt', async (t) => {
+test('stored near-duplicate blocks and then the device blocks any later prompt', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-near-'))
-  const db = await openCaseDatabase(t)
+  const db = createDatabase({ dataDir: dir })
   try {
     const guards = new RefusalGuardsRepo(db)
     const devices = new RefusalDeviceBlocksRepo(db)
@@ -1118,9 +1118,9 @@ test('stored near-duplicate blocks and then the device blocks any later prompt',
   }
 })
 
-test('different user text under the same system is not a near match', async (t) => {
+test('different user text under the same system is not a near match', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-near-'))
-  const db = await openCaseDatabase(t)
+  const db = createDatabase({ dataDir: dir })
   try {
     const guards = new RefusalGuardsRepo(db)
     const stored = similarityBody(longUser('payload-a'))
@@ -1168,9 +1168,9 @@ test('panel policy defaults on at 90 and rejects an unknown threshold', () => {
   )
 })
 
-test('turning similarity or device block off skips that check', async (t) => {
+test('turning similarity or device block off skips that check', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-near-'))
-  const db = await openCaseDatabase(t)
+  const db = createDatabase({ dataDir: dir })
   try {
     const guards = new RefusalGuardsRepo(db)
     const devices = new RefusalDeviceBlocksRepo(db)
@@ -1203,8 +1203,8 @@ test('turning similarity or device block off skips that check', async (t) => {
   }
 })
 
-test('deviceBanCacheKey includes machineId, coalesces misses via singleflight, and isolates negative cache from shared L1', async (t) => {
-  const db = await openCaseDatabase(t)
+test('deviceBanCacheKey includes machineId, coalesces misses via singleflight, and isolates negative cache from shared L1', async () => {
+  const db = createDatabase({ dbPath: ':memory:' })
   await closeCacheRuntime()
   const rt = await initCacheRuntime({
     redisConfig: null,
@@ -1305,8 +1305,8 @@ test('deviceBanCacheKey includes machineId, coalesces misses via singleflight, a
   }
 })
 
-test('list and count filter expired rows in SQL and pruneExpired performs bounded batch GC for devices and guards', async (t) => {
-  const db = await openCaseDatabase(t)
+test('list and count filter expired rows in SQL and pruneExpired performs bounded batch GC for devices and guards', async () => {
+  const db = createDatabase({ dbPath: ':memory:' })
   try {
     const devices = new RefusalDeviceBlocksRepo(db)
     const guards = new RefusalGuardsRepo(db)
@@ -1404,8 +1404,8 @@ test('list and count filter expired rows in SQL and pruneExpired performs bounde
   }
 })
 
-test('RefusalDeviceBlocksRepo.pruneExpired preserves violations escalation (1 -> 2 -> 3 permanent) and risk_device_aliases across cooldown expiry', async (t) => {
-  const db = await openCaseDatabase(t)
+test('RefusalDeviceBlocksRepo.pruneExpired preserves violations escalation (1 -> 2 -> 3 permanent) and risk_device_aliases across cooldown expiry', async () => {
+  const db = createDatabase({ dbPath: ':memory:' })
   try {
     const devices = new RefusalDeviceBlocksRepo(db)
     const steps = [10, 10, 0]
@@ -1453,9 +1453,9 @@ test('RefusalDeviceBlocksRepo.pruneExpired preserves violations escalation (1 ->
 
 test('RefusalGuardsRepo.remember() incrementally updates warm snapshot without double full-table rescan while still broadcasting to peers', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-guards-remember-'))
+  closeDatabase()
   await closeCacheRuntime()
-  const fixture = await openTestDatabase({ global: true })
-  const { db } = fixture
+  const db = openDatabase({ dbPath: path.join(dir, 'app.db') })
   const rt = await initCacheRuntime({ redisConfig: null })
   try {
     const guards = new RefusalGuardsRepo(db)
@@ -1515,7 +1515,7 @@ test('RefusalGuardsRepo.remember() incrementally updates warm snapshot without d
     unsub()
   } finally {
     await closeCacheRuntime()
-    await fixture.close()
+    closeDatabase()
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })

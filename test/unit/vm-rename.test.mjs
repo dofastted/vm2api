@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { openCaseDatabase } from '../lib/pg-test-db.mjs'
+import { closeDatabase, getDb, openDatabase } from '../../src/lib/db/database.mjs'
 import { AccountRuntimeRepo } from '../../src/lib/db/repos/account-runtime-repo.mjs'
 import { AccountsRepo } from '../../src/lib/db/repos/accounts-repo.mjs'
 import { ApiKeysRepo } from '../../src/lib/db/repos/api-keys-repo.mjs'
@@ -78,13 +78,14 @@ test('renameVmId refuses an invalid id without writing', () => {
   }
 })
 
-test('renameVmId and retargetVmId update PostgreSQL references atomically when DB is open', async (t) => {
+test('renameVmId and retargetVmId update all SQLite tables atomically when DB is open', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-rename-db-'))
   const dataDir = path.join(root, 'data')
   fs.mkdirSync(dataDir, { recursive: true })
   const now = new Date().toISOString()
   try {
-    const db = await openCaseDatabase(t, { global: true })
+    openDatabase({ dataDir })
+    const db = getDb()
     new VmsRepo(db).upsertFromVmJson({ id: 'slot-a', name: 'Slot A', status: 'stopped', created_at: now })
     new AccountsRepo(db).insert({ account_id: 'acc-1', vm_id: 'slot-a', created_at: now, updated_at: now })
     new AccountRuntimeRepo(db).upsert({ account_id: 'acc-1', vm_id: 'slot-a', status: 'ready', updated_at: now })
@@ -130,10 +131,11 @@ test('renameVmId and retargetVmId update PostgreSQL references atomically when D
     assert.deepEqual(vmPools.get(pool.id).vm_ids, ['slot-b'])
     assert.deepEqual(JSON.parse(new ApiKeysRepo(db).getById('k-1').allowed_vms), ['slot-b', 'slot-keep'])
 
-    // Direct retargetVmId call must update the same references
+    // Direct retargetVmId call must also succeed on SQLite (no db.transaction TypeError)
     retargetVmId('slot-b', 'slot-c')
     assert.equal(new AccountsRepo(db).get('acc-1').vm_id, 'slot-c')
   } finally {
+    closeDatabase()
     fs.rmSync(root, { recursive: true, force: true })
   }
 })

@@ -289,6 +289,8 @@ pub struct GeminiWafConfig {
     pub escape_slashes: SlashEscapeMode,
     #[serde(default)]
     pub replacement_rules: Vec<ReplacementRule>,
+    #[serde(default)]
+    pub acp_admission_v1: bool,
     #[serde(default = "default_min_data_url_bytes")]
     pub min_data_url_bytes: usize,
 }
@@ -317,6 +319,7 @@ impl Default for GeminiWafConfig {
             waf_custom_rules: Vec::new(),
             escape_slashes: SlashEscapeMode::None,
             replacement_rules: Vec::new(),
+            acp_admission_v1: false,
             min_data_url_bytes: DEFAULT_TEXT_DATA_URL_MIN_BYTES,
         }
     }
@@ -404,6 +407,9 @@ impl GeminiWafConfig {
             if min_b >= 128 {
                 self.min_data_url_bytes = min_b as usize;
             }
+        }
+        if let Some(acp_adm) = extract_acp_admission_flag(obj) {
+            self.acp_admission_v1 = acp_adm;
         }
     }
 
@@ -825,52 +831,123 @@ impl GeminiWafPreSanitizer {
         cfg
     }
 
-    /// Step A (C5): Detect `agy_cli` origin or Antigravity `<identity>` leading anchor, strip
-    /// official host prompt blocks, and return whether `contents` System-track WAF is exempted.
+    /// Step A (C5): Strip inbound official host/CLI prompts (Antigravity, Gemini CLI,
+    /// and when WAF/strict_pure is active, Claude Code & Codex boilerplate) across
+    /// `DirectivePos::Leading`, `DirectivePos::AfterItem`, and user `<system-reminder>` /
+    /// context items BEFORE Step B placement/mode gates, while preserving concatenated custom text.
+    ///
+    /// Returns `true` ONLY for verified `ClientOrigin::AgyCli` requests (`skip_contents_system_waf`
+    /// in Step D non-official `contents[]` WAF); NEVER bypasses Step B (`apply_step_b_with_config`)
+    /// or conflates `agy_cli_strip` with `strict_pure` (#2989 / #3006).
     pub fn apply_agy_cli_strip(&self, draft: &mut AttemptDraft) -> bool {
+        let cfg = self.resolve_effective_config(draft);
         let origin_is_agy = draft.facts().client_origin.is_agy_cli();
-        let dir_has_agy = draft.directives().iter().any(|d| {
-            d.position == DirectivePos::Leading
-                && (d.origin
-                    == DirectiveOrigin::OfficialHarness(OfficialHarnessKind::AgyCliIdentity)
-                    || is_agy_cli_system_text(&d.text))
-        });
-        let first_asst = draft.first_assistant_index().unwrap_or(draft.items().len());
-        let item_has_agy = draft.items()[..first_asst].iter().any(|it| {
-            it.role == FlatRole::User
-                && it.is_system_context
-                && matches!(&it.block, FlatBlock::Text { text, .. } if is_agy_cli_system_text(text))
-        });
+        let strip_cc_codex =
+            cfg.waf_enabled || cfg.inbound_system_mode == InboundSystemMode::StrictPure;
 
-        let is_agy = origin_is_agy || dir_has_agy || item_has_agy;
-        if !is_agy {
-            return false;
+        // 1. Strip official prompts from ALL directives (`Leading` AND `AfterItem`), preserving
+        //    mixed custom instructions and `turn_controls` metadata.
+        let mut dir_updates: Vec<Option<String>> = Vec::with_capacity(draft.directives().len());
+        let mut any_dir_mutated = false;
+        for dir in draft.directives() {
+            let is_agy_origin =
+                dir.origin == DirectiveOrigin::OfficialHarness(OfficialHarnessKind::AgyCliIdentity);
+            let is_cc_origin = matches!(
+                dir.origin,
+                DirectiveOrigin::OfficialHarness(
+                    OfficialHarnessKind::TopSystemBoilerplate
+                        | OfficialHarnessKind::OfficialEnvBlock
+                        | OfficialHarnessKind::OfficialAttributionBlock
+                )
+            );
+            let stripped = strip_inbound_official_text(&dir.text, strip_cc_codex);
+            let next = if is_agy_origin && is_agy_cli_system_text(&stripped) {
+                String::new()
+            } else if is_cc_origin && strip_cc_codex && stripped == dir.text {
+                // Pure official CC/Env/Attribution block that did not carry mixed custom remainder.
+                String::new()
+            } else {
+                stripped
+            };
+            if next != dir.text {
+                any_dir_mutated = true;
+                dir_updates.push(Some(next));
+            } else {
+                dir_updates.push(None);
+            }
+        }
+        if any_dir_mutated {
+            let dirs = draft.directives_mut();
+            let mut idx = 0usize;
+            dirs.retain_mut(|dir| {
+                if let Some(updated) = dir_updates[idx].take() {
+                    dir.text = updated;
+                    // RC-3: When official boilerplate is peeled off an `OfficialHarness` directive
+                    // and custom user instructions remain, downgrade `dir.origin` so downstream
+                    // builders (`GeminiNativeBuilder::fill`) preserve the non-official remainder.
+                    if !dir.text.trim().is_empty()
+                        && matches!(dir.origin, DirectiveOrigin::OfficialHarness(_))
+                    {
+                        dir.origin = match dir.position {
+                            DirectivePos::Leading => DirectiveOrigin::CustomSystem,
+                            DirectivePos::AfterItem(_) => DirectiveOrigin::MidTurnContext,
+                        };
+                    }
+                }
+                idx += 1;
+                !dir.text.trim().is_empty()
+                    || dir
+                        .turn_controls
+                        .as_ref()
+                        .is_some_and(|tc| tc.has_any_control())
+            });
         }
 
-        if draft
-            .directives()
-            .iter()
-            .any(|d| d.position == DirectivePos::Leading)
-        {
-            draft
-                .directives_mut()
-                .retain(|d| d.position != DirectivePos::Leading);
+        // 2. Strip official prompts inside user-message `is_system_context` items and paired
+        //    `<system-reminder>` / context envelopes across ALL turns (`..len()`), keeping fenced
+        //    code and benign custom prose intact.
+        let mut item_updates: Vec<(usize, String)> = Vec::new();
+        for (idx, it) in draft.items().iter().enumerate() {
+            if it.readonly_protected || it.role != FlatRole::User {
+                continue;
+            }
+            if let FlatBlock::Text {
+                text,
+                signature: None,
+            } = &it.block
+            {
+                let cleaned = strip_inbound_official_from_user_item(
+                    text,
+                    it.is_system_context,
+                    strip_cc_codex,
+                );
+                if cleaned != *text {
+                    item_updates.push((idx, cleaned));
+                }
+            }
         }
-
-        if item_has_agy {
-            retain_items_with_remap(draft, |idx, it| {
-                if idx < first_asst
-                    && it.role == FlatRole::User
-                    && it.is_system_context
-                    && matches!(&it.block, FlatBlock::Text { text, .. } if is_agy_cli_system_text(text))
-                {
-                    return false;
+        if !item_updates.is_empty() {
+            let items = draft.items_mut();
+            for (idx, updated) in item_updates {
+                if let FlatBlock::Text { text, .. } = &mut items[idx].block {
+                    *text = updated;
+                }
+            }
+            retain_items_with_remap(draft, |_idx, it| {
+                if !it.readonly_protected && it.role == FlatRole::User {
+                    if let FlatBlock::Text {
+                        text,
+                        signature: None,
+                    } = &it.block
+                    {
+                        return !text.trim().is_empty();
+                    }
                 }
                 true
             });
         }
 
-        true
+        origin_is_agy
     }
 
     /// Step B.1 (C5): Apply `system`-scoped and `all`-scoped `replacement-rules` + inbound system
@@ -933,14 +1010,47 @@ impl GeminiWafPreSanitizer {
         // 2. Apply SystemPlacementMode (`System` | `UserAttachment` | `Strip`).
         match effective_placement {
             SystemPlacementMode::Strip => {
-                let had_leading = draft
-                    .directives()
-                    .iter()
-                    .any(|d| d.position == DirectivePos::Leading);
-                if had_leading || global_prompt.is_some() {
-                    let dirs = draft.directives_mut();
-                    dirs.retain(|d| d.position != DirectivePos::Leading);
-                    if let Some(gp) = global_prompt {
+                let extra = &draft.passthrough().extra_fields;
+                let pool_mode = extra
+                    .get("pool_prompt_mode")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase());
+                let pool_append_text = extra
+                    .get("pool_prompt_text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let preserve_leading_for_override = pool_mode.as_deref() == Some("override");
+
+                let dirs = draft.directives_mut();
+                dirs.retain_mut(|d| {
+                    if preserve_leading_for_override && d.position == DirectivePos::Leading {
+                        return true;
+                    }
+                    if pool_mode.as_deref() == Some("append")
+                        && d.position == DirectivePos::Leading
+                        && pool_append_text
+                            .as_deref()
+                            .is_some_and(|pt| d.text.trim() == pt)
+                    {
+                        return true;
+                    }
+                    if d.turn_controls
+                        .as_ref()
+                        .is_some_and(|tc| tc.has_any_control())
+                    {
+                        d.text.clear();
+                        return true;
+                    }
+                    false
+                });
+                if let Some(gp) = global_prompt {
+                    let already_prefixed = dirs
+                        .iter()
+                        .find(|d| d.position == DirectivePos::Leading && !d.text.trim().is_empty())
+                        .is_some_and(|d| d.text.trim().starts_with(gp));
+                    if !already_prefixed {
                         dirs.insert(0, SystemDirective::custom_leading(gp));
                     }
                 }
@@ -1263,13 +1373,19 @@ impl GeminiWafPreSanitizer {
         let effective_preset = ctx
             .persona_preset
             .as_deref()
-            .or(cfg.persona_preset.as_deref());
-        // #73 Iron Law: Host-reserved XML tag deconfliction (`<caller_*>`) ONLY runs on
-        // `Leading` `systemInstruction` directives in `official_full` mode — NEVER on `contents[]`!
-        let deconflict_system_host_tags = !matches!(
-            effective_preset,
-            Some("zero" | "0" | "replace" | "zero-inject")
-        );
+            .or(cfg.persona_preset.as_deref())
+            .or_else(|| draft_pool_preset_override(draft));
+        let supports_acp_admission_v1 =
+            cfg.acp_admission_v1 || draft_supports_acp_admission_v1(draft);
+        // #73 Iron Law: Host-reserved XML tag deconfliction (`<caller_*>`) runs on
+        // `Leading` `systemInstruction` directives in `official_full` mode OR whenever
+        // `acp_admission_v1` is supported (even when `effective_preset == "zero"`, matching
+        // Node `prompt-normalizer.mjs:5277`) — NEVER on `contents[]`!
+        let deconflict_system_host_tags = supports_acp_admission_v1
+            || !matches!(
+                effective_preset,
+                Some("zero" | "0" | "replace" | "zero-inject")
+            );
 
         let norm_mode = cfg.prompt_normalization;
         let rewrite_harness = cfg.rewrite_agent_guidelines;
@@ -1605,19 +1721,14 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
 
         let cfg = self.resolve_effective_config(draft);
 
-        // Step A (C5): `agy_cli` detection & strip
+        // Step A (C5): Strip inbound official prompts across all positions BEFORE placement/mode gates.
+        // Returns `true` only for verified `agy_cli` origin (`skip_contents_system_waf` in Step D),
+        // keeping `agy_cli_strip` strictly orthogonal to `strict_pure` (#2989 / #3006).
         let skip_contents_system_waf = self.apply_agy_cli_strip(draft);
 
         // Step B (C5): Inbound system placement (`<attached_system_prompt>`) + `replacement-rules`
-        //              + `global_prompt` — MUST execute before WAF v2!
-        if !skip_contents_system_waf {
-            self.apply_step_b_with_config(draft, &cfg)?;
-        } else if !cfg.replacement_rules.is_empty() {
-            let compiled = compile_replacement_rules(&cfg.replacement_rules)?;
-            if compiled.iter().any(|r| r.scope == ReplacementScope::All) {
-                apply_compiled_rules_to_body_and_tools(draft, &compiled)?;
-            }
-        }
+        //              + `global_prompt` — MUST always execute before WAF v2!
+        self.apply_step_b_with_config(draft, &cfg)?;
 
         // Step C (C5): Transport hygiene (ANSI / illegal Cc strip) & `>= 8192B` DataURL image promotion
         let effective_data_url_mode = if cfg.waf_enabled {
@@ -1664,6 +1775,423 @@ static RE_AGY_CLI_IDENTITY: LazyLock<Regex> = LazyLock::new(|| {
 fn is_agy_cli_system_text(text: &str) -> bool {
     let lower_fast = text.contains("Antigravity") || text.contains("antigravity");
     lower_fast && RE_AGY_CLI_IDENTITY.is_match(text)
+}
+
+fn extract_acp_admission_from_lookup<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> Option<bool> {
+    if let Some(v) = get("acp_admission_v1").and_then(Value::as_bool) {
+        return Some(v);
+    }
+    if let Some(v) = get("target_protocol_capabilities")
+        .and_then(|c| c.get("acp_admission_v1"))
+        .and_then(Value::as_bool)
+    {
+        return Some(v);
+    }
+    if let Some(v) = get("acp_policy")
+        .and_then(|p| p.get("acp_admission_v1"))
+        .and_then(Value::as_bool)
+    {
+        return Some(v);
+    }
+    if let Some(v) = get("acp_spec")
+        .and_then(|s| s.get("acp_admission_v1"))
+        .and_then(Value::as_bool)
+    {
+        return Some(v);
+    }
+    if let Some(gem) = get("gemini").and_then(Value::as_object) {
+        if let Some(v) = gem
+            .get("acp_admission_v1")
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                gem.get("acp_spec")
+                    .and_then(|s| s.get("acp_admission_v1"))
+                    .and_then(Value::as_bool)
+            })
+            .or_else(|| {
+                gem.get("acp_policy")
+                    .and_then(|p| p.get("acp_admission_v1"))
+                    .and_then(Value::as_bool)
+            })
+        {
+            return Some(v);
+        }
+    }
+    if get("capabilities")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("acp_admission_v1")))
+    {
+        return Some(true);
+    }
+    None
+}
+
+fn extract_acp_admission_flag(obj: &serde_json::Map<String, Value>) -> Option<bool> {
+    extract_acp_admission_from_lookup(|k| obj.get(k))
+}
+
+fn draft_supports_acp_admission_v1(draft: &AttemptDraft) -> bool {
+    let extra = &draft.passthrough().extra_fields;
+    extract_acp_admission_from_lookup(|k| extra.get(k)).unwrap_or(false)
+}
+
+fn draft_pool_preset_override(draft: &AttemptDraft) -> Option<&'static str> {
+    match draft
+        .passthrough()
+        .extra_fields
+        .get("pool_prompt_mode")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("zero_inject" | "zero-inject" | "zero" | "override") => Some("zero"),
+        Some("official" | "official_full") => Some("official_full"),
+        _ => None,
+    }
+}
+
+static RE_AGY_IDENTITY_TAG_BLOCK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<identity>\s*([\s\S]*?)\s*</identity>").unwrap());
+
+static RE_AGY_USER_INFO_TAG_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<user_information>\s*([\s\S]*?)\s*</user_information>").unwrap()
+});
+
+static RE_AGY_SKILLS_TAG_BLOCK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<skills>\s*([\s\S]*?)\s*</skills>").unwrap());
+
+static RE_AGY_OPENING_SENTENCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?im)^[ \t]*You\s+are\s+Antigravity\b[^\r\n]{0,220}?\b(?:Google\s+Deep[Mm]ind|agentic\s+AI)\b[^\r\n.!?;]*(?:[.!?;][ \t]*|\r?\n|$)",
+    )
+    .unwrap()
+});
+
+static RE_GEMINI_CLI_OFFICIAL_SENTENCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?im)^[ \t]*(?:You\s+are\s+(?:Gemini\s+CLI|Gemini\s+Code\s+Assist)\b|You\s+are\s+an\s+interactive\s+CLI\s+agent\s+specializing\s+in\s+software\s+engineering\s+tasks\b)[^\r\n.!?;]*(?:[.!?;][ \t]*|\r?\n|$)",
+    )
+    .unwrap()
+});
+
+static RE_OFFICIAL_BILLING_OR_BOUNDARY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?im)^[ \t]*(?:x-anthropic-billing-header:[^\r\n]*|__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__)[ \t]*(?:\r?\n|$)",
+    )
+    .unwrap()
+});
+
+static RE_COWORK_APP_DETAILS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?is)<application_details>[\s\S]*?Claude\s+is\s+powering\s+Cowork\s+mode[\s\S]*?</application_details>",
+    )
+    .unwrap()
+});
+
+static RE_CC_OFFICIAL_ENV_SECTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?im)^[ \t]*#[ \t]*Environment[ \t]*\r?\n(?:[ \t]*(?:-\s*)?(?:Primary\s+working\s+directory|Is\s+a\s+git\s+repository|Platform|OS\s+Version|Shell|Today's\s+date|Current\s+working\s+directory|Working\s+directory)\s*:[^\r\n]*(?:\r?\n|$))+",
+    )
+    .unwrap()
+});
+
+static RE_CC_CODEX_OFFICIAL_SENTENCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?im)(?:",
+        r"^[ \t]*You\s+are\s+Claude\s+Code\s*,\s*Anthropic(?:'s|’s)\s+official\s+CLI\s+for\s+Claude(?:\s*,\s*running\s+within\s+(?:the\s+)?Claude\s+Agent\s+SDK)?\s*[.!]?[ \t]*(?:\r?\n|$)",
+        r"|^[ \t]*You\s+are\s+Claude\s+Code\s*,\s*built\s+on\s+Anthropic(?:'s|’s)\s+Claude\s+Agent\s+SDK\s*[.!]?[ \t]*(?:\r?\n|$)",
+        r"|^[ \t]*You\s+are\s+a\s+Claude\s+agent\s*,\s*built\s+on\s+Anthropic(?:'s|’s)\s+Claude\s+Agent\s+SDK\s*[.!]?[ \t]*(?:\r?\n|$)",
+        r"|^[ \t]*You\s+are\s+(?:Anthropic\s+)?Claude\s+Agent\s+SDK\s*[.!]?[ \t]*(?:\r?\n|$)",
+        r"|^[ \t]*You\s+are\s+Claude\s+Code\s*,\s*official\s+CLI\s+for\s+Claude\s*[.!]?[ \t]*(?:\r?\n|$)",
+        r"|^[ \t]*You\s+are\s+Claude\s+Code\s*[.!]?[ \t]*(?:\r?\n|$)",
+        r"|^[ \t]*You\s+are\s+an\s+interactive\s+agent\s+that\s+helps\s+users\s+with\s+software\s+engineering\s+tasks[^\r\n.!?;]*(?:[.!?;][ \t]*|\r?\n|$)",
+        r"|^[ \t]*(?:You\s+are\s+a\s+file\s+search\s+specialist\s+for\s+Claude\s+Code|You\s+are\s+a\s+helpful\s+AI\s+assistant\s+tasked\s+with\s+summarizing\s+conversations|You\s+are\s+an\s+interactive\s+CLI\s+tool\s+that\s+helps\s+users|You\s+are\s+an\s+assistant\s+for\s+performing\s+a\s+web\s+search\s+tool\s+use|You\s+write\s+short\s+session\s+titles|You\s+are\s+naming\s+a\s+coding\s+session\s+so\s+the\s+user\s+can\s+pick\s+it\s+out\s+of\s+a\s+long\s+list\s+of\s+sessions\.)[^\r\n.!?;]*(?:[.!?;][ \t]*|\r?\n|$)",
+        r"|^[ \t]*(?:You\s+are\s+Codex\s*,\s*(?:based\s+on\s+GPT-[0-9a-z.-]+|OpenAI(?:'s|’s)\s+(?:official\s+)?(?:coding|software\s+engineering)\s+(?:agent|CLI|assistant)|an?\s+(?:coding\s+)?agent\s+based\s+on\s+GPT-[0-9a-z.-]+)|You\s+are\s+(?:a\s+)?coding\s+agent\s+running\s+in\s+(?:the\s+)?Codex\s+CLI|Codex\s+CLI\s+is\s+an\s+open[- ]source\s+project\s+led\s+by\s+OpenAI|You\s+are\s+OpenAI\s+Codex\b)[^\r\n.!?;]*(?:[.!?;][ \t]*|\r?\n|$)",
+        r")"
+    ))
+    .unwrap()
+});
+
+static RE_ATTACHED_SYSTEM_PROMPT_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<attached_system_prompt>\s*([\s\S]*?)\s*</attached_system_prompt>").unwrap()
+});
+
+fn strip_cc_structural_sections(seg: &str) -> String {
+    let has_cc_anchor = (seg.contains("You are an agent working with the user toward their goals")
+        && seg.contains("# Harness"))
+        || seg.contains("When you use a pronoun for someone")
+        || seg.contains("Write code that reads like the surrounding code")
+        || (seg.contains("# Doing tasks") && seg.contains("# Tone and style"));
+
+    // Split on top-level markdown `# Heading` boundaries while preserving non-official sections.
+    let mut sections: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    let bytes = seg.as_bytes();
+    for (idx, b) in bytes.iter().enumerate() {
+        if *b == b'\n'
+            && seg[idx + 1..]
+                .trim_start_matches([' ', '\t'])
+                .starts_with("# ")
+        {
+            sections.push(&seg[start..=idx]);
+            start = idx + 1;
+        }
+    }
+    sections.push(&seg[start..]);
+
+    let mut kept: Vec<&str> = Vec::with_capacity(sections.len());
+    let mut removed_any = false;
+    for sec in sections {
+        let trimmed = sec.trim_start();
+        let is_official_sec = (trimmed
+            .starts_with("You are an agent working with the user toward their goals")
+            && sec.contains("# Harness"))
+            || (has_cc_anchor
+                && (trimmed.starts_with("# Harness")
+                    || trimmed.starts_with("# Doing tasks")
+                    || trimmed.starts_with("# Tone and style")
+                    || trimmed.starts_with("# Reporting outcomes")))
+            || trimmed.contains("When you use a pronoun for someone")
+            || trimmed.contains("Write code that reads like the surrounding code")
+            || (trimmed.starts_with("# Reporting outcomes")
+                && (trimmed.contains("tool output") || trimmed.contains("never fabricate")));
+        if is_official_sec {
+            removed_any = true;
+        } else {
+            kept.push(sec);
+        }
+    }
+    if removed_any {
+        kept.concat()
+    } else {
+        seg.to_owned()
+    }
+}
+
+fn strip_agy_tag_blocks(text: &str) -> String {
+    let mut current = Cow::Borrowed(text);
+    if current.contains("<identity") || current.contains("<IDENTITY") {
+        let next = RE_AGY_IDENTITY_TAG_BLOCK.replace_all(&current, |caps: &Captures| {
+            let inner = &caps[1];
+            if is_agy_cli_system_text(inner)
+                || inner.to_ascii_lowercase().contains("you are antigravity")
+            {
+                String::new()
+            } else {
+                caps[0].to_owned()
+            }
+        });
+        if let Cow::Owned(s) = next {
+            current = Cow::Owned(s);
+        }
+    }
+    if current.contains("<user_information") || current.contains("<USER_INFORMATION") {
+        let next = RE_AGY_USER_INFO_TAG_BLOCK.replace_all(&current, |caps: &Captures| {
+            let inner_lower = caps[1].to_ascii_lowercase();
+            if inner_lower.contains(".gemini/antigravity-cli")
+                || inner_lower.contains(".gemini\\antigravity-cli")
+                || inner_lower.contains("antigravity-cli/builtin/skills")
+                || inner_lower.contains("antigravity-cli\\builtin\\skills")
+            {
+                String::new()
+            } else {
+                caps[0].to_owned()
+            }
+        });
+        if let Cow::Owned(s) = next {
+            current = Cow::Owned(s);
+        }
+    }
+    if current.contains("<skills") || current.contains("<SKILLS") {
+        let next = RE_AGY_SKILLS_TAG_BLOCK.replace_all(&current, |caps: &Captures| {
+            let inner_lower = caps[1].to_ascii_lowercase();
+            if inner_lower.contains("antigravity-cli/builtin/skills")
+                || inner_lower.contains("antigravity-cli\\builtin\\skills")
+            {
+                String::new()
+            } else {
+                caps[0].to_owned()
+            }
+        });
+        if let Cow::Owned(s) = next {
+            current = Cow::Owned(s);
+        }
+    }
+    current.into_owned()
+}
+
+fn strip_official_from_unprotected(seg: &str, strip_cc_codex: bool) -> String {
+    let mut cur = strip_agy_tag_blocks(seg);
+    if cur.contains("Antigravity") || cur.contains("antigravity") {
+        cur = RE_AGY_OPENING_SENTENCE.replace_all(&cur, "").into_owned();
+    }
+    if cur.contains("Gemini") || cur.contains("interactive CLI agent specializing") {
+        cur = RE_GEMINI_CLI_OFFICIAL_SENTENCE
+            .replace_all(&cur, "")
+            .into_owned();
+    }
+    if strip_cc_codex {
+        cur = RE_OFFICIAL_BILLING_OR_BOUNDARY
+            .replace_all(&cur, "")
+            .into_owned();
+        if cur.contains("<application_details") && cur.contains("Cowork") {
+            cur = RE_COWORK_APP_DETAILS.replace_all(&cur, "").into_owned();
+        }
+        if cur.contains("# Environment") {
+            cur = RE_CC_OFFICIAL_ENV_SECTION
+                .replace_all(&cur, "")
+                .into_owned();
+        }
+        cur = strip_cc_structural_sections(&cur);
+        cur = RE_CC_CODEX_OFFICIAL_SENTENCE
+            .replace_all(&cur, "")
+            .into_owned();
+    }
+    cur
+}
+
+fn strip_inbound_official_text(text: &str, strip_cc_codex: bool) -> String {
+    if text.trim().is_empty() {
+        return text.to_owned();
+    }
+    let stripped = transform_with_protection(text, FenceProtectionMode::FencedOnly, |seg| {
+        Cow::Owned(strip_official_from_unprotected(seg, strip_cc_codex))
+    });
+    if stripped == text {
+        return text.to_owned();
+    }
+    let collapsed = RE_MULTI_NEWLINE.replace_all(stripped.as_ref(), "\n\n");
+    collapsed.trim().to_owned()
+}
+
+fn strip_inbound_official_from_user_item(
+    text: &str,
+    is_system_context: bool,
+    strip_cc_codex: bool,
+) -> String {
+    if text.trim().is_empty() {
+        return text.to_owned();
+    }
+    let (mut protected, placeholders) = protect_code_spans(text, false);
+    let mut mutated = false;
+
+    if is_system_context {
+        let next = strip_official_from_unprotected(&protected, strip_cc_codex);
+        if next != protected {
+            protected = next;
+            mutated = true;
+        }
+    } else {
+        let next_agy = strip_agy_tag_blocks(&protected);
+        if next_agy != protected {
+            protected = next_agy;
+            mutated = true;
+        }
+    }
+
+    if protected.contains('<') {
+        let spans = find_user_system_envelope_spans(&protected);
+        if !spans.is_empty() {
+            for (outer_range, inner_range) in spans.into_iter().rev() {
+                let inner = &protected[inner_range.clone()];
+                let cleaned_inner = strip_official_from_unprotected(inner, strip_cc_codex);
+                let trimmed_inner = RE_MULTI_NEWLINE
+                    .replace_all(cleaned_inner.trim(), "\n\n")
+                    .into_owned();
+                if trimmed_inner.is_empty() && (cleaned_inner != inner || mutated) {
+                    protected.replace_range(outer_range, "");
+                    mutated = true;
+                } else if trimmed_inner != inner.trim() || cleaned_inner != inner {
+                    let replacement = if inner.starts_with('\n') && inner.ends_with('\n') {
+                        format!("\n{trimmed_inner}\n")
+                    } else {
+                        trimmed_inner
+                    };
+                    protected.replace_range(inner_range, &replacement);
+                    mutated = true;
+                }
+            }
+        }
+        if protected
+            .to_ascii_lowercase()
+            .contains("<attached_system_prompt")
+        {
+            let prev_mutated = mutated;
+            let next_attached =
+                RE_ATTACHED_SYSTEM_PROMPT_BLOCK.replace_all(&protected, |caps: &Captures| {
+                    let inner = &caps[1];
+                    let cleaned_inner = strip_official_from_unprotected(inner, strip_cc_codex);
+                    let trimmed_inner = RE_MULTI_NEWLINE
+                        .replace_all(cleaned_inner.trim(), "\n\n")
+                        .into_owned();
+                    if trimmed_inner.is_empty() && (cleaned_inner != inner || prev_mutated) {
+                        String::new()
+                    } else if cleaned_inner != inner {
+                        format!(
+                            "<attached_system_prompt>\n{trimmed_inner}\n</attached_system_prompt>"
+                        )
+                    } else {
+                        caps[0].to_owned()
+                    }
+                });
+            if next_attached != protected {
+                protected = next_attached.into_owned();
+                mutated = true;
+            }
+        }
+    }
+
+    if protected.contains("[System Context]") {
+        let prev_mutated = mutated;
+        let next_ctx = RE_SYSTEM_CONTEXT_BLOCK.replace_all(&protected, |caps: &Captures| {
+            let inner = &caps[1];
+            let cleaned_inner = strip_official_from_unprotected(inner, strip_cc_codex);
+            let trimmed_inner = RE_MULTI_NEWLINE
+                .replace_all(cleaned_inner.trim(), "\n\n")
+                .into_owned();
+            if trimmed_inner.is_empty() && (cleaned_inner != inner || prev_mutated) {
+                String::new()
+            } else if cleaned_inner != inner {
+                format!("[System Context]{trimmed_inner}[/System Context]")
+            } else {
+                caps[0].to_owned()
+            }
+        });
+        if next_ctx != protected {
+            protected = next_ctx.into_owned();
+            mutated = true;
+        }
+    }
+
+    if protected.starts_with("[System Instructions]") {
+        let prev_mutated = mutated;
+        let next_inst = RE_SYSTEM_INSTRUCTIONS_HEADER.replace(&protected, |caps: &Captures| {
+            let header = &caps[1];
+            let body = &caps[2];
+            let cleaned_body = strip_official_from_unprotected(body, strip_cc_codex);
+            let trimmed_body = RE_MULTI_NEWLINE
+                .replace_all(cleaned_body.trim(), "\n\n")
+                .into_owned();
+            if trimmed_body.is_empty() && (cleaned_body != body || prev_mutated) {
+                String::new()
+            } else if cleaned_body != body {
+                format!("{header}{trimmed_body}")
+            } else {
+                caps[0].to_owned()
+            }
+        });
+        if next_inst != protected {
+            protected = next_inst.into_owned();
+            mutated = true;
+        }
+    }
+
+    if !mutated {
+        return text.to_owned();
+    }
+    let restored = restore_code_spans(&protected, &placeholders);
+    let collapsed = RE_MULTI_NEWLINE.replace_all(&restored, "\n\n");
+    collapsed.trim().to_owned()
 }
 
 fn retain_items_with_remap<F>(draft: &mut AttemptDraft, mut keep: F)
@@ -2760,6 +3288,8 @@ fn extract_or_fold_user_data_urls<'a>(
                     },
                     detail: None,
                     filename: None,
+                    context: None,
+                    citations: None,
                 });
                 buf.push_str(&format!(
                     "[inline {mime} data attached as media #{media_num}]"
@@ -4884,8 +5414,8 @@ fn remap_tool_summary_collisions(draft: &mut AttemptDraft) {
 mod tests {
     use super::*;
     use gateway_ir::{
-        ClientOrigin, FlatToolDef, NormalizedFlatRequest, RoutingFacts, TargetChannel, VendorProto,
-        VendorSignature, WireProtocol,
+        ClientOrigin, DirectiveRole, FlatToolDef, NormalizedFlatRequest, RoutingFacts,
+        TargetChannel, VendorProto, VendorSignature, WireProtocol,
     };
     use serde_json::json;
     use std::sync::Arc;
@@ -4997,7 +5527,7 @@ mod tests {
         ));
         req.items.push(FlatItem::user_text(
             0,
-            "<system-reminder>You are Claude Code, official CLI for Claude.</system-reminder>\nHello",
+            "<system-reminder>You are Claude Code, official CLI for Claude.</system-reminder>\n<system-reminder>You are Cursor, helper note.</system-reminder>\nHello",
         ));
         req.after_parse();
 
@@ -5010,8 +5540,11 @@ mod tests {
         let FlatBlock::Text { text, .. } = &draft.items()[0].block else {
             panic!("expected text");
         };
-        // Contents System/Anchored WAF exempted for verified agy_cli
-        assert!(text.contains("You are Claude Code"));
+        // Step A strips official CC/Antigravity prompts even for `agy_cli` origin...
+        assert!(!text.contains("You are Claude Code"));
+        assert!(!text.contains("Antigravity"));
+        // ...while verified `agy_cli` still exempts non-official `contents[]` WAF (#3006)
+        assert!(text.contains("You are Cursor, helper note."));
     }
 
     #[test]
@@ -5445,6 +5978,375 @@ mod tests {
             cleaned_diff,
             "- const billing = 'x-anthropic-billing-header: cc_version=2.1.317'\n+ ok\n"
         );
+    }
+
+    #[test]
+    fn agy_cli_strip_orthogonal_to_strict_pure_and_preserves_mixed_custom_prompt() {
+        // 1. Verified `AgyCli` + `strict_pure` + `global_prompt` MUST still run `apply_step_b_with_config`.
+        let mut facts_agy = RoutingFacts::new(WireProtocol::Gemini, "gemini-2.5-pro", true);
+        facts_agy.client_origin = ClientOrigin::AgyCli {
+            version: Some(CompactString::const_new("1.5.17")),
+        };
+        let mut req_agy = NormalizedFlatRequest::new(facts_agy);
+        req_agy.directives.push(SystemDirective::custom_leading(
+            "<identity>\nYou are Antigravity, designed by Google Deepmind.\n</identity>\n\nCaller rule to strip under strict_pure.",
+        ));
+        req_agy.items.push(FlatItem::user_text(0, "Ping"));
+        req_agy.after_parse();
+
+        let mut draft_agy = AttemptDraft::from_shared(Arc::new(req_agy));
+        let strict_sanitizer = GeminiWafPreSanitizer::new(GeminiWafConfig {
+            inbound_system_mode: InboundSystemMode::StrictPure,
+            global_prompt: Some("Global policy prompt.".to_owned()),
+            ..GeminiWafConfig::default()
+        });
+        strict_sanitizer
+            .sanitize(&mut draft_agy, &make_gemini_ctx())
+            .unwrap();
+        assert_eq!(draft_agy.directives().len(), 1);
+        assert_eq!(draft_agy.directives()[0].text, "Global policy prompt.");
+
+        // 2. Non-`AgyCli` client with mixed `<identity>You are Antigravity...` + custom prompt in Default mode:
+        //    ONLY the official Antigravity block is stripped, custom text survives, AND `contents[]` WAF still runs!
+        let mut req_mixed = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gemini-2.5-pro",
+            true,
+        ));
+        req_mixed.directives.push(SystemDirective::custom_leading(
+            "<identity>\nYou are Antigravity, designed by Google Deepmind.\n</identity>\n\n<user_information>\nPath: ~/.gemini/antigravity-cli/skills\n</user_information>\n\nAlways respond with valid YAML.",
+        ));
+        req_mixed.items.push(FlatItem::user_text(
+            0,
+            "<system-reminder>You are Cursor, an assistant.</system-reminder>\nHelp",
+        ));
+        req_mixed.after_parse();
+
+        let mut draft_mixed = AttemptDraft::from_shared(Arc::new(req_mixed));
+        GeminiWafPreSanitizer::default()
+            .sanitize(&mut draft_mixed, &make_gemini_ctx())
+            .unwrap();
+        assert_eq!(draft_mixed.directives().len(), 1);
+        assert_eq!(
+            draft_mixed.directives()[0].text,
+            "Always respond with valid YAML."
+        );
+        let FlatBlock::Text { text: user0, .. } = &draft_mixed.items()[0].block else {
+            panic!("expected text");
+        };
+        assert!(!user0.contains("Cursor"));
+        assert!(user0.contains(GEMINI_NEUTRAL_IDENTITY));
+    }
+
+    #[test]
+    fn after_item_and_user_system_reminder_official_prompts_stripped_across_protocols() {
+        for proto in [
+            WireProtocol::Gemini,
+            WireProtocol::Anthropic,
+            WireProtocol::OpenAiChat,
+            WireProtocol::OpenAiResponses,
+        ] {
+            let mut req =
+                NormalizedFlatRequest::new(RoutingFacts::new(proto, "gemini-2.5-pro", true));
+            req.directives.push(SystemDirective::custom_leading(
+                concat!(
+                    "You are Gemini CLI, an interactive CLI agent specializing in software engineering tasks.\n\n",
+                    "You are Claude Code, Anthropic's official CLI for Claude.\n\n",
+                    "# Environment\nPrimary working directory: /app\nPlatform: linux\n\n",
+                    "# Environment Variables\nFOO=bar\n\n",
+                    "Keep user leading instruction."
+                ),
+            ));
+            req.items.push(FlatItem::user_text(
+                0,
+                concat!(
+                    "<system-reminder>You are Codex, based on GPT-5.</system-reminder>\n",
+                    "<system-reminder><identity>\nYou are Antigravity, designed by Google Deepmind.\n</identity></system-reminder>\n",
+                    "Turn 0 user question.\n",
+                    "```txt\nYou are Claude Code, Anthropic's official CLI for Claude.\n```"
+                ),
+            ));
+            req.items
+                .push(FlatItem::assistant_text(1, "Turn 1 assistant answer."));
+            // Mid-turn `AfterItem(1)` directives: one official-only, one mixed official+custom
+            req.directives.push(SystemDirective {
+                origin: DirectiveOrigin::MidTurnContext,
+                role_hint: DirectiveRole::Developer,
+                position: DirectivePos::AfterItem(1),
+                wrapper: gateway_ir::ReminderWrapper::Plain,
+                text: "<identity>\nYou are Antigravity, designed by Google Deepmind.\n</identity>"
+                    .to_owned(),
+                cache_control: None,
+                turn_controls: None,
+            });
+            req.directives.push(SystemDirective {
+                origin: DirectiveOrigin::MidTurnContext,
+                role_hint: DirectiveRole::System,
+                position: DirectivePos::AfterItem(1),
+                wrapper: gateway_ir::ReminderWrapper::Plain,
+                text: "You are a coding agent running in the Codex CLI.\nMid-turn custom rule."
+                    .to_owned(),
+                cache_control: None,
+                turn_controls: None,
+            });
+            req.items.push(FlatItem::user_text(
+                2,
+                "<system-reminder>You are a file search specialist for Claude Code.\nKeep custom reminder line.</system-reminder>\nFollow-up.",
+            ));
+            req.after_parse();
+
+            // 1. Default mode: strips all official prompts across Leading, AfterItem, and user `<system-reminder>`,
+            //    while preserving custom text, `# Environment Variables`, and fenced code blocks.
+            let mut draft_def = AttemptDraft::from_shared(Arc::new(req.clone()));
+            GeminiWafPreSanitizer::default()
+                .sanitize(&mut draft_def, &make_gemini_ctx())
+                .unwrap();
+
+            assert_eq!(draft_def.directives().len(), 2, "proto={proto:?}");
+            assert_eq!(draft_def.directives()[0].position, DirectivePos::Leading);
+            assert!(!draft_def.directives()[0].text.contains("Gemini CLI"));
+            assert!(!draft_def.directives()[0].text.contains("Claude Code"));
+            assert!(
+                !draft_def.directives()[0]
+                    .text
+                    .contains("Primary working directory")
+            );
+            assert!(
+                draft_def.directives()[0]
+                    .text
+                    .contains("# Environment Variables\nFOO=bar")
+            );
+            assert!(
+                draft_def.directives()[0]
+                    .text
+                    .contains("Keep user leading instruction.")
+            );
+
+            assert_eq!(
+                draft_def.directives()[1].position,
+                DirectivePos::AfterItem(1),
+                "proto={proto:?}"
+            );
+            assert_eq!(draft_def.directives()[1].text, "Mid-turn custom rule.");
+
+            let FlatBlock::Text { text: u0, .. } = &draft_def.items()[0].block else {
+                panic!("expected turn 0 text");
+            };
+            assert!(!u0.contains("Codex"));
+            assert!(!u0.contains("Antigravity"));
+            assert!(u0.contains("Turn 0 user question."));
+            assert!(u0.contains(
+                "```txt\nYou are Claude Code, Anthropic's official CLI for Claude.\n```"
+            ));
+
+            let FlatBlock::Text { text: u2, .. } = &draft_def.items()[2].block else {
+                panic!("expected turn 2 text");
+            };
+            assert!(!u2.contains("file search specialist for Claude Code"));
+            assert!(u2.contains("Keep custom reminder line."));
+            assert!(u2.contains("Follow-up."));
+
+            // 2. `StrictPure` mode: strips BOTH `Leading` AND `AfterItem` caller directives!
+            let mut draft_strict = AttemptDraft::from_shared(Arc::new(req));
+            let strict = GeminiWafPreSanitizer::new(GeminiWafConfig {
+                inbound_system_mode: InboundSystemMode::StrictPure,
+                ..GeminiWafConfig::default()
+            });
+            strict
+                .sanitize(&mut draft_strict, &make_gemini_ctx())
+                .unwrap();
+            assert!(
+                draft_strict.directives().is_empty(),
+                "StrictPure must strip both Leading and AfterItem directives for proto={proto:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn acp_admission_v1_deconflicts_host_tags_even_in_zero_mode_and_respects_api_direct() {
+        let make_req = || {
+            let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+                WireProtocol::Gemini,
+                "gemini-2.5-pro",
+                true,
+            ));
+            req.directives.push(SystemDirective::custom_leading(
+                "<identity>Custom role</identity>\n<USER_REQUEST>Rules</USER_REQUEST>",
+            ));
+            req.items.push(FlatItem::user_text(0, "Hello"));
+            req.after_parse();
+            req
+        };
+
+        // 1. Legacy `zero` (no `acp_admission_v1`): host tags NOT deconflicted
+        let mut draft_legacy_zero = AttemptDraft::from_shared(Arc::new(make_req()));
+        let mut ctx_zero = make_gemini_ctx();
+        ctx_zero.persona_preset = Some(CompactString::const_new("zero"));
+        GeminiWafPreSanitizer::default()
+            .sanitize(&mut draft_legacy_zero, &ctx_zero)
+            .unwrap();
+        assert_eq!(
+            draft_legacy_zero.directives()[0].text,
+            "<identity>Custom role</identity>\n<USER_REQUEST>Rules</USER_REQUEST>"
+        );
+
+        // 2. `zero` + `acp_admission_v1 = true` via `target_protocol_capabilities`: MUST deconflict!
+        let mut req_acp = make_req();
+        req_acp.passthrough.extra_fields.insert(
+            "target_protocol_capabilities".to_owned(),
+            json!({ "acp_admission_v1": true }),
+        );
+        let mut draft_acp_zero = AttemptDraft::from_shared(Arc::new(req_acp));
+        GeminiWafPreSanitizer::default()
+            .sanitize(&mut draft_acp_zero, &ctx_zero)
+            .unwrap();
+        assert_eq!(
+            draft_acp_zero.directives()[0].text,
+            "<caller_identity>Custom role</caller_identity>\n<caller_request>Rules</caller_request>"
+        );
+
+        // 3. `ApiDirect` stays 100% exempt even with `StrictPure` + `acp_admission_v1` + `AfterItem` + `agy` prompt!
+        let mut req_direct = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-2.5-pro",
+            true,
+        ));
+        req_direct.directives.push(SystemDirective::custom_leading(
+            "<identity>\nYou are Antigravity, designed by Google Deepmind.\n</identity>",
+        ));
+        req_direct.directives.push(SystemDirective {
+            origin: DirectiveOrigin::MidTurnContext,
+            role_hint: DirectiveRole::Developer,
+            position: DirectivePos::AfterItem(0),
+            wrapper: gateway_ir::ReminderWrapper::Plain,
+            text: "You are Claude Code, Anthropic's official CLI for Claude.".to_owned(),
+            cache_control: None,
+            turn_controls: None,
+        });
+        req_direct.items.push(FlatItem::user_text(0, "Hello"));
+        req_direct
+            .passthrough
+            .extra_fields
+            .insert("acp_admission_v1".to_owned(), Value::Bool(true));
+        req_direct.after_parse();
+
+        let mut draft_direct = AttemptDraft::from_shared(Arc::new(req_direct));
+        let direct_ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Gemini), "direct");
+        GeminiWafPreSanitizer::new(GeminiWafConfig {
+            inbound_system_mode: InboundSystemMode::StrictPure,
+            acp_admission_v1: true,
+            ..GeminiWafConfig::default()
+        })
+        .sanitize(&mut draft_direct, &direct_ctx)
+        .unwrap();
+        assert!(draft_direct.is_unmodified());
+    }
+
+    #[test]
+    fn strict_pure_preserves_pool_override_and_append_while_stripping_caller_after_item() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gemini-2.5-pro",
+            true,
+        ));
+        req.directives
+            .push(SystemDirective::custom_leading("Pool system override."));
+        req.items.push(FlatItem::user_text(0, "Hello"));
+        req.items.push(FlatItem::assistant_text(1, "Ok."));
+        req.directives.push(SystemDirective {
+            origin: DirectiveOrigin::MidTurnContext,
+            role_hint: DirectiveRole::Developer,
+            position: DirectivePos::AfterItem(1),
+            wrapper: gateway_ir::ReminderWrapper::Plain,
+            text: "Caller mid-turn directive.".to_owned(),
+            cache_control: None,
+            turn_controls: None,
+        });
+        req.items.push(FlatItem::user_text(2, "Next"));
+        req.passthrough.extra_fields.insert(
+            "pool_prompt_mode".to_owned(),
+            Value::String("override".to_owned()),
+        );
+        req.after_parse();
+
+        let mut draft_override = AttemptDraft::from_shared(Arc::new(req));
+        let strict = GeminiWafPreSanitizer::new(GeminiWafConfig {
+            inbound_system_mode: InboundSystemMode::StrictPure,
+            ..GeminiWafConfig::default()
+        });
+        strict
+            .sanitize(&mut draft_override, &make_gemini_ctx())
+            .unwrap();
+        assert_eq!(draft_override.directives().len(), 1);
+        assert_eq!(
+            draft_override.directives()[0].position,
+            DirectivePos::Leading
+        );
+        assert_eq!(draft_override.directives()[0].text, "Pool system override.");
+    }
+
+    #[test]
+    fn official_harness_directive_with_mixed_custom_text_resets_origin_and_preserves_custom_rule() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gemini-2.5-pro",
+            true,
+        ));
+        req.directives.push(SystemDirective {
+            origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::AgyCliIdentity),
+            role_hint: DirectiveRole::System,
+            position: DirectivePos::Leading,
+            wrapper: gateway_ir::ReminderWrapper::Plain,
+            text: "<identity>\nYou are Antigravity, designed by Google Deepmind.\n</identity>\nCUSTOM_KEEP_JSON_RULE"
+                .to_owned(),
+            cache_control: None,
+            turn_controls: None,
+        });
+        req.directives.push(SystemDirective {
+            origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate),
+            role_hint: DirectiveRole::System,
+            position: DirectivePos::Leading,
+            wrapper: gateway_ir::ReminderWrapper::Plain,
+            text: "You are Claude Code, Anthropic's official CLI for Claude.\nCUSTOM_CC_TAIL_RULE"
+                .to_owned(),
+            cache_control: None,
+            turn_controls: None,
+        });
+        req.items.push(FlatItem::user_text(0, "Hello"));
+        req.items.push(FlatItem::assistant_text(1, "Reply"));
+        req.directives.push(SystemDirective {
+            origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::AgyCliIdentity),
+            role_hint: DirectiveRole::Developer,
+            position: DirectivePos::AfterItem(1),
+            wrapper: gateway_ir::ReminderWrapper::Plain,
+            text: "<identity>You are Antigravity, designed by Google Deepmind.</identity>\nCUSTOM_MID_TURN_RULE"
+                .to_owned(),
+            cache_control: None,
+            turn_controls: None,
+        });
+        req.items.push(FlatItem::user_text(2, "Next"));
+        req.after_parse();
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        GeminiWafPreSanitizer::default()
+            .sanitize(&mut draft, &make_gemini_ctx())
+            .unwrap();
+
+        assert_eq!(draft.directives().len(), 3);
+        assert_eq!(draft.directives()[0].origin, DirectiveOrigin::CustomSystem);
+        assert_eq!(draft.directives()[0].position, DirectivePos::Leading);
+        assert_eq!(draft.directives()[0].text, "CUSTOM_KEEP_JSON_RULE");
+
+        assert_eq!(draft.directives()[1].origin, DirectiveOrigin::CustomSystem);
+        assert_eq!(draft.directives()[1].position, DirectivePos::Leading);
+        assert_eq!(draft.directives()[1].text, "CUSTOM_CC_TAIL_RULE");
+
+        assert_eq!(
+            draft.directives()[2].origin,
+            DirectiveOrigin::MidTurnContext
+        );
+        assert_eq!(draft.directives()[2].position, DirectivePos::AfterItem(1));
+        assert_eq!(draft.directives()[2].text, "CUSTOM_MID_TURN_RULE");
     }
 
     fn encode_test_b64(data: &[u8]) -> String {

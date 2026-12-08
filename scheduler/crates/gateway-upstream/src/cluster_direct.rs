@@ -257,9 +257,10 @@ impl GateDialError {
         }
     }
 
-    /// `gate_no_socket` means the slot kernel is restarting, not that the direct link is broken.
+    /// `gate_no_socket` means the slot kernel is restarting, and `gate_bad_request`
+    /// is a per-request parameter validation error rather than a broken node link.
     pub const fn triggers_backoff(&self) -> bool {
-        !matches!(self, Self::NoSocket)
+        !matches!(self, Self::NoSocket | Self::BadRequest)
     }
 }
 
@@ -473,7 +474,7 @@ impl ClusterDirectDialer {
         vm: &VmRuntimeRecord,
     ) -> Option<CompactString> {
         let vm_id = vm.vm_id.as_str().trim();
-        if vm_id.is_empty() {
+        if !is_valid_vm_id(vm_id) {
             return None;
         }
         if let Some(explicit) = self.vm_nodes.get(vm_id) {
@@ -488,6 +489,9 @@ impl ClusterDirectDialer {
     }
 
     fn read_vm_json_node_id(&self, project_root: &Path, vm_id: &str) -> Option<CompactString> {
+        if !is_valid_vm_id(vm_id) {
+            return None;
+        }
         let json_path = project_root.join("vms").join(format!("{vm_id}.json"));
         let Ok(meta) = std::fs::metadata(&json_path) else {
             self.vm_file_cache.remove(&json_path);
@@ -775,8 +779,9 @@ async fn dial_gate_inner(
             if nl_idx > GATE_REPLY_MAX_BYTES {
                 return Err(GateDialError::BadReply("gate reply too long".to_owned()));
             }
-            let reply_line = std::str::from_utf8(&buf[..nl_idx])
+            let raw_line = std::str::from_utf8(&buf[..nl_idx])
                 .map_err(|_| GateDialError::BadReply("non-utf8 gate reply".to_owned()))?;
+            let reply_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
             if reply_line == "OK" {
                 let leftover = Bytes::copy_from_slice(&buf[nl_idx + 1..]);
                 return Ok(GateStream::new(tls_stream, leftover));
@@ -1582,5 +1587,105 @@ pub(crate) mod tests {
         let resolved = resolver_dialer.resolve_link_config("node-a").await;
         assert!(resolved.is_some());
         assert!(!resolver_dialer.is_in_backoff("node-a", 5_500));
+    }
+
+    #[tokio::test]
+    async fn bad_request_skips_backoff_traversal_vm_id_is_rejected_and_crlf_replies_parse() {
+        assert!(!GateDialError::BadRequest.triggers_backoff());
+        assert!(!GateDialError::NoSocket.triggers_backoff());
+        assert!(GateDialError::AuthFailed.triggers_backoff());
+
+        let dialer = ClusterDirectDialer::new();
+        dialer.record_failure("node-a", &GateDialError::BadRequest, 1_000);
+        assert!(
+            !dialer.is_in_backoff("node-a", 1_500),
+            "per-request BadRequest must not poison node direct-link backoff"
+        );
+
+        // Path traversal vm_id (`../secret`) must never escape `<project_root>/vms/` or populate `vm_file_cache`.
+        let unique = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("kcd-r18-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(root.join("vms")).unwrap();
+        std::fs::write(root.join("secret.json"), br#"{"node_id":"escaped-node"}"#).unwrap();
+        let traversal_vm = VmRuntimeRecord {
+            vm_id: CompactString::const_new("../secret"),
+            ..Default::default()
+        };
+        assert_eq!(dialer.resolve_vm_node_id(&root, &traversal_vm), None);
+        assert!(dialer.vm_file_cache.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+
+        // CRLF gate replies (`OK\r\n` and `ERR no_socket\r\n`) must parse identically to LF replies.
+        let (cert, key, pin) = make_mock_gate_tls_identity(4004);
+        let acceptor = build_mock_gate_acceptor(cert, key);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tok = "r".repeat(64);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acc.accept(tcp).await else {
+                        return;
+                    };
+                    let mut line = Vec::new();
+                    let mut b = [0u8; 1];
+                    while tls.read(&mut b).await.unwrap_or(0) == 1 {
+                        line.push(b[0]);
+                        if b[0] == b'\n' {
+                            break;
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&line);
+                    if text.contains(" vm-crlf-ok ") {
+                        let _ = tls.write_all(b"OK\r\ncrlf-payload").await;
+                        let _ = tls.shutdown().await;
+                    } else {
+                        let _ = tls.write_all(b"ERR no_socket\r\n").await;
+                    }
+                });
+            }
+        });
+
+        let cfg = ClusterDirectLinkConfig {
+            node_id: CompactString::const_new("node-crlf"),
+            address: addr.ip().to_string(),
+            port: addr.port(),
+            token: tok,
+            cert_sha256: pin,
+        };
+        let mut ok_stream = dialer
+            .dial_gate(
+                &cfg,
+                "vm-crlf-ok",
+                GateSocketKind::Kernel,
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("CRLF OK reply should succeed");
+        let mut body = Vec::new();
+        ok_stream.read_to_end(&mut body).await.unwrap();
+        assert_eq!(body, b"crlf-payload");
+
+        let Err(err) = dialer
+            .dial_gate(
+                &cfg,
+                "vm-crlf-missing",
+                GateSocketKind::Kernel,
+                Duration::from_secs(3),
+            )
+            .await
+        else {
+            panic!("CRLF ERR no_socket should fail with NoSocket");
+        };
+        assert_eq!(err, GateDialError::NoSocket);
+        srv.abort();
     }
 }

@@ -1,12 +1,12 @@
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import os from 'node:os'
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { classifierFixture } from '../fixtures/auto-mode.mjs'
 
-const databaseFixture = await openTestDatabase({ global: true })
-after(() => databaseFixture.close())
+openDatabase({ dbPath: ':memory:' })
+after(() => closeDatabase())
 for (const classifier of [false, true]) {
   for (const invalid of [
     { model: 'claude-opus-5-5' },

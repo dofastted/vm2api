@@ -3,11 +3,12 @@
  * Usage reaching this module is treated as DISJOINT after normalizeUsage:
  * input_tokens excludes cache read/write.
  */
+import { UNPRICED_MODEL } from '../db/repos/usage-log-preds.mjs'
 import { extractOpenaiUsage, isOpenaiWireUsage } from '../protocol/openai-usage.mjs'
 import { resolvePrice } from './price-catalog.mjs'
 
 export const PRICING_CURRENCY = 'USD'
-export const UNPRICED_MODEL = 'unpriced'
+export { UNPRICED_MODEL }
 
 /** Response `usage.speed` is authoritative; request `speed` is the fallback. */
 export function billedSpeed(usage = {}) {

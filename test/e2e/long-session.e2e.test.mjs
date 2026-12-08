@@ -4,13 +4,10 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import pg from 'pg'
+import path from 'node:path'
 import { startGateway, api, takeTrace } from '../harness.mjs'
 
 const MODEL = 'claude-haiku-4-5-20251001'
-// Short single-turn probes intentionally reserve no scheduler seat.
-const conversationTurn = (label) =>
-  `Please continue our ongoing conversation using the same account and retain our previous context: ${label}`
 const SID = 'conv-long-sim-001'
 
 // Cache-breakpoint injection promotes the last (and second-to-last user) turn's
@@ -70,14 +67,14 @@ test('one sticky session holds across three protocols and stream', async () => {
 
     const a = await api(gw, 'POST', '/v1/messages', {
       headers: h,
-      body: { model: MODEL, max_tokens: 16, messages: [{ role: 'user', content: conversationTurn('p-anthropic') }] },
+      body: { model: MODEL, max_tokens: 16, messages: [{ role: 'user', content: 'p-anthropic' }] },
     })
     assert.equal(a.status, 200, a.text)
     assert.equal(takeTrace(gw).argv, undefined)
 
     const b = await api(gw, 'POST', '/v1/chat/completions', {
       headers: h,
-      body: { model: MODEL, messages: [{ role: 'user', content: conversationTurn('p-openai-chat') }] },
+      body: { model: MODEL, messages: [{ role: 'user', content: 'p-openai-chat' }] },
     })
     assert.equal(b.status, 200, b.text)
     assert.match(JSON.stringify(b.json), /ack/)
@@ -87,7 +84,7 @@ test('one sticky session holds across three protocols and stream', async () => {
 
     const c = await api(gw, 'POST', '/v1/responses', {
       headers: h,
-      body: { model: MODEL, input: conversationTurn('p-openai-responses') },
+      body: { model: MODEL, input: 'p-openai-responses' },
     })
     assert.equal(c.status, 200, c.text)
     const trResp = takeTrace(gw)
@@ -106,7 +103,7 @@ test('one sticky session holds across three protocols and stream', async () => {
         model: MODEL,
         stream: true,
         max_tokens: 16,
-        messages: [{ role: 'user', content: conversationTurn('p-stream') }],
+        messages: [{ role: 'user', content: 'p-stream' }],
       }),
     })
     assert.equal(res.status, 200)
@@ -120,12 +117,12 @@ test('one sticky session holds across three protocols and stream', async () => {
     const snap = await api(gw, 'GET', '/admin/routing')
     assert.equal(snap.status, 200, snap.text)
     const sessions = snap.json?.sticky?.sessions || {}
-    const hit = sessions['claude:conv-multi-proto-1']
+    const hit = sessions['conv-multi-proto-1']
     assert.ok(hit, `missing sticky bind: ${JSON.stringify(snap.json?.sticky)}`)
-    assert.equal(hit.model_family, 'claude')
+    assert.equal(hit.session_id, null)
     assert.ok(hit.hits >= 4, `hits=${hit.hits}`)
     assert.equal(hit.vm_id, 'vm-sim-01')
-    assert.equal(JSON.parse(trSse.metadata.user_id).account_uuid, 'acct-seed')
+    assert.equal(hit.account_id, 'acct-seed')
   } finally {
     await gw.stop()
   }
@@ -136,57 +133,49 @@ test('different x-session-id creates independent sticky bindings', async () => {
   try {
     await api(gw, 'POST', '/v1/messages', {
       headers: { 'x-kin-forward': 'cli', 'x-session-id': 'conv-A' },
-      body: { model: MODEL, max_tokens: 8, messages: [{ role: 'user', content: conversationTurn('only-A') }] },
+      body: { model: MODEL, max_tokens: 8, messages: [{ role: 'user', content: 'only-A' }] },
     })
     takeTrace(gw)
     await api(gw, 'POST', '/v1/messages', {
       headers: { 'x-kin-forward': 'cli', 'x-session-id': 'conv-B' },
-      body: { model: MODEL, max_tokens: 8, messages: [{ role: 'user', content: conversationTurn('only-B') }] },
+      body: { model: MODEL, max_tokens: 8, messages: [{ role: 'user', content: 'only-B' }] },
     })
     const trB = takeTrace(gw)
     assert.ok(trB)
     assert.equal(trB.argv, undefined)
     assert.ok(msgText(trB.body.messages[0]).endsWith('only-B'))
     const snap = await api(gw, 'GET', '/admin/routing')
-    assert.ok(snap.json.sticky.sessions['claude:conv-A'])
-    assert.ok(snap.json.sticky.sessions['claude:conv-B'])
+    assert.ok(snap.json.sticky.sessions['conv-A'])
+    assert.ok(snap.json.sticky.sessions['conv-B'])
   } finally {
     await gw.stop()
   }
 })
 
-test('sticky bindings persist in PostgreSQL after a long sequential session', async () => {
+test('sticky bindings persist in sqlite after a long sequential session', async () => {
   const gw = await startGateway({ mockText: 'n' })
   try {
     const h = { 'x-session-id': 'conv-long-n', 'x-kin-forward': 'cli' }
     for (let i = 0; i < 6; i++) {
       const r = await api(gw, 'POST', '/v1/messages', {
         headers: h,
-        body: { model: MODEL, max_tokens: 8, messages: [{ role: 'user', content: conversationTurn(`n-${i}`) }] },
+        body: { model: MODEL, max_tokens: 8, messages: [{ role: 'user', content: `n-${i}` }] },
       })
       assert.equal(r.status, 200, r.text)
       const tr = takeTrace(gw)
       assert.equal(tr.argv, undefined)
       assert.ok(msgText(tr.body.messages[0]).endsWith(`n-${i}`))
     }
-    const client = new pg.Client({ connectionString: gw.pgUrl })
-    await client.connect()
+    // sticky bindings now live in the SQLite store (data/kin.db)
+    const { DatabaseSync } = await import('node:sqlite')
+    const db = new DatabaseSync(path.join(gw.project, 'data', 'kin.db'), { readOnly: true })
     try {
-      const deadline = Date.now() + 5000
-      let row
-      do {
-        const result = await client.query(
-          "SELECT node_id, hits FROM scheduler_sticky_bindings WHERE scope_kind = 'session' AND model_family = 'claude' AND identity_id = $1",
-          ['conv-long-n'],
-        )
-        row = result.rows[0]
-        if (Number(row?.hits) >= 6) break
-        await new Promise((r) => setTimeout(r, 50))
-      } while (Date.now() < deadline)
-      assert.equal(row?.node_id, 'vm-sim-01')
-      assert.ok(Number(row.hits) >= 6, `hits=${row.hits}`)
+      const row = db.prepare('SELECT * FROM sticky_sessions WHERE key = ?').get('conv-long-n')
+      assert.ok(row, 'sticky binding row should exist in DB')
+      assert.equal(row.session_id, null)
+      assert.ok(row.hits >= 6)
     } finally {
-      await client.end()
+      db.close()
     }
   } finally {
     await gw.stop()

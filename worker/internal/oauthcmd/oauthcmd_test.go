@@ -385,3 +385,62 @@ func TestGuardProbeReportsJournalSupportWithoutConfigOrNetwork(t *testing.T) {
 		t.Fatalf("unexpected probe answer: %s", out.String())
 	}
 }
+
+func TestWriteUpstreamResponseRejectsOversizeAndNonJSON200(t *testing.T) {
+	mode := "html"
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.WriteHeader(http.StatusOK)
+		if mode == "html" {
+			writer.Header().Set("Content-Type", "text/html")
+			_, _ = writer.Write([]byte("<html><body>captive portal</body></html>"))
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"pad":"`))
+		chunk := bytes.Repeat([]byte("a"), 64<<10)
+		for written := 0; written <= maxBodyBytes; written += len(chunk) {
+			_, _ = writer.Write(chunk)
+		}
+		_, _ = writer.Write([]byte(`"}`))
+	}))
+	defer server.Close()
+
+	configPath, credPath := testConfig(t, server.URL, server.URL+"/oauth/token", nil)
+	saveCredential(t, credPath, credential.Credential{
+		AccessToken: "access-live",
+		ExpiresAt:   time.Now().Add(time.Hour).UnixMilli(),
+	})
+
+	// 1. HTTP 200 with non-JSON HTML must report OK=false with error.code="non_json".
+	var htmlOut bytes.Buffer
+	if code := Run([]string{"usage", "--config", configPath}, nil, &htmlOut); code != 0 {
+		t.Fatalf("exit code = %d, output = %s", code, htmlOut.String())
+	}
+	var htmlEnv responseEnvelope
+	decodeOutput(t, &htmlOut, &htmlEnv)
+	if htmlEnv.OK || htmlEnv.Status != http.StatusOK {
+		t.Fatalf("non-JSON 200 must set OK=false: %+v", htmlEnv)
+	}
+	htmlBody, _ := htmlEnv.Body.(map[string]any)
+	htmlErr, _ := htmlBody["error"].(map[string]any)
+	if htmlErr["code"] != "non_json" {
+		t.Fatalf("want error.code=non_json, got %#v", htmlBody)
+	}
+
+	// 2. HTTP 200 exceeding maxBodyBytes must fail closed as upstream_transport_error (not truncated non_json).
+	mode = "oversize"
+	var bigOut bytes.Buffer
+	if code := Run([]string{"usage", "--config", configPath}, nil, &bigOut); code != 0 {
+		t.Fatalf("exit code = %d, output = %s", code, bigOut.String())
+	}
+	var bigEnv responseEnvelope
+	decodeOutput(t, &bigOut, &bigEnv)
+	if bigEnv.OK || bigEnv.Status != http.StatusOK {
+		t.Fatalf("oversize 200 must set OK=false: %+v", bigEnv)
+	}
+	bigBody, _ := bigEnv.Body.(map[string]any)
+	bigErr, _ := bigBody["error"].(map[string]any)
+	if bigErr["code"] != "upstream_transport_error" {
+		t.Fatalf("want error.code=upstream_transport_error, got %#v", bigBody)
+	}
+}
