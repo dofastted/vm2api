@@ -3910,6 +3910,70 @@ impl FailoverRunner {
                             if let Some((guard, _)) = active_lease.take() {
                                 let _ = guard.release_aborted(Some("blocked".into()));
                             }
+                            let now_ms = self.engine().now_ms();
+                            let via_str = target_channel_via(target_channel);
+                            let user_agent = ctx
+                                .headers
+                                .get(http::header::USER_AGENT)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            let inbound_val = serde_json::from_slice::<Value>(&ctx.raw_body).ok();
+                            let reasoning_effort = inbound_val
+                                .as_ref()
+                                .and_then(reasoning_effort_of_inbound)
+                                .map(str::to_owned);
+                            let blocked_row = UsageLogRow {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                request_id: ctx.request_id.to_string(),
+                                created_at: crate::error::format_utc_rfc3339_ms(now_ms),
+                                log_mode: Some("normal".to_owned()),
+                                method: Some(ctx.method.clone()),
+                                path: Some(ctx.path.clone()),
+                                protocol: Some(ctx.endpoint_kind.log_protocol().to_owned()),
+                                model: (!facts.requested_model.is_empty())
+                                    .then(|| facts.requested_model.clone()),
+                                requested_model: (!facts.requested_model.is_empty())
+                                    .then(|| facts.requested_model.clone()),
+                                stream: Some(i32::from(facts.stream)),
+                                has_tools: Some(i32::from(!shared_flat.tools.is_empty())),
+                                status: Some(http_status as i32),
+                                duration_ms: Some(started_at.elapsed().as_millis() as i64),
+                                api_key_kind: Some(api_key_kind_for_log(&ctx.api_key).to_owned()),
+                                api_key_id: Some(ctx.api_key.id.to_string()),
+                                user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
+                                group_id: Some(1),
+                                rate_multiplier: Some(ctx.api_key.rate_multiplier),
+                                vm_id: Some(node.node_id.to_string()),
+                                account_id: Some(slot_ctx.account_id.to_string()),
+                                final_account_id: Some(slot_ctx.account_id.to_string()),
+                                usage_account_id: Some(slot_ctx.account_id.to_string()),
+                                attempt_count: Some(attempt_idx as i32),
+                                via: Some(via_str.to_owned()),
+                                upstream_type: None,
+                                final_state: Some("blocked".to_owned()),
+                                error_code: Some(code.to_string()),
+                                error_message: Some(message.clone()),
+                                session_id: session_id_for_log(facts.session_key.as_deref()),
+                                scheduler_session_id: session_id_for_log(
+                                    effective_pre_session_id.as_deref(),
+                                ),
+                                reasoning_effort,
+                                inbound_device_id: session_id_for_log(
+                                    effective_device_id.as_deref(),
+                                ),
+                                ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
+                                user_agent,
+                                ..UsageLogRow::default()
+                            };
+                            if let Some(obs) = self.observability() {
+                                emit_sideband_observability(
+                                    obs,
+                                    &blocked_row,
+                                    now_ms,
+                                    inbound_val.as_ref(),
+                                );
+                            }
+                            self.log_sink().enqueue_usage(blocked_row);
                             let err = CanonicalStreamError {
                                 code,
                                 message,
