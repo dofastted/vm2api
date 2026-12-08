@@ -1,5 +1,5 @@
 # Local isolated PostgreSQL 18 + Redis 8 stack for unit & integration tests.
-# Uses tmpfs storage and high loopback ports (15432 / 16379) so it never collides
+# Uses a dedicated test volume and high loopback ports (15432 / 16379) so it never collides
 # with production or development docker-compose.yml stacks.
 #
 # Usage:
@@ -29,8 +29,10 @@ services:
       - max_connections=200
     ports:
       - "127.0.0.1:${VM2API_TEST_PG_PORT:-15432}:5432"
-    tmpfs:
-      - /var/lib/postgresql/data:size=512m
+    # Hundreds of isolated schemas can generate more than 512 MiB of WAL.
+    # test:pg:down removes the volume; it is separate from production data.
+    volumes:
+      - pg-test-data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U vm2api -d vm2api"]
       interval: 2s
@@ -47,3 +49,6 @@ services:
       interval: 2s
       timeout: 3s
       retries: 20
+
+volumes:
+  pg-test-data:
