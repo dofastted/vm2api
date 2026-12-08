@@ -185,7 +185,7 @@ function extractRefreshTokenEntry(primary, fallback = null) {
   const sources = fallback ? [primary, fallback] : [primary]
   for (const src of sources) {
     if (!isRecord(src)) continue
-    for (const key of ['refresh_token', 'refreshToken']) {
+    for (const key of ['refresh_token', 'refreshToken', 'rt']) {
       if (typeof src[key] === 'string') {
         const trimmed = src[key].trim()
         if (!trimmed) continue
@@ -210,7 +210,7 @@ function hasExplicitInvalidToken(sources) {
         if (token && !OAUTH_ACCESS_TOKEN_RE.test(token)) return true
       }
     }
-    for (const key of ['refresh_token', 'refreshToken']) {
+    for (const key of ['refresh_token', 'refreshToken', 'rt']) {
       if (typeof src[key] === 'string') {
         const raw = src[key].trim()
         if (raw && /[\r\n\s]/.test(raw)) return true
@@ -508,4 +508,64 @@ export function normalizeGeminiOAuthImport(input, { accountIndex = 0 } = {}) {
   const results = normalizeGeminiOAuthImportList(input)
   if (!results.length || accountIndex >= results.length) return null
   return results[accountIndex]
+}
+
+const TOP_LEVEL_OAUTH_IMPORT_KEYS = [
+  'oauth_account',
+  'raw_json',
+  'refresh_token',
+  'refreshToken',
+  'rt',
+  'access_token',
+  'accessToken',
+  'token',
+  'credentials',
+  'accounts',
+]
+
+// VM OS platform values accepted on panel/AFO environment endpoints; distinct from provider tags
+// (`gemini`, `antigravity`, `anthropic`, `openai`, etc.) inside credential JSON documents.
+const OS_PLATFORM_TAGS = new Set(['windows', 'win', 'win32', 'linux', 'darwin', 'macos'])
+
+function hasPresentImportValue(value) {
+  if (value === undefined || value === null) return false
+  if (typeof value === 'string') return value.trim().length > 0
+  return true
+}
+
+/**
+ * Detect whether a JSON request body carries an OAuth / Refresh Token import payload
+ * (used consistently across POST /environments, POST /:id/import, and PUT /:id/authorization).
+ */
+export function hasGeminiOAuthImportInput(body) {
+  if (!isRecord(body)) return false
+  if (body.mode === 'refresh_token') return true
+  return TOP_LEVEL_OAUTH_IMPORT_KEYS.some((key) => Object.hasOwn(body, key) && hasPresentImportValue(body[key]))
+}
+
+/**
+ * Extract the raw OAuth import candidate from a request body (`raw_json` -> `oauth_account` -> top-level body).
+ * Returns `null` when no OAuth import fields are present.
+ */
+export function extractGeminiOAuthImportCandidate(body, { fallbackToBody = false } = {}) {
+  if (!isRecord(body)) return null
+  if (typeof body.raw_json === 'string' && body.raw_json.trim()) {
+    const trimmedRaw = body.raw_json.trim()
+    try {
+      return JSON.parse(trimmedRaw)
+    } catch {
+      return trimmedRaw
+    }
+  }
+  if (hasPresentImportValue(body.oauth_account)) {
+    return body.oauth_account
+  }
+  if (hasGeminiOAuthImportInput(body) || fallbackToBody) {
+    if (OS_PLATFORM_TAGS.has(normalizedTag(body.platform))) {
+      const { platform: _osPlatform, ...rest } = body
+      return rest
+    }
+    return body
+  }
+  return null
 }

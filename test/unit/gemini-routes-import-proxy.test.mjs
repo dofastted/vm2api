@@ -7,7 +7,7 @@ import test, { after } from 'node:test'
 import { callGeminiHost, createGeminiPanelHandler } from '../../src/lib/gemini/routes.mjs'
 
 import { Readable } from 'node:stream'
-import { pickAutoGeminiProxyId } from '../../src/lib/afo/gemini-mock.mjs'
+import { createGeminiMockPanelHandler, GeminiMockStore, pickAutoGeminiProxyId } from '../../src/lib/afo/gemini-mock.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
 const testComputersDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-routes-panel-'))
@@ -1813,4 +1813,628 @@ test('Gemini panel inventoryCache re-projects live slotPrefs (#3245), owner, and
   )
   assert.equal(rSteady304.statusCode, 304)
   assert.equal(listCalls, 1)
+})
+
+test('AFO/panel RT import routes honor bound proxy/settings, accept top-level RT/raw_json, fail closed on invalid proxy_id, and roll back proxy-bind on authorize-rt failure', async () => {
+  const proxies = [
+    {
+      id: 'px-bound-fail',
+      enabled: true,
+      status: 'fail',
+      owner_user_id: null,
+      domain_forward: true,
+      url: 'socks5://198.51.100.41:1080',
+      geo: {
+        country: 'United States',
+        country_code: 'US',
+        region: 'Texas',
+        city: 'Dallas',
+        timezone: 'America/Chicago',
+      },
+    },
+    {
+      id: 'px-alt-ok',
+      enabled: true,
+      status: 'ok',
+      owner_user_id: null,
+      url: 'http://user:pass@198.51.100.42:8080',
+      geo: {
+        country: 'United States',
+        country_code: 'US',
+        region: 'Virginia',
+        city: 'Ashburn',
+        timezone: 'America/New_York',
+      },
+    },
+  ]
+  const hostCalls = []
+  let failAuthorizeRt = false
+  let failNextCreate = false
+  const envMap = new Map([
+    [
+      'gemini-existing-1',
+      {
+        id: 'gemini-existing-1',
+        name: 'Existing VM',
+        proxy_id: 'px-bound-fail',
+        auth_state: 'reauth_required',
+        auth_method: 'oauth',
+        models: ['gemini-2.5-pro'],
+        computer_profile: {
+          schema_version: 1,
+          platform: 'windows',
+          fingerprint_rev: 1,
+          egress: {
+            bound_ip: '198.51.100.41',
+            request_ip_address: '198.51.100.41',
+            geo: { country: 'United States', iso3166: 'US', timezone: 'America/Chicago', locale: 'en-US' },
+          },
+          device: {
+            hostname: 'DESKTOP-EXIST1',
+            machine_id: 'b'.repeat(32),
+            hardware_uuid: '11111111-1111-4111-8111-111111111111',
+            installation_id: '22222222-2222-4222-8222-222222222222',
+          },
+          account: {},
+          telemetry: { enabled: true },
+        },
+        account: { state: 'reauth_required', email: 'old@example.test' },
+      },
+    ],
+  ])
+  const recordedIdentities = []
+  const syncedNetworks = []
+  const response = { setHeader() {} }
+  const panel = createGeminiPanelHandler({
+    json: (_res, status, body) => ({ status, body }),
+    readBody: async (req) => req.body,
+    computersDir: testComputersDir,
+    requireComputerProfile: true,
+    afoBackendModeStore: {
+      getConfig: () => ({ enabled: true, allow_platform_proxy_fallback: true }),
+    },
+    identityFactory: {
+      createUnifiedComputerIdentity: (params) => {
+        recordedIdentities.push(params)
+        return {
+          profile: {
+            schema_version: 1,
+            platform: params.platform || 'windows',
+            fingerprint_rev: params.fingerprintRev || 1,
+            egress: {
+              bound_ip: params.boundIp || null,
+              request_ip_address: params.requestIp || null,
+              geo: params.explicitGeo || params.proxyGeo || null,
+            },
+            device: {
+              hostname: 'DESKTOP-NEW1',
+              machine_id: 'c'.repeat(32),
+              hardware_uuid: '33333333-3333-4333-8333-333333333333',
+              installation_id: '44444444-4444-4444-8444-444444444444',
+            },
+            account: params.account || {},
+            telemetry: { enabled: params.telemetryEnabled !== false },
+          },
+          systemFiles: { hostname: 'DESKTOP-NEW1', machine_id: 'c'.repeat(32) },
+        }
+      },
+      syncUnifiedIdentityNetwork: (params) => {
+        syncedNetworks.push(params)
+        return {
+          profile: {
+            ...params.existingProfile,
+            egress: {
+              ...(params.existingProfile?.egress || {}),
+              request_ip_address: params.requestIp || null,
+              geo: params.explicitGeo || params.proxyGeo || params.existingProfile?.egress?.geo || null,
+            },
+          },
+          systemFiles: { timezone: params.proxyGeo?.timezone || 'America/New_York' },
+        }
+      },
+    },
+    proxyPool: () => ({
+      snapshot: () => ({ proxies, config: { bind_limit_gemini: 1 } }),
+      getProxyByIdWithAuth: (id) => proxies.find((p) => p.id === id) || null,
+    }),
+    callHost: async (op, payload) => {
+      hostCalls.push({ op, payload })
+      if (op === 'list') return { payload_state: 'installed', environments: [...envMap.values()] }
+      if (op === 'get') return envMap.get(payload.id)
+      if (op === 'create') {
+        if (failNextCreate) {
+          failNextCreate = false
+          throw Object.assign(new Error('rate limited on import create'), {
+            code: 'gemini_quota_exhausted',
+            status: 429,
+          })
+        }
+        const next = {
+          id: payload.id || 'gemini-created-top',
+          name: payload.name,
+          proxy_id: payload.proxy_id,
+          auth_state: 'authorized',
+          auth_method: 'oauth',
+          computer_profile: payload.computer_profile,
+          models: ['gemini-3-pro'],
+          account: { state: 'ok', email: 'top@example.test' },
+        }
+        envMap.set(next.id, next)
+        return next
+      }
+      if (op === 'delete') {
+        envMap.delete(payload.id)
+        return { deleted: true }
+      }
+      if (op === 'proxy-bind') {
+        const cur = envMap.get(payload.id)
+        if (cur) cur.proxy_id = payload.proxy_id
+        return cur
+      }
+      if (op === 'authorize-rt') {
+        if (failAuthorizeRt) {
+          throw Object.assign(new Error('rate limited'), { code: 'gemini_quota_exhausted', status: 429 })
+        }
+        const cur = envMap.get(payload.id)
+        if (payload.proxy_id) cur.proxy_id = payload.proxy_id
+        if (payload.computer_profile) cur.computer_profile = payload.computer_profile
+        cur.auth_state = 'authorized'
+        cur.account = { state: 'ok', email: 'reauthed@example.test' }
+        return cur
+      }
+      return {}
+    },
+  })
+  const run = (method, pathname, body) => panel({ method, pathname, body }, response, pathname)
+
+  // 1. POST /environments accepts top-level refresh_token (without oauth_account wrapper) and forwards proxy_url
+  const createTop = await run('POST', `${root}/environments`, {
+    name: 'top-rt-env',
+    proxy_id: 'px-alt-ok',
+    refresh_token: '1//06TopLevelCreateRt_123456',
+  })
+  assert.equal(createTop.status, 200, JSON.stringify(createTop.body))
+  const createCall = hostCalls.find((c) => c.op === 'create')
+  assert.equal(createCall.payload.proxy_id, 'px-alt-ok')
+  assert.equal(createCall.payload.proxy_url, 'http://user:pass@198.51.100.42:8080')
+  assert.equal(createCall.payload.oauth_account?.refresh_token, '1//06TopLevelCreateRt_123456')
+
+  // 2. POST /environments rejects explicit invalid proxy_id (including non-string in AFO mode)
+  //    fail-closed with 400 gemini_invalid_proxy_id BEFORE any host list/auto-allocation call
+  hostCalls.length = 0
+  const createBadProxy = await run('POST', `${root}/environments`, {
+    name: 'bad-proxy-env',
+    proxy_id: 'bad proxy id!',
+    rt: '1//06BadProxyRt_123456',
+  })
+  assert.equal(createBadProxy.status, 400)
+  assert.equal(createBadProxy.body.error.code, 'gemini_invalid_proxy_id')
+  const createNumProxy = await run('POST', `${root}/environments`, {
+    name: 'num-proxy-env',
+    proxy_id: 12345,
+    rt: '1//06NumProxyRt_123456',
+  })
+  assert.equal(createNumProxy.status, 400)
+  assert.equal(createNumProxy.body.error.code, 'gemini_invalid_proxy_id')
+  assert.equal(hostCalls.length, 0, 'invalid proxy_id must fail before callHost(list)/auto-allocate')
+
+  // 3. POST /:id/import rejects explicit invalid proxy_id fail-closed
+  const importBadProxy = await run('POST', `${root}/environments/gemini-existing-1/import`, {
+    proxy_id: 'bad proxy id!',
+    rt: '1//06BadImportProxyRt_123456',
+  })
+  assert.equal(importBadProxy.status, 400)
+  assert.equal(importBadProxy.body.error.code, 'gemini_invalid_proxy_id')
+
+  // 4. POST /:id/import with raw_json onto existing bound proxy (even while status='fail') succeeds,
+  //    routes through socks5h:// + domain_forward egress_options, and preserves existing egress IP, geo & platform
+  envMap.get('gemini-existing-1').computer_profile.platform = 'linux'
+  hostCalls.length = 0
+  recordedIdentities.length = 0
+  const importSameProxy = await run('POST', `${root}/environments/gemini-existing-1/import`, {
+    raw_json: JSON.stringify({ rt: '1//06RawJsonSameProxy_123456', email: 'same@example.test' }),
+  })
+  assert.equal(importSameProxy.status, 200, JSON.stringify(importSameProxy.body))
+  const importCreateCall = hostCalls.find((c) => c.op === 'create')
+  assert.equal(importCreateCall.payload.proxy_id, 'px-bound-fail')
+  assert.equal(importCreateCall.payload.proxy_url, 'socks5h://198.51.100.41:1080')
+  assert.equal(importCreateCall.payload.egress_options?.domain_forward, true)
+  assert.equal(importCreateCall.payload.oauth_account?.refresh_token, '1//06RawJsonSameProxy_123456')
+  assert.equal(recordedIdentities[0].platform, 'linux')
+  assert.equal(recordedIdentities[0].boundIp, '198.51.100.41')
+  assert.equal(recordedIdentities[0].explicitGeo?.timezone, 'America/Chicago')
+  const replacementId = importSameProxy.body.data.id
+
+  // 4b. Failed POST /:id/import onto a new proxy_id must release pendingGeminiSeats (no seat leak!)
+  envMap.delete(createTop.body.data.id)
+  failNextCreate = true
+  const importSeatFail = await run('POST', `${root}/environments/${replacementId}/import`, {
+    proxy_id: 'px-alt-ok',
+    rt: '1//06SeatFailRt_123456',
+  })
+  assert.equal(importSeatFail.status, 429)
+  assert.equal(importSeatFail.body.error.code, 'gemini_quota_exhausted')
+  // Immediately retrying onto the same bind_limit_gemini=1 proxy must succeed (seat was released)
+  const importSeatRetry = await run('POST', `${root}/environments/${replacementId}/import`, {
+    proxy_id: 'px-alt-ok',
+    rt: '1//06SeatRetryRt_123456',
+  })
+  assert.equal(importSeatRetry.status, 200, JSON.stringify(importSeatRetry.body))
+  const activeId = importSeatRetry.body.data.id
+  // Restore px-bound-fail on activeId for steps 5-6
+  envMap.get(activeId).proxy_id = 'px-bound-fail'
+  envMap.get(activeId).computer_profile.egress.request_ip_address = '198.51.100.41'
+  envMap.get(activeId).computer_profile.egress.bound_ip = '198.51.100.41'
+
+  // 5. PUT /:id/authorization recognizes top-level rt alias and forwards proxy_url, egress_options & request_ip_address
+  hostCalls.length = 0
+  const reauthOk = await run('PUT', `${root}/environments/${activeId}/authorization`, {
+    rt: '1//06TopLevelReauthRt_123456',
+  })
+  assert.equal(reauthOk.status, 200, JSON.stringify(reauthOk.body))
+  const rtCall = hostCalls.find((c) => c.op === 'authorize-rt')
+  assert.equal(rtCall.payload.proxy_id, 'px-bound-fail')
+  assert.equal(rtCall.payload.proxy_url, 'socks5h://198.51.100.41:1080')
+  assert.equal(rtCall.payload.egress_options?.domain_forward, true)
+  assert.equal(rtCall.payload.request_ip_address, '198.51.100.41')
+  assert.equal(rtCall.payload.oauth_account?.refresh_token, '1//06TopLevelReauthRt_123456')
+
+  // 6. PUT /:id/authorization with optional proxy_id is atomic: zero pre-bind proxy-bind calls,
+  //    passes previous_proxy_id + synced computer_profile directly to authorize-rt, leaves env untouched on 429,
+  //    and releases pending seat so retry succeeds.
+  hostCalls.length = 0
+  syncedNetworks.length = 0
+  failAuthorizeRt = true
+  const reauthFail = await run('PUT', `${root}/environments/${activeId}/authorization`, {
+    proxy_id: 'px-alt-ok',
+    refreshToken: '1//06CamelReauthFail_123456',
+  })
+  assert.equal(reauthFail.status, 429)
+  assert.equal(reauthFail.body.error.code, 'gemini_quota_exhausted')
+  assert.equal(
+    hostCalls.filter((c) => c.op === 'proxy-bind').length,
+    0,
+    'must not call destructive proxy-bind before authorize-rt validates RT',
+  )
+  const failedRtCall = hostCalls.find((c) => c.op === 'authorize-rt')
+  assert.equal(failedRtCall.payload.previous_proxy_id, 'px-bound-fail')
+  assert.equal(failedRtCall.payload.proxy_id, 'px-alt-ok')
+  assert.equal(failedRtCall.payload.computer_profile?.egress?.geo?.timezone, 'America/New_York')
+  assert.equal(envMap.get(activeId).proxy_id, 'px-bound-fail')
+  assert.equal(envMap.get(activeId).account.email, 'reauthed@example.test')
+
+  // Retry succeeds atomically and updates proxy_id + synced computer_profile
+  failAuthorizeRt = false
+  const reauthSwitchOk = await run('PUT', `${root}/environments/${activeId}/authorization`, {
+    proxy_id: 'px-alt-ok',
+    refreshToken: '1//06CamelReauthSwitchOk_123456',
+  })
+  assert.equal(reauthSwitchOk.status, 200, JSON.stringify(reauthSwitchOk.body))
+  assert.equal(envMap.get(activeId).proxy_id, 'px-alt-ok')
+  assert.equal(envMap.get(activeId).computer_profile.egress.geo.timezone, 'America/New_York')
+
+  // 7. AFO mock handler parity: accepts top-level rt / raw_json and rejects invalid proxy_id fail-closed
+  const mem = new Map()
+  const mockStore = new GeminiMockStore({
+    settings: {
+      get: (k, fb = null) => (mem.has(k) ? structuredClone(mem.get(k)) : fb),
+      set: (k, v) => {
+        mem.set(k, structuredClone(v))
+        return v
+      },
+    },
+  })
+  const mockPanel = createGeminiMockPanelHandler({
+    json: (_res, status, body) => ({ status, body }),
+    readBody: async (req) => req.body,
+    mockStore,
+    proxyPool: () => ({
+      snapshot: () => ({ proxies: [proxies[1]] }),
+      getProxyByIdWithAuth: (id) => (id === proxies[1].id ? proxies[1] : null),
+    }),
+  })
+  const mockCreate = await mockPanel(
+    {
+      method: 'POST',
+      pathname: `${root}/environments`,
+      body: { name: 'mock-rt-env', rt: '1//06MockTopRt_123456', email: 'mock@example.test' },
+    },
+    response,
+    `${root}/environments`,
+  )
+  assert.equal(mockCreate.status, 200, JSON.stringify(mockCreate.body))
+  assert.equal(mockCreate.body.data.auth_state, 'authorized')
+  const mockEnvId = mockCreate.body.data.id
+  const mockReauth = await mockPanel(
+    {
+      method: 'PUT',
+      pathname: `${root}/environments/${mockEnvId}/authorization`,
+      body: { raw_json: JSON.stringify({ rt: '1//06MockReauthRt_654321', email: 'mock2@example.test' }) },
+    },
+    response,
+    `${root}/environments/${mockEnvId}/authorization`,
+  )
+  assert.equal(mockReauth.status, 200, JSON.stringify(mockReauth.body))
+  assert.equal(mockReauth.body.data.account.email, 'mock2@example.test')
+  const mockBadProxy = await mockPanel(
+    {
+      method: 'POST',
+      pathname: `${root}/environments/${mockEnvId}/import`,
+      body: { proxy_id: 'bad proxy!', rt: '1//06MockBadProxy_123456' },
+    },
+    response,
+    `${root}/environments/${mockEnvId}/import`,
+  )
+  assert.equal(mockBadProxy.status, 400)
+  assert.equal(mockBadProxy.body.error.code, 'gemini_invalid_proxy_id')
+})
+
+test('PUT /:id/authorization proxy switch does not mutate on-disk computerDir on failure and commits on success', async () => {
+  const realComputersDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-reauth-atomic-disk-'))
+  try {
+    const envId = 'gemini-disk-atomic-1'
+    const envDir = path.join(realComputersDir, envId)
+    const etcDir = path.join(envDir, 'system', 'etc')
+    const dmiDir = path.join(envDir, 'system', 'dmi', 'id')
+    fs.mkdirSync(etcDir, { recursive: true })
+    fs.mkdirSync(dmiDir, { recursive: true })
+    fs.writeFileSync(path.join(etcDir, 'hostname'), 'DESKTOP-DISK01\n', 'utf8')
+    fs.writeFileSync(path.join(etcDir, 'machine-id'), `${'d'.repeat(32)}\n`, 'utf8')
+    fs.writeFileSync(path.join(etcDir, 'timezone'), 'America/Chicago\n', 'utf8')
+    fs.writeFileSync(path.join(dmiDir, 'product_name'), 'Latitude 5540\n', 'utf8')
+
+    const initialProfile = {
+      schema_version: 1,
+      platform: 'windows',
+      env_id: envId,
+      seed_id: `${envId}:198.51.100.41:v1`,
+      fingerprint_rev: 1,
+      egress: {
+        bound_ip: '198.51.100.41',
+        request_ip_address: '198.51.100.41',
+        geo: {
+          country: 'United States',
+          iso3166: 'US',
+          region: 'Illinois',
+          region_code: 'IL',
+          city: 'Chicago',
+          timezone: 'America/Chicago',
+          locale: 'en-US',
+          source: 'proxy_geo',
+        },
+      },
+      device: {
+        hostname: 'DESKTOP-DISK01',
+        machine_id: 'd'.repeat(32),
+        hardware_uuid: '11111111-1111-4111-8111-111111111111',
+        installation_id: '22222222-2222-4222-8222-222222222222',
+        timezone: 'America/Chicago',
+        locale: 'en-US',
+        posix_locale: 'en_US.UTF-8',
+      },
+      account: {},
+      telemetry: { enabled: true },
+    }
+    const profilePath = path.join(envDir, 'computer-profile.json')
+    fs.writeFileSync(profilePath, `${JSON.stringify(initialProfile, null, 2)}\n`, 'utf8')
+
+    const proxies = [
+      {
+        id: 'px-old',
+        enabled: true,
+        status: 'ok',
+        owner_user_id: null,
+        url: 'socks5://198.51.100.41:1080',
+        geo: {
+          country: 'United States',
+          iso3166: 'US',
+          region: 'Illinois',
+          city: 'Chicago',
+          timezone: 'America/Chicago',
+          ip: '198.51.100.41',
+        },
+      },
+      {
+        id: 'px-new',
+        enabled: true,
+        status: 'ok',
+        owner_user_id: null,
+        url: 'http://user:pass@198.51.100.88:8080',
+        geo: {
+          country: 'United States',
+          iso3166: 'US',
+          region: 'New York',
+          city: 'New York',
+          timezone: 'America/New_York',
+          ip: '198.51.100.88',
+        },
+      },
+      {
+        id: 'px-dead',
+        enabled: true,
+        status: 'dead',
+        owner_user_id: null,
+        url: 'socks5://198.51.100.99:1080',
+      },
+    ]
+
+    let envState = {
+      id: envId,
+      name: 'Disk Atomic Env',
+      proxy_id: 'px-old',
+      auth_state: 'reauth_required',
+      auth_method: 'oauth',
+      computer_profile: structuredClone(initialProfile),
+      account: { state: 'reauth_required', email: 'old@example.test' },
+    }
+    let failNextAuthorizeRt = true
+    const sentPayloads = []
+    const response = { setHeader() {} }
+    const panel = createGeminiPanelHandler({
+      json: (_res, status, body) => ({ status, body }),
+      readBody: async (req) => req.body,
+      computersDir: realComputersDir,
+      identityFactory: {
+        createUnifiedComputerIdentity: (params) => ({
+          profile: {
+            schema_version: 1,
+            platform: params.platform || 'windows',
+            env_id: params.envId,
+            egress: {
+              bound_ip: params.boundIp || null,
+              request_ip_address: params.requestIp || null,
+              geo: params.proxyGeo || null,
+            },
+            device: { installation_id: '33333333-3333-4333-8333-333333333333' },
+          },
+          systemFiles: {
+            hostname: 'DESKTOP-WIN01',
+            timezone: params.proxyGeo?.timezone || 'America/New_York',
+          },
+        }),
+      },
+      proxyPool: () => ({
+        snapshot: () => ({ proxies, config: { bind_limit_gemini: 2 } }),
+        getProxyByIdWithAuth: (id) => proxies.find((p) => p.id === id) || null,
+      }),
+      callHost: async (op, payload) => {
+        sentPayloads.push({ op, payload })
+        if (op === 'list') return { payload_state: 'installed', environments: [envState] }
+        if (op === 'get') return envState
+        if (op === 'complete') return { ...envState, auth_state: 'authorized' }
+        if (op === 'create') {
+          return {
+            id: payload.id || 'gemini-created-win-1',
+            name: payload.name,
+            proxy_id: payload.proxy_id,
+            auth_method: 'oauth',
+            auth_state: 'authorized',
+            computer_profile: payload.computer_profile,
+            account: { state: 'ok', email: 'win-create@example.test' },
+          }
+        }
+        if (op === 'authorize-rt') {
+          if (failNextAuthorizeRt) {
+            throw Object.assign(new Error('429 rate limited'), { code: 'gemini_quota_exhausted', status: 429 })
+          }
+          envState = {
+            ...envState,
+            proxy_id: payload.proxy_id,
+            computer_profile: payload.computer_profile || envState.computer_profile,
+            auth_state: 'authorized',
+            account: { state: 'ok', email: 'switched@example.test' },
+          }
+          return envState
+        }
+        return {}
+      },
+    })
+    const run = (method, pathname, body) => panel({ method, pathname, body }, response, pathname)
+
+    // 1. Failed authorize-rt (429) sends target computer_profile + read-only system_files (with dmi & new tz),
+    //    but MUST NOT mutate computer-profile.json or system/etc/timezone on disk!
+    const failed = await run('PUT', `${root}/environments/${envId}/authorization`, {
+      proxy_id: 'px-new',
+      rt: '1//06DiskAtomicFailRt_123456',
+    })
+    assert.equal(failed.status, 429)
+    assert.equal(failed.body.error.code, 'gemini_quota_exhausted')
+    const rtPayload = sentPayloads.find((c) => c.op === 'authorize-rt')?.payload
+    assert.equal(rtPayload.computer_profile?.egress?.request_ip_address, '198.51.100.88')
+    assert.equal(rtPayload.computer_profile?.egress?.geo?.timezone, 'America/New_York')
+    assert.equal(rtPayload.system_files?.timezone, 'America/New_York')
+    assert.equal(rtPayload.system_files?.dmi?.product_name, 'Latitude 5540')
+
+    const diskProfileAfterFail = JSON.parse(fs.readFileSync(profilePath, 'utf8'))
+    assert.equal(diskProfileAfterFail.egress.request_ip_address, '198.51.100.41')
+    assert.equal(diskProfileAfterFail.egress.geo.timezone, 'America/Chicago')
+    assert.equal(fs.readFileSync(path.join(etcDir, 'timezone'), 'utf8').trim(), 'America/Chicago')
+
+    // 2. Subsequent successful authorize-rt DOES commit the new IP/geo/timezone to disk!
+    failNextAuthorizeRt = false
+    const succeeded = await run('PUT', `${root}/environments/${envId}/authorization`, {
+      proxy_id: 'px-new',
+      rt: '1//06DiskAtomicOkRt_123456',
+    })
+    assert.equal(succeeded.status, 200, JSON.stringify(succeeded.body))
+    const diskProfileAfterOk = JSON.parse(fs.readFileSync(profilePath, 'utf8'))
+    assert.equal(diskProfileAfterOk.egress.request_ip_address, '198.51.100.88')
+    assert.equal(diskProfileAfterOk.egress.geo.timezone, 'America/New_York')
+    assert.equal(diskProfileAfterOk.device.installation_id, initialProfile.device.installation_id)
+    assert.equal(fs.readFileSync(path.join(etcDir, 'timezone'), 'utf8').trim(), 'America/New_York')
+
+    // 3. Interactive OAuth POST /:id/authorization fails closed when bound proxy is dead
+    envState = { ...envState, proxy_id: 'px-dead' }
+    const deadLogin = await run('POST', `${root}/environments/${envId}/authorization`)
+    assert.equal(deadLogin.status, 409)
+    assert.equal(deadLogin.body.error.code, 'gemini_proxy_unavailable')
+
+    // 4. Interactive OAuth PUT /:id/authorization with blank optional raw_json/refresh_token
+    //    must route to code exchange (`complete`), NOT get hijacked as RT reauth!
+    envState = { ...envState, proxy_id: 'px-new' }
+    const codeExchange = await run('PUT', `${root}/environments/${envId}/authorization`, {
+      attempt_id: 'a1b2c3d4e5f60718',
+      code: '4/0AX4XfWhCodeExchangeTest12345',
+      raw_json: '',
+      refresh_token: '   ',
+    })
+    assert.equal(codeExchange.status, 200, JSON.stringify(codeExchange.body))
+    assert.equal(sentPayloads.at(-1)?.op, 'complete')
+    assert.equal(sentPayloads.at(-1)?.payload?.code, '4/0AX4XfWhCodeExchangeTest12345')
+
+    // 5. POST /environments with top-level platform='windows' + refresh_token succeeds (OS platform
+    //    does NOT collide with provider filtering) and builds a Windows profile.
+    const winCreate = await run('POST', `${root}/environments`, {
+      name: 'Win TopLevel RT',
+      proxy_id: 'px-new',
+      platform: 'windows',
+      refresh_token: '1//06WinCreateTopLevelRt_123456',
+    })
+    assert.equal(winCreate.status, 200, JSON.stringify(winCreate.body))
+    const createPayload = sentPayloads.find((c) => c.op === 'create')?.payload
+    assert.equal(createPayload?.oauth_account?.refresh_token, '1//06WinCreateTopLevelRt_123456')
+    assert.equal(createPayload?.computer_profile?.platform, 'windows')
+
+    // 6. PUT /:id/proxy does NOT mutate on-disk computerDir when host proxy-bind fails, and commits on success!
+    let failProxyBind = true
+    const panelProxyAtomic = createGeminiPanelHandler({
+      json: (_res, status, body) => ({ status, body }),
+      readBody: async (req) => req.body,
+      computersDir: realComputersDir,
+      proxyPool: () => ({
+        snapshot: () => ({ proxies, config: { bind_limit_gemini: 2 } }),
+        getProxyByIdWithAuth: (id) => proxies.find((p) => p.id === id) || null,
+      }),
+      callHost: async (op, payload) => {
+        if (op === 'list') return { payload_state: 'installed', environments: [envState] }
+        if (op === 'get') return envState
+        if (op === 'proxy-bind') {
+          if (failProxyBind) {
+            throw Object.assign(new Error('busy'), { code: 'gemini_operation_busy', status: 409 })
+          }
+          envState = {
+            ...envState,
+            proxy_id: payload.proxy_id,
+            computer_profile: payload.computer_profile || envState.computer_profile,
+          }
+          return envState
+        }
+        return {}
+      },
+    })
+    const runProxyAtomic = (method, pathname, body) => panelProxyAtomic({ method, pathname, body }, response, pathname)
+    const failedBind = await runProxyAtomic('PUT', `${root}/environments/${envId}/proxy`, { proxy_id: 'px-old' })
+    assert.equal(failedBind.status, 409)
+    // Disk must still hold px-new (America/New_York), NOT px-old (America/Chicago)
+    assert.equal(JSON.parse(fs.readFileSync(profilePath, 'utf8')).egress.geo.timezone, 'America/New_York')
+    assert.equal(fs.readFileSync(path.join(etcDir, 'timezone'), 'utf8').trim(), 'America/New_York')
+
+    failProxyBind = false
+    const okBind = await runProxyAtomic('PUT', `${root}/environments/${envId}/proxy`, { proxy_id: 'px-old' })
+    assert.equal(okBind.status, 200, JSON.stringify(okBind.body))
+    assert.equal(JSON.parse(fs.readFileSync(profilePath, 'utf8')).egress.geo.timezone, 'America/Chicago')
+    assert.equal(fs.readFileSync(path.join(etcDir, 'timezone'), 'utf8').trim(), 'America/Chicago')
+  } finally {
+    fs.rmSync(realComputersDir, { recursive: true, force: true })
+  }
 })
