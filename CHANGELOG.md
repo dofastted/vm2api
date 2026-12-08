@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.60 — 2026-12-08 · Rust 直连退避/路径隔离、`ks_` 会话防泄漏、`LeaseGuard` `exit_id` 与守护认证/cap 原子落盘修复（#3395）
+
+这一版只含 1 个纯 Rust 上游直连、会话隔离与调度守护进程稳定性修复合并（#3395）。
+
+- **上游直连、`ks_` 会话隔离、`LeaseGuard` 与守护认证/cap-file 加固（5 文件）**（#3395）：
+  - `scheduler/crates/gateway-upstream/src/cluster_direct.rs` & `agent_sessions.rs` & `lease_guard.rs`：`BadRequest` 不触发整节点退避、`resolve_vm_node_id`/`read_vm_json_node_id` 校验 `is_valid_vm_id` 并兼容 CRLF 握手；`resolve_effective_session_ids` 与响应头兜底过滤 `ks_` 内部会话 ID；`LeaseGuard::release` 与 `Drop` 自动透传 `self.exit_id.take()`。
+  - `scheduler/crates/scheduler-daemon/src/{auth,server}.rs`：`constant_time_token_eq` 按 `expected` 长度无分支比对且 `require_internal_token` 对 `expected_token` `trim` 防空；`write_cap_file` 采用原子自增序号 `.tmp`、失败清理并 `file.sync_all()` 落盘（0 新增测试文件）。
+- **载荷与数据库**：本版无新增数据库迁移，无 `deploy/payload.json` 变更（继续钉选 `payload-2026.12.07-cli-node-2.1.337-ssot`、CRAG `payload-2026.12.07-crag-6.0.6` 与 `crag-debian13 1.1.0`），无 Node、Web 或 Go 改动。
+- **验证**：
+  - `#3395` 合并前完成 `cargo +1.86.0 fmt --check`、`clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（全工作区 **522/522 passed**）及 `agent_sessions.rs` / `scheduler-daemon/src/auth.rs` 双路 Broken-by-hand 验证。
+
 ## 2.0.59 — 2026-12-08 · Go worker DNS CNAME-only NODATA 负缓存与 OAuth 超限/非 JSON 200 防护修复（#3369）
 
 这一版只含 1 个 Go `worker/` DNS 缓存与 OAuth 上游响应校验修复合并（#3369）。
