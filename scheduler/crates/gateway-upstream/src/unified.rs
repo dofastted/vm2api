@@ -46,7 +46,8 @@ use crate::pricing::{
     UnifiedPricingInput, advisor_usage_from_iterations_json, should_force_sync_flush_for_request,
 };
 use crate::quota_headers::{
-    apply_upstream_response_telemetry, classify_upstream_http_response, to_scheduler_quota_headers,
+    apply_upstream_response_telemetry, classify_upstream_http_response,
+    is_confirmed_permanent_ban_403, to_scheduler_quota_headers,
 };
 use bytes::{Bytes, BytesMut};
 use compact_str::CompactString;
@@ -3459,33 +3460,10 @@ impl FailoverRunner {
         for attempt_idx in 1..=max_attempts {
             // Acquire on attempt 1, or switch on subsequent failover attempts.
             let acquired = if let Some((prev_guard, prev_acq)) = active_lease.take() {
-                let status_code = last_canonical_err.as_ref().map_or(502, |e| e.status);
-                let err_msg_opt = last_canonical_err.as_ref().map(|e| e.message.clone());
-                let is_individual_quota = err_msg_opt
-                    .as_deref()
-                    .is_some_and(is_gemini_individual_quota_text);
-                let error_class = match status_code {
-                    429 if is_individual_quota => ErrorClass::QuotaExhausted,
-                    429 => ErrorClass::RateLimit429,
-                    529 => ErrorClass::Overloaded529,
-                    401 | 403 => ErrorClass::AuthError,
-                    400..=499 => ErrorClass::Client4xx,
-                    _ => ErrorClass::Server5xx,
-                };
-                let fail_report = FailureReport {
-                    http_status: status_code,
-                    error_class,
-                    error_signature: last_canonical_err.as_ref().map(|e| e.code.to_string()),
-                    error_message: err_msg_opt,
-                    retry_after_sec: None,
-                    quota_headers: None,
-                    cooldown_scope: if is_individual_quota {
-                        Some(CompactString::const_new("*"))
-                    } else {
-                        None
-                    },
-                    exit_id: self.resolve_exit_id(&prev_acq.selected_node),
-                };
+                let fail_report = build_canonical_failure_report(
+                    last_canonical_err.as_ref(),
+                    self.resolve_exit_id(&prev_acq.selected_node),
+                );
                 let next_acq = build_acq_req(
                     attempt_idx as u32,
                     exclude_nodes.clone(),
@@ -4339,6 +4317,26 @@ impl FailoverRunner {
                         let inbound_val = serde_json::from_slice::<Value>(&ctx.raw_body).ok();
                         emit_sideband_observability(obs, &err_row, now_ms, inbound_val.as_ref());
                     }
+                    if let Some((guard, _)) = active_lease.take() {
+                        let _ = guard.release_failure(
+                            ReleaseOutcome::Error,
+                            FailureReport {
+                                http_status: up_status.as_u16(),
+                                error_class: class.error_class,
+                                error_signature: Some(canonical.code.to_string()),
+                                error_message: Some(canonical.message.clone()),
+                                retry_after_sec: class.retry_after_sec,
+                                quota_headers: to_scheduler_quota_headers(&up_headers),
+                                cooldown_scope: if is_gemini_individual_quota_text(&err_text) {
+                                    Some(CompactString::const_new("*"))
+                                } else {
+                                    None
+                                },
+                                exit_id: attempt_exit_id.clone(),
+                            },
+                            None,
+                        );
+                    }
                     return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
                         inbound_proto,
                         &canonical,
@@ -4771,6 +4769,16 @@ impl FailoverRunner {
                             break;
                         }
                         Err(err) => {
+                            if let Some((guard, _)) = active_lease.take() {
+                                let _ = guard.release_failure(
+                                    ReleaseOutcome::Error,
+                                    build_canonical_failure_report(
+                                        Some(&err),
+                                        attempt_exit_id.clone(),
+                                    ),
+                                    None,
+                                );
+                            }
                             return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
                                 inbound_proto,
                                 &err,
@@ -5295,6 +5303,16 @@ impl FailoverRunner {
                                 break;
                             }
                             Err(err) => {
+                                if let Some((guard, _)) = active_lease.take() {
+                                    let _ = guard.release_failure(
+                                        ReleaseOutcome::Error,
+                                        build_canonical_failure_report(
+                                            Some(&err),
+                                            attempt_exit_id.clone(),
+                                        ),
+                                        None,
+                                    );
+                                }
                                 return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
                                     inbound_proto,
                                     &err,
@@ -5664,6 +5682,16 @@ impl FailoverRunner {
             }
         }
 
+        if let Some((guard, prev_acq)) = active_lease.take() {
+            let _ = guard.release_failure(
+                ReleaseOutcome::Error,
+                build_canonical_failure_report(
+                    last_canonical_err.as_ref(),
+                    self.resolve_exit_id(&prev_acq.selected_node),
+                ),
+                None,
+            );
+        }
         let final_err = last_canonical_err.unwrap_or(CanonicalStreamError {
             code: CompactString::const_new("upstream_unavailable"),
             message: "All candidate upstream slots failed".to_owned(),
@@ -6943,13 +6971,17 @@ async fn collect_full_response_from_upstream(
                 code,
                 message,
                 status,
-            } => CanonicalStreamError {
-                is_context_length_exceeded: is_context_length_exceeded_message(&message),
-                code,
-                message,
-                status,
-                retryable: matches!(status, 429 | 500 | 503 | 504 | 529),
-            },
+            } => {
+                let confirmed_ban =
+                    is_confirmed_permanent_ban_403(status, Some(code.as_str()), &message);
+                CanonicalStreamError {
+                    is_context_length_exceeded: is_context_length_exceeded_message(&message),
+                    code,
+                    message,
+                    status,
+                    retryable: confirmed_ban || matches!(status, 429 | 500 | 503 | 504 | 529),
+                }
+            }
             other => CanonicalStreamError {
                 code: CompactString::const_new("truncated_response"),
                 message: other.to_string(),
@@ -6966,6 +6998,45 @@ fn valid_utf8_prefix_len(buf: &[u8]) -> usize {
     match std::str::from_utf8(buf) {
         Ok(_) => buf.len(),
         Err(e) => e.valid_up_to(),
+    }
+}
+
+pub(crate) fn build_canonical_failure_report(
+    err: Option<&CanonicalStreamError>,
+    exit_id: Option<String>,
+) -> FailureReport {
+    let status_code = err.map_or(502, |e| e.status);
+    let err_code_opt = err.map(|e| e.code.as_str());
+    let err_msg_opt = err.map(|e| e.message.clone());
+    let is_individual_quota = err_msg_opt
+        .as_deref()
+        .is_some_and(is_gemini_individual_quota_text);
+    let is_confirmed_ban = err_msg_opt
+        .as_deref()
+        .is_some_and(|msg| is_confirmed_permanent_ban_403(status_code, err_code_opt, msg))
+        || (err_msg_opt.is_none() && is_confirmed_permanent_ban_403(status_code, err_code_opt, ""));
+    let error_class = match status_code {
+        429 if is_individual_quota => ErrorClass::QuotaExhausted,
+        429 => ErrorClass::RateLimit429,
+        529 => ErrorClass::Overloaded529,
+        403 if is_confirmed_ban => ErrorClass::PermanentBan,
+        401 | 403 => ErrorClass::AuthError,
+        400..=499 => ErrorClass::Client4xx,
+        _ => ErrorClass::Server5xx,
+    };
+    FailureReport {
+        http_status: status_code,
+        error_class,
+        error_signature: err.map(|e| e.code.to_string()),
+        error_message: err_msg_opt,
+        retry_after_sec: None,
+        quota_headers: None,
+        cooldown_scope: if is_individual_quota {
+            Some(CompactString::const_new("*"))
+        } else {
+            None
+        },
+        exit_id,
     }
 }
 

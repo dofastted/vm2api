@@ -552,7 +552,14 @@ test('local egress readiness is direct and does not require kin-egress', () => {
 })
 
 test('dns primary preserves auto and built-in fallback order', () => {
-  const defaults = ['https://1.1.1.1/dns-query', 'https://8.8.8.8/dns-query', '8.8.8.8:53', '1.1.1.1:53']
+  const defaults = [
+    'https://1.1.1.1/dns-query',
+    'https://8.8.8.8/dns-query',
+    '8.8.8.8:53',
+    '1.1.1.1:53',
+    'https://cloudflare-dns.com/dns-query',
+    'https://dns.google/dns-query',
+  ]
   assert.equal(dnsUpstreamChain('auto'), '')
   assert.equal(validDnsPrimary('auto'), true)
   for (const primary of defaults) {
@@ -563,7 +570,6 @@ test('dns primary preserves auto and built-in fallback order', () => {
 
 test('custom HTTPS DNS upstreams precede the unchanged default fallbacks', () => {
   for (const primary of [
-    'https://cloudflare-dns.com/dns-query',
     'https://dns.example.com:8443/custom/path?key=a%2Cb',
     'https://9.9.9.9/dns-query',
     'https://[2606:4700:4700::1111]/dns-query',
@@ -573,7 +579,7 @@ test('custom HTTPS DNS upstreams precede the unchanged default fallbacks', () =>
     assert.equal(validDnsPrimary(primary), true, primary)
     assert.equal(
       dnsUpstreamChain(primary),
-      `${primary},https://1.1.1.1/dns-query,https://8.8.8.8/dns-query,8.8.8.8:53,1.1.1.1:53`,
+      `${primary},https://1.1.1.1/dns-query,https://8.8.8.8/dns-query,8.8.8.8:53,1.1.1.1:53,https://cloudflare-dns.com/dns-query,https://dns.google/dns-query`,
     )
   }
 })

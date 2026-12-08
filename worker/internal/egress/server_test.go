@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -488,8 +489,127 @@ func TestDefaultDNSUpstreamsWhenEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(srv.rt().def.upstreams) != len(DefaultDNSUpstreams) || srv.rt().def.upstreams[0] != DefaultDNSUpstreams[0] {
-		t.Fatalf("upstreams=%v", srv.rt().def.upstreams)
+	got := srv.rt().def.upstreams
+	if len(got) != len(DefaultDNSUpstreams) || got[0] != DefaultDNSUpstreams[0] {
+		t.Fatalf("upstreams=%v", got)
+	}
+	wantTail := []string{"https://cloudflare-dns.com/dns-query", "https://dns.google/dns-query"}
+	if len(got) < len(wantTail) || got[len(got)-2] != wantTail[0] || got[len(got)-1] != wantTail[1] {
+		t.Fatalf("expected hostname DoH fallbacks %v at tail, got %v", wantTail, got)
+	}
+}
+
+func TestResolveDNSFallsBackToDomainDoHWhenIPConnectRefused(t *testing.T) {
+	const hostname = "doh-fallback.example.invalid"
+	query := []byte{0x42, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0,
+		7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1}
+	reply := append([]byte(nil), query...)
+	reply[2], reply[3], reply[7] = 0x81, 0x80, 1
+	reply = append(reply, 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 9)
+
+	cert, roots := testDoHCertificate(t, hostname)
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(reply)
+	}))
+	ts.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	ts.StartTLS()
+	defer ts.Close()
+	_, port, err := net.SplitHostPort(ts.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	socksLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socksLn.Close()
+	var ipRefusals, domainHits atomic.Int32
+	go func() {
+		for {
+			c, err := socksLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				head := make([]byte, 2)
+				if _, err := io.ReadFull(conn, head); err != nil {
+					return
+				}
+				if head[1] > 0 {
+					_, _ = io.ReadFull(conn, make([]byte, int(head[1])))
+				}
+				_, _ = conn.Write([]byte{0x05, 0x00})
+				req := make([]byte, 4)
+				if _, err := io.ReadFull(conn, req); err != nil {
+					return
+				}
+				switch req[3] {
+				case 0x01:
+					_, _ = io.ReadFull(conn, make([]byte, 6))
+					ipRefusals.Add(1)
+					_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+					return
+				case 0x03:
+					l := make([]byte, 1)
+					if _, err := io.ReadFull(conn, l); err != nil {
+						return
+					}
+					name := make([]byte, int(l[0]))
+					if _, err := io.ReadFull(conn, name); err != nil {
+						return
+					}
+					_, _ = io.ReadFull(conn, make([]byte, 2))
+					if string(name) != hostname {
+						_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+						return
+					}
+					domainHits.Add(1)
+					up, err := net.Dial("tcp", ts.Listener.Addr().String())
+					if err != nil {
+						_, _ = conn.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+						return
+					}
+					defer up.Close()
+					_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0})
+					go func() { _, _ = io.Copy(up, conn) }()
+					_, _ = io.Copy(conn, up)
+				}
+			}(c)
+		}
+	}()
+
+	srv, err := New(Config{
+		ProxyURL:    "socks5h://" + socksLn.Addr().String(),
+		ListenTCP:   "127.0.0.1:0",
+		DNSUpstream: "https://1.1.1.1/dns-query,1.1.1.1:53,https://" + net.JoinHostPort(hostname, port) + "/dns-query",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := srv.rt().def.http.Transport.(*http.Transport)
+	defer transport.CloseIdleConnections()
+	transport.TLSClientConfig = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    roots,
+	}
+	got, err := srv.ResolveDNS(context.Background(), query)
+	if err != nil {
+		t.Fatalf("ResolveDNS failed: %v", err)
+	}
+	if !bytes.Equal(got, reply) {
+		t.Fatalf("reply=%x want %x", got, reply)
+	}
+	if ipRefusals.Load() != 2 {
+		t.Fatalf("expected 2 IP refusals before domain DoH fallback, got %d", ipRefusals.Load())
+	}
+	if domainHits.Load() != 1 {
+		t.Fatalf("expected 1 domain DoH hit, got %d", domainHits.Load())
+	}
+	if pref := srv.rt().def.preferred.Load(); pref != 2 {
+		t.Fatalf("preferred=%d want 2", pref)
 	}
 }
 

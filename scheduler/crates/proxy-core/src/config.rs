@@ -36,11 +36,15 @@ pub fn redact_proxy_url(raw: &str) -> String {
 }
 
 /// Default DoH + DNS-over-TCP upstream chain (exact parity with Go `kin-egress`).
+/// Tail hostname DoH upstreams keep resolution alive through SOCKS5 proxies that
+/// reject raw IP-literal CONNECTs (e.g. reply `0x05`) and only accept domain names.
 pub const DEFAULT_DNS_UPSTREAMS: &[&str] = &[
     "https://1.1.1.1/dns-query",
     "https://8.8.8.8/dns-query",
     "8.8.8.8:53",
     "1.1.1.1:53",
+    "https://cloudflare-dns.com/dns-query",
+    "https://dns.google/dns-query",
 ];
 
 pub const DEFAULT_DIAL_TIMEOUT_MS: u64 = 15_000;

@@ -1979,6 +1979,187 @@ mod tests {
         assert!(real_auth.auth_dead);
     }
 
+    #[tokio::test]
+    async fn classify_gemini_tos_403_maps_to_permanent_ban_while_recoverable_403_stays_auth_error()
+    {
+        let headers = HeaderMap::new();
+        let now_ms = 1_796_500_000;
+
+        for (body, expected_reason) in [
+            (
+                r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product."}}"#,
+                "account_tos_disabled",
+            ),
+            (
+                r#"{"error":{"code":403,"message":"因违反服务条款已停用"}}"#,
+                "account_tos_disabled",
+            ),
+            (
+                r#"{"error":{"code":403,"message":"Your account has been suspended due to policy breach"}}"#,
+                "account_suspended",
+            ),
+        ] {
+            let class = classify_upstream_http_response(
+                StatusCode::FORBIDDEN,
+                &headers,
+                Some(body),
+                now_ms,
+            );
+            assert_eq!(
+                class.error_class,
+                scheduler_proto::ErrorClass::PermanentBan,
+                "confirmed ban 403 must map to PermanentBan: {body}"
+            );
+            assert!(class.auth_dead);
+            assert!(class.retryable);
+            assert_eq!(class.reason.as_str(), expected_reason);
+        }
+
+        // Recoverable 403s must stay AuthError (never permanently ban).
+        for body in [
+            r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"You do not have a valid license of this product. Please contact your administrator to request a license. (#3501)"}}"#,
+            r#"{"error":{"code":403,"message":"Verify your account to continue"}}"#,
+            r#"{"error":{"code":403,"message":"Location is not supported"}}"#,
+            r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"permission denied"}}"#,
+        ] {
+            let class = classify_upstream_http_response(
+                StatusCode::FORBIDDEN,
+                &headers,
+                Some(body),
+                now_ms,
+            );
+            assert_eq!(
+                class.error_class,
+                scheduler_proto::ErrorClass::AuthError,
+                "recoverable 403 must stay AuthError: {body}"
+            );
+        }
+
+        assert!(!is_confirmed_permanent_ban_403(
+            403,
+            Some("gemini_account_verification_required"),
+            "Terms of Service verification required"
+        ));
+        assert!(!is_confirmed_permanent_ban_403(
+            403,
+            Some("gemini_location_unsupported"),
+            "account disabled in this region"
+        ));
+        assert!(is_confirmed_permanent_ban_403(
+            403,
+            Some("gemini_account_suspended"),
+            ""
+        ));
+
+        // Verify unified failover FailureReport promotes Gemini TOS 403 into scheduler permanent_ban.
+        let tos_err = gateway_ir::CanonicalStreamError {
+            code: CompactString::const_new("account_tos_disabled"),
+            message:
+                "This service has been disabled in this account for violation of Terms of Service."
+                    .to_owned(),
+            status: 403,
+            retryable: true,
+            is_context_length_exceeded: false,
+        };
+        let report = crate::unified::build_canonical_failure_report(Some(&tos_err), None);
+        assert_eq!(
+            report.error_class,
+            scheduler_proto::ErrorClass::PermanentBan
+        );
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        let node_key = CompactString::const_new("gemini_env:gemini-tos-test");
+        let snap = ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: node_key.clone(),
+                node_type: NodeType::GeminiEnv,
+                node_id: CompactString::const_new("gemini-tos-test"),
+                provider: Provider::Google,
+                protocol: None,
+                owner_id: None,
+                plan_tier: None,
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 1,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 2,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_gemini__"),
+                members: vec![PoolMemberConfig {
+                    node_key: node_key.clone(),
+                    node_type: NodeType::GeminiEnv,
+                    node_id: CompactString::const_new("gemini-tos-test"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    member_order: 1,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-tos-1"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: snap,
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![NodeTelemetryUpdate {
+                node_key: node_key.clone(),
+                schedulable: Some(true),
+                ..Default::default()
+            }],
+            sticky_reset_watermarks: vec![],
+            ..Default::default()
+        });
+
+        let acq_req: AcquireRequest = serde_json::from_value(serde_json::json!({
+            "request_id": "req-tos-1",
+            "attempt_no": 1,
+            "origin_pool_id": "__virtual_gemini__",
+            "api_key_scope": {
+                "api_key_id": "ak-tos",
+                "allowed_pool_ids": ["__virtual_gemini__"]
+            },
+            "model": "gemini-4-hydrogen",
+            "model_family": "gemini",
+            "protocol": "gemini",
+            "session_id": "sess-tos-1",
+            "skip_session_gate": true
+        }))
+        .unwrap();
+        let acq = engine.acquire(acq_req).await.unwrap();
+        let guard = LeaseGuard::with_node(Arc::clone(&engine), acq.lease_id, node_key.clone());
+        let _ = guard.release_failure(scheduler_proto::ReleaseOutcome::Error, report, None);
+
+        let live = engine.live_snapshot();
+        let node = live
+            .nodes
+            .iter()
+            .find(|n| n.node_key == node_key)
+            .expect("gemini node present");
+        assert!(node.permanent_unschedulable);
+        assert!(
+            node.unavailable_reasons
+                .contains(&scheduler_proto::UnavailableReason::PermanentBan)
+        );
+    }
+
     #[test]
     fn pricing_calculates_usd_rate_multiplier_long_context_and_sync_flush() {
         use gateway_proto::CacheTtl;

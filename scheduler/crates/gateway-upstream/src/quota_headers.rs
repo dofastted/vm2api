@@ -168,6 +168,84 @@ fn is_org_disabled(text_lower: &str) -> bool {
                 || text_lower.contains("disabled")))
 }
 
+fn is_account_suspended_phrase(text_lower: &str) -> bool {
+    let words: Vec<&str> = text_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    for (idx, &w) in words.iter().enumerate() {
+        if w != "account" {
+            continue;
+        }
+        let rest = &words[idx + 1..];
+        let next = if rest.starts_with(&["has", "been"]) {
+            rest.get(2).copied()
+        } else if rest.first().copied() == Some("is") {
+            rest.get(1).copied()
+        } else {
+            rest.first().copied()
+        };
+        if matches!(next, Some("suspended" | "disabled" | "banned")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_tos_disabled_text(text_lower: &str) -> bool {
+    text_lower.contains("terms of service")
+        || text_lower.contains("service has been disabled in this account")
+        || text_lower.contains("tos_violation")
+        || text_lower.contains("account_tos_disabled")
+        || text_lower.contains("违反服务条款")
+        || text_lower.contains("因违反服务条款已停用")
+}
+
+fn is_account_suspended_text(text_lower: &str) -> bool {
+    text_lower.contains("gemini_account_suspended")
+        || text_lower.contains("account_suspended")
+        || is_account_suspended_phrase(text_lower)
+}
+
+fn is_tos_or_account_ban_text(text_lower: &str) -> bool {
+    is_tos_disabled_text(text_lower) || is_account_suspended_text(text_lower)
+}
+
+/// Confirmed account-level Terms-of-Service disablement or suspension on HTTP 403.
+///
+/// Mirrors `isConfirmedPermanentBan403` in `src/lib/gemini/error-policy.mjs`:
+/// only confirmed TOS violation, account suspension, or organization disablement
+/// earns `ErrorClass::PermanentBan`. Recoverable 403s (region/location unsupported,
+/// browser verification required, enterprise/product license missing, generic
+/// `PERMISSION_DENIED`, empty body, proxy edge 403) remain `AuthError` / `Transport`.
+pub fn is_confirmed_permanent_ban_403(
+    status: u16,
+    error_code: Option<&str>,
+    message: &str,
+) -> bool {
+    if status != 403 {
+        return false;
+    }
+    let code_lower = error_code.unwrap_or("").trim().to_ascii_lowercase();
+    if matches!(
+        code_lower.as_str(),
+        "gemini_account_verification_required" | "gemini_location_unsupported"
+    ) {
+        return false;
+    }
+    if matches!(
+        code_lower.as_str(),
+        "gemini_account_suspended" | "account_suspended" | "account_tos_disabled" | "tos_violation"
+    ) {
+        return true;
+    }
+    let text_lower = message.to_ascii_lowercase();
+    if is_proxy_edge_403(&text_lower) || is_license_error_text(&text_lower) {
+        return false;
+    }
+    is_tos_or_account_ban_text(&text_lower) || is_org_disabled(&text_lower)
+}
+
 fn is_grant_revoked(text_lower: &str) -> bool {
     text_lower.contains("invalid_grant")
         || text_lower.contains("token has been revoked")
@@ -278,6 +356,7 @@ pub fn parse_passive_upstream_signals(
             && !is_proxy_edge_403(&text_lower)
             && !is_license_error_text(&text_lower)
             && (is_grant_revoked(&text_lower)
+                || is_tos_or_account_ban_text(&text_lower)
                 || text_lower.contains("authentication_error")
                 || text_lower.contains("permission_error")
                 || text_lower.contains("forbidden")
@@ -341,10 +420,23 @@ pub fn classify_upstream_http_response(
     }
 
     if signals.auth_dead {
-        let error_class = if is_org_disabled(&text_lower) || is_grant_revoked(&text_lower) {
+        let is_tos_ban = code == 403 && is_tos_disabled_text(&text_lower);
+        let is_suspended_ban = code == 403 && is_account_suspended_text(&text_lower);
+        let error_class = if is_org_disabled(&text_lower)
+            || is_grant_revoked(&text_lower)
+            || is_tos_ban
+            || is_suspended_ban
+        {
             ErrorClass::PermanentBan
         } else {
             ErrorClass::AuthError
+        };
+        let reason = if is_suspended_ban && !is_tos_ban {
+            CompactString::const_new("account_suspended")
+        } else if is_tos_ban {
+            CompactString::const_new("account_tos_disabled")
+        } else {
+            CompactString::const_new("auth_dead")
         };
         return UpstreamHttpClassification {
             error_class,
@@ -352,7 +444,7 @@ pub fn classify_upstream_http_response(
             retry_same_account: false,
             auth_dead: true,
             refusal: false,
-            reason: CompactString::const_new("auth_dead"),
+            reason,
             retry_after_sec: signals.retry_after_sec,
         };
     }
@@ -394,14 +486,26 @@ pub fn classify_upstream_http_response(
         },
         403 => {
             let empty_body = text_lower.trim().is_empty();
+            let confirmed_ban = is_confirmed_permanent_ban_403(403, None, &text_lower);
             UpstreamHttpClassification {
-                error_class: ErrorClass::AuthError,
+                error_class: if confirmed_ban {
+                    ErrorClass::PermanentBan
+                } else {
+                    ErrorClass::AuthError
+                },
                 retryable: true,
                 retry_same_account: false,
                 auth_dead: !empty_body,
                 refusal: false,
                 reason: CompactString::const_new(if empty_body {
                     "upstream_403_empty"
+                } else if confirmed_ban {
+                    if is_account_suspended_text(&text_lower) && !is_tos_disabled_text(&text_lower)
+                    {
+                        "account_suspended"
+                    } else {
+                        "account_tos_disabled"
+                    }
                 } else {
                     "upstream_403"
                 }),

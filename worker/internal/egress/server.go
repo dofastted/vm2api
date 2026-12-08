@@ -84,13 +84,16 @@ func (e *spliceError) Unwrap() error {
 }
 
 // DefaultDNSUpstreams is tried in order when dns_upstream is empty. Mixing
-// DoH and plain DNS-over-TCP on two providers keeps resolution alive when a
-// proxy exit cannot reach one of them (e.g. 1.1.1.1:443 blocked).
+// IP DoH, plain DNS-over-TCP, and hostname DoH on two providers keeps
+// resolution alive when a proxy exit blocks raw IP-literal CONNECTs (e.g.
+// SOCKS5 reply 0x05) or blocks one provider.
 var DefaultDNSUpstreams = []string{
 	"https://1.1.1.1/dns-query",
 	"https://8.8.8.8/dns-query",
 	"8.8.8.8:53",
 	"1.1.1.1:53",
+	"https://cloudflare-dns.com/dns-query",
+	"https://dns.google/dns-query",
 }
 
 // dnsAttemptTimeout bounds each upstream so a dead one does not eat the
