@@ -593,6 +593,44 @@ pub fn normalize_lifecycle_provider(provider: &str, slot_id: &str) -> &'static s
     }
 }
 
+/// Canonicalize a Gemini slot/env ID to `gemini:<env_id>` (idempotent).
+pub fn canonical_gemini_vm_id(raw_slot_id: &str) -> String {
+    let trimmed = raw_slot_id.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = trimmed.strip_prefix("gemini:") {
+        let env_id = rest.trim();
+        return if env_id.is_empty() {
+            String::new()
+        } else {
+            format!("gemini:{env_id}")
+        };
+    }
+    format!("gemini:{trimmed}")
+}
+
+/// Canonicalize Gemini `usage_account_id` / fallback credential key to align with
+/// Node's `deriveCredentialKey` (`gemini:email:<lower>` / `gemini:sub:<id>` / `gemini:slot:<env_id>`).
+pub fn canonical_gemini_usage_account_id(raw_slot_id: &str, account_id: &str) -> String {
+    let raw_slot = raw_slot_id.trim();
+    let env_id = raw_slot.strip_prefix("gemini:").unwrap_or(raw_slot).trim();
+    let acct = account_id.trim();
+    if acct.starts_with("gemini:") {
+        return acct.to_owned();
+    }
+    if !acct.is_empty() && acct != env_id {
+        if acct.contains('@') {
+            return format!("gemini:email:{}", acct.to_ascii_lowercase());
+        }
+        return format!("gemini:sub:{acct}");
+    }
+    if !env_id.is_empty() {
+        return format!("gemini:slot:{env_id}");
+    }
+    acct.to_owned()
+}
+
 /// Canonicalize `slot_id`: Claude/Codex use raw `vm_id`, Gemini uses `gemini:<raw_id>`.
 pub fn canonical_lifecycle_slot_id(slot_id: &str, provider: &str) -> String {
     let trimmed = slot_id.trim();
@@ -601,10 +639,7 @@ pub fn canonical_lifecycle_slot_id(slot_id: &str, provider: &str) -> String {
     }
     let prov = normalize_lifecycle_provider(provider, trimmed);
     if prov == "gemini" {
-        if let Some(rest) = trimmed.strip_prefix("gemini:") {
-            return format!("gemini:{}", rest.trim());
-        }
-        return format!("gemini:{trimmed}");
+        return canonical_gemini_vm_id(trimmed);
     }
     trimmed.to_string()
 }
@@ -654,11 +689,13 @@ fn derive_fallback_credential_key(d: &CoalescedSlotDelta) -> String {
         .slot_id
         .strip_prefix("gemini:")
         .unwrap_or(d.slot_id.as_str());
+    if d.provider == "gemini" {
+        return canonical_gemini_usage_account_id(raw_slot, d.account_id.as_deref().unwrap_or(""));
+    }
     if let Some(acct) = clean_opt_str(d.account_id.as_deref()).filter(|a| a != raw_slot) {
         return match d.provider.as_str() {
             "anthropic" if !acct.starts_with("claude:") => format!("claude:{acct}"),
             "openai" if !acct.starts_with("openai:") => format!("openai:{acct}"),
-            "gemini" if !acct.starts_with("gemini:") => format!("gemini:sub:{acct}"),
             _ => acct,
         };
     }
@@ -2531,6 +2568,32 @@ mod tests {
         assert_eq!(
             redact_secret_tokens_in_str("DE.md — Bearer abcd1234efgh 全局配置"),
             "DE.md — Bearer [redacted] 全局配置"
+        );
+    }
+
+    #[test]
+    fn canonical_gemini_ids_normalize_custom_env_names_and_email_keys() {
+        assert_eq!(canonical_gemini_vm_id("celly131417"), "gemini:celly131417");
+        assert_eq!(
+            canonical_gemini_vm_id("gemini:celly131417"),
+            "gemini:celly131417"
+        );
+        assert_eq!(canonical_gemini_vm_id("  "), "");
+        assert_eq!(
+            canonical_gemini_usage_account_id("celly131417", "celly131417"),
+            "gemini:slot:celly131417"
+        );
+        assert_eq!(
+            canonical_gemini_usage_account_id("gemini:celly131417", "Celly131417@Gmail.com"),
+            "gemini:email:celly131417@gmail.com"
+        );
+        assert_eq!(
+            canonical_gemini_usage_account_id("celly131417", "sub-999"),
+            "gemini:sub:sub-999"
+        );
+        assert_eq!(
+            canonical_gemini_usage_account_id("celly131417", "gemini:email:already@ok.test"),
+            "gemini:email:already@ok.test"
         );
     }
 }
