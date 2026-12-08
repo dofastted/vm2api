@@ -31,6 +31,8 @@ import { applyPgMigrations } from '../../src/lib/db/pg/migrations-runner.mjs'
 import { withCredentialRefreshLock } from '../../src/lib/oauth/oauth-credentials.mjs'
 import { CodexRuntimeStore } from '../../src/lib/pool/codex-runtime-store.mjs'
 import { classifyJev, resumePausedJevKeys } from '../../src/lib/protocol/jev-intercept.mjs'
+import { StickyRepo } from '../../src/lib/db/repos/sticky-repo.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
 const REDIS_URL = process.env.VM2API_TEST_REDIS_URL || ''
 const REDIS_STATE_URL = process.env.VM2API_TEST_REDIS_STATE_URL || ''
@@ -1051,5 +1053,71 @@ test('Phase 7 Plan A live dual-Redis isolation: fallback alias, strict keyspace 
     assert.equal(stateClientRef.redis, null, 'closeCacheRuntime must close redis-state client')
     assert.equal(cacheClientRef.redisReady, false)
     assert.equal(stateClientRef.redisReady, false)
+  }
+})
+
+test('StickyRepo removeByAccount* avoids empty-string collateral deletes and removeByFilterAsync escapes LIKE wildcards across sessionId, machineId, and anyId', {
+  skip: !PG_URL && 'VM2API_TEST_PG_URL not set',
+}, async () => {
+  const tdb = await openTestDatabase({ prefix: 'vm2api_sticky_escape' })
+  try {
+    const repo = new StickyRepo(tdb.db, { pgPool: tdb.pgPool })
+    const now = Date.now()
+
+    // 1. Sync removeByAccount with single criterion must not match empty '' account_id / vm_id rows.
+    repo.upsert('k-empty-acct', { account_id: '', vm_id: 'vm-bystander', bound_at: now })
+    repo.upsert('k-empty-vm', { account_id: 'acct-bystander', vm_id: '', bound_at: now })
+    repo.upsert('k-sync-vm', { account_id: 'acct-1', vm_id: 'vm-del-sync', bound_at: now })
+    repo.upsert('k-sync-acct', { account_id: 'acct-del-sync', vm_id: 'vm-1', bound_at: now })
+
+    assert.equal(repo.removeByAccount({ vmId: 'vm-del-sync' }), 1)
+    assert.notEqual(repo.get('k-empty-acct'), null, 'sync vmId-only delete must preserve empty account_id rows')
+    assert.equal(repo.removeByAccount({ accountId: 'acct-del-sync' }), 1)
+    assert.notEqual(repo.get('k-empty-vm'), null, 'sync accountId-only delete must preserve empty vm_id rows')
+
+    // 2. Async removeByAccountAsync with single criterion must not match empty '' account_id / vm_id rows.
+    await repo.upsertAsync('k-async-vm', { account_id: 'acct-2', vm_id: 'vm-del-async', bound_at: now })
+    await repo.upsertAsync('k-async-acct', { account_id: 'acct-del-async', vm_id: 'vm-2', bound_at: now })
+
+    assert.equal(await repo.removeByAccountAsync({ vmId: 'vm-del-async' }), 1)
+    assert.notEqual(await repo.getAsync('k-empty-acct'), null)
+    assert.equal(await repo.removeByAccountAsync({ accountId: 'acct-del-async' }), 1)
+    assert.notEqual(await repo.getAsync('k-empty-vm'), null)
+
+    // 3. removeByFilterAsync escapes `%`, `_`, and `\` in sessionId, machineId (dev2), and anyId (unscoped identityId).
+    const seeds = [
+      'p1:sess:s_1%a\\b',
+      'p1:family:s_1%a\\b',
+      'p1:sess:sX1zzzab',
+      'p1:family:sY1qqqab',
+      'p1:dev2:m_1%c\\d',
+      'p1:dev2:mZ1999cd',
+      'p1:sess:u_1%e',
+      'p1:family:u_1%e',
+      'p1:dev2:u_1%e',
+      'p1:sess:uA1xxxe',
+      'p1:family:uB1yyye',
+      'p1:dev2:uC1zzze',
+    ]
+    for (const k of seeds) {
+      await repo.upsertAsync(k, { account_id: 'acct-f', vm_id: 'vm-f', bound_at: now })
+    }
+
+    const delSid = await repo.removeByFilterAsync({ sessionId: 's_1%a\\b' })
+    assert.deepEqual(delSid.keys.sort(), ['p1:family:s_1%a\\b', 'p1:sess:s_1%a\\b'])
+    assert.notEqual(await repo.getAsync('p1:sess:sX1zzzab'), null)
+    assert.notEqual(await repo.getAsync('p1:family:sY1qqqab'), null)
+
+    const delMid = await repo.removeByFilterAsync({ machineId: 'm_1%c\\d' })
+    assert.deepEqual(delMid.keys, ['p1:dev2:m_1%c\\d'])
+    assert.notEqual(await repo.getAsync('p1:dev2:mZ1999cd'), null)
+
+    const delAny = await repo.removeByFilterAsync({ identityId: 'u_1%e' })
+    assert.deepEqual(delAny.keys.sort(), ['p1:dev2:u_1%e', 'p1:family:u_1%e', 'p1:sess:u_1%e'])
+    assert.notEqual(await repo.getAsync('p1:sess:uA1xxxe'), null, 'anyId sess LIKE must escape _ and %')
+    assert.notEqual(await repo.getAsync('p1:family:uB1yyye'), null, 'anyId family LIKE must escape _ and %')
+    assert.notEqual(await repo.getAsync('p1:dev2:uC1zzze'), null, 'anyId dev2 LIKE must escape _ and %')
+  } finally {
+    await tdb.close()
   }
 })

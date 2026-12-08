@@ -124,6 +124,58 @@ test('tar is available in this environment', () => {
   assert.equal(tarAvailable(), true)
 })
 
+test('BackupRepo normalizes PG18 BIGINT size_bytes and db_bytes across sync/async reads and writes', async () => {
+  const tdb = await openTestDatabase({ prefix: 'vm2api_backup_repo_bigint', global: false })
+  try {
+    const repo = new BackupRepo(tdb.db, { pgPool: tdb.pgPool })
+    const rec1 = await repo.insertAsync({
+      id: 'pg_bk_1',
+      created_at: '2026-12-08T01:00:00.000Z',
+      kind: 'scheduled',
+      status: 'ok',
+      file_name: 'pg_bk_1.tar.gz',
+      size_bytes: 8_388_608,
+      db_bytes: 2_097_152,
+      includes: ['pg18'],
+    })
+    assert.strictEqual(rec1.size_bytes, 8_388_608)
+    assert.strictEqual(rec1.db_bytes, 2_097_152)
+    assert.deepEqual(rec1.includes, ['pg18'])
+
+    // Fractional and empty-string inputs must not trigger PG 22P02 invalid bigint syntax on insertAsync.
+    const rec2 = await repo.insertAsync({
+      id: 'pg_bk_frac',
+      created_at: '2026-12-08T01:05:00.000Z',
+      kind: 'manual',
+      status: 'failed',
+      size_bytes: 524288.9,
+      db_bytes: '',
+      error: 'aborted',
+    })
+    assert.strictEqual(rec2.size_bytes, 524288)
+    assert.strictEqual(rec2.db_bytes, null)
+
+    const recSync = repo.insert({
+      id: 'pg_bk_sync',
+      created_at: '2026-12-08T01:10:00.000Z',
+      kind: 'manual',
+      status: 'ok',
+      file_name: 'pg_bk_sync.tar.gz',
+      size_bytes: '1048576',
+      db_bytes: null,
+    })
+    assert.strictEqual(recSync.size_bytes, 1048576)
+    assert.strictEqual(recSync.db_bytes, null)
+
+    const listed = await repo.listAsync({ limit: 10 })
+    const hit = listed.find((r) => r.id === 'pg_bk_1')
+    assert.strictEqual(hit?.size_bytes, 8_388_608)
+    assert.strictEqual((await repo.lastSuccessfulAsync())?.size_bytes, 1048576)
+  } finally {
+    await tdb.close()
+  }
+})
+
 test('createBackup produces PG18 tar.gz with manifest v2 + db snapshot + vms + config, records ok', async (t) => {
   const { root, svc } = await setupBackupEnv(t)
   seedVm(root)
@@ -727,5 +779,44 @@ test('resolvePgTool & restorePgSnapshotJob pass --schema=public and --single-tra
     )
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('VmsRepo._decode preserves owner_user_id and origin across sync and async PG18 reads', async () => {
+  const tdb = await openTestDatabase({ prefix: 'vm2api_vms_decode' })
+  try {
+    const repo = new VmsRepo(tdb.db, { pgPool: tdb.pgPool })
+    const created = await repo.upsertFromVmJsonAsync({
+      id: 'vm-tenant-owned',
+      name: 'Tenant Slot',
+      status: 'running',
+      owner_user_id: 'tenant-u1',
+      origin: 'user_created',
+      claude: { email: 't1@example.com' },
+    })
+    assert.equal(created.owner_user_id, 'tenant-u1')
+    assert.equal(created.origin, 'user_created')
+
+    const fetchedAsync = await repo.getAsync('vm-tenant-owned')
+    assert.equal(fetchedAsync.owner_user_id, 'tenant-u1')
+    assert.equal(fetchedAsync.origin, 'user_created')
+
+    const fetchedSync = repo.get('vm-tenant-owned')
+    assert.equal(fetchedSync.owner_user_id, 'tenant-u1')
+    assert.equal(fetchedSync.origin, 'user_created')
+
+    repo.upsertFromVmJson({
+      id: 'vm-platform',
+      name: 'Platform Slot',
+      status: 'stopped',
+      claude: { email: 'plat@example.com' },
+    })
+    const byId = Object.fromEntries((await repo.listAsync()).map((r) => [r.id, r]))
+    assert.equal(byId['vm-tenant-owned'].owner_user_id, 'tenant-u1')
+    assert.equal(byId['vm-tenant-owned'].origin, 'user_created')
+    assert.equal(byId['vm-platform'].owner_user_id, null)
+    assert.equal(byId['vm-platform'].origin, 'platform')
+  } finally {
+    await tdb.close()
   }
 })
