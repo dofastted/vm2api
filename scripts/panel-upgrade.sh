@@ -181,6 +181,36 @@ source_environment_checkout_safe() (
   done
 )
 
+# Tracked defaults that the panel rewrites at runtime. A plain checkout refuses to switch when the
+# operator edited one of them and the release changed it too, so set the edit aside, let the checkout
+# take the release version, then put the edit back (the loader merges new defaults over it).
+OPERATOR_CONFIG_FILES='src/config/routing.json src/config/intercept-rules.json src/config/distill-rules.json'
+
+operator_config_set_aside() {
+  for f in $OPERATOR_CONFIG_FILES; do
+    [ -f "$f" ] && ! git diff --quiet -- "$f" && git diff --cached --quiet -- "$f" &&
+      ! git diff --quiet "$1" "$2" -- "$f" || continue
+    mkdir -p "$SOURCE_SNAPSHOT/operator-config/${f%/*}" &&
+      cp -p "$f" "$SOURCE_SNAPSHOT/operator-config/$f" &&
+      git checkout -- "$f" || return 1
+  done
+}
+
+operator_config_put_back() {
+  for f in $OPERATOR_CONFIG_FILES; do
+    [ -f "$SOURCE_SNAPSHOT/operator-config/$f" ] || continue
+    cp -p "$SOURCE_SNAPSHOT/operator-config/$f" "$f" || return 1
+    echo "Kept the operator-modified $f; the release also changed it." >&2
+  done
+}
+
+operator_config_reset_to_index() {
+  for f in $OPERATOR_CONFIG_FILES; do
+    [ -f "$SOURCE_SNAPSHOT/operator-config/$f" ] || continue
+    git checkout -- "$f" || return 1
+  done
+}
+
 finish_source_upgrade() {
   status=$?
   trap - EXIT
@@ -190,11 +220,18 @@ finish_source_upgrade() {
        ! source_staged_checkout_safe "$SOURCE_TARGET" "$SOURCE_HEAD" ||
        ! source_environment_checkout_safe "$SOURCE_TARGET" "$SOURCE_HEAD"; then
       restored=no
-    elif [ -n "$SOURCE_BRANCH" ]; then
-      [ "$(git rev-parse "refs/heads/$SOURCE_BRANCH")" = "$SOURCE_HEAD" ] &&
-        git checkout --no-overwrite-ignore "$SOURCE_BRANCH" || restored=no
     else
-      git checkout --no-overwrite-ignore --detach "$SOURCE_HEAD" || restored=no
+      operator_config_reset_to_index || restored=no
+      if [ "$restored" = no ]; then :
+      elif [ -n "$SOURCE_BRANCH" ]; then
+        [ "$(git rev-parse "refs/heads/$SOURCE_BRANCH")" = "$SOURCE_HEAD" ] &&
+          git checkout --no-overwrite-ignore "$SOURCE_BRANCH" || restored=no
+      else
+        git checkout --no-overwrite-ignore --detach "$SOURCE_HEAD" || restored=no
+      fi
+    fi
+    if [ "$restored" = yes ]; then
+      operator_config_put_back || restored=no
     fi
     if [ "$restored" = yes ]; then
       if [ -f "$SOURCE_SNAPSHOT/env" ]; then cp -p "$SOURCE_SNAPSHOT/env" .env || restored=no
@@ -202,6 +239,9 @@ finish_source_upgrade() {
     fi
     if [ "$restored" = yes ]; then echo 'Restored the previous source checkout and .env.' >&2
     else echo "Could not safely restore source; preserved snapshot: $SOURCE_SNAPSHOT" >&2; fi
+  fi
+  if [ "$status" -ne 0 ] && [ "$SOURCE_SWITCHED" = no ]; then
+    operator_config_put_back || restored=no
   fi
   [ "$restored" != yes ] || rm -rf "$SOURCE_SNAPSHOT"
   exit "$status"
@@ -231,7 +271,10 @@ if [ -e .git ]; then
     [ -f .env ] && cp -pL .env "$SOURCE_SNAPSHOT/env" || exit 1
   fi
   # Resolve the requested upstream tag without replacing same-named local tags.
-  git fetch --no-tags https://github.com/dofastted/vm2api.git "refs/tags/$TAG"
+  # Use the install's own remote (mirrors and forks); fall back to the official repository only without one.
+  SOURCE_REMOTE=$(git remote get-url origin 2>/dev/null || true)
+  [ -n "$SOURCE_REMOTE" ] || SOURCE_REMOTE=https://github.com/dofastted/vm2api.git
+  git fetch --no-tags "$SOURCE_REMOTE" "refs/tags/$TAG"
   SOURCE_TARGET=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
   if ! git diff --quiet -- src/config/claude-code-spec.json src/config/agy-acp-spec.json ||
      ! git diff --cached --quiet -- src/config/claude-code-spec.json src/config/agy-acp-spec.json; then
@@ -242,8 +285,10 @@ if [ -e .git ]; then
   source_environment_checkout_safe "$SOURCE_HEAD" "$SOURCE_TARGET" || { echo 'The target changes the active .env or its links.' >&2; exit 1; }
   # Git carries non-conflicting operator changes. Clean defaults, including
   # every protocol spec, must advance with the release instead of being copied back.
+  operator_config_set_aside "$SOURCE_HEAD" "$SOURCE_TARGET" || exit 1
   git checkout --no-overwrite-ignore --detach "$SOURCE_TARGET"
   SOURCE_SWITCHED=yes
+  operator_config_put_back || exit 1
   if [ "$ARCH" = amd64 ]; then
     case ":$COMPOSE_FILE_LIST:" in
       *":$ROOT/docker-compose.build.yml:"*) ;;

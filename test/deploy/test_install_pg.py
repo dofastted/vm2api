@@ -334,6 +334,40 @@ compose() {
         self.assertFalse((self.root / "Dockerfile.dockerignore").exists())
         self.assertEqual(list(self.scratch.iterdir()), [])
 
+    def release_changing_routing(self):
+        """Publish v1.2.8, a release that also changes the panel-written routing.json."""
+        self.git(self.remote, "checkout", "-q", "--detach", self.target)
+        (self.remote / "src/config/routing.json").write_text("new routing\n")
+        self.git(self.remote, "commit", "-qam", "release that changes routing")
+        self.git(self.remote, "tag", "v1.2.8")
+        self.git(self.remote, "checkout", "-q", "production")
+
+    def test_operator_routing_edit_survives_a_release_that_changes_it(self):
+        self.release_changing_routing()
+        (self.root / "src/config/routing.json").write_text("operator routing\n")
+        res = self.upgrade("checkout_tag v1.2.8\nstart_stack\n")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual((self.root / "src/config/routing.json").read_text(), "operator routing\n")
+        self.assertEqual((self.root / "src/config/agy-acp-spec.json").read_text(), "new Gemini protocol\n")
+        self.assertEqual((self.root / "VERSION").read_text(), "1.2.7\n")
+        self.assertIn("src/config/routing.json", res.stderr + res.stdout)
+
+    def test_unedited_routing_follows_a_release_that_changes_it(self):
+        self.release_changing_routing()
+        res = self.upgrade("checkout_tag v1.2.8\nstart_stack\n")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual((self.root / "src/config/routing.json").read_text(), "new routing\n")
+
+    def test_failed_build_restores_an_operator_routing_edit_the_release_changed(self):
+        self.release_changing_routing()
+        (self.root / "src/config/routing.json").write_text("operator routing\n")
+        res = self.upgrade("checkout_tag v1.2.8\nstart_stack\n", TEST_FAIL_BUILD="1")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.git(self.root, "branch", "--show-current").strip(), "production")
+        self.assertEqual((self.root / "VERSION").read_text(), "1.2.6\n")
+        self.assertEqual((self.root / "src/config/routing.json").read_text(), "operator routing\n")
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
     def test_failed_recreation_keeps_target_source(self):
         res = self.upgrade(TEST_FAIL_UP="1")
         self.assertNotEqual(res.returncode, 0)

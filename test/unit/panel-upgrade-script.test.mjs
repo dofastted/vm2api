@@ -69,6 +69,8 @@ async function runUpgrade({
   dotEnvExtra = '',
   conflict,
   cleanRouting = false,
+  routingConflict = false,
+  originRemote = false,
   linkedEnvChange = false,
   gitFile = false,
 } = {}) {
@@ -142,7 +144,13 @@ exec ${realGit} "$@"
       await git('init', '-q', '-b', 'production')
       await git('config', 'user.name', 'Fixture')
       await git('config', 'user.email', 'fixture@invalid')
-      await git('config', 'url.' + root + '.insteadOf', 'https://github.com/dofastted/vm2api.git')
+      if (originRemote) {
+        // A mirror install: the official URL is unreachable and only `origin` works.
+        await git('remote', 'add', 'origin', root)
+        await git('config', 'url./nonexistent/.insteadOf', 'https://github.com/dofastted/vm2api.git')
+      } else {
+        await git('config', 'url.' + root + '.insteadOf', 'https://github.com/dofastted/vm2api.git')
+      }
       fs.writeFileSync(path.join(root, '.gitignore'), 'operator.conf\n')
       fs.writeFileSync(path.join(root, '.dockerignore'), '*.md\n')
       fs.writeFileSync(path.join(root, 'Dockerfile'), 'FROM scratch\n')
@@ -166,9 +174,9 @@ exec ${realGit} "$@"
       fs.writeFileSync(path.join(root, 'src/config/claude-code-spec.json'), '{"claude_version":"2.1.337"}\n')
       fs.writeFileSync(path.join(root, 'docker-compose.build.yml'), 'new compose\n')
       // Keep the routing file unchanged so an ordinary operator edit can carry.
-      if (cleanRouting) fs.writeFileSync(path.join(root, 'src/config/routing.json'), 'new routing\n')
+      if (cleanRouting || routingConflict) fs.writeFileSync(path.join(root, 'src/config/routing.json'), 'new routing\n')
       if (linkedEnvChange) {
-        fs.rmSync(path.join(root, 'active'))
+        fs.unlinkSync(path.join(root, 'active'))
         fs.symlinkSync('b', path.join(root, 'active'))
       }
       if (conflict === 'ignored') {
@@ -179,7 +187,9 @@ exec ${realGit} "$@"
       await git('commit', '-qm', 'new release')
       await git('tag', 'v1.2.7')
       await git('checkout', 'production')
-      if (!cleanRouting) fs.writeFileSync(path.join(root, 'src/config/routing.json'), 'operator config\n')
+      if (!cleanRouting || routingConflict) {
+        fs.writeFileSync(path.join(root, 'src/config/routing.json'), 'operator config\n')
+      }
       if (conflict === 'ignored') fs.writeFileSync(path.join(root, 'operator.conf'), 'operator secret\n')
       if (conflict === 'staged') {
         fs.writeFileSync(path.join(root, 'docker-compose.build.yml'), 'new compose\n')
@@ -304,6 +314,40 @@ test('source release defaults advance without overwriting local configuration', 
   assert.equal(result.agy, 'new Gemini protocol\n')
   assert.equal(result.ignore, '*.md\n')
   assert.equal(result.temporaryIgnore, false)
+})
+
+test('operator-edited routing.json survives a release that also changes it while other defaults advance', async () => {
+  const result = await runUpgrade({ routingConflict: true })
+  assert.equal(result.code, 0, result.stderr)
+  assert.equal(result.routing, 'operator config\n')
+  assert.equal(result.agy, 'new Gemini protocol\n')
+  assert.equal(JSON.parse(result.claudeCodeSpec).claude_version, '2.1.337')
+  assert.match(result.stderr, /Kept the operator-modified src\/config\/routing\.json/)
+})
+
+test('failed build restores both the checkout and an operator edit the release also changed', async () => {
+  const result = await runUpgrade({ routingConflict: true, env: { FAIL_BUILD: '1' } })
+  assert.equal(result.code, 1)
+  assert.equal(result.head, 'production')
+  assert.equal(result.routing, 'operator config\n')
+  assert.equal(result.agy, 'old Gemini protocol\n')
+  assert.ok(!result.calls.some((args) => args.includes('up')))
+})
+
+test('a checkout that git refuses puts the set-aside operator routing edit back', async () => {
+  const result = await runUpgrade({ routingConflict: true, conflict: 'ignored' })
+  assert.equal(result.code, 1)
+  assert.equal(result.head, 'production')
+  assert.equal(result.routing, 'operator config\n')
+  assert.equal(result.operatorFile, 'operator secret\n')
+  assert.ok(!result.calls.some((args) => args.includes('build') || args.includes('up')))
+})
+
+test('source upgrade fetches the release from the install remote, not a hard-coded URL', async () => {
+  const result = await runUpgrade({ originRemote: true })
+  assert.equal(result.code, 0, result.stderr)
+  assert.equal(result.version, '1.2.7\n')
+  assert.equal(result.agy, 'new Gemini protocol\n')
 })
 
 test('source checkout preserves staged edits even when they match the new release', async () => {

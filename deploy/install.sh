@@ -2084,6 +2084,39 @@ source_upgrade_begin() {
   SOURCE_UPGRADE_READY=1
 }
 
+# Tracked defaults that the panel rewrites at runtime. A plain checkout refuses to switch when the
+# operator edited one of them and the release changed it too, so set the edit aside, let the checkout
+# take the release version, then put the edit back (the loader merges new defaults over it).
+OPERATOR_CONFIG_FILES='src/config/routing.json src/config/intercept-rules.json src/config/distill-rules.json'
+
+operator_config_set_aside() {
+  local f dir="$SOURCE_UPGRADE_SNAPSHOT/operator-config"
+  for f in $OPERATOR_CONFIG_FILES; do
+    [ -f "$INSTALL_DIR/$f" ] && ! git -C "$INSTALL_DIR" diff --quiet -- "$f" &&
+      git -C "$INSTALL_DIR" diff --cached --quiet -- "$f" &&
+      ! git -C "$INSTALL_DIR" diff --quiet "$1" "$2" -- "$f" || continue
+    mkdir -p "$dir/${f%/*}" && cp -p "$INSTALL_DIR/$f" "$dir/$f" &&
+      git -C "$INSTALL_DIR" checkout -- "$f" || return 1
+  done
+}
+
+operator_config_put_back() {
+  local f dir="$SOURCE_UPGRADE_SNAPSHOT/operator-config"
+  for f in $OPERATOR_CONFIG_FILES; do
+    [ -f "$dir/$f" ] || continue
+    cp -p "$dir/$f" "$INSTALL_DIR/$f" || return 1
+    warn "保留了被运维修改的 $f（新版本也改了它）"
+  done
+}
+
+operator_config_reset_to_index() {
+  local f dir="$SOURCE_UPGRADE_SNAPSHOT/operator-config"
+  for f in $OPERATOR_CONFIG_FILES; do
+    [ -f "$dir/$f" ] || continue
+    git -C "$INSTALL_DIR" checkout -- "$f" || return 1
+  done
+}
+
 source_upgrade_finish() {
   local status=$? old branch current restored=1
   trap - EXIT
@@ -2093,6 +2126,9 @@ source_upgrade_finish() {
     current="$(git -C "$INSTALL_DIR" rev-parse HEAD)" || restored=0
     if [ "$current" != "$old" ] && [ "$current" != "${SOURCE_UPGRADE_TARGET:-}" ]; then restored=0; fi
     source_staged_checkout_safe "$old" && source_environment_checkout_safe "$old" || restored=0
+    if [ "$restored" = 1 ] && [ "$current" != "$old" ]; then
+      operator_config_reset_to_index || restored=0
+    fi
     if [ "$restored" = 1 ]; then
       if [ -n "$branch" ]; then
         [ "$(git -C "$INSTALL_DIR" rev-parse "refs/heads/$branch")" = "$old" ] &&
@@ -2101,6 +2137,7 @@ source_upgrade_finish() {
         git -C "$INSTALL_DIR" checkout --no-overwrite-ignore --detach "$old" || restored=0
       fi
     fi
+    if [ "$restored" = 1 ]; then operator_config_put_back || restored=0; fi
     if [ "$restored" = 1 ]; then
       if [ -L "$SOURCE_UPGRADE_SNAPSHOT/env-link" ]; then
         cp -aT --remove-destination "$SOURCE_UPGRADE_SNAPSHOT/env-link" "$INSTALL_DIR/.env" &&
@@ -2141,8 +2178,10 @@ checkout_tag() {
     git diff --cached --quiet -- src/config/claude-code-spec.json src/config/agy-acp-spec.json || {
       err "协议配置有本地修改，请先处理后再升级"; return 1;
     }
+  operator_config_set_aside "$(git rev-parse HEAD)" "$commit" || return 1
   git checkout --no-overwrite-ignore --detach "$commit" || return 1
   SOURCE_UPGRADE_TARGET="$commit"
+  operator_config_put_back || return 1
 }
 
 fresh_clone() {
