@@ -5,7 +5,7 @@
  * and non-secret identity metadata (`chatgpt_account_id`, `email`, `plan_type`).
  * OAuth `access_token`, `refresh_token`, and `id_token` are NEVER persisted here.
  */
-import { getDb } from '../database.mjs'
+import { getDb, withTransaction } from '../database.mjs'
 
 const SELECT_ALL_SQL = `SELECT
   vm_id, chatgpt_account_id, email, plan_type, chatgpt_plan_type,
@@ -117,14 +117,14 @@ function cleanStr(val) {
 }
 
 function cleanPct(val) {
-  if (val == null || val === '') return null
+  if (val == null || val === '' || typeof val === 'boolean') return null
   const n = Number(val)
   if (!Number.isFinite(n) || n < 0) return null
   return Math.max(0, Math.min(100, Math.round(n * 10) / 10))
 }
 
 function cleanMs(val) {
-  if (val == null || val === '') return null
+  if (val == null || val === '' || typeof val === 'boolean') return null
   const n = Number(val)
   if (Number.isFinite(n) && n > 0) return Math.floor(n)
   if (typeof val === 'string') {
@@ -132,6 +132,29 @@ function cleanMs(val) {
     if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed)
   }
   return null
+}
+
+const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+const MAX_JSON_SANITIZE_DEPTH = 12
+
+function sanitizeJsonValue(val, depth = 0, seen = new WeakSet()) {
+  if (depth > MAX_JSON_SANITIZE_DEPTH) return null
+  if (val == null || typeof val !== 'object') return val
+  if (seen.has(val)) return null
+  seen.add(val)
+  try {
+    if (Array.isArray(val)) {
+      return val.map((item) => sanitizeJsonValue(item, depth + 1, seen))
+    }
+    const out = {}
+    for (const [k, v] of Object.entries(val)) {
+      if (SECRET_KEYS.has(k) || FORBIDDEN_JSON_KEYS.has(k)) continue
+      out[k] = sanitizeJsonValue(v, depth + 1, seen)
+    }
+    return out
+  } finally {
+    seen.delete(val)
+  }
 }
 
 function sanitizeJsonObject(value, fallback = null) {
@@ -145,12 +168,7 @@ function sanitizeJsonObject(value, fallback = null) {
     }
   }
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return fallback
-  const out = {}
-  for (const [k, v] of Object.entries(obj)) {
-    if (SECRET_KEYS.has(k)) continue
-    out[k] = v
-  }
-  return out
+  return sanitizeJsonValue(obj, 0)
 }
 
 function parseJson(raw, fallback = null) {
@@ -192,7 +210,10 @@ export function decodeCodexRuntimeRow(row) {
 
 export function normalizeCodexRuntimeRecord(record, nowIso = new Date().toISOString()) {
   if (!record?.vm_id) return null
-  const decoded = decodeCodexRuntimeRow({ ...record, updated_at: record.updated_at || nowIso })
+  const decoded = decodeCodexRuntimeRow({
+    ...record,
+    updated_at: record.updated_at || nowIso,
+  })
   if (!decoded) return null
   return {
     ...decoded,
@@ -258,7 +279,11 @@ export async function upsertCodexRuntimeBatchPgAsync(pgPool, records = []) {
   const nowIso = new Date().toISOString()
   for (const rec of records || []) {
     const norm = normalizeCodexRuntimeRecord(rec, nowIso)
-    if (norm) byId.set(norm.vm_id, norm)
+    if (!norm) continue
+    const prev = byId.get(norm.vm_id)
+    if (!prev || prev.updated_at <= norm.updated_at) {
+      byId.set(norm.vm_id, norm)
+    }
   }
   if (!byId.size) return 0
   const cols = Array.from({ length: 21 }, () => [])
@@ -316,9 +341,11 @@ export class CodexRuntimeRepo {
       if (norm) list.push(norm)
     }
     if (!list.length) return 0
-    for (const norm of list) {
-      this._upsert.run(...rowToOrderedParams(norm))
-    }
+    withTransaction(this.db, () => {
+      for (const norm of list) {
+        this._upsert.run(...rowToOrderedParams(norm))
+      }
+    })
     return list.length
   }
 
