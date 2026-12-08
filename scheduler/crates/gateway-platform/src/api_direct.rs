@@ -1032,6 +1032,8 @@ pub enum OpenAiApiDirectPayload {
         #[serde(skip_serializing_if = "Option::is_none")]
         response_format: Option<Value>,
         stream: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stream_options: Option<Value>,
     },
     Responses {
         model: String,
@@ -1127,6 +1129,20 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                 };
 
                 let reasoning_effort = resolve_openai_direct_effort(draft);
+                let stream = draft.facts().stream;
+                let stream_options = if stream {
+                    let mut so = draft
+                        .passthrough()
+                        .extra_fields
+                        .get("stream_options")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    so.insert("include_usage".to_owned(), Value::Bool(true));
+                    Some(Value::Object(so))
+                } else {
+                    None
+                };
 
                 let payload = OpenAiApiDirectPayload::ChatCompletions {
                     model,
@@ -1140,9 +1156,9 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                     stop: draft.params().stop_sequences.clone(),
                     reasoning_effort,
                     response_format: draft.params().response_format.clone(),
-                    stream: draft.facts().stream,
+                    stream,
+                    stream_options,
                 };
-
                 Ok(OutboundRequest {
                     payload,
                     headers,
@@ -1912,6 +1928,7 @@ pub struct OpenAiChatUpstreamEventDecoder {
     terminated: bool,
     emitted_stop: bool,
     saw_done_marker: bool,
+    pending_stop_reason: Option<FlatStopReason>,
     saw_tool_call: bool,
     next_flat_index: u32,
     thinking_flat_index: Option<u32>,
@@ -2290,12 +2307,15 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
             self.flush_all_tools(out);
             if self.message_started && !self.emitted_stop {
                 self.emitted_stop = true;
+                let mut reason = self
+                    .pending_stop_reason
+                    .take()
+                    .unwrap_or(FlatStopReason::EndTurn);
+                if self.saw_tool_call && reason == FlatStopReason::EndTurn {
+                    reason = FlatStopReason::ToolUse;
+                }
                 out.push(FlatStreamEvent::Stop {
-                    reason: if self.saw_tool_call {
-                        FlatStopReason::ToolUse
-                    } else {
-                        FlatStopReason::EndTurn
-                    },
+                    reason,
                     stop_sequence: None,
                 });
             }
@@ -2305,6 +2325,7 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
 
         let chunk: Value = serde_json::from_str(trimmed)?;
         if let Some(err_val) = chunk.get("error").filter(|e| !e.is_null()) {
+            self.pending_stop_reason = None;
             self.flush_held_text_lead(out);
             self.flush_all_tools(out);
             out.push(FlatStreamEvent::Error(extract_chat_stream_error(err_val)));
@@ -2403,11 +2424,8 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
                     self.flush_held_text_lead(out);
                     self.flush_all_tools(out);
                     if !self.emitted_stop {
-                        self.emitted_stop = true;
-                        out.push(FlatStreamEvent::Stop {
-                            reason: map_chat_finish_reason(finish_reason, self.saw_tool_call),
-                            stop_sequence: None,
-                        });
+                        self.pending_stop_reason =
+                            Some(map_chat_finish_reason(finish_reason, self.saw_tool_call));
                     }
                 }
             }
@@ -2421,13 +2439,30 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
     }
 
     fn finish(&mut self, out: &mut Vec<FlatStreamEvent>) -> Result<(), DecodeError> {
-        // If `finish_reason` already arrived (some OpenAI-compatible relays omit `data: [DONE]`),
-        // flush any buffered state cleanly. If neither `finish_reason` nor `[DONE]` arrived, leave
-        // `Stop` un-emitted so downstream detects TCP stream truncation (`#22` Iron Rule 6).
-        if self.emitted_stop && !self.terminated {
-            self.flush_held_text_lead(out);
-            self.flush_all_tools(out);
-            self.terminated = true;
+        // Defer `FlatStreamEvent::Stop` until `[DONE]` or clean EOF so trailing `usage` chunks
+        // (and same-chunk `usage` fields) always precede `Stop` for downstream stream encoders.
+        // If neither `finish_reason` nor `[DONE]` arrived, leave `Stop` un-emitted so downstream
+        // detects TCP stream truncation (`#22` Iron Rule 6).
+        if !self.terminated {
+            if let Some(mut reason) = self.pending_stop_reason.take() {
+                self.flush_held_text_lead(out);
+                self.flush_all_tools(out);
+                if !self.emitted_stop {
+                    self.emitted_stop = true;
+                    if self.saw_tool_call && reason == FlatStopReason::EndTurn {
+                        reason = FlatStopReason::ToolUse;
+                    }
+                    out.push(FlatStreamEvent::Stop {
+                        reason,
+                        stop_sequence: None,
+                    });
+                }
+                self.terminated = true;
+            } else if self.emitted_stop {
+                self.flush_held_text_lead(out);
+                self.flush_all_tools(out);
+                self.terminated = true;
+            }
         }
         Ok(())
     }
@@ -3314,6 +3349,10 @@ mod tests {
         assert_eq!(raw_only["max_tokens"], json!(2048));
         assert_eq!(raw_only["stream"], json!(false));
         assert_eq!(raw_only["response_format"]["type"], "json_object");
+        assert!(
+            raw_only.get("stream_options").is_none(),
+            "non-streaming ChatCompletions must omit stream_options"
+        );
 
         let msgs_only = raw_only["messages"].as_array().unwrap();
         // [0] system, [1] user("Run ls"), [2] assistant(tool_calls), [3] tool(tool_call_id, content) — NO [4] empty user!
@@ -3369,6 +3408,12 @@ mod tests {
             .fill(&AttemptDraft::from_shared(Arc::new(req_mixed)), &ctx)
             .unwrap();
         let raw_mixed = serde_json::to_value(&out_mixed.payload).unwrap();
+        assert_eq!(raw_mixed["stream"], json!(true));
+        assert_eq!(
+            raw_mixed["stream_options"],
+            json!({"include_usage": true}),
+            "streaming ChatCompletions must request include_usage so upstream emits usage chunk"
+        );
         let msgs_mixed = raw_mixed["messages"].as_array().unwrap();
         assert_eq!(msgs_mixed.len(), 4);
         assert_eq!(msgs_mixed[2]["role"], "tool");
@@ -3568,10 +3613,56 @@ mod tests {
         }
         dec.finish(&mut events).unwrap();
 
+        // `FlatStreamEvent::Usage` MUST precede `FlatStreamEvent::Stop` so live downstream
+        // `ClientStreamEncoder`s (Anthropic / OpenAI Chat / Responses / Gemini) serialize final
+        // token counts into their terminal frames rather than dropping trailing usage after `Stop`.
+        let usage_pos = events
+            .iter()
+            .position(|e| matches!(e, FlatStreamEvent::Usage(_)))
+            .expect("expected Usage event");
+        let stop_pos = events
+            .iter()
+            .position(|e| matches!(e, FlatStreamEvent::Stop { .. }))
+            .expect("expected Stop event");
+        assert!(
+            usage_pos < stop_pos,
+            "Usage (pos {usage_pos}) must precede Stop (pos {stop_pos})"
+        );
+
+        use bytes::BytesMut;
+        use gateway_proto::wire::ClientStreamEncoder;
+        use gateway_proto::wire::anthropic::AnthropicStreamEncoder;
+        use gateway_proto::wire::openai_chat::OpenAiChatStreamEncoder;
+
+        let mut anth_enc = AnthropicStreamEncoder::new();
+        let mut anth_out = BytesMut::new();
+        let mut chat_enc = OpenAiChatStreamEncoder::new();
+        let mut chat_out = BytesMut::new();
+        for ev in &events {
+            anth_enc.encode(ev.clone(), &mut anth_out).unwrap();
+            chat_enc.encode(ev.clone(), &mut chat_out).unwrap();
+        }
+        anth_enc.finish(&mut anth_out).unwrap();
+        chat_enc.finish(&mut chat_out).unwrap();
+
+        let anth_sse = std::str::from_utf8(&anth_out).unwrap();
+        assert!(
+            anth_sse.contains("\"input_tokens\":400")
+                && anth_sse.contains("\"cache_read_input_tokens\":600")
+                && anth_sse.contains("\"output_tokens\":120"),
+            "AnthropicStreamEncoder must receive trailing Chat usage before Stop: {anth_sse}"
+        );
+        let chat_sse = std::str::from_utf8(&chat_out).unwrap();
+        assert!(
+            chat_sse.contains("\"prompt_tokens\":1000")
+                && chat_sse.contains("\"completion_tokens\":120")
+                && chat_sse.ends_with("data: [DONE]\n\n"),
+            "OpenAiChatStreamEncoder must receive trailing Chat usage before Stop: {chat_sse}"
+        );
+
         let mut collector = FlatResultCollector::new();
         collector.extend_events(events);
         let collected = collector.finish().unwrap();
-
         assert_eq!(collected.stop_reason, FlatStopReason::ToolUse);
         // Iron Rule 6: 1000 prompt_tokens - 600 cached_tokens = 400 uncached input_tokens
         assert_eq!(collected.usage.input_tokens, Some(400));
@@ -3860,5 +3951,48 @@ mod tests {
         assert!(betas.contains("compact-2026-01-12"));
         assert!(betas.contains("advisor-tool-2026-03-01"));
         assert!(betas.contains("structured-outputs-2025-12-15"));
+    }
+
+    #[test]
+    fn openai_chat_decoder_preserves_same_chunk_and_no_done_relay_usage_without_masking_truncation()
+    {
+        // 1. Relay omitting `[DONE]` after `finish_reason` + trailing usage chunk still emits `Usage -> Stop` in `finish()`.
+        let mut dec = OpenAiChatUpstreamEventDecoder::new();
+        let mut events = Vec::new();
+        dec.decode_chunk(
+            None,
+            &json!({"id": "c1", "model": "gpt-4.1", "choices": [{"index": 0, "delta": {"content": "Hi"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 50, "completion_tokens": 7}}).to_string(),
+            &mut events,
+        )
+        .unwrap();
+        dec.finish(&mut events).unwrap();
+
+        let usage_pos = events
+            .iter()
+            .position(|e| matches!(e, FlatStreamEvent::Usage(_)))
+            .expect("expected Usage event");
+        let stop_pos = events
+            .iter()
+            .position(|e| matches!(e, FlatStreamEvent::Stop { .. }))
+            .expect("expected Stop event");
+        assert!(usage_pos < stop_pos);
+
+        // 2. Truncated stream (neither `finish_reason` nor `[DONE]`) MUST NOT fabricate `Stop`.
+        let mut trunc_dec = OpenAiChatUpstreamEventDecoder::new();
+        let mut trunc_events = Vec::new();
+        trunc_dec
+            .decode_chunk(
+                None,
+                &json!({"id": "c2", "model": "gpt-4.1", "choices": [{"index": 0, "delta": {"content": "partial"}}]}).to_string(),
+                &mut trunc_events,
+            )
+            .unwrap();
+        trunc_dec.finish(&mut trunc_events).unwrap();
+        assert!(
+            !trunc_events
+                .iter()
+                .any(|e| matches!(e, FlatStreamEvent::Stop { .. })),
+            "truncated Chat stream without finish_reason or [DONE] must not emit Stop"
+        );
     }
 }
