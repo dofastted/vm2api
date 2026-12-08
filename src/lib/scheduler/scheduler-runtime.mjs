@@ -1094,6 +1094,43 @@ function normalizeEndpointProtocol(ep) {
   return proto || 'anthropic'
 }
 
+function normalizeEndpointSupportedModels(ep) {
+  const models = Array.isArray(ep?.models) ? ep.models : []
+  if (models.length === 0) return []
+  const kind = String(ep?.kind || '')
+    .trim()
+    .toLowerCase()
+  if (kind === 'claude' || kind === 'openai') {
+    return []
+  }
+  const prefix = String(ep?.prefix || '').trim()
+  const out = []
+  const seen = new Set()
+  const pushModel = (raw) => {
+    const val = String(raw || '').trim()
+    if (!val) return
+    const key = val.toLowerCase()
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push(val)
+    }
+    if (prefix) {
+      const pref = `${prefix}/${val}`
+      const prefKey = pref.toLowerCase()
+      if (!seen.has(prefKey)) {
+        seen.add(prefKey)
+        out.push(pref)
+      }
+    }
+  }
+  for (const m of models) {
+    pushModel(m?.alias)
+    pushModel(m?.name)
+    pushModel(m?.upstream_name)
+  }
+  return out
+}
+
 function endpointServesModelLocal(ep, model) {
   const raw = String(model || '').trim()
   if (!raw) return true
@@ -3132,7 +3169,7 @@ export class SchedulerRuntime {
         weight_tier: weightTier,
         auto_weight_tier: null,
         sub_weight: subWeight,
-        supported_models: [],
+        supported_models: normalizeEndpointSupportedModels(ep),
         capacity: {
           max_concurrency: maxConc,
           max_sessions: maxConc,

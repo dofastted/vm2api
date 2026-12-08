@@ -350,22 +350,32 @@ pub fn apply_failure(
         let mut st = node_rt.inner.lock();
         match effective_class {
             ErrorClass::RateLimit429 => {
-                // Always sink on 429 (global restricted_band = 1) to prevent hammering the same node.
-                let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                st.sink_seq = seq;
-                st.sink_is_rate_limit = true;
-                emit_sunk = true;
-
                 let scope = resolve_cooldown_scope(lease, failure, true);
                 let retry_ms = failure.retry_after_sec.map(|s| s.saturating_mul(1000));
                 let quota_near_limit = snap
                     .and_then(|s| s.get_node(&lease.node_key).map(|node| (s, node)))
                     .map(|(s, node)| is_quota_near_limit_for_cooldown(s, node, &st, now_ms))
                     .unwrap_or_else(|| st.effective_max_quota_pct(now_ms) >= 90.0);
+                let api_endpoint_timed_cooldown =
+                    lease.node_type == NodeType::ApiEndpoint && failure.retry_after_sec != Some(0);
                 let apply_cooldown = lease.node_type == NodeType::GeminiEnv
+                    || api_endpoint_timed_cooldown
                     || failure.cooldown_scope.is_some()
                     || retry_ms.is_some_and(|ms| ms > 5_000)
                     || quota_near_limit;
+
+                // Sink on 429 (global restricted_band = 1) EXCEPT when an ApiEndpoint enters a
+                // timed cooldown — otherwise `sink_seq > 0` leaves it permanently stuck in
+                // `restricted_band = 1` behind healthy peers even after `Retry-After` expires.
+                if api_endpoint_timed_cooldown {
+                    st.sink_seq = 0;
+                    st.sink_is_rate_limit = false;
+                } else {
+                    let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    st.sink_seq = seq;
+                    st.sink_is_rate_limit = true;
+                    emit_sunk = true;
+                }
 
                 if apply_cooldown {
                     if scope.as_str() == "*" {
@@ -1189,6 +1199,17 @@ pub fn record_healthy_recovery(
         st.sink_seq = 0;
         st.sink_is_rate_limit = false;
         st.consecutive_failures = 0;
+        if !st.schedulable
+            && st.unschedulable_reason.as_deref() == Some("no_ready_api_key")
+            && st.temp_unschedulable_reason.as_deref() == Some("all_api_keys_cooling")
+            && st.temp_unschedulable_until_ms.is_some_and(|u| u <= now_ms)
+        {
+            st.schedulable = true;
+            st.unschedulable_reason = None;
+            st.temp_unschedulable_until_ms = None;
+            st.temp_unschedulable_reason = None;
+            cleared_active_cooldown = true;
+        }
         if is_probe_one {
             st.last_probe_at_ms = 0;
         }
@@ -2044,5 +2065,289 @@ mod tests {
             "expected penalty delete for model_group_cooldowns key, got {:?}",
             drained.penalty_deletes
         );
+    }
+
+    #[test]
+    fn api_endpoint_429_retry_after_cools_down_and_recovers_after_expiry() {
+        let node_key = CompactString::const_new("api_endpoint:anth-097");
+        let lease = ActiveLease {
+            lease_id: CompactString::const_new("lease_api_429"),
+            request_id: CompactString::const_new("req_api_429"),
+            attempt_no: 1,
+            controller_epoch: CompactString::const_new("ep1"),
+            origin_pool_id: CompactString::const_new("pool_anth"),
+            resolved_pool_id: CompactString::const_new("pool_anth"),
+            model: CompactString::const_new("claude-sonnet-4-6"),
+            model_group: None,
+            model_family: ModelFamily::Claude,
+            quota_group: None,
+            provider: Provider::Anthropic,
+            node_key: node_key.clone(),
+            node_type: NodeType::ApiEndpoint,
+            node_id: CompactString::const_new("anth-097"),
+            session_key: ScopedSessionKey::new("pool_anth", ModelFamily::Claude, "s1"),
+            parent_session_key: None,
+            machine_id: None,
+            daily_account_key: None,
+            is_ephemeral_probe: false,
+            is_probe_one: false,
+            stood_in: false,
+            preserve_machine_home: false,
+            keep_session_pin: false,
+            prior_node_key: None,
+            prior_generation: 0,
+            parent_node_key: None,
+            reset_generation: 0,
+            target_generation: 0,
+            committed: false,
+            strict_session_overflow: false,
+            gate_hold: None,
+            created_at_ms: 10_000,
+            expires_at_ms: 20_000,
+        };
+        let nodes = DashMap::new();
+        let node = Arc::new(NodeRuntimeState::default());
+        nodes.insert(node_key.clone(), Arc::clone(&node));
+        let poison_tracker = DashMap::new();
+        let provider_last_healthy = DashMap::new();
+        let sink_counter = AtomicU64::new(0);
+        let delta_ring = DirtyDeltaRing::new();
+        let events = EventRingBuffer::new("ep1");
+
+        let failure = FailureReport {
+            http_status: 429,
+            error_class: ErrorClass::RateLimit429,
+            retry_after_sec: Some(2),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            apply_failure(
+                &lease,
+                &failure,
+                None,
+                &nodes,
+                &poison_tracker,
+                &provider_last_healthy,
+                &sink_counter,
+                &delta_ring,
+                &events,
+                10_000,
+            ),
+            FailureVerdict::Recorded
+        );
+
+        {
+            let st = node.inner.lock();
+            assert_eq!(
+                st.sink_seq, 0,
+                "timed cooldown must not permanently sink ApiEndpoint"
+            );
+            assert!(!st.sink_is_rate_limit);
+            let mc = st
+                .model_cooldowns
+                .get("claude-sonnet-4-6")
+                .expect("ApiEndpoint 429 Retry-After: 2 must stamp timed cooldown");
+            assert_eq!(mc.until_ms, 12_000);
+            assert_eq!(mc.reason.as_str(), "rate_limit_429");
+        }
+
+        // Verify Stage 0 admission behavior: during cooldown (t=11_000) anth-097 is in
+        // `restricted_band = 2` and excluded; after Retry-After expires (t=12_500) it recovers
+        // directly to `restricted_band = 0` and is re-admitted alongside anth-098.
+        let mk_node = |id: &str| scheduler_proto::BackendNodeConfig {
+            node_key: CompactString::from(format!("api_endpoint:{id}")),
+            node_type: NodeType::ApiEndpoint,
+            node_id: CompactString::from(id),
+            provider: Provider::Anthropic,
+            protocol: Some(CompactString::const_new("anthropic")),
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: scheduler_proto::WeightTierMode::Manual,
+            weight_tier: 5,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: scheduler_proto::NodeCapacityConfig::default(),
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+        };
+        let n97 = mk_node("anth-097");
+        let n98 = mk_node("anth-098");
+        let pool = scheduler_proto::PoolConfig {
+            id: CompactString::const_new("pool_anth"),
+            members: vec![
+                scheduler_proto::PoolMemberConfig {
+                    node_key: n97.node_key.clone(),
+                    node_type: NodeType::ApiEndpoint,
+                    node_id: n97.node_id.clone(),
+                    enabled: true,
+                    member_role: scheduler_proto::MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    member_order: 0,
+                },
+                scheduler_proto::PoolMemberConfig {
+                    node_key: n98.node_key.clone(),
+                    node_type: NodeType::ApiEndpoint,
+                    node_id: n98.node_id.clone(),
+                    enabled: true,
+                    member_role: scheduler_proto::MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    member_order: 1,
+                },
+            ],
+            ..Default::default()
+        };
+        let snap = IndexedSnapshot::from_config(scheduler_proto::ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes: vec![n97.clone(), n98.clone()],
+            ..Default::default()
+        });
+        let acq_req = scheduler_proto::AcquireRequest {
+            request_id: CompactString::const_new("req_check"),
+            attempt_no: 1,
+            controller_epoch: CompactString::const_new("ep1"),
+            min_config_version: 0,
+            origin_pool_id: CompactString::const_new("pool_anth"),
+            jev_downgrade_pool_id: None,
+            api_key_scope: Default::default(),
+            model: CompactString::const_new("claude-sonnet-4-6"),
+            model_family: ModelFamily::Claude,
+            protocol: CompactString::const_new("anthropic"),
+            machine_id: None,
+            session_id: CompactString::const_new("s_check"),
+            session_id_source: None,
+            parent_session_id: None,
+            is_ephemeral_probe: false,
+            no_queue: false,
+            is_admin_diagnostic: false,
+            pin_node_key: None,
+            exclude_nodes: vec![],
+            keep_pin_on_model_gate: false,
+            model_gated_node_keys: vec![],
+            skip_session_gate: false,
+            session_affinity_first: true,
+            continuing_node_keys: vec![],
+            quota_group: None,
+            is_large_cold: false,
+            estimated_uncached_tokens: None,
+            is_fable_model: false,
+            model_group: None,
+            bypass_model_group_quota: false,
+        };
+
+        let (cls_during, _) = crate::admission::classify_node(
+            &snap,
+            &snap.raw.pools[0],
+            &snap.raw.pools[0].members[0],
+            &n97,
+            Some(&node),
+            Some(&acq_req),
+            false,
+            false,
+            false,
+            None,
+            11_000,
+        );
+        assert_eq!(cls_during.restricted_band, 2);
+        assert!(!cls_during.dispatchable_now);
+        let (adm_during, excl_during) =
+            crate::admission::filter_members(&snap, &snap.raw.pools[0], &acq_req, &nodes, 11_000);
+        assert_eq!(adm_during.len(), 1);
+        assert_eq!(adm_during[0].node_key, "api_endpoint:anth-098");
+        assert!(excl_during.iter().any(|e| {
+            e.node == "api_endpoint:anth-097"
+                && e.reason == scheduler_proto::ExcludeReason::ModelCooldown
+        }));
+
+        let (cls_after, _) = crate::admission::classify_node(
+            &snap,
+            &snap.raw.pools[0],
+            &snap.raw.pools[0].members[0],
+            &n97,
+            Some(&node),
+            Some(&acq_req),
+            false,
+            false,
+            false,
+            None,
+            12_500,
+        );
+        assert_eq!(cls_after.restricted_band, 0);
+        assert!(cls_after.dispatchable_now);
+        let (adm_after, _) =
+            crate::admission::filter_members(&snap, &snap.raw.pools[0], &acq_req, &nodes, 12_500);
+        assert_eq!(adm_after.len(), 2);
+        let cand97 = adm_after
+            .iter()
+            .find(|c| c.node_key == "api_endpoint:anth-097")
+            .expect("anth-097 must recover into admitted candidates");
+        assert_eq!(cand97.restricted_band, 0);
+
+        // Single-key ApiEndpoint sub-key telemetry (`schedulable=false, no_ready_api_key + all_api_keys_cooling`)
+        // must remain Restricted (not permanent Offline), recover at expiry (t=16_500), and clear
+        // `schedulable=false` cleanly on `record_healthy_recovery`.
+        {
+            let mut st = node.inner.lock();
+            st.apply_telemetry(&scheduler_proto::NodeTelemetryUpdate {
+                node_key: node_key.clone(),
+                schedulable: Some(false),
+                unschedulable_reason: Some(Some(CompactString::const_new("no_ready_api_key"))),
+                temp_unschedulable_until_ms: Some(Some(16_000)),
+                temp_unschedulable_reason: Some(Some(CompactString::const_new(
+                    "all_api_keys_cooling",
+                ))),
+                ..Default::default()
+            });
+            st.sync_fast(&node.fast);
+        }
+        let (cls_sub_cool, _) = crate::admission::classify_node(
+            &snap,
+            &snap.raw.pools[0],
+            &snap.raw.pools[0].members[0],
+            &n97,
+            Some(&node),
+            Some(&acq_req),
+            false,
+            false,
+            false,
+            None,
+            15_000,
+        );
+        assert_eq!(
+            cls_sub_cool.availability_state,
+            scheduler_proto::PoolAvailabilityState::Available
+        );
+        assert_eq!(cls_sub_cool.restricted_band, 2);
+        assert!(!cls_sub_cool.dispatchable_now);
+
+        let (adm_sub_after, _) =
+            crate::admission::filter_members(&snap, &snap.raw.pools[0], &acq_req, &nodes, 16_500);
+        assert!(
+            adm_sub_after
+                .iter()
+                .any(|c| c.node_key == "api_endpoint:anth-097" && c.restricted_band == 0),
+            "single-key ApiEndpoint must immediately recover once all_api_keys_cooling expires"
+        );
+        assert!(record_healthy_recovery(
+            &node_key,
+            &lease.model,
+            None,
+            false,
+            None,
+            &node,
+            &delta_ring,
+            16_500,
+        ));
+        assert!(node.inner.lock().schedulable);
+        assert_eq!(node.inner.lock().unschedulable_reason, None);
     }
 }
