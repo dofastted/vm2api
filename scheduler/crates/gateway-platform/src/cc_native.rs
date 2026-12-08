@@ -3362,7 +3362,9 @@ fn stamp_last_cacheable_block(msg: &mut Value, ttl: CacheTtl) {
 // ============================================================================
 
 fn strip_1m_model_suffix(raw_model: &str) -> (String, bool) {
-    if raw_model.len() > 4 && raw_model[raw_model.len() - 4..].eq_ignore_ascii_case("[1m]") {
+    if raw_model.len() > 4
+        && raw_model.as_bytes()[raw_model.len() - 4..].eq_ignore_ascii_case(b"[1m]")
+    {
         (raw_model[..raw_model.len() - 4].to_owned(), true)
     } else {
         (raw_model.to_owned(), false)
@@ -6818,6 +6820,19 @@ mod tests {
         assert!(
             out48.payload.context_management.is_some(),
             "opus-4-8 with adaptive thinking may include clear_thinking_20251015"
+        );
+    }
+
+    #[test]
+    fn strip_1m_model_suffix_handles_multibyte_utf8_without_panicking() {
+        // `'型'` spans bytes 10..13 in `"claude-模型ab"` (len = 15 -> 15 - 4 = 11 mid-codepoint).
+        assert_eq!(
+            strip_1m_model_suffix("claude-模型ab"),
+            ("claude-模型ab".to_owned(), false)
+        );
+        assert_eq!(
+            strip_1m_model_suffix("claude-模型[1M]"),
+            ("claude-模型".to_owned(), true)
         );
     }
 }

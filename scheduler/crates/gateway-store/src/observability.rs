@@ -1207,11 +1207,7 @@ impl GatewayObservabilityStore {
         } else {
             input.created_at.trim().to_string()
         };
-        let day = if captured_at.len() >= 10 {
-            &captured_at[..10]
-        } else {
-            "1970-01-01"
-        };
+        let day = normalize_evidence_day(&captured_at);
         let evidence_id = format!("ev_{}", Uuid::new_v4());
         let rel_path = format!("{day}/{evidence_id}.json.gz");
         let abs_path = self
@@ -1342,6 +1338,21 @@ fn resolve_evidence_abs_path(root: &Path, stored_rel: &str) -> PathBuf {
         out.push(seg);
     }
     out
+}
+
+fn normalize_evidence_day(captured_at: &str) -> &str {
+    let b = captured_at.as_bytes();
+    if b.len() >= 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        &captured_at[..10]
+    } else {
+        "1970-01-01"
+    }
 }
 
 fn redact_secret_tokens_in_str(s: &str) -> String {
@@ -2457,5 +2468,17 @@ mod tests {
         assert!(redacted.contains("[redacted]"));
         assert!(!redacted.contains("secret_token_12345678"));
         assert!(!redacted.contains("sk-ant-api03-abcdefghijkl"));
+    }
+
+    #[test]
+    fn normalize_evidence_day_handles_multibyte_utf8_and_blocks_path_traversal() {
+        // `'中'` spans bytes 9..12, so raw `&captured_at[..10]` previously panicked.
+        assert_eq!(normalize_evidence_day("2026-12-0中文"), "1970-01-01");
+        // 10-byte traversal prefix `"../../tmp/"` previously escaped `evidence_root`.
+        assert_eq!(normalize_evidence_day("../../tmp/evil"), "1970-01-01");
+        assert_eq!(
+            normalize_evidence_day("2026-12-08T10:42:00.000Z"),
+            "2026-12-08"
+        );
     }
 }
