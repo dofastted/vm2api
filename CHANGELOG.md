@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0.87 — 2026-12-08 · Gemini 宿主测试：补上“只在 `quotas` 里出现的出图模型”用例（#3505）
+
+- **补 #3405 留下的测试缺口**（#3505，仅测试，无生产代码改动）：
+  - 改前：#3405 的代码与说明写明上游目录的 `models` **或 `quotas`** 里列出的出图模型会被保留，但没有“出图模型只出现在 `quotas`、不在 `models`”的用例；#3405 验收时手破“不再读 `quotas` 里的模型”存活。
+  - 改后：`test/unit/gemini-host-evidence.py` 补一段：该情形下 `pull_models()`（agy 拉取）与 `refresh_account()`（上游刷新）都要保留该模型，并同步 `call_models` 与 `model_catalog`。
+- **验证**：
+  - 在最新 `origin/dev` `041a41927` 合并树上：`py_compile`、`python3 -B test/unit/gemini-host-evidence.py`（**原生 Linux**）rc=0；重放 #3405 评论里存活的变异（`scripts/gemini-host.py` 去掉对 `quotas` 的合并）**被新断言拦下**，恢复后 PASS——#3405 的缺口由本版守住。
+  - 未验证：`gemini-host.test.mjs`（本版只改 `.py` 测试）；真实 Gemini 账号。
+
 ## 2.0.86 — 2026-12-08 · Web 测试：Wrap CLI 模板帮助文案断言跟随现行 UI（#3479）
 
 - **修复基线上一条过期的 Web 文案断言**（#3479，仅测试，无运行时改动）：
