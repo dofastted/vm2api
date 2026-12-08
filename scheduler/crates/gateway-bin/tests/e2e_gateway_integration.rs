@@ -7578,6 +7578,23 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
             api: true,
         }),
     );
+    // Read-only `/v1/models` and `/v1/usage` must peek RPM without burning `raw_rpm1`'s 1/min slot.
+    for uri in ["/v1/models", "/v1/usage?platform=openai"] {
+        let (st_ro, _, _) = resp_json_and_status(
+            app_gem_off
+                .clone()
+                .oneshot(
+                    Request::get(uri)
+                        .header("x-api-key", raw_rpm1)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ro, StatusCode::OK, "read-only {uri} must not burn RPM");
+    }
     let (st_gem_fb, _, v_gem_fb) = resp_json_and_status(
         app_gem_off
             .clone()
@@ -7613,6 +7630,7 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     assert_eq!(st_rpm1_ok, StatusCode::OK);
     let (st_rpm1_hit, _, v_rpm1_hit) = resp_json_and_status(
         app_gem_off
+            .clone()
             .oneshot(
                 Request::post("/v1/images/generations")
                     .header("x-api-key", raw_rpm1)
@@ -7626,6 +7644,20 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     .await;
     assert_eq!(st_rpm1_hit, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(v_rpm1_hit["error"]["code"], "api_key_rate_limit");
+    let (st_ro_capped, _, v_ro_capped) = resp_json_and_status(
+        app_gem_off
+            .oneshot(
+                Request::get("/v1/models")
+                    .header("x-api-key", raw_rpm1)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_ro_capped, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(v_ro_capped["error"]["code"], "api_key_rate_limit");
 
     // Verify usage logs written for both `codex-search` & `gemini-images`!
     wired.flush_scheduler_and_observability().await;

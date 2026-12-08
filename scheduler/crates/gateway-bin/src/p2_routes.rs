@@ -9,9 +9,10 @@ use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
 use crate::proxy::{
     GatewayDataPlane, GatewayHttpState, GatewayRateLimiter, acquire_key_and_user_conc_or_429,
-    authenticate_and_check_quota, current_time_ms, extract_api_key_token_with_uri,
-    extract_client_ip, extract_device_id, flatten_headers_lowercase, is_model_allowed_by_key,
-    localized_error_response, proxy_http_streaming,
+    authenticate_and_check_quota, authenticate_and_peek_quota, current_time_ms,
+    extract_api_key_token_with_uri, extract_client_ip, extract_device_id,
+    flatten_headers_lowercase, is_model_allowed_by_key, localized_error_response,
+    proxy_http_streaming,
 };
 use axum::Json;
 use axum::body::Body;
@@ -1730,18 +1731,13 @@ pub async fn handle_models_route(
             ModelsEndpointRoute::ListOpenAi { .. }
             | ModelsEndpointRoute::Single { v1beta: false } => WireProtocol::OpenAiChat,
         };
-    let api_key = match authenticate_and_check_quota(
-        dp,
-        state.rate_limiter.as_ref(),
-        headers,
-        uri,
-        err_proto,
-    )
-    .await
-    {
-        Ok(k) => k,
-        Err(resp) => return resp,
-    };
+    let api_key =
+        match authenticate_and_peek_quota(dp, state.rate_limiter.as_ref(), headers, uri, err_proto)
+            .await
+        {
+            Ok(k) => k,
+            Err(resp) => return resp,
+        };
 
     let snap = dp.engine.config_snapshot();
     let is_v1beta = matches!(
@@ -2097,7 +2093,7 @@ pub async fn handle_user_usage(
     headers: &HeaderMap,
     uri: &Uri,
 ) -> Response {
-    let api_key = match authenticate_and_check_quota(
+    let api_key = match authenticate_and_peek_quota(
         dp,
         state.rate_limiter.as_ref(),
         headers,
