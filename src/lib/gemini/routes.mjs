@@ -990,6 +990,7 @@ function geminiUsageView(cost) {
     Number(cost.cache_read_tokens || 0) +
     Number(cost.cache_creation_tokens || 0)
   return {
+    requests: Number(cost.requests || 0),
     today_cost: Number(cost.today_cost ?? today?.total_cost ?? 0),
     today_requests: Number(cost.today_requests ?? today?.requests ?? 0),
     today_tokens: todayInput + todayOut + todayRead + todayWrite,
@@ -1012,6 +1013,95 @@ function geminiUsageView(cost) {
   }
 }
 
+function mergeGeminiPeriod(a, b) {
+  if (!a) return b ? { ...b } : null
+  if (!b) return { ...a }
+  return {
+    requests: Number(a.requests || 0) + Number(b.requests || 0),
+    success: Number(a.success || 0) + Number(b.success || 0),
+    errors: Number(a.errors || 0) + Number(b.errors || 0),
+    input_tokens: Number(a.input_tokens || 0) + Number(b.input_tokens || 0),
+    output_tokens: Number(a.output_tokens || 0) + Number(b.output_tokens || 0),
+    cache_read_tokens: Number(a.cache_read_tokens || 0) + Number(b.cache_read_tokens || 0),
+    cache_creation_tokens: Number(a.cache_creation_tokens || 0) + Number(b.cache_creation_tokens || 0),
+    prompt_tokens: Number(a.prompt_tokens || 0) + Number(b.prompt_tokens || 0),
+    input_cost: Number(a.input_cost || 0) + Number(b.input_cost || 0),
+    output_cost: Number(a.output_cost || 0) + Number(b.output_cost || 0),
+    cache_read_cost: Number(a.cache_read_cost || 0) + Number(b.cache_read_cost || 0),
+    cache_creation_cost: Number(a.cache_creation_cost || 0) + Number(b.cache_creation_cost || 0),
+    total_cost: Number(a.total_cost || 0) + Number(b.total_cost || 0),
+    unpriced: Number(a.unpriced || 0) + Number(b.unpriced || 0),
+  }
+}
+
+function mergeHealth24h(a, b) {
+  if (!Array.isArray(a))
+    return Array.isArray(b) ? b.map((pair) => [Number(pair?.[0] || 0), Number(pair?.[1] || 0)]) : null
+  if (!Array.isArray(b)) return a.map((pair) => [Number(pair?.[0] || 0), Number(pair?.[1] || 0)])
+  const len = Math.max(a.length, b.length)
+  const out = new Array(len)
+  for (let i = 0; i < len; i += 1) {
+    out[i] = [Number(a[i]?.[0] || 0) + Number(b[i]?.[0] || 0), Number(a[i]?.[1] || 0) + Number(b[i]?.[1] || 0)]
+  }
+  return out
+}
+
+function mergeGeminiBillingRows(prev, next, envId) {
+  if (!prev) return next
+  const today = mergeGeminiPeriod(prev.today, next.today)
+  const window_5h = mergeGeminiPeriod(prev.window_5h, next.window_5h)
+  const window_7d = mergeGeminiPeriod(prev.window_7d, next.window_7d)
+  const sum = (key) => Number(prev[key] || 0) + Number(next[key] || 0)
+  return {
+    ...prev,
+    account_id: prev.account_id === envId ? prev.account_id : next.account_id || prev.account_id,
+    vm_id: `gemini:${envId}`,
+    requests: sum('requests'),
+    success: sum('success'),
+    errors: sum('errors'),
+    input_tokens: sum('input_tokens'),
+    output_tokens: sum('output_tokens'),
+    cache_read_tokens: sum('cache_read_tokens'),
+    cache_creation_tokens: sum('cache_creation_tokens'),
+    prompt_tokens: sum('prompt_tokens'),
+    input_cost: sum('input_cost'),
+    output_cost: sum('output_cost'),
+    cache_read_cost: sum('cache_read_cost'),
+    cache_creation_cost: sum('cache_creation_cost'),
+    total_cost: sum('total_cost'),
+    unpriced: sum('unpriced'),
+    today,
+    window_5h,
+    window_7d,
+    today_cost:
+      Number(prev.today_cost ?? prev.today?.total_cost ?? 0) + Number(next.today_cost ?? next.today?.total_cost ?? 0),
+    today_requests:
+      Number(prev.today_requests ?? prev.today?.requests ?? 0) +
+      Number(next.today_requests ?? next.today?.requests ?? 0),
+    today_input_tokens:
+      Number(prev.today_input_tokens ?? prev.today?.input_tokens ?? 0) +
+      Number(next.today_input_tokens ?? next.today?.input_tokens ?? 0),
+    today_output_tokens:
+      Number(prev.today_output_tokens ?? prev.today?.output_tokens ?? 0) +
+      Number(next.today_output_tokens ?? next.today?.output_tokens ?? 0),
+    today_cache_read_tokens:
+      Number(prev.today_cache_read_tokens ?? prev.today?.cache_read_tokens ?? 0) +
+      Number(next.today_cache_read_tokens ?? next.today?.cache_read_tokens ?? 0),
+    today_cache_creation_tokens:
+      Number(prev.today_cache_creation_tokens ?? prev.today?.cache_creation_tokens ?? 0) +
+      Number(next.today_cache_creation_tokens ?? next.today?.cache_creation_tokens ?? 0),
+    window_5h_cost: sum('window_5h_cost'),
+    window_5h_requests: sum('window_5h_requests'),
+    window_5h_tokens: sum('window_5h_tokens'),
+    window_7d_cost: sum('window_7d_cost'),
+    window_7d_requests: sum('window_7d_requests'),
+    window_7d_success: sum('window_7d_success'),
+    window_7d_errors: sum('window_7d_errors'),
+    window_7d_tokens: sum('window_7d_tokens'),
+    health_24h: mergeHealth24h(prev.health_24h, next.health_24h),
+  }
+}
+
 function geminiPeriodView(row) {
   if (!row || typeof row !== 'object') return null
   return {
@@ -1024,7 +1114,7 @@ function geminiPeriodView(row) {
   }
 }
 
-async function indexGeminiBillingAccountsAsync(requestLog, { bypass = false } = {}) {
+async function indexGeminiBillingAccountsAsync(requestLog, { bypass = false, envIds = null } = {}) {
   const byEnvId = new Map()
   if (!requestLog) return byEnvId
   let billing = null
@@ -1042,14 +1132,18 @@ async function indexGeminiBillingAccountsAsync(requestLog, { bypass = false } = 
   } catch {
     return byEnvId
   }
+  const knownEnvIds = envIds ? new Set([...envIds].map((x) => String(x || '').trim()).filter(Boolean)) : null
   for (const row of billing?.accounts || []) {
-    const vmId = typeof row?.vm_id === 'string' ? row.vm_id : ''
-    if (!vmId.startsWith('gemini:')) continue
-    const envId = vmId.slice('gemini:'.length)
-    if (!envId) continue
-    if (!byEnvId.has(envId) || row.account_id === envId) {
-      byEnvId.set(envId, row)
+    const vmId = typeof row?.vm_id === 'string' ? row.vm_id.trim() : ''
+    if (!vmId) continue
+    let envId = ''
+    if (vmId.startsWith('gemini:')) {
+      envId = vmId.slice('gemini:'.length).trim()
+    } else if (knownEnvIds?.has(vmId)) {
+      envId = vmId
     }
+    if (!envId) continue
+    byEnvId.set(envId, mergeGeminiBillingRows(byEnvId.get(envId), row, envId))
   }
   return byEnvId
 }
@@ -1356,18 +1450,28 @@ function environmentView(
     : Number.isInteger(slotPref?.slot_seq)
       ? slotPref.slot_seq
       : null
-  const resolvedLifetimeUsage = credentialLifecycle
-    ? {
-        cost: Number(credentialLifecycle.total_cost || 0),
-        tokens: Number(credentialLifecycle.total_tokens || 0),
-        requests: Number(credentialLifecycle.requests || 0),
-      }
-    : usage
+  const lcHasUsage =
+    credentialLifecycle &&
+    (Number(credentialLifecycle.requests || 0) > 0 ||
+      Number(credentialLifecycle.total_cost || 0) > 0 ||
+      Number(credentialLifecycle.total_tokens || 0) > 0)
+  const usageHasData =
+    usage &&
+    (Number(usage.requests || 0) > 0 || Number(usage.total_cost || 0) > 0 || Number(usage.total_tokens || 0) > 0)
+  const resolvedLifetimeUsage =
+    credentialLifecycle && (lcHasUsage || !usageHasData)
       ? {
-          cost: Number(usage.total_cost || 0),
-          tokens: Number(usage.total_tokens || 0),
+          cost: Number(credentialLifecycle.total_cost || 0),
+          tokens: Number(credentialLifecycle.total_tokens || 0),
+          requests: Number(credentialLifecycle.requests || 0),
         }
-      : null
+      : usage
+        ? {
+            cost: Number(usage.total_cost || 0),
+            tokens: Number(usage.total_tokens || 0),
+            requests: Number(usage.requests || 0),
+          }
+        : null
   const effectiveSubscription = resolveEffectiveSubscriptionExpiry({
     manualAt: slotPref?.subscription_expires_at ?? null,
     manualAccount: slotPref?.subscription_expires_account ?? null,
@@ -4113,7 +4217,10 @@ export function createGeminiPanelHandler({
           }
           const [subscription, billingByEnvId] = await Promise.all([
             cragSubscription ? cragSubscription.status().catch(() => null) : null,
-            indexGeminiBillingAccountsAsync(requestLog, { bypass: forceRefresh }),
+            indexGeminiBillingAccountsAsync(requestLog, {
+              bypass: forceRefresh,
+              envIds: view.environments.map((item) => item?.id),
+            }),
           ])
           const entry = projectInventoryEntry({
             at: now(),
@@ -4457,7 +4564,7 @@ export function createGeminiPanelHandler({
         const slotId = canonicalSlotId(id, 'gemini')
         const [hostEnv, billingByEnvId, initialLcDetail] = await Promise.all([
           callHost('get', { id }),
-          indexGeminiBillingAccountsAsync(requestLog, { bypass }),
+          indexGeminiBillingAccountsAsync(requestLog, { bypass, envIds: [id] }),
           lifecycleTracker ? lifecycleTracker.getSlotLifecycleDetailAsync?.(slotId) : null,
         ])
         const didBackfill = syncEnvsForRead([hostEnv])
@@ -5339,14 +5446,14 @@ export function createGeminiPanelHandler({
         if (!requestLog) return fail(503, 'request_log_unavailable', 'request log unavailable')
         const vmId = `gemini:${id}`
         const [billingByEnvId, lcDetail] = await Promise.all([
-          indexGeminiBillingAccountsAsync(requestLog),
+          indexGeminiBillingAccountsAsync(requestLog, { envIds: [id] }),
           lifecycleTracker ? lifecycleTracker.getSlotLifecycleDetailAsync?.(vmId) : null,
         ])
         const cost = billingByEnvId.get(id) || null
         let byModel = []
         let usageStats = null
         try {
-          byModel = requestLog.costByModel?.({ vmId, accountId: id }) || []
+          byModel = requestLog.costByModel?.({ vmId }) || []
         } catch {}
         try {
           usageStats = requestLog.vmUsageStats?.({ vmId, days: 30 }) || null

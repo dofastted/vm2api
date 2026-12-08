@@ -381,6 +381,7 @@ export function geminiSlot(
           window_7d_success: usage.window_7d_success,
           window_7d_errors: usage.window_7d_errors,
           window_7d_tokens: usage.window_7d_tokens,
+          ...(usage.requests != null ? { requests: usage.requests } : {}),
           total_cost: usage.total_cost,
           total_tokens: usage.total_tokens,
           health_24h: usage.health_24h,
