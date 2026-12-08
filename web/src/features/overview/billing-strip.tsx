@@ -28,17 +28,20 @@ export function BillingStrip({
   const byId = indexVms(vms)
   let claudeCost = 0
   let gptCost = 0
+  let geminiCost = 0
   // 与今日/累计同口径：官方价（total_cost），不乘分组倍率。
   for (const item of owned.data?.items || []) {
     const vm = item.vm_id ? byId.get(item.vm_id) : undefined
     const cost = Number(item.official_cost_usd ?? 0)
-    if (isCodexVm(vm)) gptCost += cost
+    if (vm?.gemini || item.vm_id?.startsWith('gemini:')) geminiCost += cost
+    else if (isCodexVm(vm)) gptCost += cost
     else claudeCost += cost
   }
   if (!owned.data?.items?.length) {
     for (const vm of vms || []) {
       const cost = Number(vm.total_cost || 0)
-      if (isCodexVm(vm)) gptCost += cost
+      if (vm.gemini) geminiCost += cost
+      else if (isCodexVm(vm)) gptCost += cost
       else claudeCost += cost
     }
   }
@@ -49,14 +52,14 @@ export function BillingStrip({
   return (
     <PanelCard
       title='计费'
-      meta='上海日切 · Claude / GPT'
+      meta='上海日切 · Claude / GPT / Gemini'
       action={
         <Button variant='outline' size='sm' asChild>
           <Link to='/billing'>计费详情</Link>
         </Button>
       }
     >
-      <div className='grid gap-px bg-border/60 sm:grid-cols-4'>
+      <div className='grid gap-px bg-border/60 sm:grid-cols-5'>
         <StatCell
           label='今日费用'
           value={fmtUsd(today)}
@@ -76,6 +79,11 @@ export function BillingStrip({
           label='GPT'
           value={fmtUsd(gptCost)}
           hint='OpenAI 官方价 · 累计'
+        />
+        <StatCell
+          label='Gemini'
+          value={fmtUsd(geminiCost)}
+          hint='Google 官方价 · 累计'
         />
       </div>
       {rows.length ? (
@@ -103,14 +111,24 @@ export function BillingStrip({
             // One row per (account, slot id): either alone can repeat when ids are reused.
             const key = `${row.account_id || row.email || ''}:${row.vm_id || ''}`
             return vm ? (
-              <Link
-                key={key}
-                to='/vm/$id'
-                params={{ id: vm.id }}
-                className={`${chipClass} hover:bg-accent/50`}
-              >
-                {chipContent}
-              </Link>
+              vm.gemini ? (
+                <Link
+                  key={key}
+                  to='/vm'
+                  className={`${chipClass} hover:bg-accent/50`}
+                >
+                  {chipContent}
+                </Link>
+              ) : (
+                <Link
+                  key={key}
+                  to='/vm/$id'
+                  params={{ id: vm.id }}
+                  className={`${chipClass} hover:bg-accent/50`}
+                >
+                  {chipContent}
+                </Link>
+              )
             ) : (
               <span key={key} className={chipClass}>
                 {chipContent}
