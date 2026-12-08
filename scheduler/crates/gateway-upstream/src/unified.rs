@@ -21,15 +21,16 @@
 //!    -> `ClientStreamEncoder` (SSE / JSON Array / WS bare JSON, never fabricating terminal frames
 //!    on truncated streams) or `FlatResultCollector` + `ClientResponseRenderer` + `write_error_as`.
 
-use crate::api_direct::{SelectedSubKey, is_api_content_policy_error_text};
+use crate::api_direct::{SelectedSubKey, is_api_content_policy_error_text, resolve_upstream_pool};
 use crate::codex_uds::CodexBodyStream;
 use crate::crag_uds::{
     CragDispatchRequest, CragPromptSpec, DEFAULT_CRAG_COUNT_TOKENS_PATH, DEFAULT_CRAG_MESSAGES_PATH,
 };
 use crate::error::{GatewayError, UpstreamStreamError};
 use crate::failover::{
-    FailoverConfig, FailoverRunner, GatewayStreamResponse, emit_sideband_observability,
-    extract_rejected_betas_from_error_body,
+    FailoverConfig, FailoverRunner, GatewayStreamResponse, acquired_with_session_pin,
+    build_session_home_slot_busy_payload, emit_sideband_observability,
+    extract_rejected_betas_from_error_body, is_zero_execution_slot_busy,
 };
 use crate::lease_guard::LeaseGuard;
 use crate::log_fields::{
@@ -122,8 +123,8 @@ use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{HeaderMap, StatusCode};
 use scheduler_proto::{
     AcquireRequest, ApiKeyScope, ClientSystemPolicy, ErrorClass, FailureReport, ModelFamily,
-    NodeKey, NodeType, PoolBindingMode, PoolId, PromptPolicySource, ReleaseOutcome,
-    ResolvedPromptPolicy, SystemPromptMode, TelemetryBatchRequest, TelemetrySource,
+    NodeKey, NodeType, PoolBindingMode, PoolId, PromptPolicySource, QuotaHeaders, ReleaseOutcome,
+    ResolvedPromptPolicy, SystemPromptMode,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -1123,20 +1124,117 @@ fn format_endpoint_node_key(ep_id: &str, fleet_store: &dyn FleetSnapshotStore) -
     CompactString::from(format!("api_endpoint:{ep_id}"))
 }
 
-fn push_all_active_endpoint_node_keys(
+fn api_endpoint_protocol_family(raw_protocol: &str) -> Option<ModelFamily> {
+    let p = raw_protocol.trim().to_ascii_lowercase();
+    if matches!(
+        p.as_str(),
+        "anthropic" | "claude" | "anthropic_messages" | "messages"
+    ) || p.contains("anthropic")
+        || p.contains("claude")
+    {
+        return Some(ModelFamily::Claude);
+    }
+    if matches!(
+        p.as_str(),
+        "openai"
+            | "openai_auto"
+            | "openai_chat"
+            | "openai-chat"
+            | "openai_responses"
+            | "openai-responses"
+            | "responses"
+            | "chat"
+            | "codex"
+    ) || p.contains("openai")
+        || p.contains("codex")
+    {
+        return Some(ModelFamily::Openai);
+    }
+    if matches!(p.as_str(), "google" | "gemini") || p.contains("google") || p.contains("gemini") {
+        return Some(ModelFamily::Gemini);
+    }
+    None
+}
+
+fn effective_target_model_family(
+    model_family: ModelFamily,
+    inbound_proto: Option<WireProtocol>,
+) -> Option<ModelFamily> {
+    if model_family != ModelFamily::Other {
+        return Some(model_family);
+    }
+    inbound_proto.map(|proto| match proto {
+        WireProtocol::Anthropic => ModelFamily::Claude,
+        WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses => ModelFamily::Openai,
+        WireProtocol::Gemini => ModelFamily::Gemini,
+    })
+}
+
+fn api_endpoint_matches_request(
+    ep: &ApiEndpointRecord,
+    model_family: ModelFamily,
+    inbound_proto: Option<WireProtocol>,
+    requested_model: Option<&str>,
+) -> bool {
+    if !ep.enabled {
+        return false;
+    }
+    if let Some(want_family) = effective_target_model_family(model_family, inbound_proto) {
+        if api_endpoint_protocol_family(ep.protocol.as_str()) != Some(want_family) {
+            return false;
+        }
+    }
+    if let Some(model) = requested_model.map(str::trim).filter(|m| !m.is_empty()) {
+        if (!ep.model_aliases.is_empty() || !ep.model_map.is_empty())
+            && resolve_upstream_pool(ep, model).is_empty()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn push_matching_endpoint_node_keys(
     keys: &mut Vec<NodeKey>,
+    api_key: &ApiKeyAuthRecord,
+    model_family: ModelFamily,
+    inbound_proto: Option<WireProtocol>,
+    requested_model: Option<&str>,
     fleet_store: &dyn FleetSnapshotStore,
 ) {
-    for ep in fleet_store.list_api_endpoints() {
-        if !ep.enabled {
-            continue;
+    match api_key.constrained_endpoint_pins() {
+        Some(ep_ids) => {
+            for ep_id in ep_ids {
+                let lookup_id = ep_id
+                    .strip_prefix("api_endpoint:")
+                    .unwrap_or(ep_id.as_str());
+                if let Some(ep) = fleet_store.get_api_endpoint(lookup_id) {
+                    if !api_endpoint_matches_request(
+                        &ep,
+                        model_family,
+                        inbound_proto,
+                        requested_model,
+                    ) {
+                        continue;
+                    }
+                }
+                push_unique_node_key(keys, format_endpoint_node_key(ep_id.as_str(), fleet_store));
+            }
         }
-        let nk = if !ep.node_key.is_empty() {
-            ep.node_key.clone()
-        } else {
-            CompactString::from(format!("api_endpoint:{}", ep.id))
-        };
-        push_unique_node_key(keys, nk);
+        None => {
+            for ep in fleet_store.list_api_endpoints() {
+                if !api_endpoint_matches_request(&ep, model_family, inbound_proto, requested_model)
+                {
+                    continue;
+                }
+                let nk = if !ep.node_key.is_empty() {
+                    ep.node_key.clone()
+                } else {
+                    CompactString::from(format!("api_endpoint:{}", ep.id))
+                };
+                push_unique_node_key(keys, nk);
+            }
+        }
     }
 }
 
@@ -1148,22 +1246,29 @@ pub(crate) fn resolve_legacy_allowed_node_keys(
     model_family: ModelFamily,
     fleet_store: &dyn FleetSnapshotStore,
 ) -> Vec<NodeKey> {
+    resolve_legacy_allowed_node_keys_for_request(api_key, model_family, None, None, fleet_store)
+}
+
+/// Request-aware `resolve_legacy_allowed_node_keys` filtering `api_endpoints` by upstream
+/// protocol (`model_family` / `inbound_proto`) and `model_aliases`/`model_map`/`prefix`.
+pub(crate) fn resolve_legacy_allowed_node_keys_for_request(
+    api_key: &ApiKeyAuthRecord,
+    model_family: ModelFamily,
+    inbound_proto: Option<WireProtocol>,
+    requested_model: Option<&str>,
+    fleet_store: &dyn FleetSnapshotStore,
+) -> Vec<NodeKey> {
     let cat = api_key.effective_category();
     if cat == "api" {
         let mut keys = Vec::new();
-        match api_key.constrained_endpoint_pins() {
-            Some(ep_ids) => {
-                for ep_id in ep_ids {
-                    push_unique_node_key(
-                        &mut keys,
-                        format_endpoint_node_key(ep_id.as_str(), fleet_store),
-                    );
-                }
-            }
-            None => {
-                push_all_active_endpoint_node_keys(&mut keys, fleet_store);
-            }
-        }
+        push_matching_endpoint_node_keys(
+            &mut keys,
+            api_key,
+            model_family,
+            inbound_proto,
+            requested_model,
+            fleet_store,
+        );
         if keys.is_empty() {
             keys.push(CompactString::const_new(NO_ELIGIBLE_NODE_SENTINEL));
         }
@@ -1185,19 +1290,14 @@ pub(crate) fn resolve_legacy_allowed_node_keys(
             })
             .collect();
         if cat == "all" {
-            match api_key.constrained_endpoint_pins() {
-                Some(ep_ids) => {
-                    for ep_id in ep_ids {
-                        push_unique_node_key(
-                            &mut keys,
-                            format_endpoint_node_key(ep_id.as_str(), fleet_store),
-                        );
-                    }
-                }
-                None => {
-                    push_all_active_endpoint_node_keys(&mut keys, fleet_store);
-                }
-            }
+            push_matching_endpoint_node_keys(
+                &mut keys,
+                api_key,
+                model_family,
+                inbound_proto,
+                requested_model,
+                fleet_store,
+            );
         }
         if keys.is_empty() {
             keys.push(CompactString::const_new(NO_ELIGIBLE_NODE_SENTINEL));
@@ -1210,42 +1310,55 @@ pub(crate) fn resolve_legacy_allowed_node_keys(
     };
     let mut keys: Vec<NodeKey> = vm_ids
         .into_iter()
-        .map(|vm| {
+        .filter_map(|vm| {
             if vm.contains(':') {
-                return vm;
+                if let Some(ep_id) = vm.strip_prefix("api_endpoint:") {
+                    if let Some(ep) = fleet_store.get_api_endpoint(ep_id) {
+                        if !api_endpoint_matches_request(
+                            &ep,
+                            model_family,
+                            inbound_proto,
+                            requested_model,
+                        ) {
+                            return None;
+                        }
+                    }
+                }
+                return Some(vm);
             }
             if let Some(rec) = fleet_store.get_vm(vm.as_str()) {
                 if !rec.node_key.is_empty() {
-                    return rec.node_key.clone();
+                    return Some(rec.node_key.clone());
                 }
             }
             if let Some(ep) = fleet_store.get_api_endpoint(vm.as_str()) {
-                if !ep.node_key.is_empty() {
-                    return ep.node_key.clone();
+                if !api_endpoint_matches_request(&ep, model_family, inbound_proto, requested_model)
+                {
+                    return None;
                 }
+                return Some(if !ep.node_key.is_empty() {
+                    ep.node_key.clone()
+                } else {
+                    CompactString::from(format!("api_endpoint:{}", ep.id))
+                });
             }
             let prefix = match model_family {
                 ModelFamily::Openai => "codex_vm",
                 ModelFamily::Gemini => "gemini_env",
                 ModelFamily::Claude | ModelFamily::Other => "claude_vm",
             };
-            CompactString::from(format!("{prefix}:{vm}"))
+            Some(CompactString::from(format!("{prefix}:{vm}")))
         })
         .collect();
     if cat == "all" {
-        match api_key.constrained_endpoint_pins() {
-            Some(ep_ids) => {
-                for ep_id in ep_ids {
-                    push_unique_node_key(
-                        &mut keys,
-                        format_endpoint_node_key(ep_id.as_str(), fleet_store),
-                    );
-                }
-            }
-            None => {
-                push_all_active_endpoint_node_keys(&mut keys, fleet_store);
-            }
-        }
+        push_matching_endpoint_node_keys(
+            &mut keys,
+            api_key,
+            model_family,
+            inbound_proto,
+            requested_model,
+            fleet_store,
+        );
     }
     if keys.is_empty() {
         keys.push(CompactString::const_new(NO_ELIGIBLE_NODE_SENTINEL));
@@ -1607,6 +1720,160 @@ fn estimate_flat_request_input_tokens(req: &NormalizedFlatRequest) -> u64 {
             + t.input_schema.to_string().len();
     }
     ((total_chars as u64).div_ceil(4)).max(1)
+}
+
+#[derive(Clone, Debug)]
+struct PendingAttemptFailure {
+    canonical: CanonicalStreamError,
+    error_class: ErrorClass,
+    retry_after_sec: Option<u64>,
+    quota_headers: Option<QuotaHeaders>,
+    cooldown_scope: Option<CompactString>,
+    retry_same_account: bool,
+}
+
+impl PendingAttemptFailure {
+    fn from_canonical(
+        canonical: CanonicalStreamError,
+        quota_headers: Option<QuotaHeaders>,
+        retry_same_account: bool,
+    ) -> Self {
+        let is_individual_quota = is_gemini_individual_quota_text(&canonical.message);
+        let error_class = match canonical.status {
+            429 if is_individual_quota => ErrorClass::QuotaExhausted,
+            429 => ErrorClass::RateLimit429,
+            529 => ErrorClass::Overloaded529,
+            401 | 403 => ErrorClass::AuthError,
+            400..=499 => ErrorClass::Client4xx,
+            _ => ErrorClass::Server5xx,
+        };
+        Self {
+            canonical,
+            error_class,
+            retry_after_sec: None,
+            quota_headers,
+            cooldown_scope: is_individual_quota.then(|| CompactString::const_new("*")),
+            retry_same_account,
+        }
+    }
+
+    fn to_failure_report(&self, exit_id: Option<String>) -> FailureReport {
+        FailureReport {
+            http_status: self.canonical.status,
+            error_class: self.error_class,
+            error_signature: Some(self.canonical.code.to_string()),
+            error_message: Some(self.canonical.message.clone()),
+            retry_after_sec: self.retry_after_sec,
+            quota_headers: self.quota_headers.clone(),
+            cooldown_scope: self.cooldown_scope.clone(),
+            exit_id,
+        }
+    }
+}
+
+fn release_active_lease_with_failure(
+    active_lease: &mut Option<(LeaseGuard, scheduler_proto::AcquireResponse)>,
+    pending: &PendingAttemptFailure,
+    exit_id: Option<String>,
+) {
+    if let Some((guard, _)) = active_lease.take() {
+        let outcome = if pending.error_class == ErrorClass::Timeout {
+            ReleaseOutcome::Timeout
+        } else {
+            ReleaseOutcome::Error
+        };
+        let _ = guard.release_failure(outcome, pending.to_failure_report(exit_id), None);
+    }
+}
+
+enum UnifiedAttemptFailureAction {
+    RetrySameSlot,
+    SwitchToNextNode,
+    ReturnImmediate(RenderedClientResponse),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_unified_pre_commit_failure(
+    pending: &PendingAttemptFailure,
+    is_home_node: bool,
+    allow_queue: bool,
+    hop_ms: u64,
+    attempt_count: u32,
+    total_hops: usize,
+    max_attempts: usize,
+    distinct_nodes_count: usize,
+    effective_node_cap: usize,
+    started_at: Instant,
+    deadline: Instant,
+    eff_cfg: &FailoverConfig,
+    home_same_account_retries: &mut usize,
+    active_lease: &mut Option<(LeaseGuard, scheduler_proto::AcquireResponse)>,
+    exit_id: Option<String>,
+    inbound_proto: WireProtocol,
+) -> UnifiedAttemptFailureAction {
+    let now = Instant::now();
+    if is_home_node {
+        if !pending.canonical.retryable {
+            release_active_lease_with_failure(active_lease, pending, exit_id);
+            return UnifiedAttemptFailureAction::ReturnImmediate(write_error_as(
+                inbound_proto,
+                &pending.canonical,
+            ));
+        }
+        if is_zero_execution_slot_busy(pending.error_class, Some(pending.canonical.code.as_str())) {
+            let max_wait = eff_cfg.home_slot_busy_max_wait_ms;
+            let waited_out = max_wait > 0 && started_at.elapsed().as_millis() as u64 >= max_wait;
+            if !allow_queue || waited_out || now >= deadline {
+                release_active_lease_with_failure(active_lease, pending, exit_id);
+                let (status, headers, body) = build_session_home_slot_busy_payload(attempt_count);
+                return UnifiedAttemptFailureAction::ReturnImmediate(RenderedClientResponse {
+                    status,
+                    headers,
+                    body,
+                });
+            }
+            let mut sleep_ms = eff_cfg
+                .home_slot_busy_retry_ms
+                .min(deadline.saturating_duration_since(now).as_millis() as u64);
+            if max_wait > 0 {
+                let left_wait = max_wait.saturating_sub(started_at.elapsed().as_millis() as u64);
+                sleep_ms = sleep_ms.min(left_wait);
+            }
+            if sleep_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+            }
+            return UnifiedAttemptFailureAction::RetrySameSlot;
+        }
+        let can_same_account = pending.retry_same_account
+            && *home_same_account_retries < eff_cfg.max_same_account_retries
+            && hop_ms <= eff_cfg.same_account_retry_max_hop_ms
+            && total_hops < max_attempts
+            && now < deadline;
+        if can_same_account {
+            *home_same_account_retries += 1;
+            let sleep_ms = eff_cfg.same_account_retry_delay_ms.min(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64,
+            );
+            if sleep_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+            }
+            return UnifiedAttemptFailureAction::RetrySameSlot;
+        }
+        release_active_lease_with_failure(active_lease, pending, exit_id);
+        return UnifiedAttemptFailureAction::ReturnImmediate(write_error_as(
+            inbound_proto,
+            &pending.canonical,
+        ));
+    }
+
+    if pending.canonical.retryable && distinct_nodes_count < effective_node_cap && now < deadline {
+        return UnifiedAttemptFailureAction::SwitchToNextNode;
+    }
+
+    release_active_lease_with_failure(active_lease, pending, exit_id);
+    UnifiedAttemptFailureAction::ReturnImmediate(write_error_as(inbound_proto, &pending.canonical))
 }
 
 pub fn build_redactor_from_routing(routing: &Value) -> (bool, NativeRedactor) {
@@ -3480,7 +3747,11 @@ impl FailoverRunner {
         let mut distinct_nodes: HashSet<NodeKey> = HashSet::new();
         let mut exclude_nodes: Vec<NodeKey> = Vec::new();
         let mut active_lease: Option<(LeaseGuard, scheduler_proto::AcquireResponse)> = None;
-        let mut last_canonical_err: Option<CanonicalStreamError> = None;
+        let mut last_attempt_failure: Option<PendingAttemptFailure> = None;
+        let mut home_node_key: Option<NodeKey> = None;
+        let mut allow_queue = true;
+        let mut home_same_account_retries: usize = 0;
+        let mut total_hops: usize = 0;
 
         let pinned_node_key = if panel_diagnostics {
             resolve_pinned_node_key(&ctx.headers, model_family, self.fleet_store().as_ref())
@@ -3523,9 +3794,11 @@ impl FailoverRunner {
                 // Pool-bound keys authorize membership via the resolved pool; never intersect stale allowed_vms.
                 Vec::new()
             } else {
-                resolve_legacy_allowed_node_keys(
+                resolve_legacy_allowed_node_keys_for_request(
                     &ctx.api_key,
                     model_family,
+                    Some(inbound_proto),
+                    Some(facts.requested_model.as_str()),
                     self.fleet_store().as_ref(),
                 )
             };
@@ -3621,33 +3894,16 @@ impl FailoverRunner {
         for attempt_idx in 1..=max_attempts {
             // Acquire on attempt 1, or switch on subsequent failover attempts.
             let acquired = if let Some((prev_guard, prev_acq)) = active_lease.take() {
-                let status_code = last_canonical_err.as_ref().map_or(502, |e| e.status);
-                let err_msg_opt = last_canonical_err.as_ref().map(|e| e.message.clone());
-                let is_individual_quota = err_msg_opt
-                    .as_deref()
-                    .is_some_and(is_gemini_individual_quota_text);
-                let error_class = match status_code {
-                    429 if is_individual_quota => ErrorClass::QuotaExhausted,
-                    429 => ErrorClass::RateLimit429,
-                    529 => ErrorClass::Overloaded529,
-                    401 | 403 => ErrorClass::AuthError,
-                    400..=499 => ErrorClass::Client4xx,
-                    _ => ErrorClass::Server5xx,
-                };
-                let fail_report = FailureReport {
-                    http_status: status_code,
-                    error_class,
-                    error_signature: last_canonical_err.as_ref().map(|e| e.code.to_string()),
-                    error_message: err_msg_opt,
-                    retry_after_sec: None,
-                    quota_headers: None,
-                    cooldown_scope: if is_individual_quota {
-                        Some(CompactString::const_new("*"))
-                    } else {
-                        None
-                    },
-                    exit_id: self.resolve_exit_id(&prev_acq.selected_node),
-                };
+                let exit_id = self.resolve_exit_id(&prev_acq.selected_node);
+                let fail_report = last_attempt_failure
+                    .as_ref()
+                    .map(|f| f.to_failure_report(exit_id.clone()))
+                    .unwrap_or_else(|| FailureReport {
+                        http_status: 502,
+                        error_class: ErrorClass::Server5xx,
+                        exit_id,
+                        ..FailureReport::default()
+                    });
                 let next_acq = build_acq_req(
                     attempt_idx as u32,
                     exclude_nodes.clone(),
@@ -3659,10 +3915,10 @@ impl FailoverRunner {
                         next
                     }
                     Err(sched_err) => {
-                        if let Some(err) = last_canonical_err.take() {
+                        if let Some(fail) = last_attempt_failure.take() {
                             return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
                                 inbound_proto,
-                                &err,
+                                &fail.canonical,
                             )));
                         }
                         self.record_schedule_rejection(
@@ -3679,8 +3935,18 @@ impl FailoverRunner {
                 }
             } else {
                 let acq_req = build_acq_req(1, exclude_nodes.clone(), &attempt_model_gated_nodes);
+                let keep_home_eligible = eff_cfg.keep_session_home
+                    && !acq_req.is_admin_diagnostic
+                    && !acq_req.is_ephemeral_probe
+                    && !acq_req.session_id.is_empty()
+                    && acq_req.parent_session_id.is_none()
+                    && !codex_skip_session_gate;
+                allow_queue = !acq_req.no_queue;
                 match self.engine().acquire(acq_req).await {
                     Ok(acq) => {
+                        if keep_home_eligible && acquired_with_session_pin(&acq) {
+                            home_node_key = Some(acq.selected_node.node_key.clone());
+                        }
                         let guard = LeaseGuard::with_node(
                             Arc::clone(self.engine()),
                             acq.lease_id.clone(),
@@ -3869,7 +4135,12 @@ impl FailoverRunner {
                 .as_ref()
                 .map_or(0, |ep| ep.api_key_entries.len().min(8));
             let mut sub_key_retries = 0usize;
+            let is_home_node = home_node_key
+                .as_ref()
+                .is_some_and(|hk| *hk == node.node_key);
             loop {
+                total_hops += 1;
+                let hop_started_at = Instant::now();
                 slot_ctx.sticky_rejected_betas =
                     self.sticky_rejected_betas_for(account_id.as_str());
                 let chosen_sub_key = if matches!(target_channel, TargetChannel::ApiDirect(_)) {
@@ -3880,14 +4151,54 @@ impl FailoverRunner {
                             self.engine().now_ms(),
                         );
                         if picked.is_none() {
-                            last_canonical_err = Some(CanonicalStreamError {
-                                code: CompactString::const_new("api_endpoint_no_ready_sub_keys"),
-                                message: format!("api endpoint '{}' has no ready sub-keys", ep.id),
-                                status: 503,
-                                retryable: true,
-                                is_context_length_exceeded: false,
-                            });
-                            break;
+                            let pending = PendingAttemptFailure {
+                                canonical: CanonicalStreamError {
+                                    code: CompactString::const_new(
+                                        "api_endpoint_no_ready_sub_keys",
+                                    ),
+                                    message: format!(
+                                        "api endpoint '{}' has no ready sub-keys",
+                                        ep.id
+                                    ),
+                                    status: 503,
+                                    retryable: true,
+                                    is_context_length_exceeded: false,
+                                },
+                                error_class: ErrorClass::Server5xx,
+                                retry_after_sec: None,
+                                quota_headers: None,
+                                cooldown_scope: None,
+                                retry_same_account: false,
+                            };
+                            match resolve_unified_pre_commit_failure(
+                                &pending,
+                                is_home_node,
+                                allow_queue,
+                                hop_started_at.elapsed().as_millis() as u64,
+                                total_hops as u32,
+                                total_hops,
+                                max_attempts,
+                                distinct_nodes.len(),
+                                effective_node_cap,
+                                started_at,
+                                deadline,
+                                &eff_cfg,
+                                &mut home_same_account_retries,
+                                &mut active_lease,
+                                attempt_exit_id.clone(),
+                                inbound_proto,
+                            )
+                            .await
+                            {
+                                UnifiedAttemptFailureAction::RetrySameSlot => continue,
+                                UnifiedAttemptFailureAction::SwitchToNextNode => {
+                                    last_attempt_failure = Some(pending);
+                                    break;
+                                }
+                                UnifiedAttemptFailureAction::ReturnImmediate(resp) => {
+                                    return Ok(UnifiedExecutionOutcome::Immediate(resp));
+                                }
+                            }
                         }
                         picked
                     } else {
@@ -4187,14 +4498,72 @@ impl FailoverRunner {
                                     }
                                 }
                             }
-                            last_canonical_err = Some(CanonicalStreamError {
-                                code: CompactString::const_new("upstream_transport_error"),
-                                message: e.to_string(),
-                                status: 502,
-                                retryable: true,
-                                is_context_length_exceeded: false,
-                            });
-                            break;
+                            let err_msg = e.to_string();
+                            let err_lower = err_msg.to_ascii_lowercase();
+                            let (code, error_class) = if err_lower.contains("runtime_queue_full")
+                                || err_lower.contains("slot_busy")
+                                || err_lower.contains("runtime_queue_timeout")
+                            {
+                                (
+                                    CompactString::const_new("runtime_queue_full"),
+                                    ErrorClass::KernelBusy,
+                                )
+                            } else if err_lower.contains("timed out")
+                                || err_lower.contains("timeout")
+                            {
+                                (
+                                    CompactString::const_new("upstream_timeout"),
+                                    ErrorClass::Timeout,
+                                )
+                            } else {
+                                (
+                                    CompactString::const_new("upstream_transport_error"),
+                                    ErrorClass::Transport,
+                                )
+                            };
+                            let pending = PendingAttemptFailure {
+                                canonical: CanonicalStreamError {
+                                    code,
+                                    message: err_msg,
+                                    status: 502,
+                                    retryable: true,
+                                    is_context_length_exceeded: false,
+                                },
+                                error_class,
+                                retry_after_sec: None,
+                                quota_headers: None,
+                                cooldown_scope: None,
+                                retry_same_account: true,
+                            };
+                            match resolve_unified_pre_commit_failure(
+                                &pending,
+                                is_home_node,
+                                allow_queue,
+                                hop_started_at.elapsed().as_millis() as u64,
+                                total_hops as u32,
+                                total_hops,
+                                max_attempts,
+                                distinct_nodes.len(),
+                                effective_node_cap,
+                                started_at,
+                                deadline,
+                                &eff_cfg,
+                                &mut home_same_account_retries,
+                                &mut active_lease,
+                                attempt_exit_id.clone(),
+                                inbound_proto,
+                            )
+                            .await
+                            {
+                                UnifiedAttemptFailureAction::RetrySameSlot => continue,
+                                UnifiedAttemptFailureAction::SwitchToNextNode => {
+                                    last_attempt_failure = Some(pending);
+                                    break;
+                                }
+                                UnifiedAttemptFailureAction::ReturnImmediate(resp) => {
+                                    return Ok(UnifiedExecutionOutcome::Immediate(resp));
+                                }
+                            }
                         }
                     };
                 let upstream_model = attempt_meta.upstream_model;
@@ -4367,9 +4736,10 @@ impl FailoverRunner {
                     if matches!(target_channel, TargetChannel::ApiDirect(_)) {
                         if let Some(ref ep) = ep_rec {
                             let now_ms = self.engine().now_ms();
-                            let cooled_until = self
+                            let _cooled_until = self
                                 .api_direct_client()
-                                .mark_sub_key_cooldown(
+                                .mark_sub_key_cooldown_and_sync(
+                                    self.engine().as_ref(),
                                     ep,
                                     chosen_sub_key.as_ref().and_then(|k| k.key_id.as_deref()),
                                     up_status,
@@ -4378,24 +4748,6 @@ impl FailoverRunner {
                                     now_ms,
                                 )
                                 .await;
-                            if cooled_until.is_some()
-                                && !self.api_direct_client().has_ready_sub_key(
-                                    ep,
-                                    &HashSet::new(),
-                                    now_ms,
-                                )
-                            {
-                                let upd = self
-                                    .api_direct_client()
-                                    .build_endpoint_telemetry_update(ep, now_ms);
-                                let _ = self.engine().update_telemetry_from(
-                                    TelemetrySource::DataPlane,
-                                    TelemetryBatchRequest {
-                                        source: TelemetrySource::DataPlane,
-                                        nodes: vec![upd],
-                                    },
-                                );
-                            }
                             if sub_key_retryable {
                                 if let Some(kid) =
                                     chosen_sub_key.as_ref().and_then(|k| k.key_id.as_ref())
@@ -4453,18 +4805,58 @@ impl FailoverRunner {
                             .await;
                     }
 
-                    if canonical.retryable && can_switch_next(distinct_nodes.len()) {
-                        if is_upstream_model_gate_error(
-                            up_status.as_u16(),
-                            class.reason.as_str(),
-                            &err_text,
-                        ) && !attempt_model_gated_nodes.contains(&node.node_key)
-                        {
-                            attempt_model_gated_nodes.push(node.node_key.clone());
+                    let non_2xx_quota_headers = to_scheduler_quota_headers(&up_headers);
+                    let is_individual_quota = is_gemini_individual_quota_text(&err_text)
+                        || is_gemini_individual_quota_text(&canonical.message);
+                    let failure_error_class =
+                        if up_status == StatusCode::TOO_MANY_REQUESTS && is_individual_quota {
+                            ErrorClass::QuotaExhausted
+                        } else {
+                            class.error_class
+                        };
+                    let pending = PendingAttemptFailure {
+                        canonical: canonical.clone(),
+                        error_class: failure_error_class,
+                        retry_after_sec: class.retry_after_sec,
+                        quota_headers: non_2xx_quota_headers,
+                        cooldown_scope: is_individual_quota.then(|| CompactString::const_new("*")),
+                        retry_same_account: class.retry_same_account,
+                    };
+                    let resp = match resolve_unified_pre_commit_failure(
+                        &pending,
+                        is_home_node,
+                        allow_queue,
+                        hop_started_at.elapsed().as_millis() as u64,
+                        total_hops as u32,
+                        total_hops,
+                        max_attempts,
+                        distinct_nodes.len(),
+                        effective_node_cap,
+                        started_at,
+                        deadline,
+                        &eff_cfg,
+                        &mut home_same_account_retries,
+                        &mut active_lease,
+                        attempt_exit_id.clone(),
+                        inbound_proto,
+                    )
+                    .await
+                    {
+                        UnifiedAttemptFailureAction::RetrySameSlot => continue,
+                        UnifiedAttemptFailureAction::SwitchToNextNode => {
+                            if is_upstream_model_gate_error(
+                                up_status.as_u16(),
+                                class.reason.as_str(),
+                                &err_text,
+                            ) && !attempt_model_gated_nodes.contains(&node.node_key)
+                            {
+                                attempt_model_gated_nodes.push(node.node_key.clone());
+                            }
+                            last_attempt_failure = Some(pending);
+                            break;
                         }
-                        last_canonical_err = Some(canonical);
-                        break;
-                    }
+                        UnifiedAttemptFailureAction::ReturnImmediate(resp) => resp,
+                    };
                     let now_ms = self.engine().now_ms();
                     let via_str = target_channel_via(target_channel);
                     let user_agent = ctx
@@ -4489,7 +4881,7 @@ impl FailoverRunner {
                         ),
                         stream: Some(i32::from(facts.stream)),
                         has_tools: Some(i32::from(attempt_has_tools)),
-                        status: Some(canonical.status as i32),
+                        status: Some(resp.status.as_u16() as i32),
                         upstream_status: Some(up_status.as_u16() as i32),
                         duration_ms: Some(started_at.elapsed().as_millis() as i64),
                         api_key_kind: Some(api_key_kind_for_log(&ctx.api_key).to_owned()),
@@ -4527,10 +4919,7 @@ impl FailoverRunner {
                         let inbound_val = serde_json::from_slice::<Value>(&ctx.raw_body).ok();
                         emit_sideband_observability(obs, &err_row, now_ms, inbound_val.as_ref());
                     }
-                    return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
-                        inbound_proto,
-                        &canonical,
-                    )));
+                    return Ok(UnifiedExecutionOutcome::Immediate(resp));
                 }
 
                 let _ = apply_upstream_response_telemetry(
@@ -4774,15 +5163,41 @@ impl FailoverRunner {
                                     RenderedClientResponse::json(StatusCode::OK, native.body_bytes),
                                 ));
                             }
-                            Err(err) if err.retryable && can_switch_next(distinct_nodes.len()) => {
-                                last_canonical_err = Some(err);
-                                break;
-                            }
                             Err(err) => {
-                                return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                                let pending = PendingAttemptFailure::from_canonical(
+                                    err,
+                                    quota_hdrs.clone(),
+                                    true,
+                                );
+                                match resolve_unified_pre_commit_failure(
+                                    &pending,
+                                    is_home_node,
+                                    allow_queue,
+                                    hop_started_at.elapsed().as_millis() as u64,
+                                    total_hops as u32,
+                                    total_hops,
+                                    max_attempts,
+                                    distinct_nodes.len(),
+                                    effective_node_cap,
+                                    started_at,
+                                    deadline,
+                                    &eff_cfg,
+                                    &mut home_same_account_retries,
+                                    &mut active_lease,
+                                    attempt_exit_id.clone(),
                                     inbound_proto,
-                                    &err,
-                                )));
+                                )
+                                .await
+                                {
+                                    UnifiedAttemptFailureAction::RetrySameSlot => continue,
+                                    UnifiedAttemptFailureAction::SwitchToNextNode => {
+                                        last_attempt_failure = Some(pending);
+                                        break;
+                                    }
+                                    UnifiedAttemptFailureAction::ReturnImmediate(resp) => {
+                                        return Ok(UnifiedExecutionOutcome::Immediate(resp));
+                                    }
+                                }
                             }
                         }
                     }
@@ -4954,15 +5369,41 @@ impl FailoverRunner {
                                 .await,
                             ));
                         }
-                        Err(err) if err.retryable && can_switch_next(distinct_nodes.len()) => {
-                            last_canonical_err = Some(err);
-                            break;
-                        }
                         Err(err) => {
-                            return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                            let pending = PendingAttemptFailure::from_canonical(
+                                err,
+                                quota_hdrs.clone(),
+                                true,
+                            );
+                            match resolve_unified_pre_commit_failure(
+                                &pending,
+                                is_home_node,
+                                allow_queue,
+                                hop_started_at.elapsed().as_millis() as u64,
+                                total_hops as u32,
+                                total_hops,
+                                max_attempts,
+                                distinct_nodes.len(),
+                                effective_node_cap,
+                                started_at,
+                                deadline,
+                                &eff_cfg,
+                                &mut home_same_account_retries,
+                                &mut active_lease,
+                                attempt_exit_id.clone(),
                                 inbound_proto,
-                                &err,
-                            )));
+                            )
+                            .await
+                            {
+                                UnifiedAttemptFailureAction::RetrySameSlot => continue,
+                                UnifiedAttemptFailureAction::SwitchToNextNode => {
+                                    last_attempt_failure = Some(pending);
+                                    break;
+                                }
+                                UnifiedAttemptFailureAction::ReturnImmediate(resp) => {
+                                    return Ok(UnifiedExecutionOutcome::Immediate(resp));
+                                }
+                            }
                         }
                     }
                 } else {
@@ -5116,14 +5557,43 @@ impl FailoverRunner {
                                 retryable: true,
                                 is_context_length_exceeded: false,
                             };
-                            if can_switch_next(distinct_nodes.len()) {
-                                last_canonical_err = Some(canonical);
-                                break;
-                            }
-                            return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                            let pending = PendingAttemptFailure {
+                                canonical,
+                                error_class: stream_err.kind.as_error_class(),
+                                retry_after_sec: None,
+                                quota_headers: quota_hdrs.clone(),
+                                cooldown_scope: None,
+                                retry_same_account: true,
+                            };
+                            match resolve_unified_pre_commit_failure(
+                                &pending,
+                                is_home_node,
+                                allow_queue,
+                                hop_started_at.elapsed().as_millis() as u64,
+                                total_hops as u32,
+                                total_hops,
+                                max_attempts,
+                                distinct_nodes.len(),
+                                effective_node_cap,
+                                started_at,
+                                deadline,
+                                &eff_cfg,
+                                &mut home_same_account_retries,
+                                &mut active_lease,
+                                attempt_exit_id.clone(),
                                 inbound_proto,
-                                &canonical,
-                            )));
+                            )
+                            .await
+                            {
+                                UnifiedAttemptFailureAction::RetrySameSlot => continue,
+                                UnifiedAttemptFailureAction::SwitchToNextNode => {
+                                    last_attempt_failure = Some(pending);
+                                    break;
+                                }
+                                UnifiedAttemptFailureAction::ReturnImmediate(resp) => {
+                                    return Ok(UnifiedExecutionOutcome::Immediate(resp));
+                                }
+                            }
                         }
 
                         if let Some((ch, mut commit)) = pending_sanitizer_commit.take() {
@@ -5484,15 +5954,41 @@ impl FailoverRunner {
                                     .await,
                                 ));
                             }
-                            Err(err) if err.retryable && can_switch_next(distinct_nodes.len()) => {
-                                last_canonical_err = Some(err);
-                                break;
-                            }
                             Err(err) => {
-                                return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                                let pending = PendingAttemptFailure::from_canonical(
+                                    err,
+                                    quota_hdrs.clone(),
+                                    true,
+                                );
+                                match resolve_unified_pre_commit_failure(
+                                    &pending,
+                                    is_home_node,
+                                    allow_queue,
+                                    hop_started_at.elapsed().as_millis() as u64,
+                                    total_hops as u32,
+                                    total_hops,
+                                    max_attempts,
+                                    distinct_nodes.len(),
+                                    effective_node_cap,
+                                    started_at,
+                                    deadline,
+                                    &eff_cfg,
+                                    &mut home_same_account_retries,
+                                    &mut active_lease,
+                                    attempt_exit_id.clone(),
                                     inbound_proto,
-                                    &err,
-                                )));
+                                )
+                                .await
+                                {
+                                    UnifiedAttemptFailureAction::RetrySameSlot => continue,
+                                    UnifiedAttemptFailureAction::SwitchToNextNode => {
+                                        last_attempt_failure = Some(pending);
+                                        break;
+                                    }
+                                    UnifiedAttemptFailureAction::ReturnImmediate(resp) => {
+                                        return Ok(UnifiedExecutionOutcome::Immediate(resp));
+                                    }
+                                }
                             }
                         };
 
@@ -5864,16 +6360,26 @@ impl FailoverRunner {
             }
         }
 
-        let final_err = last_canonical_err.unwrap_or(CanonicalStreamError {
-            code: CompactString::const_new("upstream_unavailable"),
-            message: "All candidate upstream slots failed".to_owned(),
-            status: 502,
-            retryable: false,
-            is_context_length_exceeded: false,
+        let final_failure = last_attempt_failure.unwrap_or_else(|| {
+            PendingAttemptFailure::from_canonical(
+                CanonicalStreamError {
+                    code: CompactString::const_new("upstream_unavailable"),
+                    message: "All candidate upstream slots failed".to_owned(),
+                    status: 502,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                },
+                None,
+                false,
+            )
         });
+        let exit_id = active_lease
+            .as_ref()
+            .and_then(|(_, acq)| self.resolve_exit_id(&acq.selected_node));
+        release_active_lease_with_failure(&mut active_lease, &final_failure, exit_id);
         Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
             inbound_proto,
-            &final_err,
+            &final_failure.canonical,
         )))
     }
 
@@ -9428,5 +9934,765 @@ mod tests {
 
         let clears = sink.clears.lock().unwrap();
         assert_eq!(clears.as_slice(), &["gw_stream_live_1"]);
+    }
+
+    #[derive(Default)]
+    struct QaTestFleetStore {
+        routing: Value,
+        endpoints: Vec<ApiEndpointRecord>,
+    }
+
+    impl FleetSnapshotStore for QaTestFleetStore {
+        fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+            Arc::new(gateway_store::RoutingSnapshot {
+                raw: self.routing.clone(),
+                ..Default::default()
+            })
+        }
+        fn get_vm(&self, _: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+            None
+        }
+        fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+            Vec::new()
+        }
+        fn get_api_endpoint(&self, id: &str) -> Option<Arc<ApiEndpointRecord>> {
+            self.endpoints
+                .iter()
+                .find(|ep| ep.id.as_str() == id)
+                .cloned()
+                .map(Arc::new)
+        }
+        fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+            self.endpoints.iter().cloned().map(Arc::new).collect()
+        }
+        fn read_token_cached(
+            &self,
+            path: &std::path::Path,
+        ) -> Result<Arc<str>, gateway_store::StoreError> {
+            Err(gateway_store::StoreError::NotFound(
+                path.display().to_string(),
+            ))
+        }
+    }
+
+    #[derive(Default)]
+    struct QaTestAuthStore;
+    #[async_trait::async_trait]
+    impl gateway_store::AuthStore for QaTestAuthStore {
+        async fn authenticate_api_key(
+            &self,
+            _: &str,
+        ) -> Result<Option<ApiKeyAuthRecord>, gateway_store::StoreError> {
+            Ok(None)
+        }
+        async fn acquire_concurrency(
+            &self,
+            key_id: &str,
+            _: u32,
+        ) -> Result<gateway_store::ConcurrencyPermit, gateway_store::StoreError> {
+            Ok(gateway_store::ConcurrencyPermit::new(
+                key_id, "slot-1", None,
+            ))
+        }
+        async fn record_billing_delta(
+            &self,
+            _: gateway_store::BillingDelta,
+        ) -> Result<(), gateway_store::StoreError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct QaTestLogSink;
+    #[async_trait::async_trait]
+    impl gateway_store::LogSink for QaTestLogSink {
+        fn enqueue_usage(&self, _: UsageLogRow) {}
+        fn enqueue_attempt(&self, _: gateway_store::RequestAttemptRow) {}
+        fn enqueue_debug(&self, _: gateway_store::RequestDebugRow) {}
+        fn mark_inflight(&self, _: &str, _: &gateway_store::InflightMeta) {}
+        fn clear_inflight(&self, _: &str) {}
+        async fn drain(
+            &self,
+            _: Duration,
+        ) -> Result<gateway_store::DrainStats, gateway_store::StoreError> {
+            Ok(gateway_store::DrainStats::default())
+        }
+    }
+
+    struct QaAllowAllGate;
+    #[async_trait::async_trait]
+    impl gateway_risk::PreDispatchGate for QaAllowAllGate {
+        async fn evaluate(
+            &self,
+            _: &gateway_risk::PreDispatchInput<'_>,
+        ) -> Result<PreDispatchDecision, gateway_risk::RiskError> {
+            Ok(PreDispatchDecision::Allow)
+        }
+    }
+
+    fn make_qa_endpoint(
+        id: &str,
+        base_url: &str,
+        protocol: &str,
+        enabled: bool,
+    ) -> ApiEndpointRecord {
+        ApiEndpointRecord {
+            id: CompactString::from(id),
+            node_key: NodeKey::from(format!("api_endpoint:{id}")),
+            base_url: base_url.to_owned(),
+            api_key: format!("sk-{id}"),
+            protocol: CompactString::from(protocol),
+            enabled,
+            ..Default::default()
+        }
+    }
+
+    async fn spawn_qa_mock_server<F, Fut>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(http::Request<hyper::body::Incoming>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = http::Response<http_body_util::Full<Bytes>>>
+            + Send
+            + 'static,
+    {
+        use hyper::server::conn::http1 as hyper_http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req| {
+                        let h = Arc::clone(&handler);
+                        async move { Ok::<_, std::convert::Infallible>(h(req).await) }
+                    });
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn resolve_legacy_allowed_node_keys_filters_api_endpoints_by_protocol_and_model() {
+        let mut ep_oai = make_qa_endpoint("oai-1", "http://127.0.0.1:1", "openai_auto", true);
+        ep_oai.prefix = Some("v1".to_owned());
+        ep_oai
+            .model_aliases
+            .insert("gpt-5".to_owned(), vec!["gpt-5-2025".to_owned()]);
+        let fleet = QaTestFleetStore {
+            routing: Value::Null,
+            endpoints: vec![
+                make_qa_endpoint("anth-1", "http://127.0.0.1:1", "anthropic", true),
+                make_qa_endpoint("gem-1", "http://127.0.0.1:1", "google", true),
+                ep_oai,
+                make_qa_endpoint("anth-off", "http://127.0.0.1:1", "anthropic", false),
+            ],
+        };
+
+        let mut api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak-api"),
+            status: CompactString::const_new("active"),
+            tier_policy: Some(json!({ "category": "api" })),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_legacy_allowed_node_keys_for_request(
+                &api_key,
+                ModelFamily::Claude,
+                Some(WireProtocol::Anthropic),
+                Some("claude-sonnet-4-6"),
+                &fleet,
+            ),
+            vec![NodeKey::from("api_endpoint:anth-1")]
+        );
+        assert_eq!(
+            resolve_legacy_allowed_node_keys_for_request(
+                &api_key,
+                ModelFamily::Gemini,
+                Some(WireProtocol::Gemini),
+                Some("gemini-2.5-pro"),
+                &fleet,
+            ),
+            vec![NodeKey::from("api_endpoint:gem-1")]
+        );
+        // Cross-protocol OpenAI wire -> Claude model routes strictly to Anthropic endpoint.
+        assert_eq!(
+            resolve_legacy_allowed_node_keys_for_request(
+                &api_key,
+                ModelFamily::Claude,
+                Some(WireProtocol::OpenAiChat),
+                Some("claude-sonnet-4-6"),
+                &fleet,
+            ),
+            vec![NodeKey::from("api_endpoint:anth-1")]
+        );
+        // Unknown model falls back to inbound_proto.
+        assert_eq!(
+            resolve_legacy_allowed_node_keys_for_request(
+                &api_key,
+                ModelFamily::Other,
+                Some(WireProtocol::Gemini),
+                Some("custom-gem"),
+                &fleet,
+            ),
+            vec![NodeKey::from("api_endpoint:gem-1")]
+        );
+        // Model alias + prefix filtering fails closed when model is not allowed.
+        assert_eq!(
+            resolve_legacy_allowed_node_keys_for_request(
+                &api_key,
+                ModelFamily::Openai,
+                Some(WireProtocol::OpenAiResponses),
+                Some("v1/gpt-5"),
+                &fleet,
+            ),
+            vec![NodeKey::from("api_endpoint:oai-1")]
+        );
+        assert_eq!(
+            resolve_legacy_allowed_node_keys_for_request(
+                &api_key,
+                ModelFamily::Openai,
+                Some(WireProtocol::OpenAiResponses),
+                Some("gpt-4o"),
+                &fleet,
+            ),
+            vec![NodeKey::from(NO_ELIGIBLE_NODE_SENTINEL)]
+        );
+
+        // `all` category with explicit pins filters out mismatched protocol endpoints.
+        api_key.tier_policy = Some(json!({
+            "category": "all",
+            "allowed_endpoints": ["anth-1", "gem-1"]
+        }));
+        api_key.allowed_vms = vec![CompactString::const_new("gem-1")];
+        assert_eq!(
+            resolve_legacy_allowed_node_keys_for_request(
+                &api_key,
+                ModelFamily::Claude,
+                Some(WireProtocol::Anthropic),
+                Some("claude-sonnet-4-6"),
+                &fleet,
+            ),
+            vec![NodeKey::from("api_endpoint:anth-1")]
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_unified_non_2xx_429_retry_after_triggers_timed_cooldown_and_recovery() {
+        use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
+        use scheduler_proto::{
+            BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+            PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let (base_url, srv_handle) = spawn_qa_mock_server(move |_req| {
+            let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n < 2 {
+                    http::Response::builder()
+                        .status(429)
+                        .header("content-type", "application/json")
+                        .header("retry-after", "2")
+                        .header("anthropic-ratelimit-unified-5h-utilization", "0.72")
+                        .body(http_body_util::Full::new(Bytes::from(
+                            r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#,
+                        )))
+                        .unwrap()
+                } else {
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(http_body_util::Full::new(Bytes::from(
+                            r#"{"id":"msg_ok","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":2}}"#,
+                        )))
+                        .unwrap()
+                }
+            }
+        })
+        .await;
+
+        struct QaStubLicense;
+        impl gateway_risk::CragLicenseVerifier for QaStubLicense {
+            fn check_slot(
+                &self,
+                _: &std::path::Path,
+                _: &gateway_store::VmRuntimeRecord,
+                _: i64,
+            ) -> gateway_risk::CragLicenseVerdict {
+                gateway_risk::CragLicenseVerdict::Allowed
+            }
+        }
+
+        let clock = Arc::new(ManualClock::new(10_000));
+        let engine = Arc::new(SchedulerEngine::with_clock(
+            EngineOptions::default(),
+            Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+        ));
+        engine.set_dataplane_owned_node_types(&[NodeType::ApiEndpoint]);
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-429"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: NodeKey::from("api_endpoint:anth-097"),
+                    node_type: NodeType::ApiEndpoint,
+                    node_id: CompactString::const_new("anth-097"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 1,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 2,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: NodeKey::from("api_endpoint:anth-097"),
+                        node_type: NodeType::ApiEndpoint,
+                        node_id: CompactString::const_new("anth-097"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let mut single_key_ep = make_qa_endpoint("anth-097", &base_url, "anthropic", true);
+        single_key_ep.api_key_entries = vec![gateway_store::ApiEndpointKeyRecord {
+            id: CompactString::const_new("key-097"),
+            api_key: "sk-anth-097".to_owned(),
+            ..Default::default()
+        }];
+        let fleet = Arc::new(QaTestFleetStore {
+            routing: json!({
+                "failover": { "max_account_switches": 0 }
+            }),
+            endpoints: vec![single_key_ep.clone()],
+        });
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(QaTestAuthStore),
+            fleet.clone(),
+            Arc::new(QaTestLogSink),
+            Arc::new(QaAllowAllGate),
+            Arc::new(crate::crag_uds::CragUdsClient::new(
+                std::path::PathBuf::from("/virtual"),
+                fleet.clone(),
+                Arc::new(QaStubLicense),
+            )),
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        );
+        let req_ctx = |req_id: &str| UnifiedRequestContext {
+            request_id: CompactString::from(req_id),
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(
+                r#"{"model":"claude-sonnet-4-6","stream":false,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            api_key: ApiKeyAuthRecord {
+                id: CompactString::const_new("ak-429"),
+                status: CompactString::const_new("active"),
+                tier_policy: Some(json!({ "category": "api" })),
+                allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+                ..Default::default()
+            },
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+
+        // 1) Non-switched single-node 429 (`max_account_switches = 0`): must release lease with
+        //    `retry_after_sec = Some(2)` + `quota_headers` and enter timed cooldown (no sink).
+        let out1 = runner.execute_unified(req_ctx("req-429-a")).await.unwrap();
+        match out1 {
+            UnifiedExecutionOutcome::Immediate(resp) => assert_eq!(resp.status.as_u16(), 429),
+            other => panic!("expected Immediate 429, got {other:?}"),
+        }
+        let snap_cooling = engine.live_snapshot();
+        let view_cooling = snap_cooling
+            .nodes
+            .iter()
+            .find(|n| n.node_key.as_str() == "api_endpoint:anth-097")
+            .expect("node runtime present");
+        assert!(view_cooling.schedulable);
+        assert_eq!(
+            view_cooling.availability_state,
+            scheduler_proto::PoolAvailabilityState::Available
+        );
+        assert!(view_cooling.restricted);
+        assert_eq!(view_cooling.restriction_until_ms, Some(12_000));
+        assert_eq!(view_cooling.sink_seq, 0);
+        assert!((view_cooling.quota_util_5h_pct - 72.0).abs() < 0.01);
+
+        // Also test `switch_to` path (`max_account_switches = 1`): advance past first cooldown,
+        // hit 429 on attempt 1, `switch_to` passes Retry-After: 2 to `health.rs`, then cools again.
+        clock.advance_ms(2_100);
+        // Swap routing to enable switching on the next fleet store.
+        let fleet_switch = Arc::new(QaTestFleetStore {
+            routing: json!({
+                "failover": { "max_account_switches": 1 }
+            }),
+            endpoints: vec![single_key_ep],
+        });
+        let runner_switch = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(QaTestAuthStore),
+            fleet_switch.clone(),
+            Arc::new(QaTestLogSink),
+            Arc::new(QaAllowAllGate),
+            Arc::new(crate::crag_uds::CragUdsClient::new(
+                std::path::PathBuf::from("/virtual"),
+                fleet_switch,
+                Arc::new(QaStubLicense),
+            )),
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        );
+        let out2 = runner_switch
+            .execute_unified(req_ctx("req-429-b"))
+            .await
+            .unwrap();
+        match out2 {
+            UnifiedExecutionOutcome::Immediate(resp) => assert_eq!(resp.status.as_u16(), 429),
+            other => panic!("expected Immediate 429 on exhausted switch, got {other:?}"),
+        }
+        let snap_after_switch = engine.live_snapshot();
+        let view_after_switch = snap_after_switch
+            .nodes
+            .iter()
+            .find(|n| n.node_key.as_str() == "api_endpoint:anth-097")
+            .expect("node runtime present");
+        assert!(view_after_switch.schedulable);
+        assert_eq!(
+            view_after_switch.availability_state,
+            scheduler_proto::PoolAvailabilityState::Available
+        );
+        assert!(view_after_switch.restricted);
+        assert_eq!(view_after_switch.restriction_until_ms, Some(14_100));
+        assert_eq!(view_after_switch.sink_seq, 0);
+
+        // 2) Advance clock past `Retry-After`: endpoint immediately clears restriction and recovers to 200 OK.
+        clock.advance_ms(2_100);
+        let snap_recovered = engine.live_snapshot();
+        let view_recovered = snap_recovered
+            .nodes
+            .iter()
+            .find(|n| n.node_key.as_str() == "api_endpoint:anth-097")
+            .expect("node runtime present");
+        assert!(view_recovered.schedulable);
+        assert_eq!(
+            view_recovered.availability_state,
+            scheduler_proto::PoolAvailabilityState::Available
+        );
+        assert!(!view_recovered.restricted);
+        let out3 = runner_switch
+            .execute_unified(req_ctx("req-429-ok"))
+            .await
+            .unwrap();
+        match out3 {
+            UnifiedExecutionOutcome::Immediate(resp) => assert_eq!(resp.status.as_u16(), 200),
+            other => panic!("expected Immediate 200 after cooldown recovery, got {other:?}"),
+        }
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_and_never_switches() {
+        use scheduler_core::{EngineOptions, SchedulerEngine};
+        use scheduler_proto::{
+            BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+            PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+        };
+        use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+
+        let home_hits = Arc::new(AtomicUsize::new(0));
+        let other_hits = Arc::new(AtomicUsize::new(0));
+        let home_status_mode = Arc::new(AtomicU16::new(503));
+
+        let hh = Arc::clone(&home_hits);
+        let hmode = Arc::clone(&home_status_mode);
+        let (home_url, home_srv) = spawn_qa_mock_server(move |_req| {
+            hh.fetch_add(1, Ordering::SeqCst);
+            let mode = hmode.load(Ordering::SeqCst);
+            async move {
+                if mode == 503 {
+                    http::Response::builder()
+                        .status(503)
+                        .header("content-type", "application/json")
+                        .body(http_body_util::Full::new(Bytes::from(
+                            r#"{"error":{"code":"runtime_queue_full","message":"runtime_queue_full"}}"#,
+                        )))
+                        .unwrap()
+                } else if mode == 500 {
+                    http::Response::builder()
+                        .status(500)
+                        .header("content-type", "application/json")
+                        .body(http_body_util::Full::new(Bytes::from(
+                            r#"{"error":{"type":"api_error","message":"home boom"}}"#,
+                        )))
+                        .unwrap()
+                } else {
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(http_body_util::Full::new(Bytes::from(
+                            r#"{"id":"msg_home","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"home ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":2}}"#,
+                        )))
+                        .unwrap()
+                }
+            }
+        })
+        .await;
+
+        let oh = Arc::clone(&other_hits);
+        let (other_url, other_srv) = spawn_qa_mock_server(move |_req| {
+            oh.fetch_add(1, Ordering::SeqCst);
+            async move {
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(http_body_util::Full::new(Bytes::from(
+                        r#"{"id":"msg_other","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"other"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":2}}"#,
+                    )))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        struct QaStubLicense2;
+        impl gateway_risk::CragLicenseVerifier for QaStubLicense2 {
+            fn check_slot(
+                &self,
+                _: &std::path::Path,
+                _: &gateway_store::VmRuntimeRecord,
+                _: i64,
+            ) -> gateway_risk::CragLicenseVerdict {
+                gateway_risk::CragLicenseVerdict::Allowed
+            }
+        }
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-home-u"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: ["anth-home", "anth-other"]
+                    .into_iter()
+                    .map(|id| BackendNodeConfig {
+                        node_key: NodeKey::from(format!("api_endpoint:{id}")),
+                        node_type: NodeType::ApiEndpoint,
+                        node_id: CompactString::from(id),
+                        provider: Provider::Anthropic,
+                        protocol: Some(CompactString::const_new("anthropic")),
+                        owner_id: None,
+                        plan_tier: None,
+                        weight_tier_mode: WeightTierMode::Manual,
+                        weight_tier: 1,
+                        auto_weight_tier: None,
+                        sub_weight: 10,
+                        supported_models: vec![],
+                        capacity: NodeCapacityConfig {
+                            max_concurrency: 2,
+                            ..Default::default()
+                        },
+                        enabled: true,
+                        temp_unschedulable_until_ms: None,
+                        temp_unschedulable_reason: None,
+                        quota_override: None,
+                        model_allowlist: vec![],
+                        active_hours_window: None,
+                        account_session_key: None,
+                    })
+                    .collect(),
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members: ["anth-home", "anth-other"]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, id)| PoolMemberConfig {
+                            node_key: NodeKey::from(format!("api_endpoint:{id}")),
+                            node_type: NodeType::ApiEndpoint,
+                            node_id: CompactString::from(id),
+                            enabled: true,
+                            member_role: MemberRole::Active,
+                            weight_tier_override: None,
+                            sub_weight_override: None,
+                            member_order: (i + 1) as i32,
+                        })
+                        .collect(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let fleet = Arc::new(QaTestFleetStore {
+            routing: json!({
+                "failover": {
+                    "keep_session_home": true,
+                    "home_slot_busy_retry_ms": 8,
+                    "home_slot_busy_max_wait_ms": 35,
+                    "max_same_account_retries": 1,
+                    "same_account_retry_delay_ms": 5,
+                    "max_account_switches": 3
+                }
+            }),
+            endpoints: vec![
+                make_qa_endpoint("anth-home", &home_url, "anthropic", true),
+                make_qa_endpoint("anth-other", &other_url, "anthropic", true),
+            ],
+        });
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(QaTestAuthStore),
+            fleet.clone(),
+            Arc::new(QaTestLogSink),
+            Arc::new(QaAllowAllGate),
+            Arc::new(crate::crag_uds::CragUdsClient::new(
+                std::path::PathBuf::from("/virtual"),
+                fleet,
+                Arc::new(QaStubLicense2),
+            )),
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        );
+        let mk_ctx = |req_id: &str| UnifiedRequestContext {
+            request_id: CompactString::from(req_id),
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(
+                r#"{"model":"claude-sonnet-4-6","stream":false,"max_tokens":16,"messages":[{"role":"user","content":"Inspect keep_session_home affinity."},{"role":"assistant","content":"Inspecting."},{"role":"user","content":"Continue waiting on home slot."}],"metadata":{"user_id":"sess-keep-home-1"}}"#,
+            ),
+            api_key: ApiKeyAuthRecord {
+                id: CompactString::const_new("ak-home"),
+                status: CompactString::const_new("active"),
+                tier_policy: Some(json!({ "category": "api" })),
+                allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+                ..Default::default()
+            },
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+
+        // Prime session stick onto `api_endpoint:anth-home` (first turn committed 200 OK).
+        home_status_mode.store(200, Ordering::SeqCst);
+        let prime = runner.execute_unified(mk_ctx("req-prime")).await.unwrap();
+        match prime {
+            UnifiedExecutionOutcome::Immediate(resp) => assert_eq!(resp.status.as_u16(), 200),
+            other => panic!("expected 200 prime, got {other:?}"),
+        }
+        assert_eq!(home_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(other_hits.load(Ordering::SeqCst), 0);
+
+        // A) Continuing turn with `runtime_queue_full` retries `anth-home`, never touches `anth-other`,
+        //    and returns 529 `pool_overloaded` / `session_home_slot_busy` after `max_wait_ms`.
+        home_hits.store(0, Ordering::SeqCst);
+        home_status_mode.store(503, Ordering::SeqCst);
+        let out_busy = runner.execute_unified(mk_ctx("req-busy")).await.unwrap();
+        match out_busy {
+            UnifiedExecutionOutcome::Immediate(resp) => {
+                assert_eq!(resp.status.as_u16(), 529);
+                assert_eq!(
+                    resp.headers
+                        .get(http::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("1")
+                );
+                let v: Value = serde_json::from_slice(&resp.body).unwrap();
+                assert_eq!(v["error"]["code"], "pool_overloaded");
+                assert_eq!(v["error"]["details"]["reason"], "session_home_slot_busy");
+            }
+            other => panic!("expected Immediate 529, got {other:?}"),
+        }
+        assert!(
+            home_hits.load(Ordering::SeqCst) >= 2,
+            "expected slot-busy waits/retries on home node"
+        );
+        assert_eq!(
+            other_hits.load(Ordering::SeqCst),
+            0,
+            "keep_session_home must NEVER switch to backup node"
+        );
+
+        // B) Continuing turn with non-slot-busy `500` retries `anth-home` once (`max_same_account_retries = 1`)
+        //    and stops with home node's error without touching `anth-other`.
+        home_hits.store(0, Ordering::SeqCst);
+        home_status_mode.store(500, Ordering::SeqCst);
+        let out_500 = runner.execute_unified(mk_ctx("req-500")).await.unwrap();
+        match out_500 {
+            UnifiedExecutionOutcome::Immediate(resp) => assert_eq!(resp.status.as_u16(), 500),
+            other => panic!("expected Immediate 500, got {other:?}"),
+        }
+        assert_eq!(home_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(other_hits.load(Ordering::SeqCst), 0);
+
+        home_srv.abort();
+        other_srv.abort();
+    }
+
+    #[test]
+    fn local_count_tokens_estimation_for_responses_and_gemini_parity() {
+        let req = parse_normalized_for_endpoint(
+            &InboundEndpointKind::OpenAiResponsesInputTokens,
+            br#"{"model":"gpt-5","input":"hello world from local counter"}"#,
+            &HeaderMap::new(),
+        )
+        .unwrap();
+        let est = estimate_flat_request_input_tokens(&req);
+        assert!(est > 0);
+        let resp_gem = render_gemini_count_tokens(est);
+        assert_eq!(resp_gem.status, StatusCode::OK);
+        let gem_json: Value = serde_json::from_slice(&resp_gem.body).unwrap();
+        assert_eq!(gem_json["totalTokens"], est);
+        let resp_oai = render_responses_input_tokens(est);
+        assert_eq!(resp_oai.status, StatusCode::OK);
+        let oai_json: Value = serde_json::from_slice(&resp_oai.body).unwrap();
+        assert_eq!(oai_json["input_tokens"], est);
     }
 }
