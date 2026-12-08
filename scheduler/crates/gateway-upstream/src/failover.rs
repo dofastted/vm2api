@@ -43,13 +43,13 @@ use gateway_store::{
     FleetSnapshotStore, InflightMeta, LogSink, RequestAttemptRow, SidebandObservabilitySink,
     UsageLogRow, is_account_auth_event_evidence, is_upstream_refusal_evidence,
 };
-use http::header::{HeaderName, HeaderValue};
+use http::header::{CONTENT_TYPE, HeaderName, HeaderValue, RETRY_AFTER};
 use http::{HeaderMap, StatusCode};
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::{
-    AcquireRequest, AcquireResponse, ApiKeyScope, ErrorClass, FailureReport, ModelFamily, NodeKey,
-    NodeType, PoolBindingMode, PoolId, QuotaHeaders, ReleaseOutcome, ScheduleError,
-    TelemetryBatchRequest, TelemetrySource,
+    AcquireRequest, AcquireResponse, AffinityWhy, ApiKeyScope, ErrorClass, FailureReport,
+    ModelFamily, NodeKey, NodeType, PoolBindingMode, PoolId, QuotaHeaders, ReleaseOutcome,
+    ScheduleError,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -186,6 +186,9 @@ pub struct FailoverConfig {
     pub native_handoff_v1: bool,
     pub provider_result_v2: bool,
     pub tls_mode: UpstreamTlsMode,
+    pub keep_session_home: bool,
+    pub home_slot_busy_retry_ms: u64,
+    pub home_slot_busy_max_wait_ms: u64,
 }
 
 impl Default for FailoverConfig {
@@ -207,6 +210,9 @@ impl Default for FailoverConfig {
             native_handoff_v1: false,
             provider_result_v2: true,
             tls_mode: UpstreamTlsMode::Default,
+            keep_session_home: false,
+            home_slot_busy_retry_ms: 2_000,
+            home_slot_busy_max_wait_ms: 0,
         }
     }
 }
@@ -285,6 +291,18 @@ impl FailoverConfig {
                 "verified" => out.delivery_mode = SseMode::Verified,
                 _ => {}
             }
+        }
+        if let Some(b) = fo.get("keep_session_home").and_then(|v| v.as_bool()) {
+            out.keep_session_home = b;
+        }
+        if let Some(n) = fo.get("home_slot_busy_retry_ms").and_then(json_nonneg_u64) {
+            out.home_slot_busy_retry_ms = n;
+        }
+        if let Some(n) = fo
+            .get("home_slot_busy_max_wait_ms")
+            .and_then(json_nonneg_u64)
+        {
+            out.home_slot_busy_max_wait_ms = n;
         }
         out
     }
@@ -801,6 +819,12 @@ impl FailoverRunner {
 
         let base_acquire =
             self.build_acquire_request(&ctx, &req, jev_downgrade_pool_id.clone(), 1, vec![]);
+        let keep_home_eligible = eff_cfg.keep_session_home
+            && !base_acquire.is_admin_diagnostic
+            && !base_acquire.is_ephemeral_probe
+            && !base_acquire.session_id.is_empty()
+            && base_acquire.parent_session_id.is_none();
+        let allow_queue = !base_acquire.no_queue;
 
         // 3. Acquire initial lease in-process (zero IPC) and immediately wrap in RAII `LeaseGuard`.
         let mut acquired = match self.engine.acquire(base_acquire).await {
@@ -843,6 +867,9 @@ impl FailoverRunner {
                 return Err(GatewayError::Schedule(err));
             }
         };
+
+        let home_node_key = (keep_home_eligible && acquired_with_session_pin(&acquired))
+            .then(|| acquired.selected_node.node_key.clone());
 
         let mut guard = LeaseGuard::with_node(
             Arc::clone(&self.engine),
@@ -1041,6 +1068,9 @@ impl FailoverRunner {
                             account_cap,
                             max_total_attempts,
                             &eff_cfg,
+                            home_node_key.as_ref(),
+                            allow_queue,
+                            request_started_at,
                             &mut excluded_nodes,
                             &mut attempt_model_gated_nodes,
                             &attempted_accounts,
@@ -1070,6 +1100,19 @@ impl FailoverRunner {
                             return self.finish_with_last_or_error(
                                 last_error_response,
                                 final_err,
+                                &ctx,
+                                &req,
+                                user_agent.as_deref(),
+                                jev_state.as_deref(),
+                                request_started_at,
+                                attempt_no,
+                            );
+                        }
+                        AdvanceDecision::StopWithResponse(err_resp) => {
+                            inflight_guard.clear_now();
+                            return self.finish_with_last_or_error(
+                                Some(err_resp),
+                                GatewayError::Upstream("session_home_slot_busy".to_owned()),
                                 &ctx,
                                 &req,
                                 user_agent.as_deref(),
@@ -1258,6 +1301,9 @@ impl FailoverRunner {
                         account_cap,
                         max_total_attempts,
                         &eff_cfg,
+                        home_node_key.as_ref(),
+                        allow_queue,
+                        request_started_at,
                         &mut excluded_nodes,
                         &mut attempt_model_gated_nodes,
                         &attempted_accounts,
@@ -1289,6 +1335,19 @@ impl FailoverRunner {
                         return self.finish_with_last_or_error(
                             last_error_response,
                             fallback_err,
+                            &ctx,
+                            &req,
+                            user_agent.as_deref(),
+                            jev_state.as_deref(),
+                            request_started_at,
+                            attempt_no,
+                        );
+                    }
+                    AdvanceDecision::StopWithResponse(err_resp) => {
+                        inflight_guard.clear_now();
+                        return self.finish_with_last_or_error(
+                            Some(err_resp),
+                            GatewayError::Upstream("session_home_slot_busy".to_owned()),
                             &ctx,
                             &req,
                             user_agent.as_deref(),
@@ -1477,6 +1536,9 @@ impl FailoverRunner {
                                 account_cap,
                                 max_total_attempts,
                                 &eff_cfg,
+                                home_node_key.as_ref(),
+                                allow_queue,
+                                request_started_at,
                                 &mut excluded_nodes,
                                 &mut attempt_model_gated_nodes,
                                 &attempted_accounts,
@@ -1507,6 +1569,19 @@ impl FailoverRunner {
                                 return self.finish_with_last_or_error(
                                     last_error_response,
                                     final_err,
+                                    &ctx,
+                                    &req,
+                                    user_agent.as_deref(),
+                                    jev_state.as_deref(),
+                                    request_started_at,
+                                    attempt_no,
+                                );
+                            }
+                            AdvanceDecision::StopWithResponse(err_resp) => {
+                                inflight_guard.clear_now();
+                                return self.finish_with_last_or_error(
+                                    Some(err_resp),
+                                    GatewayError::Upstream("session_home_slot_busy".to_owned()),
                                     &ctx,
                                     &req,
                                     user_agent.as_deref(),
@@ -1606,6 +1681,9 @@ impl FailoverRunner {
                         account_cap,
                         max_total_attempts,
                         &eff_cfg,
+                        home_node_key.as_ref(),
+                        allow_queue,
+                        request_started_at,
                         &mut excluded_nodes,
                         &mut attempt_model_gated_nodes,
                         &attempted_accounts,
@@ -1636,6 +1714,19 @@ impl FailoverRunner {
                         return self.finish_with_last_or_error(
                             last_error_response,
                             final_err,
+                            &ctx,
+                            &req,
+                            user_agent.as_deref(),
+                            jev_state.as_deref(),
+                            request_started_at,
+                            attempt_no,
+                        );
+                    }
+                    AdvanceDecision::StopWithResponse(err_resp) => {
+                        inflight_guard.clear_now();
+                        return self.finish_with_last_or_error(
+                            Some(err_resp),
+                            GatewayError::Upstream("session_home_slot_busy".to_owned()),
                             &ctx,
                             &req,
                             user_agent.as_deref(),
@@ -1780,6 +1871,9 @@ impl FailoverRunner {
                         account_cap,
                         max_total_attempts,
                         &eff_cfg,
+                        home_node_key.as_ref(),
+                        allow_queue,
+                        request_started_at,
                         &mut excluded_nodes,
                         &mut attempt_model_gated_nodes,
                         &attempted_accounts,
@@ -1813,6 +1907,19 @@ impl FailoverRunner {
                         return self.finish_with_last_or_error(
                             last_error_response,
                             final_err,
+                            &ctx,
+                            &req,
+                            user_agent.as_deref(),
+                            jev_state.as_deref(),
+                            request_started_at,
+                            attempt_no,
+                        );
+                    }
+                    AdvanceDecision::StopWithResponse(err_resp) => {
+                        inflight_guard.clear_now();
+                        return self.finish_with_last_or_error(
+                            Some(err_resp),
+                            GatewayError::Upstream("session_home_slot_busy".to_owned()),
                             &ctx,
                             &req,
                             user_agent.as_deref(),
@@ -2445,9 +2552,10 @@ impl FailoverRunner {
                                     now_ms,
                                 )
                                 .retry_after_sec;
-                                let cooled = self
+                                let _cooled = self
                                     .api_direct_client
-                                    .mark_sub_key_cooldown(
+                                    .mark_sub_key_cooldown_and_sync(
+                                        &self.engine,
                                         &endpoint,
                                         chosen_key.key_id.as_deref(),
                                         r.status,
@@ -2456,24 +2564,6 @@ impl FailoverRunner {
                                         now_ms,
                                     )
                                     .await;
-                                if cooled.is_some()
-                                    && !self.api_direct_client.has_ready_sub_key(
-                                        &endpoint,
-                                        &HashSet::new(),
-                                        now_ms,
-                                    )
-                                {
-                                    let upd = self
-                                        .api_direct_client
-                                        .build_endpoint_telemetry_update(&endpoint, now_ms);
-                                    let _ = self.engine.update_telemetry_from(
-                                        TelemetrySource::DataPlane,
-                                        TelemetryBatchRequest {
-                                            source: TelemetrySource::DataPlane,
-                                            nodes: vec![upd],
-                                        },
-                                    );
-                                }
                                 let can_retry_sub_key = r.status == StatusCode::UNAUTHORIZED
                                     || r.status == StatusCode::TOO_MANY_REQUESTS
                                     || r.status.is_server_error()
@@ -2554,6 +2644,9 @@ impl FailoverRunner {
         account_cap: usize,
         max_total_attempts: usize,
         eff_cfg: &FailoverConfig,
+        home_node_key: Option<&NodeKey>,
+        allow_queue: bool,
+        request_started_at: Instant,
         excluded_nodes: &mut Vec<NodeKey>,
         attempt_model_gated: &mut Vec<NodeKey>,
         attempted_accounts: &HashSet<CompactString>,
@@ -2569,6 +2662,70 @@ impl FailoverRunner {
             && hop_ms <= eff_cfg.same_account_retry_max_hop_ms
             && (attempt_no as usize) < max_total_attempts
             && now < deadline;
+
+        // `keep_session_home`: a request with an existing session pin retries its home node
+        // (waiting on zero-execution slot-busy or stopping 529 `session_home_slot_busy`),
+        // and never switches cross-account.
+        if home_node_key.is_some_and(|hk| hk == node_key) {
+            if is_zero_execution_slot_busy(failure.error_class, failure.error_signature.as_deref())
+            {
+                let max_wait = eff_cfg.home_slot_busy_max_wait_ms;
+                let waited_out =
+                    max_wait > 0 && request_started_at.elapsed().as_millis() as u64 >= max_wait;
+                if !allow_queue || waited_out || now >= deadline {
+                    let outcome = if failure.error_class == ErrorClass::Timeout {
+                        ReleaseOutcome::Timeout
+                    } else {
+                        ReleaseOutcome::Error
+                    };
+                    let _ = guard.release_failure(outcome, failure, None);
+                    let (status, headers, body) = build_session_home_slot_busy_payload(attempt_no);
+                    return AdvanceDecision::StopWithResponse(LastErrorResponse {
+                        status,
+                        headers,
+                        body,
+                        selected_node: Some(node_key.clone()),
+                        vm_id: None,
+                        account_id: Some(account_key.to_string()),
+                        via: "pool-failover",
+                        error_code: Some("pool_overloaded".to_owned()),
+                        error_message: Some("session_home_slot_busy".to_owned()),
+                        upstream_type: Some("overloaded_error".to_owned()),
+                    });
+                }
+                let mut sleep_ms = eff_cfg
+                    .home_slot_busy_retry_ms
+                    .min(deadline.saturating_duration_since(now).as_millis() as u64);
+                if max_wait > 0 {
+                    let left_wait =
+                        max_wait.saturating_sub(request_started_at.elapsed().as_millis() as u64);
+                    sleep_ms = sleep_ms.min(left_wait);
+                }
+                if sleep_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                }
+                return AdvanceDecision::RetrySame(guard);
+            }
+            if can_same_account {
+                *same_account_retries.entry(account_key.clone()).or_insert(0) += 1;
+                let sleep_ms = eff_cfg.same_account_retry_delay_ms.min(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis() as u64,
+                );
+                if sleep_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                }
+                return AdvanceDecision::RetrySame(guard);
+            }
+            let outcome = if failure.error_class == ErrorClass::Timeout {
+                ReleaseOutcome::Timeout
+            } else {
+                ReleaseOutcome::Error
+            };
+            let _ = guard.release_failure(outcome, failure, None);
+            return AdvanceDecision::Stop(None);
+        }
 
         let can_switch = switches_used < eff_cfg.max_account_switches
             && attempted_accounts.len() < account_cap
@@ -2908,6 +3065,78 @@ enum AdvanceDecision {
     RetrySame(LeaseGuard),
     Switched(Box<AcquireResponse>, LeaseGuard),
     Stop(Option<ScheduleError>),
+    StopWithResponse(LastErrorResponse),
+}
+
+/// Returns `true` when `AcquireResponse` shows an existing live session pin
+/// (`explain.affinity.why` or `notes` matching `acquiredWithSessionPin` in `failover-runner.mjs`).
+pub(crate) fn acquired_with_session_pin(acq: &AcquireResponse) -> bool {
+    let aff = &acq.explain.affinity;
+    if matches!(
+        aff.why,
+        Some(
+            AffinityWhy::SessionHit
+                | AffinityWhy::SessionHitAfterWait
+                | AffinityWhy::SessionStandInHit
+                | AffinityWhy::SessionSpillBusy
+                | AffinityWhy::SessionNodeUnavailable
+        )
+    ) {
+        return true;
+    }
+    aff.notes.iter().any(|n| {
+        matches!(
+            n.why,
+            AffinityWhy::SessionHit
+                | AffinityWhy::SessionHitAfterWait
+                | AffinityWhy::SessionStandInHit
+                | AffinityWhy::SessionSpillBusy
+                | AffinityWhy::SessionNodeUnavailable
+        )
+    })
+}
+
+/// Returns `true` for zero-execution slot-busy kernel rejections (`isZeroExecutionSlotBusyReason`).
+pub(crate) fn is_zero_execution_slot_busy(
+    error_class: ErrorClass,
+    signature: Option<&str>,
+) -> bool {
+    error_class == ErrorClass::KernelBusy
+        || signature.is_some_and(|s| {
+            matches!(
+                s,
+                "slot_busy" | "runtime_queue_full" | "runtime_queue_timeout"
+            )
+        })
+}
+
+/// Builds the parity `529 pool_overloaded` (`reason: "session_home_slot_busy"`) HTTP payload.
+pub(crate) fn build_session_home_slot_busy_payload(
+    attempt_count: u32,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let status = StatusCode::from_u16(529).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    headers.insert(RETRY_AFTER, HeaderValue::from_static("1"));
+    let body = Bytes::from(
+        serde_json::json!({
+            "type": "error",
+            "error": {
+                "type": "overloaded_error",
+                "code": "pool_overloaded",
+                "message": "Pool capacity is currently overloaded; please retry shortly.",
+                "details": {
+                    "reason": "session_home_slot_busy",
+                    "attempt_count": attempt_count,
+                }
+            }
+        })
+        .to_string(),
+    );
+    (status, headers, body)
 }
 
 struct UsageLogParams<'a> {
@@ -3899,4 +4128,441 @@ pub(crate) fn extract_rejected_betas_from_error_body(
         }
     }
     found
+}
+
+#[cfg(test)]
+mod keep_session_home_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use gateway_proto::parse_anthropic_inbound;
+    use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier, RiskError};
+    use gateway_store::{
+        ApiEndpointRecord, BillingDelta, ConcurrencyPermit, DrainStats, FleetSnapshotStore,
+        InflightMeta, LogSink, RequestAttemptRow, RequestDebugRow, RoutingSnapshot, StoreError,
+        UsageLogRow, VmRuntimeRecord,
+    };
+    use scheduler_core::{EngineOptions, ManualClock};
+    use scheduler_proto::{
+        AffinityExplain, AffinityNote, BackendNodeConfig, BootstrapRequest, ConfigSnapshot,
+        DecisionExplain, MemberRole, NodeCapacityConfig, PoolConfig, PoolMemberConfig, Provider,
+        ResolvedPromptPolicy, Role, SelectedNodeInfo, WeightTierMode,
+    };
+    use std::path::{Path, PathBuf};
+
+    #[derive(Default)]
+    struct StubAuth;
+    #[async_trait]
+    impl AuthStore for StubAuth {
+        async fn authenticate_api_key(
+            &self,
+            _: &str,
+        ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+            Ok(None)
+        }
+        async fn acquire_concurrency(
+            &self,
+            k: &str,
+            _: u32,
+        ) -> Result<ConcurrencyPermit, StoreError> {
+            Ok(ConcurrencyPermit::new(k, "s1", None))
+        }
+        async fn record_billing_delta(&self, _: BillingDelta) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct StubFleet(serde_json::Value);
+    impl FleetSnapshotStore for StubFleet {
+        fn routing(&self) -> Arc<RoutingSnapshot> {
+            Arc::new(RoutingSnapshot {
+                raw: self.0.clone(),
+                ..RoutingSnapshot::default()
+            })
+        }
+        fn get_vm(&self, _: &str) -> Option<Arc<VmRuntimeRecord>> {
+            None
+        }
+        fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+            Vec::new()
+        }
+        fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+        fn read_token_cached(&self, p: &Path) -> Result<Arc<str>, StoreError> {
+            Err(StoreError::NotFound(p.display().to_string()))
+        }
+    }
+
+    #[derive(Default)]
+    struct StubLog;
+    #[async_trait]
+    impl LogSink for StubLog {
+        fn enqueue_usage(&self, _: UsageLogRow) {}
+        fn enqueue_attempt(&self, _: RequestAttemptRow) {}
+        fn enqueue_debug(&self, _: RequestDebugRow) {}
+        fn mark_inflight(&self, _: &str, _: &InflightMeta) {}
+        fn clear_inflight(&self, _: &str) {}
+        async fn drain(&self, _: Duration) -> Result<DrainStats, StoreError> {
+            Ok(DrainStats::default())
+        }
+    }
+
+    struct AllowAll;
+    #[async_trait]
+    impl PreDispatchGate for AllowAll {
+        async fn evaluate(
+            &self,
+            _: &PreDispatchInput<'_>,
+        ) -> Result<PreDispatchDecision, RiskError> {
+            Ok(PreDispatchDecision::Allow)
+        }
+    }
+
+    struct StubLicense;
+    impl CragLicenseVerifier for StubLicense {
+        fn check_slot(&self, _: &Path, _: &VmRuntimeRecord, _: i64) -> CragLicenseVerdict {
+            CragLicenseVerdict::Allowed
+        }
+    }
+
+    fn make_stub_acquire_response(
+        why: Option<AffinityWhy>,
+        notes: Vec<AffinityNote>,
+    ) -> AcquireResponse {
+        AcquireResponse {
+            lease_id: CompactString::const_new("lease-stub"),
+            lease_ttl_ms: 120_000,
+            selected_node: SelectedNodeInfo {
+                node_key: NodeKey::from("claude_vm:vm1"),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::const_new("vm1"),
+                provider: Provider::Anthropic,
+                effective_weight_tier: 1,
+                sub_weight: 10,
+            },
+            resolved_pool_id: PoolId::from("__virtual_claude__"),
+            prompt_policy: ResolvedPromptPolicy::default(),
+            stood_in: false,
+            preserve_machine_home: false,
+            session_gate_wait_ms: 0,
+            prior_node_key: None,
+            prior_generation: 0,
+            keep_session_pin: false,
+            parent_node_key: None,
+            reset_generation: 0,
+            sticky_generation: 0,
+            explain: DecisionExplain {
+                affinity: AffinityExplain {
+                    why,
+                    notes,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn failover_config_parses_keep_session_home_and_slot_busy_settings() {
+        let base = FailoverConfig::default();
+        assert!(!base.keep_session_home);
+        assert_eq!(base.home_slot_busy_retry_ms, 2_000);
+        assert_eq!(base.home_slot_busy_max_wait_ms, 0);
+
+        let resolved = base.resolve_with_routing(&serde_json::json!({
+            "failover": {
+                "keep_session_home": true,
+                "home_slot_busy_retry_ms": 250,
+                "home_slot_busy_max_wait_ms": 4500
+            }
+        }));
+        assert!(resolved.keep_session_home);
+        assert_eq!(resolved.home_slot_busy_retry_ms, 250);
+        assert_eq!(resolved.home_slot_busy_max_wait_ms, 4500);
+    }
+
+    #[test]
+    fn session_pin_and_slot_busy_predicates_match_node_contract() {
+        let acq_empty = make_stub_acquire_response(None, Vec::new());
+        assert!(!acquired_with_session_pin(&acq_empty));
+        let acq_ranked = make_stub_acquire_response(Some(AffinityWhy::TierRanked), Vec::new());
+        assert!(!acquired_with_session_pin(&acq_ranked));
+
+        for why in [
+            AffinityWhy::SessionHit,
+            AffinityWhy::SessionHitAfterWait,
+            AffinityWhy::SessionStandInHit,
+        ] {
+            let acq = make_stub_acquire_response(Some(why), Vec::new());
+            assert!(acquired_with_session_pin(&acq));
+        }
+        let acq_spill = make_stub_acquire_response(
+            Some(AffinityWhy::TierRanked),
+            vec![AffinityNote {
+                why: AffinityWhy::SessionSpillBusy,
+                node: NodeKey::from("claude_vm:vm1"),
+            }],
+        );
+        assert!(acquired_with_session_pin(&acq_spill));
+
+        assert!(is_zero_execution_slot_busy(ErrorClass::KernelBusy, None));
+        assert!(is_zero_execution_slot_busy(
+            ErrorClass::Server5xx,
+            Some("runtime_queue_full")
+        ));
+        assert!(!is_zero_execution_slot_busy(
+            ErrorClass::Server5xx,
+            Some("internal_error")
+        ));
+
+        let (status, headers, body) = build_session_home_slot_busy_payload(3);
+        assert_eq!(status.as_u16(), 529);
+        assert_eq!(
+            headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["error"]["code"], "pool_overloaded");
+        assert_eq!(
+            parsed["error"]["details"]["reason"],
+            "session_home_slot_busy"
+        );
+        assert_eq!(parsed["error"]["details"]["attempt_count"], 3);
+    }
+
+    #[tokio::test]
+    async fn advance_pre_commit_failure_enforces_keep_session_home_wait_and_no_switch() {
+        let clock = Arc::new(ManualClock::new(10_000));
+        let engine = Arc::new(SchedulerEngine::with_clock(EngineOptions::default(), clock));
+        let nodes = ["vm-home", "vm-backup"]
+            .into_iter()
+            .map(|id| BackendNodeConfig {
+                node_key: CompactString::from(format!("claude_vm:{id}")),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::from(id),
+                provider: Provider::Anthropic,
+                protocol: None,
+                owner_id: None,
+                plan_tier: None,
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 1,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 2,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+            })
+            .collect::<Vec<_>>();
+        let members = ["vm-home", "vm-backup"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| PoolMemberConfig {
+                node_key: CompactString::from(format!("claude_vm:{id}")),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::from(id),
+                enabled: true,
+                member_role: MemberRole::Active,
+                weight_tier_override: None,
+                sub_weight_override: None,
+                member_order: (i + 1) as i32,
+            })
+            .collect::<Vec<_>>();
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-home"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes,
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let fleet = Arc::new(StubFleet::default());
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(StubAuth),
+            fleet.clone(),
+            Arc::new(StubLog),
+            Arc::new(AllowAll),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                fleet,
+                Arc::new(StubLicense),
+            )),
+            Arc::new(ApiDirectClient::new(Duration::from_secs(5))),
+        );
+        let acq = engine
+            .acquire(AcquireRequest {
+                request_id: CompactString::const_new("req-home-1"),
+                attempt_no: 1,
+                controller_epoch: CompactString::const_new("ep-home"),
+                min_config_version: 1,
+                origin_pool_id: CompactString::const_new("__virtual_claude__"),
+                jev_downgrade_pool_id: None,
+                api_key_scope: ApiKeyScope {
+                    api_key_id: CompactString::const_new("ak-home"),
+                    allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+                    default_pool_id: Some(CompactString::const_new("__virtual_claude__")),
+                    ..Default::default()
+                },
+                model: CompactString::const_new("claude-sonnet-4-6"),
+                model_family: ModelFamily::Claude,
+                protocol: CompactString::const_new("anthropic"),
+                machine_id: None,
+                session_id: CompactString::const_new("sess-home-1"),
+                session_id_source: None,
+                parent_session_id: None,
+                is_ephemeral_probe: false,
+                no_queue: false,
+                is_admin_diagnostic: false,
+                pin_node_key: None,
+                exclude_nodes: vec![],
+                keep_pin_on_model_gate: false,
+                model_gated_node_keys: vec![],
+                skip_session_gate: false,
+                session_affinity_first: true,
+                continuing_node_keys: vec![],
+                quota_group: None,
+                is_large_cold: false,
+                estimated_uncached_tokens: None,
+                is_fable_model: false,
+                model_group: None,
+                bypass_model_group_quota: false,
+            })
+            .await
+            .unwrap();
+        let guard = LeaseGuard::with_node(
+            Arc::clone(&engine),
+            acq.lease_id.clone(),
+            acq.selected_node.node_key.clone(),
+        );
+        let home_nk = acq.selected_node.node_key.clone();
+        let eff_cfg = FailoverConfig {
+            keep_session_home: true,
+            home_slot_busy_retry_ms: 5,
+            home_slot_busy_max_wait_ms: 25,
+            ..Default::default()
+        };
+
+        let req = parse_anthropic_inbound(Bytes::from(
+            r#"{"model":"claude-sonnet-4-6","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .unwrap();
+        let ctx = AnthropicRequestContext {
+            request_id: CompactString::const_new("req-home-1"),
+            api_key: ApiKeyAuthRecord {
+                id: CompactString::const_new("ak-home"),
+                status: CompactString::const_new("active"),
+                ..Default::default()
+            },
+            origin_pool_id: CompactString::const_new("__virtual_claude__"),
+            ..Default::default()
+        };
+
+        let mut excluded = Vec::new();
+        let mut gated = Vec::new();
+        let attempted = HashSet::from([home_nk.clone()]);
+        let mut same_retries = HashMap::new();
+        let started_at = Instant::now();
+        let deadline = started_at + Duration::from_secs(5);
+
+        // 1) Within `home_slot_busy_max_wait_ms`, `KernelBusy` retries SAME home guard (never switches).
+        let dec1 = runner
+            .advance_pre_commit_failure(
+                guard,
+                &home_nk,
+                &home_nk,
+                FailureReport {
+                    http_status: 503,
+                    error_class: ErrorClass::KernelBusy,
+                    error_signature: Some("runtime_queue_full".to_owned()),
+                    ..Default::default()
+                },
+                true,
+                2,
+                deadline,
+                1,
+                0,
+                3,
+                12,
+                &eff_cfg,
+                Some(&home_nk),
+                true,
+                started_at,
+                &mut excluded,
+                &mut gated,
+                &attempted,
+                &mut same_retries,
+                &ctx,
+                &req,
+                None,
+            )
+            .await;
+        let kept_guard = match dec1 {
+            AdvanceDecision::RetrySame(g) => g,
+            _ => panic!("expected RetrySame on home slot busy before max_wait"),
+        };
+
+        // 2) Once `home_slot_busy_max_wait_ms` elapses, emits 529 `session_home_slot_busy` and releases lease.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let dec2 = runner
+            .advance_pre_commit_failure(
+                kept_guard,
+                &home_nk,
+                &home_nk,
+                FailureReport {
+                    http_status: 503,
+                    error_class: ErrorClass::KernelBusy,
+                    error_signature: Some("runtime_queue_full".to_owned()),
+                    ..Default::default()
+                },
+                true,
+                2,
+                deadline,
+                2,
+                0,
+                3,
+                12,
+                &eff_cfg,
+                Some(&home_nk),
+                true,
+                started_at,
+                &mut excluded,
+                &mut gated,
+                &attempted,
+                &mut same_retries,
+                &ctx,
+                &req,
+                None,
+            )
+            .await;
+        match dec2 {
+            AdvanceDecision::StopWithResponse(resp) => {
+                assert_eq!(resp.status.as_u16(), 529);
+                assert_eq!(resp.error_code.as_deref(), Some("pool_overloaded"));
+                assert_eq!(
+                    resp.error_message.as_deref(),
+                    Some("session_home_slot_busy")
+                );
+            }
+            _ => panic!("expected StopWithResponse(529) after home_slot_busy_max_wait_ms"),
+        }
+    }
 }

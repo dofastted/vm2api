@@ -733,11 +733,8 @@ impl CcNativeBuilder {
             .and_then(|t| t.get("type"))
             .and_then(Value::as_str)
             == Some("adaptive");
-        let thinking_active = thinking_val
-            .as_ref()
-            .and_then(|t| t.get("type"))
-            .and_then(Value::as_str)
-            .is_some_and(|ty| matches!(ty, "enabled" | "adaptive"));
+        let thinking_active =
+            crate::api_direct::is_anthropic_thinking_active(thinking_val.as_ref());
         if (draft.semantics().last_is_turn || adaptive_thinking_active)
             && ends_with_non_directive_assistant(&messages)
         {
@@ -915,15 +912,8 @@ impl CcNativeBuilder {
 
         // Preserve 13+ caller wire fields when present (never forcing defaults when absent).
         let extra = &draft.passthrough().extra_fields;
-        let (temperature, top_p, top_k) = if thinking_active {
-            (None, draft.params().top_p, None)
-        } else {
-            (
-                draft.params().temperature,
-                draft.params().top_p,
-                draft.params().top_k,
-            )
-        };
+        let (temperature, top_p, top_k) =
+            crate::api_direct::resolve_anthropic_sampling(draft.params(), thinking_active);
         let stop_sequences = (!draft.params().stop_sequences.is_empty())
             .then(|| draft.params().stop_sequences.clone());
         let speed = extra.get("speed").filter(|v| !v.is_null()).cloned();
@@ -7069,5 +7059,72 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             "distinct stateless scheduler sessions must never collide even when first user text is empty"
         );
+    }
+
+    #[test]
+    fn cc_native_strips_top_p_temperature_top_k_when_thinking_active_across_protocols() {
+        for proto in [
+            WireProtocol::Anthropic,
+            WireProtocol::Gemini,
+            WireProtocol::OpenAiResponses,
+        ] {
+            let mut req =
+                NormalizedFlatRequest::new(RoutingFacts::new(proto, "claude-sonnet-4-6", false));
+            req.items.push(FlatItem::user_text(0, "Think carefully"));
+            req.params.thinking = ThinkingMode::Enabled {
+                budget_tokens: Some(2048),
+                display: None,
+            };
+            req.params.temperature = Some(0.6);
+            req.params.top_p = Some(0.7);
+            req.params.top_k = Some(32);
+            req.after_parse();
+
+            let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-think-1");
+            let out = CcNativeBuilder
+                .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+                .unwrap();
+            let body = serde_json::to_value(&out.payload).unwrap();
+            assert!(
+                body.get("thinking").is_some(),
+                "thinking must be active for {proto:?}"
+            );
+            assert!(
+                body.get("top_p").is_none(),
+                "top_p must be stripped under thinking for {proto:?}: {body}"
+            );
+            assert!(
+                body.get("temperature").is_none(),
+                "temperature must be stripped under thinking for {proto:?}: {body}"
+            );
+            assert!(
+                body.get("top_k").is_none(),
+                "top_k must be stripped under thinking for {proto:?}: {body}"
+            );
+        }
+
+        // Negative control: when thinking is explicitly disabled, sampling params are preserved.
+        let mut disabled_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        disabled_req
+            .items
+            .push(FlatItem::user_text(0, "No thinking"));
+        disabled_req.params.thinking = ThinkingMode::Disabled;
+        disabled_req.params.temperature = Some(0.5);
+        disabled_req.params.top_p = Some(0.7);
+        disabled_req.params.top_k = Some(20);
+        disabled_req.after_parse();
+
+        let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-think-2");
+        let disabled_out = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(disabled_req)), &ctx)
+            .unwrap();
+        let disabled_body = serde_json::to_value(&disabled_out.payload).unwrap();
+        assert_eq!(disabled_body["temperature"], json!(0.5));
+        assert_eq!(disabled_body["top_p"], json!(0.7));
+        assert_eq!(disabled_body["top_k"], json!(20));
     }
 }

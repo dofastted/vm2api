@@ -1,4 +1,4 @@
-use crate::error::parse_rfc3339_ms;
+use crate::error::{civil_to_unix_ms, parse_rfc3339_ms};
 use compact_str::CompactString;
 use http::{HeaderMap, StatusCode};
 use scheduler_core::SchedulerEngine;
@@ -84,7 +84,103 @@ fn is_rejected_status_header(headers: &HeaderMap, name: &str) -> bool {
     raw.eq_ignore_ascii_case("rejected") || raw.eq_ignore_ascii_case("rate_limited")
 }
 
-/// Parse `retry-after` header (numeric seconds, or RFC3339 timestamp relative to `now_ms`).
+fn parse_http_month(s: &str) -> Option<u32> {
+    if s.eq_ignore_ascii_case("jan") {
+        Some(1)
+    } else if s.eq_ignore_ascii_case("feb") {
+        Some(2)
+    } else if s.eq_ignore_ascii_case("mar") {
+        Some(3)
+    } else if s.eq_ignore_ascii_case("apr") {
+        Some(4)
+    } else if s.eq_ignore_ascii_case("may") {
+        Some(5)
+    } else if s.eq_ignore_ascii_case("jun") {
+        Some(6)
+    } else if s.eq_ignore_ascii_case("jul") {
+        Some(7)
+    } else if s.eq_ignore_ascii_case("aug") {
+        Some(8)
+    } else if s.eq_ignore_ascii_case("sep") {
+        Some(9)
+    } else if s.eq_ignore_ascii_case("oct") {
+        Some(10)
+    } else if s.eq_ignore_ascii_case("nov") {
+        Some(11)
+    } else if s.eq_ignore_ascii_case("dec") {
+        Some(12)
+    } else {
+        None
+    }
+}
+
+fn parse_hms(s: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = s.split(':');
+    let hour: u32 = parts.next()?.parse().ok()?;
+    let minute: u32 = parts.next()?.parse().ok()?;
+    let second: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    Some((hour, minute, second))
+}
+
+/// Parse an RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, `RFC 850`, or `asctime`) into Unix ms.
+pub(crate) fn parse_http_date_ms(input: &str) -> Option<u64> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((_weekday, rest)) = trimmed.split_once(',') {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        // IMF-fixdate: `21 Oct 2015 07:28:00 GMT`
+        if tokens.len() == 5
+            && (tokens[4].eq_ignore_ascii_case("GMT") || tokens[4].eq_ignore_ascii_case("UTC"))
+        {
+            let day: u32 = tokens[0].parse().ok()?;
+            let month = parse_http_month(tokens[1])?;
+            if tokens[2].len() != 4 {
+                return None;
+            }
+            let year: i64 = tokens[2].parse().ok()?;
+            let (hour, minute, second) = parse_hms(tokens[3])?;
+            return civil_to_unix_ms(year, month, day, hour, minute, second);
+        }
+        // RFC 850: `06-Nov-94 08:49:37 GMT`
+        if tokens.len() == 3
+            && (tokens[2].eq_ignore_ascii_case("GMT") || tokens[2].eq_ignore_ascii_case("UTC"))
+        {
+            let mut dparts = tokens[0].split('-');
+            let day: u32 = dparts.next()?.parse().ok()?;
+            let month = parse_http_month(dparts.next()?)?;
+            let yy_str = dparts.next()?;
+            if dparts.next().is_some() || yy_str.len() != 2 {
+                return None;
+            }
+            let yy: i64 = yy_str.parse().ok()?;
+            let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+            let (hour, minute, second) = parse_hms(tokens[1])?;
+            return civil_to_unix_ms(year, month, day, hour, minute, second);
+        }
+        return None;
+    }
+
+    // asctime: `Sun Nov  6 08:49:37 1994`
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() == 5 {
+        let month = parse_http_month(tokens[1])?;
+        let day: u32 = tokens[2].parse().ok()?;
+        let (hour, minute, second) = parse_hms(tokens[3])?;
+        if tokens[4].len() != 4 {
+            return None;
+        }
+        let year: i64 = tokens[4].parse().ok()?;
+        return civil_to_unix_ms(year, month, day, hour, minute, second);
+    }
+    None
+}
+
+/// Parse `retry-after` header (numeric seconds, RFC3339 timestamp, or RFC 9110 HTTP-date relative to `now_ms`).
 pub fn parse_retry_after_sec(headers: &HeaderMap, now_ms: u64) -> Option<u64> {
     let raw = header_str(headers, "retry-after")?;
     if raw.is_empty() {
@@ -96,10 +192,11 @@ pub fn parse_retry_after_sec(headers: &HeaderMap, now_ms: u64) -> Option<u64> {
         }
         return None;
     }
-    if let Some(target_ms) = parse_rfc3339_ms(raw) {
+    if let Some(target_ms) = parse_rfc3339_ms(raw).or_else(|| parse_http_date_ms(raw)) {
         if target_ms > now_ms {
-            return Some(((target_ms - now_ms) / 1000).max(1));
+            return Some(((target_ms - now_ms).div_ceil(1000)).max(1));
         }
+        return None;
     }
     None
 }
@@ -619,4 +716,51 @@ pub fn apply_upstream_response_telemetry(
             nodes: vec![upd],
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::HeaderValue;
+
+    #[test]
+    fn parse_retry_after_sec_supports_http_date_imf_fixdate_rfc850_and_asctime() {
+        // Wed, 21 Oct 2015 07:28:00 GMT == 1445412480000 ms
+        let target_ms = 1_445_412_480_000u64;
+        let now_ms = target_ms - 12_300; // 12.3s before target -> rounds up to 13s
+
+        for fmt in [
+            "Wed, 21 Oct 2015 07:28:00 GMT",
+            "Wednesday, 21-Oct-15 07:28:00 GMT",
+            "Wed Oct 21 07:28:00 2015",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("retry-after", HeaderValue::from_static(fmt));
+            assert_eq!(parse_retry_after_sec(&headers, now_ms), Some(13), "{fmt}");
+            assert_eq!(parse_retry_after_sec(&headers, target_ms), None, "{fmt}");
+            assert_eq!(
+                parse_retry_after_sec(&headers, target_ms + 5_000),
+                None,
+                "{fmt}"
+            );
+        }
+
+        // Single-digit day asctime + numeric + RFC3339 + invalid HTTP-date
+        let mut h_asctime = HeaderMap::new();
+        h_asctime.insert(
+            "retry-after",
+            HeaderValue::from_static("Sun Nov  6 08:49:37 1994"),
+        );
+        assert_eq!(
+            parse_retry_after_sec(&h_asctime, 784_111_777_000 - 5_000),
+            Some(5)
+        );
+
+        let mut h_bad = HeaderMap::new();
+        h_bad.insert(
+            "retry-after",
+            HeaderValue::from_static("Wed, 31 Feb 2015 07:28:00 GMT"),
+        );
+        assert_eq!(parse_retry_after_sec(&h_bad, 0), None);
+    }
 }
