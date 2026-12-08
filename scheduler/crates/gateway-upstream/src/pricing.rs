@@ -630,12 +630,29 @@ fn active_window_used(win: &WindowQuotaState, duration_ms: u64, now_ms: u64) -> 
 }
 
 /// Determine whether `BillingDelta::force_sync_flush` must be set to prevent quota oversell:
-/// - Request-count quota `quota_requests > 0 && quota_requests_used + 1 >= quota_requests`; OR
-/// - Total `quota_limit > 0 && quota_used + cost_usd >= quota_limit`; OR
+/// - Total `quota_limit > 0 && quota_used + cost_usd >= quota_limit`;
+/// - Request-count quota `quota_requests > 0 && quota_requests_used + requests >= quota_requests`; OR
 /// - Any active rolling spend window (`5h`, `1d`, `7d`) with `limit > 0` reaches >= 95% of `limit`.
 pub fn should_force_sync_flush(api_key: &ApiKeyAuthRecord, cost_usd: f64, now_ms: u64) -> bool {
-    let (req_limit, req_used) = gateway_store::extract_request_quota(api_key);
-    if req_limit > 0 && req_used.saturating_add(1) >= req_limit {
+    should_force_sync_flush_for_request(api_key, cost_usd, 1, now_ms)
+}
+
+/// Request-aware variant of [`should_force_sync_flush`] accounting for `quota_requests` caps.
+pub fn should_force_sync_flush_for_request(
+    api_key: &ApiKeyAuthRecord,
+    cost_usd: f64,
+    requests: u64,
+    now_ms: u64,
+) -> bool {
+    let req_limit = api_key.effective_quota_requests();
+    let req_delta = i64::try_from(requests).unwrap_or(i64::MAX);
+    if req_limit > 0
+        && req_delta > 0
+        && api_key
+            .effective_quota_requests_used()
+            .saturating_add(req_delta)
+            >= req_limit
+    {
         return true;
     }
     if !cost_usd.is_finite() || cost_usd <= 0.0 {
@@ -4311,6 +4328,7 @@ mod tests {
             window_1d: WindowQuotaState::default(),
             window_7d: WindowQuotaState::default(),
             max_concurrency: None,
+            ..Default::default()
         };
         assert!(!should_force_sync_flush(&rec, 0.0, 1_700_000_000_000));
         rec.tier_policy = Some(json!({
@@ -4333,5 +4351,17 @@ mod tests {
         assert!(!cat.commit_settings_json(stale_seq, None, None));
         let resolved = cat.resolve_price("claude-sonnet-4-6", 0).unwrap();
         assert_eq!(resolved.source, "override");
+    }
+
+    #[test]
+    fn p2_should_force_sync_flush_on_quota_requests_cap() {
+        let mut key = ApiKeyAuthRecord {
+            quota_requests: 10,
+            quota_requests_used: 8,
+            ..Default::default()
+        };
+        assert!(!should_force_sync_flush_for_request(&key, 0.0, 1, 1000));
+        key.quota_requests_used = 9;
+        assert!(should_force_sync_flush_for_request(&key, 0.0, 1, 1000));
     }
 }

@@ -247,7 +247,6 @@ impl CodexUdsClient {
             });
         }
 
-        let sock_path = self.resolve_socket_path(vm);
         let path = if use_packed {
             CODEX_KERNEL_RESPONSES_PACKED_PATH
         } else {
@@ -257,6 +256,134 @@ impl CodexUdsClient {
             serde_json::to_vec(envelope)
                 .map_err(|e| GatewayError::Upstream(format!("serialize codex envelope: {e}")))?,
         );
+        self.send_uds_post_bytes(
+            vm,
+            path,
+            payload_bytes,
+            first_byte_timeout,
+            stream_idle_timeout,
+        )
+        .await
+    }
+
+    /// Dispatch a Codex shared account operation (`POST /internal/v1/accounts/<ref>/ops/<op>`,
+    /// e.g. `search`, `images_generate`, `images_edit`) matching `callCodexAccountOp` in
+    /// `src/lib/transport/codex-kernel-client.mjs`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dispatch_account_op(
+        &self,
+        vm: &VmRuntimeRecord,
+        account_ref: &str,
+        op: &str,
+        env_generation: u64,
+        request_id: Option<&str>,
+        body: Option<&serde_json::Value>,
+        headers: &BTreeMap<String, String>,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+    ) -> Result<CodexUpstreamResponse, GatewayError> {
+        let acct_clean = account_ref.trim();
+        let op_clean = op.trim();
+        if acct_clean.is_empty() || op_clean.is_empty() {
+            return Err(GatewayError::Upstream(
+                "account_ref and op are required for codex account op".to_owned(),
+            ));
+        }
+        let path = format!("/internal/v1/accounts/{acct_clean}/ops/{op_clean}");
+        let mut env_obj = serde_json::Map::new();
+        env_obj.insert(
+            "env_generation".to_owned(),
+            serde_json::Value::from(env_generation.max(1)),
+        );
+        if let Some(rid) = request_id.map(str::trim).filter(|s| !s.is_empty()) {
+            env_obj.insert(
+                "request_id".to_owned(),
+                serde_json::Value::String(rid.to_owned()),
+            );
+        }
+        if let Some(b) = body {
+            env_obj.insert("body".to_owned(), b.clone());
+        }
+        if !headers.is_empty() {
+            env_obj.insert(
+                "headers".to_owned(),
+                serde_json::to_value(headers)
+                    .unwrap_or(serde_json::Value::Object(Default::default())),
+            );
+        }
+        let envelope_bytes = Bytes::from(
+            serde_json::to_vec(&serde_json::Value::Object(env_obj)).map_err(|e| {
+                GatewayError::Upstream(format!("serialize codex account op envelope: {e}"))
+            })?,
+        );
+
+        if let Some(mock_base) = self.resolve_http_mock_url(vm) {
+            let mut hdrs = HeaderMap::new();
+            for (k, v) in headers {
+                if let (Ok(hn), Ok(hv)) = (
+                    HeaderName::from_bytes(k.as_bytes()),
+                    HeaderValue::from_str(v),
+                ) {
+                    hdrs.insert(hn, hv);
+                }
+            }
+            let ep = ApiEndpointRecord {
+                id: vm.vm_id.clone(),
+                node_key: vm.node_key.clone(),
+                base_url: mock_base,
+                api_key: String::new(),
+                protocol: "openai_responses".into(),
+                proxy_url: None,
+                headers: BTreeMap::new(),
+                body_policy: None,
+                model_map: BTreeMap::new(),
+                enabled: true,
+                ..Default::default()
+            };
+            let model = body
+                .and_then(|v| v.get("model"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let resp = self
+                .http_bridge
+                .dispatch_typed_http(
+                    &ep,
+                    &path,
+                    model,
+                    envelope_bytes,
+                    hdrs,
+                    UpstreamTlsMode::Default,
+                    first_byte_timeout,
+                    stream_idle_timeout,
+                )
+                .await?;
+            return Ok(CodexUpstreamResponse {
+                status: resp.status,
+                headers: resp.headers,
+                body: CodexBodyStream::Http(resp.body),
+            });
+        }
+
+        self.send_uds_post_bytes(
+            vm,
+            &path,
+            envelope_bytes,
+            first_byte_timeout,
+            stream_idle_timeout,
+        )
+        .await
+    }
+
+    async fn send_uds_post_bytes(
+        &self,
+        vm: &VmRuntimeRecord,
+        path: &str,
+        payload_bytes: Bytes,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+    ) -> Result<CodexUpstreamResponse, GatewayError> {
+        let sock_path = self.resolve_socket_path(vm);
 
         let token_opt = vm
             .worker_token_file

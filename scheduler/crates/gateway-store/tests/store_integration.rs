@@ -145,6 +145,7 @@ async fn init_test_pg_schema(pool: &PgPool) {
                 password_hash TEXT NOT NULL DEFAULT '',
                 role TEXT NOT NULL DEFAULT 'user',
                 status TEXT NOT NULL DEFAULT 'active',
+                concurrency INTEGER NOT NULL DEFAULT 0,
                 deleted_at TEXT
             );
             CREATE TABLE IF NOT EXISTS groups (
@@ -199,7 +200,9 @@ async fn init_test_pg_schema(pool: &PgPool) {
                 pool_binding_mode TEXT NOT NULL DEFAULT 'legacy_scope',
                 allowed_endpoints TEXT NOT NULL DEFAULT '[]',
                 allowed_gemini_envs TEXT NOT NULL DEFAULT '[]',
-                api_endpoint_id TEXT
+                api_endpoint_id TEXT,
+                key_prefix TEXT,
+                key_suffix TEXT
             );
             CREATE TABLE IF NOT EXISTS api_key_pool_bindings (
                 api_key_id TEXT NOT NULL,
@@ -869,8 +872,8 @@ async fn api_key_expiry_and_request_quota_overlay_and_cap_hit_enforcement() {
     );
     assert_eq!(
         check_api_key_quota(&exp_rec, at_exp_ms),
-        QuotaCheckVerdict::StatusDisabled {
-            status: "expired".to_string()
+        QuotaCheckVerdict::Expired {
+            expires_at: "2023-11-14T22:13:20.000Z".to_string()
         }
     );
 
@@ -937,10 +940,7 @@ async fn api_key_expiry_and_request_quota_overlay_and_cap_hit_enforcement() {
     assert_eq!(extract_request_quota(&req_rec2), (2, 2));
     assert_eq!(
         check_api_key_quota(&req_rec2, before_exp_ms + 1_000),
-        QuotaCheckVerdict::UsdQuotaExhausted {
-            limit: 2.0,
-            used: 2.0,
-        }
+        QuotaCheckVerdict::RequestsQuotaExhausted { limit: 2, used: 2 }
     );
     pg.cleanup().await;
 }

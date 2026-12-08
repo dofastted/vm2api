@@ -84,6 +84,57 @@ export function notifyRustGatewayCacheInvalidate(prefixes, reason = 'node_cache_
   }
 }
 
+/**
+ * Embedded gateway parity bridge for `backupService.isRestoring` (`src/server.mjs:2669`):
+ * syncs restore-in-progress state to Rust `kin-gateway` via `KIN_SCHEDULER_SOCK`
+ * `POST /internal/v1/gateway/restoring` so Rust enforces 429 `restore_in_progress`.
+ */
+export function notifyRustGatewayRestoring(restoring) {
+  if (process.env.KIN_GATEWAY_EMBEDDED !== '1') return Promise.resolve(false)
+  const socketPath = String(process.env.KIN_SCHEDULER_SOCK || '').trim()
+  if (!socketPath) return Promise.resolve(false)
+  const body = Buffer.from(JSON.stringify({ restoring: Boolean(restoring) }), 'utf8')
+  const headers = {
+    'content-type': 'application/json',
+    'content-length': String(body.byteLength),
+  }
+  const token = resolveGatewaySchedulerToken()
+  if (token) headers['x-kin-internal-token'] = token
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (ok) => {
+      if (settled) return
+      settled = true
+      resolve(ok)
+    }
+    try {
+      const req = http.request(
+        {
+          socketPath,
+          path: '/internal/v1/gateway/restoring',
+          method: 'POST',
+          headers,
+          timeout: 500,
+        },
+        (res) => {
+          res.resume()
+          finish(res.statusCode >= 200 && res.statusCode < 300)
+        },
+      )
+      req.on('error', () => finish(false))
+      req.on('timeout', () => {
+        try {
+          req.destroy()
+        } catch {}
+        finish(false)
+      })
+      req.end(body)
+    } catch {
+      finish(false)
+    }
+  })
+}
+
 let runtime = null
 const localCacheClearers = new Set()
 

@@ -195,6 +195,11 @@ impl SchedulerEngine {
         self.config.load().get_pool(pool_id).is_some()
     }
 
+    #[inline]
+    pub fn config_snapshot(&self) -> Arc<IndexedSnapshot> {
+        self.config.load_full()
+    }
+
     fn next_lease_id(&self) -> LeaseId {
         let seq = self.lease_seq.fetch_add(1, Ordering::Relaxed);
         CompactString::from(format!(
