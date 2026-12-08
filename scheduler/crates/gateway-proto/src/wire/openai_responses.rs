@@ -21,8 +21,8 @@
 
 use crate::wire::anthropic::{
     BoundedPreviewBuffers, detect_non_cc_client_origin, extract_header_session_key,
-    guess_image_media_type, is_agy_cli_identity_text, is_official_attribution_text,
-    push_anthropic_text_segments, split_data_url, synth_prefixed_id,
+    guess_image_media_type, is_agy_cli_identity_text, push_anthropic_text_segments,
+    push_classified_directive, split_data_url, synth_prefixed_id,
 };
 use crate::wire::error_localize::{is_context_length_exceeded_message, write_error_as};
 use crate::wire::{
@@ -32,11 +32,10 @@ use base64::Engine as _;
 use bytes::{Bytes, BytesMut};
 use compact_str::CompactString;
 use gateway_ir::{
-    CanonicalStreamError, ClientOrigin, CollectedFlatResponse, DirectiveOrigin, DirectivePos,
-    DirectiveRole, FlatBlock, FlatItem, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent,
-    FlatToolDef, FlatUsage, MediaKind, MediaSource, NormalizedFlatRequest, OfficialHarnessKind,
-    ReminderWrapper, RoutingFacts, SealedBlob, SystemDirective, ThinkingMode, ToolChoice,
-    VendorProto, WireProtocol,
+    CanonicalStreamError, ClientOrigin, CollectedFlatResponse, DirectivePos, DirectiveRole,
+    FlatBlock, FlatItem, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent, FlatToolDef,
+    FlatUsage, MediaKind, MediaSource, NormalizedFlatRequest, RoutingFacts, SealedBlob,
+    SystemDirective, ThinkingMode, ToolChoice, VendorProto, WireProtocol,
 };
 use http::{HeaderMap, StatusCode};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -840,21 +839,16 @@ fn parse_responses_full(
     if let Some(inst) = obj.get("instructions").and_then(Value::as_str) {
         preview.push_system(inst);
         if !inst.is_empty() {
-            let (wrapper, inner) = ReminderWrapper::detect_and_unwrap(inst);
-            let origin = classify_responses_directive(inner, false);
-            req.directives.push(SystemDirective {
-                origin,
-                role_hint: DirectiveRole::System,
-                position: DirectivePos::Leading,
-                wrapper: wrapper.clone(),
-                text: if wrapper == ReminderWrapper::Plain {
-                    inst.to_owned()
-                } else {
-                    inner.to_owned()
-                },
-                cache_control: None,
-                turn_controls: None,
-            });
+            push_classified_directive(
+                inst,
+                DirectiveRole::System,
+                DirectivePos::Leading,
+                false,
+                false,
+                None,
+                None,
+                &mut req.directives,
+            );
         }
     }
 
@@ -1064,20 +1058,6 @@ fn req_mut(req: &mut NormalizedFlatRequest) -> &mut NormalizedFlatRequest {
     req
 }
 
-fn classify_responses_directive(inner: &str, seen_assistant: bool) -> DirectiveOrigin {
-    if is_agy_cli_identity_text(inner) {
-        DirectiveOrigin::OfficialHarness(OfficialHarnessKind::AgyCliIdentity)
-    } else if crate::inbound::is_official_environment_block(inner) {
-        DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock)
-    } else if is_official_attribution_text(inner) {
-        DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialAttributionBlock)
-    } else if seen_assistant {
-        DirectiveOrigin::MidTurnContext
-    } else {
-        DirectiveOrigin::CustomSystem
-    }
-}
-
 fn parse_responses_input_items(
     items: &[Value],
     req: &mut NormalizedFlatRequest,
@@ -1120,26 +1100,21 @@ fn parse_responses_input_items(
                         if raw_t.is_empty() {
                             continue;
                         }
-                        let (wrapper, inner) = ReminderWrapper::detect_and_unwrap(&raw_t);
-                        let origin = classify_responses_directive(inner, seen_assistant);
                         let position = if req.items.is_empty() {
                             DirectivePos::Leading
                         } else {
                             DirectivePos::AfterItem(req.items.len() - 1)
                         };
-                        req.directives.push(SystemDirective {
-                            origin,
+                        push_classified_directive(
+                            &raw_t,
                             role_hint,
                             position,
-                            wrapper: wrapper.clone(),
-                            text: if wrapper == ReminderWrapper::Plain {
-                                raw_t
-                            } else {
-                                inner.to_owned()
-                            },
-                            cache_control: None,
-                            turn_controls: None,
-                        });
+                            false,
+                            seen_assistant,
+                            None,
+                            None,
+                            &mut req.directives,
+                        );
                     }
                     continue;
                 }
@@ -3232,7 +3207,7 @@ pub fn render_responses_compaction(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gateway_ir::FlatResultCollector;
+    use gateway_ir::{DirectiveOrigin, FlatResultCollector};
     use http::HeaderValue;
 
     #[test]
@@ -3642,5 +3617,31 @@ mod tests {
         assert_eq!(empty_rendered.status, StatusCode::BAD_GATEWAY);
         let err_body: Value = serde_json::from_slice(&empty_rendered.body).unwrap();
         assert_eq!(err_body["error"]["code"], "empty_upstream_stream");
+    }
+
+    #[test]
+    fn openai_responses_classifies_cc_official_boilerplate_and_keeps_custom_instructions() {
+        let raw = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-5-5",
+            "instructions": "You are a Claude agent, built on Anthropic's Claude Agent SDK.\nFollow team RFCs.",
+            "input": [{"role": "user", "content": "Check status"}]
+        }))
+        .unwrap();
+        let parsed = OpenAiResponsesWireParser
+            .parse_normalized(&raw, &HeaderMap::new())
+            .unwrap();
+        assert!(parsed.directives.iter().any(|d| {
+            d.origin
+                == DirectiveOrigin::OfficialHarness(
+                    gateway_ir::OfficialHarnessKind::TopSystemBoilerplate,
+                )
+        }));
+        let custom: Vec<&str> = parsed
+            .directives
+            .iter()
+            .filter(|d| d.origin == DirectiveOrigin::CustomSystem)
+            .map(|d| d.text.as_str())
+            .collect();
+        assert_eq!(custom, vec!["Follow team RFCs."]);
     }
 }

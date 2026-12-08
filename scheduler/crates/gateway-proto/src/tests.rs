@@ -4102,3 +4102,67 @@ fn issue_3231_empty_foreign_thinking_assistant_after_env_system_does_not_strand_
     assert_eq!(merged_user[0]["text"], "first user");
     assert_eq!(merged_user[1]["text"], "second user");
 }
+
+#[test]
+fn spec_registry_prefers_protocol_spec_json_falls_back_to_current_spec_and_fails_closed_on_bad_override()
+ {
+    use crate::spec::{
+        CLOUD_SPEC_REL_PATH, EMBEDDED_CLAUDE_CODE_SPEC_JSON, LEGACY_CLOUD_SPEC_REL_PATH,
+        SpecRegistry, SpecSourceTier,
+    };
+
+    assert_eq!(
+        CLOUD_SPEC_REL_PATH,
+        "share/crag/kernels/v2/protocol-spec.json"
+    );
+    assert_eq!(
+        LEGACY_CLOUD_SPEC_REL_PATH,
+        "share/crag/kernels/v2/current-spec.json"
+    );
+
+    let tmp = std::env::temp_dir().join(format!(
+        "spec-proto-fallback-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let v2_dir = tmp.join("share").join("crag").join("kernels").join("v2");
+    std::fs::create_dir_all(&v2_dir).unwrap();
+
+    let mut legacy_spec: serde_json::Value =
+        serde_json::from_str(EMBEDDED_CLAUDE_CODE_SPEC_JSON).unwrap();
+    legacy_spec["spec_revision"] = json!("2026-12-08.legacy");
+    std::fs::write(
+        v2_dir.join("current-spec.json"),
+        serde_json::to_string_pretty(&legacy_spec).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Only `current-spec.json` present -> Tier-2 loads legacy fallback.
+    let reg = SpecRegistry::new(tmp.clone());
+    assert_eq!(reg.current().source, SpecSourceTier::CloudCrag);
+    assert_eq!(reg.spec().spec_revision, "2026-12-08.legacy");
+
+    // 2. Write canonical `protocol-spec.json` -> Tier-2 prefers `protocol-spec.json`.
+    let mut canonical_spec: serde_json::Value =
+        serde_json::from_str(EMBEDDED_CLAUDE_CODE_SPEC_JSON).unwrap();
+    canonical_spec["spec_revision"] = json!("2026-12-08.canonical");
+    std::fs::write(
+        v2_dir.join("protocol-spec.json"),
+        serde_json::to_string_pretty(&canonical_spec).unwrap(),
+    )
+    .unwrap();
+    let outcome = reg.reload();
+    assert!(!outcome.explicit_override_failed);
+    assert_eq!(outcome.spec_revision, "2026-12-08.canonical");
+    assert_eq!(reg.spec().spec_revision, "2026-12-08.canonical");
+
+    // 3. Explicit invalid/missing override path fails closed and keeps active spec intact!
+    let bad_outcome = reg.reload_with_override_path(Some(&tmp.join("does-not-exist.json")));
+    assert!(bad_outcome.explicit_override_failed);
+    assert_eq!(bad_outcome.spec_revision, "2026-12-08.canonical");
+    assert_eq!(reg.spec().spec_revision, "2026-12-08.canonical");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

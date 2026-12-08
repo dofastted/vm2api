@@ -161,6 +161,8 @@ pub struct AnthropicApiDirectPayload {
     pub stop_sequences: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_management: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_config: Option<Value>,
     pub stream: bool,
@@ -268,6 +270,7 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
         }
 
         let output_config = build_anthropic_direct_output_config(draft);
+        let context_management = draft.passthrough().anthropic_context_management.clone();
 
         let payload = AnthropicApiDirectPayload {
             model,
@@ -281,6 +284,7 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
             top_k,
             stop_sequences: draft.params().stop_sequences.clone(),
             thinking,
+            context_management: context_management.clone(),
             output_config,
             stream: draft.facts().stream,
         };
@@ -291,6 +295,12 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
+        let direct_betas = build_anthropic_direct_betas(draft, context_management.as_ref());
+        if !direct_betas.is_empty() {
+            if let Ok(val) = HeaderValue::from_str(&direct_betas.join(",")) {
+                headers.insert("anthropic-beta", val);
+            }
+        }
 
         Ok(OutboundRequest {
             payload,
@@ -308,6 +318,81 @@ fn ephemeral_cache_json(ttl: CacheTtl) -> Value {
     })
 }
 
+fn build_anthropic_direct_betas(
+    draft: &AttemptDraft,
+    context_management: Option<&Value>,
+) -> Vec<&'static str> {
+    let mut betas: Vec<&'static str> = Vec::new();
+    let mut wants_compact_20260112 = false;
+    let mut wants_compact_20260904 = false;
+
+    if let Some(cm) = context_management {
+        betas.push("context-management-2025-06-27");
+        if let Some(edits) = cm.get("edits").and_then(Value::as_array) {
+            for edit in edits {
+                if let Some(ty) = edit.get("type").and_then(Value::as_str) {
+                    if ty.eq_ignore_ascii_case("compact_20260904")
+                        || ty.starts_with("compact_20260904")
+                    {
+                        wants_compact_20260904 = true;
+                    } else if ty.starts_with("compact_") {
+                        wants_compact_20260112 = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut has_compaction_history = false;
+    let mut has_advisor_history = false;
+    for item in draft.items() {
+        if let FlatBlock::Thinking {
+            sealed:
+                Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload,
+                }),
+            ..
+        } = &item.block
+        {
+            match payload.get("type").and_then(Value::as_str).unwrap_or("") {
+                "compaction" => has_compaction_history = true,
+                "advisor_tool_result" | "advisor_redacted_result" => has_advisor_history = true,
+                "server_tool_use"
+                    if payload.get("name").and_then(Value::as_str) == Some("advisor") =>
+                {
+                    has_advisor_history = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if wants_compact_20260904 {
+        betas.push("compact-2026-09-04");
+    } else if wants_compact_20260112 || has_compaction_history {
+        betas.push("compact-2026-01-12");
+    }
+
+    let has_advisor_tool = has_advisor_history
+        || draft.tools().iter().any(|t| {
+            t.server_tool_type
+                .as_deref()
+                .is_some_and(|st| st.starts_with("advisor_"))
+        });
+    if has_advisor_tool {
+        betas.push("advisor-tool-2026-03-01");
+    }
+
+    let wants_structured_outputs = draft.params().response_format.is_some()
+        || draft.tools().iter().any(|t| t.strict == Some(true));
+    if wants_structured_outputs {
+        betas.push("structured-outputs-2025-12-15");
+    }
+
+    betas
+}
+
 fn build_anthropic_direct_tools(
     draft: &AttemptDraft,
     cache_budget_used: &mut usize,
@@ -319,7 +404,13 @@ fn build_anthropic_direct_tools(
     for tool in draft.tools() {
         if let Some(srv_ty) = tool.server_tool_type.as_deref() {
             if let Some(spec) = &tool.raw_server_spec {
-                out.push(spec.clone());
+                let mut cloned = spec.clone();
+                if srv_ty.starts_with("advisor_") {
+                    if let Some(obj) = cloned.as_object_mut() {
+                        obj.remove("input_schema");
+                    }
+                }
+                out.push(cloned);
             } else if srv_ty.starts_with("web_search") {
                 out.push(json!({
                     "type": "web_search_20250305",
@@ -3647,5 +3738,116 @@ mod tests {
             gem_json["contents"][0]["parts"][0],
             json!({ "text": "plain text doc body" })
         );
+    }
+
+    #[test]
+    fn anthropic_api_direct_replays_opaque_compaction_advisor_forwards_context_mgmt_and_betas() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            true,
+        ));
+        req.items.push(FlatItem::user_text(0, "Check architecture"));
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({
+                        "type": "compaction",
+                        "content": "Earlier summary"
+                    }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({
+                        "type": "server_tool_use",
+                        "id": "srvtoolu_direct_1",
+                        "name": "advisor",
+                        "input": {}
+                    }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({
+                        "type": "advisor_tool_result",
+                        "tool_use_id": "srvtoolu_direct_1",
+                        "content": {"type": "advisor_result", "text": "Confirmed."}
+                    }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem::user_text(2, "Continue"));
+        let mut adv = FlatToolDef::function("advisor", None, json!({"type": "object"}));
+        adv.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
+        adv.raw_server_spec = Some(json!({
+            "type": "advisor_20260301",
+            "name": "advisor",
+            "model": "claude-opus-4-6",
+            "input_schema": {"type": "object"}
+        }));
+        req.tools.push(adv);
+        req.passthrough.anthropic_context_management = Some(json!({
+            "edits": [{"type": "compact_20260112"}]
+        }));
+        req.params.response_format =
+            Some(json!({"type": "json_schema", "schema": {"type": "object"}}));
+        req.after_parse();
+
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Anthropic), "ep-anth");
+        let out = AnthropicApiDirectBuilder::default()
+            .fill(&draft, &ctx)
+            .unwrap();
+        let body = serde_json::to_value(&out.payload).unwrap();
+
+        let asst_blocks = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(asst_blocks[0]["type"], "compaction");
+        assert_eq!(asst_blocks[1]["type"], "server_tool_use");
+        assert_eq!(asst_blocks[2]["type"], "advisor_tool_result");
+        assert_eq!(
+            body["context_management"]["edits"][0]["type"],
+            "compact_20260112"
+        );
+        assert!(body["tools"][0].get("input_schema").is_none());
+        let betas = out.headers.get("anthropic-beta").unwrap().to_str().unwrap();
+        assert!(betas.contains("context-management-2025-06-27"));
+        assert!(betas.contains("compact-2026-01-12"));
+        assert!(betas.contains("advisor-tool-2026-03-01"));
+        assert!(betas.contains("structured-outputs-2025-12-15"));
     }
 }

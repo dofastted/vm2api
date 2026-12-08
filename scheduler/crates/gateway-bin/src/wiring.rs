@@ -212,9 +212,25 @@ impl SpecReloadCoordinator {
     }
 
     /// Reload `SpecRegistry` fail-closed across the 3 tiers and push `POST /internal/v1/spec/reload`
-    /// to every active CRAG slot over its UDS socket.
+    /// to every active CRAG slot over its UDS socket. Verifies each slot's returned `ok`,
+    /// `spec_revision`, and `protocol_spec_sha256` against the gateway's active spec, and never
+    /// reports `ok: true, reloaded: true` when an explicit override fails or any slot reload fails.
     pub async fn reload_and_fanout(&self, override_path: Option<&Path>) -> SpecReloadApiResponse {
         let outcome = self.registry.reload_with_override_path(override_path);
+        if outcome.explicit_override_failed {
+            return SpecReloadApiResponse {
+                ok: false,
+                reloaded: false,
+                claude_version: outcome.claude_version,
+                spec_revision: outcome.spec_revision,
+                spec_sha256: outcome.spec_sha256,
+                source_tier: outcome.source_tier,
+                effective_path: outcome.effective_path.map(|p| p.display().to_string()),
+                fallback_warnings: outcome.fallback_warnings,
+                crag_slots: CragSlotReloadSummary::default(),
+            };
+        }
+
         if self.sync_global_registry {
             global_spec_registry().store_loaded((*self.registry.current()).clone());
         }
@@ -234,8 +250,40 @@ impl SpecReloadCoordinator {
                     .reload_spec_for_vm(&vm, outcome.effective_path.as_deref())
                     .await
                 {
-                    Ok(_) => {
-                        crag_slots.reloaded += 1;
+                    Ok(slot_resp) => {
+                        let rev_mismatch = !outcome.spec_revision.trim().is_empty()
+                            && slot_resp.spec_revision.trim() != outcome.spec_revision.trim();
+                        let hash_mismatch = !outcome.spec_sha256.trim().is_empty()
+                            && !slot_resp
+                                .protocol_spec_sha256
+                                .trim()
+                                .eq_ignore_ascii_case(outcome.spec_sha256.trim());
+                        if !slot_resp.ok || rev_mismatch || hash_mismatch {
+                            let reason = if !slot_resp.ok {
+                                "slot returned ok=false".to_owned()
+                            } else if hash_mismatch {
+                                format!(
+                                    "slot spec sha256 mismatch: expected {}, got {}",
+                                    outcome.spec_sha256, slot_resp.protocol_spec_sha256
+                                )
+                            } else {
+                                format!(
+                                    "slot spec revision mismatch: expected {}, got {}",
+                                    outcome.spec_revision, slot_resp.spec_revision
+                                )
+                            };
+                            warn!(
+                                vm_id = %vm.vm_id,
+                                error = %reason,
+                                "crag slot spec reload verification failed during gateway fanout"
+                            );
+                            crag_slots.failed.push(CragSlotReloadFailure {
+                                vm_id: vm.vm_id.to_string(),
+                                error: reason,
+                            });
+                        } else {
+                            crag_slots.reloaded += 1;
+                        }
                     }
                     Err(err) => {
                         warn!(
@@ -252,9 +300,10 @@ impl SpecReloadCoordinator {
             }
         }
 
+        let all_slots_ok = crag_slots.failed.is_empty();
         SpecReloadApiResponse {
-            ok: true,
-            reloaded: true,
+            ok: all_slots_ok,
+            reloaded: all_slots_ok,
             claude_version: outcome.claude_version,
             spec_revision: outcome.spec_revision,
             spec_sha256: outcome.spec_sha256,
@@ -296,6 +345,7 @@ fn watched_spec_paths(project_root: &Path) -> Vec<PathBuf> {
     }
     paths.push(project_root.join(OVERRIDE_SPEC_REL_PATH));
     paths.push(project_root.join(CLOUD_SPEC_REL_PATH));
+    paths.push(project_root.join(gateway_proto::LEGACY_CLOUD_SPEC_REL_PATH));
     paths
 }
 

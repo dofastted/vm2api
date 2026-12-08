@@ -66,6 +66,12 @@ pub struct StreamOutcome {
     pub usage: TokenUsage,
     pub stop_reason: Option<CompactString>,
     pub error_class: Option<ErrorClass>,
+    /// Captured non-empty `usage.iterations` array (e.g. advisor iterations) for billing on raw SSE passthrough.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_iterations: Option<Vec<Value>>,
+    /// Captured `usage.server_tool_use.web_search_requests` for billing on raw SSE passthrough.
+    #[serde(default)]
+    pub web_search_requests: u32,
 }
 
 // --- Extended runtime configuration (optional, zero breakage to `SseStreamProcessor::new`) ---
@@ -615,6 +621,9 @@ impl SseStreamProcessor {
             match event_type.as_str() {
                 "kin_provider_result" => {
                     self.handoff.observe_result(&event);
+                    if let Some(u) = event.get("usage") {
+                        self.merge_observed_token_usage(u);
+                    }
                 }
                 "kin_outbound_headers" => {
                     self.outbound_headers = Some(event);
@@ -633,6 +642,9 @@ impl SseStreamProcessor {
                 _ => {
                     if meta.event_name == Some("kin_provider_result") {
                         self.handoff.observe_result(&event);
+                        if let Some(u) = event.get("usage") {
+                            self.merge_observed_token_usage(u);
+                        }
                     } else if meta.event_name == Some("kin_outbound_headers") {
                         self.outbound_headers = Some(event);
                     }
@@ -811,6 +823,21 @@ impl SseStreamProcessor {
         }
         if let Some(v) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
             self.outcome.usage.cache_creation_input_tokens = v;
+        }
+        if let Some(iters) = u.get("iterations").and_then(Value::as_array) {
+            if !iters.is_empty() {
+                self.outcome.usage_iterations = Some(iters.clone());
+            }
+        }
+        if let Some(ws) = u
+            .get("server_tool_use")
+            .and_then(|s| s.get("web_search_requests"))
+            .and_then(Value::as_u64)
+        {
+            self.outcome.web_search_requests = self
+                .outcome
+                .web_search_requests
+                .max(ws.min(u32::MAX as u64) as u32);
         }
     }
 

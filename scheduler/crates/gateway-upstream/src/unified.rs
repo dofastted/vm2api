@@ -53,7 +53,8 @@ use gateway_platform::api_direct::{
     OpenAiApiDirectPayload, OpenAiChatUpstreamEventDecoder, OpenAiDirectWireMode,
 };
 use gateway_platform::cc_native::{
-    CcNativeBuildOptions, CcNativeBuilder, ClaudeUpstreamEventDecoder,
+    CcNativeBuildOptions, CcNativeBuilder, CcPromptSectionsConfig, CcZeroBillingConfig,
+    ClaudeUpstreamEventDecoder,
 };
 use gateway_platform::codex_oauth::{
     CodexKernelEnvelopeConfig, CodexOAuthBuilder, ResponsesUpstreamEventDecoder,
@@ -86,8 +87,8 @@ use gateway_proto::{
     PreparePrefixRequest, PreparedSanitizerPrefix, RawSseGateInput, SanitizerChannel,
     SanitizerPrefixCommit, SseMode, SseProcessorConfig, SseStreamProcessor, SseTransformPlan,
     blocked_client_for, claude_code_only_from_routing, compute_policy_digest,
-    compute_segment_digest, eager_tool_streaming_enabled, evaluate_inbound_gates,
-    evaluate_raw_sse_fast_path_parity, materialize_cached_segment, parse_anthropic_inbound,
+    compute_segment_digest, evaluate_inbound_gates, evaluate_raw_sse_fast_path_parity,
+    materialize_cached_segment, parse_anthropic_inbound,
 };
 use gateway_risk::{
     GEMINI_429_BLOCK_MESSAGE, PreDispatchDecision, PreDispatchInput,
@@ -108,8 +109,8 @@ use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{HeaderMap, StatusCode};
 use scheduler_proto::{
     AcquireRequest, ApiKeyScope, ClientSystemPolicy, ErrorClass, FailureReport, ModelFamily,
-    NodeKey, NodeType, PoolBindingMode, PoolId, ReleaseOutcome, ResolvedPromptPolicy,
-    SystemPromptMode,
+    NodeKey, NodeType, PoolBindingMode, PoolId, PromptPolicySource, ReleaseOutcome,
+    ResolvedPromptPolicy, SystemPromptMode,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -513,6 +514,13 @@ impl AnyUpstreamDecoder {
             _ => None,
         }
     }
+
+    fn usage_iterations(&self) -> Option<&[Value]> {
+        match self {
+            Self::Anthropic(d) => d.usage_iterations(),
+            _ => None,
+        }
+    }
 }
 
 /// Converts a non-streaming `application/json` upstream completion payload into canonical
@@ -629,6 +637,26 @@ fn decode_nonstreaming_upstream_json(
                                 call_id: Some(cid),
                             });
                         }
+                        "compaction"
+                        | "server_tool_use"
+                        | "mcp_tool_use"
+                        | "advisor_tool_result"
+                        | "advisor_redacted_result"
+                        | "web_search_tool_result"
+                        | "web_fetch_tool_result"
+                        | "code_execution_tool_result"
+                        | "bash_code_execution_tool_result"
+                        | "text_editor_code_execution_tool_result"
+                        | "tool_search_tool_result"
+                        | "mcp_tool_result" => {
+                            out.push(FlatStreamEvent::SealedThinking {
+                                index: idx,
+                                sealed: SealedBlob::Opaque {
+                                    proto: VendorProto::Anthropic,
+                                    payload: blk.clone(),
+                                },
+                            });
+                        }
                         _ => {}
                     }
                 }
@@ -662,11 +690,16 @@ fn decode_nonstreaming_upstream_json(
                 }));
             }
             let reason = match val.get("stop_reason").and_then(Value::as_str) {
+                Some("end_turn") => FlatStopReason::EndTurn,
                 Some("tool_use") => FlatStopReason::ToolUse,
                 Some("max_tokens") => FlatStopReason::MaxTokens,
                 Some("stop_sequence") => FlatStopReason::StopSequence,
                 Some("pause_turn") => FlatStopReason::PauseTurn,
                 Some("refusal") => FlatStopReason::Refusal,
+                Some("content_filter") => FlatStopReason::ContentFilter,
+                Some(other) if !other.trim().is_empty() => {
+                    FlatStopReason::Other(CompactString::from(other.trim()))
+                }
                 _ => FlatStopReason::EndTurn,
             };
             let stop_sequence = val
@@ -1491,6 +1524,192 @@ fn with_no_retry_header(mut rendered: RenderedClientResponse) -> RenderedClientR
         HeaderValue::from_static("false"),
     );
     rendered
+}
+
+/// Extract optional subagent `parent_session_id` from inbound headers or JSON metadata/body
+/// so `AcquireRequest.parent_session_id` preserves subagent-to-parent slot affinity and
+/// `max_subagents_per_session` accounting in `scheduler-core`.
+fn extract_inbound_parent_session_id(
+    headers: &HeaderMap,
+    raw_body: &[u8],
+) -> Option<CompactString> {
+    for hdr in [
+        "x-claude-code-parent-session-id",
+        "x-parent-session-id",
+        "x-claude-code-root-session-id",
+    ] {
+        if let Some(val) = headers
+            .get(hdr)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(CompactString::from(val));
+        }
+    }
+    let val = serde_json::from_slice::<Value>(raw_body).ok()?;
+    let from_body = val
+        .get("parent_session_id")
+        .or_else(|| val.get("metadata").and_then(|m| m.get("parent_session_id")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    from_body.map(CompactString::from)
+}
+
+fn normalize_cc_slot_preset(raw: Option<&str>) -> Option<&'static str> {
+    match raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("official") => Some("official"),
+        Some("official_full" | "official_303") => Some("official_full"),
+        Some("zero" | "0" | "replace" | "zero-inject" | "zero_inject") => Some("zero"),
+        Some("custom") => Some("custom"),
+        _ => None,
+    }
+}
+
+/// Resolve `(persona_preset, official_passthrough, fixed_official)` for `SlotContext`.
+///
+/// Strict SSOT precedence & Config 1 / Config 2 locking invariants:
+/// 1. `OfficialAuxiliary` 0-tool calls are ALWAYS passthrough-exempt (`official_passthrough=true, fixed_official=false`),
+///    with a valid non-`"passthrough"` `persona_preset` (`"official_full"`).
+/// 2. Explicit Anthropic pool policy (`source == PromptPolicySource::Pool`, `mode != InheritGlobal`):
+///    - `Passthrough` -> `(Some("official_full"), true, false)` (NEVER emits invalid `"passthrough"` mode!)
+///    - `ZeroInject` / `Override` -> `(Some("zero"), false, false)`
+///    - `Custom` -> `(Some("custom"), false, false)`
+///    - `Official` / `Append` -> Config 1 (`"official"`) or Config 2 (`"official_full"`):
+///      ALWAYS locks (`official_passthrough = false`, `fixed_official = is_cc_native`), regardless
+///      of inbound client / CC version / `official_cc_passthrough`.
+/// 3. Inherited / global policy:
+///    Precedence: per-VM `vm_persona_preset` > `prompt_policy.preset` > `global_persona_preset` > `"official_full"`.
+///    - Config 1 (`"official"`) or Config 2 (`"official_full"`): ALWAYS locks (`official_passthrough = false`,
+///      `fixed_official = is_cc_native`), zero passthrough bypass for verified Official CC!
+///    - `"zero"`: `(Some("zero"), false, false)`
+///    - `"custom"`: `(Some("custom"), is_official_cc && official_cc_passthrough_enabled, false)`.
+#[allow(clippy::too_many_arguments)]
+fn resolve_slot_prompt_flags(
+    target_channel: TargetChannel,
+    is_official_cc: bool,
+    is_official_aux: bool,
+    official_cc_passthrough_enabled: bool,
+    vm_persona_preset: Option<&str>,
+    global_persona_preset: Option<&str>,
+    gemini_persona_preset: Option<&str>,
+    prompt_policy: &ResolvedPromptPolicy,
+) -> (Option<CompactString>, bool, bool) {
+    let pool_mode = prompt_policy.mode;
+
+    if target_channel == TargetChannel::GeminiCrag {
+        let preset = match pool_mode {
+            SystemPromptMode::ZeroInject | SystemPromptMode::Override => {
+                Some(CompactString::const_new("zero"))
+            }
+            _ if prompt_policy.source != PromptPolicySource::ProviderExempt => {
+                prompt_policy.preset.clone().or_else(|| {
+                    gemini_persona_preset
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(CompactString::from)
+                })
+            }
+            _ => gemini_persona_preset
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(CompactString::from)
+                .or_else(|| prompt_policy.preset.clone()),
+        };
+        return (preset, false, false);
+    }
+
+    let is_cc_native = matches!(
+        target_channel,
+        TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+    );
+
+    if is_official_aux {
+        return (Some(CompactString::const_new("official_full")), true, false);
+    }
+
+    if prompt_policy.source == PromptPolicySource::Pool
+        && pool_mode != SystemPromptMode::InheritGlobal
+    {
+        return match pool_mode {
+            SystemPromptMode::Passthrough => {
+                (Some(CompactString::const_new("official_full")), true, false)
+            }
+            SystemPromptMode::ZeroInject | SystemPromptMode::Override => {
+                (Some(CompactString::const_new("zero")), false, false)
+            }
+            SystemPromptMode::Custom => {
+                let p =
+                    normalize_cc_slot_preset(prompt_policy.preset.as_deref()).unwrap_or("custom");
+                (Some(CompactString::const_new(p)), false, false)
+            }
+            SystemPromptMode::Official | SystemPromptMode::Append => {
+                let p = normalize_cc_slot_preset(prompt_policy.preset.as_deref())
+                    .or_else(|| normalize_cc_slot_preset(vm_persona_preset))
+                    .or_else(|| normalize_cc_slot_preset(global_persona_preset))
+                    .unwrap_or("official_full");
+                let fixed = is_cc_native && matches!(p, "official" | "official_full");
+                (Some(CompactString::const_new(p)), false, fixed)
+            }
+            SystemPromptMode::InheritGlobal => unreachable!(),
+        };
+    }
+
+    // Per-VM override takes precedence over global policy (`pool > per-VM > global`).
+    let vm_override = normalize_cc_slot_preset(vm_persona_preset);
+    if vm_override.is_none() && prompt_policy.source == PromptPolicySource::Global {
+        match pool_mode {
+            SystemPromptMode::Passthrough => {
+                return (Some(CompactString::const_new("official_full")), true, false);
+            }
+            SystemPromptMode::ZeroInject | SystemPromptMode::Override => {
+                return (Some(CompactString::const_new("zero")), false, false);
+            }
+            SystemPromptMode::Custom => {
+                let p =
+                    normalize_cc_slot_preset(prompt_policy.preset.as_deref()).unwrap_or("custom");
+                let fixed = is_cc_native && matches!(p, "official" | "official_full");
+                let passthrough =
+                    p == "custom" && is_official_cc && official_cc_passthrough_enabled;
+                return (Some(CompactString::const_new(p)), passthrough, fixed);
+            }
+            SystemPromptMode::Official
+            | SystemPromptMode::Append
+            | SystemPromptMode::InheritGlobal => {}
+        }
+    }
+
+    // Inherit global / default: per-VM override > prompt_policy.preset > global preset > official_full.
+    let effective_preset = vm_override
+        .or_else(|| normalize_cc_slot_preset(prompt_policy.preset.as_deref()))
+        .or_else(|| normalize_cc_slot_preset(global_persona_preset))
+        .unwrap_or("official_full");
+
+    match effective_preset {
+        // Config 1 (`official`) & Config 2 (`official_full`): ALWAYS lock, ZERO passthrough bypass!
+        "official" | "official_full" => (
+            Some(CompactString::const_new(effective_preset)),
+            false,
+            is_cc_native,
+        ),
+        "zero" => (Some(CompactString::const_new("zero")), false, false),
+        "custom" => (
+            Some(CompactString::const_new("custom")),
+            is_official_cc && official_cc_passthrough_enabled,
+            false,
+        ),
+        _ => (
+            Some(CompactString::const_new("official_full")),
+            false,
+            is_cc_native,
+        ),
+    }
 }
 
 fn apply_pool_prompt_policy_to_draft(
@@ -2447,12 +2666,25 @@ impl FailoverRunner {
         let anthropic_sanitizer_cfg =
             AnthropicSanitizerConfig::from_routing_json(&routing_snap.raw);
         let gemini_waf_cfg = GeminiWafConfig::from_routing_json(&routing_snap.raw);
-        let official_cc_passthrough_disabled = routing_snap
+        let official_cc_passthrough_enabled = routing_snap
             .raw
             .get("compatibility")
             .and_then(|c| c.get("official_cc_passthrough"))
             .and_then(Value::as_bool)
-            == Some(false);
+            == Some(true);
+        let global_persona_preset = routing_snap
+            .raw
+            .get("compatibility")
+            .and_then(|c| {
+                c.get("persona_preset")
+                    .or_else(|| c.get("crag_persona_preset"))
+            })
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let inbound_parent_session_id =
+            extract_inbound_parent_session_id(&ctx.headers, &ctx.raw_body);
         let materialize_images_cfg = routing_snap
             .raw
             .get("compatibility")
@@ -2563,7 +2795,7 @@ impl FailoverRunner {
                     .session_key
                     .as_ref()
                     .map(|_| CompactString::const_new("unified")),
-                parent_session_id: None,
+                parent_session_id: inbound_parent_session_id.clone(),
                 is_ephemeral_probe: is_anthropic_count_tokens || facts.session_key.is_none(),
                 no_queue: is_anthropic_count_tokens,
                 is_admin_diagnostic: panel_diagnostics,
@@ -2743,56 +2975,17 @@ impl FailoverRunner {
                     ..
                 }
             );
-            let pool_mode = acquired.prompt_policy.mode;
-            let resolved_persona_preset: Option<CompactString> = if target_channel
-                == TargetChannel::GeminiCrag
-            {
-                gemini_waf_cfg
-                    .persona_preset
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(CompactString::from)
-                    .or_else(|| acquired.prompt_policy.preset.clone())
-            } else {
-                match pool_mode {
-                    SystemPromptMode::ZeroInject => Some(CompactString::const_new("zero")),
-                    SystemPromptMode::Passthrough => Some(CompactString::const_new("passthrough")),
-                    _ => acquired.prompt_policy.preset.clone(),
-                }
-            };
-
-            // OfficialAuxiliary 0-tool calls are ALWAYS passthrough-exempt (#3057);
-            // Verified OfficialDirect/OfficialProxied preserve official CC inbound structure unless
-            // `routing.compatibility.official_cc_passthrough == false` or pool explicitly overrides/zeros.
-            let (effective_official_passthrough, effective_fixed_official) = if is_official_aux {
-                (true, false)
-            } else if is_official_cc {
-                if official_cc_passthrough_disabled
-                    || matches!(
-                        pool_mode,
-                        SystemPromptMode::Override | SystemPromptMode::ZeroInject
-                    )
-                {
-                    (
-                        false,
-                        official_cc_passthrough_disabled
-                            && !matches!(
-                                pool_mode,
-                                SystemPromptMode::Passthrough
-                                    | SystemPromptMode::Append
-                                    | SystemPromptMode::Override
-                                    | SystemPromptMode::ZeroInject
-                            ),
-                    )
-                } else {
-                    (true, false)
-                }
-            } else {
-                (
-                    pool_mode == SystemPromptMode::Passthrough,
-                    pool_mode == SystemPromptMode::Official,
-                )
-            };
+            let (resolved_persona_preset, effective_official_passthrough, effective_fixed_official) =
+                resolve_slot_prompt_flags(
+                    target_channel,
+                    is_official_cc,
+                    is_official_aux,
+                    official_cc_passthrough_enabled,
+                    vm_rec.as_ref().and_then(|v| v.persona_preset.as_deref()),
+                    global_persona_preset.as_deref(),
+                    gemini_waf_cfg.persona_preset.as_deref(),
+                    &acquired.prompt_policy,
+                );
 
             let virtual_cwd = vm_rec.as_ref().and_then(|v| v.virtual_cwd.clone());
             let mut slot_ctx = SlotContext {
@@ -3866,7 +4059,21 @@ impl FailoverRunner {
                                 let _ = lease_guard.release_ok(None, None, quota_hdrs);
                             }
 
-                            let extra_billing = ExtraBillingUsage::default();
+                            let mut extra_billing = ExtraBillingUsage::default();
+                            if let Some(ref out) = outcome {
+                                if out.web_search_requests > 0 {
+                                    extra_billing.web_search_requests = out.web_search_requests;
+                                }
+                                if let Some(ref iters) = out.usage_iterations {
+                                    let synth_usage = json!({ "iterations": iters });
+                                    let adv = advisor_usage_from_iterations_json(&synth_usage);
+                                    if !adv.is_empty() {
+                                        extra_billing.advisor_usage_json =
+                                            serde_json::to_string(&adv).ok();
+                                        extra_billing.advisor_usage = adv;
+                                    }
+                                }
+                            }
                             record_usage_and_billing_standalone(
                                 &auth_store,
                                 &log_sink,
@@ -4039,6 +4246,13 @@ impl FailoverRunner {
                         let mut saw_error_event = false;
                         let mut saw_refusal = false;
 
+                        if let Some(iters) = decoder.usage_iterations() {
+                            let owned = iters.to_vec();
+                            encoder.set_usage_iterations(Some(owned.clone()));
+                            if let Some(col) = collector.as_mut() {
+                                col.set_usage_iterations(Some(owned));
+                            }
+                        }
                         let first_bytes = encode_stream_events(
                             initial_events,
                             &mut restorer,
@@ -4097,6 +4311,13 @@ impl FailoverRunner {
                                                 if let Some(st) = decoder.upstream_service_tier() {
                                                     encoder.set_service_tier(Some(st));
                                                 }
+                                                if let Some(iters) = decoder.usage_iterations() {
+                                                    let owned = iters.to_vec();
+                                                    encoder.set_usage_iterations(Some(owned.clone()));
+                                                    if let Some(col) = collector.as_mut() {
+                                                        col.set_usage_iterations(Some(owned));
+                                                    }
+                                                }
                                                 let out_bytes = encode_stream_events(
                                                     raw_evs,
                                                     &mut restorer,
@@ -4149,6 +4370,13 @@ impl FailoverRunner {
                             }
                             if let Some(st) = decoder.upstream_service_tier() {
                                 encoder.set_service_tier(Some(st));
+                            }
+                            if let Some(iters) = decoder.usage_iterations() {
+                                let owned = iters.to_vec();
+                                encoder.set_usage_iterations(Some(owned.clone()));
+                                if let Some(col) = collector.as_mut() {
+                                    col.set_usage_iterations(Some(owned));
+                                }
                             }
                             if flush_stream_tail(
                                 &tx,
@@ -4312,9 +4540,23 @@ impl FailoverRunner {
                             .and_then(|v| v.proxy_url.clone())
                     });
 
+                let effective_preset_for_sections = slot_ctx
+                    .persona_preset
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("official_full");
+                let explicit_eager = routing_raw
+                    .get("compatibility")
+                    .and_then(|c| c.get("eager_tool_streaming"))
+                    .and_then(Value::as_bool);
                 let build_opts = CcNativeBuildOptions {
                     emit_fixed_system_on_crag: http_mock.is_some(),
-                    eager_tool_streaming: Some(eager_tool_streaming_enabled(Some(routing_raw))),
+                    eager_tool_streaming: explicit_eager,
+                    prompt_sections: Some(CcPromptSectionsConfig::from_routing_compat(
+                        routing_raw,
+                        effective_preset_for_sections,
+                    )),
+                    zero_billing: Some(CcZeroBillingConfig::from_routing_compat(routing_raw)),
                     ..CcNativeBuildOptions::default()
                 };
                 let outbound = CcNativeBuilder::new()
@@ -4373,11 +4615,27 @@ impl FailoverRunner {
                         slot_ctx.slot_id
                     ))
                 })?;
-                let prompt_spec: Option<CragPromptSpec> = outbound
+                let prompt_spec: Option<CragPromptSpec> = match outbound
                     .transport_envelope
                     .as_ref()
                     .and_then(|env| env.get("crag_prompt_spec"))
-                    .and_then(|v| serde_json::from_value::<CragPromptSpec>(v.clone()).ok());
+                {
+                    Some(v) => match serde_json::from_value::<CragPromptSpec>(v.clone()) {
+                        Ok(spec) => Some(spec),
+                        Err(err) => {
+                            tracing::warn!(
+                                slot_id = %slot_ctx.slot_id,
+                                error = %err,
+                                "failed to deserialize crag_prompt_spec from CcNativeBuilder transport_envelope"
+                            );
+                            return Err(GatewayError::Upstream(format!(
+                                "invalid crag_prompt_spec generated for slot `{}`: {err}",
+                                slot_ctx.slot_id
+                            )));
+                        }
+                    },
+                    None => None,
+                };
                 let mut hdr_map = BTreeMap::new();
                 for (k, v) in &outbound.headers {
                     if let Ok(s) = v.to_str() {
@@ -5047,6 +5305,7 @@ async fn collect_full_response_from_upstream(
     CanonicalStreamError,
 > {
     let mut extra_billing = ExtraBillingUsage::default();
+    let mut json_usage_iterations: Option<Vec<Value>> = None;
     let (raw_events, json_service_tier) = if !upstream_is_sse && !decoder.is_gemini() {
         let bytes = up_stream
             .collect_bounded(MAX_UPSTREAM_JSON_BYTES)
@@ -5060,6 +5319,15 @@ async fn collect_full_response_from_upstream(
             })?;
         if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
             extra_billing.merge_from_json(&val);
+            if let Some(iters) = val
+                .get("usage")
+                .and_then(|u| u.get("iterations"))
+                .and_then(Value::as_array)
+            {
+                if !iters.is_empty() {
+                    json_usage_iterations = Some(iters.clone());
+                }
+            }
         }
         decode_nonstreaming_upstream_json(
             decoder.vendor_wire_protocol(),
@@ -5145,6 +5413,9 @@ async fn collect_full_response_from_upstream(
 
     let mut restorer = SseRedactionRestorer::new();
     let mut collector = FlatResultCollector::new();
+    collector.set_usage_iterations(
+        json_usage_iterations.or_else(|| decoder.usage_iterations().map(|s| s.to_vec())),
+    );
     let mut explicit_stream_err: Option<CanonicalStreamError> = None;
     for mut ev in raw_events {
         let mut pre_flushed = Vec::new();
@@ -5587,5 +5858,278 @@ mod tests {
 
             assert!(rx.recv().await.is_none());
         }
+    }
+
+    #[test]
+    fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_override_and_pool_modes() {
+        let inherit = ResolvedPromptPolicy {
+            mode: SystemPromptMode::InheritGlobal,
+            source: PromptPolicySource::Global,
+            preset: None,
+            text: None,
+            client_system_policy: None,
+        };
+
+        // 1. Config 1 (`official`) & Config 2 (`official_full`): ALWAYS lock (`official_passthrough=false`,
+        //    `fixed_official=true`) even for verified Official CC with `official_cc_passthrough=true`!
+        for preset in ["official", "official_full"] {
+            let (p, pt, fixed) = resolve_slot_prompt_flags(
+                TargetChannel::CcNativeCrag,
+                true,  // is_official_cc
+                false, // is_official_aux
+                true,  // official_cc_passthrough_enabled
+                None,
+                Some(preset),
+                None,
+                &inherit,
+            );
+            assert_eq!(p.as_deref(), Some(preset));
+            assert!(!pt, "Config `{preset}` MUST NEVER passthrough");
+            assert!(
+                fixed,
+                "Config `{preset}` MUST set fixed_official=true on CC native"
+            );
+        }
+
+        // 2. Per-VM `vm.persona_preset` overrides global preset!
+        let (p_vm, pt_vm, fixed_vm) = resolve_slot_prompt_flags(
+            TargetChannel::CcNativeShm,
+            true,
+            false,
+            true,
+            Some("official"),
+            Some("official_full"),
+            None,
+            &inherit,
+        );
+        assert_eq!(p_vm.as_deref(), Some("official"));
+        assert!(!pt_vm);
+        assert!(fixed_vm);
+
+        // 3. Explicit pool `SystemPromptMode::Passthrough` sets `official_passthrough=true` and
+        //    emits valid `persona_preset = "official_full"` (NEVER `"passthrough"`!).
+        let pool_pt = ResolvedPromptPolicy {
+            mode: SystemPromptMode::Passthrough,
+            source: PromptPolicySource::Pool,
+            preset: None,
+            text: None,
+            client_system_policy: None,
+        };
+        let (p_pt, pt_flag, fixed_pt) = resolve_slot_prompt_flags(
+            TargetChannel::CcNativeCrag,
+            false,
+            false,
+            false,
+            None,
+            Some("official"),
+            None,
+            &pool_pt,
+        );
+        assert_eq!(p_pt.as_deref(), Some("official_full"));
+        assert!(pt_flag);
+        assert!(!fixed_pt);
+
+        // 4. `OfficialAuxiliary` stays passthrough-exempt with valid `"official_full"` preset.
+        let (p_aux, pt_aux, fixed_aux) = resolve_slot_prompt_flags(
+            TargetChannel::CcNativeCrag,
+            true,
+            true,
+            false,
+            Some("official"),
+            Some("official"),
+            None,
+            &inherit,
+        );
+        assert_eq!(p_aux.as_deref(), Some("official_full"));
+        assert!(pt_aux);
+        assert!(!fixed_aux);
+
+        // 4b. `PromptPolicySource::Global` with `ZeroInject` / `Override` / `Passthrough` is honored
+        //     when `vm_persona_preset` is `None`, while explicit per-VM override still wins (`pool > per-VM > global`).
+        for (mode, exp_preset, exp_pt) in [
+            (SystemPromptMode::ZeroInject, "zero", false),
+            (SystemPromptMode::Override, "zero", false),
+            (SystemPromptMode::Passthrough, "official_full", true),
+        ] {
+            let global_pol = ResolvedPromptPolicy {
+                mode,
+                source: PromptPolicySource::Global,
+                preset: None,
+                text: None,
+                client_system_policy: None,
+            };
+            let (p_g, pt_g, fixed_g) = resolve_slot_prompt_flags(
+                TargetChannel::CcNativeCrag,
+                true,
+                false,
+                false,
+                None,
+                Some("official_full"),
+                None,
+                &global_pol,
+            );
+            assert_eq!(p_g.as_deref(), Some(exp_preset));
+            assert_eq!(pt_g, exp_pt);
+            assert!(!fixed_g);
+
+            // Per-VM `official` overrides global `ZeroInject`/`Override`/`Passthrough` and locks!
+            let (p_vm_ov, pt_vm_ov, fixed_vm_ov) = resolve_slot_prompt_flags(
+                TargetChannel::CcNativeCrag,
+                true,
+                false,
+                true,
+                Some("official"),
+                Some("official_full"),
+                None,
+                &global_pol,
+            );
+            assert_eq!(p_vm_ov.as_deref(), Some("official"));
+            assert!(!pt_vm_ov);
+            assert!(fixed_vm_ov);
+        }
+
+        // 5. `failover::resolve_crag_prompt_spec_for_dispatch` respects Config 1 vs Config 2 sections.
+        let spec = gateway_proto::spec::ClaudeCodeSpec::embedded();
+        let ctx_c1 = crate::failover::AnthropicRequestContext {
+            slot_persona_preset: Some(CompactString::const_new("official")),
+            ..Default::default()
+        };
+        let (fixed_c1, spec_c1) = crate::failover::resolve_crag_prompt_spec_for_dispatch(
+            &ctx_c1,
+            "vm-1",
+            &json!({}),
+            &spec,
+        );
+        assert!(fixed_c1);
+        assert_eq!(spec_c1.mode, crate::crag_uds::CragPromptSpecMode::Official);
+        assert!(!spec_c1.sections.core_prompt);
+        assert!(!spec_c1.sections.behavior_guidance);
+        assert!(!spec_c1.sections.environment.enabled);
+
+        let ctx_c2 = crate::failover::AnthropicRequestContext {
+            slot_persona_preset: Some(CompactString::const_new("official_full")),
+            ..Default::default()
+        };
+        let (fixed_c2, spec_c2) = crate::failover::resolve_crag_prompt_spec_for_dispatch(
+            &ctx_c2,
+            "vm-2",
+            &json!({}),
+            &spec,
+        );
+        assert!(fixed_c2);
+        assert_eq!(
+            spec_c2.mode,
+            crate::crag_uds::CragPromptSpecMode::OfficialFull
+        );
+        assert!(spec_c2.sections.core_prompt);
+        assert!(spec_c2.sections.behavior_guidance);
+        assert!(spec_c2.sections.environment.enabled);
+    }
+
+    #[tokio::test]
+    async fn unified_subagent_parent_session_nonstreaming_compaction_advisor_and_raw_sse_iterations()
+     {
+        // 1. Subagent `parent_session_id` extraction from header and JSON body fallback.
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "x-claude-code-parent-session-id",
+            HeaderValue::from_static("11111111-1111-4111-8111-111111111111"),
+        );
+        assert_eq!(
+            extract_inbound_parent_session_id(&hdrs, b"{}").as_deref(),
+            Some("11111111-1111-4111-8111-111111111111")
+        );
+        assert_eq!(
+            extract_inbound_parent_session_id(
+                &HeaderMap::new(),
+                br#"{"metadata":{"parent_session_id":"22222222-2222-4222-8222-222222222222"}}"#,
+            )
+            .as_deref(),
+            Some("22222222-2222-4222-8222-222222222222")
+        );
+
+        // 2. Non-streaming JSON decoding preserves `compaction`, `server_tool_use`,
+        //    `advisor_tool_result`, and `stop_reason: "compaction"`.
+        let acct = CompactString::const_new("acct-ns");
+        let raw_json = serde_json::to_vec(&json!({
+            "id": "msg_ns_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5-5",
+            "content": [
+                {"type": "compaction", "content": "Compacted context."},
+                {"type": "server_tool_use", "id": "srvtoolu_ns_1", "name": "advisor", "input": {"q": "ok"}},
+                {"type": "advisor_tool_result", "tool_use_id": "srvtoolu_ns_1", "content": {"type": "advisor_result", "text": "Yes"}}
+            ],
+            "stop_reason": "compaction",
+            "usage": {
+                "input_tokens": 50,
+                "output_tokens": 20,
+                "iterations": [
+                    {"type": "advisor_message", "model": "claude-opus-4-6", "input_tokens": 80, "output_tokens": 15}
+                ]
+            }
+        }))
+        .unwrap();
+        let (evs, _) = decode_nonstreaming_upstream_json(
+            WireProtocol::Anthropic,
+            Some(&acct),
+            "claude-sonnet-5-5",
+            &raw_json,
+        )
+        .unwrap();
+        assert!(
+            !evs.iter()
+                .any(|e| matches!(e, FlatStreamEvent::ToolCallStart { .. })),
+            "server_tool_use must NEVER be decoded as client ToolCallStart"
+        );
+        let mut collector = FlatResultCollector::new();
+        collector.extend_events(evs);
+        let collected = collector.finish().unwrap();
+        assert_eq!(
+            collected.stop_reason,
+            FlatStopReason::Other(CompactString::const_new("compaction"))
+        );
+        assert_eq!(collected.blocks.len(), 3);
+
+        // 3. Raw SSE passthrough `SseStreamProcessor` extracts `usage.iterations` & `web_search_requests`
+        //    into `StreamOutcome` -> `ExtraBillingUsage`!
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut proc = gateway_proto::sse::SseStreamProcessor::new(
+            gateway_proto::SseMode::Realtime,
+            gateway_proto::SseTransformPlan::default(),
+            tx,
+        );
+        let sse_payload = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_raw_1\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[],\"usage\":{\"input_tokens\":60,\"output_tokens\":1}}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":25,\"server_tool_use\":{\"web_search_requests\":2},\"iterations\":[{\"type\":\"advisor_message\",\"model\":\"claude-opus-4-6\",\"input_tokens\":200,\"output_tokens\":40}]}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        let _ = proc.push_chunk(sse_payload.as_bytes()).await;
+        let outcome = proc.finish().await.unwrap();
+        while rx.try_recv().is_ok() {}
+        assert_eq!(outcome.web_search_requests, 2);
+        let iters = outcome
+            .usage_iterations
+            .as_ref()
+            .expect("raw SSE must capture usage.iterations");
+        assert_eq!(iters.len(), 1);
+
+        let mut extra = ExtraBillingUsage {
+            web_search_requests: outcome.web_search_requests,
+            ..ExtraBillingUsage::default()
+        };
+        extra.merge_from_json(&json!({ "usage": { "iterations": iters } }));
+        assert_eq!(extra.web_search_requests, 2);
+        assert_eq!(extra.advisor_usage.len(), 1);
+        assert_eq!(
+            extra.advisor_usage[0].model.as_deref(),
+            Some("claude-opus-4-6")
+        );
+        assert_eq!(extra.advisor_usage[0].input_tokens, 200);
+        assert_eq!(extra.advisor_usage[0].output_tokens, 40);
     }
 }
