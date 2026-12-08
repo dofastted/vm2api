@@ -199,6 +199,7 @@
     "persona_preset": "official_full",
     "craggemini_persona_preset": "official_full",
     "craggemini_inbound_system_mode": "default",
+    "craggemini_system_placement": "system_prompt_append",
     "craggemini_system_prompt_rules": [],
     "overlay_preset": "off",
     "persona_park": false,

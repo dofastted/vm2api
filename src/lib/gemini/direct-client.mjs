@@ -1,5 +1,6 @@
 import http from 'node:http'
 import path from 'node:path'
+import { stripForeignTopLevelSystemKeys } from './inbound-system-policy.mjs'
 import { GEMINI_LICENSE_MESSAGES } from './subscription.mjs'
 
 const TOKEN_RE = /^[!-~]{24,4096}$/
@@ -406,6 +407,7 @@ export function buildDirectEnvelope({
     }
     wireBody = { ...bodyObj, model }
     delete wireBody.system_prompt_mode
+    stripForeignTopLevelSystemKeys(wireBody, wireProtocol)
     // The worker always streams (`envelope.stream` is true) and the public handler aggregates for
     // `stream:false` clients. Only an explicit false is lifted; other non-boolean values stay for the worker to reject.
     if (wireBody.stream === false) wireBody.stream = true
@@ -424,6 +426,7 @@ export function buildDirectEnvelope({
     }
     wireBody = { ...bodyObj, model }
     delete wireBody.system_prompt_mode
+    stripForeignTopLevelSystemKeys(wireBody, wireProtocol)
     if (wireBody.stream === false) wireBody.stream = true
   } else {
     const nativeBody = prepareDirectNativeTurnBody(model, bodyObj, {

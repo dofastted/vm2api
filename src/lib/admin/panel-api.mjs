@@ -17,6 +17,7 @@ import { getAnthropicBrandCatalog, normalizeAnthropicRouting } from '../protocol
 import {
   CRAGGEMINI_PERSONA_PRESETS,
   CRAGGEMINI_SYSTEM_PROMPT_MAX,
+  normalizeCragGeminiSystemPlacement,
   validateCragGeminiInboundSystemConfig,
 } from '../gemini/system-prompt.mjs'
 import { readSlotProcessStatus } from '../vm/slot-process-status.mjs'
@@ -2149,6 +2150,7 @@ function presentCompatibility(compat) {
     Number.isInteger(windowTokens) && windowTokens >= 100_000 && windowTokens <= 1_000_000 ? windowTokens : null
   out.preserve_pruned_tool_results = out.preserve_pruned_tool_results === true
   out.tool_result_prune_cache_mib = normalizeToolResultPruneCacheMib(out.tool_result_prune_cache_mib)
+  out.craggemini_system_placement = normalizeCragGeminiSystemPlacement(out.craggemini_system_placement)
   return out
 }
 
