@@ -7,6 +7,7 @@ import { normalizeTimezone } from '../../src/lib/core/timezone.mjs'
 import {
   applyGeneratedFingerprint,
   DEVICE_ID_RE,
+  ensureGuestMachineIdFile,
   generateWorkstationFingerprint,
   HOSTNAME_RE,
   isGeneratedHostname,
@@ -105,5 +106,18 @@ test('writeGuestMachineIdFile replaces a docker directory trap', () => {
   const dest = writeGuestMachineIdFile(root, 'vm-05', 'ab'.repeat(16))
   assert.equal(fs.statSync(dest).isFile(), true)
   assert.equal(fs.readFileSync(dest, 'utf8').trim(), 'ab'.repeat(16))
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('ensureGuestMachineIdFile updates machine-id on disk when the slot record rotates', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-mid-'))
+  const vm = { id: 'vm-06', fingerprint: { guest_machine_id: 'ab'.repeat(16) } }
+  const dest = ensureGuestMachineIdFile(root, vm)
+  const before = fs.statSync(dest)
+  assert.equal(ensureGuestMachineIdFile(root, vm), dest)
+  assert.equal(fs.statSync(dest).ino, before.ino)
+  vm.fingerprint.guest_machine_id = 'CD'.repeat(16)
+  ensureGuestMachineIdFile(root, vm)
+  assert.equal(fs.readFileSync(dest, 'utf8').trim(), 'cd'.repeat(16))
   fs.rmSync(root, { recursive: true, force: true })
 })
