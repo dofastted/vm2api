@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.0.91 — 2026-12-08 · Rust 数据面修复 Gemini 工具续轮缓存失效、多会话锚点碰撞与 55B 长工具映射（#3532）
+
+- **修复 Rust `kin-gateway` 下 Gemini 工具调用流量 0% 缓存命中与并发会话碰撞的两项核心缺陷**（#3532）：
+  - **Bug A（并发 Gemini 会话 `scheduler_session_id` 碰撞）**：`session_identity.rs` 原仅跳过 `<system-reminder>`，导致携带相同 `<environment_context>` 前置块的并发 Codex-over-Gemini 会话全部碰撞到同一 `scheduler_session_id`；且 `extract_system_text` 未读取 Gemini `systemInstruction`/`system_instruction`。现跳过 `<environment_context>`、`<permissions instructions>`、`<collaboration_mode>`、`<user_instructions>`、`<INSTRUCTIONS>` 等客户端注入上下文块，并将 Gemini `systemInstruction`/`system_instruction` 纳入 `static_system_fingerprint`（剥离日期/时间戳等动态噪声），确保同 API Key 并发会话零碰撞且多轮粘性稳定。
+  - **Bug B（CRAGGemini 每轮工具调用触发 `session/cancel → session/close → session/new` 与长工具对齐）**：当 Gemini v1beta SDK 客户端省略 `functionCall.id`/`functionResponse.id` 时，`gateway-ir` 内部配对生成的 `call_auto_N` 曾被 `GeminiNativeBuilder::fill` 透传上行，触发 CRAGGemini `resume.rs`（`has_any_call_id == true`）跳过按工具名匹配 `ToolContinuation` 回退、每轮重建 ACP 会话。现自动省略合成 `call_auto_*` ID（保留真实上游 `call_<uuid32>` ID）；同时统一 55 字节 CRAGGemini / 64 字节直连 Gemini 哈希线缆工具名映射（`make_gemini_wire_tool_name`，预留 9B `mcp_crag_` 前缀并写入 `draft.id_map`），在 `GeminiUpstreamEventDecoder` 完整剥离 `mcp__craggemini__`/`mcp_craggemini_`/`mcp__crag__`/`mcp_crag_`/`default_api:`/`default_api.` 并无损还原原始长工具名。
+- **验证**：
+  - `cargo +1.86.0 fmt --check`、`cargo +1.86.0 clippy --workspace --all-targets -- -D warnings`、`cargo +1.86.0 test -p gateway-proto -p gateway-sanitize -p gateway-platform -p gateway-upstream -p gateway-bin`（340/340 全绿 + rebase 后 4 项新增端到端/单测全绿）、PR #3532 GitHub CI（`changes` / `rust` / `ci`）全绿。
+
 ## 2.0.90 — 2026-12-08 · Rust 数据面修复请求日志模式（`debug`/`normal`/`off`）与明细落库（#3531）
 
 - **修复 Rust `kin-gateway` 数据面开启 `debug` 日志不记录请求数据、且忽略 `logging.mode`（`off`/`normal`/`debug`）的问题**（#3531）：
