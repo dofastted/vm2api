@@ -4027,6 +4027,118 @@ async fn gemini_quota_exhausted_group_scope_isolates_3p_and_blocks_argon_and_pro
 }
 
 #[tokio::test]
+async fn gemini_quota_exhausted_3p_group_scope_keeps_gemini_and_argon_routable() {
+    let mut g1 = node_cfg("gemini_env:g1", "g1", 5, 10, 8, 16);
+    g1.node_type = NodeType::GeminiEnv;
+    g1.provider = Provider::Google;
+
+    let mut m1 = member("gemini_env:g1", "g1", MemberRole::Active, 0);
+    m1.node_type = NodeType::GeminiEnv;
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_gem_3p"),
+        provider_scope: ProviderScope::Google,
+        queue_wait_ms: 0,
+        unbound_idle_first_window_seconds: 0,
+        members: vec![m1],
+        ..Default::default()
+    };
+    let eng = boot_pool(EngineOptions::default(), pool, vec![g1], vec![]);
+
+    let gem_req = |rid: &str, model: &str, group: &str, sid: &str| {
+        let mut r = req(rid, "p_gem_3p", model, sid);
+        r.model_family = ModelFamily::Gemini;
+        r.protocol = CompactString::const_new("google");
+        r.no_queue = true;
+        r.quota_group = Some(CompactString::from(group));
+        r
+    };
+
+    // 1. A third-party model exhausts the weekly `3p` bucket ("Individual quota reached", ~72h reset).
+    let l1 = eng
+        .acquire(gem_req("r_3p", "ag-claude-sonnet-4-6", "3p", "s_3p"))
+        .await
+        .unwrap();
+    assert_eq!(l1.selected_node.node_key, "gemini_env:g1");
+    eng.release(ReleaseRequest {
+        lease_id: l1.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::QuotaExhausted),
+        error_signature: Some("gemini_quota_exhausted".to_owned()),
+        error_message: Some("Individual quota reached. Resets in 71h59m0s.".to_owned()),
+        retry_after_sec: Some(259_140),
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: Some(CompactString::const_new("group:3p")),
+        exit_id: None,
+    });
+
+    // 2. No node-wide cooldown: only `group:3p` is cooled, and its long cooldown persists with that scope.
+    assert_eq!(eng.node_health_snapshot("gemini_env:g1").0, 0);
+    let live = eng.live_snapshot();
+    let g1_live = live
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "gemini_env:g1")
+        .unwrap();
+    assert_eq!(g1_live.node_cooldown_until_ms, 0);
+    assert_eq!(g1_live.model_cooldowns.len(), 1);
+    assert_eq!(g1_live.model_cooldowns[0].model_scope, "group:3p");
+    assert_eq!(g1_live.model_cooldowns[0].reason, "quota_exhausted");
+    let drained = eng.drain_persistence(DrainRequest::default()).unwrap();
+    assert!(
+        drained
+            .penalty_upserts
+            .iter()
+            .any(|p| p.node_key == "gemini_env:g1" && p.model_scope == "group:3p"),
+        "expected persisted penalty for group:3p, got {:?}",
+        drained.penalty_upserts
+    );
+    assert!(
+        !drained.penalty_upserts.iter().any(|p| p.model_scope == "*"),
+        "group:3p quota_exhausted must not persist a node-wide penalty"
+    );
+
+    // 3. Gemini and Argon models on the same environment keep routing, without probeOne.
+    for (rid, model, group) in [
+        ("r_gem", "gemini-3.1-pro", "gemini"),
+        ("r_argon", "gemini-4-argon", "gemini-argon-wtu"),
+    ] {
+        let lease = eng
+            .acquire(gem_req(rid, model, group, rid))
+            .await
+            .unwrap_or_else(|e| {
+                panic!("{model} must not be blocked by group:3p quota_exhausted: {e:?}")
+            });
+        assert_eq!(lease.selected_node.node_key, "gemini_env:g1");
+        assert_ne!(lease.explain.affinity.why, Some(AffinityWhy::ProbeOne));
+        release_ok(&eng, &lease.lease_id);
+    }
+
+    // 4. Other third-party models stay excluded by the same group cooldown.
+    let err_3p = eng
+        .acquire(gem_req("r_gpt", "ag-gpt-oss-120b", "3p", "s_gpt"))
+        .await
+        .expect_err("group:3p quota_exhausted must block other 3p models");
+    match err_3p {
+        ScheduleError::PoolExhausted { explain, .. } => {
+            assert!(
+                explain.excluded.iter().any(|e| {
+                    e.node == "gemini_env:g1"
+                        && e.reason == ExcludeReason::QuotaExhausted
+                        && e.detail.contains("scope=group:3p")
+                }),
+                "expected group:3p QuotaExhausted exclusion, got {:?}",
+                explain.excluded
+            );
+        }
+        other => panic!("expected PoolExhausted, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn gemini_transient_rate_limit_429_allows_probe_one_and_recovers_group_cooldown() {
     let mut g1 = node_cfg("gemini_env:g1", "g1", 5, 10, 8, 16);
     g1.node_type = NodeType::GeminiEnv;
