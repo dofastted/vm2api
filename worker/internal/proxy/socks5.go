@@ -29,8 +29,9 @@ func New(rawURL string, timeout time.Duration) (*Dialer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse proxy URL: %w", err)
 	}
-	httpProxy := u.Scheme == "http"
-	if !httpProxy && u.Scheme != "socks5" && u.Scheme != "socks5h" {
+	scheme := strings.ToLower(u.Scheme)
+	httpProxy := scheme == "http"
+	if !httpProxy && scheme != "socks5" && scheme != "socks5h" {
 		return nil, fmt.Errorf("unsupported proxy scheme %q", u.Scheme)
 	}
 	host := u.Hostname()
@@ -92,10 +93,15 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.
 		}
 	}()
 	defer close(stopCancel)
-	if deadline, has := ctx.Deadline(); has {
-		_ = conn.SetDeadline(deadline)
-	} else if d.Timeout > 0 {
-		_ = conn.SetDeadline(time.Now().Add(d.Timeout))
+	var handshakeDeadline time.Time
+	if d.Timeout > 0 {
+		handshakeDeadline = time.Now().Add(d.Timeout)
+	}
+	if ctxDeadline, has := ctx.Deadline(); has && (handshakeDeadline.IsZero() || ctxDeadline.Before(handshakeDeadline)) {
+		handshakeDeadline = ctxDeadline
+	}
+	if !handshakeDeadline.IsZero() {
+		_ = conn.SetDeadline(handshakeDeadline)
 	}
 	if d.HTTP {
 		err = d.httpConnect(conn, address)

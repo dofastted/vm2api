@@ -773,7 +773,7 @@ func (s *Server) resolveVia(ctx context.Context, rt *runtime, ex *exit, query []
 	if cacheable {
 		if reply, stale, ok := ex.cache.lookup(key, parsed, time.Now()); ok {
 			if stale {
-				s.startDNSRefresh(ex, key, parsed.ID, query)
+				s.startDNSRefresh(rt, ex, key, parsed.ID, query)
 			}
 			s.observeDNS(rt, reply)
 			return reply, nil
@@ -796,7 +796,7 @@ func (s *Server) observeDNS(rt *runtime, reply []byte) {
 	}
 }
 
-func (s *Server) startDNSRefresh(ex *exit, key dnsCacheKey, queryID uint16, query []byte) {
+func (s *Server) startDNSRefresh(rt *runtime, ex *exit, key dnsCacheKey, queryID uint16, query []byte) {
 	select {
 	case s.dnsSlots <- struct{}{}:
 	default:
@@ -820,6 +820,7 @@ func (s *Server) startDNSRefresh(ex *exit, key dnsCacheKey, queryID uint16, quer
 			return
 		}
 		ex.cache.store(key, queryID, reply, time.Now())
+		s.observeDNS(rt, reply)
 	}()
 }
 
@@ -849,10 +850,39 @@ func (e *exit) resolveUpstream(ctx context.Context, query []byte) ([]byte, error
 }
 
 func (e *exit) resolveOne(ctx context.Context, upstream string, query []byte) ([]byte, error) {
+	var (
+		reply []byte
+		err   error
+	)
 	if strings.HasPrefix(upstream, "https://") || strings.HasPrefix(upstream, "http://") {
-		return e.resolveDoH(ctx, upstream, query)
+		reply, err = e.resolveDoH(ctx, upstream, query)
+	} else {
+		reply, err = e.resolveDNSTCP(ctx, upstream, query)
 	}
-	return e.resolveDNSTCP(ctx, upstream, query)
+	if err != nil {
+		return nil, err
+	}
+	if err = validateUpstreamDNSReply(query, reply); err != nil {
+		return nil, err
+	}
+	return reply, nil
+}
+
+func validateUpstreamDNSReply(query, reply []byte) error {
+	if len(reply) < 12 {
+		return fmt.Errorf("short dns reply %d", len(reply))
+	}
+	if reply[2]&0x80 == 0 {
+		return errors.New("dns reply missing QR response flag")
+	}
+	if len(query) >= 2 && (reply[0] != query[0] || reply[1] != query[1]) {
+		return fmt.Errorf("dns reply txid %02x%02x != query %02x%02x", reply[0], reply[1], query[0], query[1])
+	}
+	switch rcode := dnsmessage.RCode(reply[3] & 0x0f); rcode {
+	case dnsmessage.RCodeServerFailure, dnsmessage.RCodeRefused:
+		return fmt.Errorf("dns upstream rcode %v", rcode)
+	}
+	return nil
 }
 
 func (e *exit) resolveDoH(ctx context.Context, upstream string, query []byte) ([]byte, error) {
@@ -902,7 +932,7 @@ func (e *exit) resolveDNSTCP(ctx context.Context, upstream string, query []byte)
 		return nil, err
 	}
 	size := int(binary.BigEndian.Uint16(hdr[:]))
-	if size <= 0 || size > 65535 {
+	if size < 12 || size > 65535 {
 		return nil, fmt.Errorf("bad dns tcp length %d", size)
 	}
 	body := make([]byte, size)
