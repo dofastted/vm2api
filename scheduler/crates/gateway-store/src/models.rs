@@ -477,6 +477,8 @@ pub struct VmRuntimeRecord {
     pub fingerprint_machine_id: Option<CompactString>,
     #[serde(default)]
     pub virtual_cwd: Option<String>,
+    #[serde(default)]
+    pub persona_preset: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

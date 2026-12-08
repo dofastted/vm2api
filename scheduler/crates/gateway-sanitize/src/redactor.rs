@@ -1003,7 +1003,7 @@ impl SseRedactionRestorer {
         }
         match event {
             FlatStreamEvent::ToolCallStart { call_id, name, .. } => {
-                *call_id = id_map.to_client_tool_id(call_id).to_owned();
+                *call_id = restore_tool_id_for_client(id_map, call_id);
                 *name = id_map.to_client_tool_name(name).to_owned();
             }
             FlatStreamEvent::TextDelta { index, text } => {
@@ -1026,7 +1026,7 @@ impl SseRedactionRestorer {
                 partial_json,
             } => {
                 if let Some(cid) = call_id {
-                    *cid = id_map.to_client_tool_id(cid).to_owned();
+                    *cid = restore_tool_id_for_client(id_map, cid);
                 }
                 let buf = self
                     .event_buffers
@@ -1036,7 +1036,7 @@ impl SseRedactionRestorer {
             }
             FlatStreamEvent::ToolCallEnd { index, call_id } => {
                 if let Some(cid) = call_id {
-                    *cid = id_map.to_client_tool_id(cid).to_owned();
+                    *cid = restore_tool_id_for_client(id_map, cid);
                 }
                 if let Some(mut rem) = self.event_buffers.remove(&StreamBufKey::ToolArgs(*index)) {
                     let tail = Self::flush_buf(&mut rem, id_map);
@@ -1048,6 +1048,16 @@ impl SseRedactionRestorer {
                         });
                     }
                 }
+            }
+            FlatStreamEvent::SealedThinking {
+                sealed:
+                    gateway_ir::SealedBlob::Opaque {
+                        proto: gateway_ir::VendorProto::Anthropic,
+                        payload,
+                    },
+                ..
+            } => {
+                restore_anthropic_opaque_tool_ids_with_seed(payload, id_map);
             }
             FlatStreamEvent::Stop { .. } | FlatStreamEvent::Error(_) => {
                 self.flush_remaining(id_map, flushed_before_terminal);
@@ -1181,6 +1191,44 @@ impl SseRedactionRestorer {
         let unmasked = id_map.unmask_redacted_text(&raw);
         let unmasked = id_map.restore_virtual_paths_in_text(&unmasked);
         id_map.restore_git_shas_in_text(&unmasked)
+    }
+}
+
+fn restore_tool_id_for_client(id_map: &AttemptIdMap, raw: &str) -> String {
+    let from_table = id_map.to_client_tool_id(raw);
+    if from_table != raw {
+        return from_table.to_owned();
+    }
+    if let Some(seed) = id_map.tool_id_seed() {
+        let unmapped = gateway_proto::tool_id::unmap_tool_use_id_from_account(seed, raw);
+        if unmapped != raw {
+            return unmapped;
+        }
+    }
+    raw.to_owned()
+}
+
+fn restore_anthropic_opaque_tool_ids_with_seed(val: &mut serde_json::Value, id_map: &AttemptIdMap) {
+    match val {
+        serde_json::Value::Object(map) => {
+            for key in ["id", "tool_use_id", "parent_tool_use_id"] {
+                if let Some(serde_json::Value::String(s)) = map.get_mut(key) {
+                    let restored = restore_tool_id_for_client(id_map, s);
+                    if restored != *s {
+                        *s = restored;
+                    }
+                }
+            }
+            if let Some(content) = map.get_mut("content") {
+                restore_anthropic_opaque_tool_ids_with_seed(content, id_map);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for elem in arr {
+                restore_anthropic_opaque_tool_ids_with_seed(elem, id_map);
+            }
+        }
+        _ => {}
     }
 }
 

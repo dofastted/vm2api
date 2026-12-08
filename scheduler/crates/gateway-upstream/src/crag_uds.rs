@@ -345,8 +345,8 @@ impl CragPromptSpec {
                     .unwrap_or_else(|| CRAG_CLI_IDENTITY.to_owned()),
                 in_system: false,
                 in_billing: true,
-                billing_key: Some("cch_identity".to_owned()),
-                billing_format: Some("kv".to_owned()),
+                billing_key: Some("prompt".to_owned()),
+                billing_format: Some("angle".to_owned()),
             },
             sections: CragPromptSectionsSpec::default(),
             caller_system: CragCallerSystemSpec {
@@ -392,7 +392,19 @@ impl CragPromptSpec {
                 in_system: self.identity.in_system,
                 in_billing: self.identity.in_billing,
                 billing_key: clean_short_spec_str(self.identity.billing_key.as_deref(), 64),
-                billing_format: clean_short_spec_str(self.identity.billing_format.as_deref(), 32),
+                billing_format: match clean_short_spec_str(
+                    self.identity.billing_format.as_deref(),
+                    32,
+                )
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+                {
+                    Some("bare") => Some("bare".to_owned()),
+                    Some("angle") => Some("angle".to_owned()),
+                    Some(_) if self.identity.in_billing => Some("angle".to_owned()),
+                    None if self.identity.in_billing => Some("angle".to_owned()),
+                    _ => None,
+                },
             },
             sections: CragPromptSectionsSpec {
                 core_prompt: self.sections.core_prompt,
@@ -514,14 +526,16 @@ impl CragDispatchRequest {
                         serde_json::json!({})
                     };
                 if let Some(obj) = body_val.as_object_mut() {
-                    if !spec.passthrough
-                        && spec.caller_system.policy == CragCallerSystemPolicy::Replace
-                        && matches!(
+                    let is_count_tokens = self.request_path.contains("count_tokens");
+                    if !is_count_tokens && !spec.passthrough {
+                        if spec.caller_system.policy == CragCallerSystemPolicy::Replace {
+                            obj.remove("system");
+                        } else if matches!(
                             spec.mode,
-                            CragPromptSpecMode::Official | CragPromptSpecMode::OfficialFull
-                        )
-                    {
-                        obj.remove("system");
+                            CragPromptSpecMode::Zero | CragPromptSpecMode::Custom
+                        ) {
+                            strip_official_boilerplate_from_body_system(obj);
+                        }
                     }
                     if !spec.passthrough {
                         obj.insert(
@@ -563,6 +577,68 @@ impl CragDispatchRequest {
         }
         buf.push(b'}');
         Ok(Bytes::from(buf))
+    }
+}
+
+fn strip_official_boilerplate_from_body_system(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    use gateway_proto::wire::anthropic::strip_official_boilerplate_from_text;
+    let Some(sys_val) = obj.get_mut("system") else {
+        return;
+    };
+    match sys_val {
+        serde_json::Value::String(s) => {
+            if let Some(cleaned) = strip_official_boilerplate_from_text(s) {
+                if cleaned.is_empty() {
+                    obj.remove("system");
+                } else {
+                    *s = cleaned;
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            let mut kept = Vec::with_capacity(arr.len());
+            for mut blk in std::mem::take(arr) {
+                if let Some(s) = blk.as_str() {
+                    match strip_official_boilerplate_from_text(s) {
+                        Some(cleaned) if cleaned.is_empty() => {}
+                        Some(cleaned) => kept.push(serde_json::Value::String(cleaned)),
+                        None => kept.push(blk),
+                    }
+                    continue;
+                }
+                if let Some(bobj) = blk.as_object_mut() {
+                    if bobj.get("type").and_then(serde_json::Value::as_str) == Some("text") {
+                        let txt = bobj
+                            .get("text")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        match strip_official_boilerplate_from_text(&txt) {
+                            Some(cleaned) if cleaned.is_empty() => continue,
+                            Some(cleaned) => {
+                                bobj.insert("text".to_owned(), serde_json::Value::String(cleaned));
+                            }
+                            None => {}
+                        }
+                    }
+                    if let Some(cc) = bobj
+                        .get_mut("cache_control")
+                        .and_then(serde_json::Value::as_object_mut)
+                    {
+                        cc.remove("scope");
+                    }
+                    kept.push(blk);
+                }
+            }
+            if kept.is_empty() {
+                obj.remove("system");
+            } else {
+                *arr = kept;
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1706,5 +1782,62 @@ mod tests {
         uds_task.abort();
         let _ = std::fs::remove_file(&uds_path);
         let _ = std::fs::remove_dir_all(&project_root);
+    }
+
+    #[test]
+    fn crag_prompt_spec_zero_uses_valid_angle_or_bare_never_kv_and_count_tokens_keeps_system() {
+        let zero = CragPromptSpec::zero(None);
+        assert_eq!(zero.mode, CragPromptSpecMode::Zero);
+        assert_eq!(zero.identity.billing_key.as_deref(), Some("prompt"));
+        assert_eq!(zero.identity.billing_format.as_deref(), Some("angle"));
+
+        // `sanitized()` MUST coerce stray `"kv"` to valid `"angle"`, while keeping `"bare"`.
+        let mut bad_zero = zero.clone();
+        bad_zero.identity.billing_format = Some("kv".to_owned());
+        assert_eq!(
+            bad_zero.sanitized().identity.billing_format.as_deref(),
+            Some("angle")
+        );
+        let mut bare_zero = zero.clone();
+        bare_zero.identity.billing_format = Some("bare".to_owned());
+        assert_eq!(
+            bare_zero.sanitized().identity.billing_format.as_deref(),
+            Some("bare")
+        );
+
+        // `build_crag_request_envelope`:
+        // 1. `count_tokens` keeps `body.system` intact even when `caller_system.policy == Replace`.
+        let fixed_c1 = CragPromptSpec::fixed_official(
+            CragPromptSpecMode::Official,
+            CragPromptSectionsSpec::default(),
+        );
+        let raw_body = br#"{"model":"claude-sonnet-5-5","system":[{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."},{"type":"text","text":"Custom rule"}],"messages":[{"role":"user","content":"hi"}]}"#;
+        let mut ct_req = sample_req(raw_body);
+        ct_req.request_path = DEFAULT_CRAG_COUNT_TOKENS_PATH.to_owned();
+        let ct_env = ct_req
+            .build_envelope_bytes_with_prompt_spec(Some(&fixed_c1), true)
+            .unwrap();
+        let ct_json: serde_json::Value = serde_json::from_slice(&ct_env).unwrap();
+        assert!(
+            ct_json["body"].get("system").is_some(),
+            "count_tokens MUST keep body.system for accurate token counting"
+        );
+
+        // 2. Normal `/v1/messages` with `Replace` removes `body.system` (delegated to CRAG).
+        let msg_req = sample_req(raw_body);
+        let msg_env = msg_req
+            .build_envelope_bytes_with_prompt_spec(Some(&fixed_c1), true)
+            .unwrap();
+        let msg_json: serde_json::Value = serde_json::from_slice(&msg_env).unwrap();
+        assert!(msg_json["body"].get("system").is_none());
+
+        // 3. `Zero` with `Preserve` strips official boilerplate from `body.system` while keeping custom text.
+        let zero_env = msg_req
+            .build_envelope_bytes_with_prompt_spec(Some(&zero), true)
+            .unwrap();
+        let zero_json: serde_json::Value = serde_json::from_slice(&zero_env).unwrap();
+        let zero_sys = zero_json["body"]["system"].as_array().unwrap();
+        assert_eq!(zero_sys.len(), 1);
+        assert_eq!(zero_sys[0]["text"], "Custom rule");
     }
 }

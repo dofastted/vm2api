@@ -1668,6 +1668,26 @@ async fn handle_agent_sessions_http(
     };
     let lower_sched_model = sched_model.to_ascii_lowercase();
     let allowed_models = api_key.effective_scheduler_allowed_models(sched_model.as_str());
+    let parent_session_id = body_json
+        .get("parent_session_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            parts
+                .headers
+                .get("x-claude-code-parent-session-id")
+                .or_else(|| parts.headers.get("x-parent-session-id"))
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(|parent_pub| {
+            CompactString::from(derive_scoped_kernel_session_id(
+                &tenant_principal,
+                parent_pub,
+            ))
+        });
     let acq_req = AcquireRequest {
         request_id: req_id.clone(),
         attempt_no: 1,
@@ -1691,7 +1711,7 @@ async fn handle_agent_sessions_http(
         machine_id: extract_device_id(&parts.headers, None),
         session_id: CompactString::from(kernel_session_id.as_str()),
         session_id_source: Some(CompactString::const_new("agent_sessions")),
-        parent_session_id: None,
+        parent_session_id: parent_session_id.clone(),
         is_ephemeral_probe: false,
         no_queue: false,
         is_admin_diagnostic: false,
@@ -1820,6 +1840,16 @@ async fn handle_agent_sessions_http(
         started_at,
     };
 
+    let mut outbound_body = body_json.clone();
+    if let (Some(scoped_parent), Some(obj)) =
+        (parent_session_id.as_ref(), outbound_body.as_object_mut())
+    {
+        obj.insert(
+            "parent_session_id".to_owned(),
+            serde_json::Value::String(scoped_parent.to_string()),
+        );
+    }
+
     let dispatch_req = AgentSessionDispatchRequest {
         request_id: req_id,
         public_session_id: public_session_id.clone(),
@@ -1828,7 +1858,7 @@ async fn handle_agent_sessions_http(
         model: (!requested_model.is_empty()).then_some(requested_model),
         stream: stream_flag,
         accept_header,
-        body: body_json,
+        body: outbound_body,
         timeout_ms,
         max_request_bytes: body_limit,
     };

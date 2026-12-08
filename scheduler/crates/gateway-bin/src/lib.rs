@@ -732,14 +732,19 @@ mod tests {
         // Start mock CRAG UDS listener enforcing `x-kin-internal-token` on `POST /internal/v1/spec/reload`.
         let crag_listener = UnixListener::bind(&crag_sock).unwrap();
         let crag_seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        // 0 = normal load from path, 1 = mismatch hash/rev, 2 = empty hash/rev
+        let mock_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let srv_seen = Arc::clone(&crag_seen);
+        let srv_mode = Arc::clone(&mock_mode);
         let crag_task = tokio::spawn(async move {
             while let Ok((stream, _)) = crag_listener.accept().await {
                 let store = Arc::clone(&srv_seen);
+                let mode = Arc::clone(&srv_mode);
                 tokio::spawn(async move {
                     let io = TokioIo::new(stream);
                     let svc = service_fn(move |req: http::Request<Incoming>| {
                         let store = Arc::clone(&store);
+                        let mode = Arc::clone(&mode);
                         async move {
                             let tok = req
                                 .headers()
@@ -749,13 +754,45 @@ mod tests {
                                 .to_owned();
                             let bytes = req.into_body().collect().await.unwrap().to_bytes();
                             let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
-                            store.lock().unwrap().push((tok, body));
+                            store.lock().unwrap().push((tok, body.clone()));
+                            let (rev, sha, ver) = match mode
+                                .load(std::sync::atomic::Ordering::SeqCst)
+                            {
+                                1 => (
+                                    "2026-12-06.00".to_owned(),
+                                    "deadbeef".to_owned(),
+                                    "2.1.337".to_owned(),
+                                ),
+                                2 => (String::new(), String::new(), "2.1.337".to_owned()),
+                                _ => {
+                                    if let Some(spec_path) =
+                                        body.get("path").and_then(Value::as_str)
+                                    {
+                                        match gateway_proto::spec::ClaudeCodeSpec::load_from_path(
+                                            std::path::Path::new(spec_path),
+                                        ) {
+                                            Ok(s) => (s.spec_revision, s.sha256, s.claude_version),
+                                            Err(_) => (
+                                                "invalid".to_owned(),
+                                                "invalid".to_owned(),
+                                                "0".to_owned(),
+                                            ),
+                                        }
+                                    } else {
+                                        (
+                                            "embedded".to_owned(),
+                                            "embedded".to_owned(),
+                                            "2.1.337".to_owned(),
+                                        )
+                                    }
+                                }
+                            };
                             let resp_bytes = serde_json::to_vec(&json!({
                                 "ok": true,
                                 "reloaded": true,
-                                "protocol_spec_version": "2.1.337",
-                                "protocol_spec_sha256": "deadbeef",
-                                "spec_revision": "2026-12-06.77",
+                                "protocol_spec_version": ver,
+                                "protocol_spec_sha256": sha,
+                                "spec_revision": rev,
                                 "source": "file:override"
                             }))
                             .unwrap();
@@ -956,12 +993,82 @@ mod tests {
         let uds_json: Value =
             serde_json::from_slice(&uds_resp.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
+        assert_eq!(uds_json["ok"], true);
+        assert_eq!(uds_json["reloaded"], true);
         assert_eq!(uds_json["spec_revision"], "2026-12-06.99");
         assert_eq!(uds_json["crag_slots"]["reloaded"], 1);
 
+        // 6. Slot revision/sha256 mismatch AND empty revision/sha256 MUST fail closed (`ok: false, reloaded: false`)!
+        for bad_mode in [1u8, 2u8] {
+            mock_mode.store(bad_mode, std::sync::atomic::Ordering::SeqCst);
+            let mismatch_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/internal/v1/spec/reload")
+                        .header("x-kin-internal-token", &token)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(mismatch_resp.status(), StatusCode::OK);
+            let mismatch_json: Value = serde_json::from_slice(
+                &mismatch_resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes(),
+            )
+            .unwrap();
+            assert_eq!(mismatch_json["ok"], false);
+            assert_eq!(mismatch_json["reloaded"], false);
+            assert_eq!(mismatch_json["crag_slots"]["reloaded"], 0);
+            assert_eq!(
+                mismatch_json["crag_slots"]["failed"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        mock_mode.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        // 7. Explicit missing override path MUST fail closed (`ok: false, reloaded: false`)
+        //    and keep active spec intact (`2026-12-06.99`).
+        let missing_path = tmp.join("missing-spec.json");
+        let missing_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/internal/v1/spec/reload")
+                    .header("x-kin-internal-token", &token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "path": missing_path.to_string_lossy().as_ref()
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::OK);
+        let missing_json: Value =
+            serde_json::from_slice(&missing_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(missing_json["ok"], false);
+        assert_eq!(missing_json["reloaded"], false);
+        assert_eq!(registry.spec().spec_revision, "2026-12-06.99");
+
         {
             let crag_hits = crag_seen.lock().unwrap();
-            assert_eq!(crag_hits.len(), 2);
+            assert_eq!(crag_hits.len(), 4);
             assert_eq!(crag_hits[0].0, "crag-slot-secret-tok");
             assert_eq!(
                 crag_hits[0].1["path"],
