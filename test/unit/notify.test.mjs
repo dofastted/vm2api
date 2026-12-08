@@ -5,7 +5,7 @@ import { createHmac } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { getTestPgUrl, openTestDatabase } from '../lib/pg-test-db.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { NotifyAuditRepo } from '../../src/lib/db/repos/notify-audit-repo.mjs'
 import {
@@ -2510,4 +2510,78 @@ test('operational mode avoids duplicate pipelines, P0 cooldown spam, and include
     inc.text,
     /主力调度池（3）: Anthropic · Max · a@x\.com、OpenAI · Plus · oai@x\.com、Google · Ultra · gem@x\.com/,
   )
+})
+
+test('NotifyAuditRepo preserves first_seen_at when omitted across sync and async PG18 upserts and guards blank fingerprints and NaN values', {
+  skip: !getTestPgUrl(),
+}, async () => {
+  const tdb = await openTestDatabase({ prefix: 'vm2api_notify_audit' })
+  try {
+    const { db, pgPool } = tdb
+    const repo = new NotifyAuditRepo(db, { pgPool })
+
+    // 1. Blank fingerprint guards in sync and async upsert/delete
+    assert.equal(repo.upsertIncidentState({ fingerprint: '   ' }), null)
+    assert.equal(await repo.upsertIncidentStateAsync({ fingerprint: '' }), null)
+    assert.equal(repo.deleteIncidentState('  '), false)
+    assert.equal(await repo.deleteIncidentStateAsync(''), false)
+
+    // 2. Sync upsert preserves original first_seen_at when omitted and normalizes NaN / fractional sent_count
+    const syncInit = repo.upsertIncidentState({
+      fingerprint: 'pool_empty:main',
+      event_type: 'pool_empty',
+      severity: 'p0',
+      state: 'firing',
+      first_seen_at: '2026-12-08T01:00:00.000Z',
+      last_seen_at: '2026-12-08T01:00:00.000Z',
+      last_sent_value: Number.NaN,
+      sent_count: 1.7,
+    })
+    assert.equal(syncInit.first_seen_at, '2026-12-08T01:00:00.000Z')
+    assert.equal(syncInit.last_sent_value, null)
+    assert.equal(syncInit.sent_count, 2)
+
+    const syncNext = repo.upsertIncidentState({
+      fingerprint: 'pool_empty:main',
+      event_type: 'pool_empty',
+      severity: 'p0',
+      state: 'resolved',
+      last_seen_at: '2026-12-08T02:15:00.000Z',
+      resolved_at: '2026-12-08T02:15:00.000Z',
+      sent_count: 2,
+    })
+    assert.equal(syncNext.first_seen_at, '2026-12-08T01:00:00.000Z')
+    assert.equal(syncNext.resolved_at, '2026-12-08T02:15:00.000Z')
+    assert.equal(repo.deleteIncidentState('  pool_empty:main  '), true)
+
+    // 3. Async PG18 upsert preserves original first_seen_at when omitted and updates when explicit
+    const asyncInit = await repo.upsertIncidentStateAsync({
+      fingerprint: 'pg_inc_1',
+      event_type: 'pool_empty',
+      severity: 'p0',
+      state: 'firing',
+      first_seen_at: '2026-12-08T01:00:00.000Z',
+      last_seen_at: '2026-12-08T01:00:00.000Z',
+      last_sent_value: Number.NaN,
+      sent_count: 2.6,
+    })
+    assert.equal(asyncInit.first_seen_at, '2026-12-08T01:00:00.000Z')
+    assert.equal(asyncInit.last_sent_value, null)
+    assert.equal(asyncInit.sent_count, 3)
+
+    const asyncNext = await repo.upsertIncidentStateAsync({
+      fingerprint: 'pg_inc_1',
+      event_type: 'pool_empty',
+      severity: 'p0',
+      state: 'resolved',
+      last_seen_at: '2026-12-08T02:30:00.000Z',
+      resolved_at: '2026-12-08T02:30:00.000Z',
+      sent_count: 3,
+    })
+    assert.equal(asyncNext.first_seen_at, '2026-12-08T01:00:00.000Z')
+    assert.equal(asyncNext.resolved_at, '2026-12-08T02:30:00.000Z')
+    assert.equal(await repo.deleteIncidentStateAsync(' pg_inc_1 '), true)
+  } finally {
+    await tdb.close()
+  }
 })
