@@ -284,7 +284,13 @@ export function createUsageProbeMonitor(opts = {}) {
       .then(async () => {
         try {
           const result = await withTimeout(Promise.resolve(opts.probeOne(vm)), config.timeout_ms)
-          const ok = result?.ok !== false
+          const ok =
+            Boolean(result) &&
+            typeof result === 'object' &&
+            result.ok !== false &&
+            result.data?.ok !== false &&
+            result.body?.ok !== false &&
+            !(Number(result.status) >= 400)
           if (ok) {
             backoff.delete(id)
             clearRetryTimer(id)
@@ -298,7 +304,8 @@ export function createUsageProbeMonitor(opts = {}) {
             })
             schedulePostImportRetry(id, reason, failures, delayMs, until)
           }
-          return { vm_id: id, ok, reason, source: result?.source || (ok ? 'oauth-usage' : null) }
+          const source = result?.source || result?.data?.source || (ok ? 'oauth-usage' : null)
+          return { vm_id: id, ok, reason, source: ok ? source : null }
         } catch (error) {
           const failures = (backoff.get(id)?.failures || 0) + 1
           const delayMs = Math.min(STALE_USAGE_PROBE_GAP_MS, retryBaseMs * 2 ** (failures - 1))

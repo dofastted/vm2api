@@ -146,6 +146,19 @@ export function createImportCommit(ctx) {
     }
   }
 
+  function probeIfTierUnconfirmed(vmId, fallbackMode = null) {
+    if (typeof ctx.probeUsageOne !== 'function') return
+    const currentVm = getVm(ctx.cfg.paths.project, vmId)
+    if (!currentVm) return
+    const src = String(
+      currentVm.account_tier_source ?? currentVm.claude?.account_tier_source ?? 'default',
+    ).toLowerCase()
+    if (src === 'profile' || src === 'usage') return
+    const effectiveMode = credentialModeOfVm(currentVm) || fallbackMode
+    if (!effectiveMode || !canOfficialUsage(effectiveMode)) return
+    Promise.resolve(ctx.probeUsageOne(vmId)).catch(() => {})
+  }
+
   function officialCcStatsHandler(vmId, accountUuid = null) {
     const startedAt = Date.now()
     const initialAccountId = accountUuid || getVm(ctx.cfg.paths.project, vmId)?.claude?.account_uuid || vmId
@@ -233,11 +246,8 @@ export function createImportCommit(ctx) {
         } catch (err) {
           warn(`applyVmConcurrency(${vmId})`, err)
         }
-      } else if (typeof ctx.probeUsageOne === 'function') {
-        const currentVm = getVm(ctx.cfg.paths.project, vmId)
-        if (currentVm && canOfficialUsage(credentialModeOfVm(currentVm))) {
-          Promise.resolve(ctx.probeUsageOne(vmId)).catch(() => {})
-        }
+      } else {
+        probeIfTierUnconfirmed(vmId)
       }
     }
   }
@@ -641,6 +651,10 @@ export function createImportCommit(ctx) {
       const ccUnsupported = !slotHost(existing).supports('official_cc')
       const skipCc = skipOfficialCc || ccUnsupported || !canOfficialCc(mode)
       const routingConfig = routing()
+      const scheduleCcBootstrap =
+        typeof ctx.scheduleOfficialCcBootstrap === 'function'
+          ? ctx.scheduleOfficialCcBootstrap
+          : scheduleOfficialCcBootstrap
       const officialCc = skipCc
         ? {
             scheduled: false,
@@ -650,14 +664,15 @@ export function createImportCommit(ctx) {
                 ? 'credential_edit'
                 : 'credential_mode_unsupported',
           }
-        : scheduleOfficialCcBootstrap({
+        : scheduleCcBootstrap({
             vmId,
             projectRoot: ctx.cfg.paths.project,
             force: true,
             collectIdentity: collectSlotIdentity,
             onStats: officialCcStatsHandler(vmId, existing.claude?.account_uuid),
+            onSettled: () => probeIfTierUnconfirmed(vmId, mode),
             routingFile: ctx.routingConfigPath,
-            config: routingConfig.official_cc,
+            config: routingConfig?.official_cc,
             credentialMode: mode,
             incomingOauth: {
               account_uuid: importedCredential.account_uuid,

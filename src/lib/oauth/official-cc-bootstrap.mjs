@@ -137,6 +137,7 @@ export function applyOfficialCcConfig(opts = {}, config = null) {
     runTurn: opts.runTurn,
     slotOauth: opts.slotOauth,
     retryDelayMs: opts.retryDelayMs,
+    onSettled: opts.onSettled,
   }
 }
 
@@ -1749,6 +1750,14 @@ export function scheduleOfficialCcBootstrap(opts = {}) {
         })
       } catch {}
       return { ok: false, error: String(error.message || error).slice(0, 300) }
+    })
+    .then(async (res) => {
+      if (typeof merged.onSettled === 'function') {
+        try {
+          await merged.onSettled(res)
+        } catch {}
+      }
+      return res
     })
     .finally(() => {
       if (running.get(vmId) === job) running.delete(vmId)
