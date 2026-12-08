@@ -1,5 +1,26 @@
 # Changelog
 
+## 2.0.106 — 2026-12-09 · worker 加固：代理握手期限与 OAuth 刷新 singleflight、凭据类型切换清理与上游 DNS 应答校验、CONNECT 目标校验与证书与连接排空、配置去空白与 SIGHUP（#3336, #3355, #3394, #3415）
+
+- **本版只改 `worker/` 的 Go 源码，不重钉载荷**：amd64 控制面镜像里的 `kin-worker`、`kin-egress`、`kin-slot-gate` 来自 `deploy/payload.json` 钉选，所以这些修复要等随后重钉载荷的版本才进入 amd64 线上二进制；ARM64 控制面镜像（`deploy/Dockerfile.arm64-control`）从源码构建，随本版即带上。
+- **代理握手期限、OAuth 刷新 singleflight、HTTP 客户端超时**（#3336）：
+  - 改前：握手总期限不取拨号超时与 ctx 期限中较早者；OAuth 刷新 singleflight 在首个等待者取消时连带取消后续等待者的刷新；OAuth 与 refuse 的 HTTP 客户端没有设置 `http.Client.Timeout`。
+  - 改后：握手期限取 `min(拨号超时, ctx 期限)`，代理 scheme 大小写不敏感；仍有等待者时刷新不被首个等待者的取消打断，最后一个等待者离开才取消；强制刷新的调用者加入未强制的在途刷新时，等它结束后再强制一次；两类客户端设置 `Timeout`。
+  - 手破 5 项全部被拦下。
+- **凭据类型切换清理、授权回调 `state` 校验、上游 DNS 应答校验**（#3355）：
+  - 改前：写凭据时 `anthropicApiKey` 与 OAuth 块互相残留；授权回调不核对 `state`；上游 DNS 应答不校验 QR 位、事务 ID、rcode，SERVFAIL / REFUSED 被当正常应答转给客户端并缓存；后台刷新不触发应答观测。
+  - 改后：按文档类型读写对应块并清理另一块，世代号取两层最大值；`state` 不一致返回 `authorize_state_mismatch`，`session_key` 含空白或 `;=`、全零 `org_uuid` 被拒；上游应答需 QR 位置位、事务 ID 一致、rcode 不是 SERVFAIL / REFUSED，否则换下一个上游，TCP 长度前缀下限改为 12；后台刷新写缓存后调用 `observeDNS`。
+  - 影响提示：上游返回 SERVFAIL / REFUSED 时 egress 换下一个上游，全部失败才返回错误。
+  - 已知缺口：手破 12 项拦下 8 项、存活 4 项（`anthropicApiKey` 块的类型限定、旧蛇形键 `access_token` 清理、QR 位校验、后台刷新观测各无用例）。
+- **CONNECT 目标校验、域名表驱逐、slotgate 证书与连接排空**（#3394）：
+  - 改前：CONNECT 目标含控制字符或空白时会被写进请求行；域名表按最早过期驱逐，高共享 CDN IP 会被短 TTL 子域名提前挤掉；缓存证书不核对有效期，取消时不关闭在途连接；`truncate` 可能切在 UTF-8 字符中间。
+  - 改后：`validateConnectTarget` 拒绝控制字符 / 空白 / 空 host / 空 port；驱逐按 IP 下所有域名的最大过期时间，同时间按 IP 字典序决胜；缓存证书须在有效期内，写盘 `Sync`；slotgate 登记在途连接（含上游连接），取消时关闭；`truncate` 按字符边界。
+  - 已知缺口：手破 9 项拦下 4 项、存活 5 项（驱逐同时间决胜、缓存证书生效起点、上游连接取消时关闭无用例；另两项是冗余防线）。
+- **配置去空白、代理端口范围、无 `--config` 的 SIGHUP、guard-probe 免配置、UTF-8 截断**（#3415）：配置字段统一去首尾空白；`proxy_url` 端口须在 1–65535；`kin-egress` 不带 `--config` 时也拦住 SIGHUP（无路径时忽略）；guard-probe 不再要求 `--config`；OAuth 响应截断丢弃不完整 UTF-8 尾部并替换非法字节；新增三个可选的字节上限环境变量（默认 0，沿用内置默认）。手破 6 项全部被拦下。
+- **验证**：
+  - 验证树为 `origin/dev`（`6e2201fa8`）再合入这 4 个 PR（无冲突，`worker/` 25 个文件）；批次 1–4 不涉及 `worker/`：`gofmt -l worker`、`node scripts/check-gofmt.mjs`、`go vet ./...` 通过；`go test -race -count=1 ./...` 除基线的 `TestServeDNSAcceptsPacketsLargerThan4096`（WSL UDP 回环 1472 字节上限）外全部通过，加 `-skip` 后 `internal/egress` 通过。
+  - 未验证：重钉后的二进制；真实代理握手与真实 OAuth 端点；真实上游 SERVFAIL；`ph24`；ARM64 烟测。
+
 ## 2.0.105 — 2026-12-09 · Rust 调度器 `pool_exhausted` 错误归类为本地 `pool_unavailable`、包导入与重建默认槽位权重对齐为 10、Gemini 零 token 本地工具排空轮响应头（#3529, #3552, #3600，接管 #3453）
 
 - **Rust 调度器池耗尽错误归类**（#3529）：
