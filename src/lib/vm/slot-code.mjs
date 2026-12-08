@@ -8,9 +8,9 @@
  * Instead, `slot_code` acts as the stable human-facing identifier across panel
  * lists, logs, filters, and historical usage hydration.
  */
-import { getDb, withTransaction } from '../db/database.mjs'
+import { getDb, getPgPool, isDbOpen, withTransaction } from '../db/database.mjs'
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
-import { SlotIdentitiesRepo } from '../db/repos/slot-identities-repo.mjs'
+import { SlotIdentitiesRepo, listSlotIdentitiesByIdsPgAsync } from '../db/repos/slot-identities-repo.mjs'
 import { normalizeVmKind } from './vm-kind.mjs'
 
 export const SLOT_CODE_SEQ_SETTING_KEY = 'slot_code_seq'
@@ -211,11 +211,27 @@ function normalizeCounterMap(raw, dbMax = {}) {
 /**
  * Create the SSOT Slot Identity Registry backed by `slot_identities` and
  * `settings['slot_code_seq']`.
- * @param {{ db?: object, settingsRepo?: SettingsRepo, slotIdentitiesRepo?: SlotIdentitiesRepo }} [opts]
+ * @param {{ db?: object, pgPool?: import('pg').Pool|null, settingsRepo?: SettingsRepo, slotIdentitiesRepo?: SlotIdentitiesRepo }} [opts]
  */
-export function createSlotIdentityRegistry({ db = getDb(), settingsRepo = null, slotIdentitiesRepo = null } = {}) {
+export function createSlotIdentityRegistry({
+  db = getDb(),
+  pgPool = undefined,
+  settingsRepo = null,
+  slotIdentitiesRepo = null,
+} = {}) {
   const repo = slotIdentitiesRepo || new SlotIdentitiesRepo(db)
   const settings = settingsRepo || new SettingsRepo(db)
+
+  function resolvePgPool(override = null) {
+    if (override && typeof override.query === 'function') return override
+    if (pgPool !== undefined) return pgPool && typeof pgPool.query === 'function' ? pgPool : null
+    if (db?.pgPool && typeof db.pgPool.query === 'function') return db.pgPool
+    if (db?.engine === 'postgres' && isDbOpen() && db === getDb()) {
+      const pool = getPgPool()
+      if (pool && typeof pool.query === 'function') return pool
+    }
+    return null
+  }
 
   /** @type {Map<string, object>} */
   const bySlotId = new Map()
@@ -288,6 +304,109 @@ export function createSlotIdentityRegistry({ db = getDb(), settingsRepo = null, 
     const key = cleanStr(idOrSlotId)
     if (!key) return null
     return getBySlotId(key) || getByRawId(key) || (key.startsWith('gemini:') ? getByRawId(rawIdFromSlotId(key)) : null)
+  }
+
+  function parseLookupItem(item) {
+    if (item && typeof item === 'object') {
+      const key = cleanStr(item.id ?? item.slot_id ?? item.slotId ?? item.raw_id ?? item.rawId)
+      if (!key) return null
+      const provider = normalizeSlotProvider(item)
+      const canonical = provider ? canonicalSlotId(key, provider) : key
+      const raw = rawIdFromSlotId(canonical)
+      return { key, canonical, raw }
+    }
+    const key = cleanStr(item)
+    if (!key) return null
+    const canonical = key.startsWith('gemini-') || key.startsWith('gemini:') ? canonicalSlotId(key, 'gemini') : key
+    const raw = rawIdFromSlotId(canonical)
+    return { key, canonical, raw }
+  }
+
+  function lookupCachedIdentity({ key, canonical, raw }) {
+    return (
+      bySlotId.get(key) ||
+      (canonical !== key ? bySlotId.get(canonical) : null) ||
+      byRawId.get(key) ||
+      (raw !== key ? byRawId.get(raw) : null) ||
+      null
+    )
+  }
+
+  /**
+   * Batch-prefetch slot identities for a list of VM objects or slot IDs in 1 async
+   * PG18 query (`ANY($1::text[])`, `0 Atomics.wait`), warming the in-process maps
+   * and returning `Map<id, row|null>` so callers avoid per-VM sync `repo.get()` even
+   * for unregistered slots. Falls back to sync `repo` when `pgPool` is unavailable.
+   * @param {Array<string|object>} items
+   * @param {{ force?: boolean, pgPool?: import('pg').Pool|null }} [opts]
+   * @returns {Promise<Map<string, object|null>>}
+   */
+  async function prefetchSlotIdentitiesAsync(items = [], { force = false, pgPool: overridePool = null } = {}) {
+    const result = new Map()
+    const missing = []
+    const seenKeys = new Set()
+    const queryIds = new Set()
+
+    for (const item of items || []) {
+      const parsed = parseLookupItem(item)
+      if (!parsed || seenKeys.has(parsed.key)) continue
+      seenKeys.add(parsed.key)
+      if (!force) {
+        const cached = lookupCachedIdentity(parsed)
+        if (cached) {
+          result.set(parsed.key, cached)
+          continue
+        }
+      }
+      missing.push(parsed)
+      queryIds.add(parsed.key)
+      if (parsed.canonical) queryIds.add(parsed.canonical)
+      if (parsed.raw) queryIds.add(parsed.raw)
+    }
+
+    if (!missing.length) return result
+
+    const pool = resolvePgPool(overridePool)
+    if (pool) {
+      const fetched = await listSlotIdentitiesByIdsPgAsync(pool, [...queryIds])
+      const uniqueRows = [...new Set(fetched.values())]
+      // Cache inactive rows before active rows so `byRawId` retains the active identity.
+      for (const row of uniqueRows) {
+        if (!row.active) cacheRow(row)
+      }
+      for (const row of uniqueRows) {
+        if (row.active) cacheRow(row)
+      }
+      for (const parsed of missing) {
+        const row =
+          fetched.get(parsed.key) ||
+          (parsed.canonical !== parsed.key ? fetched.get(parsed.canonical) : null) ||
+          (parsed.raw !== parsed.key ? fetched.get(parsed.raw) : null) ||
+          null
+        result.set(parsed.key, row)
+      }
+      return result
+    }
+
+    for (const parsed of missing) {
+      let row = null
+      if (force) {
+        row =
+          repo.get(parsed.key) ||
+          (parsed.canonical !== parsed.key ? repo.get(parsed.canonical) : null) ||
+          repo.getByRawId(parsed.key) ||
+          (parsed.raw !== parsed.key ? repo.getByRawId(parsed.raw) : null) ||
+          null
+        if (row) cacheRow(row)
+      } else {
+        row =
+          resolveSlotIdentity(parsed.key) ||
+          (parsed.canonical !== parsed.key ? resolveSlotIdentity(parsed.canonical) : null) ||
+          null
+      }
+      result.set(parsed.key, row)
+    }
+    return result
   }
 
   function ensureSlot({
@@ -589,6 +708,7 @@ export function createSlotIdentityRegistry({ db = getDb(), settingsRepo = null, 
     getByRawId,
     getByCode,
     resolveSlotIdentity,
+    prefetchSlotIdentitiesAsync,
     listActive,
     listAll,
     getCounters: readCounters,

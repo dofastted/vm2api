@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { opsSince } from '@/lib/ops-window'
 import type { ExportOptions } from './export-dialog'
 import { exportQuery } from './export-query'
 
@@ -78,5 +79,30 @@ describe('log export query', () => {
     )
     expect(qs.get('start_time')).not.toBe('2026-01-01T00:00:00.000Z')
     expect(qs.get('end_time')).toBe('2026-01-02T00:00:00.000Z')
+  })
+
+  describe('opsSince 5-minute bucket alignment', () => {
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    it('keeps opsSince(1h) stable across minutes inside the same 5-minute bucket', () => {
+      vi.useFakeTimers()
+      vi.setSystemTime(new Date('2026-06-01T10:01:12.345Z'))
+      const first = opsSince('1h')
+      expect(first).toBe('2026-06-01T09:00:00.000Z')
+      expect(opsSince()).toBe(first)
+
+      vi.setSystemTime(new Date('2026-06-01T10:04:59.999Z'))
+      expect(opsSince('1h')).toBe(first)
+      expect(
+        exportQuery({ ...base, window: '1h' }, {}, []).get('start_time')
+      ).toBe(first)
+
+      vi.setSystemTime(new Date('2026-06-01T10:05:00.000Z'))
+      expect(opsSince('1h')).toBe('2026-06-01T09:05:00.000Z')
+      expect(opsSince('6h')).toBe('2026-06-01T04:05:00.000Z')
+      expect(opsSince('24h')).toBe('2026-05-31T10:05:00.000Z')
+    })
   })
 })

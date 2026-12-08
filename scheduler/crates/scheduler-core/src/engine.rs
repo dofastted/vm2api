@@ -195,6 +195,11 @@ impl SchedulerEngine {
         self.config.load().get_pool(pool_id).is_some()
     }
 
+    #[inline]
+    pub fn config_snapshot(&self) -> Arc<IndexedSnapshot> {
+        self.config.load_full()
+    }
+
     fn next_lease_id(&self) -> LeaseId {
         let seq = self.lease_seq.fetch_add(1, Ordering::Relaxed);
         CompactString::from(format!(
@@ -379,7 +384,7 @@ impl SchedulerEngine {
 
         for node in &req.config_snapshot.nodes {
             let rt = self.get_or_ensure_node_state(&node.node_key);
-            rt.set_cfg_max_concurrency(node.capacity.max_concurrency);
+            rt.apply_config_sync(node.capacity.max_concurrency);
             health::mark_provider_healthy(&self.provider_last_healthy, node.provider, now);
         }
 
@@ -502,6 +507,10 @@ impl SchedulerEngine {
             }
             telemetry_loaded += 1;
         }
+
+        // 6. Hydrate persisted daily session creations (cross-day session continuation)
+        self.daily_ledger
+            .hydrate_creations(&req.daily_session_creations, &daily_tz, now);
 
         self.bootstrapped.store(true, Ordering::Release);
         self.config_notify.notify_waiters();
@@ -633,6 +642,62 @@ impl SchedulerEngine {
         (sticky_loaded, penalties_loaded)
     }
 
+    /// Hydrate persisted `vm_daily_session_creations` rows directly from DB without marking dirty.
+    pub fn hydrate_daily_session_creations(
+        &self,
+        creations: &[scheduler_proto::DailySessionCreationDto],
+        now_ms: u64,
+    ) -> usize {
+        let now = if now_ms == 0 { self.now_ms() } else { now_ms };
+        let snap = self.config.load();
+        let tz = snap
+            .raw
+            .anthropic_quota
+            .as_ref()
+            .map(|q| q.quota.daily_session_gate.reset_timezone.as_str())
+            .unwrap_or("UTC");
+        self.daily_ledger.hydrate_creations(creations, tz, now)
+    }
+
+    /// Resolve all configured `NodeKey`s where `session_id` was committed within the 7-day
+    /// daily-session retention window (server-verified cross-day continuation).
+    pub fn continuing_node_keys_for_session(
+        &self,
+        session_id: &str,
+        platform: Option<&str>,
+    ) -> Vec<NodeKey> {
+        let now = self.now_ms();
+        let entries = self
+            .daily_ledger
+            .committed_entries_for_session(session_id, platform, now);
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let snap = self.config.load();
+        let mut out: Vec<NodeKey> = Vec::new();
+        for (plat, acc_key, vm_id) in entries {
+            let mut matched_cfg = false;
+            for node in &snap.raw.nodes {
+                if platform_for_node_type(node.node_type).eq_ignore_ascii_case(plat.as_str())
+                    && DailySessionLedger::account_key(node) == acc_key
+                {
+                    if !out.contains(&node.node_key) {
+                        out.push(node.node_key.clone());
+                    }
+                    matched_cfg = true;
+                }
+            }
+            if !matched_cfg && !vm_id.is_empty() {
+                if let Some(nk) = format_node_key_for_platform(plat.as_str(), vm_id.as_str()) {
+                    if !out.contains(&nk) {
+                        out.push(nk);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// `/internal/v1/config/sync`: Atomic higher-version snapshot replacement via `ArcSwap`.
     pub fn sync_config(&self, mut req: ConfigSyncRequest) -> ConfigSyncResponse {
         let cur = self.config.load();
@@ -649,7 +714,7 @@ impl SchedulerEngine {
         req.config_snapshot.config_version = req.config_version;
         for node in &req.config_snapshot.nodes {
             let rt = self.get_or_ensure_node_state(&node.node_key);
-            rt.set_cfg_max_concurrency(node.capacity.max_concurrency);
+            rt.apply_config_sync(node.capacity.max_concurrency);
             self.provider_last_healthy
                 .entry(node.provider)
                 .or_insert_with(|| AtomicU64::new(now));
@@ -938,9 +1003,11 @@ impl SchedulerEngine {
 
         // 2. Apply failure attribution & poison detection BEFORE waking waiters on the failed node
         //    so any new cooldown/sink is already visible to woken waiters!
+        let failure_snap = self.config.load();
         if let FailureVerdict::PoisonAbort(reason) = health::apply_failure(
             &old_lease,
             &req.failure,
+            Some(failure_snap.as_ref()),
             &self.nodes,
             &self.poison_tracker,
             &self.provider_last_healthy,
@@ -1875,31 +1942,6 @@ impl SchedulerEngine {
                 node.quota_override.clone()
             };
 
-            let tier_max_conc = if node.node_type == NodeType::ClaudeVm {
-                snap.raw
-                    .anthropic_quota
-                    .as_ref()
-                    .map(|p| {
-                        p.resolve_tier_policy(effective_plan_tier.as_deref())
-                            .max_concurrency
-                    })
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            let tier_max_rpm = if node.node_type == NodeType::ClaudeVm {
-                snap.raw
-                    .anthropic_quota
-                    .as_ref()
-                    .map(|p| {
-                        p.resolve_tier_policy(effective_plan_tier.as_deref())
-                            .max_rpm
-                    })
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-
             // Live gate re-check atomically inside `NodeMutable` lock (covers queued wakeups & races!)
             let group_keys = admission::applicable_gemini_group_keys(
                 req.model_group.as_deref(),
@@ -1971,11 +2013,9 @@ impl SchedulerEngine {
                 return None;
             }
 
-            // Concurrency & kernel-saturation limit
-            let mut eff_max_concurrency = st.effective_max_concurrency(cap);
-            if tier_max_conc > 0 {
-                eff_max_concurrency = eff_max_concurrency.min(tier_max_conc);
-            }
+            // Concurrency & kernel-saturation limit (SSOT: `node.capacity` already resolves
+            // inherited tier defaults vs. per-slot overrides, matching `admission` / `live_snapshot`).
+            let eff_max_concurrency = st.effective_max_concurrency(cap);
             if (!is_admin_pin && st.kernel_busy)
                 || eff_max_concurrency == 0
                 || st.effective_in_flight() >= eff_max_concurrency
@@ -2010,13 +2050,7 @@ impl SchedulerEngine {
                     }
                 }
 
-                let eff_max_rpm = match (cap.max_rpm, tier_max_rpm) {
-                    (Some(c), t) if t > 0 => Some(c.min(t)),
-                    (Some(c), _) => Some(c),
-                    (None, t) if t > 0 => Some(t),
-                    (None, _) => None,
-                };
-                if let Some(max_rpm) = eff_max_rpm {
+                if let Some(max_rpm) = cap.max_rpm {
                     st.prune_rpm(now);
                     if (st.rpm_ring.len() as u32) >= max_rpm {
                         return None;
@@ -2925,13 +2959,20 @@ impl SchedulerEngine {
                 .as_ref()
                 .map(|q| q.quota.daily_session_gate.reset_timezone.as_str())
                 .unwrap_or("UTC");
-            self.daily_ledger.commit(
+            let platform = platform_for_node_type(lease_snapshot.node_type);
+            if let Some(dto) = self.daily_ledger.commit_with_record(
+                platform,
                 acc_key,
+                lease_snapshot.node_id.as_str(),
                 &lease_snapshot.lease_id,
                 &lease_snapshot.session_key.session_id,
                 tz,
                 now,
-            );
+            ) {
+                if !lease_snapshot.is_ephemeral_probe {
+                    self.delta_ring.record_daily_session_creation(dto);
+                }
+            }
         }
 
         if !lease_snapshot.is_ephemeral_probe {
@@ -3090,6 +3131,7 @@ impl SchedulerEngine {
                 retry_after_sec: req.retry_after_sec,
                 quota_headers: req.quota_headers,
                 cooldown_scope: req.cooldown_scope,
+                exit_id: req.exit_id,
             })
         } else {
             if let Some(qh) = req.quota_headers {
@@ -3216,9 +3258,11 @@ impl SchedulerEngine {
                     }));
             if outcome != ReleaseOutcome::Aborted && !is_post_commit_timeout {
                 if let Some(f) = failure {
+                    let failure_snap = self.config.load();
                     health::apply_failure(
                         &lease,
                         f,
+                        Some(failure_snap.as_ref()),
                         &self.nodes,
                         &self.poison_tracker,
                         &self.provider_last_healthy,
@@ -3796,7 +3840,7 @@ impl SchedulerEngine {
                     node_id: cand.node_id.clone(),
                     rank: Some(idx as u32),
                     tier: cand.effective_weight_tier,
-                    sub_bucket: tier_rank::health_sub_bucket(m),
+                    sub_bucket: tier_rank::candidate_sub_bucket(cand),
                     in_flight: m.in_flight,
                     max_concurrency: m.max_concurrency,
                     active_sessions: m.active_sessions,
@@ -3829,7 +3873,7 @@ impl SchedulerEngine {
                     node_id,
                     rank: None,
                     tier,
-                    sub_bucket: tier_rank::health_sub_bucket(&m),
+                    sub_bucket: tier_rank::health_sub_bucket_with_quota(&m, false),
                     in_flight: m.in_flight,
                     max_concurrency: m.max_concurrency,
                     active_sessions: m.active_sessions,
@@ -4018,4 +4062,33 @@ fn infer_node_type_from_key(node_key: &str) -> Option<NodeType> {
     } else {
         None
     }
+}
+
+fn platform_for_node_type(node_type: NodeType) -> &'static str {
+    match node_type {
+        NodeType::ClaudeVm => "anthropic",
+        NodeType::CodexVm => "openai",
+        NodeType::GeminiEnv => "gemini",
+        NodeType::ApiEndpoint => "api",
+    }
+}
+
+fn format_node_key_for_platform(platform: &str, vm_id: &str) -> Option<NodeKey> {
+    if vm_id.is_empty() {
+        return None;
+    }
+    let prefix = if platform.eq_ignore_ascii_case("anthropic")
+        || platform.eq_ignore_ascii_case("claude")
+    {
+        "claude_vm"
+    } else if platform.eq_ignore_ascii_case("openai") || platform.eq_ignore_ascii_case("codex") {
+        "codex_vm"
+    } else if platform.eq_ignore_ascii_case("gemini") || platform.eq_ignore_ascii_case("google") {
+        "gemini_env"
+    } else if platform.eq_ignore_ascii_case("api") {
+        "api_endpoint"
+    } else {
+        return None;
+    };
+    Some(NodeKey::from(format!("{prefix}:{vm_id}")))
 }

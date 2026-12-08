@@ -1,0 +1,374 @@
+use async_trait::async_trait;
+use bytes::Bytes;
+use compact_str::CompactString;
+use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate};
+use gateway_store::{
+    ApiEndpointRecord, ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, DrainStats,
+    FleetSnapshotStore, InflightMeta, LogSink, RequestAttemptRow, RequestDebugRow, RoutingSnapshot,
+    StoreError, UsageLogRow, VmRuntimeRecord,
+};
+use gateway_upstream::{
+    ApiDirectClient, CragUdsClient, EnabledTargetPlatforms, FailoverRunner, InboundEndpointKind,
+    UnifiedExecutionOutcome, UnifiedRequestContext,
+};
+use http::{HeaderMap, HeaderValue, StatusCode};
+use parking_lot::RwLock;
+use scheduler_core::{EngineOptions, SchedulerEngine};
+use scheduler_proto::{
+    BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig, NodeType,
+    PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+struct NoopAuthStore;
+
+#[async_trait]
+impl AuthStore for NoopAuthStore {
+    async fn authenticate_api_key(
+        &self,
+        _raw_key: &str,
+    ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+        Ok(None)
+    }
+
+    async fn acquire_concurrency(
+        &self,
+        api_key_id: &str,
+        _max_concurrency: u32,
+    ) -> Result<ConcurrencyPermit, StoreError> {
+        Ok(ConcurrencyPermit::new(api_key_id, "slot-1", None))
+    }
+
+    async fn record_billing_delta(&self, _delta: BillingDelta) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+struct LiveRoutingFleetStore {
+    routing: RwLock<Value>,
+}
+
+impl LiveRoutingFleetStore {
+    fn new(initial: Value) -> Self {
+        Self {
+            routing: RwLock::new(initial),
+        }
+    }
+
+    fn set_routing(&self, next: Value) {
+        *self.routing.write() = next;
+    }
+}
+
+impl FleetSnapshotStore for LiveRoutingFleetStore {
+    fn routing(&self) -> Arc<RoutingSnapshot> {
+        Arc::new(RoutingSnapshot {
+            version: 1,
+            loaded_at_ms: 0,
+            raw: self.routing.read().clone(),
+        })
+    }
+
+    fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+        None
+    }
+
+    fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+        Vec::new()
+    }
+
+    fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
+        None
+    }
+
+    fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+        Vec::new()
+    }
+
+    fn read_token_cached(&self, _path: &std::path::Path) -> Result<Arc<str>, StoreError> {
+        Err(StoreError::NotFound("unused".into()))
+    }
+}
+
+struct NoopLogSink;
+
+#[async_trait]
+impl LogSink for NoopLogSink {
+    fn enqueue_usage(&self, _row: UsageLogRow) {}
+    fn enqueue_attempt(&self, _row: RequestAttemptRow) {}
+    fn enqueue_debug(&self, _row: RequestDebugRow) {}
+    fn mark_inflight(&self, _request_id: &str, _meta: &InflightMeta) {}
+    fn clear_inflight(&self, _request_id: &str) {}
+    async fn drain(&self, _timeout: std::time::Duration) -> Result<DrainStats, StoreError> {
+        Ok(DrainStats::default())
+    }
+}
+
+struct AllowAllLicense;
+
+impl CragLicenseVerifier for AllowAllLicense {
+    fn check_slot(
+        &self,
+        _project_root: &std::path::Path,
+        _vm: &VmRuntimeRecord,
+        _now_sec: i64,
+    ) -> CragLicenseVerdict {
+        CragLicenseVerdict::Allowed
+    }
+}
+
+fn managed_all_key() -> ApiKeyAuthRecord {
+    ApiKeyAuthRecord {
+        id: CompactString::const_new("ak-routing-test"),
+        role: CompactString::const_new("user"),
+        status: CompactString::const_new("active"),
+        rate_multiplier: 1.0,
+        ..Default::default()
+    }
+}
+
+fn build_runner(fleet: Arc<LiveRoutingFleetStore>) -> (Arc<SchedulerEngine>, FailoverRunner) {
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.set_dataplane_owned_node_types(&[NodeType::CodexVm, NodeType::GeminiEnv]);
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-rg"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![
+                BackendNodeConfig {
+                    node_key: CompactString::const_new("codex_vm:cvm-1"),
+                    node_type: NodeType::CodexVm,
+                    node_id: CompactString::const_new("cvm-1"),
+                    provider: Provider::Openai,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 9,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 2,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                },
+                BackendNodeConfig {
+                    node_key: CompactString::const_new("gemini_env:genv-1"),
+                    node_type: NodeType::GeminiEnv,
+                    node_id: CompactString::const_new("genv-1"),
+                    provider: Provider::Google,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 9,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 2,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                },
+            ],
+            pools: vec![
+                PoolConfig {
+                    id: CompactString::const_new("__virtual_codex__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("codex_vm:cvm-1"),
+                        node_type: NodeType::CodexVm,
+                        node_id: CompactString::const_new("cvm-1"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("__virtual_gemini__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("gemini_env:genv-1"),
+                        node_type: NodeType::GeminiEnv,
+                        node_id: CompactString::const_new("genv-1"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+    });
+
+    let fleet_trait: Arc<dyn FleetSnapshotStore> = fleet;
+    let crag = Arc::new(CragUdsClient::new(
+        PathBuf::from("/nonexistent"),
+        Arc::clone(&fleet_trait),
+        Arc::new(AllowAllLicense),
+    ));
+    let runner = FailoverRunner::new(
+        Arc::clone(&engine),
+        Arc::new(NoopAuthStore),
+        fleet_trait,
+        Arc::new(NoopLogSink),
+        Arc::new(NoopPreDispatchGate),
+        crag,
+        Arc::new(ApiDirectClient::default()),
+    );
+    (engine, runner)
+}
+
+#[tokio::test]
+async fn execute_unified_enforces_live_codex_and_gemini_routing_gates_pre_dispatch() {
+    let fleet = Arc::new(LiveRoutingFleetStore::new(json!({})));
+    let (_engine, runner) = build_runner(Arc::clone(&fleet));
+
+    // 1. Default `codex.clients.claude_code = "reject"` blocks Claude Code UA calling Codex on `/v1/responses`.
+    let mut cc_headers = HeaderMap::new();
+    cc_headers.insert(
+        "user-agent",
+        HeaderValue::from_static("claude-cli/2.1.337 (external, cli)"),
+    );
+    let outcome = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-cc-codex"),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: cc_headers,
+            raw_body: Bytes::from_static(br#"{"model":"gpt-5.4","input":"hello"}"#),
+            api_key: managed_all_key(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .expect("execute_unified");
+    let UnifiedExecutionOutcome::Immediate(resp) = outcome else {
+        panic!("expected immediate 403 rejection");
+    };
+    assert_eq!(resp.status, StatusCode::FORBIDDEN);
+    let body_json: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body_json["error"]["code"], "client_not_allowed");
+
+    // 2. Live `codex.enabled = false` blocks `/v1/responses` with 400 `codex_disabled`.
+    fleet.set_routing(json!({ "codex": { "enabled": false } }));
+    let outcome = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-codex-off"),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(br#"{"model":"gpt-5.4","input":"hello"}"#),
+            api_key: managed_all_key(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .expect("execute_unified");
+    let UnifiedExecutionOutcome::Immediate(resp) = outcome else {
+        panic!("expected immediate 400 rejection");
+    };
+    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+    let body_json: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body_json["error"]["code"], "codex_disabled");
+
+    // 3. Live `gemini.protocols["openai.chat"].enabled = false` blocks `/v1/chat/completions` -> Gemini with 403 `gemini_protocol_disabled`.
+    fleet.set_routing(json!({
+        "gemini": {
+            "enabled": true,
+            "protocols": {
+                "openai.chat": { "mode": "convert", "enabled": false }
+            }
+        }
+    }));
+    let outcome = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-gem-proto-off"),
+            endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+            method: "POST".to_owned(),
+            path: "/v1/chat/completions".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(
+                br#"{"model":"gemini-2.5-pro","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            api_key: managed_all_key(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .expect("execute_unified");
+    let UnifiedExecutionOutcome::Immediate(resp) = outcome else {
+        panic!("expected immediate 403 rejection");
+    };
+    assert_eq!(resp.status, StatusCode::FORBIDDEN);
+    let body_json: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body_json["error"]["code"], "gemini_protocol_disabled");
+
+    // 4. Live `gemini.enabled = false` on native `/v1beta/models/...:generateContent` renders Google RPC 403 `PERMISSION_DENIED`.
+    fleet.set_routing(json!({ "gemini": { "enabled": false } }));
+    let outcome = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-gem-off"),
+            endpoint_kind: InboundEndpointKind::Gemini {
+                path_and_query: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+            },
+            method: "POST".to_owned(),
+            path: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(
+                br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+            ),
+            api_key: managed_all_key(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .expect("execute_unified");
+    let UnifiedExecutionOutcome::Immediate(resp) = outcome else {
+        panic!("expected immediate 403 rejection");
+    };
+    assert_eq!(resp.status, StatusCode::FORBIDDEN);
+    let body_json: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body_json["error"]["code"], 403);
+    assert_eq!(body_json["error"]["status"], "PERMISSION_DENIED");
+    assert!(
+        body_json["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Gemini routing is disabled")
+    );
+}

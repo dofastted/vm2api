@@ -33,6 +33,7 @@ import { createFailoverMockSchedulerRuntime } from '../helpers/mock-scheduler-ru
 import { classifyUpstreamResult } from '../../src/lib/pool/upstream-error-policy.mjs'
 import { mapUpstreamError } from '../../src/lib/core/errors.mjs'
 import { createAnthropicSseErrorRemapper } from '../../src/lib/protocol/stream-truncation.mjs'
+import { deriveAccountSlotSessionId } from '../../src/lib/identity/tool-id-mapping.mjs'
 
 test('restoreUncommittedHop keeps a structured upstream code', () => {
   const restored = restoreUncommittedHop({
@@ -3116,4 +3117,76 @@ test('2.1.337 x-claude-1p-* headers forward on verified official CRAG hops, stri
     'x-claude-1p-bad\nkey': 'nope',
   })
   assert.deepEqual(extracted, { 'x-claude-code-session-id': 'sess_3p', 'x-claude-1p-request-class': 'main' })
+
+  // Non-verified hops WITH x-claude-code-parent-session-id propagate parent correlation & subagent class
+  // across BOTH nativeOwnsHeaders (cragPrint=true) and fallback (cragPrint=false), applying slot derivation & purification
+  const parentSid = '33333333-3333-4333-8333-333333333333'
+  const subagentReqHeaders = {
+    'user-agent': 'Go-http-client/2.0',
+    'x-claude-code-parent-session-id': parentSid,
+    'x-claude-code-request-class': 'subagent',
+    'x-claude-1p-request-class': 'subagent',
+    'x-claude-code-agent-id': 'spoof-agent-dropped',
+  }
+  for (const cragPrint of [true, false]) {
+    const plain = await workerEnvelope({
+      body: baseBody,
+      reqHeaders: subagentReqHeaders,
+      exec,
+      routing: {},
+      stream: true,
+      cliHop: true,
+      cragPrint,
+      strictPassthrough: false,
+      officialTraffic: false,
+    })
+    assert.equal(plain.envelope.headers?.['x-claude-code-parent-session-id'], parentSid)
+    assert.equal(plain.envelope.headers?.['x-claude-code-request-class'], 'subagent')
+    assert.equal(plain.envelope.headers?.['x-claude-1p-request-class'], 'subagent')
+    assert.equal(plain.envelope.headers?.['x-claude-code-agent-id'], undefined)
+
+    // With slot machine_profile.session_id_seed: parent session ID is derived into slot space (never leaks raw UUID)
+    const seededExec = {
+      ...exec,
+      vm: { ...exec.vm, machine_profile: { session_id_seed: 'seed-subagent-nonverified-a' } },
+    }
+    const seeded = await workerEnvelope({
+      body: baseBody,
+      reqHeaders: subagentReqHeaders,
+      exec: seededExec,
+      routing: {},
+      stream: true,
+      cliHop: true,
+      cragPrint,
+      strictPassthrough: false,
+      officialTraffic: false,
+      slotEpoch: 2,
+    })
+    const expectedDerived = deriveAccountSlotSessionId({
+      sessionIdSeed: 'seed-subagent-nonverified-a',
+      clientSessionId: parentSid,
+      vmId: 'vm-1p-headers',
+      slotEpoch: 2,
+    })
+    assert.notEqual(expectedDerived, parentSid)
+    assert.equal(seeded.envelope.headers?.['x-claude-code-parent-session-id'], expectedDerived)
+    assert.equal(seeded.envelope.headers?.['x-claude-1p-request-class'], 'subagent')
+
+    // With slotSwitched=true (no session_id_seed): parent session ID is purified via derivePurifiedParentSessionId
+    const switched = await workerEnvelope({
+      body: baseBody,
+      reqHeaders: subagentReqHeaders,
+      exec,
+      routing: {},
+      stream: true,
+      cliHop: true,
+      cragPrint,
+      strictPassthrough: false,
+      officialTraffic: false,
+      slotSwitched: true,
+    })
+    assert.ok(switched.envelope.headers?.['x-claude-code-parent-session-id'])
+    assert.notEqual(switched.envelope.headers?.['x-claude-code-parent-session-id'], parentSid)
+    assert.equal(switched.envelope.headers?.['x-claude-1p-request-class'], 'subagent')
+  }
 })

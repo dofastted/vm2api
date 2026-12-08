@@ -161,6 +161,8 @@ pub struct AnthropicApiDirectPayload {
     pub stop_sequences: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_management: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_config: Option<Value>,
     pub stream: bool,
@@ -268,6 +270,7 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
         }
 
         let output_config = build_anthropic_direct_output_config(draft);
+        let context_management = draft.passthrough().anthropic_context_management.clone();
 
         let payload = AnthropicApiDirectPayload {
             model,
@@ -281,6 +284,7 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
             top_k,
             stop_sequences: draft.params().stop_sequences.clone(),
             thinking,
+            context_management: context_management.clone(),
             output_config,
             stream: draft.facts().stream,
         };
@@ -291,6 +295,12 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
+        let direct_betas = build_anthropic_direct_betas(draft, context_management.as_ref());
+        if !direct_betas.is_empty() {
+            if let Ok(val) = HeaderValue::from_str(&direct_betas.join(",")) {
+                headers.insert("anthropic-beta", val);
+            }
+        }
 
         Ok(OutboundRequest {
             payload,
@@ -308,6 +318,81 @@ fn ephemeral_cache_json(ttl: CacheTtl) -> Value {
     })
 }
 
+fn build_anthropic_direct_betas(
+    draft: &AttemptDraft,
+    context_management: Option<&Value>,
+) -> Vec<&'static str> {
+    let mut betas: Vec<&'static str> = Vec::new();
+    let mut wants_compact_20260112 = false;
+    let mut wants_compact_20260904 = false;
+
+    if let Some(cm) = context_management {
+        betas.push("context-management-2025-06-27");
+        if let Some(edits) = cm.get("edits").and_then(Value::as_array) {
+            for edit in edits {
+                if let Some(ty) = edit.get("type").and_then(Value::as_str) {
+                    if ty.eq_ignore_ascii_case("compact_20260904")
+                        || ty.starts_with("compact_20260904")
+                    {
+                        wants_compact_20260904 = true;
+                    } else if ty.starts_with("compact_") {
+                        wants_compact_20260112 = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut has_compaction_history = false;
+    let mut has_advisor_history = false;
+    for item in draft.items() {
+        if let FlatBlock::Thinking {
+            sealed:
+                Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload,
+                }),
+            ..
+        } = &item.block
+        {
+            match payload.get("type").and_then(Value::as_str).unwrap_or("") {
+                "compaction" => has_compaction_history = true,
+                "advisor_tool_result" | "advisor_redacted_result" => has_advisor_history = true,
+                "server_tool_use"
+                    if payload.get("name").and_then(Value::as_str) == Some("advisor") =>
+                {
+                    has_advisor_history = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if wants_compact_20260904 {
+        betas.push("compact-2026-09-04");
+    } else if wants_compact_20260112 || has_compaction_history {
+        betas.push("compact-2026-01-12");
+    }
+
+    let has_advisor_tool = has_advisor_history
+        || draft.tools().iter().any(|t| {
+            t.server_tool_type
+                .as_deref()
+                .is_some_and(|st| st.starts_with("advisor_"))
+        });
+    if has_advisor_tool {
+        betas.push("advisor-tool-2026-03-01");
+    }
+
+    let wants_structured_outputs = draft.params().response_format.is_some()
+        || draft.tools().iter().any(|t| t.strict == Some(true));
+    if wants_structured_outputs {
+        betas.push("structured-outputs-2025-12-15");
+    }
+
+    betas
+}
+
 fn build_anthropic_direct_tools(
     draft: &AttemptDraft,
     cache_budget_used: &mut usize,
@@ -319,7 +404,13 @@ fn build_anthropic_direct_tools(
     for tool in draft.tools() {
         if let Some(srv_ty) = tool.server_tool_type.as_deref() {
             if let Some(spec) = &tool.raw_server_spec {
-                out.push(spec.clone());
+                let mut cloned = spec.clone();
+                if srv_ty.starts_with("advisor_") {
+                    if let Some(obj) = cloned.as_object_mut() {
+                        obj.remove("input_schema");
+                    }
+                }
+                out.push(cloned);
             } else if srv_ty.starts_with("web_search") {
                 out.push(json!({
                     "type": "web_search_20250305",
@@ -564,6 +655,24 @@ fn build_anthropic_direct_messages(
                     maybe_cache(item.cache_ttl, &mut obj);
                     push_block(&mut out_messages, FlatRole::User, Value::Object(obj));
                 }
+                FlatBlock::Thinking {
+                    sealed:
+                        Some(SealedBlob::Opaque {
+                            proto: VendorProto::Anthropic,
+                            payload,
+                        }),
+                    ..
+                } => {
+                    let mut cloned = payload.clone();
+                    if let Some(obj) = cloned.as_object_mut() {
+                        if let Some(cc_obj) =
+                            obj.get_mut("cache_control").and_then(Value::as_object_mut)
+                        {
+                            cc_obj.remove("scope");
+                        }
+                    }
+                    push_block(&mut out_messages, FlatRole::User, cloned);
+                }
                 FlatBlock::Thinking { .. }
                 | FlatBlock::ToolCall { .. }
                 | FlatBlock::InlineToolOp(_) => {}
@@ -574,26 +683,44 @@ fn build_anthropic_direct_messages(
                     signature,
                     sealed,
                 } => {
-                    if let Some(SealedBlob::AnthropicRedactedThinking {
-                        data,
-                        origin_account_id,
-                    }) = sealed
-                    {
-                        let acct_ok = match origin_account_id.as_deref() {
-                            Some(owner) if !owner.is_empty() && !target_acct.is_empty() => {
-                                owner == target_acct
+                    if let Some(sealed_blob) = sealed {
+                        match sealed_blob {
+                            SealedBlob::AnthropicRedactedThinking {
+                                data,
+                                origin_account_id,
+                            } => {
+                                let acct_ok = match origin_account_id.as_deref() {
+                                    Some(owner) if !owner.is_empty() && !target_acct.is_empty() => {
+                                        owner == target_acct
+                                    }
+                                    _ => true,
+                                };
+                                if acct_ok && !data.is_empty() {
+                                    push_block(
+                                        &mut out_messages,
+                                        FlatRole::Assistant,
+                                        json!({
+                                            "type": "redacted_thinking",
+                                            "data": data,
+                                        }),
+                                    );
+                                }
                             }
-                            _ => true,
-                        };
-                        if acct_ok && !data.is_empty() {
-                            push_block(
-                                &mut out_messages,
-                                FlatRole::Assistant,
-                                json!({
-                                    "type": "redacted_thinking",
-                                    "data": data,
-                                }),
-                            );
+                            SealedBlob::Opaque {
+                                proto: VendorProto::Anthropic,
+                                payload,
+                            } => {
+                                let mut cloned = payload.clone();
+                                if let Some(obj) = cloned.as_object_mut() {
+                                    if let Some(cc_obj) =
+                                        obj.get_mut("cache_control").and_then(Value::as_object_mut)
+                                    {
+                                        cc_obj.remove("scope");
+                                    }
+                                }
+                                push_block(&mut out_messages, FlatRole::Assistant, cloned);
+                            }
+                            _ => {}
                         }
                     } else if let (Some(think_text), Some(sig)) = (text.as_deref(), signature) {
                         if sig.matches_account(VendorProto::Anthropic, target_acct)
@@ -742,6 +869,7 @@ fn flat_media_to_anthropic_block(media: &FlatMedia) -> Option<Map<String, Value>
                         }),
                     );
                 }
+                MediaSource::Text { .. } => return None,
                 MediaSource::Url { url } => {
                     obj.insert(
                         "source".to_owned(),
@@ -782,6 +910,21 @@ fn flat_media_to_anthropic_block(media: &FlatMedia) -> Option<Map<String, Value>
                         }),
                     );
                 }
+                MediaSource::Text { data } => {
+                    let mime = if media.media_type.is_empty() {
+                        "text/plain"
+                    } else {
+                        media.media_type.as_str()
+                    };
+                    obj.insert(
+                        "source".to_owned(),
+                        json!({
+                            "type": "text",
+                            "media_type": mime,
+                            "data": data,
+                        }),
+                    );
+                }
                 MediaSource::Url { url } => {
                     obj.insert(
                         "source".to_owned(),
@@ -800,6 +943,15 @@ fn flat_media_to_anthropic_block(media: &FlatMedia) -> Option<Map<String, Value>
                         }),
                     );
                 }
+            }
+            if let Some(title) = media.filename.as_deref().filter(|s| !s.is_empty()) {
+                obj.insert("title".to_owned(), Value::String(title.to_owned()));
+            }
+            if let Some(context) = media.context.as_deref().filter(|s| !s.is_empty()) {
+                obj.insert("context".to_owned(), Value::String(context.to_owned()));
+            }
+            if let Some(citations) = media.citations.as_ref().filter(|v| !v.is_null()) {
+                obj.insert("citations".to_owned(), citations.clone());
             }
             Some(obj)
         }
@@ -1513,6 +1665,9 @@ fn flat_media_to_chat_part(media: &FlatMedia) -> Value {
                         format!("data:{mime};base64,{data}")
                     }
                 }
+                MediaSource::Text { data } => {
+                    return json!({ "type": "text", "text": data });
+                }
                 MediaSource::FileId { file_id } => file_id.clone(),
             };
             let mut img_obj = Map::new();
@@ -1547,6 +1702,9 @@ fn flat_media_to_chat_part(media: &FlatMedia) -> Value {
                     }
                 })
             }
+            MediaSource::Text { data } => {
+                json!({ "type": "text", "text": data })
+            }
             MediaSource::Url { url } => {
                 json!({ "type": "text", "text": format!("[Audio: {url}]") })
             }
@@ -1574,6 +1732,9 @@ fn flat_media_to_chat_part(media: &FlatMedia) -> Value {
                         format!("data:{mime};base64,{data}")
                     };
                     file_obj.insert("file_data".to_owned(), Value::String(uri));
+                }
+                MediaSource::Text { data } => {
+                    return json!({ "type": "text", "text": data });
                 }
                 MediaSource::FileId { file_id } => {
                     file_obj.insert("file_id".to_owned(), Value::String(file_id.clone()));
@@ -2837,6 +2998,9 @@ fn flat_media_to_gemini_part(media: &FlatMedia) -> Value {
                 "data": data,
             }
         }),
+        MediaSource::Text { data } => json!({
+            "text": data,
+        }),
         MediaSource::Url { url } => json!({
             "fileData": {
                 "mimeType": mime,
@@ -3443,5 +3607,258 @@ mod tests {
                 signature: None,
             }
         );
+    }
+
+    #[test]
+    fn api_direct_preserves_anthropic_opaque_and_handles_text_media_safely_across_protocols() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            false,
+        ));
+        req.items.push(FlatItem {
+            turn_index: 0,
+            role: FlatRole::User,
+            block: FlatBlock::Media(FlatMedia {
+                kind: MediaKind::Document,
+                media_type: CompactString::const_new("text/plain"),
+                source: MediaSource::Text {
+                    data: "plain text doc body".to_owned(),
+                },
+                detail: None,
+                filename: Some("notes.txt".to_owned()),
+                context: None,
+                citations: None,
+            }),
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({
+                        "type": "compaction",
+                        "content": "DIRECT_COMPACTION_SUMMARY"
+                    }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::OpenAiResponses,
+                    payload: json!({ "type": "compaction", "encrypted_content": "foreign" }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req.items.push(FlatItem::assistant_text(1, "Ack."));
+        req.after_parse();
+        let shared = Arc::new(req);
+
+        // 1. Anthropic API-Direct: preserves text document (`type: "text"`) + Anthropic compaction opaque; drops foreign opaque.
+        let ant_out = AnthropicApiDirectBuilder::new()
+            .fill(
+                &AttemptDraft::from_shared(Arc::clone(&shared)),
+                &SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Anthropic), "ep-ant"),
+            )
+            .unwrap();
+        assert_eq!(
+            ant_out.payload.messages[0]["content"][0]["type"],
+            "document"
+        );
+        assert_eq!(
+            ant_out.payload.messages[0]["content"][0]["source"],
+            json!({
+                "type": "text",
+                "media_type": "text/plain",
+                "data": "plain text doc body"
+            })
+        );
+        let asst_blocks = ant_out.payload.messages[1]["content"].as_array().unwrap();
+        assert!(
+            asst_blocks.iter().any(|b| {
+                b["type"] == "compaction" && b["content"] == "DIRECT_COMPACTION_SUMMARY"
+            })
+        );
+        assert!(
+            !asst_blocks
+                .iter()
+                .any(|b| b.get("encrypted_content").is_some())
+        );
+
+        // 2. OpenAI Chat API-Direct: converts `MediaSource::Text` to plain `text` part (never invalid base64 data URI).
+        let chat_out = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::ChatCompletions)
+            .fill(
+                &AttemptDraft::from_shared(Arc::clone(&shared)),
+                &SlotContext::new(TargetChannel::ApiDirect(WireProtocol::OpenAiChat), "ep-oai"),
+            )
+            .unwrap();
+        let chat_json = serde_json::to_value(&chat_out.payload).unwrap();
+        assert_eq!(
+            chat_json["messages"][0]["content"][0],
+            json!({ "type": "text", "text": "plain text doc body" })
+        );
+
+        // 3. OpenAI Responses API-Direct: converts `MediaSource::Text` to `input_text` part.
+        let resp_out = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::Responses)
+            .fill(
+                &AttemptDraft::from_shared(Arc::clone(&shared)),
+                &SlotContext::new(
+                    TargetChannel::ApiDirect(WireProtocol::OpenAiResponses),
+                    "ep-resp",
+                ),
+            )
+            .unwrap();
+        let resp_json = serde_json::to_value(&resp_out.payload).unwrap();
+        assert_eq!(
+            resp_json["input"][0]["content"][0],
+            json!({ "type": "input_text", "text": "plain text doc body" })
+        );
+
+        // 4. Gemini API-Direct: converts `MediaSource::Text` to `{"text": ...}` (never `inlineData`).
+        let gem_out = GeminiApiDirectBuilder::new()
+            .fill(
+                &AttemptDraft::from_shared(Arc::clone(&shared)),
+                &SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Gemini), "ep-gem"),
+            )
+            .unwrap();
+        let gem_json = serde_json::to_value(&gem_out.payload).unwrap();
+        assert_eq!(
+            gem_json["contents"][0]["parts"][0],
+            json!({ "text": "plain text doc body" })
+        );
+    }
+
+    #[test]
+    fn anthropic_api_direct_replays_opaque_compaction_advisor_forwards_context_mgmt_and_betas() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            true,
+        ));
+        req.items.push(FlatItem::user_text(0, "Check architecture"));
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({
+                        "type": "compaction",
+                        "content": "Earlier summary"
+                    }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({
+                        "type": "server_tool_use",
+                        "id": "srvtoolu_direct_1",
+                        "name": "advisor",
+                        "input": {}
+                    }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({
+                        "type": "advisor_tool_result",
+                        "tool_use_id": "srvtoolu_direct_1",
+                        "content": {"type": "advisor_result", "text": "Confirmed."}
+                    }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem::user_text(2, "Continue"));
+        let mut adv = FlatToolDef::function("advisor", None, json!({"type": "object"}));
+        adv.server_tool_type = Some(CompactString::const_new("advisor_20260301"));
+        adv.raw_server_spec = Some(json!({
+            "type": "advisor_20260301",
+            "name": "advisor",
+            "model": "claude-opus-4-6",
+            "input_schema": {"type": "object"}
+        }));
+        req.tools.push(adv);
+        req.passthrough.anthropic_context_management = Some(json!({
+            "edits": [{"type": "compact_20260112"}]
+        }));
+        req.params.response_format =
+            Some(json!({"type": "json_schema", "schema": {"type": "object"}}));
+        req.after_parse();
+
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Anthropic), "ep-anth");
+        let out = AnthropicApiDirectBuilder::default()
+            .fill(&draft, &ctx)
+            .unwrap();
+        let body = serde_json::to_value(&out.payload).unwrap();
+
+        let asst_blocks = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(asst_blocks[0]["type"], "compaction");
+        assert_eq!(asst_blocks[1]["type"], "server_tool_use");
+        assert_eq!(asst_blocks[2]["type"], "advisor_tool_result");
+        assert_eq!(
+            body["context_management"]["edits"][0]["type"],
+            "compact_20260112"
+        );
+        assert!(body["tools"][0].get("input_schema").is_none());
+        let betas = out.headers.get("anthropic-beta").unwrap().to_str().unwrap();
+        assert!(betas.contains("context-management-2025-06-27"));
+        assert!(betas.contains("compact-2026-01-12"));
+        assert!(betas.contains("advisor-tool-2026-03-01"));
+        assert!(betas.contains("structured-outputs-2025-12-15"));
     }
 }

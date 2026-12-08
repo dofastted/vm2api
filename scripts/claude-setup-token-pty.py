@@ -17,10 +17,10 @@ import time
 from pathlib import Path
 
 URL_RE = re.compile(
-    rb"https://claude\.com/cai/oauth/authorize\?[^\s\x1b\x07\x08\"']+"
+    rb"https://(?:claude\.com/cai|claude\.ai|platform\.claude\.com)/oauth/authorize\?[^\s\x1b\x07\x08\"']+"
 )
 OSC_URL_RE = re.compile(
-    rb"\x1b\]8;[^;]*;(https://claude\.com/cai/oauth/authorize\?[^\x07]+)\x07"
+    rb"\x1b\]8;[^;\x07\x1b]*;(https://(?:claude\.com/cai|claude\.ai|platform\.claude\.com)/oauth/authorize\?[^\x07\x1b]+)(?:\x07|\x1b\\)"
 )
 TOKEN_RE = re.compile(rb"sk-ant-oat01-[A-Za-z0-9._~+/-]{80,}=*")
 ANSI_RE = re.compile(rb"\x1b(?:\[[0-9;]*[A-Za-z]|\].*?(?:\x07|\x1b\\))")
@@ -154,6 +154,7 @@ def build_argv() -> list[str]:
         "-e", "USER_TYPE=external",
         # The slot cli-node guard spares host-run setup-token sessions.
         "-e", "KIN_SETUP_TOKEN=1",
+        "-e", "CLAUDE_CODE_FULL_SIGN_IN_LINK=1",
         "-e", "CLAUDE_CODE_USE_BEDROCK=0",
         "-e", "CLAUDE_CODE_USE_VERTEX=0",
         "-e", "DISABLE_TELEMETRY=1",
@@ -175,7 +176,11 @@ def build_argv() -> list[str]:
 def sanitize_transcript(raw: bytes) -> str:
     text = strip_ansi(raw).decode("utf-8", "replace")
     text = re.sub(r"sk-ant-[a-z0-9]+-[A-Za-z0-9_-]{8,}", "sk-ant-***", text, flags=re.I)
-    text = re.sub(r"https://claude\.com/cai/oauth/authorize\S+", "https://claude.com/cai/oauth/authorize?***", text)
+    text = re.sub(
+        r"(https://(?:claude\.com/cai|claude\.ai|platform\.claude\.com)/oauth/authorize)\S+",
+        r"\1?***",
+        text,
+    )
     text = re.sub(r"(code_challenge|state|code)=[A-Za-z0-9_\-~.]+", r"\1=***", text)
     return text[-4000:]
 

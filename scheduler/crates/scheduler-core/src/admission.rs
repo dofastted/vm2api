@@ -32,7 +32,7 @@ pub struct NodeClassification {
     pub unavailable_reasons: SmallVec<[UnavailableReason; 4]>,
     /// Global sink band inside `Available`:
     /// - `0`: unrestricted
-    /// - `1`: soft-restricted fallback (soft >=85% warning or soft 429 sink without active cooldown)
+    /// - `1`: soft-restricted fallback (configured quota draining band, legacy >=85% warning without policy, or soft 429 sink without active cooldown)
     /// - `2`: hard-restricted (seats full, active 429/529 cooldown, quota gate, new_sessions_blocked, active_hours_rest)
     pub restricted_band: u8,
     /// Earliest expiry/reset timestamp (ms) across active restrictions/cooldowns.
@@ -356,6 +356,129 @@ fn is_hard_non_quota_park_reason(reason: Option<&str>) -> bool {
         || lower.contains("offline")
 }
 
+#[inline]
+fn has_explicit_quota_policy(snap: &IndexedSnapshot, node: &BackendNodeConfig) -> bool {
+    match node.node_type {
+        NodeType::GeminiEnv | NodeType::CodexVm => true,
+        NodeType::ClaudeVm => snap.raw.anthropic_quota.is_some(),
+        NodeType::ApiEndpoint => is_codex_node(node),
+    }
+}
+
+#[inline]
+fn anthropic_drain_line(lim: f64, raw_band: f64) -> f64 {
+    if raw_band > 0.5 {
+        raw_band.min(1.0)
+    } else {
+        (lim - raw_band.clamp(0.0, 0.5)).max(0.0)
+    }
+}
+
+struct EffectiveAnthropicLimits<'a> {
+    plan_tier: Option<&'a str>,
+    quota_override: Option<&'a NodeQuotaOverride>,
+    lim_5h: f64,
+    lim_7d: f64,
+    block_5h: bool,
+    block_7d: bool,
+}
+
+fn resolve_anthropic_limits<'a>(
+    policy: &AnthropicQuotaPolicy,
+    node: &'a BackendNodeConfig,
+    st: Option<&'a NodeMutable>,
+) -> EffectiveAnthropicLimits<'a> {
+    let plan_tier: Option<&str> = match st {
+        Some(s) if s.plan_tier_live_authoritative => s.plan_tier_override.as_deref(),
+        _ => node.plan_tier.as_deref(),
+    };
+    let quota_override: Option<&NodeQuotaOverride> = match st {
+        Some(s) if s.quota_override_live_authoritative => s.quota_override_live.as_ref(),
+        _ => node.quota_override.as_ref(),
+    };
+    let tier_pol = policy.resolve_tier_policy(plan_tier);
+    EffectiveAnthropicLimits {
+        plan_tier,
+        quota_override,
+        lim_5h: normalize_fraction(
+            quota_override
+                .and_then(|o| o.limit_5h)
+                .unwrap_or(tier_pol.limit_5h),
+        ),
+        lim_7d: normalize_fraction(
+            quota_override
+                .and_then(|o| o.limit_7d)
+                .unwrap_or(tier_pol.limit_7d),
+        ),
+        block_5h: quota_override
+            .and_then(|o| o.block_on_5h)
+            .unwrap_or(policy.quota.block_on_5h),
+        block_7d: quota_override
+            .and_then(|o| o.block_on_7d)
+            .unwrap_or(policy.quota.block_on_7d),
+    }
+}
+
+/// Whether a node's effective quota utilization is at or past its configured near-limit line
+/// for escalating a short 429 response into a node-level cooldown.
+pub(crate) fn is_quota_near_limit_for_cooldown(
+    snap: &IndexedSnapshot,
+    node: &BackendNodeConfig,
+    st: &NodeMutable,
+    now_ms: u64,
+) -> bool {
+    match node.node_type {
+        NodeType::GeminiEnv => false,
+        NodeType::ClaudeVm => match snap.raw.anthropic_quota.as_ref() {
+            Some(policy) => {
+                let eff = resolve_anthropic_limits(policy, node, Some(st));
+                let u5 = (st.effective_quota_5h_pct(now_ms) as f64 / 100.0).clamp(0.0, 1.0);
+                let u7 = (st.effective_quota_7d_pct(now_ms) as f64 / 100.0).clamp(0.0, 1.0);
+                let eps = 1e-9;
+                for (enabled, u, lim) in [
+                    (eff.block_5h, u5, eff.lim_5h),
+                    (eff.block_7d, u7, eff.lim_7d),
+                ] {
+                    if !enabled {
+                        continue;
+                    }
+                    if lim > 0.0 && u > 0.0 {
+                        let drain_line = anthropic_drain_line(lim, policy.quota.critical_band);
+                        if u + eps >= drain_line {
+                            return true;
+                        }
+                    }
+                    if policy.quota.exhaustion_guard {
+                        let stop_line = normalize_fraction(policy.quota.exhaustion_guard_stop);
+                        let new_sess_line =
+                            normalize_fraction(policy.quota.exhaustion_guard_new_session);
+                        if (stop_line > 0.0 && u + eps >= stop_line)
+                            || (new_sess_line > 0.0 && u + eps >= new_sess_line)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            None => st.effective_max_quota_pct(now_ms) >= 90.0,
+        },
+        NodeType::CodexVm => {
+            let (lim5, lim7, block5, block7) =
+                effective_codex_limits(node, Some(st), &snap.raw.codex_quota);
+            (block5 && st.effective_quota_5h_pct(now_ms) >= lim5)
+                || (block7 && st.effective_quota_7d_pct(now_ms) >= lim7)
+        }
+        NodeType::ApiEndpoint if is_codex_node(node) => {
+            let (lim5, lim7, block5, block7) =
+                effective_codex_limits(node, Some(st), &snap.raw.codex_quota);
+            (block5 && st.effective_quota_5h_pct(now_ms) >= lim5)
+                || (block7 && st.effective_quota_7d_pct(now_ms) >= lim7)
+        }
+        NodeType::ApiEndpoint => st.effective_max_quota_pct(now_ms) >= 90.0,
+    }
+}
+
 /// Evaluate Anthropic native quota, exhaustion guard, Fable, weekly split, large-cold, and daily session gate.
 #[allow(clippy::too_many_arguments)]
 fn evaluate_anthropic_gates(
@@ -370,32 +493,13 @@ fn evaluate_anthropic_gates(
     now_ms: u64,
     out: &mut NodeClassification,
 ) {
-    let effective_plan_tier: Option<&str> = match st {
-        Some(s) if s.plan_tier_live_authoritative => s.plan_tier_override.as_deref(),
-        _ => node.plan_tier.as_deref(),
-    };
-    let effective_override: Option<&NodeQuotaOverride> = match st {
-        Some(s) if s.quota_override_live_authoritative => s.quota_override_live.as_ref(),
-        _ => node.quota_override.as_ref(),
-    };
-
-    let tier_pol = policy.resolve_tier_policy(effective_plan_tier);
-    let lim_5h = normalize_fraction(
-        effective_override
-            .and_then(|o| o.limit_5h)
-            .unwrap_or(tier_pol.limit_5h),
-    );
-    let lim_7d = normalize_fraction(
-        effective_override
-            .and_then(|o| o.limit_7d)
-            .unwrap_or(tier_pol.limit_7d),
-    );
-    let block_5h = effective_override
-        .and_then(|o| o.block_on_5h)
-        .unwrap_or(policy.quota.block_on_5h);
-    let block_7d = effective_override
-        .and_then(|o| o.block_on_7d)
-        .unwrap_or(policy.quota.block_on_7d);
+    let eff = resolve_anthropic_limits(policy, node, st);
+    let effective_plan_tier = eff.plan_tier;
+    let effective_override = eff.quota_override;
+    let lim_5h = eff.lim_5h;
+    let lim_7d = eff.lim_7d;
+    let block_5h = eff.block_5h;
+    let block_7d = eff.block_7d;
 
     let u5 = (metrics.quota_util_5h_pct as f64 / 100.0).clamp(0.0, 1.0);
     let u7 = (metrics.quota_util_7d_pct as f64 / 100.0).clamp(0.0, 1.0);
@@ -437,12 +541,7 @@ fn evaluate_anthropic_gates(
                     out.note_until(r, now_ms);
                 }
             }
-            let raw_band = policy.quota.critical_band;
-            let drain_line = if raw_band > 0.5 {
-                raw_band.min(1.0)
-            } else {
-                (lim - raw_band.clamp(0.0, 0.5)).max(0.0)
-            };
+            let drain_line = anthropic_drain_line(lim, policy.quota.critical_band);
             if u > 0.0 && u + eps >= drain_line {
                 in_draining_band = true;
             }
@@ -1004,18 +1103,19 @@ pub fn classify_node_with_state(
             }
         }
         NodeType::CodexVm | NodeType::ApiEndpoint => {
-            if quota_soft_exhausted_at(node, &metrics, &snap.raw.codex_quota) {
-                let (lim5, lim7) = effective_quota_thresholds_pct(node, &snap.raw.codex_quota);
+            if quota_soft_exhausted_with_state(node, st_opt, &metrics, &snap.raw.codex_quota) {
+                let (lim5, lim7, block5, block7) =
+                    effective_codex_limits(node, st_opt, &snap.raw.codex_quota);
                 cls.push_restrict(RestrictReason::QuotaGateReached);
                 cls.restricted_band = cls.restricted_band.max(2);
                 cls.dispatchable_now = false;
                 if let Some(st) = st_opt {
-                    if metrics.quota_util_5h_pct >= lim5 {
+                    if block5 && metrics.quota_util_5h_pct >= lim5 {
                         if let Some(r5) = st.quota_reset_5h_at_ms {
                             cls.note_until(r5, now_ms);
                         }
                     }
-                    if metrics.quota_util_7d_pct >= lim7 {
+                    if block7 && metrics.quota_util_7d_pct >= lim7 {
                         if let Some(r7) = st.quota_reset_7d_at_ms {
                             cls.note_until(r7, now_ms);
                         }
@@ -1024,8 +1124,13 @@ pub fn classify_node_with_state(
                 if cls.exclude_reason.is_none() {
                     cls.exclude_reason = Some(ExcludeReason::QuotaExhausted);
                     cls.exclude_detail = Some(format!(
-                        "quota_5h={:.1}%>={:.1}%,quota_7d={:.1}%>={:.1}%",
-                        metrics.quota_util_5h_pct, lim5, metrics.quota_util_7d_pct, lim7
+                        "quota_5h={:.1}%>={:.1}%(block={}),quota_7d={:.1}%>={:.1}%(block={})",
+                        metrics.quota_util_5h_pct,
+                        lim5,
+                        block5,
+                        metrics.quota_util_7d_pct,
+                        lim7,
+                        block7
                     ));
                 }
             }
@@ -1133,13 +1238,14 @@ pub fn classify_node_with_state(
 
     // 2g. Soft restrictions (`restricted_band = 1`, dispatchable fallback ONLY after ALL unrestricted across ALL tiers):
     // - Soft 429 sink (`sink_seq > 0 && sink_is_rate_limit` without active cooldown; pre-commit timeout sink stays intra-tier)
-    // - Soft >=85% high-quota warning (for non-Gemini nodes when not hard-gated)
+    // - Legacy >=85% high-quota warning ONLY when no explicit provider quota policy governs the node
+    //   (nodes with `anthropic_quota` / `codex_quota` / Gemini group policies are evaluated strictly from Web config above)
     let sink_is_rate_limit = st_opt.is_some_and(|st| st.sink_is_rate_limit);
     if metrics.sink_seq > 0 && sink_is_rate_limit {
         cls.push_restrict(RestrictReason::RateLimited429);
         cls.restricted_band = cls.restricted_band.max(1);
     }
-    if node.node_type != NodeType::GeminiEnv && metrics.max_quota_pct() >= 85.0 {
+    if !has_explicit_quota_policy(snap, node) && metrics.max_quota_pct() >= 85.0 {
         cls.push_restrict(RestrictReason::QuotaGateReached);
         cls.restricted_band = cls.restricted_band.max(1);
     }
@@ -1197,8 +1303,9 @@ pub fn classify_node(
             {
                 let metrics = rt.fast.snapshot_metrics_fast(&node.capacity);
                 let rpm_needs_prune = metrics.max_rpm > 0 && metrics.recent_rpm >= metrics.max_rpm;
+                let has_policy = has_explicit_quota_policy(snap, node);
                 if !rpm_needs_prune
-                    && metrics.max_quota_pct() < 85.0
+                    && (has_policy || metrics.max_quota_pct() < 85.0)
                     && !quota_soft_exhausted_at(node, &metrics, &snap.raw.codex_quota)
                 {
                     let mut cls = NodeClassification {
@@ -1219,10 +1326,6 @@ pub fn classify_node(
                     };
                     if metrics.sink_seq > 0 && (flags & FLAG_SINK_RATE_LIMIT) != 0 {
                         cls.push_restrict(RestrictReason::RateLimited429);
-                        cls.restricted_band = cls.restricted_band.max(1);
-                    }
-                    if node.node_type != NodeType::GeminiEnv && metrics.max_quota_pct() >= 85.0 {
-                        cls.push_restrict(RestrictReason::QuotaGateReached);
                         cls.restricted_band = cls.restricted_band.max(1);
                     }
                     if !metrics.has_free_slot() {
@@ -1457,10 +1560,19 @@ pub fn filter_members_detailed<'a>(
             .unwrap_or(node.sub_weight)
             .clamp(1, 1000);
 
+        let ledger_continuing = !req.session_id.is_empty()
+            && daily_ledger.is_some_and(|l| {
+                l.is_session_continuing_for_account(
+                    &DailySessionLedger::account_key(node),
+                    &req.session_id,
+                    now_ms,
+                )
+            });
         let continuing = continuing_node == Some(&node.node_key);
         let continuing_known_session =
-            continuing || req.continuing_node_keys.contains(&node.node_key);
+            continuing || ledger_continuing || req.continuing_node_keys.contains(&node.node_key);
         let continuing_own_session = own_continuing_node == Some(&node.node_key)
+            || ledger_continuing
             || req.continuing_node_keys.contains(&node.node_key);
 
         let node_rt = compiled_opt
@@ -1696,18 +1808,39 @@ fn is_codex_node(node: &BackendNodeConfig) -> bool {
     node.node_type == NodeType::CodexVm || node.provider == Provider::Openai
 }
 
-fn effective_quota_thresholds_pct(
+fn ratio_to_pct(val: f64) -> f32 {
+    let pct = if val > 1.0 { val } else { val * 100.0 };
+    (pct as f32).clamp(0.0, 100.0)
+}
+
+fn effective_codex_limits(
     node: &BackendNodeConfig,
+    st: Option<&NodeMutable>,
     policy: &CodexQuotaPolicy,
-) -> (f32, f32) {
-    if is_codex_node(node) {
-        (policy.limit_5h_percent(), policy.limit_7d_percent())
-    } else {
-        (
+) -> (f32, f32, bool, bool) {
+    if !is_codex_node(node) {
+        return (
             CodexQuotaPolicy::LEGACY_FALLBACK_PCT,
             CodexQuotaPolicy::LEGACY_FALLBACK_PCT,
-        )
+            true,
+            true,
+        );
     }
+    let quota_override = match st {
+        Some(s) if s.quota_override_live_authoritative => s.quota_override_live.as_ref(),
+        _ => node.quota_override.as_ref(),
+    };
+    let lim5 = quota_override
+        .and_then(|o| o.limit_5h)
+        .map(ratio_to_pct)
+        .unwrap_or_else(|| policy.limit_5h_percent());
+    let lim7 = quota_override
+        .and_then(|o| o.limit_7d)
+        .map(ratio_to_pct)
+        .unwrap_or_else(|| policy.limit_7d_percent());
+    let block5 = quota_override.and_then(|o| o.block_on_5h).unwrap_or(true);
+    let block7 = quota_override.and_then(|o| o.block_on_7d).unwrap_or(true);
+    (lim5, lim7, block5, block7)
 }
 
 fn quota_soft_exhausted_at(
@@ -1715,11 +1848,20 @@ fn quota_soft_exhausted_at(
     metrics: &NodeMetricsSnapshot,
     policy: &CodexQuotaPolicy,
 ) -> bool {
+    quota_soft_exhausted_with_state(node, None, metrics, policy)
+}
+
+fn quota_soft_exhausted_with_state(
+    node: &BackendNodeConfig,
+    st: Option<&NodeMutable>,
+    metrics: &NodeMetricsSnapshot,
+    policy: &CodexQuotaPolicy,
+) -> bool {
     if matches!(node.node_type, NodeType::ClaudeVm | NodeType::GeminiEnv) {
         return false;
     }
-    let (lim5, lim7) = effective_quota_thresholds_pct(node, policy);
-    metrics.quota_util_5h_pct >= lim5 || metrics.quota_util_7d_pct >= lim7
+    let (lim5, lim7, block5, block7) = effective_codex_limits(node, st, policy);
+    (block5 && metrics.quota_util_5h_pct >= lim5) || (block7 && metrics.quota_util_7d_pct >= lim7)
 }
 
 fn temp_park_detail_live(until: Option<u64>, reason: Option<&str>, now_ms: u64) -> Option<String> {

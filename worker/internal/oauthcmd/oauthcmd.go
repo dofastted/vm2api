@@ -314,12 +314,14 @@ func writeUpstreamResponse(stdout io.Writer, response *upstream.Response) int {
 		return writeAndReturn(stdout, errorEnvelope(0, "upstream_transport_error", errorMessage("upstream_transport_error")), 0)
 	}
 	defer response.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(response.Body, maxBodyBytes))
-	if err != nil {
+	raw, err := io.ReadAll(io.LimitReader(response.Body, maxBodyBytes+1))
+	if err != nil || len(raw) > maxBodyBytes {
 		return writeAndReturn(stdout, errorEnvelope(response.Status, "upstream_transport_error", errorMessage("upstream_transport_error")), 0)
 	}
 	var body any
+	isJSON := true
 	if err := json.Unmarshal(raw, &body); err != nil {
+		isJSON = false
 		body = map[string]any{
 			"error": map[string]string{
 				"code":    "non_json",
@@ -328,7 +330,7 @@ func writeUpstreamResponse(stdout io.Writer, response *upstream.Response) int {
 		}
 	}
 	return writeAndReturn(stdout, responseEnvelope{
-		OK:      response.Status >= 200 && response.Status < 300,
+		OK:      isJSON && response.Status >= 200 && response.Status < 300,
 		Status:  response.Status,
 		Body:    body,
 		Headers: safeHeaders(response.Header),

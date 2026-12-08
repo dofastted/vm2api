@@ -25,7 +25,12 @@ import { DatabaseSync } from 'node:sqlite'
 import { resolvePgConfig, redactConnectionString } from '../src/lib/db/pg/config.mjs'
 import { createPgPool } from '../src/lib/db/pg/pg-pool.mjs'
 import { applyPgMigrations } from '../src/lib/db/pg/migrations-runner.mjs'
-import { runDashboardAggregation } from '../src/lib/db/pg/dashboard-aggregator.mjs'
+import {
+  DASHBOARD_ROLLUP_BACKFILL_CURSOR_KEY,
+  DASHBOARD_ROLLUP_SCHEMA_VERSION_KEY,
+  DASHBOARD_ROLLUP_V2_WATERMARK_KEY,
+  runDashboardAggregation,
+} from '../src/lib/db/pg/dashboard-aggregator.mjs'
 
 // FK-safe migration order covering all 48 static active vm2api tables + optional runtime table (49 total).
 // Legacy tables (accounts_legacy, account_runtime_states_legacy, panel_users_legacy) are intentionally skipped.
@@ -482,19 +487,34 @@ async function resetSequences(pool) {
   return updated
 }
 
-async function verifyMigration(sqlite, pool, tables, { ignoreSyntheticOriginSetting = false } = {}) {
+async function verifyMigration(
+  sqlite,
+  pool,
+  tables,
+  { ignoreSyntheticOriginSetting = false, ignoreSyntheticSettingKeys = [] } = {},
+) {
   const tableChecks = []
   let mismatches = 0
+  const excludedSettingKeys = new Set(
+    (Array.isArray(ignoreSyntheticSettingKeys) ? ignoreSyntheticSettingKeys : []).filter(Boolean),
+  )
+  if (ignoreSyntheticOriginSetting) {
+    excludedSettingKeys.add(DB_CREATED_AT_SETTING_KEY)
+  }
 
   for (const table of tables) {
     let srcCount
     let dstCount
-    if (table === 'settings' && ignoreSyntheticOriginSetting) {
+    if (table === 'settings' && excludedSettingKeys.size > 0) {
+      const keys = [...excludedSettingKeys]
+      const sqlPlaceholders = keys.map(() => '?').join(', ')
+      const pgPlaceholders = keys.map((_, i) => `$${i + 1}`).join(', ')
       srcCount = Number(
-        sqlite.prepare('SELECT COUNT(*) AS c FROM "settings" WHERE key <> ?').get(DB_CREATED_AT_SETTING_KEY)?.c || 0,
+        sqlite.prepare(`SELECT COUNT(*) AS c FROM "settings" WHERE key NOT IN (${sqlPlaceholders})`).get(...keys)?.c ||
+          0,
       )
       dstCount = Number(
-        (await pool.query('SELECT COUNT(*)::bigint AS c FROM "settings" WHERE key <> $1', [DB_CREATED_AT_SETTING_KEY]))
+        (await pool.query(`SELECT COUNT(*)::bigint AS c FROM "settings" WHERE key NOT IN (${pgPlaceholders})`, keys))
           .rows[0]?.c || 0,
       )
     } else {
@@ -954,8 +974,22 @@ export async function migrateSqliteToPostgres({
     let verification = null
     if (verify) {
       log('Verifying row counts, sequences, and aggregate parity...')
+      const syntheticSettingKeys = []
+      if (originCreatedAt && !srcHadOriginSetting) {
+        syntheticSettingKeys.push(DB_CREATED_AT_SETTING_KEY)
+      }
+      for (const k of [
+        DASHBOARD_ROLLUP_SCHEMA_VERSION_KEY,
+        DASHBOARD_ROLLUP_V2_WATERMARK_KEY,
+        DASHBOARD_ROLLUP_BACKFILL_CURSOR_KEY,
+      ]) {
+        if (!sqliteHasSettingKey(sqlite, existingSrc, k)) {
+          syntheticSettingKeys.push(k)
+        }
+      }
       verification = await verifyMigration(sqlite, pool, activeTables, {
         ignoreSyntheticOriginSetting: Boolean(originCreatedAt) && !srcHadOriginSetting,
+        ignoreSyntheticSettingKeys: syntheticSettingKeys,
       })
       if (!verification.ok) {
         throw Object.assign(new Error(`Migration verification failed with ${verification.mismatches} mismatch(es)`), {

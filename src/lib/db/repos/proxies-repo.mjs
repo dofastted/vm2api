@@ -1,7 +1,7 @@
 /**
  * proxies repository — SOCKS5 pool rows + pool config in settings.
  * The ProxyPool keeps its working set in memory (probe loop mutates it);
- * this repo is the persistence surface: loadAll / replaceAll.
+ * this repo is the persistence surface: loadAll / upsertManyAsync / deleteByIdsAsync / replaceAll.
  */
 
 import { getDb, withTransaction } from '../database.mjs'
@@ -52,6 +52,39 @@ const COLUMNS = [
   'dns_disable_svcb_https',
 ]
 
+const UPSERT_SET_CLAUSE = COLUMNS.filter((c) => c !== 'id')
+  .map((c) => `${c} = EXCLUDED.${c}`)
+  .join(', ')
+
+function compareIdsAsc(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+function normalizeUpsertRows(proxies) {
+  const list = Array.isArray(proxies) ? proxies : []
+  const byId = new Map()
+  for (const p of list) {
+    if (!p || p.id == null) continue
+    const id = String(p.id)
+    if (!id) continue
+    byId.set(id, p)
+  }
+  return Array.from(byId.keys())
+    .sort(compareIdsAsc)
+    .map((id) => byId.get(id))
+}
+
+function normalizeDeleteIds(ids) {
+  const list = Array.isArray(ids) ? ids : []
+  const unique = new Set()
+  for (const raw of list) {
+    if (raw == null) continue
+    const id = String(raw)
+    if (id) unique.add(id)
+  }
+  return Array.from(unique).sort(compareIdsAsc)
+}
+
 function rowToProxy(row) {
   if (!row) return null
   // ProxyPool uses `scheme`; the stored column is `protocol`.
@@ -64,7 +97,7 @@ function rowToProxy(row) {
   }
 }
 
-function proxyColumnValues(p) {
+export function proxyColumnValues(p) {
   return COLUMNS.map((c) => {
     if (c === 'enabled') return p.enabled === false ? 0 : 1
     if (c === 'domain_forward') return p.domain_forward ? 1 : 0
@@ -76,6 +109,7 @@ function proxyColumnValues(p) {
 }
 
 const PG_INSERT_CHUNK_ROWS = 50
+const PG_DELETE_CHUNK_IDS = 500
 
 export class ProxiesRepo {
   constructor(db = getDb(), { pgPool = null } = {}) {
@@ -88,6 +122,12 @@ export class ProxiesRepo {
       INSERT INTO proxies (${COLUMNS.join(', ')})
       VALUES (${COLUMNS.map(() => '?').join(', ')})
     `)
+    this._upsert = db.prepare(`
+      INSERT INTO proxies (${COLUMNS.join(', ')})
+      VALUES (${COLUMNS.map(() => '?').join(', ')})
+      ON CONFLICT (id) DO UPDATE SET ${UPSERT_SET_CLAUSE}
+    `)
+    this._deleteById = db.prepare('DELETE FROM proxies WHERE id = ?')
   }
 
   _resolvePgPool() {
@@ -103,6 +143,62 @@ export class ProxiesRepo {
     if (!pgPool) return this.loadAll()
     const res = await pgPool.query('SELECT * FROM proxies ORDER BY created_at, id')
     return (res?.rows || []).map(rowToProxy)
+  }
+
+  async upsertManyAsync(proxies = []) {
+    const sorted = normalizeUpsertRows(proxies)
+    if (!sorted.length) return 0
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) {
+      withTransaction(this.db, () => {
+        for (const p of sorted) {
+          this._upsert.run(...proxyColumnValues(p))
+        }
+      })
+      return sorted.length
+    }
+    await withPgTransaction(pgPool, async (client) => {
+      const colCount = COLUMNS.length
+      for (let i = 0; i < sorted.length; i += PG_INSERT_CHUNK_ROWS) {
+        const chunk = sorted.slice(i, i + PG_INSERT_CHUNK_ROWS)
+        const params = []
+        const tuples = []
+        for (let rowIdx = 0; rowIdx < chunk.length; rowIdx += 1) {
+          const vals = proxyColumnValues(chunk[rowIdx])
+          const base = rowIdx * colCount
+          tuples.push(`(${vals.map((_, cIdx) => `$${base + cIdx + 1}`).join(', ')})`)
+          params.push(...vals)
+        }
+        await client.query(
+          `INSERT INTO proxies (${COLUMNS.join(', ')}) VALUES ${tuples.join(', ')} ON CONFLICT (id) DO UPDATE SET ${UPSERT_SET_CLAUSE}`,
+          params,
+        )
+      }
+    })
+    notifyPrimaryTablesMutated(this.db, ['proxies'])
+    return sorted.length
+  }
+
+  async deleteByIdsAsync(ids = []) {
+    const sorted = normalizeDeleteIds(ids)
+    if (!sorted.length) return 0
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) {
+      withTransaction(this.db, () => {
+        for (const id of sorted) {
+          this._deleteById.run(id)
+        }
+      })
+      return sorted.length
+    }
+    await withPgTransaction(pgPool, async (client) => {
+      for (let i = 0; i < sorted.length; i += PG_DELETE_CHUNK_IDS) {
+        const chunk = sorted.slice(i, i + PG_DELETE_CHUNK_IDS)
+        await client.query('DELETE FROM proxies WHERE id = ANY($1::text[])', [chunk])
+      }
+    })
+    notifyPrimaryTablesMutated(this.db, ['proxies'])
+    return sorted.length
   }
 
   replaceAll(proxies = []) {

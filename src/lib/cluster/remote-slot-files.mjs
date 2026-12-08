@@ -26,7 +26,7 @@ import {
   stripSlotCredentialEmailBytes,
   stripWorkerCredentialEmail,
 } from '../oauth/oauth-credentials.mjs'
-import { EGRESS_BIN } from '../vm/egress.mjs'
+import { resolveEgressBin } from '../vm/egress.mjs'
 import { readJsonCached } from '../vm/vm-file.mjs'
 import {
   openSftp,
@@ -161,15 +161,20 @@ export async function pushSlotFiles(vm, slotDir, sets = ['run', 'seed'], session
 export async function pushSharedEgressBinary(session, projectRoot) {
   const host = session.host
   const dir = `${host.root}/egress/slot-bin`
-  const local = clusterBin(
-    'KIN_CLUSTER_EGRESS_BIN',
-    clusterBin('KIN_EGRESS_BIN', fs.existsSync(EGRESS_BIN) ? EGRESS_BIN : path.join(projectRoot, 'bin', 'kin-egress')),
-  )
+  const resolved = resolveEgressBin({ projectRoot, cluster: true })
+  if (!resolved.ok) {
+    return { ok: false, error: resolved.error, code: resolved.code }
+  }
+  const local = resolved.bin
   let data
   try {
     data = fs.readFileSync(local)
   } catch {
-    return { ok: false, error: `kin-egress binary not found: ${local}`, code: 'egress_binary_missing' }
+    return {
+      ok: false,
+      error: `${path.basename(local) || 'kin-proxy'} binary not found: ${local}`,
+      code: 'egress_binary_missing',
+    }
   }
   const owner = { uid: host.uid, gid: host.gid }
   const chown = host.uid === 0 ? '' : ` && chown ${owner.uid}:${owner.gid} ${shellQuote(dir)}`
@@ -200,13 +205,16 @@ export async function pushSlotBinaries(vm, projectRoot, session = null) {
   const digest = crypto.createHash('sha256')
   for (const name of SLOT_BINARIES) {
     const defaultBin = path.join(projectRoot, 'bin', name)
-    const local =
-      name === 'kin-worker'
-        ? clusterBin('KIN_CLUSTER_WORKER_BIN', clusterBin('KIN_WORKER_BIN', defaultBin))
-        : clusterBin(
-            'KIN_CLUSTER_EGRESS_BIN',
-            clusterBin('KIN_EGRESS_BIN', fs.existsSync(EGRESS_BIN) ? EGRESS_BIN : defaultBin),
-          )
+    let local
+    if (name === 'kin-worker') {
+      local = clusterBin('KIN_CLUSTER_WORKER_BIN', clusterBin('KIN_WORKER_BIN', defaultBin))
+    } else {
+      const resolved = resolveEgressBin({ projectRoot, cluster: true })
+      if (!resolved.ok) {
+        throw Object.assign(new Error(resolved.error), { code: resolved.code })
+      }
+      local = resolved.bin
+    }
     let data
     try {
       data = fs.readFileSync(local)

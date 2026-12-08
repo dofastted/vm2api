@@ -474,6 +474,7 @@ describe('draft canvas shared presentation', () => {
     expect(grandfatheredHtml).toContain('已享永久授权（老用户豁免）')
     expect(grandfatheredHtml).toContain('老用户豁免（¥0）')
     expect(grandfatheredHtml).toContain('已解锁 · CF 专线（预览）')
+    expect(grandfatheredHtml).toContain('v0.6.18（最新）')
     expect(grandfatheredHtml).not.toContain('新用户首次必选 · 一次性永久授权')
     expect(grandfatheredHtml).not.toContain('立即开通一次性授权')
 

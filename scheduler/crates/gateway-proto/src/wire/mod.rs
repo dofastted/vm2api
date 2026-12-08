@@ -84,6 +84,8 @@ pub trait ClientStreamEncoder: Send {
 
     fn set_service_tier(&mut self, _tier: Option<compact_str::CompactString>) {}
 
+    fn set_usage_iterations(&mut self, _iterations: Option<Vec<serde_json::Value>>) {}
+
     fn encode(&mut self, ev: FlatStreamEvent, out: &mut BytesMut) -> Result<(), WireError>;
 
     fn finish(&mut self, out: &mut BytesMut) -> Result<(), WireError>;

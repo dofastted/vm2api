@@ -242,9 +242,15 @@ function parseRedisHashReply(raw) {
 export class BillingCache {
   constructor(
     cacheClient,
-    { ttlMs = DEFAULT_TTL_MS, jitterMs = DEFAULT_JITTER_MS, inflightLeaseMs = DEFAULT_INFLIGHT_LEASE_MS } = {},
+    {
+      stateClient = null,
+      ttlMs = DEFAULT_TTL_MS,
+      jitterMs = DEFAULT_JITTER_MS,
+      inflightLeaseMs = DEFAULT_INFLIGHT_LEASE_MS,
+    } = {},
   ) {
     this.cache = cacheClient
+    this.stateCache = stateClient || cacheClient
     this.ttlMs = Math.max(5_000, Number(ttlMs) || DEFAULT_TTL_MS)
     this.jitterMs = Math.max(0, Number(jitterMs) || DEFAULT_JITTER_MS)
     this._inflightLeaseMs = Math.max(100, Number(inflightLeaseMs) || DEFAULT_INFLIGHT_LEASE_MS)
@@ -314,11 +320,25 @@ export class BillingCache {
     const ttl = Math.max(1_000, Number(windowTtlMs) || 3_600_000)
     const key = `${RATE_LIMIT_PREFIX}${apiKeyId}:${windowName}`
 
-    if (this.cache.hasRedis) {
-      const evalFn = this.cache.evalLuaVersioned || this.cache.evalLua
-      const res = await evalFn.call(this.cache, INCR_WINDOW_LUA, [key], [String(delta), String(ttl)], {
-        prefixes: [DOMAIN_PREFIX, RATE_LIMIT_PREFIX, `${RATE_LIMIT_PREFIX}${apiKeyId}:`],
-      })
+    const prefixes = [DOMAIN_PREFIX, RATE_LIMIT_PREFIX, `${RATE_LIMIT_PREFIX}${apiKeyId}:`]
+    if (this.stateCache === this.cache) {
+      if (this.cache.hasRedis) {
+        const evalFn = this.cache.evalLuaVersioned || this.cache.evalLua
+        const res = await evalFn.call(this.cache, INCR_WINDOW_LUA, [key], [String(delta), String(ttl)], {
+          prefixes,
+        })
+        if (res != null && Number.isFinite(Number(res))) {
+          const next = Number(res)
+          this.cache.setL1(key, next, Math.min(ttl, 30_000))
+          return next
+        }
+      }
+    } else if (this.stateCache?.hasRedis) {
+      // Keep epoch:* counters on redis-cache (volatile-lru) while storing billing:rl:* on redis-state (noeviction).
+      const tag =
+        typeof this.cache._computeEpochTag === 'function' ? await this.cache._computeEpochTag(key, prefixes) : ''
+      const versionedKey = tag ? `v:${tag}:${key}` : key
+      const res = await this.stateCache.evalLua(INCR_WINDOW_LUA, [versionedKey], [String(delta), String(ttl)])
       if (res != null && Number.isFinite(Number(res))) {
         const next = Number(res)
         this.cache.setL1(key, next, Math.min(ttl, 30_000))
@@ -362,8 +382,8 @@ export class BillingCache {
     const norm = normalizeUsageDelta(delta)
     if (!isNonEmptyUsageDelta(norm)) return false
 
-    if (this.cache?.hasRedis) {
-      const res = await this.cache.evalLua(
+    if (this.stateCache?.hasRedis) {
+      const res = await this.stateCache.evalLua(
         ACCUMULATE_KEY_USAGE_LUA,
         [`${DIRTY_HASH_PREFIX}${id}`, DIRTY_SET_KEY],
         [
@@ -390,8 +410,8 @@ export class BillingCache {
     const pipe = redis.pipeline()
     if (typeof pipe?.eval !== 'function') return
     for (const keyId of keyIds) {
-      const dKey = this.cache.redisKey(`${DIRTY_HASH_PREFIX}${keyId}`)
-      const iKey = this.cache.redisKey(`${DIRTY_INFLIGHT_PREFIX}${keyId}`)
+      const dKey = this.stateCache.redisKey(`${DIRTY_HASH_PREFIX}${keyId}`)
+      const iKey = this.stateCache.redisKey(`${DIRTY_INFLIGHT_PREFIX}${keyId}`)
       pipe.eval(RECLAIM_KEY_USAGE_LUA, 4, dKey, iKey, dirtyRedisKey, inflightZsetKey, keyId)
     }
     const results = await pipe.exec()
@@ -412,10 +432,10 @@ export class BillingCache {
     const limit = Math.max(1, Math.min(5_000, Number(batchSize) || 200))
     const merged = new Map()
 
-    if (this.cache?.hasRedis) {
-      const redis = this.cache.redis
-      const dirtyRedisKey = this.cache.redisKey(DIRTY_SET_KEY)
-      const inflightZsetKey = this.cache.redisKey(DIRTY_INFLIGHT_ZSET_KEY)
+    if (this.stateCache?.hasRedis) {
+      const redis = this.stateCache.redis
+      const dirtyRedisKey = this.stateCache.redisKey(DIRTY_SET_KEY)
+      const inflightZsetKey = this.stateCache.redisKey(DIRTY_INFLIGHT_ZSET_KEY)
       let candidateKeyIds = []
       let usedSpopFallback = false
       try {
@@ -450,8 +470,8 @@ export class BillingCache {
           const pipe = redis.pipeline()
           const canPipeEval = typeof pipe.eval === 'function'
           for (const keyId of keyIds) {
-            const dKey = this.cache.redisKey(`${DIRTY_HASH_PREFIX}${keyId}`)
-            const iKey = this.cache.redisKey(`${DIRTY_INFLIGHT_PREFIX}${keyId}`)
+            const dKey = this.stateCache.redisKey(`${DIRTY_HASH_PREFIX}${keyId}`)
+            const iKey = this.stateCache.redisKey(`${DIRTY_INFLIGHT_PREFIX}${keyId}`)
             if (canPipeEval) {
               pipe.eval(
                 CLAIM_KEY_USAGE_LUA,
@@ -496,13 +516,13 @@ export class BillingCache {
               const ackPipe = redis.pipeline()
               if (typeof ackPipe?.del === 'function' && typeof ackPipe?.zrem === 'function') {
                 for (const keyId of ackedKeyIds) {
-                  ackPipe.del(this.cache.redisKey(`${DIRTY_INFLIGHT_PREFIX}${keyId}`))
+                  ackPipe.del(this.stateCache.redisKey(`${DIRTY_INFLIGHT_PREFIX}${keyId}`))
                 }
                 ackPipe.zrem(inflightZsetKey, ...ackedKeyIds)
                 await ackPipe.exec()
               }
             } catch {
-              this.cache.l2Errors += 1
+              this.stateCache.l2Errors += 1
             }
           }
 
@@ -516,7 +536,7 @@ export class BillingCache {
           candidateKeyIds = []
         }
       } catch {
-        this.cache.l2Errors += 1
+        this.stateCache.l2Errors += 1
         if (candidateKeyIds.length > 0) {
           for (const id of candidateKeyIds) this._pendingRecoverKeyIds.add(id)
           if (usedSpopFallback && typeof redis?.sadd === 'function') {

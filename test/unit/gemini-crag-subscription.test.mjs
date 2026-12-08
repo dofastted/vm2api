@@ -2849,3 +2849,102 @@ test('deferred Gemini seat reclamation handles package_unready, already-released
   assert.equal(environments.has('gemini-failclosed-1'), false)
   assert.equal(fs.existsSync(deferredFile), false)
 })
+
+test('createGeminiCragSubscription.orders bootstraps placeholder direct-credit credential before fetching orders', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-crag-orders-boot-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const authority = makeAuthority()
+  const now = Math.floor(Date.now() / 1000)
+  const machineIdPath = path.join(root, 'machine-id')
+  fs.writeFileSync(machineIdPath, '44444444444444444444444444444444\n')
+
+  let boundBearer = null
+  const seenActions = []
+  const fetchImpl = async (url, options) => {
+    const action = String(url).split('/').pop()
+    seenActions.push(action)
+    const body = JSON.parse(options.body)
+    const authHeader = options.headers?.authorization || ''
+    if (action === 'status') {
+      const ent = signToken(authority, 'CRAGH2', {
+        version: 2,
+        product: CRAG_GEMINI_PRODUCT,
+        host_id: body.host_id,
+        revision: 1,
+        issued_at: now - 5,
+        expires_at: now + 30 * 86400,
+        slot_limit: 2,
+        roster: [],
+      })
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([['x-request-id', 'req-boot-status']]),
+        async json() {
+          return { ok: true, data: { entitlement: ent, slot_limit: 2, expires_at: now + 30 * 86400 } }
+        },
+      }
+    }
+    if (action === 'recover') {
+      boundBearer = authHeader
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([['x-request-id', 'req-boot-recover']]),
+        async json() {
+          return { ok: true, data: { recovered: true } }
+        },
+      }
+    }
+    if (action === 'orders') {
+      if (!boundBearer || authHeader !== boundBearer) {
+        return {
+          ok: false,
+          status: 403,
+          headers: new Map([['x-request-id', 'req-boot-403']]),
+          async json() {
+            return { ok: false, error: { code: 'auth_forbidden', message: 'Forbidden' } }
+          },
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([['x-request-id', 'req-boot-orders']]),
+        async json() {
+          return {
+            ok: true,
+            data: {
+              host_id: body.host_id,
+              product: CRAG_GEMINI_PRODUCT,
+              orders: [{ order_id: 'ord-direct-1', amount_minor: 2000 }],
+              vouchers: [],
+              total: 1,
+              limit: 50,
+              offset: 0,
+            },
+          }
+        },
+      }
+    }
+    throw new Error(`unexpected action: ${action}`)
+  }
+
+  const sub = createGeminiCragSubscription({
+    projectRoot: root,
+    dataDir: path.join(root, 'data'),
+    resolveAuthority: () => ({
+      publicKey: authority.publicKey,
+      issuerId: authority.issuerId,
+      payloadKeyId: authority.payloadKeyId,
+    }),
+    callHost: async () => ({}),
+    fetchImpl,
+    machineIdFile: machineIdPath,
+  })
+
+  const res = await sub.orders()
+  assert.equal(res.orders.length, 1)
+  assert.equal(res.orders[0].order_id, 'ord-direct-1')
+  assert.deepEqual(seenActions, ['status', 'recover', 'orders'])
+})

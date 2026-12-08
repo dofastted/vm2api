@@ -64,6 +64,10 @@ import {
   timingSafeEqualStr,
   createRateLimiter,
   verifyPanelSession,
+  verifyPanelSessionAsync,
+  resolveActivePanelSessionSubject,
+  configurePanelSessionStore,
+  flushPanelSessionsAsync,
   extractPanelToken,
   attachPanelAuth,
   getPanelAdmin,
@@ -852,6 +856,10 @@ attachPanelAuth({
   authenticate: (username, password) => panelUsers.authenticate(username, password),
   lookupRole: (username) => panelUsers.getByUsername(username)?.role || null,
 })
+configurePanelSessionStore({
+  getCacheRuntime,
+  getPgPool,
+})
 requestLog = new RequestLogStore({
   dataDir: cfg.paths.data,
   mode: process.env.KIN_REQUEST_LOG_MODE || routingConfig?.logging?.mode || 'normal',
@@ -1463,11 +1471,26 @@ function requireAuth(req, res, { keyGate = true, buyer = false, optionalBuyer = 
       )
     }
     const rec = panelUsers.getByUsername(session.user)
-    req.panelUser = session.user
-    req.panelRole = session.role || rec?.role || 'user'
-    req.panelUserId = rec?.id || null
-    req.panelVmCreateQuota = rec?.vm_create_quota ?? 0
-    if (buyer) req.panelBuyerOwner = sessionBuyerOwner(session, rec, getPanelAdmin())
+    const configuredAdmin = getPanelAdmin()
+    const subject = resolveActivePanelSessionSubject(session, rec, configuredAdmin)
+    if (!subject) {
+      if (buyer && optionalBuyer) return false
+      return rejectAuth(
+        req,
+        res,
+        makeError({
+          type: ErrorType.AUTH,
+          code: ErrorCode.INVALID_API_KEY,
+          message: 'Invalid credentials',
+          status: 401,
+        }),
+      )
+    }
+    req.panelUser = subject.user
+    req.panelRole = subject.role
+    req.panelUserId = subject.userId
+    req.panelVmCreateQuota = subject.vmCreateQuota
+    if (buyer) req.panelBuyerOwner = sessionBuyerOwner(session, rec, configuredAdmin)
     if (!buyer) {
       req._authVerified = true
       req._authVerifiedWithGate = Boolean(req._authVerifiedWithGate || keyGate)
@@ -1569,7 +1592,7 @@ async function requireAuthAsync(req, res, { keyGate = true, buyer = false, optio
       }),
     )
   }
-  const session = verifyPanelSession(token)
+  const session = await verifyPanelSessionAsync(token)
   if (session) {
     if (!allowRate('panel:' + session.user)) {
       return rejectAuth(
@@ -1587,11 +1610,26 @@ async function requireAuthAsync(req, res, { keyGate = true, buyer = false, optio
       typeof panelUsers.getByUsernameAsync === 'function'
         ? await panelUsers.getByUsernameAsync(session.user)
         : panelUsers.getByUsername(session.user)
-    req.panelUser = session.user
-    req.panelRole = session.role || rec?.role || 'user'
-    req.panelUserId = rec?.id || null
-    req.panelVmCreateQuota = rec?.vm_create_quota ?? 0
-    if (buyer) req.panelBuyerOwner = sessionBuyerOwner(session, rec, getPanelAdmin())
+    const configuredAdmin = getPanelAdmin()
+    const subject = resolveActivePanelSessionSubject(session, rec, configuredAdmin)
+    if (!subject) {
+      if (buyer && optionalBuyer) return false
+      return rejectAuth(
+        req,
+        res,
+        makeError({
+          type: ErrorType.AUTH,
+          code: ErrorCode.INVALID_API_KEY,
+          message: 'Invalid credentials',
+          status: 401,
+        }),
+      )
+    }
+    req.panelUser = subject.user
+    req.panelRole = subject.role
+    req.panelUserId = subject.userId
+    req.panelVmCreateQuota = subject.vmCreateQuota
+    if (buyer) req.panelBuyerOwner = sessionBuyerOwner(session, rec, configuredAdmin)
     if (!buyer) {
       req._authVerified = true
       req._authVerifiedWithGate = Boolean(req._authVerifiedWithGate || keyGate)
@@ -1702,6 +1740,7 @@ const { commitImportedOauth, requireSlotProxy, officialCcStatsHandler } = import
 const handleKeySelf = createKeySelfHandler({
   json,
   requireAuth,
+  requireAuthAsync,
   apiKeyStore,
   getUsageLogs: () => requestLog.repo,
 })
@@ -1799,6 +1838,7 @@ const { handleAgentSessions } = createHandleAgentSessions({
 const responsesWs = createResponsesWsHandler({
   handleProtocol,
   requireAuth,
+  requireAuthAsync,
   json,
   getRouting: () => routingConfig,
   maxBodyBytes: cfg.limits.max_body_bytes,
@@ -2579,6 +2619,7 @@ const gracefulShutdown = createGracefulShutdown({
       { name: 'pg-log-writer', fn: () => stopPgLogWriter() },
       { name: 'write-behind', fn: () => flushWrites() },
       { name: 'issued-tool-replay', fn: () => issuedToolReplayStore?.flush?.() },
+      { name: 'panel-sessions', fn: () => flushPanelSessionsAsync() },
       {
         name: 'request-log',
         fn: async () => {
@@ -2704,7 +2745,8 @@ const server = http.createServer(async (req, res) => {
       if (handled !== false) return
     }
 
-    if (req.method === 'GET' && !shouldSkipWebDistPath(p) && tryServeWebDist(res, cfg.paths.project, p, req)) return
+    if (req.method === 'GET' && !shouldSkipWebDistPath(p) && (await tryServeWebDist(res, cfg.paths.project, p, req)))
+      return
     if (req.method === 'GET' && isConsoleEntry(p)) {
       return json(res, 404, { error: { message: 'console not found; run pnpm -C web build' } })
     }
@@ -3014,6 +3056,7 @@ const server = http.createServer(async (req, res) => {
       return await handleUserUsage(req, res, {
         json,
         requireAuth,
+        requireAuthAsync,
         apiKeyStore,
         stickyRouter,
         accountQuota,
@@ -3036,6 +3079,7 @@ const server = http.createServer(async (req, res) => {
         json,
         readBody,
         requireAuth,
+        requireAuthAsync,
         apiKeyStore,
         cfg,
         projectRoot: cfg.paths.project,

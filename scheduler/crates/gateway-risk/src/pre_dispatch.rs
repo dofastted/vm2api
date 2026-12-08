@@ -1594,6 +1594,27 @@ fn ban_cache_key(
     )
 }
 
+/// JEV confidence floor matching `JEV_BAN_CONFIDENCE_FLOOR` in `src/lib/protocol/intercept-gate.mjs:677`.
+/// Non-NSFW JEV blocks with score `>= 0.25` (when `block_if_below != false`) reject only the single
+/// request without escalating device/session bans.
+pub const JEV_BAN_CONFIDENCE_FLOOR: f64 = 0.25;
+
+fn should_escalate_jev_ban(verdict: &JevClassification, jev_config: &serde_json::Value) -> bool {
+    if verdict.action != JevAction::Block || verdict.unavailable {
+        return false;
+    }
+    if jev_config.get("block_if_below").and_then(|v| v.as_bool()) == Some(false) {
+        return true;
+    }
+    if verdict.category.eq_ignore_ascii_case("nsfw") {
+        return true;
+    }
+    match verdict.score {
+        Some(s) if s.is_finite() && (0.0..=1.0).contains(&s) => s < JEV_BAN_CONFIDENCE_FLOOR,
+        _ => true,
+    }
+}
+
 #[async_trait]
 impl PreDispatchGate for UnifiedPreDispatchGate {
     async fn evaluate(
@@ -1674,22 +1695,32 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
             false,
         ) {
             if hit.category == "nsfw" || is_jailbreak_force_ban_hard_rule(&hit) {
-                let principal = build_risk_principal(input);
-                let kind_str = format!("hard_regex:{}", hit.category);
-                if let Ok(Some(_)) = self
-                    .store
-                    .record_violation(ViolationEvent {
-                        request_id: input.request_id.clone(),
-                        principal,
-                        kind: CompactString::new(&kind_str),
-                        rule_id: Some(CompactString::new(&hit.evidence)),
-                        detail: None,
-                        occurred_at_ms: now_ms.max(0) as u64,
-                    })
-                    .await
-                {
-                    if let Ok(mut g) = self.ban_cache.write() {
-                        g.clear();
+                let refusal_on = setting_flag(&snapshot.settings, "refusal_guard_enabled", true);
+                if refusal_on {
+                    let session_on =
+                        setting_flag(&snapshot.settings, "refusal_session_block_enabled", true);
+                    let mut principal = build_risk_principal(input);
+                    if !session_on {
+                        principal.session_id = None;
+                    }
+                    if principal.device_id.is_some() || principal.session_id.is_some() {
+                        let kind_str = format!("hard_regex:{}", hit.category);
+                        if let Ok(Some(_)) = self
+                            .store
+                            .record_violation(ViolationEvent {
+                                request_id: input.request_id.clone(),
+                                principal,
+                                kind: CompactString::new(&kind_str),
+                                rule_id: Some(CompactString::new(&hit.evidence)),
+                                detail: None,
+                                occurred_at_ms: now_ms.max(0) as u64,
+                            })
+                            .await
+                        {
+                            if let Ok(mut g) = self.ban_cache.write() {
+                                g.clear();
+                            }
+                        }
                     }
                 }
             }
@@ -1767,10 +1798,48 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
                 .read()
                 .ok()
                 .and_then(|g| g.get(&cache_key, now_ms));
+            let is_active_enforced = |b: &BanRecord| -> bool {
+                b.expires_at_ms.is_none_or(|exp| (exp as i64) > now_ms)
+                    && ban_enforced(
+                        b,
+                        refusal_enabled,
+                        session_block_enabled,
+                        device_block_enabled,
+                        is_gemini_scope,
+                    )
+            };
             let ban = match cached {
                 Some(hit) => hit,
                 None => {
-                    let fetched = self.store.find_device_or_session_ban(&principal).await?;
+                    let mut fetched = self.store.find_device_or_session_ban(&principal).await?;
+                    if let Some(ref candidate) = fetched {
+                        if !is_active_enforced(candidate)
+                            && principal.session_id.is_some()
+                            && principal.device_id.is_some()
+                        {
+                            if candidate.scope == "session" {
+                                let mut dev_only = principal.clone();
+                                dev_only.session_id = None;
+                                if let Some(alt) =
+                                    self.store.find_device_or_session_ban(&dev_only).await?
+                                {
+                                    if is_active_enforced(&alt) {
+                                        fetched = Some(alt);
+                                    }
+                                }
+                            } else if candidate.scope == "device" {
+                                let mut sess_only = principal.clone();
+                                sess_only.device_id = None;
+                                if let Some(alt) =
+                                    self.store.find_device_or_session_ban(&sess_only).await?
+                                {
+                                    if is_active_enforced(&alt) {
+                                        fetched = Some(alt);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let Ok(mut g) = self.ban_cache.write() {
                         g.insert(cache_key, fetched.clone(), now_ms);
                     }
@@ -2020,6 +2089,63 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
                         pool_id: TrustedDowngradePoolId::new(PoolId::from(pool)),
                         reason: CompactString::new(format!("jev:{}", verdict.category)),
                     });
+                }
+            }
+
+            if verdict.category.eq_ignore_ascii_case("distill") {
+                if session_block_enabled {
+                    if let Some(sid) = principal
+                        .session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Ok(Some(_)) = self
+                            .store
+                            .record_session_ban(
+                                &principal,
+                                sid,
+                                &input.request_id,
+                                "jev:distill",
+                                UPSTREAM_400_SESSION_BLOCK_MS,
+                                now_ms.max(0) as u64,
+                            )
+                            .await
+                        {
+                            if let Ok(mut g) = self.ban_cache.write() {
+                                g.clear();
+                            }
+                        }
+                    }
+                }
+            } else if should_escalate_jev_ban(&verdict, &snapshot.jev_config)
+                && (device_block_enabled || session_block_enabled)
+            {
+                let mut scoped_principal = principal;
+                if !device_block_enabled {
+                    scoped_principal.device_id = None;
+                }
+                if !session_block_enabled {
+                    scoped_principal.session_id = None;
+                }
+                if scoped_principal.device_id.is_some() || scoped_principal.session_id.is_some() {
+                    let kind_str = format!("jev:{}", verdict.category);
+                    if let Ok(Some(_)) = self
+                        .store
+                        .record_violation(ViolationEvent {
+                            request_id: input.request_id.clone(),
+                            principal: scoped_principal,
+                            kind: CompactString::new(&kind_str),
+                            rule_id: Some(verdict.category.clone()),
+                            detail: verdict.detail.clone(),
+                            occurred_at_ms: now_ms.max(0) as u64,
+                        })
+                        .await
+                    {
+                        if let Ok(mut g) = self.ban_cache.write() {
+                            g.clear();
+                        }
+                    }
                 }
             }
 
@@ -3296,5 +3422,186 @@ mod tests {
         assert_eq!(sid_resp_a, "gemfp_8cf78872fdbe9088afdab515");
         assert_eq!(sid_resp_b, "gemfp_5c963ac65e9ac832fc39f70d");
         assert_ne!(sid_resp_a, sid_resp_b);
+    }
+
+    #[tokio::test]
+    async fn stage3_non_enforced_scope_ban_does_not_shadow_other_enforced_ban_and_stage5_jev_persists_violations()
+     {
+        use std::sync::RwLock;
+
+        struct DualScopeStore {
+            snapshot: Arc<RefusalPolicySnapshot>,
+            sess_ban: Option<BanRecord>,
+            dev_ban: Option<BanRecord>,
+            violations: RwLock<Vec<ViolationEvent>>,
+            session_bans: RwLock<Vec<(String, String, u64)>>,
+        }
+
+        #[async_trait]
+        impl RiskDataStore for DualScopeStore {
+            fn refusal_policy_snapshot(&self) -> Arc<RefusalPolicySnapshot> {
+                Arc::clone(&self.snapshot)
+            }
+            async fn find_device_or_session_ban(
+                &self,
+                principal: &RiskPrincipal,
+            ) -> Result<Option<BanRecord>, StoreError> {
+                if principal.session_id.is_some() {
+                    if let Some(ref b) = self.sess_ban {
+                        return Ok(Some(b.clone()));
+                    }
+                }
+                if principal.device_id.is_some() {
+                    if let Some(ref b) = self.dev_ban {
+                        return Ok(Some(b.clone()));
+                    }
+                }
+                Ok(None)
+            }
+            async fn record_violation(
+                &self,
+                event: ViolationEvent,
+            ) -> Result<Option<BanRecord>, StoreError> {
+                let ban = BanRecord {
+                    scope: CompactString::const_new("device"),
+                    key: CompactString::const_new("dev-1"),
+                    reason: event.kind.to_string(),
+                    http_status: 400,
+                    expires_at_ms: None,
+                };
+                self.violations.write().unwrap().push(event);
+                Ok(Some(ban))
+            }
+            async fn record_session_ban(
+                &self,
+                _principal: &RiskPrincipal,
+                session_id: &str,
+                _request_id: &str,
+                reason: &str,
+                ttl_ms: u64,
+                _now_ms: u64,
+            ) -> Result<Option<BanRecord>, StoreError> {
+                self.session_bans.write().unwrap().push((
+                    session_id.to_owned(),
+                    reason.to_owned(),
+                    ttl_ms,
+                ));
+                Ok(Some(BanRecord {
+                    scope: CompactString::const_new("session"),
+                    key: CompactString::from(session_id),
+                    reason: reason.to_owned(),
+                    http_status: 400,
+                    expires_at_ms: None,
+                }))
+            }
+        }
+
+        // 1) A Gemini-only 429 session ban on `sess-1` MUST NOT shadow an active JEV device ban on `dev-1` when calling Claude!
+        let store = Arc::new(DualScopeStore {
+            snapshot: Arc::new(RefusalPolicySnapshot {
+                jev_config: serde_json::json!({ "enabled": true }),
+                ..RefusalPolicySnapshot::default()
+            }),
+            sess_ban: Some(BanRecord {
+                scope: CompactString::const_new("session"),
+                key: CompactString::const_new("sess-12345678"),
+                reason: GEMINI_429_SESSION_REASON.to_owned(),
+                http_status: 400,
+                expires_at_ms: None,
+            }),
+            dev_ban: Some(BanRecord {
+                scope: CompactString::const_new("device"),
+                key: CompactString::const_new("dev-12345678"),
+                reason: "jev:abuse".to_owned(),
+                http_status: 400,
+                expires_at_ms: None,
+            }),
+            violations: RwLock::new(Vec::new()),
+            session_bans: RwLock::new(Vec::new()),
+        });
+        let gate = UnifiedPreDispatchGate::new(Arc::clone(&store) as Arc<dyn RiskDataStore>);
+        let key = base_api_key();
+        let claude_in = base_input(&key, "hello claude");
+        assert!(matches!(
+            gate.evaluate(&claude_in).await.unwrap(),
+            PreDispatchDecision::Block { http_status: 400, ref code, ref message }
+            if code == "refusal_guard" && message.contains("jev:abuse")
+        ));
+
+        // 2) Stage 5 JEV block: high-confidence hit (`score < 0.25`) escalates via `record_violation`,
+        //    borderline hit (`score >= 0.25`, non-NSFW) blocks single request without ban escalation,
+        //    and `distill` category records 10m temporary session ban without device ban.
+        let snap_jev = Arc::new(RefusalPolicySnapshot {
+            jev_config: serde_json::json!({ "enabled": true }),
+            ..RefusalPolicySnapshot::default()
+        });
+        let store_hi = Arc::new(DualScopeStore {
+            snapshot: Arc::clone(&snap_jev),
+            sess_ban: None,
+            dev_ban: None,
+            violations: RwLock::new(Vec::new()),
+            session_bans: RwLock::new(Vec::new()),
+        });
+        let gate_hi = UnifiedPreDispatchGate::with_classifier(
+            Arc::clone(&store_hi) as Arc<dyn RiskDataStore>,
+            Arc::new(MockJevClassifier {
+                verdict: JevClassification::block("abuse", Some(0.10)),
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+        );
+        assert!(matches!(
+            gate_hi.evaluate(&claude_in).await.unwrap(),
+            PreDispatchDecision::Block { http_status: 400, ref code, .. } if code == "policy_blocked"
+        ));
+        assert_eq!(store_hi.violations.read().unwrap().len(), 1);
+        assert_eq!(
+            store_hi.violations.read().unwrap()[0].kind.as_str(),
+            "jev:abuse"
+        );
+
+        let store_border = Arc::new(DualScopeStore {
+            snapshot: Arc::clone(&snap_jev),
+            sess_ban: None,
+            dev_ban: None,
+            violations: RwLock::new(Vec::new()),
+            session_bans: RwLock::new(Vec::new()),
+        });
+        let gate_border = UnifiedPreDispatchGate::with_classifier(
+            Arc::clone(&store_border) as Arc<dyn RiskDataStore>,
+            Arc::new(MockJevClassifier {
+                verdict: JevClassification::block("abuse", Some(0.42)),
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+        );
+        assert!(matches!(
+            gate_border.evaluate(&claude_in).await.unwrap(),
+            PreDispatchDecision::Block { http_status: 400, ref code, .. } if code == "policy_blocked"
+        ));
+        assert!(store_border.violations.read().unwrap().is_empty());
+
+        let store_distill = Arc::new(DualScopeStore {
+            snapshot: snap_jev,
+            sess_ban: None,
+            dev_ban: None,
+            violations: RwLock::new(Vec::new()),
+            session_bans: RwLock::new(Vec::new()),
+        });
+        let gate_distill = UnifiedPreDispatchGate::with_classifier(
+            Arc::clone(&store_distill) as Arc<dyn RiskDataStore>,
+            Arc::new(MockJevClassifier {
+                verdict: JevClassification::block("distill", Some(0.05)),
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+        );
+        assert!(matches!(
+            gate_distill.evaluate(&claude_in).await.unwrap(),
+            PreDispatchDecision::Block { http_status: 400, ref code, .. } if code == "policy_blocked"
+        ));
+        assert!(store_distill.violations.read().unwrap().is_empty());
+        assert_eq!(store_distill.session_bans.read().unwrap().len(), 1);
+        assert_eq!(
+            store_distill.session_bans.read().unwrap()[0].1,
+            "jev:distill"
+        );
     }
 }

@@ -78,7 +78,30 @@ const ALLOWED_PROXIED_ENTRYPOINTS: &[&str] = &[
 ];
 
 const OPTIONAL_USER_ID_PROXIED_ENTRYPOINTS: &[&str] = &["claude-desktop-3p", "sdk-ts"];
-const AUXILIARY_REQUEST_CLASSES: &[&str] = &["compaction", "auxiliary", "side_reply", "subagent"];
+pub const DEFAULT_CC_REQUEST_CLASS: &str = "main";
+pub const AUXILIARY_REQUEST_CLASSES: &[&str] =
+    &["compaction", "auxiliary", "side_reply", "subagent"];
+/// SSOT whitelist of official Claude Code request classes permitted on outbound
+/// `x-claude-code-request-class` / `x-claude-1p-request-class` headers.
+pub const ALLOWED_CC_REQUEST_CLASSES: &[&str] = &[
+    DEFAULT_CC_REQUEST_CLASS,
+    "compaction",
+    "auxiliary",
+    "side_reply",
+    "subagent",
+    "title",
+];
+
+/// Validates an inbound Claude Code request-class header value against
+/// [`ALLOWED_CC_REQUEST_CLASSES`] (case-insensitive) and returns the canonical
+/// lowercase token, or `None` when missing/invalid.
+pub fn normalize_allowed_cc_request_class(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    ALLOWED_CC_REQUEST_CLASSES
+        .iter()
+        .copied()
+        .find(|allowed| trimmed.eq_ignore_ascii_case(allowed))
+}
 const VALID_X_APP: &[&str] = &["cli", "cli-bg"];
 const VALID_STAINLESS_OS: &[&str] = &["Linux", "MacOS", "Windows", "Other"];
 const VALID_STAINLESS_ARCH: &[&str] = &["x64", "arm64", "x32", "other"];

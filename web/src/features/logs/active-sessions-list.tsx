@@ -1,9 +1,10 @@
-import type { CSSProperties } from 'react'
+import { type CSSProperties, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { ActiveSession } from '@/types/panel-usage-logs'
 import {
   Activity,
   CheckCircle,
+  ChevronDown,
   Clock,
   Cpu,
   Key,
@@ -13,8 +14,24 @@ import {
 } from 'lucide-react'
 import { formatCurrency, formatTokenAmount } from '@/lib/usage-format'
 import { cn } from '@/lib/utils'
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@/components/ui/collapsible'
 import { providerDotClass, slotCodeFromLog } from './log-display'
 import { activeSessionsQueryOptions } from './queries'
+
+const LS_OPEN = 'kin_logs_sessions_open'
+
+function readInitialOpen(defaultOpen?: boolean): boolean {
+  if (defaultOpen !== undefined) return defaultOpen
+  try {
+    return localStorage.getItem(LS_OPEN) === '1'
+  } catch {
+    return false
+  }
+}
 
 /** 会话时长：首末次请求完成的间隔（hub 的 `Xm Ys` 口径）。 */
 function formatSpan(ms: number): string {
@@ -192,12 +209,15 @@ function SessionListItem({
 export function ActiveSessionsList({
   maxHeight = '200px',
   autoRefreshEnabled = true,
+  defaultOpen,
   onSelectSession,
 }: {
   maxHeight?: string
   autoRefreshEnabled?: boolean
+  defaultOpen?: boolean
   onSelectSession: (sessionId: string) => void
 }) {
+  const [open, setOpen] = useState(() => readInitialOpen(defaultOpen))
   const { data, isLoading } = useQuery(
     activeSessionsQueryOptions(autoRefreshEnabled)
   )
@@ -206,53 +226,89 @@ export function ActiveSessionsList({
     (sum, s) => sum + (sessionInflightState(s).inProgress ? 1 : 0),
     0
   )
+  const sessionCount = (data?.total ?? 0) - (data?.oneOffTotal ?? 0)
+  const oneOffCount = data?.oneOffTotal ?? 0
+  const minutes = data?.minutes ?? 5
+
+  function handleOpenChange(next: boolean) {
+    setOpen(next)
+    try {
+      localStorage.setItem(LS_OPEN, next ? '1' : '0')
+    } catch {
+      // ignore storage errors
+    }
+  }
+
   return (
-    <div className='rounded-lg border bg-card'>
-      <div className='flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2.5 sm:px-4 sm:py-3'>
-        <div className='flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1'>
-          <Activity className='h-4 w-4 shrink-0 text-primary' />
-          <h3 className='text-sm font-semibold'>活跃 Session</h3>
-          <span className='text-xs text-muted-foreground'>
-            {(data?.total ?? 0) - (data?.oneOffTotal ?? 0)} 个 Session
-            {data?.oneOffTotal ? ` + ${data.oneOffTotal} 个一次性` : ''}，
-            {data?.minutes ?? 5} 分钟内
-          </span>
-          {inProgressCount > 0 ? (
-            <span className='inline-flex items-center gap-1 rounded-full border border-sky-300 bg-sky-100 px-1.5 py-0.5 text-[10px] leading-none font-medium text-sky-700 dark:border-sky-700 dark:bg-sky-900/30 dark:text-sky-300'>
-              <span className='h-1.5 w-1.5 rounded-full bg-sky-500' />
-              {inProgressCount} 进行中
+    <Collapsible
+      open={open}
+      onOpenChange={handleOpenChange}
+      className='rounded-lg border border-border/60 bg-card'
+    >
+      <CollapsibleTrigger asChild>
+        <button
+          type='button'
+          className={cn(
+            'flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-xs text-muted-foreground transition-colors select-none hover:text-foreground',
+            open && 'border-b border-border/60'
+          )}
+        >
+          <div className='flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1'>
+            <Activity className='size-3.5 shrink-0 text-primary' />
+            <span className='font-medium text-foreground'>活跃 Session</span>
+            <span className='text-xs text-muted-foreground tabular-nums'>
+              {sessionCount} 个 Session
+              {oneOffCount ? ` + ${oneOffCount} 个一次性` : ''}，{minutes}{' '}
+              分钟内
             </span>
-          ) : null}
+            {inProgressCount > 0 ? (
+              <span className='inline-flex items-center gap-1 rounded-full border border-sky-300 bg-sky-100 px-1.5 py-0.5 text-[10px] leading-none font-medium text-sky-700 dark:border-sky-700 dark:bg-sky-900/30 dark:text-sky-300'>
+                <span className='h-1.5 w-1.5 rounded-full bg-sky-500' />
+                {inProgressCount} 进行中
+              </span>
+            ) : null}
+          </div>
+          <ChevronDown
+            className={cn(
+              'ml-auto size-3.5 shrink-0 text-muted-foreground/50 transition-transform duration-200',
+              open && 'rotate-180'
+            )}
+          />
+        </button>
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        <div
+          style={{ maxHeight }}
+          className='overflow-y-auto overscroll-y-auto'
+        >
+          {isLoading && !sessions.length ? (
+            <div
+              className='flex min-h-[88px] items-center justify-center text-sm text-muted-foreground sm:h-[var(--sessions-max-h)]'
+              style={{ '--sessions-max-h': maxHeight } as CSSProperties}
+            >
+              <Loader2 className='mr-2 h-4 w-4 animate-spin' />
+              加载中...
+            </div>
+          ) : !sessions.length ? (
+            <div
+              className='flex min-h-[88px] items-center justify-center text-sm text-muted-foreground sm:h-[var(--sessions-max-h)]'
+              style={{ '--sessions-max-h': maxHeight } as CSSProperties}
+            >
+              暂无活跃 Session
+            </div>
+          ) : (
+            <div className='divide-y'>
+              {sessions.map((session) => (
+                <SessionListItem
+                  key={session.sessionId}
+                  session={session}
+                  onSelect={onSelectSession}
+                />
+              ))}
+            </div>
+          )}
         </div>
-      </div>
-      <div style={{ maxHeight }} className='overflow-y-auto overscroll-y-auto'>
-        {isLoading && !sessions.length ? (
-          <div
-            className='flex min-h-[88px] items-center justify-center text-sm text-muted-foreground sm:h-[var(--sessions-max-h)]'
-            style={{ '--sessions-max-h': maxHeight } as CSSProperties}
-          >
-            <Loader2 className='mr-2 h-4 w-4 animate-spin' />
-            加载中...
-          </div>
-        ) : !sessions.length ? (
-          <div
-            className='flex min-h-[88px] items-center justify-center text-sm text-muted-foreground sm:h-[var(--sessions-max-h)]'
-            style={{ '--sessions-max-h': maxHeight } as CSSProperties}
-          >
-            暂无活跃 Session
-          </div>
-        ) : (
-          <div className='divide-y'>
-            {sessions.map((session) => (
-              <SessionListItem
-                key={session.sessionId}
-                session={session}
-                onSelect={onSelectSession}
-              />
-            ))}
-          </div>
-        )}
-      </div>
-    </div>
+      </CollapsibleContent>
+    </Collapsible>
   )
 }

@@ -7490,13 +7490,15 @@ export function createGeminiScheduler({
           activeLeaseId = acquired.lease_id
           const id = String(acquired.selected_node?.node_id || '')
           const item = itemByEnvId.get(id)
+          // Error reports belong to this lease even if target resolution fails before dispatch.
+          lastAccountId = id || null
+          lastUpstreamModel = item?.resolved.upstreamModel || null
+          lastUpstreamStatus = null
           if (!item) {
             await releaseLeaseSafe({ outcome: 'error', error_class: 'unknown' })
             throw attachMeta(fail(503, 'gemini_upstream_unavailable', `Selected Gemini environment '${id}' not found.`))
           }
           const { account, resolved } = item
-          lastAccountId = id
-          lastUpstreamModel = resolved.upstreamModel || null
           activeRequests.set(id, (activeRequests.get(id) || 0) + 1)
           try {
             const envOwner = envOwnerOf(id)

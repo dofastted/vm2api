@@ -558,14 +558,20 @@ impl NativeHandoffState {
         if self.failure.is_none() && self.native_handoff {
             if let Some(pr) = self.provider_result.as_ref() {
                 if pr.get("error").is_some_and(|v| !v.is_null()) {
-                    return Some(serde_json::json!({
-                        "type": "error",
-                        "error": {
+                    let mut out = Map::new();
+                    out.insert("type".to_owned(), Value::String("error".to_owned()));
+                    out.insert(
+                        "error".to_owned(),
+                        serde_json::json!({
                             "type": "api_error",
                             "code": "native_handoff_incomplete",
                             "message": "Provider request failed without a public error projection"
-                        }
-                    }));
+                        }),
+                    );
+                    if let Some(req_id) = pr.get("request_id").and_then(Value::as_str) {
+                        out.insert("request_id".to_owned(), Value::String(req_id.to_owned()));
+                    }
+                    return Some(Value::Object(out));
                 }
             }
         }
@@ -666,15 +672,59 @@ impl NativeHandoffState {
             self.observe_result(&parsed);
             return;
         }
-        if parsed.get("summary_truncated").and_then(Value::as_bool) == Some(true) {
+        let Some(obj) = parsed.as_object() else {
+            if self.failure.is_none() {
+                self.failure = Some((
+                    "native_handoff_invalid",
+                    "Invalid provider result index".to_owned(),
+                ));
+            }
+            return;
+        };
+        if let Err(ProtoError::NativeHandoff { code, message, .. }) =
+            validate_provider_result_v2_index(obj)
+        {
+            if self.failure.is_none() {
+                self.failure = Some((code, message));
+            }
             return;
         }
-        if let Some(obj) = parsed.as_object() {
-            self.result_index = Some(obj.clone());
-            if let Err(ProtoError::NativeHandoff { code, message, .. }) = self.check_identity() {
-                if self.failure.is_none() {
-                    self.failure = Some((code, message));
+        if obj.get("summary_truncated").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
+        if let Some(ref mut prev_idx) = self.result_index {
+            for key in [
+                "run_id",
+                "turn_id",
+                "attempt_id",
+                "message_id",
+                "model",
+                "stop_reason",
+                "http_status",
+            ] {
+                if let (Some(iv), Some(nv)) = (prev_idx.get(key), obj.get(key)) {
+                    if !iv.is_null() && !nv.is_null() && iv != nv {
+                        if self.failure.is_none() {
+                            self.failure = Some((
+                                "native_handoff_conflict",
+                                "Conflicting provider result index metadata".to_owned(),
+                            ));
+                        }
+                        return;
+                    }
                 }
+            }
+            for (k, v) in obj {
+                if !v.is_null() {
+                    prev_idx.insert(k.clone(), v.clone());
+                }
+            }
+        } else {
+            self.result_index = Some(obj.clone());
+        }
+        if let Err(ProtoError::NativeHandoff { code, message, .. }) = self.check_identity() {
+            if self.failure.is_none() {
+                self.failure = Some((code, message));
             }
         }
     }
@@ -858,5 +908,147 @@ impl NativeHandoffState {
             }
         }
         Ok(true)
+    }
+}
+
+fn validate_provider_result_v2_index(obj: &Map<String, Value>) -> Result<(), ProtoError> {
+    for forbidden in ["__proto__", "constructor", "prototype"] {
+        if obj.contains_key(forbidden) {
+            return Err(handoff_err(
+                "native_handoff_invalid",
+                "Forbidden prototype key in provider result index",
+            ));
+        }
+    }
+    if let Some(t) = obj.get("type").filter(|v| !v.is_null()) {
+        if t.as_str() != Some("kin_provider_result") {
+            return Err(handoff_err(
+                "native_handoff_invalid",
+                "Invalid provider result index type",
+            ));
+        }
+    }
+    if let Some(st) = obj.get("summary_truncated").filter(|v| !v.is_null()) {
+        if !st.is_boolean() {
+            return Err(handoff_err(
+                "native_handoff_invalid",
+                "Invalid summary_truncated flag in provider result index",
+            ));
+        }
+    }
+    if let Some(v) = obj.get("message_id").filter(|v| !v.is_null()) {
+        if !v.as_str().is_some_and(|s| MSG_ID_RE.is_match(s)) {
+            return Err(handoff_err(
+                "native_handoff_invalid",
+                "Invalid message_id in provider result index",
+            ));
+        }
+    }
+    for key in [
+        "model",
+        "request_id",
+        "source",
+        "run_id",
+        "turn_id",
+        "execution_mode",
+    ] {
+        if let Some(v) = obj.get(key).filter(|v| !v.is_null()) {
+            if !v.as_str().is_some_and(is_valid_identity) {
+                return Err(handoff_err(
+                    "native_handoff_invalid",
+                    "Invalid identity field in provider result index",
+                ));
+            }
+        }
+    }
+    if let Some(v) = obj.get("stop_reason").filter(|v| !v.is_null()) {
+        if !v.as_str().is_some_and(|s| VALID_STOPS.contains(&s)) {
+            return Err(handoff_err(
+                "native_handoff_invalid",
+                "Invalid stop_reason in provider result index",
+            ));
+        }
+    }
+    if let Some(v) = obj.get("attempt_id").filter(|v| !v.is_null()) {
+        if v.as_u64().is_none() {
+            return Err(handoff_err(
+                "native_handoff_invalid",
+                "Invalid attempt_id in provider result index",
+            ));
+        }
+    }
+    for key in ["http_status", "public_status"] {
+        if let Some(v) = obj.get(key).filter(|v| !v.is_null()) {
+            if !v.as_u64().is_some_and(|s| (100..=599).contains(&s)) {
+                return Err(handoff_err(
+                    "native_handoff_invalid",
+                    "Invalid status code in provider result index",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn v2_result_index_rejects_invalid_fields_and_conflicting_duplicate_headers() {
+        let mut bad_proto = NativeHandoffState::new(true, false);
+        bad_proto.observe_header_value(r#"{"schema_version":2,"__proto__":{}}"#);
+        assert_eq!(
+            bad_proto.failure().map(|(c, _)| c),
+            Some("native_handoff_invalid")
+        );
+
+        let mut bad_msg = NativeHandoffState::new(true, false);
+        bad_msg.observe_header_value(
+            r#"{"schema_version":2,"type":"kin_provider_result","message_id":"not_a_msg"}"#,
+        );
+        assert_eq!(
+            bad_msg.failure().map(|(c, _)| c),
+            Some("native_handoff_invalid")
+        );
+
+        let mut conflict = NativeHandoffState::new(true, false);
+        conflict.observe_header_value(
+            r#"{"schema_version":2,"type":"kin_provider_result","message_id":"msg_first1"}"#,
+        );
+        assert!(conflict.failure().is_none());
+        conflict.observe_header_value(
+            r#"{"schema_version":2,"type":"kin_provider_result","message_id":"msg_second2"}"#,
+        );
+        assert_eq!(
+            conflict.failure().map(|(c, _)| c),
+            Some("native_handoff_conflict")
+        );
+    }
+
+    #[test]
+    fn v2_incomplete_error_body_preserves_request_id() {
+        let mut state = NativeHandoffState::new(true, false);
+        state.observe_result(&json!({
+            "type": "kin_provider_result",
+            "schema_version": 2,
+            "provider_complete": false,
+            "usage_complete": false,
+            "request_id": "req_v2_incomplete_1",
+            "error": {
+                "type": "api_error",
+                "message": "internal slot error"
+            }
+        }));
+        let body = state.error_body().expect("error body projected");
+        assert_eq!(
+            body.get("request_id").and_then(Value::as_str),
+            Some("req_v2_incomplete_1")
+        );
+        assert_eq!(
+            body.pointer("/error/code").and_then(Value::as_str),
+            Some("native_handoff_incomplete")
+        );
     }
 }

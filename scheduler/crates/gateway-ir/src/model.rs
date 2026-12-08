@@ -15,13 +15,13 @@ use thiserror::Error;
 pub const CC_USER_INSTRUCTIONS_OVERRIDE_PREAMBLE: &str = "Codebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.";
 
 static ID_SYSTEM_REMINDER_OPEN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^<system-reminder\s+id="([0-9a-f]{16,32})">"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"(?i)^<system-reminder\s+id="([0-9a-f]{16,32})">"#).unwrap());
 
 static ID_SYSTEM_REMINDER_CLOSE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^</system-reminder\s+id="([0-9a-f]{16,32})">"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"(?i)^</system-reminder\s+id="([0-9a-f]{16,32})">"#).unwrap());
 
 static PASTED_CONTENT_PAIR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?s)<pasted_content\s+id="([0-9a-f]{4,32})">.*?</pasted_content(?:\s+id="[0-9a-f]{4,32}")?>"#)
+    Regex::new(r#"(?is)<pasted_content\s+id="([0-9a-f]{4,32})">.*?</pasted_content(?:\s+id="[0-9a-f]{4,32}")?>"#)
         .unwrap()
 });
 
@@ -496,6 +496,7 @@ pub enum MediaKind {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MediaSource {
     Base64 { data: String },
+    Text { data: String },
     Url { url: String },
     FileId { file_id: String },
 }
@@ -526,6 +527,10 @@ pub struct FlatMedia {
     pub source: MediaSource,
     pub detail: Option<CompactString>,
     pub filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citations: Option<Value>,
 }
 
 /// Non-text inline tool protocol operations (CC `2.1.337` `tool_addition` / `tool_removal` / `tool_reference`).

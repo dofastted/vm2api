@@ -46,7 +46,7 @@ export function normalizeCredentialRefreshConfig(raw = {}) {
     enabled: asBool(src.enabled, DEFAULT_CREDENTIAL_REFRESH.enabled),
     interval_sec: clampInt(src.interval_sec, 60, 3600, DEFAULT_CREDENTIAL_REFRESH.interval_sec),
     run_on_start: asBool(src.run_on_start, DEFAULT_CREDENTIAL_REFRESH.run_on_start),
-    concurrency: clampInt(src.concurrency, 1, 8, DEFAULT_CREDENTIAL_REFRESH.concurrency),
+    concurrency: clampInt(src.concurrency, 1, 32, DEFAULT_CREDENTIAL_REFRESH.concurrency),
     timeout_ms: clampInt(src.timeout_ms, 10_000, 180_000, DEFAULT_CREDENTIAL_REFRESH.timeout_ms),
   }
 }
