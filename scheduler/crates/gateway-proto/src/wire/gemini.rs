@@ -1527,6 +1527,8 @@ fn parse_gemini_media_part(pobj: &Map<String, Value>) -> Option<FlatMedia> {
             source: MediaSource::Base64 { data },
             detail: None,
             filename: None,
+            context: None,
+            citations: None,
         });
     }
     if let Some(fd_val) = pobj
@@ -1556,6 +1558,8 @@ fn parse_gemini_media_part(pobj: &Map<String, Value>) -> Option<FlatMedia> {
                 },
                 detail: None,
                 filename: None,
+                context: None,
+                citations: None,
             });
         }
     }

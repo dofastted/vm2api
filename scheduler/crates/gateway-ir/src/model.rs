@@ -527,6 +527,10 @@ pub struct FlatMedia {
     pub source: MediaSource,
     pub detail: Option<CompactString>,
     pub filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citations: Option<Value>,
 }
 
 /// Non-text inline tool protocol operations (CC `2.1.337` `tool_addition` / `tool_removal` / `tool_reference`).

@@ -801,12 +801,17 @@ impl CcNativeBuilder {
 
         // 12. Rolling cache breakpoint placement & global `<= 4` budget + monotonic TTL repair.
         let is_multi_turn = draft.first_assistant_index().is_some();
+        let system_is_gateway_injected = matches!(
+            prompt_mode,
+            CcPromptMode::Official | CcPromptMode::OfficialFull
+        );
         apply_cc_2_1_337_rolling_cache_and_repair(
             &mut tools_val,
             &mut system_blocks,
             &mut messages,
             is_official_cc_inbound,
             is_multi_turn,
+            system_is_gateway_injected,
             default_ttl,
             allow_caching_scope,
         );
@@ -2848,6 +2853,17 @@ fn serialize_flat_media_block(media: &FlatMedia) -> Option<Map<String, Value>> {
     let mut obj = Map::new();
     obj.insert("type".to_owned(), Value::String(block_type.to_owned()));
     obj.insert("source".to_owned(), source);
+    if media.kind == MediaKind::Document {
+        if let Some(title) = media.filename.as_deref().filter(|s| !s.is_empty()) {
+            obj.insert("title".to_owned(), Value::String(title.to_owned()));
+        }
+        if let Some(context) = media.context.as_deref().filter(|s| !s.is_empty()) {
+            obj.insert("context".to_owned(), Value::String(context.to_owned()));
+        }
+        if let Some(citations) = media.citations.as_ref().filter(|v| !v.is_null()) {
+            obj.insert("citations".to_owned(), citations.clone());
+        }
+    }
     Some(obj)
 }
 
@@ -3032,17 +3048,52 @@ fn strip_rejected_tool_beta_fields_in_value(
 /// Applies CC `2.1.337` rolling breakpoint #3 (`messages[1]` on Turn 1 -> `messages[last]` on
 /// Turn 2+, `root-cwd-turn2.json:147,188`) and enforces Anthropic's global `<= 4` breakpoint
 /// ceiling and monotonic TTL invariant (`1h` may never follow `5m`).
+#[allow(clippy::too_many_arguments)]
 fn apply_cc_2_1_337_rolling_cache_and_repair(
     tools: &mut Option<Vec<Value>>,
     system: &mut Option<Vec<Value>>,
     messages: &mut [Value],
     is_official_cc_inbound: bool,
     is_multi_turn: bool,
+    system_is_gateway_injected: bool,
     default_ttl: CacheTtl,
     allow_caching_scope: bool,
 ) {
+    let existing_total_breakpoints = tools
+        .as_ref()
+        .map(|arr| {
+            arr.iter()
+                .filter(|t| t.get("cache_control").is_some_and(Value::is_object))
+                .count()
+        })
+        .unwrap_or(0)
+        + system
+            .as_ref()
+            .map(|arr| {
+                arr.iter()
+                    .filter(|s| s.get("cache_control").is_some_and(Value::is_object))
+                    .count()
+            })
+            .unwrap_or(0)
+        + messages
+            .iter()
+            .map(|m| {
+                m.get("content")
+                    .and_then(Value::as_array)
+                    .map(|blocks| {
+                        blocks
+                            .iter()
+                            .filter(|b| b.get("cache_control").is_some_and(Value::is_object))
+                            .count()
+                    })
+                    .unwrap_or(0)
+            })
+            .sum::<usize>();
+
     // Rolling breakpoint #3 for third-party / fixed `2.1.337` layout:
-    if !is_official_cc_inbound && !messages.is_empty() {
+    // Only stamp when spare breakpoint budget remains (`< 4`), so caller-authored multi-breakpoint
+    // caching layouts (e.g., 2-4 explicit breakpoints across tools/system/messages) are never crowded out.
+    if !is_official_cc_inbound && !messages.is_empty() && existing_total_breakpoints < 4 {
         if is_multi_turn {
             // Turn 2+: strip `cache_control` from `messages[1]` (`role: "system"`) and stamp
             // breakpoint #3 on the last non-thinking block of the trailing message.
@@ -3174,10 +3225,20 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
             }
         }
         let mut drop_order = Vec::new();
-        drop_order.extend(stale_msgs);
-        drop_order.extend(tool_locs);
-        drop_order.extend(sys_locs);
-        drop_order.extend(tail_msgs);
+        if system_is_gateway_injected {
+            // Evict gateway-injected system breakpoints (dynamic `system[3]` before static
+            // `system[2]`, matching CRAG V6 `wire.rs` SSOT) before dropping caller breakpoints.
+            sys_locs.reverse();
+            drop_order.extend(sys_locs);
+            drop_order.extend(stale_msgs);
+            drop_order.extend(tool_locs);
+            drop_order.extend(tail_msgs);
+        } else {
+            drop_order.extend(stale_msgs);
+            drop_order.extend(tool_locs);
+            drop_order.extend(sys_locs);
+            drop_order.extend(tail_msgs);
+        }
 
         let to_drop = all_locs.len() - 4;
         for loc in drop_order.into_iter().take(to_drop) {
@@ -6232,6 +6293,8 @@ mod tests {
                 },
                 detail: None,
                 filename: None,
+                context: None,
+                citations: None,
             }),
             block_boundary: true,
             cache_ttl: Some(CacheTtl::FiveMin),
@@ -6250,6 +6313,8 @@ mod tests {
                 },
                 detail: None,
                 filename: None,
+                context: None,
+                citations: None,
             }),
             block_boundary: true,
             cache_ttl: None,
@@ -6348,6 +6413,8 @@ mod tests {
                     },
                     detail: None,
                     filename: None,
+                    context: None,
+                    citations: None,
                 }],
                 is_error: false,
                 loaded_tools: Vec::new(),
@@ -6545,5 +6612,96 @@ mod tests {
                 .unwrap(),
             "main"
         );
+    }
+
+    #[test]
+    fn d2_multi_breakpoint_and_d9_pdf_document_citations_preserved_under_official_full() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+        let headers = HeaderMap::new();
+        let raw_req = serde_json::to_vec(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 256,
+            "system": [
+                {
+                    "type": "text",
+                    "text": "Long cached domain guide A for D2 multi-breakpoint prompt caching.",
+                    "cache_control": { "type": "ephemeral", "ttl": "1h" }
+                }
+            ],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "document",
+                            "title": "quarterly-report.pdf",
+                            "context": "Q4 financial appendix",
+                            "citations": { "enabled": true },
+                            "source": {
+                                "type": "base64",
+                                "media_type": "application/pdf",
+                                "data": "JVBERi0xLjQK"
+                            },
+                            "cache_control": { "type": "ephemeral", "ttl": "1h" }
+                        },
+                        { "type": "text", "text": "Summarize the PDF and cite Token-XYZ-991." }
+                    ]
+                },
+                { "role": "assistant", "content": [{ "type": "text", "text": "Understood." }] },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "Follow-up turn with third explicit breakpoint.",
+                            "cache_control": { "type": "ephemeral", "ttl": "5m" }
+                        }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let mut parsed = AnthropicWireParser.parse(&raw_req, &headers).unwrap();
+        parsed.after_parse();
+        let draft = AttemptDraft::from_shared(Arc::new(parsed));
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-d2-d9");
+        ctx.fixed_official = true;
+        ctx.persona_preset = Some(CompactString::const_new("official_full"));
+
+        let out = CcNativeBuilder.fill(&draft, &ctx).unwrap();
+
+        // D9: PDF `title`, `context`, and `citations` must survive into outbound `messages[0]`.
+        let msg0_blocks = out.payload.messages[0]["content"].as_array().unwrap();
+        let pdf_blk = msg0_blocks
+            .iter()
+            .find(|b| b["type"] == "document")
+            .expect("pdf document block present");
+        assert_eq!(pdf_blk["title"], "quarterly-report.pdf");
+        assert_eq!(pdf_blk["context"], "Q4 financial appendix");
+        assert_eq!(pdf_blk["citations"], json!({ "enabled": true }));
+
+        // D2: All 3 caller breakpoints (relocated system doc A + PDF doc B + turn-2 text C) MUST survive;
+        // gateway-injected dynamic `system[3]` must be evicted first so total <= 4.
+        let sys = out.payload.system.as_ref().unwrap();
+        assert!(
+            sys[2].get("cache_control").is_some(),
+            "static system[2] kept"
+        );
+        assert!(
+            sys[3].get("cache_control").is_none(),
+            "dynamic system[3] evicted first"
+        );
+
+        let msg_cc_count: usize = out
+            .payload
+            .messages
+            .iter()
+            .filter_map(|m| m.get("content").and_then(Value::as_array))
+            .flatten()
+            .filter(|b| b.get("cache_control").is_some_and(Value::is_object))
+            .count();
+        assert_eq!(msg_cc_count, 3, "all 3 caller breakpoints must survive");
+        assert!(pdf_blk.get("cache_control").is_some());
     }
 }

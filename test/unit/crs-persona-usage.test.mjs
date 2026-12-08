@@ -860,3 +860,66 @@ test('relocated caller <system-reminder> blocks under fixed official/official_fu
     assert.equal(overlayTargets.includes(roleSysPrompt), false)
   }
 })
+
+test('hidePersonaUsage never overflows cacheHide overshoot into input_tokens and preserves caller prompt floor', () => {
+  // Single-rule guard 1: cacheHide overshoot must NOT spill into uncached input_tokens (even with no floor)
+  const noOverflow = hidePersonaUsage(
+    {
+      input_tokens: 100,
+      cache_read_input_tokens: 1250,
+      cache_creation_input_tokens: 0,
+      output_tokens: 20,
+    },
+    { uncached: 10, cacheHide: 1735, wipeCache: false },
+  )
+  assert.equal(noOverflow.cache_read_input_tokens, 0)
+  assert.equal(noOverflow.input_tokens, 90)
+
+  // Single-rule guard 2: minInputTokens floor prevents wiping caller input_tokens to 0
+  const floored = hidePersonaUsage(
+    {
+      input_tokens: 15,
+      cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+      output_tokens: 20,
+    },
+    { uncached: 46, cacheHide: 0, wipeCache: false, minInputTokens: 10 },
+  )
+  assert.equal(floored.input_tokens, 10)
+
+  const routing = {
+    compatibility: {
+      persona_preset: 'official_full',
+      overlay_preset: 'off',
+      usage_passthrough_presets: { official_full: true },
+    },
+  }
+  const inbound = {
+    model: 'claude-opus-5-5',
+    messages: [{ role: 'user', content: 'Say PONG only.' }],
+  }
+  const promptSpec = resolveSystemPromptSpec({ routing, slot: { persona_preset: 'official_full' } })
+  const resolved = resolvePersonaHideAndMask({
+    enabled: true,
+    inbound,
+    outbound: { model: 'claude-opus-5-5', messages: inbound.messages },
+    promptSpec,
+    routing,
+    mode: 'official_full',
+    sessionId: 'sess-purity-1',
+    model: 'claude-opus-5-5',
+  })
+  const uncachedShort = hidePersonaUsage(
+    { input_tokens: 1265, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 8 },
+    resolved.hideTokens,
+  )
+  assert.ok(uncachedShort.input_tokens > 0, `expected positive caller input_tokens, got ${uncachedShort.input_tokens}`)
+  const cachedHit = hidePersonaUsage(
+    { input_tokens: 15, cache_read_input_tokens: 1250, cache_creation_input_tokens: 0, output_tokens: 8 },
+    resolved.hideTokens,
+  )
+  assert.ok(
+    cachedHit.input_tokens > 0,
+    `expected positive caller input_tokens on cache hit, got ${cachedHit.input_tokens}`,
+  )
+})

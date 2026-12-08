@@ -1263,6 +1263,8 @@ fn parse_anthropic_full(
         .as_object()
         .ok_or_else(|| WireError::InvalidRequest("Anthropic body must be a JSON object".into()))?;
 
+    validate_inbound_anthropic_cache_controls(obj)?;
+
     let model = obj
         .get("model")
         .and_then(Value::as_str)
@@ -1555,6 +1557,118 @@ pub(crate) fn parse_cache_control_mark(val: Option<&Value>) -> Option<CacheContr
         });
     }
     Some(CacheControlMark { ttl, scope })
+}
+
+/// Validates caller-supplied Anthropic `cache_control` breakpoints at ingress in wire order
+/// (`tools -> system -> messages -> top-level`), rejecting >4 breakpoints and out-of-order
+/// TTLs (`5m` or omitted TTL before `1h`) with `400 invalid_request_error`.
+fn validate_inbound_anthropic_cache_controls(obj: &Map<String, Value>) -> Result<(), WireError> {
+    let mut count = 0usize;
+    let mut saw_short_ttl = false;
+
+    let mut check_control = |cc: &Value| -> Result<(), WireError> {
+        if cc.is_null() {
+            return Ok(());
+        }
+        let Some(cc_obj) = cc.as_object() else {
+            return Err(WireError::InvalidRequest(
+                "cache_control must be an object with type \"ephemeral\"".to_owned(),
+            ));
+        };
+        if cc_obj.get("type").and_then(Value::as_str) != Some("ephemeral") {
+            return Err(WireError::InvalidRequest(
+                "cache_control.type must be \"ephemeral\"".to_owned(),
+            ));
+        }
+        let ttl = match cc_obj.get("ttl") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => match s.trim() {
+                "5m" => Some("5m"),
+                "1h" => Some("1h"),
+                _ => {
+                    return Err(WireError::InvalidRequest(
+                        "cache_control.ttl must be \"5m\" or \"1h\"".to_owned(),
+                    ));
+                }
+            },
+            Some(_) => {
+                return Err(WireError::InvalidRequest(
+                    "cache_control.ttl must be \"5m\" or \"1h\"".to_owned(),
+                ));
+            }
+        };
+        if saw_short_ttl && ttl == Some("1h") {
+            return Err(WireError::InvalidRequest(
+                "cache_control must place 1h before 5m (including omitted TTL)".to_owned(),
+            ));
+        }
+        if ttl != Some("1h") {
+            saw_short_ttl = true;
+        }
+        count += 1;
+        if count > 4 {
+            return Err(WireError::InvalidRequest(
+                "cache_control exceeds four breakpoints".to_owned(),
+            ));
+        }
+        Ok(())
+    };
+
+    fn walk_block<F>(node: &Value, check: &mut F) -> Result<(), WireError>
+    where
+        F: FnMut(&Value) -> Result<(), WireError>,
+    {
+        let Some(bobj) = node.as_object() else {
+            return Ok(());
+        };
+        if matches!(
+            bobj.get("type").and_then(Value::as_str),
+            Some("thinking" | "redacted_thinking")
+        ) {
+            return Ok(());
+        }
+        if let Some(children) = bobj.get("content").and_then(Value::as_array) {
+            for child in children {
+                walk_block(child, check)?;
+            }
+        }
+        if let Some(cc) = bobj.get("cache_control") {
+            check(cc)?;
+        }
+        Ok(())
+    }
+
+    if let Some(tools) = obj.get("tools").and_then(Value::as_array) {
+        for tool in tools {
+            if let Some(cc) = tool.as_object().and_then(|t| t.get("cache_control")) {
+                check_control(cc)?;
+            }
+        }
+    }
+    if let Some(system) = obj.get("system").and_then(Value::as_array) {
+        for blk in system {
+            walk_block(blk, &mut check_control)?;
+        }
+    }
+    if let Some(messages) = obj.get("messages").and_then(Value::as_array) {
+        for msg in messages {
+            if let Some(mobj) = msg.as_object() {
+                if let Some(blocks) = mobj.get("content").and_then(Value::as_array) {
+                    for blk in blocks {
+                        walk_block(blk, &mut check_control)?;
+                    }
+                }
+                if let Some(cc) = mobj.get("cache_control") {
+                    check_control(cc)?;
+                }
+            }
+        }
+    }
+    if let Some(cc) = obj.get("cache_control") {
+        check_control(cc)?;
+    }
+
+    Ok(())
 }
 
 /// Classify whether a system text block is official Claude Code top-level boilerplate
@@ -2415,12 +2529,21 @@ fn parse_anthropic_media_block(kind: MediaKind, bobj: &Map<String, Value>) -> Op
         CompactString::from(raw_mime)
     };
 
+    let context = bobj
+        .get("context")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let citations = bobj.get("citations").filter(|v| !v.is_null()).cloned();
+
     Some(FlatMedia {
         kind,
         media_type,
         source,
         detail: None,
         filename,
+        context,
+        citations,
     })
 }
 
@@ -3861,10 +3984,21 @@ impl AnthropicResponseRenderer {
                             "file_id": file_id,
                         }),
                     };
-                    content.push(json!({
-                        "type": btype,
-                        "source": src,
-                    }));
+                    let mut doc_obj = Map::new();
+                    doc_obj.insert("type".to_owned(), Value::String(btype.to_owned()));
+                    doc_obj.insert("source".to_owned(), src);
+                    if media.kind == MediaKind::Document {
+                        if let Some(title) = media.filename.as_deref().filter(|s| !s.is_empty()) {
+                            doc_obj.insert("title".to_owned(), Value::String(title.to_owned()));
+                        }
+                        if let Some(context) = media.context.as_deref().filter(|s| !s.is_empty()) {
+                            doc_obj.insert("context".to_owned(), Value::String(context.to_owned()));
+                        }
+                        if let Some(citations) = media.citations.as_ref().filter(|v| !v.is_null()) {
+                            doc_obj.insert("citations".to_owned(), citations.clone());
+                        }
+                    }
+                    content.push(Value::Object(doc_obj));
                 }
                 FlatBlock::ToolResult { .. } | FlatBlock::InlineToolOp(_) => {}
             }
@@ -3912,6 +4046,564 @@ impl ClientResponseRenderer for AnthropicResponseRenderer {
     ) -> Result<RenderedClientResponse, WireError> {
         self.render_with_service_tier(response, None)
     }
+}
+
+// ============================================================================
+// Native Anthropic Non-Streaming Passthrough / Direct SSE Assembler (Zero-Loss)
+// ============================================================================
+
+/// Outcome of preserving or assembling an official Anthropic non-streaming Message JSON
+/// without lossy round-tripping through `FlatResultCollector` / `AnthropicResponseRenderer`.
+#[derive(Clone, Debug)]
+pub struct NativeAnthropicMessageResult {
+    pub body_bytes: Bytes,
+    pub usage: FlatUsage,
+    pub service_tier: Option<CompactString>,
+    pub stop_reason: FlatStopReason,
+    pub web_search_requests: u32,
+    pub usage_iterations: Option<Vec<Value>>,
+}
+
+fn classify_anthropic_stream_error_code(raw_code: &str) -> (u16, bool) {
+    match raw_code {
+        "rate_limit_error" => (429, true),
+        "overloaded_error" => (529, true),
+        "api_error" => (502, true),
+        "timeout_error" => (504, true),
+        "authentication_error" => (401, false),
+        "permission_error" => (403, false),
+        "not_found_error" => (404, false),
+        "request_too_large" => (413, false),
+        "invalid_request_error" => (400, false),
+        _ => (502, false),
+    }
+}
+
+fn map_wire_stop_reason(raw: &str) -> FlatStopReason {
+    match raw.trim() {
+        "end_turn" | "" => FlatStopReason::EndTurn,
+        "tool_use" => FlatStopReason::ToolUse,
+        "max_tokens" => FlatStopReason::MaxTokens,
+        "stop_sequence" => FlatStopReason::StopSequence,
+        "pause_turn" => FlatStopReason::PauseTurn,
+        "refusal" => FlatStopReason::Refusal,
+        other => FlatStopReason::Other(CompactString::from(other)),
+    }
+}
+
+fn extract_flat_usage_from_anthropic_value(u: &Map<String, Value>) -> FlatUsage {
+    let cc = u.get("cache_creation").and_then(Value::as_object);
+    FlatUsage {
+        input_tokens: u.get("input_tokens").and_then(Value::as_u64),
+        output_tokens: u.get("output_tokens").and_then(Value::as_u64),
+        cache_read_input_tokens: u.get("cache_read_input_tokens").and_then(Value::as_u64),
+        cache_creation_input_tokens: u.get("cache_creation_input_tokens").and_then(Value::as_u64),
+        cache_creation_5m_tokens: cc
+            .and_then(|c| c.get("ephemeral_5m_input_tokens"))
+            .and_then(Value::as_u64),
+        cache_creation_1h_tokens: cc
+            .and_then(|c| c.get("ephemeral_1h_input_tokens"))
+            .and_then(Value::as_u64),
+        reasoning_tokens: u.get("thinking_output_tokens").and_then(Value::as_u64),
+    }
+}
+
+fn merge_anthropic_usage_json(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
+    for (k, v) in src {
+        match k.as_str() {
+            "input_tokens" | "cache_read_input_tokens" | "cache_creation_input_tokens" => {
+                let incoming = v.as_u64().unwrap_or(0);
+                let existing = dst.get(k).and_then(Value::as_u64).unwrap_or(0);
+                if incoming > 0 || existing == 0 || !dst.contains_key(k) {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            "cache_creation" => {
+                if let Some(src_cc) = v.as_object() {
+                    let entry = dst
+                        .entry(k.clone())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(dst_cc) = entry.as_object_mut() {
+                        for (ck, cv) in src_cc {
+                            let incoming = cv.as_u64().unwrap_or(0);
+                            let existing = dst_cc.get(ck).and_then(Value::as_u64).unwrap_or(0);
+                            if incoming > 0 || existing == 0 || !dst_cc.contains_key(ck) {
+                                dst_cc.insert(ck.clone(), cv.clone());
+                            }
+                        }
+                    } else {
+                        *entry = v.clone();
+                    }
+                } else {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            _ => {
+                if !v.is_null() || !dst.contains_key(k) {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+}
+
+fn record_message_signature_owners(msg: &Value, origin_account_id: Option<&str>) {
+    let Some(acct) = origin_account_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
+        return;
+    };
+    for blk in blocks {
+        let Some(bobj) = blk.as_object() else {
+            continue;
+        };
+        match bobj.get("type").and_then(Value::as_str).unwrap_or("") {
+            "thinking" | "tool_use" | "server_tool_use" | "mcp_tool_use" => {
+                if let Some(sig) = bobj
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    record_anthropic_signature_owner(sig, acct);
+                }
+            }
+            "redacted_thinking" => {
+                if let Some(data) = bobj
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    record_anthropic_signature_owner(data, acct);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn build_native_message_result(
+    mut message: Value,
+    raw_bytes_if_unchanged: Option<&[u8]>,
+    origin_account_id: Option<&str>,
+    tool_id_seed: Option<&str>,
+    tool_id_restore: Option<&std::collections::BTreeMap<String, String>>,
+    tool_name_restore: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<NativeAnthropicMessageResult, CanonicalStreamError> {
+    if message.get("type").and_then(Value::as_str) == Some("error") {
+        let err_obj = message
+            .get("error")
+            .and_then(Value::as_object)
+            .or_else(|| message.as_object());
+        let raw_code = err_obj
+            .and_then(|e| e.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("api_error");
+        let msg_text = err_obj
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("upstream Anthropic error")
+            .to_owned();
+        let (status, retryable) = classify_anthropic_stream_error_code(raw_code);
+        return Err(CanonicalStreamError {
+            is_context_length_exceeded: is_context_length_exceeded_message(&msg_text),
+            code: CompactString::from(raw_code),
+            message: msg_text,
+            status,
+            retryable,
+        });
+    }
+
+    let mut modified = false;
+    if let Some(rev) = tool_name_restore.filter(|m| !m.is_empty()) {
+        modified |= crate::body_prep::restore_tool_names_in_response(&mut message, rev);
+    }
+    if tool_id_seed.is_some() || tool_id_restore.is_some_and(|m| !m.is_empty()) {
+        modified |=
+            crate::tool_id::restore_tool_ids_in_event(&mut message, tool_id_seed, tool_id_restore);
+    }
+
+    record_message_signature_owners(&message, origin_account_id);
+
+    let usage_obj = message.get("usage").and_then(Value::as_object);
+    let usage = usage_obj
+        .map(extract_flat_usage_from_anthropic_value)
+        .unwrap_or_default();
+    let service_tier = usage_obj
+        .and_then(|u| u.get("service_tier"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CompactString::from);
+    let web_search_requests = usage_obj
+        .and_then(|u| u.get("server_tool_use"))
+        .and_then(|s| s.get("web_search_requests"))
+        .and_then(Value::as_u64)
+        .map(|v| v.min(u32::MAX as u64) as u32)
+        .unwrap_or(0);
+    let usage_iterations = usage_obj
+        .and_then(|u| u.get("iterations"))
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .cloned();
+    let stop_reason = message
+        .get("stop_reason")
+        .and_then(Value::as_str)
+        .map(map_wire_stop_reason)
+        .unwrap_or(FlatStopReason::EndTurn);
+
+    let body_bytes = match (raw_bytes_if_unchanged, modified) {
+        (Some(raw), false) => Bytes::copy_from_slice(raw),
+        _ => Bytes::from(
+            serde_json::to_vec(&message).map_err(|e| CanonicalStreamError {
+                code: CompactString::const_new("upstream_encode_error"),
+                message: e.to_string(),
+                status: 502,
+                retryable: false,
+                is_context_length_exceeded: false,
+            })?,
+        ),
+    };
+
+    Ok(NativeAnthropicMessageResult {
+        body_bytes,
+        usage,
+        service_tier,
+        stop_reason,
+        web_search_requests,
+        usage_iterations,
+    })
+}
+
+/// Preserves an official Anthropic non-streaming JSON body verbatim (re-serializing ONLY if
+/// tool-name or tool-ID restoration mutates a field), while extracting billing/usage facts and
+/// recording thinking signature owners.
+pub fn finalize_native_anthropic_json(
+    raw_bytes: &[u8],
+    origin_account_id: Option<&str>,
+    tool_id_seed: Option<&str>,
+    tool_id_restore: Option<&std::collections::BTreeMap<String, String>>,
+    tool_name_restore: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<NativeAnthropicMessageResult, CanonicalStreamError> {
+    let message: Value = serde_json::from_slice(raw_bytes).map_err(|e| CanonicalStreamError {
+        code: CompactString::const_new("upstream_decode_error"),
+        message: format!("invalid upstream Anthropic JSON: {e}"),
+        status: 502,
+        retryable: true,
+        is_context_length_exceeded: false,
+    })?;
+    if !message.is_object() {
+        return Err(CanonicalStreamError {
+            code: CompactString::const_new("upstream_decode_error"),
+            message: "upstream Anthropic JSON must be an object".to_owned(),
+            status: 502,
+            retryable: true,
+            is_context_length_exceeded: false,
+        });
+    }
+    build_native_message_result(
+        message,
+        Some(raw_bytes),
+        origin_account_id,
+        tool_id_seed,
+        tool_id_restore,
+        tool_name_restore,
+    )
+}
+
+/// Assembles a native Anthropic non-streaming `Message` JSON directly from upstream Anthropic SSE
+/// frames while preserving ALL official fields (`container`, `stop_details`, `context_management`,
+/// `usage.inference_geo`, `usage.service_tier`, `usage.cache_creation`, `0` cache counts,
+/// `thinking.signature`, `text.citations` + `citations_delta`, `tool_use.caller`, `compaction`,
+/// `server_tool_use`, `advisor_*`).
+pub fn assemble_native_anthropic_message_from_sse(
+    frames: &[(Option<String>, String)],
+    origin_account_id: Option<&str>,
+    tool_id_seed: Option<&str>,
+    tool_id_restore: Option<&std::collections::BTreeMap<String, String>>,
+    tool_name_restore: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<NativeAnthropicMessageResult, CanonicalStreamError> {
+    let mut message: Option<Map<String, Value>> = None;
+    let mut blocks: std::collections::BTreeMap<usize, Value> = std::collections::BTreeMap::new();
+    let mut tool_json_bufs: HashMap<usize, String> = HashMap::new();
+    let mut open_blocks: HashSet<usize> = HashSet::new();
+    let mut saw_message_stop = false;
+    let mut provider_usage: Option<Map<String, Value>> = None;
+
+    for (ev_name, data) in frames {
+        let trimmed = data.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            continue;
+        }
+        if let Some(name) = ev_name.as_deref().map(str::trim) {
+            if matches!(name, "ping" | "kin_outbound_headers" | "response_headers") {
+                continue;
+            }
+        }
+        let parsed: Value = serde_json::from_str(trimmed).map_err(|e| CanonicalStreamError {
+            code: CompactString::const_new("upstream_decode_error"),
+            message: format!("malformed Anthropic SSE JSON: {e}"),
+            status: 502,
+            retryable: false,
+            is_context_length_exceeded: false,
+        })?;
+        let Some(obj) = parsed.as_object() else {
+            continue;
+        };
+        let ev_type = ev_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| obj.get("type").and_then(Value::as_str))
+            .unwrap_or("");
+
+        match ev_type {
+            "ping" | "kin_outbound_headers" | "response_headers" => {}
+            "kin_provider_result" => {
+                if let Some(u) = obj.get("usage").and_then(Value::as_object) {
+                    provider_usage = Some(u.clone());
+                }
+            }
+            "error" => {
+                let err_obj = obj.get("error").and_then(Value::as_object).unwrap_or(obj);
+                let raw_code = err_obj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("api_error");
+                let msg_text = err_obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("upstream Anthropic stream error")
+                    .to_owned();
+                let (status, retryable) = classify_anthropic_stream_error_code(raw_code);
+                return Err(CanonicalStreamError {
+                    is_context_length_exceeded: is_context_length_exceeded_message(&msg_text),
+                    code: CompactString::from(raw_code),
+                    message: msg_text,
+                    status,
+                    retryable,
+                });
+            }
+            "message_start" => {
+                if let Some(msg_obj) = obj.get("message").and_then(Value::as_object) {
+                    let mut m = msg_obj.clone();
+                    if let Some(init_content) = m.get("content").and_then(Value::as_array) {
+                        for (idx, blk) in init_content.iter().enumerate() {
+                            blocks.insert(idx, blk.clone());
+                        }
+                    }
+                    m.insert("content".to_owned(), Value::Array(Vec::new()));
+                    message = Some(m);
+                }
+            }
+            "content_block_start" => {
+                let idx = obj
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize)
+                    .unwrap_or(blocks.len());
+                if let Some(cb) = obj.get("content_block").cloned() {
+                    blocks.insert(idx, cb);
+                    open_blocks.insert(idx);
+                }
+            }
+            "content_block_delta" => {
+                let idx = obj
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize)
+                    .unwrap_or(0);
+                let Some(delta) = obj.get("delta").and_then(Value::as_object) else {
+                    continue;
+                };
+                let delta_type = delta.get("type").and_then(Value::as_str).unwrap_or("");
+                if let Some(blk) = blocks.get_mut(&idx).and_then(Value::as_object_mut) {
+                    match delta_type {
+                        "text_delta" => {
+                            if let Some(t) = delta.get("text").and_then(Value::as_str) {
+                                let cur = blk
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned();
+                                blk.insert("text".to_owned(), Value::String(format!("{cur}{t}")));
+                            }
+                        }
+                        "thinking_delta" => {
+                            if let Some(t) = delta.get("thinking").and_then(Value::as_str) {
+                                let cur = blk
+                                    .get("thinking")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned();
+                                blk.insert(
+                                    "thinking".to_owned(),
+                                    Value::String(format!("{cur}{t}")),
+                                );
+                            }
+                        }
+                        "signature_delta" => {
+                            if let Some(s) = delta.get("signature").and_then(Value::as_str) {
+                                let cur = blk
+                                    .get("signature")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned();
+                                blk.insert(
+                                    "signature".to_owned(),
+                                    Value::String(format!("{cur}{s}")),
+                                );
+                            }
+                        }
+                        "input_json_delta" => {
+                            let part = delta
+                                .get("partial_json")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            tool_json_bufs.entry(idx).or_default().push_str(part);
+                        }
+                        "citations_delta" => {
+                            if let Some(citation) = delta.get("citation").filter(|v| !v.is_null()) {
+                                let entry = blk
+                                    .entry("citations".to_owned())
+                                    .or_insert_with(|| Value::Array(Vec::new()));
+                                if let Some(arr) = entry.as_array_mut() {
+                                    arr.push(citation.clone());
+                                }
+                            }
+                        }
+                        "compaction_delta" => {
+                            if let Some(c) = delta.get("content").and_then(Value::as_str) {
+                                let cur = blk
+                                    .get("content")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned();
+                                blk.insert(
+                                    "content".to_owned(),
+                                    Value::String(format!("{cur}{c}")),
+                                );
+                            }
+                        }
+                        "refusal_delta" => {
+                            if let Some(r) = delta
+                                .get("refusal")
+                                .or_else(|| delta.get("text"))
+                                .and_then(Value::as_str)
+                            {
+                                let cur = blk
+                                    .get("refusal")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned();
+                                blk.insert(
+                                    "refusal".to_owned(),
+                                    Value::String(format!("{cur}{r}")),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "content_block_stop" => {
+                let idx = obj
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize)
+                    .unwrap_or(0);
+                open_blocks.remove(&idx);
+                if let Some(raw_json) = tool_json_bufs.remove(&idx) {
+                    if let Some(blk) = blocks.get_mut(&idx).and_then(Value::as_object_mut) {
+                        if raw_json.is_empty() {
+                            if !blk.get("input").is_some_and(Value::is_object) {
+                                blk.insert("input".to_owned(), json!({}));
+                            }
+                        } else if let Ok(parsed_in) = serde_json::from_str::<Value>(&raw_json) {
+                            blk.insert("input".to_owned(), parsed_in);
+                        }
+                    }
+                }
+            }
+            "message_delta" => {
+                let msg_map = message.get_or_insert_with(|| {
+                    let mut m = Map::new();
+                    m.insert("type".to_owned(), Value::String("message".to_owned()));
+                    m.insert("role".to_owned(), Value::String("assistant".to_owned()));
+                    m.insert("content".to_owned(), Value::Array(Vec::new()));
+                    m
+                });
+                if let Some(delta_obj) = obj.get("delta").and_then(Value::as_object) {
+                    for (k, v) in delta_obj {
+                        msg_map.insert(k.clone(), v.clone());
+                    }
+                }
+                if let Some(cm) = obj.get("context_management") {
+                    msg_map.insert("context_management".to_owned(), cm.clone());
+                }
+                if let Some(delta_usage) = obj.get("usage").and_then(Value::as_object) {
+                    let entry = msg_map
+                        .entry("usage".to_owned())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(dst_u) = entry.as_object_mut() {
+                        merge_anthropic_usage_json(dst_u, delta_usage);
+                    } else {
+                        *entry = Value::Object(delta_usage.clone());
+                    }
+                }
+            }
+            "message_stop" => {
+                saw_message_stop = true;
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_message_stop {
+        return Err(CanonicalStreamError {
+            code: CompactString::const_new("upstream_truncated"),
+            message: "truncated Anthropic SSE stream: missing terminal message_stop".to_owned(),
+            status: 502,
+            retryable: false,
+            is_context_length_exceeded: false,
+        });
+    }
+    if !open_blocks.is_empty() {
+        return Err(CanonicalStreamError {
+            code: CompactString::const_new("upstream_truncated"),
+            message: "truncated Anthropic SSE stream: unclosed content_block at EOF".to_owned(),
+            status: 502,
+            retryable: false,
+            is_context_length_exceeded: false,
+        });
+    }
+
+    let mut msg_map = message.ok_or_else(|| CanonicalStreamError {
+        code: CompactString::const_new("upstream_truncated"),
+        message: "truncated Anthropic SSE stream: missing message_start".to_owned(),
+        status: 502,
+        retryable: false,
+        is_context_length_exceeded: false,
+    })?;
+    if let Some(pu) = provider_usage {
+        let entry = msg_map
+            .entry("usage".to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(dst_u) = entry.as_object_mut() {
+            merge_anthropic_usage_json(dst_u, &pu);
+        }
+    }
+    let content_vec: Vec<Value> = blocks.into_values().collect();
+    msg_map.insert("content".to_owned(), Value::Array(content_vec));
+
+    build_native_message_result(
+        Value::Object(msg_map),
+        None,
+        origin_account_id,
+        tool_id_seed,
+        tool_id_restore,
+        tool_name_restore,
+    )
 }
 
 #[cfg(test)]
@@ -4660,5 +5352,259 @@ mod tests {
         assert_eq!(body["content"][2]["type"], "advisor_tool_result");
         assert_eq!(body["content"][2]["tool_use_id"], "srvtoolu_client_1");
         assert_eq!(body["usage"]["iterations"][0]["type"], "advisor_message");
+    }
+
+    #[test]
+    fn inbound_cache_control_validation_rejects_gt4_and_ttl_inversion() {
+        let headers = HeaderMap::new();
+        let parser = AnthropicWireParser;
+
+        // 1. >4 breakpoints rejected with InvalidRequest (400)
+        let five_bp = serde_json::to_vec(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 64,
+            "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "a", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                    {"type": "text", "text": "b", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                    {"type": "text", "text": "c", "cache_control": {"type": "ephemeral", "ttl": "5m"}},
+                    {"type": "text", "text": "d", "cache_control": {"type": "ephemeral", "ttl": "5m"}}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let err_gt4 = parser.parse(&five_bp, &headers).unwrap_err();
+        assert!(err_gt4.to_string().contains("exceeds four breakpoints"));
+
+        // 2. 5m before 1h rejected
+        let reversed = serde_json::to_vec(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 64,
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "a", "cache_control": {"type": "ephemeral", "ttl": "5m"}},
+                    {"type": "text", "text": "b", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let err_rev = parser.parse(&reversed, &headers).unwrap_err();
+        assert!(err_rev.to_string().contains("1h before 5m"));
+
+        // 3. Omitted TTL (implicit 5m) before 1h rejected
+        let omitted_then_1h = serde_json::to_vec(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 64,
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "a", "cache_control": {"type": "ephemeral"}},
+                    {"type": "text", "text": "b", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+                ]}
+            ]
+        }))
+        .unwrap();
+        assert!(parser.parse(&omitted_then_1h, &headers).is_err());
+
+        // 4. Legal 4 breakpoints (1h -> 5m) accepted
+        let legal = serde_json::to_vec(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 64,
+            "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "a", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                    {"type": "text", "text": "b", "cache_control": {"type": "ephemeral", "ttl": "5m"}},
+                    {"type": "text", "text": "c", "cache_control": {"type": "ephemeral"}}
+                ]}
+            ]
+        }))
+        .unwrap();
+        assert!(parser.parse(&legal, &headers).is_ok());
+    }
+
+    #[test]
+    fn native_anthropic_nonstream_sse_assembly_preserves_official_fields_and_citations() {
+        let frames: Vec<(Option<String>, String)> = vec![
+            (
+                Some("message_start".into()),
+                json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_01official",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-opus-5-5",
+                        "content": [],
+                        "stop_reason": null,
+                        "stop_sequence": null,
+                        "container": null,
+                        "stop_details": null,
+                        "usage": {
+                            "input_tokens": 1384,
+                            "cache_creation_input_tokens": 0,
+                            "cache_read_input_tokens": 0,
+                            "cache_creation": {
+                                "ephemeral_5m_input_tokens": 0,
+                                "ephemeral_1h_input_tokens": 0
+                            },
+                            "output_tokens": 1,
+                            "service_tier": "standard",
+                            "inference_geo": "not_available"
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+            (
+                Some("content_block_start".into()),
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": { "type": "thinking", "thinking": "", "signature": "" }
+                })
+                .to_string(),
+            ),
+            (
+                Some("content_block_delta".into()),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": { "type": "thinking_delta", "thinking": "checking pdf" }
+                })
+                .to_string(),
+            ),
+            (
+                Some("content_block_delta".into()),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": { "type": "signature_delta", "signature": "sig_valid_official_999" }
+                })
+                .to_string(),
+            ),
+            (
+                Some("content_block_stop".into()),
+                json!({ "type": "content_block_stop", "index": 0 }).to_string(),
+            ),
+            (
+                Some("content_block_start".into()),
+                json!({
+                    "type": "content_block_start",
+                    "index": 1,
+                    "content_block": { "type": "text", "text": "", "citations": [] }
+                })
+                .to_string(),
+            ),
+            (
+                Some("content_block_delta".into()),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 1,
+                    "delta": {
+                        "type": "citations_delta",
+                        "citation": {
+                            "type": "page_location",
+                            "cited_text": "Token-XYZ-991",
+                            "document_index": 0,
+                            "document_title": "test.pdf",
+                            "start_page_number": 1,
+                            "end_page_number": 2
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+            (
+                Some("content_block_delta".into()),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 1,
+                    "delta": { "type": "text_delta", "text": "The code is Token-XYZ-991." }
+                })
+                .to_string(),
+            ),
+            (
+                Some("content_block_stop".into()),
+                json!({ "type": "content_block_stop", "index": 1 }).to_string(),
+            ),
+            (
+                Some("content_block_start".into()),
+                json!({
+                    "type": "content_block_start",
+                    "index": 2,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "toolu_up_1",
+                        "name": "mcp_alias",
+                        "input": {},
+                        "caller": { "type": "direct" }
+                    }
+                })
+                .to_string(),
+            ),
+            (
+                Some("content_block_delta".into()),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 2,
+                    "delta": { "type": "input_json_delta", "partial_json": "{\"k\":1}" }
+                })
+                .to_string(),
+            ),
+            (
+                Some("content_block_stop".into()),
+                json!({ "type": "content_block_stop", "index": 2 }).to_string(),
+            ),
+            (
+                Some("message_delta".into()),
+                json!({
+                    "type": "message_delta",
+                    "delta": { "stop_reason": "tool_use", "stop_sequence": null, "stop_details": null },
+                    "usage": { "input_tokens": 0, "output_tokens": 42 },
+                    "context_management": { "applied_edits": [] }
+                })
+                .to_string(),
+            ),
+            (
+                Some("message_stop".into()),
+                json!({ "type": "message_stop" }).to_string(),
+            ),
+        ];
+
+        let mut name_map = std::collections::BTreeMap::new();
+        name_map.insert("mcp_alias".to_owned(), "orig_tool".to_owned());
+        let res = assemble_native_anthropic_message_from_sse(
+            &frames,
+            Some("acct-official"),
+            None,
+            None,
+            Some(&name_map),
+        )
+        .unwrap();
+        let body: Value = serde_json::from_slice(&res.body_bytes).unwrap();
+        assert!(body.as_object().unwrap().contains_key("container"));
+        assert!(body.as_object().unwrap().contains_key("stop_details"));
+        assert_eq!(body["context_management"], json!({ "applied_edits": [] }));
+        assert_eq!(body["usage"]["input_tokens"], 1384);
+        assert_eq!(body["usage"]["output_tokens"], 42);
+        assert_eq!(body["usage"]["cache_creation_input_tokens"], 0);
+        assert_eq!(body["usage"]["cache_read_input_tokens"], 0);
+        assert_eq!(body["usage"]["inference_geo"], "not_available");
+        assert_eq!(body["usage"]["service_tier"], "standard");
+        assert_eq!(body["content"][0]["signature"], "sig_valid_official_999");
+        assert_eq!(
+            body["content"][1]["citations"][0]["cited_text"],
+            "Token-XYZ-991"
+        );
+        assert_eq!(body["content"][2]["name"], "orig_tool");
+        assert_eq!(body["content"][2]["caller"], json!({ "type": "direct" }));
+        assert_eq!(res.usage.input_tokens, Some(1384));
+        assert_eq!(res.usage.output_tokens, Some(42));
+        assert_eq!(res.service_tier.as_deref(), Some("standard"));
+        assert_eq!(
+            lookup_anthropic_signature_owner("sig_valid_official_999").as_deref(),
+            Some("acct-official")
+        );
     }
 }

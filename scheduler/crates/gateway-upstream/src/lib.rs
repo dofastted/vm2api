@@ -3407,6 +3407,8 @@ mod tests {
                 },
                 detail: None,
                 filename: None,
+                context: None,
+                citations: None,
             }),
             block_boundary: true,
             cache_ttl: None,

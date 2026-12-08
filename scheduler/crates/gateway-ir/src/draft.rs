@@ -142,6 +142,14 @@ impl AttemptIdMap {
         self.tool_ids.to_client(upstream_id)
     }
 
+    pub fn tool_id_restore_map(&self) -> std::collections::BTreeMap<String, String> {
+        self.tool_ids
+            .upstream_to_client
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
     // --- Tool Names (e.g. `mcp__*` flattening / namespace prefixing) ---
 
     pub fn record_tool_name(
@@ -158,6 +166,22 @@ impl AttemptIdMap {
 
     pub fn to_client_tool_name<'a>(&'a self, upstream_name: &'a str) -> &'a str {
         self.tool_names.to_client(upstream_name)
+    }
+
+    pub fn tool_name_restore_map(&self) -> std::collections::BTreeMap<String, String> {
+        self.tool_names
+            .upstream_to_client
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    pub fn has_tool_param_rewrites(&self) -> bool {
+        !self.tool_params_to_client.is_empty()
+    }
+
+    pub fn has_text_path_rewrites(&self) -> bool {
+        !self.virtual_paths.is_empty() || !self.git_shas.is_empty()
     }
 
     // --- Tool Parameter Names (e.g. Gemini agy bridge `toolSummary` collision avoidance) ---

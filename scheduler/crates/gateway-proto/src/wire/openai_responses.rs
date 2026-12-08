@@ -1425,6 +1425,8 @@ fn parse_responses_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<
                         source: MediaSource::Base64 { data },
                         detail,
                         filename: None,
+                        context: None,
+                        citations: None,
                     });
                 }
                 return Some(FlatMedia {
@@ -1435,6 +1437,8 @@ fn parse_responses_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<
                     },
                     detail,
                     filename: None,
+                    context: None,
+                    citations: None,
                 });
             }
             let fid = pobj
@@ -1450,6 +1454,8 @@ fn parse_responses_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<
                 },
                 detail,
                 filename: None,
+                context: None,
+                citations: None,
             })
         }
         "input_file" => {
@@ -1472,6 +1478,8 @@ fn parse_responses_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<
                     },
                     detail: None,
                     filename,
+                    context: None,
+                    citations: None,
                 });
             }
             if let Some(furl) = pobj
@@ -1488,6 +1496,8 @@ fn parse_responses_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<
                     },
                     detail: None,
                     filename,
+                    context: None,
+                    citations: None,
                 });
             }
             let raw_data = pobj.get("file_data").and_then(Value::as_str)?.trim();
@@ -1501,6 +1511,8 @@ fn parse_responses_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<
                     source: MediaSource::Base64 { data: b64 },
                     detail: None,
                     filename,
+                    context: None,
+                    citations: None,
                 })
             } else {
                 Some(FlatMedia {
@@ -1511,6 +1523,8 @@ fn parse_responses_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<
                     },
                     detail: None,
                     filename,
+                    context: None,
+                    citations: None,
                 })
             }
         }
@@ -1532,6 +1546,8 @@ fn parse_responses_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<
                 source: MediaSource::Base64 { data },
                 detail: None,
                 filename: None,
+                context: None,
+                citations: None,
             })
         }
         _ => None,

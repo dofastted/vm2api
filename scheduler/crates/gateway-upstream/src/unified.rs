@@ -63,7 +63,9 @@ use gateway_platform::gemini_native::{GeminiNativeBuilder, GeminiUpstreamEventDe
 use gateway_platform::{DecodeError, PlatformBuilder, UnfitFeatureKey, UpstreamEventDecoder};
 use gateway_proto::wire::anthropic::{
     AnthropicCountTokensWireParser, AnthropicResponseRenderer, AnthropicStreamEncoder,
-    AnthropicWireParser, record_anthropic_signature_owner, render_anthropic_count_tokens,
+    AnthropicWireParser, assemble_native_anthropic_message_from_sse,
+    finalize_native_anthropic_json, record_anthropic_signature_owner,
+    render_anthropic_count_tokens,
 };
 use gateway_proto::wire::error_localize::{is_context_length_exceeded_message, write_error_as};
 use gateway_proto::wire::gemini::{
@@ -85,8 +87,8 @@ use gateway_proto::wire::{
 use gateway_proto::{
     BuildSegmentRecordInput, CacheTtl as ProtoCacheTtl, InboundGateOutcome, OfficialCcTier,
     PreparePrefixRequest, PreparedSanitizerPrefix, RawSseGateInput, SanitizerChannel,
-    SanitizerPrefixCommit, SseMode, SseProcessorConfig, SseStreamProcessor, SseTransformPlan,
-    blocked_client_for, claude_code_only_from_routing, compute_policy_digest,
+    SanitizerPrefixCommit, SseMode, SseProcessorConfig, SseStreamProcessor, SseTransformOptions,
+    SseTransformPlan, blocked_client_for, claude_code_only_from_routing, compute_policy_digest,
     compute_segment_digest, evaluate_inbound_gates, evaluate_raw_sse_fast_path_parity,
     materialize_cached_segment, parse_anthropic_inbound,
 };
@@ -3675,6 +3677,182 @@ impl FailoverRunner {
                 // Step 5: Symmetric Response Anti-Rectification (`holdWriter` + Shared Event Chain).
                 if !facts.stream {
                     // --- Non-Streaming Client (`stream = false`) ---
+                    // Same-protocol Anthropic non-streaming passthrough/native SSE assembly:
+                    // preserves ALL official Anthropic response fields (`container`, `stop_details`,
+                    // `context_management`, `usage.*`, `citations` + `citations_delta`, `caller`, etc.)
+                    // without lossy round-tripping through `FlatResultCollector`.
+                    let native_anthropic_nonstream_eligible = inbound_proto
+                        == WireProtocol::Anthropic
+                        && matches!(
+                            target_channel,
+                            TargetChannel::CcNativeCrag
+                                | TargetChannel::CcNativeShm
+                                | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+                        )
+                        && !draft.id_map.has_redactions()
+                        && !draft.id_map.has_tool_param_rewrites()
+                        && !draft.id_map.has_text_path_rewrites();
+
+                    if native_anthropic_nonstream_eligible {
+                        let tool_name_restore = draft.id_map.tool_name_restore_map();
+                        let tool_id_restore = draft.id_map.tool_id_restore_map();
+                        let effective_tool_id_seed = draft
+                            .id_map
+                            .tool_id_seed()
+                            .map(str::to_owned)
+                            .or_else(|| slot_ctx.tool_id_seed.as_deref().map(str::to_owned));
+                        let native_res = if !upstream_is_sse {
+                            match up_stream.collect_bounded(MAX_UPSTREAM_JSON_BYTES).await {
+                                Ok(bytes) => finalize_native_anthropic_json(
+                                    &bytes,
+                                    Some(slot_ctx.account_id.as_str()),
+                                    effective_tool_id_seed.as_deref(),
+                                    (!tool_id_restore.is_empty()).then_some(&tool_id_restore),
+                                    (!tool_name_restore.is_empty()).then_some(&tool_name_restore),
+                                ),
+                                Err(e) => Err(CanonicalStreamError {
+                                    code: CompactString::const_new("upstream_stream_error"),
+                                    message: e.to_string(),
+                                    status: 502,
+                                    retryable: true,
+                                    is_context_length_exceeded: false,
+                                }),
+                            }
+                        } else {
+                            let mut framer = SseEventFramer::default();
+                            let mut frames: Vec<(Option<String>, String)> = Vec::new();
+                            let mut stream_err: Option<CanonicalStreamError> = None;
+                            while let Some(chunk_res) = up_stream.next_chunk().await {
+                                match chunk_res {
+                                    Ok(chunk) => frames.extend(framer.push_bytes(&chunk)),
+                                    Err(e) => {
+                                        stream_err = Some(CanonicalStreamError {
+                                            code: CompactString::const_new("upstream_truncated"),
+                                            message: e.to_string(),
+                                            status: 502,
+                                            retryable: false,
+                                            is_context_length_exceeded: false,
+                                        });
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(err) = stream_err {
+                                Err(err)
+                            } else {
+                                frames.extend(framer.finish_eof());
+                                assemble_native_anthropic_message_from_sse(
+                                    &frames,
+                                    Some(slot_ctx.account_id.as_str()),
+                                    effective_tool_id_seed.as_deref(),
+                                    (!tool_id_restore.is_empty()).then_some(&tool_id_restore),
+                                    (!tool_name_restore.is_empty()).then_some(&tool_name_restore),
+                                )
+                            }
+                        };
+
+                        match native_res {
+                            Ok(native) => {
+                                if let Some((ch, mut commit)) = pending_sanitizer_commit.take() {
+                                    self.sanitizer_prefix_cache()
+                                        .lock()
+                                        .unwrap()
+                                        .confirm_for_channel(
+                                            ch,
+                                            &mut commit,
+                                            self.engine().now_ms(),
+                                            None,
+                                        );
+                                }
+                                if let Some((guard, _)) = active_lease.take() {
+                                    let _ = guard.commit();
+                                    let _ = guard.release_ok(None, None, quota_hdrs);
+                                }
+                                if native.stop_reason == FlatStopReason::Refusal {
+                                    let risk_principal = RiskPrincipal {
+                                        api_key_id: Some(ctx.api_key.id.clone()),
+                                        owner_id: ctx.api_key.owner_id.clone(),
+                                        session_id: resolve_risk_session_id(
+                                            &ctx.headers,
+                                            effective_pre_session_id.as_ref(),
+                                            facts.session_key.as_deref(),
+                                        ),
+                                        device_id: effective_device_id.clone(),
+                                        client_ip: ctx.client_ip.clone(),
+                                    };
+                                    let _ = self
+                                        .pre_dispatch()
+                                        .record_upstream_400_refusal_or_session_ban(
+                                            &risk_principal,
+                                            ctx.request_id.as_str(),
+                                            200,
+                                            None,
+                                            "",
+                                            Some("refusal"),
+                                        )
+                                        .await;
+                                }
+                                let mut extra_billing = ExtraBillingUsage::default();
+                                if native.web_search_requests > 0 {
+                                    extra_billing.web_search_requests = native.web_search_requests;
+                                }
+                                if let Some(ref iters) = native.usage_iterations {
+                                    let synth_usage = json!({ "iterations": iters });
+                                    let adv = advisor_usage_from_iterations_json(&synth_usage);
+                                    if !adv.is_empty() {
+                                        extra_billing.advisor_usage_json =
+                                            serde_json::to_string(&adv).ok();
+                                        extra_billing.advisor_usage = adv;
+                                    }
+                                }
+                                let req_service_tier =
+                                    serde_json::from_slice::<Value>(&ctx.raw_body)
+                                        .ok()
+                                        .and_then(|v| {
+                                            v.get("service_tier")
+                                                .and_then(Value::as_str)
+                                                .map(str::to_owned)
+                                        });
+                                let eff_service_tier = native
+                                    .service_tier
+                                    .as_deref()
+                                    .map(str::to_owned)
+                                    .or(req_service_tier);
+                                self.record_unified_usage_and_billing(
+                                    &ctx,
+                                    &facts.requested_model,
+                                    &upstream_model,
+                                    &node.node_id,
+                                    &slot_ctx.account_id,
+                                    target_channel,
+                                    &native.usage,
+                                    &extra_billing,
+                                    false,
+                                    effective_cache_ttl,
+                                    effective_fast_mode,
+                                    eff_service_tier.as_deref(),
+                                    effective_pre_session_id.as_deref(),
+                                    started_at.elapsed().as_millis() as i64,
+                                    jev_state.as_deref(),
+                                )
+                                .await;
+                                return Ok(UnifiedExecutionOutcome::Immediate(
+                                    RenderedClientResponse::json(StatusCode::OK, native.body_bytes),
+                                ));
+                            }
+                            Err(err) if err.retryable && can_switch_next(distinct_nodes.len()) => {
+                                last_canonical_err = Some(err);
+                                break;
+                            }
+                            Err(err) => {
+                                return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                                    inbound_proto,
+                                    &err,
+                                )));
+                            }
+                        }
+                    }
+
                     let collected_res = collect_full_response_from_upstream(
                         &mut up_stream,
                         &mut decoder,
@@ -3836,11 +4014,16 @@ impl FailoverRunner {
                     }
                 } else {
                     // --- Streaming Client (`stream = true`) ---
-                    // Fast Path: 9-gate `evaluate_raw_sse_fast_path_parity` zero-JSON-parse SSE bridge
-                    // (`SseStreamProcessor` + `SseTransformPlan::RawFastPath` + `native_handoff_v1`)
-                    // for eligible same-protocol Anthropic streaming requests.
+                    // Native Anthropic SSE bridge (`SseStreamProcessor` + `RawFastPath` /
+                    // `StatefulTransform` + `native_handoff_v1`): preserves official Anthropic
+                    // SSE frames verbatim byte-for-byte without lossy `FlatStreamEvent` re-encoding.
                     let effective_strict_passthrough =
                         slot_ctx.official_passthrough && !slot_ctx.fixed_official;
+                    let mut rust_sse_caps = BTreeSet::new();
+                    rust_sse_caps.insert(CompactString::const_new("error_remapper"));
+                    rust_sse_caps.insert(CompactString::const_new("tool_id_restore"));
+                    rust_sse_caps.insert(CompactString::const_new("tool_name_restore"));
+                    rust_sse_caps.insert(CompactString::const_new("slot_rewrite"));
                     let raw_sse_eligible = inbound_proto == WireProtocol::Anthropic
                         && upstream_is_sse
                         && matches!(
@@ -3849,6 +4032,8 @@ impl FailoverRunner {
                                 | TargetChannel::CcNativeShm
                                 | TargetChannel::ApiDirect(WireProtocol::Anthropic)
                         )
+                        && !draft.id_map.has_tool_param_rewrites()
+                        && !draft.id_map.has_text_path_rewrites()
                         && evaluate_raw_sse_fast_path_parity(&RawSseGateInput {
                             stream: facts.stream,
                             protocol: CompactString::const_new("anthropic.messages"),
@@ -3864,8 +4049,8 @@ impl FailoverRunner {
                             error_remapper_active: !effective_strict_passthrough,
                             strict_passthrough: effective_strict_passthrough,
                             panel_diagnostics,
-                            redaction_enabled: redaction_enabled || draft.id_map.has_redactions(),
-                            rust_capabilities: BTreeSet::new(),
+                            redaction_enabled: draft.id_map.has_redactions(),
+                            rust_capabilities: rust_sse_caps,
                         })
                         .eligible;
 
@@ -3874,15 +4059,38 @@ impl FailoverRunner {
                         let channel_cap = self.config().stream_channel_capacity.max(8);
                         let (body_tx, body_rx) = mpsc::channel::<Bytes>(channel_cap);
                         let tx_watch = body_tx.clone();
+                        let tool_name_restore = draft.id_map.tool_name_restore_map();
+                        let tool_id_restore = draft.id_map.tool_id_restore_map();
+                        let effective_tool_id_seed = draft
+                            .id_map
+                            .tool_id_seed()
+                            .map(str::to_owned)
+                            .or_else(|| slot_ctx.tool_id_seed.as_deref().map(str::to_owned));
+                        let remap_errors = !effective_strict_passthrough;
+                        let transform_plan = if tool_name_restore.is_empty()
+                            && tool_id_restore.is_empty()
+                            && !remap_errors
+                        {
+                            SseTransformPlan::RawFastPath
+                        } else {
+                            SseTransformPlan::StatefulTransform(SseTransformOptions {
+                                tool_name_restore,
+                                tool_id_restore,
+                                strip_slot_markers: false,
+                                remap_errors,
+                            })
+                        };
                         let sse_cfg = SseProcessorConfig {
                             native_handoff: self.config().native_handoff_v1,
                             strict_passthrough: effective_strict_passthrough,
                             panel_diagnostics,
+                            tool_id_seed: effective_tool_id_seed,
+                            origin_account_id: Some(slot_ctx.account_id.clone()),
                             ..Default::default()
                         };
                         let mut processor = SseStreamProcessor::with_config(
                             delivery_mode,
-                            SseTransformPlan::RawFastPath,
+                            transform_plan,
                             sse_cfg,
                             body_tx,
                         );
@@ -4128,6 +4336,7 @@ impl FailoverRunner {
                             let mut usage = FlatUsage::default();
                             let mut saw_refusal = false;
                             let mut stream_err_class = None;
+                            let mut observed_service_tier: Option<String> = None;
                             if let Some(ref out) = outcome {
                                 usage.input_tokens = Some(out.usage.input_tokens);
                                 usage.output_tokens = Some(out.usage.output_tokens);
@@ -4135,6 +4344,10 @@ impl FailoverRunner {
                                     Some(out.usage.cache_read_input_tokens);
                                 usage.cache_creation_input_tokens =
                                     Some(out.usage.cache_creation_input_tokens);
+                                usage.cache_creation_5m_tokens = out.cache_creation_5m_tokens;
+                                usage.cache_creation_1h_tokens = out.cache_creation_1h_tokens;
+                                observed_service_tier =
+                                    out.service_tier.as_deref().map(str::to_owned);
                                 saw_refusal = out
                                     .stop_reason
                                     .as_deref()
@@ -4188,6 +4401,7 @@ impl FailoverRunner {
                                     }
                                 }
                             }
+                            let eff_service_tier = observed_service_tier.or(req_service_tier_clone);
                             record_usage_and_billing_standalone(
                                 &auth_store,
                                 &log_sink,
@@ -4204,7 +4418,7 @@ impl FailoverRunner {
                                 true,
                                 effective_cache_ttl,
                                 effective_fast_mode,
-                                req_service_tier_clone.as_deref(),
+                                eff_service_tier.as_deref(),
                                 session_id_clone.as_deref(),
                                 started_at.elapsed().as_millis() as i64,
                                 jev_state_clone.as_deref(),
