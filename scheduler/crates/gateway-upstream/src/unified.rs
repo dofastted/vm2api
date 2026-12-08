@@ -3118,11 +3118,18 @@ impl FailoverRunner {
                 flat_hdrs.insert(k.as_str().to_ascii_lowercase(), s.to_owned());
             }
         }
+        let pool_jev_profile = self
+            .engine()
+            .config_snapshot()
+            .get_pool(origin_pool_id.as_str())
+            .map(|p| p.jev_profile);
         let pre_input = PreDispatchInput {
             request_id: ctx.request_id.clone(),
             protocol: CompactString::from(inbound_proto.as_str()),
             model: CompactString::from(facts.requested_model.as_str()),
             api_key: &ctx.api_key,
+            resolved_pool_id: Some(origin_pool_id.clone()),
+            pool_jev_profile,
             session_id: effective_pre_session_id.clone(),
             device_id: effective_device_id.clone(),
             client_ip: ctx.client_ip.clone(),

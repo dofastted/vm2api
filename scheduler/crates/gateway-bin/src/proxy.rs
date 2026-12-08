@@ -1293,11 +1293,26 @@ async fn handle_anthropic_shadow(
                 None => None,
             };
             let pre_dispatch_label = if let Some(ref api_key) = auth_rec {
+                let requested_pool_hdr = headers
+                    .get("x-vm2api-pool")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let resolved_pool_id = api_key
+                    .resolve_requested_pool_id(requested_pool_hdr)
+                    .unwrap_or_else(|| CompactString::const_new("__virtual_claude__"));
+                let pool_jev_profile = dp
+                    .engine
+                    .config_snapshot()
+                    .get_pool(resolved_pool_id.as_str())
+                    .map(|p| p.jev_profile);
                 let input = PreDispatchInput {
                     request_id: CompactString::const_new("shadow"),
                     protocol: CompactString::const_new("anthropic.messages"),
                     model: inbound.model.clone(),
                     api_key,
+                    resolved_pool_id: Some(resolved_pool_id),
+                    pool_jev_profile,
                     session_id: if inbound.session_id.is_empty() {
                         None
                     } else {
