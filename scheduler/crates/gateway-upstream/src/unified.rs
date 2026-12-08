@@ -1746,10 +1746,15 @@ impl PendingAttemptFailure {
         retry_same_account: bool,
     ) -> Self {
         let is_individual_quota = is_gemini_individual_quota_text(&canonical.message);
+        let is_perm_ban = {
+            let combined = format!("{} {}", canonical.code, canonical.message).to_ascii_lowercase();
+            crate::quota_headers::is_permanent_ban_text(&combined)
+        };
         let error_class = match canonical.status {
             429 if is_individual_quota => ErrorClass::QuotaExhausted,
             429 => ErrorClass::RateLimit429,
             529 => ErrorClass::Overloaded529,
+            401 | 403 if is_perm_ban => ErrorClass::PermanentBan,
             401 | 403 => ErrorClass::AuthError,
             400..=499 => ErrorClass::Client4xx,
             _ => ErrorClass::Server5xx,
@@ -1819,7 +1824,12 @@ async fn resolve_unified_pre_commit_failure(
     inbound_proto: WireProtocol,
 ) -> UnifiedAttemptFailureAction {
     let now = Instant::now();
-    if is_home_node {
+    if is_home_node
+        && !matches!(
+            pending.error_class,
+            ErrorClass::PermanentBan | ErrorClass::AuthError
+        )
+    {
         if !pending.canonical.retryable {
             release_active_lease_with_failure(active_lease, pending, exit_id);
             return UnifiedAttemptFailureAction::ReturnImmediate(write_error_as(

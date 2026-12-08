@@ -957,8 +957,13 @@ pub fn apply_failure(
 
     // 4. Poison request multi-node rollback detection (403 or 5xx on >=2 distinct healthy nodes
     //    with the exact same normalized error signature while provider was healthy in last 5 min).
+    //    Exclude `Overloaded529` and account-level `AuthError` so multiple broken/banned credentials
+    //    returning identical 403 bodies fail over cleanly instead of aborting and rolling back cooldowns.
     let poison_eligible = (failure.http_status == 403 || failure.http_status >= 500)
-        && effective_class != ErrorClass::Overloaded529
+        && !matches!(
+            effective_class,
+            ErrorClass::Overloaded529 | ErrorClass::AuthError
+        )
         && was_healthy_node
         && is_provider_recently_healthy(provider_last_healthy, lease.provider, now_ms);
 

@@ -356,6 +356,41 @@ fn is_hard_non_quota_park_reason(reason: Option<&str>) -> bool {
         || lower.contains("offline")
 }
 
+/// Returns `true` when runtime node state is hard-unavailable for scheduling
+/// (permanent ban, `schedulable=false`, `proxy_ready=false`, `crag_license_ok=false`,
+/// `auth_error` cooldown, or a hard non-quota `temp_unschedulable` park).
+/// Excludes transient capacity saturation, active-hours rest, 429/529, and quota gates.
+pub(crate) fn is_node_state_hard_unavailable(
+    st: &NodeMutable,
+    node_cfg: Option<&BackendNodeConfig>,
+    now_ms: u64,
+) -> bool {
+    if st.permanent_unschedulable || !st.schedulable || !st.proxy_ready || !st.crag_license_ok {
+        return true;
+    }
+    if st.node_cooldown_until_ms > now_ms
+        && st.node_cooldown_reason.as_deref() == Some("auth_error")
+    {
+        return true;
+    }
+    let (park_until, park_reason) = if st.temp_park_live_authoritative {
+        (
+            st.temp_unschedulable_until_ms,
+            st.temp_unschedulable_reason.as_deref(),
+        )
+    } else {
+        (
+            st.temp_unschedulable_until_ms
+                .or_else(|| node_cfg.and_then(|n| n.temp_unschedulable_until_ms)),
+            st.temp_unschedulable_reason
+                .as_deref()
+                .or_else(|| node_cfg.and_then(|n| n.temp_unschedulable_reason.as_deref())),
+        )
+    };
+    temp_park_detail_live(park_until, park_reason, now_ms).is_some()
+        && is_hard_non_quota_park_reason(park_reason)
+}
+
 #[inline]
 fn has_explicit_quota_policy(snap: &IndexedSnapshot, node: &BackendNodeConfig) -> bool {
     match node.node_type {
@@ -1009,9 +1044,11 @@ pub fn classify_node_with_state(
                 cls.exclude_reason = Some(ExcludeReason::NodeCooldown);
                 cls.exclude_detail = Some(format!("cooldown_left_ms={left}"));
                 cls.live_reason = Some("cooldown");
-                cls.probe_eligible_until_ms = Some(st.node_cooldown_until_ms);
-                cls.probe_in_flight = st.probe_in_flight;
-                cls.last_probe_at_ms = st.last_probe_at_ms;
+                if unavail != UnavailableReason::AuthDead {
+                    cls.probe_eligible_until_ms = Some(st.node_cooldown_until_ms);
+                    cls.probe_in_flight = st.probe_in_flight;
+                    cls.last_probe_at_ms = st.last_probe_at_ms;
+                }
                 return (cls, metrics);
             }
         }
