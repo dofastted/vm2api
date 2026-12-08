@@ -875,6 +875,7 @@ export function syncUnifiedIdentityNetwork({
   fallbackSeed,
   randomFn,
   zoneinfoRoot,
+  persist = true,
 } = {}) {
   const baseProfile =
     existingProfile && typeof existingProfile === 'object' ? existingProfile : readComputerProfile(computerDir)
@@ -945,11 +946,16 @@ export function syncUnifiedIdentityNetwork({
   let timezoneSync = null
   let profilePath = null
   let systemFiles = null
-  if (computerDir) {
+  if (computerDir && persist) {
     timezoneSync = syncComputerSystemTimezone(computerDir, nextGeo.timezone, { zoneinfoRoot })
     profilePath = path.join(computerDir, COMPUTER_PROFILE_FILENAME)
     fs.mkdirSync(computerDir, { recursive: true, mode: 0o755 })
     atomicWriteJson(profilePath, `${JSON.stringify(nextProfile, null, 2)}\n`, { mode: 0o644 })
+    systemFiles = collectComputerSystemFiles(computerDir, {
+      timezone: nextGeo.timezone,
+      locale: nextPosixLocale,
+    })
+  } else if (computerDir) {
     systemFiles = collectComputerSystemFiles(computerDir, {
       timezone: nextGeo.timezone,
       locale: nextPosixLocale,
