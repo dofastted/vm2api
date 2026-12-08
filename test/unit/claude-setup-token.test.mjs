@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import {
+  buildClaudeSetupTokenLaunch,
   extractSetupTokenAuthUrl,
   extractSetupTokenValue,
   isPersistentSetupTokenSession,
@@ -27,6 +28,15 @@ test('extractSetupTokenAuthUrl joins wrapped plain text', () => {
     extractSetupTokenAuthUrl(raw),
     'https://claude.com/cai/oauth/authorize?code=true&client_id=abc&scope=user%3Ainference',
   )
+})
+
+test('extractSetupTokenAuthUrl supports claude.ai, platform.claude.com, OSC-8 ST and full-link launch env', () => {
+  const aiShort = `https://claude.ai/oauth/authorize?I${'A'.repeat(43)}`
+  const consoleShort = `https://platform.claude.com/oauth/authorize?T-${'B'.repeat(43)}`
+  assert.equal(extractSetupTokenAuthUrl(`\x1b]8;id=1;${aiShort}\x1b\\${aiShort.slice(0, 40)}\x1b]8;;\x1b\\`), aiShort)
+  assert.equal(extractSetupTokenAuthUrl(`\x1b[94m${consoleShort}\x1b[39m`), consoleShort)
+  const launch = buildClaudeSetupTokenLaunch({ id: 'vm-01', runtime: { type: 'docker' } })
+  assert.ok(launch.execArgv.includes('CLAUDE_CODE_FULL_SIGN_IN_LINK=1'))
 })
 
 test('extractSetupTokenValue strips wrap and requires oat01', () => {

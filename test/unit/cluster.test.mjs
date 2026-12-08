@@ -15,9 +15,16 @@ import {
   ClusterError,
   connectSsh,
   hostKeyDigest,
+  KEEPALIVE_COUNT_MAX,
   SshLink,
 } from '../../src/lib/cluster/ssh-link.mjs'
-import { buildCreateSpec, demuxDockerLog, normalizeImageRef } from '../../src/lib/cluster/docker-remote.mjs'
+import {
+  buildCreateSpec,
+  demuxDockerLog,
+  inspectExec,
+  normalizeImageRef,
+  openExecTty,
+} from '../../src/lib/cluster/docker-remote.mjs'
 import { ClusterManager, parseNodeInput } from '../../src/lib/cluster/cluster-manager.mjs'
 import { ClusterNodesRepo } from '../../src/lib/db/repos/cluster-nodes-repo.mjs'
 import { createClusterRoutes } from '../../src/lib/cluster/cluster-routes.mjs'
@@ -1007,4 +1014,48 @@ test('PG18 GET /api/panel/cluster/nodes and /local execute 0 Atomics.wait and 0 
 
   assert.equal(waitCalls, 0, 'PG18 GET /cluster/nodes and /local must execute 0 Atomics.wait')
   assert.equal(prepareCalls, 0, 'PG18 GET /cluster/nodes and /local must execute 0 sync db.prepare')
+})
+
+test('inspectExec forwards timeoutMs, openExecTty marks hijacked stream long, and SSH keepalive allows 60s jitter', async (t) => {
+  assert.equal(KEEPALIVE_COUNT_MAX, 6)
+  const execId = 'e'.repeat(64)
+  const server = http.createServer((req, res) => {
+    if (req.url === `/exec/${execId}/json`) {
+      // Never respond so custom timeoutMs triggers promptly instead of waiting 10s.
+      return
+    }
+    if (req.url === '/containers/kin-01/exec') {
+      res.setHeader('content-type', 'application/json')
+      res.writeHead(201).end(JSON.stringify({ Id: execId }))
+      return
+    }
+    res.writeHead(404).end()
+  })
+  server.on('upgrade', (_req, socket) => {
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n')
+    socket.end()
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => {
+    server.closeAllConnections?.()
+    return new Promise((resolve) => server.close(() => resolve()))
+  })
+  const { port } = server.address()
+  const callOpts = []
+  const connect = (opts) => {
+    callOpts.push(opts || null)
+    return new Promise((resolve, reject) => {
+      const sock = net.connect(port, '127.0.0.1')
+      sock.once('connect', () => resolve(sock))
+      sock.once('error', reject)
+    })
+  }
+  const started = Date.now()
+  await assert.rejects(inspectExec(connect, execId, { timeoutMs: 80 }), (err) => err.code === 'docker_timeout')
+  assert.ok(Date.now() - started < 2_000, 'inspectExec must honor custom timeoutMs instead of waiting 10s')
+
+  callOpts.length = 0
+  const opened = await openExecTty(connect, 'kin-01', { cmd: ['/bin/sh'] })
+  opened.stream.destroy()
+  assert.deepEqual(callOpts, [null, { long: true }])
 })

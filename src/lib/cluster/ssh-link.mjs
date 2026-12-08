@@ -21,7 +21,7 @@ const { Client, utils: sshUtils } = ssh2
 // and the Docker connector must never drift apart.
 export const DOCKER_SOCKET_PATH = '/var/run/docker.sock'
 export const KEEPALIVE_INTERVAL_MS = 10_000
-export const KEEPALIVE_COUNT_MAX = 3
+export const KEEPALIVE_COUNT_MAX = 6
 export const READY_TIMEOUT_MS = 20_000
 export const BACKOFF_BASE_MS = 1_000
 export const BACKOFF_MAX_MS = 60_000
