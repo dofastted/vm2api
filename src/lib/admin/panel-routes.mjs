@@ -3528,6 +3528,19 @@ export function createPanelHandler(ctx) {
           },
           async () => {
             const keyMetaMap = afoKeyMetaStore.getAllMap()
+            const liveInflightByKey = new Map()
+            try {
+              const liveLogs = getCacheRuntime()?.liveLogs
+              if (liveLogs && typeof liveLogs.listLiveAndRecent === 'function') {
+                const liveRows = await liveLogs.listLiveAndRecent({ limit: 500, includeRecent: false })
+                for (const item of Array.isArray(liveRows) ? liveRows : []) {
+                  if (item?.in_flight && item.api_key_id) {
+                    const kid = String(item.api_key_id)
+                    liveInflightByKey.set(kid, (liveInflightByKey.get(kid) || 0) + 1)
+                  }
+                }
+              }
+            } catch {}
             let mine
             let rawById = null
             if (typeof apiKeyStore?.repo?.listAsync === 'function' || typeof apiKeyStore?.repo?.list === 'function') {
@@ -3555,7 +3568,7 @@ export function createPanelHandler(ctx) {
                 if (filterOwner && normalizeOwnerId(view.owner_id) !== filterOwner) continue
                 if (filterAfoUser && normalizeOwnerId(view.afo_user_id) !== filterAfoUser) continue
                 if (filterAfoRole && view.afo_key_role !== filterAfoRole) continue
-                view.inflight = apiKeyStore.inflight?.get?.(rec.id) || 0
+                view.inflight = Math.max(apiKeyStore.inflight?.get?.(rec.id) || 0, liveInflightByKey.get(rec.id) || 0)
                 if (view.vm_pool_id) view.vm_pool_name = (await getVmPoolNames()).get(view.vm_pool_id) || null
                 rawById.set(rec.id, rec)
                 mine.push(view)
@@ -3574,6 +3587,10 @@ export function createPanelHandler(ctx) {
                     (!filterAfoUser || normalizeOwnerId(key.afo_user_id) === filterAfoUser) &&
                     (!filterAfoRole || key.afo_key_role === filterAfoRole),
                 )
+                .map((key) => ({
+                  ...key,
+                  inflight: Math.max(Number(key.inflight) || 0, liveInflightByKey.get(key.id) || 0),
+                }))
             }
             const enrichedKeys = enrichApiKeyViewsWithPools(apiKeyStore.db, mine, rawById)
             return {
@@ -9794,13 +9811,20 @@ export function createPanelHandler(ctx) {
             return json(res, 200, panel.ok(committed))
           }
 
-          const slotProxy = requireSlotProxy(existing, body)
           const wantsApiKey =
             looksLikeConsoleApiKey(apiKeyRaw || sessionKey || accessToken) ||
             String(requestedType).toLowerCase() === 'apikey' ||
             String(requestedType).toLowerCase() === 'console'
-          if ((sessionKey || wantsApiKey) && !slotProxy.ok) {
-            return json(res, slotProxy.status, { ok: false, error: { message: slotProxy.message } })
+          const hasSub2apiExport = isSub2apiAccountExport(exportDoc)
+          if (!wantsApiKey && !sessionKey && !hasSub2apiExport && !accessToken) {
+            return json(res, 400, { ok: false, error: { message: 'sessionKey or access_token required' } })
+          }
+          const slotProxy = requireSlotProxy(existing, body)
+          if (!slotProxy.ok) {
+            return json(res, slotProxy.status, {
+              ok: false,
+              error: { code: slotProxy.resolved?.reason || 'proxy_required', message: slotProxy.message },
+            })
           }
           const proxyUrl = slotProxy.proxyUrl
           let oauth = null
@@ -9838,7 +9862,7 @@ export function createPanelHandler(ctx) {
               oauth.mode = 'setup-token'
               oauth.oauth_registration = 'console'
             }
-          } else if (isSub2apiAccountExport(exportDoc)) {
+          } else if (hasSub2apiExport) {
             oauth = sub2apiAccountToOauth(exportDoc, existing)
           } else if (accessToken) {
             const inference =

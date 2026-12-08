@@ -2007,13 +2007,18 @@ export class PoolScheduler extends EventEmitter {
           const liveMaxSessions =
             Number(node.max_sessions) || Number(node.effective_max_concurrency) || Number(node.max_concurrency) || 0
           const sessions = Array.isArray(node.sessions)
-            ? node.sessions.map((s, idx) => ({
-                index: idx + 1,
-                session_id: String(s?.session_id || ''),
-                state: (Number(s?.inflight) || 0) > 0 ? 'active' : 'occupied',
-                inflight: Number(s?.inflight) || 0,
-                is_primary: Boolean(s?.is_primary),
-              }))
+            ? node.sessions.map((s, idx) => {
+                const inflight = Number(s?.inflight) || 0
+                const heldUntil = Number(s?.held_until_ms) > 0 ? Number(s.held_until_ms) : null
+                return {
+                  index: idx + 1,
+                  session_id: String(s?.session_id || ''),
+                  state: inflight > 0 ? 'active' : heldUntil != null ? 'held' : 'occupied',
+                  inflight,
+                  is_primary: Boolean(s?.is_primary),
+                  held_until: heldUntil,
+                }
+              })
             : []
           const inFlight = Number(node.in_flight) || 0
           const seatsUsed = Number(node.active_sessions ?? sessions.length ?? inFlight) || 0
@@ -2052,17 +2057,21 @@ export class PoolScheduler extends EventEmitter {
         const liveMaxSessions =
           Number(node.max_sessions) || Number(node.effective_max_concurrency) || Number(node.max_concurrency) || 0
         const sessions = Array.isArray(node.sessions)
-          ? node.sessions.map((s, idx) => ({
-              index: idx + 1,
-              session_id: String(s?.session_id || ''),
-              state: (Number(s?.inflight) || 0) > 0 ? 'active' : 'occupied',
-              inflight: Number(s?.inflight) || 0,
-              is_primary: Boolean(s?.is_primary),
-              subagents_running: 0,
-              subagents_queued: 0,
-              subagents_max: null,
-              held_until: null,
-            }))
+          ? node.sessions.map((s, idx) => {
+              const inflight = Number(s?.inflight) || 0
+              const heldUntil = Number(s?.held_until_ms) > 0 ? Number(s.held_until_ms) : null
+              return {
+                index: idx + 1,
+                session_id: String(s?.session_id || ''),
+                state: inflight > 0 ? 'active' : heldUntil != null ? 'held' : 'occupied',
+                inflight,
+                is_primary: Boolean(s?.is_primary),
+                subagents_running: 0,
+                subagents_queued: 0,
+                subagents_max: null,
+                held_until: heldUntil,
+              }
+            })
           : []
         const inFlight = Number(node.in_flight) || 0
         const seatsUsed = Number(node.active_sessions ?? sessions.length ?? inFlight) || 0

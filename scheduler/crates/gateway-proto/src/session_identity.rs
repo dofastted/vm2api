@@ -281,6 +281,7 @@ fn strip_injected_context_blocks(text: &str, replacement: &str) -> String {
         ("<collaboration_mode>", "</collaboration_mode>"),
         ("<user_instructions>", "</user_instructions>"),
         ("<instructions>", "</instructions>"),
+        ("<task-memory>", "</task-memory>"),
     ] {
         s = strip_case_insensitive_tag_blocks(&s, open_tag, close_tag, replacement);
     }
@@ -501,20 +502,15 @@ fn extract_first_user_anchor_from_items(
     extractor: fn(&Value) -> String,
 ) -> (bool, String) {
     let is_multi_turn = items.len() >= 2;
-    let first = items
-        .iter()
-        .map(extractor)
-        .find(|t| !t.trim().is_empty())
-        .unwrap_or_default();
-    let first_trimmed = first.trim();
-    if !is_injected_context_only(first_trimmed) {
-        return (is_multi_turn, first_trimmed.to_owned());
-    }
     for item in items {
         let candidate = extractor(item);
         let trimmed = candidate.trim();
         if !trimmed.is_empty() && !is_injected_context_only(trimmed) {
-            return (is_multi_turn, trimmed.to_owned());
+            let cleaned = strip_injected_context_blocks(trimmed, "");
+            let cleaned = cleaned.trim();
+            if !cleaned.is_empty() {
+                return (is_multi_turn, cleaned.to_owned());
+            }
         }
     }
     (is_multi_turn, String::new())
@@ -2545,5 +2541,116 @@ mod tests {
         assert!(!is_system_reminder_only(
             "<system-reminder data-role=\"memory\"\nmultiline>broken</system-reminder>"
         ));
+    }
+
+    #[test]
+    fn attribute_system_reminder_and_mutating_task_memory_keep_stateless_sessions_distinct_and_stable()
+     {
+        let headers = HeaderMap::new();
+        let memory_prefix = "<system-reminder data-role=\"memory\">Shared host workspace memory block identical across tasks.</system-reminder>";
+        let task_a = json!({
+            "model": "claude-sonnet-4-6",
+            "system": "You are CodeBuddy Code.",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": memory_prefix},
+                        {"type": "text", "text": "# CMS 0day-style authorization audit for admin panel"}
+                    ]
+                }
+            ]
+        });
+        let task_b = json!({
+            "model": "claude-sonnet-4-6",
+            "system": "You are CodeBuddy Code.",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": memory_prefix},
+                        {"type": "text", "text": "# ReAct prompt injection defense benchmark analysis"}
+                    ]
+                }
+            ]
+        });
+        let id_a = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-cb-a",
+            pool_id: "__virtual_claude__",
+            api_key_id: "ak_cb",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &task_a,
+        });
+        let id_b = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-cb-b",
+            pool_id: "__virtual_claude__",
+            api_key_id: "ak_cb",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &task_b,
+        });
+        assert_eq!(
+            id_a.first_user_anchor,
+            "# CMS 0day-style authorization audit for admin panel"
+        );
+        assert_eq!(
+            id_b.first_user_anchor,
+            "# ReAct prompt injection defense benchmark analysis"
+        );
+        assert_ne!(id_a.session_id, id_b.session_id);
+
+        let codex_turn1 = json!({
+            "model": "claude-opus-4-6",
+            "system": "You are a coding assistant.",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "<task-memory>step=1 files=none</task-memory>\n\nRefactor scheduler seat tracking in Rust"
+                }
+            ]
+        });
+        let codex_turn2 = json!({
+            "model": "claude-opus-4-6",
+            "system": "You are a coding assistant.",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "<task-memory>step=2 files=engine.rs,tier_rank.rs</task-memory>\n\nRefactor scheduler seat tracking in Rust"
+                },
+                {"role": "assistant", "content": "Working on it."},
+                {"role": "user", "content": "Now run the tests."}
+            ]
+        });
+        let c1 = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-cx-1",
+            pool_id: "__virtual_claude__",
+            api_key_id: "ak_cx",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &codex_turn1,
+        });
+        let c2 = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-cx-2",
+            pool_id: "__virtual_claude__",
+            api_key_id: "ak_cx",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &codex_turn2,
+        });
+        assert_eq!(
+            c1.first_user_anchor,
+            "Refactor scheduler seat tracking in Rust"
+        );
+        assert_eq!(c1.first_user_anchor, c2.first_user_anchor);
+        assert_eq!(c1.session_id, c2.session_id);
     }
 }

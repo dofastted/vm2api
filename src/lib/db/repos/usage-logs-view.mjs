@@ -209,7 +209,7 @@ function expandSlotLookupIds(ids = []) {
     add(s)
     if (s.startsWith('gemini:')) {
       add(rawIdFromSlotId(s))
-    } else if (s.startsWith('gemini-') || s.startsWith('gmock-')) {
+    } else if (!s.includes(':')) {
       add(`gemini:${s}`)
     }
   }
@@ -262,10 +262,7 @@ export function lookupSlotFromMap(slotsMap, vmId, accountId = null) {
     if (s.startsWith('gemini:')) {
       return slotsMap.get(rawIdFromSlotId(s)) || null
     }
-    if (s.startsWith('gemini-') || s.startsWith('gmock-')) {
-      return slotsMap.get(`gemini:${s}`) || null
-    }
-    return null
+    return slotsMap.get(`gemini:${s}`) || null
   }
   const fromVm = tryKey(vmId)
   if (fromVm) return fromVm

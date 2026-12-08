@@ -45,6 +45,10 @@ export const FABLE_PRED_SQL = "LOWER(COALESCE(NULLIF(TRIM(upstream_model), ''), 
 export const UNPRICED_PRED_SQL = `pricing_model = '${UNPRICED_MODEL}' AND (${TOTAL_TOKENS_SQL}) > 0`
 export const LIFETIME_ACCOUNT_SQL = `COALESCE(NULLIF(usage_account_id, ''),
   NULLIF(NULLIF(COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, '')), COALESCE(vm_id, '')), '—'))`
+export const GEMINI_USAGE_VIA_LIST_SQL = "('craggemini', 'gemini_api_key', 'gemini-images')"
+export function canonicalUsageVmIdSql(vmCol = 'vm_id', viaCol = 'via') {
+  return `CASE WHEN LOWER(COALESCE(${viaCol}, '')) IN ${GEMINI_USAGE_VIA_LIST_SQL} AND NULLIF(${vmCol}, '') IS NOT NULL AND ${vmCol} NOT LIKE 'gemini:%' THEN 'gemini:' || ${vmCol} ELSE NULLIF(${vmCol}, '') END`
+}
 
 function parseSettingValue(raw) {
   if (raw == null || raw === '') return null
@@ -189,7 +193,7 @@ async function aggregateRangeInTx(
             NULLIF(u.user_id, '') AS user_id,
             COALESCE(NULLIF(u.model, ''), '__unknown__') AS model,
             COALESCE(NULLIF(u.final_account_id, ''), NULLIF(u.account_id, ''), u.vm_id, '—') AS account_id,
-            COALESCE(u.vm_id, '') AS vm_id,
+            COALESCE(${canonicalUsageVmIdSql('u.vm_id', 'u.via')}, '') AS vm_id,
             COALESCE(${LIFETIME_ACCOUNT_SQL}, '') AS lifetime_account_id,
             CASE WHEN ${FABLE_PRED_SQL} THEN 1 ELSE 0 END AS is_fable,
             CASE WHEN ${AGG_ERROR_PRED} THEN 1 ELSE 0 END AS is_error,

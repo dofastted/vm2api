@@ -34,6 +34,7 @@ const DISK_MOUNTS_LINUX = [
 const DISK_MOUNTS_DARWIN = `df -Pkl 2>/dev/null | awk 'NR>1 && index($1,"/dev/")==1 {print "diskmnt", $1, $6, $2, $3, $4}'`
 
 const NODE_HOST_SCRIPT = [
+  'grep "^cpu " /proc/stat | sed "s/^cpu /cpustat0 /" 2>/dev/null || true',
   'echo "ncpu $(nproc)"',
   'echo "load $(cat /proc/loadavg)"',
   "grep -E '^(MemTotal|MemAvailable):' /proc/meminfo",
@@ -43,6 +44,8 @@ const NODE_HOST_SCRIPT = [
   '  [ -r "$d/memory.current" ] || continue',
   `  echo "cg $(cat "$d/memory.current") $(awk '$1=="inactive_file"{print $2}' "$d/memory.stat" 2>/dev/null)"`,
   'done',
+  'sleep 0.2',
+  'grep "^cpu " /proc/stat | sed "s/^cpu /cpustat1 /" 2>/dev/null || true',
 ].join('\n')
 
 export const NODE_HOST_COMMAND = `sh -c ${shellQuote(NODE_HOST_SCRIPT)}`
@@ -85,6 +88,64 @@ export function diskFigures(total, used, avail) {
   }
 }
 
+/** Parse a `/proc/stat` `cpu ...` or `cpustatN ...` line into `{ idle, total }`. */
+export function parseProcStatCpu(raw) {
+  for (const line of String(raw || '').split('\n')) {
+    const parts = line.trim().split(/\s+/)
+    if (parts[0] !== 'cpu' && !parts[0]?.startsWith('cpustat')) continue
+    const nums = parts
+      .slice(1, 9)
+      .map(num)
+      .filter((v) => v != null && v >= 0)
+    if (nums.length < 4) return null
+    const idle = (nums[3] || 0) + (nums[4] || 0)
+    const total = nums.reduce((sum, v) => sum + v, 0)
+    return total > 0 ? { idle, total } : null
+  }
+  return null
+}
+
+/** Compute busy CPU percentage (0..100, 1 decimal) from two `/proc/stat` samples. */
+export function computeCpuPctDelta(prev, curr) {
+  if (!prev || !curr) return null
+  const totalDelta = curr.total - prev.total
+  if (!(totalDelta > 0)) return null
+  const idleDelta = Math.max(0, curr.idle - prev.idle)
+  const busyDelta = Math.max(0, totalDelta - idleDelta)
+  return Math.round(Math.min(1000, Math.max(0, (busyDelta / totalDelta) * 1000))) / 10
+}
+
+/** Parse Linux `/proc/meminfo` (kB) into byte figures matching `free`'s available memory. */
+export function parseProcMeminfo(raw) {
+  let total = null
+  let available = null
+  let free = 0
+  let buffers = 0
+  let cached = 0
+  let sreclaimable = 0
+  for (const line of String(raw || '').split('\n')) {
+    const parts = line.trim().split(/\s+/)
+    const kb = num(parts[1])
+    if (kb == null || kb < 0) continue
+    const bytes = kb * 1024
+    if (parts[0] === 'MemTotal:') total = bytes
+    else if (parts[0] === 'MemAvailable:') available = bytes
+    else if (parts[0] === 'MemFree:') free = bytes
+    else if (parts[0] === 'Buffers:') buffers = bytes
+    else if (parts[0] === 'Cached:') cached = bytes
+    else if (parts[0] === 'SReclaimable:') sreclaimable = bytes
+  }
+  if (!(total > 0)) return null
+  const avail = available != null ? available : Math.min(total, free + buffers + cached + sreclaimable)
+  const used = Math.max(0, total - avail)
+  return {
+    total,
+    available: avail,
+    used,
+    pct: Math.round((used / total) * 1000) / 10,
+  }
+}
+
 /** Returns null when the essentials (cores, load, memory) are missing. */
 export function parseNodeHost(stdout) {
   let cpuCount = null
@@ -92,12 +153,16 @@ export function parseNodeHost(stdout) {
   let memTotal = null
   let memAvailable = null
   let containersMem = null
+  let cpuStat0 = null
+  let cpuStat1 = null
   let disk = diskFigures(null)
   const disks = []
   for (const line of String(stdout || '').split('\n')) {
     const parts = line.trim().split(/\s+/)
     if (parts[0] === 'ncpu') cpuCount = num(parts[1])
     else if (parts[0] === 'load') load = parts.slice(1, 4).map(num)
+    else if (parts[0] === 'cpustat0') cpuStat0 = parseProcStatCpu(line)
+    else if (parts[0] === 'cpustat1') cpuStat1 = parseProcStatCpu(line)
     else if (parts[0] === 'MemTotal:') memTotal = num(parts[1]) * 1024
     else if (parts[0] === 'MemAvailable:') memAvailable = num(parts[1]) * 1024
     else if (parts[0] === 'disk') {
@@ -129,12 +194,13 @@ export function parseNodeHost(stdout) {
   const [load1, load5, load15] = load
   if (!cpuCount || load1 == null || !memTotal || memAvailable == null) return null
   const memUsed = Math.max(0, memTotal - memAvailable)
+  const deltaCpuPct = computeCpuPctDelta(cpuStat0, cpuStat1)
   const result = {
     cpu_count: cpuCount,
     load1,
     load5,
     load15,
-    cpu_pct: Math.round(Math.min(1000, (load1 / cpuCount) * 1000)) / 10,
+    cpu_pct: deltaCpuPct != null ? deltaCpuPct : Math.round(Math.min(1000, (load1 / cpuCount) * 1000)) / 10,
     mem_total: memTotal,
     mem_used: memUsed,
     mem_pct: Math.round((memUsed / memTotal) * 1000) / 10,

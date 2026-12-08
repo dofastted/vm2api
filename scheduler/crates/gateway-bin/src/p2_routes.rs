@@ -3717,6 +3717,26 @@ async fn record_action_billing_and_log(
             .as_deref()
             .and_then(extract_upstream_error_type)
     };
+    let is_gemini_via = via.eq_ignore_ascii_case("craggemini")
+        || via.eq_ignore_ascii_case("gemini-images")
+        || via.eq_ignore_ascii_case("gemini_api_key");
+    let logged_vm_id = vm_id.and_then(|v| {
+        let normalized = if is_gemini_via {
+            gateway_store::canonical_gemini_vm_id(v)
+        } else {
+            v.trim().to_owned()
+        };
+        (!normalized.is_empty()).then_some(normalized)
+    });
+    let logged_usage_account_id = if is_gemini_via {
+        let normalized = gateway_store::canonical_gemini_usage_account_id(
+            vm_id.unwrap_or(""),
+            account_id.unwrap_or(""),
+        );
+        (!normalized.is_empty()).then_some(normalized)
+    } else {
+        account_id.map(str::to_owned)
+    };
     let row = UsageLogRow {
         id: format!("{request_id}_{}", P2_SEQ.fetch_add(1, Ordering::Relaxed)),
         request_id: request_id.to_string(),
@@ -3737,10 +3757,10 @@ async fn record_action_billing_and_log(
         api_key_id: Some(api_key.id.to_string()),
         user_id: api_key.owner_id.as_ref().map(|s| s.to_string()),
         group_id: Some(1),
-        vm_id: vm_id.map(str::to_owned),
+        vm_id: logged_vm_id,
         account_id: account_id.map(str::to_owned),
         final_account_id: account_id.map(str::to_owned),
-        usage_account_id: account_id.map(str::to_owned),
+        usage_account_id: logged_usage_account_id,
         via: Some(via.to_owned()),
         upstream_type,
         final_state: Some(

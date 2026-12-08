@@ -495,4 +495,36 @@ describe('Gemini quota window freshness', () => {
     expect(mapped.utilization_7d).toBeCloseTo(0.408)
     expect(mapped.reset_7d).toBe(geminiWeeklyReset)
   })
+
+  it('maps usage.requests onto Vm.requests for custom Gemini env IDs', () => {
+    const env = environment()
+    env.id = 'celly131417'
+    env.usage = {
+      today_cost: 4.2,
+      today_requests: 320,
+      today_tokens: 100_000,
+      today_input_tokens: 70_000,
+      today_output_tokens: 30_000,
+      today_cache_read_tokens: 0,
+      today_cache_creation_tokens: 0,
+      cache_hit_rate: null,
+      window_5h_cost: 1.1,
+      window_5h_requests: 85,
+      window_5h_tokens: 25_000,
+      window_7d_cost: 15.8,
+      window_7d_requests: 1600,
+      window_7d_success: 1580,
+      window_7d_errors: 20,
+      window_7d_tokens: 500_000,
+      requests: 1600,
+      total_cost: 15.8,
+      total_tokens: 500_000,
+      health_24h: null,
+    }
+    const mapped = geminiSlot(env)
+    expect(mapped.requests).toBe(1600)
+    expect(mapped.today_requests).toBe(320)
+    expect(mapped.window_7d_requests).toBe(1600)
+    expect(mapped.total_cost).toBe(15.8)
+  })
 })

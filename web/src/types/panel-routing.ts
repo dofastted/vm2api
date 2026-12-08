@@ -655,8 +655,33 @@ export type NotifyOperationalSnapshot = Record<string, unknown> & {
       cpu_pct: number
       mem_pct: number
       disk_pct: number
+      disks?: {
+        mount: string
+        total?: number | null
+        used?: number | null
+        pct: number
+      }[]
     }[]
   }
+  issue_accounts?: {
+    platform: string
+    plan?: string | null
+    email?: string | null
+    status?: string
+    revoked?: boolean
+    invalid?: boolean
+    issue_at?: string | null
+  }[]
+  pools_summary?: {
+    name: string
+    count: number
+    accounts: {
+      platform: string
+      plan?: string | null
+      email?: string | null
+      state?: string
+    }[]
+  }[]
 }
 
 export type NotifyStatus = {

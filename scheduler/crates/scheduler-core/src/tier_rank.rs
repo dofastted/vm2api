@@ -159,18 +159,42 @@ pub fn rank_candidates_with_context<'a, 'b>(
             }
 
             // band == 0 (Unrestricted with free slots): intra-tier timeout sink demotes behind
-            // healthy same-tier peers without sinking across priority tiers, then canonical strategy.
+            // healthy same-tier peers without sinking across priority tiers, then free execution
+            // seats ahead of seat-full (idle-held) peers, then canonical intra-tier strategy.
             let timeout_sink_ord = (sa.sink_seq > 0)
                 .cmp(&(sb.sink_seq > 0))
                 .then_with(|| sa.sink_seq.cmp(&sb.sink_seq));
+            let seat_avail_ord = sb.has_free_seat().cmp(&sa.has_free_seat()).then_with(|| {
+                if !sa.has_free_seat() && !sb.has_free_seat() {
+                    // Seat-full peers with an evictable idle held seat come before peers whose
+                    // seats are 100% actively in-flight.
+                    (sa.oldest_idle_held_ms == 0).cmp(&(sb.oldest_idle_held_ms == 0))
+                } else {
+                    Ordering::Equal
+                }
+            });
+            let lru_idle_ord = if !sa.has_free_seat() && !sb.has_free_seat() {
+                sa.oldest_idle_held_ms.cmp(&sb.oldest_idle_held_ms)
+            } else {
+                Ordering::Equal
+            };
             match strategy {
                 IntraTierStrategy::Balanced | IntraTierStrategy::LeastInflightSwrr => sb
                     .has_free_slot()
                     .cmp(&sa.has_free_slot())
                     .then(timeout_sink_ord)
+                    .then(seat_avail_ord)
                     .then_with(|| {
-                        sa.weighted_load_score(a.sub_weight)
-                            .cmp(&sb.weighted_load_score(b.sub_weight))
+                        if sa.has_free_seat() {
+                            sa.weighted_seat_load_score(a.sub_weight)
+                                .cmp(&sb.weighted_seat_load_score(b.sub_weight))
+                        } else {
+                            // All seats occupied: keep active in-flight balanced first, then evict
+                            // the globally oldest idle held seat (LRU).
+                            sa.weighted_load_score(a.sub_weight)
+                                .cmp(&sb.weighted_load_score(b.sub_weight))
+                                .then(lru_idle_ord)
+                        }
                     })
                     .then_with(|| sb.quota_headroom_bps().cmp(&sa.quota_headroom_bps()))
                     .then_with(|| a.member_order.cmp(&b.member_order))
@@ -179,6 +203,8 @@ pub fn rank_candidates_with_context<'a, 'b>(
                     .has_free_slot()
                     .cmp(&sa.has_free_slot())
                     .then(timeout_sink_ord)
+                    .then(seat_avail_ord)
+                    .then(lru_idle_ord)
                     .then_with(|| b.sub_weight.cmp(&a.sub_weight))
                     .then_with(|| sb.load_ratio_bps().cmp(&sa.load_ratio_bps()))
                     .then_with(|| sb.quota_headroom_bps().cmp(&sa.quota_headroom_bps()))
@@ -192,6 +218,8 @@ pub fn rank_candidates_with_context<'a, 'b>(
                     sb.has_free_slot()
                         .cmp(&sa.has_free_slot())
                         .then(timeout_sink_ord)
+                        .then(seat_avail_ord)
+                        .then(lru_idle_ord)
                         .then_with(|| home_b.cmp(&home_a))
                         .then_with(|| occ_a.cmp(&occ_b))
                         .then_with(|| {
@@ -206,6 +234,8 @@ pub fn rank_candidates_with_context<'a, 'b>(
                     .has_free_slot()
                     .cmp(&sa.has_free_slot())
                     .then(timeout_sink_ord)
+                    .then(seat_avail_ord)
+                    .then(lru_idle_ord)
                     .then_with(|| a.member_order.cmp(&b.member_order))
                     .then_with(|| a.node_key.cmp(&b.node_key)),
             }
@@ -246,7 +276,7 @@ pub fn rank_candidates_with_context<'a, 'b>(
                     sub_bucket: candidate_sub_bucket(c),
                     in_flight: m.in_flight,
                     max_conc: m.max_concurrency,
-                    active_sessions: m.active_sessions,
+                    active_sessions: m.occupied_seats.max(m.active_sessions),
                     max_sessions: m.max_sessions,
                     sunk: m.sink_seq > 0,
                 }
@@ -271,7 +301,7 @@ pub fn eligible_swrr_prefix_len(
     let Some(first) = group.first() else {
         return 0;
     };
-    if first.restricted_band != 0 || !first.metrics.has_free_slot() {
+    if first.restricted_band != 0 || !first.metrics.has_free_seat() {
         return 0;
     }
     if strategy == IntraTierStrategy::CacheFirst
@@ -279,14 +309,20 @@ pub fn eligible_swrr_prefix_len(
     {
         return 1;
     }
-    let first_wload = first.metrics.weighted_load_score(first.sub_weight);
+    let load_score = |c: &AdmittedCandidate<'_>| match strategy {
+        IntraTierStrategy::Balanced | IntraTierStrategy::LeastInflightSwrr => {
+            c.metrics.weighted_seat_load_score(c.sub_weight)
+        }
+        _ => c.metrics.weighted_load_score(c.sub_weight),
+    };
+    let first_wload = load_score(first);
     let first_sunk = first.metrics.sink_seq > 0;
     let first_occ =
         strategy == IntraTierStrategy::CacheFirst && occupancy.is_occupied(&first.node_key);
 
     let mut len = 1;
     for cand in &group[1..] {
-        if cand.restricted_band != 0 || !cand.metrics.has_free_slot() {
+        if cand.restricted_band != 0 || !cand.metrics.has_free_seat() {
             break;
         }
         if (cand.metrics.sink_seq > 0) != first_sunk {
@@ -297,7 +333,7 @@ pub fn eligible_swrr_prefix_len(
         {
             break;
         }
-        if cand.metrics.weighted_load_score(cand.sub_weight) == first_wload {
+        if load_score(cand) == first_wload {
             len += 1;
         } else {
             break;
@@ -471,7 +507,9 @@ pub fn compensate_swrr_for_sticky(
         return;
     }
     let tier_total = tier_total.max(1);
-    let max_credit = tier_total;
+    let kept_weight = kept.sub_weight.max(1) as i64;
+    let net_debit = tier_total.saturating_sub(kept_weight).max(1);
+    let min_credit = -(tier_total.saturating_mul(2));
 
     let key = TierBucketKey {
         pool_id: pool.id.clone(),
@@ -479,44 +517,15 @@ pub fn compensate_swrr_for_sticky(
         weight_tier: tier,
     };
 
-    let apply = |round: &mut SwrrRound| match round.last_picked.clone() {
-        Some(prev) if prev != kept.node_key => {
-            let credit = if round.last_total_weight > 0 {
-                round.last_total_weight.min(max_credit)
-            } else {
-                tier_total
-            };
-            let prev_cur = round.currents.entry(prev).or_insert(0);
-            *prev_cur = prev_cur
-                .saturating_add(credit)
-                .clamp(-max_credit, max_credit);
-            let kept_cur = round.currents.entry(kept.node_key.clone()).or_insert(0);
-            *kept_cur = kept_cur
-                .saturating_sub(credit)
-                .clamp(-max_credit, max_credit);
-            round.last_picked = Some(kept.node_key.clone());
-            round.last_total_weight = credit;
-        }
-        Some(_) | None => {
-            for cand in all_admitted {
-                let is_kept = cand.node_key == kept.node_key;
-                if role_ordinal(cand.member_role) == role_ord
-                    && cand.effective_weight_tier == tier
-                    && (is_kept || (cand.restricted_band == 0 && cand.metrics.has_free_slot()))
-                {
-                    let cur = round.currents.entry(cand.node_key.clone()).or_insert(0);
-                    *cur = cur
-                        .saturating_add(cand.sub_weight.max(1) as i64)
-                        .clamp(-max_credit, max_credit);
-                }
-            }
-            let kept_cur = round.currents.entry(kept.node_key.clone()).or_insert(0);
-            *kept_cur = kept_cur
-                .saturating_sub(tier_total)
-                .clamp(-max_credit, max_credit);
-            round.last_picked = Some(kept.node_key.clone());
-            round.last_total_weight = tier_total;
-        }
+    let apply = |round: &mut SwrrRound| {
+        // Debit ONLY `kept` (bounded to `min_credit`) without adding `+sub_weight` to peers or
+        // refunding `round.last_picked`. Refunding `last_picked` cancels a freshly picked node's
+        // debit whenever any peer serves a sticky turn, and adding `+sub_weight` to peers with an
+        // upper clamp compresses picked and unpicked peers into the same ceiling value. Debiting
+        // `kept` alone preserves exact relative SWRR ordering across all peers while still biasing
+        // fresh sessions away from `kept` in proportion to peer weights.
+        let kept_cur = round.currents.entry(kept.node_key.clone()).or_insert(0);
+        *kept_cur = kept_cur.saturating_sub(net_debit).max(min_credit);
     };
 
     if let Some(entry) = swrr_states.get(&key) {

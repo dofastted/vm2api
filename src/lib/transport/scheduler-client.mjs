@@ -19,7 +19,7 @@ export const DEFAULT_TIMEOUTS = Object.freeze({
   health: 300,
   bootstrap: 3_000,
   syncConfig: 1_000,
-  pushTelemetry: 200,
+  pushTelemetry: 1_000,
   heartbeat: 200,
   commit: 200,
   release: 300,

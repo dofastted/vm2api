@@ -14,9 +14,11 @@ import { readAll, usagePoolEnabled } from '../sqlite-pool.mjs'
 import { sanitizePgParams, translateSqliteToPg } from '../pg/sql-compat.mjs'
 import {
   FABLE_PRED_SQL,
+  GEMINI_USAGE_VIA_LIST_SQL,
   LIFETIME_ACCOUNT_SQL,
   UNPRICED_PRED_SQL,
   VALID_ISO_TS_SQL,
+  canonicalUsageVmIdSql,
   markDashboardUsageDirty,
   readDashboardRollupStateAsync,
   resetWatermarkBefore,
@@ -444,12 +446,27 @@ function bucketEventsSince(rows = [], sinceMs, keep = null) {
   return picked ? out : { ...emptyCostBucket(), unpriced: 0 }
 }
 
+function vmIdMatchCond(vmId, { col = 'vm_id', viaCol = 'via' } = {}) {
+  const s = String(vmId || '').trim()
+  if (s.startsWith('gemini:')) {
+    const raw = s.slice('gemini:'.length).trim()
+    if (raw) {
+      return {
+        sql: `(${col} = ? OR (${col} = ? AND LOWER(COALESCE(${viaCol}, '')) IN ${GEMINI_USAGE_VIA_LIST_SQL}))`,
+        params: [s, raw],
+      }
+    }
+  }
+  return { sql: `${col} = ?`, params: [s] }
+}
+
 function filterCond({ since = null, until = null, vmId = null, accountId = null, apiKeyId = null } = {}) {
   const { cond, params } = timeCond(since, until)
   const parts = cond ? [cond.replace(/^WHERE /, '')] : []
   if (vmId) {
-    parts.push('vm_id = ?')
-    params.push(vmId)
+    const m = vmIdMatchCond(vmId)
+    parts.push(m.sql)
+    params.push(...m.params)
   }
   if (apiKeyId) {
     parts.push('api_key_id = ?')
@@ -615,7 +632,15 @@ export class UsageLogsRepo {
         } catch {}
       }
     }
-    return this._vmOwner.get(id)?.owner_user_id || null
+    const vmOwner = this._vmOwner.get(id)?.owner_user_id || null
+    if (vmOwner) return vmOwner
+    if (this._geminiOwner) {
+      try {
+        const owner = this._geminiOwner.get(id)?.owner_user_id
+        if (owner) return String(owner).trim() || null
+      } catch {}
+    }
+    return null
   }
 
   /** INSERT OR IGNORE (legacy import path). @returns true when inserted */
@@ -758,8 +783,9 @@ export class UsageLogsRepo {
       params.push(api_key_id)
     }
     if (vm_id) {
-      where.push('vm_id = ?')
-      params.push(vm_id)
+      const m = vmIdMatchCond(vm_id)
+      where.push(m.sql)
+      params.push(...m.params)
     }
     if (account_id) {
       where.push('account_id = ?')
@@ -1593,10 +1619,11 @@ export class UsageLogsRepo {
   }
 
   _costByAccountSql({ cond, withLifetime = false }) {
+    const vmIdExpr = canonicalUsageVmIdSql('vm_id', 'via')
     return `
       SELECT
         COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, ''), vm_id, '—') AS account_id,
-        vm_id,
+        ${vmIdExpr} AS vm_id,
         ${withLifetime ? `${LIFETIME_ACCOUNT_SQL} AS lifetime_account_id,` : ''}
         COUNT(*) AS requests,
         SUM(CASE WHEN ${SLA_SUCCESS_PRED} THEN 1 ELSE 0 END) AS success,
@@ -1613,7 +1640,7 @@ export class UsageLogsRepo {
         COALESCE(SUM(total_cost), 0) AS total_cost,
         COALESCE(SUM(CASE WHEN pricing_model = '${UNPRICED_MODEL}' AND (${TOTAL_TOKENS_SQL}) > 0 THEN 1 ELSE 0 END), 0) AS unpriced
       FROM usage_logs ${cond}
-      GROUP BY 1, vm_id${withLifetime ? ', lifetime_account_id' : ''}
+      GROUP BY 1, 2${withLifetime ? ', 3' : ''}
       ORDER BY total_cost DESC
     `
   }
@@ -2211,7 +2238,7 @@ export class UsageLogsRepo {
       WITH ${winCteSql}base AS (
         SELECT
           COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, ''), vm_id, '—') AS account_id,
-          vm_id,
+          ${canonicalUsageVmIdSql('vm_id', 'via')} AS vm_id,
           ${LIFETIME_ACCOUNT_SQL} AS lifetime_account_id,
           created_at,
           CASE WHEN ${VALID_ISO_TS_SQL} THEN 1 ELSE 0 END AS valid_ts,
@@ -2393,7 +2420,7 @@ export class UsageLogsRepo {
     const rawSelect = (whereSql) => `
         SELECT
           COALESCE(NULLIF(u.final_account_id, ''), NULLIF(u.account_id, ''), u.vm_id, '—') AS account_id,
-          NULLIF(u.vm_id, '') AS vm_id,
+          ${canonicalUsageVmIdSql('u.vm_id', 'u.via')} AS vm_id,
           ${LIFETIME_ACCOUNT_SQL} AS lifetime_account_id,
           u.created_at,
           CASE WHEN ${VALID_ISO_TS_SQL} THEN 1 ELSE 0 END AS valid_ts,
@@ -3024,19 +3051,20 @@ export class UsageLogsRepo {
     const slotExpr = isPg
       ? 'LEAST(CAST(? AS INTEGER) - 1, GREATEST(0, FLOOR(((EXTRACT(EPOCH FROM created_at::timestamptz) * 1000.0) - CAST(? AS DOUBLE PRECISION)) / CAST(? AS DOUBLE PRECISION))::int))'
       : 'MIN(? - 1, MAX(0, CAST((ROUND((julianday(created_at) - 2440587.5) * 86400000.0) - ?) / ? AS INTEGER)))'
+    const vmCond = vmId ? vmIdMatchCond(vmId) : null
     const sql = `
       SELECT
         COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, ''), vm_id, '—') AS account_id,
-        vm_id,
+        ${canonicalUsageVmIdSql('vm_id', 'via')} AS vm_id,
         ${slotExpr} AS slot_idx,
         SUM(CASE WHEN ${SLA_SUCCESS_PRED} THEN 1 ELSE 0 END) AS success,
         SUM(CASE WHEN ${SLA_ERROR_PRED} THEN 1 ELSE 0 END) AS errors
       FROM usage_logs
       WHERE created_at >= ? AND created_at <= ? AND ${VALID_ISO_TS_SQL}
-        AND ((${SLA_SUCCESS_PRED}) OR (${SLA_ERROR_PRED}))${vmId ? ' AND vm_id = ?' : ''}
+        AND ((${SLA_SUCCESS_PRED}) OR (${SLA_ERROR_PRED}))${vmCond ? ` AND ${vmCond.sql}` : ''}
       GROUP BY 1, 2, 3
     `
-    const params = [slots, start, slotMs, sinceIso, nowIso, ...(vmId ? [String(vmId)] : [])]
+    const params = [slots, start, slotMs, sinceIso, nowIso, ...(vmCond ? vmCond.params : [])]
     return { sql, params, slotMs, start }
   }
 
@@ -3044,7 +3072,7 @@ export class UsageLogsRepo {
     return `
       SELECT
         COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, ''), vm_id, '—') AS account_id,
-        vm_id,
+        ${canonicalUsageVmIdSql('vm_id', 'via')} AS vm_id,
         created_at,
         CASE WHEN ${SLA_SUCCESS_PRED} THEN 1 ELSE 0 END AS success,
         CASE WHEN ${SLA_ERROR_PRED} THEN 1 ELSE 0 END AS errors
@@ -3088,17 +3116,18 @@ export class UsageLogsRepo {
 
   /** Failed requests for one slot since `since`, grouped by error code, most frequent first. */
   topErrors({ vmId, since, limit = 5 }) {
+    const vmCond = vmIdMatchCond(vmId)
     return this.db
       .prepare(
         `
       SELECT COALESCE(NULLIF(error_code, ''), CAST(status AS TEXT), 'error') AS code,
         MAX(status) AS status, COUNT(*) AS count, MAX(created_at) AS last_at
       FROM usage_logs
-      WHERE vm_id = ? AND created_at >= ? AND ${SLA_ERROR_PRED}
+      WHERE ${vmCond.sql} AND created_at >= ? AND ${SLA_ERROR_PRED}
       GROUP BY 1 ORDER BY count DESC, last_at DESC LIMIT ?
     `,
       )
-      .all(String(vmId), since, Math.max(1, Math.min(20, Number(limit) || 5)))
+      .all(...vmCond.params, since, Math.max(1, Math.min(20, Number(limit) || 5)))
       .map((r) => ({
         code: r.code,
         status: r.status == null ? null : Number(r.status),
@@ -3111,7 +3140,7 @@ export class UsageLogsRepo {
     return `
       SELECT
         COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, ''), vm_id, '—') AS account_id,
-        vm_id,
+        ${canonicalUsageVmIdSql('vm_id', 'via')} AS vm_id,
         created_at,
         CASE
           WHEN LOWER(COALESCE(NULLIF(TRIM(upstream_model), ''), TRIM(model), '')) LIKE '%fable%' THEN 1
@@ -3166,9 +3195,9 @@ export class UsageLogsRepo {
     }
     const cond = where.length ? `WHERE ${where.join(' AND ')}` : ''
     const grouped = groupBy === 'key' ? 'key' : 'vm'
-    const groupCol = grouped === 'key' ? 'api_key_id' : 'vm_id'
+    const groupExpr = grouped === 'key' ? 'api_key_id' : canonicalUsageVmIdSql('vm_id', 'via')
     const itemsSql = `
-      SELECT ${groupCol} AS id,
+      SELECT ${groupExpr} AS id,
              COUNT(*) AS requests,
              SUM(CASE WHEN ${SUCCESS_PRED} THEN 1 ELSE 0 END) AS ok,
              SUM(CASE WHEN ${ERROR_PRED} THEN 1 ELSE 0 END) AS fail,
@@ -3177,7 +3206,7 @@ export class UsageLogsRepo {
              COALESCE(SUM(COALESCE(actual_cost, total_cost, 0)), 0) AS cost_usd,
              COALESCE(SUM(COALESCE(total_cost, 0)), 0) AS official_cost_usd
       FROM usage_logs ${cond}
-      GROUP BY ${groupCol}
+      GROUP BY 1
       ORDER BY cost_usd DESC
     `
     return { grouped, sinceIso, untilIso, params, itemsSql }

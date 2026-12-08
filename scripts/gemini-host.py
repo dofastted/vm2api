@@ -2681,6 +2681,22 @@ TRANSIENT_ACCOUNT_CHECK_ERROR_CODES = frozenset(
 )
 
 
+def env_computer_platform(env_or_profile):
+    if not isinstance(env_or_profile, dict):
+        return None
+    profile = (
+        env_or_profile.get("computer_profile")
+        if isinstance(env_or_profile.get("computer_profile"), dict)
+        else env_or_profile
+    )
+    raw = profile.get("platform") if isinstance(profile, dict) else None
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if cleaned in ("windows", "win", "win32", "linux", "darwin", "macos"):
+            return "windows" if cleaned in ("windows", "win", "win32") else cleaned
+    return None
+
+
 def read_account(
     uid,
     proxy_url,
@@ -2693,8 +2709,11 @@ def read_account(
     agy_path=None,
     skew_seconds=None,
     force=False,
+    platform=None,
 ):
     payload = {"proxy_url": proxy_url, "api_key": api_key, "oauth_token": oauth_token}
+    if isinstance(platform, str) and platform.strip():
+        payload["platform"] = platform.strip().lower()
     if method in ("oauth_refresh_import", "oauth", "oauth-models", "oauth-token-refresh"):
         oauth_clients = _resolve_host_oauth_clients(agy_path=agy_path)
         if oauth_clients:
@@ -8429,8 +8448,15 @@ class Host:
         ):
             return False
         has_models = bool(env.get("call_models"))
-        has_plan = isinstance(env.get("account"), dict) and bool(env["account"].get("plan"))
-        if has_models and has_plan:
+        account_obj = env.get("account") if isinstance(env.get("account"), dict) else {}
+        has_plan = bool(account_obj.get("plan"))
+        if (
+            account_obj.get("http_status") == 429
+            or account_obj.get("error_code") == "gemini_quota_exhausted"
+            or account_obj.get("eligibility") in BLOCKING_ACCOUNT_ELIGIBILITIES
+        ):
+            return False
+        if has_models and (has_plan or account_obj.get("state") == "ok"):
             return False
         provisioning = getattr(self, "_provisioning", None)
         if provisioning is None:
@@ -8469,7 +8495,16 @@ class Host:
                     or not env.get("profile")
                 ):
                     return
-                if env.get("call_models") and isinstance(env.get("account"), dict) and env["account"].get("plan"):
+                account_obj = env.get("account") if isinstance(env.get("account"), dict) else {}
+                if (
+                    account_obj.get("http_status") == 429
+                    or account_obj.get("error_code") == "gemini_quota_exhausted"
+                    or account_obj.get("eligibility") in BLOCKING_ACCOUNT_ELIGIBILITIES
+                ):
+                    return
+                if env.get("call_models") and (
+                    account_obj.get("plan") or account_obj.get("state") == "ok"
+                ):
                     return
                 self._post_auth_provision(
                     env,
@@ -10702,11 +10737,16 @@ class Host:
             **self.last_inference_view(env),
         }
 
-    def probe_imported_account(self, slot, proxy_url, credential):
+    def probe_imported_account(self, slot, proxy_url, credential, *, platform=None):
         if credential["expiry"] <= time.time():
             return {"state": "reauth_required", "checked_at": now()}
+        extra = {"platform": platform} if platform else {}
         return read_account(
-            self.uid_base + (slot % MAX_NETNS_SLOTS), proxy_url, "oauth_import", oauth_token=credential
+            self.uid_base + (slot % MAX_NETNS_SLOTS),
+            proxy_url,
+            "oauth_import",
+            oauth_token=credential,
+            **extra,
         )
 
     def _agy_path(self):
@@ -10724,7 +10764,8 @@ class Host:
         if isinstance(profile, str) and ATTEMPT.fullmatch(profile):
             _ensure_traversable_dir(env_dir / profile)
 
-    def probe_refresh_imported_account(self, slot, proxy_url, credential):
+    def probe_refresh_imported_account(self, slot, proxy_url, credential, *, platform=None):
+        extra = {"platform": platform} if platform else {}
         result = read_account(
             self.uid_base + (slot % MAX_NETNS_SLOTS),
             proxy_url,
@@ -10732,6 +10773,7 @@ class Host:
             oauth_token=credential,
             timeout=OAUTH_ACCOUNT_READ_TIMEOUT,
             agy_path=self._agy_path(),
+            **extra,
         )
         if not isinstance(result, dict):
             return {"account": {"state": "error", "checked_at": now()}}
@@ -10793,8 +10835,12 @@ class Host:
             )
         elif env.get("oauth_imported"):
             credential = json.loads((directory / "oauth-import.json").read_bytes())
-            account = self.probe_imported_account(env["slot"], proxy_url, credential)
+            account = self.probe_imported_account(
+                env["slot"], proxy_url, credential, platform=env_computer_platform(env)
+            )
         else:
+            env_platform = env_computer_platform(env)
+            platform_kwargs = {"platform": env_platform} if env_platform else {}
             self._heal_env_dir_perms(env)
             has_refresh, is_expired = self._profile_token_state(env)
             with self.lock:
@@ -10825,6 +10871,7 @@ class Host:
                 profile=directory / env["profile"],
                 timeout=OAUTH_ACCOUNT_READ_TIMEOUT,
                 agy_path=self._agy_path(),
+                **platform_kwargs,
             )
             if (
                 account.get("state") == "reauth_required"
@@ -10844,6 +10891,7 @@ class Host:
                         profile=directory / env["profile"],
                         timeout=OAUTH_ACCOUNT_READ_TIMEOUT,
                         agy_path=self._agy_path(),
+                        **platform_kwargs,
                     )
                 except Failure as error:
                     if error.code != "gemini_oauth_required":
@@ -10866,6 +10914,7 @@ class Host:
                     profile=directory / env["profile"],
                     timeout=OAUTH_ACCOUNT_READ_TIMEOUT,
                     agy_path=self._agy_path(),
+                    **platform_kwargs,
                 )
                 if confirm.get("state") != "reauth_required":
                     account = confirm
@@ -11511,8 +11560,24 @@ class Host:
             **({"firebase_id_token": firebase_id_token.strip()} if firebase_id_token else {}),
         }
         self.ensure_payload(legacy_install=False)
+        target_proxy_id = body.get("proxy_id")
+        proxy_changed = (
+            isinstance(target_proxy_id, str)
+            and bool(target_proxy_id)
+            and target_proxy_id != env["proxy_id"]
+        )
+        if proxy_changed and (
+            not ID.fullmatch(target_proxy_id)
+            or body.get("previous_proxy_id") != env["proxy_id"]
+            or identifier in self.pending
+        ):
+            raise Failure(409, "gemini_operation_busy")
+        target_platform = env_computer_platform(body.get("computer_profile")) or env_computer_platform(env)
         refresh_result = self.probe_refresh_imported_account(
-            env["slot"], proxy_url, refresh_credential
+            env["slot"],
+            proxy_url,
+            refresh_credential,
+            platform=target_platform,
         )
         account = refresh_result.get("account") or {"state": "error", "checked_at": now()}
         err_msg = refresh_result.get("error_message") or account.get("error_message")
@@ -11523,6 +11588,14 @@ class Host:
             raise Failure(503, "gemini_oauth_client_not_configured", message=err_msg)
         if account.get("state") == "reauth_required":
             raise Failure(400, "gemini_oauth_import_rejected", message=err_msg)
+        if (
+            account.get("http_status") == 429
+            or refresh_result.get("http_status") == 429
+            or refresh_result.get("error_kind") == "rate_limited"
+            or account.get("error_kind") == "rate_limited"
+            or account.get("error_code") == "gemini_quota_exhausted"
+        ):
+            raise Failure(429, "gemini_quota_exhausted", message=err_msg)
         if account.get("state") not in ("ok", "partial") or not isinstance(
             refresh_result.get("token_doc"), dict
         ):
@@ -11536,6 +11609,17 @@ class Host:
         self.stop_native_session(identifier)
         self._remove_account_from_shard(identifier)
         self.stop_terminal(identifier)
+        if proxy_changed:
+            self._clear_runtime_proxy(identifier)
+            env["proxy_id"] = target_proxy_id
+            env["business_evidence_egress_sha256"] = egress_fingerprint(
+                proxy_url, egress_options
+            ).hex()
+        if isinstance(body.get("computer_profile"), dict) or isinstance(
+            body.get("system_files"), dict
+        ):
+            self._apply_env_computer_payload(env, body, preserve_device=True)
+        self._observe_egress_ip(env, body)
         new_profile_id = self._write_imported_profile(
             directory,
             self.env_uid(env),
@@ -11554,6 +11638,8 @@ class Host:
         ]
         if discovered:
             env["call_models"] = discovered
+        elif proxy_changed:
+            env.pop("call_models", None)
         getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
         getattr(self, "_reauth_confirm_streaks", {}).pop(identifier, None)
         self._sync_account_meta_into_computer_profile(env)
@@ -11570,7 +11656,8 @@ class Host:
             pass
         self._remember_runtime_proxy(env, proxy_url, egress_options)
         self._schedule_provision_locked(identifier, proxy_url, egress_options)
-        self._schedule_warm_locked(identifier, force=True)
+        if account.get("eligibility") not in BLOCKING_ACCOUNT_ELIGIBILITIES:
+            self._schedule_warm_locked(identifier, force=True)
         return self.view(env)
 
     def enable_environment(self, env):
@@ -11969,9 +12056,10 @@ class Host:
                     "models"
                 ):
                     call_models = chat_data["models"]
+            create_platform = env_computer_platform(body.get("computer_profile"))
             if refresh_credential:
                 refresh_result = self.probe_refresh_imported_account(
-                    slot, proxy_url, refresh_credential
+                    slot, proxy_url, refresh_credential, platform=create_platform
                 )
                 account = refresh_result.get("account") or {"state": "error", "checked_at": now()}
                 err_msg = refresh_result.get("error_message") or account.get("error_message")
@@ -11982,6 +12070,14 @@ class Host:
                     raise Failure(503, "gemini_oauth_client_not_configured", message=err_msg)
                 if account.get("state") == "reauth_required":
                     raise Failure(400, "gemini_oauth_import_rejected", message=err_msg)
+                if (
+                    account.get("http_status") == 429
+                    or refresh_result.get("http_status") == 429
+                    or refresh_result.get("error_kind") == "rate_limited"
+                    or account.get("error_kind") == "rate_limited"
+                    or account.get("error_code") == "gemini_quota_exhausted"
+                ):
+                    raise Failure(429, "gemini_quota_exhausted", message=err_msg)
                 if account.get("state") not in ("ok", "partial"):
                     raise Failure(502, "gemini_account_read_failed", message=err_msg)
                 if isinstance(refresh_result.get("token_doc"), dict):
@@ -11996,11 +12092,20 @@ class Host:
                 else:
                     raise Failure(502, "gemini_account_read_failed", message=err_msg)
             elif credential:
-                account = self.probe_imported_account(slot, proxy_url, credential)
-                if account["state"] == "reauth_required":
-                    raise Failure(400, "gemini_oauth_import_rejected")
-                if account["state"] not in ("ok", "partial"):
-                    raise Failure(502, "gemini_account_read_failed")
+                account = self.probe_imported_account(
+                    slot, proxy_url, credential, platform=create_platform
+                )
+                err_msg = account.get("error_message")
+                if account.get("state") == "reauth_required":
+                    raise Failure(400, "gemini_oauth_import_rejected", message=err_msg)
+                if (
+                    account.get("http_status") == 429
+                    or account.get("error_kind") == "rate_limited"
+                    or account.get("error_code") == "gemini_quota_exhausted"
+                ):
+                    raise Failure(429, "gemini_quota_exhausted", message=err_msg)
+                if account.get("state") not in ("ok", "partial"):
+                    raise Failure(502, "gemini_account_read_failed", message=err_msg)
             identifier = requested_id or f"gemini-{secrets.token_hex(12)}"
             directory = self.directory / identifier
             directory.mkdir(mode=0o711)
@@ -12058,7 +12163,8 @@ class Host:
                     egress_opts = normalize_egress_options(body.get("egress_options"))
                     self._remember_runtime_proxy(env, proxy_url, egress_opts)
                     self._schedule_provision_locked(identifier, proxy_url, egress_opts)
-                    self._schedule_warm_locked(identifier)
+                    if account.get("eligibility") not in BLOCKING_ACCOUNT_ELIGIBILITIES:
+                        self._schedule_warm_locked(identifier)
             except OSError:
                 self.environments.pop(identifier, None)
                 shutil.rmtree(directory)
@@ -12229,7 +12335,13 @@ class Host:
         if operation == "token-refresh":
             return self.token_refresh_request(body, locked=True)
         if body.get("proxy_id") != env["proxy_id"]:
-            raise Failure(409)
+            if not (
+                operation == "authorize-rt"
+                and isinstance(body.get("proxy_id"), str)
+                and ID.fullmatch(body.get("proxy_id"))
+                and body.get("previous_proxy_id") == env["proxy_id"]
+            ):
+                raise Failure(409)
         proxy_url = body.get("proxy_url")
         proxy_config(proxy_url)
         verify_proxy_sha256(body, proxy_url)

@@ -13,11 +13,18 @@ function labelOf(vm, key) {
 }
 
 function isCodexLabel(value) {
-  return value === 'openai' || value === 'codex' || value === 'gpt' || value === 'chatgpt'
+  return (
+    value === 'openai' ||
+    value === 'codex' ||
+    value === 'codex_vm' ||
+    value === 'openai_oauth' ||
+    value === 'gpt' ||
+    value === 'chatgpt'
+  )
 }
 
 function isClaudeLabel(value) {
-  return value === 'anthropic' || value === 'claude'
+  return value === 'anthropic' || value === 'claude' || value === 'claude_vm'
 }
 
 /**
@@ -28,14 +35,16 @@ export function normalizeVmKind(vm = {}) {
   const src = vm && typeof vm === 'object' ? vm : {}
   const platform = labelOf(src, 'platform')
   const family = labelOf(src, 'family')
-  const kind = labelOf(src, 'kind') || labelOf(src, 'credential_kind')
+  const kind = labelOf(src, 'kind') || labelOf(src, 'credential_kind') || labelOf(src, 'node_type')
   if (isCodexLabel(platform) || isCodexLabel(family) || isCodexLabel(kind)) {
     return { platform: 'openai', family: 'codex', kind: VM_KIND_CODEX }
   }
   if (isClaudeLabel(platform) || isClaudeLabel(family) || isClaudeLabel(kind)) {
     return { platform: 'anthropic', family: 'claude', kind: VM_KIND_CLAUDE }
   }
-  if (src.codex_kernel === true) return { platform: 'openai', family: 'codex', kind: VM_KIND_CODEX }
+  if (src.codex_kernel === true || (src.codex && typeof src.codex === 'object' && !src.claude)) {
+    return { platform: 'openai', family: 'codex', kind: VM_KIND_CODEX }
+  }
   if (labelOf(src, 'inference_engine') === 'codex') {
     return { platform: 'openai', family: 'codex', kind: VM_KIND_CODEX }
   }
