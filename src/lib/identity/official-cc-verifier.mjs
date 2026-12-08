@@ -557,6 +557,15 @@ export function textMatchesCloneSignature(rawText) {
   // Toonflow
   if (/^\s*你是\s*Toonflow\b/im.test(text)) return 'toonflow'
 
+  // CodeBuddy / WorkBuddy
+  if (
+    /^\s*(?:You are|你是)\s*(?:CodeBuddy|WorkBuddy)\b/im.test(text) ||
+    /<codebuddy_background_info>/i.test(text) ||
+    /(?:@tencent-ai\/codebuddy-code|cnb\.cool\/codebuddy\/codebuddy-code)/i.test(text)
+  ) {
+    return 'codebuddy'
+  }
+
   return null
 }
 
@@ -596,6 +605,7 @@ export function detectCloneHarness(reqOrHeaders = {}, body = {}) {
     return 'codex'
   }
   if (/\b(?:cline|roo-code|kilo-code)\b/i.test(ua)) return 'cline'
+  if (/\b(?:codebuddy|workbuddy)\b/i.test(ua)) return 'codebuddy'
 
   // Tool-level clone detection
   const tools = Array.isArray(body?.tools) ? body.tools : []

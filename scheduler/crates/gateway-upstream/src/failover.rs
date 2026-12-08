@@ -477,6 +477,7 @@ pub struct FailoverRunner {
     sticky_rejected_betas: DashMap<CompactString, HashSet<String>>,
     unfit_cache: Arc<gateway_platform::UnfitFeatureCache>,
     sanitizer_prefix_cache: Arc<std::sync::Mutex<gateway_proto::SanitizerPrefixCache>>,
+    conversation_cache_ttl_pin: Arc<std::sync::Mutex<gateway_proto::ConversationCacheTtlPin>>,
     previous_responses: Arc<crate::unified::PreviousResponseStore>,
     config: FailoverConfig,
 }
@@ -548,6 +549,9 @@ impl FailoverRunner {
             sanitizer_prefix_cache: Arc::new(std::sync::Mutex::new(
                 gateway_proto::SanitizerPrefixCache::new(),
             )),
+            conversation_cache_ttl_pin: Arc::new(std::sync::Mutex::new(
+                gateway_proto::ConversationCacheTtlPin::default(),
+            )),
             previous_responses: Arc::new(crate::unified::PreviousResponseStore::new()),
             config,
         }
@@ -579,6 +583,37 @@ impl FailoverRunner {
         &self,
     ) -> &Arc<std::sync::Mutex<gateway_proto::SanitizerPrefixCache>> {
         &self.sanitizer_prefix_cache
+    }
+
+    pub fn conversation_cache_ttl_pin(
+        &self,
+    ) -> &Arc<std::sync::Mutex<gateway_proto::ConversationCacheTtlPin>> {
+        &self.conversation_cache_ttl_pin
+    }
+
+    /// Resolves prompt cache TTL following Node SSOT (`src/lib/protocol/cache-ttl.mjs`):
+    /// `x-kin-cache-ttl` header -> first explicit `5m`/`1h` in inbound body
+    /// (`tools -> system -> messages -> root`) -> `routing.compatibility.cache_ttl` -> `1h`,
+    /// then pins per-conversation via [`gateway_proto::ConversationCacheTtlPin`].
+    pub fn resolve_and_pin_cache_ttl(
+        &self,
+        headers: &HeaderMap,
+        body: Option<&serde_json::Value>,
+        routing_raw: &serde_json::Value,
+        conversation_key: &str,
+    ) -> CacheTtl {
+        let header_override = headers.get("x-kin-cache-ttl").and_then(|v| v.to_str().ok());
+        let empty = serde_json::Value::Object(serde_json::Map::new());
+        let wanted = gateway_proto::resolve_cache_ttl(
+            header_override,
+            body.unwrap_or(&empty),
+            Some(routing_raw),
+        );
+        let now_ms = self.engine.now_ms();
+        self.conversation_cache_ttl_pin
+            .lock()
+            .unwrap()
+            .pin(conversation_key, wanted, now_ms)
     }
 
     pub fn previous_responses(&self) -> &Arc<crate::unified::PreviousResponseStore> {
@@ -2399,6 +2434,17 @@ impl FailoverRunner {
                 out
             };
 
+        let pinned_cache_ttl = if ctx.body_prep_options.is_none() {
+            Some(self.resolve_and_pin_cache_ttl(
+                &ctx.headers,
+                Some(&req.body_json),
+                &routing.raw,
+                req.session_id.as_str(),
+            ))
+        } else {
+            None
+        };
+
         let build_prep_opts = |target_account_id: String,
                                sticky_betas: Vec<String>,
                                fixed_official_dedup: bool,
@@ -2411,6 +2457,7 @@ impl FailoverRunner {
                         strict_passthrough: effective_strict_passthrough,
                         official: is_official,
                         eager_tool_streaming: eager_tool_streaming_enabled(Some(&routing.raw)),
+                        cache_ttl: pinned_cache_ttl.unwrap_or(CacheTtl::OneHour),
                         cache_breakpoints: Some(CacheBreakpointConfig::from_routing(&routing.raw)),
                         ..Default::default()
                     });
