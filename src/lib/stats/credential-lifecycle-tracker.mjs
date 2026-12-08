@@ -449,11 +449,18 @@ function matchesLifecycleFilters(row, filters = {}, { ignoreStatus = false } = {
     if (!haystack.some((v) => v.includes(q))) return false
   }
   const rawTimeField = cleanStr(filters.timeField ?? filters.time_field)?.toLowerCase()
-  const timeVal = rawTimeField === 'ended_at' ? cleanStr(row.ended_at) : cleanStr(row.loaded_at)
   const since = cleanStr(filters.since)
-  if (since && (!timeVal || timeVal < since)) return false
   const until = cleanStr(filters.until)
-  if (until && (!timeVal || timeVal > until)) return false
+  if (rawTimeField === 'active') {
+    const loadedAt = cleanStr(row.loaded_at)
+    const endedAt = cleanStr(row.ended_at)
+    if (since && endedAt && endedAt < since) return false
+    if (until && (!loadedAt || loadedAt > until)) return false
+  } else {
+    const timeVal = rawTimeField === 'ended_at' ? cleanStr(row.ended_at) : cleanStr(row.loaded_at)
+    if (since && (!timeVal || timeVal < since)) return false
+    if (until && (!timeVal || timeVal > until)) return false
+  }
   return true
 }
 
