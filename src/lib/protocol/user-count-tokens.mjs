@@ -479,7 +479,8 @@ export function estimateGeminiCountTokens(body = {}) {
 
 export async function handleUserCountTokens(req, res, deps) {
   const json = (...args) => deps.json(...args)
-  if (!deps.requireAuth(req, res)) return
+  const authFn = typeof deps.requireAuthAsync === 'function' ? deps.requireAuthAsync : deps.requireAuth
+  if (!(await authFn(req, res))) return
   const routing =
     typeof deps.getRoutingConfig === 'function'
       ? deps.getRoutingConfig()
@@ -982,7 +983,8 @@ async function peekCodexUsageVm({
 /** The account the scheduler would pick next. Claude first, then Codex; `platform` narrows to one. */
 export async function handleUserUsage(req, res, deps) {
   const json = (...args) => deps.json(...args)
-  if (!deps.requireAuth(req, res)) return
+  const authFn = typeof deps.requireAuthAsync === 'function' ? deps.requireAuthAsync : deps.requireAuth
+  if (!(await authFn(req, res))) return
   const wanted = usagePlatformOf(req)
   if (!wanted.ok) {
     const err = makeError({
