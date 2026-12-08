@@ -31,12 +31,14 @@ use gateway_store::{
 use gateway_upstream::{
     AGENT_SESSION_DEFAULT_TIMEOUT_MS, AgentSessionClient, AgentSessionDispatchRequest,
     AgentSessionDispatchResult, AgentSessionStreamEvent, AgentSessionTerminalUsage,
-    ClusterDirectDialer, EnabledTargetPlatforms, FailoverRunner, GatewayError, InboundEndpointKind,
-    LeaseGuard, PriceCatalog, PricingChannelContext, UnifiedExecutionOutcome, UnifiedPricingInput,
-    UnifiedRequestContext, api_key_kind_for_log, compute_model_mismatch,
-    derive_scoped_kernel_session_id, emit_sideband_observability, extract_upstream_error_type,
-    format_utc_rfc3339_ms, has_valid_agent_prompt, resolve_agent_tenant_principal,
-    resolve_anthropic_logged_reasoning_effort, should_force_sync_flush, summarize_schedule_error,
+    ClusterDirectDialer, DebugOutboundCapture, DebugRecordInput, DebugResponseCapture,
+    EnabledTargetPlatforms, FailoverRunner, GatewayError, InboundEndpointKind, LeaseGuard,
+    PriceCatalog, PricingChannelContext, ResolvedRequestLog, UnifiedExecutionOutcome,
+    UnifiedPricingInput, UnifiedRequestContext, api_key_kind_for_log, build_request_debug_row,
+    compute_model_mismatch, derive_scoped_kernel_session_id, emit_sideband_observability,
+    extract_upstream_error_type, format_utc_rfc3339_ms, has_valid_agent_prompt,
+    resolve_agent_tenant_principal, resolve_anthropic_logged_reasoning_effort, resolve_request_log,
+    should_force_sync_flush, summarize_schedule_error,
 };
 use http_body_util::BodyExt;
 use hyper_util::client::legacy::Client;
@@ -1856,6 +1858,9 @@ struct AgentSessionBillingCtx {
     client_ip: Option<String>,
     user_agent: Option<String>,
     inbound_body: serde_json::Value,
+    inbound_headers: http::HeaderMap,
+    outbound_body: Option<serde_json::Value>,
+    log_cfg: ResolvedRequestLog,
     started_at: Instant,
 }
 
@@ -1866,6 +1871,7 @@ impl AgentSessionBillingCtx {
         usage: Option<&AgentSessionTerminalUsage>,
         error_code: Option<&str>,
         error_message: Option<&str>,
+        response_capture: Option<DebugResponseCapture>,
     ) {
         let now_ms = current_time_ms();
         let duration_ms = self.started_at.elapsed().as_millis() as i64;
@@ -1949,6 +1955,9 @@ impl AgentSessionBillingCtx {
                 .await;
         }
 
+        if self.log_cfg.is_off() {
+            return;
+        }
         let final_state = if is_err || status >= 400 {
             "error"
         } else {
@@ -1973,7 +1982,7 @@ impl AgentSessionBillingCtx {
             id: self.request_id.to_string(),
             request_id: self.request_id.to_string(),
             created_at: format_utc_rfc3339_ms(now_ms),
-            log_mode: Some("normal".to_owned()),
+            log_mode: Some(self.log_cfg.as_str().to_owned()),
             method: Some("POST".to_owned()),
             path: Some("/v1/agent/sessions".to_owned()),
             protocol: Some("anthropic.agent_sessions".to_owned()),
@@ -2031,6 +2040,25 @@ impl AgentSessionBillingCtx {
             ..UsageLogRow::default()
         };
 
+        if self.log_cfg.is_debug() {
+            let outbound = self.log_cfg.capture_outbound.then(|| DebugOutboundCapture {
+                body: self.outbound_body.clone(),
+                body_source: Some("gateway"),
+                headers: None,
+                cli_final_headers: None,
+            });
+            self.dp.log_sink.enqueue_debug(build_request_debug_row(
+                &row,
+                DebugRecordInput {
+                    log_cfg: self.log_cfg,
+                    inbound_headers: &self.inbound_headers,
+                    inbound_body: Some(&self.inbound_body),
+                    outbound,
+                    response: response_capture,
+                    hop_meta: None,
+                },
+            ));
+        }
         if let Some(obs) = self.dp.observability.as_ref() {
             emit_sideband_observability(obs, &row, now_ms, Some(&self.inbound_body));
         }
@@ -2379,6 +2407,7 @@ async fn handle_agent_sessions_http(
     let acquired = match dp.engine.acquire(acq_req).await {
         Ok(acq) => acq,
         Err(sched_err) => {
+            let log_cfg = resolve_request_log(&routing, &parts.headers);
             let status = sched_err.http_status_code();
             let code_str = sched_err.code().as_str();
             let (excluded_summary, details_json) = summarize_schedule_error(&sched_err);
@@ -2393,46 +2422,77 @@ async fn handle_agent_sessions_http(
                 excluded_summary = %excluded_summary,
                 "scheduler rejected agent session request"
             );
-            let now_ms = current_time_ms();
-            let row = UsageLogRow {
-                id: req_id.to_string(),
-                request_id: req_id.to_string(),
-                created_at: format_utc_rfc3339_ms(now_ms),
-                log_mode: Some("normal".to_owned()),
-                method: Some("POST".to_owned()),
-                path: Some("/v1/agent/sessions".to_owned()),
-                protocol: Some("anthropic.agent_sessions".to_owned()),
-                model: Some(sched_model.to_string()),
-                requested_model: (!requested_model.is_empty()).then(|| requested_model.clone()),
-                stream: Some(i32::from(stream_flag)),
-                status: Some(status as i32),
-                duration_ms: Some(started_at.elapsed().as_millis() as i64),
-                api_key_kind: Some(api_key_kind_for_log(&api_key).to_owned()),
-                api_key_id: Some(api_key.id.to_string()),
-                user_id: api_key.owner_id.as_ref().map(|s| s.to_string()),
-                rate_multiplier: Some(api_key.rate_multiplier),
-                group_id: Some(1),
-                via: Some("rust-scheduler".to_owned()),
-                upstream_type: None,
-                attempt_count: Some(0),
-                final_state: Some("rejected".to_owned()),
-                error_code: Some(code_str.to_owned()),
-                error_message: Some(sched_err.to_string()),
-                error_details: details_json,
-                session_id: Some(public_session_id.clone()),
-                scheduler_session_id: Some(kernel_session_id.clone()),
-                ip_address: extract_client_ip(&parts.headers).map(|s| s.to_string()),
-                user_agent: parts
-                    .headers
-                    .get(header::USER_AGENT)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_owned),
-                ..UsageLogRow::default()
-            };
-            if let Some(obs) = dp.observability.as_ref() {
-                emit_sideband_observability(obs, &row, now_ms, None);
+            if !log_cfg.is_off() {
+                let now_ms = current_time_ms();
+                let row = UsageLogRow {
+                    id: req_id.to_string(),
+                    request_id: req_id.to_string(),
+                    created_at: format_utc_rfc3339_ms(now_ms),
+                    log_mode: Some(log_cfg.as_str().to_owned()),
+                    method: Some("POST".to_owned()),
+                    path: Some("/v1/agent/sessions".to_owned()),
+                    protocol: Some("anthropic.agent_sessions".to_owned()),
+                    model: Some(sched_model.to_string()),
+                    requested_model: (!requested_model.is_empty()).then(|| requested_model.clone()),
+                    stream: Some(i32::from(stream_flag)),
+                    status: Some(status as i32),
+                    duration_ms: Some(started_at.elapsed().as_millis() as i64),
+                    api_key_kind: Some(api_key_kind_for_log(&api_key).to_owned()),
+                    api_key_id: Some(api_key.id.to_string()),
+                    user_id: api_key.owner_id.as_ref().map(|s| s.to_string()),
+                    rate_multiplier: Some(api_key.rate_multiplier),
+                    group_id: Some(1),
+                    via: Some("rust-scheduler".to_owned()),
+                    upstream_type: None,
+                    attempt_count: Some(0),
+                    final_state: Some("rejected".to_owned()),
+                    error_code: Some(code_str.to_owned()),
+                    error_message: Some(sched_err.to_string()),
+                    error_details: details_json,
+                    session_id: Some(public_session_id.clone()),
+                    scheduler_session_id: Some(kernel_session_id.clone()),
+                    ip_address: extract_client_ip(&parts.headers).map(|s| s.to_string()),
+                    user_agent: parts
+                        .headers
+                        .get(header::USER_AGENT)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned),
+                    ..UsageLogRow::default()
+                };
+                if log_cfg.is_debug() {
+                    let rendered = write_error_as(
+                        proto,
+                        &CanonicalStreamError {
+                            code: CompactString::const_new(code_str),
+                            message: sched_err.to_string(),
+                            status,
+                            retryable: matches!(status, 429 | 502 | 503 | 504),
+                            is_context_length_exceeded: false,
+                        },
+                    );
+                    let resp_cap = DebugResponseCapture::from_bytes(
+                        rendered.status.as_u16(),
+                        &rendered.headers,
+                        &rendered.body,
+                        log_cfg.max_debug_body_chars,
+                    );
+                    dp.log_sink.enqueue_debug(build_request_debug_row(
+                        &row,
+                        DebugRecordInput {
+                            log_cfg,
+                            inbound_headers: &parts.headers,
+                            inbound_body: Some(&body_json),
+                            outbound: None,
+                            response: Some(resp_cap),
+                            hop_meta: None,
+                        },
+                    ));
+                }
+                if let Some(obs) = dp.observability.as_ref() {
+                    emit_sideband_observability(obs, &row, now_ms, None);
+                }
+                dp.log_sink.enqueue_usage(row);
             }
-            dp.log_sink.enqueue_usage(row);
 
             let mut resp = localized_error_response(proto, status, code_str, sched_err.to_string());
             if let Some(sec) = sched_err.retry_after_sec() {
@@ -2471,6 +2531,17 @@ async fn handle_agent_sessions_http(
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+    let log_cfg = resolve_request_log(&routing, &parts.headers);
+    let mut outbound_body = body_json.clone();
+    if let (Some(scoped_parent), Some(obj)) =
+        (parent_session_id.as_ref(), outbound_body.as_object_mut())
+    {
+        obj.insert(
+            "parent_session_id".to_owned(),
+            serde_json::Value::String(scoped_parent.to_string()),
+        );
+    }
+
     let billing_ctx = AgentSessionBillingCtx {
         dp: dp.clone(),
         request_id: req_id.clone(),
@@ -2484,18 +2555,11 @@ async fn handle_agent_sessions_http(
         client_ip,
         user_agent,
         inbound_body: body_json.clone(),
+        inbound_headers: parts.headers.clone(),
+        outbound_body: log_cfg.capture_outbound.then(|| outbound_body.clone()),
+        log_cfg,
         started_at,
     };
-
-    let mut outbound_body = body_json.clone();
-    if let (Some(scoped_parent), Some(obj)) =
-        (parent_session_id.as_ref(), outbound_body.as_object_mut())
-    {
-        obj.insert(
-            "parent_session_id".to_owned(),
-            serde_json::Value::String(scoped_parent.to_string()),
-        );
-    }
 
     let dispatch_req = AgentSessionDispatchRequest {
         request_id: req_id,
@@ -2547,17 +2611,26 @@ async fn handle_agent_sessions_http(
                 });
                 let _ = guard.release_ok(Some(ttft_ms), total_tok, None);
             }
+            let body_bytes =
+                serde_json::to_vec(&non_stream.body).unwrap_or_else(|_| b"{}".to_vec());
+            let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
+                DebugResponseCapture::from_bytes(
+                    non_stream.status,
+                    &non_stream.headers,
+                    &body_bytes,
+                    billing_ctx.log_cfg.max_debug_body_chars,
+                )
+            });
             billing_ctx
                 .record_outcome(
                     non_stream.status,
                     non_stream.terminal_usage.as_ref(),
                     is_err.then_some("agent_session_error"),
                     None,
+                    resp_cap,
                 )
                 .await;
 
-            let body_bytes =
-                serde_json::to_vec(&non_stream.body).unwrap_or_else(|_| b"{}".to_vec());
             let mut builder = Response::builder()
                 .status(non_stream.status)
                 .header(header::CONTENT_TYPE, "application/json; charset=utf-8");
@@ -2592,11 +2665,19 @@ async fn handle_agent_sessions_http(
                 _inflight: InflightGuard,
                 _conc_permit: gateway_store::ConcurrencyPermit,
                 billing: AgentSessionBillingCtx,
+                debug_resp_tap: Option<DebugResponseCapture>,
                 status: u16,
                 billed: bool,
                 finished: bool,
             }
 
+            let debug_resp_tap = billing_ctx.log_cfg.is_debug().then(|| {
+                DebugResponseCapture::new(
+                    status,
+                    &resp_headers,
+                    billing_ctx.log_cfg.max_debug_body_chars,
+                )
+            });
             let init_state = AgentStreamState {
                 rx: stream_resp.rx,
                 guard: Some(guard),
@@ -2604,6 +2685,7 @@ async fn handle_agent_sessions_http(
                 _inflight: inflight,
                 _conc_permit: conc_permit,
                 billing: billing_ctx,
+                debug_resp_tap,
                 status,
                 billed: false,
                 finished: false,
@@ -2616,6 +2698,9 @@ async fn handle_agent_sessions_http(
                 loop {
                     match st.rx.recv().await {
                         Some(AgentSessionStreamEvent::Chunk(bytes)) => {
+                            if let Some(tap) = st.debug_resp_tap.as_mut() {
+                                tap.push_bytes(&bytes);
+                            }
                             return Some((Ok::<Bytes, Infallible>(bytes), st));
                         }
                         Some(AgentSessionStreamEvent::TerminalUsage(usage)) => {
@@ -2654,6 +2739,7 @@ async fn handle_agent_sessions_http(
                                         Some(&usage),
                                         usage.is_error.then_some("agent_session_error"),
                                         None,
+                                        st.debug_resp_tap.take(),
                                     )
                                     .await;
                             }
@@ -2664,6 +2750,17 @@ async fn handle_agent_sessions_http(
                             message,
                         }) => {
                             st.finished = true;
+                            let frame = format!(
+                                "{}\n",
+                                json!({
+                                    "type": "error",
+                                    "error": { "code": code, "message": message }
+                                })
+                            );
+                            if let Some(tap) = st.debug_resp_tap.as_mut() {
+                                tap.status = err_status;
+                                tap.push_bytes(frame.as_bytes());
+                            }
                             if !st.billed {
                                 st.billed = true;
                                 if let Some(g) = st.guard.take() {
@@ -2688,16 +2785,10 @@ async fn handle_agent_sessions_http(
                                         None,
                                         Some(code.as_str()),
                                         Some(message.as_str()),
+                                        st.debug_resp_tap.take(),
                                     )
                                     .await;
                             }
-                            let frame = format!(
-                                "{}\n",
-                                json!({
-                                    "type": "error",
-                                    "error": { "code": code, "message": message }
-                                })
-                            );
                             return Some((Ok::<Bytes, Infallible>(Bytes::from(frame)), st));
                         }
                         None => {
@@ -2711,7 +2802,15 @@ async fn handle_agent_sessions_http(
                             }
                             if !st.billed {
                                 st.billed = true;
-                                st.billing.record_outcome(st.status, None, None, None).await;
+                                st.billing
+                                    .record_outcome(
+                                        st.status,
+                                        None,
+                                        None,
+                                        None,
+                                        st.debug_resp_tap.take(),
+                                    )
+                                    .await;
                             }
                             return None;
                         }
@@ -2761,22 +2860,32 @@ async fn handle_agent_sessions_http(
                 },
                 None,
             );
+            let canonical = CanonicalStreamError {
+                code: code.clone(),
+                message: message.clone(),
+                status: http_status,
+                retryable: false,
+                is_context_length_exceeded: false,
+            };
+            let rendered = write_error_as(proto, &canonical);
+            let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
+                DebugResponseCapture::from_bytes(
+                    rendered.status.as_u16(),
+                    &rendered.headers,
+                    &rendered.body,
+                    billing_ctx.log_cfg.max_debug_body_chars,
+                )
+            });
             billing_ctx
                 .record_outcome(
                     http_status,
                     None,
                     Some(code.as_str()),
                     Some(message.as_str()),
+                    resp_cap,
                 )
                 .await;
-            let canonical = CanonicalStreamError {
-                code,
-                message,
-                status: http_status,
-                retryable: false,
-                is_context_length_exceeded: false,
-            };
-            rendered_to_axum_response(write_error_as(proto, &canonical))
+            rendered_to_axum_response(rendered)
         }
         Err(e) => {
             let msg = e.to_string();
@@ -2794,11 +2903,33 @@ async fn handle_agent_sessions_http(
                 },
                 None,
             );
+            let canonical = CanonicalStreamError {
+                code: CompactString::const_new("upstream_error"),
+                message: msg.clone(),
+                status: 502,
+                retryable: true,
+                is_context_length_exceeded: false,
+            };
+            let rendered = write_error_as(proto, &canonical);
+            let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
+                DebugResponseCapture::from_bytes(
+                    rendered.status.as_u16(),
+                    &rendered.headers,
+                    &rendered.body,
+                    billing_ctx.log_cfg.max_debug_body_chars,
+                )
+            });
             billing_ctx
-                .record_outcome(502, None, Some("upstream_error"), Some(msg.as_str()))
+                .record_outcome(
+                    502,
+                    None,
+                    Some("upstream_error"),
+                    Some(msg.as_str()),
+                    resp_cap,
+                )
                 .await;
             warn!(error = %msg, "agent session dispatch error");
-            localized_error_response(proto, 502, "upstream_error", msg)
+            rendered_to_axum_response(rendered)
         }
     }
 }

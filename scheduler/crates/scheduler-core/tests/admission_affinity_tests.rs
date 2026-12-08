@@ -4965,3 +4965,383 @@ async fn stand_in_node_counts_as_occupied_for_unbound_idle_first_while_exempting
     );
     release_ok(&eng, &u_after_ttl.lease_id);
 }
+
+#[tokio::test]
+async fn sticky_session_disconnects_when_node_becomes_unschedulable_disabled_or_fallback_dies() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    let primary_pool = PoolConfig {
+        id: CompactString::const_new("pool_primary"),
+        intra_tier_strategy: IntraTierStrategy::CacheFirst,
+        session_sticky_enabled: true,
+        machine_sticky_enabled: true,
+        fallback_pool_id: Some(CompactString::const_new("pool_fallback")),
+        members: vec![
+            member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 0),
+            member_cfg("claude_vm:vm2", NodeType::ClaudeVm, "vm2", 1),
+        ],
+        ..Default::default()
+    };
+    let fallback_pool = PoolConfig {
+        id: CompactString::const_new("pool_fallback"),
+        intra_tier_strategy: IntraTierStrategy::CacheFirst,
+        session_sticky_enabled: true,
+        machine_sticky_enabled: true,
+        members: vec![member_cfg("claude_vm:fb1", NodeType::ClaudeVm, "fb1", 0)],
+        ..Default::default()
+    };
+    let base_nodes = vec![
+        node_cfg(
+            "claude_vm:vm1",
+            NodeType::ClaudeVm,
+            "vm1",
+            Provider::Anthropic,
+            9,
+            2,
+            4,
+        ),
+        node_cfg(
+            "claude_vm:vm2",
+            NodeType::ClaudeVm,
+            "vm2",
+            Provider::Anthropic,
+            8,
+            2,
+            4,
+        ),
+        node_cfg(
+            "claude_vm:fb1",
+            NodeType::ClaudeVm,
+            "fb1",
+            Provider::Anthropic,
+            7,
+            2,
+            4,
+        ),
+    ];
+
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![primary_pool.clone(), fallback_pool.clone()],
+            nodes: base_nodes.clone(),
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![StickyBindingDto {
+            scope_kind: StickyScopeKind::Session,
+            pool_id: CompactString::const_new("pool_primary"),
+            model_family: ModelFamily::Claude,
+            identity_id: CompactString::const_new("s_hydrated_dead"),
+            node_key: CompactString::const_new("claude_vm:vm2"),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::const_new("vm2"),
+            machine_id: None,
+            stood_in: false,
+            bound_at_ms: scheduler_core::now_ms(),
+            last_seen_ms: scheduler_core::now_ms(),
+            expires_at_ms: scheduler_core::now_ms() + 60_000,
+            hits: 1,
+            generation: 1,
+        }],
+        active_penalties: vec![],
+        initial_telemetry: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm2"),
+            schedulable: Some(false),
+            unschedulable_reason: Some(Some(CompactString::const_new("bootstrap_unschedulable"))),
+            ..Default::default()
+        }],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+    });
+
+    // 0. Bootstrap immediately evicts hydrated sticky pointing to an already-unschedulable node.
+    assert_eq!(
+        eng.query_sticky(&StickyQuery {
+            session_id: Some(CompactString::const_new("s_hydrated_dead")),
+            record_reset: Some(false),
+            ..Default::default()
+        })
+        .total,
+        0,
+        "hydrated sticky targeting unschedulable node must be evicted on bootstrap"
+    );
+
+    // Restore vm2 to schedulable for Scenarios A-D.
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm2"),
+            schedulable: Some(true),
+            unschedulable_reason: Some(None),
+            ..Default::default()
+        }],
+    });
+
+    // 1. Bind session s1 + machine m1 to tier-9 vm1.
+    let mut r1 = base_req(
+        "r1",
+        "pool_primary",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s1",
+        Some("m1"),
+    );
+    r1.session_affinity_first = false;
+    r1.api_key_scope.allowed_pool_ids = vec![
+        CompactString::const_new("pool_primary"),
+        CompactString::const_new("pool_fallback"),
+    ];
+    let l1 = eng.acquire(r1).await.unwrap();
+    assert_eq!(l1.selected_node.node_key, "claude_vm:vm1");
+    eng.commit(CommitRequest {
+        lease_id: l1.lease_id.clone(),
+    });
+    release_ok(&eng, &l1.lease_id);
+
+    // 2. Telemetry marks vm1 unschedulable -> sticky session & machine home disconnect immediately.
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            schedulable: Some(false),
+            unschedulable_reason: Some(Some(CompactString::const_new("manual_off"))),
+            ..Default::default()
+        }],
+    });
+    assert_eq!(
+        eng.query_sticky(&StickyQuery {
+            node_key: Some(CompactString::const_new("claude_vm:vm1")),
+            record_reset: Some(false),
+            ..Default::default()
+        })
+        .total,
+        0,
+        "telemetry schedulable=false must evict all session & machine sticks on vm1"
+    );
+
+    // Next turn (even with session_affinity_first=false!) must re-pin to vm2, not keep dead vm1.
+    let mut r2 = base_req(
+        "r2",
+        "pool_primary",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s1",
+        Some("m1"),
+    );
+    r2.session_affinity_first = false;
+    let l2 = eng.acquire(r2).await.unwrap();
+    assert_eq!(l2.selected_node.node_key, "claude_vm:vm2");
+    assert!(!l2.keep_session_pin);
+    eng.commit(CommitRequest {
+        lease_id: l2.lease_id.clone(),
+    });
+    release_ok(&eng, &l2.lease_id);
+
+    // Even if vm1 recovers later, s1 is now cleanly bound to vm2.
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            schedulable: Some(true),
+            unschedulable_reason: Some(None),
+            ..Default::default()
+        }],
+    });
+    let sticks_s1 = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        session_id: Some(CompactString::const_new("s1")),
+        record_reset: Some(false),
+        ..Default::default()
+    });
+    assert_eq!(sticks_s1.bindings.len(), 1);
+    assert_eq!(sticks_s1.bindings[0].node_key, "claude_vm:vm2");
+
+    // 3. sync_config disables vm2 -> sticky binding on vm2 is evicted immediately.
+    let mut nodes_v2 = base_nodes.clone();
+    nodes_v2[1].enabled = false;
+    eng.sync_config(ConfigSyncRequest {
+        config_version: 2,
+        config_snapshot: ConfigSnapshot {
+            config_version: 2,
+            pools: vec![primary_pool.clone(), fallback_pool.clone()],
+            nodes: nodes_v2,
+            ..Default::default()
+        },
+    });
+    assert_eq!(
+        eng.query_sticky(&StickyQuery {
+            node_key: Some(CompactString::const_new("claude_vm:vm2")),
+            record_reset: Some(false),
+            ..Default::default()
+        })
+        .total,
+        0,
+        "sync_config node.enabled=false must evict sticky bindings on vm2"
+    );
+
+    // Re-enable vm2 for stand-in & fallback tests.
+    eng.sync_config(ConfigSyncRequest {
+        config_version: 3,
+        config_snapshot: ConfigSnapshot {
+            config_version: 3,
+            pools: vec![primary_pool.clone(), fallback_pool.clone()],
+            nodes: base_nodes.clone(),
+            ..Default::default()
+        },
+    });
+
+    // 4. Stand-in node going unschedulable clears stand_in_node WITHOUT disconnecting healthy home pin.
+    let l_si1 = eng
+        .acquire(base_req(
+            "si1",
+            "pool_primary",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_si",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(l_si1.selected_node.node_key, "claude_vm:vm1");
+    eng.commit(CommitRequest {
+        lease_id: l_si1.lease_id.clone(),
+    });
+    release_ok(&eng, &l_si1.lease_id);
+
+    let mut r_si2 = base_req(
+        "si2",
+        "pool_primary",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s_si",
+        None,
+    );
+    r_si2.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm2")];
+    r_si2.keep_pin_on_model_gate = true;
+    r_si2.model_gated_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let l_si2 = eng.acquire(r_si2).await.unwrap();
+    assert_eq!(l_si2.selected_node.node_key, "claude_vm:vm2");
+    eng.commit(CommitRequest {
+        lease_id: l_si2.lease_id.clone(),
+    });
+    release_ok(&eng, &l_si2.lease_id);
+
+    // Mark stand-in vm2 unschedulable: s_si home pin on vm1 MUST remain intact while stand_in is cleared.
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm2"),
+            schedulable: Some(false),
+            unschedulable_reason: Some(Some(CompactString::const_new("standin_off"))),
+            ..Default::default()
+        }],
+    });
+    let si_sticks = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        session_id: Some(CompactString::const_new("s_si")),
+        record_reset: Some(false),
+        ..Default::default()
+    });
+    assert_eq!(si_sticks.bindings.len(), 1);
+    assert_eq!(si_sticks.bindings[0].node_key, "claude_vm:vm1");
+    // Re-enabling vm2 proves stand_in_node was cleared (model-gated pick uses TierRanked, not SessionStandInHit).
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm2"),
+            schedulable: Some(true),
+            unschedulable_reason: Some(None),
+            ..Default::default()
+        }],
+    });
+    let mut r_si3 = base_req(
+        "si3",
+        "pool_primary",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s_si",
+        None,
+    );
+    r_si3.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm2")];
+    r_si3.keep_pin_on_model_gate = true;
+    r_si3.model_gated_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let l_si3 = eng.acquire(r_si3).await.unwrap();
+    assert_eq!(l_si3.selected_node.node_key, "claude_vm:vm2");
+    assert_eq!(l_si3.explain.affinity.why, Some(AffinityWhy::TierRanked));
+    release_ok(&eng, &l_si3.lease_id);
+    // Mark vm2 unschedulable again for fallback scenario below.
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm2"),
+            schedulable: Some(false),
+            ..Default::default()
+        }],
+    });
+
+    // 5. Fallback pool sticky disconnects and returns to healthy start_pool when fallback node goes unschedulable.
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            schedulable: Some(false),
+            ..Default::default()
+        }],
+    });
+    let mut r_fb1 = base_req(
+        "fb1",
+        "pool_primary",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_fb",
+        None,
+    );
+    r_fb1.api_key_scope.allowed_pool_ids = vec![
+        CompactString::const_new("pool_primary"),
+        CompactString::const_new("pool_fallback"),
+    ];
+    let l_fb1 = eng.acquire(r_fb1).await.unwrap();
+    assert_eq!(l_fb1.resolved_pool_id, "pool_fallback");
+    assert_eq!(l_fb1.selected_node.node_key, "claude_vm:fb1");
+    eng.commit(CommitRequest {
+        lease_id: l_fb1.lease_id.clone(),
+    });
+    release_ok(&eng, &l_fb1.lease_id);
+
+    // Primary vm1 recovers; fallback fb1 becomes unschedulable -> s_fb must return to pool_primary (vm1).
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:vm1"),
+                schedulable: Some(true),
+                unschedulable_reason: Some(None),
+                ..Default::default()
+            },
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:fb1"),
+                schedulable: Some(false),
+                unschedulable_reason: Some(Some(CompactString::const_new("fb_off"))),
+                ..Default::default()
+            },
+        ],
+    });
+    let mut r_fb2 = base_req(
+        "fb2",
+        "pool_primary",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_fb",
+        None,
+    );
+    r_fb2.api_key_scope.allowed_pool_ids = vec![
+        CompactString::const_new("pool_primary"),
+        CompactString::const_new("pool_fallback"),
+    ];
+    let l_fb2 = eng.acquire(r_fb2).await.unwrap();
+    assert_eq!(l_fb2.resolved_pool_id, "pool_primary");
+    assert_eq!(l_fb2.selected_node.node_key, "claude_vm:vm1");
+    release_ok(&eng, &l_fb2.lease_id);
+}

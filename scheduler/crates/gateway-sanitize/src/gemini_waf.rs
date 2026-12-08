@@ -30,7 +30,7 @@ use compact_str::CompactString;
 use gateway_ir::{
     AttemptDraft, DirectiveOrigin, DirectivePos, FenceProtectionMode, FlatBlock, FlatItem,
     FlatMedia, FlatRole, FlatTextVisitor, MediaKind, MediaSource, OfficialHarnessKind, SlotContext,
-    SystemDirective, TextVisitorScope, transform_with_protection,
+    SystemDirective, TextVisitorScope, ToolChoice, transform_with_protection,
 };
 use regex::{Captures, Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -1648,6 +1648,11 @@ impl GeminiWafPreSanitizer {
 
         // 4. Resolve agy bridge `toolSummary` root parameter collisions (#1915).
         remap_tool_summary_collisions(draft);
+
+        // 5. Register deterministic 55-byte CRAGGemini wire tool names in `draft.id_map` so long
+        //    (>55B) or special-char tool names round-trip losslessly across tool turns without
+        //    double-truncation or collision in `agy` (`mcp_crag_<wire>` <= 64B).
+        register_crag_gemini_wire_tool_names(draft);
     }
 }
 
@@ -5774,6 +5779,72 @@ fn remap_tool_summary_collisions(draft: &mut AttemptDraft) {
                 *args_json = updated_args;
             }
         }
+    }
+}
+
+fn register_crag_gemini_wire_tool_names(draft: &mut AttemptDraft) {
+    use gateway_proto::wire::gemini::{
+        MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN, make_gemini_wire_tool_name,
+    };
+
+    let mut ordered_raw: Vec<String> = Vec::new();
+    let mut seen_raw: HashSet<String> = HashSet::new();
+    let mut push_raw = |raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen_raw.insert(trimmed.to_owned()) {
+            ordered_raw.push(trimmed.to_owned());
+        }
+    };
+
+    for tool in draft.tools() {
+        if tool.server_tool_type.is_none() {
+            push_raw(&tool.name);
+        }
+    }
+    for item in draft.items() {
+        match &item.block {
+            FlatBlock::ToolCall { name, .. } => push_raw(name),
+            FlatBlock::ToolResult {
+                tool_name: Some(name),
+                ..
+            } => push_raw(name),
+            _ => {}
+        }
+    }
+    match draft.tool_choice() {
+        ToolChoice::Tool { name } => push_raw(name),
+        ToolChoice::Allowed { tools, .. } => {
+            for name in tools {
+                push_raw(name);
+            }
+        }
+        _ => {}
+    }
+
+    if ordered_raw.is_empty() {
+        return;
+    }
+
+    let mut used_wire: HashSet<String> = HashSet::with_capacity(ordered_raw.len());
+    let mut mappings: Vec<(String, String)> = Vec::new();
+    for orig in ordered_raw {
+        let existing = draft.id_map.to_upstream_tool_name(&orig);
+        if existing != orig.as_str() {
+            used_wire.insert(existing.to_owned());
+            continue;
+        }
+        let wire = make_gemini_wire_tool_name(
+            &orig,
+            MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN,
+            Some(&mut used_wire),
+        );
+        if !wire.is_empty() && wire != orig {
+            mappings.push((orig, wire));
+        }
+    }
+
+    for (orig, wire) in mappings {
+        draft.id_map.record_tool_name(orig, wire);
     }
 }
 

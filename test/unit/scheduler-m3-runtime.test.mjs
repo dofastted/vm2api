@@ -3002,3 +3002,137 @@ test('M3 runtime: sticky_reset_watermarks survive cold restart bootstrap and tel
 
   await diffRt.shutdown({ drain: false, stopProcess: false })
 })
+
+test('M3 runtime: unavailable Google credentials never get scheduled and sticky session disconnects when Gemini node turns unschedulable', async (t) => {
+  const tmp = makeTempDir('vm2api-m3-gem-unavail-sticky-')
+  const fx = await makeFixtureState(tmp)
+  const geminiEnvs = [
+    {
+      id: 'gem-live-a',
+      name: 'gem-live-a',
+      auth_state: 'authorized',
+      enabled: true,
+      healthy: true,
+      schedulable: true,
+      proxy_ready: true,
+      license_ok: true,
+      schedule_level: 9,
+      weight: 10,
+      max_concurrency: 4,
+      max_sessions: 4,
+      models: ['gemini-2.5-pro'],
+    },
+    {
+      id: 'gem-live-b',
+      name: 'gem-live-b',
+      auth_state: 'authorized',
+      enabled: true,
+      healthy: true,
+      schedulable: true,
+      proxy_ready: true,
+      license_ok: true,
+      schedule_level: 8,
+      weight: 10,
+      max_concurrency: 4,
+      max_sessions: 4,
+      models: ['gemini-2.5-pro'],
+    },
+    {
+      id: 'gem-dead-disabled',
+      name: 'gem-dead-disabled',
+      auth_state: 'disabled',
+      disabled: true,
+      enabled: true,
+      healthy: true,
+      schedulable: true,
+      proxy_ready: true,
+      license_ok: true,
+      schedule_level: 10,
+      weight: 100,
+      max_concurrency: 4,
+      max_sessions: 4,
+      models: ['gemini-2.5-pro'],
+    },
+    {
+      id: 'gem-dead-reauth',
+      name: 'gem-dead-reauth',
+      auth_state: 'authorized',
+      account: { state: 'reauth_required' },
+      enabled: true,
+      healthy: true,
+      schedulable: true,
+      proxy_ready: true,
+      license_ok: true,
+      schedule_level: 10,
+      weight: 100,
+      max_concurrency: 4,
+      max_sessions: 4,
+      models: ['gemini-2.5-pro'],
+    },
+  ]
+
+  const runtime = createSchedulerRuntime({
+    getDb: () => fx.db,
+    getVms: () => fx.vms,
+    getRoutingConfig: () => ({}),
+    apiKeyStore: makeApiKeyStore(fx.db),
+    apiEndpointStore: { listRaw: () => fx.endpoints },
+    geminiScheduler: { listEnvironments: () => geminiEnvs },
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath: BIN_PATH,
+      dataDir: tmp,
+      socketPath: path.join(tmp, 'gem-sticky.sock'),
+      tokenPath: path.join(tmp, 'gem-sticky.token'),
+      capFile: path.join(tmp, 'gem-sticky.cap.json'),
+      autoRestart: false,
+    },
+  })
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    await fx.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  await runtime.start({ waitMs: 5_000, startLoops: false })
+  await runtime.pushTelemetryNow()
+
+  // 1. Higher-tier disabled & reauth_required Google credentials MUST NOT be scheduled; picks tier-9 gem-live-a.
+  const sessionId = '550e8400-e29b-41d4-a716-446655440777'
+  const acq1 = await runtime.acquireNode({
+    originPoolId: VIRTUAL_POOL_IDS.gemini,
+    apiKeyKind: 'master',
+    model: 'gemini-2.5-pro',
+    protocol: 'google',
+    sessionId,
+    sessionAffinityFirst: false,
+  })
+  assert.equal(acq1.selected_node.node_key, 'gemini_env:gem-live-a')
+  await runtime.commitLease(acq1.lease_id)
+  await runtime.releaseLease(acq1.lease_id, 'ok')
+
+  // 2. gem-live-a transitions to reauth_required -> telemetry pushes schedulable=false -> sticky disconnects immediately.
+  geminiEnvs[0].account = { state: 'reauth_required' }
+  runtime.invalidateGeminiEnvsCache()
+  await runtime.pushTelemetryNow()
+
+  const sticksAfterOff = await runtime.client.querySticky({ node_key: 'gemini_env:gem-live-a' })
+  assert.equal(sticksAfterOff.total, 0, 'sticky session must disconnect once gem-live-a turns unschedulable')
+
+  // 3. Next turn with sessionAffinityFirst=false rebinds cleanly to gem-live-b.
+  const acq2 = await runtime.acquireNode({
+    originPoolId: VIRTUAL_POOL_IDS.gemini,
+    apiKeyKind: 'master',
+    model: 'gemini-2.5-pro',
+    protocol: 'google',
+    sessionId,
+    sessionAffinityFirst: false,
+  })
+  assert.equal(acq2.selected_node.node_key, 'gemini_env:gem-live-b')
+  await runtime.commitLease(acq2.lease_id)
+  await runtime.releaseLease(acq2.lease_id, 'ok')
+
+  const sticksOnB = await runtime.client.querySticky({ session_id: sessionId })
+  assert.equal(sticksOnB.total, 1)
+  assert.equal(sticksOnB.bindings[0].node_key, 'gemini_env:gem-live-b')
+})

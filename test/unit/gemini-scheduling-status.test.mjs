@@ -1946,9 +1946,14 @@ test('environmentView collapses Google models + emits model_efforts, and panel t
   )
   assert.equal(loopbackCaptured[0].body.toolConfig?.functionCallingConfig?.mode, 'AUTO')
   assert.equal(directDispatched[0].model, 'gemini-4-neon-high')
+  const dispatchedSystemText =
+    directDispatched[0].body.systemInstruction?.parts?.[0]?.text ||
+    (Array.isArray(directDispatched[0].body.contents?.[0]?.parts)
+      ? directDispatched[0].body.contents[0].parts.map((p) => (typeof p?.text === 'string' ? p.text : '')).join('\n')
+      : '')
   assert.ok(
-    typeof directDispatched[0].body.systemInstruction?.parts?.[0]?.text === 'string' &&
-      directDispatched[0].body.systemInstruction.parts[0].text.length > 0,
+    typeof dispatchedSystemText === 'string' && dispatchedSystemText.includes('You are a helpful AI assistant'),
+    'loopback test-chat must carry system prompt via systemInstruction or default contents placement',
   )
   assert.ok(
     Array.isArray(directDispatched[0].body.tools?.[0]?.functionDeclarations) &&
@@ -5677,4 +5682,138 @@ test('Google account states: online 200, 403 VALIDATION_REQUIRED with link & aut
   assert.equal(afterRec['gem-verify-403'].schedulable, true)
   assert.equal(afterRec['gem-tos-403'].status, 'banned')
   assert.equal(afterRec['gem-tos-403'].schedulable, false)
+})
+
+test('updateCachedEnvironments and listEnvironments keep unavailable Google credentials unschedulable across telemetry ticks', async () => {
+  const slotPrefs = createGeminiSlotPrefs()
+  const envs = [
+    makeEnv('gem-ok'),
+    { ...makeEnv('gem-disabled'), disabled: true },
+    { ...makeEnv('gem-auth-disabled'), auth_state: 'disabled' },
+    { ...makeEnv('gem-stopped'), status: 'stopped' },
+    { ...makeEnv('gem-reauth'), account: { state: 'reauth_required' } },
+    { ...makeEnv('gem-verify'), account: { state: 'ok', eligibility: 'verification_required' } },
+    { ...makeEnv('gem-ineligible'), account: { state: 'ok', eligibility: 'ineligible' } },
+  ]
+  const pushedTelemetry = []
+  const mockRt = {
+    invalidateGeminiEnvsCache() {},
+    enqueueTelemetry(batch) {
+      pushedTelemetry.push(...(batch || []))
+    },
+    async pushTelemetryNow(batch) {
+      if (batch) pushedTelemetry.push(...batch)
+    },
+    async unrestNode() {},
+  }
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: mockRt,
+    slotPrefs,
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      return {}
+    },
+    callHostStream: async () => okSse('ok'),
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+  })
+
+  await scheduler.warmEnvironments()
+  const listed = new Map(scheduler.listEnvironments().map((e) => [e.id, e]))
+
+  assert.equal(listed.get('gem-ok').enabled, true)
+  assert.equal(listed.get('gem-ok').healthy, true)
+  assert.equal(listed.get('gem-ok').schedulable, true)
+
+  assert.equal(listed.get('gem-disabled').enabled, false)
+  assert.equal(listed.get('gem-disabled').schedulable, false)
+  assert.equal(listed.get('gem-auth-disabled').enabled, false)
+  assert.equal(listed.get('gem-auth-disabled').schedulable, false)
+  assert.equal(listed.get('gem-stopped').schedulable, false)
+  assert.equal(listed.get('gem-reauth').schedulable, false)
+  assert.equal(listed.get('gem-verify').schedulable, false)
+  assert.equal(listed.get('gem-ineligible').schedulable, false)
+
+  // Runtime account check fault without writing slotPrefs: listEnvironments() on subsequent
+  // 2s telemetry ticks MUST keep schedulable=false (must not resurrect to true).
+  scheduler.syncAccountQuotaState('gem-ok', { state: 'reauth_required', eligibility: 'ineligible' })
+  const afterFault = new Map(scheduler.listEnvironments().map((e) => [e.id, e]))
+  assert.equal(afterFault.get('gem-ok').schedulable, false)
+  assert.equal(afterFault.get('gem-ok').unschedulable_reason, 'reauth_required')
+
+  // Clearing restriction restores schedulable=true for healthy env, while still-disabled envs stay false.
+  await scheduler.clearRestriction('gem-ok')
+  await scheduler.clearRestriction('gem-disabled')
+  const afterClear = new Map(scheduler.listEnvironments().map((e) => [e.id, e]))
+  assert.equal(afterClear.get('gem-ok').schedulable, true)
+  assert.equal(afterClear.get('gem-disabled').schedulable, false)
+
+  // Passive metadata/quota checks (`state: 'ok'`) MUST NEVER unrest permanent bans, TOS-disabled
+  // accounts, or active runtime `http_502` cooldowns/sinks, while still allowing recoverable
+  // `auth_error` (e.g. post-verification `VALIDATION_REQUIRED`) to recover.
+  const passiveUnrestCalls = []
+  let passiveLiveNodes = []
+  const passiveSched = createGeminiScheduler({
+    slotPrefs: createGeminiSlotPrefs(),
+    schedulerRuntime: {
+      ...makeMockGeminiRuntime(),
+      invalidateGeminiEnvsCache() {},
+      enqueueTelemetry() {},
+      async pushTelemetryNow() {},
+      async fetchAuthoritativeLiveSnapshot() {
+        return { ok: true, snapshot: { nodes: passiveLiveNodes } }
+      },
+      async unrestNode(nodeKey, opts) {
+        passiveUnrestCalls.push({ nodeKey, opts })
+        return { ok: true }
+      },
+    },
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op) => {
+      if (op === 'list') {
+        return {
+          payload_state: 'installed',
+          environments: [makeEnv('gem-tos-ban'), makeEnv('gem-502-cd'), makeEnv('gem-verify-ok')],
+        }
+      }
+      return {}
+    },
+    callHostStream: async () => okSse('ok'),
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+  })
+  await passiveSched.warmEnvironments()
+  passiveLiveNodes = [
+    {
+      node_key: 'gemini_env:gem-tos-ban',
+      availability_state: 'unavailable',
+      unschedulable_reason: 'account_tos_disabled',
+      unavailable_reasons: ['permanent_ban'],
+      permanent_unschedulable: false,
+      cooldown_left_ms: 0,
+    },
+    {
+      node_key: 'gemini_env:gem-502-cd',
+      availability_state: 'available',
+      permanent_unschedulable: false,
+      node_cooldown_reason: 'http_502',
+      cooldown_left_ms: 30_000,
+      sink_seq: 42,
+    },
+    {
+      node_key: 'gemini_env:gem-verify-ok',
+      availability_state: 'unavailable',
+      permanent_unschedulable: false,
+      node_cooldown_reason: 'auth_error',
+      cooldown_left_ms: 60_000,
+    },
+  ]
+  passiveSched.syncAccountQuotaState('gem-tos-ban', { state: 'ok', eligibility: null, quotas: [] })
+  passiveSched.syncAccountQuotaState('gem-502-cd', { state: 'ok', eligibility: null, quotas: [] })
+  passiveSched.syncAccountQuotaState('gem-verify-ok', { state: 'ok', eligibility: null, quotas: [] })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.deepEqual(
+    passiveUnrestCalls.map((c) => c.nodeKey),
+    ['gemini_env:gem-verify-ok'],
+    `passive quota check must protect tos/502 while allowing verified auth_error recovery, got ${JSON.stringify(passiveUnrestCalls)}`,
+  )
 })

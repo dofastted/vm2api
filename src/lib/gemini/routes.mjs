@@ -3440,13 +3440,17 @@ export function createGeminiPanelHandler({
         await syncSchedulerConfig(reason)
         return
       }
-      const runtime = typeof getSchedulerRuntime === 'function' ? getSchedulerRuntime() : getSchedulerRuntime
-      if (typeof runtime?.syncConfigNow === 'function') {
-        await runtime.syncConfigNow(reason)
-        return
-      }
       if (typeof geminiScheduler?.syncConfigNow === 'function') {
         await geminiScheduler.syncConfigNow(reason)
+        return
+      }
+      const runtime = typeof getSchedulerRuntime === 'function' ? getSchedulerRuntime() : getSchedulerRuntime
+      runtime?.invalidateGeminiEnvsCache?.()
+      if (typeof runtime?.syncConfigNow === 'function') {
+        await runtime.syncConfigNow(reason)
+      }
+      if (typeof runtime?.pushTelemetryNow === 'function') {
+        await runtime.pushTelemetryNow()
       }
     } catch {}
   }

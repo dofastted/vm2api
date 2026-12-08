@@ -4,6 +4,7 @@ pub mod cluster_direct;
 pub mod codex_uds;
 pub mod crag_uds;
 pub mod craggemini_client;
+pub mod debug_log;
 pub mod error;
 pub mod failover;
 pub mod lease_guard;
@@ -20,6 +21,7 @@ pub use cluster_direct::*;
 pub use codex_uds::*;
 pub use crag_uds::*;
 pub use craggemini_client::*;
+pub use debug_log::*;
 pub use error::*;
 pub use failover::*;
 pub use lease_guard::*;
@@ -268,7 +270,9 @@ mod tests {
         usage: Mutex<Vec<UsageLogRow>>,
         recent: Mutex<Vec<(UsageLogRow, u64)>>,
         attempts: Mutex<Vec<RequestAttemptRow>>,
+        debug: Mutex<Vec<RequestDebugRow>>,
         inflight: Mutex<HashMap<String, InflightMeta>>,
+        inflight_marks: Mutex<Vec<(String, InflightMeta)>>,
     }
 
     #[async_trait]
@@ -285,12 +289,18 @@ mod tests {
         fn enqueue_attempt(&self, row: RequestAttemptRow) {
             self.attempts.lock().unwrap().push(row);
         }
-        fn enqueue_debug(&self, _row: RequestDebugRow) {}
+        fn enqueue_debug(&self, row: RequestDebugRow) {
+            self.debug.lock().unwrap().push(row);
+        }
         fn mark_inflight(&self, req_id: &str, meta: &InflightMeta) {
             self.inflight
                 .lock()
                 .unwrap()
                 .insert(req_id.to_owned(), meta.clone());
+            self.inflight_marks
+                .lock()
+                .unwrap()
+                .push((req_id.to_owned(), meta.clone()));
         }
         fn clear_inflight(&self, req_id: &str) {
             self.inflight.lock().unwrap().remove(req_id);
@@ -532,6 +542,129 @@ mod tests {
             .unwrap();
         assert!(!vm1.schedulable);
         assert_eq!(vm1.unschedulable_reason.as_deref(), Some("auth_dead"));
+    }
+
+    #[test]
+    fn google_403_auth_dead_and_permanent_ban_bodies_lock_dataplane_and_classify_correctly() {
+        use scheduler_proto::ErrorClass;
+
+        let headers = HeaderMap::new();
+        let now = 1_750_000_000_000u64;
+
+        // 1. VALIDATION_REQUIRED 403 -> auth_dead + AuthError
+        let verify_cls = classify_upstream_http_response(
+            StatusCode::FORBIDDEN,
+            &headers,
+            Some(
+                r#"{"error":{"code":403,"message":"VALIDATION_REQUIRED","status":"PERMISSION_DENIED"}}"#,
+            ),
+            now,
+        );
+        assert!(verify_cls.auth_dead);
+        assert_eq!(verify_cls.error_class, ErrorClass::AuthError);
+
+        // 2. TOS_VIOLATION / ACCOUNT_SUSPENDED / gemini_account_ineligible / plain-text TOS 403 -> auth_dead + PermanentBan
+        for body in [
+            r#"{"error":{"reason":"TOS_VIOLATION","message":"Account disabled"}}"#,
+            r#"{"error":{"code":"gemini_account_ineligible","reason":"ACCOUNT_SUSPENDED"}}"#,
+            r#"{"code":"account_tos_disabled"}"#,
+            r#"{"error":{"code":403,"message":"This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.","status":"PERMISSION_DENIED"}}"#,
+            r#"{"error":{"message":"该账号因违反服务条款已停用"}}"#,
+            r#"{"error":{"message":"This account has been suspended"}}"#,
+        ] {
+            let cls =
+                classify_upstream_http_response(StatusCode::FORBIDDEN, &headers, Some(body), now);
+            assert!(cls.auth_dead, "body should trigger auth_dead: {body}");
+            assert_eq!(
+                cls.error_class,
+                ErrorClass::PermanentBan,
+                "confirmed ban body must classify as PermanentBan: {body}"
+            );
+        }
+
+        // 3. Proxy edge HTML 403 must NOT falsely lock credentials
+        let edge_cls = classify_upstream_http_response(
+            StatusCode::FORBIDDEN,
+            &headers,
+            Some("<!doctype html><html>Cloudflare Just a moment</html>"),
+            now,
+        );
+        assert!(!edge_cls.auth_dead);
+
+        // 4. apply_upstream_response_telemetry locks GeminiEnv against ControlPlane overwrite
+        let engine = SchedulerEngine::new(EngineOptions::default());
+        let g1 = BackendNodeConfig {
+            node_key: CompactString::const_new("gemini_env:g1"),
+            node_type: NodeType::GeminiEnv,
+            node_id: CompactString::const_new("g1"),
+            provider: Provider::Google,
+            protocol: Some(CompactString::const_new("google")),
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 5,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 4,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+        };
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-gem"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![g1],
+                pools: vec![],
+                ..Default::default()
+            },
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            daily_session_creations: vec![],
+        });
+        engine.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
+
+        let resp = apply_upstream_response_telemetry(
+            &engine,
+            CompactString::const_new("gemini_env:g1"),
+            StatusCode::FORBIDDEN,
+            &headers,
+            Some(r#"{"error":{"reason":"TOS_VIOLATION"}}"#),
+        )
+        .expect("Google 403 TOS_VIOLATION must emit dataplane auth_dead telemetry");
+        assert_eq!(resp.updated, 1);
+
+        engine.update_telemetry_from(
+            TelemetrySource::ControlPlane,
+            TelemetryBatchRequest {
+                source: TelemetrySource::ControlPlane,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("gemini_env:g1"),
+                    schedulable: Some(true),
+                    ..Default::default()
+                }],
+            },
+        );
+        let live = engine.live_snapshot();
+        let node = live
+            .nodes
+            .iter()
+            .find(|n| n.node_key.as_str() == "gemini_env:g1")
+            .unwrap();
+        assert!(!node.schedulable);
+        assert_eq!(node.unschedulable_reason.as_deref(), Some("auth_dead"));
     }
 
     #[tokio::test]
@@ -6928,5 +7061,553 @@ mod tests {
         assert_eq!(client.resolve_token_path(&vm, &sock), expected_tok);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn unified_request_log_modes_debug_normal_off_and_header_security_boundary() {
+        use http::{HeaderMap, HeaderValue, StatusCode};
+        use serde_json::{Value, json};
+
+        struct DynamicRoutingFleet {
+            endpoints: HashMap<String, Arc<ApiEndpointRecord>>,
+            routing_raw: Mutex<Value>,
+        }
+
+        impl FleetSnapshotStore for DynamicRoutingFleet {
+            fn routing(&self) -> Arc<RoutingSnapshot> {
+                Arc::new(RoutingSnapshot {
+                    version: 2,
+                    raw: self.routing_raw.lock().unwrap().clone(),
+                    ..RoutingSnapshot::default()
+                })
+            }
+            fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+                None
+            }
+            fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+                vec![]
+            }
+            fn get_api_endpoint(&self, id: &str) -> Option<Arc<ApiEndpointRecord>> {
+                self.endpoints.get(id).cloned()
+            }
+            fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+                self.endpoints.values().cloned().collect()
+            }
+            fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
+                Err(StoreError::NotFound(format!(
+                    "missing token {}",
+                    path.display()
+                )))
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |req: Request<Incoming>| async move {
+                                let raw_bytes = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|b| b.to_bytes())
+                                    .unwrap_or_default();
+                                let parsed: Value =
+                                    serde_json::from_slice(&raw_bytes).unwrap_or(Value::Null);
+                                let is_stream =
+                                    parsed.get("stream").and_then(Value::as_bool).unwrap_or(false);
+                                let (content_type, trace, body) = if is_stream {
+                                    let sse = concat!(
+                                        "event: kin_outbound_headers\n",
+                                        "data: {\"headers\":{\"x-cli-final\":\"yes\",\"authorization\":\"Bearer sk-ant-cli-secret\"}}\n\n",
+                                        "event: message_start\n",
+                                        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_dbg_sse\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":12,\"output_tokens\":1}}}\n\n",
+                                        "event: content_block_start\n",
+                                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                                        "event: content_block_delta\n",
+                                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello-sse\"}}\n\n",
+                                        "event: message_delta\n",
+                                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n",
+                                        "event: message_stop\n",
+                                        "data: {\"type\":\"message_stop\"}\n\n"
+                                    );
+                                    (
+                                        "text/event-stream",
+                                        "trace-sse-1",
+                                        Bytes::from_static(sse.as_bytes()),
+                                    )
+                                } else {
+                                    let body = Bytes::from(
+                                        serde_json::to_vec(&json!({
+                                            "id": "msg_dbg_json",
+                                            "type": "message",
+                                            "role": "assistant",
+                                            "model": "claude-sonnet-4-6",
+                                            "content": [{ "type": "text", "text": "hello-json" }],
+                                            "stop_reason": "end_turn",
+                                            "usage": { "input_tokens": 11, "output_tokens": 6 }
+                                        }))
+                                        .unwrap(),
+                                    );
+                                    ("application/json", "trace-json-1", body)
+                                };
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", content_type)
+                                        .header("x-upstream-trace", trace)
+                                        .body(StreamBody::new(futures_util::stream::once(
+                                            async move {
+                                                Ok::<_, Infallible>(Frame::data(body))
+                                            },
+                                        )))
+                                        .unwrap(),
+                                )
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-dbg-log"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: CompactString::const_new("api_endpoint:ep_dbg"),
+                    node_type: NodeType::ApiEndpoint,
+                    node_id: CompactString::const_new("ep_dbg"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: Some(CompactString::const_new("user_dbg_1")),
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 9,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 8,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_api__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("api_endpoint:ep_dbg"),
+                        node_type: NodeType::ApiEndpoint,
+                        node_id: CompactString::const_new("ep_dbg"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            ..Default::default()
+        });
+
+        let mut endpoints = HashMap::new();
+        endpoints.insert(
+            "ep_dbg".to_owned(),
+            Arc::new(ApiEndpointRecord {
+                id: CompactString::const_new("ep_dbg"),
+                node_key: CompactString::const_new("api_endpoint:ep_dbg"),
+                base_url: format!("http://{addr}"),
+                api_key: "sk-ant-upstream-secret-9999".to_owned(),
+                protocol: CompactString::const_new("anthropic"),
+                enabled: true,
+                ..Default::default()
+            }),
+        );
+        let fleet = Arc::new(DynamicRoutingFleet {
+            endpoints,
+            routing_raw: Mutex::new(json!({ "logging": { "mode": "debug" } })),
+        });
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = fleet.clone();
+        let auth_store = Arc::new(MockAuthStore::default());
+        let log_sink = Arc::new(MockLogSink::default());
+
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::clone(&auth_store) as Arc<dyn AuthStore>,
+            Arc::clone(&fleet_arc),
+            Arc::clone(&log_sink) as Arc<dyn LogSink>,
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/nonexistent-crag-uds"),
+                Arc::clone(&fleet_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("key_dbg_1"),
+            owner_id: Some(CompactString::const_new("user_dbg_1")),
+            rate_multiplier: 1.0,
+            tier_policy: Some(json!({
+                "category": "api",
+                "group_type": "all",
+                "permission_tier": "platform",
+                "pool_binding_mode": "legacy_scope",
+            })),
+            ..ApiKeyAuthRecord::default()
+        };
+
+        let make_headers = |extra: Option<(&str, &str)>| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                "authorization",
+                HeaderValue::from_static("Bearer sk-kin-client-secret-123456"),
+            );
+            h.insert(
+                "x-api-key",
+                HeaderValue::from_static("sk-ant-client-secret-abcdef"),
+            );
+            h.insert(
+                "user-agent",
+                HeaderValue::from_static("dbg-test-client/1.0"),
+            );
+            if let Some((k, v)) = extra {
+                h.insert(
+                    http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    HeaderValue::from_str(v).unwrap(),
+                );
+            }
+            h
+        };
+
+        // 1) Operator mode = "debug", Anthropic non-streaming (with image payload & secret headers)
+        let img_b64 = "A".repeat(256);
+        let non_stream_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 32,
+                "stream": false,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "describe image with Bearer sk-kin-inline-secret" },
+                        { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": img_b64 } }
+                    ]
+                }]
+            }))
+            .unwrap(),
+        );
+        let out1 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_dbg_nonstream"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: make_headers(None),
+                raw_body: non_stream_body.clone(),
+                api_key: api_key.clone(),
+                client_ip: Some(CompactString::const_new("198.51.100.10")),
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp1) = out1 else {
+            panic!("expected Immediate response for non-stream request");
+        };
+        assert_eq!(resp1.status, StatusCode::OK);
+        {
+            let usage = log_sink.usage.lock().unwrap();
+            assert_eq!(usage.len(), 1);
+            assert_eq!(usage[0].request_id, "req_dbg_nonstream");
+            assert_eq!(usage[0].log_mode.as_deref(), Some("debug"));
+            let marks = log_sink.inflight_marks.lock().unwrap();
+            assert!(!marks.is_empty());
+            assert!(
+                marks
+                    .iter()
+                    .all(|(_, m)| m.log_mode.as_deref() == Some("debug")),
+                "every inflight mark/update must preserve log_mode=debug"
+            );
+            let debug_rows = log_sink.debug.lock().unwrap();
+            assert_eq!(debug_rows.len(), 1);
+            assert_eq!(debug_rows[0].request_id, "req_dbg_nonstream");
+            assert!(
+                !debug_rows[0]
+                    .record_json
+                    .contains("sk-kin-client-secret-123456")
+            );
+            assert!(
+                !debug_rows[0]
+                    .record_json
+                    .contains("sk-ant-client-secret-abcdef")
+            );
+            assert!(
+                !debug_rows[0]
+                    .record_json
+                    .contains("sk-ant-upstream-secret-9999")
+            );
+            assert!(!debug_rows[0].record_json.contains(&"A".repeat(128)));
+            let rec: Value = serde_json::from_str(&debug_rows[0].record_json).unwrap();
+            assert!(!debug_rows[0].record_json.contains("sk-kin-inline-secret"));
+            assert!(
+                rec["inbound_body"]["messages"][0]["content"][1]["source"]["data"].is_null(),
+                "base64 image data must be stripped from inbound_body snapshot"
+            );
+            assert_eq!(
+                rec["inbound_body"]["messages"][0]["content"][1]["source"]["bytes"],
+                256
+            );
+            assert_eq!(
+                rec["inbound_body"]["messages"][0]["content"][1]["source"]["media_type"],
+                "image/png"
+            );
+            assert!(rec["outbound_body"].is_object());
+            assert!(rec["outbound_headers"].is_object());
+            assert_eq!(rec["response"]["status"], 200);
+            assert_eq!(rec["response"]["body"]["content"][0]["text"], "hello-json");
+        }
+
+        // 2) Operator mode = "debug", Anthropic native SSE streaming (with cli_final outbound headers)
+        let stream_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 32,
+                "stream": true,
+                "messages": [{ "role": "user", "content": "hi sse" }]
+            }))
+            .unwrap(),
+        );
+        let out2 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_dbg_anthropic_sse"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: make_headers(None),
+                raw_body: stream_body,
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(mut stream2) = out2 else {
+            panic!("expected Stream response for Anthropic SSE");
+        };
+        let mut sse_chunks = Vec::new();
+        while let Some(chunk) = stream2.body_rx.recv().await {
+            sse_chunks.extend_from_slice(&chunk);
+        }
+        assert!(String::from_utf8_lossy(&sse_chunks).contains("hello-sse"));
+        for _ in 0..40 {
+            if log_sink.debug.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        {
+            let usage = log_sink.usage.lock().unwrap();
+            assert_eq!(usage.len(), 2);
+            assert_eq!(usage[1].request_id, "req_dbg_anthropic_sse");
+            assert_eq!(usage[1].log_mode.as_deref(), Some("debug"));
+            let debug_rows = log_sink.debug.lock().unwrap();
+            assert_eq!(debug_rows.len(), 2);
+            assert_eq!(debug_rows[1].request_id, "req_dbg_anthropic_sse");
+            assert!(!debug_rows[1].record_json.contains("sk-ant-cli-secret"));
+            let rec: Value = serde_json::from_str(&debug_rows[1].record_json).unwrap();
+            assert_eq!(rec["outbound_headers_source"], "cli_final");
+            assert_eq!(rec["outbound_headers"]["x-cli-final"], "yes");
+            assert!(rec["worker_envelope_headers"].is_object());
+            assert!(rec["outbound_body"].is_object());
+            assert_eq!(rec["response"]["status"], 200);
+            assert!(
+                rec["response"]["body"]
+                    .as_str()
+                    .unwrap()
+                    .contains("hello-sse")
+            );
+        }
+
+        // 3) Operator mode = "debug", OpenAI Chat Completions streaming (generic streaming tap)
+        let oai_stream_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "hi openai stream" }]
+            }))
+            .unwrap(),
+        );
+        let out3 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_dbg_oai_sse"),
+                endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+                method: "POST".to_owned(),
+                path: "/v1/chat/completions".to_owned(),
+                headers: make_headers(None),
+                raw_body: oai_stream_body,
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(mut stream3) = out3 else {
+            panic!("expected Stream response for OpenAI Chat SSE");
+        };
+        let mut oai_chunks = Vec::new();
+        while let Some(chunk) = stream3.body_rx.recv().await {
+            oai_chunks.extend_from_slice(&chunk);
+        }
+        assert!(String::from_utf8_lossy(&oai_chunks).contains("hello-sse"));
+        for _ in 0..40 {
+            if log_sink.debug.lock().unwrap().len() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        {
+            let debug_rows = log_sink.debug.lock().unwrap();
+            assert_eq!(debug_rows.len(), 3);
+            assert_eq!(debug_rows[2].request_id, "req_dbg_oai_sse");
+            let rec: Value = serde_json::from_str(&debug_rows[2].record_json).unwrap();
+            assert!(rec["outbound_body"].is_object());
+            assert!(
+                rec["response"]["body"]
+                    .as_str()
+                    .unwrap()
+                    .contains("hello-sse")
+            );
+        }
+
+        // 4) Operator mode = "normal" + caller `x-kin-debug: 1` (MUST NOT leak outbound_body/outbound_headers)
+        *fleet.routing_raw.lock().unwrap() = json!({ "logging": { "mode": "normal" } });
+        let out4 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_caller_hdr_dbg"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: make_headers(Some(("x-kin-debug", "1"))),
+                raw_body: non_stream_body.clone(),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(out4, UnifiedExecutionOutcome::Immediate(_)));
+        {
+            let usage = log_sink.usage.lock().unwrap();
+            assert_eq!(usage.len(), 4);
+            assert_eq!(usage[3].request_id, "req_caller_hdr_dbg");
+            assert_eq!(usage[3].log_mode.as_deref(), Some("debug"));
+            let debug_rows = log_sink.debug.lock().unwrap();
+            assert_eq!(debug_rows.len(), 4);
+            let rec: Value = serde_json::from_str(&debug_rows[3].record_json).unwrap();
+            assert!(rec["inbound_body"].is_object());
+            assert_eq!(rec["response"]["body"]["content"][0]["text"], "hello-json");
+            assert!(
+                rec["outbound_body"].is_null(),
+                "caller x-kin-debug must never capture outbound_body when operator mode != debug"
+            );
+            assert!(
+                rec["outbound_headers"].is_null(),
+                "caller x-kin-debug must never capture outbound_headers when operator mode != debug"
+            );
+        }
+
+        // 5) Operator mode = "normal", no debug header -> usage_logs normal, no request_log_debug
+        let out5 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_normal_mode"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: make_headers(None),
+                raw_body: non_stream_body.clone(),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(out5, UnifiedExecutionOutcome::Immediate(_)));
+        {
+            let usage = log_sink.usage.lock().unwrap();
+            assert_eq!(usage.len(), 5);
+            assert_eq!(usage[4].request_id, "req_normal_mode");
+            assert_eq!(usage[4].log_mode.as_deref(), Some("normal"));
+            assert_eq!(log_sink.debug.lock().unwrap().len(), 4);
+        }
+
+        // 6) Operator mode = "off" -> no usage_logs, no request_log_debug, no inflight, STILL bills!
+        *fleet.routing_raw.lock().unwrap() = json!({ "logging": { "mode": "off" } });
+        let deltas_before_off = auth_store.deltas.lock().unwrap().len();
+        let marks_before_off = log_sink.inflight_marks.lock().unwrap().len();
+        let out6 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_off_mode"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: make_headers(None),
+                raw_body: non_stream_body,
+                api_key,
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(out6, UnifiedExecutionOutcome::Immediate(_)));
+        {
+            assert_eq!(
+                log_sink.usage.lock().unwrap().len(),
+                5,
+                "logging.mode=off must skip usage_logs"
+            );
+            assert_eq!(
+                log_sink.debug.lock().unwrap().len(),
+                4,
+                "logging.mode=off must skip request_log_debug"
+            );
+            assert_eq!(
+                log_sink.inflight_marks.lock().unwrap().len(),
+                marks_before_off,
+                "logging.mode=off must skip mark_inflight"
+            );
+            assert_eq!(
+                auth_store.deltas.lock().unwrap().len(),
+                deltas_before_off + 1,
+                "logging.mode=off must still record billing delta"
+            );
+        }
+
+        srv.abort();
     }
 }

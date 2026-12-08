@@ -204,6 +204,53 @@ pub(crate) fn parse_rfc3339_ms(input: &str) -> Option<u64> {
         return None;
     };
 
+    civil_to_unix_ms_with_offset(year, month, day, hour, minute, second, offset_secs, millis)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
+}
+
+/// Convert a validated civil UTC timestamp to Unix milliseconds (Howard Hinnant `days_from_civil`).
+pub(crate) fn civil_to_unix_ms(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> Option<u64> {
+    civil_to_unix_ms_with_offset(year, month, day, hour, minute, second, 0, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn civil_to_unix_ms_with_offset(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    offset_secs: i64,
+    millis: u64,
+) -> Option<u64> {
+    if !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
     // Howard Hinnant days_from_civil algorithm.
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);

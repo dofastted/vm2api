@@ -249,6 +249,81 @@ fn strip_system_reminders(text: &str, replacement: &str) -> String {
     out
 }
 
+/// Strip `<system-reminder>` (bare and CC 2.1.337+ hex-ID) and Codex/agent injected
+/// environment wrapper tags (`<environment_context>`, `<permissions instructions>`,
+/// `<collaboration_mode>`, `<user_instructions>`, `<INSTRUCTIONS>`) that clients prepend
+/// identically across concurrent conversations on the same host/date.
+fn strip_injected_context_blocks(text: &str, replacement: &str) -> String {
+    let mut s = strip_system_reminders(text, replacement);
+    for (open_tag, close_tag) in [
+        ("<environment_context>", "</environment_context>"),
+        ("<permissions instructions>", "</permissions instructions>"),
+        ("<collaboration_mode>", "</collaboration_mode>"),
+        ("<user_instructions>", "</user_instructions>"),
+        ("<instructions>", "</instructions>"),
+    ] {
+        s = strip_case_insensitive_tag_blocks(&s, open_tag, close_tag, replacement);
+    }
+    s
+}
+
+fn strip_case_insensitive_tag_blocks(
+    text: &str,
+    open_tag_lower: &str,
+    close_tag_lower: &str,
+    replacement: &str,
+) -> String {
+    if !text.as_bytes().contains(&b'<') || text.len() < open_tag_lower.len() + close_tag_lower.len()
+    {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let open_bytes = open_tag_lower.as_bytes();
+    let close_bytes = close_tag_lower.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    let mut pos = 0usize;
+    while pos + open_bytes.len() <= bytes.len() {
+        let Some(rel_lt) = bytes[pos..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        let idx = pos + rel_lt;
+        if idx + open_bytes.len() <= bytes.len()
+            && bytes[idx..idx + open_bytes.len()].eq_ignore_ascii_case(open_bytes)
+        {
+            let inner_start = idx + open_bytes.len();
+            let mut search = inner_start;
+            let mut found_end = None;
+            while search + close_bytes.len() <= bytes.len() {
+                let Some(rel_c) = bytes[search..].iter().position(|&b| b == b'<') else {
+                    break;
+                };
+                let cidx = search + rel_c;
+                if cidx + close_bytes.len() <= bytes.len()
+                    && bytes[cidx..cidx + close_bytes.len()].eq_ignore_ascii_case(close_bytes)
+                {
+                    found_end = Some(cidx + close_bytes.len());
+                    break;
+                }
+                search = cidx + 1;
+            }
+            if let Some(end_idx) = found_end {
+                out.push_str(&text[last..idx]);
+                out.push_str(replacement);
+                pos = end_idx;
+                last = pos;
+                continue;
+            }
+        }
+        pos = idx + 1;
+    }
+    if last == 0 {
+        return text.to_owned();
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 /// True when `text` consists solely of `<system-reminder>` blocks (bare or CC 2.1.337+ hex-ID).
 pub fn is_system_reminder_only(text: &str) -> bool {
     let trimmed = text.trim();
@@ -258,11 +333,21 @@ pub fn is_system_reminder_only(text: &str) -> bool {
     strip_system_reminders(trimmed, "").trim().is_empty()
 }
 
+/// True when `text` consists solely of client-injected non-conversation envelope blocks
+/// (`<system-reminder>`, `<environment_context>`, `<permissions instructions>`, etc.).
+pub fn is_injected_context_only(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    strip_injected_context_blocks(trimmed, "").trim().is_empty()
+}
+
 fn first_user_identity_text<'a>(blocks: &[&'a str]) -> &'a str {
     blocks
         .iter()
         .copied()
-        .find(|t| !t.trim().is_empty() && !is_system_reminder_only(t))
+        .find(|t| !t.trim().is_empty() && !is_injected_context_only(t))
         .or_else(|| blocks.iter().copied().find(|t| !t.trim().is_empty()))
         .unwrap_or("")
 }
@@ -402,13 +487,13 @@ fn extract_first_user_anchor_from_items(
         .find(|t| !t.trim().is_empty())
         .unwrap_or_default();
     let first_trimmed = first.trim();
-    if !is_system_reminder_only(first_trimmed) {
+    if !is_injected_context_only(first_trimmed) {
         return (is_multi_turn, first_trimmed.to_owned());
     }
     for item in items {
         let candidate = extractor(item);
         let trimmed = candidate.trim();
-        if !trimmed.is_empty() && !is_system_reminder_only(trimmed) {
+        if !trimmed.is_empty() && !is_injected_context_only(trimmed) {
             return (is_multi_turn, trimmed.to_owned());
         }
     }
@@ -446,46 +531,107 @@ pub fn extract_first_user_anchor(body: &Value) -> (bool, String) {
     (false, String::new())
 }
 
-/// Extract raw concatenated text from Anthropic `system` (string or array of text blocks).
+/// Extract raw concatenated text from Anthropic `system` or Gemini `systemInstruction` /
+/// `system_instruction` (string, object with `parts[]`, or array of text/part blocks).
 pub fn extract_system_text(body: &Value) -> String {
-    let Some(sys) = body.get("system") else {
-        return String::new();
-    };
-    match sys {
-        Value::String(s) => s.clone(),
-        Value::Array(arr) => {
-            let mut parts: Vec<&str> = Vec::new();
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    if !s.is_empty() {
-                        parts.push(s);
+    if let Some(sys) = body.get("system") {
+        match sys {
+            Value::String(s) => return s.clone(),
+            Value::Array(arr) => {
+                let mut parts: Vec<&str> = Vec::new();
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        if !s.is_empty() {
+                            parts.push(s);
+                        }
+                    } else if item
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t == "text")
+                    {
+                        if let Some(s) = item.get("text").and_then(Value::as_str) {
+                            if !s.is_empty() {
+                                parts.push(s);
+                            }
+                        }
                     }
-                } else if item
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| t == "text")
-                {
-                    if let Some(s) = item.get("text").and_then(Value::as_str) {
+                }
+                return parts.join("\n");
+            }
+            _ => {}
+        }
+    }
+    if let Some(sys_inst) = body
+        .get("systemInstruction")
+        .or_else(|| body.get("system_instruction"))
+    {
+        return extract_gemini_system_instruction_text(sys_inst);
+    }
+    String::new()
+}
+
+fn extract_gemini_system_instruction_text(sys_inst: &Value) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    match sys_inst {
+        Value::String(s) => {
+            if !s.is_empty() {
+                parts.push(s.as_str());
+            }
+        }
+        Value::Object(obj) => {
+            if let Some(arr) = obj.get("parts").and_then(Value::as_array) {
+                for p in arr {
+                    if let Some(s) = p.as_str().or_else(|| p.get("text").and_then(Value::as_str)) {
                         if !s.is_empty() {
                             parts.push(s);
                         }
                     }
                 }
+            } else if let Some(s) = obj.get("text").and_then(Value::as_str) {
+                if !s.is_empty() {
+                    parts.push(s);
+                }
             }
-            parts.join("\n")
         }
-        _ => String::new(),
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if !s.is_empty() {
+                        parts.push(s);
+                    }
+                } else if let Some(obj) = item.as_object() {
+                    if let Some(s) = obj.get("text").and_then(Value::as_str) {
+                        if !s.is_empty() {
+                            parts.push(s);
+                        }
+                    } else if let Some(sub_parts) = obj.get("parts").and_then(Value::as_array) {
+                        for p in sub_parts {
+                            if let Some(s) =
+                                p.as_str().or_else(|| p.get("text").and_then(Value::as_str))
+                            {
+                                if !s.is_empty() {
+                                    parts.push(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
     }
+    parts.join("\n")
 }
 
-/// Normalize `system` text by removing per-turn dynamic noise (`<system-reminder>`,
-/// `x-anthropic-billing-header` lines with rotating `cch=`, timestamps/dates, extra whitespace).
+/// Normalize `system` / `systemInstruction` text by removing per-turn dynamic noise
+/// (`<system-reminder>`, `<environment_context>`, `x-anthropic-billing-header` lines with
+/// rotating `cch=`, timestamps/dates, extra whitespace).
 pub fn normalize_static_system_text(body: &Value) -> String {
     let raw = extract_system_text(body);
     if raw.trim().is_empty() {
         return String::new();
     }
-    let s = strip_system_reminders(&raw, " ");
+    let s = strip_injected_context_blocks(&raw, " ");
     let s = BILLING_HEADER_LINE_RE.replace_all(&s, " ");
     let s = DYNAMIC_DATE_LINE_RE.replace_all(&s, " ");
     let s = ISO_TIMESTAMP_RE.replace_all(&s, " ");
@@ -1579,6 +1725,126 @@ mod tests {
         assert_eq!(
             seeded_e0,
             derive_account_slot_session_id(&seed, caller_uuid, "vm-1", 0)
+        );
+    }
+
+    #[test]
+    fn gemini_concurrent_conversations_with_shared_environment_context_and_system_instruction_never_collide()
+     {
+        let headers = HeaderMap::new();
+        let shared_env = "<environment_context>\n  <cwd>/app</cwd>\n  <shell>bash</shell>\n  <current_date>2026-12-08</current_date>\n  <timezone>Etc/UTC</timezone>\n</environment_context>";
+        let shared_sys = json!({
+            "parts": [{"text": "You are a coding agent running in a terminal. Today's date is 2026-12-08."}]
+        });
+
+        let conv_a_t1 = json!({
+            "systemInstruction": shared_sys,
+            "tools": [{"functionDeclarations": [{"name": "exec_command", "parameters": {"type": "object"}}]}],
+            "contents": [
+                {"role": "user", "parts": [
+                    {"text": shared_env},
+                    {"text": "<uploaded_files>\n/app\n</uploaded_files>\n# Title: Windows stderr output with CLIXML sequences"}
+                ]}
+            ]
+        });
+        let conv_a_t2 = json!({
+            "systemInstruction": {
+                "parts": [{"text": "You are a coding agent running in a terminal. Today's date is 2026-12-09."}]
+            },
+            "tools": [{"functionDeclarations": [{"name": "exec_command", "parameters": {"type": "object"}}]}],
+            "contents": [
+                {"role": "user", "parts": [
+                    {"text": "<environment_context>\n  <cwd>/app</cwd>\n  <current_date>2026-12-09</current_date>\n</environment_context>"},
+                    {"text": "<uploaded_files>\n/app\n</uploaded_files>\n# Title: Windows stderr output with CLIXML sequences"}
+                ]},
+                {"role": "model", "parts": [{"functionCall": {"name": "exec_command", "args": {"cmd": "ls"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "exec_command", "response": {"result": "ok"}}}]}
+            ]
+        });
+        let conv_b_t1 = json!({
+            "systemInstruction": shared_sys,
+            "tools": [{"functionDeclarations": [{"name": "exec_command", "parameters": {"type": "object"}}]}],
+            "contents": [
+                {"role": "user", "parts": [
+                    {"text": shared_env},
+                    {"text": "<uploaded_files>\n/app\n</uploaded_files>\n## Title: Simplify Kubernetes Proxy Configuration"}
+                ]}
+            ]
+        });
+        let conv_c_t1 = json!({
+            "systemInstruction": shared_sys,
+            "tools": [{"functionDeclarations": [{"name": "exec_command", "parameters": {"type": "object"}}]}],
+            "contents": [
+                {"role": "user", "parts": [
+                    {"text": shared_env},
+                    {"text": "You are a spreadsheet expert who can manipulate spreadsheets through Python code."}
+                ]}
+            ]
+        });
+
+        let resolve = |req_id: &'static str, body: &Value| {
+            resolve_scheduler_session_identity(&SessionIdentityInput {
+                request_id: req_id,
+                pool_id: "__virtual_gemini__",
+                api_key_id: "key_ced9ddfd1ffc",
+                machine_id: None,
+                explicit_metadata_session_id: "",
+                explicit_parent_session_id: None,
+                headers: &headers,
+                body_json: body,
+            })
+        };
+
+        let a1 = resolve("req-a1", &conv_a_t1);
+        let a2 = resolve("req-a2", &conv_a_t2);
+        let b1 = resolve("req-b1", &conv_b_t1);
+        let c1 = resolve("req-c1", &conv_c_t1);
+
+        assert_eq!(
+            a1.first_user_anchor,
+            "<uploaded_files>\n/app\n</uploaded_files>\n# Title: Windows stderr output with CLIXML sequences"
+        );
+        assert_eq!(
+            a1.session_id, a2.session_id,
+            "same Gemini conversation must stay sticky across multi-turn tool calls & date changes"
+        );
+        assert_eq!(a1.static_system_fingerprint, a2.static_system_fingerprint);
+        assert!(!a1.static_system_fingerprint.is_empty());
+        assert_ne!(
+            a1.session_id, b1.session_id,
+            "distinct concurrent Gemini conversations sharing <environment_context> must never collide"
+        );
+        assert_ne!(a1.session_id, c1.session_id);
+        assert_ne!(b1.session_id, c1.session_id);
+
+        // Distinct `systemInstruction` / `system_instruction` with identical user opener must also separate.
+        let sys_diff_1 = json!({
+            "systemInstruction": {"parts": [{"text": "You are a search engine bot."}]},
+            "tools": [{"functionDeclarations": [{"name": "search", "parameters": {"type": "object"}}]}],
+            "contents": [{"role": "user", "parts": [{"text": "Analyze this repository."}]}]
+        });
+        let sys_diff_2 = json!({
+            "system_instruction": {"parts": [{"text": "You are a security auditor."}]},
+            "tools": [{"functionDeclarations": [{"name": "search", "parameters": {"type": "object"}}]}],
+            "contents": [{"role": "user", "parts": [{"text": "Analyze this repository."}]}]
+        });
+        let s1 = resolve("req-s1", &sys_diff_1);
+        let s2 = resolve("req-s2", &sys_diff_2);
+        assert_ne!(s1.static_system_fingerprint, s2.static_system_fingerprint);
+        assert_ne!(s1.session_id, s2.session_id);
+
+        // Opener containing only `<environment_context>` falls through cleanly to the next real user turn.
+        let env_only_opener = json!({
+            "tools": [{"functionDeclarations": [{"name": "exec_command", "parameters": {"type": "object"}}]}],
+            "contents": [
+                {"role": "user", "parts": [{"text": shared_env}]},
+                {"role": "user", "parts": [{"text": "Fix the Windows CLIXML stderr parser."}]}
+            ]
+        });
+        let e1 = resolve("req-e1", &env_only_opener);
+        assert_eq!(
+            e1.first_user_anchor,
+            "Fix the Windows CLIXML stderr parser."
         );
     }
 }
