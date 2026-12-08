@@ -7033,6 +7033,7 @@ export function createGeminiPublicHandler({
         return json(res, 200, googleModels ? formatGoogleModelList(poolFilteredList.data) : poolFilteredList)
       } catch (error) {
         const mapped = publicError(error)
+        const overloadType = mapped.body?.error?.type === ErrorType.OVERLOADED ? ErrorType.OVERLOADED : null
         return json(
           res,
           mapped.status,
@@ -7041,6 +7042,8 @@ export function createGeminiPublicHandler({
             mapped.status,
             mapped.body.error.code,
             mapped.body.error.message,
+            null,
+            overloadType,
           ),
         )
       }
@@ -7943,9 +7946,17 @@ export function createGeminiPublicHandler({
         if (mapped.details?.retryable === false) {
           res.setHeader?.('x-should-retry', 'false')
         }
+        const overloadType = mapped.body?.error?.type === ErrorType.OVERLOADED ? ErrorType.OVERLOADED : null
         return respondJson(
           mapped.status,
-          protocolErrorBody(protocol, mapped.status, mapped.body.error.code, mapped.body.error.message, mapped.details),
+          protocolErrorBody(
+            protocol,
+            mapped.status,
+            mapped.body.error.code,
+            mapped.body.error.message,
+            mapped.details,
+            overloadType,
+          ),
         )
       }
     }
@@ -8441,6 +8452,7 @@ export function createGeminiPublicHandler({
               mapped.body.error.code,
               clientErrorMessage,
               mapped.details,
+              mapped.body?.error?.type === ErrorType.OVERLOADED ? ErrorType.OVERLOADED : null,
             ),
           )
           res.end()
@@ -8489,9 +8501,17 @@ export function createGeminiPublicHandler({
       if (mapped.details?.retryable === false) {
         res.setHeader?.('x-should-retry', 'false')
       }
+      const overloadType = mapped.body?.error?.type === ErrorType.OVERLOADED ? ErrorType.OVERLOADED : null
       return respondJson(
         mapped.status,
-        protocolErrorBody(protocol, mapped.status, mapped.body.error.code, clientErrorMessage, mapped.details),
+        protocolErrorBody(
+          protocol,
+          mapped.status,
+          mapped.body.error.code,
+          clientErrorMessage,
+          mapped.details,
+          overloadType,
+        ),
       )
     } finally {
       clearThinkingFlushTimer()

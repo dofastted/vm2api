@@ -1,4 +1,5 @@
 import { buildDirectEnvelope } from '../../src/lib/gemini/direct-client.mjs'
+import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import {
   MAX_INLINE_TEXT_DECODE_BYTES,
   canonicalizeInboundForAntigravity,
@@ -7,6 +8,7 @@ import {
 import { resolveUpstreamModel } from '../../src/lib/gemini/model-catalog.mjs'
 import { DEFAULT_GEMINI_EFFORT } from '../../src/lib/protocol/gemini-model-policy.mjs'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import test from 'node:test'
 import {
   MAX_ANTIGRAVITY_TURN_TEXT_BYTES,
@@ -4547,4 +4549,110 @@ test('Responses replay skips encrypted_content message parts instead of rejectin
       true,
     )
   }
+})
+
+test('Gemini routes preserve overloaded_error type when internal 503s rewrite to 429 across non-Gemini wire protocols', async () => {
+  assert.equal(
+    formatGeminiProtocolError('anthropic', 429, 'gemini_host_unavailable', '负载过高稍后重试', null, 'overloaded_error')
+      .error.type,
+    'overloaded_error',
+  )
+  assert.equal(
+    formatGeminiProtocolError('openai-chat', 429, 'scheduler_unavailable', '负载过高稍后重试', null, 'overloaded_error')
+      .error.type,
+    'overloaded_error',
+  )
+  assert.equal(
+    formatGeminiProtocolError('gemini', 429, 'gemini_host_unavailable', '负载过高稍后重试', null, 'overloaded_error')
+      .error.status,
+    'RESOURCE_EXHAUSTED',
+  )
+  assert.match(
+    formatGeminiProtocolStreamError(
+      'anthropic',
+      429,
+      'scheduler_unavailable',
+      '负载过高稍后重试',
+      null,
+      'overloaded_error',
+    ),
+    /"type":"overloaded_error"/,
+  )
+
+  let nextErr = Object.assign(new Error('ENOENT /run/private-gemini.sock'), {
+    code: 'gemini_host_socket_missing',
+    status: 503,
+  })
+  const handler = createGeminiPublicHandler({
+    json: (res, status, body) => {
+      res.statusCode = status
+      res.body = body
+      return res
+    },
+    readBody: async (r) => r.body || {},
+    scheduler: {
+      catalog: async () => ({ models: ['gemini-4-neon'], environments: [] }),
+      complete: async () => {
+        throw nextErr
+      },
+      stream: async () => {
+        throw nextErr
+      },
+    },
+  })
+  const call = async (url, body) => {
+    const headers = {}
+    const res = new EventEmitter()
+    res.statusCode = 200
+    res.body = null
+    res.headers = headers
+    res.setHeader = (k, v) => {
+      headers[k.toLowerCase()] = v
+    }
+    res.getHeader = (k) => headers[k.toLowerCase()]
+    const req = new EventEmitter()
+    req.method = 'POST'
+    req.url = url
+    req.headers = { 'content-type': 'application/json' }
+    req.body = body
+    req.apiKeyKind = 'managed'
+    req.apiKeyRecord = { group_type: 'gemini' }
+    await handler(req, res)
+    return res
+  }
+
+  const rChat = await call('/v1/chat/completions', {
+    model: 'gemini-4-neon',
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  assert.equal(rChat.statusCode, 429)
+  assert.equal(rChat.body.error.type, 'overloaded_error')
+  assert.equal(rChat.body.error.code, 'gemini_host_unavailable')
+
+  const rAnt = await call('/v1/messages', {
+    model: 'gemini-4-neon',
+    max_tokens: 32,
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  assert.equal(rAnt.statusCode, 429)
+  assert.equal(rAnt.body.type, 'error')
+  assert.equal(rAnt.body.error.type, 'overloaded_error')
+  assert.equal(rAnt.body.error.code, 'gemini_host_unavailable')
+
+  const rResp = await call('/v1/responses', { model: 'gemini-4-neon', input: 'hi' })
+  assert.equal(rResp.statusCode, 429)
+  assert.equal(rResp.body.error.type, 'overloaded_error')
+
+  // Genuine 429 rate-limit error stays `rate_limit_error`.
+  nextErr = Object.assign(new Error('API key rate limit exceeded'), {
+    code: 'api_key_rate_limit',
+    status: 429,
+  })
+  const rRate = await call('/v1/messages', {
+    model: 'gemini-4-neon',
+    max_tokens: 32,
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  assert.equal(rRate.statusCode, 429)
+  assert.equal(rRate.body.error.type, 'rate_limit_error')
 })

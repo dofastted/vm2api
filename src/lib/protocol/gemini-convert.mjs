@@ -6411,7 +6411,7 @@ export function renderGeminiResponsesCompaction(collected = {}, { passthroughJso
   }
 }
 
-export function formatGeminiProtocolError(protocol, status, code, message, details = null) {
+export function formatGeminiProtocolError(protocol, status, code, message, details = null, errorType = null) {
   const hasDetails = Boolean(details && typeof details === 'object' && Object.keys(details).length)
   if (protocol === 'gemini') {
     const grpcStatus =
@@ -6456,7 +6456,10 @@ export function formatGeminiProtocolError(protocol, status, code, message, detai
           ? 'not_found_error'
           : code === 'api_key_quota_exhausted'
             ? 'quota_error'
-            : status === 529 || code === 'pool_overloaded' || code === 'upstream_overloaded'
+            : errorType === 'overloaded_error' ||
+                status === 529 ||
+                code === 'pool_overloaded' ||
+                code === 'upstream_overloaded'
               ? 'overloaded_error'
               : status === 504 || status === 408 || code === 'upstream_timeout' || code === 'gemini_inference_timeout'
                 ? 'timeout_error'
@@ -6491,8 +6494,8 @@ export function formatGeminiProtocolError(protocol, status, code, message, detai
   }
 }
 
-export function formatGeminiProtocolStreamError(protocol, status, code, message, details = null) {
-  const payload = formatGeminiProtocolError(protocol, status, code, message, details)
+export function formatGeminiProtocolStreamError(protocol, status, code, message, details = null, errorType = null) {
+  const payload = formatGeminiProtocolError(protocol, status, code, message, details, errorType)
   if (protocol === 'anthropic') {
     return buildAnthropicSseError(payload.error)
   }
