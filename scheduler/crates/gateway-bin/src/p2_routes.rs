@@ -35,8 +35,8 @@ use gateway_upstream::{
     InboundEndpointKind, LeaseGuard, PricingChannelContext, UnifiedPricingInput,
     build_redactor_from_routing, build_request_debug_row, classify_model_family_and_virtual_pool,
     compute_model_mismatch, emit_sideband_observability, extract_upstream_error_type,
-    format_utc_rfc3339_ms, resolve_request_log, should_force_sync_flush_for_request,
-    summarize_schedule_error,
+    format_utc_rfc3339_ms, group_id_for_log, resolve_request_log,
+    should_force_sync_flush_for_request, summarize_schedule_error,
 };
 use scheduler_proto::{
     AcquireRequest, ApiKeyScope, BackendNodeConfig, ErrorClass, FailureReport, ModelFamily,
@@ -3676,7 +3676,10 @@ async fn record_action_billing_and_log(
         api_key_kind: Some(api_key_kind_label(api_key).to_owned()),
         api_key_id: Some(api_key.id.to_string()),
         user_id: api_key.owner_id.as_ref().map(|s| s.to_string()),
-        group_id: Some(1),
+        vm_owner_user_id: dp
+            .engine
+            .resolve_vm_owner_user_id(logged_vm_id.as_deref().or(vm_id)),
+        group_id: group_id_for_log(api_key),
         vm_id: logged_vm_id,
         account_id: account_id.map(str::to_owned),
         final_account_id: account_id.map(str::to_owned),

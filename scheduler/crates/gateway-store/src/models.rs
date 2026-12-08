@@ -938,6 +938,8 @@ pub struct InflightMeta {
     pub request_id: CompactString,
     pub api_key_id: Option<CompactString>,
     pub owner_id: Option<CompactString>,
+    #[serde(default)]
+    pub group_id: Option<i64>,
     pub protocol: CompactString,
     pub model: CompactString,
     pub session_id: Option<CompactString>,

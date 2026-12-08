@@ -40,10 +40,10 @@ use crate::lease_guard::LeaseGuard;
 use crate::log_fields::{
     api_key_kind_for_log, compute_model_mismatch, extract_device_id_from_body,
     extract_session_id_from_anthropic_body, extract_session_id_from_metadata,
-    extract_upstream_error_type, flat_stop_reason_to_log, normalize_reasoning_effort,
-    reasoning_effort_of_inbound, resolve_anthropic_logged_reasoning_effort,
-    resolve_codex_logged_reasoning_effort, resolve_gemini_logged_reasoning_effort,
-    session_id_for_log,
+    extract_upstream_error_type, flat_stop_reason_to_log, group_id_for_log,
+    normalize_reasoning_effort, reasoning_effort_of_inbound,
+    resolve_anthropic_logged_reasoning_effort, resolve_codex_logged_reasoning_effort,
+    resolve_gemini_logged_reasoning_effort, session_id_for_log,
 };
 use crate::media_materialize::{RemoteImageMaterializeOptions, materialize_remote_image_sources};
 use crate::pricing::{
@@ -3289,7 +3289,7 @@ impl FailoverRunner {
             api_key_kind: Some(api_key_kind.to_owned()),
             api_key_id: Some(ctx.api_key.id.to_string()),
             user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
-            group_id: Some(1),
+            group_id: group_id_for_log(&ctx.api_key),
             via: Some(via.to_owned()),
             upstream_type: None,
             final_state: Some(via.to_owned()),
@@ -3399,7 +3399,7 @@ impl FailoverRunner {
             api_key_kind: Some(api_key_kind.to_owned()),
             api_key_id: Some(ctx.api_key.id.to_string()),
             user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
-            group_id: Some(1),
+            group_id: group_id_for_log(&ctx.api_key),
             rate_multiplier: Some(ctx.api_key.rate_multiplier),
             via: Some("rust-scheduler".to_owned()),
             upstream_type: None,
@@ -4075,6 +4075,7 @@ impl FailoverRunner {
                 request_id: ctx.request_id.clone(),
                 api_key_id: (!ctx.api_key.id.is_empty()).then(|| ctx.api_key.id.clone()),
                 owner_id: ctx.api_key.owner_id.clone(),
+                group_id: group_id_for_log(&ctx.api_key),
                 protocol: CompactString::from(ctx.endpoint_kind.log_protocol()),
                 model: CompactString::from(facts.requested_model.as_str()),
                 session_id: facts
@@ -4578,7 +4579,19 @@ impl FailoverRunner {
                 };
                 m.vm_id = Some(CompactString::from(logged_vm_id.as_str()));
                 m.account_id = Some(account_id.clone());
-                m.vm_owner_user_id = vm_rec.as_ref().and_then(|v| v.owner_id.clone());
+                m.vm_owner_user_id = self
+                    .engine()
+                    .resolve_vm_owner_user_id(Some(logged_vm_id.as_str()))
+                    .map(CompactString::from)
+                    .or_else(|| {
+                        vm_rec
+                            .as_ref()
+                            .and_then(|v| v.owner_id.as_deref())
+                            .filter(|id| {
+                                !id.is_empty() && *id != gateway_store::PLATFORM_OWNER_SENTINEL
+                            })
+                            .map(CompactString::from)
+                    });
                 m.attempt_count = attempt_idx as u32;
             });
             let sticky_switched = acquired
@@ -5057,7 +5070,10 @@ impl FailoverRunner {
                                     ),
                                     api_key_id: Some(ctx.api_key.id.to_string()),
                                     user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
-                                    group_id: Some(1),
+                                    vm_owner_user_id: self
+                                        .engine()
+                                        .resolve_vm_owner_user_id(Some(node.node_id.as_str())),
+                                    group_id: group_id_for_log(&ctx.api_key),
                                     rate_multiplier: Some(ctx.api_key.rate_multiplier),
                                     vm_id: Some(logged_vm_id.clone()),
                                     account_id: Some(slot_ctx.account_id.to_string()),
@@ -5556,7 +5572,10 @@ impl FailoverRunner {
                             api_key_kind: Some(api_key_kind_for_log(&ctx.api_key).to_owned()),
                             api_key_id: Some(ctx.api_key.id.to_string()),
                             user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
-                            group_id: Some(1),
+                            vm_owner_user_id: self
+                                .engine()
+                                .resolve_vm_owner_user_id(Some(logged_vm_id.as_str())),
+                            group_id: group_id_for_log(&ctx.api_key),
                             vm_id: Some(logged_vm_id.clone()),
                             account_id: Some(slot_ctx.account_id.to_string()),
                             final_account_id: Some(slot_ctx.account_id.to_string()),
@@ -6374,6 +6393,7 @@ impl FailoverRunner {
                         let pre_dispatch = Arc::clone(self.pre_dispatch());
                         let price_catalog = Arc::clone(self.price_catalog());
                         let observability = self.observability().cloned();
+                        let log_engine = Arc::clone(self.engine());
                         let ctx_clone = ctx.clone();
                         let req_model_str = facts.requested_model.clone();
                         let up_model_str = upstream_model.clone();
@@ -6648,6 +6668,7 @@ impl FailoverRunner {
                                 )
                             });
                             record_usage_and_billing_standalone(
+                                Some(log_engine.as_ref()),
                                 &auth_store,
                                 &log_sink,
                                 &price_catalog,
@@ -6840,6 +6861,7 @@ impl FailoverRunner {
                     let pre_dispatch = Arc::clone(self.pre_dispatch());
                     let price_catalog = Arc::clone(self.price_catalog());
                     let observability = self.observability().cloned();
+                    let log_engine = Arc::clone(self.engine());
                     let ctx_clone = ctx.clone();
                     let req_model_str = facts.requested_model.clone();
                     let up_model_str = upstream_model.clone();
@@ -7171,6 +7193,7 @@ impl FailoverRunner {
                             None
                         };
                         record_usage_and_billing_standalone(
+                            Some(log_engine.as_ref()),
                             &auth_store,
                             &log_sink,
                             &price_catalog,
@@ -8324,6 +8347,7 @@ impl FailoverRunner {
         meta: UnifiedUsageLogMeta,
     ) {
         record_usage_and_billing_standalone(
+            Some(self.engine().as_ref()),
             self.auth_store(),
             self.log_sink(),
             self.price_catalog(),
@@ -8906,6 +8930,7 @@ fn observe_stream_events_for_log(
 
 #[allow(clippy::too_many_arguments)]
 async fn record_usage_and_billing_standalone(
+    engine: Option<&scheduler_core::SchedulerEngine>,
     auth_store: &Arc<dyn gateway_store::AuthStore>,
     log_sink: &Arc<dyn gateway_store::LogSink>,
     price_catalog: &Arc<PriceCatalog>,
@@ -9041,7 +9066,14 @@ async fn record_usage_and_billing_standalone(
         api_key_kind: Some(api_key_kind_for_log(&ctx.api_key).to_owned()),
         api_key_id: Some(ctx.api_key.id.to_string()),
         user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
-        group_id: Some(1),
+        vm_owner_user_id: engine.and_then(|e| {
+            e.resolve_vm_owner_user_id(
+                (!logged_vm_id.is_empty())
+                    .then_some(logged_vm_id.as_str())
+                    .or(Some(slot_id)),
+            )
+        }),
+        group_id: group_id_for_log(&ctx.api_key),
         vm_id: (!logged_vm_id.is_empty()).then_some(logged_vm_id),
         account_id: Some(account_id.to_owned()),
         final_account_id: Some(account_id.to_owned()),
@@ -9972,6 +10004,69 @@ mod tests {
         let log_sink_dyn: Arc<dyn gateway_store::LogSink> = log_sink.clone();
         let auth_store: Arc<dyn gateway_store::AuthStore> = Arc::new(NoopAuthStore);
         let price_catalog = Arc::new(crate::pricing::PriceCatalog::new());
+        let test_engine =
+            scheduler_core::SchedulerEngine::new(scheduler_core::EngineOptions::default());
+        let make_test_node = |key: &str,
+                              ntype: NodeType,
+                              nid: &str,
+                              prov: scheduler_proto::Provider,
+                              owner: Option<&str>| {
+            scheduler_proto::BackendNodeConfig {
+                node_key: CompactString::from(key),
+                node_type: ntype,
+                node_id: CompactString::from(nid),
+                provider: prov,
+                protocol: None,
+                owner_id: owner.map(CompactString::from),
+                plan_tier: None,
+                weight_tier_mode: scheduler_proto::WeightTierMode::Manual,
+                weight_tier: 5,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: scheduler_proto::NodeCapacityConfig::default(),
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+            }
+        };
+        test_engine.bootstrap(scheduler_proto::BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-log-test"),
+            role: scheduler_proto::Role::Leader,
+            config_version: Some(1),
+            config_snapshot: scheduler_proto::ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![
+                    make_test_node(
+                        "claude_vm:vm-a-01",
+                        NodeType::ClaudeVm,
+                        "vm-a-01",
+                        scheduler_proto::Provider::Anthropic,
+                        Some("tenant-claude-1"),
+                    ),
+                    make_test_node(
+                        "codex_vm:vm-c-01",
+                        NodeType::CodexVm,
+                        "vm-c-01",
+                        scheduler_proto::Provider::Openai,
+                        Some("__platform__"),
+                    ),
+                    make_test_node(
+                        "gemini_env:gemini-1",
+                        NodeType::GeminiEnv,
+                        "gemini-1",
+                        scheduler_proto::Provider::Google,
+                        Some("tenant-gem-2"),
+                    ),
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
 
         // 1. Anthropic / crag-uds HTTP 200 row: upstream_type=None, via="crag-uds",
         //    final_state="verified", outbound_session_id + reasoning_effort + device + UA populated.
@@ -10005,6 +10100,7 @@ mod tests {
             ..Default::default()
         };
         record_usage_and_billing_standalone(
+            Some(&test_engine),
             &auth_store,
             &log_sink_dyn,
             &price_catalog,
@@ -10060,6 +10156,7 @@ mod tests {
             enabled_platforms: EnabledTargetPlatforms::all(),
         };
         record_usage_and_billing_standalone(
+            Some(&test_engine),
             &auth_store,
             &log_sink_dyn,
             &price_catalog,
@@ -10104,6 +10201,7 @@ mod tests {
             api_key: gateway_store::ApiKeyAuthRecord {
                 id: CompactString::const_new("key-gem-1"),
                 rate_multiplier: 1.0,
+                tier_policy: Some(json!({ "group_id": 2 })),
                 ..Default::default()
             },
             endpoint_kind: InboundEndpointKind::Gemini {
@@ -10119,6 +10217,7 @@ mod tests {
             enabled_platforms: EnabledTargetPlatforms::all(),
         };
         record_usage_and_billing_standalone(
+            Some(&test_engine),
             &auth_store,
             &log_sink_dyn,
             &price_catalog,
@@ -10185,6 +10284,7 @@ mod tests {
         assert_eq!(r_crag.generation_ms, Some(1250));
         assert_eq!(r_crag.log_mode.as_deref(), Some("normal"));
         assert_eq!(r_crag.group_id, Some(1));
+        assert_eq!(r_crag.vm_owner_user_id.as_deref(), Some("tenant-claude-1"));
         assert_eq!(r_crag.api_key_kind.as_deref(), Some("managed"));
 
         let r_codex = &rows[1];
@@ -10198,6 +10298,8 @@ mod tests {
         );
         assert_eq!(r_codex.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(r_codex.api_key_kind.as_deref(), Some("master"));
+        assert_eq!(r_codex.group_id, Some(1));
+        assert_eq!(r_codex.vm_owner_user_id, None);
 
         let r_gem = &rows[2];
         assert_eq!(r_gem.vm_id.as_deref(), Some("gemini:gemini-1"));
@@ -10220,6 +10322,8 @@ mod tests {
         );
         assert_eq!(r_gem.reasoning_effort.as_deref(), Some("medium"));
         assert_eq!(r_gem.model_mismatch, Some(0));
+        assert_eq!(r_gem.group_id, Some(2));
+        assert_eq!(r_gem.vm_owner_user_id.as_deref(), Some("tenant-gem-2"));
 
         let attempts = log_sink.take_attempt_rows();
         assert_eq!(
@@ -10296,6 +10400,7 @@ mod tests {
             ..Default::default()
         };
         record_usage_and_billing_standalone(
+            Some(&test_engine),
             &auth_store,
             &log_sink_dyn,
             &price_catalog,
@@ -10318,6 +10423,7 @@ mod tests {
         )
         .await;
         record_usage_and_billing_standalone(
+            Some(&test_engine),
             &auth_store,
             &log_sink_dyn,
             &price_catalog,

@@ -6551,6 +6551,7 @@ mod tests {
             id: CompactString::const_new("key_blocked_403"),
             owner_id: Some(CompactString::const_new("user_blocked_403")),
             rate_multiplier: 1.5,
+            tier_policy: Some(json!({ "group_id": 7 })),
             ..ApiKeyAuthRecord::default()
         };
         let out = runner
@@ -6600,6 +6601,8 @@ mod tests {
         assert_eq!(row.via.as_deref(), Some("crag-uds"));
         assert_eq!(row.upstream_type, None);
         assert_eq!(row.user_id.as_deref(), Some("user_blocked_403"));
+        assert_eq!(row.vm_owner_user_id.as_deref(), Some("user_blocked_403"));
+        assert_eq!(row.group_id, Some(7));
         assert_eq!(row.ip_address.as_deref(), Some("198.51.100.7"));
         assert_eq!(row.inbound_device_id.as_deref(), Some("dev-blocked-403"));
 
