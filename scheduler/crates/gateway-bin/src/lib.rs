@@ -545,7 +545,7 @@ mod tests {
         assert_eq!(body["worker_threads"], 8);
         assert_eq!(body["inflight_streams"], 1);
         assert_eq!(body["active_leases"], 0);
-        assert_eq!(body["db_driver"], "sqlite");
+        assert_eq!(body["db_driver"], "postgres");
         assert_eq!(body["redis_connected"], false);
         assert_eq!(body["log_queue_depth"], 0);
         assert_eq!(body["billing_pending"], 0);
@@ -606,7 +606,7 @@ mod tests {
         assert_eq!(body["worker_threads"], 4);
         assert_eq!(body["active_leases"], 0);
         assert_eq!(body["inflight_streams"], 0);
-        assert_eq!(body["db_driver"], "sqlite");
+        assert_eq!(body["db_driver"], "postgres");
 
         host.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
@@ -617,27 +617,34 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("kin-gw-wired-rt-test-{}", std::process::id()));
         let data_dir = tmp.join("data");
         let _ = std::fs::create_dir_all(&data_dir);
+        let db_url = std::env::var("TEST_PG_URL")
+            .or_else(|_| std::env::var("VM2API_TEST_PG_URL"))
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "postgresql://vm2api:test@127.0.0.1:1/vm2api".to_owned());
         let cfg = GatewayConfig {
             project_root: tmp.clone(),
             data_dir,
             routing_file: tmp.join("config").join("routing.json"),
-            db_driver: gateway_store::DbBackend::Sqlite,
-            database_url: None,
+            db_driver: gateway_store::DbBackend::Postgres,
+            database_url: Some(db_url),
+            pg_connect_timeout_ms: 1_000,
             redis_url: None,
+            redis_state_url: None,
             ..GatewayConfig::default()
         };
 
         let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
         let mut runtime = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
             .await
-            .expect("sqlite WiredGatewayRuntime should open");
+            .expect("postgres WiredGatewayRuntime should open");
 
         let names = runtime.background_task_names();
         assert!(names.contains(&"billing_flusher"));
         assert!(names.contains(&"log_sink_flusher"));
         assert!(names.contains(&"risk_snapshot_refresher"));
         assert!(names.contains(&"runtime_view_watcher"));
-        assert!(!names.contains(&"pg_notify_listener"));
+        assert!(names.contains(&"pg_notify_listener"));
 
         let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
         let collector = GatewayStatsCollector {
@@ -649,9 +656,11 @@ mod tests {
             background_tasks: Arc::new(names),
         };
         let snap = collector.snapshot();
-        assert_eq!(snap.db_driver, gateway_store::DbBackend::Sqlite);
+        assert_eq!(snap.db_driver, gateway_store::DbBackend::Postgres);
         assert!(!snap.redis_configured);
         assert!(!snap.redis_connected);
+        assert!(!snap.redis_state_configured);
+        assert!(!snap.redis_state_separate);
         assert_eq!(snap.billing_pending, 0);
 
         runtime

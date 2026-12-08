@@ -47,7 +47,12 @@ pub struct GatewayStatsResponse {
     pub redis_configured: bool,
     pub redis_connected: bool,
     pub redis_circuit_open: bool,
+    pub redis_state_configured: bool,
+    pub redis_state_connected: bool,
+    pub redis_state_circuit_open: bool,
+    pub redis_state_separate: bool,
     pub l2_errors: u64,
+    pub state_l2_errors: u64,
     pub log_queue_depth: usize,
     pub log_inflight: usize,
     pub billing_pending: usize,
@@ -98,7 +103,12 @@ impl GatewayStatsCollector {
             redis_configured: store_stats.redis_configured,
             redis_connected: store_stats.redis_connected,
             redis_circuit_open: store_stats.redis_circuit_open,
+            redis_state_configured: store_stats.redis_state_configured,
+            redis_state_connected: store_stats.redis_state_connected,
+            redis_state_circuit_open: store_stats.redis_state_circuit_open,
+            redis_state_separate: store_stats.redis_state_separate,
             l2_errors: store_stats.l2_errors,
+            state_l2_errors: store_stats.state_l2_errors,
             log_queue_depth: store_stats.log_queue_depth,
             log_inflight: store_stats.log_inflight,
             billing_pending: store_stats.billing_pending,
@@ -900,7 +910,7 @@ impl WiredGatewayRuntime {
             }
         }
 
-        // 3. Redis 8 Pub/Sub invalidation subscriber + circuit-breaker reconnect supervisor.
+        // 3. Redis 8 Pub/Sub invalidation subscriber (cache Redis) + dual-slot reconnect supervisor.
         if let Some(ref redis_url) = cfg.redis_url {
             let redis_sub = spawn_redis_invalidation_subscriber(
                 redis_url.clone(),
@@ -909,7 +919,8 @@ impl WiredGatewayRuntime {
             );
             bg_tasks.push(("redis_invalidation_subscriber", redis_sub));
             task_names.push("redis_invalidation_subscriber");
-
+        }
+        if store.cache.is_redis_configured() || store.cache.is_state_redis_configured() {
             let redis_sup =
                 spawn_redis_reconnect_supervisor(Arc::clone(&store.cache), shutdown_tx.subscribe());
             bg_tasks.push(("redis_reconnect_supervisor", redis_sup));

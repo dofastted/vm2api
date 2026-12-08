@@ -73,7 +73,6 @@ notify = "7"
 redis = { version = "0.29", features = ["tokio-comp", "connection-manager", "script"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls", "socks", "stream", "json"] }
-rusqlite = { version = "0.34", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "1"
 thiserror = "2"

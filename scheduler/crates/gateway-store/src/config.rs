@@ -1,5 +1,8 @@
+use crate::error::StoreError;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+pub const SQLITE_REMOVED_ERROR: &str = "SQLite runtime was removed in v2.0.0; migrate to PostgreSQL 18 via `deploy/install.sh upgrade --migrate-pg` or stay pinned on SQLITE_LAST_TAG (`--keep-sqlite`).";
 
 pub const DEFAULT_PG_POOL_MAX: usize = 32;
 pub const MIN_PG_POOL_MAX: usize = 4;
@@ -35,9 +38,25 @@ fn default_redis_connect_timeout_ms() -> u64 {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DbBackend {
-    Postgres,
     #[default]
-    Sqlite,
+    Postgres,
+}
+
+/// Panel session backing mode matching `src/lib/core/security.mjs` (`VM2API_SESSION_STORE`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PanelSessionStoreMode {
+    #[default]
+    Redis,
+    File,
+}
+
+/// Configured env-admin identity metadata matching `getPanelAdmin()` without retaining
+/// the plaintext password in memory.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PanelAdminConfig {
+    pub username: String,
+    pub password_configured: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -47,6 +66,8 @@ pub struct StoreConfig {
     pub db_driver: DbBackend,
     pub database_url: Option<String>,
     pub redis_url: Option<String>,
+    #[serde(default)]
+    pub redis_state_url: Option<String>,
     pub routing_file: PathBuf,
     #[serde(default = "default_pg_pool_max")]
     pub pg_pool_max: usize,
@@ -65,9 +86,10 @@ impl Default for StoreConfig {
         Self {
             project_root: PathBuf::from("."),
             data_dir: PathBuf::from("data"),
-            db_driver: DbBackend::Sqlite,
+            db_driver: DbBackend::Postgres,
             database_url: None,
             redis_url: None,
+            redis_state_url: None,
             routing_file: PathBuf::from("config/routing.json"),
             pg_pool_max: DEFAULT_PG_POOL_MAX,
             pg_connect_timeout_ms: DEFAULT_PG_CONNECT_TIMEOUT_MS,
@@ -220,27 +242,80 @@ where
     Some(format!("{scheme}://{auth}{host}:{port}/{db}"))
 }
 
-/// Resolve active database driver (`postgres` / `sqlite`) from env, matching `resolveDbDriver`.
-pub fn resolve_db_driver_from_env(database_url: Option<&str>) -> DbBackend {
-    resolve_db_driver_from_lookup(env_get, database_url)
+/// Resolve optional dedicated stateful Redis (`redis-state`) connection URL from environment
+/// variables, aligned 1:1 with Node's `REDIS_STATE_URL` contract.
+/// Returns `None` when `VM2API_REDIS_DISABLED` is truthy or no dedicated state Redis URL/host
+/// is configured (in which case `GatewayCache` reuses the primary `REDIS_URL` connection).
+pub fn resolve_redis_state_url_from_env() -> Option<String> {
+    resolve_redis_state_url_from_lookup(env_get)
 }
 
-pub fn resolve_db_driver_from_lookup<F>(get: F, database_url: Option<&str>) -> DbBackend
+pub fn resolve_redis_state_url_from_lookup<F>(get: F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if parse_bool_flag(get("VM2API_REDIS_DISABLED").as_deref(), false) {
+        return None;
+    }
+
+    if let Some(url) = first_non_empty(&get, &["VM2API_REDIS_STATE_URL", "REDIS_STATE_URL"]) {
+        return Some(url);
+    }
+
+    let host = first_non_empty(&get, &["VM2API_REDIS_STATE_HOST", "REDIS_STATE_HOST"])?;
+    let port = parse_u64_clamped(
+        first_non_empty(&get, &["VM2API_REDIS_STATE_PORT", "REDIS_STATE_PORT"]).as_deref(),
+        DEFAULT_REDIS_PORT as u64,
+        1,
+        65_535,
+    ) as u16;
+    let password = first_non_empty(
+        &get,
+        &["VM2API_REDIS_STATE_PASSWORD", "REDIS_STATE_PASSWORD"],
+    );
+    let db = parse_u64_clamped(
+        first_non_empty(&get, &["VM2API_REDIS_STATE_DB", "REDIS_STATE_DB"]).as_deref(),
+        0,
+        0,
+        15,
+    );
+    let tls_raw = first_non_empty(
+        &get,
+        &["VM2API_REDIS_STATE_ENABLE_TLS", "REDIS_STATE_ENABLE_TLS"],
+    );
+    let tls = parse_bool_flag(tls_raw.as_deref(), false);
+    let scheme = if tls { "rediss" } else { "redis" };
+    let auth = match password {
+        Some(pass) => format!(":{}@", percent_encode_userinfo(&pass)),
+        None => String::new(),
+    };
+    Some(format!("{scheme}://{auth}{host}:{port}/{db}"))
+}
+
+/// Resolve active database driver (`postgres` only) from env, matching `resolveDbDriver`.
+/// Rejects explicit `sqlite` / `sqlite3` selection fail-closed with [`SQLITE_REMOVED_ERROR`].
+pub fn resolve_db_driver_from_env() -> Result<DbBackend, StoreError> {
+    resolve_db_driver_from_lookup(env_get)
+}
+
+pub fn resolve_db_driver_from_lookup<F>(get: F) -> Result<DbBackend, StoreError>
 where
     F: Fn(&str) -> Option<String>,
 {
     if let Some(raw) = first_non_empty(&get, &["VM2API_DB_DRIVER", "DB_DRIVER"]) {
         match raw.to_ascii_lowercase().as_str() {
-            "postgres" | "postgresql" | "pg" => return DbBackend::Postgres,
-            "sqlite" | "sqlite3" => return DbBackend::Sqlite,
-            _ => {}
+            "postgres" | "postgresql" | "pg" => return Ok(DbBackend::Postgres),
+            "sqlite" | "sqlite3" => {
+                return Err(StoreError::Config(SQLITE_REMOVED_ERROR.to_string()));
+            }
+            other => {
+                return Err(StoreError::Config(format!(
+                    "unsupported database driver '{other}'; only PostgreSQL 18 ('postgres') is supported ({SQLITE_REMOVED_ERROR})"
+                )));
+            }
         }
     }
-    if database_url.is_some_and(|u| !u.trim().is_empty()) {
-        DbBackend::Postgres
-    } else {
-        DbBackend::Sqlite
-    }
+    Ok(DbBackend::Postgres)
 }
 
 /// Resolve PG pool max connections (`VM2API_PG_POOL_MAX` / `VM2API_DB_MAX_OPEN_CONNS` /
@@ -299,4 +374,47 @@ pub fn resolve_redis_connect_timeout_ms_from_env() -> u64 {
         500,
         30_000,
     )
+}
+
+/// Resolve panel session store switch matching `src/lib/core/security.mjs`
+/// (`VM2API_SESSION_STORE=file|redis`, default `redis`).
+pub fn resolve_panel_session_store_mode_from_env() -> PanelSessionStoreMode {
+    resolve_panel_session_store_mode_from_lookup(env_get)
+}
+
+pub fn resolve_panel_session_store_mode_from_lookup<F>(get: F) -> PanelSessionStoreMode
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match first_non_empty(&get, &["VM2API_SESSION_STORE"])
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("file") => PanelSessionStoreMode::File,
+        _ => PanelSessionStoreMode::Redis,
+    }
+}
+
+/// Resolve configured env-admin metadata matching `src/lib/core/security.mjs` (`getPanelAdmin`),
+/// without retaining the plaintext password in memory.
+pub fn resolve_panel_admin_from_env() -> PanelAdminConfig {
+    resolve_panel_admin_from_lookup(env_get)
+}
+
+pub fn resolve_panel_admin_from_lookup<F>(get: F) -> PanelAdminConfig
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let username = ["VM2API_ADMIN_USER", "KIN_ADMIN_USER"]
+        .iter()
+        .find_map(|k| get(k).filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| "admin".to_string());
+    let password_configured = ["VM2API_ADMIN_PASSWORD", "KIN_ADMIN_PASSWORD"]
+        .iter()
+        .any(|k| get(k).is_some_and(|v| !v.is_empty()));
+    PanelAdminConfig {
+        username,
+        password_configured,
+    }
 }

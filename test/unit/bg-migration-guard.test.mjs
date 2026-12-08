@@ -600,3 +600,101 @@ test('bg-deploy.sh restarts the old leader when it stopped its jobs but did not 
     }
   }
 })
+
+test('028_panel_sessions.sql is strictly blue-green additive at 5M rows with no DML', () => {
+  const name = '028_panel_sessions.sql'
+  const sql = fs.readFileSync(path.join(PG_MIG_DIR, name), 'utf8')
+  const stmts = splitStatements(sql)
+  assert.equal(stmts.length, 3, 'expected CREATE TABLE + 2 CREATE INDEX statements')
+  assert.doesNotMatch(sql, /\b(?:UPDATE|INSERT|DELETE|DROP|TRUNCATE)\b/i)
+  for (const col of [
+    'token_hash',
+    'username',
+    'role',
+    'user_id',
+    'buyer_json',
+    'expires_at',
+    'created_at',
+    'updated_at',
+  ]) {
+    assert.match(sql, new RegExp(`\\b${col}\\b`), `missing column ${col}`)
+  }
+  const verdict = checkAdditive({
+    engine: 'postgres',
+    files: [{ name, sql }],
+    tableExists: (t) => t !== 'panel_sessions',
+    rowCount: () => 5_000_000,
+    indexMaxRows: 0,
+  })
+  assert.equal(verdict.additive, true, JSON.stringify(verdict.reasons))
+  assert.deepEqual(verdict.reasons, [])
+})
+
+test('live PG18 accepts 028_panel_sessions.sql via migration-guard CLI and applies 025 -> 028 cleanly', {
+  skip: !PG_URL,
+}, async (t) => {
+  const { applyPgMigrations } = await import('../../src/lib/db/pg/migrations-runner.mjs')
+  await withPgTestSchema(
+    async (schemaUrl) => {
+      const cli = runCli(ROOT, ['028_panel_sessions.sql'], {
+        DATABASE_URL: schemaUrl,
+        BG_MIGRATION_INDEX_MAX_ROWS: '0',
+      })
+      assert.equal(cli.status, 0, `stdout=${cli.stdout}\nstderr=${cli.stderr}`)
+
+      // Copy shipped migrations excluding 027_* to prove gap tolerance, then apply cleanly.
+      const migDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-mig-gap-'))
+      t.after(() => fs.rmSync(migDir, { recursive: true, force: true }))
+      for (const f of fs.readdirSync(PG_MIG_DIR)) {
+        if (/^\d+.*\.sql$/.test(f) && !f.startsWith('027_')) {
+          fs.copyFileSync(path.join(PG_MIG_DIR, f), path.join(migDir, f))
+        }
+      }
+
+      const pool = new pg.Pool({ connectionString: schemaUrl, max: 2 })
+      try {
+        await applyPgMigrations(pool, { migrationsDir: migDir })
+        // Idempotent second run with same gap.
+        await applyPgMigrations(pool, { migrationsDir: migDir })
+
+        const versions = (
+          await pool.query(
+            "SELECT version FROM schema_migrations WHERE version IN ('025', '026', '027', '028') ORDER BY version",
+          )
+        ).rows.map((r) => r.version)
+        assert.deepEqual(versions, ['025', '026', '028'])
+
+        const cols = (
+          await pool.query(
+            `SELECT column_name FROM information_schema.columns
+             WHERE table_schema = current_schema() AND table_name = 'panel_sessions'
+             ORDER BY ordinal_position`,
+          )
+        ).rows.map((r) => r.column_name)
+        assert.deepEqual(cols, [
+          'token_hash',
+          'username',
+          'role',
+          'user_id',
+          'buyer_json',
+          'expires_at',
+          'created_at',
+          'updated_at',
+        ])
+
+        const idxs = (
+          await pool.query(
+            `SELECT indexname FROM pg_indexes
+             WHERE schemaname = current_schema() AND tablename = 'panel_sessions'
+             ORDER BY indexname`,
+          )
+        ).rows.map((r) => r.indexname)
+        assert.ok(idxs.includes('idx_panel_sessions_username'), JSON.stringify(idxs))
+        assert.ok(idxs.includes('idx_panel_sessions_expires_at'), JSON.stringify(idxs))
+      } finally {
+        await pool.end()
+      }
+    },
+    { baseUrl: PG_URL },
+  )
+})

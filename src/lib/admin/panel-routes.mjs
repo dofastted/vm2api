@@ -13,13 +13,13 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import {
   verifyPanelLogin,
-  createPanelSession,
+  createPanelSessionAsync,
   extractPanelToken,
   panelSessionCookie,
   panelCookieSecure,
   clearPanelSessionCookie,
-  revokePanelSession,
-  revokePanelSessionsForUser,
+  revokePanelSessionAsync,
+  revokeUserSessionsAsync,
   getPanelAdmin,
 } from '../core/security.mjs'
 import {
@@ -2814,7 +2814,7 @@ export function createPanelHandler(ctx) {
     // ========== Panel login (public) ==========
     // Hands out the session cookie. Shared by the password-only path and by the
     // second step of two-factor sign-in, which has no password to replay.
-    const grantPanelSession = (authed, { password = '' } = {}) => {
+    const grantPanelSession = async (authed, { password = '' } = {}) => {
       let buyerId = authed?.id
       if (authed.source === 'env' && password) {
         try {
@@ -2822,7 +2822,7 @@ export function createPanelHandler(ctx) {
         } catch {}
       }
       const buyer = buyerId ? { id: buyerId } : authed.source === 'env' ? { configuredAdmin: true } : undefined
-      const token = createPanelSession(authed.username, { role: authed.role, buyer })
+      const token = await createPanelSessionAsync(authed.username, { role: authed.role, buyer, userId: buyerId })
       const secure = panelCookieSecure(req)
       res.setHeader('Set-Cookie', panelSessionCookie(token, { secure }))
       const me = { user: authed.username, role: authed.role }
@@ -2914,7 +2914,7 @@ export function createPanelHandler(ctx) {
     }
     if (req.method === 'POST' && p === '/api/panel/logout') {
       const tok = extractPanelToken(req)
-      if (tok) revokePanelSession(tok)
+      if (tok) await revokePanelSessionAsync(tok)
       const secure = panelCookieSecure(req)
       res.setHeader('Set-Cookie', clearPanelSessionCookie({ secure }))
       return json(res, 200, { ok: true })
@@ -3013,7 +3013,7 @@ export function createPanelHandler(ctx) {
             const body = await readBody(req, 4096).catch(() => ({}))
             const result = confirmTwoFactorSetup(self, body?.code || body?.totp || body?.otp || '')
             // Other sessions were opened without a second factor; make them re-authenticate.
-            revokePanelSessionsForUser(self, { exceptToken: extractPanelToken(req) })
+            await revokeUserSessionsAsync(self, { exceptToken: extractPanelToken(req) })
             return json(res, 200, panel.ok({ ...twoFactorStatus(self), ...result }))
           }
           if (req.method === 'POST' && p === '/api/panel/2fa/disable') {
@@ -3392,9 +3392,9 @@ export function createPanelHandler(ctx) {
           if (!rec) return json(res, 404, { ok: false, error: { message: 'user not found' } })
           // Sessions cache the role from login time, so a role or enable change must log them out.
           if (before && (before.role !== rec.role || !!before.enabled !== !!rec.enabled)) {
-            revokePanelSessionsForUser(rec.username)
+            await revokeUserSessionsAsync(rec.username)
           } else if (body?.password) {
-            revokePanelSessionsForUser(rec.username, { exceptToken: extractPanelToken(req) })
+            await revokeUserSessionsAsync(rec.username, { exceptToken: extractPanelToken(req) })
           }
           return json(res, 200, panel.ok({ item: publicUserView(rec) }))
         } catch (e) {
@@ -3415,7 +3415,7 @@ export function createPanelHandler(ctx) {
               ? await panelUsers.removeAsync(id, { actorId: req.panelUserId })
               : panelUsers.remove(id, { actorId: req.panelUserId })
           if (!ok) return json(res, 404, { ok: false, error: { message: 'user not found' } })
-          if (existing?.username) revokePanelSessionsForUser(existing.username)
+          if (existing?.username) await revokeUserSessionsAsync(existing.username)
           return json(res, 200, { ok: true, deleted: id })
         } catch (e) {
           const status = e.code === 'last_admin' || e.code === 'self_delete' ? 409 : 400
@@ -3435,7 +3435,7 @@ export function createPanelHandler(ctx) {
         const reset = await disableTwoFactorAsync(target.username)
         // Sessions predating the reset keep a second factor the account no
         // longer has; make the user sign in again.
-        revokePanelSessionsForUser(target.username)
+        await revokeUserSessionsAsync(target.username)
         return json(res, 200, panel.ok({ username: target.username, reset }))
       }
       if (req.method === 'GET' && p === '/api/panel/vm-pools') {

@@ -25,7 +25,6 @@ use tokio_postgres::types::ToSql;
 pub const DEFAULT_LOG_BATCH_SIZE: usize = 256;
 pub const DEFAULT_LOG_MAX_PENDING: usize = 20_000;
 pub const DEFAULT_PG_FLUSH_INTERVAL_MS: u64 = 200;
-pub const DEFAULT_SQLITE_FLUSH_INTERVAL_MS: u64 = 50;
 
 const LIVE_INFLIGHT_ZSET_KEY: &str = "live:inflight";
 const LIVE_REQ_KEY_PREFIX: &str = "live:req:";
@@ -68,6 +67,18 @@ if recentJson ~= '' then
 end
 
 return removed
+"#;
+
+// Exact Lua parity with `DECR_SESSION_CONC_LUA` in `src/lib/cache/live-log-cache.mjs`:
+// atomically decrements `live:sess:conc:{sess}` on dedicated `redis-state` and DELs when <= 0.
+const DECR_SESSION_CONC_LUA: &str = r#"
+local sessConcKey = KEYS[1]
+local next = redis.call('DECR', sessConcKey)
+if next <= 0 then
+  redis.call('DEL', sessConcKey)
+  return 0
+end
+return next
 "#;
 
 /// Exact 77 columns matching `USAGE_LOG_COLUMN_SPECS` in `src/lib/db/pg/pg-log-writer.mjs`.
@@ -581,15 +592,6 @@ impl Default for LogSinkConfig {
     }
 }
 
-impl LogSinkConfig {
-    pub fn for_sqlite() -> Self {
-        Self {
-            flush_interval: Duration::from_millis(DEFAULT_SQLITE_FLUSH_INTERVAL_MS),
-            ..Self::default()
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LogSinkStats {
     pub pending_usage: usize,
@@ -710,9 +712,69 @@ fn format_live_inflight_json(req_id: &str, meta: &InflightMeta, started_at_ms: u
     .to_string()
 }
 
+fn schedule_stale_finishes(
+    inflight: &DashMap<CompactString, InflightMeta>,
+    flushed_in_redis: &HashSet<String>,
+    flushed_sessions: &HashMap<String, String>,
+    pending_recent: &mut HashMap<String, (u64, String)>,
+    target: &mut HashMap<String, LiveInflightOp>,
+) {
+    let mut stale_ids: HashSet<String> = flushed_in_redis
+        .iter()
+        .filter(|id| !inflight.contains_key(id.as_str()))
+        .cloned()
+        .collect();
+    for id in flushed_sessions.keys() {
+        if !inflight.contains_key(id.as_str()) {
+            stale_ids.insert(id.clone());
+        }
+    }
+    for id in stale_ids {
+        let sess = flushed_sessions.get(&id).cloned();
+        let recent = pending_recent.remove(&id);
+        match target.get_mut(&id) {
+            Some(LiveInflightOp::Finish {
+                session_key: existing_sess,
+                recent: existing_recent,
+            }) => {
+                if existing_sess.is_none() {
+                    *existing_sess = sess;
+                }
+                if existing_recent.is_none() {
+                    *existing_recent = recent;
+                }
+            }
+            Some(LiveInflightOp::RecentOnly {
+                completed_at_ms,
+                payload_json,
+            }) => {
+                let upgraded_recent = Some((*completed_at_ms, std::mem::take(payload_json)));
+                target.insert(
+                    id,
+                    LiveInflightOp::Finish {
+                        session_key: sess,
+                        recent: upgraded_recent.or(recent),
+                    },
+                );
+            }
+            None => {
+                target.insert(
+                    id,
+                    LiveInflightOp::Finish {
+                        session_key: sess,
+                        recent,
+                    },
+                );
+            }
+            Some(LiveInflightOp::Start { .. }) => {}
+        }
+    }
+}
+
 /// Concrete async `LogSink` supporting PG18 (`UNNEST` with `SET LOCAL synchronous_commit = off`,
-/// debug `SAVEPOINT` isolation, and poison-row fallback), SQLite WAL single-writer actor, and
-/// optional micro-batched Redis `live:inflight` / `live:req:*` synchronization aligned with Node.
+/// debug `SAVEPOINT` isolation, and poison-row fallback) and optional micro-batched Redis
+/// `live:inflight` / `live:req:*` / `live:recent` (`redis-cache`) + `live:sess:conc:*`
+/// (`redis-state`) synchronization aligned with Node.
 pub struct GatewayLogSink {
     db: StoreDatabase,
     cache: Option<Arc<GatewayCache>>,
@@ -799,7 +861,12 @@ impl GatewayLogSink {
         }
     }
 
-    /// Flush all coalesced `live:inflight` / `live:req:*` operations to Redis in one pipeline.
+    /// Flush all coalesced live request operations to Redis in micro-batched pipelines.
+    /// - Single-Redis mode: single atomic pipeline (`FINISH_REQUEST_LUA` with `hasSess=1`).
+    /// - Dual-Redis mode (`REDIS_STATE_URL` distinct from `REDIS_URL`): routes `live:inflight`,
+    ///   `live:req:*`, `live:recent`, `live:recent:req:*` to `redis-cache` (`hasSess=0`) and
+    ///   `live:sess:conc:*` to `redis-state` (`INCR`/`EXPIRE` + `DECR_SESSION_CONC_LUA`).
+    ///
     /// Fail-open: returns 0 without blocking when Redis is absent or circuit breaker is open.
     pub async fn flush_live_inflight(&self) -> usize {
         let _guard = self.live_flush_lock.lock().await;
@@ -809,6 +876,9 @@ impl GatewayLogSink {
             state.pending_recent.clear();
             return 0;
         };
+        if cache.has_separate_state_redis() {
+            return self.flush_live_inflight_split(cache).await;
+        }
         let Some(mut conn) = cache.redis_connection() else {
             // Redis unavailable / circuit open: drop pending Start/recent ops to prevent unbounded
             // memory growth during an outage, but preserve `flushed_in_redis` + `flushed_sessions`
@@ -824,53 +894,19 @@ impl GatewayLogSink {
             let mut ops = std::mem::take(&mut state.pending);
             // Re-schedule Finish for any ID previously flushed to Redis that is no longer
             // locally in-flight (e.g. completed while Redis was restarting / circuit was open).
-            let stale_ids: Vec<String> = state
-                .flushed_in_redis
-                .iter()
-                .filter(|id| !self.inflight.contains_key(id.as_str()))
-                .cloned()
-                .collect();
-            for id in stale_ids {
-                let sess = state.flushed_sessions.get(&id).cloned();
-                let recent = state.pending_recent.remove(&id);
-                match ops.get_mut(&id) {
-                    Some(LiveInflightOp::Finish {
-                        session_key: existing_sess,
-                        recent: existing_recent,
-                    }) => {
-                        if existing_sess.is_none() {
-                            *existing_sess = sess;
-                        }
-                        if existing_recent.is_none() {
-                            *existing_recent = recent;
-                        }
-                    }
-                    Some(LiveInflightOp::RecentOnly {
-                        completed_at_ms,
-                        payload_json,
-                    }) => {
-                        let upgraded_recent =
-                            Some((*completed_at_ms, std::mem::take(payload_json)));
-                        ops.insert(
-                            id,
-                            LiveInflightOp::Finish {
-                                session_key: sess,
-                                recent: upgraded_recent.or(recent),
-                            },
-                        );
-                    }
-                    None => {
-                        ops.insert(
-                            id,
-                            LiveInflightOp::Finish {
-                                session_key: sess,
-                                recent,
-                            },
-                        );
-                    }
-                    Some(LiveInflightOp::Start { .. }) => {}
-                }
-            }
+            let LiveSyncState {
+                ref flushed_in_redis,
+                ref flushed_sessions,
+                ref mut pending_recent,
+                ..
+            } = *state;
+            schedule_stale_finishes(
+                &self.inflight,
+                flushed_in_redis,
+                flushed_sessions,
+                pending_recent,
+                &mut ops,
+            );
             if ops.is_empty() {
                 return 0;
             }
@@ -1103,6 +1139,348 @@ impl GatewayLogSink {
         }
     }
 
+    async fn flush_live_inflight_split(&self, cache: &GatewayCache) -> usize {
+        let cache_conn = cache.redis_connection();
+        let state_conn = cache.state_redis_connection();
+        if cache_conn.is_none() && state_conn.is_none() {
+            let mut state = self.live_sync.lock();
+            state.pending.clear();
+            state.pending_recent.clear();
+            return 0;
+        }
+        let now_ms = current_time_ms();
+        let (
+            ops,
+            already_flushed_inflight,
+            already_incremented_sessions,
+            last_trim_ms,
+            prev_recent_writes,
+        ) = {
+            let mut state = self.live_sync.lock();
+            let mut ops = std::mem::take(&mut state.pending);
+            let LiveSyncState {
+                ref flushed_in_redis,
+                ref flushed_sessions,
+                ref mut pending_recent,
+                ..
+            } = *state;
+            schedule_stale_finishes(
+                &self.inflight,
+                flushed_in_redis,
+                flushed_sessions,
+                pending_recent,
+                &mut ops,
+            );
+            if ops.is_empty() {
+                return 0;
+            }
+            let already_inf: HashSet<String> = ops
+                .keys()
+                .filter(|id| state.flushed_in_redis.contains(id.as_str()))
+                .cloned()
+                .collect();
+            let already_inc: HashSet<String> = ops
+                .keys()
+                .filter(|id| state.flushed_sessions.contains_key(id.as_str()))
+                .cloned()
+                .collect();
+            (
+                ops,
+                already_inf,
+                already_inc,
+                state.last_recent_trim_ms,
+                state.recent_writes_since_trim,
+            )
+        };
+        let count = ops.len();
+
+        let inflight_zset = cache.redis_key(LIVE_INFLIGHT_ZSET_KEY);
+        let recent_zset = cache.redis_key(LIVE_RECENT_ZSET_KEY);
+        let no_sess_key = cache.redis_key(&format!("{LIVE_SESS_CONC_PREFIX}__none__"));
+        let mut cache_pipe = redis::pipe();
+        let mut state_pipe = redis::pipe();
+        let mut cache_has_cmds = false;
+        let mut state_has_cmds = false;
+        let mut has_cache_start = false;
+        let mut recent_writes = 0usize;
+        let mut cache_started_ids: Vec<String> = Vec::new();
+        let mut cache_finished_ids: Vec<String> = Vec::new();
+        let mut state_started_sessions: Vec<(String, String)> = Vec::new();
+        let mut state_finished_sessions: Vec<String> = Vec::new();
+
+        for (req_id, op) in ops {
+            let req_key = cache.redis_key(&format!("{LIVE_REQ_KEY_PREFIX}{req_id}"));
+            match op {
+                LiveInflightOp::Start {
+                    started_at_ms,
+                    payload_json,
+                    session_key,
+                } => {
+                    if cache_conn.is_some() {
+                        cache_pipe
+                            .cmd("SETEX")
+                            .arg(&req_key)
+                            .arg(LIVE_REQ_TTL_SEC)
+                            .arg(&payload_json);
+                        cache_pipe
+                            .cmd("ZADD")
+                            .arg(&inflight_zset)
+                            .arg(started_at_ms)
+                            .arg(&req_id);
+                        has_cache_start = true;
+                        cache_has_cmds = true;
+                        cache_started_ids.push(req_id.clone());
+                    }
+                    if state_conn.is_some() && !already_incremented_sessions.contains(&req_id) {
+                        if let Some(sk) = session_key {
+                            let conc_key = cache.redis_key(&format!("{LIVE_SESS_CONC_PREFIX}{sk}"));
+                            state_pipe.cmd("INCR").arg(&conc_key);
+                            state_pipe
+                                .cmd("EXPIRE")
+                                .arg(&conc_key)
+                                .arg(LIVE_SESS_CONC_TTL_SEC);
+                            state_has_cmds = true;
+                            state_started_sessions.push((req_id, sk));
+                        }
+                    }
+                }
+                LiveInflightOp::Finish {
+                    session_key,
+                    recent,
+                } => {
+                    if cache_conn.is_some()
+                        && (already_flushed_inflight.contains(&req_id) || recent.is_some())
+                    {
+                        let recent_req_key =
+                            cache.redis_key(&format!("{LIVE_RECENT_REQ_PREFIX}{req_id}"));
+                        let (completed_at_ms, recent_json) = match recent {
+                            Some((ts, json)) => {
+                                recent_writes += 1;
+                                (ts, json)
+                            }
+                            None => (now_ms, String::new()),
+                        };
+                        cache_pipe
+                            .cmd("EVAL")
+                            .arg(FINISH_REQUEST_LUA)
+                            .arg(5)
+                            .arg(&inflight_zset)
+                            .arg(&req_key)
+                            .arg(&no_sess_key)
+                            .arg(&recent_zset)
+                            .arg(&recent_req_key)
+                            .arg(&req_id)
+                            .arg(completed_at_ms)
+                            .arg(&recent_json)
+                            .arg(LIVE_RECENT_TTL_MS)
+                            .arg("0");
+                        cache_has_cmds = true;
+                        cache_finished_ids.push(req_id.clone());
+                    }
+                    if state_conn.is_some() && already_incremented_sessions.contains(&req_id) {
+                        if let Some(ref sk) = session_key {
+                            let conc_key = cache.redis_key(&format!("{LIVE_SESS_CONC_PREFIX}{sk}"));
+                            state_pipe
+                                .cmd("EVAL")
+                                .arg(DECR_SESSION_CONC_LUA)
+                                .arg(1)
+                                .arg(&conc_key);
+                            state_has_cmds = true;
+                            state_finished_sessions.push(req_id);
+                        }
+                    }
+                }
+                LiveInflightOp::RecentOnly {
+                    completed_at_ms,
+                    payload_json,
+                } => {
+                    if cache_conn.is_some() {
+                        let recent_req_key =
+                            cache.redis_key(&format!("{LIVE_RECENT_REQ_PREFIX}{req_id}"));
+                        cache_pipe
+                            .cmd("SET")
+                            .arg(&recent_req_key)
+                            .arg(&payload_json)
+                            .arg("PX")
+                            .arg(LIVE_RECENT_TTL_MS);
+                        cache_pipe
+                            .cmd("ZADD")
+                            .arg(&recent_zset)
+                            .arg(completed_at_ms)
+                            .arg(&req_id);
+                        recent_writes += 1;
+                        cache_has_cmds = true;
+                    }
+                }
+            }
+        }
+
+        if has_cache_start {
+            cache_pipe
+                .cmd("PEXPIRE")
+                .arg(&inflight_zset)
+                .arg(LIVE_INFLIGHT_PEXPIRE_MS);
+        }
+        let mut did_trim = false;
+        if recent_writes > 0 {
+            let total_since = prev_recent_writes.saturating_add(recent_writes);
+            if last_trim_ms == 0
+                || now_ms.saturating_sub(last_trim_ms) >= LIVE_RECENT_TRIM_INTERVAL_MS
+                || total_since >= (LIVE_RECENT_MAX_ENTRIES as usize)
+            {
+                did_trim = true;
+                let cutoff = now_ms.saturating_sub(LIVE_RECENT_TTL_MS);
+                let stop_rank = -(LIVE_RECENT_MAX_ENTRIES + 1);
+                cache_pipe
+                    .cmd("ZREMRANGEBYSCORE")
+                    .arg(&recent_zset)
+                    .arg("-inf")
+                    .arg(cutoff);
+                cache_pipe
+                    .cmd("ZREMRANGEBYRANK")
+                    .arg(&recent_zset)
+                    .arg(0)
+                    .arg(stop_rank);
+                cache_pipe
+                    .cmd("PEXPIRE")
+                    .arg(&recent_zset)
+                    .arg(LIVE_RECENT_TTL_MS * 2);
+            }
+        }
+
+        let cache_fut = async {
+            match (cache_conn, cache_has_cmds) {
+                (Some(mut c), true) => {
+                    let res: Option<()> = cache
+                        .redis_op(async { cache_pipe.query_async(&mut c).await })
+                        .await;
+                    Some(res.is_some())
+                }
+                _ => None,
+            }
+        };
+        let state_fut = async {
+            match (state_conn, state_has_cmds) {
+                (Some(mut c), true) => {
+                    let res: Option<()> = cache
+                        .state_redis_op(async { state_pipe.query_async(&mut c).await })
+                        .await;
+                    Some(res.is_some())
+                }
+                _ => None,
+            }
+        };
+        let (cache_res, state_res) = tokio::join!(cache_fut, state_fut);
+
+        let mut state = self.live_sync.lock();
+        let mut recheck_ids: HashSet<String> = HashSet::new();
+
+        match cache_res {
+            Some(true) => {
+                if recent_writes > 0 {
+                    if did_trim {
+                        state.last_recent_trim_ms = now_ms;
+                        state.recent_writes_since_trim = 0;
+                    } else {
+                        state.recent_writes_since_trim =
+                            state.recent_writes_since_trim.saturating_add(recent_writes);
+                    }
+                }
+                for id in cache_started_ids {
+                    state.flushed_in_redis.insert(id.clone());
+                    if !self.inflight.contains_key(id.as_str()) {
+                        recheck_ids.insert(id);
+                    }
+                }
+                for id in cache_finished_ids {
+                    state.flushed_in_redis.remove(&id);
+                    state.pending_recent.remove(&id);
+                }
+            }
+            Some(false) => {
+                for id in cache_started_ids {
+                    state.flushed_in_redis.insert(id);
+                }
+            }
+            None => {}
+        }
+
+        match state_res {
+            Some(true) => {
+                for (id, sk) in state_started_sessions {
+                    state.flushed_sessions.entry(id.clone()).or_insert(sk);
+                    if !self.inflight.contains_key(id.as_str()) {
+                        recheck_ids.insert(id);
+                    }
+                }
+                for id in state_finished_sessions {
+                    state.flushed_sessions.remove(&id);
+                }
+            }
+            Some(false) => {
+                for (id, sk) in state_started_sessions {
+                    if let Some(LiveInflightOp::Finish {
+                        session_key: existing_sess,
+                        ..
+                    }) = state.pending.get_mut(&id)
+                    {
+                        if existing_sess.is_none() {
+                            *existing_sess = Some(sk.clone());
+                        }
+                    }
+                    state.flushed_sessions.entry(id).or_insert(sk);
+                }
+            }
+            None => {}
+        }
+
+        for id in recheck_ids {
+            let tracked_sess = state.flushed_sessions.get(&id).cloned();
+            let recent = state.pending_recent.remove(&id);
+            match state.pending.get_mut(&id) {
+                Some(LiveInflightOp::Finish {
+                    session_key: existing_sess,
+                    recent: existing_recent,
+                }) => {
+                    if existing_sess.is_none() {
+                        *existing_sess = tracked_sess;
+                    }
+                    if existing_recent.is_none() {
+                        *existing_recent = recent;
+                    }
+                }
+                Some(LiveInflightOp::RecentOnly {
+                    completed_at_ms,
+                    payload_json,
+                }) => {
+                    let upgraded_recent = Some((*completed_at_ms, std::mem::take(payload_json)));
+                    state.pending.insert(
+                        id,
+                        LiveInflightOp::Finish {
+                            session_key: tracked_sess,
+                            recent: upgraded_recent.or(recent),
+                        },
+                    );
+                }
+                _ => {
+                    state.pending.insert(
+                        id,
+                        LiveInflightOp::Finish {
+                            session_key: tracked_sess,
+                            recent,
+                        },
+                    );
+                }
+            }
+        }
+
+        if cache_res == Some(true) || state_res == Some(true) {
+            count
+        } else {
+            0
+        }
+    }
+
     pub fn stats(&self) -> LogSinkStats {
         let q = self.queues.lock();
         LogSinkStats {
@@ -1194,9 +1572,6 @@ impl GatewayLogSink {
                     self.synchronous_commit,
                 )
                 .await
-            }
-            StoreDatabase::Sqlite(sqlite) => {
-                flush_batch_sqlite(sqlite, usage_batch, attempt_batch, debug_batch).await
             }
         };
 
@@ -1397,7 +1772,8 @@ impl LogSink for GatewayLogSink {
             let should_wake = {
                 let mut state = self.live_sync.lock();
                 let was_inflight = self.inflight.remove(req_id).is_some();
-                let was_flushed = state.flushed_in_redis.contains(req_id);
+                let was_flushed = state.flushed_in_redis.contains(req_id)
+                    || state.flushed_sessions.contains_key(req_id);
                 let recent = state.pending_recent.remove(req_id);
                 let prev_op = state.pending.remove(req_id);
                 if !was_flushed && matches!(prev_op, Some(LiveInflightOp::Start { .. })) {
@@ -1504,17 +1880,6 @@ impl LogSink for GatewayLogSink {
         loop {
             let remaining = self.queues.lock().total_len();
             if remaining == 0 {
-                // Ensure any SQLite writer actor batch is flushed as well.
-                if let StoreDatabase::Sqlite(sqlite) = &self.db {
-                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if left.is_zero() {
-                        stats.timed_out = true;
-                        break;
-                    }
-                    if tokio::time::timeout(left, sqlite.flush()).await.is_err() {
-                        stats.timed_out = true;
-                    }
-                }
                 break;
             }
 
@@ -1538,57 +1903,24 @@ impl LogSink for GatewayLogSink {
             }
         }
 
-        // Flush any pending Redis `live:inflight` removals (and any stale tracked keys) before exit.
+        // Flush any pending Redis `live:inflight` / `live:sess:conc:*` removals before exit.
         if self.cache.is_some() {
             {
                 let mut state = self.live_sync.lock();
-                let stale_ids: Vec<String> = state
-                    .flushed_in_redis
-                    .iter()
-                    .filter(|id| !self.inflight.contains_key(id.as_str()))
-                    .cloned()
-                    .collect();
-                for id in stale_ids {
-                    let sess = state.flushed_sessions.get(&id).cloned();
-                    let recent = state.pending_recent.remove(&id);
-                    match state.pending.get_mut(&id) {
-                        Some(LiveInflightOp::Finish {
-                            session_key: existing_sess,
-                            recent: existing_recent,
-                        }) => {
-                            if existing_sess.is_none() {
-                                *existing_sess = sess;
-                            }
-                            if existing_recent.is_none() {
-                                *existing_recent = recent;
-                            }
-                        }
-                        Some(LiveInflightOp::RecentOnly {
-                            completed_at_ms,
-                            payload_json,
-                        }) => {
-                            let upgraded_recent =
-                                Some((*completed_at_ms, std::mem::take(payload_json)));
-                            state.pending.insert(
-                                id,
-                                LiveInflightOp::Finish {
-                                    session_key: sess,
-                                    recent: upgraded_recent.or(recent),
-                                },
-                            );
-                        }
-                        None => {
-                            state.pending.insert(
-                                id,
-                                LiveInflightOp::Finish {
-                                    session_key: sess,
-                                    recent,
-                                },
-                            );
-                        }
-                        Some(LiveInflightOp::Start { .. }) => {}
-                    }
-                }
+                let LiveSyncState {
+                    ref mut pending,
+                    ref flushed_in_redis,
+                    ref flushed_sessions,
+                    ref mut pending_recent,
+                    ..
+                } = *state;
+                schedule_stale_finishes(
+                    &self.inflight,
+                    flushed_in_redis,
+                    flushed_sessions,
+                    pending_recent,
+                    pending,
+                );
             }
             for _ in 0..4 {
                 let has_pending = {
@@ -1597,6 +1929,10 @@ impl LogSink for GatewayLogSink {
                         || state
                             .flushed_in_redis
                             .iter()
+                            .any(|id| !self.inflight.contains_key(id.as_str()))
+                        || state
+                            .flushed_sessions
+                            .keys()
                             .any(|id| !self.inflight.contains_key(id.as_str()))
                 };
                 if !has_pending {
@@ -2158,307 +2494,24 @@ async fn flush_batch_pg(
     (usage_ok, attempts_ok, debug_ok, errors)
 }
 
-// ============================================================================
-// SQLite WAL single-writer batch flush with per-row SAVEPOINT poison isolation
-// ============================================================================
-
-async fn flush_batch_sqlite(
-    sqlite: &Arc<crate::db::SqliteStore>,
-    usage_rows: Vec<UsageLogRow>,
-    attempt_rows: Vec<RequestAttemptRow>,
-    debug_rows: Vec<RequestDebugRow>,
-) -> (usize, usize, usize, usize) {
-    let res = sqlite
-        .write(move |conn| {
-            let tx = conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(|e| StoreError::Database(e.to_string()))?;
-
-            let mut usage_ok = 0usize;
-            let mut attempts_ok = 0usize;
-            let mut debug_ok = 0usize;
-            let mut errors = 0usize;
-
-            if !usage_rows.is_empty() {
-                let cols: Vec<&str> = USAGE_LOG_COLUMNS.iter().map(|(c, _)| *c).collect();
-                let placeholders: Vec<&str> = (0..cols.len()).map(|_| "?").collect();
-                let sql = format!(
-                    "INSERT INTO usage_logs ({}) VALUES ({}) ON CONFLICT(request_id) DO NOTHING",
-                    cols.join(", "),
-                    placeholders.join(", ")
-                );
-                if let Ok(mut stmt) = tx.prepare(&sql) {
-                    for (idx, r) in usage_rows.iter().enumerate() {
-                        let sp = format!("sp_u_{idx}");
-                        let _ = tx.execute_batch(&format!("SAVEPOINT {sp}"));
-                        let row_id = if r.id.is_empty() {
-                            r.request_id.as_str()
-                        } else {
-                            r.id.as_str()
-                        };
-                        let created = if r.created_at.is_empty() {
-                            now_iso()
-                        } else {
-                            r.created_at.clone()
-                        };
-                        let params: [&dyn rusqlite::ToSql; 77] = [
-                            &row_id,
-                            &r.request_id,
-                            &created,
-                            &r.log_mode,
-                            &r.method,
-                            &r.path,
-                            &r.protocol,
-                            &r.model,
-                            &r.stream,
-                            &r.status,
-                            &r.duration_ms,
-                            &r.api_key_kind,
-                            &r.api_key_id,
-                            &r.vm_id,
-                            &r.account_id,
-                            &r.workspace,
-                            &r.input_tokens,
-                            &r.output_tokens,
-                            &r.error_code,
-                            &r.error_message,
-                            &r.user_agent,
-                            &r.ip_address,
-                            &r.api_key_presented,
-                            &r.has_tools,
-                            &r.via,
-                            &r.cache_read_tokens,
-                            &r.cache_creation_tokens,
-                            &r.cache_creation_5m_tokens,
-                            &r.cache_creation_1h_tokens,
-                            &r.requested_model,
-                            &r.upstream_model,
-                            &r.model_mismatch,
-                            &r.first_token_ms,
-                            &r.first_byte_ms,
-                            &r.generation_ms,
-                            &r.stop_reason,
-                            &r.attempt_count,
-                            &r.final_state,
-                            &r.final_account_id,
-                            &r.usage_account_id,
-                            &r.input_cost,
-                            &r.output_cost,
-                            &r.cache_read_cost,
-                            &r.cache_creation_cost,
-                            &r.web_search_requests,
-                            &r.web_search_cost,
-                            &r.total_cost,
-                            &r.pricing_model,
-                            &r.price_source,
-                            &r.price_version,
-                            &r.user_id,
-                            &r.group_id,
-                            &r.actual_cost,
-                            &r.rate_multiplier,
-                            &r.service_tier,
-                            &r.upstream_service_tier,
-                            &r.speed,
-                            &r.long_context,
-                            &r.session_id,
-                            &r.outbound_session_id,
-                            &r.scheduler_session_id,
-                            &r.reasoning_effort,
-                            &r.inbound_device_id,
-                            &r.upstream_status,
-                            &r.upstream_400_message,
-                            &r.intercept,
-                            &r.jev_state,
-                            &r.vm_owner_user_id,
-                            &r.image_model,
-                            &r.image_usage,
-                            &r.image_input_tokens,
-                            &r.image_output_tokens,
-                            &r.image_cost,
-                            &r.advisor_usage,
-                            &r.advisor_cost,
-                            &r.upstream_type,
-                            &r.error_details,
-                        ];
-                        match stmt.execute(rusqlite::params_from_iter(params)) {
-                            Ok(_) => {
-                                let _ = tx.execute_batch(&format!("RELEASE SAVEPOINT {sp}"));
-                                usage_ok += 1;
-                            }
-                            Err(_) => {
-                                errors += 1;
-                                let _ = tx.execute_batch(&format!(
-                                    "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}"
-                                ));
-                            }
-                        }
-                    }
-                } else {
-                    errors += usage_rows.len();
-                }
-            }
-
-            if !attempt_rows.is_empty() {
-                let cols: Vec<&str> = REQUEST_ATTEMPT_COLUMNS.iter().map(|(c, _)| *c).collect();
-                let placeholders: Vec<&str> = (0..cols.len()).map(|_| "?").collect();
-                let sql = format!(
-                    "INSERT INTO request_attempts ({}) VALUES ({})
-                     ON CONFLICT(request_id, attempt_no) DO UPDATE SET
-                       vm_id = COALESCE(excluded.vm_id, request_attempts.vm_id),
-                       account_id = COALESCE(excluded.account_id, request_attempts.account_id),
-                       model = COALESCE(excluded.model, request_attempts.model),
-                       selection_reason = COALESCE(excluded.selection_reason, request_attempts.selection_reason),
-                       selection_notes_json = COALESCE(excluded.selection_notes_json, request_attempts.selection_notes_json),
-                       completed_at = COALESCE(excluded.completed_at, request_attempts.completed_at),
-                       upstream_status = COALESCE(excluded.upstream_status, request_attempts.upstream_status),
-                       error_scope = COALESCE(excluded.error_scope, request_attempts.error_scope),
-                       action = COALESCE(excluded.action, request_attempts.action),
-                       cooldown_until = COALESCE(excluded.cooldown_until, request_attempts.cooldown_until),
-                       downstream_committed = MAX(request_attempts.downstream_committed, excluded.downstream_committed),
-                       terminal_state = CASE
-                         WHEN excluded.terminal_state IS NOT NULL AND excluded.terminal_state <> 'started' THEN excluded.terminal_state
-                         ELSE COALESCE(request_attempts.terminal_state, excluded.terminal_state)
-                       END,
-                       usage_json = COALESCE(excluded.usage_json, request_attempts.usage_json),
-                       wait_ms = COALESCE(excluded.wait_ms, request_attempts.wait_ms),
-                       ttft_ms = COALESCE(excluded.ttft_ms, request_attempts.ttft_ms),
-                       latency_ms = COALESCE(excluded.latency_ms, request_attempts.latency_ms),
-                       queue_wait_ms = COALESCE(excluded.queue_wait_ms, request_attempts.queue_wait_ms),
-                       scheduling_ms = COALESCE(excluded.scheduling_ms, request_attempts.scheduling_ms),
-                       error_code = COALESCE(excluded.error_code, request_attempts.error_code),
-                       upstream_type = COALESCE(excluded.upstream_type, request_attempts.upstream_type),
-                       error_details_json = COALESCE(excluded.error_details_json, request_attempts.error_details_json),
-                       hop_request_id = COALESCE(excluded.hop_request_id, request_attempts.hop_request_id),
-                       provider_run_id = COALESCE(excluded.provider_run_id, request_attempts.provider_run_id),
-                       provider_turn_id = COALESCE(excluded.provider_turn_id, request_attempts.provider_turn_id),
-                       provider_attempt_id = COALESCE(excluded.provider_attempt_id, request_attempts.provider_attempt_id),
-                       provider_request_id = COALESCE(excluded.provider_request_id, request_attempts.provider_request_id)",
-                    cols.join(", "),
-                    placeholders.join(", ")
-                );
-                if let Ok(mut stmt) = tx.prepare(&sql) {
-                    for (idx, r) in attempt_rows.iter().enumerate() {
-                        let sp = format!("sp_a_{idx}");
-                        let _ = tx.execute_batch(&format!("SAVEPOINT {sp}"));
-                        let started = r
-                            .started_at
-                            .clone()
-                            .or_else(|| r.completed_at.clone())
-                            .unwrap_or_else(now_iso);
-                        let committed: i32 = if r.downstream_committed.unwrap_or(0) > 0 {
-                            1
-                        } else {
-                            0
-                        };
-                        let params: [&dyn rusqlite::ToSql; 29] = [
-                            &r.request_id,
-                            &r.attempt_no,
-                            &r.vm_id,
-                            &r.account_id,
-                            &r.model,
-                            &r.selection_reason,
-                            &r.selection_notes_json,
-                            &started,
-                            &r.completed_at,
-                            &r.upstream_status,
-                            &r.error_scope,
-                            &r.action,
-                            &r.cooldown_until,
-                            &committed,
-                            &r.terminal_state,
-                            &r.usage_json,
-                            &r.wait_ms,
-                            &r.ttft_ms,
-                            &r.latency_ms,
-                            &r.queue_wait_ms,
-                            &r.scheduling_ms,
-                            &r.error_code,
-                            &r.upstream_type,
-                            &r.error_details_json,
-                            &r.hop_request_id,
-                            &r.provider_run_id,
-                            &r.provider_turn_id,
-                            &r.provider_attempt_id,
-                            &r.provider_request_id,
-                        ];
-                        match stmt.execute(rusqlite::params_from_iter(params)) {
-                            Ok(_) => {
-                                let _ = tx.execute_batch(&format!("RELEASE SAVEPOINT {sp}"));
-                                attempts_ok += 1;
-                            }
-                            Err(_) => {
-                                errors += 1;
-                                let _ = tx.execute_batch(&format!(
-                                    "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}"
-                                ));
-                            }
-                        }
-                    }
-                } else {
-                    errors += attempt_rows.len();
-                }
-            }
-
-            if !debug_rows.is_empty() {
-                let sql = "INSERT INTO request_log_debug (request_id, ts, record_json)
-                           VALUES (?1, ?2, ?3)
-                           ON CONFLICT(request_id) DO UPDATE SET
-                             ts = excluded.ts,
-                             record_json = excluded.record_json";
-                if let Ok(mut stmt) = tx.prepare(sql) {
-                    for (idx, r) in debug_rows.iter().enumerate() {
-                        let sp = format!("sp_d_{idx}");
-                        let _ = tx.execute_batch(&format!("SAVEPOINT {sp}"));
-                        match stmt.execute(rusqlite::params![&r.request_id, &r.ts, &r.record_json])
-                        {
-                            Ok(_) => {
-                                let _ = tx.execute_batch(&format!("RELEASE SAVEPOINT {sp}"));
-                                debug_ok += 1;
-                            }
-                            Err(_) => {
-                                errors += 1;
-                                let _ = tx.execute_batch(&format!(
-                                    "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}"
-                                ));
-                            }
-                        }
-                    }
-                } else {
-                    errors += debug_rows.len();
-                }
-            }
-
-            tx.commit()
-                .map_err(|e| StoreError::Database(e.to_string()))?;
-            Ok((usage_ok, attempts_ok, debug_ok, errors))
-        })
-        .await;
-
-    match res {
-        Ok(counts) => counts,
-        Err(err) => {
-            tracing::warn!(error = %err, "sqlite log sink batch failed");
-            (0, 0, 0, 1)
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cache::GatewayCacheConfig;
-    use crate::db::SqliteStore;
+    use crate::db::build_pg_pool;
+
+    fn lazy_test_pg_db() -> StoreDatabase {
+        StoreDatabase::Postgres(
+            build_pg_pool("postgresql://vm2api:test@127.0.0.1:1/vm2api", 2)
+                .expect("build lazy pg pool"),
+        )
+    }
 
     #[tokio::test]
     async fn live_inflight_preserves_flushed_ids_across_redis_outage() {
-        let dir =
-            std::env::temp_dir().join(format!("gateway-store-logsink-unit-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let db_path = dir.join("test.sqlite");
-        let sqlite = SqliteStore::open(&db_path).expect("open sqlite");
         let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
         let sink = GatewayLogSink::new_with_cache(
-            StoreDatabase::Sqlite(sqlite),
+            lazy_test_pg_db(),
             Some(Arc::clone(&cache)),
             LogSinkConfig {
                 auto_spawn_worker: false,
@@ -2504,8 +2557,6 @@ mod tests {
                 "request started during outage was never ZADD'd and must not enter flushed_in_redis"
             );
         }
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2689,15 +2740,9 @@ mod tests {
 
     #[tokio::test]
     async fn clear_inflight_preserves_queued_live_recent_when_idempotent_or_unmarked() {
-        let dir = std::env::temp_dir().join(format!(
-            "gateway-store-logsink-recent-idem-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let _ = std::fs::create_dir_all(&dir);
-        let sqlite = SqliteStore::open(dir.join("test.sqlite")).expect("open sqlite");
         let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
         let sink = GatewayLogSink::new_with_cache(
-            StoreDatabase::Sqlite(sqlite),
+            lazy_test_pg_db(),
             Some(Arc::clone(&cache)),
             LogSinkConfig {
                 auto_spawn_worker: false,
@@ -2785,7 +2830,5 @@ mod tests {
             let state = sink.live_sync.lock();
             assert!(!state.pending.contains_key("req-never-seen"));
         }
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
