@@ -69,7 +69,7 @@ pub struct ApiKeyAuthRecord {
 
 fn strip_cc_1m_suffix(raw: &str) -> &str {
     let trimmed = raw.trim();
-    if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case("[1m]") {
+    if trimmed.len() >= 4 && trimmed.as_bytes()[trimmed.len() - 4..].eq_ignore_ascii_case(b"[1m]") {
         trimmed[..trimmed.len() - 4].trim()
     } else {
         trimmed
@@ -1256,5 +1256,11 @@ mod tests {
                 "API-only key is not authorized for CRAG agent sessions"
             ))
         );
+    }
+
+    #[test]
+    fn strip_cc_1m_suffix_handles_multibyte_utf8_model_names_without_panicking() {
+        assert_eq!(strip_cc_1m_suffix("claude-模型ab"), "claude-模型ab");
+        assert_eq!(strip_cc_1m_suffix("claude-模型 [1M]"), "claude-模型");
     }
 }

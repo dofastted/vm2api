@@ -757,7 +757,9 @@ pub fn strip_model_prefix(model: &str, prefix: Option<&str>) -> String {
         return raw.to_owned();
     };
     let needle = format!("{p}/");
-    if raw.len() >= needle.len() && raw[..needle.len()].eq_ignore_ascii_case(&needle) {
+    if raw.len() >= needle.len()
+        && raw.as_bytes()[..needle.len()].eq_ignore_ascii_case(needle.as_bytes())
+    {
         raw[needle.len()..].to_owned()
     } else {
         raw.to_owned()
@@ -1560,5 +1562,18 @@ mod tests {
         assert_eq!(second.status, StatusCode::OK);
         assert_eq!(second.selected_key_id.as_deref(), Some("k2"));
         server.await.unwrap();
+    }
+
+    #[test]
+    fn strip_model_prefix_handles_multibyte_utf8_without_panicking() {
+        // `needle = "openrouter/"` (len = 11), while `'型'` spans bytes 9..12 in `"测试模型名称"`.
+        assert_eq!(
+            strip_model_prefix("测试模型名称", Some("openrouter")),
+            "测试模型名称"
+        );
+        assert_eq!(
+            strip_model_prefix("OpenRouter/gpt-5.4", Some("openrouter")),
+            "gpt-5.4"
+        );
     }
 }
