@@ -1872,11 +1872,14 @@ export class SchedulerClient {
 
   async promoteToLeader({ rebootstrap = true, startDrain = true } = {}) {
     this.#role = 'leader'
-    if (rebootstrap && this.#onBootstrap) {
-      await this.#runBootstrapHook()
-    }
-    if (startDrain && this.#onDrain) {
-      this.startDrainLoop()
+    try {
+      if (rebootstrap && this.#onBootstrap) {
+        await this.#runBootstrapHook()
+      }
+    } finally {
+      if (startDrain && this.#onDrain) {
+        this.startDrainLoop()
+      }
     }
   }
 

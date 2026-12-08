@@ -3449,10 +3449,33 @@ server.listen(cfg.port, cfg.host, () => {
     // Keep authorized CRAGGemini native kernels & resident agy slots warm across restarts.
     if (process.env.KIN_CRS_MOCK !== '1') {
       let warmingGemini = false
+      let geminiInventorySeeded = false
+      const seedGeminiInventory = async (reason = 'gemini_startup_warm') => {
+        const view =
+          typeof geminiScheduler?.warmEnvironments === 'function'
+            ? await geminiScheduler.warmEnvironments()
+            : await callGeminiHost('list', {})
+        if (!Array.isArray(view?.environments)) return false
+        geminiInventorySeeded = true
+        const enriched = mergeGeminiSlotPrefsIntoEnvs(view.environments, geminiSlotPrefs)
+        slotRegistry.backfillSlots({ geminiEnvs: enriched })
+        syncGeminiSlotPrefsFromRegistry(enriched, slotRegistry, geminiSlotPrefs)
+        lifecycleTracker.backfillExistingSlots({ geminiEnvs: enriched })
+        schedulerRuntime?.invalidateGeminiEnvsCache?.()
+        await schedulerRuntime?.syncConfigNow?.(reason).catch(() => {})
+        await schedulerRuntime?.pushTelemetryNow?.().catch(() => {})
+        return true
+      }
       const warmGemini = async () => {
         if (warmingGemini) return
         warmingGemini = true
         try {
+          if (!geminiInventorySeeded) {
+            await seedGeminiInventory('gemini_startup_warm').catch(() => {})
+          } else if (schedulerRuntime?.needsConfigReconcile?.()) {
+            schedulerRuntime.invalidateGeminiEnvsCache?.()
+            await schedulerRuntime.syncConfigNow?.('gemini_warm_reconcile')?.catch?.(() => {})
+          }
           await warmGeminiEnvironments({
             callHost: callGeminiHost,
             proxyPool: () => proxyPool,
@@ -3465,22 +3488,6 @@ server.listen(cfg.port, cfg.host, () => {
         }
       }
       void warmGemini()
-      void (
-        typeof geminiScheduler?.warmEnvironments === 'function'
-          ? geminiScheduler.warmEnvironments()
-          : callGeminiHost('list', {})
-      )
-        .then(async (view) => {
-          if (!Array.isArray(view?.environments)) return
-          const enriched = mergeGeminiSlotPrefsIntoEnvs(view.environments, geminiSlotPrefs)
-          slotRegistry.backfillSlots({ geminiEnvs: enriched })
-          syncGeminiSlotPrefsFromRegistry(enriched, slotRegistry, geminiSlotPrefs)
-          lifecycleTracker.backfillExistingSlots({ geminiEnvs: enriched })
-          schedulerRuntime?.invalidateGeminiEnvsCache?.()
-          await schedulerRuntime?.syncConfigNow?.('gemini_startup_warm').catch(() => {})
-          await schedulerRuntime?.pushTelemetryNow?.().catch(() => {})
-        })
-        .catch(() => {})
       const timer = setInterval(warmGemini, 30_000)
       timer.unref()
       onLeaderStop(() => clearInterval(timer))

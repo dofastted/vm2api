@@ -1863,6 +1863,11 @@ export class SchedulerRuntime {
   #dailySessionLeases = new Map()
   #lastAutoTierSignature = ''
   #lastAutoTierCheckedAt = 0
+  #committedNodeKeys = new Set()
+  #hasCommittedSnapshot = false
+  #configSyncDirty = false
+  #rebootstrapNeeded = false
+  #rebootstrapStartDrain = false
   #stickyCleanupHooks = new Set()
   #resetSlotKernel = null
 
@@ -2239,6 +2244,34 @@ export class SchedulerRuntime {
 
   get lastSnapshot() {
     return this.#lastSnapshot
+  }
+
+  hasCommittedNode(nodeKey) {
+    return this.#committedNodeKeys.has(String(nodeKey || ''))
+  }
+
+  needsConfigReconcile() {
+    return Boolean(this.#rebootstrapNeeded || this.#configSyncDirty)
+  }
+
+  #recordCommittedSnapshot(snapshot) {
+    const keys = new Set()
+    for (const n of snapshot?.nodes || []) {
+      if (n?.node_key) keys.add(n.node_key)
+    }
+    this.#committedNodeKeys = keys
+    this.#hasCommittedSnapshot = true
+    this.#configSyncDirty = false
+  }
+
+  #hasCommittedNodeDrift(batch) {
+    if (!this.#hasCommittedSnapshot || !Array.isArray(batch)) return false
+    for (const u of batch) {
+      if (u?.node_key && !this.#committedNodeKeys.has(u.node_key)) {
+        return true
+      }
+    }
+    return false
   }
 
   setExternalLoadProvider(fn) {
@@ -3909,6 +3942,9 @@ export class SchedulerRuntime {
         const ack = Number(res?.config_version)
         const committed = Number.isFinite(ack) && ack > 0 ? ack : nextVersion
         this.#configVersion = Math.max(this.#configVersion, committed)
+        this.#recordCommittedSnapshot(config_snapshot)
+        this.#rebootstrapNeeded = false
+        this.#rebootstrapStartDrain = false
         this.#resetTelemetryTracking()
       },
     }
@@ -4027,15 +4063,32 @@ export class SchedulerRuntime {
   }
 
   async promoteToLeader({ rebootstrap = true, startDrain = true } = {}) {
-    await this.#client.promoteToLeader({ rebootstrap, startDrain: startDrain && !isEmbeddedRustGateway() })
-    this.#resetTelemetryTracking()
-    if (this.#started) {
-      this.#startTelemetryLoop()
+    this.invalidateAuxiliaryCaches()
+    const effectiveStartDrain = startDrain && !isEmbeddedRustGateway()
+    try {
+      await this.#client.promoteToLeader({ rebootstrap, startDrain: effectiveStartDrain })
+      this.#configSyncDirty = false
+      this.#rebootstrapNeeded = false
+      this.#rebootstrapStartDrain = false
+    } catch (err) {
+      this.#configSyncDirty = true
+      if (rebootstrap) {
+        this.#rebootstrapNeeded = true
+        this.#rebootstrapStartDrain = effectiveStartDrain
+      }
+      throw err
+    } finally {
+      this.#resetTelemetryTracking()
+      if (this.#started) {
+        this.#startTelemetryLoop()
+      }
     }
   }
 
   demoteToStandby() {
     this.#stopTelemetryLoop()
+    this.#rebootstrapNeeded = false
+    this.#rebootstrapStartDrain = false
     this.#resetTelemetryTracking()
     this.#client.demoteToStandby()
   }
@@ -4104,6 +4157,7 @@ export class SchedulerRuntime {
           snapshot: schedSnap,
           riskAuditPolicy,
         })
+        this.#configSyncDirty = true
         lastRes = await this.#client.syncConfig({
           config_version: snapshot.config_version,
           config_snapshot: snapshot,
@@ -4119,6 +4173,7 @@ export class SchedulerRuntime {
           const committed = Number.isFinite(ackVersion) && ackVersion > 0 ? ackVersion : nextVersion
           this.#configVersion = Math.max(this.#configVersion, committed)
           driftRetries = 0
+          this.#recordCommittedSnapshot(snapshot)
           this.#lastPushedTelemetryByKey.clear()
           this.#lastFullTelemetryPushAt = 0
         }
@@ -4267,6 +4322,29 @@ export class SchedulerRuntime {
         ;[snapshot] = await Promise.all(tasks)
       }
       batch = this.buildTelemetryBatch({ now, snapshot })
+      // Self-heal blue-green promotion bootstrap timeouts, timed-out config syncs,
+      // or late-warming Gemini/VM/API nodes not yet committed to kin-scheduler (#3573).
+      if (!this.isStandby && !this.#syncInFlight) {
+        if (this.#rebootstrapNeeded && typeof this.#client?.promoteToLeader === 'function') {
+          try {
+            await this.#client.promoteToLeader({
+              rebootstrap: true,
+              startDrain: this.#rebootstrapStartDrain,
+            })
+            this.#configSyncDirty = false
+            this.#rebootstrapNeeded = false
+            this.#rebootstrapStartDrain = false
+          } catch {
+            // Retry on next telemetry tick.
+          }
+        } else if (
+          typeof this.#client?.syncConfig === 'function' &&
+          (this.#configSyncDirty || this.#hasCommittedNodeDrift(batch))
+        ) {
+          const syncReason = this.#configSyncDirty ? 'gemini_config_sync_retry' : 'gemini_node_drift_reconcile'
+          await this.syncConfigNow(syncReason).catch(() => {})
+        }
+      }
       // Auto-resync ConfigSnapshot when 7d reset / day boundary shifts any auto_weight_tier
       // or when dailySessionGate config was hot-reloaded.
       if (this.#lastSnapshot && !this.#syncInFlight) {

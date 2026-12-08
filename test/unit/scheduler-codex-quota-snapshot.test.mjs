@@ -725,3 +725,165 @@ test('P1-4: telemetry loop re-entrancy guard prevents overlapping slow pushTelem
   assert.ok(totalCalls >= 2, `expected >= 2 serialized pushes, got ${totalCalls}`)
   assert.equal(peakInFlight, 1, `telemetry loop must never overlap slow pushes (peak=${peakInFlight})`)
 })
+
+test('#3573 R2: promoteToLeader timeout still starts telemetry loop and auto-retries promoteToLeader', async (t) => {
+  let standby = true
+  let promoteCalls = 0
+  const pushes = []
+  const fakeClient = {
+    stopped: false,
+    get isStandby() {
+      return standby
+    },
+    async start() {
+      return { ok: true }
+    },
+    async promoteToLeader() {
+      standby = false
+      promoteCalls += 1
+      if (promoteCalls === 1) {
+        throw new Error('scheduler request timeout after 3000ms')
+      }
+    },
+    async liveSnapshot() {
+      return { nodes: [] }
+    },
+    async pushTelemetry(payload) {
+      pushes.push(payload)
+      return { ok: true, updated: Array.isArray(payload) ? payload.length : payload?.nodes?.length || 0 }
+    },
+  }
+  const runtime = createSchedulerRuntime({
+    client: fakeClient,
+    getDb: () => null,
+    getVms: () => [{ id: 'vm-bg-1', status: 'running', schedulable: true, claude: { account_tier: 'pro' } }],
+    getRoutingConfig: () => ({}),
+    telemetryIntervalMs: 20,
+    telemetryFullHeartbeatMs: 10,
+  })
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: false })
+  })
+
+  await runtime.start({ startLoops: false })
+  await assert.rejects(
+    () => runtime.promoteToLeader({ rebootstrap: true, startDrain: true }),
+    /scheduler request timeout after 3000ms/,
+  )
+  assert.equal(runtime.needsConfigReconcile(), true)
+
+  await new Promise((resolve) => setTimeout(resolve, 85))
+  assert.ok(promoteCalls >= 2, `expected telemetry loop to retry timed-out promoteToLeader, got ${promoteCalls}`)
+  assert.equal(runtime.needsConfigReconcile(), false)
+  assert.ok(pushes.length >= 1, 'telemetry loop must run even when initial promoteToLeader timed out')
+})
+
+test('#3573 R3: timed-out syncConfigNow marks config dirty even when node set is unchanged and retries on pushTelemetryNow', async (t) => {
+  let failNextSync = false
+  const syncedVersions = []
+  const fakeClient = {
+    stopped: false,
+    isStandby: false,
+    async start() {
+      return { ok: true }
+    },
+    async syncConfig({ config_version, config_snapshot }) {
+      if (failNextSync) {
+        failNextSync = false
+        throw new Error('scheduler request timeout after 3000ms')
+      }
+      syncedVersions.push({
+        version: config_version,
+        nodes: (config_snapshot.nodes || []).map((n) => n.node_key),
+      })
+      return { ok: true, applied: true, config_version }
+    },
+    async liveSnapshot() {
+      return { nodes: [] }
+    },
+    async pushTelemetry(payload) {
+      return { ok: true, updated: Array.isArray(payload) ? payload.length : payload?.nodes?.length || 0 }
+    },
+  }
+  const runtime = createSchedulerRuntime({
+    client: fakeClient,
+    getDb: () => null,
+    getVms: () => [],
+    geminiScheduler: {
+      listEnvironments: () => [{ id: 'gem-existing', enabled: true, schedulable: true, max_concurrency: 4 }],
+    },
+    getRoutingConfig: () => ({}),
+    telemetryIntervalMs: 0,
+  })
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: false })
+  })
+
+  // Commit initial snapshot with gem-existing so committedNodeKeys already matches live batch (no node drift).
+  await runtime.syncConfigNow('initial')
+  assert.equal(runtime.hasCommittedNode('gemini_env:gem-existing'), true)
+  assert.equal(runtime.needsConfigReconcile(), false)
+
+  // Now a config sync times out (identical node set -> only #configSyncDirty can heal it).
+  failNextSync = true
+  await assert.rejects(() => runtime.syncConfigNow('gemini_startup_warm'), /timeout/)
+  assert.equal(runtime.needsConfigReconcile(), true)
+
+  await runtime.pushTelemetryNow()
+  assert.equal(syncedVersions.length, 2, 'pushTelemetryNow must retry timed-out syncConfigNow via #configSyncDirty')
+  assert.equal(runtime.needsConfigReconcile(), false)
+})
+
+test('#3573 R4: late-warming gemini_env nodes missing from committed snapshot auto-reconcile on pushTelemetryNow once', async (t) => {
+  let geminiEnvs = []
+  const syncedSnapshots = []
+  const fakeClient = {
+    stopped: false,
+    isStandby: false,
+    async start() {
+      return { ok: true }
+    },
+    async syncConfig({ config_version, config_snapshot }) {
+      syncedSnapshots.push((config_snapshot.nodes || []).map((n) => n.node_key))
+      return { ok: true, applied: true, config_version }
+    },
+    async liveSnapshot() {
+      return { nodes: [] }
+    },
+    async pushTelemetry(payload) {
+      return { ok: true, updated: Array.isArray(payload) ? payload.length : payload?.nodes?.length || 0 }
+    },
+  }
+  const runtime = createSchedulerRuntime({
+    client: fakeClient,
+    getDb: () => null,
+    getVms: () => [{ id: 'vm-claude-1', status: 'running', schedulable: true, claude: { account_tier: 'pro' } }],
+    geminiScheduler: {
+      listEnvironments: () => geminiEnvs,
+    },
+    getRoutingConfig: () => ({}),
+    telemetryIntervalMs: 0,
+  })
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: false })
+  })
+
+  // Simulate blue-green promotion succeeding while geminiEnvs is still [] (clean commit, #configSyncDirty=false).
+  await runtime.syncConfigNow('promote')
+  assert.deepEqual(syncedSnapshots, [['claude_vm:vm-claude-1']])
+  assert.equal(runtime.hasCommittedNode('gemini_env:gem-late-1'), false)
+  assert.equal(runtime.needsConfigReconcile(), false)
+
+  // Gemini environments finish warming asynchronously without an explicit syncConfigNow reaching kin-scheduler.
+  geminiEnvs = [{ id: 'gem-late-1', enabled: true, schedulable: true, max_concurrency: 5 }]
+  runtime.invalidateGeminiEnvsCache()
+
+  await runtime.pushTelemetryNow()
+  assert.equal(syncedSnapshots.length, 2, 'missing gemini_env in committedNodeKeys must trigger syncConfigNow')
+  assert.ok(syncedSnapshots[1].includes('gemini_env:gem-late-1'))
+  assert.equal(runtime.hasCommittedNode('gemini_env:gem-late-1'), true)
+
+  // Subsequent telemetry push must NOT re-trigger syncConfigNow once committedNodeKeys matches.
+  await runtime.pushTelemetryNow()
+  assert.equal(syncedSnapshots.length, 2)
+})

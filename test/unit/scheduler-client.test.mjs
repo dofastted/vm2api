@@ -1617,3 +1617,76 @@ test('onBootstrap payload.onCommitted fires once with the sidecar reply, and not
   await badClient.shutdown({ drain: false, stopProcess: false })
   assert.equal(rejected.length, 0, 'a rejected bootstrap must not commit the config version')
 })
+
+test('promoteToLeader starts drain loop in finally even when initial bootstrap hook rejects (#3573)', async (t) => {
+  const tmpDir = makeTempDir('vm2api-sched-promote-drain-')
+  const socketPath = path.join(tmpDir, 'run', 'scheduler.sock')
+  const token = 'promote-drain-token'
+  let bootstrapCalls = 0
+  let drainRequests = 0
+  const mock = await startMockServer({
+    socketPath,
+    handler: async (req, res) => {
+      const url = new URL(req.url, 'http://localhost')
+      const json = (status, obj) => {
+        res.writeHead(status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(obj))
+      }
+      if (req.method === 'GET' && url.pathname === '/internal/v1/health') {
+        return json(200, { ok: true, bootstrapped: true, role: 'leader' })
+      }
+      if (req.method === 'POST' && url.pathname === '/internal/v1/bootstrap') {
+        bootstrapCalls += 1
+        await readJsonBody(req)
+        if (bootstrapCalls === 1) {
+          return json(503, { error: { code: 'bootstrap_busy', message: 'handover busy' } })
+        }
+        return json(200, { ok: true, bootstrapped: true, config_version: bootstrapCalls })
+      }
+      if (req.method === 'POST' && url.pathname === '/internal/v1/persistence/drain') {
+        drainRequests += 1
+        await readJsonBody(req)
+        return json(200, {
+          ok: true,
+          remaining: 0,
+          sticky_upserts: [],
+          sticky_deletes: [],
+          penalty_upserts: [],
+          penalty_deletes: [],
+        })
+      }
+      return json(404, { error: { code: 'not_found', message: 'unknown route' } })
+    },
+  })
+  const client = createSchedulerClient({
+    socketPath,
+    token,
+    manageProcess: false,
+    autoRestart: false,
+    isStandby: true,
+    drainIntervalMs: 30,
+    onBootstrap: ({ controllerEpoch, role }) => ({
+      controller_epoch: controllerEpoch,
+      role,
+      config_version: 1,
+      config_snapshot: makeSampleSnapshot(1),
+    }),
+    onDrain: async () => {},
+  })
+  t.after(async () => {
+    await client.shutdown({ drain: false, stopProcess: false })
+    await mock.close()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  })
+
+  await client.start({ waitMs: 3_000 })
+  assert.equal(drainRequests, 0, 'standby client must not drain before promotion')
+
+  await assert.rejects(
+    () => client.promoteToLeader({ rebootstrap: true, startDrain: true }),
+    (err) => err instanceof SchedulerApiError && err.code === 'bootstrap_busy',
+  )
+  assert.equal(client.isStandby, false)
+  await new Promise((resolve) => setTimeout(resolve, 90))
+  assert.ok(drainRequests >= 1, 'promoteToLeader must still start drain loop when initial rebootstrap fails')
+})
