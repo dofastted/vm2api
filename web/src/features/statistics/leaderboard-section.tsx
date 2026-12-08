@@ -1,5 +1,5 @@
-import { type ReactNode, useMemo, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { type ReactNode, useContext, useMemo, useState } from 'react'
+import { QueryClientContext, useQuery } from '@tanstack/react-query'
 import type {
   LeaderboardEntry,
   LeaderboardScope,
@@ -33,7 +33,7 @@ import {
 } from '@/components/ui/table'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { EntryName } from './leaderboard-card'
-import { leaderboardQueryOptions } from './queries'
+import { LEADERBOARD_DEFAULT_LIMIT, leaderboardQueryOptions } from './queries'
 import { STATS_RANGES } from './stats-format'
 
 const PERIODS: { id: StatsRange; label: string; empty: string }[] =
@@ -53,8 +53,6 @@ const SCOPE_LABELS: Record<LeaderboardScope, string> = {
   vm: '虚拟机',
   model: '模型',
 }
-
-const LIMIT = 50
 
 type SortKey =
   | 'totalRequests'
@@ -213,7 +211,7 @@ export function LeaderboardSection({
   scope,
   onScopeChange,
   scopeLabels,
-  entryLimit = LIMIT,
+  entryLimit = LEADERBOARD_DEFAULT_LIMIT,
 }: {
   scopes: LeaderboardScope[]
   tz: string
@@ -222,11 +220,22 @@ export function LeaderboardSection({
   scopeLabels?: Partial<Record<LeaderboardScope, string>>
   entryLimit?: number
 }) {
+  const queryClient = useContext(QueryClientContext)
   const [period, setPeriod] = useState<StatsRange>('today')
   const [sortKey, setSortKey] = useState<SortKey | null>(null)
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc')
   const board = useQuery(leaderboardQueryOptions(period, scope, entryLimit, tz))
   const entries = board.data?.entries
+
+  const prefetchBoard = (
+    nextPeriod: StatsRange,
+    nextScope: LeaderboardScope
+  ) => {
+    if (!queryClient || (nextPeriod === period && nextScope === scope)) return
+    void queryClient.prefetchQuery(
+      leaderboardQueryOptions(nextPeriod, nextScope, entryLimit, tz)
+    )
+  }
 
   const sorted = useMemo(() => {
     const rows = entries ?? []
@@ -275,7 +284,12 @@ export function LeaderboardSection({
               }}
             >
               {scopes.map((item) => (
-                <TabsTrigger key={item} value={item}>
+                <TabsTrigger
+                  key={item}
+                  value={item}
+                  onMouseEnter={() => prefetchBoard(period, item)}
+                  onFocus={() => prefetchBoard(period, item)}
+                >
                   {scopeLabels?.[item] ?? SCOPE_LABELS[item]}
                 </TabsTrigger>
               ))}
@@ -292,6 +306,8 @@ export function LeaderboardSection({
             size='sm'
             className='h-8'
             onClick={() => setPeriod(item.id)}
+            onMouseEnter={() => prefetchBoard(item.id, scope)}
+            onFocus={() => prefetchBoard(item.id, scope)}
           >
             {item.label}
           </Button>

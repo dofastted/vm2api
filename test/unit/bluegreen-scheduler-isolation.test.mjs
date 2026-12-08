@@ -103,6 +103,7 @@ test('compose.bluegreen.yml isolates KIN_SCHEDULER_* paths and image-bin per col
   const rawEnv = parseBluegreenEnvironment(fs.readFileSync(COMPOSE_BG, 'utf8'))
 
   assert.equal(rawEnv.KIN_BG_COLOR, '${BG_COLOR}')
+  assert.equal(rawEnv.KIN_NODE_INTERNAL_PORT, '1${BG_PORT}')
   assert.equal(rawEnv.KIN_SCHEDULER_BIN, '/opt/vm2api/image-bin/kin-scheduler')
   assert.equal(rawEnv.KIN_SCHEDULER_SOCK, '/opt/vm2api/data/run/scheduler-${BG_COLOR}.sock')
   assert.equal(rawEnv.KIN_SCHEDULER_TOKEN_FILE, '/opt/vm2api/data/run/scheduler-${BG_COLOR}.token')
@@ -112,6 +113,11 @@ test('compose.bluegreen.yml isolates KIN_SCHEDULER_* paths and image-bin per col
 
   const blueEnv = renderColorEnv(rawEnv, 'blue', 8788)
   const greenEnv = renderColorEnv(rawEnv, 'green', 8789)
+  assert.equal(blueEnv.KIN_NODE_INTERNAL_PORT, '18788')
+  assert.equal(greenEnv.KIN_NODE_INTERNAL_PORT, '18789')
+  assert.notEqual(blueEnv.KIN_NODE_INTERNAL_PORT, blueEnv.PORT)
+  assert.notEqual(greenEnv.KIN_NODE_INTERNAL_PORT, greenEnv.PORT)
+  assert.notEqual(blueEnv.KIN_NODE_INTERNAL_PORT, greenEnv.KIN_NODE_INTERNAL_PORT)
   const containerCfg = { paths: { project: '/opt/vm2api', data: '/opt/vm2api/data' } }
 
   const bluePaths = withEnv(blueEnv, () => schedulerPaths(containerCfg))

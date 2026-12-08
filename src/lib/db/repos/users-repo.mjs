@@ -13,6 +13,19 @@ import { getCacheRuntime, notifyDbTablesMutated } from '../../cache/index.mjs'
 
 const USER_CACHE_TTL_MS = 60_000
 let lastPrimaryDbId = null
+const untaggedDbIds = new WeakMap()
+let untaggedDbSeq = 0
+
+function resolveIsolatedDbId(db) {
+  if (!db || (typeof db !== 'object' && typeof db !== 'function')) return 'isolated'
+  if (db[DB_INSTANCE_ID]) return String(db[DB_INSTANCE_ID])
+  let id = untaggedDbIds.get(db)
+  if (!id) {
+    id = `isolated-${++untaggedDbSeq}`
+    untaggedDbIds.set(db, id)
+  }
+  return id
+}
 
 function cloneRec(rec) {
   return rec ? { ...rec } : null
@@ -21,7 +34,7 @@ function cloneRec(rec) {
 function resolveCacheScope(db) {
   const primary = isDbOpen() && db === getDb()
   if (!primary) {
-    return { primary: false, prefix: `${db?.[DB_INSTANCE_ID] || 'isolated'}:` }
+    return { primary: false, prefix: `${resolveIsolatedDbId(db)}:` }
   }
   const dbId = db?.[DB_INSTANCE_ID] || null
   if (dbId && lastPrimaryDbId && dbId !== lastPrimaryDbId) {
@@ -89,7 +102,7 @@ function valueForColumn(rec, c) {
   return rec[c] ?? null
 }
 
-const UPDATE_COLUMNS = COLUMNS.filter((c) => c !== 'id' && c !== 'deleted_at')
+const UPDATE_COLUMNS = COLUMNS.filter((c) => c !== 'id' && c !== 'balance' && c !== 'deleted_at')
 const PG_INSERT_SQL = `INSERT INTO users (${COLUMNS.join(', ')}) VALUES (${COLUMNS.map((_, i) => `$${i + 1}`).join(', ')}) RETURNING *`
 const PG_UPDATE_SQL = `UPDATE users SET ${UPDATE_COLUMNS.map((c, i) => `${c} = $${i + 1}`).join(', ')} WHERE id = $${UPDATE_COLUMNS.length + 1} AND deleted_at IS NULL RETURNING *`
 
@@ -99,7 +112,7 @@ export class UsersRepo {
     this._pgPool = pgPool || null
     this._list = db.prepare('SELECT * FROM users WHERE deleted_at IS NULL ORDER BY created_at, username')
     this._get = db.prepare('SELECT * FROM users WHERE id = ? AND deleted_at IS NULL')
-    this._getByName = db.prepare('SELECT * FROM users WHERE username = ? COLLATE NOCASE AND deleted_at IS NULL')
+    this._getByName = db.prepare('SELECT * FROM users WHERE LOWER(username) = LOWER(?) AND deleted_at IS NULL')
     this._insert = db.prepare(`
       INSERT INTO users (${COLUMNS.join(', ')})
       VALUES (${COLUMNS.map(() => '?').join(', ')})
@@ -111,6 +124,7 @@ export class UsersRepo {
     this._addBalance = db.prepare(
       'UPDATE users SET balance = balance + ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL',
     )
+    this._touchLastLogin = db.prepare('UPDATE users SET last_login_at = ? WHERE id = ? AND deleted_at IS NULL')
   }
 
   _resolvePgPool() {
@@ -253,6 +267,31 @@ export class UsersRepo {
     const res = await pgPool.query(PG_UPDATE_SQL, [...UPDATE_COLUMNS.map((c) => valueForColumn(rec, c)), rec.id])
     this.invalidateUser({ id: rec.id, username: rec.username, prevUsername: prev?.username })
     return rowToRec(res?.rows?.[0] || null)
+  }
+
+  /** Record a sign-in timestamp without touching balance, credentials, role, status, or updated_at. */
+  touchLastLogin(id, lastLoginAt = new Date().toISOString()) {
+    if (!id) return null
+    const prev = this.getById(id)
+    const changed = this._touchLastLogin.run(lastLoginAt, id).changes > 0
+    if (!changed) return null
+    this.invalidateUser({ id, username: prev?.username })
+    return this.getById(id)
+  }
+
+  async touchLastLoginAsync(id, lastLoginAt = new Date().toISOString()) {
+    if (!id) return null
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.touchLastLogin(id, lastLoginAt)
+    const prev = await this.getByIdAsync(id)
+    const res = await pgPool.query(
+      'UPDATE users SET last_login_at = $1 WHERE id = $2 AND deleted_at IS NULL RETURNING *',
+      [lastLoginAt, id],
+    )
+    const row = res?.rows?.[0] || null
+    if (!row) return null
+    this.invalidateUser({ id, username: row.username || prev?.username })
+    return rowToRec(row)
   }
 
   /** Soft-delete the user by setting `deleted_at`. */

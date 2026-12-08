@@ -3989,6 +3989,50 @@ test('503 CRAG runtime queue rejection is reported to Rust as kernel_busy', asyn
   assert.equal(failures[0].error_class, 'kernel_busy')
 })
 
+test('a CRAG host admission 403 before dispatch is reported to Rust as kernel_busy, not auth_error', async () => {
+  for (const code of ['license_crag_host_usage_unverified', 'license_crag_host_over_quota']) {
+    const scheduler = new Scheduler([candidate(1), candidate(2)])
+    const baseRuntime = makeMockFailoverRuntime({ scheduler })
+    const failures = []
+    const schedulerRuntime = {
+      ...baseRuntime,
+      async switchNode(params, opts) {
+        failures.push(params.failure)
+        return baseRuntime.switchNode(params, opts)
+      },
+    }
+    const runner = new FailoverRunner({ scheduler, schedulerRuntime, config: { same_account_retry_delay_ms: 0 } })
+    const result = await runner.run({
+      requestId: `req-${code}`,
+      canonicalBody: { model: 'claude-sonnet-test' },
+      model: 'claude-sonnet-test',
+      callAttempt: ({ candidate: selected }) =>
+        selected.accountId === 'account-1'
+          ? {
+              ok: false,
+              status: 403,
+              upstreamExecutions: 0,
+              committed: false,
+              terminalState: 'rejected',
+              // admitInference: the host lock outlived the 15 s wait budget.
+              retryAfterSec: 15,
+              body: {
+                type: 'error',
+                error: { type: 'permission_error', code, details: { retryable: true } },
+              },
+            }
+          : success(),
+    })
+    assert.equal(result.ok, true, code)
+    assert.equal(result.accountId, 'account-2', code)
+    assert.equal(failures.length, 1, code)
+    assert.equal(failures[0].http_status, 403, code)
+    assert.equal(failures[0].error_signature, code)
+    assert.equal(failures[0].error_class, 'kernel_busy', code)
+    assert.deepEqual(scheduler.cooldowns, [], code)
+  }
+})
+
 test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.json cooldowns and leaves current node clean', async (t) => {
   const { AccountRuntimeRepo } = await import('../../src/lib/db/repos/account-runtime-repo.mjs')
   const { PoolScheduler } = await import('../../src/lib/pool/pool-scheduler.mjs')
@@ -5009,4 +5053,200 @@ test('P0-2: recoverCredential respects AbortSignal (releases lease immediately) 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('FailoverRunner wires credential-free exit_id on switchNode and releaseLease for shared proxy slots', async () => {
+  const c1 = {
+    ...candidate(1),
+    vm: { id: 'vm-1', proxy: { id: 'px-shared', url: 'socks5://alice:topsecret@10.0.0.1:1080' } },
+  }
+  const c2 = {
+    ...candidate(2),
+    vm: { id: 'vm-2', proxy: { id: 'px-shared', url: 'socks5://alice:topsecret@10.0.0.1:1080' } },
+  }
+  const c3 = {
+    ...candidate(3),
+    vm: { id: 'vm-3', proxy: { url: 'http://bob:p@ssword@10.0.0.9:8080/path?token=xyz' } },
+  }
+  const scheduler = new Scheduler([c1, c2, c3])
+  const switches = []
+  const releases = []
+  const baseRt = makeMockFailoverRuntime({ scheduler })
+  const rt = {
+    ...baseRt,
+    async switchNode(req, opts) {
+      switches.push(req)
+      return baseRt.switchNode(req, opts)
+    },
+    async releaseLease(leaseId, payload) {
+      releases.push({ leaseId, payload })
+      return baseRt.releaseLease(leaseId, payload)
+    },
+  }
+  const runner = new FailoverRunner({
+    scheduler,
+    schedulerRuntime: rt,
+    config: { max_accounts_per_request: 3, max_account_switches: 3, max_same_account_retries: 0 },
+  })
+  const res = await runner.run({
+    requestId: 'req-exit-id-wiring',
+    model: 'claude-sonnet-4-6',
+    callAttempt: () => ({
+      ok: false,
+      status: 500,
+      terminalState: 'rejected',
+      body: { error: { type: 'api_error', message: 'upstream transient failure' } },
+    }),
+  })
+  assert.equal(res.ok, false)
+  assert.equal(switches.length, 2)
+  assert.equal(switches[0].failure.exit_id, 'px-shared')
+  assert.equal(switches[1].failure.exit_id, 'px-shared')
+  assert.equal(releases.length, 1)
+  assert.equal(
+    releases[0].payload.exit_id,
+    'http://10.0.0.9:8080',
+    'proxy_url fallback must strip userinfo, path, and query',
+  )
+  assert.equal(JSON.stringify({ switches, releases }).includes('topsecret'), false)
+  assert.equal(JSON.stringify({ switches, releases }).includes('p@ssword'), false)
+})
+
+test('keep_session_home waits for home kernel on 503 runtime_queue_full and 504 runtime_queue_timeout instead of aborting on hop 1', async () => {
+  for (const queueFailure of [
+    {
+      label: '503 runtime_queue_full',
+      status: 503,
+      body: { type: 'error', error: { code: 'slot_busy', type: 'overloaded_error', message: 'runtime queue is full' } },
+    },
+    {
+      label: '504 runtime_queue_timeout',
+      status: 504,
+      body: {
+        type: 'error',
+        error: { code: 'slot_busy', type: 'timeout_error', message: 'runtime queue timeout waiting for slot' },
+      },
+    },
+  ]) {
+    let switchCalls = 0
+    const homeScheduler = {
+      resolveCandidateForNode: () => ({
+        vmId: 'vm-home-1',
+        accountId: 'account-1',
+        nodeKey: 'claude_vm:vm-home-1',
+        selectionReason: 'session_hit',
+        waitMs: 0,
+      }),
+      bumpInflight() {},
+      markSuccess() {},
+      markCooldown() {},
+    }
+    const homeRuntime = {
+      async acquireNode() {
+        return {
+          lease_id: `lease-home-${queueFailure.status}`,
+          selected_node: { node_type: 'claude_vm', node_id: 'vm-home-1', node_key: 'claude_vm:vm-home-1' },
+          keep_session_pin: true,
+          explain: { affinity: { why: 'session_hit' } },
+        }
+      },
+      async switchNode() {
+        switchCalls += 1
+        throw new Error(`switchNode must not be called for keep_session_home on ${queueFailure.label}`)
+      },
+      async commitLease() {},
+      async releaseLease() {},
+    }
+    const runner = new RawFailoverRunner({
+      scheduler: homeScheduler,
+      schedulerRuntime: homeRuntime,
+      config: {
+        keep_session_home: true,
+        home_slot_busy_retry_ms: 5,
+        home_slot_busy_max_wait_ms: 500,
+        max_same_account_retries: 0,
+        same_account_retry_delay_ms: 0,
+      },
+    })
+
+    let attempts = 0
+    const recovered = await runner.run({
+      requestId: `req-home-wait-${queueFailure.status}`,
+      stickyKey: 'sess-home-queue',
+      canonicalBody: { model: 'claude-sonnet-test' },
+      model: 'claude-sonnet-test',
+      callAttempt: ({ candidate: selected }) => {
+        attempts += 1
+        assert.equal(selected.vmId, 'vm-home-1', `${queueFailure.label} must stay on home slot`)
+        if (attempts === 1) {
+          return {
+            ok: false,
+            status: queueFailure.status,
+            upstreamExecutions: 0,
+            terminalState: 'rejected',
+            body: queueFailure.body,
+          }
+        }
+        return success()
+      },
+    })
+    assert.equal(recovered.ok, true, queueFailure.label)
+    assert.equal(attempts, 2, queueFailure.label)
+    assert.equal(switchCalls, 0, queueFailure.label)
+
+    const noQueue = await runner.run({
+      requestId: `req-home-noqueue-${queueFailure.status}`,
+      stickyKey: 'sess-home-queue',
+      allowQueue: false,
+      canonicalBody: { model: 'claude-sonnet-test' },
+      model: 'claude-sonnet-test',
+      callAttempt: () => ({
+        ok: false,
+        status: queueFailure.status,
+        upstreamExecutions: 0,
+        terminalState: 'rejected',
+        body: queueFailure.body,
+      }),
+    })
+    assert.equal(noQueue.ok, false, queueFailure.label)
+    assert.equal(noQueue.status, 529, queueFailure.label)
+    assert.equal(noQueue.body?.error?.details?.reason, 'session_home_slot_busy', queueFailure.label)
+  }
+})
+
+test('504 CRAG runtime queue timeout reports runtime_queue_timeout signature to Rust while preserving timeout error_class', async () => {
+  const scheduler = new Scheduler([candidate(1), candidate(2)])
+  const baseRuntime = makeMockFailoverRuntime({ scheduler })
+  const failures = []
+  const schedulerRuntime = {
+    ...baseRuntime,
+    async switchNode(params, opts) {
+      failures.push(params.failure)
+      return baseRuntime.switchNode(params, opts)
+    },
+  }
+  const runner = new FailoverRunner({ scheduler, schedulerRuntime, config: { same_account_retry_delay_ms: 0 } })
+  const result = await runner.run({
+    requestId: 'req-504-queue-timeout',
+    canonicalBody: { model: 'claude-sonnet-test' },
+    model: 'claude-sonnet-test',
+    callAttempt: ({ candidate: selected }) =>
+      selected.accountId === 'account-1'
+        ? {
+            ok: false,
+            status: 504,
+            upstreamExecutions: 0,
+            terminalState: 'rejected',
+            body: {
+              type: 'error',
+              error: { code: 'slot_busy', type: 'timeout_error', message: 'runtime queue timeout' },
+            },
+          }
+        : success(),
+  })
+  assert.equal(result.ok, true)
+  assert.equal(failures.length, 1)
+  assert.equal(failures[0].http_status, 504)
+  assert.equal(failures[0].error_signature, 'runtime_queue_timeout')
+  assert.equal(failures[0].error_class, 'timeout')
 })

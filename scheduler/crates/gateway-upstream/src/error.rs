@@ -145,7 +145,8 @@ pub(crate) fn parse_rfc3339_ms(input: &str) -> Option<u64> {
         return None;
     }
     let bytes = s.as_bytes();
-    if bytes[4] != b'-'
+    if !bytes[..19].is_ascii()
+        || bytes[4] != b'-'
         || bytes[7] != b'-'
         || (bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ')
         || bytes[13] != b':'
@@ -188,6 +189,7 @@ pub(crate) fn parse_rfc3339_ms(input: &str) -> Option<u64> {
     let offset_secs: i64 = if rest.eq_ignore_ascii_case("Z") {
         0
     } else if rest.len() == 6
+        && rest.is_ascii()
         && (rest.starts_with('+') || rest.starts_with('-'))
         && rest.as_bytes()[3] == b':'
     {
@@ -202,6 +204,53 @@ pub(crate) fn parse_rfc3339_ms(input: &str) -> Option<u64> {
         return None;
     };
 
+    civil_to_unix_ms_with_offset(year, month, day, hour, minute, second, offset_secs, millis)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
+}
+
+/// Convert a validated civil UTC timestamp to Unix milliseconds (Howard Hinnant `days_from_civil`).
+pub(crate) fn civil_to_unix_ms(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> Option<u64> {
+    civil_to_unix_ms_with_offset(year, month, day, hour, minute, second, 0, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn civil_to_unix_ms_with_offset(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    offset_secs: i64,
+    millis: u64,
+) -> Option<u64> {
+    if !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
     // Howard Hinnant days_from_civil algorithm.
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
@@ -220,4 +269,17 @@ pub(crate) fn parse_rfc3339_ms(input: &str) -> Option<u64> {
         return None;
     }
     (secs as u64).checked_mul(1000)?.checked_add(millis)
+}
+
+#[cfg(test)]
+mod utf8_timestamp_tests {
+    use super::*;
+
+    #[test]
+    fn parse_rfc3339_ms_handles_multibyte_utf8_at_seconds_and_offset_without_panicking() {
+        // `'中'` spans bytes 17..20 (`s.len() == 23 >= 20` and all delimiter checks pass).
+        assert_eq!(parse_rfc3339_ms("2026-12-08T10:42:中文"), None);
+        assert_eq!(parse_rfc3339_ms("2026-12-08T10:42:00+08:é"), None);
+        assert!(parse_rfc3339_ms("2026-12-08T10:42:00.250Z").is_some());
+    }
 }

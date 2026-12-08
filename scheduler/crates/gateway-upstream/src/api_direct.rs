@@ -1,5 +1,6 @@
 use crate::error::{GatewayError, UpstreamStreamError, UpstreamTransportKind};
 use bytes::Bytes;
+use compact_str::CompactString;
 use dashmap::DashMap;
 use futures_util::StreamExt;
 use gateway_proto::{
@@ -7,14 +8,16 @@ use gateway_proto::{
     extract_ordered_official_response_headers, global_spec_registry,
     is_allowed_inbound_forward_header, order_headers_by_wire_order,
 };
-use gateway_store::ApiEndpointRecord;
+use gateway_store::{ApiEndpointKeyRecord, ApiEndpointRecord, RuntimeViewStore};
 use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use reqwest::redirect::Policy;
+use scheduler_core::SchedulerEngine;
+use scheduler_proto::{NodeKey, NodeTelemetryUpdate, TelemetryBatchRequest, TelemetrySource};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
 const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
@@ -39,6 +42,12 @@ impl PoolKey {
         let trimmed = proxy_url.unwrap_or("").trim();
         let normalized = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("direct") {
             String::new()
+        } else if let Some((scheme, rest)) = trimmed.split_once("://") {
+            if scheme.eq_ignore_ascii_case("socks5") {
+                format!("socks5h://{rest}")
+            } else {
+                trimmed.to_owned()
+            }
         } else {
             trimmed.to_owned()
         };
@@ -74,6 +83,16 @@ pub struct ApiDirectBodyStream {
 }
 
 impl ApiDirectBodyStream {
+    pub fn from_bytes(bytes: Bytes) -> Self {
+        let stream: BoxedReqwestStream =
+            Box::pin(futures_util::stream::once(async move { Ok(bytes) }));
+        Self {
+            inner: stream,
+            idle_timeout: Duration::ZERO,
+            finished: false,
+        }
+    }
+
     pub async fn next_chunk(&mut self) -> Option<Result<Bytes, UpstreamStreamError>> {
         if self.finished {
             return None;
@@ -142,15 +161,29 @@ pub struct ApiDirectResponse {
     pub body: ApiDirectBodyStream,
     pub upstream_url: String,
     pub upstream_model: String,
+    pub selected_key_id: Option<String>,
+}
+
+/// Selected sub-key credentials and per-key proxy override for an API-Direct attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectedSubKey {
+    pub key_id: Option<String>,
+    pub api_key: String,
+    pub proxy_url: Option<String>,
 }
 
 /// Direct HTTP/2 + SOCKS5 connection pool absorbing `kin-api-kernel` (zero UDS hops).
-/// Caches one `reqwest::Client` per `(normalized_proxy_url, tls_mode)` key.
+/// Caches one `reqwest::Client` per `(normalized_proxy_url, tls_mode)` key and maintains
+/// per-endpoint sub-key round-robin cursors, sub-key cooldowns, and multi-target alias cursors.
 pub struct ApiDirectClient {
     clients: DashMap<PoolKey, reqwest::Client>,
     connect_timeout: Duration,
     pool_max_idle_per_host: usize,
     spec_registry: Arc<SpecRegistry>,
+    sub_key_cursors: DashMap<String, usize>,
+    sub_key_cooldowns: DashMap<String, u64>,
+    model_cursors: DashMap<String, usize>,
+    runtime_view: Option<Arc<RuntimeViewStore>>,
 }
 
 impl Default for ApiDirectClient {
@@ -166,6 +199,10 @@ impl ApiDirectClient {
             connect_timeout,
             pool_max_idle_per_host: 64,
             spec_registry: Arc::clone(global_spec_registry()),
+            sub_key_cursors: DashMap::new(),
+            sub_key_cooldowns: DashMap::new(),
+            model_cursors: DashMap::new(),
+            runtime_view: None,
         }
     }
 
@@ -175,12 +212,233 @@ impl ApiDirectClient {
             connect_timeout,
             pool_max_idle_per_host,
             spec_registry: Arc::clone(global_spec_registry()),
+            sub_key_cursors: DashMap::new(),
+            sub_key_cooldowns: DashMap::new(),
+            model_cursors: DashMap::new(),
+            runtime_view: None,
         }
     }
 
     pub fn with_spec_registry(mut self, spec_registry: Arc<SpecRegistry>) -> Self {
         self.spec_registry = spec_registry;
         self
+    }
+
+    pub fn with_runtime_view(mut self, runtime_view: Arc<RuntimeViewStore>) -> Self {
+        self.runtime_view = Some(runtime_view);
+        self
+    }
+
+    pub fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    pub fn sub_key_cooldown_until(&self, key_id: &str) -> Option<u64> {
+        self.sub_key_cooldowns.get(key_id).map(|v| *v)
+    }
+
+    pub fn clear_sub_key_cooldown(&self, key_id: &str) {
+        self.sub_key_cooldowns.remove(key_id);
+    }
+
+    /// Return all ready sub-keys for `endpoint` at `now_ms`, excluding `excluded_key_ids`.
+    /// When `api_key_entries` is non-empty and none are ready, returns empty (never falls back
+    /// to legacy `endpoint.api_key`). When `api_key_entries` is empty, preserves legacy single-key
+    /// or unauthenticated local mock/bridge dispatch.
+    pub fn ready_sub_keys(
+        &self,
+        endpoint: &ApiEndpointRecord,
+        excluded_key_ids: &HashSet<String>,
+        now_ms: u64,
+    ) -> Vec<SelectedSubKey> {
+        if endpoint.api_key_entries.is_empty() {
+            return vec![SelectedSubKey {
+                key_id: None,
+                api_key: endpoint.api_key.clone(),
+                proxy_url: endpoint.proxy_url.clone(),
+            }];
+        }
+        endpoint
+            .api_key_entries
+            .iter()
+            .filter(|k| {
+                !excluded_key_ids.contains(k.id.as_str())
+                    && is_sub_key_ready(
+                        k,
+                        now_ms,
+                        endpoint.disable_cooling,
+                        self.sub_key_cooldown_until(k.id.as_str()),
+                    )
+            })
+            .map(|k| SelectedSubKey {
+                key_id: Some(k.id.to_string()),
+                api_key: k.api_key.clone(),
+                proxy_url: k.proxy_url.clone().or_else(|| endpoint.proxy_url.clone()),
+            })
+            .collect()
+    }
+
+    /// Select the next sub-key for `endpoint` using per-endpoint round-robin parity with Node `subKeyCursor`.
+    pub fn select_sub_key(
+        &self,
+        endpoint: &ApiEndpointRecord,
+        excluded_key_ids: &HashSet<String>,
+        now_ms: u64,
+    ) -> Option<SelectedSubKey> {
+        let ready = self.ready_sub_keys(endpoint, excluded_key_ids, now_ms);
+        if ready.is_empty() {
+            return None;
+        }
+        if endpoint.api_key_entries.is_empty() {
+            return ready.into_iter().next();
+        }
+        let mut cursor = self
+            .sub_key_cursors
+            .entry(endpoint.id.to_string())
+            .or_insert(0);
+        let idx = *cursor % ready.len();
+        *cursor = (*cursor + 1) % 0x7fff_ffff;
+        drop(cursor);
+        ready.into_iter().nth(idx)
+    }
+
+    pub fn has_ready_sub_key(
+        &self,
+        endpoint: &ApiEndpointRecord,
+        excluded_key_ids: &HashSet<String>,
+        now_ms: u64,
+    ) -> bool {
+        !self
+            .ready_sub_keys(endpoint, excluded_key_ids, now_ms)
+            .is_empty()
+    }
+
+    pub fn count_ready_sub_keys(
+        &self,
+        endpoint: &ApiEndpointRecord,
+        excluded_key_ids: &HashSet<String>,
+        now_ms: u64,
+    ) -> usize {
+        self.ready_sub_keys(endpoint, excluded_key_ids, now_ms)
+            .len()
+    }
+
+    /// Cool down a sub-key on 401, non-refusal 403, or 429 (parity with `handle-protocol.mjs:3561-3576`),
+    /// updating both the in-process overlay map and `RuntimeViewStore` (SQLite/PG + memory cache).
+    pub async fn mark_sub_key_cooldown(
+        &self,
+        endpoint: &ApiEndpointRecord,
+        key_id: Option<&str>,
+        status: StatusCode,
+        retry_after_sec: Option<u64>,
+        body_text: Option<&str>,
+        now_ms: u64,
+    ) -> Option<u64> {
+        if endpoint.disable_cooling {
+            return None;
+        }
+        let kid = key_id.map(str::trim).filter(|s| !s.is_empty())?;
+        let should_cool = status == StatusCode::UNAUTHORIZED
+            || status == StatusCode::TOO_MANY_REQUESTS
+            || (status == StatusCode::FORBIDDEN
+                && !is_api_content_policy_error_text(body_text.unwrap_or("")));
+        if !should_cool {
+            return None;
+        }
+        let delay_sec = retry_after_sec.filter(|&s| s > 0).unwrap_or(60);
+        let until_ms = now_ms.saturating_add(delay_sec.saturating_mul(1000));
+        self.sub_key_cooldowns.insert(kid.to_owned(), until_ms);
+        if let Some(ref rv) = self.runtime_view {
+            let _ = rv.set_api_endpoint_key_cooldown(kid, Some(until_ms)).await;
+        }
+        Some(until_ms)
+    }
+
+    /// Resolve upstream target model using `prefix` stripping, `model_aliases` pool round-robin,
+    /// and `model_map` fallback.
+    pub fn select_upstream_model(
+        &self,
+        endpoint: &ApiEndpointRecord,
+        requested_model: &str,
+    ) -> String {
+        let pool = resolve_upstream_pool(endpoint, requested_model);
+        if pool.is_empty() {
+            return strip_model_prefix(requested_model, endpoint.prefix.as_deref());
+        }
+        if pool.len() == 1 {
+            return pool.into_iter().next().unwrap_or_default();
+        }
+        let stripped = strip_model_prefix(requested_model, endpoint.prefix.as_deref());
+        let cursor_key = format!("{}\0{}", endpoint.id, stripped.to_ascii_lowercase());
+        let mut cursor = self.model_cursors.entry(cursor_key).or_insert(0);
+        let idx = *cursor % pool.len();
+        *cursor = (*cursor + 1) % 0x7fff_ffff;
+        drop(cursor);
+        pool.into_iter().nth(idx).unwrap_or(stripped)
+    }
+
+    pub fn build_endpoint_telemetry_update(
+        &self,
+        endpoint: &ApiEndpointRecord,
+        now_ms: u64,
+    ) -> NodeTelemetryUpdate {
+        build_api_endpoint_telemetry_update(endpoint, now_ms, Some(&self.sub_key_cooldowns))
+    }
+
+    /// Build a DataPlane telemetry update without pinning `schedulable = false` when
+    /// all enabled sub-keys are merely in a bounded cooldown window (`all_api_keys_cooling`).
+    /// Keeps the endpoint `Restricted` during cooldown so it recovers automatically once
+    /// `Retry-After` expires instead of staying permanently `Unavailable` ("offline").
+    pub fn build_dataplane_endpoint_telemetry_update(
+        &self,
+        endpoint: &ApiEndpointRecord,
+        now_ms: u64,
+    ) -> NodeTelemetryUpdate {
+        let mut upd = self.build_endpoint_telemetry_update(endpoint, now_ms);
+        if endpoint.enabled
+            && upd.unschedulable_reason.as_ref().and_then(|r| r.as_deref())
+                == Some("no_ready_api_key")
+            && upd
+                .temp_unschedulable_until_ms
+                .flatten()
+                .is_some_and(|until| until > now_ms)
+        {
+            upd.schedulable = Some(true);
+            upd.unschedulable_reason = Some(None);
+        }
+        upd
+    }
+
+    /// Cool down `key_id` and sync bounded `DataPlane` telemetry into `engine` when
+    /// all enabled sub-keys of `endpoint` enter cooldown.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn mark_sub_key_cooldown_and_sync(
+        &self,
+        engine: &SchedulerEngine,
+        endpoint: &ApiEndpointRecord,
+        key_id: Option<&str>,
+        status: StatusCode,
+        retry_after_sec: Option<u64>,
+        body_text: Option<&str>,
+        now_ms: u64,
+    ) -> Option<u64> {
+        let cooled_until = self
+            .mark_sub_key_cooldown(endpoint, key_id, status, retry_after_sec, body_text, now_ms)
+            .await;
+        if cooled_until.is_some() && !self.has_ready_sub_key(endpoint, &HashSet::new(), now_ms) {
+            let upd = self.build_dataplane_endpoint_telemetry_update(endpoint, now_ms);
+            let _ = engine.update_telemetry_from(
+                TelemetrySource::DataPlane,
+                TelemetryBatchRequest {
+                    source: TelemetrySource::DataPlane,
+                    nodes: vec![upd],
+                },
+            );
+        }
+        cooled_until
     }
 
     pub fn spec_registry(&self) -> &Arc<SpecRegistry> {
@@ -252,15 +510,55 @@ impl ApiDirectClient {
         req: &ApiDirectRequest,
         sticky_rejected_betas: &[String],
     ) -> Result<ApiDirectResponse, UpstreamStreamError> {
+        self.dispatch_anthropic_with_sub_key(endpoint, req, sticky_rejected_betas, &HashSet::new())
+            .await
+    }
+
+    /// Forward an Anthropic `/v1/messages` request selecting the next healthy sub-key not in `excluded_key_ids`.
+    pub async fn dispatch_anthropic_with_sub_key(
+        &self,
+        endpoint: &ApiEndpointRecord,
+        req: &ApiDirectRequest,
+        sticky_rejected_betas: &[String],
+        excluded_key_ids: &HashSet<String>,
+    ) -> Result<ApiDirectResponse, UpstreamStreamError> {
+        let now_ms = Self::now_ms();
+        let selected = self
+            .select_sub_key(endpoint, excluded_key_ids, now_ms)
+            .ok_or_else(|| {
+                UpstreamStreamError::new(
+                    UpstreamTransportKind::Protocol,
+                    format!("api endpoint '{}' has no ready sub-keys", endpoint.id),
+                )
+            })?;
+        self.dispatch_anthropic_with_selected_key(endpoint, req, sticky_rejected_betas, &selected)
+            .await
+    }
+
+    /// Forward an Anthropic `/v1/messages` request using an explicit caller-selected [`SelectedSubKey`].
+    pub async fn dispatch_anthropic_with_selected_key(
+        &self,
+        endpoint: &ApiEndpointRecord,
+        req: &ApiDirectRequest,
+        sticky_rejected_betas: &[String],
+        selected: &SelectedSubKey,
+    ) -> Result<ApiDirectResponse, UpstreamStreamError> {
+        let effective_ep = resolve_effective_endpoint_for_sub_key(endpoint, selected);
         let client = self
-            .client_for_proxy_with_tls(endpoint.proxy_url.as_deref(), req.tls_mode)
+            .client_for_proxy_with_tls(effective_ep.proxy_url.as_deref(), req.tls_mode)
             .map_err(|e| UpstreamStreamError::new(UpstreamTransportKind::Proxy, e.to_string()))?;
 
         let spec = self.spec_registry.spec();
-        let url = messages_url(&endpoint.base_url);
-        let (body_bytes, upstream_model) = prepare_anthropic_body(endpoint, req)?;
-        let headers =
-            build_anthropic_upstream_headers_with_spec(endpoint, req, &spec, sticky_rejected_betas);
+        let url = messages_url(&effective_ep.base_url);
+        let resolved_model = self.select_upstream_model(&effective_ep, &req.model);
+        let (body_bytes, upstream_model) =
+            prepare_anthropic_body(&effective_ep, req, Some(&resolved_model))?;
+        let headers = build_anthropic_upstream_headers_with_spec(
+            &effective_ep,
+            req,
+            &spec,
+            sticky_rejected_betas,
+        );
 
         let req_builder = client.post(&url).headers(headers).body(body_bytes);
 
@@ -297,6 +595,7 @@ impl ApiDirectClient {
             },
             upstream_url: url,
             upstream_model,
+            selected_key_id: selected.key_id.clone(),
         })
     }
 
@@ -314,11 +613,77 @@ impl ApiDirectClient {
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
     ) -> Result<ApiDirectResponse, UpstreamStreamError> {
+        self.dispatch_typed_http_with_sub_key(
+            endpoint,
+            endpoint_path,
+            upstream_model,
+            body_bytes,
+            builder_headers,
+            tls_mode,
+            first_byte_timeout,
+            stream_idle_timeout,
+            &HashSet::new(),
+        )
+        .await
+    }
+
+    /// Same as `dispatch_typed_http`, additionally excluding sub-key IDs already tried in this request.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dispatch_typed_http_with_sub_key(
+        &self,
+        endpoint: &ApiEndpointRecord,
+        endpoint_path: &str,
+        upstream_model: String,
+        body_bytes: Bytes,
+        builder_headers: HeaderMap,
+        tls_mode: UpstreamTlsMode,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+        excluded_key_ids: &HashSet<String>,
+    ) -> Result<ApiDirectResponse, UpstreamStreamError> {
+        let now_ms = Self::now_ms();
+        let selected = self
+            .select_sub_key(endpoint, excluded_key_ids, now_ms)
+            .ok_or_else(|| {
+                UpstreamStreamError::new(
+                    UpstreamTransportKind::Protocol,
+                    format!("api endpoint '{}' has no ready sub-keys", endpoint.id),
+                )
+            })?;
+        self.dispatch_typed_http_with_selected_key(
+            endpoint,
+            endpoint_path,
+            upstream_model,
+            body_bytes,
+            builder_headers,
+            tls_mode,
+            first_byte_timeout,
+            stream_idle_timeout,
+            &selected,
+        )
+        .await
+    }
+
+    /// Forward a typed HTTP request using an explicit caller-selected [`SelectedSubKey`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dispatch_typed_http_with_selected_key(
+        &self,
+        endpoint: &ApiEndpointRecord,
+        endpoint_path: &str,
+        upstream_model: String,
+        body_bytes: Bytes,
+        builder_headers: HeaderMap,
+        tls_mode: UpstreamTlsMode,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+        selected: &SelectedSubKey,
+    ) -> Result<ApiDirectResponse, UpstreamStreamError> {
+        let effective_ep = resolve_effective_endpoint_for_sub_key(endpoint, selected);
         let client = self
-            .client_for_proxy_with_tls(endpoint.proxy_url.as_deref(), tls_mode)
+            .client_for_proxy_with_tls(effective_ep.proxy_url.as_deref(), tls_mode)
             .map_err(|e| UpstreamStreamError::new(UpstreamTransportKind::Proxy, e.to_string()))?;
 
-        let base = trim_base_url(&endpoint.base_url);
+        let base = trim_base_url(&effective_ep.base_url);
         let rel = if endpoint_path.starts_with('/') {
             endpoint_path.to_owned()
         } else {
@@ -334,7 +699,7 @@ impl ApiDirectClient {
         }
 
         let mut auth_scheme = String::new();
-        for (raw_k, raw_v) in &endpoint.headers {
+        for (raw_k, raw_v) in &effective_ep.headers {
             let key_lower = raw_k.trim().to_ascii_lowercase();
             let val_trimmed = raw_v.trim();
             if val_trimmed.is_empty() || val_trimmed.contains('\r') || val_trimmed.contains('\n') {
@@ -355,9 +720,9 @@ impl ApiDirectClient {
             }
         }
 
-        let api_key = endpoint.api_key.trim();
+        let api_key = effective_ep.api_key.trim();
         if !api_key.is_empty() {
-            let proto_lower = endpoint.protocol.to_ascii_lowercase();
+            let proto_lower = effective_ep.protocol.to_ascii_lowercase();
             if proto_lower.contains("gemini") || proto_lower.contains("google") {
                 if matches!(
                     auth_scheme.as_str(),
@@ -427,7 +792,212 @@ impl ApiDirectClient {
             },
             upstream_url: url,
             upstream_model,
+            selected_key_id: selected.key_id.clone(),
         })
+    }
+}
+
+fn resolve_effective_endpoint_for_sub_key(
+    endpoint: &ApiEndpointRecord,
+    selected: &SelectedSubKey,
+) -> ApiEndpointRecord {
+    let mut cloned = endpoint.clone();
+    cloned.api_key = selected.api_key.clone();
+    cloned.proxy_url = selected
+        .proxy_url
+        .clone()
+        .or_else(|| endpoint.proxy_url.clone());
+    cloned
+}
+
+/// Strip an optional `<prefix>/` namespace from `model` (parity with `api-scheduler.mjs:stripPrefix`).
+pub fn strip_model_prefix(model: &str, prefix: Option<&str>) -> String {
+    let raw = model.trim();
+    let Some(p) = prefix.map(str::trim).filter(|s| !s.is_empty()) else {
+        return raw.to_owned();
+    };
+    let needle = format!("{p}/");
+    if raw.len() >= needle.len()
+        && raw.as_bytes()[..needle.len()].eq_ignore_ascii_case(needle.as_bytes())
+    {
+        raw[needle.len()..].to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn push_unique_model_target(out: &mut Vec<String>, seen: &mut HashSet<String>, candidate: &str) {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if seen.insert(lower) {
+        out.push(trimmed.to_owned());
+    }
+}
+
+/// Resolve ordered upstream target model names for `requested_model` using `prefix` stripping,
+/// `model_aliases` (multi-target pool), and `model_map` fallback.
+pub fn resolve_upstream_pool(endpoint: &ApiEndpointRecord, requested_model: &str) -> Vec<String> {
+    let stripped = strip_model_prefix(requested_model, endpoint.prefix.as_deref());
+    if stripped.is_empty() {
+        return Vec::new();
+    }
+    let want_lower = stripped.to_ascii_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for (alias, targets) in &endpoint.model_aliases {
+        if alias.trim().to_ascii_lowercase() != want_lower {
+            continue;
+        }
+        if targets.is_empty() {
+            push_unique_model_target(&mut out, &mut seen, alias);
+        } else {
+            for target in targets {
+                let effective = if target.trim().is_empty() {
+                    alias.as_str()
+                } else {
+                    target.as_str()
+                };
+                push_unique_model_target(&mut out, &mut seen, effective);
+            }
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+
+    let raw_trimmed = requested_model.trim();
+    let raw_lower = raw_trimmed.to_ascii_lowercase();
+    for (alias, target) in &endpoint.model_map {
+        let alias_lower = alias.trim().to_ascii_lowercase();
+        if alias_lower == want_lower || alias_lower == raw_lower {
+            let effective = if target.trim().is_empty() {
+                alias.as_str()
+            } else {
+                target.as_str()
+            };
+            push_unique_model_target(&mut out, &mut seen, effective);
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+
+    if let Some(wildcard) = endpoint.model_map.get("*").map(String::as_str) {
+        push_unique_model_target(&mut out, &mut seen, wildcard);
+    }
+    out
+}
+
+/// Check sub-key readiness parity with `api-scheduler.mjs:keyReady`.
+pub fn is_sub_key_ready(
+    key: &ApiEndpointKeyRecord,
+    now_ms: u64,
+    disable_cooling: bool,
+    overlay_cooldown_until_ms: Option<u64>,
+) -> bool {
+    if key.disabled {
+        return false;
+    }
+    if disable_cooling {
+        return true;
+    }
+    let effective_cooldown = match (key.cooldown_until_ms, overlay_cooldown_until_ms) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    effective_cooldown.is_none_or(|until| until <= now_ms)
+}
+
+/// Check whether an upstream error snippet represents a content/usage policy refusal
+/// (parity with `handle-protocol.mjs:isApiContentPolicyFailure`).
+pub fn is_api_content_policy_error_text(body_text: &str) -> bool {
+    let lower = body_text.to_ascii_lowercase();
+    lower.contains("refusal_guard")
+        || lower.contains("content_policy")
+        || lower.contains("content_filter")
+        || lower.contains("content_moderation")
+        || lower.contains("usage_policy")
+        || lower.contains("usage policy")
+        || lower.contains("output blocked by content filtering")
+        || lower.contains("violate our usage policy")
+}
+
+/// Build scheduler telemetry update reflecting sub-key health & earliest cooldown expiry
+/// (parity with `api-scheduler.mjs:buildApiEndpointTelemetryUpdate`).
+pub fn build_api_endpoint_telemetry_update(
+    endpoint: &ApiEndpointRecord,
+    now_ms: u64,
+    overlay_cooldowns: Option<&DashMap<String, u64>>,
+) -> NodeTelemetryUpdate {
+    let (enabled_count, ready_count, earliest_cooldown) = if endpoint.api_key_entries.is_empty() {
+        let has_legacy = !endpoint.api_key.trim().is_empty();
+        (usize::from(has_legacy), usize::from(has_legacy), None)
+    } else {
+        let mut enabled = 0usize;
+        let mut ready = 0usize;
+        let mut earliest: Option<u64> = None;
+        for k in &endpoint.api_key_entries {
+            if k.disabled {
+                continue;
+            }
+            enabled += 1;
+            let overlay = overlay_cooldowns.and_then(|m| m.get(k.id.as_str()).map(|v| *v));
+            if is_sub_key_ready(k, now_ms, endpoint.disable_cooling, overlay) {
+                ready += 1;
+            } else if !endpoint.disable_cooling {
+                let effective = match (k.cooldown_until_ms, overlay) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                if let Some(until) = effective.filter(|&u| u > now_ms) {
+                    earliest = Some(earliest.map_or(until, |cur| cur.min(until)));
+                }
+            }
+        }
+        (enabled, ready, if ready == 0 { earliest } else { None })
+    };
+
+    let disabled = !endpoint.enabled;
+    let schedulable = !disabled && ready_count > 0;
+    let unschedulable_reason = if disabled {
+        Some(Some(CompactString::const_new("disabled")))
+    } else if enabled_count == 0 {
+        Some(Some(CompactString::const_new("no_api_key")))
+    } else if ready_count == 0 {
+        Some(Some(CompactString::const_new("no_ready_api_key")))
+    } else {
+        Some(None)
+    };
+    let has_cooldown_window = !disabled && ready_count == 0 && earliest_cooldown.is_some();
+
+    NodeTelemetryUpdate {
+        node_key: NodeKey::from(format!("api_endpoint:{}", endpoint.id)),
+        schedulable: Some(schedulable),
+        unschedulable_reason,
+        active_hours_ok: Some(true),
+        host_memory_pressure: Some(false),
+        proxy_ready: Some(true),
+        crag_license_ok: Some(true),
+        external_in_flight: Some(0),
+        temp_unschedulable_until_ms: Some(Some(if has_cooldown_window {
+            earliest_cooldown.unwrap_or(0)
+        } else {
+            0
+        })),
+        temp_unschedulable_reason: Some(if has_cooldown_window {
+            Some(CompactString::const_new("all_api_keys_cooling"))
+        } else {
+            None
+        }),
+        ..NodeTelemetryUpdate::default()
     }
 }
 
@@ -716,15 +1286,20 @@ pub fn build_anthropic_upstream_headers_with_spec(
 fn prepare_anthropic_body(
     endpoint: &ApiEndpointRecord,
     req: &ApiDirectRequest,
+    resolved_upstream_model: Option<&str>,
 ) -> Result<(Bytes, String), UpstreamStreamError> {
-    let mapped_model = endpoint
-        .model_map
-        .get(&req.model)
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
+    let upstream_model = resolved_upstream_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            resolve_upstream_pool(endpoint, &req.model)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| strip_model_prefix(&req.model, endpoint.prefix.as_deref()))
+        });
 
-    let needs_model_rewrite = mapped_model.is_some_and(|m| m != req.model.as_str());
-    let upstream_model = mapped_model.unwrap_or(req.model.as_str()).to_owned();
+    let needs_model_rewrite = upstream_model != req.model.as_str();
 
     // Fast zero-copy path: no model rewrite and raw bytes present -> ZERO re-serialization!
     if !needs_model_rewrite && !req.raw_body_bytes.is_empty() {
@@ -774,4 +1349,341 @@ pub fn classify_reqwest_error(err: &reqwest::Error) -> UpstreamStreamError {
         UpstreamTransportKind::Connect
     };
     UpstreamStreamError::new(kind, msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use compact_str::CompactString;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn sub_key_round_robin_skips_disabled_and_cooling_and_honors_disable_cooling() {
+        let now = 1_700_000_000_000u64;
+        let mut ep = ApiEndpointRecord {
+            id: CompactString::const_new("ep-1"),
+            node_key: NodeKey::from("api_endpoint:ep-1"),
+            base_url: "https://api.example.com".to_owned(),
+            api_key: "sk-legacy-unused".to_owned(),
+            protocol: CompactString::const_new("openai_chat"),
+            enabled: true,
+            api_key_entries: vec![
+                ApiEndpointKeyRecord {
+                    id: CompactString::const_new("k1"),
+                    api_key: "sk-1".to_owned(),
+                    proxy_url: None,
+                    disabled: true,
+                    cooldown_until_ms: None,
+                },
+                ApiEndpointKeyRecord {
+                    id: CompactString::const_new("k2"),
+                    api_key: "sk-2".to_owned(),
+                    proxy_url: Some("http://127.0.0.1:8888".to_owned()),
+                    disabled: false,
+                    cooldown_until_ms: Some(now + 60_000),
+                },
+                ApiEndpointKeyRecord {
+                    id: CompactString::const_new("k3"),
+                    api_key: "sk-3".to_owned(),
+                    proxy_url: None,
+                    disabled: false,
+                    cooldown_until_ms: None,
+                },
+            ],
+            ..ApiEndpointRecord::default()
+        };
+
+        let client = ApiDirectClient::default();
+        let excluded = HashSet::new();
+        let first = client.select_sub_key(&ep, &excluded, now).unwrap();
+        assert_eq!(first.key_id.as_deref(), Some("k3"));
+        assert_eq!(first.api_key, "sk-3");
+
+        // When disable_cooling = true, k2 is also eligible and rotates with k3 (k1 still skipped).
+        ep.disable_cooling = true;
+        let a = client.select_sub_key(&ep, &excluded, now).unwrap();
+        let b = client.select_sub_key(&ep, &excluded, now).unwrap();
+        assert_ne!(a.key_id, b.key_id);
+        assert!(matches!(a.key_id.as_deref(), Some("k2") | Some("k3")));
+        assert!(matches!(b.key_id.as_deref(), Some("k2") | Some("k3")));
+
+        // When api_key_entries is non-empty and none are ready, NEVER fall back to legacy api_key.
+        ep.disable_cooling = false;
+        ep.api_key_entries[2].cooldown_until_ms = Some(now + 30_000);
+        assert!(client.select_sub_key(&ep, &excluded, now).is_none());
+
+        let tel = client.build_endpoint_telemetry_update(&ep, now);
+        assert_eq!(tel.schedulable, Some(false));
+        assert_eq!(
+            tel.unschedulable_reason,
+            Some(Some(CompactString::const_new("no_ready_api_key")))
+        );
+        assert_eq!(
+            tel.temp_unschedulable_reason,
+            Some(Some(CompactString::const_new("all_api_keys_cooling")))
+        );
+        assert_eq!(tel.temp_unschedulable_until_ms, Some(Some(now + 30_000)));
+    }
+
+    #[tokio::test]
+    async fn sub_key_cooldown_marks_401_403_429_and_skips_refusal_403() {
+        let now = 1_700_000_000_000u64;
+        let ep = ApiEndpointRecord {
+            id: CompactString::const_new("ep-cool"),
+            node_key: NodeKey::from("api_endpoint:ep-cool"),
+            enabled: true,
+            api_key_entries: vec![ApiEndpointKeyRecord {
+                id: CompactString::const_new("k1"),
+                api_key: "sk-1".to_owned(),
+                ..ApiEndpointKeyRecord::default()
+            }],
+            ..ApiEndpointRecord::default()
+        };
+        let client = ApiDirectClient::default();
+
+        // Refusal 403 does NOT cool the key.
+        assert_eq!(
+            client
+                .mark_sub_key_cooldown(
+                    &ep,
+                    Some("k1"),
+                    StatusCode::FORBIDDEN,
+                    None,
+                    Some(r#"{"error":{"code":"content_policy_violation"}}"#),
+                    now,
+                )
+                .await,
+            None
+        );
+
+        // Non-refusal 403 cools for 60s default.
+        assert_eq!(
+            client
+                .mark_sub_key_cooldown(
+                    &ep,
+                    Some("k1"),
+                    StatusCode::FORBIDDEN,
+                    None,
+                    Some(r#"{"error":{"message":"invalid api key"}}"#),
+                    now,
+                )
+                .await,
+            Some(now + 60_000)
+        );
+
+        // 429 honors retry_after_sec.
+        assert_eq!(
+            client
+                .mark_sub_key_cooldown(
+                    &ep,
+                    Some("k1"),
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Some(15),
+                    None,
+                    now,
+                )
+                .await,
+            Some(now + 15_000)
+        );
+        let dp_tel = client.build_dataplane_endpoint_telemetry_update(&ep, now);
+        assert_eq!(dp_tel.schedulable, Some(true));
+        assert_eq!(dp_tel.unschedulable_reason, Some(None));
+        assert_eq!(dp_tel.temp_unschedulable_until_ms, Some(Some(now + 15_000)));
+        assert_eq!(
+            dp_tel.temp_unschedulable_reason,
+            Some(Some(CompactString::const_new("all_api_keys_cooling")))
+        );
+        assert!(
+            client
+                .select_sub_key(&ep, &HashSet::new(), now + 1_000)
+                .is_none()
+        );
+        assert!(
+            client
+                .select_sub_key(&ep, &HashSet::new(), now + 15_000)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn prefix_strip_and_model_alias_pool_rotation() {
+        let mut model_aliases = BTreeMap::new();
+        model_aliases.insert(
+            "claude-sonnet-4-6".to_owned(),
+            vec![
+                "upstream-sonnet-a".to_owned(),
+                "upstream-sonnet-b".to_owned(),
+            ],
+        );
+        let ep = ApiEndpointRecord {
+            id: CompactString::const_new("ep-alias"),
+            prefix: Some("team".to_owned()),
+            model_aliases,
+            ..ApiEndpointRecord::default()
+        };
+        let client = ApiDirectClient::default();
+        assert_eq!(
+            client.select_upstream_model(&ep, "TEAM/claude-sonnet-4-6"),
+            "upstream-sonnet-a"
+        );
+        assert_eq!(
+            client.select_upstream_model(&ep, "team/claude-sonnet-4-6"),
+            "upstream-sonnet-b"
+        );
+        assert_eq!(
+            client.select_upstream_model(&ep, "team/unmapped-model"),
+            "unmapped-model"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_typed_http_rotates_sub_keys_after_401_cooldown() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let (status_line, body) = if idx == 0 {
+                    assert!(req_str.contains("authorization: bearer sk-bad"));
+                    ("HTTP/1.1 401 Unauthorized", r#"{"error":"bad key"}"#)
+                } else {
+                    assert!(req_str.contains("authorization: bearer sk-good"));
+                    ("HTTP/1.1 200 OK", r#"{"id":"ok"}"#)
+                };
+                let resp = format!(
+                    "{status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let ep = ApiEndpointRecord {
+            id: CompactString::const_new("ep-http"),
+            node_key: NodeKey::from("api_endpoint:ep-http"),
+            base_url: format!("http://{addr}"),
+            protocol: CompactString::const_new("openai_chat"),
+            enabled: true,
+            api_key_entries: vec![
+                ApiEndpointKeyRecord {
+                    id: CompactString::const_new("k1"),
+                    api_key: "sk-bad".to_owned(),
+                    ..ApiEndpointKeyRecord::default()
+                },
+                ApiEndpointKeyRecord {
+                    id: CompactString::const_new("k2"),
+                    api_key: "sk-good".to_owned(),
+                    ..ApiEndpointKeyRecord::default()
+                },
+            ],
+            ..ApiEndpointRecord::default()
+        };
+
+        let client = ApiDirectClient::default();
+        let mut excluded = HashSet::new();
+        let first = client
+            .dispatch_typed_http_with_sub_key(
+                &ep,
+                "/v1/chat/completions",
+                "gpt-5.4".to_owned(),
+                Bytes::from_static(br#"{"model":"gpt-5.4"}"#),
+                HeaderMap::new(),
+                UpstreamTlsMode::Default,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                &excluded,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(first.selected_key_id.as_deref(), Some("k1"));
+        client
+            .mark_sub_key_cooldown(
+                &ep,
+                first.selected_key_id.as_deref(),
+                first.status,
+                None,
+                None,
+                ApiDirectClient::now_ms(),
+            )
+            .await;
+        excluded.insert("k1".to_owned());
+
+        let second = client
+            .dispatch_typed_http_with_sub_key(
+                &ep,
+                "/v1/chat/completions",
+                "gpt-5.4".to_owned(),
+                Bytes::from_static(br#"{"model":"gpt-5.4"}"#),
+                HeaderMap::new(),
+                UpstreamTlsMode::Default,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                &excluded,
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.status, StatusCode::OK);
+        assert_eq!(second.selected_key_id.as_deref(), Some("k2"));
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn strip_model_prefix_handles_multibyte_utf8_without_panicking() {
+        // `needle = "openrouter/"` (len = 11), while `'型'` spans bytes 9..12 in `"测试模型名称"`.
+        assert_eq!(
+            strip_model_prefix("测试模型名称", Some("openrouter")),
+            "测试模型名称"
+        );
+        assert_eq!(
+            strip_model_prefix("OpenRouter/gpt-5.4", Some("openrouter")),
+            "gpt-5.4"
+        );
+    }
+
+    #[test]
+    fn pool_key_normalizes_socks5_to_socks5h_for_remote_dns() {
+        let lower = PoolKey::normalize(
+            Some("  socks5://user:pass@127.0.0.1:1080  "),
+            UpstreamTlsMode::Default,
+        );
+        let upper = PoolKey::normalize(
+            Some("SOCKS5://user:pass@127.0.0.1:1080"),
+            UpstreamTlsMode::Default,
+        );
+        let remote_dns = PoolKey::normalize(
+            Some("socks5h://user:pass@127.0.0.1:1080"),
+            UpstreamTlsMode::Default,
+        );
+        assert_eq!(lower.proxy_url, "socks5h://user:pass@127.0.0.1:1080");
+        assert_eq!(upper, lower);
+        assert_eq!(remote_dns, lower);
+
+        assert_eq!(
+            PoolKey::normalize(Some("http://127.0.0.1:8080"), UpstreamTlsMode::Default).proxy_url,
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            PoolKey::normalize(Some("DIRECT"), UpstreamTlsMode::Default).proxy_url,
+            ""
+        );
+        assert_eq!(
+            PoolKey::normalize(None, UpstreamTlsMode::Default).proxy_url,
+            ""
+        );
+
+        // Pooling deduplicates socks5:// and socks5h:// onto one reqwest client.
+        let client = ApiDirectClient::default();
+        client
+            .client_for_proxy(Some("socks5://user:pass@127.0.0.1:1080"))
+            .expect("socks5 proxy client builds");
+        client
+            .client_for_proxy(Some("socks5h://user:pass@127.0.0.1:1080"))
+            .expect("socks5h proxy client reuses pool entry");
+        assert_eq!(client.clients.len(), 1);
+    }
 }

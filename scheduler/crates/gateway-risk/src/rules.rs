@@ -54,7 +54,7 @@ impl CompiledRegexCache {
 /// Strip Claude Code's trailing `[1m]` context opt-in suffix (case-insensitive).
 pub fn strip_claude_code_1m_suffix(model: &str) -> &str {
     let trimmed = model.trim();
-    if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case("[1m]") {
+    if trimmed.len() >= 4 && trimmed.as_bytes()[trimmed.len() - 4..].eq_ignore_ascii_case(b"[1m]") {
         trimmed[..trimmed.len() - 4].trim_end()
     } else {
         trimmed
@@ -1109,6 +1109,18 @@ mod tests {
         );
         assert!(
             match_hard_policy("detect uncensored erotic writing", &cfg, &cache, false).is_none()
+        );
+    }
+
+    #[test]
+    fn strip_claude_code_1m_suffix_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(
+            strip_claude_code_1m_suffix("claude-模型ab"),
+            "claude-模型ab"
+        );
+        assert_eq!(
+            strip_claude_code_1m_suffix("claude-模型 [1M]"),
+            "claude-模型"
         );
     }
 }

@@ -1,6 +1,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { buildVmList } from '../../src/lib/admin/panel-api.mjs'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import {
   canonicalSlotId,
@@ -17,11 +21,16 @@ import {
   deriveCredentialKey,
   formatLifecycleSummary,
 } from '../../src/lib/stats/credential-lifecycle-tracker.mjs'
-import { SlotIdentitiesRepo, upsertSlotIdentitiesBatchPgAsync } from '../../src/lib/db/repos/slot-identities-repo.mjs'
+import {
+  SlotIdentitiesRepo,
+  listSlotIdentitiesByIdsPgAsync,
+  upsertSlotIdentitiesBatchPgAsync,
+} from '../../src/lib/db/repos/slot-identities-repo.mjs'
 import {
   CredentialLifecyclesRepo,
   applyCredentialLifecycleDeltasPgAsync,
   insertCredentialLifecycleEventsBatchPgAsync,
+  listActiveCredentialLifecyclesBySlotsPgAsync,
   listCredentialLifecyclesPgAsync,
   queryCredentialLifecycleEventsPgAsync,
   sanitizeLifecycleDetail,
@@ -56,7 +65,11 @@ test('slot-code helpers format, parse, and canonicalize across anthropic/openai/
   for (const legacy of ['', '   ', null, undefined, '01', '31', 'vm-01', 'VM-31']) {
     assert.equal(isLegacyDefaultVmName(legacy, 'vm-01'), true, `expected legacy default: ${String(legacy)}`)
   }
-  assert.equal(isLegacyDefaultVmName('MyCustomId', 'mycustomid'), true)
+  assert.equal(isLegacyDefaultVmName('vm-codex-01', 'vm-codex-01'), true)
+  assert.equal(isLegacyDefaultVmName('gemini-aaaaaaaaaaaaaaaaaaaaaaaa', 'gemini-aaaaaaaaaaaaaaaaaaaaaaaa'), true)
+  // #2987: an explicit custom name matching a non-auto slot ID (e.g. `gpt-demo`) is NOT a legacy auto name
+  assert.equal(isLegacyDefaultVmName('gpt-demo', 'gpt-demo'), false)
+  assert.equal(isLegacyDefaultVmName('MyCustomId', 'mycustomid'), false)
   for (const custom of ['公司主力', '主号-Pro', 'prod-1', 'team-us', 'vm-a-01', 'vm-c-01']) {
     assert.equal(isLegacyDefaultVmName(custom, 'vm-01'), false, `expected custom name preserved: ${custom}`)
   }
@@ -65,6 +78,8 @@ test('slot-code helpers format, parse, and canonicalize across anthropic/openai/
   assert.equal(resolveMigratedVmName('31', 'vm-31', 'vm-c-01'), 'vm-c-01')
   assert.equal(resolveMigratedVmName('vm-01', 'vm-01', 'vm-a-01'), 'vm-a-01')
   assert.equal(resolveMigratedVmName('VM-31', 'vm-31', 'vm-c-01'), 'vm-c-01')
+  assert.equal(resolveMigratedVmName('gpt-demo', 'gpt-demo', 'vm-c-01'), 'gpt-demo')
+  assert.equal(resolveMigratedVmName('gpt-demo-team', 'gpt-demo', 'vm-c-01'), 'gpt-demo-team')
   assert.equal(resolveMigratedVmName('公司主力', 'vm-01', 'vm-a-01'), '公司主力')
   assert.equal(resolveMigratedVmName('prod-1', 'vm-31', 'vm-c-01'), 'prod-1')
   assert.equal(resolveMigratedVmName('01', 'vm-01', null), '01')
@@ -820,4 +835,418 @@ test('credential lifecycles 084 metadata, owner_user_id tenant isolation & backf
   } finally {
     await tracker.stop()
   }
+})
+
+test('slot identity & credential lifecycle batch prefetch use 1 ANY($1::text[]) PG query, honor canonicalSlotId, and never resurrect unflushed terminations', async (t) => {
+  const { db, pgPool, close } = await openTestDatabase({ prefix: 'db_batch_prefetch' })
+  t.after(async () => await close())
+
+  // Seed slot identities (including exact slot_id vs active raw_id precedence pair + Gemini canonical IDs).
+  await upsertSlotIdentitiesBatchPgAsync(pgPool, [
+    { slot_id: 'vm-01', raw_id: 'vm-01', provider: 'anthropic', slot_seq: 1, slot_code: 'vm-a-01', active: true },
+    { slot_id: 'vm-31', raw_id: 'vm-31', provider: 'openai', slot_seq: 1, slot_code: 'vm-c-01', active: true },
+    {
+      slot_id: 'gemini:gemini-aaa111111111111111111111',
+      raw_id: 'gemini-aaa111111111111111111111',
+      provider: 'gemini',
+      slot_seq: 1,
+      slot_code: 'g-01',
+      active: true,
+    },
+    {
+      slot_id: 'gemini:custom-gem',
+      raw_id: 'custom-gem',
+      provider: 'gemini',
+      slot_seq: 2,
+      slot_code: 'g-02',
+      active: true,
+    },
+    {
+      slot_id: 'dup-id',
+      raw_id: 'dup-id',
+      provider: 'anthropic',
+      slot_seq: 9,
+      slot_code: 'vm-a-09',
+      active: false,
+      updated_at: '2026-01-01T00:00:00.000Z',
+    },
+    {
+      slot_id: 'dup-other',
+      raw_id: 'dup-id',
+      provider: 'anthropic',
+      slot_seq: 10,
+      slot_code: 'vm-a-10',
+      active: true,
+      updated_at: '2026-01-02T00:00:00.000Z',
+    },
+  ])
+
+  // Exact slot_id takes precedence over raw_id fallback match.
+  const precedenceMap = await listSlotIdentitiesByIdsPgAsync(pgPool, ['dup-id'])
+  assert.equal(precedenceMap.get('dup-id')?.slot_code, 'vm-a-09')
+  assert.equal(precedenceMap.get('dup-other')?.slot_code, 'vm-a-10')
+
+  // Seed active & ended credential lifecycles (two active rows on vm-01 to verify DISTINCT ON ordering).
+  await upsertCredentialLifecyclesBatchPgAsync(pgPool, [
+    {
+      lifecycle_id: 'lc-vm01-old',
+      credential_key: 'claude:old',
+      provider: 'anthropic',
+      slot_id: 'vm-01',
+      status: 'active',
+      loaded_at: '2026-01-01T00:00:00.000Z',
+      requests: 2,
+    },
+    {
+      lifecycle_id: 'lc-vm01-new',
+      credential_key: 'claude:new',
+      provider: 'anthropic',
+      slot_id: 'vm-01',
+      status: 'active',
+      loaded_at: '2026-01-02T00:00:00.000Z',
+      requests: 11,
+    },
+    {
+      lifecycle_id: 'lc-gem',
+      credential_key: 'gemini:email:g@example.test',
+      provider: 'gemini',
+      slot_id: 'gemini:custom-gem',
+      status: 'active',
+      loaded_at: '2026-01-02T01:00:00.000Z',
+      requests: 5,
+    },
+    {
+      lifecycle_id: 'lc-vm31-ended',
+      credential_key: 'openai:ended',
+      provider: 'openai',
+      slot_id: 'vm-31',
+      status: 'revoked',
+      loaded_at: '2026-01-01T00:00:00.000Z',
+      ended_at: '2026-01-02T00:00:00.000Z',
+    },
+  ])
+
+  const lcMap = await listActiveCredentialLifecyclesBySlotsPgAsync(pgPool, ['vm-01', 'vm-31', 'gemini:custom-gem'])
+  assert.equal(lcMap.get('vm-01')?.lifecycle_id, 'lc-vm01-new')
+  assert.equal(lcMap.get('gemini:custom-gem')?.lifecycle_id, 'lc-gem')
+  assert.equal(lcMap.has('vm-31'), false)
+
+  // Build tracked pgPool and registries whose sync repo methods throw on cache miss.
+  const queries = []
+  let holdNextWrite = null
+  let releaseWrite = null
+  const trackedPool = {
+    async query(sql, params) {
+      const s = String(sql)
+      queries.push({ sql: s, params })
+      if (holdNextWrite && /^\s*INSERT INTO credential_lifecycles/i.test(s)) {
+        await holdNextWrite
+      }
+      return pgPool.query(sql, params)
+    },
+  }
+
+  // Construct registry before arming repo trap; clear cache by creating against an empty fake repo.
+  const throwingSlotRepo = {
+    list() {
+      return []
+    },
+    get() {
+      throw new Error('unexpected sync slotRepo.get')
+    },
+    getByRawId() {
+      throw new Error('unexpected sync slotRepo.getByRawId')
+    },
+  }
+  const slotRegistry = createSlotIdentityRegistry({
+    db,
+    pgPool: trackedPool,
+    slotIdentitiesRepo: throwingSlotRepo,
+  })
+
+  const items = [
+    { id: 'vm-01', platform: 'anthropic' },
+    { id: 'vm-31', kind: 'codex' },
+    'gemini-aaa111111111111111111111',
+    { id: 'custom-gem', provider: 'gemini' },
+    { id: 'vm-missing', platform: 'anthropic' },
+  ]
+  queries.length = 0
+  const prefetchedSlots = await slotRegistry.prefetchSlotIdentitiesAsync(items)
+  assert.equal(queries.length, 1)
+  assert.match(queries[0].sql, /ANY\(\$1::text\[\]\)/)
+  assert.equal(prefetchedSlots.get('vm-01')?.slot_code, 'vm-a-01')
+  assert.equal(prefetchedSlots.get('vm-31')?.slot_code, 'vm-c-01')
+  assert.equal(prefetchedSlots.get('gemini-aaa111111111111111111111')?.slot_code, 'g-01')
+  assert.equal(prefetchedSlots.get('custom-gem')?.slot_code, 'g-02')
+  assert.equal(prefetchedSlots.get('vm-missing'), null)
+
+  // Warm entries skip PG completely.
+  queries.length = 0
+  const warmSlots = await slotRegistry.prefetchSlotIdentitiesAsync(['vm-01', 'vm-31', 'custom-gem'])
+  assert.equal(queries.length, 0)
+  assert.equal(warmSlots.get('custom-gem')?.slot_code, 'g-02')
+
+  // force: true re-queries PG in 1 batch.
+  const forcedSlots = await slotRegistry.prefetchSlotIdentitiesAsync(['vm-01', 'vm-31'], { force: true })
+  assert.equal(queries.length, 1)
+  assert.equal(forcedSlots.get('vm-01')?.slot_code, 'vm-a-01')
+
+  // Tracker batch prefetch (not hydrated yet -> cache miss).
+  const tracker = createCredentialLifecycleTracker({ db, pgPool: trackedPool, slotRegistry, flushIntervalMs: 0 })
+  t.after(async () => await tracker.stop())
+  tracker.repo.getActiveBySlot = () => {
+    throw new Error('unexpected sync lifecycleRepo.getActiveBySlot')
+  }
+
+  queries.length = 0
+  const prefetchedLc = await tracker.prefetchSlotLifecycleSummariesAsync([
+    { id: 'vm-01', platform: 'anthropic' },
+    { id: 'vm-31', kind: 'codex' },
+    { id: 'custom-gem', provider: 'gemini' },
+  ])
+  assert.equal(queries.length, 1)
+  assert.match(queries[0].sql, /DISTINCT ON \(slot_id\)/i)
+  assert.match(queries[0].sql, /ANY\(\$1::text\[\]\)/)
+  assert.equal(prefetchedLc.get('vm-01')?.lifecycle_id, 'lc-vm01-new')
+  assert.equal(prefetchedLc.get('vm-01')?.requests, 11)
+  assert.equal(prefetchedLc.get('custom-gem')?.lifecycle_id, 'lc-gem')
+  assert.equal(prefetchedLc.get('vm-31'), null)
+
+  // Local termination BEFORE flush must NOT be resurrected by prefetchSlotLifecycleSummariesAsync.
+  tracker.onCredentialEnded({ slotId: 'vm-01', provider: 'anthropic', status: 'revoked', reason: 'oauth_revoked' })
+  const afterEndUnflushed = await tracker.prefetchSlotLifecycleSummariesAsync(['vm-01'])
+  assert.equal(afterEndUnflushed.get('vm-01'), null)
+  assert.equal(tracker.getSlotLifecycleSummary('vm-01'), null)
+
+  // Mid-flush termination (snapshotted out of pendingStructural) must ALSO NOT be resurrected.
+  holdNextWrite = new Promise((resolve) => {
+    releaseWrite = resolve
+  })
+  const flushPromise = tracker.flush()
+  const duringFlush = await tracker.prefetchSlotLifecycleSummariesAsync(['vm-01'])
+  assert.equal(duringFlush.get('vm-01'), null)
+  releaseWrite()
+  holdNextWrite = null
+  await flushPromise
+
+  // Sync fallback (pgPool: null) resolves identically for both helpers.
+  const syncSlotReg = createSlotIdentityRegistry({ db, pgPool: null })
+  const syncSlots = await syncSlotReg.prefetchSlotIdentitiesAsync([
+    { id: 'custom-gem', provider: 'gemini' },
+    'vm-missing',
+  ])
+  assert.equal(syncSlots.get('custom-gem')?.slot_code, 'g-02')
+  assert.equal(syncSlots.get('vm-missing'), null)
+
+  const syncTracker = createCredentialLifecycleTracker({ db, pgPool: null, flushIntervalMs: 0 })
+  t.after(async () => await syncTracker.stop())
+  const syncLc = await syncTracker.prefetchSlotLifecycleSummariesAsync([
+    { id: 'custom-gem', provider: 'gemini' },
+    'vm-31',
+  ])
+  assert.equal(syncLc.get('custom-gem')?.lifecycle_id, 'lc-gem')
+  assert.equal(syncLc.get('vm-31'), null)
+})
+
+test('buildVmList batch-prefetches slot identities and lifecycles with zero per-VM sync repo queries on miss', async (t) => {
+  const { db, pgPool, close } = await openTestDatabase({ prefix: 'db_build_vmlist_prefetch' })
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vmlist-prefetch-'))
+  t.after(async () => {
+    await close()
+    fs.rmSync(project, { recursive: true, force: true })
+  })
+
+  fs.mkdirSync(path.join(project, 'data'), { recursive: true })
+  fs.mkdirSync(path.join(project, 'vms'), { recursive: true })
+  for (const rec of [
+    { id: 'vm-01', status: 'running', schedulable: true, claude: { has_access: true, has_refresh: true } },
+    { id: 'vm-31', kind: 'codex', status: 'running', schedulable: true, codex: { has_access: true } },
+    { id: 'vm-99', status: 'stopped', schedulable: false },
+  ]) {
+    fs.writeFileSync(path.join(project, 'vms', `${rec.id}.json`), JSON.stringify(rec))
+  }
+
+  // Construct empty registries BEFORE inserting rows into PG to simulate cross-instance cache misses.
+  const slotQueries = []
+  const lcQueries = []
+  const trackedPool = {
+    async query(sql, params) {
+      const s = String(sql)
+      if (/FROM slot_identities/i.test(s)) slotQueries.push({ sql: s, params })
+      if (/FROM credential_lifecycles/i.test(s)) lcQueries.push({ sql: s, params })
+      return pgPool.query(sql, params)
+    },
+  }
+  const slotRegistry = createSlotIdentityRegistry({ db, pgPool: trackedPool })
+  const lifecycleTracker = createCredentialLifecycleTracker({
+    db,
+    pgPool: trackedPool,
+    slotRegistry,
+    flushIntervalMs: 0,
+  })
+  t.after(async () => await lifecycleTracker.stop())
+
+  await upsertSlotIdentitiesBatchPgAsync(pgPool, [
+    { slot_id: 'vm-01', raw_id: 'vm-01', provider: 'anthropic', slot_seq: 1, slot_code: 'vm-a-01', active: true },
+    { slot_id: 'vm-31', raw_id: 'vm-31', provider: 'openai', slot_seq: 1, slot_code: 'vm-c-01', active: true },
+  ])
+  await upsertCredentialLifecyclesBatchPgAsync(pgPool, [
+    {
+      lifecycle_id: 'lc-vmlist-1',
+      credential_key: 'claude:vmlist-1',
+      provider: 'anthropic',
+      slot_id: 'vm-01',
+      slot_code: 'vm-a-01',
+      status: 'active',
+      loaded_at: '2026-01-03T00:00:00.000Z',
+      requests: 7,
+    },
+  ])
+
+  slotRegistry.repo.get = () => {
+    throw new Error('unexpected per-VM sync slotRegistry.repo.get')
+  }
+  slotRegistry.repo.getByRawId = () => {
+    throw new Error('unexpected per-VM sync slotRegistry.repo.getByRawId')
+  }
+  lifecycleTracker.repo.getActiveBySlot = () => {
+    throw new Error('unexpected per-VM sync lifecycleTracker.repo.getActiveBySlot')
+  }
+
+  const res = await buildVmList({
+    cfg: { paths: { project, data: path.join(project, 'data') } },
+    accountQuota: {
+      config: { safety_ratio: 0.95 },
+      snapshot: () => ({ accounts: [], safety_ratio: 0.95 }),
+      snapshotAsync: async () => ({ accounts: [], safety_ratio: 0.95 }),
+    },
+    slotRegistry,
+    lifecycleTracker,
+  })
+
+  assert.equal(res.ok, true)
+  assert.equal(slotQueries.length, 1, 'expected 1 batch slot_identities query across 3 VMs')
+  assert.equal(lcQueries.length, 1, 'expected 1 batch credential_lifecycles query across 3 VMs')
+  const byId = new Map(res.data.items.map((v) => [v.id, v]))
+  assert.equal(byId.get('vm-01')?.slot_code, 'vm-a-01')
+  assert.equal(byId.get('vm-01')?.credential_lifecycle?.requests, 7)
+  assert.equal(byId.get('vm-31')?.slot_code, 'vm-c-01')
+  assert.equal(byId.get('vm-31')?.credential_lifecycle, null)
+  assert.equal(byId.get('vm-99')?.slot_code ?? null, null)
+  assert.equal(byId.get('vm-99')?.credential_lifecycle, null)
+})
+
+test('prefetchSlotLifecycleSummariesAsync never resurrects pre-commit MVCC rows when flush completes mid-await', async (t) => {
+  const { db, pgPool, close } = await openTestDatabase({ prefix: 'db_lc_mvcc_race' })
+  t.after(async () => await close())
+
+  let holdSelect = null
+  let releaseSelect = null
+  let selectStarted = null
+  const racePool = {
+    async query(sql, params) {
+      const res = await pgPool.query(sql, params)
+      if (holdSelect && /SELECT DISTINCT ON \(slot_id\)/i.test(String(sql))) {
+        selectStarted?.()
+        await holdSelect
+      }
+      return res
+    },
+  }
+
+  // Case A: terminated before prefetch -> SELECT snapshots pre-commit active row -> flush commits revoked & drains -> SELECT resolves.
+  const tracker = createCredentialLifecycleTracker({ db, pgPool: racePool, flushIntervalMs: 0 })
+  t.after(async () => await tracker.stop())
+  const loaded = tracker.onCredentialLoaded({
+    slotId: 'vm-race-1',
+    provider: 'anthropic',
+    credentialKey: 'claude:race-1',
+  })
+  await tracker.flush()
+  tracker.onCredentialEnded({ slotId: 'vm-race-1', provider: 'anthropic', status: 'revoked', reason: 'oauth_revoked' })
+  assert.equal(tracker.getSlotLifecycleSummary('vm-race-1'), null)
+
+  let onStartedA
+  const startedA = new Promise((resolve) => {
+    onStartedA = resolve
+  })
+  selectStarted = onStartedA
+  holdSelect = new Promise((resolve) => {
+    releaseSelect = resolve
+  })
+  const prefetchPromiseA = tracker.prefetchSlotLifecycleSummariesAsync(['vm-race-1'])
+  await startedA
+
+  // Commit termination to PG while prefetch holds the pre-commit MVCC result (drains pendingStructural & flushingEndedIds).
+  await tracker.flush()
+  const dbRow = (
+    await pgPool.query('SELECT status FROM credential_lifecycles WHERE lifecycle_id = $1', [loaded.lifecycle_id])
+  ).rows[0]
+  assert.equal(dbRow?.status, 'revoked')
+
+  releaseSelect()
+  holdSelect = null
+  selectStarted = null
+  const resA = await prefetchPromiseA
+  assert.equal(resA.get('vm-race-1'), null, 'stale pre-commit row must not be returned')
+  assert.equal(
+    tracker.getSlotLifecycleSummary('vm-race-1'),
+    null,
+    'stale pre-commit row must not resurrect activeBySlot',
+  )
+
+  // Case B: cold prefetch starts -> SELECT snapshots vm-race-2 & unrelated vm-keep -> vm-race-2 terminates & flushes mid-await.
+  await upsertCredentialLifecyclesBatchPgAsync(pgPool, [
+    {
+      lifecycle_id: 'lc-race-2',
+      credential_key: 'claude:race-2',
+      provider: 'anthropic',
+      slot_id: 'vm-race-2',
+      status: 'active',
+      loaded_at: '2026-01-04T00:00:00.000Z',
+    },
+    {
+      lifecycle_id: 'lc-keep-1',
+      credential_key: 'claude:keep-1',
+      provider: 'anthropic',
+      slot_id: 'vm-keep',
+      status: 'active',
+      loaded_at: '2026-01-04T00:00:00.000Z',
+    },
+  ])
+  const coldTracker = createCredentialLifecycleTracker({ db, pgPool: racePool, flushIntervalMs: 0 })
+  t.after(async () => await coldTracker.stop())
+
+  let onStartedB
+  const startedB = new Promise((resolve) => {
+    onStartedB = resolve
+  })
+  selectStarted = onStartedB
+  holdSelect = new Promise((resolve) => {
+    releaseSelect = resolve
+  })
+  const prefetchPromiseB = coldTracker.prefetchSlotLifecycleSummariesAsync(['vm-race-2', 'vm-keep'])
+  await startedB
+
+  coldTracker.onCredentialLoaded({
+    slotId: 'vm-race-2',
+    provider: 'anthropic',
+    credentialKey: 'claude:race-2-mid',
+  })
+  coldTracker.onCredentialEnded({
+    slotId: 'vm-race-2',
+    provider: 'anthropic',
+    status: 'revoked',
+    reason: 'oauth_revoked',
+  })
+  await coldTracker.flush()
+
+  releaseSelect()
+  holdSelect = null
+  selectStarted = null
+  const resB = await prefetchPromiseB
+  assert.equal(resB.get('vm-race-2'), null, 'mid-await ended+flushed slot must not resurrect')
+  assert.equal(coldTracker.getSlotLifecycleSummary('vm-race-2'), null)
+  assert.equal(resB.get('vm-keep')?.lifecycle_id, 'lc-keep-1', 'unrelated slot must still hydrate cleanly')
 })

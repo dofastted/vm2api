@@ -102,7 +102,8 @@ test('Gemini quota decisions distinguish group-scoped vs account-wide cooldown a
   assert.equal(acctQuota.scope, 'account')
   assert.equal(acctQuota.reason, 'account_quota_exhausted')
   assert.equal(acctQuota.schedulerErrorClass, 'quota_exhausted')
-  assert.equal(acctQuota.cooldownScope, '*')
+  // Account-level wording keeps the account decision but only cools the request's quota group.
+  assert.equal(acctQuota.cooldownScope, 'group:gemini')
   assert.equal(acctQuota.decision.scope, 'account')
   assert.equal(acctQuota.decision.stateEffect, 'cooldown_account')
   assert.equal(acctQuota.decision.cooldownUntilMs, now + 90_000)
@@ -1945,9 +1946,14 @@ test('environmentView collapses Google models + emits model_efforts, and panel t
   )
   assert.equal(loopbackCaptured[0].body.toolConfig?.functionCallingConfig?.mode, 'AUTO')
   assert.equal(directDispatched[0].model, 'gemini-4-neon-high')
+  const dispatchedSystemText =
+    directDispatched[0].body.systemInstruction?.parts?.[0]?.text ||
+    (Array.isArray(directDispatched[0].body.contents?.[0]?.parts)
+      ? directDispatched[0].body.contents[0].parts.map((p) => (typeof p?.text === 'string' ? p.text : '')).join('\n')
+      : '')
   assert.ok(
-    typeof directDispatched[0].body.systemInstruction?.parts?.[0]?.text === 'string' &&
-      directDispatched[0].body.systemInstruction.parts[0].text.length > 0,
+    typeof dispatchedSystemText === 'string' && dispatchedSystemText.includes('You are a helpful AI assistant'),
+    'loopback test-chat must carry system prompt via systemInstruction or default contents placement',
   )
   assert.ok(
     Array.isArray(directDispatched[0].body.tools?.[0]?.functionDeclarations) &&
@@ -2093,14 +2099,14 @@ test('Phase B SSOT: classifyGeminiFailure, FailureDecision contract, 403 attribu
   assert.equal(accountQuota.cooldownUntil, now + 45_000)
   assert.equal(accountQuota.circuit, false)
   assert.equal(accountQuota.schedulerErrorClass, 'quota_exhausted')
-  assert.equal(accountQuota.cooldownScope, '*')
+  assert.equal(accountQuota.cooldownScope, 'group:gemini')
   const accountQuotaRep = buildGeminiFailureReport(
     { code: 'gemini_quota_exhausted', status: 429, retryAfterMs: 45_000, message: 'daily limit reached' },
     429,
     accountQuota,
   )
   assert.equal(accountQuotaRep.retry_after_sec, 45)
-  assert.equal(accountQuotaRep.cooldown_scope, '*')
+  assert.equal(accountQuotaRep.cooldown_scope, 'group:gemini')
 
   const shortRate = classifyGeminiFailure(
     { code: 'gemini_quota_exhausted', status: 429, retryAfterMs: 3_000, message: 'slow down' },
@@ -4303,13 +4309,13 @@ test('Individual quota reached parses Resets in duration, switches Gemini accoun
   assert.equal(policy.action, 'continue')
   assert.equal(policy.failoverable, true)
   assert.equal(policy.exemptAttemptError, true)
-  assert.equal(policy.cooldownScope, '*')
+  assert.equal(policy.cooldownScope, 'group:gemini')
   assert.equal(policy.schedulerErrorClass, 'quota_exhausted')
   assert.equal(policy.circuit, false)
 
   const report = buildGeminiFailureReport(mapped, 429, policy, { model: 'gemini-3.1-pro' })
   assert.equal(report.error_class, 'quota_exhausted')
-  assert.equal(report.cooldown_scope, '*')
+  assert.equal(report.cooldown_scope, 'group:gemini')
   assert.equal(report.retry_after_sec, 575_298)
 
   const envs = [
@@ -4394,9 +4400,149 @@ test('Individual quota reached parses Resets in duration, switches Gemini accoun
   assert.equal(res.account_id, 'env-iq-2')
   assert.equal(switchFailures.length, 1)
   assert.equal(switchFailures[0].error_class, 'quota_exhausted')
-  assert.equal(switchFailures[0].cooldown_scope, '*')
+  assert.equal(switchFailures[0].cooldown_scope, 'group:gemini')
   assert.equal(switchFailures[0].retry_after_sec, 575_298)
   assert.equal(attemptErrors.length, 0, 'Individual quota reached must not increment attempt errors')
+})
+
+test('3P quota group exhaustion keeps the Gemini environment schedulable and cools only group:3p', async () => {
+  const now = Date.parse('2026-12-01T00:00:00Z')
+  const msg = 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 71h59m0s.'
+  const quotaAccount = {
+    state: 'ok',
+    usage_source: 'agy_usage',
+    usage_probed_at: new Date(now - 30_000).toISOString(),
+    checked_at: new Date(now - 30_000).toISOString(),
+    quotas: [],
+    quota_groups: [
+      {
+        name: 'Gemini Models',
+        windows: [
+          { id: 'gemini-5h', period: '5h', remaining_fraction: 0.9, reset_at: new Date(now + 3_600_000).toISOString() },
+          {
+            id: 'gemini-weekly',
+            period: 'weekly',
+            remaining_fraction: 0.6,
+            reset_at: new Date(now + 5 * 86_400_000).toISOString(),
+          },
+        ],
+      },
+      {
+        name: 'Claude and GPT models',
+        windows: [
+          { id: '3p-5h', period: '5h', remaining_fraction: 1, reset_at: '1970-01-01T00:00:00Z' },
+          {
+            id: '3p-weekly',
+            period: 'weekly',
+            remaining_fraction: 0,
+            reset_at: new Date(now + 3 * 86_400_000).toISOString(),
+          },
+        ],
+      },
+    ],
+  }
+  const models = ['gemini-4-neon-high', 'claude-sonnet-4-6-high']
+  const envs = [makeEnv('env-3p-1', { models }), makeEnv('env-3p-2', { models })]
+  const telemetry = []
+  const switchFailures = []
+  let activeIdx = 0
+  const lease = (env, attempt_no, selection_reason) => ({
+    lease_id: `lease-${env.id}`,
+    selected_node: { node_key: `gemini_env:${env.id}`, node_id: env.id, node_type: 'gemini_env' },
+    selection_reason,
+    attempt_no,
+  })
+  const runtime = {
+    async acquireNode() {
+      return lease(envs[activeIdx], 1, 'tier_rank')
+    },
+    async switchNode(payload) {
+      switchFailures.push(payload.failure)
+      activeIdx = 1
+      return lease(envs[activeIdx], 2, 'failover')
+    },
+    async commitLease() {
+      return { ok: true }
+    },
+    async releaseLease() {
+      return { ok: true }
+    },
+    async deleteSticky() {
+      return { ok: true }
+    },
+    async unrestNode() {
+      return { ok: true }
+    },
+    enqueueTelemetry(updates) {
+      telemetry.push(...updates)
+    },
+    invalidateGeminiEnvsCache() {},
+  }
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: runtime,
+    initialEnvironments: envs,
+    now: () => now,
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async (_op, payload) => {
+      if (payload.id === 'env-3p-1') {
+        return sseResponse([JSON.stringify({ code: 'gemini_quota_exhausted', upstream_status: 429, error: msg })], {
+          statusCode: 429,
+          contentType: 'application/json',
+        })
+      }
+      return okSse(`ok-${payload.id}`)
+    },
+  })
+
+  // Inventory: a depleted 3P weekly window never flips the environment's schedulable switch.
+  scheduler.syncAccountQuotaState('env-3p-1', quotaAccount)
+  const update = telemetry.findLast((u) => u.node_key === 'gemini_env:env-3p-1')
+  assert.equal(update.schedulable, true)
+  assert.equal(update.unschedulable_reason, null)
+  assert.equal(update.model_group_quotas['3p'].exhausted, true)
+  assert.equal(update.model_group_quotas.gemini.exhausted, false)
+  assert.equal(update.model_group_quotas['claude-sonnet-4-6-high'].exhausted, true)
+  assert.equal(update.model_group_quotas['gemini-4-neon-high'].exhausted, false)
+
+  // Failure feedback: the same 3P depletion reported by upstream must not cool the whole environment.
+  const mapped = mapCragWorkerError(429, { code: 'gemini_quota_exhausted', upstream_status: 429, error: msg })
+  const claude = { attemptUpstreamStatus: 429, model: 'ag-claude-sonnet-4-6', quotaGroup: '3p', now }
+  const policy = classifyGeminiFailure(mapped, claude)
+  assert.equal(policy.cooldownScope, 'group:3p')
+  assert.equal(policy.schedulerErrorClass, 'quota_exhausted')
+  assert.equal(policy.reason, 'individual_quota_reached')
+  assert.equal(policy.failoverable, true)
+  assert.equal(policy.exemptAttemptError, true)
+  const report = buildGeminiFailureReport(mapped, 429, policy, claude)
+  assert.equal(report.cooldown_scope, 'group:3p')
+  assert.equal(report.retry_after_sec, 71 * 3600 + 59 * 60)
+  assert.equal(buildGeminiFailureReport(mapped, 429, null, claude).cooldown_scope, 'group:3p')
+  // The group is derived from the model when the caller does not pass one.
+  assert.equal(
+    classifyGeminiFailure(mapped, { attemptUpstreamStatus: 429, model: 'ag-gpt-oss-120b', now }).cooldownScope,
+    'group:3p',
+  )
+  assert.equal(
+    classifyGeminiFailure(mapped, { attemptUpstreamStatus: 429, model: 'gemini-4-argon', now }).cooldownScope,
+    'group:gemini-argon-wtu',
+  )
+  // Generic plan-limit wording is scoped the same way; only an unknown target stays account-wide.
+  const weekly = { code: 'gemini_quota_exhausted', upstreamStatus: 429, message: 'You have hit your weekly limit.' }
+  assert.equal(classifyGeminiFailure(weekly, claude).cooldownScope, 'group:3p')
+  assert.equal(classifyGeminiFailure(mapped, { attemptUpstreamStatus: 429, now }).cooldownScope, '*')
+  assert.equal(buildGeminiFailureReport(mapped, 429, null).cooldown_scope, '*')
+
+  // Scheduler: a Claude request that hits the 3P limit fails over and reports only group:3p to the scheduler.
+  const res = await scheduler.complete({ model: 'ag-claude-sonnet-4-6-high', text: 'hi', stickyKey: 'k:3p' })
+  assert.equal(res.account_id, 'env-3p-2')
+  assert.equal(switchFailures.length, 1)
+  assert.equal(switchFailures[0].error_class, 'quota_exhausted')
+  assert.equal(switchFailures[0].cooldown_scope, 'group:3p')
 })
 
 test('Worker cooldown fast-fail marks localError, stays failoverable, and gemini.official_passthrough=false forces standardized IR conversion', async () => {
@@ -5536,4 +5682,138 @@ test('Google account states: online 200, 403 VALIDATION_REQUIRED with link & aut
   assert.equal(afterRec['gem-verify-403'].schedulable, true)
   assert.equal(afterRec['gem-tos-403'].status, 'banned')
   assert.equal(afterRec['gem-tos-403'].schedulable, false)
+})
+
+test('updateCachedEnvironments and listEnvironments keep unavailable Google credentials unschedulable across telemetry ticks', async () => {
+  const slotPrefs = createGeminiSlotPrefs()
+  const envs = [
+    makeEnv('gem-ok'),
+    { ...makeEnv('gem-disabled'), disabled: true },
+    { ...makeEnv('gem-auth-disabled'), auth_state: 'disabled' },
+    { ...makeEnv('gem-stopped'), status: 'stopped' },
+    { ...makeEnv('gem-reauth'), account: { state: 'reauth_required' } },
+    { ...makeEnv('gem-verify'), account: { state: 'ok', eligibility: 'verification_required' } },
+    { ...makeEnv('gem-ineligible'), account: { state: 'ok', eligibility: 'ineligible' } },
+  ]
+  const pushedTelemetry = []
+  const mockRt = {
+    invalidateGeminiEnvsCache() {},
+    enqueueTelemetry(batch) {
+      pushedTelemetry.push(...(batch || []))
+    },
+    async pushTelemetryNow(batch) {
+      if (batch) pushedTelemetry.push(...batch)
+    },
+    async unrestNode() {},
+  }
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: mockRt,
+    slotPrefs,
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      return {}
+    },
+    callHostStream: async () => okSse('ok'),
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+  })
+
+  await scheduler.warmEnvironments()
+  const listed = new Map(scheduler.listEnvironments().map((e) => [e.id, e]))
+
+  assert.equal(listed.get('gem-ok').enabled, true)
+  assert.equal(listed.get('gem-ok').healthy, true)
+  assert.equal(listed.get('gem-ok').schedulable, true)
+
+  assert.equal(listed.get('gem-disabled').enabled, false)
+  assert.equal(listed.get('gem-disabled').schedulable, false)
+  assert.equal(listed.get('gem-auth-disabled').enabled, false)
+  assert.equal(listed.get('gem-auth-disabled').schedulable, false)
+  assert.equal(listed.get('gem-stopped').schedulable, false)
+  assert.equal(listed.get('gem-reauth').schedulable, false)
+  assert.equal(listed.get('gem-verify').schedulable, false)
+  assert.equal(listed.get('gem-ineligible').schedulable, false)
+
+  // Runtime account check fault without writing slotPrefs: listEnvironments() on subsequent
+  // 2s telemetry ticks MUST keep schedulable=false (must not resurrect to true).
+  scheduler.syncAccountQuotaState('gem-ok', { state: 'reauth_required', eligibility: 'ineligible' })
+  const afterFault = new Map(scheduler.listEnvironments().map((e) => [e.id, e]))
+  assert.equal(afterFault.get('gem-ok').schedulable, false)
+  assert.equal(afterFault.get('gem-ok').unschedulable_reason, 'reauth_required')
+
+  // Clearing restriction restores schedulable=true for healthy env, while still-disabled envs stay false.
+  await scheduler.clearRestriction('gem-ok')
+  await scheduler.clearRestriction('gem-disabled')
+  const afterClear = new Map(scheduler.listEnvironments().map((e) => [e.id, e]))
+  assert.equal(afterClear.get('gem-ok').schedulable, true)
+  assert.equal(afterClear.get('gem-disabled').schedulable, false)
+
+  // Passive metadata/quota checks (`state: 'ok'`) MUST NEVER unrest permanent bans, TOS-disabled
+  // accounts, or active runtime `http_502` cooldowns/sinks, while still allowing recoverable
+  // `auth_error` (e.g. post-verification `VALIDATION_REQUIRED`) to recover.
+  const passiveUnrestCalls = []
+  let passiveLiveNodes = []
+  const passiveSched = createGeminiScheduler({
+    slotPrefs: createGeminiSlotPrefs(),
+    schedulerRuntime: {
+      ...makeMockGeminiRuntime(),
+      invalidateGeminiEnvsCache() {},
+      enqueueTelemetry() {},
+      async pushTelemetryNow() {},
+      async fetchAuthoritativeLiveSnapshot() {
+        return { ok: true, snapshot: { nodes: passiveLiveNodes } }
+      },
+      async unrestNode(nodeKey, opts) {
+        passiveUnrestCalls.push({ nodeKey, opts })
+        return { ok: true }
+      },
+    },
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op) => {
+      if (op === 'list') {
+        return {
+          payload_state: 'installed',
+          environments: [makeEnv('gem-tos-ban'), makeEnv('gem-502-cd'), makeEnv('gem-verify-ok')],
+        }
+      }
+      return {}
+    },
+    callHostStream: async () => okSse('ok'),
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+  })
+  await passiveSched.warmEnvironments()
+  passiveLiveNodes = [
+    {
+      node_key: 'gemini_env:gem-tos-ban',
+      availability_state: 'unavailable',
+      unschedulable_reason: 'account_tos_disabled',
+      unavailable_reasons: ['permanent_ban'],
+      permanent_unschedulable: false,
+      cooldown_left_ms: 0,
+    },
+    {
+      node_key: 'gemini_env:gem-502-cd',
+      availability_state: 'available',
+      permanent_unschedulable: false,
+      node_cooldown_reason: 'http_502',
+      cooldown_left_ms: 30_000,
+      sink_seq: 42,
+    },
+    {
+      node_key: 'gemini_env:gem-verify-ok',
+      availability_state: 'unavailable',
+      permanent_unschedulable: false,
+      node_cooldown_reason: 'auth_error',
+      cooldown_left_ms: 60_000,
+    },
+  ]
+  passiveSched.syncAccountQuotaState('gem-tos-ban', { state: 'ok', eligibility: null, quotas: [] })
+  passiveSched.syncAccountQuotaState('gem-502-cd', { state: 'ok', eligibility: null, quotas: [] })
+  passiveSched.syncAccountQuotaState('gem-verify-ok', { state: 'ok', eligibility: null, quotas: [] })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.deepEqual(
+    passiveUnrestCalls.map((c) => c.nodeKey),
+    ['gemini_env:gem-verify-ok'],
+    `passive quota check must protect tos/502 while allowing verified auth_error recovery, got ${JSON.stringify(passiveUnrestCalls)}`,
+  )
 })

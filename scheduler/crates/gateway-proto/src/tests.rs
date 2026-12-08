@@ -493,6 +493,40 @@ fn feistel_tool_id_bijection_and_conversation_ttl_pin() {
     );
 }
 
+#[test]
+fn sse_decoder_preserves_frames_at_every_chunk_boundary() {
+    let input = b"data: one\n\ndata: two\r\n\r\ndata: three\n\r\npartial";
+    let expected = [
+        Bytes::from_static(b"data: one\n\n"),
+        Bytes::from_static(b"data: two\r\n\r\n"),
+        Bytes::from_static(b"data: three\n\r\n"),
+    ];
+    for split in 0..=input.len() {
+        let mut decoder = Utf8SseFrameDecoder::new(1024);
+        let mut frames = decoder.push(&input[..split]).unwrap();
+        frames.extend(decoder.push(&input[split..]).unwrap());
+        assert_eq!(frames, expected, "split at {split}");
+        assert_eq!(decoder.finish(), Some(Bytes::from_static(b"partial")));
+    }
+}
+
+#[test]
+fn sse_decoder_keeps_a_long_frame_intact_when_fed_line_by_line() {
+    let mut decoder = Utf8SseFrameDecoder::new(128 * 1024);
+    let line = b": comment\r\n";
+    let mut expected = line.repeat(4096);
+    expected.extend_from_slice(b"\r\n");
+    for _ in 0..4096 {
+        assert!(decoder.push(line).unwrap().is_empty());
+    }
+    assert!(decoder.push(b"\r").unwrap().is_empty());
+    assert_eq!(
+        decoder.push(b"\n: next\n\n").unwrap(),
+        [Bytes::from(expected), Bytes::from_static(b": next\n\n")]
+    );
+    assert_eq!(decoder.finish(), None);
+}
+
 // --- Multi-byte UTF-8 split across arbitrary 1-byte chunks ---
 
 #[tokio::test]
@@ -4067,4 +4101,68 @@ fn issue_3231_empty_foreign_thinking_assistant_after_env_system_does_not_strand_
     assert_eq!(merged_user.len(), 2);
     assert_eq!(merged_user[0]["text"], "first user");
     assert_eq!(merged_user[1]["text"], "second user");
+}
+
+#[test]
+fn spec_registry_prefers_protocol_spec_json_falls_back_to_current_spec_and_fails_closed_on_bad_override()
+ {
+    use crate::spec::{
+        CLOUD_SPEC_REL_PATH, EMBEDDED_CLAUDE_CODE_SPEC_JSON, LEGACY_CLOUD_SPEC_REL_PATH,
+        SpecRegistry, SpecSourceTier,
+    };
+
+    assert_eq!(
+        CLOUD_SPEC_REL_PATH,
+        "share/crag/kernels/v2/protocol-spec.json"
+    );
+    assert_eq!(
+        LEGACY_CLOUD_SPEC_REL_PATH,
+        "share/crag/kernels/v2/current-spec.json"
+    );
+
+    let tmp = std::env::temp_dir().join(format!(
+        "spec-proto-fallback-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let v2_dir = tmp.join("share").join("crag").join("kernels").join("v2");
+    std::fs::create_dir_all(&v2_dir).unwrap();
+
+    let mut legacy_spec: serde_json::Value =
+        serde_json::from_str(EMBEDDED_CLAUDE_CODE_SPEC_JSON).unwrap();
+    legacy_spec["spec_revision"] = json!("2026-12-08.legacy");
+    std::fs::write(
+        v2_dir.join("current-spec.json"),
+        serde_json::to_string_pretty(&legacy_spec).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Only `current-spec.json` present -> Tier-2 loads legacy fallback.
+    let reg = SpecRegistry::new(tmp.clone());
+    assert_eq!(reg.current().source, SpecSourceTier::CloudCrag);
+    assert_eq!(reg.spec().spec_revision, "2026-12-08.legacy");
+
+    // 2. Write canonical `protocol-spec.json` -> Tier-2 prefers `protocol-spec.json`.
+    let mut canonical_spec: serde_json::Value =
+        serde_json::from_str(EMBEDDED_CLAUDE_CODE_SPEC_JSON).unwrap();
+    canonical_spec["spec_revision"] = json!("2026-12-08.canonical");
+    std::fs::write(
+        v2_dir.join("protocol-spec.json"),
+        serde_json::to_string_pretty(&canonical_spec).unwrap(),
+    )
+    .unwrap();
+    let outcome = reg.reload();
+    assert!(!outcome.explicit_override_failed);
+    assert_eq!(outcome.spec_revision, "2026-12-08.canonical");
+    assert_eq!(reg.spec().spec_revision, "2026-12-08.canonical");
+
+    // 3. Explicit invalid/missing override path fails closed and keeps active spec intact!
+    let bad_outcome = reg.reload_with_override_path(Some(&tmp.join("does-not-exist.json")));
+    assert!(bad_outcome.explicit_override_failed);
+    assert_eq!(bad_outcome.spec_revision, "2026-12-08.canonical");
+    assert_eq!(reg.spec().spec_revision, "2026-12-08.canonical");
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

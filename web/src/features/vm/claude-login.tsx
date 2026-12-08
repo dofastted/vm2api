@@ -40,7 +40,8 @@ export function ClaudeLogin({
   const root = `/api/panel/vms/${encodeURIComponent(vm.id)}`
   const start = useMutation({ mutationFn: () => prepareLoginTerminal(vm) })
   const code = loginAuthCode(callback)
-  const usableUrl = connected && !committed ? url : ''
+  const canSubmit = connected && !committed
+  const usableUrl = canSubmit ? url : ''
 
   // Backstop for a stalled commit: the backend reads the grant and imports the
   // credential over the node SSH link; if that link wedges, no terminal frame
@@ -72,7 +73,7 @@ export function ClaudeLogin({
   }
 
   function submitCode() {
-    if (!usableUrl || !code || submitted || !terminal.current?.paste(code)) {
+    if (!canSubmit || !code || submitted || !terminal.current?.paste(code)) {
       return
     }
     setCallback('')
@@ -191,7 +192,7 @@ export function ClaudeLogin({
               <Button
                 type='submit'
                 size='sm'
-                disabled={!usableUrl || !code || submitted}
+                disabled={!canSubmit || !code || submitted}
               >
                 {submitted ? '正在等待凭证确认…' : '提交授权码'}
               </Button>

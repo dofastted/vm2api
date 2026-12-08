@@ -1,6 +1,8 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import type { ErrorCollection } from '@/types/panel-logs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { ErrorCollectionPanel } from './error-collection-panel'
 import { LogsPage } from './index'
 
 const state = { isLoading: false, isError: false, data: undefined as unknown }
@@ -48,5 +50,122 @@ describe('log error collection missing wording', () => {
     )
     expect(empty).not.toContain('错误统计加载失败')
     expect(empty).not.toContain('错误集合')
+  })
+})
+
+const SAMPLE_COLLECTION: ErrorCollection = {
+  by_class: [
+    { id: 'quota', label: '触发限流', owner: 'provider', count: 12 },
+    { id: 'auth', label: '鉴权失败', owner: 'client', count: 5 },
+  ],
+  by_code: [
+    {
+      error_class: 'quota',
+      error_label: '触发限流',
+      error_owner: 'provider',
+      error_code: 'rate_limit_exceeded',
+      count: 12,
+      last_message: 'upstream overloaded',
+      last_model: 'claude-sonnet-4-20250514',
+      last_vm_code: 'vm-a-01',
+      last_vm_id: 'vm-1',
+    },
+  ],
+  ingress_hits: [],
+}
+
+describe('ErrorCollectionPanel default collapsed behavior', () => {
+  it('defaults to collapsed when kin_logs_errors_open is unset and renders summary bar without error rows', () => {
+    const html = renderToStaticMarkup(
+      <ErrorCollectionPanel
+        collection={SAMPLE_COLLECTION}
+        muted={['auth']}
+        activeClass=''
+        onToggleMute={() => {}}
+        onSelectClass={() => {}}
+      />
+    )
+    expect(html).toContain('aria-expanded="false"')
+    expect(html).toContain('错误集合')
+    expect(html).toContain('触发限流')
+    expect(html).toContain('12')
+    expect(html).toContain('已屏蔽 1 类')
+    expect(html).not.toContain('rate_limit_exceeded')
+    expect(html).not.toContain('upstream overloaded')
+  })
+
+  it('falls back to collapsed when localStorage access throws', () => {
+    vi.stubGlobal('localStorage', {
+      getItem: () => {
+        throw new Error('storage disabled')
+      },
+      setItem: () => {},
+    })
+    const html = renderToStaticMarkup(
+      <ErrorCollectionPanel
+        collection={SAMPLE_COLLECTION}
+        muted={[]}
+        activeClass=''
+        onToggleMute={() => {}}
+        onSelectClass={() => {}}
+      />
+    )
+    expect(html).toContain('aria-expanded="false"')
+    expect(html).not.toContain('rate_limit_exceeded')
+  })
+
+  it('expands when kin_logs_errors_open is "1" in localStorage', () => {
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => (key === 'kin_logs_errors_open' ? '1' : null),
+      setItem: () => {},
+    })
+    const html = renderToStaticMarkup(
+      <ErrorCollectionPanel
+        collection={SAMPLE_COLLECTION}
+        muted={[]}
+        activeClass=''
+        onToggleMute={() => {}}
+        onSelectClass={() => {}}
+      />
+    )
+    expect(html).toContain('aria-expanded="true"')
+    expect(html).toContain('rate_limit_exceeded')
+    expect(html).toContain('upstream overloaded')
+  })
+
+  it('respects explicit defaultOpen prop over localStorage', () => {
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => (key === 'kin_logs_errors_open' ? '0' : null),
+      setItem: () => {},
+    })
+    const expanded = renderToStaticMarkup(
+      <ErrorCollectionPanel
+        collection={SAMPLE_COLLECTION}
+        muted={[]}
+        activeClass=''
+        defaultOpen
+        onToggleMute={() => {}}
+        onSelectClass={() => {}}
+      />
+    )
+    expect(expanded).toContain('aria-expanded="true"')
+    expect(expanded).toContain('rate_limit_exceeded')
+
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => (key === 'kin_logs_errors_open' ? '1' : null),
+      setItem: () => {},
+    })
+    const collapsed = renderToStaticMarkup(
+      <ErrorCollectionPanel
+        collection={SAMPLE_COLLECTION}
+        muted={[]}
+        activeClass=''
+        defaultOpen={false}
+        onToggleMute={() => {}}
+        onSelectClass={() => {}}
+      />
+    )
+    expect(collapsed).toContain('aria-expanded="false"')
+    expect(collapsed).not.toContain('rate_limit_exceeded')
   })
 })

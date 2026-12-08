@@ -12,6 +12,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { BROWSER_OAUTH_SCOPE } from '../../src/lib/oauth/oauth-contract.mjs'
+import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
+import { createImportCommit } from '../../src/lib/oauth/import-commit.mjs'
 import { slotExec } from '../../src/lib/vm/slot-runtime.mjs'
 
 test('sessionKeyToOAuth rejects malformed session cookies before execution', async () => {
@@ -140,4 +142,124 @@ test('a browser-attestation gate is reported as such, not as a stale cookie', ()
   assert.match(payload.error.message, /client_attestation/)
   assert.match(payload.error.message, /授权链接/)
   assert.doesNotMatch(payload.error.message, /sessionKey 不够新|限流|Cloudflare/)
+})
+
+test('Anthropic /api/panel/vms/import enforces bound slot proxy across access_token and sub2api imports', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-anthropic-import-proxy-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+
+  const poolEntries = new Map([
+    [
+      'px-ok',
+      { id: 'px-ok', url: 'socks5://198.51.100.42:1080', enabled: true, status: 'healthy', bound_vm_id: 'vm-ok-px' },
+    ],
+    [
+      'px-dead',
+      {
+        id: 'px-dead',
+        url: 'socks5://198.51.100.43:1080',
+        enabled: false,
+        status: 'dead',
+        bound_vm_id: 'vm-dead-px',
+      },
+    ],
+  ])
+  const proxyPool = {
+    getById: (id) => poolEntries.get(id) || null,
+    findByVmId: (vmId) => [...poolEntries.values()].find((p) => p.bound_vm_id === vmId) || null,
+    getProxyForVm: (vmId) => {
+      const hit = [...poolEntries.values()].find((p) => p.bound_vm_id === vmId)
+      return hit?.enabled ? hit : null
+    },
+    getConfig: () => ({ ipv6_enabled: false }),
+  }
+
+  const writeVm = (id, proxy) => {
+    fs.writeFileSync(
+      path.join(root, 'vms', `${id}.json`),
+      JSON.stringify({ id, platform: 'anthropic', proxy, claude: {} }, null, 2),
+    )
+  }
+  writeVm('vm-no-px', null)
+  writeVm('vm-dead-px', { id: 'px-dead', url: 'socks5://198.51.100.43:1080', status: 'dead' })
+  writeVm('vm-ok-px', { id: 'px-ok', url: 'socks5://198.51.100.42:1080', status: 'healthy' })
+
+  const { requireSlotProxy } = createImportCommit({
+    cfg: { paths: { project: root } },
+    proxyPool,
+  })
+
+  const commits = []
+  const invoke = async (body) => {
+    const response = {}
+    const handlePanel = createPanelHandler({
+      cfg: { paths: { project: root } },
+      routingConfig: {},
+      proxyPool,
+      requireSlotProxy,
+      commitImportedOauth: async (args) => {
+        commits.push(args)
+        args.existing.claude = {
+          ...(args.existing.claude || {}),
+          email: args.oauth.email || null,
+          has_refresh: !!args.oauth.refresh_token,
+        }
+        return { ok: true }
+      },
+      requireAuth(req) {
+        req.apiKeyKind = 'master'
+        req.panelRole = 'admin'
+        return true
+      },
+      json(_res, status, payload) {
+        response.status = status
+        response.body = payload
+        return true
+      },
+      readBody: async () => body,
+    })
+    await handlePanel({ method: 'POST', headers: {} }, {}, new URL('http://localhost/api/panel/vms/import'))
+    return response
+  }
+
+  // 1. access_token + refresh_token without bound proxy must fail closed (400 proxy_required).
+  const noProxy = await invoke({
+    vm_id: 'vm-no-px',
+    access_token: 'sk-ant-oat01-token-no-proxy',
+    refresh_token: 'sk-ant-ort01-refresh-no-proxy',
+  })
+  assert.equal(noProxy.status, 400, JSON.stringify(noProxy.body))
+  assert.equal(noProxy.body?.error?.code, 'proxy_required')
+  assert.equal(commits.length, 0)
+
+  // 2. sub2api account export on a VM whose bound proxy is disabled must fail closed (400 proxy_unavailable).
+  const deadProxy = await invoke({
+    vm_id: 'vm-dead-px',
+    sub2api: {
+      platform: 'anthropic',
+      type: 'oauth',
+      credentials: {
+        access_token: 'sk-ant-oat01-sub2api-dead',
+        refresh_token: 'sk-ant-ort01-sub2api-dead',
+      },
+      extra: { email_address: 'dead@example.com', account_uuid: 'acc-1', org_uuid: 'org-1' },
+    },
+  })
+  assert.equal(deadProxy.status, 400, JSON.stringify(deadProxy.body))
+  assert.equal(deadProxy.body?.error?.code, 'proxy_unavailable')
+  assert.equal(commits.length, 0)
+
+  // 3. access_token on a VM with a healthy bound proxy passes the gate and commits with proxy_used: true.
+  const okProxy = await invoke({
+    vm_id: 'vm-ok-px',
+    access_token: 'sk-ant-oat01-token-ok',
+    refresh_token: 'sk-ant-ort01-refresh-ok',
+    email: 'ok@example.com',
+    account_uuid: 'acc-ok',
+    org_uuid: 'org-ok',
+  })
+  assert.equal(okProxy.status, 200, JSON.stringify(okProxy.body))
+  assert.equal(okProxy.body?.data?.proxy_used, true)
+  assert.equal(commits.length, 1)
 })

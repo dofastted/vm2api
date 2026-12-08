@@ -439,8 +439,8 @@ def command(argv, timeout, code, *, capture=False, success=(0,), purchase_requir
 
 
 class UnixHTTP(http.client.HTTPConnection):
-    def __init__(self, path):
-        super().__init__("localhost", timeout=1)
+    def __init__(self, path, timeout=1):
+        super().__init__("localhost", timeout=timeout)
         self.path = str(path)
 
     def connect(self):
@@ -589,7 +589,9 @@ class SystemService:
 
     def _quiesce_idle_pools(self):
         """Ask an idle gemini-host to stop warm resident pools (never active requests)."""
-        client = UnixHTTP(self.runtime_socket)
+        # Stopping multiple warm per-account shards synchronously can exceed the
+        # 1s default probe timeout; give quiesce enough room to drain cleanly.
+        client = UnixHTTP(self.runtime_socket, timeout=30)
         try:
             client.request(
                 "POST",

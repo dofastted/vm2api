@@ -1,9 +1,11 @@
-use crate::auth::current_time_ms;
+use crate::auth::{current_time_ms, ms_to_iso, parse_iso_to_ms};
 use crate::cache::GatewayCache;
 use crate::config::StoreConfig;
 use crate::db::StoreDatabase;
 use crate::error::StoreError;
-use crate::models::{ApiEndpointRecord, RoutingSnapshot, VmRuntimeRecord};
+use crate::models::{
+    ApiEndpointKeyRecord, ApiEndpointRecord, ModelStateRecord, RoutingSnapshot, VmRuntimeRecord,
+};
 use crate::traits::FleetSnapshotStore;
 use arc_swap::ArcSwap;
 use compact_str::CompactString;
@@ -92,6 +94,7 @@ struct RuntimeViewInner {
     routing_sig: Mutex<Option<FileStatSig>>,
     routing_version: AtomicU64,
     vms: DashMap<CompactString, Arc<VmRuntimeRecord>>,
+    vm_db_states: DashMap<CompactString, VmDbRuntimeOverlay>,
     vm_sigs: DashMap<PathBuf, FileStatSig>,
     api_endpoints: DashMap<CompactString, Arc<ApiEndpointRecord>>,
     file_cache: DashMap<PathBuf, CachedFileEntry>,
@@ -129,6 +132,7 @@ impl RuntimeViewStore {
             routing_sig: Mutex::new(None),
             routing_version: AtomicU64::new(0),
             vms: DashMap::new(),
+            vm_db_states: DashMap::new(),
             vm_sigs: DashMap::new(),
             api_endpoints: DashMap::new(),
             file_cache: DashMap::new(),
@@ -175,20 +179,31 @@ impl RuntimeViewStore {
             });
         }
 
-        // Wire cache invalidation listener (`sched:` / `entity:`).
+        // Wire cache invalidation listener (`sched:` / `entity:` / `vm:` / `account:`).
         if let Some(cache) = cache {
             let store_weak = Arc::downgrade(&store);
             cache.register_listener(move |prefixes, _reason| {
-                let hit = prefixes
+                let hit_ep = prefixes
                     .iter()
                     .any(|p| p.starts_with("sched:") || p.starts_with("entity:"));
-                if !hit {
+                let hit_vm = prefixes.iter().any(|p| {
+                    p.starts_with("sched:")
+                        || p.starts_with("entity:")
+                        || p.starts_with("vm:")
+                        || p.starts_with("account:")
+                });
+                if !hit_ep && !hit_vm {
                     return;
                 }
                 if let Some(s) = store_weak.upgrade() {
                     if let Ok(rt) = tokio::runtime::Handle::try_current() {
                         rt.spawn(async move {
-                            let _ = s.refresh_api_endpoints_from_db().await;
+                            if hit_ep {
+                                let _ = s.refresh_api_endpoints_from_db().await;
+                            }
+                            if hit_vm {
+                                let _ = s.refresh_vm_runtime_states_from_db().await;
+                            }
                         });
                     }
                 }
@@ -274,7 +289,6 @@ impl RuntimeViewStore {
             return Ok(self.inner.api_endpoints.len());
         };
         let records = match db {
-            StoreDatabase::Sqlite(sqlite) => sqlite.read(load_api_endpoints_sqlite).await?,
             StoreDatabase::Postgres(pool) => load_api_endpoints_pg(pool).await?,
         };
         let count = records.len();
@@ -286,6 +300,87 @@ impl RuntimeViewStore {
         }
         self.inner
             .api_endpoints
+            .retain(|id, _| live_ids.contains(id));
+        Ok(count)
+    }
+
+    /// Persist `api_endpoint_keys.cooldown_until` (when DB-backed) and patch the in-memory
+    /// `ApiEndpointRecord` immediately so upstream failover observes key cooldowns right away.
+    pub async fn set_api_endpoint_key_cooldown(
+        &self,
+        key_id: &str,
+        cooldown_until_ms: Option<u64>,
+    ) -> Result<bool, StoreError> {
+        let trimmed = key_id.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let db_updated = if let Some(ref db) = self.db {
+            persist_api_endpoint_key_cooldown(db, trimmed, cooldown_until_ms).await?
+        } else {
+            false
+        };
+        let now_ms = current_time_ms();
+        let mut mem_updated = false;
+        let ep_ids: Vec<CompactString> = self
+            .inner
+            .api_endpoints
+            .iter()
+            .map(|e| e.key().clone())
+            .collect();
+        for ep_id in ep_ids {
+            if let Some(mut entry) = self.inner.api_endpoints.get_mut(&ep_id) {
+                let mut ep = (**entry).clone();
+                let mut touched = false;
+                for k in &mut ep.api_key_entries {
+                    if k.id.as_str() == trimmed {
+                        k.cooldown_until_ms = cooldown_until_ms;
+                        touched = true;
+                    }
+                }
+                if touched {
+                    let (api_key, proxy_url) =
+                        select_legacy_endpoint_key(&ep.api_key_entries, ep.disable_cooling, now_ms);
+                    ep.api_key = api_key;
+                    ep.proxy_url = proxy_url;
+                    *entry = Arc::new(ep);
+                    mem_updated = true;
+                }
+            }
+        }
+        Ok(db_updated || mem_updated)
+    }
+
+    /// Load `accounts.extra` (`unified.model_denied_until`, `allowed_models`, Gemini group fields)
+    /// and `account_runtime.model_states_json` from DB, overlaying them onto in-memory `vms`.
+    pub async fn refresh_vm_runtime_states_from_db(&self) -> Result<usize, StoreError> {
+        let Some(ref db) = self.db else {
+            return Ok(self.inner.vms.len());
+        };
+        let overlays = match db {
+            StoreDatabase::Postgres(pool) => load_vm_db_overlays_pg(pool).await?,
+        };
+        let count = overlays.len();
+        let live_ids: HashSet<CompactString> = overlays.keys().cloned().collect();
+        for (vm_id, overlay) in &overlays {
+            self.inner
+                .vm_db_states
+                .insert(vm_id.clone(), overlay.clone());
+            if let Some(mut existing) = self.inner.vms.get_mut(vm_id) {
+                let mut rec = (**existing).clone();
+                apply_vm_db_overlay(&mut rec, overlay);
+                *existing = Arc::new(rec);
+            } else if overlay.has_account_row {
+                let rec = synthesize_vm_record_from_overlay(
+                    &self.inner.project_root,
+                    vm_id.as_str(),
+                    overlay,
+                );
+                self.inner.vms.insert(vm_id.clone(), Arc::new(rec));
+            }
+        }
+        self.inner
+            .vm_db_states
             .retain(|id, _| live_ids.contains(id));
         Ok(count)
     }
@@ -350,6 +445,14 @@ impl FleetSnapshotStore for RuntimeViewStore {
             .api_endpoints
             .get(id)
             .map(|e| Arc::clone(e.value()))
+    }
+
+    fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+        self.inner
+            .api_endpoints
+            .iter()
+            .map(|e| Arc::clone(e.value()))
+            .collect()
     }
 
     fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
@@ -447,7 +550,8 @@ impl RuntimeViewInner {
                 live_ids.insert(id);
             }
         }
-        self.vms.retain(|id, _| live_ids.contains(id));
+        self.vms
+            .retain(|id, _| live_ids.contains(id) || self.vm_db_states.contains_key(id));
     }
 
     fn reload_single_vm_file(&self, path: &Path) -> Option<CompactString> {
@@ -468,8 +572,11 @@ impl RuntimeViewInner {
         }
         let text = fs::read_to_string(path).ok()?;
         let val: serde_json::Value = serde_json::from_str(&text).ok()?;
-        let rec = parse_vm_runtime_record(&self.project_root, &val)?;
+        let mut rec = parse_vm_runtime_record(&self.project_root, &val)?;
         let id = rec.vm_id.clone();
+        if let Some(overlay) = self.vm_db_states.get(&id) {
+            apply_vm_db_overlay(&mut rec, overlay.value());
+        }
         self.vm_sigs.insert(path.to_path_buf(), sig);
         self.vms.insert(id.clone(), Arc::new(rec));
         Some(id)
@@ -507,6 +614,13 @@ impl RuntimeViewInner {
     }
 }
 
+fn is_kvm_runtime_type(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.eq_ignore_ascii_case("kvm")
+        || trimmed.eq_ignore_ascii_case("qemu")
+        || trimmed.eq_ignore_ascii_case("libvirt")
+}
+
 pub fn parse_vm_runtime_record(
     project_root: &Path,
     val: &serde_json::Value,
@@ -517,19 +631,40 @@ pub fn parse_vm_runtime_record(
         return None;
     }
 
-    let is_codex = obj
-        .get("platform")
+    let is_gemini_env = obj
+        .get("node_type")
         .and_then(|v| v.as_str())
-        .map(|s| s.eq_ignore_ascii_case("openai"))
-        .unwrap_or(false)
+        .is_some_and(|s| s.eq_ignore_ascii_case("gemini_env"))
+        || obj
+            .get("platform")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("gemini") || s.eq_ignore_ascii_case("google"))
         || obj
             .get("family")
             .and_then(|v| v.as_str())
-            .map(|s| s.eq_ignore_ascii_case("codex"))
-            .unwrap_or(false)
-        || obj.get("codex").is_some();
+            .is_some_and(|s| s.eq_ignore_ascii_case("gemini"))
+        || obj.get("gemini").is_some();
 
-    let node_key = if is_codex {
+    let is_codex = !is_gemini_env
+        && (obj
+            .get("platform")
+            .and_then(|v| v.as_str())
+            .map(|s| s.eq_ignore_ascii_case("openai"))
+            .unwrap_or(false)
+            || obj
+                .get("family")
+                .and_then(|v| v.as_str())
+                .map(|s| s.eq_ignore_ascii_case("codex"))
+                .unwrap_or(false)
+            || obj
+                .get("codex_kernel")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            || obj.get("codex").is_some());
+
+    let node_key = if is_gemini_env {
+        CompactString::from(format!("gemini_env:{id}"))
+    } else if is_codex {
         CompactString::from(format!("codex_vm:{id}"))
     } else {
         CompactString::from(format!("claude_vm:{id}"))
@@ -554,17 +689,60 @@ pub fn parse_vm_runtime_record(
     let kernel_socket = obj
         .get("kernel_socket")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .or_else(|| Some(vm_dir.join("run").join("kernel.sock")));
+        .or_else(|| {
+            let rt = obj.get("runtime")?;
+            let key = if is_codex {
+                "codex_kernel_socket"
+            } else {
+                "kernel_socket"
+            };
+            rt.get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            if is_codex {
+                Some(vm_dir.join("run").join("codex-kernel.sock"))
+            } else {
+                Some(vm_dir.join("run").join("kernel.sock"))
+            }
+        });
 
     let worker_token_file = obj
         .get("worker_token_file")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
-            let cfg = vm_dir.join("worker").join("config.json");
-            let tok = vm_dir.join("run").join("worker.token");
-            if tok.exists() { Some(tok) } else { Some(cfg) }
+            obj.get("runtime")
+                .and_then(|r| r.get("worker_token_file"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            if let Some(sock_dir) = kernel_socket.as_deref().and_then(Path::parent) {
+                let sock_internal = sock_dir.join("internal.token");
+                if sock_internal.exists() {
+                    return Some(sock_internal);
+                }
+            }
+            let run_internal = vm_dir.join("run").join("internal.token");
+            if run_internal.exists() {
+                return Some(run_internal);
+            }
+            let legacy_tok = vm_dir.join("run").join("worker.token");
+            if legacy_tok.exists() {
+                return Some(legacy_tok);
+            }
+            None
         });
 
     let credentials_file = obj
@@ -583,7 +761,13 @@ pub fn parse_vm_runtime_record(
             }
         });
 
-    let account_id = if is_codex {
+    let account_id = if is_gemini_env {
+        obj.get("gemini")
+            .and_then(|g| g.get("account_id").or_else(|| g.get("email")))
+            .or_else(|| obj.get("account_id"))
+            .and_then(|v| v.as_str())
+            .map(CompactString::from)
+    } else if is_codex {
         obj.get("codex")
             .and_then(|c| c.get("chatgpt_account_id"))
             .and_then(|v| v.as_str())
@@ -613,6 +797,15 @@ pub fn parse_vm_runtime_record(
             .filter(|s| !s.is_empty())
             .map(CompactString::from)
     };
+
+    let proxy_id = obj
+        .get("proxy")
+        .and_then(|p| p.get("id"))
+        .or_else(|| obj.get("proxy_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CompactString::from);
 
     let proxy_url = obj.get("proxy").and_then(|p| {
         p.get("url")
@@ -652,16 +845,53 @@ pub fn parse_vm_runtime_record(
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-    let fingerprint_machine_id = obj
-        .get("fingerprint")
-        .and_then(|f| f.get("machine_id"))
+    let is_kvm = obj
+        .get("runtime")
+        .and_then(|r| r.get("type"))
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            obj.get("runtime_type")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .is_some_and(is_kvm_runtime_type);
+
+    let guest_machine_id = obj
+        .get("fingerprint")
+        .and_then(|f| f.get("guest_machine_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .or_else(|| {
             obj.get("machine_profile")
-                .and_then(|m| m.get("machine_id"))
+                .and_then(|m| m.get("guest_machine_id"))
                 .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         })
         .map(CompactString::from);
+
+    // Parity with `kvmGuestId` in `src/lib/vm/crag-license.mjs`: prefer `fingerprint.guest_machine_id`
+    // over legacy `fingerprint.machine_id` so KVM slots with a stale `machine_id` do not trigger
+    // false `license_binding_mismatch` denials.
+    let fingerprint_machine_id = guest_machine_id.clone().or_else(|| {
+        obj.get("fingerprint")
+            .and_then(|f| f.get("machine_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                obj.get("machine_profile")
+                    .and_then(|m| m.get("machine_id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(CompactString::from)
+    });
 
     let virtual_cwd = obj
         .get("virtual_cwd")
@@ -682,6 +912,40 @@ pub fn parse_vm_runtime_record(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
+    let persona_preset = obj
+        .get("persona_preset")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let model_denied_until = parse_model_denied_until(
+        obj.get("unified")
+            .and_then(|u| u.get("model_denied_until"))
+            .or_else(|| obj.get("model_denied_until")),
+    );
+    let model_states = parse_model_states(
+        obj.get("model_states")
+            .or_else(|| obj.get("runtime").and_then(|r| r.get("model_states"))),
+    );
+    let allowed_models = parse_string_vec(
+        obj.get("allowed_models")
+            .or_else(|| obj.get("policy").and_then(|p| p.get("allowed_models"))),
+    );
+    let (quota_group, model_group, bypass_model_group_quota) = parse_gemini_group_fields(val);
+    let session_id_seed = obj
+        .get("machine_profile")
+        .and_then(|m| m.get("session_id_seed"))
+        .or_else(|| {
+            obj.get("slot_profile")
+                .and_then(|m| m.get("session_id_seed"))
+        })
+        .or_else(|| obj.get("session_id_seed"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CompactString::from);
+    let slot_epoch = obj.get("slot_epoch").and_then(|v| v.as_u64()).unwrap_or(0);
+
     Some(VmRuntimeRecord {
         vm_id: CompactString::from(id),
         node_key,
@@ -693,112 +957,449 @@ pub fn parse_vm_runtime_record(
         credentials_file,
         account_id,
         plan_tier,
+        proxy_id,
         proxy_url,
         proxy_ready,
         owner_id,
         schedulable,
         fingerprint_machine_id,
+        guest_machine_id,
+        is_kvm,
         virtual_cwd,
+        persona_preset,
+        model_denied_until,
+        model_states,
+        allowed_models,
+        quota_group,
+        model_group,
+        bypass_model_group_quota,
+        session_id_seed,
+        slot_epoch,
     })
 }
 
-fn load_api_endpoints_sqlite(
-    conn: &rusqlite::Connection,
-) -> Result<Vec<ApiEndpointRecord>, StoreError> {
-    let table_exists: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'api_endpoints'",
-            [],
-            |r| r.get(0),
+#[derive(Clone, Debug, Default)]
+struct VmDbRuntimeOverlay {
+    has_account_row: bool,
+    account_id: Option<CompactString>,
+    platform: Option<CompactString>,
+    status: Option<CompactString>,
+    schedulable: Option<bool>,
+    model_denied_until: BTreeMap<String, u64>,
+    model_states: BTreeMap<String, ModelStateRecord>,
+    allowed_models: Vec<CompactString>,
+    quota_group: Option<CompactString>,
+    model_group: Option<CompactString>,
+    bypass_model_group_quota: bool,
+}
+
+fn parse_timestamp_str(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(ms) = trimmed.parse::<u64>() {
+        return Some(ms);
+    }
+    parse_iso_to_ms(trimmed)
+}
+
+fn parse_timestamp_value(val: &serde_json::Value) -> Option<u64> {
+    if let Some(u) = val.as_u64() {
+        return Some(u);
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() && f >= 0.0 {
+            return Some(f as u64);
+        }
+    }
+    val.as_str().and_then(parse_timestamp_str)
+}
+
+fn parse_model_denied_until(val: Option<&serde_json::Value>) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    let Some(obj) = val.and_then(|v| v.as_object()) else {
+        return out;
+    };
+    for (model, ts_val) in obj {
+        let key = model.trim();
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(ts_ms) = parse_timestamp_value(ts_val) {
+            out.insert(key.to_owned(), ts_ms);
+        }
+    }
+    out
+}
+
+fn parse_model_states(val: Option<&serde_json::Value>) -> BTreeMap<String, ModelStateRecord> {
+    let mut out = BTreeMap::new();
+    let Some(obj) = val.and_then(|v| v.as_object()) else {
+        return out;
+    };
+    for (model, entry) in obj {
+        let key = model.trim();
+        let Some(entry_obj) = entry.as_object() else {
+            continue;
+        };
+        if key.is_empty() {
+            continue;
+        }
+        let status = entry_obj
+            .get("status")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .into();
+        let cooldown_until_ms = entry_obj
+            .get("cooldown_until_ms")
+            .or_else(|| entry_obj.get("cooldown_until"))
+            .or_else(|| entry_obj.get("cooldownUntil"))
+            .and_then(parse_timestamp_value);
+        let reason = entry_obj
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(CompactString::from);
+        out.insert(
+            key.to_owned(),
+            ModelStateRecord {
+                status,
+                cooldown_until_ms,
+                reason,
+            },
+        );
+    }
+    out
+}
+
+fn parse_string_vec(val: Option<&serde_json::Value>) -> Vec<CompactString> {
+    let Some(arr) = val.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<CompactString> = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(s)) {
+            out.push(CompactString::from(s));
+        }
+    }
+    out
+}
+
+fn parse_gemini_group_fields(
+    val: &serde_json::Value,
+) -> (Option<CompactString>, Option<CompactString>, bool) {
+    let gemini_obj = val.get("gemini");
+    let policy_obj = val.get("policy");
+    let pick_str = |key: &str| -> Option<CompactString> {
+        val.get(key)
+            .or_else(|| gemini_obj.and_then(|g| g.get(key)))
+            .or_else(|| policy_obj.and_then(|p| p.get(key)))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(CompactString::from)
+    };
+    let quota_group = pick_str("quota_group");
+    let model_group = pick_str("model_group");
+    let bypass = val
+        .get("bypass_model_group_quota")
+        .or_else(|| gemini_obj.and_then(|g| g.get("bypass_model_group_quota")))
+        .or_else(|| policy_obj.and_then(|p| p.get("bypass_model_group_quota")))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    (quota_group, model_group, bypass)
+}
+
+fn merge_extra_json_into_overlay(overlay: &mut VmDbRuntimeOverlay, extra_raw: Option<&str>) {
+    let Some(raw) = extra_raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return;
+    };
+    let denied = parse_model_denied_until(
+        val.get("unified")
+            .and_then(|u| u.get("model_denied_until"))
+            .or_else(|| val.get("model_denied_until")),
+    );
+    for (k, ts) in denied {
+        overlay
+            .model_denied_until
+            .entry(k)
+            .and_modify(|prev| *prev = (*prev).max(ts))
+            .or_insert(ts);
+    }
+    for m in parse_string_vec(
+        val.get("allowed_models")
+            .or_else(|| val.get("policy").and_then(|p| p.get("allowed_models"))),
+    ) {
+        if !overlay
+            .allowed_models
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(m.as_str()))
+        {
+            overlay.allowed_models.push(m);
+        }
+    }
+    let (qg, mg, bypass) = parse_gemini_group_fields(&val);
+    if overlay.quota_group.is_none() {
+        overlay.quota_group = qg;
+    }
+    if overlay.model_group.is_none() {
+        overlay.model_group = mg;
+    }
+    overlay.bypass_model_group_quota |= bypass;
+}
+
+fn apply_vm_db_overlay(rec: &mut VmRuntimeRecord, overlay: &VmDbRuntimeOverlay) {
+    for (k, &ts) in &overlay.model_denied_until {
+        rec.model_denied_until
+            .entry(k.clone())
+            .and_modify(|prev| *prev = (*prev).max(ts))
+            .or_insert(ts);
+    }
+    for (k, st) in &overlay.model_states {
+        rec.model_states.insert(k.clone(), st.clone());
+    }
+    if rec.allowed_models.is_empty() && !overlay.allowed_models.is_empty() {
+        rec.allowed_models = overlay.allowed_models.clone();
+    }
+    if rec.quota_group.is_none() {
+        rec.quota_group = overlay.quota_group.clone();
+    }
+    if rec.model_group.is_none() {
+        rec.model_group = overlay.model_group.clone();
+    }
+    rec.bypass_model_group_quota |= overlay.bypass_model_group_quota;
+}
+
+fn synthesize_vm_record_from_overlay(
+    project_root: &Path,
+    vm_id: &str,
+    overlay: &VmDbRuntimeOverlay,
+) -> VmRuntimeRecord {
+    let platform = overlay.platform.as_deref().unwrap_or("claude");
+    let is_codex_platform =
+        platform.eq_ignore_ascii_case("openai") || platform.eq_ignore_ascii_case("codex");
+    let node_key = if platform.eq_ignore_ascii_case("gemini")
+        || platform.eq_ignore_ascii_case("google")
+        || platform.eq_ignore_ascii_case("gemini_env")
+    {
+        CompactString::from(format!("gemini_env:{vm_id}"))
+    } else if is_codex_platform {
+        CompactString::from(format!("codex_vm:{vm_id}"))
+    } else {
+        CompactString::from(format!("claude_vm:{vm_id}"))
+    };
+    let vm_dir = project_root.join("vms").join(vm_id);
+    let default_sock = if is_codex_platform {
+        vm_dir.join("run").join("codex-kernel.sock")
+    } else {
+        vm_dir.join("run").join("kernel.sock")
+    };
+    let mut rec = VmRuntimeRecord {
+        vm_id: CompactString::from(vm_id),
+        node_key,
+        status: overlay
+            .status
+            .clone()
+            .unwrap_or_else(|| CompactString::const_new("active")),
+        dataplane: CompactString::const_new("crag"),
+        kernel_socket: Some(default_sock),
+        account_id: overlay.account_id.clone(),
+        proxy_ready: true,
+        schedulable: overlay.schedulable.unwrap_or(true),
+        ..Default::default()
+    };
+    apply_vm_db_overlay(&mut rec, overlay);
+    rec
+}
+
+async fn pg_table_columns(client: &deadpool_postgres::Object, table: &str) -> HashSet<String> {
+    let mut cols = HashSet::new();
+    if let Ok(rows) = client
+        .query(
+            "SELECT column_name
+             FROM information_schema.columns
+             WHERE table_schema = current_schema() AND table_name = $1",
+            &[&table],
         )
-        .unwrap_or(0);
-    if table_exists == 0 {
-        return Ok(Vec::new());
+        .await
+    {
+        for r in rows {
+            if let Ok(name) = r.try_get::<_, String>(0) {
+                cols.insert(name);
+            }
+        }
+    }
+    cols
+}
+
+async fn load_vm_db_overlays_pg(
+    pool: &deadpool_postgres::Pool,
+) -> Result<BTreeMap<CompactString, VmDbRuntimeOverlay>, StoreError> {
+    let client = pool
+        .get()
+        .await
+        .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+    let mut out: BTreeMap<CompactString, VmDbRuntimeOverlay> = BTreeMap::new();
+
+    if let Ok(rows) = client
+        .query(
+            "SELECT id, vm_id, COALESCE(platform, 'claude'), COALESCE(status, 'active'),
+                    COALESCE(schedulable, 1), extra
+             FROM accounts
+             WHERE deleted_at IS NULL AND vm_id IS NOT NULL AND BTRIM(vm_id) <> ''",
+            &[],
+        )
+        .await
+    {
+        for r in rows {
+            let acc_id: Option<String> = r.get(0);
+            let vm_id: String = r.get(1);
+            let platform: String = r.get(2);
+            let status: String = r.get(3);
+            let schedulable: i32 = r.get(4);
+            let extra: Option<String> = r.get(5);
+            let vm_key = CompactString::from(vm_id.trim());
+            if vm_key.is_empty() {
+                continue;
+            }
+            let ov = out.entry(vm_key).or_default();
+            ov.has_account_row = true;
+            if ov.account_id.is_none() {
+                ov.account_id = acc_id
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .map(CompactString::from);
+            }
+            if ov.platform.is_none() && !platform.trim().is_empty() {
+                ov.platform = Some(CompactString::from(platform.trim()));
+            }
+            if ov.status.is_none() && !status.trim().is_empty() {
+                ov.status = Some(CompactString::from(status.trim()));
+            }
+            ov.schedulable = Some(schedulable != 0);
+            merge_extra_json_into_overlay(ov, extra.as_deref());
+        }
     }
 
-    let mut keys_by_ep: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT endpoint_id, api_key, proxy_url FROM api_endpoint_keys WHERE COALESCE(disabled, 0) = 0 ORDER BY created_at, id",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-            ))
-        }) {
-            for row in rows.flatten() {
-                keys_by_ep
-                    .entry(row.0)
-                    .or_insert((row.1, row.2.filter(|s| !s.is_empty())));
+    if let Ok(rows) = client
+        .query(
+            "SELECT vm_id, model_states_json
+             FROM account_runtime
+             WHERE vm_id IS NOT NULL AND BTRIM(vm_id) <> ''",
+            &[],
+        )
+        .await
+    {
+        for r in rows {
+            let vm_id: String = r.get(0);
+            let states_raw: Option<String> = r.get(1);
+            let vm_key = CompactString::from(vm_id.trim());
+            if vm_key.is_empty() {
+                continue;
+            }
+            let Some(val) = states_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            else {
+                continue;
+            };
+            let parsed = parse_model_states(Some(&val));
+            if parsed.is_empty() {
+                continue;
+            }
+            let ov = out.entry(vm_key).or_default();
+            for (k, st) in parsed {
+                ov.model_states.insert(k, st);
             }
         }
     }
 
-    let mut models_by_ep: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT endpoint_id, alias, upstream_name FROM api_endpoint_models ORDER BY sort, id",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        }) {
-            for (ep_id, alias, upstream) in rows.flatten() {
-                models_by_ep
-                    .entry(ep_id)
-                    .or_default()
-                    .insert(alias, upstream);
-            }
-        }
-    }
-
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, base_url, COALESCE(protocol, 'anthropic'), headers_json, body_policy, COALESCE(disabled, 0)
-             FROM api_endpoints
-             ORDER BY priority DESC, created_at, id",
-        )
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, i64>(5)?,
-            ))
-        })
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-
-    let mut out = Vec::new();
-    for row in rows {
-        let (id, base_url, protocol, headers_json, body_policy, disabled) =
-            row.map_err(|e| StoreError::Database(e.to_string()))?;
-        let headers: BTreeMap<String, String> = headers_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
-        let (api_key, proxy_url) = keys_by_ep.get(&id).cloned().unwrap_or_default();
-        let model_map = models_by_ep.remove(&id).unwrap_or_default();
-        out.push(ApiEndpointRecord {
-            node_key: CompactString::from(format!("api_endpoint:{id}")),
-            id: CompactString::from(id),
-            base_url,
-            api_key,
-            protocol: CompactString::from(protocol),
-            proxy_url,
-            headers,
-            body_policy: body_policy.map(serde_json::Value::String),
-            model_map,
-            enabled: disabled == 0,
-        });
-    }
     Ok(out)
+}
+
+pub(crate) async fn persist_api_endpoint_key_cooldown(
+    db: &StoreDatabase,
+    key_id: &str,
+    cooldown_until_ms: Option<u64>,
+) -> Result<bool, StoreError> {
+    let key_id_owned = key_id.trim().to_owned();
+    if key_id_owned.is_empty() {
+        return Ok(false);
+    }
+    let cooldown_iso = cooldown_until_ms.map(ms_to_iso);
+    match db {
+        StoreDatabase::Postgres(pool) => {
+            let client = pool
+                .get()
+                .await
+                .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+            let cols = pg_table_columns(&client, "api_endpoint_keys").await;
+            if !cols.contains("cooldown_until") {
+                return Ok(false);
+            }
+            let changed = client
+                .execute(
+                    "UPDATE api_endpoint_keys SET cooldown_until = $1 WHERE id = $2",
+                    &[&cooldown_iso, &key_id_owned],
+                )
+                .await
+                .map_err(|e| StoreError::Database(e.to_string()))?;
+            Ok(changed > 0)
+        }
+    }
+}
+
+fn select_legacy_endpoint_key(
+    entries: &[ApiEndpointKeyRecord],
+    disable_cooling: bool,
+    now_ms: u64,
+) -> (String, Option<String>) {
+    let ready = entries.iter().find(|k| {
+        !k.disabled && (disable_cooling || k.cooldown_until_ms.is_none_or(|until| until <= now_ms))
+    });
+    let chosen = ready.or_else(|| entries.iter().find(|k| !k.disabled));
+    chosen
+        .map(|k| (k.api_key.clone(), k.proxy_url.clone()))
+        .unwrap_or_default()
+}
+
+fn insert_endpoint_model_alias(
+    model_map_by_ep: &mut BTreeMap<String, BTreeMap<String, String>>,
+    model_aliases_by_ep: &mut BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    ep_id: &str,
+    alias: &str,
+    upstream: &str,
+) {
+    let alias_trimmed = alias.trim();
+    let upstream_trimmed = upstream.trim();
+    if alias_trimmed.is_empty() || upstream_trimmed.is_empty() {
+        return;
+    }
+    model_map_by_ep
+        .entry(ep_id.to_owned())
+        .or_default()
+        .entry(alias_trimmed.to_owned())
+        .or_insert_with(|| upstream_trimmed.to_owned());
+    let targets = model_aliases_by_ep
+        .entry(ep_id.to_owned())
+        .or_default()
+        .entry(alias_trimmed.to_owned())
+        .or_default();
+    if !targets
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(upstream_trimmed))
+    {
+        targets.push(upstream_trimmed.to_owned());
+    }
 }
 
 async fn load_api_endpoints_pg(
@@ -809,31 +1410,66 @@ async fn load_api_endpoints_pg(
         .await
         .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
 
+    let ep_cols = pg_table_columns(&client, "api_endpoints").await;
+    if ep_cols.is_empty() {
+        return Ok(Vec::new());
+    }
+    let prefix_sel = if ep_cols.contains("prefix") {
+        "prefix"
+    } else {
+        "NULL::text"
+    };
+    let dc_sel = if ep_cols.contains("disable_cooling") {
+        "COALESCE(disable_cooling, 0)"
+    } else {
+        "0"
+    };
+    let ep_sql = format!(
+        "SELECT id, base_url, COALESCE(protocol, 'anthropic'), headers_json, body_policy,
+                COALESCE(disabled, 0), {prefix_sel}, {dc_sel}
+         FROM api_endpoints
+         ORDER BY priority DESC, created_at, id"
+    );
     let ep_rows = client
-        .query(
-            "SELECT id, base_url, COALESCE(protocol, 'anthropic'), headers_json, body_policy, COALESCE(disabled, 0)
-             FROM api_endpoints
-             ORDER BY priority DESC, created_at, id",
-            &[],
-        )
+        .query(&ep_sql, &[])
         .await
         .map_err(|e| StoreError::Database(e.to_string()))?;
 
-    let key_rows = client
-        .query(
-            "SELECT endpoint_id, api_key, proxy_url FROM api_endpoint_keys WHERE COALESCE(disabled, 0) = 0 ORDER BY created_at, id",
-            &[],
-        )
-        .await
-        .unwrap_or_default();
-    let mut keys_by_ep: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+    let key_cols = pg_table_columns(&client, "api_endpoint_keys").await;
+    let cd_sel = if key_cols.contains("cooldown_until") {
+        "cooldown_until"
+    } else {
+        "NULL::text"
+    };
+    let key_sql = format!(
+        "SELECT id, endpoint_id, api_key, proxy_url, {cd_sel}
+         FROM api_endpoint_keys
+         WHERE COALESCE(disabled, 0) = 0
+         ORDER BY created_at, id"
+    );
+    let key_rows = if key_cols.is_empty() {
+        Vec::new()
+    } else {
+        client.query(&key_sql, &[]).await.unwrap_or_default()
+    };
+    let mut keys_by_ep: BTreeMap<String, Vec<ApiEndpointKeyRecord>> = BTreeMap::new();
     for r in key_rows {
-        let ep_id: String = r.get(0);
-        let api_key: String = r.get(1);
-        let proxy_url: Option<String> = r.get(2);
+        let id: String = r.get(0);
+        let ep_id: String = r.get(1);
+        let api_key: String = r.get(2);
+        let proxy_url: Option<String> = r.get(3);
+        let cooldown_raw: Option<String> = r.get(4);
+        let cooldown_until_ms = cooldown_raw.as_deref().and_then(parse_timestamp_str);
         keys_by_ep
             .entry(ep_id)
-            .or_insert((api_key, proxy_url.filter(|s| !s.is_empty())));
+            .or_default()
+            .push(ApiEndpointKeyRecord {
+                id: CompactString::from(id),
+                api_key,
+                proxy_url: proxy_url.filter(|s| !s.is_empty()),
+                disabled: false,
+                cooldown_until_ms,
+            });
     }
 
     let model_rows = client
@@ -843,17 +1479,22 @@ async fn load_api_endpoints_pg(
         )
         .await
         .unwrap_or_default();
-    let mut models_by_ep: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut model_map_by_ep: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut model_aliases_by_ep: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
     for r in model_rows {
         let ep_id: String = r.get(0);
         let alias: String = r.get(1);
         let upstream: String = r.get(2);
-        models_by_ep
-            .entry(ep_id)
-            .or_default()
-            .insert(alias, upstream);
+        insert_endpoint_model_alias(
+            &mut model_map_by_ep,
+            &mut model_aliases_by_ep,
+            &ep_id,
+            &alias,
+            &upstream,
+        );
     }
 
+    let now_ms = current_time_ms();
     let mut out = Vec::with_capacity(ep_rows.len());
     for r in ep_rows {
         let id: String = r.get(0);
@@ -862,12 +1503,18 @@ async fn load_api_endpoints_pg(
         let headers_json: Option<String> = r.get(3);
         let body_policy: Option<String> = r.get(4);
         let disabled: i32 = r.get(5);
+        let prefix: Option<String> = r.get(6);
+        let disable_cooling: i32 = r.get(7);
         let headers: BTreeMap<String, String> = headers_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
-        let (api_key, proxy_url) = keys_by_ep.get(&id).cloned().unwrap_or_default();
-        let model_map = models_by_ep.remove(&id).unwrap_or_default();
+        let disable_cooling = disable_cooling != 0;
+        let api_key_entries = keys_by_ep.remove(&id).unwrap_or_default();
+        let (api_key, proxy_url) =
+            select_legacy_endpoint_key(&api_key_entries, disable_cooling, now_ms);
+        let model_map = model_map_by_ep.remove(&id).unwrap_or_default();
+        let model_aliases = model_aliases_by_ep.remove(&id).unwrap_or_default();
         out.push(ApiEndpointRecord {
             node_key: CompactString::from(format!("api_endpoint:{id}")),
             id: CompactString::from(id),
@@ -879,7 +1526,185 @@ async fn load_api_endpoints_pg(
             body_policy: body_policy.map(serde_json::Value::String),
             model_map,
             enabled: disabled == 0,
+            api_key_entries,
+            disable_cooling,
+            prefix: prefix
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            model_aliases,
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_vm_runtime_record_extracts_per_vm_persona_preset() {
+        let with_preset = serde_json::json!({
+            "id": "vm-c1",
+            "type": "claude_vm",
+            "persona_preset": "official"
+        });
+        let rec = parse_vm_runtime_record(Path::new("/tmp/vms/vm-c1.json"), &with_preset)
+            .expect("vm record");
+        assert_eq!(rec.persona_preset.as_deref(), Some("official"));
+
+        let without_preset = serde_json::json!({
+            "id": "vm-default",
+            "type": "claude_vm",
+            "persona_preset": "   "
+        });
+        let rec2 = parse_vm_runtime_record(Path::new("/tmp/vms/vm-default.json"), &without_preset)
+            .expect("vm record");
+        assert_eq!(rec2.persona_preset, None);
+    }
+
+    #[test]
+    fn parse_and_synthesize_codex_vm_defaults_to_codex_kernel_socket() {
+        let root = Path::new("/opt/vm2api");
+        let raw = serde_json::json!({
+            "id": "vm-codex-01",
+            "status": "running",
+            "codex_kernel": true
+        });
+        let rec = parse_vm_runtime_record(root, &raw).expect("codex vm record");
+        assert_eq!(rec.node_key.as_str(), "codex_vm:vm-codex-01");
+        assert_eq!(
+            rec.kernel_socket.as_deref(),
+            Some(Path::new(
+                "/opt/vm2api/vms/vm-codex-01/run/codex-kernel.sock"
+            ))
+        );
+
+        let ov = VmDbRuntimeOverlay {
+            platform: Some(CompactString::const_new("openai")),
+            ..Default::default()
+        };
+        let synth = synthesize_vm_record_from_overlay(root, "vm-codex-02", &ov);
+        assert_eq!(synth.node_key.as_str(), "codex_vm:vm-codex-02");
+        assert_eq!(
+            synth.kernel_socket.as_deref(),
+            Some(Path::new(
+                "/opt/vm2api/vms/vm-codex-02/run/codex-kernel.sock"
+            ))
+        );
+    }
+
+    #[test]
+    fn parse_vm_runtime_record_prefers_guest_machine_id_over_legacy_machine_id() {
+        let root = Path::new("/opt/vm2api");
+        let raw = serde_json::json!({
+            "id": "vm-10",
+            "status": "running",
+            "fingerprint": {
+                "machine_id": "86a3d364000000000000000000000000",
+                "guest_machine_id": "91a02985000000000000000000000000"
+            }
+        });
+        let rec = parse_vm_runtime_record(root, &raw).expect("vm record");
+        assert_eq!(
+            rec.fingerprint_machine_id.as_deref(),
+            Some("91a02985000000000000000000000000")
+        );
+
+        let legacy_only = serde_json::json!({
+            "id": "vm-legacy",
+            "status": "running",
+            "fingerprint": {
+                "machine_id": "86a3d364000000000000000000000000"
+            }
+        });
+        let rec2 = parse_vm_runtime_record(root, &legacy_only).expect("legacy vm record");
+        assert_eq!(
+            rec2.fingerprint_machine_id.as_deref(),
+            Some("86a3d364000000000000000000000000")
+        );
+        assert_eq!(rec2.guest_machine_id, None);
+    }
+
+    #[test]
+    fn parse_vm_runtime_record_reads_nested_runtime_socket_token_and_kvm_flag() {
+        let tmp = std::env::temp_dir().join(format!(
+            "gateway-store-runtime-view-nested-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let vm_dir = tmp.join("vms").join("vm-claude-nested");
+        let custom_run = tmp.join("slot-run").join("vm-claude-nested");
+        fs::create_dir_all(vm_dir.join("worker")).unwrap();
+        fs::create_dir_all(&custom_run).unwrap();
+        // Legacy worker/config.json must never hijack internal.token fallback.
+        fs::write(vm_dir.join("worker").join("config.json"), r#"{"x":1}"#).unwrap();
+
+        // 1. Nested `vm.runtime.{kernel_socket, worker_token_file, type}` parsed for Claude CRAG slot.
+        let nested_sock = custom_run.join("kernel.sock");
+        let nested_tok = custom_run.join("internal.token");
+        let raw_nested = serde_json::json!({
+            "id": "vm-claude-nested",
+            "status": "running",
+            "runtime": {
+                "type": "kvm",
+                "kernel_socket": nested_sock.to_string_lossy(),
+                "worker_token_file": nested_tok.to_string_lossy()
+            },
+            "fingerprint": {
+                "guest_machine_id": "91a02985000000000000000000000000",
+                "machine_id": "86a3d36488091877a1ea46a9cc91d4d6148cd35727dbee34ddfcde766152bd08"
+            }
+        });
+        let rec = parse_vm_runtime_record(&tmp, &raw_nested).expect("nested vm record");
+        assert_eq!(rec.kernel_socket.as_deref(), Some(nested_sock.as_path()));
+        assert_eq!(rec.worker_token_file.as_deref(), Some(nested_tok.as_path()));
+        assert!(rec.is_kvm);
+        assert_eq!(
+            rec.guest_machine_id.as_deref(),
+            Some("91a02985000000000000000000000000")
+        );
+
+        // 2. Without explicit `worker_token_file` and before `internal.token` exists on disk,
+        //    `worker_token_file` must be `None` (never `worker/config.json`) so `crag_uds` resolves
+        //    `socket_path.parent()/internal.token`.
+        let raw_no_tok = serde_json::json!({
+            "id": "vm-claude-nested",
+            "status": "running",
+            "runtime": {
+                "type": "docker",
+                "kernel_socket": nested_sock.to_string_lossy()
+            },
+            "runtime_type": "kvm"
+        });
+        let rec_no_tok = parse_vm_runtime_record(&tmp, &raw_no_tok).expect("docker vm record");
+        assert_eq!(
+            rec_no_tok.kernel_socket.as_deref(),
+            Some(nested_sock.as_path())
+        );
+        assert_eq!(rec_no_tok.worker_token_file, None);
+        // `runtime.type` ("docker") takes precedence over `runtime_type` ("kvm"), matching `runtimeKind`.
+        assert!(!rec_no_tok.is_kvm);
+
+        // 3. Once `internal.token` exists beside `runtime.kernel_socket`, auto-discovery picks it up.
+        fs::write(&nested_tok, "secret-internal-token\n").unwrap();
+        let rec_with_tok =
+            parse_vm_runtime_record(&tmp, &raw_no_tok).expect("docker vm with internal.token");
+        assert_eq!(
+            rec_with_tok.worker_token_file.as_deref(),
+            Some(nested_tok.as_path())
+        );
+
+        // 4. `runtime_type` aliases (`qemu` / `libvirt`) set `is_kvm = true`; default is `false`.
+        for rt in ["kvm", "qemu", "libvirt", "KVM"] {
+            let v = serde_json::json!({ "id": "vm-kvm-alias", "runtime_type": rt });
+            assert!(
+                parse_vm_runtime_record(&tmp, &v).unwrap().is_kvm,
+                "expected is_kvm=true for runtime_type={rt}"
+            );
+        }
+        let v_default = serde_json::json!({ "id": "vm-default-docker" });
+        assert!(!parse_vm_runtime_record(&tmp, &v_default).unwrap().is_kvm);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

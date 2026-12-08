@@ -1857,7 +1857,7 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
       expect(geminiHtml).toContain('CRAGGemini 订阅')
       expect(geminiHtml).toContain('本机 CRAGGemini 订阅')
       expect(geminiHtml).toContain('按订单号取回订阅')
-      expect(geminiHtml).toContain('CRAGGemini 宿主机身份与云端历史订单')
+      expect(geminiHtml).toContain('CRAGGemini 原子订单与宿主机身份')
       expect(geminiHtml).not.toContain('免登录购买到本机')
       expect(state.queries[0]?.enabled).toBe(false)
 

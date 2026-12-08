@@ -662,6 +662,7 @@ function writeHttpSocket(socket, status, body) {
 export function createResponsesWsHandler({
   handleProtocol,
   requireAuth,
+  requireAuthAsync,
   json,
   getRouting,
   maxBodyBytes = DEFAULT_MAX_REQUEST_BYTES,
@@ -1190,7 +1191,41 @@ export function createResponsesWsHandler({
     const routing = typeof getRouting === 'function' ? getRouting() || {} : {}
     if (rejectNewWs(socket, routing)) return true
     const res = handshakeRes(socket)
-    if (typeof requireAuth === 'function' && !requireAuth(req, res)) return true
+    const authFn = typeof requireAuthAsync === 'function' ? requireAuthAsync : requireAuth
+    if (typeof authFn === 'function') {
+      const destroySocket = () => {
+        try {
+          socket.destroy()
+        } catch {}
+      }
+      let authResult
+      try {
+        authResult = authFn(req, res)
+      } catch {
+        destroySocket()
+        return true
+      }
+      if (authResult && typeof authResult.then === 'function') {
+        socket.on('error', destroySocket)
+        socket.pause?.()
+        Promise.resolve(authResult).then(
+          (ok) => {
+            socket.removeListener('error', destroySocket)
+            if (!ok || socket.destroyed || !socket.writable) return
+            const latestRouting = typeof getRouting === 'function' ? getRouting() || {} : {}
+            if (rejectNewWs(socket, latestRouting)) return
+            socket.resume?.()
+            wss.handleUpgrade(req, socket, head, (ws) => attach(ws, req))
+          },
+          () => {
+            socket.removeListener('error', destroySocket)
+            destroySocket()
+          },
+        )
+        return true
+      }
+      if (!authResult) return true
+    }
     wss.handleUpgrade(req, socket, head, (ws) => attach(ws, req))
     return true
   }

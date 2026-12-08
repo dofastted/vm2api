@@ -3,6 +3,7 @@ pub mod config;
 pub mod decompress;
 pub mod handover;
 pub mod node_supervisor;
+pub mod p2_routes;
 pub mod proxy;
 pub mod scheduler_host;
 pub mod telemetry;
@@ -13,6 +14,7 @@ pub use config::*;
 pub use decompress::*;
 pub use handover::*;
 pub use node_supervisor::*;
+pub use p2_routes::*;
 pub use proxy::*;
 pub use scheduler_host::*;
 pub use telemetry::*;
@@ -28,7 +30,7 @@ mod tests {
     use bytes::Bytes;
     use compact_str::CompactString;
     use futures_util::stream;
-    use gateway_store::CacheInvalidator;
+    use gateway_store::{ApiKeyAuthRecord, CacheInvalidator};
     use http_body_util::BodyExt;
     use hyper_util::rt::TokioIo;
     use scheduler_core::{EngineOptions, SchedulerEngine};
@@ -392,28 +394,52 @@ mod tests {
 
     #[test]
     fn resolve_origin_pool_id_enforces_allowed_pool_whitelist() {
-        let allowed = vec![
-            CompactString::const_new("pool_a"),
-            CompactString::const_new("pool_b"),
-        ];
+        let bound_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_bound"),
+            role: CompactString::const_new("user"),
+            allowed_pool_ids: vec![
+                CompactString::const_new("pool_a"),
+                CompactString::const_new("pool_b"),
+            ],
+            ..Default::default()
+        };
 
         // Allowed header override is accepted
         let mut h_ok = HeaderMap::new();
         h_ok.insert("x-vm2api-pool", HeaderValue::from_static("pool_b"));
-        assert_eq!(resolve_origin_pool_id(&h_ok, &allowed).as_str(), "pool_b");
+        assert_eq!(resolve_origin_pool_id(&h_ok, &bound_key).as_str(), "pool_b");
 
         // Spoofed/unauthorized pool header is rejected in favor of key's bound default pool
         let mut h_spoof = HeaderMap::new();
         h_spoof.insert("x-vm2api-pool", HeaderValue::from_static("pool_evil"));
         assert_eq!(
-            resolve_origin_pool_id(&h_spoof, &allowed).as_str(),
+            resolve_origin_pool_id(&h_spoof, &bound_key).as_str(),
             "pool_a"
         );
 
-        // Unrestricted key adopts header or falls back to __virtual_claude__
-        assert_eq!(resolve_origin_pool_id(&h_spoof, &[]).as_str(), "pool_evil");
+        // Unbound managed key MUST ignore spoofed `x-vm2api-pool` and fall back to `__virtual_claude__`
+        let unbound_managed = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_unbound"),
+            role: CompactString::const_new("admin"),
+            ..Default::default()
+        };
         assert_eq!(
-            resolve_origin_pool_id(&HeaderMap::new(), &[]).as_str(),
+            resolve_origin_pool_id(&h_spoof, &unbound_managed).as_str(),
+            "__virtual_claude__"
+        );
+
+        // Master session adopts header or falls back to `__virtual_claude__`
+        let master_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("__master__"),
+            role: CompactString::const_new("master"),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_origin_pool_id(&h_spoof, &master_key).as_str(),
+            "pool_evil"
+        );
+        assert_eq!(
+            resolve_origin_pool_id(&HeaderMap::new(), &master_key).as_str(),
             "__virtual_claude__"
         );
     }
@@ -521,7 +547,7 @@ mod tests {
         assert_eq!(body["worker_threads"], 8);
         assert_eq!(body["inflight_streams"], 1);
         assert_eq!(body["active_leases"], 0);
-        assert_eq!(body["db_driver"], "sqlite");
+        assert_eq!(body["db_driver"], "postgres");
         assert_eq!(body["redis_connected"], false);
         assert_eq!(body["log_queue_depth"], 0);
         assert_eq!(body["billing_pending"], 0);
@@ -582,7 +608,7 @@ mod tests {
         assert_eq!(body["worker_threads"], 4);
         assert_eq!(body["active_leases"], 0);
         assert_eq!(body["inflight_streams"], 0);
-        assert_eq!(body["db_driver"], "sqlite");
+        assert_eq!(body["db_driver"], "postgres");
 
         host.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
@@ -593,27 +619,34 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("kin-gw-wired-rt-test-{}", std::process::id()));
         let data_dir = tmp.join("data");
         let _ = std::fs::create_dir_all(&data_dir);
+        let db_url = std::env::var("TEST_PG_URL")
+            .or_else(|_| std::env::var("VM2API_TEST_PG_URL"))
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "postgresql://vm2api:test@127.0.0.1:1/vm2api".to_owned());
         let cfg = GatewayConfig {
             project_root: tmp.clone(),
             data_dir,
             routing_file: tmp.join("config").join("routing.json"),
-            db_driver: gateway_store::DbBackend::Sqlite,
-            database_url: None,
+            db_driver: gateway_store::DbBackend::Postgres,
+            database_url: Some(db_url),
+            pg_connect_timeout_ms: 1_000,
             redis_url: None,
+            redis_state_url: None,
             ..GatewayConfig::default()
         };
 
         let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
         let mut runtime = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
             .await
-            .expect("sqlite WiredGatewayRuntime should open");
+            .expect("postgres WiredGatewayRuntime should open");
 
         let names = runtime.background_task_names();
         assert!(names.contains(&"billing_flusher"));
         assert!(names.contains(&"log_sink_flusher"));
         assert!(names.contains(&"risk_snapshot_refresher"));
         assert!(names.contains(&"runtime_view_watcher"));
-        assert!(!names.contains(&"pg_notify_listener"));
+        assert!(names.contains(&"pg_notify_listener"));
 
         let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
         let collector = GatewayStatsCollector {
@@ -625,9 +658,11 @@ mod tests {
             background_tasks: Arc::new(names),
         };
         let snap = collector.snapshot();
-        assert_eq!(snap.db_driver, gateway_store::DbBackend::Sqlite);
+        assert_eq!(snap.db_driver, gateway_store::DbBackend::Postgres);
         assert!(!snap.redis_configured);
         assert!(!snap.redis_connected);
+        assert!(!snap.redis_state_configured);
+        assert!(!snap.redis_state_separate);
         assert_eq!(snap.billing_pending, 0);
 
         runtime
@@ -708,14 +743,19 @@ mod tests {
         // Start mock CRAG UDS listener enforcing `x-kin-internal-token` on `POST /internal/v1/spec/reload`.
         let crag_listener = UnixListener::bind(&crag_sock).unwrap();
         let crag_seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        // 0 = normal load from path, 1 = mismatch hash/rev, 2 = empty hash/rev
+        let mock_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let srv_seen = Arc::clone(&crag_seen);
+        let srv_mode = Arc::clone(&mock_mode);
         let crag_task = tokio::spawn(async move {
             while let Ok((stream, _)) = crag_listener.accept().await {
                 let store = Arc::clone(&srv_seen);
+                let mode = Arc::clone(&srv_mode);
                 tokio::spawn(async move {
                     let io = TokioIo::new(stream);
                     let svc = service_fn(move |req: http::Request<Incoming>| {
                         let store = Arc::clone(&store);
+                        let mode = Arc::clone(&mode);
                         async move {
                             let tok = req
                                 .headers()
@@ -725,13 +765,45 @@ mod tests {
                                 .to_owned();
                             let bytes = req.into_body().collect().await.unwrap().to_bytes();
                             let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
-                            store.lock().unwrap().push((tok, body));
+                            store.lock().unwrap().push((tok, body.clone()));
+                            let (rev, sha, ver) = match mode
+                                .load(std::sync::atomic::Ordering::SeqCst)
+                            {
+                                1 => (
+                                    "2026-12-06.00".to_owned(),
+                                    "deadbeef".to_owned(),
+                                    "2.1.337".to_owned(),
+                                ),
+                                2 => (String::new(), String::new(), "2.1.337".to_owned()),
+                                _ => {
+                                    if let Some(spec_path) =
+                                        body.get("path").and_then(Value::as_str)
+                                    {
+                                        match gateway_proto::spec::ClaudeCodeSpec::load_from_path(
+                                            std::path::Path::new(spec_path),
+                                        ) {
+                                            Ok(s) => (s.spec_revision, s.sha256, s.claude_version),
+                                            Err(_) => (
+                                                "invalid".to_owned(),
+                                                "invalid".to_owned(),
+                                                "0".to_owned(),
+                                            ),
+                                        }
+                                    } else {
+                                        (
+                                            "embedded".to_owned(),
+                                            "embedded".to_owned(),
+                                            "2.1.337".to_owned(),
+                                        )
+                                    }
+                                }
+                            };
                             let resp_bytes = serde_json::to_vec(&json!({
                                 "ok": true,
                                 "reloaded": true,
-                                "protocol_spec_version": "2.1.337",
-                                "protocol_spec_sha256": "deadbeef",
-                                "spec_revision": "2026-12-06.77",
+                                "protocol_spec_version": ver,
+                                "protocol_spec_sha256": sha,
+                                "spec_revision": rev,
                                 "source": "file:override"
                             }))
                             .unwrap();
@@ -932,12 +1004,82 @@ mod tests {
         let uds_json: Value =
             serde_json::from_slice(&uds_resp.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
+        assert_eq!(uds_json["ok"], true);
+        assert_eq!(uds_json["reloaded"], true);
         assert_eq!(uds_json["spec_revision"], "2026-12-06.99");
         assert_eq!(uds_json["crag_slots"]["reloaded"], 1);
 
+        // 6. Slot revision/sha256 mismatch AND empty revision/sha256 MUST fail closed (`ok: false, reloaded: false`)!
+        for bad_mode in [1u8, 2u8] {
+            mock_mode.store(bad_mode, std::sync::atomic::Ordering::SeqCst);
+            let mismatch_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/internal/v1/spec/reload")
+                        .header("x-kin-internal-token", &token)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(mismatch_resp.status(), StatusCode::OK);
+            let mismatch_json: Value = serde_json::from_slice(
+                &mismatch_resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes(),
+            )
+            .unwrap();
+            assert_eq!(mismatch_json["ok"], false);
+            assert_eq!(mismatch_json["reloaded"], false);
+            assert_eq!(mismatch_json["crag_slots"]["reloaded"], 0);
+            assert_eq!(
+                mismatch_json["crag_slots"]["failed"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        mock_mode.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        // 7. Explicit missing override path MUST fail closed (`ok: false, reloaded: false`)
+        //    and keep active spec intact (`2026-12-06.99`).
+        let missing_path = tmp.join("missing-spec.json");
+        let missing_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/internal/v1/spec/reload")
+                    .header("x-kin-internal-token", &token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "path": missing_path.to_string_lossy().as_ref()
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::OK);
+        let missing_json: Value =
+            serde_json::from_slice(&missing_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(missing_json["ok"], false);
+        assert_eq!(missing_json["reloaded"], false);
+        assert_eq!(registry.spec().spec_revision, "2026-12-06.99");
+
         {
             let crag_hits = crag_seen.lock().unwrap();
-            assert_eq!(crag_hits.len(), 2);
+            assert_eq!(crag_hits.len(), 4);
             assert_eq!(crag_hits[0].0, "crag-slot-secret-tok");
             assert_eq!(
                 crag_hits[0].1["path"],
@@ -947,6 +1089,377 @@ mod tests {
 
         sched_host.shutdown().await;
         crag_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn inbound_body_limit_follows_web_routing_failover_max_request_mib_and_env_ceiling() {
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(parse_max_body_env(None), 128 * MIB);
+        assert_eq!(parse_max_body_env(Some("0")), 128 * MIB);
+        assert_eq!(parse_max_body_env(Some("104857600")), 104_857_600);
+
+        // Absent/invalid falls back to 32 MiB (matches Node `DEFAULT_MAX_REQUEST_BYTES`).
+        assert_eq!(
+            resolve_inbound_body_limit_bytes(&json!({}), 128 * MIB),
+            32 * MIB
+        );
+        assert_eq!(
+            resolve_inbound_body_limit_bytes(
+                &json!({ "failover": { "max_request_mib": 0 } }),
+                128 * MIB
+            ),
+            32 * MIB
+        );
+        // Valid Web panel values override the old hardcoded 64 MiB and clamp to 8..=128 MiB.
+        assert_eq!(
+            resolve_inbound_body_limit_bytes(
+                &json!({ "failover": { "max_request_mib": 96 } }),
+                128 * MIB
+            ),
+            96 * MIB
+        );
+        assert_eq!(
+            resolve_inbound_body_limit_bytes(
+                &json!({ "failover": { "max_request_mib": 2 } }),
+                128 * MIB
+            ),
+            8 * MIB
+        );
+        assert_eq!(
+            resolve_inbound_body_limit_bytes(
+                &json!({ "failover": { "max_request_mib": 256 } }),
+                128 * MIB
+            ),
+            128 * MIB
+        );
+        // Process ceiling (`KIN_MAX_BODY`) caps larger panel values.
+        assert_eq!(
+            resolve_inbound_body_limit_bytes(
+                &json!({ "failover": { "max_request_mib": 96 } }),
+                48 * MIB
+            ),
+            48 * MIB
+        );
+    }
+
+    #[tokio::test]
+    async fn readonly_models_usage_count_tokens_and_unified_node_fallback_preserve_rpm_budget() {
+        use crate::config::DataplanePlatforms;
+        use async_trait::async_trait;
+        use axum::Router;
+        use axum::routing::post;
+        use gateway_store::{
+            ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, RpmCheckResult,
+            StoreError,
+        };
+        use std::collections::HashMap;
+        use tower::ServiceExt;
+
+        struct InMemoryRpmAuth {
+            inner: Arc<dyn AuthStore>,
+            keys: HashMap<String, ApiKeyAuthRecord>,
+        }
+
+        #[async_trait]
+        impl AuthStore for InMemoryRpmAuth {
+            async fn authenticate_api_key(
+                &self,
+                raw_key: &str,
+            ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+                Ok(self.keys.get(raw_key).cloned())
+            }
+
+            async fn acquire_concurrency(
+                &self,
+                key_id: &str,
+                max: u32,
+            ) -> Result<ConcurrencyPermit, StoreError> {
+                self.inner.acquire_concurrency(key_id, max).await
+            }
+
+            async fn acquire_key_and_user_concurrency(
+                &self,
+                key_id: &str,
+                key_max: u32,
+                user_id: Option<&str>,
+                user_max: u32,
+            ) -> Result<ConcurrencyPermit, StoreError> {
+                self.inner
+                    .acquire_key_and_user_concurrency(key_id, key_max, user_id, user_max)
+                    .await
+            }
+
+            async fn check_and_incr_rpm(
+                &self,
+                key_id: &str,
+                limit: u32,
+                now_ms: u64,
+            ) -> Result<RpmCheckResult, StoreError> {
+                self.inner.check_and_incr_rpm(key_id, limit, now_ms).await
+            }
+
+            async fn check_rpm_peek(
+                &self,
+                key_id: &str,
+                limit: u32,
+                now_ms: u64,
+            ) -> Result<RpmCheckResult, StoreError> {
+                self.inner.check_rpm_peek(key_id, limit, now_ms).await
+            }
+
+            async fn peek_rpm_count(&self, key_id: &str, now_ms: u64) -> u32 {
+                self.inner.peek_rpm_count(key_id, now_ms).await
+            }
+
+            async fn rollback_rpm(&self, key_id: &str, reset_at_ms: u64) {
+                self.inner.rollback_rpm(key_id, reset_at_ms).await;
+            }
+
+            async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError> {
+                self.inner.record_billing_delta(delta).await
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "kin-gw-rpm-peek-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_dir = tmp.join("data");
+        let _ = std::fs::create_dir_all(&data_dir);
+        let cfg = GatewayConfig {
+            project_root: tmp.clone(),
+            data_dir,
+            routing_file: tmp.join("config").join("routing.json"),
+            db_driver: gateway_store::DbBackend::Postgres,
+            database_url: Some("postgresql://vm2api:test@127.0.0.1:1/vm2api".to_owned()),
+            pg_connect_timeout_ms: 1_000,
+            redis_url: None,
+            redis_state_url: None,
+            ..GatewayConfig::default()
+        };
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        let mut runtime = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
+            .await
+            .unwrap();
+
+        let inner_auth = Arc::clone(&runtime.dataplane.auth_store);
+        let mut keys = HashMap::new();
+        keys.insert(
+            "sk-rpm1-all".to_owned(),
+            ApiKeyAuthRecord {
+                id: "ak_rpm1_all".into(),
+                status: "active".into(),
+                tier_policy: Some(json!({ "group_type": "all" })),
+                rpm: 1,
+                ..ApiKeyAuthRecord::default()
+            },
+        );
+        keys.insert(
+            "sk-rpm1-gem".to_owned(),
+            ApiKeyAuthRecord {
+                id: "ak_rpm1_gem".into(),
+                status: "active".into(),
+                tier_policy: Some(json!({ "group_type": "gemini" })),
+                rpm: 1,
+                ..ApiKeyAuthRecord::default()
+            },
+        );
+
+        let auth_store: Arc<dyn AuthStore> = Arc::new(InMemoryRpmAuth {
+            inner: inner_auth,
+            keys,
+        });
+        let mut dp = runtime.dataplane.clone();
+        dp.auth_store = Arc::clone(&auth_store);
+
+        // Mock hosted Node server verifying RPM is 0 when `FallbackToNode` hands off the request.
+        let auth_for_node = Arc::clone(&auth_store);
+        let node_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let auth = Arc::clone(&auth_for_node);
+                async move {
+                    let now_ms = crate::proxy::current_time_ms();
+                    let rpm_seen = auth.peek_rpm_count("ak_rpm1_gem", now_ms).await;
+                    axum::Json(json!({ "via": "node-chat-fallback", "rpm_seen": rpm_seen }))
+                }
+            }),
+        );
+        let node_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_addr = node_listener.local_addr().unwrap();
+        let node_srv = tokio::spawn(async move {
+            let _ = axum::serve(node_listener, node_app).await;
+        });
+
+        let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
+        let app = build_gateway_router(
+            GatewayHttpState::new(
+                handover,
+                DataplaneMode::All,
+                node_addr.to_string(),
+                Some(dp),
+            )
+            .with_dataplane_platforms(DataplanePlatforms {
+                anthropic: true,
+                codex: true,
+                gemini: false,
+                api: false,
+            }),
+        );
+
+        // 1. Repeated read-only & count_tokens calls must consume 0 RPM on an `rpm=1` key.
+        for _ in 0..2 {
+            let r_models = app
+                .clone()
+                .oneshot(
+                    http::Request::builder()
+                        .method(Method::GET)
+                        .uri("/v1/models")
+                        .header("x-api-key", "sk-rpm1-all")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_models.status(), StatusCode::OK);
+
+            let r_usage = app
+                .clone()
+                .oneshot(
+                    http::Request::builder()
+                        .method(Method::GET)
+                        .uri("/v1/usage?platform=claude")
+                        .header("x-api-key", "sk-rpm1-all")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_usage.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+            let r_input_tok = app
+                .clone()
+                .oneshot(
+                    http::Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/responses/input_tokens")
+                        .header("x-api-key", "sk-rpm1-all")
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"model":"gpt-5","input":"hello world"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_input_tok.status(), StatusCode::OK);
+
+            let r_gem_ct = app
+                .clone()
+                .oneshot(
+                    http::Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1beta/models/gemini-2.5-flash:countTokens")
+                        .header("x-api-key", "sk-rpm1-all")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            // `gemini=false` falls back to Node, or returns 200 when enabled; either way 0 RPM burned.
+            assert_ne!(r_gem_ct.status(), StatusCode::TOO_MANY_REQUESTS);
+
+            let r_ct_off = app
+                .clone()
+                .oneshot(
+                    http::Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/messages/count_tokens")
+                        .header("x-api-key", "sk-rpm1-all")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_ct_off.status(), StatusCode::NOT_FOUND);
+        }
+        let now_ms = crate::proxy::current_time_ms();
+        assert_eq!(auth_store.peek_rpm_count("ak_rpm1_all", now_ms).await, 0);
+
+        // 2. Unified HTTP `FallbackToNode` (`group_type=gemini` on `/v1/chat/completions` with
+        //    `codex=true, gemini=false`) must roll back RPM before proxying to hosted Node.
+        let r_fb = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header("x-api-key", "sk-rpm1-gem")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_fb.status(), StatusCode::OK);
+        let fb_json: Value =
+            serde_json::from_slice(&r_fb.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(fb_json["via"], "node-chat-fallback");
+        assert_eq!(fb_json["rpm_seen"], 0);
+
+        // 3. Once the `rpm=1` slot is actually consumed, read-only & count_tokens routes enforce
+        //    `429 api_key_rate_limit` + `Retry-After` (matching Node `canAcceptAsync`).
+        let acq = auth_store
+            .check_and_incr_rpm("ak_rpm1_all", 1, crate::proxy::current_time_ms())
+            .await
+            .unwrap();
+        assert!(acq.allowed && acq.current == 1);
+
+        for req in [
+            http::Request::builder()
+                .method(Method::GET)
+                .uri("/v1/models")
+                .header("x-api-key", "sk-rpm1-all")
+                .body(Body::empty())
+                .unwrap(),
+            http::Request::builder()
+                .method(Method::GET)
+                .uri("/v1/usage?platform=claude")
+                .header("x-api-key", "sk-rpm1-all")
+                .body(Body::empty())
+                .unwrap(),
+            http::Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses/input_tokens")
+                .header("x-api-key", "sk-rpm1-all")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"model":"gpt-5","input":"hello"}"#))
+                .unwrap(),
+        ] {
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert!(resp.headers().get("retry-after").is_some());
+            let body: Value =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(body["error"]["code"], "api_key_rate_limit");
+        }
+
+        node_srv.abort();
+        runtime
+            .stop_background_jobs_graceful(Duration::from_secs(2))
+            .await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

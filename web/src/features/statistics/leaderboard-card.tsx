@@ -85,6 +85,7 @@ export function LeaderboardCard({
   title,
   scope,
   tz,
+  queryLimit = MAX_ITEMS,
   accentColor = 'primary',
   onViewAll,
   className,
@@ -92,11 +93,19 @@ export function LeaderboardCard({
   title: string
   scope: LeaderboardScope
   tz: string
+  /** 首张卡片传入与下方完整榜相同的 limit 以复用缓存并避免首屏重复请求。 */
+  queryLimit?: number
   accentColor?: Accent
   onViewAll?: () => void
   className?: string
 }) {
-  const board = useQuery(leaderboardQueryOptions('today', scope, MAX_ITEMS, tz))
+  const board = useQuery({
+    ...leaderboardQueryOptions('today', scope, queryLimit, tz),
+    select: (data) =>
+      data.entries.length > MAX_ITEMS
+        ? { ...data, entries: data.entries.slice(0, MAX_ITEMS) }
+        : data,
+  })
   const entries = board.data?.entries ?? []
   const maxCost = Math.max(0, ...entries.map((e) => e.totalCost))
 

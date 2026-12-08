@@ -27,13 +27,26 @@ RUN cd worker && go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin
     && cd ../redact && go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin-redact ./cmd/kin-redact
 
 FROM --platform=linux/arm64 ${RUST_IMAGE} AS scheduler
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends musl-tools \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup target add --toolchain "${RUST_VERSION}" aarch64-unknown-linux-musl
 WORKDIR /src/scheduler
 COPY scheduler/ ./
 COPY src/config/claude-code-spec.json /src/src/config/claude-code-spec.json
+# Note: Debian bookworm on arm64 does not ship x86_64-linux-musl-gcc for cross-compiling `ring`;
+# cluster-bin-amd64 keeps static Go kin-egress as fallback unless the kin-proxy-linux-amd64
+# release asset is staged at /opt/vm2api/cluster-bin-amd64/kin-proxy.
 RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-scheduler --bin kin-gateway \
+    && CC_aarch64_unknown_linux_musl=musl-gcc \
+       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
+       RUSTFLAGS="-C target-feature=+crt-static" \
+       RUSTUP_TOOLCHAIN="${RUST_VERSION}" \
+       cargo build --release --locked --target aarch64-unknown-linux-musl --bin kin-proxy \
     && mkdir -p /out \
     && cp target/release/kin-scheduler /out/kin-scheduler \
-    && cp target/release/kin-gateway /out/kin-gateway
+    && cp target/release/kin-gateway /out/kin-gateway \
+    && cp target/aarch64-unknown-linux-musl/release/kin-proxy /out/kin-proxy
 
 FROM --platform=linux/arm64 ${NODE_IMAGE} AS web
 RUN npm install -g pnpm@10
@@ -103,6 +116,7 @@ COPY deploy/check-x86-deps.py ./deploy/check-x86-deps.py
 COPY --from=helpers /out/kin-egress /out/kin-worker /out/kin-api-kernel /out/kin-redact /opt/vm2api/image-bin/
 COPY --from=scheduler /out/kin-scheduler /opt/vm2api/image-bin/kin-scheduler
 COPY --from=scheduler /out/kin-gateway /opt/vm2api/image-bin/kin-gateway
+COPY --from=scheduler /out/kin-proxy /opt/vm2api/image-bin/kin-proxy
 COPY scripts/docker-entrypoint.sh /usr/local/bin/vm2api-entrypoint
 RUN chmod 755 /usr/local/bin/vm2api-entrypoint /opt/vm2api/image-bin/* \
     /opt/vm2api/image-wrap-cli/cli-node \
@@ -117,7 +131,6 @@ ENV NODE_ENV=production \
     KIN_PROJECT_ROOT=/opt/vm2api \
     KIN_DATA_DIR=/opt/vm2api/data \
     KIN_KERNEL_BIN=/opt/vm2api/bin/kin-kernel \
-    KIN_EGRESS_BIN=/opt/vm2api/bin/kin-egress \
     KIN_WORKER_BIN=/opt/vm2api/bin/kin-worker \
     KIN_CODEX_KERNEL_BIN=/opt/vm2api/bin/kin-codex-kernel \
     KIN_OAUTH_AUTH_BIN=/opt/vm2api/bin/kin-oauth-auth \
@@ -127,7 +140,6 @@ ENV NODE_ENV=production \
     KIN_SCHEDULER_BIN=/opt/vm2api/bin/kin-scheduler \
     KIN_GATEWAY_BIN=/opt/vm2api/bin/kin-gateway \
     KIN_CLUSTER_WORKER_BIN=/opt/vm2api/cluster-bin-amd64/kin-worker \
-    KIN_CLUSTER_EGRESS_BIN=/opt/vm2api/cluster-bin-amd64/kin-egress \
     KIN_CLUSTER_GATE_BIN=/opt/vm2api/cluster-bin-amd64/kin-slot-gate \
     KIN_NATIVE_CLI_ROOT=/opt/vm2api/image-native-cli \
     DOCKER_DEFAULT_PLATFORM=linux/amd64

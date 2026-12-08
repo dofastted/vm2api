@@ -148,7 +148,11 @@ export function createClusterRoutes({ manager, json, readBody, ok, cacheTtlMs = 
 
     const bypass = url.searchParams.get('refresh') === '1'
     if (p === `${PREFIX}/nodes` && m === 'GET') {
-      const items = await cachedRead('nodes:list', () => manager.list(), { bypass })
+      const items = await cachedRead(
+        'nodes:list',
+        () => (typeof manager.listAsync === 'function' ? manager.listAsync() : manager.list()),
+        { bypass },
+      )
       return json(res, 200, ok({ items }))
     }
     if (p === `${PREFIX}/local` && m === 'GET') {

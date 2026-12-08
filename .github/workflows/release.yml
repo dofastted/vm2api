@@ -78,7 +78,7 @@ jobs:
     timeout-minutes: 30
     needs: linux-amd64
     permissions:
-      contents: read
+      contents: write
       packages: write
     steps:
       - uses: actions/checkout@v7
@@ -107,6 +107,37 @@ jobs:
           tags: ${{ steps.meta.outputs.image }}
           cache-from: type=gha,scope=vm2api
           cache-to: type=gha,scope=vm2api,mode=max,ignore-error=true
+      - name: extract static amd64 kin-proxy as release asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-amd64
+          docker pull --platform linux/amd64 "${{ steps.meta.outputs.image }}"
+          cid=$(docker create --platform linux/amd64 "${{ steps.meta.outputs.image }}")
+          trap 'docker rm "$cid" >/dev/null' EXIT
+          docker cp "$cid:/opt/vm2api/image-bin/kin-proxy" "dist-amd64/kin-proxy-linux-amd64"
+          python3 - dist-amd64/kin-proxy-linux-amd64 <<'PY'
+          import struct, sys
+          path = sys.argv[1]
+          data = open(path, 'rb').read()
+          assert data[:6] == b'\x7fELF\x02\x01', path
+          assert struct.unpack_from('<H', data, 18)[0] == 62, f'{path} is not x86_64'
+          phoff = struct.unpack_from('<Q', data, 32)[0]
+          phentsize, phnum = struct.unpack_from('<HH', data, 54)
+          assert all(struct.unpack_from('<I', data, phoff + i * phentsize)[0] != 3 for i in range(phnum)), f'{path} is dynamically linked'
+          PY
+      - uses: actions/upload-artifact@v7
+        with:
+          name: kin-proxy-linux-amd64
+          path: dist-amd64/kin-proxy-linux-amd64
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: attach amd64 kin-proxy asset to the release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${GITHUB_REF_NAME}" dist-amd64/kin-proxy-linux-amd64 --clobber
 
   image-arm64:
     runs-on: ubuntu-24.04-arm
@@ -141,15 +172,18 @@ jobs:
           mkdir -p dist-arm64
           cid=$(docker create --platform linux/arm64 "${{ steps.meta.outputs.image }}")
           trap 'docker rm "$cid" >/dev/null' EXIT
-          for name in kin-worker kin-egress; do
+          for name in kin-worker kin-egress kin-proxy; do
             docker cp "$cid:/opt/vm2api/image-bin/$name" "dist-arm64/$name-linux-arm64"
           done
           python3 - dist-arm64/*-linux-arm64 <<'PY'
           import struct, sys
           for path in sys.argv[1:]:
-              data = open(path, 'rb').read(64)
+              data = open(path, 'rb').read()
               assert data[:6] == b'\x7fELF\x02\x01', path
               assert struct.unpack_from('<H', data, 18)[0] == 183, f'{path} is not AArch64'
+              phoff = struct.unpack_from('<Q', data, 32)[0]
+              phentsize, phnum = struct.unpack_from('<HH', data, 54)
+              assert all(struct.unpack_from('<I', data, phoff + i * phentsize)[0] != 3 for i in range(phnum)), f'{path} is dynamically linked'
           PY
       - uses: actions/upload-artifact@v7
         with:
@@ -169,7 +203,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${GITHUB_REF_NAME}" dist-arm64/kin-worker-linux-arm64 dist-arm64/kin-egress-linux-arm64 --clobber
+        run: gh release upload "${GITHUB_REF_NAME}" dist-arm64/kin-worker-linux-arm64 dist-arm64/kin-egress-linux-arm64 dist-arm64/kin-proxy-linux-arm64 --clobber
 
   manifest:
     runs-on: ubuntu-latest

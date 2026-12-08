@@ -17,6 +17,7 @@ use crate::truncation::{
     AnthropicStreamTracker, build_recovered_thinking_only_sse_frames,
     build_retryable_truncation_error, is_recoverable_thinking_only, remap_sse_error_event_in_place,
 };
+use crate::wire::error_localize::is_context_length_exceeded_message;
 use bytes::{Bytes, BytesMut};
 use compact_str::CompactString;
 use scheduler_proto::ErrorClass;
@@ -59,12 +60,40 @@ pub struct TokenUsage {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CapturedSseResponse {
+    pub body: String,
+    pub bytes: usize,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct StreamOutcome {
     pub committed: bool,
     pub terminal_verified: bool,
     pub usage: TokenUsage,
     pub stop_reason: Option<CompactString>,
     pub error_class: Option<ErrorClass>,
+    /// Captured non-empty `usage.iterations` array (e.g. advisor iterations) for billing on raw SSE passthrough.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_iterations: Option<Vec<Value>>,
+    /// Captured `usage.server_tool_use.web_search_requests` for billing on raw SSE passthrough.
+    #[serde(default)]
+    pub web_search_requests: u32,
+    /// Captured `usage.cache_creation.ephemeral_5m_input_tokens` for accurate billing on raw SSE passthrough.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_5m_tokens: Option<u64>,
+    /// Captured `usage.cache_creation.ephemeral_1h_input_tokens` for accurate billing on raw SSE passthrough.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_1h_tokens: Option<u64>,
+    /// Captured `usage.service_tier` for accurate billing on raw SSE passthrough.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<CompactString>,
+    /// Captured `kin_outbound_headers` event emitted by CRAG/CLI (debug mode observability).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound_headers: Option<Value>,
+    /// Captured downstream-emitted SSE response bytes when `SseProcessorConfig::max_response_capture_bytes > 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_response: Option<CapturedSseResponse>,
 }
 
 // --- Extended runtime configuration (optional, zero breakage to `SseStreamProcessor::new`) ---
@@ -75,10 +104,13 @@ pub struct SseProcessorConfig {
     pub strict_passthrough: bool,
     pub panel_diagnostics: bool,
     pub tool_id_seed: Option<String>,
+    pub origin_account_id: Option<CompactString>,
     pub persona_hide: Option<PersonaHideConfig>,
     pub persona_mask: Option<PersonaResponseMaskConfig>,
     pub max_buffer_bytes: Option<usize>,
     pub timed_out: bool,
+    /// When > 0 (debug mode only), captures up to this many bytes of client-facing SSE output.
+    pub max_response_capture_bytes: usize,
 }
 
 /// Incremental UTF-8-safe SSE frame decoder operating directly on raw `&[u8]` chunks.
@@ -107,11 +139,15 @@ impl Utf8SseFrameDecoder {
         if self.buf.len().saturating_add(chunk.len()) > self.max_buffer_bytes {
             return Err(ProtoError::BufferLimitExceeded(self.max_buffer_bytes));
         }
+        // The buffered prefix contains no complete delimiter. Only the final two
+        // bytes can still start a delimiter (\n\n or \n\r\n) that ends in this chunk.
+        let mut scan_from = self.buf.len().saturating_sub(2);
         self.buf.extend_from_slice(chunk);
         let mut frames = Vec::new();
-        while let Some(end) = find_frame_delimiter(&self.buf) {
-            let frame = self.buf.split_to(end).freeze();
+        while let Some(end) = find_frame_delimiter(&self.buf[scan_from..]) {
+            let frame = self.buf.split_to(scan_from + end).freeze();
             frames.push(frame);
+            scan_from = 0;
         }
         Ok(frames)
     }
@@ -214,11 +250,21 @@ fn error_class_from_sse_error(event: &Value) -> ErrorClass {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_ascii_lowercase();
+    let msg = err.get("message").and_then(Value::as_str).unwrap_or("");
     match ty.as_str() {
         "rate_limit_error" => ErrorClass::RateLimit429,
         "overloaded_error" => ErrorClass::Overloaded529,
         "authentication_error" | "permission_error" => ErrorClass::AuthError,
-        "invalid_request_error" => ErrorClass::Client4xx,
+        "timeout_error" => ErrorClass::Timeout,
+        "request_too_large" => ErrorClass::ContextTooLong,
+        "not_found_error" => ErrorClass::Client4xx,
+        "invalid_request_error" => {
+            if is_context_length_exceeded_message(msg) {
+                ErrorClass::ContextTooLong
+            } else {
+                ErrorClass::Client4xx
+            }
+        }
         _ => ErrorClass::Server5xx,
     }
 }
@@ -245,12 +291,16 @@ pub struct SseStreamProcessor {
     outbound_headers: Option<Value>,
     tool_indices: HashSet<usize>,
     tool_json: HashMap<usize, String>,
+    thinking_sig_bufs: HashMap<usize, String>,
     saw_message_stop: bool,
     saw_error: bool,
     recovered_thinking_only: bool,
     persona_maskers: BTreeMap<usize, PersonaTextStreamMasker>,
     persona_block_types: BTreeMap<usize, CompactString>,
     json_parse_count: usize,
+    captured_response_buf: Vec<u8>,
+    captured_response_total_bytes: usize,
+    captured_response_truncated: bool,
 }
 
 impl SseStreamProcessor {
@@ -282,13 +332,65 @@ impl SseStreamProcessor {
             outbound_headers: None,
             tool_indices: HashSet::new(),
             tool_json: HashMap::new(),
+            thinking_sig_bufs: HashMap::new(),
             saw_message_stop: false,
             saw_error: false,
             recovered_thinking_only: false,
             persona_maskers: BTreeMap::new(),
             persona_block_types: BTreeMap::new(),
             json_parse_count: 0,
+            captured_response_buf: Vec::new(),
+            captured_response_total_bytes: 0,
+            captured_response_truncated: false,
         }
+    }
+
+    async fn send_downstream(&mut self, chunk: Bytes) -> Result<(), ProtoError> {
+        let cap = self.config.max_response_capture_bytes;
+        if cap > 0 {
+            self.captured_response_total_bytes = self
+                .captured_response_total_bytes
+                .saturating_add(chunk.len());
+            if !self.captured_response_truncated {
+                let room = cap.saturating_sub(self.captured_response_buf.len());
+                if chunk.len() <= room {
+                    self.captured_response_buf.extend_from_slice(&chunk);
+                } else {
+                    if room > 0 {
+                        self.captured_response_buf.extend_from_slice(&chunk[..room]);
+                    }
+                    self.captured_response_truncated = true;
+                }
+            }
+        }
+        self.tx
+            .send(chunk)
+            .await
+            .map_err(|_| ProtoError::DownstreamClosed)
+    }
+
+    pub fn take_captured_response(&mut self) -> Option<CapturedSseResponse> {
+        if self.config.max_response_capture_bytes == 0 {
+            return None;
+        }
+        let buf = std::mem::take(&mut self.captured_response_buf);
+        let mut valid_len = buf.len();
+        while valid_len > 0 && std::str::from_utf8(&buf[..valid_len]).is_err() {
+            if buf.len().saturating_sub(valid_len) >= 4 {
+                break;
+            }
+            valid_len -= 1;
+        }
+        let body = if valid_len == buf.len() || std::str::from_utf8(&buf[..valid_len]).is_ok() {
+            String::from_utf8_lossy(&buf[..valid_len]).into_owned()
+        } else {
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+        Some(CapturedSseResponse {
+            body,
+            bytes: self.captured_response_total_bytes,
+            truncated: self.captured_response_truncated,
+        })
     }
 
     pub fn mode(&self) -> SseMode {
@@ -342,10 +444,7 @@ impl SseStreamProcessor {
         let Some(chunk) = self.keepalive.resolve_chunk(protocol, user_agent) else {
             return Ok(false);
         };
-        self.tx
-            .send(chunk)
-            .await
-            .map_err(|_| ProtoError::DownstreamClosed)?;
+        self.send_downstream(chunk).await?;
         Ok(true)
     }
 
@@ -382,19 +481,26 @@ impl SseStreamProcessor {
 
         if recoverable_thinking_only {
             let facts = self.handoff.provider_result().unwrap().clone();
+            if self.mode == SseMode::Verified && !self.pending_verified.is_empty() {
+                let buffered = std::mem::take(&mut self.pending_verified);
+                self.pending_verified_bytes = 0;
+                for frame in buffered {
+                    self.send_downstream(frame).await?;
+                }
+                self.outcome.committed = true;
+            }
             if let Some(recovery_bytes) = build_recovered_thinking_only_sse_frames(
                 &facts,
                 self.outcome.committed && self.tracker.has_started(),
                 self.tracker.open_indices(),
             ) {
-                self.tx
-                    .send(recovery_bytes)
-                    .await
-                    .map_err(|_| ProtoError::DownstreamClosed)?;
+                self.send_downstream(recovery_bytes).await?;
                 self.outcome.committed = true;
                 self.outcome.terminal_verified = true;
                 self.outcome.stop_reason = Some(CompactString::const_new("max_tokens"));
                 self.outcome.usage = self.handoff.authoritative_usage();
+                self.outcome.outbound_headers = self.outbound_headers.take();
+                self.outcome.captured_response = self.take_captured_response();
                 self.recovered_thinking_only = true;
                 return Ok(self.outcome);
             }
@@ -426,10 +532,7 @@ impl SseStreamProcessor {
                         self.outcome.error_class = Some(error_class_from_sse_error(&err_body));
                         if self.outcome.committed && !self.saw_error {
                             let frame = serialize_sse_frame("error", &err_body);
-                            self.tx
-                                .send(frame)
-                                .await
-                                .map_err(|_| ProtoError::DownstreamClosed)?;
+                            self.send_downstream(frame).await?;
                         }
                     } else {
                         self.outcome.error_class = Some(ErrorClass::Server5xx);
@@ -452,10 +555,7 @@ impl SseStreamProcessor {
                                 }
                             }),
                         );
-                        self.tx
-                            .send(frame)
-                            .await
-                            .map_err(|_| ProtoError::DownstreamClosed)?;
+                        self.send_downstream(frame).await?;
                     }
                 }
             }
@@ -469,10 +569,7 @@ impl SseStreamProcessor {
                 let buffered = std::mem::take(&mut self.pending_verified);
                 self.pending_verified_bytes = 0;
                 for frame in buffered {
-                    self.tx
-                        .send(frame)
-                        .await
-                        .map_err(|_| ProtoError::DownstreamClosed)?;
+                    self.send_downstream(frame).await?;
                 }
                 self.outcome.committed = true;
             } else {
@@ -487,26 +584,17 @@ impl SseStreamProcessor {
             let recoverable = !self.config.native_handoff && !self.config.timed_out;
             if recoverable {
                 if let Some(closing) = self.tracker.closing_events() {
-                    self.tx
-                        .send(closing)
-                        .await
-                        .map_err(|_| ProtoError::DownstreamClosed)?;
+                    self.send_downstream(closing).await?;
                     self.outcome.stop_reason = Some(CompactString::const_new("max_tokens"));
                 } else {
                     // Thinking block open — cannot synthesize signature, emit retryable 429 error.
                     let err_frame = build_retryable_truncation_error();
-                    self.tx
-                        .send(err_frame)
-                        .await
-                        .map_err(|_| ProtoError::DownstreamClosed)?;
+                    self.send_downstream(err_frame).await?;
                     self.outcome.error_class = Some(ErrorClass::RateLimit429);
                 }
             } else if self.config.timed_out {
                 let err_frame = build_retryable_truncation_error();
-                self.tx
-                    .send(err_frame)
-                    .await
-                    .map_err(|_| ProtoError::DownstreamClosed)?;
+                self.send_downstream(err_frame).await?;
                 self.outcome.error_class = Some(ErrorClass::Timeout);
             }
         }
@@ -514,17 +602,43 @@ impl SseStreamProcessor {
         // Populate authoritative usage & stop_reason from native handoff or observed events.
         let auth_usage = self.handoff.authoritative_usage();
         if auth_usage != TokenUsage::default() {
-            self.outcome.usage = auth_usage;
+            if auth_usage.input_tokens > 0 || self.outcome.usage.input_tokens == 0 {
+                self.outcome.usage.input_tokens = auth_usage.input_tokens;
+            }
+            if auth_usage.output_tokens > 0 || self.outcome.usage.output_tokens == 0 {
+                self.outcome.usage.output_tokens = auth_usage.output_tokens;
+            }
+            if auth_usage.cache_read_input_tokens > 0
+                || self.outcome.usage.cache_read_input_tokens == 0
+            {
+                self.outcome.usage.cache_read_input_tokens = auth_usage.cache_read_input_tokens;
+            }
+            if auth_usage.cache_creation_input_tokens > 0
+                || self.outcome.usage.cache_creation_input_tokens == 0
+            {
+                self.outcome.usage.cache_creation_input_tokens =
+                    auth_usage.cache_creation_input_tokens;
+            }
         }
         if self.outcome.stop_reason.is_none() {
             self.outcome.stop_reason = self.handoff.authoritative_stop_reason();
         }
+        self.outcome.outbound_headers = self.outbound_headers.take();
+        self.outcome.captured_response = self.take_captured_response();
 
         Ok(self.outcome)
     }
 
-    fn has_stateful_transforms(&self) -> bool {
-        matches!(self.plan, SseTransformPlan::StatefulTransform(_))
+    fn has_delta_transforms(&self) -> bool {
+        let plan_modifies_deltas = match &self.plan {
+            SseTransformPlan::RawFastPath => false,
+            SseTransformPlan::StatefulTransform(opts) => {
+                !opts.tool_name_restore.is_empty()
+                    || !opts.tool_id_restore.is_empty()
+                    || opts.strip_slot_markers
+            }
+        };
+        plan_modifies_deltas
             || self.config.tool_id_seed.is_some()
             || self
                 .config
@@ -542,10 +656,7 @@ impl SseStreamProcessor {
         if meta.is_comment_only {
             // Comment / keepalive line: pass through in Realtime if already committed, never commit.
             if self.mode == SseMode::Realtime && self.outcome.committed {
-                self.tx
-                    .send(raw_frame)
-                    .await
-                    .map_err(|_| ProtoError::DownstreamClosed)?;
+                self.send_downstream(raw_frame).await?;
             }
             return Ok(());
         }
@@ -559,11 +670,14 @@ impl SseStreamProcessor {
         }
 
         // --- ZERO-JSON-PARSE RAW FAST PATH for `content_block_delta` & `ping` ---
-        if !self.has_stateful_transforms() {
+        if !self.has_delta_transforms() {
             if meta.event_name == Some("ping") {
                 return self.emit_public_frame(raw_frame, false).await;
             }
+            let needs_sig_track = self.config.origin_account_id.is_some()
+                && frame_str.contains("\"signature_delta\"");
             if meta.event_name == Some("content_block_delta")
+                && !needs_sig_track
                 && (!self.config.native_handoff || self.tool_indices.is_empty())
             {
                 return self.emit_public_frame(raw_frame, true).await;
@@ -589,6 +703,9 @@ impl SseStreamProcessor {
             match event_type.as_str() {
                 "kin_provider_result" => {
                     self.handoff.observe_result(&event);
+                    if let Some(u) = event.get("usage") {
+                        self.merge_observed_token_usage(u);
+                    }
                 }
                 "kin_outbound_headers" => {
                     self.outbound_headers = Some(event);
@@ -607,6 +724,9 @@ impl SseStreamProcessor {
                 _ => {
                     if meta.event_name == Some("kin_provider_result") {
                         self.handoff.observe_result(&event);
+                        if let Some(u) = event.get("usage") {
+                            self.merge_observed_token_usage(u);
+                        }
                     } else if meta.event_name == Some("kin_outbound_headers") {
                         self.outbound_headers = Some(event);
                     }
@@ -637,14 +757,49 @@ impl SseStreamProcessor {
                     .and_then(Value::as_u64)
                     .and_then(|v| usize::try_from(v).ok())
                 {
-                    if event
-                        .get("content_block")
-                        .and_then(|cb| cb.get("type"))
-                        .and_then(Value::as_str)
-                        == Some("tool_use")
-                    {
-                        self.tool_indices.insert(idx);
-                        self.tool_json.insert(idx, String::new());
+                    if let Some(cb) = event.get("content_block").and_then(Value::as_object) {
+                        let cb_type = cb.get("type").and_then(Value::as_str).unwrap_or("");
+                        if cb_type == "tool_use" {
+                            self.tool_indices.insert(idx);
+                            self.tool_json.insert(idx, String::new());
+                        }
+                        if let Some(ref acct) = self.config.origin_account_id {
+                            match cb_type {
+                                "thinking" => {
+                                    let sig = cb
+                                        .get("signature")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_owned();
+                                    self.thinking_sig_bufs.insert(idx, sig);
+                                }
+                                "redacted_thinking" => {
+                                    if let Some(data) = cb
+                                        .get("data")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        crate::wire::anthropic::record_anthropic_signature_owner(
+                                            data,
+                                            acct.as_str(),
+                                        );
+                                    }
+                                }
+                                "tool_use" | "server_tool_use" | "mcp_tool_use" => {
+                                    if let Some(sig) = cb
+                                        .get("signature")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        crate::wire::anthropic::record_anthropic_signature_owner(
+                                            sig,
+                                            acct.as_str(),
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
             }
@@ -654,19 +809,46 @@ impl SseStreamProcessor {
                     .and_then(Value::as_u64)
                     .and_then(|v| usize::try_from(v).ok())
                 {
-                    if self.tool_indices.contains(&idx)
-                        && event
-                            .get("delta")
-                            .and_then(|d| d.get("type"))
-                            .and_then(Value::as_str)
-                            == Some("input_json_delta")
-                    {
+                    let delta_type = event
+                        .get("delta")
+                        .and_then(|d| d.get("type"))
+                        .and_then(Value::as_str);
+                    if self.tool_indices.contains(&idx) && delta_type == Some("input_json_delta") {
                         if let Some(partial) = event
                             .get("delta")
                             .and_then(|d| d.get("partial_json"))
                             .and_then(Value::as_str)
                         {
                             self.tool_json.entry(idx).or_default().push_str(partial);
+                        }
+                    } else if self.config.origin_account_id.is_some()
+                        && delta_type == Some("signature_delta")
+                    {
+                        if let Some(sig_part) = event
+                            .get("delta")
+                            .and_then(|d| d.get("signature"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.thinking_sig_bufs
+                                .entry(idx)
+                                .or_default()
+                                .push_str(sig_part);
+                        }
+                    }
+                }
+            }
+            "content_block_stop" => {
+                if let (Some(acct), Some(idx)) = (
+                    self.config.origin_account_id.as_deref(),
+                    event
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok()),
+                ) {
+                    if let Some(sig) = self.thinking_sig_bufs.remove(&idx) {
+                        if !sig.is_empty() {
+                            crate::wire::anthropic::record_anthropic_signature_owner(&sig, acct);
                         }
                     }
                 }
@@ -696,6 +878,13 @@ impl SseStreamProcessor {
             }
             "message_stop" => {
                 self.saw_message_stop = true;
+                if let Some(acct) = self.config.origin_account_id.as_deref() {
+                    for (_, sig) in self.thinking_sig_bufs.drain() {
+                        if !sig.is_empty() {
+                            crate::wire::anthropic::record_anthropic_signature_owner(&sig, acct);
+                        }
+                    }
+                }
             }
             "error" => {
                 self.saw_error = true;
@@ -775,16 +964,59 @@ impl SseStreamProcessor {
 
     fn merge_observed_token_usage(&mut self, u: &Value) {
         if let Some(v) = u.get("input_tokens").and_then(Value::as_u64) {
-            self.outcome.usage.input_tokens = v;
+            if v > 0 || self.outcome.usage.input_tokens == 0 {
+                self.outcome.usage.input_tokens = v;
+            }
         }
         if let Some(v) = u.get("output_tokens").and_then(Value::as_u64) {
-            self.outcome.usage.output_tokens = v;
+            if v > 0 || self.outcome.usage.output_tokens == 0 {
+                self.outcome.usage.output_tokens = v;
+            }
         }
         if let Some(v) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
-            self.outcome.usage.cache_read_input_tokens = v;
+            if v > 0 || self.outcome.usage.cache_read_input_tokens == 0 {
+                self.outcome.usage.cache_read_input_tokens = v;
+            }
         }
         if let Some(v) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
-            self.outcome.usage.cache_creation_input_tokens = v;
+            if v > 0 || self.outcome.usage.cache_creation_input_tokens == 0 {
+                self.outcome.usage.cache_creation_input_tokens = v;
+            }
+        }
+        if let Some(cc) = u.get("cache_creation").and_then(Value::as_object) {
+            if let Some(v) = cc.get("ephemeral_5m_input_tokens").and_then(Value::as_u64) {
+                if v > 0 || self.outcome.cache_creation_5m_tokens.is_none() {
+                    self.outcome.cache_creation_5m_tokens = Some(v);
+                }
+            }
+            if let Some(v) = cc.get("ephemeral_1h_input_tokens").and_then(Value::as_u64) {
+                if v > 0 || self.outcome.cache_creation_1h_tokens.is_none() {
+                    self.outcome.cache_creation_1h_tokens = Some(v);
+                }
+            }
+        }
+        if let Some(st) = u
+            .get("service_tier")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.outcome.service_tier = Some(CompactString::from(st));
+        }
+        if let Some(iters) = u.get("iterations").and_then(Value::as_array) {
+            if !iters.is_empty() {
+                self.outcome.usage_iterations = Some(iters.clone());
+            }
+        }
+        if let Some(ws) = u
+            .get("server_tool_use")
+            .and_then(|s| s.get("web_search_requests"))
+            .and_then(Value::as_u64)
+        {
+            self.outcome.web_search_requests = self
+                .outcome
+                .web_search_requests
+                .max(ws.min(u32::MAX as u64) as u32);
         }
     }
 
@@ -935,10 +1167,7 @@ impl SseStreamProcessor {
                 if commit_eligible {
                     self.outcome.committed = true;
                 }
-                self.tx
-                    .send(frame)
-                    .await
-                    .map_err(|_| ProtoError::DownstreamClosed)?;
+                self.send_downstream(frame).await?;
                 Ok(())
             }
             SseMode::Verified => {
@@ -951,5 +1180,172 @@ impl SseStreamProcessor {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::truncation::EMPTY_CONTENT_VERDICT;
+
+    #[test]
+    fn error_class_from_sse_error_classifies_timeout_not_found_and_context_length() {
+        assert_eq!(
+            error_class_from_sse_error(&serde_json::json!({
+                "type": "error",
+                "error": { "type": "timeout_error", "message": "Request timed out" }
+            })),
+            ErrorClass::Timeout
+        );
+        assert_eq!(
+            error_class_from_sse_error(&serde_json::json!({
+                "type": "error",
+                "error": { "type": "not_found_error", "message": "Model not found" }
+            })),
+            ErrorClass::Client4xx
+        );
+        assert_eq!(
+            error_class_from_sse_error(&serde_json::json!({
+                "type": "error",
+                "error": { "type": "request_too_large", "message": "Request exceeds maximum size" }
+            })),
+            ErrorClass::ContextTooLong
+        );
+        assert_eq!(
+            error_class_from_sse_error(&serde_json::json!({
+                "type": "error",
+                "error": { "type": "invalid_request_error", "message": "prompt is too long: 210000 tokens > 200000 maximum" }
+            })),
+            ErrorClass::ContextTooLong
+        );
+    }
+
+    #[tokio::test]
+    async fn verified_mode_recoverable_thinking_only_flushes_buffered_thinking_and_closes_block() {
+        let (tx, mut rx) = mpsc::channel(32);
+        let cfg = SseProcessorConfig {
+            native_handoff: true,
+            ..SseProcessorConfig::default()
+        };
+        let mut proc = SseStreamProcessor::with_config(
+            SseMode::Verified,
+            SseTransformPlan::RawFastPath,
+            cfg,
+            tx,
+        );
+
+        let upstream_stream = format!(
+            "event: message_start\ndata: {}\n\n\
+             event: content_block_start\ndata: {}\n\n\
+             event: content_block_delta\ndata: {}\n\n\
+             event: kin_provider_result\ndata: {}\n\n",
+            serde_json::json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_think_verified_01",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [],
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": { "input_tokens": 25, "output_tokens": 0 }
+                }
+            }),
+            serde_json::json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": { "type": "thinking", "thinking": "" }
+            }),
+            serde_json::json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "thinking_delta", "thinking": "deep chain of thought" }
+            }),
+            serde_json::json!({
+                "type": "kin_provider_result",
+                "schema_version": 2,
+                "http_status": 200,
+                "provider_complete": true,
+                "usage_complete": true,
+                "stop_reason": "max_tokens",
+                "message_id": "msg_think_verified_01",
+                "model": "claude-sonnet-4-6",
+                "usage": { "input_tokens": 25, "output_tokens": 64 },
+                "validation_error": { "message": EMPTY_CONTENT_VERDICT }
+            }),
+        );
+
+        proc.push_chunk(upstream_stream.as_bytes()).await.unwrap();
+        // Nothing emitted before `finish()` in `SseMode::Verified`.
+        assert!(rx.try_recv().is_err());
+
+        let outcome = proc.finish().await.unwrap();
+        assert!(outcome.committed);
+        assert!(outcome.terminal_verified);
+        assert_eq!(outcome.stop_reason.as_deref(), Some("max_tokens"));
+        assert_eq!(outcome.usage.input_tokens, 25);
+        assert_eq!(outcome.usage.output_tokens, 64);
+
+        let mut combined = String::new();
+        while let Ok(chunk) = rx.try_recv() {
+            combined.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+        assert_eq!(
+            combined.matches("event: message_start").count(),
+            1,
+            "must emit buffered message_start once without duplicating a synthetic empty message_start: {combined}"
+        );
+        assert!(combined.contains("deep chain of thought"));
+        assert!(combined.contains("\"type\":\"content_block_stop\",\"index\":0"));
+        assert!(combined.contains("\"stop_reason\":\"max_tokens\""));
+        assert!(combined.contains("event: message_stop"));
+    }
+
+    #[tokio::test]
+    async fn stateful_error_remapper_preserves_raw_official_sse_frames_and_accurate_usage() {
+        let (tx, mut rx) = mpsc::channel(32);
+        let cfg = SseProcessorConfig {
+            native_handoff: false,
+            strict_passthrough: false,
+            origin_account_id: Some(CompactString::const_new("acct-raw-1")),
+            ..SseProcessorConfig::default()
+        };
+        let mut proc = SseStreamProcessor::with_config(
+            SseMode::Realtime,
+            SseTransformPlan::StatefulTransform(SseTransformOptions {
+                remap_errors: true,
+                ..SseTransformOptions::default()
+            }),
+            cfg,
+            tx,
+        );
+
+        let raw_start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_raw_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"container\":null,\"stop_details\":null,\"usage\":{\"input_tokens\":1384,\"cache_creation_input_tokens\":500,\"cache_read_input_tokens\":0,\"cache_creation\":{\"ephemeral_5m_input_tokens\":100,\"ephemeral_1h_input_tokens\":400},\"output_tokens\":1,\"service_tier\":\"standard\",\"inference_geo\":\"not_available\"}}}\n\n";
+        let raw_cite = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"citations_delta\",\"citation\":{\"type\":\"page_location\",\"cited_text\":\"Token-XYZ-991\"}}}\n\n";
+        let raw_delta = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":0,\"output_tokens\":27},\"context_management\":{\"applied_edits\":[]}}\n\n";
+        let raw_stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+        let full = format!("{raw_start}{raw_cite}{raw_delta}{raw_stop}");
+        proc.push_chunk(full.as_bytes()).await.unwrap();
+        let outcome = proc.finish().await.unwrap();
+
+        let mut forwarded = String::new();
+        while let Ok(chunk) = rx.try_recv() {
+            forwarded.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+        assert_eq!(
+            forwarded, full,
+            "untouched official Anthropic SSE frames must pass through verbatim byte-for-byte"
+        );
+        assert_eq!(
+            outcome.usage.input_tokens, 1384,
+            "message_delta input_tokens: 0 must not clobber message_start input_tokens"
+        );
+        assert_eq!(outcome.usage.output_tokens, 27);
+        assert_eq!(outcome.usage.cache_creation_input_tokens, 500);
+        assert_eq!(outcome.cache_creation_5m_tokens, Some(100));
+        assert_eq!(outcome.cache_creation_1h_tokens, Some(400));
+        assert_eq!(outcome.service_tier.as_deref(), Some("standard"));
     }
 }
