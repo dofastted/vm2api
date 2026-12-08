@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.58 — 2026-12-08 · Rust Responses 连续多工具流式刷出、passthrough 控制键清理与 Handover 锁 FD 修复（#3386）
+
+这一版只含 1 个纯 Rust 流解码、出站脱敏与蓝绿交接锁修复合并（#3386）。
+
+- **Responses 多工具流式刷出、Codex `passthrough` 剥离与 Handover FD 收敛（3 文件）**（#3386）：
+  - `scheduler/crates/gateway-platform/src/codex_oauth.rs`：`close_tool_slot` 与 `finalize_tool_arguments` 统一清理 `open_tool_slot` 并触发 `flush_waiting_tools(false, out)`，防止 `output_item.done` 重占已关闭槽位导致后续 `function_call` 卡顿至 `response.completed`。
+  - `scheduler/crates/gateway-sanitize/src/codex.rs`：`passthrough` 模式同样剥离 `codex_session_mode`、`session_mode` 与 `outbound_session_id` 内部控制键，并在 `rebuild` 缺失有效会话锚点时清空原 `prompt_cache_key`。
+  - `scheduler/crates/gateway-bin/src/handover.rs`：通过 `compare_exchange` 与 `owns_lock_fd` 配合 Unix `Drop` 确保自开目录锁 FD 单一且析构关闭、保留外部父进程锁 FD（0 新增测试文件）。
+- **载荷与数据库**：本版无新增数据库迁移，无 `deploy/payload.json` 变更（继续钉选 `payload-2026.12.07-cli-node-2.1.337-ssot`、CRAG `payload-2026.12.07-crag-6.0.6` 与 `crag-debian13 1.1.0`），无 Node、Web 或 Go 改动。
+- **验证**：
+  - `#3386` 合并前完成 `cargo +1.86.0 fmt --check`、`clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（全工作区 **516/516 passed**）及 `codex_oauth.rs` / `codex.rs` 双路 Broken-by-hand 验证。
+
 ## 2.0.57 — 2026-12-08 · Rust CC 2.1.337 system[3] 模型 delta、24 模型目录与实时 UTC 日期对齐修复（#3311）
 
 这一版只含 1 个纯 Rust CC Native 提示拼装与模型目录对齐修复合并（#3311）。
