@@ -157,8 +157,55 @@ def test_crag_default_public_key_recognition_and_pinned_agy_reuse():
         )
 
 
+def test_quiesce_idle_pools_allows_slow_multi_shard_shutdown():
+    import http.server
+    import json
+    import socketserver
+    import tempfile
+    import threading
+    import time
+
+    gm = load_module("gemini_maintenance", "scripts/gemini-maintenance.py")
+    if not hasattr(socketserver, "UnixStreamServer"):
+        return
+
+    with tempfile.TemporaryDirectory(prefix="gm-quiesce-") as tmp:
+        sock_path = Path(tmp) / "control.sock"
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                if length:
+                    self.rfile.read(length)
+                assert self.path == "/maintenance-quiesce"
+                # Exceed the legacy 1s UnixHTTP default timeout to prove quiesce
+                # tolerates multi-shard teardown without false runtime_unreachable.
+                time.sleep(1.2)
+                payload = json.dumps({"busy": False, "stopped": 5}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format, *args):
+                pass
+
+        server = socketserver.UnixStreamServer(str(sock_path), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            service = gm.SystemService(sock_path)
+            assert service._quiesce_idle_pools() is True
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+
 if __name__ == "__main__":
     test_maintenance_remote_release_resolution_and_version_ordering()
     test_host_maintenance_quiesce_stops_only_idle_resident_pools()
     test_crag_default_public_key_recognition_and_pinned_agy_reuse()
+    test_quiesce_idle_pools_allows_slow_multi_shard_shutdown()
     print("gemini-maintenance remote release and quiesce verified")

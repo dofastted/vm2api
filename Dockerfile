@@ -32,7 +32,6 @@ COPY scheduler/ ./
 COPY src/config/claude-code-spec.json /src/src/config/claude-code-spec.json
 RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-scheduler --bin kin-gateway \
   && CC_x86_64_unknown_linux_musl=musl-gcc \
-     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
      RUSTFLAGS="-C target-feature=+crt-static" \
      RUSTUP_TOOLCHAIN="${RUST_VERSION}" \
      cargo build --release --locked --target x86_64-unknown-linux-musl --bin kin-proxy \
@@ -72,6 +71,7 @@ COPY --from=payload /payload/share/wrap-cli/ /opt/vm2api/image-wrap-cli/
 COPY --from=payload /payload/share/crag/ /opt/vm2api/image-crag/
 COPY scripts/docker-entrypoint.sh /usr/local/bin/vm2api-entrypoint
 RUN chmod 755 /usr/local/bin/vm2api-entrypoint /opt/vm2api/image-bin/* \
+  && /opt/vm2api/image-bin/kin-proxy --version \
   && rm -f /opt/vm2api/src/lib/oauth/auth.js \
   && cp -a /opt/vm2api/src/config /opt/vm2api/image-config \
   && mkdir -p /opt/vm2api/vms /opt/vm2api/data /opt/vm2api/bin /opt/vm2api/share

@@ -1,5 +1,26 @@
 # Changelog
 
+## 2.0.65 — 2026-12-08 · Rust 全量切流 P0 生产加固与静态链接构建修复热修（#3413, #3401, #3421, #3335, #3299, #3298, #3427, #3430, #3431, #3433）
+
+本版本为 `v2.0.64` 后面向双机全量 Rust 切流的 P0 生产加固与发布构建修复版本，合并 10 项修复（补齐 `v2.0.64` 后合入 `dev` 的 #3430/#3431/#3433）：
+
+- **Docker amd64 `kin-proxy` 真静态链接与 Rust 编译基准修复**（#3431, #3433）：
+  - 移除 `Dockerfile` 中引发 Debian bookworm `musl-gcc.specs` 注入 `PT_INTERP /lib/ld-musl-x86_64.so.1` 的 `CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc`，改由 `rust-lld` 自包含静态链接 `x86_64-unknown-linux-musl` `kin-proxy` 并增加 `/opt/vm2api/image-bin/kin-proxy --version` 构建期烟测，根治 `v2.0.64` `image-amd64` 提取静态资产失败与 `not found`；
+  - 补全 `scheduler/crates/gateway-upstream/tests/unified_routing_gates.rs` 的 `daily_session_creations: vec![]` 字段初始化，修复 #3299 与 #3344 合并时序造成的 `E0063` 工作区编译阻断。
+- **Rust 调度器、蓝绿交接与数据面稳定性**（#3413, #3401, #3299）：
+  - `scheduler-core/health.rs` 钳制水合恢复 `ladder_step` 防止越界 panic，收窄 529/分组恢复作用域，补齐 agent cancel 守卫并按 inode 追踪 `cap_file` 防止误删；
+  - `gateway-bin` 加固蓝绿 `SIGUSR2` `flock EINTR`/阻塞问题与 `node_supervisor` 非 UTF-8 stdout 断管保护，`scheduler-daemon` / `gateway-store` 加固 CLI 参数与常量时间比较；
+  - `gateway-upstream/unified.rs` 补齐 Codex 与 Gemini 实时协议/开关及 `claude_code: reject` 客户端路由门禁。
+- **Phase 7 异步认证回归、余额一致性与风控对齐**（#3421, #3335, #3298）：
+  - 全链路接入 `requireAuthAsync` 修复 `/v1/me/quota`、`/v1/usage`、`/v1/messages/count_tokens` 与 `/v1/responses` WebSocket 升级 401 回归；
+  - 修复面板登录/资料更新以 60s L1 缓存覆盖 Rust 扣减后 PG18 `users.balance` 的余额回滚问题，并隔离测试库缓存键；
+  - Node 与 Rust 风控双端剥离 Claude Code `2.1.337+` 带 hex-ID `<system-reminder>` 块防误封。
+- **Compose 默认 Rust `kin-proxy` 与 Gemini 维护 quiesce 超时修复**（#3427, #3430）：
+  - 移除 `docker-compose.yml` 硬编码的 `KIN_EGRESS_BIN: /opt/vm2api/bin/kin-egress`，使 Compose 部署默认启用 Rust `kin-proxy`（保留 `KIN_EGRESS_ENGINE=go` / `KIN_EGRESS_BIN` 回滚路径）；
+  - 允许 `scripts/gemini-maintenance.py` `UnixHTTP` 按调用覆写超时并在 `_quiesce_idle_pools()` 使用 30s 超时，避免多 shard 停机时 1s 误报 `gemini_maintenance_runtime_unreachable`。
+- **验证**：
+  - 合入 `origin/dev`（`e1ed8989e`）后本地实跑 JS 语法检查、`test/unit/egress.test.mjs` Dockerfile 静态打包定向单测（1/1）、Python `gemini-maintenance` 3 项测试及 `gemini-host-license-align.py`、Rust 工作区 `cargo +1.86.0 fmt --check` / `clippy --workspace --all-targets -- -D warnings` / `test --workspace --locked` 全部 PASS，且各 PR 在 GitHub Actions 各自对应 CI 通过。
+
 ## 2.0.64 — 2026-12-08 · Rust kin-proxy 切换、P1/P2 Rust 网关数据面与调度全量对齐（#3324, #3344, #3420, #3339, #3422）
 
 - **Rust `kin-proxy` 代理守护进程与默认引擎切换**（#3324, #3420）：

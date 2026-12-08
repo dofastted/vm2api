@@ -7,8 +7,9 @@
  * Hashes, ids, and binary stay put.
  */
 
-const REMINDER_OPEN = '<system-reminder>'
+const REMINDER_OPEN_PREFIX = '<system-reminder'
 const REMINDER_CLOSE = '</system-reminder>'
+const REMINDER_CLOSE_PREFIX = '</system-reminder'
 const MIN_RUN = 32
 const MAX_RUN = 64 * 1024
 const MAX_DECODED = 64 * 1024
@@ -68,27 +69,116 @@ export function stripEnvironmentSection(text) {
   return out.join('\n').trim()
 }
 
+function isAsciiWhitespace(code) {
+  return code === 32 || code === 9 || code === 10 || code === 13
+}
+
+function isAsciiHex(code) {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 70) || (code >= 97 && code <= 102)
+}
+
+function parseReminderOpenTag(text, openIdx) {
+  const afterPrefix = openIdx + REMINDER_OPEN_PREFIX.length
+  if (afterPrefix >= text.length) return null
+  if (text.charCodeAt(afterPrefix) === 62) {
+    return { openLen: REMINDER_OPEN_PREFIX.length + 1, hexId: null }
+  }
+  if (!isAsciiWhitespace(text.charCodeAt(afterPrefix))) return null
+  let i = afterPrefix
+  while (i < text.length && isAsciiWhitespace(text.charCodeAt(i))) i++
+  if (
+    i + 3 >= text.length ||
+    lowerASCII(text.charCodeAt(i)) !== 105 ||
+    lowerASCII(text.charCodeAt(i + 1)) !== 100 ||
+    text.charCodeAt(i + 2) !== 61 ||
+    text.charCodeAt(i + 3) !== 34
+  ) {
+    return null
+  }
+  const hexStart = i + 4
+  let hexEnd = hexStart
+  while (hexEnd < text.length && isAsciiHex(text.charCodeAt(hexEnd)) && hexEnd - hexStart <= 32) {
+    hexEnd++
+  }
+  const hexLen = hexEnd - hexStart
+  if (hexLen < 16 || hexLen > 32) return null
+  if (hexEnd + 1 >= text.length || text.charCodeAt(hexEnd) !== 34 || text.charCodeAt(hexEnd + 1) !== 62) {
+    return null
+  }
+  return { openLen: hexEnd + 2 - openIdx, hexId: text.slice(hexStart, hexEnd).toLowerCase() }
+}
+
+function findMatchingIdReminderClose(after, expectedLowerHexId) {
+  let from = 0
+  for (;;) {
+    const pos = indexFold(after, REMINDER_CLOSE_PREFIX, from)
+    if (pos < 0) return null
+    let i = pos + REMINDER_CLOSE_PREFIX.length
+    if (i < after.length && isAsciiWhitespace(after.charCodeAt(i))) {
+      while (i < after.length && isAsciiWhitespace(after.charCodeAt(i))) i++
+      if (
+        i + 3 + expectedLowerHexId.length + 2 <= after.length &&
+        lowerASCII(after.charCodeAt(i)) === 105 &&
+        lowerASCII(after.charCodeAt(i + 1)) === 100 &&
+        after.charCodeAt(i + 2) === 61 &&
+        after.charCodeAt(i + 3) === 34
+      ) {
+        const idStart = i + 4
+        const idEnd = idStart + expectedLowerHexId.length
+        if (
+          after.charCodeAt(idEnd) === 34 &&
+          after.charCodeAt(idEnd + 1) === 62 &&
+          after.slice(idStart, idEnd).toLowerCase() === expectedLowerHexId
+        ) {
+          return { closeIdx: pos, closeLen: idEnd + 2 - pos }
+        }
+      }
+    }
+    from = pos + REMINDER_CLOSE_PREFIX.length
+  }
+}
+
 export function stripReminders(text) {
   let rest = String(text || '')
-  if (indexFold(rest, REMINDER_OPEN, 0) < 0) return rest
+  if (indexFold(rest, REMINDER_OPEN_PREFIX, 0) < 0) return rest
   let out = ''
+  let sawValidOpen = false
   for (;;) {
-    const open = indexFold(rest, REMINDER_OPEN, 0)
+    const open = indexFold(rest, REMINDER_OPEN_PREFIX, 0)
     if (open < 0) {
       out += rest
       break
     }
-    out += rest.slice(0, open)
-    const after = rest.slice(open + REMINDER_OPEN.length)
-    const close = indexFold(after, REMINDER_CLOSE, 0)
-    // No close tag: the opener is literal text, not a block to delete through.
-    if (close < 0) {
-      out += rest.slice(open)
-      break
+    const parsed = parseReminderOpenTag(rest, open)
+    if (!parsed) {
+      out += rest.slice(0, open + REMINDER_OPEN_PREFIX.length)
+      rest = rest.slice(open + REMINDER_OPEN_PREFIX.length)
+      continue
     }
-    rest = after.slice(close + REMINDER_CLOSE.length)
+    sawValidOpen = true
+    const after = rest.slice(open + parsed.openLen)
+    if (parsed.hexId == null) {
+      const close = indexFold(after, REMINDER_CLOSE, 0)
+      // No close tag: the opener is literal text, not a block to delete through.
+      if (close < 0) {
+        out += rest.slice(0, open + parsed.openLen)
+        rest = after
+        continue
+      }
+      out += rest.slice(0, open)
+      rest = after.slice(close + REMINDER_CLOSE.length)
+    } else {
+      const match = findMatchingIdReminderClose(after, parsed.hexId)
+      if (!match) {
+        out += rest.slice(0, open + parsed.openLen)
+        rest = after
+        continue
+      }
+      out += rest.slice(0, open)
+      rest = after.slice(match.closeIdx + match.closeLen)
+    }
   }
-  return out.trim()
+  return sawValidOpen ? out.trim() : out
 }
 
 function isB64Byte(code) {

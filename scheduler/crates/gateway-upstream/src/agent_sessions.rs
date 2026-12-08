@@ -1194,6 +1194,7 @@ struct AgentStreamParserState {
     line_buf: Vec<u8>,
     sse_lines: Vec<String>,
     sse_frame_bytes: usize,
+    seen_first_bytes: bool,
 }
 
 impl AgentStreamParserState {
@@ -1206,6 +1207,7 @@ impl AgentStreamParserState {
             line_buf: Vec::new(),
             sse_lines: Vec::new(),
             sse_frame_bytes: 0,
+            seen_first_bytes: false,
         }
     }
 
@@ -1229,6 +1231,18 @@ impl AgentStreamParserState {
             };
         }
         self.line_buf.extend_from_slice(chunk);
+        if !self.seen_first_bytes && self.line_buf.len() >= 3 {
+            self.seen_first_bytes = true;
+            if self.line_buf.starts_with(b"\xEF\xBB\xBF") {
+                self.line_buf.drain(..3);
+            }
+        } else if !self.seen_first_bytes
+            && !self
+                .line_buf
+                .starts_with(&b"\xEF\xBB\xBF"[..self.line_buf.len()])
+        {
+            self.seen_first_bytes = true;
+        }
 
         while let Some(nl_pos) = self.line_buf.iter().position(|b| *b == b'\n') {
             let mut raw_line: Vec<u8> = self.line_buf.drain(..=nl_pos).collect();
@@ -1290,6 +1304,12 @@ impl AgentStreamParserState {
             self.line_buf.clear();
         } else if !self.line_buf.is_empty() {
             let mut tail = std::mem::take(&mut self.line_buf);
+            if !self.seen_first_bytes {
+                self.seen_first_bytes = true;
+                if tail.starts_with(b"\xEF\xBB\xBF") {
+                    tail.drain(..3);
+                }
+            }
             if tail.last() == Some(&b'\r') {
                 tail.pop();
             }
@@ -1493,9 +1513,11 @@ async fn drive_agent_session_stream(
             biased;
             _ = tx.closed() => {
                 drop(incoming);
-                let _ = client
-                    .cancel_with_direct_link(&vm, &request_id, &kernel_sid, direct_link.as_ref())
-                    .await;
+                if parser.terminal_usage.is_none() {
+                    let _ = client
+                        .cancel_with_direct_link(&vm, &request_id, &kernel_sid, direct_link.as_ref())
+                        .await;
+                }
                 return;
             }
             res = tokio::time::timeout(idle_timeout, incoming.frame()) => res,
@@ -1569,6 +1591,9 @@ async fn drive_agent_session_stream(
             }
             Some(Err(err)) => {
                 drop(incoming);
+                if parser.terminal_usage.is_none() {
+                    client.spawn_best_effort_cancel(vm, request_id, kernel_sid, direct_link);
+                }
                 let _ = tx
                     .send(AgentSessionStreamEvent::Error {
                         status: 502,
@@ -2620,5 +2645,65 @@ mod tests {
         assert!(!pub2.is_empty() && !pub2.starts_with("ks_"));
         assert!(uuid::Uuid::parse_str(&pub2).is_ok());
         assert_eq!(kern2, ksid);
+    }
+
+    #[tokio::test]
+    async fn stream_parser_strips_utf8_bom_rewrites_ks_session_and_extracts_terminal_usage() {
+        let ksid = derive_scoped_kernel_session_id("managed:ak_bom", "pub-bom-1");
+        for is_sse in [true, false] {
+            let (tx, mut rx) = mpsc::channel(16);
+            let mut parser = AgentStreamParserState::new(
+                is_sse,
+                "pub-bom-1".to_owned(),
+                Some("claude-sonnet-4-6".to_owned()),
+            );
+            let raw_payload = if is_sse {
+                format!(
+                    "\u{feff}data: {{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"{ksid}\",\"usage\":{{\"input_tokens\":12,\"output_tokens\":5}}}}\n\n"
+                )
+            } else {
+                format!(
+                    "\u{feff}{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"{ksid}\",\"usage\":{{\"input_tokens\":12,\"output_tokens\":5}}}}"
+                )
+            };
+            // Feed BOM split across 2 chunks (1 byte + rest) to exercise partial-BOM buffering.
+            let bytes = raw_payload.as_bytes();
+            assert!(matches!(
+                parser.consume_chunk(&bytes[..1], &tx).await,
+                StreamFrameOutcome::Continue
+            ));
+            assert!(matches!(
+                parser.consume_chunk(&bytes[1..], &tx).await,
+                StreamFrameOutcome::Continue
+            ));
+            assert!(matches!(
+                parser.finish_eof(&tx).await,
+                StreamFrameOutcome::Continue
+            ));
+            drop(tx);
+
+            let mut saw_usage = false;
+            let mut body_out = String::new();
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    AgentSessionStreamEvent::TerminalUsage(u) => {
+                        assert_eq!(u.input_tokens, 12);
+                        assert_eq!(u.output_tokens, 5);
+                        saw_usage = true;
+                    }
+                    AgentSessionStreamEvent::Chunk(c) => {
+                        body_out.push_str(std::str::from_utf8(&c).unwrap());
+                    }
+                    AgentSessionStreamEvent::Error { code, message, .. } => {
+                        panic!("unexpected stream error (is_sse={is_sse}): {code}: {message}");
+                    }
+                }
+            }
+            assert!(saw_usage, "expected TerminalUsage for is_sse={is_sse}");
+            assert!(
+                body_out.contains("\"pub-bom-1\"") && !body_out.contains(&ksid),
+                "expected ks_ session rewrite in {body_out}"
+            );
+        }
     }
 }

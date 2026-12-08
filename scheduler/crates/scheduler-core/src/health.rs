@@ -486,47 +486,102 @@ pub fn apply_failure(
                 }
             }
             ErrorClass::Overloaded529 => {
-                let entry =
-                    st.model_cooldowns
-                        .entry(lease.model.clone())
-                        .or_insert(ModelCooldownEntry {
-                            until_ms: 0,
-                            reason: CompactString::const_new("overloaded_529"),
-                            ladder_step: 0,
-                        });
-                let dur_ms = match failure.retry_after_sec {
-                    Some(s) => s.saturating_mul(1000),
-                    None => {
-                        let step = if lease.is_probe_one {
-                            entry.ladder_step
-                        } else {
-                            let s = entry.ladder_step;
-                            entry.ladder_step = (entry.ladder_step + 1)
-                                .min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
-                            s
-                        };
-                        MODEL_COOLDOWN_LADDER_MS[step as usize]
+                let scope = resolve_cooldown_scope(lease, failure, true);
+                if scope.as_str() == "*" {
+                    let dur_ms = match failure.retry_after_sec {
+                        Some(s) => s.saturating_mul(1000),
+                        None => {
+                            let step = if lease.is_probe_one {
+                                st.node_cooldown_step
+                            } else {
+                                let s = st.node_cooldown_step;
+                                st.node_cooldown_step = (st.node_cooldown_step + 1)
+                                    .min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
+                                s
+                            };
+                            MODEL_COOLDOWN_LADDER_MS
+                                [(step as usize).min(MODEL_COOLDOWN_LADDER_MS.len() - 1)]
+                        }
+                    };
+                    let target_until = now_ms.saturating_add(dur_ms);
+                    let keep_quota_reason = st.node_cooldown_until_ms > now_ms
+                        && st.node_cooldown_reason.as_deref() == Some("quota_exhausted");
+                    if st.node_cooldown_until_ms <= now_ms
+                        || target_until >= st.node_cooldown_until_ms
+                    {
+                        st.node_cooldown_until_ms = target_until;
+                        if !keep_quota_reason {
+                            st.node_cooldown_reason =
+                                Some(CompactString::const_new("overloaded_529"));
+                        }
                     }
-                };
-                let target_until = now_ms.saturating_add(dur_ms);
-                if target_until >= entry.until_ms {
-                    entry.until_ms = target_until;
-                    entry.reason = CompactString::const_new("overloaded_529");
-                }
-                emit_cooldown_detail = Some(format!("model={} dur_ms={dur_ms}", lease.model));
-                if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
-                    pre_snap.persisted_model_penalty = true;
-                    penalty_to_persist = Some(NodePenaltyDto {
-                        node_key: lease.node_key.clone(),
-                        node_type: lease.node_type,
-                        node_id: lease.node_id.clone(),
-                        model_scope: lease.model.clone(),
-                        reason: CompactString::const_new("overloaded_529"),
-                        cooldown_until_ms: entry.until_ms,
-                        ladder_step: entry.ladder_step,
-                        permanent: false,
-                        updated_at_ms: now_ms,
-                    });
+                    emit_cooldown_detail =
+                        Some(format!("node dur_ms={dur_ms} reason=overloaded_529"));
+                    if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
+                        pre_snap.persisted_node_penalty = true;
+                        penalty_to_persist = Some(NodePenaltyDto {
+                            node_key: lease.node_key.clone(),
+                            node_type: lease.node_type,
+                            node_id: lease.node_id.clone(),
+                            model_scope: CompactString::const_new("*"),
+                            reason: st
+                                .node_cooldown_reason
+                                .clone()
+                                .unwrap_or_else(|| CompactString::const_new("overloaded_529")),
+                            cooldown_until_ms: st.node_cooldown_until_ms,
+                            ladder_step: st.node_cooldown_step,
+                            permanent: false,
+                            updated_at_ms: now_ms,
+                        });
+                    }
+                } else {
+                    let entry =
+                        st.model_cooldowns
+                            .entry(scope.clone())
+                            .or_insert(ModelCooldownEntry {
+                                until_ms: 0,
+                                reason: CompactString::const_new("overloaded_529"),
+                                ladder_step: 0,
+                            });
+                    let dur_ms = match failure.retry_after_sec {
+                        Some(s) => s.saturating_mul(1000),
+                        None => {
+                            let step = if lease.is_probe_one {
+                                entry.ladder_step
+                            } else {
+                                let s = entry.ladder_step;
+                                entry.ladder_step = (entry.ladder_step + 1)
+                                    .min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
+                                s
+                            };
+                            MODEL_COOLDOWN_LADDER_MS
+                                [(step as usize).min(MODEL_COOLDOWN_LADDER_MS.len() - 1)]
+                        }
+                    };
+                    let target_until = now_ms.saturating_add(dur_ms);
+                    let keep_quota_reason =
+                        entry.until_ms > now_ms && entry.reason.as_str() == "quota_exhausted";
+                    if entry.until_ms <= now_ms || target_until >= entry.until_ms {
+                        entry.until_ms = target_until;
+                        if !keep_quota_reason {
+                            entry.reason = CompactString::const_new("overloaded_529");
+                        }
+                    }
+                    emit_cooldown_detail = Some(format!("model={scope} dur_ms={dur_ms}"));
+                    if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
+                        pre_snap.persisted_model_penalty = true;
+                        penalty_to_persist = Some(NodePenaltyDto {
+                            node_key: lease.node_key.clone(),
+                            node_type: lease.node_type,
+                            node_id: lease.node_id.clone(),
+                            model_scope: scope,
+                            reason: entry.reason.clone(),
+                            cooldown_until_ms: entry.until_ms,
+                            ladder_step: entry.ladder_step,
+                            permanent: false,
+                            updated_at_ms: now_ms,
+                        });
+                    }
                 }
             }
             ErrorClass::QuotaExhausted => {
@@ -565,7 +620,10 @@ pub fn apply_failure(
                         .and_then(|q| q.resets_at_ms)
                         .map(|reset| reset.saturating_sub(now_ms).max(1_000))
                         .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
-                        .unwrap_or(NODE_COOLDOWN_LADDER_MS[step as usize]);
+                        .unwrap_or(
+                            NODE_COOLDOWN_LADDER_MS
+                                [(step as usize).min(NODE_COOLDOWN_LADDER_MS.len() - 1)],
+                        );
                     let target_until = now_ms.saturating_add(dur_ms);
                     if entry.until_ms <= now_ms || target_until >= entry.until_ms {
                         entry.until_ms = target_until;
@@ -588,7 +646,10 @@ pub fn apply_failure(
                         .and_then(|q| q.resets_at_ms)
                         .map(|reset| reset.saturating_sub(now_ms).max(1_000))
                         .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
-                        .unwrap_or(NODE_COOLDOWN_LADDER_MS[step as usize]);
+                        .unwrap_or(
+                            NODE_COOLDOWN_LADDER_MS
+                                [(step as usize).min(NODE_COOLDOWN_LADDER_MS.len() - 1)],
+                        );
                     let target_until = now_ms.saturating_add(dur_ms);
                     if st.node_cooldown_until_ms <= now_ms
                         || target_until >= st.node_cooldown_until_ms
@@ -634,7 +695,10 @@ pub fn apply_failure(
                         .and_then(|q| q.resets_at_ms)
                         .map(|reset| reset.saturating_sub(now_ms).max(1_000))
                         .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
-                        .unwrap_or(NODE_COOLDOWN_LADDER_MS[step as usize]);
+                        .unwrap_or(
+                            NODE_COOLDOWN_LADDER_MS
+                                [(step as usize).min(NODE_COOLDOWN_LADDER_MS.len() - 1)],
+                        );
                     let target_until = now_ms.saturating_add(dur_ms);
                     if entry.until_ms <= now_ms || target_until >= entry.until_ms {
                         entry.until_ms = target_until;
@@ -674,7 +738,10 @@ pub fn apply_failure(
                     .and_then(|q| q.resets_at_ms)
                     .map(|reset| reset.saturating_sub(now_ms).max(1_000))
                     .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
-                    .unwrap_or(NODE_COOLDOWN_LADDER_MS[step as usize]);
+                    .unwrap_or(
+                        NODE_COOLDOWN_LADDER_MS
+                            [(step as usize).min(NODE_COOLDOWN_LADDER_MS.len() - 1)],
+                    );
                 let target_until = now_ms.saturating_add(dur_ms);
                 if st.node_cooldown_until_ms <= now_ms || target_until >= st.node_cooldown_until_ms
                 {
@@ -780,7 +847,10 @@ pub fn apply_failure(
                     let dur_ms = failure
                         .retry_after_sec
                         .map(|s| s.saturating_mul(1000))
-                        .unwrap_or(NODE_COOLDOWN_LADDER_MS[step as usize]);
+                        .unwrap_or(
+                            NODE_COOLDOWN_LADDER_MS
+                                [(step as usize).min(NODE_COOLDOWN_LADDER_MS.len() - 1)],
+                        );
                     let target_until = now_ms.saturating_add(dur_ms);
                     let reason = CompactString::from(format!("http_{}", failure.http_status));
                     if st.node_cooldown_until_ms <= now_ms
@@ -831,7 +901,10 @@ pub fn apply_failure(
                     let dur_ms = failure
                         .retry_after_sec
                         .map(|s| s.saturating_mul(1000))
-                        .unwrap_or(NODE_COOLDOWN_LADDER_MS[step as usize]);
+                        .unwrap_or(
+                            NODE_COOLDOWN_LADDER_MS
+                                [(step as usize).min(NODE_COOLDOWN_LADDER_MS.len() - 1)],
+                        );
                     let target_until = now_ms.saturating_add(dur_ms);
                     if st.node_cooldown_until_ms <= now_ms
                         || target_until >= st.node_cooldown_until_ms
@@ -970,12 +1043,17 @@ pub fn apply_failure(
     }
 
     if emit_sunk {
+        let sunk_reason = if effective_class == ErrorClass::RateLimit429 {
+            "429_sunk"
+        } else {
+            "failure_sunk"
+        };
         events.emit(
             SchedulerEventKind::NodeSunk,
             Some(lease.resolved_pool_id.clone()),
             Some(lease.node_key.clone()),
             Some(lease.request_id.clone()),
-            Some("429_sunk".to_owned()),
+            Some(sunk_reason.to_owned()),
         );
     }
     if let Some(detail) = emit_cooldown_detail {
@@ -1144,6 +1222,27 @@ pub fn record_healthy_recovery(
                 }
             }
         }
+        let mut clear_groups = smallvec::SmallVec::<[CompactString; 2]>::new();
+        for (grp, mc) in &st.model_group_cooldowns {
+            let matches_target = quota_group
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|qg| grp.as_str() == qg)
+                || grp.as_str() == model.as_str();
+            if mc.until_ms <= now_ms || (is_probe_one && matches_target) {
+                clear_groups.push(grp.clone());
+            }
+        }
+        for grp in clear_groups {
+            if let Some(removed) = st.model_group_cooldowns.remove(&grp) {
+                if removed.until_ms > now_ms {
+                    cleared_active_cooldown = true;
+                }
+                if !deleted_model_scopes.contains(&grp) {
+                    deleted_model_scopes.push(grp);
+                }
+            }
+        }
         st.sync_fast(&node_rt.fast);
     }
     if delete_node_penalty {
@@ -1202,6 +1301,10 @@ pub fn unrest_node(
                     }
                     if st.model_group_cooldowns.remove(model).is_some() {
                         cleared_cooldowns += 1;
+                        let scope_key = CompactString::from(model);
+                        if !cleared_scopes.contains(&scope_key) {
+                            cleared_scopes.push(scope_key);
+                        }
                     }
                 }
                 None => {
@@ -1229,7 +1332,12 @@ pub fn unrest_node(
                         cleared_cooldowns += 1;
                         cleared_scopes.push(m);
                     }
-                    cleared_cooldowns += st.model_group_cooldowns.drain().count();
+                    for (grp, _) in st.model_group_cooldowns.drain() {
+                        cleared_cooldowns += 1;
+                        if !cleared_scopes.contains(&grp) {
+                            cleared_scopes.push(grp);
+                        }
+                    }
                 }
             }
         }
@@ -1775,5 +1883,166 @@ mod tests {
         let st1 = rt1.inner.lock();
         assert_eq!(st1.node_cooldown_until_ms, 500_000);
         assert_eq!(st1.node_cooldown_reason.as_deref(), Some("auth_error"));
+    }
+
+    #[test]
+    fn out_of_range_hydrated_ladder_step_never_panics_and_overloaded_529_honors_scopes() {
+        let node_key = CompactString::const_new("gemini_env:g_step");
+        let mut lease = ActiveLease {
+            lease_id: CompactString::const_new("lease_step"),
+            request_id: CompactString::const_new("req_step"),
+            attempt_no: 1,
+            controller_epoch: CompactString::const_new("ep1"),
+            origin_pool_id: CompactString::const_new("p1"),
+            resolved_pool_id: CompactString::const_new("p1"),
+            model: CompactString::const_new("gemini-4-carbon"),
+            model_group: Some(CompactString::const_new("carbon_group")),
+            model_family: ModelFamily::Gemini,
+            quota_group: Some(CompactString::const_new("pro")),
+            provider: Provider::Google,
+            node_key: node_key.clone(),
+            node_type: NodeType::GeminiEnv,
+            node_id: CompactString::const_new("g_step"),
+            session_key: ScopedSessionKey::new("p1", ModelFamily::Gemini, "s1"),
+            parent_session_key: None,
+            machine_id: None,
+            daily_account_key: None,
+            is_ephemeral_probe: false,
+            is_probe_one: false,
+            stood_in: false,
+            preserve_machine_home: false,
+            keep_session_pin: false,
+            prior_node_key: None,
+            prior_generation: 0,
+            parent_node_key: None,
+            reset_generation: 0,
+            target_generation: 0,
+            committed: false,
+            strict_session_overflow: false,
+            gate_hold: None,
+            created_at_ms: 1_000,
+            expires_at_ms: 10_000,
+        };
+        let nodes = DashMap::new();
+        let node = Arc::new(NodeRuntimeState::default());
+        nodes.insert(node_key.clone(), Arc::clone(&node));
+        let pt = DashMap::new();
+        let plh = DashMap::new();
+        let sink = AtomicU64::new(0);
+        let delta = DirtyDeltaRing::new();
+        let events = EventRingBuffer::new("ep1");
+
+        // Seed out-of-range hydrated ladder steps (>= 5) across node, model, and model_group entries.
+        for probe in [false, true] {
+            lease.is_probe_one = probe;
+            {
+                let mut st = node.inner.lock();
+                st.node_cooldown_step = 99;
+                st.consecutive_failures = 5;
+                st.model_cooldowns.insert(
+                    CompactString::const_new("quota_group:pro"),
+                    ModelCooldownEntry {
+                        until_ms: 500,
+                        reason: CompactString::const_new("overloaded_529"),
+                        ladder_step: 99,
+                    },
+                );
+                st.model_group_cooldowns.insert(
+                    CompactString::const_new("carbon_group"),
+                    ModelCooldownEntry {
+                        until_ms: 500,
+                        reason: CompactString::const_new("quota_exhausted"),
+                        ladder_step: 99,
+                    },
+                );
+            }
+
+            for class in [
+                ErrorClass::Overloaded529,
+                ErrorClass::QuotaExhausted,
+                ErrorClass::AuthError,
+                ErrorClass::Timeout,
+                ErrorClass::Server5xx,
+            ] {
+                let fail = FailureReport {
+                    http_status: match class {
+                        ErrorClass::Overloaded529 => 529,
+                        ErrorClass::QuotaExhausted => 429,
+                        ErrorClass::AuthError => 401,
+                        ErrorClass::Timeout => 504,
+                        _ => 502,
+                    },
+                    error_class: class,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    apply_failure(
+                        &lease, &fail, None, &nodes, &pt, &plh, &sink, &delta, &events, 1_000,
+                    ),
+                    FailureVerdict::Recorded
+                );
+            }
+        }
+
+        // Overloaded529 on GeminiEnv scopes to `quota_group:pro` (not bare `lease.model`) and
+        // `cooldown_scope: Some("*")` scopes to node-level cooldown while preserving `quota_exhausted`.
+        {
+            let st = node.inner.lock();
+            assert!(st.model_cooldowns.contains_key("quota_group:pro"));
+            assert!(!st.model_cooldowns.contains_key("gemini-4-carbon"));
+        }
+
+        // `record_healthy_recovery` clears probed/expired `model_group_cooldowns` and records penalty delete.
+        {
+            let mut st = node.inner.lock();
+            st.model_group_cooldowns.insert(
+                CompactString::const_new("pro"),
+                ModelCooldownEntry {
+                    until_ms: 99_000,
+                    reason: CompactString::const_new("quota_exhausted"),
+                    ladder_step: 1,
+                },
+            );
+        }
+        let cleared = record_healthy_recovery(
+            &node_key,
+            &lease.model,
+            Some("pro"),
+            true,
+            None,
+            &node,
+            &delta,
+            2_000,
+        );
+        assert!(cleared);
+        assert!(!node.inner.lock().model_group_cooldowns.contains_key("pro"));
+
+        // `unrest_node` drains `model_group_cooldowns` and emits penalty_delete for the group scope.
+        {
+            let mut st = node.inner.lock();
+            st.model_group_cooldowns.insert(
+                CompactString::const_new("grp_unrest"),
+                ModelCooldownEntry {
+                    until_ms: 88_000,
+                    reason: CompactString::const_new("quota_exhausted"),
+                    ladder_step: 1,
+                },
+            );
+        }
+        let prev = delta.drain(1024, None, false);
+        if prev.batch_id.is_some() {
+            let _ = delta.drain(0, prev.batch_id, true);
+        }
+        let unrest = unrest_node(&nodes, &delta, &events, &node_key, None, false);
+        assert!(unrest.cleared_cooldowns >= 1);
+        let drained = delta.drain(128, None, false);
+        assert!(
+            drained
+                .penalty_deletes
+                .iter()
+                .any(|d| d.node_key == node_key && d.model_scope == "grp_unrest"),
+            "expected penalty delete for model_group_cooldowns key, got {:?}",
+            drained.penalty_deletes
+        );
     }
 }
