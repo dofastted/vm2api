@@ -40,6 +40,79 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms))
 }
 
+test('ConcurrencyCache local mode allows idempotent re-acquire, invalidates batch cache on acquire/release, coerces scope, and caps local map size', async () => {
+  const conc = new ConcurrencyCache(null, {
+    slotTtlSec: 60,
+    batchCacheTtlMs: 5_000,
+  })
+  // Prime 5s batch cache at 0 before acquiring.
+  assert.equal((await conc.getBatchConcurrency('account', ['acc-1'])).get('acc-1'), 0)
+
+  // Acquire must immediately invalidate batch cache for account:acc-1.
+  assert.equal(await conc.acquire('account:acc-1', 'req-1', 1), true)
+  assert.equal((await conc.getBatchConcurrency('account', ['acc-1'])).get('acc-1'), 1)
+
+  // Re-acquiring with the same reqId at maxConcurrency=1 is idempotent; distinct reqId is rejected.
+  assert.equal(await conc.acquire('account:acc-1', 'req-1', 1), true)
+  assert.equal(await conc.acquire('account:acc-1', 'req-2', 1), false)
+
+  // Release must immediately invalidate batch cache back to 0 without waiting 5s.
+  await conc.release('account:acc-1', 'req-1')
+  assert.equal((await conc.getBatchConcurrency('account', ['acc-1'])).get('acc-1'), 0)
+  assert.equal(await conc.acquire('account:acc-1', 'req-2', 1), true)
+  await conc.release('account:acc-1', 'req-2')
+
+  // Non-string scope keys coerce consistently across acquire/refresh/count/release.
+  assert.equal(await conc.acquire(404, 'req-num', 1), true)
+  assert.equal(await conc.refresh('404', 'req-num'), true)
+  assert.equal(await conc.count(404), 1)
+  await conc.release(404, 'req-num')
+  assert.equal(await conc.count('404'), 0)
+
+  // _sweepLocalScopesIfNeeded caps local scope growth at 16_384 entries.
+  const future = Date.now() + 60_000
+  for (let i = 0; i < 16_384; i += 1) {
+    conc.local.set(`synthetic:${i}`, new Map([['r', future]]))
+  }
+  assert.equal(await conc.acquire('account:overflow-guard', 'req-cap', 1), true)
+  assert.equal(conc.local.size, 16_384)
+  assert.equal(conc.local.has('synthetic:0'), false)
+})
+
+test('ConcurrencyCache Redis 8 Lua allows idempotent same-reqId re-acquire and invalidates batch cache on acquire/release', {
+  skip: !REDIS_URL,
+}, async () => {
+  const prefix = `vm2api_conc_idem_${Date.now()}_${Math.floor(Math.random() * 1e5)}:`
+  const client = new MultiTierCacheClient({
+    redisConfig: {
+      url: REDIS_URL,
+      keyPrefix: prefix,
+      connectTimeout: 3000,
+      commandTimeout: 2000,
+      maxRetriesPerRequest: 1,
+    },
+  })
+  try {
+    await client.connect()
+    assert.equal(client.hasRedis, true)
+    const conc = new ConcurrencyCache(client, {
+      slotTtlSec: 60,
+      batchCacheTtlMs: 5_000,
+    })
+    assert.equal((await conc.getBatchConcurrency('account', ['acc-1'])).get('acc-1'), 0)
+    assert.equal(await conc.acquire('account:acc-1', 'req-1', 1), true)
+    assert.equal((await conc.getBatchConcurrency('account', ['acc-1'])).get('acc-1'), 1)
+    assert.equal(await conc.acquire('account:acc-1', 'req-1', 1), true)
+    assert.equal(await conc.acquire('account:acc-1', 'req-2', 1), false)
+    await conc.release('account:acc-1', 'req-1')
+    assert.equal((await conc.getBatchConcurrency('account', ['acc-1'])).get('acc-1'), 0)
+    assert.equal(await conc.acquire('account:acc-1', 'req-2', 1), true)
+    await conc.release('account:acc-1', 'req-2')
+  } finally {
+    await client.close()
+  }
+})
+
 test('Redis 8 L1+L2 hits, Lua atomic billing deduction, ZSET TIME concurrency slots, and Pub/Sub cross-instance invalidation', {
   skip: !REDIS_URL,
 }, async () => {

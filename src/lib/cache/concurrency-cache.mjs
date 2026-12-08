@@ -18,10 +18,10 @@ const STICKY_PREFIX = 'sticky:'
 const DEFAULT_TTL_SEC = 300
 const DEFAULT_STICKY_TTL_MS = 3_600_000
 const DEFAULT_BATCH_CACHE_TTL_MS = 200
+const MAX_LOCAL_SCOPE_ENTRIES = 16_384
 const MAX_LOCAL_RPM_ENTRIES = 16_384
 const MAX_LOCAL_STICKY_ENTRIES = 16_384
 const MAX_BATCH_CACHE_ENTRIES = 16_384
-
 const ACQUIRE_SLOT_LUA = `
 local t = redis.call('TIME')
 local now = tonumber(t[1])
@@ -31,6 +31,12 @@ local reqId = ARGV[3]
 local scope = ARGV[4]
 
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - ttl)
+if redis.call('ZSCORE', KEYS[1], reqId) ~= false then
+  redis.call('ZADD', KEYS[1], now, reqId)
+  redis.call('EXPIRE', KEYS[1], ttl + 60)
+  redis.call('SADD', KEYS[2], scope)
+  return 1
+end
 local count = redis.call('ZCARD', KEYS[1])
 if count < maxSlots then
   redis.call('ZADD', KEYS[1], now, reqId)
@@ -94,6 +100,25 @@ export class ConcurrencyCache {
     this._batchCache.clear()
   }
 
+  _invalidateScopeBatchCache(scope) {
+    if (!this._batchCache.size || !scope) return
+    const prefix = `${scope}:`
+    for (const key of this._batchCache.keys()) {
+      if (key.startsWith(prefix)) this._batchCache.delete(key)
+    }
+  }
+
+  _sweepLocalScopesIfNeeded(now = Date.now()) {
+    if (this.local.size < MAX_LOCAL_SCOPE_ENTRIES) return
+    for (const scope of [...this.local.keys()]) {
+      this._pruneLocal(scope, now)
+    }
+    while (this.local.size >= MAX_LOCAL_SCOPE_ENTRIES) {
+      const oldest = this.local.keys().next().value
+      if (oldest === undefined) break
+      this.local.delete(oldest)
+    }
+  }
   _putBatchCache(prefix, ttl, id, count, cacheTtlMs, now) {
     if (cacheTtlMs <= 0) return
     const key = `${prefix}${id}:${ttl}`
@@ -139,50 +164,64 @@ export class ConcurrencyCache {
   async acquire(scope, reqId, maxConcurrency, ttlSec = this.slotTtlSec) {
     const limit = Math.max(1, Number(maxConcurrency) || 1)
     const ttl = Math.max(5, Number(ttlSec) || this.slotTtlSec)
+    const cleanScope = String(scope)
     if (this.cache?.hasRedis) {
       const res = await this.cache.evalLua(
         ACQUIRE_SLOT_LUA,
-        [`${SLOT_PREFIX}${scope}`, ACTIVE_INDEX_KEY],
-        [String(ttl), String(limit), String(reqId), String(scope)],
+        [`${SLOT_PREFIX}${cleanScope}`, ACTIVE_INDEX_KEY],
+        [String(ttl), String(limit), String(reqId), cleanScope],
       )
-      if (res != null) return Number(res) === 1
+      if (res != null) {
+        const ok = Number(res) === 1
+        if (ok) this._invalidateScopeBatchCache(cleanScope)
+        return ok
+      }
     }
 
     const now = Date.now()
-    let map = this._pruneLocal(scope, now)
+    let map = this._pruneLocal(cleanScope, now)
     if (!map) {
+      this._sweepLocalScopesIfNeeded(now)
       map = new Map()
-      this.local.set(scope, map)
+      this.local.set(cleanScope, map)
     }
     if (map.has(reqId) || map.size < limit) {
       map.set(reqId, now + ttl * 1000)
+      this._invalidateScopeBatchCache(cleanScope)
       return true
     }
     return false
   }
 
   async release(scope, reqId) {
+    const cleanScope = String(scope)
     if (this.cache?.hasRedis) {
       await this.cache.evalLua(
         RELEASE_SLOT_LUA,
-        [`${SLOT_PREFIX}${scope}`, ACTIVE_INDEX_KEY],
-        [String(reqId), String(scope)],
+        [`${SLOT_PREFIX}${cleanScope}`, ACTIVE_INDEX_KEY],
+        [String(reqId), cleanScope],
       )
     }
-    const map = this.local.get(scope)
+    const map = this.local.get(cleanScope)
     if (map) {
       map.delete(reqId)
-      if (map.size === 0) this.local.delete(scope)
+      if (map.size === 0) this.local.delete(cleanScope)
     }
+    this._invalidateScopeBatchCache(cleanScope)
   }
 
   async refresh(scope, reqId, ttlSec = this.slotTtlSec) {
     const ttl = Math.max(5, Number(ttlSec) || this.slotTtlSec)
+    const cleanScope = String(scope)
     if (this.cache?.hasRedis) {
-      const res = await this.cache.evalLua(REFRESH_SLOT_LUA, [`${SLOT_PREFIX}${scope}`], [String(ttl), String(reqId)])
+      const res = await this.cache.evalLua(
+        REFRESH_SLOT_LUA,
+        [`${SLOT_PREFIX}${cleanScope}`],
+        [String(ttl), String(reqId)],
+      )
       if (res != null) return Number(res) === 1
     }
-    const map = this.local.get(scope)
+    const map = this.local.get(cleanScope)
     if (map?.has(reqId)) {
       map.set(reqId, Date.now() + ttl * 1000)
       return true
@@ -192,11 +231,12 @@ export class ConcurrencyCache {
 
   async count(scope, ttlSec = this.slotTtlSec) {
     const ttl = Math.max(5, Number(ttlSec) || this.slotTtlSec)
+    const cleanScope = String(scope)
     if (this.cache?.hasRedis) {
-      const res = await this.cache.evalLua(COUNT_SLOTS_LUA, [`${SLOT_PREFIX}${scope}`], [String(ttl)])
+      const res = await this.cache.evalLua(COUNT_SLOTS_LUA, [`${SLOT_PREFIX}${cleanScope}`], [String(ttl)])
       if (res != null) return Number(res) || 0
     }
-    const map = this._pruneLocal(scope)
+    const map = this._pruneLocal(cleanScope)
     return map ? map.size : 0
   }
 
