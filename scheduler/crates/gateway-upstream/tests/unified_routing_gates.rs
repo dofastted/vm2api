@@ -226,6 +226,7 @@ fn build_runner(fleet: Arc<LiveRoutingFleetStore>) -> (Arc<SchedulerEngine>, Fai
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     let fleet_trait: Arc<dyn FleetSnapshotStore> = fleet;
