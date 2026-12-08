@@ -694,7 +694,7 @@ fn format_live_inflight_json(req_id: &str, meta: &InflightMeta, started_at_ms: u
         .or(meta.outbound_session_id.as_deref());
     serde_json::json!({
         "request_id": req_id,
-        "log_mode": "normal",
+        "log_mode": meta.log_mode.as_deref().unwrap_or("normal"),
         "method": meta.method.as_deref(),
         "path": meta.path.as_deref(),
         "endpoint": meta.path.as_deref(),
@@ -2878,10 +2878,12 @@ mod tests {
             path: Some(CompactString::from("/v1/messages")),
             user_agent: Some("claude-cli/2.1.337".to_owned()),
             client_ip: Some(CompactString::from("203.0.113.5")),
+            log_mode: Some(CompactString::from("debug")),
         };
         let raw = format_live_inflight_json("gw_live_1", &meta, meta.started_at_ms);
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["request_id"], "gw_live_1");
+        assert_eq!(v["log_mode"], "debug");
         assert_eq!(v["in_flight"], true);
         assert_eq!(v["phase"], "streaming");
         assert_eq!(v["attempt_count"], 2);

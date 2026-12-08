@@ -966,6 +966,8 @@ pub struct InflightMeta {
     pub user_agent: Option<String>,
     #[serde(default)]
     pub client_ip: Option<CompactString>,
+    #[serde(default)]
+    pub log_mode: Option<CompactString>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
