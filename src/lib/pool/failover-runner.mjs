@@ -229,7 +229,7 @@ function attemptDiagnostics(result, { includeError = true, policy = null } = {})
           explicitCode: result?.body?.error?.code,
           upstreamType: errFields?.upstream_type,
           subCategory: errFields?.error_details?.sub_category,
-          fallbackCode: result?.status === 503 ? policy?.reason : null,
+          fallbackCode: result?.status === 503 || policy?.reason === 'runtime_queue_timeout' ? policy?.reason : null,
         })
       : null
   return {
@@ -402,10 +402,14 @@ function attemptUpstreamStatus(result) {
   return result?.providerResult?.http_status ?? result?.upstreamStatus ?? result?.status ?? null
 }
 
+function isZeroExecutionSlotBusyReason(reason) {
+  return reason === 'slot_busy' || reason === 'runtime_queue_full' || reason === 'runtime_queue_timeout'
+}
+
 function buildRustFailureReport(result, policy, error = null, { selected = null, proxyPool = null } = {}) {
   const httpStatus = Number(result?.status ?? error?.status ?? 0) || 0
-  const sub503 =
-    httpStatus === 503
+  const rawSub503 =
+    httpStatus === 503 || httpStatus === 504
       ? classify503Subcategory({
           status: httpStatus,
           body: result?.body,
@@ -416,6 +420,7 @@ function buildRustFailureReport(result, policy, error = null, { selected = null,
           policyReason: policy?.reason,
         })
       : null
+  const sub503 = httpStatus === 503 || rawSub503?.source === 'local_kernel_queue' ? rawSub503 : null
   const rawCode = String(sub503?.subCategory || result?.body?.error?.code || policy?.reason || error?.code || '').trim()
   const rawMsg = String(sub503?.rootCause || result?.body?.error?.message || error?.message || '').trim()
   const isCommittedTailTimeout =
@@ -1367,7 +1372,7 @@ export class FailoverRunner {
 
       // keep_session_home: the home never hands the transcript to another node.
       if (!committedNow && isHome(selected)) {
-        if (policy?.reason === 'slot_busy') {
+        if (isZeroExecutionSlotBusyReason(policy?.reason)) {
           // Nothing ran: wait for the home kernel instead of spilling.
           const maxWait = Number(this.config.home_slot_busy_max_wait_ms) || 0
           const waitedOut = maxWait > 0 && Date.now() - startedAt >= maxWait
@@ -1550,7 +1555,7 @@ export class FailoverRunner {
       }
 
       excludedNodeKeys.add(currentNodeKey)
-      budget.noteSwitch(selected.accountId, selected.vmId, { spill: policy?.reason === 'slot_busy' })
+      budget.noteSwitch(selected.accountId, selected.vmId, { spill: isZeroExecutionSlotBusyReason(policy?.reason) })
       activeLeaseId = switched.lease_id
       activeSelected = this.#resolveSelected(switched, { model, quotaRequest })
       activeCommitted = false
