@@ -22,7 +22,12 @@ import { sanitizeCragEnv } from '../protocol/crag-whitelist.mjs'
 import { deriveAccountSlotSessionId } from '../identity/tool-id-mapping.mjs'
 import { getSlotSessionEpoch } from '../protocol/issued-tool-replay.mjs'
 import { sealClaudeCodeCch } from '../identity/cch.mjs'
-import { canRefreshCredential, credentialModeFromOauth, isApiKeyMode } from '../oauth/credential-mode.mjs'
+import {
+  canRefreshCredential,
+  credentialModeFromOauth,
+  isAnySetupTokenMode,
+  isApiKeyMode,
+} from '../oauth/credential-mode.mjs'
 import { isCrsMock, writeCrsTrace, mockCrsPayload, emitMockSse } from './crs-mock.mjs'
 import {
   classifyCredentialRefresh,
@@ -985,6 +990,31 @@ function gateCragBody(body, print, health, isolated = false, dropSampling = fals
   return out
 }
 
+function extractNonVerifiedSubagentHeaders(reqHeaders, { sessionIdSeed = null, vmId = null, slotEpoch = 0 } = {}) {
+  if (!reqHeaders || typeof reqHeaders !== 'object') return undefined
+  const cleanParent = sanitizeCallerHeaderValue(
+    headerValueCaseInsensitive(reqHeaders, 'x-claude-code-parent-session-id'),
+    256,
+  )
+  if (!cleanParent) return undefined
+  const seed = typeof sessionIdSeed === 'string' && sessionIdSeed.trim() ? sessionIdSeed.trim() : ''
+  const out = {
+    'x-claude-code-parent-session-id': seed
+      ? deriveAccountSlotSessionId({
+          sessionIdSeed: seed,
+          clientSessionId: cleanParent,
+          vmId,
+          slotEpoch,
+        })
+      : cleanParent,
+  }
+  for (const classKey of ['x-claude-code-request-class', 'x-claude-1p-request-class']) {
+    const val = sanitizeCallerHeaderValue(headerValueCaseInsensitive(reqHeaders, classKey), 64)
+    if (val && val.toLowerCase() === 'subagent') out[classKey] = 'subagent'
+  }
+  return out
+}
+
 function stripClientNonCcHeaders(reqHeaders) {
   if (!reqHeaders || typeof reqHeaders !== 'object') return reqHeaders
   const out = {}
@@ -1097,6 +1127,8 @@ export function prepareWorkerPayload({
             persistedVmEpoch: Number(exec?.vm?.slot_epoch) || 0,
           })
         : 0
+  const credentialMode = credentialModeFromOauth(exec?.vm?.claude || {})
+  const oauthHeaderLane = !isAnySetupTokenMode(credentialMode) && !isApiKeyMode(credentialMode)
   const rawCallerHeaders =
     print && verifiedOfficial
       ? extractCragCallerHeaders(reqHeaders, {
@@ -1105,7 +1137,13 @@ export function prepareWorkerPayload({
           vmId: slotVmId,
           slotEpoch: resolvedSlotEpoch,
         })
-      : undefined
+      : oauthHeaderLane
+        ? extractNonVerifiedSubagentHeaders(reqHeaders, {
+            sessionIdSeed: slotSessionSeed,
+            vmId: slotVmId,
+            slotEpoch: resolvedSlotEpoch,
+          })
+        : undefined
   const callerHeaders =
     rawCallerHeaders && !strictCrag
       ? purifyCragCallerHeaders(rawCallerHeaders, {
@@ -1142,7 +1180,7 @@ export function prepareWorkerPayload({
         (body?.crag_prompt_spec != null && body.crag_prompt_spec?.passthrough !== true))
     const headerReq = !verifiedOfficial || nonPassthroughHeadless ? stripClientNonCcHeaders(reqHeaders) : reqHeaders
     headers = prepareOutboundHeaders(headerReq, exec?.homeDir, identity, canonicalBody?.model || '', {
-      credentialMode: credentialModeFromOauth(exec?.vm?.claude || {}),
+      credentialMode,
       routing,
       want1m: want1m === true,
       officialTraffic: verifiedOfficial && !nonPassthroughHeadless,
@@ -1152,7 +1190,8 @@ export function prepareWorkerPayload({
         if (nonPassthroughHeadless && k === 'user-agent') continue
         headers[k] = v
       }
-    } else if (slotSessionSeed) {
+    }
+    if (slotSessionSeed) {
       const identitySession = sanitizeCallerHeaderValue(identity?.callerSessionId, 512)
       const bodySession = sanitizeCallerHeaderValue(
         extractSessionIdFromBodyMetadata(canonicalBody) || extractSessionIdFromBodyMetadata(body),
@@ -1160,6 +1199,7 @@ export function prepareWorkerPayload({
       )
       const cleanOutboundSid = sanitizeCallerHeaderValue(outboundSessionId, 512)
       for (const hdrName of ['x-claude-code-session-id', 'x-claude-code-parent-session-id']) {
+        if (callerHeaders && Object.hasOwn(callerHeaders, hdrName)) continue
         const existingVal = headerValueCaseInsensitive(headers, hdrName)
         const cleanVal = sanitizeCallerHeaderValue(existingVal, 512)
         if (!cleanVal) continue

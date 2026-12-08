@@ -308,12 +308,7 @@ export function createOutboundSlotSseRewriter(slotRewrite) {
           blockTypes.set(idx, block.type)
           if (cwdMapper) streamRewriters.set(idx, cwdMapper.createSseStreamRewriter())
           if (block.type !== 'thinking' && block.type !== 'redacted_thinking') {
-            if (typeof block.id === 'string') {
-              block.id = unmapToolUseIdFromAccount(profile.tool_id_seed, block.id)
-            }
-            if (typeof block.parent_tool_use_id === 'string') {
-              block.parent_tool_use_id = unmapToolUseIdFromAccount(profile.tool_id_seed, block.parent_tool_use_id)
-            }
+            rewriteResponseToolIds(block, profile.tool_id_seed)
             if (block.type === 'text' && typeof block.text === 'string' && block.text) {
               const rw = streamRewriters.get(idx)
               let nextText = rw ? rw.pushTextDelta(block.text) : block.text

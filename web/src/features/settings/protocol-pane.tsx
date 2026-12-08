@@ -1,3 +1,4 @@
+import { useQuery } from '@tanstack/react-query'
 import {
   SESSION_IDLE_TTL_SECONDS_DEFAULT,
   SESSION_IDLE_TTL_SECONDS_MAX,
@@ -33,6 +34,7 @@ import {
   thinkingDisplayFromCompat,
   toolResultPruneCacheMibFromCompat,
 } from './protocol-authority'
+import { outboundProfileQueryOptions } from './queries'
 import { ChipGroup, PaneSection, StepperSetting } from './scheduler-controls'
 
 type Block = Record<string, unknown>
@@ -97,6 +99,12 @@ export function ProtocolPane({
     !Array.isArray(compat.blocked_clients)
       ? (compat.blocked_clients as Record<string, unknown>)
       : {}
+  const outboundQuery = useQuery(outboundProfileQueryOptions())
+  const lockedCliVersion =
+    outboundQuery.data?.profile?.cli_version?.trim() || ''
+  const lockedVersionLabel = lockedCliVersion
+    ? `当前锁定版本（${lockedCliVersion}）`
+    : '当前锁定版本'
   return (
     <div className='space-y-4'>
       <PaneSection
@@ -146,8 +154,8 @@ export function ProtocolPane({
             label='官方 Claude Code 家族透传'
             desc={
               compat.official_cc_passthrough === true
-                ? '开：仅在非固定官方档（如 zero / custom / 池 passthrough）或豁免分类器下保留入站 system；在 official / official_full 档下始终剥离入站计费头与官方前缀并固定替换为 2.1.321 官方提示词。'
-                : '关：官方家族也套用协议里的 system 档；在 official / official_full 档下始终固定替换为 2.1.321 官方提示词。'
+                ? `开：仅在非固定官方档（如 zero / custom / 池 passthrough）或豁免分类器下保留入站 system；在 official / official_full 档下始终剥离入站计费头与官方前缀并固定替换为${lockedVersionLabel}官方提示词。`
+                : `关：官方家族也套用协议里的 system 档；在 official / official_full 档下始终固定替换为${lockedVersionLabel}官方提示词。`
             }
           >
             <Switch
