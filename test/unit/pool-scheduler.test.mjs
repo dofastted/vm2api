@@ -186,7 +186,8 @@ test('normalizePoolRouting and PoolScheduler.reloadConfig clamp timeouts and rep
   // sticky_wait_timeout_ms is dead since M3 (Rust spills immediately): stored values pass through unclamped.
   assert.equal(pool.config.sticky_wait_timeout_ms, 500)
   assert.equal(Object.hasOwn(pool.config, 'heartbeat_stale_ms'), false)
-  assert.equal(pool.config.fallback_wait_timeout_ms, 120000)
+  assert.equal(pool.config.fallback_wait_timeout_ms, 300000)
+  assert.equal(normalizePoolRouting({ fallback_wait_timeout_ms: 300000 }).fallback_wait_timeout_ms, 300000)
   assert.equal(pool.config.queue_max, 999)
   assert.equal(pool.snapshot().engine, 'rust')
   assert.equal(pool.planner, undefined, 'legacy SeatPlanner must remain removed')
