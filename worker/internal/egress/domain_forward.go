@@ -154,11 +154,19 @@ func (t *domainTable) evictLocked() {
 	var oldestIP string
 	var oldest time.Time
 	for ip, names := range t.byIP {
+		if len(names) == 0 {
+			delete(t.byIP, ip)
+			return
+		}
+		var maxExpires time.Time
 		for _, expires := range names {
-			if oldestIP == "" || expires.Before(oldest) {
-				oldestIP = ip
-				oldest = expires
+			if maxExpires.IsZero() || expires.After(maxExpires) {
+				maxExpires = expires
 			}
+		}
+		if oldestIP == "" || maxExpires.Before(oldest) || (maxExpires.Equal(oldest) && ip < oldestIP) {
+			oldestIP = ip
+			oldest = maxExpires
 		}
 	}
 	if oldestIP != "" {
