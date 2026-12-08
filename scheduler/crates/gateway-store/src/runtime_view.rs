@@ -825,14 +825,36 @@ pub fn parse_vm_runtime_record(
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
+    // Parity with `kvmGuestId` in `src/lib/vm/crag-license.mjs`: prefer `fingerprint.guest_machine_id`
+    // over legacy `fingerprint.machine_id` so KVM slots with a stale `machine_id` do not trigger
+    // false `license_binding_mismatch` denials.
     let fingerprint_machine_id = obj
         .get("fingerprint")
-        .and_then(|f| f.get("machine_id"))
-        .and_then(|v| v.as_str())
-        .or_else(|| {
-            obj.get("machine_profile")
-                .and_then(|m| m.get("machine_id"))
+        .and_then(|f| {
+            f.get("guest_machine_id")
                 .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    f.get("machine_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+        })
+        .or_else(|| {
+            obj.get("machine_profile").and_then(|m| {
+                m.get("guest_machine_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        m.get("machine_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+            })
         })
         .map(CompactString::from);
 
@@ -1516,6 +1538,37 @@ mod tests {
             Some(Path::new(
                 "/opt/vm2api/vms/vm-codex-02/run/codex-kernel.sock"
             ))
+        );
+    }
+
+    #[test]
+    fn parse_vm_runtime_record_prefers_guest_machine_id_over_legacy_machine_id() {
+        let root = Path::new("/opt/vm2api");
+        let raw = serde_json::json!({
+            "id": "vm-10",
+            "status": "running",
+            "fingerprint": {
+                "machine_id": "86a3d364000000000000000000000000",
+                "guest_machine_id": "91a02985000000000000000000000000"
+            }
+        });
+        let rec = parse_vm_runtime_record(root, &raw).expect("vm record");
+        assert_eq!(
+            rec.fingerprint_machine_id.as_deref(),
+            Some("91a02985000000000000000000000000")
+        );
+
+        let legacy_only = serde_json::json!({
+            "id": "vm-legacy",
+            "status": "running",
+            "fingerprint": {
+                "machine_id": "86a3d364000000000000000000000000"
+            }
+        });
+        let rec2 = parse_vm_runtime_record(root, &legacy_only).expect("legacy vm record");
+        assert_eq!(
+            rec2.fingerprint_machine_id.as_deref(),
+            Some("86a3d364000000000000000000000000")
         );
     }
 }
