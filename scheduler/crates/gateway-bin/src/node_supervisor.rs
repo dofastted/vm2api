@@ -6,7 +6,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{Notify, broadcast};
 use tracing::{info, warn};
@@ -16,6 +16,7 @@ const MAX_RESTART_BACKOFF_MS: u64 = 5_000;
 const HEALTHY_UPTIME_RESET_THRESHOLD: Duration = Duration::from_secs(10);
 const STDOUT_DRAIN_GRACE: Duration = Duration::from_millis(200);
 const SIGKILL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_STDOUT_LINE_BYTES: usize = 256 * 1024;
 #[derive(Clone, Debug)]
 pub struct NodeEvent {
     pub name: String,
@@ -145,11 +146,22 @@ impl NodeSupervisor {
                         let stdout_task = child.stdout.take().map(|stdout| {
                             let ev_tx = tx.clone();
                             tokio::spawn(async move {
-                                let mut lines = BufReader::new(stdout).lines();
-                                while let Ok(Some(line)) = lines.next_line().await {
-                                    if let Some(ev) = parse_node_json_event(&line) {
-                                        let _ = ev_tx.send(ev);
-                                    } else if !line.is_empty() {
+                                let mut reader = BufReader::new(stdout);
+                                let mut scratch = Vec::with_capacity(1024);
+                                while let Ok(Some((line, truncated))) = read_bounded_lossy_line(
+                                    &mut reader,
+                                    &mut scratch,
+                                    MAX_STDOUT_LINE_BYTES,
+                                )
+                                .await
+                                {
+                                    if !truncated {
+                                        if let Some(ev) = parse_node_json_event(&line) {
+                                            let _ = ev_tx.send(ev);
+                                            continue;
+                                        }
+                                    }
+                                    if !line.is_empty() {
                                         eprintln!("[node] {line}");
                                     }
                                 }
@@ -294,6 +306,56 @@ pub fn parse_node_json_event(line: &str) -> Option<NodeEvent> {
     Some(NodeEvent { name, raw: val })
 }
 
+async fn read_bounded_lossy_line<R>(
+    reader: &mut R,
+    scratch: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Option<(String, bool)>>
+where
+    R: AsyncBufRead + Unpin,
+{
+    scratch.clear();
+    let mut truncated = false;
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            if scratch.is_empty() && !truncated {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
+            if !truncated {
+                let remaining = max_bytes.saturating_sub(scratch.len());
+                let take = nl_pos.min(remaining);
+                scratch.extend_from_slice(&buf[..take]);
+                if nl_pos > remaining {
+                    truncated = true;
+                }
+            }
+            reader.consume(nl_pos + 1);
+            break;
+        }
+        let len = buf.len();
+        if !truncated {
+            let remaining = max_bytes.saturating_sub(scratch.len());
+            let take = len.min(remaining);
+            scratch.extend_from_slice(&buf[..take]);
+            if len > remaining {
+                truncated = true;
+            }
+        }
+        reader.consume(len);
+    }
+    if !truncated && scratch.last() == Some(&b'\r') {
+        scratch.pop();
+    }
+    Ok(Some((
+        String::from_utf8_lossy(scratch).into_owned(),
+        truncated,
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,6 +424,49 @@ mod tests {
         assert!(
             !alive,
             "SIGKILLed child process must be reaped before shutdown returns"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_stdout_reader_survives_non_utf8_and_caps_oversized_lines() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"bad \xff\xfe bytes\r\n");
+        payload.extend_from_slice(&[b'x'; 200]);
+        payload.push(b'\n');
+        payload.extend_from_slice(b"{\"event\":\"handover-released\",\"ok\":true}\n");
+
+        let mut reader = BufReader::with_capacity(32, payload.as_slice());
+        let mut scratch = Vec::new();
+
+        let (l1, t1) = read_bounded_lossy_line(&mut reader, &mut scratch, 64)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!t1);
+        assert!(l1.starts_with("bad "));
+        assert!(l1.ends_with(" bytes"));
+
+        let (l2, t2) = read_bounded_lossy_line(&mut reader, &mut scratch, 64)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(t2);
+        assert_eq!(l2.len(), 64);
+
+        let (l3, t3) = read_bounded_lossy_line(&mut reader, &mut scratch, 64)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!t3);
+        let ev =
+            parse_node_json_event(&l3).expect("JSON event after non-UTF-8 and overflow must parse");
+        assert_eq!(ev.name, "handover-released");
+
+        assert!(
+            read_bounded_lossy_line(&mut reader, &mut scratch, 64)
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 }

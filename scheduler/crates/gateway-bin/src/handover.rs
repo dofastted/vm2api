@@ -271,10 +271,11 @@ impl HandoverCoordinator {
 
     /// Format exact stdout JSON lines watched by `deploy/bluegreen/bg-deploy.sh`.
     pub fn format_event(event: &str, include_ok: bool) -> String {
+        let encoded = serde_json::to_string(event).unwrap_or_else(|_| "\"\"".to_owned());
         if include_ok {
-            format!(r#"{{"event":"{event}","ok":true}}"#)
+            format!(r#"{{"event":{encoded},"ok":true}}"#)
         } else {
-            format!(r#"{{"event":"{event}"}}"#)
+            format!(r#"{{"event":{encoded}}}"#)
         }
     }
 
@@ -341,14 +342,37 @@ impl HandoverCoordinator {
     }
 
     #[cfg(unix)]
+    fn flock_retry_eintr(fd: i32, op: i32) -> std::io::Result<()> {
+        loop {
+            // SAFETY: `fd` is an open directory/lock descriptor owned by the coordinator or dup'd from it.
+            let rc = unsafe { libc::flock(fd, op) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    #[cfg(unix)]
+    fn dup_lock_fd_cloexec(fd: i32) -> std::io::Result<i32> {
+        // SAFETY: `F_DUPFD_CLOEXEC` duplicates an open fd onto the same open file description (OFD)
+        // so `flock(2)` in `spawn_blocking` locks the coordinator's OFD without risking fd reuse on cancel.
+        let dup_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(dup_fd)
+    }
+
+    #[cfg(unix)]
     pub fn unlock_bootstrap_fd(&self) -> std::io::Result<()> {
         let fd = self.lock_fd.load(Ordering::Acquire);
         if fd >= 0 {
-            // SAFETY: `fd` is owned by PID 1 (`VM2API_BOOTSTRAP_LOCK_FD` or opened `data_dir`).
-            let rc = unsafe { libc::flock(fd, libc::LOCK_UN) };
-            if rc != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
+            Self::flock_retry_eintr(fd, libc::LOCK_UN)?;
         }
         Ok(())
     }
@@ -356,12 +380,7 @@ impl HandoverCoordinator {
     #[cfg(unix)]
     pub fn lock_bootstrap_fd_exclusive(&self) -> std::io::Result<()> {
         let fd = self.ensure_lock_fd()?;
-        // SAFETY: `fd` is an open directory fd on `data_dir`.
-        let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
+        Self::flock_retry_eintr(fd, libc::LOCK_EX)
     }
 
     /// Blue-green Step 2 (`SIGUSR1`):
@@ -476,9 +495,33 @@ impl HandoverCoordinator {
         }
         #[cfg(unix)]
         {
-            if let Err(e) = self.lock_bootstrap_fd_exclusive() {
-                warn!(error = %e, "failed to acquire exclusive data_dir flock on SIGUSR2");
-                return false;
+            let fd = match self.ensure_lock_fd().and_then(Self::dup_lock_fd_cloexec) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    warn!(error = %e, "failed to prepare data_dir lock fd on SIGUSR2");
+                    return false;
+                }
+            };
+            let lock_res = tokio::task::spawn_blocking(move || {
+                let res = Self::flock_retry_eintr(fd, libc::LOCK_EX);
+                // SAFETY: `fd` was created by `dup_lock_fd_cloEXEC` above and shares the coordinator's OFD,
+                // so closing `fd` keeps the `flock` held on `self.lock_fd` until `unlock_bootstrap_fd`/Drop.
+                unsafe {
+                    let _ = libc::close(fd);
+                }
+                res
+            })
+            .await;
+            match lock_res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    warn!(error = %e, "failed to acquire exclusive data_dir flock on SIGUSR2");
+                    return false;
+                }
+                Err(e) => {
+                    warn!(error = %e, "join error acquiring exclusive data_dir flock on SIGUSR2");
+                    return false;
+                }
             }
         }
         if let Some(sup) = node {
@@ -733,6 +776,92 @@ mod tests {
         assert_eq!(fd_dev_ino(ext_fd), Some(target_id));
         unsafe {
             let _ = libc::close(ext_fd);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn format_event_escapes_special_chars_while_preserving_exact_wire_format() {
+        assert_eq!(
+            HandoverCoordinator::format_event("handover-released", true),
+            r#"{"event":"handover-released","ok":true}"#
+        );
+        assert_eq!(
+            HandoverCoordinator::format_event("standby-activated", false),
+            r#"{"event":"standby-activated"}"#
+        );
+        let escaped = HandoverCoordinator::format_event("ev\"quote\nline", true);
+        let parsed: serde_json::Value = serde_json::from_str(&escaped).expect("must be valid JSON");
+        assert_eq!(parsed["event"], "ev\"quote\nline");
+        assert_eq!(parsed["ok"], true);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn handle_sigusr2_acquires_contended_flock_without_blocking_tokio_runtime() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "kin-handover-sigusr2-flock-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let c_path = CString::new(tmp.as_os_str().as_bytes()).unwrap();
+
+        let holder_fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(holder_fd >= 0);
+        assert_eq!(
+            unsafe { libc::flock(holder_fd, libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+
+        let unlocker = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            unsafe {
+                let _ = libc::flock(holder_fd, libc::LOCK_UN);
+                let _ = libc::close(holder_fd);
+            }
+        });
+
+        let coord =
+            HandoverCoordinator::with_options(GatewayRole::Standby, None, tmp.clone(), true, 1_000);
+        let activated = tokio::time::timeout(Duration::from_secs(2), coord.handle_sigusr2(None))
+            .await
+            .expect("handle_sigusr2 must not block current-thread Tokio timer/unlocker");
+        unlocker.await.unwrap();
+        assert!(activated);
+        assert_eq!(coord.role(), GatewayRole::Leader);
+
+        // Verify exclusive lock remains held on coordinator's OFD after `dup_fd` closed.
+        let probe_fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(probe_fd >= 0);
+        assert_ne!(
+            unsafe { libc::flock(probe_fd, libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        coord.unlock_bootstrap_fd().unwrap();
+        assert_eq!(
+            unsafe { libc::flock(probe_fd, libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        unsafe {
+            let _ = libc::flock(probe_fd, libc::LOCK_UN);
+            let _ = libc::close(probe_fd);
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }
