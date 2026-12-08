@@ -244,8 +244,8 @@ test('every shipped PostgreSQL migration classifies without throwing', () => {
   }
 })
 
-test('026_dashboard_cost_breakdown_and_account_rollup.sql is strictly blue-green additive at 5M rows', () => {
-  const migName = '026_dashboard_cost_breakdown_and_account_rollup.sql'
+test('027_dashboard_cost_breakdown_and_account_rollup.sql is strictly blue-green additive at 5M rows', () => {
+  const migName = '027_dashboard_cost_breakdown_and_account_rollup.sql'
   const sql = fs.readFileSync(path.join(PG_MIG_DIR, migName), 'utf8')
   const stmts = splitStatements(sql)
   assert.equal(stmts.length, 10, '8 single-action ADD COLUMN + 1 CREATE TABLE + 1 CREATE INDEX')
@@ -386,8 +386,8 @@ test('CLI inspects live PostgreSQL 18 pg-migrations and enforces additive, row-l
       assert.equal(newTblRes.status, 0, newTblRes.stdout + newTblRes.stderr)
       assert.equal(JSON.parse(newTblRes.stdout).additive, true)
 
-      // Shipped 026 migration must exit 0 via live CLI even with existing large hourly/daily tables and maxRows=0
-      const mig026Name = '026_dashboard_cost_breakdown_and_account_rollup.sql'
+      // Shipped 027 migration must exit 0 via live CLI even with existing large hourly/daily tables and maxRows=0
+      const mig026Name = '027_dashboard_cost_breakdown_and_account_rollup.sql'
       const mig026Client = new pg.Client({ connectionString: schemaUrl })
       await mig026Client.connect()
       try {

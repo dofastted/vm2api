@@ -33,6 +33,7 @@ import {
   DASHBOARD_ROLLUP_SCHEMA_VERSION_KEY,
   _resetAggregatorIdleState,
   markDashboardUsageDirty,
+  readDashboardRollupStateAsync,
   resetWatermarkBefore,
   runDashboardAggregation,
 } from '../../src/lib/db/pg/dashboard-aggregator.mjs'
@@ -1476,7 +1477,7 @@ test('Phase 4 PG18 regressions: SQL health buckets, coverageMetaCache, aggregate
   })
 })
 
-test('Phase 5 rollup: migration 026, chunked backfill, totalsAsync & billingStatsAsync parity, pruning, negative clamp, async cost backfill, and PG18 JIT safety', {
+test('Phase 5 rollup: migration 027, chunked backfill, totalsAsync & billingStatsAsync parity, pruning, negative clamp, async cost backfill, F02 rollback safety, and PG18 JIT safety', {
   skip: !PG_URL,
 }, async () => {
   await withTestSchema(PG_URL, async (schemaUrl) => {
@@ -2071,6 +2072,33 @@ test('Phase 5 rollup: migration 026, chunked backfill, totalsAsync & billingStat
       } finally {
         expClient.release()
       }
+      // 9. F02 blue-green rollback+re-upgrade safety: simulating an older v1 binary advancing the
+      //    shared watermark past `dashboard_rollup_v2_watermark` MUST immediately flip `ready=false`
+      //    (forcing safe raw fallback) and trigger automatic catch-up on the next v2 tick.
+      const futureIso = '2026-07-10T16:30:00.000Z'
+      await pool.query(
+        "UPDATE usage_dashboard_aggregation_watermark SET last_aggregated_at = $1, last_aggregated_id = 'v1_rollback_row' WHERE id = 1",
+        [futureIso],
+      )
+      const driftedState = await readDashboardRollupStateAsync(pool)
+      assert.equal(
+        driftedState.ready,
+        false,
+        'v2 rollup reads MUST fail closed when shared watermark exceeds v2_watermark',
+      )
+      // Insert a real row at futureIso and run v2 aggregator -> must re-aggregate & catch up v2_watermark
+      await pool.query(
+        `INSERT INTO usage_logs (id, created_at, user_id, model, status, input_tokens, output_tokens, total_cost, actual_cost, final_account_id, vm_id)
+         VALUES ('d10_after_v1_rollback', $1, 'u_p5_a', 'claude-sonnet-4-6', 200, 100, 50, 0.5, 0.5, 'acct-a', 'vm-a')`,
+        [futureIso],
+      )
+      _resetAggregatorIdleState({ dirty: false, lastReconciledMs: Date.now() })
+      const catchupRes = await runDashboardAggregation(pool, { allowIdleSkip: true, reconcileIntervalMs: 300_000 })
+      assert.equal(catchupRes.skipped, false, 'drifted v2_watermark MUST NOT be skipped by allowIdleSkip')
+      const recoveredState = await readDashboardRollupStateAsync(pool)
+      assert.equal(recoveredState.ready, true, 'v2 rollup reads resume once v2_watermark catches up')
+      assert.equal(recoveredState.v2WatermarkIso, futureIso)
+      assertTotalsParity(await reqLog.totalsAsync({ useCache: false }), reqLog.totals(), 'post-rollback-catchup totals')
     } finally {
       await closeDatabaseAsync()
     }

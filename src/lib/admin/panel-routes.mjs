@@ -520,9 +520,13 @@ import {
   normalizeRange,
 } from '../db/repos/statistics-repo.mjs'
 
-/** Tenants always see their own rows; other roles may narrow by `user_id`. */
+/** Tenants always see their own rows; missing tenant ID fails closed instead of widening to admin scope. */
 function logsOwner(req, u) {
-  return panelIdentity(req).role === 'user' ? req.panelUserId : u.searchParams.get('user_id') || null
+  if (panelIdentity(req).role === 'user') {
+    const uid = String(req.panelUserId || '').trim()
+    return uid || '__missing_tenant_id__'
+  }
+  return u.searchParams.get('user_id') || null
 }
 
 const LOCAL_PROXY_MISMATCH_MESSAGE = '本地代理只能绑定到它所在 VPS 上的槽位'
@@ -615,7 +619,7 @@ function usageLogFilters(req, u) {
     start_time: get('start_time'),
     end_time: get('end_time'),
     q: get('q'),
-    owner_user_id: isUser ? req.panelUserId : null,
+    owner_user_id: isUser ? String(req.panelUserId || '').trim() || '__missing_tenant_id__' : null,
   }
 }
 

@@ -30,6 +30,7 @@ const REDIS_DIRTY_KEY = 'dash:agg:dirty'
 const REDIS_DIRTY_TTL_MS = 10 * 60_000
 
 export const DASHBOARD_ROLLUP_SCHEMA_VERSION_KEY = 'dashboard_rollup_schema_version'
+export const DASHBOARD_ROLLUP_V2_WATERMARK_KEY = 'dashboard_rollup_v2_watermark'
 export const DASHBOARD_ROLLUP_BACKFILL_CURSOR_KEY = 'dashboard_rollup_v2_backfill_cursor'
 export const DASHBOARD_ROLLUP_SCHEMA_VERSION = 2
 export const AGGREGATOR_INVALIDATE_NAMESPACES = ['stats', 'stats-filtered', 'overview', 'panel-totals', 'logs-summary']
@@ -63,15 +64,28 @@ async function upsertSetting(client, key, value) {
   )
 }
 
-async function markRollupSchemaReady(client) {
+async function markRollupSchemaReady(client, watermarkIso = null) {
   await upsertSetting(client, DASHBOARD_ROLLUP_SCHEMA_VERSION_KEY, DASHBOARD_ROLLUP_SCHEMA_VERSION)
+  if (typeof watermarkIso === 'string' && watermarkIso.trim()) {
+    await upsertSetting(client, DASHBOARD_ROLLUP_V2_WATERMARK_KEY, watermarkIso.trim())
+  }
   await client.query('DELETE FROM settings WHERE key = $1', [DASHBOARD_ROLLUP_BACKFILL_CURSOR_KEY])
 }
 
+async function advanceV2Watermark(client, watermarkIso) {
+  if (typeof watermarkIso === 'string' && watermarkIso.trim()) {
+    await upsertSetting(client, DASHBOARD_ROLLUP_V2_WATERMARK_KEY, watermarkIso.trim())
+  }
+}
+
 /**
- * Read current rollup readiness (watermark + schema version + retention prune boundary)
- * in a single 3-key lookup so `totalsAsync()` and `billingStatsAsync()` can decide whether
+ * Read current rollup readiness (watermark + schema version + v2 exclusive watermark + retention prune boundary)
+ * in a single lookup so `totalsAsync()` and `billingStatsAsync()` can decide whether
  * to read pre-aggregated tables or fall back to raw `usage_logs`.
+ *
+ * Blue-green safety (F02): if an older binary advanced shared `usage_dashboard_aggregation_watermark`
+ * beyond `dashboard_rollup_v2_watermark` (e.g. during rollback+re-upgrade), `ready` fails closed to `false`
+ * until the v2 aggregator catches up and covers the gap.
  */
 export async function readDashboardRollupStateAsync(pool) {
   if (!pool || typeof pool.query !== 'function') return null
@@ -80,14 +94,20 @@ export async function readDashboardRollupStateAsync(pool) {
       `SELECT
          (SELECT last_aggregated_at FROM usage_dashboard_aggregation_watermark WHERE id = 1) AS last_aggregated_at,
          (SELECT value FROM settings WHERE key = $1) AS rollup_version,
-         (SELECT value FROM settings WHERE key = $2) AS pruned_val`,
-      [DASHBOARD_ROLLUP_SCHEMA_VERSION_KEY, PRUNED_THROUGH_KEY],
+         (SELECT value FROM settings WHERE key = $2) AS pruned_val,
+         (SELECT value FROM settings WHERE key = $3) AS v2_watermark`,
+      [DASHBOARD_ROLLUP_SCHEMA_VERSION_KEY, PRUNED_THROUGH_KEY, DASHBOARD_ROLLUP_V2_WATERMARK_KEY],
     )
     const row = res?.rows?.[0]
     if (!row) return null
     const version = parseSchemaVersion(row.rollup_version)
     const watermarkIso = String(row.last_aggregated_at || '').trim()
     const watermarkMs = watermarkIso ? Date.parse(watermarkIso) : NaN
+    const v2WatermarkRaw = parseSettingValue(row.v2_watermark)
+    const v2WatermarkIso = typeof v2WatermarkRaw === 'string' && v2WatermarkRaw.trim() ? v2WatermarkRaw.trim() : ''
+    const v2WatermarkMs = v2WatermarkIso ? Date.parse(v2WatermarkIso) : NaN
+    const v2CoversWatermark =
+      Number.isFinite(watermarkMs) && Number.isFinite(v2WatermarkMs) && v2WatermarkMs >= watermarkMs
     const sealedHourMs = Number.isFinite(watermarkMs) ? Math.floor(watermarkMs / HOUR_MS) * HOUR_MS : NaN
     const sealedDayMs = Number.isFinite(sealedHourMs) ? Math.floor(sealedHourMs / DAY_MS) * DAY_MS : NaN
     const prunedRaw = parseSettingValue(row.pruned_val)
@@ -96,9 +116,11 @@ export async function readDashboardRollupStateAsync(pool) {
     const prunedThroughMs = Number.isFinite(prunedMs) ? prunedMs : null
     return {
       version,
-      ready: version >= DASHBOARD_ROLLUP_SCHEMA_VERSION && Number.isFinite(sealedHourMs),
+      ready: version >= DASHBOARD_ROLLUP_SCHEMA_VERSION && v2CoversWatermark && Number.isFinite(sealedHourMs),
       watermarkIso,
       watermarkMs: Number.isFinite(watermarkMs) ? watermarkMs : null,
+      v2WatermarkIso: v2WatermarkIso || null,
+      v2WatermarkMs: Number.isFinite(v2WatermarkMs) ? v2WatermarkMs : null,
       sealedHourMs: Number.isFinite(sealedHourMs) ? sealedHourMs : null,
       sealedDayMs: Number.isFinite(sealedDayMs) ? sealedDayMs : null,
       prunedThroughIso: prunedThroughMs != null ? new Date(prunedThroughMs).toISOString() : null,
@@ -687,34 +709,49 @@ export async function runDashboardAggregation(
       const rawPrevId = String(wmRes.rows?.[0]?.last_aggregated_id || '')
       const prevAt = fullBackfill ? '' : rawPrevAt
 
-      const metaRes = await client.query('SELECT key, value FROM settings WHERE key IN ($1, $2)', [
+      const metaRes = await client.query('SELECT key, value FROM settings WHERE key IN ($1, $2, $3)', [
         DASHBOARD_ROLLUP_SCHEMA_VERSION_KEY,
         DASHBOARD_ROLLUP_BACKFILL_CURSOR_KEY,
+        DASHBOARD_ROLLUP_V2_WATERMARK_KEY,
       ])
       let schemaVersion = 0
       let backfillCursorIso = ''
+      let v2WatermarkIso = ''
       for (const row of metaRes.rows || []) {
         if (row.key === DASHBOARD_ROLLUP_SCHEMA_VERSION_KEY) {
           schemaVersion = parseSchemaVersion(row.value)
         } else if (row.key === DASHBOARD_ROLLUP_BACKFILL_CURSOR_KEY) {
           const parsed = parseSettingValue(row.value)
           if (typeof parsed === 'string') backfillCursorIso = parsed.trim()
+        } else if (row.key === DASHBOARD_ROLLUP_V2_WATERMARK_KEY) {
+          const parsed = parseSettingValue(row.value)
+          if (typeof parsed === 'string') v2WatermarkIso = parsed.trim()
         }
       }
-      const needsBackfill = schemaVersion < DASHBOARD_ROLLUP_SCHEMA_VERSION
+      const prevAtMs = prevAt ? Date.parse(prevAt) : NaN
+      const v2WatermarkMs = v2WatermarkIso ? Date.parse(v2WatermarkIso) : NaN
+      let needsBackfill = schemaVersion < DASHBOARD_ROLLUP_SCHEMA_VERSION
+      // F02 blue-green rollback+re-upgrade guard:
+      // - If v2 was already ready (`schemaVersion >= 2`) and `v2_watermark` is missing while `prevAt` exists,
+      //   re-enter chunked v2 backfill instead of trusting stale `schemaVersion`.
+      // - If v2 was already ready and an older binary advanced shared `prevAt` beyond `v2_watermark`,
+      //   rewind lookback to `v2_watermark - 2h` so every gap hour is re-aggregated with v2 columns.
+      if (!needsBackfill && Number.isFinite(prevAtMs) && !Number.isFinite(v2WatermarkMs)) {
+        needsBackfill = true
+      }
+      const v2DriftedBehind =
+        !needsBackfill && Number.isFinite(prevAtMs) && Number.isFinite(v2WatermarkMs) && v2WatermarkMs < prevAtMs
 
       // Look back 2 hours from watermark, then floor to whole UTC hour / UTC day
       // `.000Z` ISO-8601 constants so `u.created_at >= $1` hits idx_usage_logs_created_id
       // in a single pass and never drops `:00:00.xxxZ` rows (since ASCII '.' < 'Z').
       let hourlySinceIso = ''
       let dailySinceIso = ''
-      if (prevAt) {
-        const parsed = Date.parse(prevAt)
-        if (Number.isFinite(parsed)) {
-          const lookbackMs = parsed - 2 * HOUR_MS
-          hourlySinceIso = new Date(Math.floor(lookbackMs / HOUR_MS) * HOUR_MS).toISOString()
-          dailySinceIso = new Date(Math.floor(lookbackMs / DAY_MS) * DAY_MS).toISOString()
-        }
+      if (prevAt && Number.isFinite(prevAtMs)) {
+        const effectiveBaseMs = v2DriftedBehind ? Math.min(prevAtMs, v2WatermarkMs) : prevAtMs
+        const lookbackMs = effectiveBaseMs - 2 * HOUR_MS
+        hourlySinceIso = new Date(Math.floor(lookbackMs / HOUR_MS) * HOUR_MS).toISOString()
+        dailySinceIso = new Date(Math.floor(lookbackMs / DAY_MS) * DAY_MS).toISOString()
       }
 
       const maxRes = await client.query(
@@ -749,13 +786,14 @@ export async function runDashboardAggregation(
       }
 
       // Idle fast-path for scheduled ticks ONLY: requires dirty flag clear (both local + Redis),
-      // completed v2 rollup backfill, non-empty watermark matching latest row, AND within periodic
-      // reconciliation interval. Never relies solely on `latestRow` because `usage_logs.id` is TEXT.
+      // completed v2 rollup backfill, non-empty watermark matching latest row AND covered by v2_watermark,
+      // AND within periodic reconciliation interval. Never relies solely on `latestRow` because `usage_logs.id` is TEXT.
       if (
         allowIdleSkip &&
         !dirty &&
         !reconcileDue &&
         !needsBackfill &&
+        !v2DriftedBehind &&
         prevAt &&
         String(latestRow.created_at) === rawPrevAt &&
         String(latestRow.id) === rawPrevId
@@ -813,7 +851,7 @@ export async function runDashboardAggregation(
               ])
               const wmUpdate = await advanceWatermarkCas()
               if (bf.complete && (wmUpdate.rowCount ?? 1) > 0) {
-                await markRollupSchemaReady(client)
+                await markRollupSchemaReady(client, String(latestRow.created_at))
                 schemaVersion = DASHBOARD_ROLLUP_SCHEMA_VERSION
                 backfillComplete = true
               } else {
@@ -834,7 +872,7 @@ export async function runDashboardAggregation(
               dailyBuckets += part.dailyBuckets
               const wmUpdate = await advanceWatermarkCas()
               if ((wmUpdate.rowCount ?? 1) > 0) {
-                await markRollupSchemaReady(client)
+                await markRollupSchemaReady(client, String(latestRow.created_at))
                 schemaVersion = DASHBOARD_ROLLUP_SCHEMA_VERSION
                 backfillComplete = true
               }
@@ -856,7 +894,10 @@ export async function runDashboardAggregation(
             dailyBuckets += part.dailyBuckets
             // Step 6 watermark advance must use CAS matching the pre-read watermark so concurrent
             // external resets (e.g. reprice rewind) can never be overwritten.
-            await advanceWatermarkCas()
+            const wmUpdate = await advanceWatermarkCas()
+            if ((wmUpdate.rowCount ?? 1) > 0) {
+              await advanceV2Watermark(client, String(latestRow.created_at))
+            }
             await client.query('COMMIT')
           } catch (err) {
             try {
@@ -898,7 +939,7 @@ export async function runDashboardAggregation(
             if (backfillComplete) {
               await client.query('BEGIN')
               try {
-                await markRollupSchemaReady(client)
+                await markRollupSchemaReady(client, String(latestRow.created_at))
                 await client.query('COMMIT')
                 schemaVersion = DASHBOARD_ROLLUP_SCHEMA_VERSION
               } catch (err) {

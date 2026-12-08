@@ -1461,8 +1461,27 @@ function requireAuth(req, res, { keyGate = true, buyer = false, optionalBuyer = 
       )
     }
     const rec = panelUsers.getByUsername(session.user)
+    const configuredAdmin = getPanelAdmin()
+    const isEnvBootstrapAdmin =
+      !rec &&
+      session.role === 'admin' &&
+      Boolean(configuredAdmin?.username) &&
+      session.user === configuredAdmin.username
+    if ((!rec && !isEnvBootstrapAdmin) || rec?.disabled) {
+      if (buyer && optionalBuyer) return false
+      return rejectAuth(
+        req,
+        res,
+        makeError({
+          type: ErrorType.AUTH,
+          code: ErrorCode.INVALID_API_KEY,
+          message: 'Panel session is no longer valid. Please sign in again.',
+          status: 401,
+        }),
+      )
+    }
     req.panelUser = session.user
-    req.panelRole = session.role || rec?.role || 'user'
+    req.panelRole = rec?.role || (isEnvBootstrapAdmin ? 'admin' : 'user')
     req.panelUserId = rec?.id || null
     req.panelVmCreateQuota = rec?.vm_create_quota ?? 0
     if (buyer) req.panelBuyerOwner = sessionBuyerOwner(session, rec, getPanelAdmin())
@@ -1585,8 +1604,27 @@ async function requireAuthAsync(req, res, { keyGate = true, buyer = false, optio
       typeof panelUsers.getByUsernameAsync === 'function'
         ? await panelUsers.getByUsernameAsync(session.user)
         : panelUsers.getByUsername(session.user)
+    const configuredAdmin = getPanelAdmin()
+    const isEnvBootstrapAdmin =
+      !rec &&
+      session.role === 'admin' &&
+      Boolean(configuredAdmin?.username) &&
+      session.user === configuredAdmin.username
+    if ((!rec && !isEnvBootstrapAdmin) || rec?.disabled) {
+      if (buyer && optionalBuyer) return false
+      return rejectAuth(
+        req,
+        res,
+        makeError({
+          type: ErrorType.AUTH,
+          code: ErrorCode.INVALID_API_KEY,
+          message: 'Panel session is no longer valid. Please sign in again.',
+          status: 401,
+        }),
+      )
+    }
     req.panelUser = session.user
-    req.panelRole = session.role || rec?.role || 'user'
+    req.panelRole = rec?.role || (isEnvBootstrapAdmin ? 'admin' : 'user')
     req.panelUserId = rec?.id || null
     req.panelVmCreateQuota = rec?.vm_create_quota ?? 0
     if (buyer) req.panelBuyerOwner = sessionBuyerOwner(session, rec, getPanelAdmin())
