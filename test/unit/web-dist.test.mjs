@@ -440,3 +440,60 @@ test('enforces LRU byte/entry caps, skips caching oversized single files, blocks
   assert.deepEqual(results, [true, true, true])
   assert.equal(readSpy.mock.calls.length - beforeSf, 1)
 })
+
+test('clearWebDistCache evicts in-flight singleflight loads so post-clear requests read fresh disk data', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-web-clear-inflight-'))
+  t.after(() => {
+    clearWebDistCache(root)
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const dist = path.join(root, 'web', 'dist', 'assets')
+  fs.mkdirSync(dist, { recursive: true })
+  const target = path.join(dist, 'live.txt')
+  fs.writeFileSync(target, 'v1-before-clear')
+
+  const origReadFile = fsp.readFile.bind(fsp)
+  let releaseFirstRead = null
+  let firstReadStarted = null
+  const startedPromise = new Promise((resolve) => {
+    firstReadStarted = resolve
+  })
+  let callCount = 0
+  const readMock = t.mock.method(fsp, 'readFile', async (...args) => {
+    callCount += 1
+    if (callCount === 1) {
+      const buf = await origReadFile(...args)
+      firstReadStarted()
+      await new Promise((resolve) => {
+        releaseFirstRead = resolve
+      })
+      return buf
+    }
+    return origReadFile(...args)
+  })
+
+  try {
+    const res1 = mockRes()
+    const flight1 = tryServeWebDist(res1, root, '/assets/live.txt')
+    await startedPromise
+
+    fs.writeFileSync(target, 'v2-after-clear')
+    clearWebDistCache(root)
+
+    const res2 = mockRes()
+    const ok2 = await tryServeWebDist(res2, root, '/assets/live.txt')
+    assert.equal(ok2, true)
+    assert.equal(res2.body.toString('utf8'), 'v2-after-clear')
+
+    releaseFirstRead()
+    await flight1
+    assert.equal(res1.body.toString('utf8'), 'v1-before-clear')
+
+    const res3 = mockRes()
+    assert.equal(await tryServeWebDist(res3, root, '/assets/live.txt'), true)
+    assert.equal(res3.body.toString('utf8'), 'v2-after-clear')
+  } finally {
+    if (releaseFirstRead) releaseFirstRead()
+    readMock.mock.restore()
+  }
+})

@@ -18,15 +18,34 @@ const BROTLI_JSON_QUALITY = 4
  * Negotiate best content-encoding from an HTTP `Accept-Encoding` header per RFC 9110 §12.5.3.
  * Picks the highest positive quality factor; ties follow `available` order (default `['br', 'gzip']`).
  */
+const RFC_QVALUE_RE = /^(?:0(?:\.\d+)?|1(?:\.0+)?)$/
+
+function canonicalizeCoding(token) {
+  const lower = String(token || '')
+    .trim()
+    .toLowerCase()
+  return lower === 'x-gzip' ? 'gzip' : lower
+}
+
 export function negotiateEncoding(header, available = ['br', 'gzip']) {
   if (!header || !Array.isArray(available) || available.length === 0) return null
+  const normalizedAvailable = []
+  const availableSet = new Set()
+  for (const item of available) {
+    const c = canonicalizeCoding(item)
+    if (c && c !== 'identity' && !availableSet.has(c)) {
+      availableSet.add(c)
+      normalizedAvailable.push(c)
+    }
+  }
+  if (normalizedAvailable.length === 0) return null
   const explicit = new Map()
   let wildcardQ = null
   for (const part of String(header).split(',')) {
     const trimmed = part.trim()
     if (!trimmed) continue
     const [encRaw, ...params] = trimmed.toLowerCase().split(';')
-    const enc = encRaw.trim()
+    const enc = canonicalizeCoding(encRaw)
     if (!enc) continue
     let q = 1
     let validQ = true
@@ -36,30 +55,32 @@ export function negotiateEncoding(header, available = ['br', 'gzip']) {
       const k = param.slice(0, eqIdx).trim()
       const v = param.slice(eqIdx + 1).trim()
       if (k === 'q') {
-        const parsed = Number(v)
-        if (!v || !Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
+        if (!RFC_QVALUE_RE.test(v)) {
           validQ = false
           break
         }
-        q = parsed
+        q = Number(v)
       }
     }
     if (!validQ) continue
     if (enc === '*') {
-      wildcardQ = q
-    } else if (enc === 'br' || enc === 'gzip') {
+      if (wildcardQ === null || q > wildcardQ) wildcardQ = q
+    } else if (enc === 'identity' || availableSet.has(enc)) {
       const prev = explicit.get(enc)
       if (prev === undefined || q > prev) explicit.set(enc, q)
     }
   }
   let best = null
   let bestQ = 0
-  for (const candidate of available) {
+  for (const candidate of normalizedAvailable) {
     const q = explicit.has(candidate) ? explicit.get(candidate) : (wildcardQ ?? 0)
     if (q > bestQ) {
       best = candidate
       bestQ = q
     }
+  }
+  if (best && explicit.has('identity') && explicit.get('identity') > bestQ) {
+    return null
   }
   return best
 }
@@ -421,18 +442,21 @@ export function createRespond(cfg, options = {}) {
     const existingContentType =
       typeof res?.getHeader === 'function' ? String(res.getHeader('content-type') || '').toLowerCase() : ''
 
-    if (
+    const eligibleForCompression =
       req?.headers &&
       !noBodyStatus &&
-      !isHead &&
       !noCompressReq &&
       !existingEncoding &&
       !existingTransfer &&
       !res?.headersSent &&
       !existingContentType.includes('text/event-stream') &&
       rawBytes > JSON_COMPRESS_MIN_BYTES
-    ) {
+
+    if (eligibleForCompression) {
       appendVaryHeader(headers, res, 'Accept-Encoding')
+    }
+
+    if (eligibleForCompression && !isHead) {
       const encoding = negotiateEncoding(req.headers['accept-encoding'])
       if (encoding) {
         const rawBuf = Buffer.from(data, 'utf8')
