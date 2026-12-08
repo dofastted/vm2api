@@ -155,23 +155,38 @@ fn match_system_reminder_open(s: &str) -> Option<(usize, Option<&str>)> {
     if !first.is_ascii_whitespace() {
         return None;
     }
-    let trimmed = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    if trimmed.len() < 4 || !trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"id=\"") {
-        return None;
+    // Single-line attributes only: reject newlines or nested `<` before `>`.
+    let mut gt_pos = None;
+    for (i, &b) in rest.as_bytes().iter().enumerate() {
+        match b {
+            b'>' => {
+                gt_pos = Some(i);
+                break;
+            }
+            b'<' | b'\n' | b'\r' => return None,
+            _ => {}
+        }
     }
-    let after_id = &trimmed[4..];
-    let quote_pos = after_id.find('"')?;
-    let id = &after_id[..quote_pos];
-    if !(16..=32).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
+    let gt_pos = gt_pos?;
+    let consumed = PREFIX.len() + gt_pos + 1;
+    let attrs = rest[..gt_pos].trim();
+    // Preserve exact paired hex `id="..."` closing for CC 2.1.337+ reminders so
+    // nested bare `<system-reminder>` blocks cannot close the outer reminder early.
+    if attrs.len() >= 5 && attrs.as_bytes()[..4].eq_ignore_ascii_case(b"id=\"") {
+        if let Some(quote_pos) = attrs[4..].find('"') {
+            let id = &attrs[4..4 + quote_pos];
+            let trailing = attrs[4 + quote_pos + 1..].trim();
+            if trailing.is_empty()
+                && (16..=32).contains(&id.len())
+                && id.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Some((consumed, Some(id)));
+            }
+        }
     }
-    let after_quote =
-        after_id[quote_pos + 1..].trim_start_matches(|c: char| c.is_ascii_whitespace());
-    if !after_quote.starts_with('>') {
-        return None;
-    }
-    let consumed = s.len() - after_quote.len() + 1;
-    Some((consumed, Some(id)))
+    // Any other single-line attributes (e.g. `.codebuddy` `data-role="memory"`,
+    // `data-role="compact-summary"`) close on bare `</system-reminder>`.
+    Some((consumed, None))
 }
 
 fn find_system_reminder_close(s: &str, expected_id: Option<&str>) -> Option<(usize, usize)> {
@@ -191,8 +206,12 @@ fn find_system_reminder_close(s: &str, expected_id: Option<&str>) -> Option<(usi
             continue;
         }
         let rest = &s[pos + CLOSE_PREFIX.len()..];
-        if expected_id.is_none() && rest.starts_with('>') {
-            return Some((pos, pos + CLOSE_PREFIX.len() + 1));
+        if expected_id.is_none() {
+            let trimmed = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            if trimmed.starts_with('>') {
+                let end = s.len() - trimmed.len() + 1;
+                return Some((pos, end));
+            }
         }
         if let Some(want_id) = expected_id {
             if rest.as_bytes()[0].is_ascii_whitespace() {
@@ -2366,5 +2385,165 @@ mod tests {
             "messages": [{"role": "user", "content": "Explain why FIFO queues can suffer head-of-line blocking in concurrent systems."}]
         });
         assert!(!is_session_side_call(&plain_user));
+    }
+
+    #[test]
+    fn codebuddy_gemini_attributed_system_reminders_derive_distinct_sessions() {
+        let headers = HeaderMap::new();
+        let shared_memory = "<system-reminder data-role=\"memory\"><memory>\n# Long-term memory\n- Repo uses Rust 1.86\n</memory></system-reminder>";
+        let shared_compact = "<system-reminder data-role=\"compact-summary\">Summary of prior compacted context</system-reminder>";
+
+        // 1. Two `.codebuddy` Gemini tasks sharing identical `data-role="memory"` in parts[0]
+        //    with different `<user_query>` in parts[1] MUST derive distinct scheduler_session_ids.
+        let task_a = json!({
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": shared_memory},
+                        {"text": "<user_query>Task A: investigate ACP cache miss on Gemini</user_query>"}
+                    ]
+                }
+            ]
+        });
+        let task_b = json!({
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": shared_memory},
+                        {"text": "<user_query>Task B: refactor session gate fairness</user_query>"}
+                    ]
+                }
+            ]
+        });
+
+        let id_a = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-cb-a1",
+            pool_id: "__virtual_gemini__",
+            api_key_id: "ak_cb",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &task_a,
+        });
+        let id_b = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-cb-b1",
+            pool_id: "__virtual_gemini__",
+            api_key_id: "ak_cb",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &task_b,
+        });
+
+        assert_eq!(
+            id_a.first_user_anchor,
+            "<user_query>Task A: investigate ACP cache miss on Gemini</user_query>"
+        );
+        assert_eq!(
+            id_b.first_user_anchor,
+            "<user_query>Task B: refactor session gate fairness</user_query>"
+        );
+        assert_ne!(
+            id_a.session_id, id_b.session_id,
+            "distinct .codebuddy Gemini tasks sharing data-role=\"memory\" must never collide"
+        );
+
+        // 2. Multi-turn stability: if `data-role="memory"` updates on turn 2 while parts[1]
+        //    `<user_query>` stays the same, scheduler_session_id stays identical.
+        let task_a_turn2 = json!({
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": "<system-reminder data-role=\"memory\"><memory>\n# Updated memory entry\n</memory></system-reminder>"},
+                        {"text": "<user_query>Task A: investigate ACP cache miss on Gemini</user_query>"}
+                    ]
+                },
+                {"role": "model", "parts": [{"text": "Checking logs."}]},
+                {"role": "user", "parts": [{"text": "Now apply the fix."}]}
+            ]
+        });
+        let id_a_t2 = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-cb-a2",
+            pool_id: "__virtual_gemini__",
+            api_key_id: "ak_cb",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &task_a_turn2,
+        });
+        assert_eq!(id_a.session_id, id_a_t2.session_id);
+        assert_eq!(
+            id_a_t2.session_id_source.as_deref(),
+            Some("derived_multi_turn")
+        );
+
+        // 3. `data-role="compact-summary"` also skipped so two compacted tasks stay distinct.
+        let compact_a = json!({
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": shared_compact},
+                        {"text": "<user_query>Task A</user_query>"}
+                    ]
+                }
+            ]
+        });
+        let compact_b = json!({
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": shared_compact},
+                        {"text": "<user_query>Task B</user_query>"}
+                    ]
+                }
+            ]
+        });
+        let cid_a = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-cb-ca",
+            pool_id: "__virtual_gemini__",
+            api_key_id: "ak_cb",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &compact_a,
+        });
+        let cid_b = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "req-cb-cb",
+            pool_id: "__virtual_gemini__",
+            api_key_id: "ak_cb",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: None,
+            headers: &headers,
+            body_json: &compact_b,
+        });
+        assert_eq!(cid_a.first_user_anchor, "<user_query>Task A</user_query>");
+        assert_eq!(cid_b.first_user_anchor, "<user_query>Task B</user_query>");
+        assert_ne!(cid_a.session_id, cid_b.session_id);
+
+        // 4. Bare, attributed, and paired hex-id reminders all recognized; non-reminder tags rejected.
+        assert!(is_system_reminder_only(
+            "<system-reminder>bare</system-reminder>"
+        ));
+        assert!(is_system_reminder_only(shared_memory));
+        assert!(is_system_reminder_only(shared_compact));
+        assert!(is_system_reminder_only(
+            "<system-reminder id=\"0123456789abcdef0123\">outer\n<system-reminder>inner</system-reminder>\n</system-reminder id=\"0123456789abcdef0123\">"
+        ));
+        assert!(!is_system_reminder_only(
+            "<system-reminder-extra>not a reminder</system-reminder-extra>"
+        ));
+        assert!(!is_system_reminder_only(
+            "<system-reminder data-role=\"memory\"\nmultiline>broken</system-reminder>"
+        ));
     }
 }
