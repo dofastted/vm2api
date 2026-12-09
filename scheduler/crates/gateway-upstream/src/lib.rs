@@ -72,6 +72,13 @@ mod tests {
     use tokio::sync::mpsc;
 
     fn sample_engine_with_claude_vm() -> Arc<SchedulerEngine> {
+        sample_engine_with_claude_vm_and_telemetry(vec![])
+    }
+
+    /// Same engine, but the bootstrap replays `initial_telemetry` (what Node sends on a scheduler restart).
+    fn sample_engine_with_claude_vm_and_telemetry(
+        initial_telemetry: Vec<NodeTelemetryUpdate>,
+    ) -> Arc<SchedulerEngine> {
         let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
         let snap = ConfigSnapshot {
             config_version: 1,
@@ -123,7 +130,7 @@ mod tests {
             config_snapshot: snap,
             active_sticky_bindings: vec![],
             active_penalties: vec![],
-            initial_telemetry: vec![],
+            initial_telemetry,
             sticky_reset_watermarks: vec![],
             ..Default::default()
         });
@@ -550,6 +557,142 @@ mod tests {
             .unwrap();
         assert!(!vm1.schedulable);
         assert_eq!(vm1.unschedulable_reason.as_deref(), Some("auth_dead"));
+    }
+
+    fn push_control_plane(
+        engine: &SchedulerEngine,
+        schedulable: bool,
+        reason: Option<&'static str>,
+    ) {
+        engine.update_telemetry_from(
+            TelemetrySource::ControlPlane,
+            TelemetryBatchRequest {
+                source: TelemetrySource::ControlPlane,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("claude_vm:vm1"),
+                    schedulable: Some(schedulable),
+                    unschedulable_reason: Some(reason.map(CompactString::const_new)),
+                    ..Default::default()
+                }],
+            },
+        );
+    }
+
+    fn vm1_state(engine: &SchedulerEngine) -> (bool, Option<String>) {
+        let live = engine.live_snapshot();
+        let vm1 = live
+            .nodes
+            .iter()
+            .find(|n| n.node_key.as_str() == "claude_vm:vm1")
+            .unwrap();
+        (
+            vm1.schedulable,
+            vm1.unschedulable_reason.as_deref().map(str::to_owned),
+        )
+    }
+
+    #[test]
+    fn control_plane_credential_gate_is_lifted_by_control_plane_after_oauth_import() {
+        // New slot: Node gate reports `no_credential` before the OAuth import, then
+        // `schedulable=true` once the credential lands. The reason text contains
+        // "credential" but it is the control plane's own verdict, not a dataplane lock.
+        let engine = sample_engine_with_claude_vm();
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+
+        push_control_plane(&engine, false, Some("no_credential"));
+        assert_eq!(
+            vm1_state(&engine),
+            (false, Some("no_credential".to_owned()))
+        );
+
+        push_control_plane(&engine, true, None);
+        assert_eq!(vm1_state(&engine), (true, None));
+    }
+
+    #[test]
+    fn bootstrap_hydrated_no_credential_is_lifted_by_control_plane_after_oauth_import() {
+        // A scheduler restart between slot creation and the OAuth import replays Node's `initial_telemetry`.
+        // That payload is the control plane's own verdict, so the hydrated `no_credential` must be liftable.
+        let engine = sample_engine_with_claude_vm_and_telemetry(vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            schedulable: Some(false),
+            unschedulable_reason: Some(Some(CompactString::const_new("no_credential"))),
+            ..Default::default()
+        }]);
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+        assert_eq!(
+            vm1_state(&engine),
+            (false, Some("no_credential".to_owned()))
+        );
+
+        push_control_plane(&engine, true, None);
+        assert_eq!(vm1_state(&engine), (true, None));
+    }
+
+    #[test]
+    fn dataplane_auth_dead_after_control_plane_gate_still_locks() {
+        let engine = sample_engine_with_claude_vm();
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+
+        push_control_plane(&engine, false, Some("no_credential"));
+        let headers = HeaderMap::new();
+        apply_upstream_response_telemetry(
+            &engine,
+            CompactString::const_new("claude_vm:vm1"),
+            StatusCode::UNAUTHORIZED,
+            &headers,
+            Some(r#"{"error":{"type":"authentication_error","message":"invalid_grant"}}"#),
+        )
+        .expect("401 auth_dead should emit dataplane telemetry");
+
+        push_control_plane(&engine, true, None);
+        let (schedulable, reason) = vm1_state(&engine);
+        assert!(!schedulable);
+        assert_eq!(reason.as_deref(), Some("auth_dead"));
+    }
+
+    #[test]
+    fn rebootstrap_replay_does_not_lift_a_dataplane_auth_dead_lock() {
+        // The data plane locked the node (401 `auth_dead`). A later re-bootstrap replays Node's telemetry, which can
+        // carry a different reason (or none); the lock field alone must keep the control plane from lifting it.
+        for replayed in [
+            Some(Some(CompactString::const_new("no_credential"))),
+            Some(None),
+        ] {
+            let engine = sample_engine_with_claude_vm();
+            engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+            let headers = HeaderMap::new();
+            apply_upstream_response_telemetry(
+                &engine,
+                CompactString::const_new("claude_vm:vm1"),
+                StatusCode::UNAUTHORIZED,
+                &headers,
+                Some(r#"{"error":{"type":"authentication_error","message":"invalid_grant"}}"#),
+            )
+            .expect("401 auth_dead should emit dataplane telemetry");
+            assert_eq!(vm1_state(&engine), (false, Some("auth_dead".to_owned())));
+
+            engine.bootstrap(BootstrapRequest {
+                controller_epoch: CompactString::const_new("ep-3"),
+                role: Role::Leader,
+                config_version: Some(1),
+                config_snapshot: engine.config_snapshot().raw.clone(),
+                initial_telemetry: vec![NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("claude_vm:vm1"),
+                    schedulable: Some(false),
+                    unschedulable_reason: Some(replayed.clone().flatten())
+                        .filter(|_| replayed.is_some()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            push_control_plane(&engine, true, None);
+            let (schedulable, _) = vm1_state(&engine);
+            assert!(
+                !schedulable,
+                "replayed reason {replayed:?} must not unlock a dataplane auth_dead lock"
+            );
+        }
     }
 
     #[test]
@@ -1201,6 +1344,111 @@ mod tests {
         t1.abort();
         t2.abort();
         t3.abort();
+    }
+
+    #[tokio::test]
+    async fn fable_7d_oi_429_cools_only_group_fable_on_the_node_and_fails_over() {
+        let h1 = Arc::new(AtomicUsize::new(0));
+        let h2 = Arc::new(AtomicUsize::new(0));
+        let reset = "4102444800"; // 2100-01-01T00:00:00Z, far beyond any ladder step
+
+        // ep1: Fable window rejected, 5h/7d still allowed. ep2: healthy.
+        let (url1, t1) = spawn_mock_http_endpoint(
+            StatusCode::TOO_MANY_REQUESTS,
+            vec![
+                ("anthropic-ratelimit-unified-5h-status", "allowed"),
+                ("anthropic-ratelimit-unified-5h-utilization", "0.0"),
+                ("anthropic-ratelimit-unified-7d-status", "allowed"),
+                ("anthropic-ratelimit-unified-7d-utilization", "0.55"),
+                ("anthropic-ratelimit-unified-7d_oi-status", "rejected"),
+                ("anthropic-ratelimit-unified-7d_oi-reset", reset),
+                (
+                    "anthropic-ratelimit-unified-representative-claim",
+                    "seven_day_overage_included",
+                ),
+            ],
+            vec![
+                br#"{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited"}}"#,
+            ],
+            Arc::clone(&h1),
+        )
+        .await;
+        let (url2, t2) = spawn_mock_http_endpoint(
+            StatusCode::OK,
+            vec![("content-type", "text/event-stream")],
+            vec![
+                b"data: {\"type\":\"message_start\"}\n\n",
+                b"data: {\"type\":\"message_stop\"}\n\n",
+            ],
+            Arc::clone(&h2),
+        )
+        .await;
+
+        let engine = engine_with_api_endpoints(&["ep1", "ep2"]);
+        let mut fleet = MockFleetStore::default();
+        for (id, url) in [("ep1", url1), ("ep2", url2)] {
+            fleet.endpoints.insert(
+                id.to_owned(),
+                Arc::new(ApiEndpointRecord {
+                    id: CompactString::from(id),
+                    node_key: CompactString::from(format!("api_endpoint:{id}")),
+                    base_url: url,
+                    api_key: "sk-test".to_owned(),
+                    protocol: CompactString::const_new("anthropic"),
+                    enabled: true,
+                    ..Default::default()
+                }),
+            );
+        }
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let runner = FailoverRunner::with_config(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_arc),
+            Arc::new(MockLogSink::default()),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+            FailoverConfig {
+                max_accounts_per_request: 2,
+                max_account_switches: 2,
+                max_same_account_retries: 0,
+                ..Default::default()
+            },
+        );
+
+        let resp = runner
+            .execute_anthropic(
+                sample_ctx("req-fable-oi-1"),
+                sample_inbound_stream("claude-fable-5-2"),
+            )
+            .await
+            .expect("Fable request must fail over to ep2");
+        assert_eq!(resp.selected_node.as_deref(), Some("api_endpoint:ep2"));
+        let _ = collect_rx_bytes(resp.body_rx).await;
+        wait_until_zero_leases(&engine, 1000).await;
+        assert_eq!(h1.load(Ordering::SeqCst), 1);
+
+        // ep1 is cooled for the Fable family only: the node itself stays open.
+        let live = engine.live_snapshot();
+        let ep1 = live
+            .nodes
+            .iter()
+            .find(|n| n.node_key == "api_endpoint:ep1")
+            .unwrap();
+        assert_eq!(
+            ep1.node_cooldown_until_ms, 0,
+            "node-wide cooldown must not be set"
+        );
+        assert_eq!(ep1.active_model_cooldowns, 1);
+        assert_eq!(ep1.model_cooldowns[0].model_scope, "group:fable");
+
+        t1.abort();
+        t2.abort();
     }
 
     #[tokio::test]

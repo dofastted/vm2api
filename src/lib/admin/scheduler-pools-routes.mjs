@@ -339,9 +339,36 @@ export function evaluatePoolMemberConflicts({ targetPool, members, allPools, vmB
   return warnings
 }
 
-function validateAndNormalizePoolInput(body, { existing = null } = {}) {
+function clampDefaultInt(raw, min, max, fallback) {
+  if (raw === undefined || raw === null || raw === '' || typeof raw === 'boolean') return fallback
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, Math.trunc(n)))
+}
+
+/** 新建分组池的 TTL 缺省值取全局 routing.sticky（#2793）；开关不拷贝，避免全局关闭后每个新池都被静默关掉。 */
+function resolveGlobalStickyPoolDefaults(routing) {
+  const sticky = routing?.sticky && typeof routing.sticky === 'object' ? routing.sticky : {}
+  return {
+    machine_ttl_seconds: clampDefaultInt(
+      sticky.machine_ttl_seconds ?? sticky.device_ttl_seconds,
+      60,
+      2_592_000,
+      SCHEDULER_POOL_DEFAULTS.machine_ttl_seconds,
+    ),
+    session_ttl_seconds: clampDefaultInt(
+      sticky.session_ttl_seconds ?? sticky.ttl_seconds,
+      60,
+      604_800,
+      SCHEDULER_POOL_DEFAULTS.session_ttl_seconds,
+    ),
+  }
+}
+
+function validateAndNormalizePoolInput(body, { existing = null, routing = null } = {}) {
   const raw = body && typeof body === 'object' ? body : {}
   const isCreate = !existing
+  const stickyDefaults = existing ? SCHEDULER_POOL_DEFAULTS : resolveGlobalStickyPoolDefaults(routing)
 
   const name = raw.name !== undefined ? String(raw.name || '').trim() : existing ? existing.name : ''
   if (!name || name.length > NAME_MAX) {
@@ -436,11 +463,11 @@ function validateAndNormalizePoolInput(body, { existing = null } = {}) {
   const machine_ttl_seconds =
     raw.machine_ttl_seconds !== undefined
       ? parseIntInRange(raw.machine_ttl_seconds, 60, 2_592_000, 'machine_ttl_seconds')
-      : (existing?.machine_ttl_seconds ?? SCHEDULER_POOL_DEFAULTS.machine_ttl_seconds)
+      : (existing?.machine_ttl_seconds ?? stickyDefaults.machine_ttl_seconds)
   const session_ttl_seconds =
     raw.session_ttl_seconds !== undefined
       ? parseIntInRange(raw.session_ttl_seconds, 60, 604_800, 'session_ttl_seconds')
-      : (existing?.session_ttl_seconds ?? SCHEDULER_POOL_DEFAULTS.session_ttl_seconds)
+      : (existing?.session_ttl_seconds ?? stickyDefaults.session_ttl_seconds)
   const session_queue_max =
     raw.session_queue_max !== undefined
       ? parseIntInRange(raw.session_queue_max, 1, 128, 'session_queue_max')
@@ -1458,7 +1485,7 @@ export function createSchedulerPoolsHandler({
     if (req.method === 'POST' && p === '/api/panel/pools') {
       const body = await readBody(req, 128 * 1024).catch(() => ({}))
       try {
-        const normalized = validateAndNormalizePoolInput(body, { existing: null })
+        const normalized = validateAndNormalizePoolInput(body, { existing: null, routing: resolveRouting() })
         const allPools = repo.list()
         const warnings = []
         if (normalized.fallback_pool_id) {

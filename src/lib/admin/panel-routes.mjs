@@ -6263,6 +6263,7 @@ export function createPanelHandler(ctx) {
           slotRegistry,
           lifecycleTracker,
           role: ident.role,
+          ownerUserId: ident.role === 'user' ? req.panelUserId : null,
           bypass,
         })
         if (result.status) return json(res, result.status, result.body)
@@ -6354,6 +6355,7 @@ export function createPanelHandler(ctx) {
               slotRegistry,
               lifecycleTracker,
               role: panelIdentity(req).role,
+              ownerUserId: panelIdentity(req).role === 'user' ? req.panelUserId : null,
             })
             return json(res, 200, detail)
           }
@@ -6852,6 +6854,7 @@ export function createPanelHandler(ctx) {
             slotRegistry,
             lifecycleTracker,
             role: panelIdentity(req).role,
+            ownerUserId: panelIdentity(req).role === 'user' ? req.panelUserId : null,
           })
           if (slotPolicyResult && detail?.data) {
             if (slotPolicyResult.reclaim_pending) detail.data.reclaim_pending = true

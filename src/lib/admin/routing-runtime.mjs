@@ -735,7 +735,20 @@ export function createRoutingRuntime(ctx) {
     const prevDefaultEnabled = telemetryDefaultEnabled(currentRouting)
     const prevDisableNonessential = telemetryDisableNonessentialTraffic(currentRouting)
 
-    if (body.sticky) draft.sticky = { ...(draft.sticky || {}), ...body.sticky }
+    if (body.sticky) {
+      const patchSticky = body.sticky && typeof body.sticky === 'object' ? body.sticky : {}
+      const nextSticky = { ...(draft.sticky || {}), ...patchSticky }
+      if (Object.hasOwn(patchSticky, 'session_ttl_seconds') && !Object.hasOwn(patchSticky, 'ttl_seconds')) {
+        nextSticky.ttl_seconds = patchSticky.session_ttl_seconds
+      } else if (
+        Object.hasOwn(patchSticky, 'ttl_seconds') &&
+        !Object.hasOwn(patchSticky, 'session_ttl_seconds') &&
+        Object.hasOwn(nextSticky, 'session_ttl_seconds')
+      ) {
+        nextSticky.session_ttl_seconds = patchSticky.ttl_seconds
+      }
+      draft.sticky = nextSticky
+    }
     if (body.quota) {
       const nextDailyGate = Object.prototype.hasOwnProperty.call(body.quota, 'daily_session_gate')
         ? mergeDailySessionGate(prevDailySessionGate, body.quota.daily_session_gate)
