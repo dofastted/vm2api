@@ -98,8 +98,13 @@ function xPublic(raw) {
   })
 }
 
+/** Slot ids that can own a CRAG license directory. `isValidVmId` also admits a
+ * leading `-`/`_` (the panel turned a name like `张三-1` into the id `-1`); such a slot can
+ * never have been given a permit. */
+const CRAG_LICENSE_VM_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/
+
 export function cragLicenseDirectory(projectRoot, vm) {
-  if (!projectRoot || !text(vm?.id) || !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(vm.id)) fail('license_unconfigured')
+  if (!projectRoot || !text(vm?.id) || !CRAG_LICENSE_VM_ID.test(vm.id)) fail('license_unconfigured')
   const runDir = workerPaths({
     vm,
     homeDir: path.join(projectRoot, 'vms', vm.id, 'cli-home'),
@@ -939,6 +944,9 @@ export function activateCragSubscriptionBinding(
 
 export function readCragSubscriptionReleaseCandidate(projectRoot, vm, hostId, { preferInstalled = true } = {}) {
   if (process.platform !== 'linux' || isCodexVm(vm)) return null
+  // No license directory can exist for this id, so there is no permit to release;
+  // throwing here made such a slot impossible to delete.
+  if (!CRAG_LICENSE_VM_ID.test(String(vm?.id || ''))) return null
   const registration = storedRegistration(cragLicenseDirectory(projectRoot, vm))
   if (!selectsSubscription(registration)) return null
   subscriptionSlot(vm)
