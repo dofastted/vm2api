@@ -1,6 +1,52 @@
 # Changelog
 
 
+## 2.0.132 — 2026-12-09 · 控制面性能：重启后复用 CRAG 包成员摘要、面板按环境增量重投影、owner 快照（#3740、#3750）
+
+- **持久化 CRAG 包成员摘要缓存**（#3740，接管外部作者 panjinhe 的 #3734；作者实现原样保留，我只补测试）：
+  - 改前：每次蓝绿切换后新控制器的成员摘要缓存是空的，`verifyCragV2Tree` 要在主线程同步重新哈希每个槽自己的那份 CRAG v2 包；约 70 个本机槽、每份含约 430 MB 的官方 Claude 二进制，就是几十 GB 的 SHA-256，面板在这几分钟内每次请求要 10–30 秒、PG 连接池报超时（作者实测）。
+  - 改后：按 stat 为键的摘要表持久化到 `$KIN_DATA_DIR/cache/crag-member-digests.json`（防抖、原子写、权限 0600；`KIN_CRAG_DIGEST_CACHE_FILE` 可改路径，设为 `off` 关闭；没有 `KIN_DATA_DIR` 不持久化）；持久化项只有在 `dev:ino:size:mtimeMs:ctimeMs` 都与现状一致时才复用，规则与已有的内存缓存相同；成员哈希改成 4 MB 分块读取；写缓存时丢弃已不存在的成员。
+  - **影响提示**：这是完整性校验里的信任缓存。控制器重启后会复用磁盘上的摘要而不是重新哈希；任何对成员文件的修改都会推进 `ctime`，所以不会误信被改过的文件。缓存文件可直接删除，无迁移。
+- **控制面热路径降本**（#3750，接管外部作者 panjinhe 的 #3741；作者实现原样保留，我只补测试）：
+  - `validTimezone` 按输入缓存结果（最多 512 条）；`GeminiOwnersRepo.getOwner` 改读一份最长 1 秒的 owner 快照，本进程的同步 / 异步写入立即作废；Gemini 面板清单缓存重投影时，行没变的环境沿用上次构建的视图，只重建变了的，代理 URL 摘要按 URL 缓存。作者在生产控制面上自述主线程 CPU 约 69% → 56–58%（我没有复现）。
+  - **影响提示**：无功能变化。已知取舍：其它控制面进程（蓝绿双活）写入 owner 后，本进程最长 1 秒内仍读到旧 owner；owner 用于租户归属判断，这 1 秒是真实存在的窗口。
+- **测试补充**（我）：#3740 补 5 个只违反各自那一条规则的用例（仅 `ctime` 变化、摘要格式非法、`size` 非整数、缓存版本不同、缓存文件权限）；#3750 补 2 条用例（按环境增量重投影与 `?refresh=1` 全量重算逐字段一致、异步写入进行中读取的快照在提交后必须作废）。均并入已有 / 作者自带的测试文件，无新增测试文件。
+- **验证**：
+  - 验证树为 `origin/dev`（v2.0.131 的发版提交）分别合入各 PR：#3740 的 `crag-member-digest-cache` 10/10，21 个引用 `wrap-cli-runtime` 的测试文件与 dev 基线逐个一致；#3750 的 37 个关联测试文件与 dev 基线逐个一致（只有新增 / 增补的用例差异），`gemini-routes-import-proxy` 19/19；两棵树 `npm run test:ci` 核心集 295/295。
+  - 手破：#3740 12 项变异补测前只拦下 2 项，补测后 D1、D6、D8、D10、D12 也被拦下，剩 5 项存活（`mtime` / `size` / `ino` / `dev` 在 `ctime` 之外无法确定性构造反例，内存项优先的守卫不可达）；#3750 20 项变异 16 项被拦下，4 项存活（全局遥测段与 `rawView` 相等条件是冗余防线，两项摘要缓存变异等价）。
+  - 未验证：真实 70 槽 × 430 MB 规模下的耗时、缓存文件在网络文件系统上的 `ino` / `ctime` 稳定性、生产 CPU 下降、其它控制面进程写 owner 后 1 秒窗口内的真实双进程行为、Node 22 容器复跑、`ph24`。
+
+
+## 2.0.131 — 2026-12-09 · 集群节点记录创建者并按创建者筛选 VPS（#3747，接管 #3557）
+
+- **集群节点记录创建者**（#3747，接管外部作者 xidongyuandong 的 #3557）：
+  - 改前：集群“机器”页看不出每个节点是谁添加的，多个账号共用一个集群时无法按账号筛选 VPS。
+  - 改后：`cluster_nodes` 新增 `created_by_user_id`、`created_by_source`、`created_by_name` 三个**可空**列；新增节点时由**已认证的请求身份**（面板会话或主密钥）写入创建者，请求体里的 `created_by` 一律忽略；`GET /api/panel/cluster/nodes?include_created_by=1` 仅管理员可带出创建者，非管理员与普通读取不带；面板“机器”页可按创建者账号筛选（本机不进筛选、主密钥单独成桶、同名账号用 `user_id` 区分）。
+  - **影响提示**：旧节点没有创建者，显示为空；PG 多 3 个可空列（迁移 `030_cluster_node_creator.sql`，纯增量，无 `CHECK`，蓝绿守卫放行）。
+- **相对作者原版的修正**（#3747，我）：迁移编号从 `029` 改为 `030`（`029_scheduler_pool_idle_first_window.sql` 已随 #3708 在 dev 上，重复前缀会让 `applyPgMigrations` 在启动时抛错）；去掉 `created_by_source` 上的 `CHECK`（蓝绿迁移守卫判为非增量）；作者测试夹具里用 SQLite 执行 PG 迁移的 3 处改为夹具自带列声明；两个新增测试文件并入既有的 `cluster.test.mjs` 与 `model.test.ts`。
+- **提示**：开放的 #3735 也新增了 `030_*` 迁移，它合入前需要改成 `031`。
+- **验证**：
+  - 验证树为 `origin/dev` `f51eb8f7518764b1fa0d5019ab29c8ffcad24c28`（v2.0.130 发版提交）加 #3747：`cluster` 24/24、`cluster-edit-routes` 9/9、`bg-migration-guard` 40/40、`npm run test:ci` 核心集 295/295；web `tsc -b`、`prettier --check` 通过，`vitest` 集群目录 38 个用例通过；`listPgMigrationFiles` 30 个文件无重复前缀。#3747 自己的 CI（`ci`、`backend`、`web`、`pg-redis-integration`）全绿。
+  - 手破 22 项，20 项被拦下；存活的 2 项是同一道防线的两层（`parseNodeInput` 白名单与 `add()` 只用认证身份），单独去掉任一层观察不到，两层同时去掉则“请求体伪造创建者不得入库”的用例变红。
+  - 未验证：真实多节点集群的端到端、浏览器里的筛选展示、Node 22 容器复跑、`ph24`。
+
+
+## 2.0.130 — 2026-12-09 · Gemini 429 先冷却并切号、虚拟 Gemini 池继承全局池 / 粘性设置、Gemini 节点自动权重档位（#3742，含 #3729）
+
+- **Gemini / Google 上游错误分类与切号**（#3729，作者 dofastted，经 #3742 合入）：
+  - 改前：Rust `gateway-upstream` 复用 Anthropic 的分类器，Google 的 400 / 404 / 409 被包装成错误类型、内嵌的 `retryDelay` 不被识别、SSE 首帧前错误无法准确分类与冷却；单个账号命中 Google 429 就立即触发 10 分钟会话止损并**禁止切号**（`#3101` / `#3111`），`keep_session_home` 也会阻断 Gemini 切号。
+  - 改后：新增 Gemini 专用分类器（`classify_gemini_upstream_response`、`classify_gemini_canonical_error`，覆盖账号封禁 / 验证 / 区域不支持、个人额度耗尽、容量不足与限流 429、代理 / worker / 超时 / 忙 / 会话冲突、单号模型不可用）；HTTP 非 2xx、非流式 SSE、流式首帧前三处统一改为**单号 429 先冷却并切号**，只有连续 2 个不同账号同报 Google 429（投毒请求）或切号配额耗尽才触发 10 分钟止损；Gemini 不再被 `keep_session_home` 锁死切号；单号 `gemini_model_unavailable` 记入本次请求的模型闸。
+  - **影响提示（行为变化）**：一个坏账号不再把整个会话封 10 分钟，而是切到另一个账号；代价是真正的“毒请求”会多打一个账号才止损。
+- **虚拟 Gemini 池继承全局 `settings/pool` 与 `settings/sticky`**（#3729）：`__virtual_gemini__` 默认继承策略、排队上限、等待超时、空闲优先窗口与会话 / 设备粘性及 TTL，仅当 `routing.gemini.{pool,sticky,failover}` 显式设置时才覆盖。
+  - **影响提示（行为变化）**：这取代了 12-04 提交 `614d503d5` 写死的 `machine_sticky_enabled: false` 与 `unbound_idle_first_window_seconds: 0`。升级后虚拟 Gemini 池的**机器粘性和空闲优先窗口会跟随全局配置**；全局开着机器粘性的实例，同一台机器的多个会话会重新被钉到同一个账号。要保持旧行为，需要在 `routing.gemini.sticky` 里显式设 `machine_enabled: false`、在 `routing.gemini.pool` 里显式设 `unbound_idle_first_window_seconds: 0`。
+- **Gemini 节点权重档位读自动档位**（#3729）：之前 `gemini_env` 节点硬编码 `weight_tier_mode: manual` 与 `weight_tier: 5`；现在复用 `resolveCredentialScheduleLevel` 与 `routing.pool.reset_priority`，未手动锁定时为 `auto7d_reset`（`reset_priority=false` 归 1 档），显式 `schedule_level`（1–10）才锁 `manual`。
+- **测试跟进**（#3742，我）：`scheduler-m3-runtime` 与 `scheduler-claude-quota` 里两条断言钉着旧的写死常量，改为显式配置 / 继承值；补一条显式 `ttl_seconds: 0` 的用例。这两个文件不在 `test:ci`，所以 #3729 的 CI 绿而它们在 dev 上会红。无生产代码改动。
+- **验证**：
+  - 验证树为 `origin/dev` `db2d86a034a15c3003d7003d2dfc700ddab2721f`（v2.0.129 之后）加 #3729：设置 `TEST_PG_URL` / `TEST_REDIS_URL` 后 `cargo test --workspace --locked --no-fail-fast` 803 通过、0 失败，`clippy -D warnings` 通过；`npm run test:ci` 核心集 295 个用例全部通过；76 个关联 Node 测试文件逐个与 dev 基线对照，唯一多失败的两个文件（上一条）补测试后与 dev 一致；web `tsc -b` 与 `prettier --check` 通过，vitest 17 个文件 128 个用例通过。#3742 自己的 CI（`ci`、`backend`、`rust`、`web`）全绿。
+  - 手破：Node 侧 7 项（4 项首轮被拦下，补“显式 TTL 0”用例后又拦下 1 项，另 1 项为等价变异）；Rust 侧分类器 3 项与止损阈值 6 项（HTTP、非流式 SSE、流式首帧前三处各自“第 1 个就止损”与“要 3 个账号”）全部被拦下。`gemini_model_unavailable` 记入模型闸这一项存活，读码判为冗余（失败节点此前已被推进 `exclude_nodes`），没有用测试证实。
+  - 未验证：真实 Gemini 流量下的 429 切号与止损；闭源 CRAGGemini 对被切走账号的反应；`ph24` / `claudeify`；Node 22 容器复跑。
+
+
 ## 2.0.129 — 2026-12-09 · 远程节点 crag-debian13 KVM 槽、Gemini 默认代理组合下的授权、worker 健康探测宽限、流式响应体限额、只读槽位盘点（#3701 #3722 #3725 #3727 #3728）
 
 - **远程节点上的 crag-debian13（custom-erofs）KVM 槽可用**（#3725，接管 #3716，作者 panjinhe）：

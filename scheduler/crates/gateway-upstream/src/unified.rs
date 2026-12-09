@@ -51,7 +51,8 @@ use crate::pricing::{
     UnifiedPricingInput, advisor_usage_from_iterations_json, should_force_sync_flush_for_request,
 };
 use crate::quota_headers::{
-    apply_upstream_response_telemetry, classify_upstream_http_response, to_scheduler_quota_headers,
+    apply_upstream_response_telemetry, classify_gemini_canonical_error,
+    classify_gemini_upstream_response, classify_upstream_http_response, to_scheduler_quota_headers,
 };
 use bytes::{Bytes, BytesMut};
 use compact_str::CompactString;
@@ -2426,6 +2427,32 @@ impl PendingAttemptFailure {
             quota_headers,
             cooldown_scope: is_individual_quota.then(|| CompactString::const_new("*")),
             retry_same_account,
+        }
+    }
+
+    fn from_gemini_canonical(
+        mut canonical: CanonicalStreamError,
+        quota_headers: Option<QuotaHeaders>,
+    ) -> Self {
+        let class = classify_gemini_canonical_error(
+            canonical.status,
+            canonical.code.as_str(),
+            canonical.message.as_str(),
+        );
+        if class.error_class == ErrorClass::ContextTooLong {
+            canonical.is_context_length_exceeded = true;
+        }
+        canonical.retryable = class.retryable && !canonical.is_context_length_exceeded;
+        let cooldown_scope = (class.error_class == ErrorClass::QuotaExhausted
+            || is_gemini_individual_quota_text(&canonical.message))
+        .then(|| CompactString::const_new("*"));
+        Self {
+            canonical,
+            error_class: class.error_class,
+            retry_after_sec: class.retry_after_sec,
+            quota_headers,
+            cooldown_scope,
+            retry_same_account: class.retry_same_account,
         }
     }
 
@@ -5091,6 +5118,7 @@ impl FailoverRunner {
         let derived_skip_session_gate =
             is_derived_session && !gate_derived_sessions && !has_previous_response_id;
         let mut distinct_nodes: HashSet<NodeKey> = HashSet::new();
+        let mut gemini_429_nodes_hit: HashSet<NodeKey> = HashSet::new();
         let mut exclude_nodes: Vec<NodeKey> = Vec::new();
         let mut active_lease: Option<(LeaseGuard, scheduler_proto::AcquireResponse)> = None;
         let mut last_attempt_failure: Option<PendingAttemptFailure> = None;
@@ -5292,6 +5320,7 @@ impl FailoverRunner {
             } else {
                 let acq_req = build_acq_req(1, exclude_nodes.clone(), &attempt_model_gated_nodes);
                 let keep_home_eligible = eff_cfg.keep_session_home
+                    && model_family != ModelFamily::Gemini
                     && !acq_req.is_admin_diagnostic
                     && !acq_req.is_ephemeral_probe
                     && !acq_req.session_id.is_empty()
@@ -6248,12 +6277,25 @@ impl FailoverRunner {
                         continue;
                     }
 
-                    let class = classify_upstream_http_response(
-                        up_status,
-                        &up_headers,
-                        Some(&err_text),
-                        self.engine().now_ms(),
+                    let is_gemini_channel = matches!(
+                        target_channel,
+                        TargetChannel::GeminiCrag | TargetChannel::ApiDirect(WireProtocol::Gemini)
                     );
+                    let class = if is_gemini_channel {
+                        classify_gemini_upstream_response(
+                            up_status,
+                            &up_headers,
+                            Some(&err_text),
+                            self.engine().now_ms(),
+                        )
+                    } else {
+                        classify_upstream_http_response(
+                            up_status,
+                            &up_headers,
+                            Some(&err_text),
+                            self.engine().now_ms(),
+                        )
+                    };
                     let gemini_ban_eligible_429 = target_channel == TargetChannel::GeminiCrag
                         && is_gemini_ban_eligible_429(
                             up_status.as_u16(),
@@ -6288,40 +6330,46 @@ impl FailoverRunner {
                         }
                     }
 
-                    // `#3101` + `#3111` Google 429 immediate stop-loss + 10m channel-isolated session ban!
-                    // NEVER cross-account switch on `TargetChannel::GeminiCrag` 429!
+                    // Google 429 failover + poison stop-loss:
+                    // Cool the failing account and switch to another healthy account first;
+                    // only trigger session stop-loss if multiple distinct accounts hit the same
+                    // 429 (poison request) or no switch budget remains.
                     if gemini_ban_eligible_429 {
-                        if let Some((guard, _)) = active_lease.take() {
-                            let _ = guard.release_failure(
-                                ReleaseOutcome::Error,
-                                FailureReport {
-                                    http_status: up_status.as_u16(),
-                                    error_class: ErrorClass::RateLimit429,
-                                    error_signature: Some("gemini_429_stop_loss".to_owned()),
-                                    error_message: Some(GEMINI_429_BLOCK_MESSAGE.to_owned()),
-                                    retry_after_sec: class.retry_after_sec,
-                                    quota_headers: to_scheduler_quota_headers(&up_headers),
-                                    cooldown_scope: None,
-                                    exit_id: attempt_exit_id.clone(),
-                                },
-                                None,
-                            );
+                        gemini_429_nodes_hit.insert(node.node_key.clone());
+                        if gemini_429_nodes_hit.len() >= 2 || !can_switch_next(distinct_nodes.len())
+                        {
+                            if let Some((guard, _)) = active_lease.take() {
+                                let _ = guard.release_failure(
+                                    ReleaseOutcome::Error,
+                                    FailureReport {
+                                        http_status: up_status.as_u16(),
+                                        error_class: ErrorClass::RateLimit429,
+                                        error_signature: Some("gemini_429_stop_loss".to_owned()),
+                                        error_message: Some(GEMINI_429_BLOCK_MESSAGE.to_owned()),
+                                        retry_after_sec: class.retry_after_sec,
+                                        quota_headers: to_scheduler_quota_headers(&up_headers),
+                                        cooldown_scope: None,
+                                        exit_id: attempt_exit_id.clone(),
+                                    },
+                                    None,
+                                );
+                            }
+                            return Ok(UnifiedExecutionOutcome::Immediate(
+                                self.record_and_render_gemini_429_stop_loss(
+                                    inbound_proto,
+                                    &ctx,
+                                    gemini_ban_session_id.clone(),
+                                    effective_device_id.clone(),
+                                    &gemini_ban_model,
+                                    &gemini_prefix_seed,
+                                    up_status.as_u16(),
+                                    Some(class.reason.as_str()),
+                                    &err_text,
+                                    gemini_429_stop_loss_ctx!(attempt_outbound_capture),
+                                )
+                                .await,
+                            ));
                         }
-                        return Ok(UnifiedExecutionOutcome::Immediate(
-                            self.record_and_render_gemini_429_stop_loss(
-                                inbound_proto,
-                                &ctx,
-                                gemini_ban_session_id.clone(),
-                                effective_device_id.clone(),
-                                &gemini_ban_model,
-                                &gemini_prefix_seed,
-                                up_status.as_u16(),
-                                Some(class.reason.as_str()),
-                                &err_text,
-                                gemini_429_stop_loss_ctx!(attempt_outbound_capture),
-                            )
-                            .await,
-                        ));
                     }
                     let is_ctx_overflow = is_context_length_exceeded_message(&err_text);
                     let sub_key_retryable = !is_ctx_overflow
@@ -6403,7 +6451,8 @@ impl FailoverRunner {
 
                     let non_2xx_quota_headers = to_scheduler_quota_headers(&up_headers);
                     let is_individual_quota = is_gemini_individual_quota_text(&err_text)
-                        || is_gemini_individual_quota_text(&canonical.message);
+                        || is_gemini_individual_quota_text(&canonical.message)
+                        || (is_gemini_channel && class.error_class == ErrorClass::QuotaExhausted);
                     let failure_error_class =
                         if up_status == StatusCode::TOO_MANY_REQUESTS && is_individual_quota {
                             ErrorClass::QuotaExhausted
@@ -6450,11 +6499,12 @@ impl FailoverRunner {
                     {
                         UnifiedAttemptFailureAction::RetrySameSlot => continue,
                         UnifiedAttemptFailureAction::SwitchToNextNode => {
-                            if is_upstream_model_gate_error(
+                            if (is_upstream_model_gate_error(
                                 up_status.as_u16(),
                                 class.reason.as_str(),
                                 &err_text,
-                            ) && !attempt_model_gated_nodes.contains(&node.node_key)
+                            ) || class.reason.as_str() == "gemini_model_unavailable")
+                                && !attempt_model_gated_nodes.contains(&node.node_key)
                             {
                                 attempt_model_gated_nodes.push(node.node_key.clone());
                             }
@@ -7069,51 +7119,66 @@ impl FailoverRunner {
                             }
                             return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                         }
-                        Err(err)
+                        Err(err) => {
                             if target_channel == TargetChannel::GeminiCrag
                                 && is_gemini_ban_eligible_429_message(
                                     err.status,
                                     Some(err.code.as_str()),
                                     &err.message,
-                                ) =>
-                        {
-                            if let Some((guard, _)) = active_lease.take() {
-                                let _ = guard.release_failure(
-                                    ReleaseOutcome::Error,
-                                    FailureReport {
-                                        http_status: 429,
-                                        error_class: ErrorClass::RateLimit429,
-                                        error_signature: Some("gemini_429_stop_loss".to_owned()),
-                                        error_message: Some(GEMINI_429_BLOCK_MESSAGE.to_owned()),
-                                        quota_headers: quota_hdrs,
-                                        exit_id: attempt_exit_id.clone(),
-                                        ..FailureReport::default()
-                                    },
-                                    None,
-                                );
-                            }
-                            return Ok(UnifiedExecutionOutcome::Immediate(
-                                self.record_and_render_gemini_429_stop_loss(
-                                    inbound_proto,
-                                    &ctx,
-                                    gemini_ban_session_id.clone(),
-                                    effective_device_id.clone(),
-                                    &gemini_ban_model,
-                                    &gemini_prefix_seed,
-                                    err.status,
-                                    Some(err.code.as_str()),
-                                    &err.message,
-                                    gemini_429_stop_loss_ctx!(attempt_outbound_capture),
                                 )
-                                .await,
-                            ));
-                        }
-                        Err(err) => {
-                            let pending = PendingAttemptFailure::from_canonical(
-                                err,
-                                quota_hdrs.clone(),
-                                true,
-                            );
+                            {
+                                gemini_429_nodes_hit.insert(node.node_key.clone());
+                                if gemini_429_nodes_hit.len() >= 2
+                                    || !can_switch_next(distinct_nodes.len())
+                                {
+                                    if let Some((guard, _)) = active_lease.take() {
+                                        let _ = guard.release_failure(
+                                            ReleaseOutcome::Error,
+                                            FailureReport {
+                                                http_status: 429,
+                                                error_class: ErrorClass::RateLimit429,
+                                                error_signature: Some(
+                                                    "gemini_429_stop_loss".to_owned(),
+                                                ),
+                                                error_message: Some(
+                                                    GEMINI_429_BLOCK_MESSAGE.to_owned(),
+                                                ),
+                                                quota_headers: quota_hdrs,
+                                                exit_id: attempt_exit_id.clone(),
+                                                ..FailureReport::default()
+                                            },
+                                            None,
+                                        );
+                                    }
+                                    return Ok(UnifiedExecutionOutcome::Immediate(
+                                        self.record_and_render_gemini_429_stop_loss(
+                                            inbound_proto,
+                                            &ctx,
+                                            gemini_ban_session_id.clone(),
+                                            effective_device_id.clone(),
+                                            &gemini_ban_model,
+                                            &gemini_prefix_seed,
+                                            err.status,
+                                            Some(err.code.as_str()),
+                                            &err.message,
+                                            gemini_429_stop_loss_ctx!(attempt_outbound_capture),
+                                        )
+                                        .await,
+                                    ));
+                                }
+                            }
+                            let pending = if matches!(
+                                target_channel,
+                                TargetChannel::GeminiCrag
+                                    | TargetChannel::ApiDirect(WireProtocol::Gemini)
+                            ) {
+                                PendingAttemptFailure::from_gemini_canonical(
+                                    err,
+                                    quota_hdrs.clone(),
+                                )
+                            } else {
+                                PendingAttemptFailure::from_canonical(err, quota_hdrs.clone(), true)
+                            };
                             let attempt_log =
                                 make_attempt_log(Some(up_status.as_u16() as i32), None, "stream");
                             match resolve_unified_pre_commit_failure(
@@ -7773,55 +7838,70 @@ impl FailoverRunner {
                     let (initial_events, stream_already_eof, mut framer, mut utf8_rem) =
                         match hold_res {
                             Ok(v) => v,
-                            Err(err)
+                            Err(err) => {
                                 if target_channel == TargetChannel::GeminiCrag
                                     && is_gemini_ban_eligible_429_message(
                                         err.status,
                                         Some(err.code.as_str()),
                                         &err.message,
-                                    ) =>
-                            {
-                                if let Some((guard, _)) = active_lease.take() {
-                                    let _ = guard.release_failure(
-                                        ReleaseOutcome::Error,
-                                        FailureReport {
-                                            http_status: 429,
-                                            error_class: ErrorClass::RateLimit429,
-                                            error_signature: Some(
-                                                "gemini_429_stop_loss".to_owned(),
-                                            ),
-                                            error_message: Some(
-                                                GEMINI_429_BLOCK_MESSAGE.to_owned(),
-                                            ),
-                                            quota_headers: quota_hdrs,
-                                            exit_id: attempt_exit_id.clone(),
-                                            ..FailureReport::default()
-                                        },
-                                        None,
-                                    );
-                                }
-                                return Ok(UnifiedExecutionOutcome::Immediate(
-                                    self.record_and_render_gemini_429_stop_loss(
-                                        inbound_proto,
-                                        &ctx,
-                                        gemini_ban_session_id.clone(),
-                                        effective_device_id.clone(),
-                                        &gemini_ban_model,
-                                        &gemini_prefix_seed,
-                                        err.status,
-                                        Some(err.code.as_str()),
-                                        &err.message,
-                                        gemini_429_stop_loss_ctx!(attempt_outbound_capture),
                                     )
-                                    .await,
-                                ));
-                            }
-                            Err(err) => {
-                                let pending = PendingAttemptFailure::from_canonical(
-                                    err,
-                                    quota_hdrs.clone(),
-                                    true,
-                                );
+                                {
+                                    gemini_429_nodes_hit.insert(node.node_key.clone());
+                                    if gemini_429_nodes_hit.len() >= 2
+                                        || !can_switch_next(distinct_nodes.len())
+                                    {
+                                        if let Some((guard, _)) = active_lease.take() {
+                                            let _ = guard.release_failure(
+                                                ReleaseOutcome::Error,
+                                                FailureReport {
+                                                    http_status: 429,
+                                                    error_class: ErrorClass::RateLimit429,
+                                                    error_signature: Some(
+                                                        "gemini_429_stop_loss".to_owned(),
+                                                    ),
+                                                    error_message: Some(
+                                                        GEMINI_429_BLOCK_MESSAGE.to_owned(),
+                                                    ),
+                                                    quota_headers: quota_hdrs,
+                                                    exit_id: attempt_exit_id.clone(),
+                                                    ..FailureReport::default()
+                                                },
+                                                None,
+                                            );
+                                        }
+                                        return Ok(UnifiedExecutionOutcome::Immediate(
+                                            self.record_and_render_gemini_429_stop_loss(
+                                                inbound_proto,
+                                                &ctx,
+                                                gemini_ban_session_id.clone(),
+                                                effective_device_id.clone(),
+                                                &gemini_ban_model,
+                                                &gemini_prefix_seed,
+                                                err.status,
+                                                Some(err.code.as_str()),
+                                                &err.message,
+                                                gemini_429_stop_loss_ctx!(attempt_outbound_capture),
+                                            )
+                                            .await,
+                                        ));
+                                    }
+                                }
+                                let pending = if matches!(
+                                    target_channel,
+                                    TargetChannel::GeminiCrag
+                                        | TargetChannel::ApiDirect(WireProtocol::Gemini)
+                                ) {
+                                    PendingAttemptFailure::from_gemini_canonical(
+                                        err,
+                                        quota_hdrs.clone(),
+                                    )
+                                } else {
+                                    PendingAttemptFailure::from_canonical(
+                                        err,
+                                        quota_hdrs.clone(),
+                                        true,
+                                    )
+                                };
                                 let attempt_log = make_attempt_log(
                                     Some(up_status.as_u16() as i32),
                                     None,
