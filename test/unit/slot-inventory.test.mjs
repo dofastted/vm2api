@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { buildInventory, parseBoundIds, renderInventoryMarkdown } from '../../src/lib/vm/slot-inventory.mjs'
-import { readCrag, readSlotFiles } from '../../scripts/slot-inventory.mjs'
+import { readCrag, readDb, readHosts, readSlotFiles } from '../../scripts/slot-inventory.mjs'
 
 const NOW = Date.parse('2026-12-09T12:00:00Z')
 const ago = (h) => new Date(NOW - h * 3600_000).toISOString()
@@ -424,4 +424,67 @@ test('reserved vms/ dirs are not orphans; a pool holding only orphans is empty; 
     by(r, 'G1').map((i) => [i.kind, i.bytes]),
     [['control_plane', 1500000000]],
   )
+})
+
+test('read-only guarantees: the PG session is a READ ONLY transaction that is always rolled back', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'slot-inv-pg-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.writeFileSync(path.join(root, 'package.json'), '{"name":"x","type":"commonjs"}')
+  fs.mkdirSync(path.join(root, 'node_modules', 'pg'), { recursive: true })
+  fs.writeFileSync(
+    path.join(root, 'node_modules', 'pg', 'index.js'),
+    `const log = (global.__invPgLog = global.__invPgLog || [])
+exports.Client = class {
+  async connect() { log.push('connect') }
+  async query(sql) { log.push(sql); return { rows: [] } }
+  async end() { log.push('end') }
+}
+`,
+  )
+  const saved = { driver: process.env.VM2API_DB_DRIVER, url: process.env.DATABASE_URL }
+  process.env.VM2API_DB_DRIVER = 'postgres'
+  process.env.DATABASE_URL = 'postgres://inventory.invalid/db'
+  t.after(() => {
+    for (const [k, v] of [
+      ['VM2API_DB_DRIVER', saved.driver],
+      ['DATABASE_URL', saved.url],
+    ]) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+    delete global.__invPgLog
+  })
+  await readDb(root)
+  const log = global.__invPgLog
+  assert.equal(log[0], 'connect')
+  assert.equal(log[1], 'BEGIN READ ONLY', 'the first statement must open a READ ONLY transaction')
+  const statements = log.slice(2, -2)
+  assert.ok(statements.length > 5)
+  assert.ok(
+    statements.every((sql) => /^\s*SELECT\b/i.test(sql)),
+    'only SELECT statements run in between',
+  )
+  assert.deepEqual(log.slice(-2), ['ROLLBACK', 'end'], 'the transaction is rolled back, never committed')
+})
+
+test('read-only guarantees: docker is only asked to list containers (including stopped ones) and images', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'slot-inv-docker-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const bin = path.join(root, 'bin')
+  fs.mkdirSync(bin)
+  const logFile = path.join(root, 'docker-args.log')
+  fs.writeFileSync(path.join(bin, 'docker'), `#!/bin/sh\necho "$@" >> ${JSON.stringify(logFile)}\nexit 0\n`, {
+    mode: 0o755,
+  })
+  const savedPath = process.env.PATH
+  process.env.PATH = `${bin}${path.delimiter}${savedPath}`
+  t.after(() => {
+    process.env.PATH = savedPath
+  })
+  const hosts = await readHosts(root)
+  assert.equal(hosts[0].id, 'local')
+  const calls = fs.readFileSync(logFile, 'utf8').trim().split('\n')
+  assert.equal(calls.length, 2)
+  assert.match(calls[0], /^ps -a --no-trunc /, 'stopped containers must be listed too')
+  assert.match(calls[1], /^images --no-trunc /)
 })
