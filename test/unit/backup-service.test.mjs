@@ -820,3 +820,79 @@ test('VmsRepo._decode preserves owner_user_id and origin across sync and async P
     await tdb.close()
   }
 })
+
+test('VmsRepo PG18: numeric BIGINT file_mtime_ms/count, NaN mtime guard, and recursive Codex secret stripping', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-vms-repo-pg18-'))
+  const tdb = await openTestDatabase({ dataDir: dir, prefix: 'vms_repo_pg18' })
+  try {
+    const repo = new VmsRepo(tdb.db, { pgPool: tdb.pgPool })
+    const sharedMeta = { tier: 'pro' }
+    const upserted = await repo.upsertFromVmJsonAsync(
+      {
+        id: 'vm-codex-nested',
+        name: 'Codex Slot',
+        provider: 'openai',
+        status: 'running',
+        schedulable: false,
+        OPENAI_API_KEY: 'sk-proj-top-secret',
+        codex: {
+          email: 'codex@example.com',
+          chatgpt_account_id: 'org_codex_1',
+          tokens: {
+            access_token: 'eyJ.nested.access',
+            refresh_token: 'rt_nested_refresh',
+            id_token: 'eyJ.nested.id',
+          },
+          accounts: [
+            {
+              label: 'primary',
+              accessToken: 'eyJ.camel.access',
+              api_key: 'sk-nested-key',
+              meta: sharedMeta,
+            },
+          ],
+          extra_meta: sharedMeta,
+        },
+      },
+      { mtimeMs: 1_796_756_951_123.8 },
+    )
+
+    assert.strictEqual(typeof upserted.file_mtime_ms, 'number')
+    assert.strictEqual(upserted.file_mtime_ms, 1_796_756_951_123)
+    assert.strictEqual(upserted.schedulable, false)
+    assert.strictEqual(upserted.vm.codex.has_access, true)
+    assert.strictEqual(upserted.vm.codex.has_refresh, true)
+    assert.deepEqual(upserted.vm.codex.extra_meta, { tier: 'pro' })
+    assert.deepEqual(upserted.vm.codex.accounts[0].meta, { tier: 'pro' })
+
+    const rawJson = JSON.stringify(upserted.vm)
+    for (const leaked of [
+      'sk-proj-top-secret',
+      'eyJ.nested.access',
+      'rt_nested_refresh',
+      'eyJ.nested.id',
+      'eyJ.camel.access',
+      'sk-nested-key',
+    ]) {
+      assert.equal(rawJson.includes(leaked), false, `vms.vm_json must not leak ${leaked}`)
+    }
+
+    const gotAsync = await repo.getAsync('vm-codex-nested')
+    assert.strictEqual(typeof gotAsync.file_mtime_ms, 'number')
+    assert.strictEqual(gotAsync.file_mtime_ms, 1_796_756_951_123)
+    assert.strictEqual(gotAsync.schedulable, false)
+
+    // Non-finite mtimeMs coerces to null instead of throwing PG18 22P02
+    const nanMtime = await repo.upsertFromVmJsonAsync(
+      { id: 'vm-nan-mtime', name: 'NaN Mtime', status: 'stopped' },
+      { mtimeMs: Number.NaN },
+    )
+    assert.strictEqual(nanMtime.file_mtime_ms, null)
+    assert.strictEqual(typeof repo.count(), 'number')
+    assert.strictEqual(repo.count(), 2)
+    assert.strictEqual(await repo.countAsync(), 2)
+  } finally {
+    await tdb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
