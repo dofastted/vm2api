@@ -1815,6 +1815,94 @@ test('Gemini panel inventoryCache re-projects live slotPrefs (#3245), owner, and
   assert.equal(listCalls, 1)
 })
 
+test('Gemini panel inventoryCache re-projects only the environments whose overlay row changed, and matches a full recompute', async () => {
+  const root = '/api/panel/gemini'
+  const { createGeminiSlotPrefs } = await import('../../src/lib/gemini/slot-prefs.mjs')
+  const slotPrefs = createGeminiSlotPrefs()
+  const owners = new Map()
+  const inflight = new Map()
+  let listCalls = 0
+  let proxyUrl = 'socks5://198.51.100.41:1080'
+  const proxyPool = {
+    snapshot: () => ({ proxies: [{ id: 'px-1', enabled: true, status: 'ok', owner_user_id: null }] }),
+    getProxyByIdWithAuth: () => ({ url: proxyUrl }),
+  }
+  const mkEnv = (id) => ({
+    id,
+    name: id,
+    proxy_id: 'px-1',
+    auth_state: 'authorized',
+    auth_method: 'oauth',
+    runtime_ready: true,
+    models_discovered: true,
+    models: ['gemini-2.5-pro'],
+    account: { state: 'ok', email: `${id}@gmail.com`, quotas: [], quota_groups: [] },
+  })
+  const handler = createGeminiPanelHandler({
+    json: (res, status, body) => {
+      res.statusCode = status
+      res.body = body
+      return true
+    },
+    readBody: async () => ({}),
+    inventorySwrMs: 10_000,
+    now: () => 1_000,
+    proxyPool,
+    geminiSlotPrefs: slotPrefs,
+    geminiOwnersRepo: { getOwner: (id) => owners.get(id) ?? null },
+    geminiScheduler: { inflightOf: (id) => inflight.get(id) ?? null },
+    callHost: async (op) => {
+      if (op !== 'list') return {}
+      listCalls += 1
+      return { payload_state: 'installed', environments: [mkEnv('env-a'), mkEnv('env-b')] }
+    },
+  })
+  const get = async (suffix = '') => {
+    const res = { statusCode: null, body: null, headers: {}, setHeader() {}, writeHead() {}, end() {} }
+    await handler({ method: 'GET', url: `${root}${suffix}`, headers: {} }, res, root)
+    assert.equal(res.statusCode, 200)
+    return res.body.data.environments
+  }
+
+  const first = await get()
+  assert.deepEqual(
+    first.map((e) => e.id),
+    ['env-a', 'env-b'],
+  )
+
+  // One environment's live inflight moves: only that view is rebuilt, the other is the very same object.
+  inflight.set('env-a', 3)
+  const afterInflight = await get()
+  assert.notEqual(afterInflight[0], first[0], 'env-a overlay row changed, so its view is rebuilt')
+  assert.equal(afterInflight[0].inflight, 3)
+  assert.equal(afterInflight[1], first[1], 'env-b overlay row is unchanged, so its view is reused')
+
+  // An owner change on env-b rebuilds env-b only, and the new owner shows up in it.
+  owners.set('env-b', 'u-b')
+  const afterOwner = await get()
+  assert.equal(afterOwner[0], afterInflight[0])
+  assert.notEqual(afterOwner[1], afterInflight[1])
+  assert.equal(afterOwner[1].owner_user_id, 'u-b')
+
+  // The global part of the stamp (telemetry switch) invalidates every reused view.
+  slotPrefs.patchConfig({ telemetry_enabled: false })
+  const afterGlobal = await get()
+  assert.notEqual(afterGlobal[0], afterOwner[0])
+  assert.notEqual(afterGlobal[1], afterOwner[1])
+  // A changed proxy endpoint (same proxy id) is part of every bound environment's row.
+  proxyUrl = 'socks5://198.51.100.42:1080'
+  const afterProxy = await get()
+  assert.notEqual(afterProxy[0], afterGlobal[0])
+  assert.notEqual(afterProxy[1], afterGlobal[1])
+  assert.equal(listCalls, 1, 'overlay re-projection never goes back to the host')
+
+  // The incrementally rebuilt inventory equals a from-scratch projection of the same state.
+  const cached = await get()
+  const recomputed = await get('?refresh=1')
+  assert.equal(listCalls, 2)
+  assert.deepEqual(cached, recomputed)
+})
+
 test('AFO/panel RT import routes honor bound proxy/settings, accept top-level RT/raw_json, fail closed on invalid proxy_id, and roll back proxy-bind on authorize-rt failure', async () => {
   const proxies = [
     {

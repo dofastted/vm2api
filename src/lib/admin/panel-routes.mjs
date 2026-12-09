@@ -4927,7 +4927,7 @@ export function createPanelHandler(ctx) {
       if (p === '/api/panel/lifecycle/reconcile') {
         slotInventoryRunner ??= createSlotInventoryRunner({
           projectRoot: cfg.paths.project,
-          baseUrl: cfg.base_url || null,
+          dataDir: cfg.paths.data,
         })
         if (await handleSlotInventoryRoute({ req, res, url, json, runner: slotInventoryRunner })) return true
       }
