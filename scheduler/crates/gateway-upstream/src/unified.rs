@@ -7391,11 +7391,15 @@ impl FailoverRunner {
                             client_ip: ctx.client_ip.clone(),
                         };
 
+                        let raw_keepalive_interval_ms = gateway_proto::stream_keepalive_ms(
+                            Some(&routing_snap.raw),
+                            Some(15_000),
+                        );
                         let keepalive_chunk = gateway_proto::resolve_raw_stream_keepalive(
-                            if inbound_proto == WireProtocol::OpenAiResponses {
-                                "openai.responses"
-                            } else {
-                                ""
+                            match inbound_proto {
+                                WireProtocol::OpenAiResponses => "openai.responses",
+                                WireProtocol::Gemini => "google.gemini",
+                                _ => "",
                             },
                             ctx.headers
                                 .get("user-agent")
@@ -7411,12 +7415,20 @@ impl FailoverRunner {
                                 None => None,
                             };
                             if committed_first_byte && protocol_error.is_none() {
-                                let mut keepalive_interval =
-                                    tokio::time::interval(Duration::from_secs(15));
-                                keepalive_interval.set_missed_tick_behavior(
-                                    tokio::time::MissedTickBehavior::Delay,
-                                );
-                                let _ = keepalive_interval.tick().await;
+                                let mut keepalive_interval = (raw_keepalive_interval_ms > 0
+                                    && !keepalive_chunk.is_empty())
+                                .then(|| {
+                                    let mut iv = tokio::time::interval(Duration::from_millis(
+                                        raw_keepalive_interval_ms,
+                                    ));
+                                    iv.set_missed_tick_behavior(
+                                        tokio::time::MissedTickBehavior::Delay,
+                                    );
+                                    iv
+                                });
+                                if let Some(iv) = keepalive_interval.as_mut() {
+                                    let _ = iv.tick().await;
+                                }
                                 let mut lease_heartbeat = tokio::time::interval(
                                     stream_lease_heartbeat_interval(hb_engine.lease_ttl_ms()),
                                 );
@@ -7439,8 +7451,17 @@ impl FailoverRunner {
                                                 lease_ids: vec![lease_guard.lease_id().clone()],
                                             });
                                         }
-                                        _ = keepalive_interval.tick() => {
-                                            if tx_watch.send(keepalive_chunk.clone()).await.is_err() {
+                                        _ = async {
+                                            match keepalive_interval.as_mut() {
+                                                Some(iv) => {
+                                                    iv.tick().await;
+                                                }
+                                                None => std::future::pending::<()>().await,
+                                            }
+                                        } => {
+                                            if !keepalive_chunk.is_empty()
+                                                && tx_watch.send(keepalive_chunk.clone()).await.is_err()
+                                            {
                                                 drop(up_stream);
                                                 let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                                                 return;
@@ -7449,6 +7470,9 @@ impl FailoverRunner {
                                         chunk_opt = up_stream.next_chunk() => {
                                             match chunk_opt {
                                                 Some(Ok(chunk)) => {
+                                                    if let Some(iv) = keepalive_interval.as_mut() {
+                                                        iv.reset();
+                                                    }
                                                     if let Err(error) = processor.push_chunk(&chunk).await {
                                                         protocol_error = Some(error);
                                                         break;
@@ -7897,6 +7921,8 @@ impl FailoverRunner {
                         client_ip: ctx.client_ip.clone(),
                     };
 
+                    let conv_keepalive_interval_ms =
+                        gateway_proto::stream_keepalive_ms(Some(&routing_snap.raw), Some(15_000));
                     let hb_engine = Arc::clone(self.engine());
                     tokio::spawn(async move {
                         let mut inflight_guard = inflight_guard;
@@ -7966,10 +7992,18 @@ impl FailoverRunner {
 
                         if !stream_already_eof {
                             let mut keepalive_interval =
-                                tokio::time::interval(Duration::from_secs(15));
-                            keepalive_interval
-                                .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                            let _ = keepalive_interval.tick().await;
+                                (conv_keepalive_interval_ms > 0).then(|| {
+                                    let mut iv = tokio::time::interval(Duration::from_millis(
+                                        conv_keepalive_interval_ms,
+                                    ));
+                                    iv.set_missed_tick_behavior(
+                                        tokio::time::MissedTickBehavior::Delay,
+                                    );
+                                    iv
+                                });
+                            if let Some(iv) = keepalive_interval.as_mut() {
+                                let _ = iv.tick().await;
+                            }
                             let mut lease_heartbeat = tokio::time::interval(
                                 stream_lease_heartbeat_interval(hb_engine.lease_ttl_ms()),
                             );
@@ -8001,7 +8035,14 @@ impl FailoverRunner {
                                             lease_ids: vec![lease_guard.lease_id().clone()],
                                         });
                                     }
-                                    _ = keepalive_interval.tick() => {
+                                    _ = async {
+                                        match keepalive_interval.as_mut() {
+                                            Some(iv) => {
+                                                iv.tick().await;
+                                            }
+                                            None => std::future::pending::<()>().await,
+                                        }
+                                    } => {
                                         let mut hb = BytesMut::new();
                                         encoder.keepalive(&mut hb);
                                         if !hb.is_empty() {
@@ -8019,6 +8060,9 @@ impl FailoverRunner {
                                     chunk_opt = up_stream.next_chunk() => {
                                         match chunk_opt {
                                             Some(Ok(chunk)) => {
+                                                if let Some(iv) = keepalive_interval.as_mut() {
+                                                    iv.reset();
+                                                }
                                                 let mut raw_evs = Vec::new();
                                                 if upstream_is_sse {
                                                     for (ev_name, data) in framer.push_bytes(&chunk) {
