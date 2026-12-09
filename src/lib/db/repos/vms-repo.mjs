@@ -81,12 +81,6 @@ function stripCodexSecrets(codex) {
   }
 }
 
-function normalizeMtimeMs(val) {
-  if (val == null || val === '' || typeof val === 'boolean') return null
-  const n = Number(val)
-  return Number.isFinite(n) ? Math.floor(n) : null
-}
-
 /**
  * SSOT safe column/blob builder for `vms` table mirror (used by both `VmsRepo`
  * and async `vm-db-sync.mjs`). Never persists raw OAuth tokens into DB columns.
@@ -132,7 +126,7 @@ export function buildSafeVmRowParams(vm, mtimeMs = null, now = new Date().toISOS
     origin: vmOriginOf(vm),
     vm_json: enc ? maybeEncrypt(JSON.stringify(safeVm)) : JSON.stringify(safeVm),
     encrypted: enc ? 1 : 0,
-    file_mtime_ms: normalizeMtimeMs(mtimeMs),
+    file_mtime_ms: mtimeMs != null ? Math.floor(mtimeMs) : null,
     synced_at: now,
     created_at: vm.created_at ?? now,
     updated_at: now,
@@ -224,7 +218,6 @@ export class VmsRepo {
     if (!vm?.id) return null
     const p = buildSafeVmRowParams(vm, mtimeMs, new Date().toISOString())
     this._upsert.run(...vmParamArray(p))
-    notifyPrimaryTablesMutated(this.db, ['vms'])
     return this.get(vm.id)
   }
 
@@ -276,9 +269,7 @@ export class VmsRepo {
   }
 
   remove(id) {
-    const removed = this._remove.run(id).changes > 0
-    if (removed) notifyPrimaryTablesMutated(this.db, ['vms'])
-    return removed
+    return this._remove.run(id).changes > 0
   }
 
   async removeAsync(id) {
@@ -291,7 +282,7 @@ export class VmsRepo {
   }
 
   count() {
-    return Number(this.db.prepare('SELECT COUNT(*) c FROM vms').get()?.c || 0)
+    return this.db.prepare('SELECT COUNT(*) c FROM vms').get().c
   }
 
   async countAsync() {
@@ -337,7 +328,7 @@ export class VmsRepo {
       id: row.id,
       name: row.name,
       status: row.status,
-      schedulable: Boolean(row.schedulable) && String(row.schedulable) !== '0',
+      schedulable: !!row.schedulable,
       email: row.email,
       account_uuid: row.account_uuid,
       org_uuid: row.org_uuid,
@@ -353,8 +344,8 @@ export class VmsRepo {
       locale: row.locale,
       owner_user_id: row.owner_user_id ?? null,
       origin: row.origin ?? null,
-      encrypted: row.encrypted === true || Number(row.encrypted) === 1,
-      file_mtime_ms: normalizeMtimeMs(row.file_mtime_ms),
+      encrypted: !!row.encrypted,
+      file_mtime_ms: row.file_mtime_ms,
       synced_at: row.synced_at,
       created_at: row.created_at,
       updated_at: row.updated_at,

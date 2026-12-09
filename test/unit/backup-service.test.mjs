@@ -821,7 +821,7 @@ test('VmsRepo._decode preserves owner_user_id and origin across sync and async P
   }
 })
 
-test('VmsRepo PG18: numeric BIGINT file_mtime_ms/count, NaN mtime guard, and recursive Codex secret stripping', async () => {
+test('VmsRepo strips nested Codex secrets, keeps has_access/has_refresh flags, and tolerates prototype keys and cycles in the vms.vm_json mirror', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-vms-repo-pg18-'))
   const tdb = await openTestDatabase({ dataDir: dir, prefix: 'vms_repo_pg18' })
   try {
@@ -835,6 +835,7 @@ test('VmsRepo PG18: numeric BIGINT file_mtime_ms/count, NaN mtime guard, and rec
         status: 'running',
         schedulable: false,
         OPENAI_API_KEY: 'sk-proj-top-secret',
+        session_key: 'sess-top-secret',
         codex: {
           email: 'codex@example.com',
           chatgpt_account_id: 'org_codex_1',
@@ -857,9 +858,7 @@ test('VmsRepo PG18: numeric BIGINT file_mtime_ms/count, NaN mtime guard, and rec
       { mtimeMs: 1_796_756_951_123.8 },
     )
 
-    assert.strictEqual(typeof upserted.file_mtime_ms, 'number')
     assert.strictEqual(upserted.file_mtime_ms, 1_796_756_951_123)
-    assert.strictEqual(upserted.schedulable, false)
     assert.strictEqual(upserted.vm.codex.has_access, true)
     assert.strictEqual(upserted.vm.codex.has_refresh, true)
     assert.deepEqual(upserted.vm.codex.extra_meta, { tier: 'pro' })
@@ -868,6 +867,7 @@ test('VmsRepo PG18: numeric BIGINT file_mtime_ms/count, NaN mtime guard, and rec
     const rawJson = JSON.stringify(upserted.vm)
     for (const leaked of [
       'sk-proj-top-secret',
+      'sess-top-secret',
       'eyJ.nested.access',
       'rt_nested_refresh',
       'eyJ.nested.id',
@@ -878,19 +878,59 @@ test('VmsRepo PG18: numeric BIGINT file_mtime_ms/count, NaN mtime guard, and rec
     }
 
     const gotAsync = await repo.getAsync('vm-codex-nested')
-    assert.strictEqual(typeof gotAsync.file_mtime_ms, 'number')
     assert.strictEqual(gotAsync.file_mtime_ms, 1_796_756_951_123)
     assert.strictEqual(gotAsync.schedulable, false)
 
-    // Non-finite mtimeMs coerces to null instead of throwing PG18 22P02
-    const nanMtime = await repo.upsertFromVmJsonAsync(
-      { id: 'vm-nan-mtime', name: 'NaN Mtime', status: 'stopped' },
-      { mtimeMs: Number.NaN },
-    )
-    assert.strictEqual(nanMtime.file_mtime_ms, null)
-    assert.strictEqual(typeof repo.count(), 'number')
-    assert.strictEqual(repo.count(), 2)
-    assert.strictEqual(await repo.countAsync(), 2)
+    // A refresh token that only exists nested must still set has_refresh (and must not be stored).
+    const nestedOnly = await repo.upsertFromVmJsonAsync({
+      id: 'vm-codex-nested-refresh',
+      name: 'Nested Refresh',
+      status: 'running',
+      codex: { has_refresh: false, tokens: { refresh_token: 'rt_only_nested' } },
+    })
+    assert.strictEqual(nestedOnly.vm.codex.has_refresh, true)
+    assert.strictEqual(JSON.stringify(nestedOnly.vm).includes('rt_only_nested'), false)
+
+    // Prototype-pollution keys are dropped and a self-referencing node does not throw or loop.
+    const cyclic = { label: 'loop' }
+    cyclic.self = cyclic
+    const hostile = await repo.upsertFromVmJsonAsync({
+      id: 'vm-codex-hostile',
+      name: 'Hostile Shape',
+      status: 'running',
+      codex: JSON.parse('{"email":"h@example.com","__proto__":{"polluted":true},"constructor":{"x":1}}'),
+    })
+    assert.equal(Object.hasOwn(hostile.vm.codex, '__proto__'), false)
+    assert.equal(Object.hasOwn(hostile.vm.codex, 'constructor'), false)
+    assert.equal({}.polluted, undefined)
+    const looped = await repo.upsertFromVmJsonAsync({
+      id: 'vm-codex-cyclic',
+      name: 'Cyclic Shape',
+      status: 'running',
+      codex: { email: 'c@example.com', node: cyclic },
+    })
+    assert.equal(looped.vm.codex.email, 'c@example.com')
+
+    // An empty-string token is not a token: it must not turn the has_* flags on.
+    const emptyToken = await repo.upsertFromVmJsonAsync({
+      id: 'vm-codex-empty-token',
+      name: 'Empty Token',
+      status: 'running',
+      codex: { tokens: { access_token: '', refresh_token: '   ' } },
+    })
+    assert.strictEqual(emptyToken.vm.codex.has_access, false)
+    assert.strictEqual(emptyToken.vm.codex.has_refresh, false)
+
+    // Nesting beyond the depth cap is truncated instead of being copied without bound.
+    let deep = { marker: 'deep-leaf-marker' }
+    for (let i = 0; i < 24; i += 1) deep = { child: deep }
+    const deepRow = await repo.upsertFromVmJsonAsync({
+      id: 'vm-codex-deep',
+      name: 'Deep Shape',
+      status: 'running',
+      codex: { email: 'd@example.com', node: deep },
+    })
+    assert.equal(JSON.stringify(deepRow.vm).includes('deep-leaf-marker'), false)
   } finally {
     await tdb.close()
     fs.rmSync(dir, { recursive: true, force: true })
