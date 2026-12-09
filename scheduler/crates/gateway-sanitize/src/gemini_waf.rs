@@ -2121,6 +2121,7 @@ const AGY_OFFICIAL_SECTION_TAGS: &[&str] = &[
     "messaging",
     "subagents",
     "cli_overrides",
+    "work_efficiently",
     "skills",
     "user_information",
     "user_rules",
@@ -8952,6 +8953,7 @@ mod tests {
                 "<messaging>\nReactive wakeup.\n</messaging>\n",
                 "<subagents>\nSubagent rules.\n</subagents>\n",
                 "<cli_overrides>\n1.5.27 cli override leakage test.\n</cli_overrides>\n",
+                "<work_efficiently>\nWork efficiently and batch independent calls.\n</work_efficiently>\n",
                 "<skills>\nAvailable skills: /home/u/.gemini/antigravity-cli/builtin/skills\n</skills>\n",
                 "<user_rules>\nGlobal rules.\n</user_rules>\n",
                 "<user_information>\nApp Data Directory: /home/u/.gemini/antigravity-cli\n</user_information>"
@@ -9042,6 +9044,7 @@ mod tests {
         };
         assert!(!user0.contains("<attached_system_prompt>"));
         assert!(!user0.contains("<cli_overrides>"));
+        assert!(!user0.contains("<work_efficiently>"));
         assert!(!user0.contains("<ADDITIONAL_METADATA>"));
         assert!(!user0.contains("<USER_SETTINGS_CHANGE>"));
         assert!(!user0.contains("<USER_REQUEST>"));
