@@ -1,6 +1,15 @@
 # Changelog
 
 
+## 2.0.140 — 2026-12-10 · agy 1.5.20 出站 WAF 与签名净化（C2–C6，#3787）
+
+- **Gemini 下行 `thoughtSignature` 净化与 `generationConfig` `snake_case` 规整**（#3787，配套闭源内核 `dofastted/antigravity-cli-proxy#56` / `payload-2026.12.10-gemini-0.6.23` CF R2 `https://dl.vm2api.org`）：
+  - **C2 消除伪造 `bW9j...` 签名**：移除 `GeminiStreamEncoder` 与 `GeminiResponseRenderer` 中 `mock_gemini_thought_signature()` 合成逻辑，透传真实上游 `thoughtSignature`、缺失时省略并剥离伪造 `bW9j...`（`base64("mock:...")`）。
+  - **C3 `generationConfig` 单一规范化**：在 Rust（`gateway-proto` / `gemini_native` / `api_direct`）与 Node `prompt-normalizer.mjs` 新增 SSOT `snake_case -> camelCase` 规整，消除 `max_output_tokens`/`top_p`/`thinking_config` 等双键并存。
+  - **C4–C6 入站 WAF 与标签隔离加固**：解包并剥离成对及未配对（含反引号内联与工具描述）`<system-reminder>` 标签，补全无头 `/v1/responses` 与 `waf-agent-copy` 竞品品牌清洗（`CLAUDE.md`、`Anthropic`、`Claude Code`、`Codex`、`OpenAI`、`oh-my-pi`、`OpenClaw`、`mcp__openclaw__` 工具名双向映射）；禁止无 `system` 的纯 user 请求被套进 `<attached_system_prompt>` 或泄漏嵌套 `<USER_REQUEST>`；对非 `agycli` `omp` 提示词中的 `<skills>` 标签做 `<caller_skills>` 去冲突转义。
+- **验证**：`#3787` GitHub Actions `changes` / `backend` / `rust` / `ci` 全绿；本地 `cargo +1.86.0 fmt/clippy/test --workspace --locked`、Biome、Node 26/26 parity 及 C2–C6 5 项手破均 RED→GREEN；联合 `craggemini 0.6.23` + 真实官方 `agy 1.5.20` 实跑 `cli-replay` 全 5 套回归（Go 14/14、审计引擎 16/16、官方基线 12/12 + 7/7 负例、真实 MITM E2E 21/21 出站 + 29/29 CCPA + 2/2 真实 `thought`/`functionCall`/温态 Turn-2、5 轮 53 条全语料 + 26/26 Node parity）全部 0 失败。
+
+
 ## 2.0.139 — 2026-12-10 · 池权限缓存随 `vm_pools` 变更失效、官方 CC 校验器跟随已加载的 spec（#3772、#3781 接管 #3771、#3780 接管 #3776）
 
 - **`vm_pools` / `vm_pool_members` 变更后丢弃池权限缓存**（#3772，外部作者 Niutopia；作者原头合入，我未改动）：
