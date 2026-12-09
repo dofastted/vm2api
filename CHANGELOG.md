@@ -1,6 +1,19 @@
 # Changelog
 
 
+## 2.0.136 — 2026-12-10 · 代理页 Anthropic 列按探测周期自动刷新（#3767，接管 #3763）
+
+- **Anthropic 列自动刷新**（#3767，接管外部作者 Niutopia 的 #3763；作者提交保留，`Co-authored-by` 已带；生产代码是作者原样，我只改测试）：
+  - 改前：Anthropic 可达性的答案只存在内存里、只能手动按钮刷新，所以每次重启后代理页整列显示“—”。
+  - 改后：代理池调度器每个 tick 先跑健康探测，再对每个**启用、未被 IPv6 策略拦截、且答案缺失或超过 30 分钟**的代理行逐个做一次 Anthropic 可达性检查（行间错峰 400 ms，同一时刻只跑一轮，不与健康探测重叠）。这一轮只是到 `api.anthropic.com:443` 的一次 TLS 握手，不发请求内容；答案只存内存，不碰 `status`、`consecutive_failures`、`last_error`、`latency_ms`，也不触发槽位级联禁用，所以不会因为 Anthropic 一时不可达把代理判死。手动按钮走同一个函数。
+  - **影响提示（行为变化）**：每个启用的代理出口，每 ≥30 分钟会多一次到 Anthropic 的 TLS 握手（此前只有人点按钮才发）。一轮扫描是串行的，每个代理最坏等 `probe_timeout_ms`（默认 8 秒）加 400 ms 错峰，代理很多时一轮会拖长；`stopScheduler()` 之后进行中的一轮会跑完（没有取消标志）。
+- **测试**（我）：作者新增的 `test/unit/proxy-anthropic-auto.test.mjs` 违反“不新增测试文件”，而同模块的几个现成测试文件（`proxy-boot-grace`、`proxy-cli-enabled`、`proxy-pool-bind`、`proxy-pool-import`、`panel-api-proxy`）仍用 SQLite `:memory:` 构造 `ProxyPool`，在 dev 上就整体失败，所以把两条用例并入在 dev 上全绿、已接 PG 夹具的 `proxy-probe-egress-async.test.mjs`，并新增 4 条：IPv6 策略拦截的行与扫描途中被删的行被跳过、行被编辑后旧答案作废、某行检查抛异常时后面照常检查、调度器先健康后 Anthropic 且健康失败时仍会扫。
+- **验证**：
+  - 验证树为 `origin/dev`（v2.0.135 发版提交之后）合入 #3767：`proxy-probe-egress-async` 14/14（dev 基线 8/8）；26 个引用 `proxy-pool.mjs` 的测试文件与 dev 基线逐个一致（只有该文件因新增用例不同）；`npm run test:ci` 核心集 295/295。
+  - 手破 13 项，11 项被拦下，存活 2 项：行间 400 ms 错峰（只影响节奏）与 30 分钟阈值的数值（测试引用的是同一个导出常量，是调参不是逻辑）；另有 2 项（单行抛异常、年龄边界）起初存活，补用例后被拦下。
+  - 未验证：真实代理上的握手与耗时、代理很多时一轮扫描的时长、对出口 IP 访问模式的影响、Node 22 容器复跑、`ph24`。
+
+
 ## 2.0.135 — 2026-12-10 · id 以 `-` 开头的槽可以删除、代理表行与表头对齐（#3761、#3762）
 
 - **id 以 `-` / `_` 开头的槽现在可以删除**（#3761，作者 Niutopia）：
