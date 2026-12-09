@@ -501,9 +501,10 @@ DEFAULT_RUNTIME_POLICY = {
     "session_idle_ttl_secs": NATIVE_SESSION_TTL,
     "max_queue": 32,
     "queue_timeout_ms": 10000,
-    "timeout_ms": 300000,
+    "timeout_ms": 0,
     "first_byte_timeout_ms": 90000,
     "idle_timeout_ms": 180000,
+    "mcp_tool_timeout_ms": 1800000,
     "circuit_failure_threshold": 0,
     "circuit_open_ms": 30000,
     "eligibility_probe_interval_secs": int(ELIGIBILITY_PROBE_INTERVAL),
@@ -642,26 +643,36 @@ def normalize_runtime_policy(raw=None, base=None):
     merged["queue_timeout_ms"] = _clamp_policy_int(
         pool.get("queue_timeout_ms", raw.get("queue_timeout_ms")),
         100,
-        600000,
+        3600000,
         merged["queue_timeout_ms"],
     )
-    merged["timeout_ms"] = _clamp_policy_int(
-        pool.get("timeout_ms", raw.get("timeout_ms")),
-        100,
-        600000,
-        merged["timeout_ms"],
-    )
+    raw_timeout_ms = pool.get("timeout_ms", raw.get("timeout_ms"))
+    if raw_timeout_ms == 0 and type(raw_timeout_ms) is int:
+        merged["timeout_ms"] = 0
+    elif raw_timeout_ms is not None:
+        merged["timeout_ms"] = _clamp_policy_int(
+            raw_timeout_ms,
+            100,
+            3600000,
+            merged["timeout_ms"],
+        )
     merged["first_byte_timeout_ms"] = _clamp_policy_int(
         pool.get("first_byte_timeout_ms", raw.get("first_byte_timeout_ms")),
         100,
-        600000,
+        3600000,
         merged["first_byte_timeout_ms"],
     )
     merged["idle_timeout_ms"] = _clamp_policy_int(
         pool.get("idle_timeout_ms", raw.get("idle_timeout_ms")),
         100,
-        600000,
+        3600000,
         merged["idle_timeout_ms"],
+    )
+    merged["mcp_tool_timeout_ms"] = _clamp_policy_int(
+        pool.get("mcp_tool_timeout_ms", raw.get("mcp_tool_timeout_ms")),
+        100,
+        3600000,
+        merged["mcp_tool_timeout_ms"],
     )
     merged["circuit_failure_threshold"] = _clamp_policy_int(
         pool.get("circuit_failure_threshold", raw.get("circuit_failure_threshold")),
@@ -1938,6 +1949,15 @@ def strip_unsupported_kernel_policy(kernel_cfg, version, *, capabilities=None):
     for key in list(kernel_cfg.keys()):
         if key not in allowed_top:
             kernel_cfg.pop(key, None)
+    if "unlimited_turn_timeout_v1" not in caps:
+        # Backward compatibility for craggemini <= 0.6.20 whose validator requires 100..=600000 ms.
+        raw_t = kernel_cfg.get("timeout_ms")
+        if isinstance(raw_t, int) and not isinstance(raw_t, bool):
+            kernel_cfg["timeout_ms"] = 600000 if raw_t == 0 else max(100, min(600000, raw_t))
+        for tk in ("first_byte_timeout_ms", "idle_timeout_ms", "queue_timeout_ms", "mcp_tool_timeout_ms"):
+            val = kernel_cfg.get(tk)
+            if isinstance(val, int) and not isinstance(val, bool):
+                kernel_cfg[tk] = max(100, min(600000, val))
     accounts = kernel_cfg.get("accounts")
     if isinstance(accounts, list):
         for account in accounts:
@@ -4638,6 +4658,7 @@ class NativeAgy(Agy):
             "first_byte_timeout_ms": pol["first_byte_timeout_ms"],
             "idle_timeout_ms": pol["idle_timeout_ms"],
             "queue_timeout_ms": pol["queue_timeout_ms"],
+            "mcp_tool_timeout_ms": pol["mcp_tool_timeout_ms"],
             "max_queue": min(MAX_QUEUE, max(pol["max_queue"], self.max_concurrency * 2))
             if self.pool_mode
             else 1,
@@ -5556,6 +5577,7 @@ class CragDaemonShard:
             "first_byte_timeout_ms": pol["first_byte_timeout_ms"],
             "idle_timeout_ms": pol["idle_timeout_ms"],
             "queue_timeout_ms": pol["queue_timeout_ms"],
+            "mcp_tool_timeout_ms": pol["mcp_tool_timeout_ms"],
             "max_queue": min(MAX_QUEUE, max(pol["max_queue"], 16)),
             "shm_request_bytes": pol["shm_request_mb"] * 1024 * 1024,
             "shm_response_bytes": pol["shm_response_mb"] * 1024 * 1024,

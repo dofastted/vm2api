@@ -1,6 +1,41 @@
 # Changelog
 
 
+## 2.0.129 — 2026-12-09 · 远程节点 crag-debian13 KVM 槽、Gemini 默认代理组合下的授权、worker 健康探测宽限、流式响应体限额、只读槽位盘点（#3701 #3722 #3725 #3727 #3728）
+
+- **远程节点上的 crag-debian13（custom-erofs）KVM 槽可用**（#3725，接管 #3716，作者 panjinhe）：
+  - 改前：节点上的这类槽有四处不通——授权投影走上游 stdin 包写 guest 只读目录（403 `license_crag_slot_sync_failed`）、内核启动走 guest 里不存在的 systemd（`kernel_health_timeout`）、slot-bin 每次经慢 SFTP 重传、Rust 网关拿 relay 目录当槽 run 目录找不到 `crag-license`（所有节点 CRAG 槽推理 403 `license_required`）。
+  - 改后：授权经节点 docker 里的小中转连 guest agent 投影；节点槽也走 agent 启动内核，重载时不再下发 systemctl / AppArmor 脚本；≥1MB 的 slot-bin 按 sha256 缓存到节点 `store/slot-bin-cache` 后本地复制；Rust 的 `default_slot_run_dir` 优先用令牌文件所在目录。本机槽与非 custom-erofs 槽路径不变。
+  - 相对作者版：只补 `cargo fmt` 排序（CI `rust` 红的唯一原因）与测试，生产代码未改。
+  - 影响提示：作者已知未修——节点上的共享 store（`store/crag`、`store/claude`、`store/bin`）vm2api 不会同步，新节点或控制面升级 CRAG 后需要外部同步。手破 14 项里 2 项存活（缓存阈值、节点重载分支，均为测试缺口）。没有在真实节点上跑过本批树。
+- **Gemini 在默认代理组合下的“Google 授权”**（#3727，接管 #3719，作者 dengwx2026，Fixes #3714）：生成 `dns_empty_types` 或 `dns_upstream` 时强制 `domain_forward = true`，之前默认组合（`dns_disable_svcb_https=true` + `domain_forward=false`）下 `authorize` 返回 503 `gemini_authorization_unavailable`。**出口流量特征会变**：这类代理的 SOCKS5 CONNECT 由 IP 字面量变成域名，由代理侧解析。**取舍待你确认**：该约束来自闭源 `craggemini`，证据是作者在真实环境的对照实测，且只测了 `dns_empty_types`；`dns_upstream`（来自池设置 `dns_primary`，对所有代理一视同仁）单独出现的情形没有实测，但守卫同样生效，没有补用例。
+- **worker 健康探测对事件循环卡顿的宽限**（#3701，作者 panjinhe）：控制面事件循环卡几秒时，不再把所有在途探测的“完全没应答”一次性判成 `worker_unhealthy`；超时回调晚触发 1 秒以上不计失败，其余最多容忍 1 次连续无应答，最近一次健康读数超出 `ttl × 6` 窗口后不再沿用。worker 真死时最多晚一个探测周期被判不健康。作者在生产 2.0.120 上验证过 184 次采样无 `ok:false`，我没有复现；事件循环为什么每分钟卡 4 秒本身没有修。
+- **流式响应体限额**（#3722，接管 #3720，作者 DNAlec；#3721 是同一改动的重复提交，关闭）：嵌入式 Gateway 面板直连转发不再先 `arrayBuffer()` 整个读进内存再检查 64 MiB，改为声明长度超限立即拒绝、否则按块累计超限即中止，错误码仍是 `api_body_too_large`。我补了“声明长度超限”的用例（去掉预检时作者的用例仍全绿）。
+- **只读槽位盘点**（#3728，接管 #3711，作者 panjinhe）：新增 admin 专用 `GET /api/panel/lifecycle/reconcile`（`?run=1` 起一个最长 5 分钟的子进程跑一次）与 `scripts/slot-inventory.mjs`，列出删槽残留与长期不可用的死号，只报告不修改。权限已逐角色实测：仅 admin 放行。我补了“只读”承诺的两条用例（PG 会话必须是 `BEGIN READ ONLY` 且最终 `ROLLBACK`；docker 只调用 `ps -a` 与 `images`），原先去掉这两处保护作者的 13 个用例仍全绿。未在真实集群上跑过。
+- **验证**：
+  - 验证树为 `origin/dev` `096f3aaa7e8a8af87bfdc8b50980058b56f0dc44`（v2.0.127 与 #3732 之后）依次合入这 5 个 PR 与 #3733：`cargo test --workspace --locked --no-fail-fast` 801 个通过、0 失败（设置了 `TEST_PG_URL` / `TEST_REDIS_URL`；5 个 PR 加 #3733 的验证树），`clippy -D warnings` 通过；`npm run test:ci` 核心集 295 个用例全部通过；172 个关联测试文件逐个与 dev 基线对照：14 个文件有差异，验证树的失败数均不多于 dev；其中 `handle-codex-search`、`responses-ws`、`scheduler-m3-runtime` 在同一个 `kin-scheduler` 二进制下与当前 dev 逐文件相同（1、4、1 个失败），0 个回归；`panel-public-boot` 的 “3-OS machine_profile” 用例是已知偶发项（同一文件连跑 3 次：1 次失败、2 次通过）；本批无前端文件改动，web `tsc -b` 与 `vitest run src/features/pools src/features/settings`（17 个文件 128 个用例）仍通过。
+  - 未验证：真实节点上的 crag-debian13 KVM 槽建槽 / 授权 / 启动；真实 Gemini 宿主在默认代理组合下的授权，以及 `dns_upstream` 单独出现时宿主的反应；真实 `KIN_GATEWAY_EMBEDDED=1` 部署上的超大响应；`?run=1` 在大库上的耗时；`ph24`；Node 22 容器复跑。
+
+
+## 2.0.128 — 2026-12-09 · Gemini 流式保活不再输出 SSE 注释、保留 grounding / 代码执行片段、单轮超过 10 分钟的长任务（#3732 #3733）
+
+- **Gemini 流式响应不再输出 `: keep-alive` 注释帧**（#3732，作者 dofastted）：
+  - 改前：Rust `GeminiStreamEncoder::keepalive()` 与 raw 流保活对 `google.gemini` 每 15 秒输出 SSE 注释帧，Google 官方 Go `genai` SDK（`iterateResponseStream`）在约 15 秒处把它当作非法流片段并中止。
+  - 改后：Rust 与 Node `stream-keepalive.mjs` 对齐为 Gemini 不输出任何保活字节；`unified.rs` 读取 `routing.failover.stream_keepalive_ms`（`0` 禁用）并在收到上游片段时重置保活计时。
+  - 影响提示：`unified.rs` 的计时重置这一段我没有单独验证。
+- **Gemini 流式响应保留 `groundingMetadata`、`executableCode`、`codeExecutionResult`**（#3732）：之前 `GeminiStreamEncoder::encode()` 丢弃了这几类片段。
+- **单轮超过 10 分钟的长任务**（#3732）：
+  - 改后：网关与宿主接受 `timeout_ms=0`（不限单轮总时长），各超时上限放宽到 `100..=3_600_000`，新增 `mcp_tool_timeout_ms`（默认 1_800_000），随包 `routing.json` 的 `session_idle_ttl_secs` 为 3600（代码内兜底默认仍是 1800），Redis 在途键 TTL 随之提高（`live:req` 300→3600 秒、`live:inflight` 600_000→3_600_000 毫秒、`live:sess:conc` 600→3600 秒）。
+  - **影响提示（行为变化）**：随包默认 `routing.json` 的 Gemini 池 `timeout_ms` 由 300000 变为 `0`（单轮总时长不再限制），`session_idle_ttl_secs` 由 600 变为 3600（代码内兜底默认 1800 不变，`mcp_tool_timeout_ms` 为新增的 1800000）；已经保存过自己配置的实例是否会被覆盖我没有核实。`live:*` 在途键存活时间变长为原来的 6–12 倍，Redis 内存影响未评估。
+  - **半切流状态**：>10 分钟这部分依赖宿主侧的 CRAGGemini `0.6.21`（`scripts/gemini-host.py` 与闭源内核配套）。作者自述已在 `ph24` 与 `claudeify` 热部署并生效；配套的闭源 PR `antigravity-cli-proxy#54` 在我核对时仍是 OPEN（我只读了标题与状态，没有读内容）。没有升级到该内核的宿主，这部分不会生效。
+  - 已知测试缺口：显式把 `timeout_ms` 设为 `0` 时被夹回 `100` 的存储侧路径没有用例（手破存活）。
+- **集成测试的在途键 TTL 上界对齐**（#3733，我）：#3732 把 `live:sess:conc:*` 的 TTL 提高到 3600 秒，但 `live_pg18_and_redis8_hardening_integration` 仍断言 `1..=600`，所以从 #3732 合入起它在 dev 上一直红；它的 PR CI 没拦住，是因为 `pg-redis-integration` 作业按路径过滤被跳过、本地又没设置 `TEST_PG_URL` / `TEST_REDIS_URL`。只改一个断言的上界为 `1..=3600`，不改生产代码。
+- **验证**：
+  - 在 `origin/dev` `096f3aaa7e8a8af87bfdc8b50980058b56f0dc44`（#3732 之后）的验证树上，设置 `TEST_PG_URL` / `TEST_REDIS_URL`：`cargo test --workspace --locked --no-fail-fast` 801 通过、0 失败（含 `live_pg18_and_redis8_hardening_integration`，`gateway-proto` 107 个），`clippy -D warnings` 通过；`gemini-routing-config` 13/13、`stream-keepalive` 20/20、`gemini-pool-circuit-config`、`gemini-scheduling-status` 34/34、`gemini-tool-description-rules` 7/7、`gemini-host-license-align` 通过。
+  - 我对 #3732 在 dev 上做了 8 项手破：7 项被拦下（保活恢复注释帧、grounding 丢弃、代码执行片段丢弃、raw 流保活恢复、`timeout_ms` 上界放开、`mcp_tool_timeout_ms` 默认值、随包 `routing.json` 默认值），1 项存活（上面写的显式 `0`）。`scripts/gemini-host.py` 的 42 行改动没有手破。
+  - 未验证：真实 Go `genai` SDK 对流的行为；>10 分钟的真实长任务；`ph24` / `claudeify` 上的结果是作者自述，我没有复现；宿主 CRAGGemini `0.6.21`；Node 22 容器复跑。
+
+
 ## 2.0.127 — 2026-12-09 · 默认双 Redis 8、PG18/Redis 纯 Rustls TLS、F05 两阶段计费 ACK 与 Rust PG18 拓扑冷启动（#3726）
 
 - **默认双 Redis 8 部署拓扑与连接防误连**（#3726）：

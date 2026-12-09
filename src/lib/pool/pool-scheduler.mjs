@@ -44,6 +44,13 @@ import {
 } from '../scheduler/scheduler-runtime.mjs'
 
 const WAIT_TIMEOUT_MIN_MS = 1000
+// workerHealth()'s own default for local/ssh probes; passed explicitly so a late timeout can be told apart.
+const WORKER_HEALTH_TIMEOUT_MS = 3000
+// A no-answer probe that took this much longer than its timeout was held up by this process's event
+// loop, not by the worker: the timer could not fire on time, so the miss says nothing about the slot.
+const WORKER_HEALTH_STALL_SLACK_MS = 1000
+// Consecutive no-answer probes tolerated while the last reading was healthy and recent.
+const WORKER_HEALTH_MISS_GRACE = 1
 const WAIT_TIMEOUT_MAX_MS = 300000
 
 export const QUEUE_MAX_MIN = 1
@@ -432,6 +439,8 @@ export class PoolScheduler extends EventEmitter {
     // 238 `node_offline`: last probe could not reach the worker. Read by the
     // scheduler telemetry batch so the 2s push does not undo the exclusion.
     this.workerUnreachable = new Map()
+    // vmId -> consecutive no-answer health probes held over by _holdHealthThroughMiss.
+    this.healthMisses = new Map()
     this.healthFlights = new Map()
     this.healthWrites = new Map()
     this._lastWrittenHeartbeats = new Map() // accountId -> { fingerprint, at }
@@ -828,13 +837,16 @@ export class PoolScheduler extends EventEmitter {
 
   async refreshWorkerHealth(exec, state, dataPath = vmNodeDataPath(exec.vm)) {
     const now = Date.now()
+    const timeoutMs = dataPath === 'direct' ? GATE_DIAL_TIMEOUT_MS + 1500 : WORKER_HEALTH_TIMEOUT_MS
     let value
     try {
-      value = await this.workerHealth(exec, dataPath === 'direct' ? { timeoutMs: GATE_DIAL_TIMEOUT_MS + 1500 } : {})
+      value = await this.workerHealth(exec, { timeoutMs })
     } catch (error) {
       value = { ok: false, error: String(error.message || error) }
     }
     if (dataPath !== vmNodeDataPath(exec.vm)) return value
+    const held = this._holdHealthThroughMiss(exec, dataPath, value, now, timeoutMs)
+    if (held) return held
     if (
       (dataPath === 'direct' && !directWorkerAnswered(value)) ||
       (dataPath === 'ssh' && value?.status === 0 && value.ok !== true)
@@ -910,6 +922,39 @@ export class PoolScheduler extends EventEmitter {
       },
     ])
     return value
+  }
+
+  /**
+   * A probe that got no answer at all (`status: 0`: timeout, connect error) is weak evidence while the
+   * slot answered healthy moments ago. When this process's event loop stalls for a few seconds, every
+   * in-flight probe times out together and the whole pool would drop to `worker_unhealthy` for one
+   * round, answering requests with "no available account" although every worker is fine.
+   * Returns the last healthy reading to keep (caches and telemetry untouched), or null to record `value`:
+   * - a probe whose timeout fired late (the loop was blocked) does not count as a miss;
+   * - otherwise up to WORKER_HEALTH_MISS_GRACE consecutive misses are held;
+   * - nothing is held once the last healthy reading is older than the gate's own window (ttl × 6).
+   */
+  _holdHealthThroughMiss(exec, dataPath, value, startedAt, timeoutMs) {
+    if (value?.ok === true || Number(value?.status) !== 0) {
+      this.healthMisses.delete(exec.vmId)
+      return null
+    }
+    const ttl = Math.max(1000, Number(this.config?.worker_health_ttl_ms) || 5000)
+    const cached = this.healthCache.get(exec.vmId)
+    const healthyBefore =
+      cached &&
+      cached.dataPath === dataPath &&
+      cached.accountId === exec.accountId &&
+      cached.value?.ok === true &&
+      Date.now() - cached.at <= ttl * 6
+    const stalled = Date.now() - startedAt >= timeoutMs + WORKER_HEALTH_STALL_SLACK_MS
+    const misses = (this.healthMisses.get(exec.vmId) || 0) + (stalled ? 0 : 1)
+    if (!healthyBefore || misses > WORKER_HEALTH_MISS_GRACE) {
+      this.healthMisses.delete(exec.vmId)
+      return null
+    }
+    this.healthMisses.set(exec.vmId, misses)
+    return cached.value
   }
 
   startMaintenance() {

@@ -249,9 +249,15 @@ export function callAgentRpc({
   })
 }
 
-export function createKvmSlotAgentClient({ socketPath, token, timeoutMs = AGENT_DEFAULT_TIMEOUT_MS }) {
+/** `rpc` swaps the transport (remote node slots relay through docker exec); same contract as callAgentRpc. */
+export function createKvmSlotAgentClient({
+  socketPath,
+  token,
+  timeoutMs = AGENT_DEFAULT_TIMEOUT_MS,
+  rpc = callAgentRpc,
+}) {
   const invoke = (op, params, opts = {}) =>
-    callAgentRpc({
+    rpc({
       socketPath,
       token,
       op,

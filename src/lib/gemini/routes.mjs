@@ -1765,6 +1765,16 @@ function proxyEgressOptionsFor(proxyPool, proxyId, { ownerUserId = null } = {}) 
   if (dnsUpstream) {
     opts.dns_upstream = dnsUpstream
   }
+  // A DNS override is only usable together with domain_forward: the host refuses
+  // to start the egress for an authorize when dns_empty_types/dns_upstream arrive
+  // without it, which surfaces as gemini_authorization_unavailable. Every row with
+  // dns_disable_svcb_https=true contributes dns_empty_types, so without this the
+  // authorize can never start (create/warm accept the payload, only the egress
+  // launch behind authorize fails). domain_forward is also the safer direction for
+  // these proxies: it sends the hostname instead of an IP literal.
+  if ((opts.dns_empty_types || opts.dns_upstream) && opts.domain_forward !== true) {
+    opts.domain_forward = true
+  }
   return Object.keys(opts).length ? opts : null
 }
 
