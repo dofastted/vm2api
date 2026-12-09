@@ -10,6 +10,13 @@ import {
 } from '../../src/lib/vm/codex-slot.mjs'
 import { queryOpenaiQuota, CHATGPT_USAGE_URL, CHATGPT_RESET_CREDITS_URL } from '../../src/lib/oauth/openai-quota.mjs'
 import { CODEX_OAUTH_TOKEN_URL } from '../../src/lib/protocol/codex-models.mjs'
+import {
+  CodexRuntimeRepo,
+  listAllCodexRuntimeAsync,
+  normalizeCodexRuntimeRecord,
+  upsertCodexRuntimeBatchPgAsync,
+} from '../../src/lib/db/repos/codex-runtime-repo.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
 function makeProject() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-cred-state-'))
@@ -206,4 +213,139 @@ test('a traffic-side rotation mirrors the fresh expires_at back onto vm.json', a
     assert.ok(onDisk.codex.expires_at > stale, 'mirror must replace the stale snapshot')
   }
   fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('CodexRuntimeRepo strips nested OAuth tokens, preserves newer updated_at in PG18 UNNEST dedup, and wraps upsertBatch in a transaction', async (t) => {
+  const sharedMeta = { tier: 'pro', access_token: 'nested-secret-shared' }
+  const norm = normalizeCodexRuntimeRecord({
+    vm_id: 'codex-sec-1',
+    used_5h_pct: true,
+    limited_until_ms: true,
+    extra: JSON.stringify({
+      rate_limit: 'ok',
+      auth: {
+        access_token: 'nested-at',
+        refreshToken: 'nested-rt',
+        snapshots: [{ id_token: 'nested-id', ok: true }],
+      },
+      __proto__: { polluted: true },
+      constructor: { prototype: { bad: 1 } },
+    }),
+    credits: {
+      balance: '10.00',
+      first: sharedMeta,
+      second: sharedMeta,
+      tokens: {
+        idToken: 'credit-id-secret',
+        refresh_token: 'credit-rt-secret',
+      },
+    },
+  })
+
+  assert.equal(norm.used_5h_pct, null, 'boolean must not coerce to 1% utilization')
+  assert.equal(norm.limited_until_ms, null, 'boolean must not coerce to 1ms epoch')
+  assert.equal(norm.extra.rate_limit, 'ok')
+  assert.deepEqual(norm.extra.auth, { snapshots: [{ ok: true }] })
+  assert.equal(Object.hasOwn(norm.extra, 'constructor'), false)
+  assert.equal(norm.extra.polluted, undefined)
+  assert.deepEqual(norm.credits, {
+    balance: '10.00',
+    first: { tier: 'pro' },
+    second: { tier: 'pro' },
+    tokens: {},
+  })
+  assert.equal(
+    /nested-at|nested-rt|nested-id|credit-id-secret|credit-rt-secret|nested-secret-shared/.test(norm.extra_json),
+    false,
+  )
+  assert.equal(/credit-id-secret|credit-rt-secret|nested-secret-shared/.test(norm.credits_json), false)
+
+  // Real PG18 UNNEST batch dedup preserves newer updated_at when [newer, older] arrive in one batch
+  const testDb = await openTestDatabase({
+    prefix: 'codex_rt_repo',
+    global: false,
+  })
+  t.after(async () => {
+    await testDb.close()
+  })
+  const count = await upsertCodexRuntimeBatchPgAsync(testDb.pgPool, [
+    {
+      vm_id: 'codex-dup',
+      plan_type: 'pro',
+      used_5h_pct: 64,
+      limited_until_ms: 1765245600000,
+      extra: { nested: { refresh_token: 'must-not-persist', keep: 'yes' } },
+      updated_at: '2026-12-09T02:00:00.000Z',
+    },
+    {
+      vm_id: 'codex-dup',
+      plan_type: 'plus',
+      used_5h_pct: 12,
+      limited_until_ms: 1765242000000,
+      updated_at: '2026-12-09T01:00:00.000Z',
+    },
+  ])
+  assert.equal(count, 1)
+  const loadedMap = await listAllCodexRuntimeAsync(testDb.pgPool)
+  const loaded = loadedMap.get('codex-dup')
+  assert.equal(loaded?.plan_type, 'pro')
+  assert.equal(loaded?.used_5h_pct, 64)
+  assert.equal(loaded?.limited_until_ms, 1765245600000)
+  assert.deepEqual(loaded?.extra, { nested: { keep: 'yes' } })
+  assert.equal(loaded?.updated_at, '2026-12-09T02:00:00.000Z')
+
+  // CodexRuntimeRepo.upsertBatch executes inside a transaction and rolls back on failure
+  const events = []
+  let failSecond = false
+  let runCalls = 0
+  const stubDb = {
+    isTransaction: false,
+    exec(sql) {
+      const s = String(sql).trim()
+      events.push(s)
+      if (s === 'BEGIN') this.isTransaction = true
+      else if (s === 'COMMIT' || s === 'ROLLBACK') this.isTransaction = false
+    },
+    prepare() {
+      return {
+        all: () => [],
+        get: () => null,
+        run: (...args) => {
+          runCalls += 1
+          if (failSecond && runCalls === 2) throw new Error('boom_second_row')
+          events.push(`UPSERT:${args[0]}`)
+          return { changes: 1 }
+        },
+      }
+    },
+  }
+  const repo = new CodexRuntimeRepo(stubDb)
+  assert.equal(
+    repo.upsertBatch([
+      { vm_id: 'c-1', plan_type: 'plus' },
+      { vm_id: 'c-2', plan_type: 'pro' },
+    ]),
+    2,
+  )
+  assert.deepEqual(events, ['BEGIN', 'UPSERT:c-1', 'UPSERT:c-2', 'COMMIT'])
+
+  events.length = 0
+  runCalls = 0
+  failSecond = true
+  assert.throws(() => {
+    repo.upsertBatch([
+      { vm_id: 'c-1', plan_type: 'plus' },
+      { vm_id: 'c-2', plan_type: 'pro' },
+    ])
+  }, /boom_second_row/)
+  assert.deepEqual(events, ['BEGIN', 'UPSERT:c-1', 'ROLLBACK'])
+  const syncRepo = new CodexRuntimeRepo(testDb.db)
+  assert.equal(
+    syncRepo.upsertBatch([
+      { vm_id: 'codex-sync-1', plan_type: 'pro', updated_at: '2026-12-09T03:00:00.000Z' },
+      { vm_id: 'codex-sync-1', plan_type: 'plus', updated_at: '2026-12-09T02:00:00.000Z' },
+    ]),
+    2,
+  )
+  assert.equal(syncRepo.get('codex-sync-1')?.plan_type, 'pro')
 })
