@@ -5,6 +5,7 @@
  */
 
 import { WebSocketServer } from 'ws'
+import { panelIdentity } from '../admin/panel-acl.mjs'
 import {
   containerAction,
   containerLogs,
@@ -36,6 +37,12 @@ function clampInt(v, lo, hi, dflt) {
   const n = Number.parseInt(v, 10)
   if (!Number.isFinite(n)) return dflt
   return Math.min(hi, Math.max(lo, n))
+}
+
+function creatorFromRequest(req) {
+  const { source, user } = panelIdentity(req)
+  if (source === 'master_key') return { source, user_id: null, username: null }
+  return user ? { source, user_id: req.panelUserId ?? null, username: user } : null
 }
 
 export function createClusterRoutes({ manager, json, readBody, ok, cacheTtlMs = READ_CACHE_FRESH_MS }) {
@@ -148,9 +155,16 @@ export function createClusterRoutes({ manager, json, readBody, ok, cacheTtlMs = 
 
     const bypass = url.searchParams.get('refresh') === '1'
     if (p === `${PREFIX}/nodes` && m === 'GET') {
+      const includeCreatedBy = url.searchParams.get('include_created_by') === '1'
+      if (includeCreatedBy && panelIdentity(req).role !== 'admin') {
+        throw new ClusterError(403, 'forbidden', '只有管理员可以查看 VPS 添加人')
+      }
       const items = await cachedRead(
-        'nodes:list',
-        () => (typeof manager.listAsync === 'function' ? manager.listAsync() : manager.list()),
+        includeCreatedBy ? 'nodes:list:creators' : 'nodes:list',
+        () =>
+          typeof manager.listAsync === 'function'
+            ? manager.listAsync({ includeCreatedBy })
+            : manager.list({ includeCreatedBy }),
         { bypass },
       )
       return json(res, 200, ok({ items }))
@@ -160,7 +174,7 @@ export function createClusterRoutes({ manager, json, readBody, ok, cacheTtlMs = 
     }
     if (p === `${PREFIX}/nodes` && m === 'POST') {
       const body = await readBody(req, MAX_BODY)
-      const created = manager.add(body)
+      const created = manager.add(body, creatorFromRequest(req))
       invalidateReadCache('nodes')
       return json(res, 201, ok(created))
     }
