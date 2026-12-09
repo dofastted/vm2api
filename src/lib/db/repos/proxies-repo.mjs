@@ -65,7 +65,7 @@ function normalizeUpsertRows(proxies) {
   const byId = new Map()
   for (const p of list) {
     if (!p || p.id == null) continue
-    const id = String(p.id)
+    const id = String(p.id).trim()
     if (!id) continue
     byId.set(id, p)
   }
@@ -79,10 +79,16 @@ function normalizeDeleteIds(ids) {
   const unique = new Set()
   for (const raw of list) {
     if (raw == null) continue
-    const id = String(raw)
+    const id = String(raw).trim()
     if (id) unique.add(id)
   }
   return Array.from(unique).sort(compareIdsAsc)
+}
+
+function toNullableInt(v) {
+  if (v == null || v === '' || typeof v === 'boolean') return null
+  const n = Number(v)
+  return Number.isFinite(n) ? Math.trunc(n) : null
 }
 
 function rowToProxy(row) {
@@ -90,6 +96,9 @@ function rowToProxy(row) {
   // ProxyPool uses `scheme`; the stored column is `protocol`.
   return {
     ...row,
+    port: toNullableInt(row.port),
+    consecutive_failures: Math.max(0, toNullableInt(row.consecutive_failures) ?? 0),
+    latency_ms: toNullableInt(row.latency_ms),
     scheme: row.protocol,
     enabled: !!row.enabled,
     domain_forward: !!row.domain_forward,
@@ -99,11 +108,17 @@ function rowToProxy(row) {
 
 export function proxyColumnValues(p) {
   return COLUMNS.map((c) => {
+    if (c === 'id') return p.id == null ? null : String(p.id).trim() || null
+    if (c === 'port' || c === 'latency_ms') return toNullableInt(p[c])
+    if (c === 'consecutive_failures') return Math.max(0, toNullableInt(p.consecutive_failures) ?? 0)
     if (c === 'enabled') return p.enabled === false ? 0 : 1
     if (c === 'domain_forward') return p.domain_forward ? 1 : 0
     if (c === 'dns_disable_svcb_https') return p.dns_disable_svcb_https ? 1 : 0
     if (c === 'protocol') return p.scheme ?? p.protocol ?? 'socks5'
-    if (c === 'name') return p.name ?? (p.host && p.port != null ? `${p.host}:${p.port}` : p.id)
+    if (c === 'name') {
+      const port = toNullableInt(p.port)
+      return p.name != null ? String(p.name) : p.host && port != null ? `${p.host}:${port}` : String(p.id ?? '').trim()
+    }
     return p[c] ?? null
   })
 }
@@ -134,6 +149,12 @@ export class ProxiesRepo {
     return resolveRepoPgPool(this.db, this._pgPool)
   }
 
+  _notifyFallbackMutated() {
+    if (this.db?.engine !== 'postgres') {
+      notifyPrimaryTablesMutated(this.db, ['proxies'])
+    }
+  }
+
   loadAll() {
     return this._all.all().map(rowToProxy)
   }
@@ -155,6 +176,7 @@ export class ProxiesRepo {
           this._upsert.run(...proxyColumnValues(p))
         }
       })
+      this._notifyFallbackMutated()
       return sorted.length
     }
     await withPgTransaction(pgPool, async (client) => {
@@ -189,6 +211,7 @@ export class ProxiesRepo {
           this._deleteById.run(id)
         }
       })
+      this._notifyFallbackMutated()
       return sorted.length
     }
     await withPgTransaction(pgPool, async (client) => {
@@ -202,23 +225,25 @@ export class ProxiesRepo {
   }
 
   replaceAll(proxies = []) {
+    const sorted = normalizeUpsertRows(proxies)
     withTransaction(this.db, () => {
       this._clear.run()
-      for (const p of proxies) {
+      for (const p of sorted) {
         this._insert.run(...proxyColumnValues(p))
       }
     })
+    this._notifyFallbackMutated()
   }
 
   async replaceAllAsync(proxies = []) {
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.replaceAll(proxies)
-    const list = Array.isArray(proxies) ? proxies : []
+    const sorted = normalizeUpsertRows(proxies)
     await withPgTransaction(pgPool, async (client) => {
       await client.query('DELETE FROM proxies')
       const colCount = COLUMNS.length
-      for (let i = 0; i < list.length; i += PG_INSERT_CHUNK_ROWS) {
-        const chunk = list.slice(i, i + PG_INSERT_CHUNK_ROWS)
+      for (let i = 0; i < sorted.length; i += PG_INSERT_CHUNK_ROWS) {
+        const chunk = sorted.slice(i, i + PG_INSERT_CHUNK_ROWS)
         const params = []
         const tuples = []
         for (let rowIdx = 0; rowIdx < chunk.length; rowIdx += 1) {
