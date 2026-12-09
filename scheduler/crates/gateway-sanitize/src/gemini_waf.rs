@@ -8700,4 +8700,44 @@ mod tests {
         assert!(!strict_text.contains("OpenCode"));
         assert_eq!(strict_text, "Keep my prose <identity>template</identity>.");
     }
+
+    #[test]
+    fn attached_envelope_check_rejects_an_early_closing_tag() {
+        // 只违反“结束标签必须只出现在末尾”这一条：开头、结尾都对，但中间多了一个提前出现的结束标签。
+        assert!(is_attached_system_prompt_envelope(
+            "<attached_system_prompt>\nbody\n</attached_system_prompt>"
+        ));
+        assert!(!is_attached_system_prompt_envelope(
+            "<attached_system_prompt>\nbody\n</attached_system_prompt>\nsmuggled\n</attached_system_prompt>"
+        ));
+    }
+
+    #[test]
+    fn pool_override_mask_marks_the_first_leading_match_not_a_later_caller_copy() {
+        // Override 下池指令是第一条 Leading；调用方后面又贴了一条同文本的指令，只能把第一条当作运营指令。
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gemini-4-neon",
+            true,
+        ));
+        req.directives
+            .push(SystemDirective::custom_leading("POOL OPERATOR TEXT"));
+        req.directives
+            .push(SystemDirective::custom_leading("POOL OPERATOR TEXT"));
+        req.items.push(FlatItem::user_text(0, "Hello."));
+        req.after_parse();
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        {
+            let extra = &mut draft.passthrough_mut().extra_fields;
+            extra.insert("pool_prompt_mode".to_owned(), serde_json::json!("override"));
+            extra.insert(
+                "pool_prompt_text".to_owned(),
+                serde_json::json!("POOL OPERATOR TEXT"),
+            );
+        }
+        let ctx = make_gemini_ctx();
+        let cfg = GeminiWafConfig::default();
+        let mask = compute_pool_operator_directive_mask(&draft, &ctx, &cfg);
+        assert_eq!(mask, vec![true, false]);
+    }
 }
