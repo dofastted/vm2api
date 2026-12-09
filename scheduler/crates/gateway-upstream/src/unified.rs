@@ -118,10 +118,11 @@ use gateway_proto::{
     resolve_scheduler_session_identity_with_model, session_context_discriminator, uuid_from_seed,
 };
 use gateway_risk::{
-    GEMINI_429_BLOCK_MESSAGE, PreDispatchDecision, PreDispatchInput,
-    derive_gemini_prefix_seed_from_json, derive_gemini_stateless_session_id,
-    is_gemini_ban_eligible_429, is_gemini_ban_eligible_429_message,
-    is_gemini_individual_quota_text, is_gemini_resource_exhausted_429, is_gemini_scope_model,
+    GEMINI_429_BLOCK_MESSAGE, GEMINI_429_REFUSAL_REASON, GEMINI_429_SESSION_REASON,
+    PreDispatchDecision, PreDispatchInput, derive_gemini_prefix_seed_from_json,
+    derive_gemini_stateless_session_id, is_gemini_ban_eligible_429,
+    is_gemini_ban_eligible_429_message, is_gemini_individual_quota_text,
+    is_gemini_resource_exhausted_429, is_gemini_scope_model,
 };
 use gateway_sanitize::PlatformPreSanitizer;
 use gateway_sanitize::anthropic::{AnthropicSanitizerConfig, ConfiguredAnthropicPreSanitizer};
@@ -3839,6 +3840,30 @@ pub fn summarize_schedule_error(
     }
 }
 
+struct Gemini429StopLossLogCtx<'a> {
+    facts: &'a gateway_ir::RoutingFacts,
+    log_cfg: ResolvedRequestLog,
+    started_at: Instant,
+    target_channel: TargetChannel,
+    vm_id: &'a str,
+    logged_vm_id: &'a str,
+    account_id: &'a str,
+    logged_usage_account_id: &'a str,
+    upstream_model: &'a str,
+    attempt_idx: usize,
+    total_hops: usize,
+    hop_started_ms: u64,
+    hop_started_at: Instant,
+    queue_wait_ms: Option<i64>,
+    scheduling_ms: Option<i64>,
+    selection_reason: Option<&'a str>,
+    has_tools: bool,
+    reasoning_effort: Option<&'a str>,
+    outbound_session_id: Option<&'a str>,
+    scheduler_session_id: Option<&'a str>,
+    outbound_capture: Option<DebugOutboundCapture>,
+}
+
 impl FailoverRunner {
     /// Usage / debug / sideband logging shared by the local short-circuits (`warmup-intercept`,
     /// `health-probe` cache): both answer before slot acquisition and bill no upstream tokens.
@@ -4759,8 +4784,8 @@ impl FailoverRunner {
                 } => {
                     let is_refusal_guard = code == "refusal_guard";
                     let err = CanonicalStreamError {
-                        code,
-                        message,
+                        code: code.clone(),
+                        message: message.clone(),
                         status: http_status,
                         retryable: false,
                         is_context_length_exceeded: false,
@@ -4769,6 +4794,19 @@ impl FailoverRunner {
                     if is_refusal_guard {
                         rendered = with_no_retry_header(rendered);
                     }
+                    self.record_pre_dispatch_block_log(
+                        &ctx,
+                        &facts,
+                        log_cfg,
+                        effective_pre_session_id.as_deref(),
+                        effective_device_id.as_deref(),
+                        gemini_ban_session_id.as_deref(),
+                        started_at,
+                        &inbound_body_json,
+                        &code,
+                        &message,
+                        &rendered,
+                    );
                     return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                 }
             };
@@ -5914,6 +5952,33 @@ impl FailoverRunner {
                 let attempt_reasoning_effort = attempt_meta.reasoning_effort;
                 let attempt_has_tools = attempt_meta.has_tools;
                 let attempt_outbound_capture = attempt_meta.outbound_capture;
+                macro_rules! gemini_429_stop_loss_ctx {
+                    ($outbound_cap:expr) => {
+                        Gemini429StopLossLogCtx {
+                            facts: &facts,
+                            log_cfg,
+                            started_at,
+                            target_channel,
+                            vm_id: node.node_id.as_str(),
+                            logged_vm_id: logged_vm_id.as_str(),
+                            account_id: slot_ctx.account_id.as_str(),
+                            logged_usage_account_id: logged_usage_account_id.as_str(),
+                            upstream_model: upstream_model.as_str(),
+                            attempt_idx,
+                            total_hops,
+                            hop_started_ms,
+                            hop_started_at,
+                            queue_wait_ms: attempt_queue_wait_ms,
+                            scheduling_ms: attempt_scheduling_ms,
+                            selection_reason: attempt_selection_reason.as_deref(),
+                            has_tools: attempt_has_tools,
+                            reasoning_effort: attempt_reasoning_effort.as_deref(),
+                            outbound_session_id: attempt_outbound_session_id.as_deref(),
+                            scheduler_session_id: effective_pre_session_id.as_deref(),
+                            outbound_capture: $outbound_cap,
+                        }
+                    };
+                }
                 inflight_guard.update_phase(|m| {
                     m.outbound_session_id = attempt_outbound_session_id
                         .as_deref()
@@ -6067,6 +6132,7 @@ impl FailoverRunner {
                                 up_status.as_u16(),
                                 Some(class.reason.as_str()),
                                 &err_text,
+                                gemini_429_stop_loss_ctx!(attempt_outbound_capture),
                             )
                             .await,
                         ));
@@ -6848,6 +6914,7 @@ impl FailoverRunner {
                                     err.status,
                                     Some(err.code.as_str()),
                                     &err.message,
+                                    gemini_429_stop_loss_ctx!(attempt_outbound_capture),
                                 )
                                 .await,
                             ));
@@ -7529,6 +7596,7 @@ impl FailoverRunner {
                                         err.status,
                                         Some(err.code.as_str()),
                                         &err.message,
+                                        gemini_429_stop_loss_ctx!(attempt_outbound_capture),
                                     )
                                     .await,
                                 ));
@@ -9160,6 +9228,156 @@ impl FailoverRunner {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn enqueue_terminal_usage_with_debug(
+        &self,
+        ctx: &UnifiedRequestContext,
+        row: UsageLogRow,
+        log_cfg: ResolvedRequestLog,
+        now_ms: u64,
+        inbound_val: Option<&Value>,
+        outbound_capture: Option<DebugOutboundCapture>,
+        rendered: &RenderedClientResponse,
+        attempt_row: Option<RequestAttemptRow>,
+    ) {
+        if log_cfg.is_debug() {
+            let resp_cap = DebugResponseCapture::from_bytes(
+                rendered.status.as_u16(),
+                &rendered.headers,
+                &rendered.body,
+                log_cfg.max_debug_body_chars,
+            );
+            self.log_sink().enqueue_debug(build_request_debug_row(
+                &row,
+                DebugRecordInput {
+                    log_cfg,
+                    inbound_headers: &ctx.headers,
+                    inbound_body: inbound_val,
+                    outbound: outbound_capture,
+                    response: Some(resp_cap),
+                    hop_meta: None,
+                },
+            ));
+        }
+        if let Some(obs) = self.observability() {
+            emit_sideband_observability(obs, &row, now_ms, inbound_val);
+        }
+        if let Some(attempt) = attempt_row {
+            self.log_sink().enqueue_attempt(attempt);
+        }
+        self.log_sink().enqueue_usage(row);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_pre_dispatch_block_log(
+        &self,
+        ctx: &UnifiedRequestContext,
+        facts: &gateway_ir::RoutingFacts,
+        log_cfg: ResolvedRequestLog,
+        effective_pre_session_id: Option<&str>,
+        effective_device_id: Option<&str>,
+        gemini_ban_session_id: Option<&str>,
+        started_at: Instant,
+        inbound_body_json: &Value,
+        err_code: &str,
+        err_message: &str,
+        rendered: &RenderedClientResponse,
+    ) {
+        if log_cfg.is_off() {
+            return;
+        }
+        let (via, final_state, stop_reason) = match err_code {
+            "refusal_guard" => {
+                let state = if err_message == GEMINI_429_BLOCK_MESSAGE
+                    || err_message.contains("此会话已封禁")
+                {
+                    "refusal_session"
+                } else if err_message.contains("该设备此前已被封禁") {
+                    "refusal_device"
+                } else if err_message.contains("相似") {
+                    "refusal_similar"
+                } else {
+                    "refusal_guard"
+                };
+                ("refusal-guard", state, Some("refusal"))
+            }
+            "distill_blocked" => ("distill-detect", "distill_blocked", Some("refusal")),
+            "policy_blocked" => {
+                let via = if err_message.contains("决策模型") {
+                    "jev"
+                } else {
+                    "hard-regex"
+                };
+                (via, "policy_blocked", Some("refusal"))
+            }
+            _ => ("pre-dispatch", "rejected", None),
+        };
+        let now_ms = self.engine().now_ms();
+        let user_agent = ctx
+            .headers
+            .get(http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let reasoning_effort = reasoning_effort_of_inbound(inbound_body_json).map(str::to_owned);
+        let error_details = gemini_ban_session_id
+            .filter(|s| s.starts_with("gemfp_"))
+            .map(|sid| serde_json::json!({ "ban_session_id": sid }).to_string());
+        let jev_state = (err_code == "policy_blocked" || err_code == "refusal_guard")
+            .then(|| "blocked".to_owned());
+        let row = UsageLogRow {
+            id: uuid::Uuid::new_v4().to_string(),
+            request_id: ctx.request_id.to_string(),
+            created_at: crate::error::format_utc_rfc3339_ms(now_ms),
+            log_mode: Some(log_cfg.as_str().to_owned()),
+            method: Some(ctx.method.clone()),
+            path: Some(ctx.path.clone()),
+            protocol: Some(ctx.endpoint_kind.log_protocol().to_owned()),
+            model: (!facts.requested_model.is_empty()).then(|| facts.requested_model.clone()),
+            requested_model: (!facts.requested_model.is_empty())
+                .then(|| facts.requested_model.clone()),
+            stream: Some(i32::from(facts.stream)),
+            has_tools: Some(i32::from(inbound_body_has_tools(inbound_body_json))),
+            status: Some(rendered.status.as_u16() as i32),
+            duration_ms: Some(started_at.elapsed().as_millis() as i64),
+            api_key_kind: Some(api_key_kind_for_log(&ctx.api_key).to_owned()),
+            api_key_id: Some(ctx.api_key.id.to_string()),
+            user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
+            group_id: Some(1),
+            rate_multiplier: Some(ctx.api_key.rate_multiplier),
+            via: Some(via.to_owned()),
+            upstream_type: None,
+            attempt_count: Some(0),
+            final_state: Some(final_state.to_owned()),
+            stop_reason: stop_reason.map(str::to_owned),
+            error_code: Some(err_code.to_owned()),
+            error_message: Some(err_message.to_owned()),
+            error_details,
+            jev_state,
+            session_id: session_id_for_log(facts.session_key.as_deref()),
+            scheduler_session_id: session_id_for_log(effective_pre_session_id),
+            reasoning_effort,
+            inbound_device_id: session_id_for_log(effective_device_id),
+            ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
+            user_agent,
+            ..UsageLogRow::default()
+        };
+        let inbound_ref = if log_cfg.is_debug() || self.observability().is_some() {
+            Some(inbound_body_json)
+        } else {
+            None
+        };
+        self.enqueue_terminal_usage_with_debug(
+            ctx,
+            row,
+            log_cfg,
+            now_ms,
+            inbound_ref,
+            None,
+            rendered,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn record_and_render_gemini_429_stop_loss(
         &self,
         inbound_proto: WireProtocol,
@@ -9171,6 +9389,7 @@ impl FailoverRunner {
         http_status: u16,
         error_code: Option<&str>,
         error_text: &str,
+        log_ctx: Gemini429StopLossLogCtx<'_>,
     ) -> RenderedClientResponse {
         let principal = RiskPrincipal {
             owner_id: ctx.api_key.owner_id.clone(),
@@ -9181,16 +9400,18 @@ impl FailoverRunner {
         };
         let is_res_exhausted =
             is_gemini_resource_exhausted_429(http_status, error_code, error_text);
-        let _ = self
-            .pre_dispatch()
-            .record_gemini_429_session_ban(
-                &principal,
-                ctx.request_id.as_str(),
-                ban_model,
-                prefix_seed,
-                is_res_exhausted,
-            )
-            .await;
+        let ban_written = matches!(
+            self.pre_dispatch()
+                .record_gemini_429_session_ban(
+                    &principal,
+                    ctx.request_id.as_str(),
+                    ban_model,
+                    prefix_seed,
+                    is_res_exhausted,
+                )
+                .await,
+            Ok(Some(_))
+        );
 
         let err = CanonicalStreamError {
             code: CompactString::const_new("refusal_guard"),
@@ -9199,7 +9420,125 @@ impl FailoverRunner {
             retryable: false,
             is_context_length_exceeded: false,
         };
-        with_no_retry_header(write_error_as(inbound_proto, &err))
+        let rendered = with_no_retry_header(write_error_as(inbound_proto, &err));
+
+        if !log_ctx.log_cfg.is_off() {
+            let now_ms = self.engine().now_ms();
+            let upstream_status_i32 = i32::from(if http_status == 0 { 429 } else { http_status });
+            let final_state = if ban_written {
+                "refusal_session"
+            } else {
+                "refusal_guard"
+            };
+            let upstream_reason = if is_res_exhausted {
+                GEMINI_429_REFUSAL_REASON
+            } else {
+                GEMINI_429_SESSION_REASON
+            };
+            let upstream_type = extract_upstream_error_type(error_text);
+            let upstream_snippet: String = error_text.chars().take(512).collect();
+            let details_json = serde_json::to_string(&serde_json::json!({
+                "risk_upstream_reason": upstream_reason,
+                "upstream_status": upstream_status_i32,
+                "upstream_error_code": error_code,
+                "upstream_message": upstream_snippet,
+                "ban_session_id": principal.session_id.as_deref(),
+            }))
+            .ok();
+            let user_agent = ctx
+                .headers
+                .get(http::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let inbound_val = if log_ctx.log_cfg.is_debug() || self.observability().is_some() {
+                serde_json::from_slice::<Value>(&ctx.raw_body).ok()
+            } else {
+                None
+            };
+            let row = UsageLogRow {
+                id: uuid::Uuid::new_v4().to_string(),
+                request_id: ctx.request_id.to_string(),
+                created_at: crate::error::format_utc_rfc3339_ms(now_ms),
+                log_mode: Some(log_ctx.log_cfg.as_str().to_owned()),
+                method: Some(ctx.method.clone()),
+                path: Some(ctx.path.clone()),
+                protocol: Some(ctx.endpoint_kind.log_protocol().to_owned()),
+                model: (!log_ctx.facts.requested_model.is_empty())
+                    .then(|| log_ctx.facts.requested_model.clone()),
+                requested_model: (!log_ctx.facts.requested_model.is_empty())
+                    .then(|| log_ctx.facts.requested_model.clone()),
+                upstream_model: Some(log_ctx.upstream_model.to_owned()),
+                model_mismatch: compute_model_mismatch(
+                    &log_ctx.facts.requested_model,
+                    log_ctx.upstream_model,
+                ),
+                stream: Some(i32::from(log_ctx.facts.stream)),
+                has_tools: Some(i32::from(log_ctx.has_tools)),
+                status: Some(rendered.status.as_u16() as i32),
+                upstream_status: Some(upstream_status_i32),
+                duration_ms: Some(log_ctx.started_at.elapsed().as_millis() as i64),
+                api_key_kind: Some(api_key_kind_for_log(&ctx.api_key).to_owned()),
+                api_key_id: Some(ctx.api_key.id.to_string()),
+                user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
+                group_id: Some(1),
+                rate_multiplier: Some(ctx.api_key.rate_multiplier),
+                vm_id: Some(log_ctx.logged_vm_id.to_owned()),
+                account_id: Some(log_ctx.account_id.to_owned()),
+                final_account_id: Some(log_ctx.account_id.to_owned()),
+                usage_account_id: Some(log_ctx.logged_usage_account_id.to_owned()),
+                attempt_count: Some(log_ctx.attempt_idx as i32),
+                via: Some(target_channel_via(log_ctx.target_channel).to_owned()),
+                upstream_type: upstream_type.clone(),
+                final_state: Some(final_state.to_owned()),
+                stop_reason: Some("refusal".to_owned()),
+                error_code: Some("refusal_guard".to_owned()),
+                error_message: Some(GEMINI_429_BLOCK_MESSAGE.to_owned()),
+                error_details: details_json.clone(),
+                session_id: session_id_for_log(log_ctx.facts.session_key.as_deref()),
+                outbound_session_id: session_id_for_log(log_ctx.outbound_session_id),
+                scheduler_session_id: session_id_for_log(log_ctx.scheduler_session_id),
+                reasoning_effort: log_ctx.reasoning_effort.map(str::to_owned),
+                inbound_device_id: session_id_for_log(principal.device_id.as_deref()),
+                ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
+                user_agent,
+                ..UsageLogRow::default()
+            };
+            let attempt_row = RequestAttemptRow {
+                request_id: ctx.request_id.to_string(),
+                attempt_no: log_ctx.total_hops.max(1) as i32,
+                vm_id: Some(log_ctx.vm_id.to_owned()),
+                account_id: Some(log_ctx.account_id.to_owned()),
+                model: (!log_ctx.facts.requested_model.is_empty())
+                    .then(|| log_ctx.facts.requested_model.clone()),
+                selection_reason: log_ctx.selection_reason.map(str::to_owned),
+                started_at: Some(crate::error::format_utc_rfc3339_ms(log_ctx.hop_started_ms)),
+                completed_at: Some(crate::error::format_utc_rfc3339_ms(now_ms)),
+                upstream_status: Some(upstream_status_i32),
+                error_scope: Some("request".to_owned()),
+                action: Some("stop".to_owned()),
+                downstream_committed: Some(0),
+                terminal_state: Some(final_state.to_owned()),
+                latency_ms: Some(log_ctx.hop_started_at.elapsed().as_millis() as i64),
+                queue_wait_ms: log_ctx.queue_wait_ms,
+                scheduling_ms: log_ctx.scheduling_ms,
+                error_code: Some("refusal_guard".to_owned()),
+                upstream_type,
+                error_details_json: details_json,
+                ..RequestAttemptRow::default()
+            };
+            self.enqueue_terminal_usage_with_debug(
+                ctx,
+                row,
+                log_ctx.log_cfg,
+                now_ms,
+                inbound_val.as_ref(),
+                log_ctx.outbound_capture,
+                &rendered,
+                Some(attempt_row),
+            );
+        }
+
+        rendered
     }
 
     #[allow(clippy::too_many_arguments)]
