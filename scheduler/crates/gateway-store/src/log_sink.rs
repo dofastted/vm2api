@@ -64,9 +64,9 @@ pub fn resolve_max_debug_record_bytes() -> usize {
 const LIVE_INFLIGHT_ZSET_KEY: &str = "live:inflight";
 const LIVE_REQ_KEY_PREFIX: &str = "live:req:";
 const LIVE_SESS_CONC_PREFIX: &str = "live:sess:conc:";
-const LIVE_REQ_TTL_SEC: u64 = 300;
-const LIVE_INFLIGHT_PEXPIRE_MS: u64 = 600_000;
-const LIVE_SESS_CONC_TTL_SEC: u64 = 600;
+const LIVE_REQ_TTL_SEC: u64 = 3_600;
+const LIVE_INFLIGHT_PEXPIRE_MS: u64 = 3_600_000;
+const LIVE_SESS_CONC_TTL_SEC: u64 = 3_600;
 const LIVE_FLUSH_INTERVAL_MS: u64 = 50;
 const LIVE_BATCH_SIZE: usize = 64;
 

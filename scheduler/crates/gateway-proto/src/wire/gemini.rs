@@ -2169,9 +2169,40 @@ impl ClientStreamEncoder for GeminiStreamEncoder {
                     self.model = model;
                 }
             }
-            FlatStreamEvent::ThinkingStart { .. }
-            | FlatStreamEvent::SealedThinking { .. }
-            | FlatStreamEvent::SearchResult { .. } => {}
+            FlatStreamEvent::ThinkingStart { .. } => {}
+            FlatStreamEvent::SealedThinking {
+                sealed:
+                    SealedBlob::Opaque {
+                        proto: VendorProto::Gemini,
+                        payload,
+                    },
+                ..
+            } => {
+                if payload.as_object().is_some_and(|obj| {
+                    obj.contains_key("executableCode") || obj.contains_key("codeExecutionResult")
+                }) {
+                    self.emit_parts_chunk(out, vec![payload]);
+                }
+            }
+            FlatStreamEvent::SealedThinking { .. } => {}
+            FlatStreamEvent::SearchResult { payload, .. } => {
+                if payload.as_object().is_some_and(|o| !o.is_empty()) {
+                    let resp_id = self.effective_response_id();
+                    let chunk = json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [],
+                            },
+                            "groundingMetadata": payload,
+                            "index": 0,
+                        }],
+                        "modelVersion": self.model,
+                        "responseId": resp_id,
+                    });
+                    self.write_chunk(out, &chunk);
+                }
+            }
             FlatStreamEvent::ThinkingDelta { index, text } => {
                 if text.is_empty() {
                     return Ok(());
@@ -2338,10 +2369,10 @@ impl ClientStreamEncoder for GeminiStreamEncoder {
         Ok(())
     }
 
-    fn keepalive(&mut self, out: &mut BytesMut) {
-        if self.alt_sse {
-            out.extend_from_slice(b": keep-alive\n\n");
-        }
+    fn keepalive(&mut self, _out: &mut BytesMut) {
+        // Google's official Go SDK (`google.golang.org/genai` `iterateResponseStream`)
+        // rejects SSE comment lines (`: keep-alive`) as invalid stream chunks and aborts
+        // the stream. Match `src/lib/protocol/stream-keepalive.mjs` SSOT: emit nothing.
     }
 }
 
@@ -3019,5 +3050,73 @@ mod tests {
                 .session_key,
             None
         );
+    }
+
+    #[test]
+    fn gemini_stream_encoder_suppresses_comment_keepalive_and_preserves_grounding_and_code_parts() {
+        let mut enc = GeminiStreamEncoder::sse();
+        let mut out = BytesMut::new();
+        enc.encode(
+            FlatStreamEvent::MessageStart {
+                message_id: "resp_native_1".to_owned(),
+                model: "gemini-4-neon".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            &mut out,
+        )
+        .unwrap();
+        // KeepAlive must be a no-op so Google's Go genai SDK (`iterateResponseStream`)
+        // never aborts on `: keep-alive` comment lines.
+        enc.keepalive(&mut out);
+        enc.encode(FlatStreamEvent::KeepAlive, &mut out).unwrap();
+        assert!(
+            out.is_empty(),
+            "Gemini SSE keepalive must emit no bytes, got: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(
+            crate::resolve_raw_stream_keepalive("google.gemini", "google-genai-sdk/1.81.0")
+                .is_empty()
+        );
+
+        enc.encode(
+            FlatStreamEvent::SealedThinking {
+                index: 0,
+                sealed: SealedBlob::Opaque {
+                    proto: VendorProto::Gemini,
+                    payload: json!({
+                        "executableCode": { "language": "PYTHON", "code": "print(1)" }
+                    }),
+                },
+            },
+            &mut out,
+        )
+        .unwrap();
+        enc.encode(
+            FlatStreamEvent::SearchResult {
+                index: 1,
+                query: Some("rust keepalive".to_owned()),
+                payload: json!({ "webSearchQueries": ["rust keepalive"] }),
+            },
+            &mut out,
+        )
+        .unwrap();
+        enc.encode(
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+            },
+            &mut out,
+        )
+        .unwrap();
+        enc.finish(&mut out).unwrap();
+
+        let s = String::from_utf8(out.to_vec()).unwrap();
+        assert!(!s.contains(": keep-alive"));
+        assert!(!s.contains(": keepalive"));
+        assert!(s.contains("\"executableCode\""));
+        assert!(s.contains("\"groundingMetadata\""));
+        assert!(s.contains("\"webSearchQueries\""));
+        assert!(s.contains("\"finishReason\":\"STOP\""));
     }
 }

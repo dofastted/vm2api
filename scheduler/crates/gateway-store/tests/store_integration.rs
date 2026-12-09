@@ -1949,8 +1949,8 @@ async fn live_pg18_and_redis8_hardening_integration() {
         .await
         .unwrap();
     assert!(
-        (1..=600).contains(&sess_ttl),
-        "live:sess:conc:* TTL must be bounded to 600s, got {sess_ttl}"
+        (1..=3_600).contains(&sess_ttl),
+        "live:sess:conc:* TTL must be bounded to 3600s (LIVE_SESS_CONC_TTL_SEC), got {sess_ttl}"
     );
 
     // Repeated phase update for the same request_id must NOT double-INCR session concurrency.

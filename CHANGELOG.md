@@ -1,6 +1,25 @@
 # Changelog
 
 
+## 2.0.128 — 2026-12-09 · Gemini 流式保活不再输出 SSE 注释、保留 grounding / 代码执行片段、单轮超过 10 分钟的长任务（#3732 #3733）
+
+- **Gemini 流式响应不再输出 `: keep-alive` 注释帧**（#3732，作者 dofastted）：
+  - 改前：Rust `GeminiStreamEncoder::keepalive()` 与 raw 流保活对 `google.gemini` 每 15 秒输出 SSE 注释帧，Google 官方 Go `genai` SDK（`iterateResponseStream`）在约 15 秒处把它当作非法流片段并中止。
+  - 改后：Rust 与 Node `stream-keepalive.mjs` 对齐为 Gemini 不输出任何保活字节；`unified.rs` 读取 `routing.failover.stream_keepalive_ms`（`0` 禁用）并在收到上游片段时重置保活计时。
+  - 影响提示：`unified.rs` 的计时重置这一段我没有单独验证。
+- **Gemini 流式响应保留 `groundingMetadata`、`executableCode`、`codeExecutionResult`**（#3732）：之前 `GeminiStreamEncoder::encode()` 丢弃了这几类片段。
+- **单轮超过 10 分钟的长任务**（#3732）：
+  - 改后：网关与宿主接受 `timeout_ms=0`（不限单轮总时长），各超时上限放宽到 `100..=3_600_000`，新增 `mcp_tool_timeout_ms`（默认 1_800_000），随包 `routing.json` 的 `session_idle_ttl_secs` 为 3600（代码内兜底默认仍是 1800），Redis 在途键 TTL 随之提高（`live:req` 300→3600 秒、`live:inflight` 600_000→3_600_000 毫秒、`live:sess:conc` 600→3600 秒）。
+  - **影响提示（行为变化）**：随包默认 `routing.json` 的 Gemini 池 `timeout_ms` 由 300000 变为 `0`（单轮总时长不再限制），`session_idle_ttl_secs` 由 600 变为 3600（代码内兜底默认 1800 不变，`mcp_tool_timeout_ms` 为新增的 1800000）；已经保存过自己配置的实例是否会被覆盖我没有核实。`live:*` 在途键存活时间变长为原来的 6–12 倍，Redis 内存影响未评估。
+  - **半切流状态**：>10 分钟这部分依赖宿主侧的 CRAGGemini `0.6.21`（`scripts/gemini-host.py` 与闭源内核配套）。作者自述已在 `ph24` 与 `claudeify` 热部署并生效；配套的闭源 PR `antigravity-cli-proxy#54` 在我核对时仍是 OPEN（我只读了标题与状态，没有读内容）。没有升级到该内核的宿主，这部分不会生效。
+  - 已知测试缺口：显式把 `timeout_ms` 设为 `0` 时被夹回 `100` 的存储侧路径没有用例（手破存活）。
+- **集成测试的在途键 TTL 上界对齐**（#3733，我）：#3732 把 `live:sess:conc:*` 的 TTL 提高到 3600 秒，但 `live_pg18_and_redis8_hardening_integration` 仍断言 `1..=600`，所以从 #3732 合入起它在 dev 上一直红；它的 PR CI 没拦住，是因为 `pg-redis-integration` 作业按路径过滤被跳过、本地又没设置 `TEST_PG_URL` / `TEST_REDIS_URL`。只改一个断言的上界为 `1..=3600`，不改生产代码。
+- **验证**：
+  - 在 `origin/dev` `096f3aaa7e8a8af87bfdc8b50980058b56f0dc44`（#3732 之后）的验证树上，设置 `TEST_PG_URL` / `TEST_REDIS_URL`：`cargo test --workspace --locked --no-fail-fast` 801 通过、0 失败（含 `live_pg18_and_redis8_hardening_integration`，`gateway-proto` 107 个），`clippy -D warnings` 通过；`gemini-routing-config` 13/13、`stream-keepalive` 20/20、`gemini-pool-circuit-config`、`gemini-scheduling-status` 34/34、`gemini-tool-description-rules` 7/7、`gemini-host-license-align` 通过。
+  - 我对 #3732 在 dev 上做了 8 项手破：7 项被拦下（保活恢复注释帧、grounding 丢弃、代码执行片段丢弃、raw 流保活恢复、`timeout_ms` 上界放开、`mcp_tool_timeout_ms` 默认值、随包 `routing.json` 默认值），1 项存活（上面写的显式 `0`）。`scripts/gemini-host.py` 的 42 行改动没有手破。
+  - 未验证：真实 Go `genai` SDK 对流的行为；>10 分钟的真实长任务；`ph24` / `claudeify` 上的结果是作者自述，我没有复现；宿主 CRAGGemini `0.6.21`；Node 22 容器复跑。
+
+
 ## 2.0.127 — 2026-12-09 · 默认双 Redis 8、PG18/Redis 纯 Rustls TLS、F05 两阶段计费 ACK 与 Rust PG18 拓扑冷启动（#3726）
 
 - **默认双 Redis 8 部署拓扑与连接防误连**（#3726）：
