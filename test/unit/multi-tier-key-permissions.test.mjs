@@ -755,3 +755,63 @@ test('GeminiOwnersRepo propagates real DB failures (no fail-open to admin), tole
   assert.equal(await compatRepo.getOwnerAsync('env-tenant-1'), null)
   assert.deepEqual(await compatRepo.listEnvIdsByOwnerAsync('user-a'), [])
 })
+
+test('gemini_environment_owners mutations invalidate EntityCache vmOwners, DashboardCache panel/filter-options, and SchedulerCache revision without no-op storms', async (t) => {
+  const { db, pgPool, close } = await openTestDatabase({ global: true })
+  await initCacheRuntime({ pgPool })
+  t.after(async () => {
+    await closeCacheRuntime()
+    await close()
+  })
+
+  const rt = getCacheRuntime()
+  const repo = new GeminiOwnersRepo(db, { pgPool })
+
+  // Seed EntityCache vmOwner + DashboardCache panel & filter-options entries
+  assert.equal(
+    rt.entity.getVmOwnerSync('gemini:env-cache-1', () => repo.getOwner('gemini:env-cache-1')),
+    null,
+  )
+  rt.dashboard.snapshotCache.set('panel:gemini-list', { items: [] }, 30_000)
+  rt.dashboard.snapshotCache.set('filter-options:owners', { owners: [] }, 30_000)
+  const revBefore = rt.scheduler.revision
+
+  let mutatedCount = 0
+  const origOnMutated = rt.onDbTablesMutated.bind(rt)
+  t.mock.method(rt, 'onDbTablesMutated', (tables, opts) => {
+    if (Array.isArray(tables) && tables.includes('gemini_environment_owners')) mutatedCount += 1
+    return origOnMutated(tables, opts)
+  })
+
+  // 1) Assigning owner via canonical 'gemini:<envId>' strips prefix and invalidates vmOwner + panel + scheduler
+  assert.equal(await repo.setOwnerAsync('gemini:env-cache-1', 'tenant-1'), 'tenant-1')
+  assert.equal(repo.getOwner('env-cache-1'), 'tenant-1')
+  assert.equal(await repo.getOwnerAsync('gemini:env-cache-1'), 'tenant-1')
+  await new Promise((r) => setImmediate(r))
+  assert.equal(mutatedCount, 1)
+  assert.equal(rt.scheduler.revision > revBefore, true, 'scheduler revision must bump on owner change')
+  assert.equal(rt.dashboard.snapshotCache.get('panel:gemini-list').hit, false)
+  assert.equal(rt.dashboard.snapshotCache.get('filter-options:owners').hit, false)
+  assert.equal(
+    rt.entity.getVmOwnerSync('gemini:env-cache-1', () => repo.getOwner('env-cache-1')),
+    'tenant-1',
+  )
+
+  // 2) Idempotent re-set of identical owner (sync & async) and clearing missing env must NOT emit invalidations
+  assert.equal(repo.setOwner('env-cache-1', 'tenant-1'), 'tenant-1')
+  assert.equal(await repo.setOwnerAsync('gemini:env-cache-1', '  tenant-1  '), 'tenant-1')
+  assert.equal(await repo.setOwnerAsync('env-never-existed', null), null)
+  assert.equal(await repo.removeAsync('env-never-existed'), false)
+  assert.equal(mutatedCount, 1, 'no-op setOwner/setOwnerAsync/removeAsync must not fire spurious invalidations')
+
+  // 3) Clearing an existing owner via setOwnerAsync(..., null) emits invalidation and evicts vmOwner cache
+  const revAfterAssign = rt.scheduler.revision
+  assert.equal(await repo.setOwnerAsync('gemini:env-cache-1', null), null)
+  await new Promise((r) => setImmediate(r))
+  assert.equal(mutatedCount, 2)
+  assert.equal(rt.scheduler.revision > revAfterAssign, true)
+  assert.equal(
+    rt.entity.getVmOwnerSync('gemini:env-cache-1', () => repo.getOwner('env-cache-1')),
+    null,
+  )
+})
