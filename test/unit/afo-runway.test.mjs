@@ -33,7 +33,7 @@ import { ApiScheduler } from '../../src/lib/pool/api-scheduler.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { apiKernelHealth, ensureApiKernelToken } from '../../src/lib/transport/api-kernel-client.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
-import { closeDatabase, openDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 import { patchVmRecord } from '../../src/lib/vm/vm-registry.mjs'
@@ -85,7 +85,7 @@ function makeReq({ method = 'GET', urlPath = '/', headers = {}, body } = {}) {
   return req
 }
 
-function makeHarness({
+async function makeHarness({
   env = {},
   withErofs = true,
   kvmProbeResult = { ok: true, accel: 'kvm', error: null },
@@ -96,6 +96,7 @@ function makeHarness({
   seedKernelTemplates(project)
   if (withErofs) seedCragDebian13ErofsAssets(project)
 
+  const pg = await openTestDatabase({ global: true, prefix: 'kin_afo_runway' })
   const settings = memorySettings()
   const afoBackendModeStore = new AfoBackendModeStore({ settings, env })
   const supplierTagStore = new SupplierTagStore({ settings })
@@ -109,7 +110,8 @@ function makeHarness({
   // The fixture proxies sit on TEST-NET (198.51.100.10), so a real lookup only waits out
   // geo_timeout_ms (8s) per call before failing. Fail the same way without leaving the machine.
   const offlineGeo = async () => ({ ok: false, error: 'offline' })
-  const proxyPool = new ProxyPool({ geoLookup: offlineGeo, geoV6Lookup: offlineGeo })
+  const proxyPool = new ProxyPool({ db: pg.db, geoLookup: offlineGeo, geoV6Lookup: offlineGeo })
+  proxyPool.stopScheduler()
   proxyPool.state = {
     config: { bind_limit: 5, ipv6_enabled: false },
     proxies: proxies.map((p) => ({
@@ -124,6 +126,7 @@ function makeHarness({
       ...p,
     })),
   }
+  await proxyPool.flush()
 
   const startCalls = []
   const geminiOwners = new Map()
@@ -242,14 +245,16 @@ function makeHarness({
     startCalls,
     callIntegration,
     callPanel,
-    cleanup() {
+    async cleanup() {
+      await proxyPool.flush?.().catch(() => {})
+      await pg.close().catch(() => {})
       fs.rmSync(project, { recursive: true, force: true })
     },
   }
 }
 
 test('AfoBackendModeStore defaults to standalone, respects env locks, and exposes mode on /me, /ping, /overview, and /afo/mode', async () => {
-  const h = makeHarness({ env: {} })
+  const h = await makeHarness({ env: {} })
   try {
     const ping0 = await h.callIntegration('GET', '/api/integration/v1/ping')
     assert.equal(ping0.status, 200)
@@ -287,7 +292,7 @@ test('AfoBackendModeStore defaults to standalone, respects env locks, and expose
     assert.equal(overview.body.data.backend_mode, 'afo')
     assert.equal(overview.body.data.afo_mode.enabled, true)
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
 
   // Env-locked field rejects conflicting mutation with 409
@@ -396,7 +401,7 @@ test('parseSupplierTagInput normalizes canonical, shorthand, flat, clear, and re
 })
 
 test('AFO integration VM lifecycle: crag-debian13 KVM default, CRAG seat bind, proxy fallback, supplier tags, filter, patch, and delete cleanup', async () => {
-  const h = makeHarness({
+  const h = await makeHarness({
     env: {
       VM2API_BACKEND_MODE: 'afo',
       VM2API_AFO_PANEL_URL: 'https://afo.vm2api.org',
@@ -404,7 +409,7 @@ test('AFO integration VM lifecycle: crag-debian13 KVM default, CRAG seat bind, p
     withErofs: true,
     kvmProbeResult: { ok: true, accel: 'kvm', error: null },
     proxies: [
-      { id: 'px-plat-1', owner_user_id: null },
+      { id: 'px-plat-1', owner_user_id: null, host: '167.253.154.101', url: 'socks5://167.253.154.101:1080' },
       { id: 'px-sup-1', owner_user_id: 'sup-a' },
     ],
   })
@@ -487,12 +492,12 @@ test('AFO integration VM lifecycle: crag-debian13 KVM default, CRAG seat bind, p
     assert.equal(deleted.status, 200, JSON.stringify(deleted.body))
     assert.equal(h.supplierTagStore.get('vm', vm1.id), null)
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
 })
 
 test('integration credential/clear only works on slots created by the same token', async () => {
-  const h = makeHarness({ env: { VM2API_BACKEND_MODE: 'afo' }, proxies: [{ id: 'px-plat-1', owner_user_id: null }] })
+  const h = await makeHarness({ env: { VM2API_BACKEND_MODE: 'afo' }, proxies: [{ id: 'px-plat-1', owner_user_id: null }] })
   try {
     const created = await h.callIntegration('POST', '/api/integration/v1/vms', {
       name: 'afo-clear-1',
@@ -553,12 +558,12 @@ test('integration credential/clear only works on slots created by the same token
     assert.equal(after.schedulable, false)
     assert.equal(after.integration_token_id, ownerToken.id)
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
 })
 
 test('standalone mode preserves native VM defaults and rejects unknown owner_user_id on PATCH /owner', async () => {
-  const h = makeHarness({
+  const h = await makeHarness({
     env: {},
     withErofs: true,
     kvmProbeResult: { ok: true, accel: 'kvm', error: null },
@@ -580,7 +585,7 @@ test('standalone mode preserves native VM defaults and rejects unknown owner_use
     })
     assert.equal(badOwner.status, 404)
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
 })
 
@@ -631,9 +636,9 @@ test('Gemini real mode fixes GET /:id 404, auto-allocates proxy, supports import
     throw new Error(`unexpected host action: ${action}`)
   }
 
-  const h = makeHarness({
+  const h = await makeHarness({
     env: { VM2API_BACKEND_MODE: 'afo' },
-    proxies: [{ id: 'px-plat-g1', owner_user_id: null }],
+    proxies: [{ id: 'px-plat-g1', owner_user_id: null, host: '167.253.154.102', url: 'socks5://167.253.154.102:1080' }],
     callGeminiHost: fakeCallHost,
   })
   try {
@@ -697,7 +702,7 @@ test('Gemini real mode fixes GET /:id 404, auto-allocates proxy, supports import
     assert.equal(deleted.status, 200)
     assert.equal(h.supplierTagStore.get('gemini', newId), null)
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
 })
 
@@ -740,9 +745,9 @@ test('AFO /suppliers passes explicit {} payload to callGeminiHost("list") and in
     throw new Error(`unexpected host action: ${action}`)
   }
 
-  const h = makeHarness({
+  const h = await makeHarness({
     env: { VM2API_BACKEND_MODE: 'afo' },
-    proxies: [{ id: 'px-plat-g2', owner_user_id: null }],
+    proxies: [{ id: 'px-plat-g2', owner_user_id: null, host: '167.253.154.103', url: 'socks5://167.253.154.103:1080' }],
     callGeminiHost: strictCallHost,
   })
   try {
@@ -784,15 +789,15 @@ test('AFO /suppliers passes explicit {} payload to callGeminiHost("list") and in
       assert.deepEqual(call.payload, {})
     }
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
 })
 
 test('Experimental Gemini Mock Mode serves full lifecycle on integration & panel APIs without touching real host daemon', async () => {
   let hostCalled = false
-  const h = makeHarness({
+  const h = await makeHarness({
     env: { VM2API_BACKEND_MODE: 'afo', VM2API_AFO_GEMINI_MOCK: '1' },
-    proxies: [{ id: 'px-plat-m1', owner_user_id: null }],
+    proxies: [{ id: 'px-plat-m1', owner_user_id: null, host: '167.253.154.104', url: 'socks5://167.253.154.104:1080' }],
     callGeminiHost: async () => {
       hostCalled = true
       throw new Error('real gemini host must not be called in mock mode')
@@ -957,7 +962,7 @@ test('Experimental Gemini Mock Mode serves full lifecycle on integration & panel
     assert.equal(h.supplierTagStore.get('gemini', env.id), null)
     assert.equal(hostCalled, false)
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
 })
 
@@ -965,7 +970,8 @@ test('AFO buyer keys, fail-closed multi-supplier scope, Gemini Mock public infer
   const project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-afo-e2e-'))
   seedKernelTemplates(project)
   seedCragDebian13ErofsAssets(project)
-  const db = openDatabase({ dataDir: path.join(project, 'data') })
+  const pg = await openTestDatabase({ global: true, prefix: 'kin_afo_e2e' })
+  const db = pg.db
 
   try {
     const afoBackendModeStore = new AfoBackendModeStore({
@@ -1026,7 +1032,7 @@ test('AFO buyer keys, fail-closed multi-supplier scope, Gemini Mock public infer
       ownerMap: () => new Map(geminiOwners),
       listAll: () => [...geminiOwners.entries()].map(([env_id, owner_user_id]) => ({ env_id, owner_user_id })),
     }
-    const proxyPool = new ProxyPool(project)
+    const proxyPool = new ProxyPool({ db: pg.db })
     proxyPool.state = { config: { bind_limit: 5, ipv6_enabled: false }, proxies: [] }
 
     const captureJson = (res, status, payload) => {
@@ -1431,15 +1437,14 @@ test('AFO buyer keys, fail-closed multi-supplier scope, Gemini Mock public infer
     assert.equal(buyerUsageAfterDelete.status, 200)
     assert.equal(buyerUsageAfterDelete.body.data.summary.billable.requests, 2)
   } finally {
-    try {
-      closeDatabase()
-    } catch {}
+    await pg.close().catch(() => {})
     fs.rmSync(project, { recursive: true, force: true })
   }
 })
 
 test('AFO integration overview light=1 skips heavy usage_logs scans and projects proxy_pool online/bound_vms', async () => {
   const project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-afo-overview-light-'))
+  const pg = await openTestDatabase({ global: true, prefix: 'kin_afo_ov_light' })
   seedKernelTemplates(project)
   const settings = memorySettings()
   const afoBackendModeStore = new AfoBackendModeStore({ settings, env: { VM2API_BACKEND_MODE: 'afo' } })
@@ -1453,7 +1458,7 @@ test('AFO integration overview light=1 skips heavy usage_logs scans and projects
     JSON.stringify({ id: 'vm-light-1', name: 'light-1', platform: 'anthropic', status: 'running', schedulable: true }),
   )
 
-  const proxyPool = new ProxyPool(project)
+  const proxyPool = new ProxyPool({ db: pg.db })
   proxyPool.state = {
     config: { bind_limit: 5, ipv6_enabled: false },
     proxies: [
@@ -1574,6 +1579,7 @@ test('AFO integration overview light=1 skips heavy usage_logs scans and projects
     assert.equal(windowCalls, 1)
     assert.equal(stdRes.body.data.summary.vm_count, 1)
   } finally {
+    await pg.close().catch(() => {})
     fs.rmSync(project, { recursive: true, force: true })
   }
 })
@@ -1708,7 +1714,8 @@ unixTest(
       await new Promise((resolve) => kernelSrv.listen(apiKernelSock, resolve))
     }
 
-    const db = openDatabase({ dataDir })
+    const pg = await openTestDatabase({ global: true, prefix: 'kin_afo_api_e2e' })
+    const db = pg.db
     try {
       const afoBackendModeStore = new AfoBackendModeStore({ db, env: { VM2API_BACKEND_MODE: 'afo' } })
       const supplierTagStore = new SupplierTagStore({ db })
@@ -2078,9 +2085,7 @@ unixTest(
       assert.equal(u.recent_logs.filter((l) => l.is_self_use).length, 1)
       assert.equal(u.recent_logs.filter((l) => !l.is_self_use).length, 2)
     } finally {
-      try {
-        closeDatabase()
-      } catch {}
+      await pg.close().catch(() => {})
       if (kernelProc) {
         try {
           kernelProc.kill('SIGTERM')

@@ -176,6 +176,8 @@ export type HealthModelSnapshotView = {
 export type HealthSnapshotView = HealthModelSnapshotView & {
   platform?: HealthProbePlatform
   enabled?: boolean
+  realtime_probe?: boolean
+  cache_default_enabled?: boolean
   all_models?: boolean
   probing?: boolean
   total_models?: number

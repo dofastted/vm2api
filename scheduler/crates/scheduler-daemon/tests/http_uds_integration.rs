@@ -96,6 +96,7 @@ fn make_acquire(req_id: &str, sid: &str, mid: Option<&str>) -> AcquireRequest {
         protocol: CompactString::const_new("anthropic"),
         machine_id: mid.map(CompactString::from),
         session_id: CompactString::from(sid),
+        legacy_session_id: None,
         session_id_source: Some(CompactString::const_new("caller")),
         parent_session_id: None,
         is_ephemeral_probe: false,

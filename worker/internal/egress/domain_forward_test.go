@@ -63,6 +63,25 @@ func TestDomainAssociationFollowsCNAME(t *testing.T) {
 	}
 }
 
+func TestDomainTableEvictionRetainsSharedAmbiguousIPUntilLongestAssociation(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	var table domainTable
+	sharedIP := net.IPv4(198, 51, 100, 1)
+	table.observe(dnsA(t, "short.cdn.test.", 5, sharedIP), now)
+	table.observe(dnsA(t, "long.cdn.test.", 3600, sharedIP), now)
+
+	for i := range domainAssocMaxIP - 1 {
+		ip := net.IPv4(10, byte((i>>8)&0xff), byte(i&0xff), 1)
+		table.observe(dnsA(t, "host.single.test.", 20, ip), now)
+	}
+	// Trigger eviction by inserting one more unique IP.
+	table.observe(dnsA(t, "newest.single.test.", 30, net.IPv4(203, 0, 113, 9)), now)
+
+	if _, err := table.rewrite("198.51.100.1:443", now); err == nil {
+		t.Fatal("shared ambiguous CDN IP was evicted ahead of shorter-lived single-host entries")
+	}
+}
+
 func TestForwardTCPUsesHostnameOnlyWhenDomainForwardIsOn(t *testing.T) {
 	echo := serveEcho(t)
 	defer echo.Close()

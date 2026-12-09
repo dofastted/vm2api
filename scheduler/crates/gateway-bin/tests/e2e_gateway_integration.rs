@@ -13,7 +13,7 @@ use gateway_bin::{
     HandoverCoordinator, WiredGatewayRuntime, build_gateway_router,
 };
 use gateway_store::{
-    CacheInvalidator, DbBackend, FleetSnapshotStore, LogSink, PgPool, build_pg_pool,
+    AuthStore, CacheInvalidator, DbBackend, FleetSnapshotStore, LogSink, PgPool, build_pg_pool,
     hmac_sha256_hex, resolve_api_key_hash_secret,
 };
 use http_body_util::BodyExt;
@@ -782,6 +782,19 @@ async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_cache_invali
         .header("content-type", "application/json")
         .body(Body::from(r#"{"prefixes":["apikey:"],"reason":"e2e"}"#))
         .unwrap();
+    // Billing flushes can invalidate auth entries and the L1 TTL can expire while
+    // the database assertions run. Seed a fresh entry immediately before the UDS call.
+    wired
+        .store
+        .cache
+        .invalidate_prefixes(&["apikey:".into()], Some("e2e_setup"));
+    wired
+        .store
+        .auth
+        .authenticate_api_key(raw_key)
+        .await
+        .unwrap()
+        .expect("seeded test API key should authenticate");
     let inv_resp = sender.send_request(inv_req).await.unwrap();
     assert_eq!(inv_resp.status(), StatusCode::OK);
     let inv_json: Value =
@@ -3828,6 +3841,7 @@ async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hydration_e2e(
             protocol: CompactString::const_new("anthropic.messages"),
             machine_id: None,
             session_id: CompactString::const_new("sess_durable_42"),
+            legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,
             is_ephemeral_probe: false,
@@ -5757,6 +5771,7 @@ async fn e2e_daily_session_hydration_flush_and_sub_key_cooldown_persistence() {
             protocol: CompactString::const_new("anthropic"),
             machine_id: None,
             session_id: CompactString::const_new("sess-newly-committed"),
+            legacy_session_id: None,
             session_id_source: Some(CompactString::const_new("explicit")),
             parent_session_id: None,
             is_ephemeral_probe: false,

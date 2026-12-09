@@ -921,12 +921,14 @@ function removeIptables(plan, runIptables = iptables) {
   return { ok: true }
 }
 
-// Must mirror DefaultDNSUpstreams in worker/internal/egress/server.go.
+// Must mirror DefaultDNSUpstreams in worker/internal/egress/server.go and DEFAULT_DNS_UPSTREAMS in proxy-core.
 export const DNS_UPSTREAMS = Object.freeze([
   'https://1.1.1.1/dns-query',
   'https://8.8.8.8/dns-query',
   '8.8.8.8:53',
   '1.1.1.1:53',
+  'https://cloudflare-dns.com/dns-query',
+  'https://dns.google/dns-query',
 ])
 export const DNS_PRIMARY_AUTO = 'auto'
 

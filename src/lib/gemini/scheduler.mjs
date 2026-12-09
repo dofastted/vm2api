@@ -513,6 +513,21 @@ const ABNORMAL_FINISH_REASONS = new Set([
 ])
 
 const MAX_LOCAL_BRIDGE_DISCONNECT_ATTEMPTS = 2
+const LOCAL_SOCKET_RESET_CODES = new Set(['ECONNRESET', 'EPIPE'])
+
+/** A raw socket reset on the local host/kernel socket (no HTTP status, no error body) -> local bridge failure. */
+export function localSocketResetFailure(error) {
+  if (!error || typeof error !== 'object' || !LOCAL_SOCKET_RESET_CODES.has(error.code)) return null
+  if (Number.isInteger(error.status) || Number.isInteger(error.upstreamStatus) || error.body != null) return null
+  const err = fail(502, 'gemini_inference_failed', 'The local Gemini bridge closed the stream before it finished.')
+  err.bridgeDisconnected = true
+  err.localSocketReset = true
+  err.localError = true
+  err.workerCode = 'local_socket_reset'
+  if (error.usage) err.usage = error.usage
+  if (error.timing) err.timing = error.timing
+  return err
+}
 const DEFAULT_RETRY_DEADLINE_MS = 120_000
 const DEFAULT_SAME_ACCOUNT_RETRY_DELAY_MS = 500
 const DEFAULT_SAME_ACCOUNT_RETRY_MAX_HOP_MS = 10_000
@@ -1266,6 +1281,7 @@ async function consumePassthroughStreamResponse(
     onEarlyStop = null,
     wantStream = true,
     onRawSseFrame = null,
+    onLocalToolDrain = null,
     onCommit = null,
     signal,
     startedAt = null,
@@ -1290,6 +1306,7 @@ async function consumePassthroughStreamResponse(
         localToolDrain: headerProviderResult.local_tool_drain === true,
       }
     : null
+  if (meta?.localToolDrain) onLocalToolDrain?.()
   let usage = usageFromProviderResult(headerProviderResult)
   let mergedGeminiRawUsage = null
   let providerResponseId =
@@ -1633,6 +1650,7 @@ async function consumePassthroughStreamResponse(
         awaitingToolResults: parsed.awaiting_tool_results === true || meta?.awaitingToolResults === true,
         localToolDrain: parsed.local_tool_drain === true || meta?.localToolDrain === true,
       }
+      if (meta.localToolDrain) onLocalToolDrain?.()
       usage = overlayProviderUsage(usage, parsed)
       return
     }
@@ -2750,6 +2768,7 @@ async function consumePassthroughStreamResponse(
         awaitingToolResults: parsed.meta.awaiting_tool_results === true || meta?.awaitingToolResults === true,
         localToolDrain: parsed.meta.local_tool_drain === true || meta?.localToolDrain === true,
       }
+      if (meta.localToolDrain) onLocalToolDrain?.()
     }
     if (typeof chunk.responseId === 'string' && chunk.responseId) geminiResponseId = chunk.responseId
     if (typeof chunk.modelVersion === 'string' && chunk.modelVersion.trim()) {
@@ -3449,6 +3468,7 @@ async function consumeStreamResponse(
     onEvent,
     signal,
     onEarlyStop = null,
+    onLocalToolDrain = null,
     startedAt = null,
     now = () => Date.now(),
     streamPoolPolicy,
@@ -3462,6 +3482,7 @@ async function consumeStreamResponse(
   let sawChunk = false
   let earlyStopped = false
   let streamProviderResult = parseProviderResultHeader(response.headers)
+  if (streamProviderResult?.local_tool_drain === true) onLocalToolDrain?.()
   let observedUsage = usageFromProviderResult(streamProviderResult)
   let pendingProviderUsage = null
   const emit = (event) => {
@@ -3472,6 +3493,9 @@ async function consumeStreamResponse(
     if (event?.kind === 'provider_result') {
       streamProviderResult = mergeStreamProviderResult(streamProviderResult, event.providerResult)
       pendingProviderUsage = usageFromProviderResult(event.providerResult) ? event.providerResult : null
+      if (streamProviderResult?.local_tool_drain === true) onLocalToolDrain?.()
+    } else if (event?.kind === 'meta' && event.meta?.localToolDrain === true) {
+      onLocalToolDrain?.()
     } else if (event?.kind === 'usage') {
       observedUsage = pendingProviderUsage ? overlayProviderUsage(observedUsage, pendingProviderUsage) : event.usage
       pendingProviderUsage = null
@@ -5057,6 +5081,7 @@ export function createGeminiScheduler({
       schedulerRuntime: callSchedulerRuntime = null,
       requestLog: callRequestLog = null,
       onResetStream = null,
+      onLocalToolDrain = null,
       onOutboundBody = null,
       onRawSseFrame = null,
       onSchedulerSession = null,
@@ -5091,6 +5116,7 @@ export function createGeminiScheduler({
       let sessionConflictRetried = false
       let accountSwitches = 0
       let localBridgeDisconnects = 0
+      let localSocketResetRetries = 0
       let activeInfer = null
       let activeLeaseId = null
       let activeCommitted = false
@@ -5581,6 +5607,7 @@ export function createGeminiScheduler({
               resolvedRef?.upstreamModel || resolvedRef?.publicId || resolvedDispatchModel,
               resolvedRef?.provider,
             )
+        const gateDerivedGeminiSessions = Boolean(policy?.gate_derived_sessions === true)
         const baseAcquireParams = {
           requestId: schedulerRequestId,
           originPoolId: resolvedOriginPoolId,
@@ -5600,9 +5627,13 @@ export function createGeminiScheduler({
           protocol: 'google.gemini',
           machineId: inboundIdentity?.machineId || null,
           sessionId: resolvedSessionId,
+          legacySessionId: inboundIdentity?.legacySessionId || null,
           sessionIdSource: inboundIdentity?.sessionSource || null,
           parentSessionId: inboundIdentity?.parentSessionId || null,
           isEphemeralProbe: Boolean(inboundIdentity?.isEphemeralProbe || sessionEphemeral || adminPinNodeKey),
+          ...(isDerivedSession && !gateDerivedGeminiSessions && !effectivePreviousResponseId
+            ? { skipSessionGate: true }
+            : {}),
           noQueue: noQueue === true,
         }
 
@@ -6440,6 +6471,12 @@ export function createGeminiScheduler({
               }
             }
 
+            const notifyLocalToolDrain =
+              target === 'antigravity' &&
+              (effectiveContBinding?.accountId === id || continuationCallIds.length > 0) &&
+              typeof onLocalToolDrain === 'function'
+                ? onLocalToolDrain
+                : null
             let collected
             if (streamResponse && passthroughProtocol) {
               collected = await consumePassthroughStreamResponse(streamResponse, {
@@ -6452,6 +6489,7 @@ export function createGeminiScheduler({
                 onEarlyStop: cancelActiveInferEarly,
                 wantStream,
                 onRawSseFrame,
+                onLocalToolDrain: notifyLocalToolDrain,
                 onCommit: markCommitted,
                 signal,
                 startedAt: turnStartedAt,
@@ -6471,6 +6509,7 @@ export function createGeminiScheduler({
                 startedAt: turnStartedAt,
                 now,
                 onEarlyStop: cancelActiveInferEarly,
+                onLocalToolDrain: notifyLocalToolDrain,
                 streamPoolPolicy: attemptPoolPolicy,
                 streamSilenceGraceMs,
                 onEvent: (event) => {
@@ -6756,16 +6795,19 @@ export function createGeminiScheduler({
             if (error?.usage) lastUsage = error.usage
             const failedAt = now()
             const attemptLatencyMs = Math.max(0, failedAt - attemptStartedAt)
-            const failure = known(error) || error
+            const failure = localSocketResetFailure(error) || known(error) || error
             const failureCode = failure?.code
             const cancelled = signal?.aborted || failure?.name === 'AbortError' || failureCode === 'ABORT_ERR'
-            const attemptUpstreamStatus = Number.isInteger(failure?.upstreamStatus)
-              ? failure.upstreamStatus
-              : Number.isInteger(lastUpstreamStatus)
-                ? lastUpstreamStatus
-                : Number.isInteger(failure?.status)
-                  ? failure.status
-                  : null
+            const attemptUpstreamStatus =
+              failure?.localSocketReset === true
+                ? null
+                : Number.isInteger(failure?.upstreamStatus)
+                  ? failure.upstreamStatus
+                  : Number.isInteger(lastUpstreamStatus)
+                    ? lastUpstreamStatus
+                    : Number.isInteger(failure?.status)
+                      ? failure.status
+                      : null
 
             if (cancelled) {
               try {
@@ -7140,9 +7182,24 @@ export function createGeminiScheduler({
                 effectiveSameAccountMaxHopMs,
               )
 
-            const willRetryOrFailover = canSwitchToOther || canSameAccountTransient
+            const canLocalResetRetry =
+              !adminPinNodeKey &&
+              !canSwitchToOther &&
+              !emittedOutput &&
+              failure?.localSocketReset === true &&
+              sessionEphemeral === true &&
+              localSocketResetRetries < 1 &&
+              attempts < maxAttempts &&
+              failedAt < budget.deadline
+            if (canLocalResetRetry) localSocketResetRetries += 1
+
+            const willRetryOrFailover = canSwitchToOther || canSameAccountTransient || canLocalResetRetry
             const errorScope = resolveGeminiErrorScope(failureCode, classifiedPolicy, { isLocalToolFailure, failure })
-            const action = canSwitchToOther ? 'failover' : canSameAccountTransient ? 'same_account_retry' : 'stop'
+            const action = canSwitchToOther
+              ? 'failover'
+              : canSameAccountTransient || canLocalResetRetry
+                ? 'same_account_retry'
+                : 'stop'
             const attemptResult = {
               upstreamStatus: attemptUpstreamStatus,
               errorScope,

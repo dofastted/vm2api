@@ -9,12 +9,13 @@
 //! share the same opening prompt (e.g. `"What did we do so far?"`), while keeping multi-turn L1
 //! sticky affinity and prompt-cache hits 100% stable within each project.
 
-use crate::crypto_util::{hex_encode_lower, hmac_sha256, sha256};
+use crate::crypto_util::{hex_encode_lower, hmac_sha256, sha256, xxh64};
 use crate::tool_id::seed_to_key;
 use compact_str::CompactString;
 use http::HeaderMap;
 use regex::Regex;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -32,6 +33,7 @@ fn fresh_random_uuid_v4() -> CompactString {
 }
 
 pub const SCHEDULER_SESSION_SEED: &str = "kin-scheduler-session:";
+pub const SCHEDULER_SESSION_SEED_V2: &str = "kin-scheduler-session:v2:";
 pub const AGENT_SESSION_SEED: &str = "kin-claude-code-agent:";
 pub const STABLE_SESSION_SEED: &str = "kin-stable-session:";
 pub const REBUILD_SESSION_SEED: &str = "kin-rebuild-session:";
@@ -40,21 +42,48 @@ pub const BODY_AGENT_ID_PREFIX: &str = "body:";
 
 const SHORT_PROBE_MAX_CHARS: usize = 64;
 const SIDE_CALL_MAX_CHARS: usize = 120;
+const MAX_EXPLICIT_SESSION_CHARS: usize = 255;
+const MAX_GEMINI_CLI_SCAN_BYTES: usize = 512 * 1024;
+const NON_TEXT_BLOB_EDGE_BYTES: usize = 4096;
 const CODEX_WINDOW_HEADER_KEY: &str = "x-codex-window-id";
-const CALLER_SESSION_HEADER_KEYS: &[&str] = &[
-    "x-session-id",
-    "x-conversation-id",
+const GEMINI_CLI_USER_ID_HEADER: &str = "x-gemini-api-privileged-user-id";
+
+/// Ordered explicit caller session HTTP header keys (SSOT shared with Node `identity-rewrite.mjs`).
+pub const CALLER_SESSION_HEADER_KEYS: &[&str] = &[
     "x-claude-code-session-id",
+    "x-session-id",
     "session-id",
     "session_id",
+    "x-conversation-id",
+    "conversation_id",
+    "x-session-affinity",
+    "x-opencode-session",
+    "x-opencode-session-id",
     "thread-id",
 ];
 
-const CALLER_SESSION_BODY_KEYS: &[&str] = &[
+/// Ordered explicit caller session body/metadata keys (SSOT shared with Node `identity-rewrite.mjs`).
+pub const CALLER_SESSION_BODY_KEYS: &[&str] = &[
+    "prompt_cache_key",
     "conversation_id",
+    "conversationId",
+    "conversation",
     "session_id",
     "thread_id",
-    "prompt_cache_key",
+];
+
+/// Transient per-request trace/request headers that must NEVER act as a session_id.
+pub const EPHEMERAL_SESSION_HEADER_KEYS: &[&str] = &[
+    "x-request-id",
+    "x-client-request-id",
+    "x-heyroute-ref",
+    "x-trace-id",
+    "traceparent",
+    "tracestate",
+    "x-correlation-id",
+    "cf-ray",
+    "x-amzn-trace-id",
+    "x-b3-traceid",
 ];
 
 static BILLING_HEADER_PREFIX_RE: LazyLock<Regex> =
@@ -92,12 +121,224 @@ pub struct SessionIdentityInput<'a> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedSessionIdentity {
     pub session_id: CompactString,
+    /// Previous v1 derived UUID (populated only for derived v2 identities with text anchors)
+    /// so `SchedulerEngine` can perform a read-only sticky fallback during rolling upgrades.
+    pub legacy_session_id: Option<CompactString>,
+    /// Sanitized explicit caller session ID (headers / `metadata.user_id` / explicit body keys)
+    /// for audit logging only; never populated from derived hashes or `cachedContent`.
+    pub audit_session_id: Option<CompactString>,
     pub parent_session_id: Option<CompactString>,
     pub session_id_source: Option<CompactString>,
     pub generated: bool,
     pub is_ephemeral_probe: bool,
     pub static_system_fingerprint: CompactString,
+    pub tools_fingerprint: CompactString,
+    pub canonical_model: CompactString,
     pub first_user_anchor: String,
+}
+
+/// True when `key` is a transient per-request trace/request header that must never be used as a session key.
+pub fn is_ephemeral_session_header(key: &str) -> bool {
+    let trimmed = key.trim();
+    EPHEMERAL_SESSION_HEADER_KEYS
+        .iter()
+        .any(|blocked| trimmed.eq_ignore_ascii_case(blocked))
+}
+
+/// Sanitize an explicit caller session ID (reject empty, ASCII control chars `< 0x20` / `0x7f`, or `> 255` chars).
+pub fn sanitize_explicit_session_id(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        let code = ch as u32;
+        if code < 0x20 || code == 0x7f {
+            return None;
+        }
+        count += 1;
+        if count > MAX_EXPLICIT_SESSION_CHARS {
+            return None;
+        }
+    }
+    Some(trimmed)
+}
+
+/// Validate OpenAI Responses `previous_response_id` (`^resp_[A-Za-z0-9_-]{4,128}$`).
+pub fn is_valid_previous_response_id(raw: &str) -> bool {
+    let Some(clean) = sanitize_explicit_session_id(raw) else {
+        return false;
+    };
+    let Some(rest) = clean.strip_prefix("resp_") else {
+        return false;
+    };
+    (4..=128).contains(&rest.len())
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Unwrap OpenAI Responses WebSocket envelopes (`{"type":"response.*","response":{...}}`).
+pub fn unwrap_ws_response_envelope(body: &Value) -> (&Value, Option<&Value>) {
+    if let Some(obj) = body.as_object() {
+        let is_resp_event = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|t| {
+                t.len() > "response.".len() && t.as_bytes()[..9].eq_ignore_ascii_case(b"response.")
+            });
+        if is_resp_event {
+            if let Some(inner) = obj.get("response").filter(|v| v.is_object()) {
+                return (inner, Some(body));
+            }
+        }
+    }
+    (body, None)
+}
+
+/// Normalize model name for stateless session derivation (lowercase + strip `new-api` virtual
+/// thinking suffixes `-nothinking`, `-thinking-<digits>`, `-thinking`).
+pub fn canonical_model_for_session(raw: &str) -> CompactString {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return CompactString::default();
+    }
+    for _ in 0..2 {
+        if let Some(prefix) = s.strip_suffix("-nothinking") {
+            if !prefix.is_empty() {
+                s.truncate(prefix.len());
+                continue;
+            }
+        }
+        if let Some(idx) = s.rfind("-thinking-") {
+            let digits = &s[idx + "-thinking-".len()..];
+            if idx > 0 && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                s.truncate(idx);
+                continue;
+            }
+        }
+        if let Some(prefix) = s.strip_suffix("-thinking") {
+            if !prefix.is_empty() {
+                s.truncate(prefix.len());
+                continue;
+            }
+        }
+        break;
+    }
+    CompactString::from(s)
+}
+
+fn xxh64_hex(bytes: &[u8]) -> String {
+    format!("{:016x}", xxh64(bytes, 0))
+}
+
+fn write_canonical_json(
+    val: &Value,
+    out: &mut String,
+    strip_id: bool,
+    normalize_gemini_tools: bool,
+) {
+    match val {
+        Value::Object(map) => {
+            let has_camel_fn_decls =
+                normalize_gemini_tools && map.contains_key("functionDeclarations");
+            let mut sorted: BTreeMap<&str, &Value> = BTreeMap::new();
+            for (k, v) in map {
+                if k == "cache_control" || (strip_id && k == "id") {
+                    continue;
+                }
+                let out_key = if normalize_gemini_tools
+                    && !has_camel_fn_decls
+                    && k == "function_declarations"
+                {
+                    "functionDeclarations"
+                } else {
+                    k.as_str()
+                };
+                sorted.insert(out_key, v);
+            }
+            out.push('{');
+            for (idx, (k, v)) in sorted.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                if let Ok(ks) = serde_json::to_string(k) {
+                    out.push_str(&ks);
+                }
+                out.push(':');
+                write_canonical_json(v, out, strip_id, normalize_gemini_tools);
+            }
+            out.push('}');
+        }
+        Value::Array(arr) => {
+            out.push('[');
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out, strip_id, normalize_gemini_tools);
+            }
+            out.push(']');
+        }
+        _ => {
+            if let Ok(s) = serde_json::to_string(val) {
+                out.push_str(&s);
+            }
+        }
+    }
+}
+
+fn is_non_empty_tool_value(val: &Value) -> bool {
+    match val {
+        Value::Null | Value::Bool(false) => false,
+        Value::Array(arr) => {
+            !arr.is_empty()
+                && arr
+                    .iter()
+                    .any(|item| !item.as_object().is_some_and(|o| o.is_empty()))
+        }
+        Value::Object(map) => !map.is_empty(),
+        _ => true,
+    }
+}
+
+/// Deterministic 16-hex `xxh64` fingerprint over inbound `tools` / `functions` with UTF-8 sorted
+/// keys, stripped `cache_control`, and `function_declarations` normalized to `functionDeclarations`.
+pub fn canonical_tools_fingerprint(body: &Value) -> CompactString {
+    let (eff, _) = unwrap_ws_response_envelope(body);
+    let source = eff
+        .get("tools")
+        .filter(|v| is_non_empty_tool_value(v))
+        .or_else(|| eff.get("functions").filter(|v| is_non_empty_tool_value(v)));
+    let Some(val) = source else {
+        return CompactString::default();
+    };
+    let mut canon = String::new();
+    write_canonical_json(val, &mut canon, false, true);
+    if canon.is_empty() || canon == "[]" || canon == "{}" {
+        return CompactString::default();
+    }
+    CompactString::from(xxh64_hex(canon.as_bytes()))
+}
+
+fn hash_blob_hex(mime: &str, data: &str) -> String {
+    let bytes = data.as_bytes();
+    let mut buf =
+        Vec::with_capacity(mime.len() + 24 + bytes.len().min(NON_TEXT_BLOB_EDGE_BYTES * 2 + 1));
+    buf.extend_from_slice(mime.as_bytes());
+    buf.push(b'|');
+    buf.extend_from_slice(bytes.len().to_string().as_bytes());
+    buf.push(b'|');
+    if bytes.len() <= NON_TEXT_BLOB_EDGE_BYTES * 2 {
+        buf.extend_from_slice(bytes);
+    } else {
+        buf.extend_from_slice(&bytes[..NON_TEXT_BLOB_EDGE_BYTES]);
+        buf.push(b'|');
+        buf.extend_from_slice(&bytes[bytes.len() - NON_TEXT_BLOB_EDGE_BYTES..]);
+    }
+    xxh64_hex(&buf)
 }
 
 /// Deterministic v4-shaped UUID matching Node `identity-rewrite.mjs::uuidFromSeed`.
@@ -193,11 +434,19 @@ fn find_system_reminder_close(s: &str, expected_id: Option<&str>) -> Option<(usi
     const CLOSE_PREFIX: &str = "</system-reminder";
     let bytes = s.as_bytes();
     let mut search_from = 0usize;
-    while search_from + CLOSE_PREFIX.len() < bytes.len() {
+    let mut depth = 1usize;
+    while search_from < bytes.len() {
         let Some(rel_lt) = bytes[search_from..].iter().position(|&b| b == b'<') else {
             break;
         };
         let pos = search_from + rel_lt;
+        if expected_id.is_none() {
+            if let Some((open_len, None)) = match_system_reminder_open(&s[pos..]) {
+                depth += 1;
+                search_from = pos + open_len;
+                continue;
+            }
+        }
         if pos + CLOSE_PREFIX.len() >= bytes.len() {
             break;
         }
@@ -210,7 +459,12 @@ fn find_system_reminder_close(s: &str, expected_id: Option<&str>) -> Option<(usi
             let trimmed = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
             if trimmed.starts_with('>') {
                 let end = s.len() - trimmed.len() + 1;
-                return Some((pos, end));
+                depth -= 1;
+                if depth == 0 {
+                    return Some((pos, end));
+                }
+                search_from = end;
+                continue;
             }
         }
         if let Some(want_id) = expected_id {
@@ -497,9 +751,271 @@ fn extract_user_text_from_gemini_item(item: &Value) -> String {
     String::new()
 }
 
+fn extract_non_text_anchor_from_content_parts(parts: &[Value]) -> Option<String> {
+    for part in parts {
+        let Some(obj) = part.as_object() else {
+            continue;
+        };
+        let kind = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        match kind {
+            "image" | "document" => {
+                if let Some(src) = obj.get("source").and_then(Value::as_object) {
+                    let mime = src
+                        .get("media_type")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if let Some(data) = src
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(format!("nontext:{kind}:{}", hash_blob_hex(mime, data)));
+                    }
+                    if let Some(url) = src
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(format!(
+                            "nontext:{kind}:{}",
+                            xxh64_hex(format!("{mime}|{url}").as_bytes())
+                        ));
+                    }
+                }
+            }
+            "image_url" => {
+                let url_opt = obj
+                    .get("image_url")
+                    .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(url) = url_opt {
+                    let h = if url.len() >= 5 && url.as_bytes()[..5].eq_ignore_ascii_case(b"data:")
+                    {
+                        hash_blob_hex("data_url", url)
+                    } else {
+                        xxh64_hex(url.as_bytes())
+                    };
+                    return Some(format!("nontext:image_url:{h}"));
+                }
+            }
+            "input_image" => {
+                if let Some(url) = obj
+                    .get("image_url")
+                    .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let h = if url.len() >= 5 && url.as_bytes()[..5].eq_ignore_ascii_case(b"data:")
+                    {
+                        hash_blob_hex("data_url", url)
+                    } else {
+                        xxh64_hex(url.as_bytes())
+                    };
+                    return Some(format!("nontext:input_image:{h}"));
+                }
+                if let Some(fid) = obj
+                    .get("file_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(format!(
+                        "nontext:input_image:{}",
+                        xxh64_hex(format!("file_id|{fid}").as_bytes())
+                    ));
+                }
+            }
+            "input_file" => {
+                let fname = obj
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if let Some(data) = obj
+                    .get("file_data")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(format!("nontext:input_file:{}", hash_blob_hex(fname, data)));
+                }
+                if let Some(url) = obj
+                    .get("file_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(format!(
+                        "nontext:input_file:{}",
+                        xxh64_hex(format!("{fname}|{url}").as_bytes())
+                    ));
+                }
+                if let Some(fid) = obj
+                    .get("file_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(format!(
+                        "nontext:input_file:{}",
+                        xxh64_hex(format!("file_id|{fid}").as_bytes())
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_non_text_anchor_from_message(msg: &Value) -> Option<String> {
+    if !msg
+        .get("role")
+        .and_then(Value::as_str)
+        .is_some_and(|r| r.eq_ignore_ascii_case("user"))
+    {
+        return None;
+    }
+    let arr = msg.get("content").and_then(Value::as_array)?;
+    extract_non_text_anchor_from_content_parts(arr)
+}
+
+fn extract_non_text_anchor_from_responses_item(item: &Value) -> Option<String> {
+    if !item
+        .get("role")
+        .and_then(Value::as_str)
+        .is_some_and(|r| r.eq_ignore_ascii_case("user"))
+    {
+        return None;
+    }
+    let arr = item.get("content").and_then(Value::as_array)?;
+    extract_non_text_anchor_from_content_parts(arr)
+}
+
+fn extract_non_text_anchor_from_gemini_item(item: &Value) -> Option<String> {
+    let obj = item.as_object()?;
+    let role = obj
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !role.is_empty() && !role.eq_ignore_ascii_case("user") {
+        return None;
+    }
+    let parts = obj.get("parts").and_then(Value::as_array)?;
+    for part in parts {
+        let Some(pobj) = part.as_object() else {
+            continue;
+        };
+        if let Some(inline) = pobj
+            .get("inlineData")
+            .or_else(|| pobj.get("inline_data"))
+            .and_then(Value::as_object)
+        {
+            let mime = inline
+                .get("mimeType")
+                .or_else(|| inline.get("mime_type"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if let Some(data) = inline
+                .get("data")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(format!("nontext:inline_data:{}", hash_blob_hex(mime, data)));
+            }
+        }
+        if let Some(fd) = pobj
+            .get("fileData")
+            .or_else(|| pobj.get("file_data"))
+            .and_then(Value::as_object)
+        {
+            let mime = fd
+                .get("mimeType")
+                .or_else(|| fd.get("mime_type"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if let Some(uri) = fd
+                .get("fileUri")
+                .or_else(|| fd.get("file_uri"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(format!(
+                    "nontext:file_data:{}",
+                    xxh64_hex(format!("{mime}|{uri}").as_bytes())
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn extract_gemini_function_response_anchor(item: &Value) -> Option<String> {
+    let obj = item.as_object()?;
+    let role = obj
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("user");
+    if !role.eq_ignore_ascii_case("user") {
+        return None;
+    }
+    let parts = obj.get("parts").and_then(Value::as_array)?;
+    for part in parts {
+        let Some(pobj) = part.as_object() else {
+            continue;
+        };
+        if let Some(fr) = pobj
+            .get("functionResponse")
+            .or_else(|| pobj.get("function_response"))
+            .filter(|v| v.is_object())
+        {
+            // Strip `id` recursively so `new-api` `RemoveGeminiDisabledFields` never breaks stability.
+            let mut canon = String::new();
+            write_canonical_json(fr, &mut canon, true, false);
+            if !canon.is_empty() && canon != "{}" {
+                return Some(format!(
+                    "nontext:function_response:{}",
+                    xxh64_hex(canon.as_bytes())
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn has_multiple_conversation_turns(items: &[Value]) -> bool {
+    let mut non_sys = 0usize;
+    for item in items {
+        let is_sys = item.get("role").and_then(Value::as_str).is_some_and(|r| {
+            r.eq_ignore_ascii_case("system") || r.eq_ignore_ascii_case("developer")
+        });
+        if !is_sys {
+            non_sys += 1;
+            if non_sys >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn extract_first_user_anchor_from_items(
     items: &[Value],
     extractor: fn(&Value) -> String,
+    non_text_extractor: fn(&Value) -> Option<String>,
+    allow_non_text: bool,
 ) -> (bool, String) {
     let is_multi_turn = items.len() >= 2;
     for item in items {
@@ -512,36 +1028,78 @@ fn extract_first_user_anchor_from_items(
                 return (is_multi_turn, cleaned.to_owned());
             }
         }
+        if allow_non_text {
+            if let Some(nt) = non_text_extractor(item) {
+                return (is_multi_turn, nt);
+            }
+        }
     }
     (is_multi_turn, String::new())
 }
 
 /// Extract `(is_multi_turn, first_user_anchor)` across ALL inbound protocols:
-/// Anthropic/OpenAI Chat (`messages`), OpenAI Responses (`input`), and Gemini (`contents`),
-/// matching Node `src/lib/identity/identity-rewrite.mjs::extractFirstUserAnchor`.
+/// Anthropic/OpenAI Chat (`messages`), OpenAI Responses (`input` array or string),
+/// and Gemini (`contents`), matching Node `src/lib/identity/identity-rewrite.mjs::extractFirstUserAnchor`.
 ///
 /// Picks the first non-empty text block in the first user message that is not pure
-/// `<system-reminder>`, scanning subsequent user messages if the opener is reminder-only.
+/// `<system-reminder>` / injected wrapper, falling back to a compact `nontext:<kind>:<xxh64>`
+/// digest on tool-bearing or multi-turn requests when the opening user turn carries only media/tool output.
 pub fn extract_first_user_anchor(body: &Value) -> (bool, String) {
-    if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+    let (eff, _) = unwrap_ws_response_envelope(body);
+    let has_tools = body_has_tools(eff);
+    if let Some(msgs) = eff.get("messages").and_then(Value::as_array) {
         if !msgs.is_empty() {
-            return extract_first_user_anchor_from_items(msgs, extract_user_text_from_message);
-        }
-    }
-    if let Some(input) = body.get("input").and_then(Value::as_array) {
-        if !input.is_empty() {
+            let allow_nt = has_tools || has_multiple_conversation_turns(msgs);
             return extract_first_user_anchor_from_items(
-                input,
-                extract_user_text_from_responses_item,
+                msgs,
+                extract_user_text_from_message,
+                extract_non_text_anchor_from_message,
+                allow_nt,
             );
         }
     }
-    if let Some(contents) = body.get("contents").and_then(Value::as_array) {
+    if let Some(input) = eff.get("input") {
+        if let Some(arr) = input.as_array() {
+            if !arr.is_empty() {
+                let allow_nt = has_tools || has_multiple_conversation_turns(arr);
+                return extract_first_user_anchor_from_items(
+                    arr,
+                    extract_user_text_from_responses_item,
+                    extract_non_text_anchor_from_responses_item,
+                    allow_nt,
+                );
+            }
+        } else if let Some(s) = input.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !is_injected_context_only(trimmed) {
+                let cleaned = strip_injected_context_blocks(trimmed, "");
+                let cleaned = cleaned.trim();
+                if !cleaned.is_empty() {
+                    return (false, cleaned.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(contents) = eff.get("contents").and_then(Value::as_array) {
         if !contents.is_empty() {
-            return extract_first_user_anchor_from_items(
+            let allow_nt = has_tools || has_multiple_conversation_turns(contents);
+            let (is_multi, anchor) = extract_first_user_anchor_from_items(
                 contents,
                 extract_user_text_from_gemini_item,
+                extract_non_text_anchor_from_gemini_item,
+                allow_nt,
             );
+            if !anchor.is_empty() {
+                return (is_multi, anchor);
+            }
+            if has_tools {
+                for item in contents {
+                    if let Some(fr_anchor) = extract_gemini_function_response_anchor(item) {
+                        return (is_multi, fr_anchor);
+                    }
+                }
+            }
+            return (is_multi, String::new());
         }
     }
     (false, String::new())
@@ -610,24 +1168,28 @@ fn push_gemini_system_parts<'a>(val: &'a Value, parts: &mut Vec<&'a str>) {
 
 /// Extract raw concatenated system text across all 4 inbound protocols:
 /// - Anthropic `system`
-/// - OpenAI Responses `instructions`
+/// - OpenAI Responses `instructions` + leading contiguous `input[]` items with `role == "system" | "developer"`
 /// - Gemini `systemInstruction` / `system_instruction`
-/// - OpenAI Chat `messages[]` items with `role == "system" | "developer"`
+/// - OpenAI Chat leading contiguous `messages[]` items with `role == "system" | "developer"`
+///
+/// Both `messages[]` and `input[]` close the system window at the first non-`system`/`developer`
+/// item so mid-conversation injected reminders never drift `static_system_fingerprint`.
 pub fn extract_system_text(body: &Value) -> String {
+    let (eff, _) = unwrap_ws_response_envelope(body);
     let mut parts: Vec<&str> = Vec::new();
-    if let Some(sys) = body.get("system") {
+    if let Some(sys) = eff.get("system") {
         push_text_blocks(sys, &mut parts, false);
     }
-    if let Some(inst) = body.get("instructions") {
+    if let Some(inst) = eff.get("instructions") {
         push_text_blocks(inst, &mut parts, true);
     }
-    if let Some(si) = body
+    if let Some(si) = eff
         .get("systemInstruction")
-        .or_else(|| body.get("system_instruction"))
+        .or_else(|| eff.get("system_instruction"))
     {
         push_gemini_system_parts(si, &mut parts);
     }
-    if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+    if let Some(msgs) = eff.get("messages").and_then(Value::as_array) {
         for msg in msgs {
             if msg.get("role").and_then(Value::as_str).is_some_and(|r| {
                 r.eq_ignore_ascii_case("system") || r.eq_ignore_ascii_case("developer")
@@ -635,6 +1197,21 @@ pub fn extract_system_text(body: &Value) -> String {
                 if let Some(content) = msg.get("content") {
                     push_text_blocks(content, &mut parts, false);
                 }
+            } else {
+                break;
+            }
+        }
+    }
+    if let Some(input) = eff.get("input").and_then(Value::as_array) {
+        for item in input {
+            if item.get("role").and_then(Value::as_str).is_some_and(|r| {
+                r.eq_ignore_ascii_case("system") || r.eq_ignore_ascii_case("developer")
+            }) {
+                if let Some(content) = item.get("content").or_else(|| item.get("text")) {
+                    push_text_blocks(content, &mut parts, true);
+                }
+            } else {
+                break;
             }
         }
     }
@@ -674,14 +1251,9 @@ pub fn static_system_fingerprint(body: &Value) -> CompactString {
 }
 
 fn body_has_tools(body: &Value) -> bool {
-    let Some(tools) = body.get("tools") else {
-        return false;
-    };
-    match tools {
-        Value::Array(arr) => !arr.is_empty(),
-        Value::Null | Value::Bool(false) => false,
-        _ => true,
-    }
+    let (eff, _) = unwrap_ws_response_envelope(body);
+    eff.get("tools").is_some_and(is_non_empty_tool_value)
+        || eff.get("functions").is_some_and(is_non_empty_tool_value)
 }
 
 fn extract_strict_text_only_content(content: &Value, allow_input_text: bool) -> Option<String> {
@@ -717,12 +1289,14 @@ fn extract_strict_text_only_content(content: &Value, allow_input_text: bool) -> 
 /// OpenAI Responses `input` (string or array), and Gemini `contents`, matching
 /// `src/lib/pool/sticky-router.mjs::isShortProbeRequest`.
 pub fn is_short_probe_request(body: &Value) -> bool {
+    let (body, outer) = unwrap_ws_response_envelope(body);
     if body_has_tools(body) {
         return false;
     }
     // `previous_response_id` continuations are stateful multi-turn hops, never ephemeral probes.
     if body
         .get("previous_response_id")
+        .or_else(|| outer.and_then(|o| o.get("previous_response_id")))
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty())
     {
@@ -980,8 +1554,25 @@ fn is_recognized_session_title_side_call(body: &Value, user_parts: &[&str]) -> b
 /// Bypassing `SessionGate` for these calls prevents them from queueing behind an active
 /// long-running main turn and hitting `session FIFO queue wait timed out`.
 pub fn is_session_side_call(body: &Value) -> bool {
+    let (body, _) = unwrap_ws_response_envelope(body);
     if body_has_tools(body) {
         return false;
+    }
+    if let Some(contents) = body.get("contents").and_then(Value::as_array) {
+        if contents.len() == 1 {
+            let role = contents[0]
+                .get("role")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("user");
+            if role.eq_ignore_ascii_case("user") {
+                let sys_lower = extract_system_text(body).trim().to_ascii_lowercase();
+                if sys_lower.starts_with("you are a title generator") {
+                    return true;
+                }
+            }
+        }
     }
     let items = body
         .get("messages")
@@ -1042,21 +1633,280 @@ pub fn is_session_side_call(body: &Value) -> bool {
     if is_recognized_session_title_side_call(body, &user_parts) {
         return true;
     }
+    let system_lower = extract_system_text(body).trim().to_ascii_lowercase();
+    if system_lower.starts_with("you are a title generator") {
+        return true;
+    }
     if trimmed.encode_utf16().count() > SIDE_CALL_MAX_CHARS {
         return false;
     }
-    let system_lower = extract_system_text(body).to_ascii_lowercase();
     !system_lower.is_empty()
         && system_lower.contains("x-anthropic-billing-header")
         && system_lower.contains("you are claude code")
 }
 
 fn header_non_empty<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
+    if is_ephemeral_session_header(key) {
+        return None;
+    }
     headers
         .get(key)
         .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .and_then(sanitize_explicit_session_id)
+}
+
+fn parse_user_id_session_value(raw: &Value) -> Option<CompactString> {
+    match raw {
+        Value::Object(obj) => obj
+            .get("session_id")
+            .or_else(|| obj.get("sessionId"))
+            .and_then(Value::as_str)
+            .and_then(sanitize_explicit_session_id)
+            .map(CompactString::from),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if trimmed.starts_with('{') {
+                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                    if let Some(sid) = parse_user_id_session_value(&parsed) {
+                        return Some(sid);
+                    }
+                }
+            }
+            if let Some(rest) = trimmed.strip_prefix("user_") {
+                if let Some((_, after_acct)) = rest.split_once("_account_") {
+                    if let Some((_, sess)) = after_acct.split_once("_session_") {
+                        return sanitize_explicit_session_id(sess).map(CompactString::from);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_body_session_field(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Option<CompactString> {
+    let val = obj.get(key)?;
+    if key == "conversation" {
+        if let Some(s) = val.as_str().and_then(sanitize_explicit_session_id) {
+            return Some(CompactString::from(s));
+        }
+        if let Some(id) = val
+            .as_object()
+            .and_then(|c| c.get("id"))
+            .and_then(Value::as_str)
+            .and_then(sanitize_explicit_session_id)
+        {
+            return Some(CompactString::from(id));
+        }
+        return None;
+    }
+    val.as_str()
+        .and_then(sanitize_explicit_session_id)
+        .map(CompactString::from)
+}
+
+fn extract_gemini_cached_content_session(
+    api_key_id: &str,
+    eff: &Value,
+    outer: Option<&Value>,
+) -> Option<CompactString> {
+    let raw = [Some(eff), outer].into_iter().flatten().find_map(|src| {
+        src.get("cachedContent")
+            .or_else(|| src.get("cached_content"))
+            .and_then(Value::as_str)
+            .and_then(sanitize_explicit_session_id)
+    })?;
+    let suffix = raw.strip_prefix("cachedContents/")?;
+    if suffix.trim().is_empty() {
+        return None;
+    }
+    let key = format!("{}|{raw}", api_key_id.trim());
+    Some(CompactString::from(format!(
+        "gcache:{}",
+        xxh64_hex(key.as_bytes())
+    )))
+}
+
+fn find_gemini_cli_tmp_hash_in_str(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    const NEEDLE_LEN: usize = 13;
+    if bytes.len() < NEEDLE_LEN + 64 {
+        return None;
+    }
+    let mut i = 0usize;
+    while i + NEEDLE_LEN + 64 <= bytes.len() {
+        let sep = bytes[i];
+        if (sep == b'/' || sep == b'\\')
+            && bytes[i + 1..i + 8].eq_ignore_ascii_case(b".gemini")
+            && (bytes[i + 8] == b'/' || bytes[i + 8] == b'\\')
+            && bytes[i + 9..i + 12].eq_ignore_ascii_case(b"tmp")
+            && (bytes[i + 12] == b'/' || bytes[i + 12] == b'\\')
+        {
+            let hash_slice = &bytes[i + 13..i + 77];
+            let next_is_hex = bytes.get(i + 77).is_some_and(|b| b.is_ascii_hexdigit());
+            if !next_is_hex && hash_slice.iter().all(|b| b.is_ascii_hexdigit()) {
+                return Some(s[i + 13..i + 77].to_ascii_lowercase());
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn scan_value_for_gemini_tmp_hash(val: &Value, budget: &mut usize) -> Option<String> {
+    if *budget == 0 {
+        return None;
+    }
+    match val {
+        Value::String(s) => {
+            if s.len() > *budget {
+                let mut end = *budget;
+                while end > 0 && !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                *budget = 0;
+                return find_gemini_cli_tmp_hash_in_str(&s[..end]);
+            }
+            *budget -= s.len();
+            find_gemini_cli_tmp_hash_in_str(s)
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(hit) = scan_value_for_gemini_tmp_hash(item, budget) {
+                    return Some(hit);
+                }
+                if *budget == 0 {
+                    break;
+                }
+            }
+            None
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "data" | "file_data" | "image_url" | "thoughtSignature" | "thought_signature"
+                ) {
+                    continue;
+                }
+                if let Some(hit) = scan_value_for_gemini_tmp_hash(v, budget) {
+                    return Some(hit);
+                }
+                if *budget == 0 {
+                    break;
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_gemini_cli_session(headers: &HeaderMap, eff: &Value) -> Option<CompactString> {
+    let mut budget = MAX_GEMINI_CLI_SCAN_BYTES;
+    let mut tmp_hash = None;
+    for field in [
+        "systemInstruction",
+        "system_instruction",
+        "contents",
+        "system",
+        "instructions",
+        "messages",
+        "input",
+    ] {
+        if let Some(v) = eff.get(field) {
+            if let Some(hit) = scan_value_for_gemini_tmp_hash(v, &mut budget) {
+                tmp_hash = Some(hit);
+                break;
+            }
+        }
+    }
+    let tmp_hash = tmp_hash?;
+    if let Some(uid) = header_non_empty(headers, GEMINI_CLI_USER_ID_HEADER) {
+        let digest = sha256(format!("{uid}|{tmp_hash}").as_bytes());
+        let hex = hex_encode_lower(&digest[..12]);
+        return Some(CompactString::from(format!("gcli:{hex}")));
+    }
+    Some(CompactString::from(format!("gcli:{}", &tmp_hash[..24])))
+}
+
+/// Extract sanitized direct caller session ID (`metadata.user_id` -> headers -> body -> metadata ->
+/// `client_metadata` -> `x-codex-window-id`), used for both Tier 1 routing and audit logging.
+fn extract_direct_caller_session(
+    explicit_metadata_session_id: &str,
+    headers: &HeaderMap,
+    eff: &Value,
+    outer: Option<&Value>,
+) -> Option<CompactString> {
+    if let Some(meta) = sanitize_explicit_session_id(explicit_metadata_session_id) {
+        return Some(CompactString::from(meta));
+    }
+    for src in [Some(eff), outer].into_iter().flatten() {
+        if let Some(raw_uid) = src.get("metadata").and_then(|m| m.get("user_id")) {
+            if let Some(sid) = parse_user_id_session_value(raw_uid) {
+                return Some(sid);
+            }
+        }
+    }
+    for key in CALLER_SESSION_HEADER_KEYS {
+        if let Some(v) = header_non_empty(headers, key) {
+            return Some(CompactString::from(v));
+        }
+    }
+    for src in [Some(eff), outer].into_iter().flatten() {
+        if let Some(obj) = src.as_object() {
+            for key in CALLER_SESSION_BODY_KEYS {
+                if let Some(v) = extract_body_session_field(obj, key) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    for src in [Some(eff), outer].into_iter().flatten() {
+        if let Some(meta_obj) = src.get("metadata").and_then(Value::as_object) {
+            for key in CALLER_SESSION_BODY_KEYS {
+                if let Some(v) = extract_body_session_field(meta_obj, key) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    for src in [Some(eff), outer].into_iter().flatten() {
+        if let Some(client_meta) = src.get("client_metadata").and_then(Value::as_object) {
+            for key in CALLER_SESSION_BODY_KEYS
+                .iter()
+                .chain(CALLER_SESSION_HEADER_KEYS.iter())
+            {
+                if is_ephemeral_session_header(key) {
+                    continue;
+                }
+                if let Some(v) = extract_body_session_field(client_meta, key) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    if let Some(v) = header_non_empty(headers, CODEX_WINDOW_HEADER_KEY) {
+        return Some(CompactString::from(v));
+    }
+    None
+}
+
+fn extract_valid_previous_response_id(eff: &Value, outer: Option<&Value>) -> Option<CompactString> {
+    [Some(eff), outer].into_iter().flatten().find_map(|src| {
+        src.get("previous_response_id")
+            .and_then(Value::as_str)
+            .and_then(sanitize_explicit_session_id)
+            .filter(|s| is_valid_previous_response_id(s))
+            .map(CompactString::from)
+    })
 }
 
 fn is_claude_code_subagent_body(body: &Value) -> bool {
@@ -1110,139 +1960,148 @@ fn resolve_claude_code_agent_id(
     Some(CompactString::from(out))
 }
 
-fn extract_explicit_caller_session(
-    explicit_metadata_session_id: &str,
-    headers: &HeaderMap,
-    body: &Value,
-) -> Option<CompactString> {
-    let meta = explicit_metadata_session_id.trim();
-    if !meta.is_empty() {
-        return Some(CompactString::from(meta));
-    }
-    for key in CALLER_SESSION_HEADER_KEYS {
-        if let Some(v) = header_non_empty(headers, key) {
-            return Some(CompactString::from(v));
-        }
-    }
-    for key in CALLER_SESSION_BODY_KEYS {
-        if let Some(v) = body.get(*key).and_then(Value::as_str) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Some(CompactString::from(trimmed));
-            }
-        }
-    }
-    if let Some(meta_obj) = body.get("metadata").and_then(Value::as_object) {
-        for key in CALLER_SESSION_BODY_KEYS {
-            if let Some(v) = meta_obj.get(*key).and_then(Value::as_str) {
-                let trimmed = v.trim();
-                if !trimmed.is_empty() {
-                    return Some(CompactString::from(trimmed));
-                }
-            }
-        }
-    }
-    if let Some(client_meta) = body.get("client_metadata").and_then(Value::as_object) {
-        for key in CALLER_SESSION_BODY_KEYS
-            .iter()
-            .chain(CALLER_SESSION_HEADER_KEYS.iter())
-        {
-            if let Some(v) = client_meta.get(*key).and_then(Value::as_str) {
-                let trimmed = v.trim();
-                if !trimmed.is_empty() {
-                    return Some(CompactString::from(trimmed));
-                }
-            }
-        }
-    }
-    if let Some(v) = header_non_empty(headers, CODEX_WINDOW_HEADER_KEY) {
-        return Some(CompactString::from(v));
-    }
-    if let Some(v) = body.get("previous_response_id").and_then(Value::as_str) {
-        let trimmed = v.trim();
-        if !trimmed.is_empty() {
-            return Some(CompactString::from(trimmed));
-        }
-    }
-    None
-}
-
-/// Resolve scheduler `session_id`, `parent_session_id`, and `session_id_source` for an inbound
-/// Anthropic request (Solution A: fallback derivation incorporates `static_system_fingerprint`).
+/// Resolve scheduler `session_id`, `legacy_session_id`, `audit_session_id`, `parent_session_id`,
+/// and `session_id_source` across all 3 platforms (Anthropic, OpenAI/Codex, Gemini).
 pub fn resolve_scheduler_session_identity(
     input: &SessionIdentityInput<'_>,
 ) -> ResolvedSessionIdentity {
-    let explicit_root = extract_explicit_caller_session(
-        input.explicit_metadata_session_id,
-        input.headers,
-        input.body_json,
-    );
+    resolve_scheduler_session_identity_with_model(input, None)
+}
+
+/// Same as [`resolve_scheduler_session_identity`], accepting an explicit `requested_model` fallback
+/// (needed for Gemini `/v1beta/models/<model>:streamGenerateContent` where `model` is in the URL).
+pub fn resolve_scheduler_session_identity_with_model(
+    input: &SessionIdentityInput<'_>,
+    requested_model: Option<&str>,
+) -> ResolvedSessionIdentity {
+    let (eff, outer) = unwrap_ws_response_envelope(input.body_json);
+    let raw_model = requested_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            eff.get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            outer
+                .and_then(|o| o.get("model"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("");
+    let canonical_model = canonical_model_for_session(raw_model);
     let is_ephemeral_probe = is_short_probe_request(input.body_json);
     let (is_multi_turn, first_user_anchor) = extract_first_user_anchor(input.body_json);
-    let system_fp = static_system_fingerprint(input.body_json);
-    let agent_id = resolve_claude_code_agent_id(input.headers, input.body_json, &first_user_anchor);
+    let system_fp = static_system_fingerprint(eff);
+    let tools_fp = canonical_tools_fingerprint(eff);
+    let agent_id = resolve_claude_code_agent_id(input.headers, eff, &first_user_anchor);
+
+    let direct_caller = extract_direct_caller_session(
+        input.explicit_metadata_session_id,
+        input.headers,
+        eff,
+        outer,
+    );
+    let audit_session_id = direct_caller.clone();
+
+    // Tier 0: Gemini explicit `cachedContent` resource pin (account-scoped on Google API).
+    if let Some(cache_pin) = extract_gemini_cached_content_session(input.api_key_id, eff, outer) {
+        return ResolvedSessionIdentity {
+            session_id: cache_pin,
+            legacy_session_id: None,
+            audit_session_id,
+            parent_session_id: None,
+            session_id_source: Some(CompactString::const_new("explicit_cache")),
+            generated: false,
+            is_ephemeral_probe: false,
+            static_system_fingerprint: system_fp,
+            tools_fingerprint: tools_fp,
+            canonical_model,
+            first_user_anchor,
+        };
+    }
+
+    // Tier 1: Explicit caller session -> Gemini CLI signal -> valid `previous_response_id`.
+    let explicit_root = direct_caller
+        .or_else(|| extract_gemini_cli_session(input.headers, eff))
+        .or_else(|| extract_valid_previous_response_id(eff, outer));
 
     if let Some(root) = explicit_root {
         if let Some(aid) = agent_id {
             return ResolvedSessionIdentity {
                 session_id: derive_agent_session_id(&root, &aid),
+                legacy_session_id: None,
+                audit_session_id,
                 parent_session_id: Some(root),
                 session_id_source: Some(CompactString::const_new("subagent")),
                 generated: false,
                 is_ephemeral_probe,
                 static_system_fingerprint: system_fp,
+                tools_fingerprint: tools_fp,
+                canonical_model,
                 first_user_anchor,
             };
         }
         let parent = input
             .explicit_parent_session_id
-            .map(str::trim)
-            .filter(|p| !p.is_empty() && *p != root.as_str())
+            .and_then(sanitize_explicit_session_id)
+            .filter(|p| *p != root.as_str())
             .map(CompactString::from);
         return ResolvedSessionIdentity {
             session_id: root,
+            legacy_session_id: None,
+            audit_session_id,
             parent_session_id: parent,
             session_id_source: Some(CompactString::const_new("explicit")),
             generated: false,
             is_ephemeral_probe,
             static_system_fingerprint: system_fp,
+            tools_fingerprint: tools_fp,
+            canonical_model,
             first_user_anchor,
         };
     }
 
-    // No explicit caller session_id -> deterministic derivation across all protocols.
-    // Requires a non-empty `first_user_anchor` (matching Node `identity-rewrite.mjs::resolveSchedulerIdentity`):
-    // anchorless payloads (e.g. image/document/reminder-only) must NEVER collapse onto a shared system-only gate.
-    // When `static_system_fingerprint` is present (Anthropic `system`, OpenAI Chat `system`/`developer`,
-    // OpenAI Responses `instructions`, Gemini `systemInstruction`), mixes it (Solution A) so distinct workspaces never collide.
+    // Tier 2: Deterministic v2 content-prefix derivation across all 3 platforms (plus v1
+    // `legacy_session_id` for read-only sticky lookup fallback during rolling upgrades).
+    // Requires a non-empty `first_user_anchor` so anchorless payloads never collapse onto a shared bucket.
     if !is_ephemeral_probe && !first_user_anchor.is_empty() {
-        let seed = if system_fp.is_empty() {
-            format!(
-                "{SCHEDULER_SESSION_SEED}\0{}\0{}\0{}\0{}",
-                input.pool_id.trim(),
-                input.api_key_id.trim(),
-                input.machine_id.unwrap_or("").trim(),
-                first_user_anchor,
-            )
+        let pool_trim = input.pool_id.trim();
+        let key_trim = input.api_key_id.trim();
+        let machine_trim = input.machine_id.unwrap_or("").trim();
+        let v2_seed = format!(
+            "{SCHEDULER_SESSION_SEED_V2}\0{pool_trim}\0{key_trim}\0{machine_trim}\0{canonical_model}\0{system_fp}\0{tools_fp}\0{first_user_anchor}",
+        );
+        let base_session = uuid_from_seed(&v2_seed);
+        let legacy_base = if first_user_anchor.starts_with("nontext:") {
+            None
         } else {
-            format!(
-                "{SCHEDULER_SESSION_SEED}\0{}\0{}\0{}\0{}\0{}",
-                input.pool_id.trim(),
-                input.api_key_id.trim(),
-                input.machine_id.unwrap_or("").trim(),
-                first_user_anchor,
-                system_fp,
-            )
+            let v1_seed = if system_fp.is_empty() {
+                format!(
+                    "{SCHEDULER_SESSION_SEED}\0{pool_trim}\0{key_trim}\0{machine_trim}\0{first_user_anchor}",
+                )
+            } else {
+                format!(
+                    "{SCHEDULER_SESSION_SEED}\0{pool_trim}\0{key_trim}\0{machine_trim}\0{first_user_anchor}\0{system_fp}",
+                )
+            };
+            Some(uuid_from_seed(&v1_seed))
         };
-        let base_session = uuid_from_seed(&seed);
         if let Some(aid) = agent_id {
             return ResolvedSessionIdentity {
                 session_id: derive_agent_session_id(&base_session, &aid),
+                legacy_session_id: legacy_base.map(|lb| derive_agent_session_id(&lb, &aid)),
+                audit_session_id: None,
                 parent_session_id: Some(base_session),
                 session_id_source: Some(CompactString::const_new("subagent")),
                 generated: true,
                 is_ephemeral_probe: false,
                 static_system_fingerprint: system_fp,
+                tools_fingerprint: tools_fp,
+                canonical_model,
                 first_user_anchor,
             };
         }
@@ -1253,11 +2112,15 @@ pub fn resolve_scheduler_session_identity(
         };
         return ResolvedSessionIdentity {
             session_id: base_session,
+            legacy_session_id: legacy_base,
+            audit_session_id: None,
             parent_session_id: None,
             session_id_source: Some(source),
             generated: true,
             is_ephemeral_probe: false,
             static_system_fingerprint: system_fp,
+            tools_fingerprint: tools_fp,
+            canonical_model,
             first_user_anchor,
         };
     }
@@ -1265,11 +2128,15 @@ pub fn resolve_scheduler_session_identity(
     // Short one-shot probe or empty payload: keep isolated per-request id (never collides on SessionGate).
     ResolvedSessionIdentity {
         session_id: CompactString::from(input.request_id),
+        legacy_session_id: None,
+        audit_session_id: None,
         parent_session_id: None,
         session_id_source: None,
         generated: true,
         is_ephemeral_probe,
         static_system_fingerprint: system_fp,
+        tools_fingerprint: tools_fp,
+        canonical_model,
         first_user_anchor,
     }
 }
@@ -1862,10 +2729,14 @@ mod tests {
         assert_eq!(g1.session_id_source.as_deref(), Some("derived_first_turn"));
         assert_eq!(g2.session_id_source.as_deref(), Some("derived_multi_turn"));
         assert_eq!(g1.session_id, g2.session_id);
-        let expected_node_uuid = uuid_from_seed(
+        let expected_v2_uuid = uuid_from_seed(
+            "kin-scheduler-session:v2:\0__virtual_gemini__\0key_1\0\0\0\0\0Explain how prompt caching works in detail for multi-turn agentic coding workflows.",
+        );
+        let expected_v1_uuid = uuid_from_seed(
             "kin-scheduler-session:\0__virtual_gemini__\0key_1\0\0Explain how prompt caching works in detail for multi-turn agentic coding workflows.",
         );
-        assert_eq!(g1.session_id, expected_node_uuid);
+        assert_eq!(g1.session_id, expected_v2_uuid);
+        assert_eq!(g1.legacy_session_id.as_ref(), Some(&expected_v1_uuid));
 
         // 2. Gemini short one-shot probe without tools -> `is_ephemeral_probe == true`.
         let gem_probe = json!({
@@ -2652,5 +3523,163 @@ mod tests {
         );
         assert_eq!(c1.first_user_anchor, c2.first_user_anchor);
         assert_eq!(c1.session_id, c2.session_id);
+    }
+
+    #[test]
+    fn session_identity_shared_golden_fixture_parity() {
+        let raw = include_str!("../../../../test/fixtures/session-identity-golden.json");
+        let fixture: Value = serde_json::from_str(raw).expect("parse session-identity-golden.json");
+        assert_eq!(fixture["schema_version"].as_u64(), Some(1));
+        let vectors = fixture["vectors"].as_array().expect("golden vectors array");
+        assert!(
+            vectors.len() >= 25,
+            "expected comprehensive golden coverage"
+        );
+
+        let mut resolved_sids: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+
+        for vec_entry in vectors {
+            let id = vec_entry["id"].as_str().expect("vector id");
+            let inp = &vec_entry["input"];
+            let exp = &vec_entry["expected"];
+
+            let mut headers = HeaderMap::new();
+            if let Some(hobj) = inp["headers"].as_object() {
+                for (k, v) in hobj {
+                    let s = v.as_str().unwrap_or("");
+                    match http::header::HeaderValue::from_str(s) {
+                        Ok(hv) => {
+                            let hn = http::header::HeaderName::from_bytes(k.as_bytes())
+                                .unwrap_or_else(|e| panic!("{id}: invalid header name {k}: {e}"));
+                            headers.insert(hn, hv);
+                        }
+                        Err(_) => {
+                            assert!(
+                                sanitize_explicit_session_id(s).is_none(),
+                                "{id}: header {k} rejected by http::HeaderValue must also fail sanitize_explicit_session_id"
+                            );
+                        }
+                    }
+                }
+            }
+
+            let req_id = format!("golden-{id}");
+            let resolved = resolve_scheduler_session_identity_with_model(
+                &SessionIdentityInput {
+                    request_id: &req_id,
+                    pool_id: inp["pool_id"].as_str().unwrap_or(""),
+                    api_key_id: inp["api_key_id"].as_str().unwrap_or(""),
+                    machine_id: inp["machine_id"].as_str(),
+                    explicit_metadata_session_id: "",
+                    explicit_parent_session_id: None,
+                    headers: &headers,
+                    body_json: &inp["body"],
+                },
+                inp["requested_model"].as_str(),
+            );
+
+            let exp_source = exp["session_id_source"].as_str();
+            if exp_source == Some("generated_random") {
+                assert_eq!(
+                    resolved.session_id_source, None,
+                    "{id}: session_id_source mismatch (expected None for generated_random)"
+                );
+                assert_eq!(
+                    resolved.session_id.as_str(),
+                    req_id.as_str(),
+                    "{id}: random fallback should return request_id"
+                );
+            } else {
+                assert_eq!(
+                    resolved.session_id_source.as_deref(),
+                    exp_source,
+                    "{id}: session_id_source mismatch"
+                );
+                let exp_sid = exp["session_id"].as_str().expect("expected session_id");
+                assert_eq!(
+                    resolved.session_id.as_str(),
+                    exp_sid,
+                    "{id}: session_id mismatch vs Node SSOT"
+                );
+                resolved_sids.insert(id.to_owned(), resolved.session_id.to_string());
+            }
+
+            assert_eq!(
+                resolved.legacy_session_id.as_deref(),
+                exp["legacy_session_id"].as_str(),
+                "{id}: legacy_session_id mismatch"
+            );
+            assert_eq!(
+                resolved.audit_session_id.as_deref(),
+                exp["audit_session_id"].as_str(),
+                "{id}: audit_session_id mismatch"
+            );
+            assert_eq!(
+                resolved.parent_session_id.as_deref(),
+                exp["parent_session_id"].as_str(),
+                "{id}: parent_session_id mismatch"
+            );
+            assert_eq!(
+                resolved.generated,
+                exp["generated"].as_bool().unwrap(),
+                "{id}: generated mismatch"
+            );
+            assert_eq!(
+                resolved.is_ephemeral_probe,
+                exp["is_ephemeral_probe"].as_bool().unwrap(),
+                "{id}: is_ephemeral_probe mismatch"
+            );
+            assert_eq!(
+                is_session_side_call(&inp["body"]),
+                exp["is_session_side_call"].as_bool().unwrap(),
+                "{id}: is_session_side_call mismatch"
+            );
+            assert_eq!(
+                resolved.static_system_fingerprint.as_str(),
+                exp["static_system_fingerprint"].as_str().unwrap_or(""),
+                "{id}: static_system_fingerprint mismatch"
+            );
+            assert_eq!(
+                resolved.tools_fingerprint.as_str(),
+                exp["tools_fingerprint"].as_str().unwrap_or(""),
+                "{id}: tools_fingerprint mismatch"
+            );
+            assert_eq!(
+                resolved.canonical_model.as_str(),
+                exp["canonical_model"].as_str().unwrap_or(""),
+                "{id}: canonical_model mismatch"
+            );
+            assert_eq!(
+                resolved.first_user_anchor.as_str(),
+                exp["first_user_anchor"].as_str().unwrap_or(""),
+                "{id}: first_user_anchor mismatch"
+            );
+        }
+
+        for grp in fixture["same_session_groups"].as_array().unwrap() {
+            let ids: Vec<&str> = grp
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            let first = &resolved_sids[ids[0]];
+            for other in &ids[1..] {
+                assert_eq!(
+                    first, &resolved_sids[*other],
+                    "same_session_groups mismatch: {} vs {}",
+                    ids[0], other
+                );
+            }
+        }
+        for pair in fixture["distinct_session_pairs"].as_array().unwrap() {
+            let a = pair[0].as_str().unwrap();
+            let b = pair[1].as_str().unwrap();
+            assert_ne!(
+                resolved_sids[a], resolved_sids[b],
+                "distinct_session_pairs collided: {a} vs {b}"
+            );
+        }
     }
 }

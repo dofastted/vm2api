@@ -44,7 +44,7 @@ import {
 } from '../scheduler/scheduler-runtime.mjs'
 
 const WAIT_TIMEOUT_MIN_MS = 1000
-const WAIT_TIMEOUT_MAX_MS = 120000
+const WAIT_TIMEOUT_MAX_MS = 300000
 
 export const QUEUE_MAX_MIN = 1
 export const QUEUE_MAX_MAX = 999

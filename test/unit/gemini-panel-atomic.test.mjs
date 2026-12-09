@@ -218,3 +218,64 @@ for (const [action, method, body] of [
     }
   })
 }
+
+test('Gemini panel marks quota_gate_reached restricted only when all model quotas are exhausted, keeping partial quota environments unrestricted', async () => {
+  const nowIso = new Date().toISOString()
+  const resetIso = new Date(Date.now() + 180_000).toISOString()
+  const panelHandler = createGeminiPanelHandler({
+    json: (_res, status, body) => ({ status, body }),
+    readBody: async () => ({}),
+    callHost: async () => ({
+      payload_state: 'installed',
+      environments: [
+        {
+          id: 'env-partial',
+          proxy_id: 'px-1',
+          auth_state: 'authorized',
+          auth_method: 'oauth',
+          models_discovered: true,
+          models: ['gemini-4-neon', 'gemini-3.8-flash'],
+          account: {
+            state: 'ok',
+            checked_at: nowIso,
+            quotas: [
+              { model: 'gemini-4-neon', remaining_fraction: 0, reset_at: resetIso },
+              { model: 'gemini-3.8-flash', remaining_fraction: 0.75, reset_at: resetIso },
+            ],
+          },
+        },
+        {
+          id: 'env-exhausted',
+          proxy_id: 'px-1',
+          auth_state: 'authorized',
+          auth_method: 'oauth',
+          models_discovered: true,
+          models: ['gemini-4-neon', 'gemini-3.8-flash'],
+          account: {
+            state: 'ok',
+            checked_at: nowIso,
+            quotas: [
+              { model: 'gemini-4-neon', remaining_fraction: 0, reset_at: resetIso },
+              { model: 'gemini-3.8-flash', remaining_fraction: 0, reset_at: resetIso },
+            ],
+          },
+        },
+      ],
+    }),
+  })
+
+  const listed = await panelHandler({ method: 'GET', headers: {} }, { setHeader() {} }, '/api/panel/gemini')
+  assert.equal(listed.status, 200)
+  const partialEnv = listed.body.data.environments.find((e) => e.id === 'env-partial')
+  const exhaustedEnv = listed.body.data.environments.find((e) => e.id === 'env-exhausted')
+
+  assert.equal(partialEnv.quota_status.state, 'partial')
+  assert.equal(partialEnv.availability_state, 'available')
+  assert.equal(partialEnv.restricted, false)
+  assert.deepEqual(partialEnv.restrict_reasons, [])
+
+  assert.equal(exhaustedEnv.quota_status.state, 'exhausted')
+  assert.equal(exhaustedEnv.availability_state, 'available')
+  assert.equal(exhaustedEnv.restricted, true)
+  assert.deepEqual(exhaustedEnv.restrict_reasons, ['quota_gate_reached'])
+})

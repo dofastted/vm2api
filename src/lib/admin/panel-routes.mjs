@@ -377,7 +377,13 @@ import {
 } from '../vm/slot-runtime.mjs'
 import { preflightFreshClaudeKernels, recreateVmFiles, seedFreshCliHome } from '../vm/vm-recreate.mjs'
 import { diagnoseSlotServices, powerOnSlot, recoverSlot, redactSecrets } from '../vm/slot-recovery.mjs'
-import { commitVmPackage, exportVmPackage, parseVmPackage } from '../vm/vm-package.mjs'
+import {
+  commitVmPackage,
+  exportVmPackage,
+  isGeminiPackageDoc,
+  parseVmPackage,
+  unwrapPackageEnvelope,
+} from '../vm/vm-package.mjs'
 import { resolveMigratedVmName } from '../vm/slot-code.mjs'
 import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
 import { slotMigrationBusy, slotMigrationJob, startSlotMigration } from '../cluster/slot-migration.mjs'
@@ -8598,20 +8604,38 @@ export function createPanelHandler(ctx) {
 
       if (req.method === 'GET' && /^\/api\/panel\/vms\/[^/]+\/package$/.test(p)) {
         const id = p.split('/')[4]
+        res.setHeader?.('Cache-Control', 'no-store')
+        res.setHeader?.('Pragma', 'no-cache')
+        res.setHeader?.('X-Content-Type-Options', 'nosniff')
         const result = exportVmPackage(cfg.paths.project, id, proxyPool)
         if (!result.ok) return json(res, result.status || 404, { ok: false, error: result.error })
         return json(res, 200, panel.ok(result.package))
       }
       if (req.method === 'PUT' && /^\/api\/panel\/vms\/[^/]+\/package$/.test(p)) {
         const id = p.split('/')[4]
-        const body = await readBody(req, 256 * 1024).catch(() => null)
+        let rawBody = null
+        try {
+          rawBody = await readBody(req, 2 * 1024 * 1024)
+        } catch (err) {
+          if (err?.status === 413) {
+            return json(res, 413, {
+              ok: false,
+              error: { code: err?.code || 'payload_too_large', message: 'JSON 包超过 2 MiB 上限' },
+            })
+          }
+          rawBody = null
+        }
+        const { doc, options } = unwrapPackageEnvelope(rawBody)
+        const proxyIdOverride =
+          typeof options.proxy_id === 'string' && options.proxy_id.trim() ? options.proxy_id.trim() : null
         const result = await commitVmPackage({
           projectRoot: cfg.paths.project,
-          parsed: parseVmPackage(body),
+          parsed: parseVmPackage(doc),
           mode: 'update',
           targetId: id,
           owner: { role: panelIdentity(req).role, userId: req.panelUserId },
           proxyPool,
+          proxyIdOverride,
           slotRegistry,
           lifecycleTracker,
           routingConfig: ctx.routingConfig,
@@ -8636,14 +8660,83 @@ export function createPanelHandler(ctx) {
           200,
           panel.ok({
             vm: summarizeVm(saved, cfg.paths.project, ctx.routingConfig),
+            fingerprint_preserved: result.fingerprint_preserved === true,
             worker_reload: worker ? { ok: !!worker.ok, error: worker.ok ? null : worker.error || null } : null,
           }),
         )
       }
       if (req.method === 'POST' && p === '/api/panel/vms/package') {
-        const body = await readBody(req, 256 * 1024).catch(() => null)
-        const parsed = parseVmPackage(body)
+        let rawBody = null
+        try {
+          rawBody = await readBody(req, 2 * 1024 * 1024)
+        } catch (err) {
+          if (err?.status === 413) {
+            return json(res, 413, {
+              ok: false,
+              error: { code: err?.code || 'payload_too_large', message: 'JSON 包超过 2 MiB 上限' },
+            })
+          }
+          rawBody = null
+        }
         const ident = panelIdentity(req)
+        if (isGeminiPackageDoc(rawBody)) {
+          if (ident.role !== 'admin') {
+            return json(res, 403, {
+              ok: false,
+              error: { code: 'forbidden', message: '只有管理员可以导入 Gemini 完整环境包' },
+            })
+          }
+          const prevRead = req._integrationReadBody
+          req._integrationReadBody = async () => rawBody
+          try {
+            const out = await geminiPanel(req, res, '/api/panel/gemini/package')
+            if ((res[PANEL_STATUS_SYM] ?? res.statusCode ?? 200) < 400) {
+              notifySchedulerConfigChanged('gemini:POST:/api/panel/gemini/package')
+            }
+            return out
+          } finally {
+            if (prevRead === undefined) delete req._integrationReadBody
+            else req._integrationReadBody = prevRead
+          }
+        }
+        const { doc, options } = unwrapPackageEnvelope(rawBody)
+        const forceStateless = Boolean(req[INTEGRATION_DELEGATED] || options.stateless === true)
+        const parsed = parseVmPackage(doc, { forceStateless })
+        let ownerOverride = null
+        let hasSupplierInput = false
+        if (parsed.ok && ident.role === 'admin') {
+          const hasOwnerField = Object.hasOwn(options, 'user_id') || Object.hasOwn(options, 'owner_user_id')
+          if (hasOwnerField) {
+            const rawOwner = Object.hasOwn(options, 'user_id') ? options.user_id : options.owner_user_id
+            ownerOverride =
+              rawOwner === null || rawOwner === '' || rawOwner === undefined ? null : normalizeOwnerId(rawOwner)
+            if (rawOwner != null && rawOwner !== '' && !ownerOverride) {
+              return json(res, 400, { ok: false, error: { code: 'invalid_request', message: '无效的租户用户 ID' } })
+            }
+            const afoCfg = afoBackendModeStore.getConfig()
+            if (
+              ownerOverride &&
+              !afoCfg.allow_external_owner_ids &&
+              panelUsers?.getById &&
+              !panelUsers.getById(ownerOverride)
+            ) {
+              return json(res, 404, { ok: false, error: { code: 'user_not_found', message: 'user not found' } })
+            }
+          }
+          try {
+            const afoCfg = afoBackendModeStore.getConfig()
+            const parsedSupplier = parseSupplierTagInput(options, {
+              fallbackOwnerId: ownerOverride,
+              defaultSource: afoCfg.enabled ? 'afo' : 'manual',
+            })
+            hasSupplierInput = Boolean(parsedSupplier?.present)
+          } catch (err) {
+            return json(res, err?.status || 400, {
+              ok: false,
+              error: { code: err?.code || 'invalid_supplier_tag', message: String(err?.message || err) },
+            })
+          }
+        }
         if (parsed.ok && ident.role === 'user') {
           const ownerId = normalizeOwnerId(req.panelUserId)
           const quota = clampVmCreateQuota(panelUsers.getById(ownerId)?.vm_create_quota, 0)
@@ -8655,17 +8748,31 @@ export function createPanelHandler(ctx) {
             })
           }
         }
+        const vmsDir = path.join(cfg.paths.project, 'vms')
         const historic = (accountQuota?.snapshot?.().accounts || []).flatMap((a) => [
           { id: a.vm_id },
           { id: a.account_id },
         ])
+        const pending = pendingVmIdsIn(vmsDir).map((id) => ({ id }))
+        const proxyIdOverride =
+          typeof options.proxy_id === 'string' && options.proxy_id.trim() ? options.proxy_id.trim() : null
+        const autoAllocateProxy = !proxyIdOverride && options.auto_allocate_proxy === true
+        const allowPlatformProxyFallback =
+          ident.role === 'admin' && afoBackendModeStore.getConfig().allow_platform_proxy_fallback === true
         const result = await commitVmPackage({
           projectRoot: cfg.paths.project,
           parsed,
           mode: 'create',
           owner: { role: ident.role, userId: req.panelUserId },
+          ownerOverride,
           proxyPool,
-          occupied: historic,
+          proxyIdOverride,
+          autoAllocateProxy,
+          allowPlatformProxyFallback,
+          occupied: [...historic, ...pending],
+          forceStateless,
+          reserveId: reserveVmId,
+          integrationTokenId: req[INTEGRATION_TOKEN_ID] || null,
           telemetryDefaultEnabled: telemetryDefaultEnabled(ctx.routingConfig),
           slotRegistry,
           lifecycleTracker,
@@ -8675,13 +8782,23 @@ export function createPanelHandler(ctx) {
           loadSource: 'vm_package_create',
         })
         if (!result.ok) return json(res, result.status, { ok: false, error: result.error })
+        if (hasSupplierInput && supplierTagStore?.applyFromBody) {
+          try {
+            const afoCfg = afoBackendModeStore.getConfig()
+            supplierTagStore.applyFromBody('vm', result.vm.id, options, {
+              fallbackOwnerId: ownerOverride,
+              afoMode: afoCfg.enabled,
+              defaultSource: afoCfg.enabled ? 'afo' : 'manual',
+            })
+          } catch {}
+        }
         await fillTimezoneFromExit(result.vm.id)
         const canBindSubscription =
           !req.apiKeyKind && ident.role === 'admin' && !!ident.user && sameOriginPost(req, cfg.base_url)
-        const brought =
-          ctx.packageImportBringUp === false
-            ? { start_error: null, official_cc_bootstrap: null, probe: null }
-            : await bringUpImportedVm(result.vm.id, { bindSubscription: canBindSubscription })
+        const skipStart = ctx.packageImportBringUp === false || options.start === false
+        const brought = skipStart
+          ? { start_error: null, official_cc_bootstrap: null, probe: null }
+          : await bringUpImportedVm(result.vm.id, { bindSubscription: canBindSubscription })
         const saved = getVm(cfg.paths.project, result.vm.id) || result.vm
         return json(
           res,
@@ -8689,6 +8806,8 @@ export function createPanelHandler(ctx) {
           panel.ok({
             vm: summarizeVm(saved, cfg.paths.project, ctx.routingConfig),
             renamed_from: result.renamed_from,
+            fingerprint_preserved: result.fingerprint_preserved === true,
+            proxy_created: result.proxy_created === true,
             start_error: brought.start_error,
             official_cc_bootstrap: brought.official_cc_bootstrap,
             probe: brought.probe,

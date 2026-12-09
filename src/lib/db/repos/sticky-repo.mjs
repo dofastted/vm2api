@@ -5,6 +5,10 @@
 import { getDb } from '../database.mjs'
 import { resolveRepoPgPool } from '../pg/repo-helper.mjs'
 
+function escapeLikePattern(value) {
+  return String(value ?? '').replace(/[\\%_]/g, '\\$&')
+}
+
 function rowToEntry(row) {
   if (!row) return null
   return {
@@ -55,6 +59,8 @@ export class StickyRepo {
         slot_index = excluded.slot_index
     `)
     this._delete = db.prepare('DELETE FROM sticky_sessions WHERE key = ?')
+    this._deleteByAccountOnly = db.prepare('DELETE FROM sticky_sessions WHERE account_id = ?')
+    this._deleteByVmOnly = db.prepare('DELETE FROM sticky_sessions WHERE vm_id = ?')
     this._deleteByAccount = db.prepare('DELETE FROM sticky_sessions WHERE account_id = ? OR vm_id = ?')
     this._purge = db.prepare('DELETE FROM sticky_sessions WHERE expires_at < ?')
     this._dropAlias = db.prepare(`
@@ -128,18 +134,28 @@ export class StickyRepo {
   }
 
   removeByAccount({ accountId = null, vmId = null } = {}) {
-    if (!accountId && !vmId) return 0
-    return this._deleteByAccount.run(accountId || '', vmId || '').changes
+    const acct = accountId == null ? '' : String(accountId).trim()
+    const vm = vmId == null ? '' : String(vmId).trim()
+    if (!acct && !vm) return 0
+    if (acct && vm) return this._deleteByAccount.run(acct, vm).changes
+    if (acct) return this._deleteByAccountOnly.run(acct).changes
+    return this._deleteByVmOnly.run(vm).changes
   }
 
   async removeByAccountAsync({ accountId = null, vmId = null } = {}) {
-    if (!accountId && !vmId) return 0
+    const acct = accountId == null ? '' : String(accountId).trim()
+    const vm = vmId == null ? '' : String(vmId).trim()
+    if (!acct && !vm) return 0
     const pgPool = this._resolvePgPool()
-    if (!pgPool) return this.removeByAccount({ accountId, vmId })
-    const res = await pgPool.query('DELETE FROM sticky_sessions WHERE account_id = $1 OR vm_id = $2', [
-      accountId || '',
-      vmId || '',
-    ])
+    if (!pgPool) return this.removeByAccount({ accountId: acct, vmId: vm })
+    let res
+    if (acct && vm) {
+      res = await pgPool.query('DELETE FROM sticky_sessions WHERE account_id = $1 OR vm_id = $2', [acct, vm])
+    } else if (acct) {
+      res = await pgPool.query('DELETE FROM sticky_sessions WHERE account_id = $1', [acct])
+    } else {
+      res = await pgPool.query('DELETE FROM sticky_sessions WHERE vm_id = $1', [vm])
+    }
     return Number(res?.rowCount) || 0
   }
 
@@ -228,16 +244,21 @@ export class StickyRepo {
     if (vm) clauses.push(`vm_id = ${push(vm)}`)
     if (acct) clauses.push(`account_id = ${push(acct)}`)
     if (sid) {
+      const escSid = escapeLikePattern(sid)
       clauses.push(
-        `(key = ${push(`sess:${sid}`)} OR key = ${push(`family2:${sid}`)} OR key LIKE ${push(`%:sess:${sid}`)} OR key LIKE ${push(`%:family:${sid}`)} OR key = ${push(sid)})`,
+        `(key = ${push(`sess:${sid}`)} OR key = ${push(`family2:${sid}`)} OR key LIKE ${push(`%:sess:${escSid}`)} ESCAPE '\\' OR key LIKE ${push(`%:family:${escSid}`)} ESCAPE '\\' OR key = ${push(sid)})`,
       )
     }
     if (mid) {
-      clauses.push(`(device_id = ${push(mid)} OR key = ${push(`dev2:${mid}`)} OR key LIKE ${push(`%:dev2:${mid}`)})`)
+      const escMid = escapeLikePattern(mid)
+      clauses.push(
+        `(device_id = ${push(mid)} OR key = ${push(`dev2:${mid}`)} OR key LIKE ${push(`%:dev2:${escMid}`)} ESCAPE '\\')`,
+      )
     }
     if (anyId) {
+      const escAny = escapeLikePattern(anyId)
       clauses.push(
-        `(key = ${push(`sess:${anyId}`)} OR key = ${push(`family2:${anyId}`)} OR key LIKE ${push(`%:sess:${anyId}`)} OR key LIKE ${push(`%:family:${anyId}`)} OR key = ${push(anyId)} OR device_id = ${push(anyId)} OR key = ${push(`dev2:${anyId}`)} OR key LIKE ${push(`%:dev2:${anyId}`)})`,
+        `(key = ${push(`sess:${anyId}`)} OR key = ${push(`family2:${anyId}`)} OR key LIKE ${push(`%:sess:${escAny}`)} ESCAPE '\\' OR key LIKE ${push(`%:family:${escAny}`)} ESCAPE '\\' OR key = ${push(anyId)} OR device_id = ${push(anyId)} OR key = ${push(`dev2:${anyId}`)} OR key LIKE ${push(`%:dev2:${escAny}`)} ESCAPE '\\')`,
       )
     }
     const res = await pgPool.query(`DELETE FROM sticky_sessions WHERE ${clauses.join(' AND ')} RETURNING key`, params)

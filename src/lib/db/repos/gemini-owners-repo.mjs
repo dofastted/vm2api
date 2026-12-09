@@ -13,6 +13,12 @@ function normalizeOwner(value) {
   return s || null
 }
 
+function isMissingTableError(err) {
+  if (!err) return false
+  if (err.code === '42P01') return true
+  return /no such table|does not exist/i.test(String(err.message || ''))
+}
+
 export class GeminiOwnersRepo {
   constructor(db = getDb(), { pgPool = null } = {}) {
     this.db = db
@@ -36,8 +42,9 @@ export class GeminiOwnersRepo {
     try {
       const row = this._get.get(id)
       return normalizeOwner(row?.owner_user_id)
-    } catch {
-      return null
+    } catch (err) {
+      if (isMissingTableError(err)) return null
+      throw err
     }
   }
 
@@ -46,17 +53,22 @@ export class GeminiOwnersRepo {
     if (!id) return null
     const owner = normalizeOwner(ownerUserId)
     if (!owner) {
-      this._delete.run(id)
+      if (this._delete.run(id).changes > 0) {
+        notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
+      }
       return null
     }
     this._upsert.run(id, owner, new Date().toISOString())
+    notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
     return owner
   }
 
   remove(envId) {
     const id = String(envId || '').trim()
     if (!id) return false
-    return this._delete.run(id).changes > 0
+    const removed = this._delete.run(id).changes > 0
+    if (removed) notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
+    return removed
   }
 
   ownerMap() {
@@ -66,7 +78,10 @@ export class GeminiOwnersRepo {
         const owner = normalizeOwner(row?.owner_user_id)
         if (row?.env_id && owner) out.set(String(row.env_id), owner)
       }
-    } catch {}
+    } catch (err) {
+      if (isMissingTableError(err)) return out
+      throw err
+    }
     return out
   }
 
@@ -75,8 +90,9 @@ export class GeminiOwnersRepo {
     if (!owner) return []
     try {
       return this._listByOwner.all(owner).map((r) => String(r.env_id))
-    } catch {
-      return []
+    } catch (err) {
+      if (isMissingTableError(err)) return []
+      throw err
     }
   }
 
@@ -95,8 +111,9 @@ export class GeminiOwnersRepo {
         [id],
       )
       return normalizeOwner(rows[0]?.owner_user_id)
-    } catch {
-      return null
+    } catch (err) {
+      if (isMissingTableError(err)) return null
+      throw err
     }
   }
 
@@ -142,7 +159,10 @@ export class GeminiOwnersRepo {
         const owner = normalizeOwner(row?.owner_user_id)
         if (row?.env_id && owner) out.set(String(row.env_id), owner)
       }
-    } catch {}
+    } catch (err) {
+      if (isMissingTableError(err)) return out
+      throw err
+    }
     return out
   }
 
@@ -157,8 +177,9 @@ export class GeminiOwnersRepo {
         [owner],
       )
       return rows.map((r) => String(r.env_id))
-    } catch {
-      return []
+    } catch (err) {
+      if (isMissingTableError(err)) return []
+      throw err
     }
   }
 }

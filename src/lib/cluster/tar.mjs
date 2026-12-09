@@ -17,7 +17,7 @@ function tarHeader({ name, size = 0, mode, type = 'file', linkname = '' }) {
   if (Buffer.byteLength(name) > 100) throw new Error(`tar name too long: ${name}`)
   if (Buffer.byteLength(linkname) > 100) throw new Error(`tar link too long: ${linkname}`)
   h.write(name, 0, 100, 'utf8')
-  h.write(octal(mode, 8), 100)
+  h.write(octal((mode ?? 0o644) & 0o7777, 8), 100)
   h.write('0000000\0', 108) // uid root
   h.write('0000000\0', 116) // gid root
   h.write(octal(size, 12), 124)
@@ -49,10 +49,27 @@ export function tarStream(entries) {
         })
         continue
       }
-      const size = e.body ? e.body.length : fs.statSync(e.src).size
+      const hasBody = e.body !== undefined && e.body !== null
+      const bodyBuf = hasBody ? (Buffer.isBuffer(e.body) ? e.body : Buffer.from(String(e.body), 'utf8')) : null
+      const size = hasBody ? bodyBuf.length : fs.statSync(e.src).size
       yield tarHeader({ name: e.name, size, mode: e.mode ?? 0o644 })
-      if (e.body) yield e.body
-      else for await (const chunk of fs.createReadStream(e.src)) yield chunk
+      if (hasBody) {
+        if (bodyBuf.length) yield bodyBuf
+      } else if (size > 0) {
+        let remaining = size
+        for await (const chunk of fs.createReadStream(e.src)) {
+          if (remaining <= 0) break
+          if (chunk.length <= remaining) {
+            yield chunk
+            remaining -= chunk.length
+          } else {
+            yield chunk.subarray(0, remaining)
+            remaining = 0
+            break
+          }
+        }
+        if (remaining > 0) yield Buffer.alloc(remaining)
+      }
       const pad = (512 - (size % 512)) % 512
       if (pad) yield Buffer.alloc(pad)
     }

@@ -106,6 +106,7 @@ fn make_req(req_id: &str, pool_id: &str, family: ModelFamily, sid: &str) -> Acqu
         protocol: CompactString::const_new("anthropic"),
         machine_id: None,
         session_id: CompactString::from(sid),
+        legacy_session_id: None,
         session_id_source: None,
         parent_session_id: None,
         is_ephemeral_probe: false,

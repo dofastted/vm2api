@@ -277,6 +277,59 @@ func TestInferenceAndOAuthClientsAreDistinct(t *testing.T) {
 	}
 }
 
+func TestOAuthClientsPropagateTimeout(t *testing.T) {
+	proxyURL, _, closeProxy := startRelaySOCKS(t)
+	defer closeProxy()
+
+	proxied, err := NewOAuthHTTPClient(proxyURL, true, 17*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proxied.Timeout != 17*time.Second {
+		t.Fatalf("NewOAuthHTTPClient Timeout = %v, want 17s", proxied.Timeout)
+	}
+
+	proxiedDefault, err := NewOAuthHTTPClient(proxyURL, true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proxiedDefault.Timeout != 60*time.Second {
+		t.Fatalf("NewOAuthHTTPClient default Timeout = %v, want 60s", proxiedDefault.Timeout)
+	}
+
+	refused, err := NewOAuthHTTPClient("", false, 19*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refused.Timeout != 19*time.Second {
+		t.Fatalf("refuseHTTPClient Timeout = %v, want 19s", refused.Timeout)
+	}
+
+	transparent, err := NewTransparentOAuthHTTPClient(23 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if transparent.Timeout != 23*time.Second {
+		t.Fatalf("NewTransparentOAuthHTTPClient Timeout = %v, want 23s", transparent.Timeout)
+	}
+
+	transparentDefault, err := NewTransparentOAuthHTTPClient(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if transparentDefault.Timeout != 60*time.Second {
+		t.Fatalf("NewTransparentOAuthHTTPClient default Timeout = %v, want 60s", transparentDefault.Timeout)
+	}
+}
+
+func TestSameOriginNormalizesHTTPSPortCaseInsensitively(t *testing.T) {
+	upper := &url.URL{Scheme: "HTTPS", Host: "api.anthropic.com"}
+	explicit := &url.URL{Scheme: "https", Host: "api.anthropic.com:443"}
+	if !sameOrigin(upper, explicit) {
+		t.Fatalf("sameOrigin(%q, %q) = false, want true", upper, explicit)
+	}
+}
+
 func startRelaySOCKS(t *testing.T) (string, *atomic.Int32, func()) {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

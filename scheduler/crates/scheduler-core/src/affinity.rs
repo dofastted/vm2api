@@ -124,6 +124,27 @@ pub fn get_live_session_stick(
     None
 }
 
+/// Primary v2 session stick lookup with optional read-only fallback to `legacy_session_id` (v1).
+/// Returns `(stick, hit_legacy)` so rolling upgrades preserve warm account pins without dual-writing.
+pub fn get_live_session_stick_with_legacy(
+    sticks: &DashMap<ScopedSessionKey, SessionStick>,
+    pool_id: &PoolId,
+    model_family: scheduler_proto::ModelFamily,
+    session_id: &CompactString,
+    legacy_session_id: Option<&CompactString>,
+    now_ms: u64,
+) -> Option<(SessionStick, bool)> {
+    let primary_key = ScopedSessionKey::new(pool_id, model_family, session_id);
+    if let Some(stick) = get_live_session_stick(sticks, &primary_key, now_ms) {
+        return Some((stick, false));
+    }
+    let legacy = legacy_session_id
+        .map(|s| s.as_str().trim())
+        .filter(|s| !s.is_empty() && *s != session_id.as_str())?;
+    let legacy_key = ScopedSessionKey::new(pool_id, model_family, legacy);
+    get_live_session_stick(sticks, &legacy_key, now_ms).map(|stick| (stick, true))
+}
+
 pub fn get_live_machine_stick(
     sticks: &DashMap<ScopedMachineKey, MachineStick>,
     key: &ScopedMachineKey,
@@ -193,8 +214,14 @@ pub fn locate_existing_session_pool<'a>(
     now_ms: u64,
 ) -> &'a PoolConfig {
     if start_pool.session_sticky_enabled {
-        let start_key = ScopedSessionKey::new(&start_pool.id, req.model_family, &req.session_id);
-        if let Some(stick) = get_live_session_stick(session_sticks, &start_key, now_ms) {
+        if let Some((stick, _)) = get_live_session_stick_with_legacy(
+            session_sticks,
+            &start_pool.id,
+            req.model_family,
+            &req.session_id,
+            req.legacy_session_id.as_ref(),
+            now_ms,
+        ) {
             if !is_pool_node_hard_unavailable(snap, start_pool, &stick.pinned_node, nodes, now_ms) {
                 return start_pool;
             }
@@ -220,8 +247,14 @@ pub fn locate_existing_session_pool<'a>(
         }
         visited.push(next_pool.id.clone());
         if next_pool.session_sticky_enabled {
-            let key = ScopedSessionKey::new(&next_pool.id, req.model_family, &req.session_id);
-            if let Some(stick) = get_live_session_stick(session_sticks, &key, now_ms) {
+            if let Some((stick, _)) = get_live_session_stick_with_legacy(
+                session_sticks,
+                &next_pool.id,
+                req.model_family,
+                &req.session_id,
+                req.legacy_session_id.as_ref(),
+                now_ms,
+            ) {
                 if !is_pool_node_hard_unavailable(
                     snap,
                     next_pool,

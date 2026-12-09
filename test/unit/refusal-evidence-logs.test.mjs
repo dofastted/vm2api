@@ -3,29 +3,30 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { RefusalDeviceBlocksRepo } from '../../src/lib/db/repos/refusal-device-blocks-repo.mjs'
 import {
+  archiveReferencedRefusalEvidence,
+  archiveReferencedRefusalEvidencePgAsync,
   getRefusalEvidence,
   getRefusalEvidenceAttempts,
   pruneOrphanedRefusalEvidence,
+  pruneOrphanedRefusalEvidencePgAsync,
 } from '../../src/lib/db/repos/refusal-evidence-logs-repo.mjs'
 import { RefusalGuardsRepo } from '../../src/lib/db/repos/refusal-guards-repo.mjs'
 import { RefusalSessionBlocksRepo } from '../../src/lib/db/repos/refusal-session-blocks-repo.mjs'
 import { RequestAttemptsRepo, rowToAttempt } from '../../src/lib/db/repos/request-attempts-repo.mjs'
-import { archiveReferencedRefusalEvidence } from '../../src/lib/db/repos/refusal-evidence-logs-repo.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
-import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
-
+import { getTestPgUrl, openTestDatabase } from '../lib/pg-test-db.mjs'
 async function withTempDb(fn) {
+  if (!getTestPgUrl()) return null
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-refusal-evidence-'))
-  const dbPath = path.join(dir, 'kin.db')
-  const db = createDatabase({ dbPath })
+  const tdb = await openTestDatabase({ prefix: 'vm2api_refusal_ev' })
   try {
-    return await fn({ db, dir })
+    return await fn({ db: tdb.db, pgPool: tdb.pgPool, dir })
   } finally {
-    db.close()
+    await tdb.close()
     fs.rmSync(dir, { recursive: true, force: true })
   }
 }
@@ -290,7 +291,7 @@ test('RequestAttemptsRepo.cleanup archives referenced attempts before deleting a
     insertOldRequest(db, repo, { requestId: 'req_startup_att', ts: oldTs, sessionId: 'sess-startup' })
     db.prepare(
       `UPDATE request_attempts
-       SET error_details_json = ?, usage_json = ?, downstream_committed = 1, provider_attempt_id = 'attempt_1'
+       SET error_details_json = ?, usage_json = ?, downstream_committed = 1, provider_attempt_id = 1
        WHERE request_id = ?`,
     ).run(
       JSON.stringify({ upstream_type: 'policy_refusal', message: 'blocked by policy' }),
@@ -428,5 +429,76 @@ test('archiveReferencedRefusalEvidence merges live attempts into archived chain 
     assert.equal(merged[0].vm_id, 'vm-01')
     assert.equal(merged[1].upstream_status, 400)
     assert.equal(merged[1].terminal_state, 'upstream_refusal')
+  })
+})
+
+test('pruneOrphanedRefusalEvidence and PgAsync helpers ignore NULL/blank pinned request_ids, keep pinned rows in partial schemas, and tolerate non-array attempts_json', async (t) => {
+  if (!getTestPgUrl()) return t.skip('VM2API_TEST_PG_URL not set')
+  await withTempDb(async ({ db, pgPool }) => {
+    const nowIso = '2026-12-08T02:00:00.000Z'
+    const futureIso = '2026-12-09T02:00:00.000Z'
+
+    await pgPool.query(
+      `INSERT INTO refusal_guards (fingerprint, model, error_message, hit_count, first_seen_at, last_seen_at, expires_at, source_request_id)
+         VALUES ('fp_pg_1', 'claude-sonnet-4-6', 'blocked', 1, $1, $1, $2, 'req_active')`,
+      [nowIso, futureIso],
+    )
+    await pgPool.query(
+      `INSERT INTO request_attempts (request_id, attempt_no, vm_id, account_id, started_at, upstream_status, terminal_state, latency_ms)
+         VALUES ('req_active', 1, 'vm-01', 'acc-01', $1, 400, 'upstream_refusal', 42)`,
+      [nowIso],
+    )
+    await pgPool.query(
+      `INSERT INTO refusal_evidence_logs (request_id, attempts_json, created_at, updated_at)
+         VALUES ('req_active', '{"unexpected":"object"}', $1, $1),
+                ('req_orphan_async', '[]', $1, $1),
+                ('req_orphan_sync', '[]', $1, $1),
+                ('req_pinned', '[]', $1, $1)`,
+      [nowIso],
+    )
+    await pgPool.query('ALTER TABLE evidence_files ALTER COLUMN request_id DROP NOT NULL')
+    await pgPool.query(
+      `INSERT INTO evidence_files (evidence_id, kind, request_id, path, sha256, created_at, pinned_until)
+         VALUES ('ev_null', 'auth_event', NULL, 'a.gz', '00', $1, $2),
+                ('ev_blank', 'session_snapshot', '', 's.gz', '11', $1, $2),
+                ('ev_pin', 'refusal_request', 'req_pinned', 'r.gz', '22', $1, $2)`,
+      [nowIso, futureIso],
+    )
+
+    const archivedCount = await archiveReferencedRefusalEvidencePgAsync(pgPool, { nowIso })
+    assert.equal(archivedCount, 1)
+    assert.equal(getRefusalEvidence(db, 'req_active')?.attempts?.length, 1)
+
+    // Test sync pruning when NULL and blank pinned request_ids exist
+    await pgPool.query(`DELETE FROM refusal_evidence_logs WHERE request_id = 'req_orphan_async'`)
+    const syncPruned = pruneOrphanedRefusalEvidence(db, { nowIso })
+    assert.equal(syncPruned, 1)
+    assert.equal(getRefusalEvidence(db, 'req_orphan_sync'), null)
+    assert.ok(getRefusalEvidence(db, 'req_pinned'))
+    assert.ok(getRefusalEvidence(db, 'req_active'))
+
+    // Test async PG pruning when NULL and blank pinned request_ids exist
+    await pgPool.query(
+      `INSERT INTO refusal_evidence_logs (request_id, attempts_json, created_at, updated_at)
+         VALUES ('req_orphan_async', '[]', $1, $1)`,
+      [nowIso],
+    )
+    const asyncPruned = await pruneOrphanedRefusalEvidencePgAsync(pgPool, { nowIso })
+    assert.equal(asyncPruned, 1)
+    assert.equal(getRefusalEvidence(db, 'req_orphan_async'), null)
+    assert.ok(getRefusalEvidence(db, 'req_pinned'))
+
+    // Partial schema fallback (missing refusal_session_blocks) must still preserve pinned evidence_files rows
+    await pgPool.query('DROP TABLE refusal_session_blocks')
+    await pgPool.query(
+      `INSERT INTO refusal_evidence_logs (request_id, attempts_json, created_at, updated_at)
+         VALUES ('req_orphan_partial', '[]', $1, $1)`,
+      [nowIso],
+    )
+    const partialPruned = pruneOrphanedRefusalEvidence(db, { nowIso })
+    assert.equal(partialPruned, 1)
+    assert.equal(getRefusalEvidence(db, 'req_orphan_partial'), null)
+    assert.ok(getRefusalEvidence(db, 'req_pinned'))
+    assert.ok(getRefusalEvidence(db, 'req_active'))
   })
 })
