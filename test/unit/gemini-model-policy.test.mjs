@@ -1708,3 +1708,38 @@ test('ultra model-name notation takes the same policy-row and implied-effort pat
   assert.equal(resolveCanonicalGeminiModelId('gemini-4-neon-ultra').isTiered, true)
   assert.equal(resolveCanonicalGeminiModelId('gemini-4-neon(ultra)').isTiered, false)
 })
+
+test('invalid thinking effort/budget/paren on Google models falls back to semantic auto instead of lowest tier or 404', () => {
+  const settings = makeMemorySettings()
+  setGeminiModelPolicyTestHooks({ settings })
+  try {
+    // Unrecognized effort falls back to semantic auto (`medium`), not lowest tier (`minimal`/`low`).
+    assert.equal(clampEffortToSupported('bogus', ['minimal', 'low', 'medium', 'high']), 'medium')
+    assert.equal(clampEffortToSupported('turbo', ['low', 'medium', 'high', 'xhigh']), 'medium')
+    // Valid out-of-range effort still clamps to nearest supported tier.
+    assert.equal(clampEffortToSupported('xhigh', ['low', 'medium', 'high']), 'high')
+    assert.equal(clampEffortToSupported('minimal', ['low', 'medium', 'high', 'xhigh']), 'low')
+
+    // Invalid parenthesized effort on Google Gemini model resolves via default/auto tier instead of returning null.
+    const available = ['gemini-4-neon-low', 'gemini-4-neon-medium', 'gemini-4-neon-high', 'gemini-4-neon-xhigh']
+    const resolvedInvalidParen = resolveUpstreamModel('gemini-4-neon(bogus)', available, { defaultEffort: 'medium' })
+    assert.equal(resolvedInvalidParen?.publicId, 'gemini-4-neon')
+    assert.equal(resolvedInvalidParen?.upstreamModel, 'gemini-4-neon-medium')
+    assert.equal(resolvedInvalidParen?.resolvedEffort, 'medium')
+
+    // resolveThinkingFormatForModel falls back to semantic auto on invalid effort, budget, or type.
+    for (const badInput of [
+      { effort: 'bogus' },
+      { budgetTokens: -99 },
+      { budgetTokens: 'not-a-number' },
+      { thinkingType: 'unknown_mode' },
+      { invalidFallback: true },
+    ]) {
+      const res = resolveThinkingFormatForModel('gemini-4-neon', badInput)
+      assert.equal(res.effectiveEffort, 'medium')
+      assert.deepEqual(res.thinkingConfig, { includeThoughts: true, thinkingLevel: 'medium' })
+    }
+  } finally {
+    setGeminiModelPolicyTestHooks(null)
+  }
+})

@@ -1951,42 +1951,133 @@ fn apply_gemini_generation_config(gc_val: &Value, req: &mut NormalizedFlatReques
         req.params.response_format = Some(Value::Object(fmt_obj));
     }
 
-    if let Some(tc) = gc
+    if let Some(raw_tc) = gc
         .get("thinkingConfig")
         .or_else(|| gc.get("thinking_config"))
-        .and_then(Value::as_object)
     {
-        if let Some(level) = tc
-            .get("thinkingLevel")
-            .or_else(|| tc.get("thinking_level"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let lower = level.to_ascii_lowercase();
-            req.params.effort = Some(CompactString::from(lower.as_str()));
-            req.params.thinking = ThinkingMode::Level {
-                level: CompactString::from(lower),
-            };
-        } else if let Some(budget) = tc
-            .get("thinkingBudget")
-            .or_else(|| tc.get("thinking_budget"))
-            .and_then(Value::as_i64)
-        {
-            if budget == 0 {
-                req.params.thinking = ThinkingMode::Disabled;
-            } else {
-                req.params.thinking = ThinkingMode::Enabled {
-                    budget_tokens: (budget > 0).then_some(budget.min(u32::MAX as i64) as u32),
-                    display: None,
-                };
-            }
-        } else if tc
+        let Some(tc) = raw_tc.as_object() else {
+            // Non-object `thinkingConfig` is malformed; fall back to semantic `auto`.
+            req.params.effort = Some(CompactString::const_new("auto"));
+            req.params.thinking = ThinkingMode::Adaptive { display: None };
+            return;
+        };
+        let include_thoughts = tc
             .get("includeThoughts")
             .or_else(|| tc.get("include_thoughts"))
-            .and_then(Value::as_bool)
-            == Some(true)
-        {
+            .and_then(Value::as_bool);
+        let raw_level = tc
+            .get("thinkingLevel")
+            .or_else(|| tc.get("thinking_level"))
+            .filter(|v| !v.is_null());
+        let raw_budget = tc
+            .get("thinkingBudget")
+            .or_else(|| tc.get("thinking_budget"))
+            .filter(|v| !v.is_null());
+
+        if let Some(level_val) = raw_level {
+            if let Some(level) = level_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let lower = level.to_ascii_lowercase();
+                let stripped = lower.strip_prefix("thinking_level_").unwrap_or(&lower);
+                match stripped {
+                    "none" | "off" | "disabled" | "0" => {
+                        req.params.effort = Some(CompactString::const_new("none"));
+                        req.params.thinking = ThinkingMode::Disabled;
+                    }
+                    "auto" | "adaptive" => {
+                        req.params.effort = Some(CompactString::const_new("auto"));
+                        req.params.thinking = ThinkingMode::Adaptive { display: None };
+                    }
+                    "minimal" | "min" => {
+                        req.params.effort = Some(CompactString::const_new("minimal"));
+                        req.params.thinking = ThinkingMode::Level {
+                            level: CompactString::const_new("minimal"),
+                        };
+                    }
+                    "low" => {
+                        req.params.effort = Some(CompactString::const_new("low"));
+                        req.params.thinking = ThinkingMode::Level {
+                            level: CompactString::const_new("low"),
+                        };
+                    }
+                    "medium" | "med" => {
+                        req.params.effort = Some(CompactString::const_new("medium"));
+                        req.params.thinking = ThinkingMode::Level {
+                            level: CompactString::const_new("medium"),
+                        };
+                    }
+                    "high" => {
+                        req.params.effort = Some(CompactString::const_new("high"));
+                        req.params.thinking = ThinkingMode::Level {
+                            level: CompactString::const_new("high"),
+                        };
+                    }
+                    "xhigh" | "extra_high" | "extra-high" | "max" | "ultra" => {
+                        let canon = if stripped == "max" { "max" } else { "xhigh" };
+                        req.params.effort = Some(CompactString::from(canon));
+                        req.params.thinking = ThinkingMode::Level {
+                            level: CompactString::from(canon),
+                        };
+                    }
+                    other => {
+                        if let Ok(budget) = other.parse::<i64>() {
+                            match budget.cmp(&0) {
+                                std::cmp::Ordering::Equal => {
+                                    req.params.effort = Some(CompactString::const_new("none"));
+                                    req.params.thinking = ThinkingMode::Disabled;
+                                }
+                                std::cmp::Ordering::Greater => {
+                                    req.params.thinking = ThinkingMode::Enabled {
+                                        budget_tokens: Some(budget.min(u32::MAX as i64) as u32),
+                                        display: None,
+                                    };
+                                }
+                                std::cmp::Ordering::Less => {
+                                    req.params.effort = Some(CompactString::const_new("auto"));
+                                    req.params.thinking = ThinkingMode::Adaptive { display: None };
+                                }
+                            }
+                        } else {
+                            // Unrecognized thinkingLevel string -> fall back to semantic `auto`.
+                            req.params.effort = Some(CompactString::const_new("auto"));
+                            req.params.thinking = ThinkingMode::Adaptive { display: None };
+                        }
+                    }
+                }
+            } else {
+                // Non-string or empty thinkingLevel -> fall back to semantic `auto`.
+                req.params.effort = Some(CompactString::const_new("auto"));
+                req.params.thinking = ThinkingMode::Adaptive { display: None };
+            }
+        } else if let Some(budget_val) = raw_budget {
+            if let Some(budget) = budget_val.as_i64() {
+                match budget.cmp(&0) {
+                    std::cmp::Ordering::Equal => {
+                        req.params.effort = Some(CompactString::const_new("none"));
+                        req.params.thinking = ThinkingMode::Disabled;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        req.params.thinking = ThinkingMode::Enabled {
+                            budget_tokens: Some(budget.min(u32::MAX as i64) as u32),
+                            display: None,
+                        };
+                    }
+                    std::cmp::Ordering::Less => {
+                        // `-1` (Gemini dynamic auto) or invalid `< -1` -> semantic `auto`.
+                        req.params.effort = Some(CompactString::const_new("auto"));
+                        req.params.thinking = ThinkingMode::Adaptive { display: None };
+                    }
+                }
+            } else {
+                // Non-integer thinkingBudget -> fall back to semantic `auto`.
+                req.params.effort = Some(CompactString::const_new("auto"));
+                req.params.thinking = ThinkingMode::Adaptive { display: None };
+            }
+        } else if include_thoughts == Some(false) {
+            req.params.effort = Some(CompactString::const_new("none"));
+            req.params.thinking = ThinkingMode::Disabled;
+        } else {
+            // `includeThoughts: true`, empty `{}`, or unknown-only keys -> semantic `auto`.
+            req.params.effort = Some(CompactString::const_new("auto"));
             req.params.thinking = ThinkingMode::Adaptive { display: None };
         }
     }
@@ -3118,5 +3209,106 @@ mod tests {
         assert!(s.contains("\"groundingMetadata\""));
         assert!(s.contains("\"webSearchQueries\""));
         assert!(s.contains("\"finishReason\":\"STOP\""));
+    }
+
+    #[test]
+    fn gemini_wire_parser_falls_back_to_auto_on_invalid_thinking_config_and_preserves_disable() {
+        let parser = GeminiWireParser::new(Some("gemini-4-neon".to_owned()), false);
+        let headers = HeaderMap::new();
+
+        for (label, tc_json) in [
+            ("non-object thinkingConfig", json!("bad")),
+            ("unknown thinkingLevel", json!({ "thinkingLevel": "turbo" })),
+            ("empty thinkingLevel", json!({ "thinkingLevel": "   " })),
+            ("non-string thinkingLevel", json!({ "thinkingLevel": 123 })),
+            (
+                "invalid negative thinkingBudget",
+                json!({ "thinkingBudget": -99 }),
+            ),
+            ("dynamic -1 thinkingBudget", json!({ "thinkingBudget": -1 })),
+            (
+                "non-integer thinkingBudget",
+                json!({ "thinkingBudget": "abc" }),
+            ),
+            ("empty thinkingConfig object", json!({})),
+            (
+                "explicit auto thinkingLevel",
+                json!({ "thinkingLevel": "auto" }),
+            ),
+        ] {
+            let raw = serde_json::to_vec(&json!({
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                "generationConfig": { "thinkingConfig": tc_json }
+            }))
+            .unwrap();
+            let norm = parser.parse_normalized(&raw, &headers).unwrap();
+            assert_eq!(
+                norm.params.thinking,
+                ThinkingMode::Adaptive { display: None },
+                "{label} must normalize to semantic auto (Adaptive)"
+            );
+            assert_eq!(
+                norm.params.effort.as_deref(),
+                Some("auto"),
+                "{label} must set effort to auto"
+            );
+        }
+
+        // Valid THINKING_LEVEL_* prefix and sibling null fallback
+        let raw_prefixed = serde_json::to_vec(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": { "thinking_config": { "thinking_level": "THINKING_LEVEL_HIGH" } }
+        }))
+        .unwrap();
+        let norm_prefixed = parser.parse_normalized(&raw_prefixed, &headers).unwrap();
+        assert_eq!(
+            norm_prefixed.params.thinking,
+            ThinkingMode::Level {
+                level: CompactString::const_new("high"),
+            }
+        );
+
+        let raw_null_sibling = serde_json::to_vec(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": { "thinkingConfig": { "thinkingLevel": null, "thinkingBudget": 4096 } }
+        }))
+        .unwrap();
+        let norm_null_sibling = parser
+            .parse_normalized(&raw_null_sibling, &headers)
+            .unwrap();
+        assert_eq!(
+            norm_null_sibling.params.thinking,
+            ThinkingMode::Enabled {
+                budget_tokens: Some(4096),
+                display: None,
+            }
+        );
+
+        // Explicit disable forms must remain Disabled, never falling back to auto.
+        for (label, tc_json) in [
+            ("thinkingLevel off", json!({ "thinkingLevel": "off" })),
+            (
+                "thinkingLevel disabled",
+                json!({ "thinkingLevel": "disabled" }),
+            ),
+            (
+                "thinkingLevel none",
+                json!({ "thinkingLevel": "THINKING_LEVEL_NONE" }),
+            ),
+            ("thinkingBudget 0", json!({ "thinkingBudget": 0 })),
+            ("includeThoughts false", json!({ "includeThoughts": false })),
+        ] {
+            let raw = serde_json::to_vec(&json!({
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                "generationConfig": { "thinkingConfig": tc_json }
+            }))
+            .unwrap();
+            let norm = parser.parse_normalized(&raw, &headers).unwrap();
+            assert_eq!(
+                norm.params.thinking,
+                ThinkingMode::Disabled,
+                "{label} must remain ThinkingMode::Disabled"
+            );
+        }
     }
 }

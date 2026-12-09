@@ -1981,16 +1981,29 @@ export function resolveThinkingFormatForModel(
   const rawType = String(input?.thinkingType || input?.type || '')
     .trim()
     .toLowerCase()
-  const rawEffortSignal = normalizeInboundEffortSignal(input?.effort ?? input?.explicitEffort ?? '')
+  const rawEffortInput = input?.effort ?? input?.explicitEffort
+  const hasRawEffortInput =
+    rawEffortInput !== undefined && rawEffortInput !== null && String(rawEffortInput).trim() !== ''
+  const rawEffortSignal = normalizeInboundEffortSignal(rawEffortInput ?? '')
   const rawImpliedSignal = normalizeInboundEffortSignal(
     input?.impliedEffort ?? extractImpliedModelEffort(input?.requestedModel || modelId) ?? '',
   )
-  const rawBudget =
-    input?.budgetTokens !== undefined && input?.budgetTokens !== null && Number.isFinite(Number(input.budgetTokens))
-      ? Number(input.budgetTokens)
-      : null
+  const hasRawBudgetInput = input?.budgetTokens !== undefined && input?.budgetTokens !== null
+  const parsedBudget = hasRawBudgetInput ? Number(input.budgetTokens) : null
+  const rawBudget = parsedBudget !== null && Number.isFinite(parsedBudget) ? parsedBudget : null
+  const hasInvalidBudget = hasRawBudgetInput && (rawBudget === null || rawBudget < -1)
+  const hasInvalidEffort = hasRawEffortInput && !rawEffortSignal
+  const hasInvalidType = Boolean(rawType && !['enabled', 'adaptive', 'disabled', 'off', 'none'].includes(rawType))
+  const hasInvalidInput = Boolean(
+    input?.invalidFallback === true || hasInvalidEffort || hasInvalidBudget || hasInvalidType,
+  )
   const hasExplicitInput = Boolean(
-    input?.disabled === true || rawType || rawEffortSignal || rawBudget !== null || input?.enabled === true,
+    input?.disabled === true ||
+      rawType ||
+      rawEffortSignal ||
+      rawBudget !== null ||
+      input?.enabled === true ||
+      hasInvalidInput,
   )
   const explicitDisabled =
     input?.disabled === true ||

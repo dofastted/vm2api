@@ -5639,18 +5639,26 @@ function normalizeThinkingAndEffortForAntigravity(body, { protocol, targetModel,
   const requiresAdaptive =
     claudeEntry?.capabilities?.requires_adaptive === true || claudeEntry?.params?.on_enabled === 'convert_to_adaptive'
 
+  const autoFallbackEffort = () => {
+    if (th.default_effort && th.default_effort !== 'off') return th.default_effort
+    if (th.supported_efforts.length > 0) return clampEffortToSupported('auto', th.supported_efforts)
+    return 'medium'
+  }
+
   const clampSupportedEffort = (rawVal) => {
-    if (typeof rawVal !== 'string' || !rawVal.trim()) return rawVal
+    if (typeof rawVal !== 'string' || !rawVal.trim()) return autoFallbackEffort()
     if (isDisableEffortString(rawVal)) return '__DISABLE__'
     const trimmedLower = rawVal.trim().toLowerCase()
     if (trimmedLower === 'auto' || trimmedLower === 'adaptive') {
-      return th.default_effort && th.default_effort !== 'off' ? th.default_effort : 'low'
+      return autoFallbackEffort()
     }
     if (trimmedLower === 'max' && th.supported_efforts.includes('max')) return 'max'
+    const normalized = normalizeGeminiEffortToken(trimmedLower)
+    if (!normalized) return autoFallbackEffort()
     if (th.supported_efforts.length > 0) {
-      return clampEffortToSupported(trimmedLower, th.supported_efforts)
+      return clampEffortToSupported(normalized, th.supported_efforts)
     }
-    return normalizeGeminiEffortToken(trimmedLower) || rawVal
+    return normalized
   }
 
   // Extract caller's effort signal before stripping unsupported effort fields
@@ -5835,8 +5843,8 @@ function normalizeThinkingAndEffortForAntigravity(body, { protocol, targetModel,
   }
 
   // 4. Normalize OpenAI `reasoning_effort`, `reasoning.effort`, and Responses `configuration_update`
-  if (typeof out.reasoning_effort === 'string' && out.reasoning_effort.trim()) {
-    if (!isDisableEffortString(out.reasoning_effort)) {
+  if (out.reasoning_effort !== undefined && out.reasoning_effort !== null) {
+    if (typeof out.reasoning_effort !== 'string' || !isDisableEffortString(out.reasoning_effort)) {
       const clamped = clampSupportedEffort(out.reasoning_effort)
       if (clamped && clamped !== '__DISABLE__' && clamped !== out.reasoning_effort) {
         touch()
@@ -5844,8 +5852,8 @@ function normalizeThinkingAndEffortForAntigravity(body, { protocol, targetModel,
       }
     }
   }
-  if (isPlainObj(out.reasoning) && typeof out.reasoning.effort === 'string' && out.reasoning.effort.trim()) {
-    if (!isDisableEffortString(out.reasoning.effort)) {
+  if (isPlainObj(out.reasoning) && out.reasoning.effort !== undefined && out.reasoning.effort !== null) {
+    if (typeof out.reasoning.effort !== 'string' || !isDisableEffortString(out.reasoning.effort)) {
       const clamped = clampSupportedEffort(out.reasoning.effort)
       if (clamped && clamped !== '__DISABLE__' && clamped !== out.reasoning.effort) {
         touch()
@@ -5894,14 +5902,43 @@ function normalizeThinkingAndEffortForAntigravity(body, { protocol, targetModel,
   }
   if (isPlainObj(out.generationConfig)) {
     const rawGc = out.generationConfig
-    const rawTc = rawGc.thinkingConfig ?? rawGc.thinking_config
-    if (isPlainObj(rawTc)) {
+    const rawTc = rawGc.thinkingConfig !== undefined ? rawGc.thinkingConfig : rawGc.thinking_config
+    const buildAutoTc = () => {
+      const autoEff = autoFallbackEffort()
+      if (th.mode === 'level') {
+        const allowed = th.allowed_levels.length ? th.allowed_levels : th.supported_efforts
+        const lvl = allowed.length ? clampEffortToSupported(autoEff, allowed) : autoEff || 'medium'
+        return { includeThoughts: true, thinkingLevel: lvl || 'medium' }
+      }
+      if (th.supports_budget) {
+        return {
+          includeThoughts: true,
+          thinkingBudget: thinkingBudgetFromEffort(autoEff || 'medium', {
+            minBudget: th.budget_range?.min ?? 0,
+            maxBudget: th.budget_range?.max ?? 24576,
+          }),
+        }
+      }
+      return null
+    }
+    if (rawTc !== undefined && !isPlainObj(rawTc)) {
+      const autoTc = buildAutoTc()
+      touch()
+      const nextGc = { ...rawGc }
+      delete nextGc.thinking_config
+      if (autoTc) nextGc.thinkingConfig = autoTc
+      else delete nextGc.thinkingConfig
+      if (Object.keys(nextGc).length) out.generationConfig = nextGc
+      else delete out.generationConfig
+    } else if (isPlainObj(rawTc)) {
       let tcChanged = rawGc.thinking_config !== undefined
       const nextTc = {}
       const rawInc = rawTc.includeThoughts ?? rawTc.include_thoughts
-      const rawLvl = rawTc.thinkingLevel ?? rawTc.thinking_level
-      const rawBgt = rawTc.thinkingBudget ?? rawTc.thinking_budget
-      const numBgt = rawBgt != null && Number.isFinite(Number(rawBgt)) ? Math.round(Number(rawBgt)) : null
+      const rawLvl = rawTc.thinkingLevel !== undefined ? rawTc.thinkingLevel : rawTc.thinking_level
+      const rawBgt = rawTc.thinkingBudget !== undefined ? rawTc.thinkingBudget : rawTc.thinking_budget
+      const hasRawLvl = rawLvl !== undefined && rawLvl !== null
+      const hasRawBgt = rawBgt !== undefined && rawBgt !== null
+      const numBgt = hasRawBgt && Number.isFinite(Number(rawBgt)) ? Math.round(Number(rawBgt)) : null
       if (
         rawTc.include_thoughts !== undefined ||
         rawTc.thinking_level !== undefined ||
@@ -5910,7 +5947,7 @@ function normalizeThinkingAndEffortForAntigravity(body, { protocol, targetModel,
         tcChanged = true
       }
 
-      const lvlDisabled = rawLvl != null && isDisableEffortString(String(rawLvl))
+      const lvlDisabled = hasRawLvl && typeof rawLvl === 'string' && isDisableEffortString(rawLvl)
       const bgtDisabled = numBgt === 0
 
       if (th.mode === 'level') {
@@ -5921,15 +5958,20 @@ function normalizeThinkingAndEffortForAntigravity(body, { protocol, targetModel,
         } else {
           if (typeof rawInc === 'boolean') nextTc.includeThoughts = rawInc
           const allowed = th.allowed_levels.length ? th.allowed_levels : th.supported_efforts
-          if (typeof rawLvl === 'string' && rawLvl.trim()) {
-            const clamped = allowed.length
-              ? clampEffortToSupported(rawLvl, allowed)
-              : normalizeGeminiEffortToken(rawLvl) || 'low'
+          const autoEff = autoFallbackEffort()
+          const autoLvl = allowed.length ? clampEffortToSupported(autoEff, allowed) : autoEff || 'medium'
+          if (hasRawLvl) {
+            const normLvl = typeof rawLvl === 'string' ? normalizeGeminiEffortToken(rawLvl) : ''
+            const clamped = normLvl ? (allowed.length ? clampEffortToSupported(normLvl, allowed) : normLvl) : autoLvl
             nextTc.thinkingLevel = clamped
             if (clamped !== rawLvl) tcChanged = true
           } else if (numBgt != null && numBgt > 0) {
             const mapped = effortFromThinkingBudget(numBgt)
-            nextTc.thinkingLevel = allowed.length ? clampEffortToSupported(mapped, allowed) : mapped || 'low'
+            nextTc.thinkingLevel = allowed.length ? clampEffortToSupported(mapped, allowed) : mapped || autoLvl
+            tcChanged = true
+          } else if (hasRawBgt || typeof rawInc !== 'boolean') {
+            nextTc.thinkingLevel = autoLvl
+            if (typeof rawInc !== 'boolean') nextTc.includeThoughts = true
             tcChanged = true
           }
           if (rawBgt !== undefined) tcChanged = true
@@ -5941,16 +5983,27 @@ function normalizeThinkingAndEffortForAntigravity(body, { protocol, targetModel,
           if (rawBgt !== 0 || rawLvl !== undefined) tcChanged = true
         } else {
           if (typeof rawInc === 'boolean') nextTc.includeThoughts = rawInc
+          const autoBudget = thinkingBudgetFromEffort(autoFallbackEffort() || 'medium', {
+            minBudget: th.budget_range?.min ?? 0,
+            maxBudget: th.budget_range?.max ?? 24576,
+          })
           if (numBgt != null && numBgt > 0) {
             const maxB = th.budget_range?.max ?? 24576
             const clampedB = Math.min(maxB, Math.max(1, numBgt))
             nextTc.thinkingBudget = clampedB
             if (clampedB !== rawBgt) tcChanged = true
-          } else if (typeof rawLvl === 'string' && rawLvl.trim()) {
-            nextTc.thinkingBudget = thinkingBudgetFromEffort(rawLvl, {
-              minBudget: th.budget_range?.min ?? 0,
-              maxBudget: th.budget_range?.max ?? 24576,
-            })
+          } else if (hasRawLvl) {
+            const normLvl = typeof rawLvl === 'string' ? normalizeGeminiEffortToken(rawLvl) : ''
+            nextTc.thinkingBudget = normLvl
+              ? thinkingBudgetFromEffort(normLvl, {
+                  minBudget: th.budget_range?.min ?? 0,
+                  maxBudget: th.budget_range?.max ?? 24576,
+                })
+              : autoBudget
+            tcChanged = true
+          } else if (hasRawBgt || typeof rawInc !== 'boolean') {
+            nextTc.thinkingBudget = autoBudget
+            if (typeof rawInc !== 'boolean') nextTc.includeThoughts = true
             tcChanged = true
           }
           if (rawLvl !== undefined) tcChanged = true

@@ -950,7 +950,11 @@ fn parse_responses_full(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if eff.eq_ignore_ascii_case("none") || eff.eq_ignore_ascii_case("off") {
+            if eff.eq_ignore_ascii_case("none")
+                || eff.eq_ignore_ascii_case("off")
+                || eff.eq_ignore_ascii_case("disabled")
+                || eff == "0"
+            {
                 req.params.thinking = ThinkingMode::Disabled;
             } else {
                 req.params.effort = Some(CompactString::from(eff));

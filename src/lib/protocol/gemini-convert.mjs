@@ -127,6 +127,7 @@ const GEN_READ_OR_BUILT = new Set([
   'responseSchema',
   'responseJsonSchema',
   'thinkingConfig',
+  'thinking_config',
   'imageConfig',
   'candidateCount',
 ])
@@ -805,14 +806,24 @@ function parseInboundModelSpec(rawModel, { allowLeadingModelsPrefix = false } = 
   let parenEffort = ''
   const pm = /\(([^()]+)\)$/.exec(work)
   if (pm && pm.index > 0) {
+    const stem = work.slice(0, pm.index)
     const rawEff = pm[1].trim()
     if (/^\d+$/.test(rawEff)) {
       parenEffort = effortFromBudget(Number(rawEff))
     } else {
       parenEffort = normalizeEffort(rawEff)
     }
-    if (!parenEffort) return { model: '', parenEffort: '' }
-    work = work.slice(0, pm.index)
+    if (!parenEffort) {
+      // Invalid parenthesized thinking suffix on a Google Gemini model falls back to semantic `auto`.
+      if (MODEL_RE.test(stem) && /^gemini-[a-z0-9]/i.test(stem)) {
+        parenEffort = 'auto'
+        work = stem
+      } else {
+        return { model: '', parenEffort: '' }
+      }
+    } else {
+      work = stem
+    }
   }
   if (/-latest$/i.test(work) && work.length > '-latest'.length) {
     work = work.replace(/-latest$/i, '')
@@ -1732,7 +1743,11 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
     }
   }
 
-  const gc = isPlainObject(body.generationConfig) ? body.generationConfig : null
+  const gc = isPlainObject(body.generationConfig)
+    ? body.generationConfig
+    : isPlainObject(body.generation_config)
+      ? body.generation_config
+      : null
   const generationConfig = {}
   const extraGenConfig = {}
   let thinking = null
@@ -1782,22 +1797,74 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
     if (Array.isArray(gc.stopSequences) && gc.stopSequences.length) {
       generationConfig.stopSequences = gc.stopSequences.map(String)
     }
-    if (isPlainObject(gc.thinkingConfig)) {
-      const tc = gc.thinkingConfig
-      const effort = !isEmptyEffortValue(tc.thinkingLevel)
-        ? normalizeEffort(tc.thinkingLevel)
-        : typeof tc.thinkingBudget === 'number'
-          ? effortFromBudget(tc.thinkingBudget)
-          : ''
-      if (tc.includeThoughts === false || effort === 'none' || tc.thinkingBudget === 0) {
-        hideThinking = true
-      }
-      thinking = {
-        enabled: effort !== 'none' && tc.thinkingBudget !== 0 && (Boolean(effort) || tc.includeThoughts === true),
-        disabled: effort === 'none' || tc.thinkingBudget === 0,
-        effort: effort && effort !== 'none' ? effort : '',
-        budgetTokens: typeof tc.thinkingBudget === 'number' ? tc.thinkingBudget : undefined,
-        includeThoughts: tc.includeThoughts !== false,
+    const rawTc = gc.thinkingConfig !== undefined ? gc.thinkingConfig : gc.thinking_config
+    if (rawTc !== undefined) {
+      if (!isPlainObject(rawTc)) {
+        thinking = {
+          enabled: true,
+          disabled: false,
+          effort: 'auto',
+          invalidFallback: true,
+          includeThoughts: true,
+        }
+      } else {
+        const tc = rawTc
+        const rawLevel = tc.thinkingLevel !== undefined ? tc.thinkingLevel : tc.thinking_level
+        const rawBudget = tc.thinkingBudget !== undefined ? tc.thinkingBudget : tc.thinking_budget
+        const rawInclude = tc.includeThoughts !== undefined ? tc.includeThoughts : tc.include_thoughts
+        const hasLevel = rawLevel !== undefined && rawLevel !== null
+        const hasBudget = rawBudget !== undefined && rawBudget !== null
+
+        let effort = ''
+        let budgetTokens
+        let invalidFallback = false
+        let disabled = false
+
+        if (hasLevel) {
+          const norm = !isEmptyEffortValue(rawLevel) ? normalizeEffort(rawLevel) : ''
+          if (norm) {
+            effort = norm
+            disabled = norm === 'none'
+          } else {
+            effort = 'auto'
+            invalidFallback = true
+          }
+        } else if (hasBudget) {
+          if (typeof rawBudget === 'number' && Number.isFinite(rawBudget)) {
+            if (rawBudget === 0) {
+              disabled = true
+              budgetTokens = 0
+            } else if (rawBudget > 0) {
+              effort = effortFromBudget(rawBudget)
+              budgetTokens = rawBudget
+            } else {
+              // `-1` (dynamic auto) or invalid `< -1` -> semantic `auto`.
+              effort = 'auto'
+              invalidFallback = rawBudget < -1
+            }
+          } else {
+            effort = 'auto'
+            invalidFallback = true
+          }
+        } else if (rawInclude === false) {
+          disabled = true
+        } else if (rawInclude !== true) {
+          // Empty `{}` or unknown keys only -> semantic `auto`.
+          effort = 'auto'
+          invalidFallback = true
+        }
+
+        if (rawInclude === false || disabled) {
+          hideThinking = true
+        }
+        thinking = {
+          enabled: !disabled && (Boolean(effort) || rawInclude === true),
+          disabled,
+          effort: !disabled && effort && effort !== 'none' ? effort : '',
+          budgetTokens,
+          invalidFallback,
+          includeThoughts: rawInclude !== false && !disabled,
+        }
       }
     }
     if (typeof gc.responseMimeType === 'string' && gc.responseMimeType.startsWith('application/json')) {
@@ -2209,19 +2276,31 @@ function parseOpenAIChatInbound(body, { headers }) {
   let thinking = null
   let hideThinking = false
   const rawGoogleTc = body.extra_body?.google?.thinking_config ?? body.extra_body?.google?.thinkingConfig
+  const hasRawGoogleTc = rawGoogleTc !== undefined && rawGoogleTc !== null
   const googleTc = isPlainObject(rawGoogleTc) ? rawGoogleTc : null
   const tcLevel = googleTc?.thinking_level ?? googleTc?.thinkingLevel
   const tcBudget = googleTc?.thinking_budget ?? googleTc?.thinkingBudget
   const tcInclude = googleTc?.include_thoughts ?? googleTc?.includeThoughts
-  const effort = normalizeEffort(
-    firstNonEmptyEffort(
-      tcLevel,
-      body.reasoning_effort,
-      body.reasoning?.effort,
-      body.output_config?.effort,
-      parenEffort,
-    ),
+  const rawEffortCandidate = firstNonEmptyEffort(
+    tcLevel,
+    body.reasoning_effort,
+    body.reasoning?.effort,
+    body.output_config?.effort,
+    parenEffort,
   )
+  const effort = normalizeEffort(rawEffortCandidate)
+  const hasInvalidEffortInput =
+    Boolean(rawEffortCandidate && !effort) ||
+    (body.reasoning_effort !== undefined &&
+      body.reasoning_effort !== null &&
+      typeof body.reasoning_effort !== 'string') ||
+    (body.reasoning?.effort !== undefined &&
+      body.reasoning?.effort !== null &&
+      typeof body.reasoning?.effort !== 'string') ||
+    (body.output_config?.effort !== undefined &&
+      body.output_config?.effort !== null &&
+      typeof body.output_config?.effort !== 'string') ||
+    (hasRawGoogleTc && !googleTc)
   if (body.reasoning?.summary === 'none' || tcInclude === false || effort === 'none') {
     hideThinking = true
   }
@@ -2238,8 +2317,17 @@ function parseOpenAIChatInbound(body, { headers }) {
     thinking = {
       enabled: budget !== 0,
       disabled: budget === 0,
-      effort: budget > 0 ? effortFromBudget(budget) : '',
-      budgetTokens: budget,
+      effort: budget > 0 ? effortFromBudget(budget) : budget < 0 ? 'auto' : '',
+      budgetTokens: budget >= 0 ? budget : undefined,
+      invalidFallback: budget < -1,
+      includeThoughts: !hideThinking,
+    }
+  } else if (tcBudget !== undefined && tcBudget !== null) {
+    thinking = {
+      enabled: true,
+      disabled: false,
+      effort: 'auto',
+      invalidFallback: true,
       includeThoughts: !hideThinking,
     }
   } else if (tcInclude === true) {
@@ -2251,14 +2339,36 @@ function parseOpenAIChatInbound(body, { headers }) {
     }
   } else if (isPlainObject(body.thinking)) {
     const type = String(body.thinking.type || '').toLowerCase()
-    const budget = Number(body.thinking.budget_tokens ?? body.thinking.budgetTokens)
-    const isDisabled = type === 'disabled'
+    const rawBudget = body.thinking.budget_tokens ?? body.thinking.budgetTokens
+    const budget = Number(rawBudget)
+    const isDisabled = type === 'disabled' || type === 'off' || type === 'none'
+    const isValidType = type === 'enabled' || type === 'adaptive'
+    const hasInvalidBudget = rawBudget !== undefined && rawBudget !== null && (!Number.isFinite(budget) || budget < 0)
+    const invalidThinking = !isDisabled && (!isValidType || hasInvalidBudget)
     if (isDisabled) hideThinking = true
     thinking = {
-      enabled: !isDisabled && (type === 'enabled' || type === 'adaptive'),
+      enabled: !isDisabled && (isValidType || invalidThinking),
       disabled: isDisabled,
-      effort: !isDisabled && Number.isFinite(budget) && budget > 0 ? effortFromBudget(budget) : '',
+      effort:
+        !isDisabled && Number.isFinite(budget) && budget > 0 ? effortFromBudget(budget) : invalidThinking ? 'auto' : '',
       budgetTokens: !isDisabled && Number.isFinite(budget) && budget > 0 ? budget : undefined,
+      invalidFallback: invalidThinking,
+      includeThoughts: !hideThinking,
+    }
+  } else if (body.thinking !== undefined && body.thinking !== null && typeof body.thinking !== 'boolean') {
+    thinking = {
+      enabled: true,
+      disabled: false,
+      effort: 'auto',
+      invalidFallback: true,
+      includeThoughts: !hideThinking,
+    }
+  } else if (hasInvalidEffortInput) {
+    thinking = {
+      enabled: true,
+      disabled: false,
+      effort: 'auto',
+      invalidFallback: true,
       includeThoughts: !hideThinking,
     }
   }
@@ -2871,16 +2981,24 @@ function parseOpenAIResponsesInbound(body, { headers }) {
 
   let thinking = null
   let hideThinking = false
-  const effort = normalizeEffort(
-    firstNonEmptyEffort(
-      configUpdateEffort,
-      body.reasoning?.effort,
-      body.reasoning_effort,
-      body.effort,
-      body.output_config?.effort,
-      parenEffort,
-    ),
+  const rawRespEffortCandidate = firstNonEmptyEffort(
+    configUpdateEffort,
+    body.reasoning?.effort,
+    body.reasoning_effort,
+    body.effort,
+    body.output_config?.effort,
+    parenEffort,
   )
+  const effort = normalizeEffort(rawRespEffortCandidate)
+  const hasInvalidRespEffort =
+    Boolean(rawRespEffortCandidate && !effort) ||
+    (body.reasoning?.effort !== undefined &&
+      body.reasoning?.effort !== null &&
+      typeof body.reasoning?.effort !== 'string') ||
+    (body.reasoning_effort !== undefined &&
+      body.reasoning_effort !== null &&
+      typeof body.reasoning_effort !== 'string') ||
+    (body.effort !== undefined && body.effort !== null && typeof body.effort !== 'string')
   if (body.reasoning?.summary === 'none' || body.reasoning?.generate_summary === 'none' || effort === 'none') {
     hideThinking = true
   }
@@ -2893,15 +3011,29 @@ function parseOpenAIResponsesInbound(body, { headers }) {
     }
   } else if (isPlainObject(body.thinking)) {
     const type = String(body.thinking.type || '').toLowerCase()
-    const budget = Number(body.thinking.budget_tokens ?? body.thinking.budgetTokens)
-    const isDisabled = type === 'disabled'
+    const rawBudget = body.thinking.budget_tokens ?? body.thinking.budgetTokens
+    const budget = Number(rawBudget)
+    const isDisabled = type === 'disabled' || type === 'off' || type === 'none'
+    const isValidType = type === 'enabled' || type === 'adaptive'
+    const hasInvalidBudget = rawBudget !== undefined && rawBudget !== null && (!Number.isFinite(budget) || budget < 0)
+    const invalidThinking = !isDisabled && (!isValidType || hasInvalidBudget)
     if (isDisabled) hideThinking = true
     thinking = {
-      type,
-      enabled: !isDisabled && (type === 'enabled' || type === 'adaptive'),
+      type: invalidThinking ? 'adaptive' : type,
+      enabled: !isDisabled && (isValidType || invalidThinking),
       disabled: isDisabled,
-      effort: !isDisabled && Number.isFinite(budget) && budget > 0 ? effortFromBudget(budget) : '',
+      effort:
+        !isDisabled && Number.isFinite(budget) && budget > 0 ? effortFromBudget(budget) : invalidThinking ? 'auto' : '',
       budgetTokens: !isDisabled && Number.isFinite(budget) && budget > 0 ? budget : undefined,
+      invalidFallback: invalidThinking,
+      includeThoughts: !hideThinking,
+    }
+  } else if (hasInvalidRespEffort) {
+    thinking = {
+      enabled: true,
+      disabled: false,
+      effort: 'auto',
+      invalidFallback: true,
       includeThoughts: !hideThinking,
     }
   }
@@ -3550,11 +3682,21 @@ function parseAnthropicInbound(body, { headers }) {
   let thinking = null
   let hideThinking = false
   let thinkingDisplay = null
-  const effort = normalizeEffort(firstNonEmptyEffort(midTurnEffort, body.output_config?.effort, parenEffort))
+  const rawAnthropicEffortCandidate = firstNonEmptyEffort(midTurnEffort, body.output_config?.effort, parenEffort)
+  const effort = normalizeEffort(rawAnthropicEffortCandidate)
+  const hasInvalidAnthropicEffort =
+    Boolean(rawAnthropicEffortCandidate && !effort) ||
+    (body.output_config?.effort !== undefined &&
+      body.output_config?.effort !== null &&
+      typeof body.output_config?.effort !== 'string')
   if (isPlainObject(body.thinking)) {
     const type = String(body.thinking.type || '').toLowerCase()
-    const budget = Number(body.thinking.budget_tokens)
-    const isDisabled = type === 'disabled' || effort === 'none'
+    const rawBudget = body.thinking.budget_tokens
+    const budget = Number(rawBudget)
+    const isDisabled = type === 'disabled' || type === 'off' || type === 'none' || effort === 'none'
+    const isValidType = type === 'enabled' || type === 'adaptive'
+    const hasInvalidBudget = rawBudget !== undefined && rawBudget !== null && (!Number.isFinite(budget) || budget < 0)
+    const invalidThinking = !isDisabled && (!isValidType || hasInvalidBudget || hasInvalidAnthropicEffort)
     if (isDisabled) {
       hideThinking = true
     } else if (body.thinking.display === 'omitted') {
@@ -3562,15 +3704,18 @@ function parseAnthropicInbound(body, { headers }) {
       thinkingDisplay = 'omitted'
     }
     thinking = {
-      enabled: !isDisabled && (type === 'enabled' || type === 'adaptive'),
+      enabled: !isDisabled && (isValidType || invalidThinking),
       disabled: isDisabled,
       effort:
         !isDisabled && effort && effort !== 'none'
           ? effort
           : !isDisabled && Number.isFinite(budget) && budget > 0
             ? effortFromBudget(budget)
-            : '',
+            : invalidThinking
+              ? 'auto'
+              : '',
       budgetTokens: !isDisabled && Number.isFinite(budget) && budget > 0 ? budget : undefined,
+      invalidFallback: invalidThinking,
       includeThoughts: !hideThinking,
     }
   } else if (effort) {
@@ -3579,6 +3724,17 @@ function parseAnthropicInbound(body, { headers }) {
       enabled: effort !== 'none',
       disabled: effort === 'none',
       effort: effort !== 'none' ? effort : '',
+      includeThoughts: !hideThinking,
+    }
+  } else if (
+    hasInvalidAnthropicEffort ||
+    (body.thinking !== undefined && body.thinking !== null && typeof body.thinking !== 'boolean')
+  ) {
+    thinking = {
+      enabled: true,
+      disabled: false,
+      effort: 'auto',
+      invalidFallback: true,
       includeThoughts: !hideThinking,
     }
   }
@@ -4294,7 +4450,7 @@ function pairFunctionTurns(contents, { responseKey = 'output' } = {}) {
   return out
 }
 
-export function buildThinkingConfig(ir, model, { defaultEffort = null, target = 'gemini' } = {}) {
+export function buildThinkingConfig(ir, model, { defaultEffort = undefined, target = 'gemini' } = {}) {
   const explicit = ir?.thinking || null
   const impliedEffort =
     extractImpliedModelEffort(ir?.requestedModel || '') ||
@@ -4309,6 +4465,7 @@ export function buildThinkingConfig(ir, model, { defaultEffort = null, target = 
       disabled: Boolean(explicit?.disabled || ir?.thinkingDisabled),
       effort: explicit?.effort || '',
       budgetTokens: explicit?.budgetTokens,
+      invalidFallback: Boolean(explicit?.invalidFallback),
       impliedEffort,
       requestedModel: ir?.requestedModel || model || ir?.model || '',
       includeThoughts,
