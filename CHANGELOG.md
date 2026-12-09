@@ -1,5 +1,25 @@
 # Changelog
 
+## 2.0.117 — 2026-12-09 · Rust 网关补齐 Anthropic 与 Google 跨号切换重置及后续轮次持续净化（#3665）
+
+- **Rust 网关 Anthropic 与 Google 跨号切换重置及第 N+1 轮持续净化**（#3665）：
+  - 改前：`gateway-upstream` / `gateway-sanitize` / `gateway-platform` 未将 `scheduler-core` 产出的 `sticky_generation > 1` / `reset_generation > 0` 接入持续净化状态（且 `unbind_session_stick_for_node` 误删 `session_latest_stick`），导致切号后第 N+1 轮 `slot_switched` / `needs_signature_strip` 归零、历史旧号内容回流；Anthropic 侧跨轮切号（`attempt == 1`）不剥未知 owner 签名、`official_cc_passthrough` 切号不重置 `session_id`、`passthrough` 模式第 N+1 轮回退原 `session_id`、无 `fingerprint_machine_id` 时不做 `toolu_*` 混淆；Google 侧缺少 `thoughtSignature` 归属追踪、切号未移除 `thought: true` 思考块、`ApiDirect(Gemini)` 切号不剥签名、未发送 `x-craggemini-session-reset: 1` 且未纳入 `reset_generation`、未清理入站关联字段与映射显式工具 ID。
+  - 改后：在 `SlotContext` 新增 `session_purified` / `reset_generation`，`unbind_session_stick_for_node` 保留 `session_latest_stick`，`unified.rs` 基于 `sticky_switched || sticky_generation > 1 || reset_generation > 0` 持续置位 `session_purified` / `needs_signature_strip` 并隔离 `SanitizerPrefixCache` key 与 `GeminiCrag` 工具续接绑定；Anthropic 侧移除未知 owner 签名剥离的 `attempt > 1` / `!is_api_direct` 限制、放通切号 `session_id` 重建并在 `passthrough` 模式第 N+1 轮保持净化后 `session_id` / metadata 与账号级 Feistel `toolu_*` 映射；Google 侧新增进程内 `GEMINI_SIG_OWNERS` 归属注册表（覆盖 `GeminiCrag` 与 `ApiDirect(Gemini)`），切号及后续轮次整块移除外账号/未知 owner 的 `thought: true` 与 `thoughtSignature`（保留新账号已验证签名），切号当轮发 `x-craggemini-session-reset: 1` 并将 `reset_generation` 纳入 `conversation_id`，同时清理 `cachedContent` / 会话句柄 / 无效 `previous_response_id` 并按 `gemini:<account_id>` 双向映射显式非合成工具 ID。
+  - 验证：WSL Rust 1.86.0 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace --locked`（756 passed, 0 failed）通过，GitHub Actions `rust` 与 `ci` 全绿；手破验证临时将 `session_purified` 退回为 `sticky_switched` 后，经 `FailoverRunner::execute_unified` 的 3 轮切号 E2E 用例在 Turn 3 真实 FAIL，恢复后 PASS。
+- **未验证**：
+  - OpenAI / Codex 链路未在本次改动范围内；`CRAG` 与 `CRAGGemini` 闭源内核经核对已原生支持 `x-craggemini-session-reset: 1` 与重置会话契约，无需重发闭源二进制；Node/Web 代码未改动；生产 `ph24` 实机部署验证待发版上线后执行。
+
+## 2.0.116 — 2026-12-09 · Codex Responses 流保活改发 `response.in_progress` 事件（#3649，接管 #3522）
+
+- **Codex Responses 流保活**（#3649，接管 #3522，作者 tianbocheng）：
+  - 改前：Codex 的流空闲计时器只算 SSE 事件，不算注释行；Responses 流在上游长时间无内容时，网关只发 `: keepalive` 注释，Codex 约 300 秒后断开并整轮重试。
+  - 改后：只对“协议 `openai.responses` 且 User-Agent 以 `codex` 开头”的流发不带 `response` 负载的 `response.in_progress` 事件（Node `stream-keepalive.mjs` 与 Rust `gateway-proto` 同口径）；Rust 转换编码器在 SSE / 原生 WS 下输出相应格式的事件，沿用递增的 `sequence_number`，终止后不再发；其它协议与客户端保持原有注释保活。接管新增 1 条用例，钉住转换编码器把入站 User-Agent 传到 Responses 编码器。
+  - 影响提示：它不是新事件类型，是重复发送已有的 `response.in_progress` 且不带 `response`；Node 侧也不带 `sequence_number`，可能出现在 `response.created` 之前；冒用 `codex` UA 且强校验事件序列的第三方客户端可能受影响。
+  - 已知缺口：没有复现“Codex 忽略该事件、只用它重置空闲计时器”，作者的 320 秒回放用 Rust 编码器导出的固定帧在本地模拟接口上做的，不是完整网关部署；`unified.rs` 原始流 watcher 对 Responses 目前是死代码（该分支只对 Anthropic 入站开放）。手破 10 项全部被拦下。
+- **验证**：
+  - 验证树为 `origin/dev` `7ff0ac67fc4ff3ce0f2f4bfdac0053118277a2ee` 再合入这个 PR（无冲突，7 个文件 +297/-7）：`cargo fmt --check`、`clippy --workspace -D warnings` 通过，`cargo test --workspace --locked` 750 个通过；`stream-keepalive.test.mjs` 20/20；`npm run test:ci` 13 个核心文件通过。
+  - 未验证：完整网关部署上的 Codex 回放；`ph24`；Node 22 容器复跑；Go 未改动。
+
 ## 2.0.115 — 2026-12-09 · Rust 推理数据面补齐 Gemini 工具续接折叠、Telegram 账号汇总精简（#3659, #3656）
 
 - **Rust 推理数据面补齐 Gemini 工具续接折叠**（#3659）：

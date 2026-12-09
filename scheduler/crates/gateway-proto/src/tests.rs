@@ -4166,3 +4166,42 @@ fn spec_registry_prefers_protocol_spec_json_falls_back_to_current_spec_and_fails
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn codex_responses_keepalive_is_scoped_to_protocol_and_user_agent() {
+    let state = KeepaliveState::default();
+    for ua in [
+        "codex/1",
+        "codex_cli_rs/1",
+        "codex-tui/1",
+        "codex_exec/1",
+        "codex_vscode/1",
+        "codex_chatgpt_desktop/1",
+        "Codex Desktop/1",
+        " codex/1",
+    ] {
+        assert!(should_use_codex_responses_keepalive(ua), "{ua}");
+        let frame = state.resolve_chunk("openai.responses", ua).unwrap();
+        assert_eq!(frame, build_codex_responses_keepalive());
+        assert_eq!(
+            &frame[..],
+            b"event: response.in_progress\ndata: {\"type\":\"response.in_progress\"}\n\n"
+        );
+        assert_eq!(
+            state.resolve_chunk("openai.chat", ua).unwrap(),
+            build_comment_keepalive()
+        );
+        assert!(state.resolve_chunk("google.gemini", ua).is_none());
+        assert_eq!(
+            resolve_raw_stream_keepalive("anthropic.messages", ua),
+            build_comment_keepalive()
+        );
+    }
+    for ua in ["", "my-codex-proxy/1", "codexfoo/1", "curl/1", "codex"] {
+        assert!(!should_use_codex_responses_keepalive(ua), "{ua}");
+        assert_eq!(
+            state.resolve_chunk("openai.responses", ua).unwrap(),
+            build_comment_keepalive()
+        );
+    }
+}

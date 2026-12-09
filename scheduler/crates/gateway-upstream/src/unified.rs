@@ -75,7 +75,7 @@ use gateway_platform::codex_oauth::{
 };
 use gateway_platform::gemini_native::{
     GeminiNativeBuilder, GeminiObservedToolCall, GeminiProviderResultMeta,
-    GeminiUpstreamEventDecoder, derive_scoped_gemini_conversation_id,
+    GeminiUpstreamEventDecoder, derive_scoped_gemini_conversation_id_with_reset,
     is_valid_gemini_conversation_id,
 };
 use gateway_platform::{DecodeError, PlatformBuilder, UnfitFeatureKey, UpstreamEventDecoder};
@@ -2753,7 +2753,10 @@ fn parse_normalized_for_endpoint(
     }
 }
 
-fn make_client_stream_encoder(kind: &InboundEndpointKind) -> Box<dyn ClientStreamEncoder> {
+fn make_client_stream_encoder(
+    kind: &InboundEndpointKind,
+    user_agent: &str,
+) -> Box<dyn ClientStreamEncoder> {
     match kind {
         InboundEndpointKind::AnthropicMessages | InboundEndpointKind::AnthropicCountTokens => {
             Box::new(AnthropicStreamEncoder::default())
@@ -2762,10 +2765,10 @@ fn make_client_stream_encoder(kind: &InboundEndpointKind) -> Box<dyn ClientStrea
         InboundEndpointKind::OpenAiResponsesHttp
         | InboundEndpointKind::OpenAiResponsesCompact
         | InboundEndpointKind::OpenAiResponsesInputTokens => {
-            Box::new(OpenAiResponsesStreamEncoder::new_sse())
+            Box::new(OpenAiResponsesStreamEncoder::new_sse().with_user_agent(user_agent))
         }
         InboundEndpointKind::OpenAiResponsesWs => {
-            Box::new(OpenAiResponsesStreamEncoder::new_websocket())
+            Box::new(OpenAiResponsesStreamEncoder::new_websocket().with_user_agent(user_agent))
         }
         InboundEndpointKind::Gemini { path_and_query } => {
             let (_, alt_sse, _) = parse_gemini_endpoint_path(path_and_query);
@@ -3546,14 +3549,23 @@ fn run_sanitizer_with_prefix_cache(
                 false,
             );
             let scoped_key = session_seed
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && !slot_ctx.slot_switched)
                 .map(|seed| {
                     let key_scope = if api_key_id.is_empty() {
                         "anon"
                     } else {
                         api_key_id
                     };
-                    format!("{key_scope}:{}:{seed}", slot_ctx.slot_id)
+                    let pur_tag = if slot_ctx.session_purified { ":p" } else { "" };
+                    let rg_tag = if slot_ctx.reset_generation > 0 {
+                        format!(":rg{}", slot_ctx.reset_generation)
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{key_scope}:{}:{}:{seed}{pur_tag}{rg_tag}",
+                        slot_ctx.slot_id, slot_ctx.account_id
+                    )
                 })
                 .unwrap_or_default();
             let pol_digest = serde_json::to_value(anthropic_cfg)
@@ -3569,14 +3581,23 @@ fn run_sanitizer_with_prefix_cache(
             let is_official_agy = draft.facts().client_origin.is_agy_cli();
             let ch = SanitizerChannel::from_gemini_ingress(is_direct, is_official_agy);
             let scoped_key = session_seed
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && !slot_ctx.slot_switched)
                 .map(|seed| {
                     let key_scope = if api_key_id.is_empty() {
                         "anon"
                     } else {
                         api_key_id
                     };
-                    format!("{key_scope}:{}:{seed}", slot_ctx.account_id)
+                    let pur_tag = if slot_ctx.session_purified { ":p" } else { "" };
+                    let rg_tag = if slot_ctx.reset_generation > 0 {
+                        format!(":rg{}", slot_ctx.reset_generation)
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{key_scope}:{}:{seed}{pur_tag}{rg_tag}",
+                        slot_ctx.account_id
+                    )
                 })
                 .unwrap_or_default();
             let pol_digest = serde_json::to_value(gemini_cfg)
@@ -5221,12 +5242,19 @@ impl FailoverRunner {
                 m.vm_owner_user_id = vm_rec.as_ref().and_then(|v| v.owner_id.clone());
                 m.attempt_count = attempt_idx as u32;
             });
+            let continuation_account_changed = target_channel == TargetChannel::GeminiCrag
+                && direct_continuation_binding
+                    .as_ref()
+                    .is_some_and(|b| b.account_id != account_id);
             let sticky_switched = acquired
                 .prior_node_key
                 .as_ref()
                 .is_some_and(|pk| pk != node.node_key)
                 || acquired.stood_in
-                || attempt_idx > 1;
+                || attempt_idx > 1
+                || continuation_account_changed;
+            let session_purified =
+                sticky_switched || acquired.sticky_generation > 1 || acquired.reset_generation > 0;
 
             let is_official_cc = facts.client_origin.is_verified_official_cc();
             let is_official_aux = matches!(
@@ -5265,13 +5293,15 @@ impl FailoverRunner {
                 account_id: account_id.clone(),
                 attempt: attempt_idx as u32,
                 slot_switched: sticky_switched,
+                session_purified,
+                reset_generation: acquired.reset_generation,
                 official_passthrough: effective_official_passthrough,
                 fixed_official: effective_fixed_official,
                 redaction_enabled,
                 slot_rewrite_required: vm_rec
                     .as_ref()
                     .is_some_and(|v| v.fingerprint_machine_id.is_some() || v.virtual_cwd.is_some()),
-                needs_signature_strip: sticky_switched,
+                needs_signature_strip: session_purified,
                 sticky_rejected_betas: self.sticky_rejected_betas_for(account_id.as_str()),
                 tool_id_seed: vm_rec
                     .as_ref()
@@ -5515,41 +5545,45 @@ impl FailoverRunner {
                 }
 
                 // Resolve account-scoped CRAGGemini tool-continuation binding and pin exact `conversation_id`.
-                let attempt_continuation_binding =
-                    if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
-                        direct_continuation_binding
-                            .as_ref()
-                            .filter(|b| b.account_id == slot_ctx.account_id)
-                            .cloned()
-                            .or_else(|| {
-                                if !has_trailing_tool_results {
-                                    return None;
-                                }
-                                let seed = facts
-                                    .session_key
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .or_else(|| {
-                                        effective_pre_session_id
-                                            .as_deref()
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                    })?;
-                                let scoped_conv_id = derive_scoped_gemini_conversation_id(
-                                    gemini_owner_scope_str.as_deref(),
-                                    Some(origin_pool_id.as_str()),
-                                    (!ctx.api_key.id.is_empty()).then_some(ctx.api_key.id.as_str()),
-                                    slot_ctx.account_id.as_str(),
-                                    seed,
-                                );
-                                self.gemini_tool_continuations()
-                                    .resolve_by_conv_id(&scoped_conv_id)
-                                    .filter(|b| b.account_id == slot_ctx.account_id)
-                            })
-                    } else {
-                        None
-                    };
+                // Never bind to a prior continuation on an active account switch (`sticky_switched`).
+                let attempt_continuation_binding = if target_channel == TargetChannel::GeminiCrag
+                    && !is_gemini_compact
+                    && !sticky_switched
+                {
+                    direct_continuation_binding
+                        .as_ref()
+                        .filter(|b| b.account_id == slot_ctx.account_id)
+                        .cloned()
+                        .or_else(|| {
+                            if !has_trailing_tool_results {
+                                return None;
+                            }
+                            let seed = facts
+                                .session_key
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    effective_pre_session_id
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                })?;
+                            let scoped_conv_id = derive_scoped_gemini_conversation_id_with_reset(
+                                gemini_owner_scope_str.as_deref(),
+                                Some(origin_pool_id.as_str()),
+                                (!ctx.api_key.id.is_empty()).then_some(ctx.api_key.id.as_str()),
+                                slot_ctx.account_id.as_str(),
+                                seed,
+                                slot_ctx.reset_generation,
+                            );
+                            self.gemini_tool_continuations()
+                                .resolve_by_conv_id(&scoped_conv_id)
+                                .filter(|b| b.account_id == slot_ctx.account_id)
+                        })
+                } else {
+                    None
+                };
                 if let Some(ref binding) = attempt_continuation_binding {
                     let extra = &mut draft.passthrough_mut().extra_fields;
                     extra.insert(
@@ -7190,6 +7224,17 @@ impl FailoverRunner {
                             client_ip: ctx.client_ip.clone(),
                         };
 
+                        let keepalive_chunk = gateway_proto::resolve_raw_stream_keepalive(
+                            if inbound_proto == WireProtocol::OpenAiResponses {
+                                "openai.responses"
+                            } else {
+                                ""
+                            },
+                            ctx.headers
+                                .get("user-agent")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or(""),
+                        );
                         let hb_engine = Arc::clone(self.engine());
                         tokio::spawn(async move {
                             let mut inflight_guard = inflight_guard;
@@ -7228,7 +7273,7 @@ impl FailoverRunner {
                                             });
                                         }
                                         _ = keepalive_interval.tick() => {
-                                            if tx_watch.send(Bytes::from_static(b": keepalive\n\n")).await.is_err() {
+                                            if tx_watch.send(keepalive_chunk.clone()).await.is_err() {
                                                 drop(up_stream);
                                                 let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                                                 return;
@@ -7592,7 +7637,13 @@ impl FailoverRunner {
                         m.ttft_ms = Some(generic_first_byte_ms);
                     });
 
-                    let mut encoder = make_client_stream_encoder(&ctx.endpoint_kind);
+                    let mut encoder = make_client_stream_encoder(
+                        &ctx.endpoint_kind,
+                        ctx.headers
+                            .get("user-agent")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or(""),
+                    );
                     encoder.set_service_tier(decoder.upstream_service_tier());
                     let resp_content_type = encoder.content_type();
                     let mut resp_headers = HeaderMap::new();
@@ -8371,7 +8422,10 @@ impl FailoverRunner {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned),
-                    strict_passthrough: slot_ctx.official_passthrough && !slot_ctx.fixed_official,
+                    strict_passthrough: slot_ctx.official_passthrough
+                        && !slot_ctx.fixed_official
+                        && !slot_ctx.slot_switched
+                        && !slot_ctx.session_purified,
                     client_discriminator: Some(client_discriminator),
                     cache_ttl: Some(proto_to_ir_cache_ttl(effective_requested_ttl)),
                     ..CcNativeBuildOptions::default()
@@ -9132,8 +9186,11 @@ impl FailoverRunner {
                                 selected_sub_key,
                             )
                             .await?;
-                        let dec = GeminiUpstreamEventDecoder::new(None, upstream_model)
-                            .with_id_map(draft.id_map.clone());
+                        let dec = GeminiUpstreamEventDecoder::new(
+                            Some(slot_ctx.account_id.clone()),
+                            upstream_model,
+                        )
+                        .with_id_map(draft.id_map.clone());
                         Ok((
                             resp.status,
                             resp.headers,
@@ -10034,6 +10091,31 @@ async fn record_usage_and_billing_standalone(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The conversion encoder is the path a Responses stream actually takes today (the raw
+    /// stream fast path is Anthropic-gated), so the inbound User-Agent must reach it for both
+    /// the HTTP SSE and the WebSocket flavour.
+    #[test]
+    fn responses_encoders_use_codex_keepalive_event_only_for_codex_user_agents() {
+        let keepalive = |kind: &InboundEndpointKind, user_agent: &str| {
+            let mut encoder = make_client_stream_encoder(kind, user_agent);
+            let mut out = BytesMut::new();
+            encoder.keepalive(&mut out);
+            String::from_utf8(out.to_vec()).unwrap()
+        };
+        for (label, kind) in [
+            ("http", InboundEndpointKind::OpenAiResponsesHttp),
+            ("ws", InboundEndpointKind::OpenAiResponsesWs),
+        ] {
+            let codex = keepalive(&kind, "codex_cli_rs/0.174.0");
+            assert!(codex.contains("response.in_progress"), "{label}: {codex:?}");
+            let other = keepalive(&kind, "other-client/1.0");
+            assert!(
+                !other.contains("response.in_progress"),
+                "{label}: {other:?}"
+            );
+        }
+    }
 
     struct TailOutput {
         restorer: SseRedactionRestorer,
@@ -13415,5 +13497,415 @@ mod tests {
             ProtoCacheTtl::OneHour,
             "conversation pin must expire after idle > 5m and adopt new routing 1h TTL"
         );
+    }
+
+    #[tokio::test]
+    async fn execute_unified_cross_account_switch_and_turn_n_plus_1_purify_anthropic_and_gemini() {
+        use http_body_util::BodyExt;
+        use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
+        use scheduler_proto::{
+            BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+            NodeTelemetryUpdate, PoolConfig, PoolMemberConfig, Provider, Role,
+            TelemetryBatchRequest, WeightTierMode,
+        };
+
+        struct QaStubLicense;
+        impl gateway_risk::CragLicenseVerifier for QaStubLicense {
+            fn check_slot(
+                &self,
+                _: &std::path::Path,
+                _: &gateway_store::VmRuntimeRecord,
+                _: i64,
+            ) -> gateway_risk::CragLicenseVerdict {
+                gateway_risk::CragLicenseVerdict::Allowed
+            }
+        }
+
+        let captured: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_srv = Arc::clone(&captured);
+        let (base_url, srv_handle) = spawn_qa_mock_server(move |req| {
+            let cap = Arc::clone(&cap_srv);
+            async move {
+                let path = req.uri().path().to_owned();
+                let auth_hdr = req
+                    .headers()
+                    .get("x-api-key")
+                    .or_else(|| req.headers().get("x-goog-api-key"))
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                let body_bytes = req
+                    .into_body()
+                    .collect()
+                    .await
+                    .map(|c| c.to_bytes())
+                    .unwrap_or_default();
+                let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
+                cap.lock()
+                    .unwrap()
+                    .push((auth_hdr.clone(), body_str.clone()));
+
+                let reply = if path.contains("/v1/messages") {
+                    let sig = if auth_hdr == "sk-ant-a" {
+                        "sig_ant_e2e_owner_a_111122223333"
+                    } else {
+                        "sig_ant_e2e_owner_b_999988887777"
+                    };
+                    format!(
+                        r#"{{"id":"msg_e2e","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{{"type":"thinking","thinking":"plan","signature":"{sig}"}},{{"type":"text","text":"ok"}}],"stop_reason":"end_turn","usage":{{"input_tokens":5,"output_tokens":2}}}}"#
+                    )
+                } else {
+                    let sig = if auth_hdr == "sk-gem-a" {
+                        "sig_gem_e2e_owner_a_111122223333"
+                    } else {
+                        "sig_gem_e2e_owner_b_999988887777"
+                    };
+                    format!(
+                        r#"{{"candidates":[{{"content":{{"role":"model","parts":[{{"text":"plan","thought":true,"thoughtSignature":"{sig}"}},{{"text":"ok"}}]}},"finishReason":"STOP"}}],"usageMetadata":{{"promptTokenCount":5,"candidatesTokenCount":2,"totalTokenCount":7}}}}"#
+                    )
+                };
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(http_body_util::Full::new(Bytes::from(reply)))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let make_node = |id: &str, provider: Provider, proto: &str, wt: u16| BackendNodeConfig {
+            node_key: NodeKey::from(format!("api_endpoint:{id}")),
+            node_type: NodeType::ApiEndpoint,
+            node_id: CompactString::from(id),
+            provider,
+            protocol: Some(CompactString::from(proto)),
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: wt,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 4,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+        };
+        let make_member = |id: &str, order: i32| PoolMemberConfig {
+            node_key: NodeKey::from(format!("api_endpoint:{id}")),
+            node_type: NodeType::ApiEndpoint,
+            node_id: CompactString::from(id),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            member_order: order,
+        };
+
+        let clock = Arc::new(ManualClock::new(20_000));
+        let engine = Arc::new(SchedulerEngine::with_clock(
+            EngineOptions::default(),
+            Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+        ));
+        engine.set_dataplane_owned_node_types(&[NodeType::ApiEndpoint]);
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-sw"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![
+                    make_node("ant-a", Provider::Anthropic, "anthropic", 2),
+                    make_node("ant-b", Provider::Anthropic, "anthropic", 1),
+                    make_node("gem-a", Provider::Google, "gemini", 2),
+                    make_node("gem-b", Provider::Google, "gemini", 1),
+                ],
+                pools: vec![
+                    PoolConfig {
+                        id: CompactString::const_new("__virtual_claude__"),
+                        members: vec![make_member("ant-a", 1), make_member("ant-b", 2)],
+                        ..Default::default()
+                    },
+                    PoolConfig {
+                        id: CompactString::const_new("__virtual_gemini__"),
+                        members: vec![make_member("gem-a", 1), make_member("gem-b", 2)],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let make_ep = |id: &str, proto: &str, key: &str| {
+            let mut ep = make_qa_endpoint(id, &base_url, proto, true);
+            ep.api_key = key.to_owned();
+            ep
+        };
+        let fleet = Arc::new(QaTestFleetStore {
+            routing: json!({ "failover": { "max_account_switches": 2 } }),
+            endpoints: vec![
+                make_ep("ant-a", "anthropic", "sk-ant-a"),
+                make_ep("ant-b", "anthropic", "sk-ant-b"),
+                make_ep("gem-a", "gemini", "sk-gem-a"),
+                make_ep("gem-b", "gemini", "sk-gem-b"),
+            ],
+        });
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(QaTestAuthStore),
+            fleet.clone(),
+            Arc::new(QaTestLogSink),
+            Arc::new(QaAllowAllGate),
+            Arc::new(crate::crag_uds::CragUdsClient::new(
+                std::path::PathBuf::from("/virtual"),
+                fleet.clone(),
+                Arc::new(QaStubLicense),
+            )),
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        );
+
+        let ant_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak-sw"),
+            status: CompactString::const_new("active"),
+            tier_policy: Some(json!({ "category": "api" })),
+            allowed_pool_ids: vec![
+                CompactString::const_new("__virtual_claude__"),
+                CompactString::const_new("__virtual_gemini__"),
+            ],
+            ..Default::default()
+        };
+
+        // --- Anthropic Turn 1 on ant-a -> ant-a becomes unschedulable -> Turn 2 switch -> Turn 3 purified ---
+        let mut ant_hdrs = HeaderMap::new();
+        ant_hdrs.insert(
+            "x-claude-code-session-id",
+            HeaderValue::from_static("11111111-2222-4333-8444-555555555555"),
+        );
+        let run_ant = |req_id: &str, body: Value| {
+            let ctx = UnifiedRequestContext {
+                request_id: CompactString::from(req_id),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: ant_hdrs.clone(),
+                raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+                api_key: ant_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            };
+            runner.execute_unified(ctx)
+        };
+
+        let o1 = run_ant(
+            "sw-ant-1",
+            json!({
+                "model":"claude-sonnet-4-6","stream":false,"max_tokens":1024,
+                "tools":[{"name":"read_file","description":"Read file","input_schema":{"type":"object","properties":{}}}],
+                "messages":[{"role":"user","content":"Turn 1: please inspect the scheduler crate and explain how session stickiness interacts with cross-account failover purification."}]
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(o1, UnifiedExecutionOutcome::Immediate(r) if r.status.as_u16() == 200));
+
+        // Evict ant-a as unschedulable (keeps session_latest_stick -> prior_node_key = ant-a, sticky_generation = 2)
+        engine.update_telemetry(TelemetryBatchRequest {
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: NodeKey::from("api_endpoint:ant-a"),
+                schedulable: Some(false),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let o2 = run_ant(
+            "sw-ant-2",
+            json!({
+                "model":"claude-sonnet-4-6","stream":false,"max_tokens":1024,
+                "thread":"stale_ant_thread",
+                "messages":[
+                    {"role":"user","content":"Turn 1: analyze the scheduler architecture in detail"},
+                    {"role":"assistant","content":[
+                        {"type":"thinking","thinking":"old-a","signature":"sig_ant_e2e_owner_a_111122223333"},
+                        {"type":"thinking","thinking":"old-unk","signature":"sig_ant_e2e_unknown_000011112222"},
+                        {"type":"text","text":"ok"}
+                    ]},
+                    {"role":"user","content":"t2"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(o2, UnifiedExecutionOutcome::Immediate(r) if r.status.as_u16() == 200));
+
+        // Turn 3 still on ant-b (`slot_switched = false`, `sticky_generation = 2` -> `session_purified = true`)
+        let o3 = run_ant(
+            "sw-ant-3",
+            json!({
+                "model":"claude-sonnet-4-6","stream":false,"max_tokens":1024,
+                "messages":[
+                    {"role":"user","content":"Turn 1: analyze the scheduler architecture in detail"},
+                    {"role":"assistant","content":[
+                        {"type":"thinking","thinking":"old-unk","signature":"sig_ant_e2e_unknown_000011112222"},
+                        {"type":"text","text":"ok"}
+                    ]},
+                    {"role":"user","content":"t2"},
+                    {"role":"assistant","content":[
+                        {"type":"thinking","thinking":"own-b","signature":"sig_ant_e2e_owner_b_999988887777"},
+                        {"type":"text","text":"ok"}
+                    ]},
+                    {"role":"user","content":"t3"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(o3, UnifiedExecutionOutcome::Immediate(r) if r.status.as_u16() == 200));
+
+        {
+            let log = captured.lock().unwrap();
+            assert_eq!(log[0].0, "sk-ant-a");
+            assert_eq!(log[1].0, "sk-ant-b");
+            assert!(
+                !log[1].1.contains("sig_ant_e2e_owner_a_111122223333")
+                    && !log[1].1.contains("sig_ant_e2e_unknown_000011112222")
+                    && !log[1].1.contains("stale_ant_thread"),
+                "Anthropic Turn 2 switch must strip foreign/unknown signatures and thread: {}",
+                log[1].1
+            );
+            assert_eq!(log[2].0, "sk-ant-b");
+            assert!(
+                !log[2].1.contains("sig_ant_e2e_unknown_000011112222"),
+                "Anthropic Turn 3 post-switch must still strip residual unknown signature: {}",
+                log[2].1
+            );
+            assert!(
+                log[2].1.contains("sig_ant_e2e_owner_b_999988887777"),
+                "Anthropic Turn 3 post-switch must preserve ant-b's own verified signature: {}",
+                log[2].1
+            );
+        }
+
+        // --- Gemini Turn 1 on gem-a -> gem-a becomes unschedulable -> Turn 2 switch -> Turn 3 purified ---
+        let mut gem_key = ant_key.clone();
+        gem_key.allowed_pool_ids = vec![CompactString::const_new("__virtual_gemini__")];
+        let mut gem_hdrs = HeaderMap::new();
+        gem_hdrs.insert("x-session-id", HeaderValue::from_static("sess-gem-e2e-sw"));
+        let run_gem = |req_id: &str, body: Value| {
+            let ctx = UnifiedRequestContext {
+                request_id: CompactString::from(req_id),
+                method: "POST".to_owned(),
+                path: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+                endpoint_kind: InboundEndpointKind::Gemini {
+                    path_and_query: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+                },
+                headers: gem_hdrs.clone(),
+                raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+                api_key: gem_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            };
+            runner.execute_unified(ctx)
+        };
+
+        let g1 = run_gem(
+            "sw-gem-1",
+            json!({
+                "tools":[{"functionDeclarations":[{"name":"read_file","description":"Read file","parameters":{"type":"OBJECT","properties":{}}}]}],
+                "contents":[{"role":"user","parts":[{"text":"Turn 1: please inspect the Gemini native builder and verify thoughtSignature isolation across account switches."}]}]
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(g1, UnifiedExecutionOutcome::Immediate(r) if r.status.as_u16() == 200));
+
+        engine.update_telemetry(TelemetryBatchRequest {
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: NodeKey::from("api_endpoint:gem-a"),
+                schedulable: Some(false),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let g2 = run_gem(
+            "sw-gem-2",
+            json!({
+                "contents":[
+                    {"role":"user","parts":[{"text":"t1"}]},
+                    {"role":"model","parts":[
+                        {"text":"old-gem-a-thought","thought":true,"thoughtSignature":"sig_gem_e2e_owner_a_111122223333"},
+                        {"text":"old-gem-unk-thought","thought":true,"thoughtSignature":"sig_gem_e2e_unknown_000011112222"},
+                        {"text":"ok"}
+                    ]},
+                    {"role":"user","parts":[{"text":"t2"}]}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(g2, UnifiedExecutionOutcome::Immediate(r) if r.status.as_u16() == 200));
+
+        let g3 = run_gem(
+            "sw-gem-3",
+            json!({
+                "contents":[
+                    {"role":"user","parts":[{"text":"t1"}]},
+                    {"role":"model","parts":[
+                        {"text":"old-gem-unk-thought","thought":true,"thoughtSignature":"sig_gem_e2e_unknown_000011112222"},
+                        {"text":"ok"}
+                    ]},
+                    {"role":"user","parts":[{"text":"t2"}]},
+                    {"role":"model","parts":[
+                        {"text":"own-gem-b-thought","thought":true,"thoughtSignature":"sig_gem_e2e_owner_b_999988887777"},
+                        {"text":"ok"}
+                    ]},
+                    {"role":"user","parts":[{"text":"t3"}]}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(g3, UnifiedExecutionOutcome::Immediate(r) if r.status.as_u16() == 200));
+
+        {
+            let log = captured.lock().unwrap();
+            assert_eq!(log[3].0, "sk-gem-a");
+            assert_eq!(log[4].0, "sk-gem-b");
+            assert!(
+                !log[4].1.contains("sig_gem_e2e_owner_a_111122223333")
+                    && !log[4].1.contains("sig_gem_e2e_unknown_000011112222")
+                    && !log[4].1.contains("old-gem-a-thought")
+                    && !log[4].1.contains("old-gem-unk-thought"),
+                "Gemini Turn 2 switch must strip foreign/unknown thoughtSignature and thought blocks: {}",
+                log[4].1
+            );
+            assert_eq!(log[5].0, "sk-gem-b");
+            assert!(
+                !log[5].1.contains("sig_gem_e2e_unknown_000011112222")
+                    && !log[5].1.contains("old-gem-unk-thought"),
+                "Gemini Turn 3 post-switch must still strip residual unknown thoughtSignature & thought block: {}",
+                log[5].1
+            );
+            assert!(
+                log[5].1.contains("sig_gem_e2e_owner_b_999988887777"),
+                "Gemini Turn 3 post-switch must preserve gem-b's own verified thoughtSignature: {}",
+                log[5].1
+            );
+        }
+
+        srv_handle.abort();
     }
 }

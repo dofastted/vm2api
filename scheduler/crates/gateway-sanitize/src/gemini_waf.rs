@@ -1733,7 +1733,97 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
         // AFTER `Place` so `AfterItem(idx)` indices remain exact!
         self.apply_post_processing(draft);
 
+        // Step F (Session-switch purification, aligned with Node `resetInboundRequestFeaturesForFailover`):
+        // When switching Google accounts or running on a post-switch purified session, strip stale
+        // caller correlation/cache fields and apply deterministic per-account Feistel tool-ID mapping
+        // for explicit non-synthetic tool IDs (`draft.id_map.set_tool_id_seed` enables symmetric restore).
+        if ctx.slot_switched || ctx.session_purified {
+            purify_gemini_session_for_slot(draft, ctx);
+        }
+
         Ok(())
+    }
+}
+
+const GEMINI_STALE_EXTRA_KEYS: &[&str] = &[
+    "cachedContent",
+    "cached_content",
+    "conversation_id",
+    "conversationId",
+    "session_id",
+    "sessionId",
+    "thread_id",
+    "threadId",
+    "prompt_cache_key",
+    "prompt_cache_retention",
+    "thread",
+    "diagnostics",
+    "_kinAccountId",
+    "extension",
+    "labels",
+    "client_metadata",
+    "client_request_id",
+    "safety_identifier",
+];
+
+fn purify_gemini_session_for_slot(draft: &mut AttemptDraft, ctx: &SlotContext) {
+    let has_items = !draft.items().is_empty();
+    let need_pt_clean = draft.passthrough().prompt_cache_key.is_some()
+        || (has_items && draft.passthrough().previous_response_id.is_some())
+        || GEMINI_STALE_EXTRA_KEYS
+            .iter()
+            .any(|k| draft.passthrough().extra_fields.contains_key(*k));
+    if need_pt_clean {
+        let pt = draft.passthrough_mut();
+        pt.prompt_cache_key = None;
+        if has_items {
+            pt.previous_response_id = None;
+        }
+        for key in GEMINI_STALE_EXTRA_KEYS {
+            pt.extra_fields.remove(*key);
+        }
+    }
+
+    let acct = ctx.account_id.trim();
+    if acct.is_empty() {
+        return;
+    }
+    let seed = format!("gemini:{acct}");
+    draft.id_map.set_tool_id_seed(&seed);
+
+    let mut pending: Vec<(usize, String, String)> = Vec::new();
+    for (idx, item) in draft.items().iter().enumerate() {
+        match &item.block {
+            FlatBlock::ToolCall { call_id, .. } | FlatBlock::ToolResult { call_id, .. } => {
+                let trimmed = call_id.trim();
+                if trimmed.is_empty()
+                    || gateway_proto::wire::gemini::is_synthetic_auto_call_id(trimmed)
+                {
+                    continue;
+                }
+                let mapped = gateway_proto::tool_id::map_tool_use_id_for_account(&seed, trimmed);
+                if mapped != trimmed {
+                    pending.push((idx, trimmed.to_owned(), mapped));
+                }
+            }
+            _ => {}
+        }
+    }
+    if !pending.is_empty() {
+        {
+            let items_mut = draft.items_mut();
+            for (idx, _, mapped_id) in &pending {
+                match &mut items_mut[*idx].block {
+                    FlatBlock::ToolCall { call_id, .. } | FlatBlock::ToolResult { call_id, .. } => {
+                        *call_id = mapped_id.clone();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (_, orig_id, mapped_id) in pending {
+            draft.id_map.record_tool_id(orig_id, mapped_id);
+        }
     }
 }
 
@@ -7908,5 +7998,149 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn gemini_waf_switch_purifies_stale_handles_and_maps_explicit_tool_ids_bijectively() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-3-pro",
+            true,
+        ));
+        req.passthrough.prompt_cache_key = Some("pck_old".to_owned());
+        req.passthrough.previous_response_id = Some("resp_old".to_owned());
+        req.passthrough.extra_fields.insert(
+            "cachedContent".to_owned(),
+            Value::String("cachedContents/old".to_owned()),
+        );
+        req.passthrough.extra_fields.insert(
+            "conversation_id".to_owned(),
+            Value::String("cs_old".to_owned()),
+        );
+        req.passthrough
+            .extra_fields
+            .insert("thread".to_owned(), Value::String("thr_old".to_owned()));
+        req.passthrough.extra_fields.insert(
+            "_kinAccountId".to_owned(),
+            Value::String("acct-old".to_owned()),
+        );
+        // Preserve gateway-internal keys injected by `unified.rs`.
+        req.passthrough.extra_fields.insert(
+            "request_id".to_owned(),
+            Value::String("req_keep".to_owned()),
+        );
+
+        let explicit_id = "call_A1B2C3D4E5F6G7H8J9K0LMNO";
+        let synthetic_id = "call_auto_1";
+        req.items.push(FlatItem::user_text(0, "Run tool"));
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolCall {
+                call_id: explicit_id.to_owned(),
+                name: "read_file".to_owned(),
+                args_json: r#"{"path":"x.rs"}"#.to_owned(),
+                signature: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolCall {
+                call_id: synthetic_id.to_owned(),
+                name: "ls".to_owned(),
+                args_json: "{}".to_owned(),
+                signature: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem {
+            turn_index: 2,
+            role: FlatRole::User,
+            block: FlatBlock::ToolResult {
+                call_id: explicit_id.to_owned(),
+                tool_name: Some("read_file".to_owned()),
+                output_text: "ok".to_owned(),
+                attachments: Vec::new(),
+                is_error: false,
+                loaded_tools: Vec::new(),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.after_parse();
+
+        let mut ctx = make_gemini_ctx();
+        ctx.account_id = CompactString::const_new("acct-gem-b");
+        ctx.slot_switched = true;
+        ctx.session_purified = true;
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        GeminiWafPreSanitizer::default()
+            .sanitize(&mut draft, &ctx)
+            .unwrap();
+
+        assert!(draft.passthrough().prompt_cache_key.is_none());
+        assert!(draft.passthrough().previous_response_id.is_none());
+        for removed in [
+            "cachedContent",
+            "conversation_id",
+            "thread",
+            "_kinAccountId",
+        ] {
+            assert!(
+                !draft.passthrough().extra_fields.contains_key(removed),
+                "stale key {removed} must be stripped on Gemini switch"
+            );
+        }
+        assert_eq!(
+            draft
+                .passthrough()
+                .extra_fields
+                .get("request_id")
+                .and_then(Value::as_str),
+            Some("req_keep"),
+            "gateway-injected request_id must be preserved"
+        );
+        assert_eq!(draft.id_map.tool_id_seed(), Some("gemini:acct-gem-b"));
+        let mapped_explicit = draft
+            .items()
+            .iter()
+            .find_map(|it| match &it.block {
+                FlatBlock::ToolCall { call_id, name, .. } if name == "read_file" => {
+                    Some(call_id.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_ne!(mapped_explicit, explicit_id);
+        assert_eq!(
+            draft.id_map.to_client_tool_id(&mapped_explicit),
+            explicit_id
+        );
+        let kept_synthetic = draft
+            .items()
+            .iter()
+            .find_map(|it| match &it.block {
+                FlatBlock::ToolCall { call_id, name, .. } if name == "ls" => Some(call_id.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            kept_synthetic, synthetic_id,
+            "synthetic ID-less Gemini tool calls must never be permuted"
+        );
     }
 }
