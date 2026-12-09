@@ -3,9 +3,7 @@ import { MAX_ACCOUNTS_PER_REQUEST, maxAccountsPerRequest } from '../core/config.
 import { isLocalCragEmptyReplaceUnsupportedError } from '../protocol/crag-print-prompt.mjs'
 import {
   classifyUpstreamResult,
-  FABLE_FAMILY_KEY,
   isFableModel,
-  normalizeModelKey,
   repairAnthropicRequest,
   shouldContinue,
 } from './upstream-error-policy.mjs'
@@ -408,44 +406,29 @@ function isZeroExecutionSlotBusyReason(reason) {
   return reason === 'slot_busy' || reason === 'runtime_queue_full' || reason === 'runtime_queue_timeout'
 }
 
-function resolvePolicyCooldownScope(policy, model = null) {
-  if (typeof policy?.cooldown_scope === 'string' && policy.cooldown_scope.trim()) {
-    return policy.cooldown_scope.trim()
-  }
-  if (typeof policy?.cooldownScope === 'string' && policy.cooldownScope.trim()) {
-    return policy.cooldownScope.trim()
-  }
-  if (policy?.reason === 'fable_rate_limited') {
-    return 'group:fable'
-  }
-  if (policy?.scope === 'model') {
-    const rawModel = typeof policy?.model === 'string' && policy.model.trim() ? policy.model.trim() : model
-    if (!rawModel) return null
-    if (String(rawModel).trim().toLowerCase() === FABLE_FAMILY_KEY) return 'group:fable'
-    return normalizeModelKey(rawModel) || null
-  }
-  return null
+// Only a Fable-window 429 (`7d_oi` rejected while 5h/7d are still allowed) is scoped below the
+// whole node: it must cool just the Fable family, not Opus/Sonnet/Haiku on the same slot (#3626).
+// Every other failure keeps the scheduler's default scope.
+function resolvePolicyCooldownScope(policy) {
+  return policy?.reason === 'fable_rate_limited' ? 'group:fable' : null
 }
 
-function failureToReleasePayload(report, outcomeOverride = null) {
+// `withRetryAfter: false` keeps the two release points that never reported `retry_after_sec`
+// (empty-hop retry and the first-attempt failure) exactly as they were.
+function failureToReleasePayload(report, { outcome = null, withRetryAfter = true } = {}) {
   return {
-    outcome: outcomeOverride || (report.error_class === 'timeout' ? 'timeout' : 'error'),
+    outcome: outcome || (report.error_class === 'timeout' ? 'timeout' : 'error'),
     http_status: report.http_status || undefined,
     error_class: report.error_class,
     error_signature: report.error_signature,
     error_message: report.error_message,
-    retry_after_sec: report.retry_after_sec,
+    ...(withRetryAfter ? { retry_after_sec: report.retry_after_sec } : {}),
     ...(report.cooldown_scope ? { cooldown_scope: report.cooldown_scope } : {}),
     ...(report.exit_id ? { exit_id: report.exit_id } : {}),
   }
 }
 
-export function buildRustFailureReport(
-  result,
-  policy,
-  error = null,
-  { selected = null, proxyPool = null, model = null } = {},
-) {
+export function buildRustFailureReport(result, policy, error = null, { selected = null, proxyPool = null } = {}) {
   const httpStatus = Number(result?.status ?? error?.status ?? 0) || 0
   const rawSub503 =
     httpStatus === 503 || httpStatus === 504
@@ -519,7 +502,7 @@ export function buildRustFailureReport(
         proxyPool,
       })
     : null
-  const cooldownScope = resolvePolicyCooldownScope(policy, model)
+  const cooldownScope = resolvePolicyCooldownScope(policy)
   return {
     http_status: httpStatus,
     error_class: errorClass,
@@ -2027,7 +2010,6 @@ export class FailoverRunner {
             const failureReport = buildRustFailureReport(result, policy, null, {
               selected,
               proxyPool: this.scheduler?.proxyPool || null,
-              model,
             })
             await releaseActiveLeaseNow(failureToReleasePayload(failureReport))
             return { ...result, ...attribution(), finalState: result?.terminalState || 'rejected', policy }
@@ -2050,7 +2032,6 @@ export class FailoverRunner {
             const failureReport = buildRustFailureReport(result, policy, null, {
               selected,
               proxyPool: this.scheduler?.proxyPool || null,
-              model,
             })
             await releaseActiveLeaseNow(failureToReleasePayload(failureReport))
             return { ...result, ...attribution(), finalState: result?.terminalState || 'rejected', policy }
@@ -2063,13 +2044,14 @@ export class FailoverRunner {
           const nextFailureReport = buildRustFailureReport(result, policy, null, {
             selected,
             proxyPool: this.scheduler?.proxyPool || null,
-            model,
           })
           const hopMs = Date.now() - attemptStarted
           if (isRetryableEmptyHop(policy)) {
             if (!emptyHopReleased(result) || pinVmId) {
               commitLocalFailureSideEffects({ selected, policy, result })
-              await releaseActiveLeaseNow(failureToReleasePayload(nextFailureReport, 'error'))
+              await releaseActiveLeaseNow(
+                failureToReleasePayload(nextFailureReport, { outcome: 'error', withRetryAfter: false }),
+              )
               return incompleteHopResult(result, policy, attribution())
             }
             this.retireOutboundSession(selected, stickyKey || resolvedSessionId)
@@ -2230,10 +2212,9 @@ export class FailoverRunner {
           const initialFailureReport = buildRustFailureReport(result, policy, error, {
             selected,
             proxyPool: this.scheduler?.proxyPool || null,
-            model,
           })
           if (committed || !shouldContinue(policy)) {
-            await releaseActiveLeaseNow(failureToReleasePayload(initialFailureReport))
+            await releaseActiveLeaseNow(failureToReleasePayload(initialFailureReport, { withRetryAfter: false }))
             return { ...result, ...attribution(), finalState: result.terminalState, policy }
           }
           try {
@@ -2251,7 +2232,6 @@ export class FailoverRunner {
           const failureReport = buildRustFailureReport(result, policy, error, {
             selected,
             proxyPool: this.scheduler?.proxyPool || null,
-            model,
           })
           const hopMs = Date.now() - attemptStarted
           const nextStep = await advanceOrRetrySame({

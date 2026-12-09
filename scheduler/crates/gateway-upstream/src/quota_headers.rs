@@ -777,7 +777,7 @@ pub fn apply_upstream_response_telemetry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::HeaderValue;
+    use http::{HeaderName, HeaderValue};
 
     #[test]
     fn parse_retry_after_sec_supports_http_date_imf_fixdate_rfc850_and_asctime() {
@@ -882,5 +882,69 @@ mod tests {
         assert_eq!(qh.quota_util_5h_pct, Some(0.0));
         assert_eq!(qh.quota_util_7d_pct, Some(55.0));
         assert_eq!(qh.resets_at_ms, Some(1_796_857_200_000));
+    }
+
+    #[test]
+    fn fable_7d_oi_rejected_together_with_5h_or_7d_stays_account_level() {
+        for (rejected_window, other_window, reset_5h, reset_7d, expected_reset_ms) in [
+            ("5h", "7d", "1796770000", "1797100000", 1_796_770_000_000),
+            ("7d", "5h", "1796770000", "1797100000", 1_796_770_000_000),
+        ] {
+            let mut headers = HeaderMap::new();
+            for (name, value) in [
+                (
+                    format!("anthropic-ratelimit-unified-{rejected_window}-status"),
+                    "rejected",
+                ),
+                (
+                    format!("anthropic-ratelimit-unified-{other_window}-status"),
+                    "allowed",
+                ),
+                ("anthropic-ratelimit-unified-5h-reset".to_owned(), reset_5h),
+                ("anthropic-ratelimit-unified-7d-reset".to_owned(), reset_7d),
+                (
+                    "anthropic-ratelimit-unified-7d_oi-status".to_owned(),
+                    "rejected",
+                ),
+                (
+                    "anthropic-ratelimit-unified-7d_oi-reset".to_owned(),
+                    "1796857200",
+                ),
+                (
+                    "anthropic-ratelimit-unified-representative-claim".to_owned(),
+                    "seven_day_overage_included",
+                ),
+            ] {
+                headers.insert(
+                    HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                    HeaderValue::from_str(value).unwrap(),
+                );
+            }
+            let cls = classify_upstream_http_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                Some(
+                    r#"{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited"}}"#,
+                ),
+                1_796_756_951_000,
+            );
+            assert_eq!(
+                cls.error_class,
+                ErrorClass::QuotaExhausted,
+                "{rejected_window}"
+            );
+            assert_eq!(
+                cls.reason.as_str(),
+                "account_quota_exhausted",
+                "{rejected_window}"
+            );
+            // The account-level reset (earliest of 5h/7d) still wins; 7d_oi must not stretch it.
+            let qh = to_scheduler_quota_headers(&headers).expect("quota headers present");
+            assert_eq!(
+                qh.resets_at_ms,
+                Some(expected_reset_ms),
+                "{rejected_window}"
+            );
+        }
     }
 }

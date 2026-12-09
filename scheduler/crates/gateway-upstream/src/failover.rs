@@ -66,6 +66,16 @@ pub const STREAM_IDLE_TIMEOUT_MIN_MS: u64 = 30_000;
 pub const STREAM_IDLE_TIMEOUT_MAX_MS: u64 = 3_600_000;
 pub const HEADER_KIN_SPEC_STRIPPED: &str = "x-kin-spec-stripped";
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// A 429 whose only rejected window is Fable's `7d_oi` (`classify_upstream_http_response` reason
+/// `fable_rate_limited`) must cool just the Fable family, never the whole node (#3626).
+fn is_fable_rate_limited(reason: &str) -> bool {
+    reason == "fable_rate_limited"
+}
+
+fn fable_cooldown_scope(reason: &str) -> Option<CompactString> {
+    is_fable_rate_limited(reason).then(|| CompactString::const_new("group:fable"))
+}
 const MAX_NON_STREAM_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TAIL_TEXT_BYTES: usize = 8 * 1024;
 const MAX_STICKY_BETA_ACCOUNTS: usize = 4096;
@@ -1239,7 +1249,7 @@ impl FailoverRunner {
                     Some(body_text.as_ref()),
                     now_ms,
                 );
-                let is_fable_scoped = class.reason.as_str() == "fable_rate_limited";
+                let is_fable_scoped = is_fable_rate_limited(class.reason.as_str());
                 let failure = FailureReport {
                     http_status: upstream.status.as_u16(),
                     error_class: class.error_class,
@@ -1247,8 +1257,7 @@ impl FailoverRunner {
                     error_message: Some(error_message_truncated.clone()),
                     retry_after_sec: class.retry_after_sec,
                     quota_headers,
-                    cooldown_scope: is_fable_scoped
-                        .then(|| CompactString::const_new("group:fable")),
+                    cooldown_scope: fable_cooldown_scope(class.reason.as_str()),
                     exit_id: exit_id.clone(),
                 };
 
@@ -4496,6 +4505,24 @@ mod keep_session_home_tests {
                 },
                 ..Default::default()
             },
+        }
+    }
+
+    #[test]
+    fn only_fable_rate_limited_reason_scopes_the_cooldown_to_group_fable() {
+        assert_eq!(
+            fable_cooldown_scope("fable_rate_limited").as_deref(),
+            Some("group:fable")
+        );
+        for other in [
+            "account_quota_exhausted",
+            "rate_limited_429",
+            "overloaded_529",
+            "fable_timeout",
+            "",
+        ] {
+            assert_eq!(fable_cooldown_scope(other), None, "{other}");
+            assert!(!is_fable_rate_limited(other), "{other}");
         }
     }
 

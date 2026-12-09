@@ -444,7 +444,6 @@ test('#3626: Fable 7d_oi 429 forwards cooldown_scope=group:fable across switchNo
       cooldownUntil: now + 100_249_000,
     },
     null,
-    { model: 'claude-fable-5-2' },
   )
   assert.equal(fableReport.error_class, 'quota_exhausted')
   assert.equal(fableReport.cooldown_scope, 'group:fable')
@@ -458,23 +457,20 @@ test('#3626: Fable 7d_oi 429 forwards cooldown_scope=group:fable across switchNo
       cooldownUntil: now + 3_600_000,
     },
     null,
-    { model: 'claude-fable-5-2' },
   )
   assert.equal(accountReport.error_class, 'quota_exhausted')
   assert.equal(accountReport.cooldown_scope, undefined)
 
-  const modelOnlyReport = buildRustFailureReport(
-    { status: 429, headers: {} },
-    {
-      scope: 'model',
-      action: 'continue-and-cooldown',
-      reason: 'crag_opaque_429_model_cooldown',
-      cooldownUntil: now + 60_000,
-    },
-    null,
-    { model: 'claude-opus-5-5-20261001' },
-  )
-  assert.equal(modelOnlyReport.cooldown_scope, 'claude-opus-5-5-20261001')
+  // Other model-scoped policies keep the scheduler's default scope: a Fable timeout must not widen
+  // from the single model to the whole Fable family, and an Opus 429 must not get a lower-cased key.
+  for (const policy of [
+    { scope: 'model', action: 'continue-and-cooldown', reason: 'fable_timeout', model: 'fable' },
+    { scope: 'model', action: 'continue-and-cooldown', reason: 'opus_rate_limited', model: 'claude-Opus-5-5' },
+    { scope: 'model', action: 'continue-and-cooldown', reason: 'crag_opaque_429_model_cooldown' },
+  ]) {
+    const report = buildRustFailureReport({ status: 429, headers: {} }, policy, null)
+    assert.equal(report.cooldown_scope, undefined, policy.reason)
+  }
 
   // 1. Multi-node pool failover forwards cooldown_scope='group:fable' into switchNode
   const switchedPayloads = []
@@ -572,4 +568,84 @@ test('#3626: Fable 7d_oi 429 forwards cooldown_scope=group:fable across switchNo
   assert.equal(releasedPayloads[0].error_class, 'quota_exhausted')
   assert.equal(releasedPayloads[0].cooldown_scope, 'group:fable')
   assert.ok(releasedPayloads[0].retry_after_sec >= 100_000)
+})
+
+test('#3626: release points that never reported retry_after_sec keep omitting it, and carry no cooldown_scope', async () => {
+  const released = []
+  let leaseSeq = 0
+  const runtime = {
+    async acquireNode(params) {
+      const vmId = params.pinVmId || 'vm-max-1'
+      leaseSeq += 1
+      return {
+        lease_id: `ls-${vmId}-${leaseSeq}`,
+        selected_node: {
+          node_key: `claude_vm:${vmId}`,
+          node_type: 'claude_vm',
+          node_id: vmId,
+          provider: 'anthropic',
+        },
+      }
+    },
+    async switchNode() {
+      throw new Error('switchNode must not be reached on a pinned request')
+    },
+    async commitLease() {
+      return { ok: true, committed: true }
+    },
+    async releaseLease(leaseId, payload) {
+      released.push({ leaseId, ...payload })
+      return { ok: true, released: true }
+    },
+    hydrateCandidate({ selected_node }) {
+      return {
+        vmId: selected_node.node_id,
+        accountId: `acc-${selected_node.node_id}`,
+        nodeKey: selected_node.node_key,
+        vm: { id: selected_node.node_id },
+      }
+    },
+  }
+  const runner = new FailoverRunner({
+    scheduler: {},
+    schedulerRuntime: runtime,
+    config: { max_same_account_retries: 0, max_total_attempts: 2 },
+  })
+  const requestBody = { model: 'claude-opus-test', messages: [{ role: 'user', content: 'hi' }] }
+
+  // Empty 200 hop with a `Retry-After` header on a pinned slot: released without `retry_after_sec`.
+  await runner.run({
+    requestId: 'req-3626-empty-hop',
+    pinVmId: 'vm-max-1',
+    model: 'claude-opus-test',
+    requestBody,
+    callAttempt: async () => ({
+      ok: true,
+      status: 200,
+      committed: false,
+      headers: { 'retry-after': '120' },
+      body: { type: 'message', content: [] },
+    }),
+  })
+  assert.equal(released.length, 1)
+  assert.equal(released[0].error_signature, 'incomplete_assistant')
+  assert.equal('retry_after_sec' in released[0], false)
+  assert.equal('cooldown_scope' in released[0], false)
+
+  // A thrown error after the stream committed: released without `retry_after_sec`.
+  released.length = 0
+  await runner.run({
+    requestId: 'req-3626-initial-failure',
+    pinVmId: 'vm-max-1',
+    model: 'claude-opus-test',
+    requestBody,
+    callAttempt: async ({ onCommit }) => {
+      onCommit()
+      throw Object.assign(new Error('proxy connect ECONNREFUSED 127.0.0.1:7890'), { code: 'ECONNREFUSED' })
+    },
+  })
+  assert.equal(released.length, 1)
+  assert.equal(released[0].error_signature, 'ECONNREFUSED')
+  assert.equal('retry_after_sec' in released[0], false)
+  assert.equal('cooldown_scope' in released[0], false)
 })
