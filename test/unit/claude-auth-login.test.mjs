@@ -292,8 +292,15 @@ test('native login account swap resets and restarts a live CRAG kernel locked to
   fs.writeFileSync(vmPath, JSON.stringify(existing))
   const resets = []
   const restarts = []
+  const unrestCalls = []
   const { commitImportedOauth } = createImportCommit({
     cfg: { paths: { project: root } },
+    schedulerRuntime: {
+      unrestNode: async (nodeKey) => {
+        unrestCalls.push(nodeKey)
+        return { ok: true, unrested: true }
+      },
+    },
     notifyRustKernelSlotReset: async (exec, opts) => {
       resets.push({ vmId: exec.vmId, wipeDisk: opts.wipeDisk })
       return { ok: true }
@@ -322,6 +329,7 @@ test('native login account swap resets and restarts a live CRAG kernel locked to
   assert.equal(result.ok, true, result.error?.message)
   assert.deepEqual(resets, [{ vmId: id, wipeDisk: true }])
   assert.deepEqual(restarts, [id])
+  assert.deepEqual(unrestCalls, [`claude_vm:${id}`])
 })
 
 test('auth readiness stages and resolves dynamic 2.1.337 Claude binary on fresh install, 2.1.321->2.1.337 upgrade, custom-os and cluster slots', async (t) => {

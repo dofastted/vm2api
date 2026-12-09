@@ -447,7 +447,8 @@ export function clearVmCooldown({ cfg, accountQuota, poolScheduler = null, sched
     poolScheduler?.syncQuotaSchedule?.(live, acc)
   } catch {}
   try {
-    poolScheduler?.unrestVmNode?.(vm.id)
+    if (isCodexVm(vm)) poolScheduler?.unrestCodexNode?.(vm.id)
+    else poolScheduler?.unrestVmNode?.(vm.id)
   } catch {}
   try {
     poolScheduler?.notifyCapacity?.(acc?.account_id || vm.claude?.account_uuid || vm.id)
@@ -515,13 +516,16 @@ export function resetVmCircuit({ cfg, poolScheduler = null, schedulerRuntime = n
     )
   }
   const accountId = accountIdOf(vm, cfg.paths.project)
+  const codex = isCodexVm(vm)
   let unrested = false
-  if (typeof poolScheduler?.unrestVmNode === 'function') {
+  if (codex && typeof poolScheduler?.unrestCodexNode === 'function') {
+    unrested = Boolean(poolScheduler.unrestCodexNode(vm.id))
+  } else if (!codex && typeof poolScheduler?.unrestVmNode === 'function') {
     unrested = Boolean(poolScheduler.unrestVmNode(vm.id))
   } else {
     const rt = schedulerRuntime || poolScheduler?.schedulerRuntime
     if (rt && typeof rt.unrestNode === 'function') {
-      void rt.unrestNode(formatNodeKey('claude_vm', vm.id)).catch(() => {})
+      void rt.unrestNode(formatNodeKey(codex ? 'codex_vm' : 'claude_vm', vm.id)).catch(() => {})
       unrested = true
     }
   }
