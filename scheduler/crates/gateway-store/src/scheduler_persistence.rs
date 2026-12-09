@@ -12,15 +12,20 @@
 use crate::auth::{current_time_ms, ms_to_iso};
 use crate::db::StoreDatabase;
 use crate::error::StoreError;
+use crate::models::PLATFORM_OWNER_SENTINEL;
 use crate::runtime_view::persist_api_endpoint_key_cooldown;
+use crate::traits::FleetSnapshotStore;
 use compact_str::CompactString;
 use scheduler_proto::{
-    DailySessionCreationDto, DrainResponse, ModelFamily, NodePenaltyDto, NodeType,
-    StickyBindingDto, StickyResetWatermarkDto, StickyScopeKind,
+    BackendNodeConfig, ClientSystemPolicy, ConfigSnapshot, DailySessionCreationDto, DrainResponse,
+    IntraTierStrategy, JevProfile, MainPoolKind, MemberRole, ModelFamily, NodeCapacityConfig,
+    NodePenaltyDto, NodeType, PoolConfig, PoolId, PoolMemberConfig, PoolRole, Provider,
+    ProviderScope, SessionOverflowPolicy, StickyBindingDto, StickyResetWatermarkDto,
+    StickyScopeKind, SystemPromptMode, WeightTierMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const PERMANENT_PENALTY_THRESHOLD_MS: u64 = 8_000_000_000_000_000;
 pub const RESET_WATERMARKS_SETTING_KEY: &str = "scheduler_sticky_reset_watermarks";
@@ -711,11 +716,603 @@ impl SchedulerPersistenceStore {
             }
         }
     }
+
+    /// Directly hydrate a scheduler topology [`ConfigSnapshot`] from PG18 (`scheduler_pools`,
+    /// `scheduler_pool_members`, `proxies`) plus [`FleetSnapshotStore`] (`vms` / `api_endpoints`),
+    /// synthesizing the 5 built-in virtual pools (`__virtual_{claude,codex,gemini,api,all}__`).
+    /// Returns `Ok(None)` when `scheduler_pools` does not exist (`42P01`) or both DB pools and
+    /// discovered backend nodes are empty.
+    pub async fn load_topology_snapshot(
+        &self,
+        fleet: &dyn FleetSnapshotStore,
+    ) -> Result<Option<ConfigSnapshot>, StoreError> {
+        let StoreDatabase::Postgres(pool) = &self.db;
+        let client = pool
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+
+        let pool_rows = match client
+            .query(
+                "SELECT id, slug, name, enabled, exclusive_members, provider_scope, plan_tags_json,
+                        pool_role, sort_order, fallback_pool_id, allow_cross_prompt_fallback,
+                        intra_tier_strategy, session_queue_max, session_queue_timeout_ms,
+                        queue_wait_ms, queue_max, machine_sticky_enabled, machine_ttl_seconds,
+                        session_sticky_enabled, session_ttl_seconds, session_busy_wait_ms,
+                        session_overflow_policy, system_prompt_mode, system_prompt_preset,
+                        system_prompt_text, client_system_policy, jev_profile,
+                        required_runtime_capabilities_json
+                 FROM scheduler_pools
+                 ORDER BY sort_order ASC, id ASC",
+                &[],
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) if is_pg_missing_table(&e) => return Ok(None),
+            Err(e) if is_pg_undefined_column(&e) => match client
+                .query(
+                    "SELECT id, slug, name, enabled, exclusive_members, provider_scope, plan_tags_json,
+                            pool_role, sort_order, fallback_pool_id, allow_cross_prompt_fallback,
+                            intra_tier_strategy, session_queue_max, session_queue_timeout_ms,
+                            queue_wait_ms, queue_max, machine_sticky_enabled, machine_ttl_seconds,
+                            session_sticky_enabled, session_ttl_seconds, session_busy_wait_ms,
+                            session_overflow_policy, system_prompt_mode, system_prompt_preset,
+                            system_prompt_text, client_system_policy, jev_profile,
+                            '[]'::text AS required_runtime_capabilities_json
+                     FROM scheduler_pools
+                     ORDER BY sort_order ASC, id ASC",
+                    &[],
+                )
+                .await
+            {
+                Ok(rows) => rows,
+                Err(e2) if is_pg_missing_table(&e2) => return Ok(None),
+                Err(e2) => return Err(StoreError::Database(pg_err_msg(&e2))),
+            },
+            Err(e) => return Err(StoreError::Database(pg_err_msg(&e))),
+        };
+
+        let member_rows = match client
+            .query(
+                "SELECT pool_id, node_type, node_id, enabled, member_role,
+                        weight_tier_override, sub_weight_override, member_order
+                 FROM scheduler_pool_members
+                 ORDER BY pool_id ASC, member_order ASC, node_type ASC, node_id ASC",
+                &[],
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) if is_pg_missing_table(&e) => Vec::new(),
+            Err(e) => return Err(StoreError::Database(pg_err_msg(&e))),
+        };
+
+        let _proxy_states: HashMap<String, (bool, Option<String>)> = match client
+            .query(
+                "SELECT id, enabled, status FROM proxies WHERE deleted_at IS NULL",
+                &[],
+            )
+            .await
+        {
+            Ok(rows) => rows
+                .into_iter()
+                .filter_map(|r| {
+                    let id: String = r.try_get(0).ok()?;
+                    let enabled = r.try_get::<_, i32>(1).unwrap_or(1) != 0;
+                    let status = r.try_get::<_, Option<String>>(2).ok().flatten();
+                    Some((id, (enabled, status)))
+                })
+                .collect(),
+            Err(e) if is_pg_missing_table(&e) => HashMap::new(),
+            Err(e) => return Err(StoreError::Database(pg_err_msg(&e))),
+        };
+
+        let mut members_by_pool: HashMap<String, Vec<PoolMemberConfig>> = HashMap::new();
+        for r in member_rows {
+            let pool_id: String = r.get(0);
+            let raw_nt: String = r.get(1);
+            let node_id: String = r.get(2);
+            let Some(nt) = parse_node_type(&raw_nt) else {
+                continue;
+            };
+            let enabled = r.try_get::<_, i32>(3).unwrap_or(1) != 0;
+            let raw_role: String = r.try_get(4).unwrap_or_else(|_| "active".to_string());
+            let member_role = if raw_role.trim().eq_ignore_ascii_case("standby") {
+                MemberRole::Standby
+            } else {
+                MemberRole::Active
+            };
+            let weight_tier_override = r
+                .try_get::<_, Option<i32>>(5)
+                .ok()
+                .flatten()
+                .map(|v| v.clamp(1, 10) as u16);
+            let sub_weight_override = r
+                .try_get::<_, Option<i32>>(6)
+                .ok()
+                .flatten()
+                .map(|v| v.clamp(1, 1000) as u32);
+            let member_order = r.try_get::<_, i32>(7).unwrap_or(0);
+            let node_key = CompactString::from(format!("{}:{}", nt.as_str(), node_id));
+            members_by_pool
+                .entry(pool_id)
+                .or_default()
+                .push(PoolMemberConfig {
+                    node_key,
+                    node_type: nt,
+                    node_id: CompactString::from(node_id),
+                    enabled,
+                    member_role,
+                    weight_tier_override,
+                    sub_weight_override,
+                    member_order,
+                });
+        }
+
+        let mut nodes: Vec<BackendNodeConfig> = Vec::new();
+        let mut claude_members: Vec<PoolMemberConfig> = Vec::new();
+        let mut codex_members: Vec<PoolMemberConfig> = Vec::new();
+        let mut gemini_members: Vec<PoolMemberConfig> = Vec::new();
+        let mut api_members: Vec<PoolMemberConfig> = Vec::new();
+
+        for (idx, vm) in fleet.list_vms().into_iter().enumerate() {
+            let (node_type, provider, protocol) = if vm.node_key.starts_with("codex_vm:") {
+                (NodeType::CodexVm, Provider::Openai, "openai")
+            } else if vm.node_key.starts_with("gemini_env:") {
+                (NodeType::GeminiEnv, Provider::Google, "google")
+            } else {
+                (NodeType::ClaudeVm, Provider::Anthropic, "anthropic")
+            };
+            let node_id_str = vm
+                .node_key
+                .split_once(':')
+                .map(|(_, id)| id)
+                .filter(|id| !id.is_empty())
+                .unwrap_or(vm.vm_id.as_str());
+            let node_id = CompactString::from(node_id_str);
+            let node_key = if vm.node_key.contains(':') {
+                vm.node_key.clone()
+            } else {
+                CompactString::from(format!("{}:{}", node_type.as_str(), node_id))
+            };
+            let status_lower = vm.status.trim().to_ascii_lowercase();
+            let enabled = status_lower != "deleted" && status_lower != "disabled";
+            let owner_id = vm
+                .owner_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| Some(CompactString::const_new(PLATFORM_OWNER_SENTINEL)));
+            let default_conc = if node_type == NodeType::GeminiEnv {
+                20
+            } else {
+                4
+            };
+            nodes.push(BackendNodeConfig {
+                node_key: node_key.clone(),
+                node_type,
+                node_id: node_id.clone(),
+                provider,
+                protocol: Some(CompactString::const_new(protocol)),
+                owner_id,
+                plan_tier: vm.plan_tier.clone(),
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 5,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: Vec::new(),
+                capacity: NodeCapacityConfig {
+                    max_concurrency: default_conc,
+                    max_sessions: default_conc,
+                    ..Default::default()
+                },
+                enabled,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vm.allowed_models.clone(),
+                active_hours_window: None,
+                account_session_key: None,
+            });
+            let member = PoolMemberConfig {
+                node_key,
+                node_type,
+                node_id,
+                enabled,
+                member_role: MemberRole::Active,
+                weight_tier_override: None,
+                sub_weight_override: None,
+                member_order: idx as i32,
+            };
+            match node_type {
+                NodeType::ClaudeVm => claude_members.push(member),
+                NodeType::CodexVm => codex_members.push(member),
+                NodeType::GeminiEnv => gemini_members.push(member),
+                NodeType::ApiEndpoint => api_members.push(member),
+            }
+        }
+
+        for (idx, ep) in fleet.list_api_endpoints().into_iter().enumerate() {
+            if ep.id.trim().is_empty() {
+                continue;
+            }
+            let node_id = ep.id.clone();
+            let node_key = if ep.node_key.contains(':') {
+                ep.node_key.clone()
+            } else {
+                CompactString::from(format!("{}:{}", NodeType::ApiEndpoint.as_str(), node_id))
+            };
+            let (provider, proto_str) = normalize_endpoint_provider_and_protocol(&ep.protocol);
+            let mut models_set: HashSet<String> = HashSet::new();
+            for m in ep.model_aliases.keys().chain(ep.model_map.keys()) {
+                let trimmed = m.trim();
+                if !trimmed.is_empty() {
+                    models_set.insert(trimmed.to_string());
+                }
+            }
+            let mut supported_models: Vec<CompactString> =
+                models_set.into_iter().map(CompactString::from).collect();
+            supported_models.sort();
+
+            nodes.push(BackendNodeConfig {
+                node_key: node_key.clone(),
+                node_type: NodeType::ApiEndpoint,
+                node_id: node_id.clone(),
+                provider,
+                protocol: Some(CompactString::const_new(proto_str)),
+                owner_id: Some(CompactString::const_new(PLATFORM_OWNER_SENTINEL)),
+                plan_tier: Some(CompactString::const_new("payg")),
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 5,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models,
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 20,
+                    max_sessions: 20,
+                    ..Default::default()
+                },
+                enabled: ep.enabled,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: Vec::new(),
+                active_hours_window: None,
+                account_session_key: None,
+            });
+            api_members.push(PoolMemberConfig {
+                node_key,
+                node_type: NodeType::ApiEndpoint,
+                node_id,
+                enabled: ep.enabled,
+                member_role: MemberRole::Active,
+                weight_tier_override: None,
+                sub_weight_override: None,
+                member_order: idx as i32,
+            });
+        }
+
+        if pool_rows.is_empty() && nodes.is_empty() {
+            return Ok(None);
+        }
+
+        let mut pools: Vec<PoolConfig> = Vec::with_capacity(pool_rows.len() + 5);
+        let mut pools_by_id: HashSet<String> = HashSet::with_capacity(pool_rows.len() + 5);
+        let mut trusted_downgrade_pool_ids: Vec<PoolId> = Vec::new();
+
+        for r in pool_rows {
+            let id: String = r.get(0);
+            let slug: String = r.get(1);
+            let name: String = r.get(2);
+            let enabled = r.try_get::<_, i32>(3).unwrap_or(1) != 0;
+            let exclusive_members = r.try_get::<_, i32>(4).unwrap_or(0) != 0;
+            let raw_scope: String = r.get(5);
+            let provider_scope = parse_provider_scope(&raw_scope);
+            let main_pool = MainPoolKind::from_provider_scope(provider_scope);
+            let raw_tags: String = r.get(6);
+            let plan_tags = parse_json_string_list(&raw_tags)
+                .into_iter()
+                .map(CompactString::from)
+                .collect();
+            let raw_role: String = r.get(7);
+            let pool_role = parse_pool_role(&raw_role);
+            let sort_order = r.try_get::<_, i32>(8).unwrap_or(0);
+            let fallback_pool_id = r
+                .try_get::<_, Option<String>>(9)
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PoolId::from);
+            let allow_cross_prompt_fallback = r.try_get::<_, i32>(10).unwrap_or(0) != 0;
+            let raw_strategy: String = r.get(11);
+            let raw_sq_max = r.try_get::<_, i32>(12).unwrap_or(16);
+            let raw_sq_timeout = r.try_get::<_, i32>(13).unwrap_or(60_000);
+            let raw_q_wait = r.try_get::<_, i32>(14).unwrap_or(15_000);
+            let raw_q_max = r.try_get::<_, i32>(15).unwrap_or(50);
+            let machine_sticky_enabled = r.try_get::<_, i32>(16).unwrap_or(1) != 0;
+            let raw_m_ttl = r.try_get::<_, i32>(17).unwrap_or(604_800);
+            let session_sticky_enabled = r.try_get::<_, i32>(18).unwrap_or(1) != 0;
+            let raw_s_ttl = r.try_get::<_, i32>(19).unwrap_or(86_400);
+            let raw_busy_wait = r.try_get::<_, i32>(20).unwrap_or(0);
+            let raw_overflow: String = r.get(21);
+            let raw_prompt_mode: String = r.get(22);
+            let raw_prompt_preset: String = r.get(23);
+            let system_prompt_text: String = r.get(24);
+            let raw_client_policy: String = r.get(25);
+            let raw_jev: String = r.get(26);
+            let raw_caps: String = r.try_get(27).unwrap_or_else(|_| "[]".to_string());
+
+            let members = members_by_pool.remove(&id).unwrap_or_default();
+            let unbound_idle_first_window_seconds = if main_pool == Some(MainPoolKind::Anthropic)
+                || provider_scope == ProviderScope::Mixed
+            {
+                300
+            } else {
+                0
+            };
+            let pool_id = PoolId::from(id.as_str());
+            if enabled && pool_role == PoolRole::Downgrade {
+                trusted_downgrade_pool_ids.push(pool_id.clone());
+            }
+            pools_by_id.insert(id.clone());
+            pools.push(PoolConfig {
+                id: pool_id,
+                slug: CompactString::from(if slug.is_empty() {
+                    id.as_str()
+                } else {
+                    slug.as_str()
+                }),
+                name: CompactString::from(if name.is_empty() {
+                    id.as_str()
+                } else {
+                    name.as_str()
+                }),
+                enabled,
+                exclusive_members,
+                provider_scope,
+                main_pool,
+                plan_tags,
+                pool_role,
+                sort_order,
+                fallback_pool_id,
+                allow_cross_prompt_fallback,
+                intra_tier_strategy: parse_intra_tier_strategy(&raw_strategy),
+                session_queue_max: raw_sq_max.clamp(1, 128) as u32,
+                session_queue_timeout_ms: raw_sq_timeout.clamp(1_000, 300_000) as u64,
+                queue_wait_ms: raw_q_wait.clamp(0, 600_000) as u64,
+                queue_max: raw_q_max.clamp(1, 999) as u32,
+                machine_sticky_enabled,
+                machine_ttl_seconds: raw_m_ttl.clamp(60, 2_592_000) as u64,
+                session_sticky_enabled,
+                session_ttl_seconds: raw_s_ttl.clamp(60, 604_800) as u64,
+                session_busy_wait_ms: raw_busy_wait.clamp(0, 30_000) as u64,
+                session_overflow_policy: parse_session_overflow_policy(&raw_overflow),
+                unbound_idle_first_window_seconds,
+                system_prompt_mode: parse_system_prompt_mode(&raw_prompt_mode, provider_scope),
+                system_prompt_preset: CompactString::from(if raw_prompt_preset.is_empty() {
+                    "official_full"
+                } else {
+                    raw_prompt_preset.as_str()
+                }),
+                system_prompt_text,
+                client_system_policy: parse_client_system_policy(&raw_client_policy),
+                jev_profile: parse_jev_profile(&raw_jev),
+                required_runtime_capabilities: parse_json_string_list(&raw_caps),
+                members,
+            });
+        }
+
+        let all_members: Vec<PoolMemberConfig> = claude_members
+            .iter()
+            .chain(codex_members.iter())
+            .chain(gemini_members.iter())
+            .chain(api_members.iter())
+            .cloned()
+            .collect();
+
+        let make_virtual = |id: &str,
+                            name: &str,
+                            provider_scope: ProviderScope,
+                            prompt_mode: SystemPromptMode,
+                            idle_first_window: u64,
+                            machine_sticky_enabled: bool,
+                            session_ttl_seconds: u64,
+                            members: Vec<PoolMemberConfig>| PoolConfig {
+            id: PoolId::from(id),
+            slug: CompactString::from(id),
+            name: CompactString::from(name),
+            enabled: true,
+            exclusive_members: false,
+            provider_scope,
+            main_pool: MainPoolKind::from_provider_scope(provider_scope),
+            sort_order: 10_000,
+            intra_tier_strategy: IntraTierStrategy::Balanced,
+            session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
+            unbound_idle_first_window_seconds: idle_first_window,
+            system_prompt_mode: prompt_mode,
+            machine_sticky_enabled,
+            session_sticky_enabled: true,
+            session_ttl_seconds,
+            members,
+            ..Default::default()
+        };
+
+        let virtual_pools = [
+            make_virtual(
+                "__virtual_claude__",
+                "Virtual Legacy Claude",
+                ProviderScope::Anthropic,
+                SystemPromptMode::InheritGlobal,
+                300,
+                true,
+                86_400,
+                claude_members,
+            ),
+            make_virtual(
+                "__virtual_codex__",
+                "Virtual Legacy Codex",
+                ProviderScope::Openai,
+                SystemPromptMode::Passthrough,
+                0,
+                true,
+                86_400,
+                codex_members,
+            ),
+            make_virtual(
+                "__virtual_gemini__",
+                "Virtual Legacy Gemini",
+                ProviderScope::Google,
+                SystemPromptMode::Passthrough,
+                0,
+                false,
+                1_800,
+                gemini_members,
+            ),
+            make_virtual(
+                "__virtual_api__",
+                "Virtual Legacy API",
+                ProviderScope::Api,
+                SystemPromptMode::InheritGlobal,
+                0,
+                true,
+                86_400,
+                api_members,
+            ),
+            make_virtual(
+                "__virtual_all__",
+                "Virtual Legacy All",
+                ProviderScope::Mixed,
+                SystemPromptMode::InheritGlobal,
+                300,
+                true,
+                86_400,
+                all_members,
+            ),
+        ];
+        for vp in virtual_pools {
+            if !pools_by_id.contains(vp.id.as_str()) {
+                pools_by_id.insert(vp.id.to_string());
+                pools.push(vp);
+            }
+        }
+
+        Ok(Some(ConfigSnapshot {
+            config_version: 0,
+            global_prompt_policy: Default::default(),
+            trusted_downgrade_pool_ids,
+            pools,
+            nodes,
+            codex_quota: Default::default(),
+            anthropic_quota: None,
+        }))
+    }
 }
 
 fn is_pg_missing_table(err: &tokio_postgres::Error) -> bool {
     err.as_db_error()
         .is_some_and(|db| db.code().code() == "42P01")
+}
+
+fn is_pg_undefined_column(err: &tokio_postgres::Error) -> bool {
+    err.as_db_error()
+        .is_some_and(|db| db.code().code() == "42703")
+}
+
+fn pg_err_msg(err: &tokio_postgres::Error) -> String {
+    err.as_db_error()
+        .map(|db| db.to_string())
+        .unwrap_or_else(|| err.to_string())
+}
+
+fn parse_json_string_list(raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<Value>>(raw)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn normalize_endpoint_provider_and_protocol(raw: &str) -> (Provider, &'static str) {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "anthropic" | "claude" => (Provider::Anthropic, "anthropic"),
+        "openai" | "codex" => (Provider::Openai, "openai"),
+        "google" | "gemini" => (Provider::Google, "google"),
+        _ => (Provider::ApiCustom, "api_custom"),
+    }
+}
+
+fn parse_provider_scope(raw: &str) -> ProviderScope {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "anthropic" | "claude" => ProviderScope::Anthropic,
+        "openai" | "codex" => ProviderScope::Openai,
+        "google" | "gemini" => ProviderScope::Google,
+        "api" => ProviderScope::Api,
+        _ => ProviderScope::Mixed,
+    }
+}
+
+fn parse_pool_role(raw: &str) -> PoolRole {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "primary" => PoolRole::Primary,
+        "overflow" => PoolRole::Overflow,
+        "downgrade" => PoolRole::Downgrade,
+        "dedicated" => PoolRole::Dedicated,
+        _ => PoolRole::Standard,
+    }
+}
+
+fn parse_intra_tier_strategy(raw: &str) -> IntraTierStrategy {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fill" => IntraTierStrategy::Fill,
+        "cache_first" | "cache-first" => IntraTierStrategy::CacheFirst,
+        "ordered" => IntraTierStrategy::Ordered,
+        "least_inflight_swrr" => IntraTierStrategy::LeastInflightSwrr,
+        _ => IntraTierStrategy::Balanced,
+    }
+}
+
+fn parse_session_overflow_policy(raw: &str) -> SessionOverflowPolicy {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "wait_then_spill" => SessionOverflowPolicy::WaitThenSpill,
+        "strict" => SessionOverflowPolicy::Strict,
+        _ => SessionOverflowPolicy::SpillImmediately,
+    }
+}
+
+fn parse_system_prompt_mode(raw: &str, scope: ProviderScope) -> SystemPromptMode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "official" => SystemPromptMode::Official,
+        "zero_inject" => SystemPromptMode::ZeroInject,
+        "override" => SystemPromptMode::Override,
+        "append" => SystemPromptMode::Append,
+        "passthrough" => SystemPromptMode::Passthrough,
+        "inherit_global" => SystemPromptMode::InheritGlobal,
+        "custom" => SystemPromptMode::Custom,
+        _ => match scope {
+            ProviderScope::Openai | ProviderScope::Google => SystemPromptMode::Passthrough,
+            _ => SystemPromptMode::InheritGlobal,
+        },
+    }
+}
+
+fn parse_client_system_policy(raw: &str) -> ClientSystemPolicy {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "append_pool" => ClientSystemPolicy::AppendPool,
+        "replace_client" => ClientSystemPolicy::ReplaceClient,
+        _ => ClientSystemPolicy::PrependPool,
+    }
+}
+
+fn parse_jev_profile(raw: &str) -> JevProfile {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "enforce" => JevProfile::Enforce,
+        "downgrade_only" => JevProfile::DowngradeOnly,
+        "bypass_trusted" => JevProfile::BypassTrusted,
+        _ => JevProfile::InheritGlobal,
+    }
 }
 
 fn sticky_scope_str(scope: StickyScopeKind) -> &'static str {

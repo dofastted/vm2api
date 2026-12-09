@@ -1467,3 +1467,58 @@ test('Dual-Redis split routes stateful keys to stateClient and cache keys to cac
     await stateClient.close()
   }
 })
+
+test('resolveRedisStateConfig disables loopback fallback when primary Redis is external and honors disabled flag', () => {
+  assert.equal(
+    resolveRedisStateConfig({
+      env: {
+        REDIS_URL: 'redis://:secret@redis.example.com:6379/0',
+        REDIS_STATE_HOST: '127.0.0.1',
+        REDIS_STATE_PORT: '6380',
+      },
+    }),
+    null,
+  )
+
+  assert.equal(
+    resolveRedisStateConfig({
+      env: {
+        REDIS_HOST: '10.20.30.40',
+        REDIS_STATE_HOST: 'localhost',
+        REDIS_STATE_PORT: '6380',
+      },
+    }),
+    null,
+  )
+
+  assert.equal(
+    resolveRedisStateConfig({
+      env: {
+        VM2API_REDIS_STATE_DISABLED: '1',
+        REDIS_STATE_URL: 'redis://127.0.0.1:6380/0',
+      },
+    }),
+    null,
+  )
+
+  const localDual = resolveRedisStateConfig({
+    env: {
+      REDIS_URL: 'redis://:secret@127.0.0.1:6379/0',
+      REDIS_STATE_HOST: '127.0.0.1',
+      REDIS_STATE_PORT: '6380',
+      REDIS_STATE_PASSWORD: 'secret',
+    },
+  })
+  assert.equal(localDual?.host, '127.0.0.1')
+  assert.equal(localDual?.port, 6380)
+
+  const explicitOverride = resolveRedisStateConfig({
+    env: {
+      REDIS_URL: 'redis://:secret@redis.example.com:6379/0',
+      VM2API_REDIS_STATE_HOST: '127.0.0.1',
+      REDIS_STATE_PORT: '6380',
+    },
+  })
+  assert.equal(explicitOverride?.host, '127.0.0.1')
+  assert.equal(explicitOverride?.port, 6380)
+})

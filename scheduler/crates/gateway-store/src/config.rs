@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 pub const SQLITE_REMOVED_ERROR: &str = "SQLite runtime was removed in v2.0.0; migrate to PostgreSQL 18 via `deploy/install.sh upgrade --migrate-pg` or stay pinned on SQLITE_LAST_TAG (`--keep-sqlite`).";
 
-pub const DEFAULT_PG_POOL_MAX: usize = 32;
+pub const DEFAULT_PG_POOL_MAX: usize = 24;
 pub const MIN_PG_POOL_MAX: usize = 4;
 pub const MAX_PG_POOL_MAX: usize = 200;
 pub const DEFAULT_PG_CONNECT_TIMEOUT_MS: u64 = 10_000;
@@ -189,14 +189,20 @@ where
     let ssl_mode =
         first_non_empty(&get, &["DATABASE_SSLMODE", "PGSSLMODE"]).map(|s| s.to_ascii_lowercase());
     let ssl_query = match ssl_mode.as_deref() {
-        Some("require" | "prefer" | "allow" | "true" | "verify-ca" | "verify-full") => {
-            "?sslmode=require"
-        }
+        Some("verify-full") => "?sslmode=verify-full",
+        Some("verify-ca") => "?sslmode=verify-ca",
+        Some("require" | "allow" | "true") => "?sslmode=require",
+        Some("prefer") => "?sslmode=prefer",
         _ => "?sslmode=disable",
     };
+    let root_cert = first_non_empty(&get, &["DATABASE_SSLROOTCERT", "PGSSLROOTCERT"]);
+    let cert_query = root_cert
+        .as_deref()
+        .map(|p| format!("&sslrootcert={}", percent_encode_userinfo(p)))
+        .unwrap_or_default();
 
     Some(format!(
-        "postgresql://{auth}@{host}:{port}/{db_enc}{ssl_query}"
+        "postgresql://{auth}@{host}:{port}/{db_enc}{ssl_query}{cert_query}"
     ))
 }
 
@@ -242,10 +248,55 @@ where
     Some(format!("{scheme}://{auth}{host}:{port}/{db}"))
 }
 
+fn is_loopback_host(raw: &str) -> bool {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if trimmed == "localhost" {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+fn extract_url_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = after_scheme.split(['/', '?', '#']).next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next()?
+    } else if let Some((h, _port)) = host_port.rsplit_once(':') {
+        if h.contains(':') { host_port } else { h }
+    } else {
+        host_port
+    };
+    let host = host.trim();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
 /// Resolve optional dedicated stateful Redis (`redis-state`) connection URL from environment
 /// variables, aligned 1:1 with Node's `REDIS_STATE_URL` contract.
-/// Returns `None` when `VM2API_REDIS_DISABLED` is truthy or no dedicated state Redis URL/host
-/// is configured (in which case `GatewayCache` reuses the primary `REDIS_URL` connection).
+/// Returns `None` when `VM2API_REDIS_DISABLED` / `VM2API_REDIS_STATE_DISABLED` is truthy, when no
+/// dedicated state Redis URL/host is configured, or when Compose injects a loopback
+/// `REDIS_STATE_HOST` fallback while primary `REDIS_URL`/`REDIS_HOST` targets an external host.
 pub fn resolve_redis_state_url_from_env() -> Option<String> {
     resolve_redis_state_url_from_lookup(env_get)
 }
@@ -254,7 +305,9 @@ pub fn resolve_redis_state_url_from_lookup<F>(get: F) -> Option<String>
 where
     F: Fn(&str) -> Option<String>,
 {
-    if parse_bool_flag(get("VM2API_REDIS_DISABLED").as_deref(), false) {
+    if parse_bool_flag(get("VM2API_REDIS_DISABLED").as_deref(), false)
+        || parse_bool_flag(get("VM2API_REDIS_STATE_DISABLED").as_deref(), false)
+    {
         return None;
     }
 
@@ -262,7 +315,24 @@ where
         return Some(url);
     }
 
-    let host = first_non_empty(&get, &["VM2API_REDIS_STATE_HOST", "REDIS_STATE_HOST"])?;
+    let host = match first_non_empty(&get, &["VM2API_REDIS_STATE_HOST"]) {
+        Some(explicit) => explicit,
+        None => {
+            let fallback_host = first_non_empty(&get, &["REDIS_STATE_HOST"])?;
+            if is_loopback_host(&fallback_host) {
+                let primary_host = first_non_empty(&get, &["VM2API_REDIS_URL", "REDIS_URL"])
+                    .and_then(|u| extract_url_host(&u))
+                    .or_else(|| first_non_empty(&get, &["VM2API_REDIS_HOST", "REDIS_HOST"]));
+                if primary_host
+                    .as_deref()
+                    .is_some_and(|h| !is_loopback_host(h))
+                {
+                    return None;
+                }
+            }
+            fallback_host
+        }
+    };
     let port = parse_u64_clamped(
         first_non_empty(&get, &["VM2API_REDIS_STATE_PORT", "REDIS_STATE_PORT"]).as_deref(),
         DEFAULT_REDIS_PORT as u64,
@@ -319,7 +389,7 @@ where
 }
 
 /// Resolve PG pool max connections (`VM2API_PG_POOL_MAX` / `VM2API_DB_MAX_OPEN_CONNS` /
-/// `DATABASE_MAX_OPEN_CONNS`), clamped to `4..=200`, defaulting to `32`.
+/// `DATABASE_MAX_OPEN_CONNS`), clamped to `4..=200`, defaulting to `24`.
 pub fn resolve_pg_pool_max_from_env() -> usize {
     resolve_pg_pool_max_from_lookup(env_get)
 }

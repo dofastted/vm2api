@@ -293,13 +293,13 @@ function createMockRedis({ nowMs = () => Date.now() } = {}) {
         s.expiresAt = nowMs() + ttlSec * 1000
         return 1
       }
-      // Billing Phase-1 claim (deltaKey -> inflightKey under lease)
+      // Billing Phase-1 claim (deltaKey -> inflightKey under lease + _lease_gen)
       if (script.includes("redis.call('ZSCORE', inflightZset, keyId)")) {
         const [deltaKey, inflightKey, dirtyKey, inflightZsetKey] = keys
         const keyId = String(args[0])
         const curNow = Number(args[1]) || 0
         const leaseUntil = Number(args[2]) || 0
-        const ttlSec = Number(args[3]) || 86400
+        const leaseGen = String(args[3] || leaseUntil)
         const z = getEntry(inflightZsetKey)
         if (z && z.type === 'zset') {
           const existingLease = z.value.get(keyId)
@@ -313,6 +313,7 @@ function createMockRedis({ nowMs = () => Date.now() } = {}) {
         }
         if (deltaEntry && deltaEntry.type === 'hash') {
           for (const [f, v] of deltaEntry.value.entries()) {
+            if (f === '_lease_gen') continue
             if (f === 'last_used_at') {
               const prev = inflightEntry.value.get(f) || ''
               if (!prev || v > prev) inflightEntry.value.set(f, v)
@@ -327,8 +328,10 @@ function createMockRedis({ nowMs = () => Date.now() } = {}) {
           store.delete(deltaKey)
         }
         await this.srem(dirtyKey, keyId)
+        inflightEntry.value.delete('_lease_gen')
         if (inflightEntry.value.size > 0) {
-          inflightEntry.expiresAt = nowMs() + ttlSec * 1000
+          inflightEntry.value.set('_lease_gen', leaseGen)
+          inflightEntry.expiresAt = 0
           await this.zadd(inflightZsetKey, leaseUntil, keyId)
           const flat = []
           for (const [k, v] of inflightEntry.value.entries()) flat.push(k, v)
@@ -338,37 +341,65 @@ function createMockRedis({ nowMs = () => Date.now() } = {}) {
         await this.zrem(inflightZsetKey, keyId)
         return []
       }
-      // Billing reclaim inflight -> delta + dirty set
+      // Billing Phase-2 post-commit ACK guarded by _lease_gen
+      if (script.includes("redis.call('HGET', inflightKey, '_lease_gen')") && !script.includes('deltaKey')) {
+        const [inflightKey, inflightZsetKey] = keys
+        const keyId = String(args[0])
+        const expectedGen = String(args[1] || '')
+        const inflightEntry = getEntry(inflightKey)
+        const curGen = inflightEntry && inflightEntry.type === 'hash' ? inflightEntry.value.get('_lease_gen') : null
+        if (!curGen) return 0
+        if (expectedGen && curGen !== expectedGen) return 0
+        store.delete(inflightKey)
+        await this.zrem(inflightZsetKey, keyId)
+        return 1
+      }
+      // Billing reclaim inflight -> delta + dirty set (with optional expectedGen / nowMs guard)
       if (
         script.includes("local vals = redis.call('HGETALL', inflightKey)") &&
         script.includes("redis.call('SADD', dirtyKey, keyId)")
       ) {
         const [deltaKey, inflightKey, dirtyKey, inflightZsetKey] = keys
         const keyId = String(args[0])
-        const ttlSec = Number(args[1]) || 86400
+        const expectedGen = String(args[1] || '')
+        const guardNowMs = Number(args[2]) || 0
         const inflightEntry = getEntry(inflightKey)
+        if (expectedGen) {
+          const curGen = inflightEntry && inflightEntry.type === 'hash' ? inflightEntry.value.get('_lease_gen') : null
+          if (curGen !== expectedGen) return 0
+        } else if (guardNowMs > 0) {
+          const z = getEntry(inflightZsetKey)
+          const activeLease = z && z.type === 'zset' ? z.value.get(keyId) : undefined
+          if (activeLease !== undefined && activeLease > guardNowMs) return 0
+        }
         let hadVals = false
         if (inflightEntry && inflightEntry.type === 'hash' && inflightEntry.value.size > 0) {
-          hadVals = true
           let deltaEntry = getEntry(deltaKey)
           if (!deltaEntry || deltaEntry.type !== 'hash') {
             deltaEntry = { type: 'hash', value: new Map(), expiresAt: 0 }
             store.set(deltaKey, deltaEntry)
           }
           for (const [f, v] of inflightEntry.value.entries()) {
+            if (f === '_lease_gen') continue
             if (f === 'last_used_at') {
-              const prev = deltaEntry.value.get(f) || ''
-              if (!prev || v > prev) deltaEntry.value.set(f, v)
+              if (v) {
+                hadVals = true
+                const prev = deltaEntry.value.get(f) || ''
+                if (!prev || v > prev) deltaEntry.value.set(f, v)
+              }
             } else {
               const num = Number(v) || 0
               if (num !== 0) {
+                hadVals = true
                 const cur = Number(deltaEntry.value.get(f) || 0)
                 deltaEntry.value.set(f, String(cur + num))
               }
             }
           }
-          deltaEntry.expiresAt = nowMs() + ttlSec * 1000
-          await this.sadd(dirtyKey, keyId)
+          if (hadVals) {
+            deltaEntry.expiresAt = 0
+            await this.sadd(dirtyKey, keyId)
+          }
         }
         store.delete(inflightKey)
         await this.zrem(inflightZsetKey, keyId)
@@ -1456,6 +1487,60 @@ test('DashboardCache namespace aliases include panel-totals, ops-window, and sta
   }
 })
 
+test('BillingCache F05 claimDirtyKeyUsage keeps inflight until ackDirtyKeyUsage and rejects stale leaseGen ACK', async () => {
+  let fakeNow = Date.now()
+  const baseRedis = createMockRedis({ nowMs: () => fakeNow })
+  const client = attachMockRedis(new MultiTierCacheClient({ redisConfig: null }), baseRedis)
+  const billingA = new BillingCache(client, { inflightLeaseMs: 1_000 })
+  const billingB = new BillingCache(client, { inflightLeaseMs: 1_000 })
+  const origDateNow = Date.now
+  try {
+    Date.now = () => fakeNow
+    await billingA.accumulateKeyUsage('k_f05', { requests: 2, cost: 3.5 })
+
+    // 1. Phase 1 claim leaves inflight staging hash alive until post-commit ACK
+    const batchA = await billingA.claimDirtyKeyUsage(100)
+    assert.equal(batchA.entries.length, 1)
+    assert.equal(batchA.redisClaims.length, 1)
+    assert.equal(batchA.entries[0].requests, 2)
+    assert.ok(Math.abs(batchA.entries[0].cost - 3.5) < 1e-9)
+    const inflightKey = client.redisKey('billing:keyusage:inflight:k_f05')
+    assert.ok(baseRedis.store.has(inflightKey), 'claim must NOT delete inflight hash before DB commit')
+
+    // 2. Crash simulation before ACK + lease expiry -> worker B reclaims and claims new generation
+    fakeNow += 2_000
+    const batchB = await billingB.claimDirtyKeyUsage(100)
+    assert.equal(batchB.entries.length, 1)
+    assert.equal(batchB.entries[0].requests, 2)
+    assert.notEqual(batchA.redisClaims[0].leaseGen, batchB.redisClaims[0].leaseGen)
+
+    // 3. Slow worker A wakes up with stale leaseGen -> ACK & reclaim must return 0 and preserve B's inflight!
+    assert.equal(await billingA.ackDirtyKeyUsage(batchA.redisClaims), 0)
+    await billingA.reclaimDirtyKeyUsage(batchA.redisClaims)
+    assert.ok(baseRedis.store.has(inflightKey), 'stale leaseGen must NOT clobber worker B inflight hash')
+    assert.equal((await baseRedis.hgetall(inflightKey))._lease_gen, batchB.redisClaims[0].leaseGen)
+
+    // 4. Worker B finishes PG commit and ACKs with matching leaseGen -> cleanly clears inflight
+    assert.equal(await billingB.ackDirtyKeyUsage(batchB.redisClaims), 1)
+    assert.equal(baseRedis.store.has(inflightKey), false)
+    assert.deepEqual((await billingB.claimDirtyKeyUsage(100)).entries, [])
+
+    // 5. DB failure reclaim rolls delta back without losing concurrent deltas
+    await billingA.accumulateKeyUsage('k_f05_fail', { requests: 1, cost: 1.0 })
+    const failedBatch = await billingA.claimDirtyKeyUsage(100)
+    await billingA.accumulateKeyUsage('k_f05_fail', { requests: 4, cost: 2.0 })
+    await billingA.reclaimDirtyKeyUsage(failedBatch.redisClaims)
+    const retried = await billingA.claimDirtyKeyUsage(100)
+    assert.equal(retried.entries.length, 1)
+    assert.equal(retried.entries[0].requests, 5)
+    assert.ok(Math.abs(retried.entries[0].cost - 3.0) < 1e-9)
+    assert.equal(await billingA.ackDirtyKeyUsage(retried.redisClaims), 1)
+  } finally {
+    Date.now = origDateNow
+    await client.close()
+  }
+})
+
 test('MultiTierCacheClient evalLua uses EVALSHA with NOSCRIPT fallback and pgNotify reconnects after error/end', async () => {
   // 1. EVALSHA + NOSCRIPT fallback
   const evalshaCalls = []
@@ -1706,6 +1791,60 @@ test('BillingCache.popDirtyKeyUsage preserves deltas when claim response is lost
       Date.now = origDateNow
     }
   } finally {
+    await client.close()
+  }
+})
+
+test('BillingCache F05 claimDirtyKeyUsage keeps inflight until ackDirtyKeyUsage and rejects stale leaseGen ACK', async () => {
+  let fakeNow = Date.now()
+  const baseRedis = createMockRedis({ nowMs: () => fakeNow })
+  const client = attachMockRedis(new MultiTierCacheClient({ redisConfig: null }), baseRedis)
+  const billingA = new BillingCache(client, { inflightLeaseMs: 1_000 })
+  const billingB = new BillingCache(client, { inflightLeaseMs: 1_000 })
+  const origDateNow = Date.now
+  try {
+    Date.now = () => fakeNow
+    await billingA.accumulateKeyUsage('k_f05', { requests: 2, cost: 3.5 })
+
+    // 1. Phase 1 claim leaves inflight staging hash alive until post-commit ACK
+    const batchA = await billingA.claimDirtyKeyUsage(100)
+    assert.equal(batchA.entries.length, 1)
+    assert.equal(batchA.redisClaims.length, 1)
+    assert.equal(batchA.entries[0].requests, 2)
+    assert.ok(Math.abs(batchA.entries[0].cost - 3.5) < 1e-9)
+    const inflightKey = client.redisKey('billing:keyusage:inflight:k_f05')
+    assert.ok(baseRedis.store.has(inflightKey), 'claim must NOT delete inflight hash before DB commit')
+
+    // 2. Crash simulation before ACK + lease expiry -> worker B reclaims and claims new generation
+    fakeNow += 2_000
+    const batchB = await billingB.claimDirtyKeyUsage(100)
+    assert.equal(batchB.entries.length, 1)
+    assert.equal(batchB.entries[0].requests, 2)
+    assert.notEqual(batchA.redisClaims[0].leaseGen, batchB.redisClaims[0].leaseGen)
+
+    // 3. Slow worker A wakes up with stale leaseGen -> ACK & reclaim must return 0 and preserve B's inflight!
+    assert.equal(await billingA.ackDirtyKeyUsage(batchA.redisClaims), 0)
+    await billingA.reclaimDirtyKeyUsage(batchA.redisClaims)
+    assert.ok(baseRedis.store.has(inflightKey), 'stale leaseGen must NOT clobber worker B inflight hash')
+    assert.equal((await baseRedis.hgetall(inflightKey))._lease_gen, batchB.redisClaims[0].leaseGen)
+
+    // 4. Worker B finishes PG commit and ACKs with matching leaseGen -> cleanly clears inflight
+    assert.equal(await billingB.ackDirtyKeyUsage(batchB.redisClaims), 1)
+    assert.equal(baseRedis.store.has(inflightKey), false)
+    assert.deepEqual((await billingB.claimDirtyKeyUsage(100)).entries, [])
+
+    // 5. DB failure reclaim rolls delta back without losing concurrent deltas
+    await billingA.accumulateKeyUsage('k_f05_fail', { requests: 1, cost: 1.0 })
+    const failedBatch = await billingA.claimDirtyKeyUsage(100)
+    await billingA.accumulateKeyUsage('k_f05_fail', { requests: 4, cost: 2.0 })
+    await billingA.reclaimDirtyKeyUsage(failedBatch.redisClaims)
+    const retried = await billingA.claimDirtyKeyUsage(100)
+    assert.equal(retried.entries.length, 1)
+    assert.equal(retried.entries[0].requests, 5)
+    assert.ok(Math.abs(retried.entries[0].cost - 3.0) < 1e-9)
+    assert.equal(await billingA.ackDirtyKeyUsage(retried.redisClaims), 1)
+  } finally {
+    Date.now = origDateNow
     await client.close()
   }
 })
