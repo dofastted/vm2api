@@ -588,11 +588,35 @@ export function initVmDbSync(projectRoot, { watch = true } = {}) {
   return result
 }
 
+/**
+ * Record the current mtime of every record the watcher has no baseline for. The watcher then syncs only edits made
+ * after it started: macOS FSEvents can deliver creation events from just before `fs.watch` began, which would
+ * otherwise read an untouched file as an external edit (Linux inotify does not replay). A record already synced
+ * keeps its own baseline.
+ */
+function seedWatchBaseline(dir) {
+  let names = []
+  try {
+    names = fs.readdirSync(dir)
+  } catch {
+    return
+  }
+  for (const base of names) {
+    if (!isVmRecordFile(base) && base !== 'active.json') continue
+    const file = path.join(dir, base)
+    if (_lastSyncedMtime.has(file)) continue
+    try {
+      _lastSyncedMtime.set(file, Math.floor(fs.statSync(file).mtimeMs))
+    } catch {}
+  }
+}
+
 /** Debounced fs.watch on vms/ — catches external edits/manual fixes incrementally. */
 export function startVmWatch(projectRoot) {
   stopVmWatch()
   const dir = path.join(projectRoot, 'vms')
   if (!fs.existsSync(dir)) return false
+  seedWatchBaseline(dir)
   try {
     _watcher = fs.watch(dir, (_eventType, filename) => {
       if (typeof filename === 'string' && filename) {
