@@ -30,14 +30,14 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 use scheduler_proto::{
     AcquireRequest, AcquireResponse, AffinityWhy, BackendNodeConfig, BootstrapRequest,
-    BootstrapResponse, CommitRequest, CommitResponse, ConfigSyncRequest, ConfigSyncResponse,
-    DecisionExplain, DrainRequest, DrainResponse, ExcludeReason, ExplainResponse, FailureReport,
-    HealthResponse, HeartbeatRequest, HeartbeatResponse, IntraTierStrategy, LeaseId,
-    LiveModelCooldownEntry, LiveNodeSnapshot, LivePoolRankEntry, LivePoolSnapshot,
-    LiveSessionEntry, LiveSnapshotResponse, MainPoolKind, MainPoolLiveSummary, MemberRole,
-    ModelFamily, NodeKey, NodePenaltyDto, NodeType, PoolAvailabilityState, PoolConfig, PoolId,
-    PoolMemberConfig, Provider, ReleaseOutcome, ReleaseRequest, ReleaseResponse, RequestId, Role,
-    ScheduleError, SchedulerEvent, SchedulerEventKind, ScopedMachineKey, ScopedSessionKey,
+    BootstrapResponse, CommitRequest, CommitResponse, ConfigSnapshot, ConfigSyncRequest,
+    ConfigSyncResponse, DecisionExplain, DrainRequest, DrainResponse, ExcludeReason,
+    ExplainResponse, FailureReport, HealthResponse, HeartbeatRequest, HeartbeatResponse,
+    IntraTierStrategy, LeaseId, LiveModelCooldownEntry, LiveNodeSnapshot, LivePoolRankEntry,
+    LivePoolSnapshot, LiveSessionEntry, LiveSnapshotResponse, MainPoolKind, MainPoolLiveSummary,
+    MemberRole, ModelFamily, NodeKey, NodePenaltyDto, NodeType, PoolAvailabilityState, PoolConfig,
+    PoolId, PoolMemberConfig, Provider, ReleaseOutcome, ReleaseRequest, ReleaseResponse, RequestId,
+    Role, ScheduleError, SchedulerEvent, SchedulerEventKind, ScopedMachineKey, ScopedSessionKey,
     SelectedNodeInfo, SessionOverflowPolicy, StickyBindingDto, StickyDeleteKeyDto,
     StickyDeleteResponse, StickyListResponse, StickyQuery, StickyResetWatermarkDto,
     StickyScopeKind, SwitchRequest, TelemetryBatchRequest, TelemetryBatchResponse, TelemetrySource,
@@ -109,6 +109,7 @@ pub struct SchedulerEngine {
     started_at: Instant,
     boot_nonce: u64,
     bootstrapped: AtomicBool,
+    control_plane_bootstrapped: AtomicBool,
     role: Mutex<Role>,
     config: ArcSwap<IndexedSnapshot>,
     config_notify: Arc<Notify>,
@@ -155,6 +156,7 @@ impl SchedulerEngine {
             started_at: Instant::now(),
             boot_nonce,
             bootstrapped: AtomicBool::new(false),
+            control_plane_bootstrapped: AtomicBool::new(false),
             role: Mutex::new(Role::Leader),
             config: ArcSwap::from_pointee(IndexedSnapshot::default()),
             config_notify: Arc::new(Notify::new()),
@@ -434,6 +436,40 @@ impl SchedulerEngine {
         }
     }
 
+    #[inline]
+    pub fn is_control_plane_bootstrapped(&self) -> bool {
+        self.control_plane_bootstrapped.load(Ordering::Acquire)
+    }
+
+    /// Populate `SchedulerEngine` topology directly from PG18 (`scheduler_pools`,
+    /// `scheduler_pool_members`, `proxies`, `RuntimeViewStore`) before hosted Node pushes
+    /// `/internal/v1/bootstrap`.
+    ///
+    /// Keeps `config_version = 0` and `control_plane_bootstrapped = false` so hosted Node's first
+    /// `/internal/v1/bootstrap` or `/internal/v1/config/sync` (`config_version >= 1`) takes over
+    /// seamlessly, and refuses to overwrite once control-plane bootstrap has landed.
+    pub fn hydrate_topology_from_db(&self, mut snapshot: ConfigSnapshot) -> bool {
+        if self.control_plane_bootstrapped.load(Ordering::Acquire) {
+            return false;
+        }
+        if snapshot.pools.is_empty() && snapshot.nodes.is_empty() {
+            return false;
+        }
+        let now = self.now_ms();
+        snapshot.config_version = 0;
+        for node in &snapshot.nodes {
+            let rt = self.get_or_ensure_node_state(&node.node_key);
+            rt.apply_config_sync(node.capacity.max_concurrency);
+            health::mark_provider_healthy(&self.provider_last_healthy, node.provider, now);
+        }
+        let indexed = IndexedSnapshot::from_config_with_nodes(snapshot, &self.nodes);
+        self.config.store(Arc::new(indexed));
+        self.bootstrapped.store(true, Ordering::Release);
+        self.config_notify.notify_waiters();
+        self.try_handoff_all_waiting_pools();
+        true
+    }
+
     /// `/internal/v1/bootstrap`: Full warm-up, orphan epoch lease reaping (also releasing
     /// associated SessionGates!), sticky/penalty/telemetry hydration.
     pub fn bootstrap(&self, mut req: BootstrapRequest) -> BootstrapResponse {
@@ -643,6 +679,8 @@ impl SchedulerEngine {
         }
 
         self.bootstrapped.store(true, Ordering::Release);
+        self.control_plane_bootstrapped
+            .store(true, Ordering::Release);
         self.config_notify.notify_waiters();
         self.try_handoff_all_waiting_pools();
 
@@ -914,6 +952,9 @@ impl SchedulerEngine {
         }
 
         self.config.store(Arc::new(indexed));
+        self.bootstrapped.store(true, Ordering::Release);
+        self.control_plane_bootstrapped
+            .store(true, Ordering::Release);
         for nk in &evict_nodes {
             self.unbind_all_sticks_for_node(nk);
         }
@@ -4874,4 +4915,179 @@ fn format_node_key_for_platform(platform: &str, vm_id: &str) -> Option<NodeKey> 
         return None;
     };
     Some(NodeKey::from(format!("{prefix}:{vm_id}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scheduler_proto::{
+        ApiKeyScope, NodeCapacityConfig, NodeTelemetryUpdate, ProviderScope, SystemPromptMode,
+        WeightTierMode,
+    };
+
+    fn minimal_acquire_req(pool_id: &str, model: &str) -> AcquireRequest {
+        AcquireRequest {
+            request_id: CompactString::const_new("req-db-hydrate-1"),
+            attempt_no: 1,
+            controller_epoch: CompactString::const_new("ep-1"),
+            min_config_version: 0,
+            origin_pool_id: PoolId::from(pool_id),
+            jev_downgrade_pool_id: None,
+            api_key_scope: ApiKeyScope {
+                api_key_id: CompactString::const_new("ak_test"),
+                pool_binding_mode: scheduler_proto::PoolBindingMode::LegacyScope,
+                allowed_pool_ids: vec![PoolId::from(pool_id)],
+                ..Default::default()
+            },
+            model: CompactString::from(model),
+            model_family: ModelFamily::Claude,
+            protocol: CompactString::const_new("anthropic"),
+            machine_id: None,
+            session_id: CompactString::const_new("sess-1"),
+            legacy_session_id: None,
+            session_id_source: None,
+            parent_session_id: None,
+            is_ephemeral_probe: false,
+            no_queue: true,
+            is_admin_diagnostic: false,
+            pin_node_key: None,
+            exclude_nodes: Vec::new(),
+            keep_pin_on_model_gate: false,
+            model_gated_node_keys: Vec::new(),
+            skip_session_gate: false,
+            session_affinity_first: true,
+            continuing_node_keys: Vec::new(),
+            quota_group: None,
+            is_large_cold: false,
+            estimated_uncached_tokens: None,
+            is_fable_model: false,
+            model_group: None,
+            bypass_model_group_quota: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn hydrate_topology_from_db_enables_acquire_and_yields_to_control_plane_bootstrap() {
+        let engine = SchedulerEngine::new(EngineOptions::default());
+        assert!(!engine.health().bootstrapped);
+        assert!(!engine.is_control_plane_bootstrapped());
+
+        let node_key = NodeKey::from("claude_vm:vm-db-1");
+        let db_snap = ConfigSnapshot {
+            config_version: 99, // hydrate_topology_from_db must pin to 0 before Node push
+            pools: vec![PoolConfig {
+                id: PoolId::from("__virtual_claude__"),
+                slug: CompactString::const_new("__virtual_claude__"),
+                name: CompactString::const_new("Virtual Legacy Claude"),
+                provider_scope: ProviderScope::Anthropic,
+                main_pool: Some(MainPoolKind::Anthropic),
+                system_prompt_mode: SystemPromptMode::InheritGlobal,
+                members: vec![PoolMemberConfig {
+                    node_key: node_key.clone(),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-db-1"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    member_order: 0,
+                }],
+                ..Default::default()
+            }],
+            nodes: vec![BackendNodeConfig {
+                node_key: node_key.clone(),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::const_new("vm-db-1"),
+                provider: Provider::Anthropic,
+                protocol: Some(CompactString::const_new("anthropic")),
+                owner_id: Some(CompactString::const_new("__platform__")),
+                plan_tier: Some(CompactString::const_new("max")),
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 5,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: Vec::new(),
+                capacity: NodeCapacityConfig::default(),
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: Vec::new(),
+                active_hours_window: None,
+                account_session_key: None,
+            }],
+            ..Default::default()
+        };
+
+        assert!(engine.hydrate_topology_from_db(db_snap.clone()));
+        assert!(engine.health().bootstrapped);
+        assert_eq!(engine.health().config_version, 0);
+        assert!(!engine.is_control_plane_bootstrapped());
+
+        engine.update_telemetry_from(
+            TelemetrySource::ControlPlane,
+            TelemetryBatchRequest {
+                source: TelemetrySource::ControlPlane,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: node_key.clone(),
+                    schedulable: Some(true),
+                    proxy_ready: Some(true),
+                    ..Default::default()
+                }],
+            },
+        );
+        let acq = engine
+            .acquire(minimal_acquire_req(
+                "__virtual_claude__",
+                "claude-sonnet-4-6",
+            ))
+            .await
+            .expect("DB-hydrated topology must serve acquire before Node bootstrap");
+        assert_eq!(acq.selected_node.node_key, node_key);
+        let _ = engine.release(ReleaseRequest {
+            lease_id: acq.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            http_status: None,
+            error_class: None,
+            error_signature: None,
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+            cooldown_scope: None,
+            exit_id: None,
+        });
+
+        // Hosted Node bootstrap supersedes DB hydration and blocks subsequent DB overwrites.
+        let cp_snap = ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: PoolId::from("pool_cp_only"),
+                slug: CompactString::const_new("pool_cp_only"),
+                name: CompactString::const_new("Control Plane Pool"),
+                provider_scope: ProviderScope::Anthropic,
+                main_pool: Some(MainPoolKind::Anthropic),
+                members: Vec::new(),
+                ..Default::default()
+            }],
+            nodes: Vec::new(),
+            ..Default::default()
+        };
+        let boot = engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-cp"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: cp_snap,
+            ..Default::default()
+        });
+        assert!(boot.bootstrapped);
+        assert_eq!(boot.config_version, 1);
+        assert!(engine.is_control_plane_bootstrapped());
+        assert!(
+            !engine.hydrate_topology_from_db(db_snap),
+            "hydrate_topology_from_db must become no-op once control-plane bootstrap landed"
+        );
+        assert_eq!(engine.health().config_version, 1);
+    }
 }

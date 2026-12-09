@@ -69,6 +69,7 @@ def main() -> int:
         "VM2API_PG_PORT": "5432",
         "REDIS_PASSWORD": secrets.token_hex(24),
         "VM2API_REDIS_PORT": "6379",
+        "VM2API_REDIS_STATE_PORT": "6380",
         "VM2API_CONTAINER_NAME": args.container_name,
         "VM2API_BIND_HOST": args.bind_host,
         "PORT": str(args.port),
