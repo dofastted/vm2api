@@ -1,11 +1,17 @@
 import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
 import path from 'node:path'
+import { EventEmitter } from 'node:events'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { WebSocket } from 'ws'
 import { isClientStream } from '../../src/lib/protocol/convert.mjs'
 import { setActiveCodexRuntimeStore } from '../../src/lib/pool/codex-runtime-store.mjs'
 import { createRoutingRuntime } from '../../src/lib/admin/routing-runtime.mjs'
+import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
+import { createResponsesWsHandler } from '../../src/lib/protocol/responses-ws.mjs'
 import {
   normalizeHealthProbeConfig,
   analyzeProbePrompt,
@@ -131,9 +137,11 @@ test('cache_model overrides the cached response model', () => {
   assert.equal(msg.id, cachedBody.id)
 })
 
-test('hi + 16 tokens matches', () => {
+test('hi + 16 tokens matches and respects match.max_tokens cap', () => {
   assert.equal(isHealthShape(unofficial, hiBody, cfg), true)
-  assert.equal(isHealthShape(unofficial, { ...hiBody, max_tokens: 64 }, cfg), false)
+  assert.equal(isHealthShape(unofficial, { ...hiBody, max_tokens: 2048 }, cfg), false)
+  const tight = normalizeHealthProbeConfig({ enabled: true, match: { max_tokens: 48 } })
+  assert.equal(isHealthShape(unofficial, { ...hiBody, max_tokens: 64 }, tight), false)
   // Omitted stream (Go omitempty) and Accept must replay JSON, not SSE.
   assert.equal(isClientStream(hiBody, unofficial), false)
   assert.equal('stream' in hiBody, false)
@@ -560,8 +568,8 @@ test('failed real probe keeps a still-valid cached snapshot', async () => {
   monitor.stop()
 })
 
-test('default match tokens stay below default real probe budget', () => {
-  assert.ok(DEFAULT_HEALTH_PROBE.match.max_tokens < DEFAULT_HEALTH_PROBE.real.max_tokens)
+test('default match tokens default to 1024 for broad health probe coverage', () => {
+  assert.equal(DEFAULT_HEALTH_PROBE.match.max_tokens, 1024)
 })
 
 const cc = "You are Claude Code, Anthropic's official CLI for Claude."
@@ -607,8 +615,13 @@ test('chat and responses probes match without max_tokens', () => {
     isHealthShape(unofficial, { model: 'gpt-5.4', input: [{ role: 'user', content: 'hi' }] }, cfg, 'openai.responses'),
     true,
   )
-  // A missing max_tokens never counts on /v1/messages.
-  assert.equal(isHealthShape(unofficial, chat, cfg, 'anthropic.messages'), false)
+  // Missing max_tokens matches on /v1/messages when allow_missing_max_tokens is enabled (default), and rejects when disabled.
+  assert.equal(isHealthShape(unofficial, chat, cfg, 'anthropic.messages'), true)
+  const requireTokensCfg = normalizeHealthProbeConfig({
+    enabled: true,
+    match: { allow_missing_max_tokens: false },
+  })
+  assert.equal(isHealthShape(unofficial, chat, requireTokensCfg, 'anthropic.messages'), false)
   // Real chat turns still pass through.
   assert.equal(
     isHealthShape(unofficial, { ...chat, messages: [{ role: 'user', content: 'write a parser' }] }, cfg, 'openai.chat'),
@@ -1166,4 +1179,242 @@ test('global cache_default + realtime_probe=false disables background probing an
   assert.equal(savedRouting.health_probe.google.enabled, false)
 
   monitor.stop()
+})
+
+test('global cache_default bypasses cache_models and echoes requested custom model even when cache_model is set', () => {
+  const customCfg = normalizeHealthProbeConfig({
+    cache_default: { enabled: true, text: 'ok', pong_text: 'pong' },
+    realtime_probe: false,
+    cache_model: 'legacy-override-model',
+    cache_models: ['only-claude-haiku'],
+  })
+  const customBody = {
+    model: 'deepseek-chat',
+    messages: [{ role: 'user', content: 'Reply with pong' }],
+  }
+  const decision = decideHealthIntercept({
+    headers: unofficial,
+    body: customBody,
+    cfg: customCfg,
+    protocol: 'openai.chat',
+  })
+  assert.equal(decision.action, 'cache')
+  assert.equal(decision.snapshot.model, 'deepseek-chat')
+  assert.equal(decision.snapshot.text, 'pong')
+  const rendered = synthesizeProtocolResponse('openai.chat', customBody, decision.snapshot, customCfg)
+  assert.equal(rendered.model, 'deepseek-chat')
+  assert.equal(rendered.choices[0].message.content, 'pong')
+})
+
+test('handleProtocol and responses-ws short-circuit probes across all platforms and models when cache_default is on while preserving key authz', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-hp-all-'))
+  try {
+    const routing = {
+      claude_code_only: true,
+      blocked_clients: ['curl'],
+      codex: { enabled: false, transport: 'websocket', websocket: true },
+      gemini: { enabled: false },
+      failover: {},
+      sticky: { enabled: false },
+      health_probe: {
+        realtime_probe: false,
+        cache_models: ['only-one'],
+        cache_model: 'legacy-override-model',
+        cache_default: { enabled: true, text: 'ok', pong_text: 'pong' },
+      },
+    }
+    const routingFile = path.join(root, 'routing.json')
+    fs.writeFileSync(routingFile, JSON.stringify(routing))
+    const monitor = createHealthProbeMonitor({ config: routing.health_probe })
+    const sticky = { get: () => null, set: () => {} }
+    const makeRes = () =>
+      Object.assign(new EventEmitter(), {
+        statusCode: 200,
+        headersSent: false,
+        body: null,
+        chunks: [],
+        writableEnded: false,
+        setHeader() {},
+        write(chunk) {
+          this.chunks.push(String(chunk))
+        },
+        end(chunk) {
+          if (chunk) this.chunks.push(String(chunk))
+          this.writableEnded = true
+        },
+      })
+    const cfg = {
+      rewrite: { enabled: false },
+      intercept: { rules: [] },
+      distill: { enabled: false },
+      limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 5000, stream_idle_timeout_ms: 5000 },
+      paths: { data: root, project: root },
+    }
+    const handleProtocolHarness = createHandleProtocol({
+      json(res, status, body) {
+        res.setHeader?.('content-type', 'application/json')
+        res.statusCode = status
+        res.body = body
+        res.headersSent = true
+        res.end?.(JSON.stringify(body))
+      },
+      writeSSEHeaders(res) {
+        res.setHeader?.('content-type', 'text/event-stream; charset=utf-8')
+        res.headersSent = true
+      },
+      async readBody(req) {
+        if (req.body !== undefined) return req.body
+        let raw = ''
+        for await (const chunk of req) raw += chunk
+        return raw ? JSON.parse(raw) : {}
+      },
+      requireAuth: () => true,
+      cfg,
+      requestLog: {
+        start: (req) => ({ request_id: req.id || 'req-1', mode: 'normal', t0: Date.now() }),
+        finish() {},
+      },
+      stickyRouter: sticky,
+      accountQuota: { ingestHeaders() {} },
+      apiKeyStore: {},
+      apiScheduler: { matchEndpoints: () => ({ ok: false }) },
+      apiEndpointStore: {},
+      settings: { get: (_k, fallback) => fallback },
+      stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+      routingConfigPath: routingFile,
+      routingConfig: routing,
+      groupsRepo: { rateMultiplier: () => 1 },
+      poolScheduler: null,
+      getHealthMonitor: () => monitor,
+      failoverRunner: {
+        async run() {
+          throw new Error('empty pool must never be reached by cached probe')
+        },
+      },
+    })
+
+    const invoke = async (protocol, urlPath, body, { apiKeyRecord, headers } = {}) => {
+      const req = Object.assign(new EventEmitter(), {
+        id: `id-${Math.random()}`,
+        method: 'POST',
+        url: urlPath,
+        headers: headers || { 'user-agent': 'curl/8.5.0' },
+        apiKeyKind: 'managed',
+        apiKeyRecord: apiKeyRecord || { id: 'k-all', group_type: 'all' },
+        body,
+      })
+      const res = makeRes()
+      await handleProtocolHarness.handleProtocol(req, res, protocol, urlPath)
+      return res
+    }
+
+    // 1. Custom unrecognized model on /v1/chat/completions succeeds and echoes model.
+    const customChat = await invoke('openai.chat', '/v1/chat/completions', {
+      model: 'deepseek-chat',
+      messages: [{ role: 'user', content: 'Reply with pong' }],
+    })
+    assert.equal(customChat.statusCode, 200)
+    assert.equal(customChat.body.model, 'deepseek-chat')
+    assert.equal(customChat.body.choices[0].message.content, 'pong')
+
+    // 2. /v1/messages third-party probe with blocked UA and max_tokens=1024 bypasses claude_code_only + blocked_clients.
+    const antRes = await invoke('anthropic.messages', '/v1/messages', {
+      model: 'claude-sonnet-4-6',
+      max_tokens: 1024,
+      messages: [{ role: 'user', content: 'pong' }],
+    })
+    assert.equal(antRes.statusCode, 200)
+    assert.equal(antRes.body.model, 'claude-sonnet-4-6')
+    assert.equal(antRes.body.content[0].text, 'ok')
+
+    // 3. /v1/responses bypasses disabled codex switch.
+    const respRes = await invoke('openai.responses', '/v1/responses', {
+      model: 'gpt-5.4',
+      input: 'pong',
+    })
+    assert.equal(respRes.statusCode, 200)
+    assert.equal(respRes.body.model, 'gpt-5.4')
+
+    // 4. Key allowed_models and group_type remain strictly enforced.
+    const deniedModel = await invoke(
+      'openai.chat',
+      '/v1/chat/completions',
+      { model: 'deepseek-chat', messages: [{ role: 'user', content: 'pong' }] },
+      { apiKeyRecord: { id: 'k-models', group_type: 'all', allowed_models: ['claude-sonnet-4-6'] } },
+    )
+    assert.equal(deniedModel.statusCode, 400)
+    assert.equal(deniedModel.body.error.code, 'api_key_model_not_allowed')
+
+    const deniedGroup = await invoke(
+      'openai.responses',
+      '/v1/responses',
+      { model: 'gpt-5.4', input: 'pong' },
+      { apiKeyRecord: { id: 'k-ant', group_type: 'anthropic' } },
+    )
+    assert.equal(deniedGroup.statusCode, 403)
+    assert.equal(deniedGroup.body.error.code, 'key_group_mismatch')
+
+    // 5. Responses WebSocket skips preDispatch JEV gate and serves custom model probe via handleProtocol bridge.
+    let preDispatchCalls = 0
+    const wsHandler = createResponsesWsHandler({
+      handleProtocol: handleProtocolHarness.handleProtocol,
+      requireAuth: (req) => {
+        req.apiKeyKind = 'managed'
+        req.apiKeyRecord = { id: 'k-all', group_type: 'all' }
+        return true
+      },
+      json(res, status, body) {
+        res.statusCode = status
+        res.end(JSON.stringify(body))
+      },
+      getRouting: () => routing,
+      cfg,
+      apiKeyStore: {},
+      getHealthMonitor: () => monitor,
+      preDispatch: async () => {
+        preDispatchCalls += 1
+        return { action: 'block', status: 429, error_code: 'rate_limited', message: 'should be bypassed' }
+      },
+    })
+    const server = http.createServer()
+    server.on('upgrade', (req, socket, head) => wsHandler.handleUpgrade(req, socket, head))
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const { port } = server.address()
+      const frames = await new Promise((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/v1/responses`)
+        const out = []
+        ws.on('open', () => {
+          ws.send(JSON.stringify({ type: 'response.create', model: 'deepseek-chat', input: 'Reply with pong' }))
+        })
+        ws.on('message', (data) => {
+          const parsed = JSON.parse(String(data))
+          out.push(parsed)
+          if (parsed.type === 'response.completed' || parsed.type === 'error') {
+            ws.close()
+            resolve(out)
+          }
+        })
+        ws.on('error', reject)
+      })
+      assert.equal(preDispatchCalls, 0)
+      const completed = frames.find((f) => f.type === 'response.completed')
+      assert.ok(completed, `expected response.completed frame, got ${JSON.stringify(frames)}`)
+      assert.equal(completed.response.model, 'deepseek-chat')
+      assert.equal(completed.response.output[0].content[0].text, 'pong')
+    } finally {
+      for (const client of wsHandler.wss.clients) {
+        try {
+          client.terminate()
+        } catch {}
+      }
+      await new Promise((resolve) => wsHandler.wss.close(resolve))
+      server.closeAllConnections?.()
+      await new Promise((resolve) => server.close(resolve))
+    }
+
+    monitor.stop()
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })

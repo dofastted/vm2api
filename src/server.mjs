@@ -1868,6 +1868,7 @@ const responsesWs = createResponsesWsHandler({
   get schedulerRuntime() {
     return schedulerRuntime
   },
+  getHealthMonitor: () => healthMonitor,
 })
 
 /**

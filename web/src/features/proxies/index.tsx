@@ -23,6 +23,7 @@ import { meQueryOptions } from '@/features/auth/queries'
 import { geminiInventoryOptions } from '@/features/import/gemini-environments'
 import { anthropicFailureText } from './proxy-anthropic'
 import { ProxyBatchBar } from './proxy-batch-bar'
+import { copyProxyAddresses, orderedSelectedProxies } from './proxy-batch-copy'
 import { ProxyBatchDialog } from './proxy-batch-dialog'
 import {
   canUseProxyBatch,
@@ -455,6 +456,15 @@ export function ProxiesPage() {
     onError: (error: Error) => toast.error(error.message),
   })
 
+  const copyBatch = useMutation({
+    mutationFn: copyProxyAddresses,
+    onSuccess: (count) =>
+      toast.success(
+        `已复制 ${count} 条代理地址（含账密），每行一条，可直接批量导入`
+      ),
+    onError: (error: Error) => toast.error(error.message),
+  })
+
   const probing = usePendingIds(PROBE_KEY)
   const anthropicing = usePendingIds(ANTHROPIC_KEY)
   const geoing = usePendingIds(GEO_KEY)
@@ -676,6 +686,12 @@ export function ProxiesPage() {
                     selectedProxies={selectedProxies}
                     hiddenSelectedCount={hiddenSelectedCount}
                     perms={batchPerms}
+                    onCopy={() =>
+                      copyBatch.mutate(
+                        orderedSelectedProxies(sorted, liveSelectedIds)
+                      )
+                    }
+                    copying={copyBatch.isPending}
                     onSelectIds={(ids, mode) => {
                       if (mode === 'replace') {
                         setSelectedIds(new Set(ids))

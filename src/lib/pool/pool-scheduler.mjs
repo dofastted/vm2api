@@ -1932,7 +1932,11 @@ export class PoolScheduler extends EventEmitter {
       seats: seat.seats,
       codex_seats: seat.codex_seats,
       main_pools: seat.main_pools ?? null,
-      pool_queue: { global_queue_depth: seat.global_queue_depth, queue_max: seat.queue_max },
+      pool_queue: {
+        global_queue_depth: seat.global_queue_depth,
+        queue_max: seat.queue_max,
+        ...(seat.claude_queue_depth != null ? { claude_queue_depth: seat.claude_queue_depth } : {}),
+      },
     }
   }
 
@@ -2096,10 +2100,14 @@ export class PoolScheduler extends EventEmitter {
           ...(Number(node.effective_sub_weight) > 0 ? { effective_sub_weight: Number(node.effective_sub_weight) } : {}),
         }
       }
+      const claudeQueueDepth = pools
+        .filter((p) => String(p?.main_pool || '') === 'anthropic')
+        .reduce((sum, p) => sum + (Number(p?.queue_depth) || 0), 0)
       return {
         seats,
         codex_seats: codexSeats,
         global_queue_depth: Number(snap.global_queue_depth) || 0,
+        claude_queue_depth: claudeQueueDepth,
         queue_max: Number(snap.queue_max) || this.config.queue_max,
         pools,
         main_pools: snap.main_pools || null,

@@ -1319,3 +1319,22 @@ test('PoolScheduler.seatSnapshot maps held_until_ms to held state and virtual po
   assert.equal(customClaude.session_busy_wait_ms, 30_000)
   assert.equal(customClaude.session_overflow_policy, 'wait_then_spill')
 })
+
+test('PoolScheduler.seatSnapshot and snapshot sum claude_queue_depth across all anthropic pools', () => {
+  const pool = new PoolScheduler({ config: { queue_max: 64 } })
+  const live = {
+    nodes: [],
+    global_queue_depth: 11,
+    queue_max: 64,
+    pools: [
+      { pool_id: 'default-anthropic', main_pool: 'anthropic', queue_depth: 2 },
+      { pool_id: 'vip-claude', main_pool: 'anthropic', queue_depth: 5 },
+      { pool_id: 'codex-main', main_pool: 'openai', queue_depth: 4 },
+    ],
+    main_pools: { anthropic: { queue_depth: 2 }, openai: { queue_depth: 4 } },
+  }
+  const seat = pool.seatSnapshot(live)
+  assert.equal(seat.claude_queue_depth, 7)
+  const snap = pool.snapshot(live)
+  assert.equal(snap.pool_queue.claude_queue_depth, 7)
+})
