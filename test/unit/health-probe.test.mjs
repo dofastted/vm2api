@@ -1249,13 +1249,10 @@ test('CodexRuntimeStore PG async mode broadcasts critical sched: invalidation on
   let localInvalidationsA = 0
   const broadcasts = []
   const schedA = {
-    revision: 0,
-    snapshots: new Map([['snap', 1]]),
     invalidateSchedulingSnapshot({ broadcast } = {}) {
       if (!broadcast) localInvalidationsA += 1
     },
     bumpRevision(ev) {
-      this.revision += 1
       broadcasts.push(ev)
       for (const fn of listenersB) {
         fn({ prefixes: ['sched:'], origin: 'inst-a' })
@@ -1304,9 +1301,11 @@ test('CodexRuntimeStore PG async mode broadcasts critical sched: invalidation on
   )
 
   await unnestEntered
-  assert.equal(schedA.revision, 1, 'local scheduler revision bumps synchronously on Instance A')
-  assert.equal(schedA.snapshots.size, 0, 'local scheduler snapshots clear synchronously on Instance A')
-  assert.equal(localInvalidationsA, 1, 'local scheduler snapshot invalidates synchronously on Instance A')
+  assert.equal(
+    localInvalidationsA,
+    1,
+    'local scheduler snapshot invalidates exactly once, synchronously, on Instance A',
+  )
   assert.equal(broadcasts.length, 0, 'must NOT broadcast sched: to peers before PG UNNEST commits')
   assert.equal(storeB.stats().remote_refreshes, 0, 'peer must not query uncommitted PG snapshot')
 
@@ -1369,4 +1368,104 @@ test('CodexRuntimeStore PG async mode broadcasts critical sched: invalidation on
     77,
     'queued follow-up refresh must pick up row committed mid-SELECT',
   )
+})
+
+test('CodexRuntimeStore critical path with Redis: local revision bumps once, PG commit and broadcast never wait on Redis, delete() broadcasts, retarget keeps the pending broadcast, close() drains Redis', async (t) => {
+  const { SchedulerCache } = await import('../../src/lib/cache/scheduler-cache.mjs')
+  const pendingRedis = []
+  const redisCalls = []
+  const gatedRedis =
+    (op) =>
+    (...args) => {
+      redisCalls.push([op, args[0]])
+      return new Promise((resolve) => pendingRedis.push(resolve))
+    }
+  const client = {
+    instanceId: 'inst-a',
+    hasRedis: true,
+    enabled: true,
+    setRaw: gatedRedis('set'),
+    delRaw: gatedRedis('del'),
+    invalidate: async () => {},
+    execPipeline: async () => [],
+    onInvalidate: () => () => {},
+    getRaw: async () => null,
+  }
+  const scheduler = new SchedulerCache(client, { enableOutbox: false })
+  const bumps = []
+  const realBump = scheduler.bumpRevision.bind(scheduler)
+  scheduler.bumpRevision = (ev) => {
+    bumps.push(ev?.payload?.vm_id ?? null)
+    return realBump(ev)
+  }
+  let releasePg = null
+  let pgEntered = null
+  const pgEnteredP = new Promise((r) => {
+    pgEntered = r
+  })
+  const pgGate = new Promise((r) => {
+    releasePg = r
+  })
+  let gatePg = true
+  const pgStatements = []
+  const store = new CodexRuntimeStore({
+    pgPool: {
+      async query(sql) {
+        const text = String(sql)
+        pgStatements.push(text.includes('UNNEST') ? 'upsert' : text.includes('DELETE') ? 'delete' : 'other')
+        if (/UNNEST/i.test(text) && gatePg) {
+          gatePg = false
+          pgEntered()
+          await pgGate
+        }
+        return { rowCount: 1, rows: [] }
+      },
+    },
+    flushIntervalMs: 60_000,
+    cacheRuntime: { client, scheduler },
+  })
+
+  const rev0 = scheduler.revision
+  const now = Date.now()
+  store.put('vm-redis-1', { plan_type: 'pro', limited_until_ms: now + 60_000 }, { critical: true, now })
+  await pgEnteredP
+  assert.equal(scheduler.revision, rev0 + 1, 'local invalidation bumps the scheduler revision exactly once')
+  assert.deepEqual(bumps, [], 'no cross-instance broadcast before PG commits')
+  assert.equal(redisCalls.filter(([op]) => op === 'set').length, 1, 'put() mirrored to Redis')
+  assert.equal(pendingRedis.length, 1, 'Redis write is still pending (gated)')
+
+  // retargetVmId(): a still-queued critical transition (behind the in-flight batch) follows the slot to its new id.
+  store.put('vm-old', { plan_type: 'plus', refresh_error: 'refresh_rejected' }, { critical: true, now: now + 5 })
+  store.retargetVmId('vm-old', 'vm-new')
+
+  releasePg()
+  await store.flush()
+  assert.deepEqual(
+    bumps,
+    ['vm-redis-1', 'vm-new'],
+    'broadcast fires after PG commit even though the Redis mirror is still pending, and the retargeted transition broadcasts under the new id',
+  )
+  assert.equal(
+    scheduler.revision,
+    rev0 + 4,
+    '2 critical puts x 1 local bump + 2 committed broadcasts x 1 bump = 4 (a double-counting local invalidation would give 6)',
+  )
+
+  // delete(): the PG delete is not serialized behind the pending Redis delRaw, then broadcasts once.
+  const delsBefore = redisCalls.filter(([op]) => op === 'del').length
+  const removed = await store.delete('vm-redis-1')
+  assert.equal(removed, true)
+  assert.equal(redisCalls.filter(([op]) => op === 'del').length, delsBefore + 1, 'delete() issued the Redis delRaw')
+  assert.deepEqual(bumps, ['vm-redis-1', 'vm-new', 'vm-redis-1'], 'delete() broadcasts after the PG row is removed')
+
+  // close(): drains the pending Redis mirrors instead of flush() blocking on them.
+  let closed = false
+  const closing = store.close().then(() => {
+    closed = true
+  })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(closed, false, 'close() waits for outstanding Redis writes')
+  for (const resolve of pendingRedis) resolve(true)
+  await closing
+  assert.equal(closed, true)
 })
