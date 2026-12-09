@@ -479,6 +479,7 @@ pub struct FailoverRunner {
     sanitizer_prefix_cache: Arc<std::sync::Mutex<gateway_proto::SanitizerPrefixCache>>,
     conversation_cache_ttl_pin: Arc<std::sync::Mutex<gateway_proto::ConversationCacheTtlPin>>,
     previous_responses: Arc<crate::unified::PreviousResponseStore>,
+    gemini_tool_continuations: Arc<crate::unified::GeminiToolContinuationStore>,
     config: FailoverConfig,
 }
 
@@ -553,6 +554,7 @@ impl FailoverRunner {
                 gateway_proto::ConversationCacheTtlPin::default(),
             )),
             previous_responses: Arc::new(crate::unified::PreviousResponseStore::new()),
+            gemini_tool_continuations: Arc::new(crate::unified::GeminiToolContinuationStore::new()),
             config,
         }
     }
@@ -589,6 +591,10 @@ impl FailoverRunner {
         &self,
     ) -> &Arc<std::sync::Mutex<gateway_proto::ConversationCacheTtlPin>> {
         &self.conversation_cache_ttl_pin
+    }
+
+    pub fn gemini_tool_continuations(&self) -> &Arc<crate::unified::GeminiToolContinuationStore> {
+        &self.gemini_tool_continuations
     }
 
     /// Resolves prompt cache TTL following Node SSOT (`src/lib/protocol/cache-ttl.mjs`):
