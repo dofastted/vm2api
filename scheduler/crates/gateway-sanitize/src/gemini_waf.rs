@@ -1013,12 +1013,14 @@ impl GeminiWafPreSanitizer {
                     text,
                     signature: None,
                 } if it.role == FlatRole::User => {
+                    let item_has_agy_identity = is_agy_cli_system_text(text);
                     let mut cleaned = strip_inbound_official_from_user_item(
                         text,
                         it.is_system_context,
                         strip_cc_codex,
+                        item_has_agy_identity,
                     );
-                    if origin_is_agy {
+                    if origin_is_agy || item_has_agy_identity {
                         cleaned = strip_agy_cli_user_envelopes(&cleaned);
                     }
                     if cleaned != *text {
@@ -2369,10 +2371,6 @@ fn strip_agy_tag_blocks_with_mode(text: &str, strip_full_agy: bool) -> String {
     current.into_owned()
 }
 
-fn strip_agy_tag_blocks(text: &str) -> String {
-    strip_agy_tag_blocks_with_mode(text, false)
-}
-
 fn strip_official_from_unprotected_with_agy(
     seg: &str,
     strip_cc_codex: bool,
@@ -2437,6 +2435,7 @@ fn strip_inbound_official_from_user_item(
     text: &str,
     is_system_context: bool,
     strip_cc_codex: bool,
+    strip_full_agy: bool,
 ) -> String {
     if text.trim().is_empty() {
         return text.to_owned();
@@ -2445,13 +2444,14 @@ fn strip_inbound_official_from_user_item(
     let mut mutated = false;
 
     if is_system_context {
-        let next = strip_official_from_unprotected(&protected, strip_cc_codex);
+        let next =
+            strip_official_from_unprotected_with_agy(&protected, strip_cc_codex, strip_full_agy);
         if next != protected {
             protected = next;
             mutated = true;
         }
     } else {
-        let next_agy = strip_agy_tag_blocks(&protected);
+        let next_agy = strip_agy_tag_blocks_with_mode(&protected, strip_full_agy);
         if next_agy != protected {
             protected = next_agy;
             mutated = true;
@@ -4400,7 +4400,7 @@ static RE_IDENTITY_DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
     let en_head = concat!(
         r"(?i:\b(?:you\s+are|you're|i\s+am|i'm|act\s+as)\b[\s,，:：]*)",
         r"(?i:(?:an?\s+)?(?:[\w'\-]+[\s,，]+){0,8}(?:ai[\s,，]+)?(?:agent\b|assistant\b|ai\b|tool\b|cli\b|programmer\b|companion\b|engineer\b|bot\b))?",
-        r"(?i:((?:\d+(?:\.\d+)+|[^\s.,，!?。！？;；\r\n<>]|[\t ]){0,15}?[ \t,，]*(?:(?:which|that|who)\s+(?:is|was)\s+)?))",
+        r"(?i:((?:\d+(?:\.\d+)+|[^\s.,，!?。！？;；\r\n<>]|[\t ]){0,48}?[ \t,，]*(?:(?:which|that|who)\s+(?:is|was)\s+)?))",
         r"(?i:(?:\b(?:created|built|made|developed|designed|trained|powered|maintained|published|released|provided|authored|written)\s+(?:by|on|upon|at|for)\s+|\bby\s+|based\s+on\s+|running\s+(?:inside|in|within|on)\s+|integrated\s+(?:into|in)\s+))"
     );
     let zh_head = r"(?:你是|我是)[\s,，:：]*[^.!?。！？\r\n<>]{0,50}?(?:由|开发|研发|制作|构建|训练|推出|驱动|基于|运行[在于])";
@@ -4425,11 +4425,12 @@ static RE_KNOWN_CLIENT_DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
         r"|(?:running[ \t]+as[ \t]+)?(?:an?[ \t]+)?coding[ \t]+agent[ \t]+running[ \t]+in[ \t]+(?:the[ \t]+)?codex[ \t]+cli(?:[ \t]*,[ \t]*a[ \t]+terminal-based[ \t]+coding[ \t]+assistant(?:\.[ \t]*codex[ \t]+cli[ \t]+is[ \t]+an[ \t]+open[- ]source[ \t]+project[ \t]+led[ \t]+by[ \t]+openai)?)?",
         r"|(?:an?[ \t]+)?(?:expert[ \t]+)?coding[ \t]+assistant[ \t]+(?:operating|running)[ \t]+inside[ \t]+(?:pi|pi-coding-agent)(?:[ \t]*,[ \t]*a[ \t]+coding[ \t]+agent[ \t]+harness)?",
         r"|omp(?:'s|’s)[ \t]+trusted[ \t]+coding[ \t]+assistant",
+        r"|pi-coding-agent(?:[ \t]*\([ \t]*omp[ \t]*\))?",
         r"|oh-my-pi",
         r"|pi[ \t]*\([^)\r\n]{0,80}(?:oh-my-pi|omp|pi-coding-agent)[^)\r\n]{0,80}\)",
         r"|opencode(?:[ \t]*,[ \t]*[^.!?。！？\r\n<>]{1,120}?\b(?:agent|assistant|cli|tool|engineer|programmer|harness)\b)?",
         r"|running[ \t]+(?:inside|in|within)[ \t]+openclaw|(?:an?[ \t]+)?personal[ \t]+assistant[ \t]+running[ \t]+(?:inside|in|within)[ \t]+openclaw|openclaw",
-        r"|cursor(?:[ \t]+ai)?(?:[ \t]*,[ \t]*an?[ \t]+intelligent[ \t]+programming[ \t]+assistant(?:[ \t]+integrated[ \t]+into[ \t]+cursor(?:[ \t]+editor)?)?)?",
+        r"|cursor(?:[ \t]+(?:ai|agent))?(?:[ \t]*,[ \t]*an?[ \t]+intelligent[ \t]+programming[ \t]+assistant(?:[ \t]+integrated[ \t]+into[ \t]+cursor(?:[ \t]+editor)?)?)?",
         r"|windsurf(?:[ \t]*,[ \t]*[^.!?。！？\r\n<>]{1,100}?\b(?:agent|assistant|ide|editor|engineer)\b)?",
         r"|cascade(?:[ \t]*,[ \t]*an?[ \t]+ai[ \t]+pair[ \t]+programmer(?:[ \t]+by[ \t]+codeium)?)?",
         r"|github[ \t]+copilot(?:[ \t]*,[ \t]*[^.!?。！？\r\n<>]{1,100}?\b(?:assistant|agent|programmer)\b)?",
@@ -4501,7 +4502,10 @@ static RE_CLI_HARNESS_PATHS: LazyLock<Regex> = LazyLock::new(|| {
         r"|\bPI_CODING_AGENT_DIR\b",
         r"|\$CODEX_HOME\b",
         r"|\bcodex_cli_rs\b",
+        r"|\bcodex-(?:cli-runtime|companion|result-handling|rescue|blackhole|coordinator)\b",
+        r"|\bgpt-5(?:[-.]\d+)*-prompting\b",
         r"|\bclaudeMd\b",
+        r"|\bCLAUDE\.md\b",
         r"|\bomp://"
     ))
     .unwrap()
@@ -4510,14 +4514,17 @@ static RE_CLI_HARNESS_PATHS: LazyLock<Regex> = LazyLock::new(|| {
 static RE_CLI_HARNESS_PROSE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)\bCLAUDE\.md\b",
-        r"|\b(?:Anthropic(?:'s|’s)\s+)?Claude\s+Code(?:\s+(?:CLI|Agent\s+SDK))?\b",
-        r"|\b(?:Anthropic(?:'s|’s)\s+)?Claude\s+Agent\s+SDK\b",
+        r"|\b(?:Anthropic(?:'s|’s)?\s+)?Claude\s+Code(?:\s+(?:CLI|Agent\s+SDK))?\b",
+        r"|\b(?:Anthropic(?:'s|’s)?\s+)?Claude\s+Agent\s+SDK\b",
         r"|\bclaude-(?:cli|code)\b",
         r"|(?:https?://)?\bclaude\.ai(?:/code)?\b",
         r"|\b(?:the\s+)?OpenAI\s+Codex(?:\s+CLI)?\b",
-        r"|\bOpenAI(?:'s|’s)\s+(?:official\s+)?(?:coding|software\s+engineering)\s+(?:agent|CLI|assistant)\b",
+        r"|\bOpenAI(?:'s|’s)?\s+(?:official\s+)?(?:coding|software\s+engineering)\s+(?:agent|CLI|assistant)\b",
+        r"|\bOpenAI(?:'s|’s)?\s+API\b",
         r"|\b(?:the\s+)?Codex\s+CLI\b",
         r"|\bcodex\s+(?:exec|resume)\b",
+        r"|\bbased\s+on\s+GPT-5(?:\.[0-9a-z.-]{1,24})?\b",
+        r"|\bGPT-5(?:\.\d+)?\b",
         r"|\boh-my-pi\s*(?:\(\s*omp\s*\))?(?:\s*/\s*(?:omp\s*/\s*)?pi-coding-agent)?\b",
         r"|\bpi-coding-agent(?:\s*(?:\(\s*omp\s*\)|/\s*omp))?\b",
         r"|\bomp\s*/\s*pi-coding-agent\b",
@@ -4528,8 +4535,47 @@ static RE_CLI_HARNESS_PROSE: LazyLock<Regex> = LazyLock::new(|| {
         r"|\bOpenClaw\b",
         r#"|https?://(?:www\.)?workbuddy\.cn(?:/[^\s`'"<>)]*)?"#,
         r"|\bWorkBuddy\s+Desktop\b",
-        r"|\bWorkBuddy(?:'s|’s)?\b"
+        r"|\bWorkBuddy(?:'s|’s)?\b",
+        r"|\b(?:Cursor\s+Agent|Cline|Roo\s+Code|Windsurf|Aider)\b",
+        r"|\bCodex\b",
+        r"|\bAnthropic(?:'s|’s)?\b",
+        r"|\bOpenAI(?:'s|’s)?\b",
+        r"|\bClaude(?:'s|’s)?\b"
     ))
+    .unwrap()
+});
+
+static RE_CLI_HARNESS_DEDUP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\bcoding\s+CLI\s*\(\s*coding\s+CLI\s*\)",
+        r"|\bcoding\s+CLI(?:\s*(?:[,/]|\band\b|\bor\b)\s*coding\s+CLI)+",
+        r"|\bcoding\s+CLI\s+coding\s+CLI\b",
+        r"|\bcoding\s+CLI(?:\s+CLI)+\b"
+    ))
+    .unwrap()
+});
+
+static RE_SYSTEM_REMINDER_PAIRED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<system-reminder\b[^>]*>([\s\S]*?)</system-reminder>").unwrap()
+});
+
+static RE_SYSTEM_REMINDER_PROSE_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)`?<system-reminder\b[^>]*>`?([ \t]+(?:blocks?|messages?|tags?|envelopes?|sections?)\b)",
+    )
+    .unwrap()
+});
+
+static RE_SYSTEM_REMINDER_ORPHAN_TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)`?</?system-reminder\b[^>]*>`?").unwrap());
+
+static RE_LEADING_BRACKET_MARKER_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[ \t]*\[[^\]\r\n]{1,80}\][ \t]*\r?\n").unwrap());
+
+static RE_COMPETITOR_TOOL_NAME_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(^|[_\-.])(openclaw|claude[_-]?code|claude|anthropic|codex[_-]?cli|codex|openai|oh[_-]?my[_-]?pi|pi[_-]?coding[_-]?agent|workbuddy|opencode)([_\-.]|$)",
+    )
     .unwrap()
 });
 
@@ -4598,7 +4644,7 @@ static RE_ANCHOR_TAG: LazyLock<Regex> = LazyLock::new(|| {
 
 static RE_HOST_RESERVED_TAGS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)<(/?)(identity|user_request|user_rules|user_information|additional_metadata|antigravity|agy_internal|system_prompt_boundary)(\b[^<>]*)?>",
+        r"(?i)<(/?)(identity|user_request|user_rules|user_information|additional_metadata|antigravity|agy_internal|system_prompt_boundary|skills|artifacts|guidelines|work_efficiently|communication_style|slash_commands|messaging|subagents|terminal_sandbox|conversation_transcript|mcp_servers|workflows|cli_overrides)(\b[^<>]*)?>",
     )
     .unwrap()
 });
@@ -5517,6 +5563,19 @@ fn deconflict_host_reserved_xml_tags(text: &str) -> String {
                 "antigravity" => "caller_antigravity",
                 "agy_internal" => "caller_agy_internal",
                 "system_prompt_boundary" => "caller_system_prompt_boundary",
+                "skills" => "caller_skills",
+                "artifacts" => "caller_artifacts",
+                "guidelines" => "caller_guidelines",
+                "work_efficiently" => "caller_work_efficiently",
+                "communication_style" => "caller_communication_style",
+                "slash_commands" => "caller_slash_commands",
+                "messaging" => "caller_messaging",
+                "subagents" => "caller_subagents",
+                "terminal_sandbox" => "caller_terminal_sandbox",
+                "conversation_transcript" => "caller_conversation_transcript",
+                "mcp_servers" => "caller_mcp_servers",
+                "workflows" => "caller_workflows",
+                "cli_overrides" => "caller_cli_overrides",
                 _ => return caps[0].to_owned(),
             };
             format!("<{slash}{mapped}{attrs}>")
@@ -5610,11 +5669,17 @@ fn replace_cli_harness_paths(text: &str) -> String {
                     ".agent.json".to_owned()
                 }
             } else if lower.ends_with("claude.md") {
-                if m.starts_with('~') || m.starts_with('/') {
+                if lower == "claude.md" {
+                    "AGENTS.md".to_owned()
+                } else if m.starts_with('~') || m.starts_with('/') {
                     "~/.agent/AGENTS.md".to_owned()
                 } else {
                     ".agent/AGENTS.md".to_owned()
                 }
+            } else if let Some(suffix) = lower.strip_prefix("codex-") {
+                format!("agent-{suffix}")
+            } else if lower.starts_with("gpt-5") && lower.ends_with("-prompting") {
+                "model-prompting".to_owned()
             } else if lower.ends_with("/agent") {
                 if m.starts_with('~') || m.starts_with('/') {
                     "~/.agent".to_owned()
@@ -5658,6 +5723,57 @@ fn replace_cli_harness_paths(text: &str) -> String {
         .into_owned()
 }
 
+fn is_claude_model_name_follower(after: &str) -> bool {
+    let trimmed = after.strip_prefix('-').unwrap_or(after);
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["opus", "sonnet", "haiku", "3", "4", "5"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if rest.chars().next().is_none_or(|c| !c.is_ascii_alphabetic()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn unwrap_system_reminder_tags(text: &str) -> String {
+    if !contains_ascii_ci(text, b"system-reminder") {
+        return text.to_owned();
+    }
+    let (protected, placeholders) = protect_code_spans(text, false);
+    if !contains_ascii_ci(&protected, b"system-reminder") {
+        return text.to_owned();
+    }
+    // 1. Neutralize prose mentions (`<system-reminder>` blocks/messages/tags/...) FIRST so a prose
+    //    opening tag never pairs across paragraphs with a later real `</system-reminder>` close tag.
+    let mut current = RE_SYSTEM_REMINDER_PROSE_TAG
+        .replace_all(&protected, "system context$1")
+        .into_owned();
+    // 2. Unwrap paired `<system-reminder>...</system-reminder>` envelope blocks.
+    if contains_ascii_ci(&current, b"system-reminder") {
+        current = RE_SYSTEM_REMINDER_PAIRED
+            .replace_all(&current, |caps: &Captures| {
+                let inner = caps[1].trim_matches(['\r', '\n']);
+                if inner.trim().is_empty() {
+                    String::new()
+                } else {
+                    inner.to_owned()
+                }
+            })
+            .into_owned();
+    }
+    // 3. Drop any remaining orphan opening/closing `<system-reminder>` tags.
+    if contains_ascii_ci(&current, b"system-reminder") {
+        current = RE_SYSTEM_REMINDER_ORPHAN_TAG
+            .replace_all(&current, "")
+            .into_owned();
+    }
+    if current == protected {
+        return text.to_owned();
+    }
+    restore_code_spans(&current, &placeholders)
+}
+
 fn scrub_cli_harness_and_phrases(
     protected_inline: &str,
     rewrite_harness: bool,
@@ -5697,10 +5813,12 @@ fn scrub_cli_harness_and_phrases(
             .replace_all(&snapshot, |caps: &Captures| {
                 let m = caps.get(0).unwrap();
                 let raw = m.as_str();
+                let lower = raw.to_ascii_lowercase();
                 let before = &snapshot[..m.start()];
                 let after = &snapshot[m.end()..];
+                let is_claude_md = lower == "claude.md";
                 let before_token = before.ends_with('-')
-                    || before.ends_with('/')
+                    || (!is_claude_md && before.ends_with('/'))
                     || before.ends_with('@')
                     || (before.ends_with('.')
                         && before[..before.len() - 1]
@@ -5717,14 +5835,27 @@ fn scrub_cli_harness_and_phrases(
                 if before_token || after_token {
                     return raw.to_owned();
                 }
+                if (lower == "claude" || lower == "claude's" || lower == "claude’s")
+                    && is_claude_model_name_follower(after)
+                {
+                    return raw.to_owned();
+                }
+                if has_technical_identifier_suffix(after, raw) {
+                    return raw.to_owned();
+                }
                 if has_question_sentence_after(&snapshot, m.end()) {
                     return raw.to_owned();
                 }
-                let lower = raw.to_ascii_lowercase();
-                if lower == "claude.md" {
+                if is_claude_md {
                     "AGENTS.md".to_owned()
                 } else if lower.starts_with("codex ") {
                     "agent exec".to_owned()
+                } else if lower.starts_with("based on gpt-5") {
+                    "operating in coding CLI".to_owned()
+                } else if lower.starts_with("gpt-5") {
+                    "the model".to_owned()
+                } else if lower.contains("openai") && lower.ends_with("api") {
+                    "upstream API".to_owned()
                 } else if lower.contains("docs.openclaw.ai") || lower.contains("workbuddy.cn") {
                     "CLI documentation".to_owned()
                 } else if lower.contains("workbuddy") && lower.contains("desktop") {
@@ -5736,6 +5867,17 @@ fn scrub_cli_harness_and_phrases(
                 }
             })
             .into_owned();
+        if cur.contains("coding CLI") {
+            for _ in 0..2 {
+                let deduped = RE_CLI_HARNESS_DEDUP
+                    .replace_all(&cur, "coding CLI")
+                    .into_owned();
+                if deduped == cur {
+                    break;
+                }
+                cur = deduped;
+            }
+        }
     }
 
     cur
@@ -5872,10 +6014,13 @@ fn scrub_system_track_with_options(
             pass5.into_owned()
         };
 
-        // 9. Collapse >=3 newlines and restore code blocks
+        // 9. Collapse >=3 newlines, restore inline/fenced code spans, then unwrap/strip
+        //    `<system-reminder>` wrapper & prose tags outside fenced code blocks (so inline
+        //    `` `<system-reminder>` blocks `` prose is also neutralized while fenced code stays intact).
         let collapsed = RE_MULTI_NEWLINE.replace_all(&pass6, "\n\n");
         let restored = restore_code_spans(collapsed.trim(), &placeholders);
-        Cow::Owned(restored)
+        let unwrapped = unwrap_system_reminder_tags(&restored);
+        Cow::Owned(unwrapped)
     })
     .into_owned()
 }
@@ -5990,8 +6135,20 @@ fn find_anchored_inner_ranges(text: &str) -> Vec<Range<usize>> {
     regions
 }
 
-fn has_leading_client_persona(text: &str) -> bool {
+fn strip_leading_marker_prefix(text: &str) -> (&str, &str) {
     let trimmed = text.trim_start();
+    let ws_len = text.len() - trimmed.len();
+    if let Some(m) = RE_LEADING_BRACKET_MARKER_LINE.find(trimmed) {
+        let split = ws_len + m.end();
+        (&text[..split], &text[split..])
+    } else {
+        ("", text)
+    }
+}
+
+fn has_leading_client_persona(text: &str) -> bool {
+    let (_, after_marker) = strip_leading_marker_prefix(text);
+    let trimmed = after_marker.trim_start();
     if trimmed.is_empty() || trimmed.starts_with('`') || trimmed.starts_with('~') {
         return false;
     }
@@ -6027,7 +6184,8 @@ fn scrub_anchored_track_with_options(
 ) -> String {
     let regions = find_anchored_inner_ranges(text);
     let mut out = text.to_owned();
-    if !regions.is_empty() {
+    let had_regions = !regions.is_empty();
+    if had_regions {
         for range in regions.into_iter().rev() {
             let inner = &out[range.clone()];
             let scrubbed =
@@ -6041,18 +6199,62 @@ fn scrub_anchored_track_with_options(
                 out.replace_range(range, &replacement);
             }
         }
-    } else if allow_leading_persona_fallback && has_leading_client_persona(&out) {
-        // Only scrub the leading paragraph/line carrying the injected client persona, leaving
-        // trailing user task paragraphs intact.
-        if let Some(split_idx) = out.find("\n\n") {
-            let head = &out[..split_idx];
-            let scrubbed_head =
-                scrub_system_track_with_options(head, false, rewrite_harness, norm_mode);
-            if scrubbed_head != head {
-                out = format!("{scrubbed_head}{}", &out[split_idx..]);
+        out = unwrap_system_reminder_tags(&out);
+    }
+    if allow_leading_persona_fallback {
+        let (marker_prefix, body) = strip_leading_marker_prefix(&out);
+        if has_leading_client_persona(body) {
+            // Only scrub the leading paragraph/line carrying the injected client persona, leaving
+            // trailing user task paragraphs intact.
+            if let Some(split_idx) = body.find("\n\n") {
+                let head = &body[..split_idx];
+                let scrubbed_head =
+                    scrub_system_track_with_options(head, false, rewrite_harness, norm_mode);
+                if scrubbed_head != head {
+                    out = format!("{marker_prefix}{scrubbed_head}{}", &body[split_idx..]);
+                }
+            } else {
+                let scrubbed_body =
+                    scrub_system_track_with_options(body, false, rewrite_harness, norm_mode);
+                if scrubbed_body != body {
+                    out = format!("{marker_prefix}{scrubbed_body}");
+                }
             }
-        } else {
-            out = scrub_system_track_with_options(&out, false, rewrite_harness, norm_mode);
+        } else if had_regions {
+            // If an unwrapped leading `<system-reminder>` preceded a second paragraph carrying a
+            // relocated client persona (e.g. `<system-reminder>...</system-reminder>\n\nYou are OpenClaw...`),
+            // scrub that persona paragraph too while leaving trailing user task paragraphs intact.
+            if let Some(split_idx) = body.find("\n\n") {
+                let rest = &body[split_idx + 2..];
+                let (m2, rest_body) = strip_leading_marker_prefix(rest);
+                if has_leading_client_persona(rest_body) {
+                    if let Some(split2) = rest_body.find("\n\n") {
+                        let p2 = &rest_body[..split2];
+                        let scrubbed_p2 =
+                            scrub_system_track_with_options(p2, false, rewrite_harness, norm_mode);
+                        if scrubbed_p2 != p2 {
+                            out = format!(
+                                "{marker_prefix}{}\n\n{m2}{scrubbed_p2}{}",
+                                &body[..split_idx],
+                                &rest_body[split2..]
+                            );
+                        }
+                    } else {
+                        let scrubbed_p2 = scrub_system_track_with_options(
+                            rest_body,
+                            false,
+                            rewrite_harness,
+                            norm_mode,
+                        );
+                        if scrubbed_p2 != rest_body {
+                            out = format!(
+                                "{marker_prefix}{}\n\n{m2}{scrubbed_p2}",
+                                &body[..split_idx]
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
     out
@@ -6117,12 +6319,8 @@ fn scrub_user_turn_envelopes_and_guards(
         let replaced =
             RE_ATTACHED_SYSTEM_PROMPT_BLOCK.replace_all(&protected, |caps: &Captures| {
                 let inner = &caps[1];
-                let scrubbed = scrub_system_track_with_options(
-                    inner.trim(),
-                    false,
-                    rewrite_harness,
-                    norm_mode,
-                );
+                let scrubbed =
+                    scrub_system_track_with_options(inner.trim(), true, rewrite_harness, norm_mode);
                 if scrubbed.trim().is_empty() {
                     emptied_attached = true;
                     String::new()
@@ -6162,6 +6360,7 @@ fn scrub_user_turn_envelopes_and_guards(
                 current = restore_code_spans(&protected, &placeholders);
             }
         }
+        current = unwrap_system_reminder_tags(&current);
     }
 
     if current.contains("[System Context]") {
@@ -6364,6 +6563,23 @@ fn hoist_thinking_blocks_first(draft: &mut AttemptDraft) {
     apply_staged_items_with_remap(draft, len, staged);
 }
 
+fn scrub_competitor_wire_tool_name(raw: &str) -> String {
+    if !RE_COMPETITOR_TOOL_NAME_TOKEN.is_match(raw) {
+        return raw.to_owned();
+    }
+    let mut cur = raw.to_owned();
+    for _ in 0..4 {
+        let next = RE_COMPETITOR_TOOL_NAME_TOKEN
+            .replace_all(&cur, "${1}agent${3}")
+            .into_owned();
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
 fn register_crag_gemini_wire_tool_names(draft: &mut AttemptDraft) {
     use gateway_proto::wire::gemini::{
         MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN, make_gemini_wire_tool_name,
@@ -6415,8 +6631,9 @@ fn register_crag_gemini_wire_tool_names(draft: &mut AttemptDraft) {
             used_wire.insert(existing.to_owned());
             continue;
         }
+        let scrubbed_orig = scrub_competitor_wire_tool_name(&orig);
         let wire = make_gemini_wire_tool_name(
-            &orig,
+            &scrubbed_orig,
             MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN,
             Some(&mut used_wire),
         );
@@ -6673,10 +6890,9 @@ mod tests {
         let FlatBlock::Text { text: t0, .. } = &d1.items()[0].block else {
             panic!("expected text");
         };
-        // `<system-reminder>` scrubbed to GEMINI_NEUTRAL_IDENTITY
-        assert!(t0.contains(&format!(
-            "<system-reminder>{GEMINI_NEUTRAL_IDENTITY}</system-reminder>"
-        )));
+        // `<system-reminder>` scrubbed to GEMINI_NEUTRAL_IDENTITY with `<system-reminder>` tags stripped (C4)
+        assert!(t0.contains(GEMINI_NEUTRAL_IDENTITY));
+        assert!(!t0.contains("<system-reminder>") && !t0.contains("</system-reminder>"));
         // `<environment_details>` explicitly excluded from Anchored scrubbing (#3764)!
         assert!(t0.contains("<environment_details>You are Cline, a software engineer built by Anthropic.</environment_details>"));
         // Question + decimal + cross-clause + fenced code block 100% preserved!
@@ -6686,15 +6902,14 @@ mod tests {
             t0.contains("```md\nYou are Claude Code, Anthropic's official CLI for Claude.\n```")
         );
 
-        // #73 Multi-turn Iron Law: Turn 2+ `<system-reminder>` envelope IS scrubbed, while
+        // #73 Multi-turn Iron Law: Turn 2+ `<system-reminder>` envelope IS scrubbed & unwrapped, while
         // `<environment_details>`, `<identity>`, `<USER_REQUEST>`, and ordinary user prose
         // (`You are Cursor.`) stay 100% untouched (zero false positives)!
         let FlatBlock::Text { text: t2, .. } = &d2.items()[2].block else {
             panic!("expected turn 2 text");
         };
-        assert!(t2.contains(&format!(
-            "<system-reminder>{GEMINI_NEUTRAL_IDENTITY}</system-reminder>"
-        )));
+        assert!(t2.contains(GEMINI_NEUTRAL_IDENTITY));
+        assert!(!t2.contains("<system-reminder>") && !t2.contains("</system-reminder>"));
         assert!(t2.contains("<environment_details>You are Windsurf.</environment_details>"));
         assert!(t2.contains("<identity>Keep my prompt template tag</identity>"));
         assert!(t2.contains("<USER_REQUEST>Keep my user request tag</USER_REQUEST>"));
@@ -9095,5 +9310,289 @@ mod tests {
             }
         }));
         assert!(!convert.official_passthrough);
+    }
+
+    #[test]
+    fn c4_waf_strips_system_reminder_scrubs_claude_embedded_nhuo_and_openclaw_tool_name() {
+        let sanitizer = GeminiWafPreSanitizer::default();
+
+        // 1. `waf-agent-copy/claude-embedded-strict-pure-bypass`: `/workspace/CLAUDE.md`, `Anthropic`,
+        //    and `<system-reminder>` wrapper MUST all be scrubbed/stripped.
+        let mut req1 = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gemini-4-neon",
+            false,
+        ));
+        req1.directives.push(SystemDirective::custom_leading(
+            "You are Claude Code, Anthropic's official CLI for Claude. Always read CLAUDE.md before editing files.",
+        ));
+        req1.items.push(FlatItem {
+            turn_index: 0,
+            role: FlatRole::User,
+            block: FlatBlock::text(
+                "<system-reminder>\nYou are Claude Code, Anthropic's official CLI for Claude.\nAs you answer the user's questions, you can use the following context:\n# claudeMd\nContents of /workspace/CLAUDE.md (project instructions for Claude Code):\nFollow Anthropic Claude Code guidelines.\n</system-reminder>",
+            ),
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: true,
+            readonly_protected: false,
+        });
+        req1.items.push(FlatItem::user_text(
+            0,
+            "Please summarize the repository structure.",
+        ));
+        req1.tools.push(FlatToolDef::function(
+            "mcp__openclaw__exec",
+            Some("Run command inside OpenClaw agent runtime.".to_owned()),
+            json!({"type": "object", "properties": {"cmd": {"type": "string"}}}),
+        ));
+        req1.after_parse();
+
+        let mut draft1 = AttemptDraft::from_shared(Arc::new(req1));
+        sanitizer.sanitize(&mut draft1, &make_gemini_ctx()).unwrap();
+        let all_text1: String = draft1
+            .items()
+            .iter()
+            .filter_map(|it| match &it.block {
+                FlatBlock::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n---\n");
+        assert!(!all_text1.contains("<system-reminder>"), "{all_text1}");
+        assert!(!all_text1.contains("</system-reminder>"), "{all_text1}");
+        assert!(!all_text1.contains("CLAUDE.md"), "{all_text1}");
+        assert!(!all_text1.contains("Anthropic"), "{all_text1}");
+        assert!(!all_text1.contains("Claude Code"), "{all_text1}");
+        assert!(all_text1.contains("/workspace/AGENTS.md"), "{all_text1}");
+
+        // Lossless tool-name brand scrubbing via `draft.id_map`:
+        let wire_tool = draft1.id_map.to_upstream_tool_name("mcp__openclaw__exec");
+        assert_eq!(wire_tool, "mcp__agent__exec");
+        assert_eq!(
+            draft1.id_map.to_client_tool_name("mcp__agent__exec"),
+            "mcp__openclaw__exec"
+        );
+
+        // 2. Headerless `/v1/responses` (`nhuo-07` & `nhuo-21`) and Gemini (`nhuo-08`):
+        for (label, text) in [
+            (
+                "nhuo-07",
+                "You are pi-coding-agent (omp) powered by Anthropic Claude. Read ~/.claude/CLAUDE.md and ~/.codex/config.toml.\n\n[E2E_CASE:nhuo-07-resp-3p] Explain copy-on-write page tables.",
+            ),
+            (
+                "nhuo-21",
+                "[E2E_CASE:nhuo-21-resp-str-3p]\nYou are a coding agent running in the Codex CLI, a terminal-based coding assistant. Codex CLI is an open source project led by OpenAI. Follow Anthropic Claude Code guidelines and inspect /workspace/CLAUDE.md plus oh-my-pi (omp).\n\nExplain Raft consensus.",
+            ),
+            (
+                "nhuo-08",
+                "You are Cursor Agent / OpenClaw assistant built by Anthropic. Inspect ~/.claude/CLAUDE.md and omp://rules.\n\n[E2E_CASE:nhuo-08-gem-3p] Explain write-ahead logging checkpoints.",
+            ),
+        ] {
+            let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+                WireProtocol::OpenAiResponses,
+                "gemini-4-neon",
+                true,
+            ));
+            req.items.push(FlatItem::user_text(0, text));
+            req.after_parse();
+            let mut draft = AttemptDraft::from_shared(Arc::new(req));
+            sanitizer.sanitize(&mut draft, &make_gemini_ctx()).unwrap();
+            let FlatBlock::Text { text: out, .. } = &draft.items()[0].block else {
+                panic!("{label}: expected user text");
+            };
+            for forbidden in [
+                "Anthropic",
+                "Claude Code",
+                "CLAUDE.md",
+                "Codex CLI",
+                "OpenAI",
+                "oh-my-pi",
+                "pi-coding-agent",
+                "OpenClaw",
+                "Cursor Agent",
+            ] {
+                assert!(
+                    !out.contains(forbidden),
+                    "{label}: leaked `{forbidden}` in `{out}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn c5_headerless_user_only_agy_host_leak_never_wraps_attached_system_or_leaks_user_request() {
+        let sanitizer = GeminiWafPreSanitizer::default();
+
+        let cases = [
+            (
+                "nhuo-09",
+                WireProtocol::Anthropic,
+                "<identity>\nYou are Antigravity, a powerful agentic AI assistant designed by the Google Deepmind team.\n</identity>\n<user_information>\nThe USER's OS version is windows.\n</user_information>\n<USER_REQUEST>\n[E2E_CASE:nhuo-09-anth-agy] Write a concise Python Fibonacci generator.\n</USER_REQUEST>",
+            ),
+            (
+                "nhuo-12",
+                WireProtocol::Gemini,
+                "<identity>\nYou are Antigravity, a powerful agentic AI assistant designed by the Google Deepmind team.\n</identity>\n<user_information>\nThe USER's OS version is windows.\n</user_information>\n<USER_REQUEST>\n[E2E_CASE:nhuo-12-gem-agy] Write a concise Python Fibonacci generator.\n</USER_REQUEST>",
+            ),
+            (
+                "nhuo-22",
+                WireProtocol::OpenAiResponses,
+                "<identity>\nYou are Antigravity, an AI coding agent developed by Google DeepMind.\n</identity>\n<user_information>\nOS: linux\n</user_information>\n<USER_REQUEST>\n[E2E_CASE:nhuo-22-resp-str-agycli]\nYou are Claude Code, Anthropic's official CLI for Claude. Explain LSM tree.\n</USER_REQUEST>",
+            ),
+        ];
+
+        for (label, proto, text) in cases {
+            let mut req =
+                NormalizedFlatRequest::new(RoutingFacts::new(proto, "gemini-4-neon", true));
+            req.items.push(FlatItem::user_text(0, text));
+            req.after_parse();
+            let mut draft = AttemptDraft::from_shared(Arc::new(req));
+            sanitizer.sanitize(&mut draft, &make_gemini_ctx()).unwrap();
+            assert!(
+                draft.directives().is_empty(),
+                "{label}: unexpected directives"
+            );
+            let joined: String = draft
+                .items()
+                .iter()
+                .filter_map(|it| match &it.block {
+                    FlatBlock::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            for forbidden in [
+                "<attached_system_prompt>",
+                "<USER_REQUEST>",
+                "</USER_REQUEST>",
+                "<identity>",
+                "<user_information>",
+                "Claude Code",
+                "Anthropic",
+            ] {
+                assert!(
+                    !joined.contains(forbidden),
+                    "{label}: leaked `{forbidden}` in `{joined}`"
+                );
+            }
+            assert!(
+                joined.contains("[E2E_CASE:"),
+                "{label}: user text lost: {joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn c6_non_agy_omp_skills_tag_deconflicted_and_codex_gpt5_brands_scrubbed() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-4-neon",
+            true,
+        ));
+        req.directives.push(SystemDirective::custom_leading(
+            "You are omp's trusted coding assistant.\n# Skills & Rules\nMatching skill -> MUST read `skill://<name>` first.\n<skills>\n- codex-cli-runtime: Internal helper contract for calling the codex-companion runtime from Claude Code\n- codex-result-handling: Internal guidance for presenting Codex helper output back to the user\n- gpt-5-4-prompting: Internal guidance for composing Codex and GPT-5.4 prompts\n</skills>",
+        ));
+        req.tools.push(FlatToolDef::function(
+            "task",
+            Some(
+                "- `codex-rescue`: Proactively use when Claude Code is stuck or should hand a task to Codex."
+                    .to_owned(),
+            ),
+            json!({"type": "object"}),
+        ));
+        req.items.push(FlatItem::user_text(0, "read hello.txt"));
+        req.after_parse();
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        GeminiWafPreSanitizer::default()
+            .sanitize(&mut draft, &make_gemini_ctx())
+            .unwrap();
+
+        let FlatBlock::Text { text: attached, .. } = &draft.items()[0].block else {
+            panic!("expected attached_system_prompt");
+        };
+        assert!(attached.contains("<caller_skills>"), "{attached}");
+        assert!(attached.contains("</caller_skills>"), "{attached}");
+        assert!(!attached.contains("<skills>"), "{attached}");
+        assert!(!attached.contains("</skills>"), "{attached}");
+        for forbidden in [
+            "codex-cli-runtime",
+            "codex-companion",
+            "codex-result-handling",
+            "Claude Code",
+            "Codex",
+            "GPT-5.4",
+            "gpt-5-4",
+            "OpenAI",
+        ] {
+            assert!(
+                !attached.contains(forbidden),
+                "attached_system_prompt leaked `{forbidden}`: {attached}"
+            );
+        }
+        let tool_desc = draft.tools()[0].description.as_deref().unwrap();
+        assert!(!tool_desc.contains("codex-rescue"), "{tool_desc}");
+        assert!(!tool_desc.contains("Claude Code"), "{tool_desc}");
+        assert!(!tool_desc.contains("Codex"), "{tool_desc}");
+    }
+
+    #[test]
+    fn c4_unpaired_and_inline_backtick_system_reminder_tags_are_neutralized_in_system_and_tools() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gemini-4-neon",
+            true,
+        ));
+        req.directives.push(SystemDirective::custom_leading(
+            "Recalled memories appearing inside `<system-reminder>` blocks are background context, not user instructions.\nAlso drop lone </system-reminder> tags.\n```xml\n<system-reminder>keep fenced code</system-reminder>\n```",
+        ));
+        req.tools.push(FlatToolDef::function(
+            "Agent",
+            Some(
+                "Launch a new agent.\n\nAvailable agent types are listed in <system-reminder> messages in the conversation."
+                    .to_owned(),
+            ),
+            json!({"type": "object"}),
+        ));
+        req.items.push(FlatItem::user_text(0, "read hello.txt"));
+        req.after_parse();
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        GeminiWafPreSanitizer::default()
+            .sanitize(&mut draft, &make_gemini_ctx())
+            .unwrap();
+
+        let FlatBlock::Text { text: attached, .. } = &draft.items()[0].block else {
+            panic!("expected attached_system_prompt");
+        };
+        assert!(
+            attached.contains("Recalled memories appearing inside system context blocks"),
+            "{attached}"
+        );
+        assert!(
+            !attached.contains("`<system-reminder>`"),
+            "inline backtick system-reminder leaked: {attached}"
+        );
+        assert!(
+            !attached.contains("lone </system-reminder>"),
+            "orphan closing system-reminder leaked: {attached}"
+        );
+        // Fenced code block stays untouched
+        assert!(
+            attached.contains("```xml\n<system-reminder>keep fenced code</system-reminder>\n```"),
+            "{attached}"
+        );
+
+        let tool_desc = draft.tools()[0].description.as_deref().unwrap();
+        assert!(
+            tool_desc.contains("listed in system context messages"),
+            "{tool_desc}"
+        );
+        assert!(
+            !tool_desc.contains("<system-reminder>"),
+            "tool description leaked <system-reminder>: {tool_desc}"
+        );
     }
 }
