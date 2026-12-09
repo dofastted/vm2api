@@ -3456,9 +3456,15 @@ pub(crate) async fn proxy_http_streaming(
         }
     };
 
+    let incoming_host = req.headers().get(header::HOST).cloned().or_else(|| {
+        req.uri()
+            .authority()
+            .and_then(|a| HeaderValue::from_str(a.as_str()).ok())
+    });
+
     *req.uri_mut() = target_uri;
     strip_hop_by_hop_headers(req.headers_mut(), false);
-    if let Ok(host_val) = HeaderValue::from_str(&state.node_addr) {
+    if let Some(host_val) = incoming_host.or_else(|| HeaderValue::from_str(&state.node_addr).ok()) {
         req.headers_mut().insert(header::HOST, host_val);
     }
 
@@ -3530,13 +3536,16 @@ async fn proxy_websocket_upgrade(
     let mut up_req_builder = http::Request::builder()
         .method(req.method().clone())
         .uri(path_and_query);
+    let mut has_host = false;
     for (k, v) in req.headers() {
         if k == header::HOST {
-            continue;
+            has_host = true;
         }
         up_req_builder = up_req_builder.header(k, v);
     }
-    up_req_builder = up_req_builder.header(header::HOST, state.node_addr.as_str());
+    if !has_host {
+        up_req_builder = up_req_builder.header(header::HOST, state.node_addr.as_str());
+    }
 
     let up_req = match up_req_builder.body(Body::empty()) {
         Ok(r) => r,

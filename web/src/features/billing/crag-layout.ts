@@ -98,16 +98,16 @@ export const commerceColumnClass: Record<1 | 2 | 3, string> = {
  */
 export const densityClass = {
   regular: {
-    grid: 'gap-2.5',
-    card: 'p-4',
-    minHeight: 'min-h-16',
-    content: 'gap-1',
+    grid: 'gap-2',
+    card: 'px-3.5 py-3',
+    minHeight: 'min-h-14',
+    content: 'gap-0.5',
     tags: 'mt-1',
   },
   compact: {
-    grid: 'gap-2',
-    card: 'p-3',
-    minHeight: 'min-h-14',
+    grid: 'gap-1.5',
+    card: 'px-3 py-2.5',
+    minHeight: 'min-h-12',
     content: 'gap-0.5',
     tags: 'mt-0.5',
   },

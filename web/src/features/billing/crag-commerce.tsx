@@ -41,12 +41,16 @@ export function CragPaymentButtons({
   onPay: (channel: PaymentMethod) => void
 }) {
   return (
-    <div role='group' aria-label='付款方式' className='flex flex-wrap gap-2'>
+    <div
+      role='group'
+      aria-label='付款方式'
+      className='grid grid-cols-2 gap-2 sm:flex sm:flex-wrap'
+    >
       {channels.map((channel, index) => (
         <Button
           key={channel}
           type='button'
-          className='min-h-11 min-w-24'
+          className='min-h-10 min-w-24 flex-1'
           variant={index === 0 ? 'default' : 'outline'}
           disabled={disabled}
           onClick={() => onPay(channel)}
@@ -342,321 +346,346 @@ export function CragCommerce({
       : null
 
   return (
-    <div className='space-y-4'>
-      {accessPassPolicy ? (
-        ownsAccessPass ? (
-          <div
-            role='status'
-            className='rounded-xl border border-emerald-500/30 bg-emerald-500/5 px-4 py-3 text-sm'
-          >
-            <p className='font-medium text-emerald-700 dark:text-emerald-300'>
-              已拥有 {accessPassPolicy.name ?? 'CRAGGemini 使用权'}（
-              {accessPassStatus?.source === 'legacy_grandfathered'
-                ? '老用户豁免'
-                : '永久有效'}
-              ）
-            </p>
-            <p className='mt-0.5 text-xs text-muted-foreground'>
-              无需支付一次性使用权费用；可直接单独购买月度扩展槽位（
-              {yuan(rules.unit_amount_minor)}
-              /槽/月），历史订单继续按原锁定价格续费，支持一键切机带走全部权益。
-            </p>
-          </div>
-        ) : accessPassError ? (
-          <div
-            role='alert'
-            className='flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm'
-          >
-            <p className='text-destructive'>{accessPassError}</p>
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              onClick={() => setRefresh((n) => n + 1)}
+    <div className='grid gap-4 lg:grid-cols-[minmax(0,1fr)_20.5rem] lg:items-start'>
+      <div className='min-w-0 space-y-3'>
+        {accessPassPolicy ? (
+          ownsAccessPass ? (
+            <div
+              role='status'
+              className='flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 rounded-xl border border-emerald-500/25 bg-emerald-500/5 px-3.5 py-2.5 text-sm'
             >
-              重试核验
-            </Button>
-          </div>
-        ) : !accessPassChecking ? (
+              <p className='font-medium text-emerald-700 dark:text-emerald-300'>
+                已拥有 {accessPassPolicy.name ?? 'CRAGGemini 使用权'}（
+                {accessPassStatus?.source === 'legacy_grandfathered'
+                  ? '老用户豁免'
+                  : '永久有效'}
+                ）
+              </p>
+              <p className='text-xs text-muted-foreground'>
+                无需支付一次性使用权费用；可直接单独购买月度扩展槽位（
+                {yuan(rules.unit_amount_minor)}
+                /槽/月），历史订单继续按原锁定价格续费，支持一键切机带走全部权益。
+              </p>
+            </div>
+          ) : accessPassError ? (
+            <div
+              role='alert'
+              className='flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/5 px-3.5 py-2.5 text-sm'
+            >
+              <p className='text-destructive'>{accessPassError}</p>
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                onClick={() => setRefresh((n) => n + 1)}
+              >
+                重试核验
+              </Button>
+            </div>
+          ) : !accessPassChecking ? (
+            <fieldset
+              className='space-y-1.5 rounded-xl border border-primary/30 bg-primary/[0.03] px-3.5 py-2.5 has-checked:border-primary has-checked:bg-primary/[0.06] has-checked:ring-1 has-checked:ring-primary/25'
+              disabled={busy}
+            >
+              <legend className='px-1 text-xs font-semibold text-primary'>
+                首次开通使用权（一次性门槛）
+              </legend>
+              <label className='flex cursor-pointer items-start gap-2.5 text-sm'>
+                <input
+                  type='radio'
+                  name={id}
+                  className='mt-0.5 accent-primary'
+                  checked={effectiveSku === 'access_pass'}
+                  onChange={() => onSelect('access_pass')}
+                />
+                <span className='space-y-0.5'>
+                  <span className='block font-semibold tabular-nums'>
+                    {accessPassPolicy.name ?? 'CRAGGemini 一次性使用权'} ·{' '}
+                    {yuan(accessPassPolicy.amount_minor)}
+                    （赠送 {accessPassPolicy.bonus_slots} 个槽位 ·{' '}
+                    {accessPassPolicy.bonus_days} 天有效）
+                  </span>
+                  <span className='block text-xs leading-relaxed text-muted-foreground'>
+                    {accessPassPolicy.description ??
+                      `一次性支付使用权门槛费，免费赠送 ${accessPassPolicy.bonus_slots} 个槽位使用 ${accessPassPolicy.bonus_days} 天（赠送槽位不计入月度续费）；也可选择下方扩展槽位一次结账同时开通。`}
+                  </span>
+                </span>
+              </label>
+            </fieldset>
+          ) : (
+            <p role='status' className='text-xs text-muted-foreground'>
+              正在核验本机使用权状态…
+            </p>
+          )
+        ) : null}
+        {plans.length > 0 || allowRenewal ? (
           <fieldset
-            className='space-y-2 rounded-xl border bg-card px-4 py-3 has-checked:border-primary'
+            className={`grid ${space.grid} ${commerceColumnClass[layout.planColumns]}`}
             disabled={busy}
           >
-            <legend className='px-1 text-sm font-medium'>
-              首次开通使用权（一次性门槛）
+            <legend className='mb-1.5 text-xs font-medium text-muted-foreground'>
+              固定套餐{allowRenewal ? '与续费' : ''}
             </legend>
-            <label className='flex cursor-pointer items-start gap-2.5 text-sm'>
-              <input
-                type='radio'
-                name={id}
-                className='mt-0.5 accent-primary'
-                checked={effectiveSku === 'access_pass'}
-                onChange={() => onSelect('access_pass')}
-              />
-              <span className='space-y-0.5'>
-                <span className='block font-medium'>
-                  {accessPassPolicy.name ?? 'CRAGGemini 一次性使用权'} ·{' '}
-                  {yuan(accessPassPolicy.amount_minor)}
-                  （赠送 {accessPassPolicy.bonus_slots} 个槽位 ·{' '}
-                  {accessPassPolicy.bonus_days} 天有效）
-                </span>
-                <span className='block text-xs text-muted-foreground'>
-                  {accessPassPolicy.description ??
-                    `一次性支付使用权门槛费，免费赠送 ${accessPassPolicy.bonus_slots} 个槽位使用 ${accessPassPolicy.bonus_days} 天（赠送槽位不计入月度续费）；也可选择下方扩展槽位一次结账同时开通。`}
-                </span>
-              </span>
-            </label>
+            {visiblePlans.map((plan) => (
+              <label
+                key={plan.sku}
+                data-density={density}
+                data-featured={plan.sku === featuredSku || undefined}
+                className={`flex items-center gap-2.5 rounded-xl border bg-card ${space.card} text-sm text-card-foreground transition-colors has-checked:border-primary has-checked:bg-primary/[0.06] has-checked:ring-1 has-checked:ring-primary/30 has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-ring has-enabled:cursor-pointer has-enabled:hover:border-primary/50 has-disabled:opacity-60`}
+              >
+                <input
+                  type='radio'
+                  name={id}
+                  className='accent-primary'
+                  checked={effectiveSku === plan.sku}
+                  disabled={plan.remaining === 0}
+                  onChange={() => onSelect(plan.sku)}
+                />
+                <CommercePlanContent
+                  plan={plan}
+                  density={density}
+                  featured={
+                    plan.sku === featuredSku
+                      ? (layout.featuredLabel ?? featuredFallback)
+                      : undefined
+                  }
+                  monthly={monthlyFor(
+                    layout,
+                    plan.amount_minor,
+                    plan.term,
+                    plan.months
+                  )}
+                />
+              </label>
+            ))}
+            {allowRenewal ? (
+              <label className='flex cursor-pointer items-center gap-2.5 rounded-xl border bg-card px-3.5 py-3 text-sm font-medium transition-colors hover:border-primary/50 has-checked:border-primary has-checked:bg-primary/[0.06] has-checked:ring-1 has-checked:ring-primary/30'>
+                <input
+                  type='radio'
+                  name={id}
+                  className='accent-primary'
+                  checked={effectiveSku === 'renewal'}
+                  onChange={() => onSelect('renewal')}
+                />{' '}
+                续费本机当前套餐
+              </label>
+            ) : null}
           </fieldset>
-        ) : (
-          <p role='status' className='text-sm text-muted-foreground'>
-            正在核验本机使用权状态…
-          </p>
-        )
-      ) : null}
-      {plans.length > 0 || allowRenewal ? (
-        <fieldset
-          className={`grid ${space.grid} ${commerceColumnClass[layout.planColumns]}`}
-          disabled={busy}
-        >
-          <legend className='mb-2 text-sm font-medium'>
-            固定套餐{allowRenewal ? '与续费' : ''}
-          </legend>
-          {visiblePlans.map((plan) => (
-            <label
-              key={plan.sku}
-              data-density={density}
-              data-featured={plan.sku === featuredSku || undefined}
-              className={`flex items-center gap-3 rounded-xl border bg-card ${space.card} text-sm text-card-foreground shadow-xs transition-colors has-checked:border-primary has-checked:bg-primary/5 has-checked:ring-2 has-checked:ring-primary/20 has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-ring has-enabled:cursor-pointer has-enabled:hover:border-primary/50 has-disabled:opacity-60`}
-            >
+        ) : null}
+        {customEnabled ? (
+          <fieldset
+            className='space-y-2.5 rounded-xl border bg-card px-3.5 py-3 transition-colors has-checked:border-primary has-checked:bg-primary/[0.03] has-checked:ring-1 has-checked:ring-primary/25'
+            disabled={busy}
+          >
+            <legend className='px-1 text-xs font-medium text-muted-foreground'>
+              {needsAccessPass
+                ? '一次结账：使用权 + 加购月度扩展槽位'
+                : (customTitle ??
+                  (accessPassPolicy ? '月度槽位扩展' : '自定义槽位和时长'))}
+            </legend>
+            <label className='flex cursor-pointer items-center gap-2 text-sm font-medium'>
               <input
                 type='radio'
                 name={id}
                 className='accent-primary'
-                checked={effectiveSku === plan.sku}
-                disabled={plan.remaining === 0}
-                onChange={() => onSelect(plan.sku)}
+                checked={effectiveSku === 'custom'}
+                onChange={() => onSelect('custom')}
               />
-              <CommercePlanContent
-                plan={plan}
-                density={density}
-                featured={
-                  plan.sku === featuredSku
-                    ? (layout.featuredLabel ?? featuredFallback)
-                    : undefined
-                }
-                monthly={monthlyFor(
-                  layout,
-                  plan.amount_minor,
-                  plan.term,
-                  plan.months
-                )}
-              />
+              {needsAccessPass && accessPassPolicy
+                ? `开通使用权（${yuan(accessPassPolicy.amount_minor)}，送 ${accessPassPolicy.bonus_slots} 槽 ${accessPassPolicy.bonus_days} 天）+ 扩展槽位`
+                : accessPassPolicy
+                  ? '选择自定义槽位扩展'
+                  : '自定义槽位和时长'}
             </label>
-          ))}
-          {allowRenewal ? (
-            <label className='flex cursor-pointer items-center gap-3 rounded-xl border bg-card p-4 text-sm font-medium shadow-xs transition-colors hover:border-primary/50 has-checked:border-primary has-checked:bg-primary/5 has-checked:ring-2 has-checked:ring-primary/20'>
-              <input
-                type='radio'
-                name={id}
-                className='accent-primary'
-                checked={effectiveSku === 'renewal'}
-                onChange={() => onSelect('renewal')}
-              />{' '}
-              续费本机当前套餐
-            </label>
-          ) : null}
-        </fieldset>
-      ) : null}
-      {customEnabled ? (
-        <fieldset
-          className='space-y-2 rounded-xl border bg-card px-4 py-3 has-checked:border-primary'
-          disabled={busy}
-        >
-          <legend className='px-1 text-sm font-medium'>
-            {needsAccessPass
-              ? '一次结账：使用权 + 加购月度扩展槽位'
-              : (customTitle ??
-                (accessPassPolicy ? '月度槽位扩展' : '自定义槽位和时长'))}
-          </legend>
-          <label className='flex cursor-pointer items-center gap-2 text-sm'>
-            <input
-              type='radio'
-              name={id}
-              className='accent-primary'
-              checked={effectiveSku === 'custom'}
-              onChange={() => onSelect('custom')}
-            />
-            {needsAccessPass && accessPassPolicy
-              ? `开通使用权（${yuan(accessPassPolicy.amount_minor)}，送 ${accessPassPolicy.bonus_slots} 槽 ${accessPassPolicy.bonus_days} 天）+ 扩展槽位`
-              : accessPassPolicy
-                ? '选择自定义槽位扩展'
-                : '自定义槽位和时长'}
-          </label>
-          {effectiveSku === 'custom' ? (
-            <>
-              <CommerceRulesSummary rules={rules} />
-              <div className='grid max-w-xl gap-3 sm:grid-cols-2'>
-                <label className='grid gap-1.5 text-sm'>
-                  {needsAccessPass ? '额外扩展槽位数' : '槽位数'}
-                  <Input
-                    value={slots}
-                    inputMode='numeric'
-                    maxLength={8}
-                    onChange={(e) => setSlots(e.target.value)}
-                  />
-                </label>
-                <label className='grid gap-1.5 text-sm'>
-                  月数
-                  <Input
-                    value={months}
-                    inputMode='numeric'
-                    maxLength={3}
-                    onChange={(e) => setMonths(e.target.value)}
-                  />
-                </label>
+            {effectiveSku === 'custom' ? (
+              <div className='space-y-2.5 pt-0.5'>
+                <CommerceRulesSummary rules={rules} />
+                <div className='grid max-w-md grid-cols-2 gap-2.5'>
+                  <label className='grid gap-1 text-xs font-medium text-muted-foreground'>
+                    {needsAccessPass ? '额外扩展槽位数' : '槽位数'}
+                    <Input
+                      className='h-9 bg-background tabular-nums'
+                      value={slots}
+                      inputMode='numeric'
+                      maxLength={8}
+                      onChange={(e) => setSlots(e.target.value)}
+                    />
+                  </label>
+                  <label className='grid gap-1 text-xs font-medium text-muted-foreground'>
+                    月数
+                    <Input
+                      className='h-9 bg-background tabular-nums'
+                      value={months}
+                      inputMode='numeric'
+                      maxLength={3}
+                      onChange={(e) => setMonths(e.target.value)}
+                    />
+                  </label>
+                </div>
+                {effectiveSku === 'custom' && !available ? (
+                  <p className='text-xs text-destructive'>
+                    槽位数须为 {rules.min_slots ?? 1}–{rules.max_slots} 的整数，
+                    月份须为 {rules.min_months ?? 1}–{rules.max_months} 的整数。
+                  </p>
+                ) : null}
               </div>
-              {effectiveSku === 'custom' && !available ? (
-                <p className='text-sm text-destructive'>
-                  槽位数须为 {rules.min_slots ?? 1}–{rules.max_slots} 的整数，
-                  月份须为 {rules.min_months ?? 1}–{rules.max_months} 的整数。
-                </p>
-              ) : null}
-            </>
-          ) : null}
-        </fieldset>
-      ) : null}
-      {effectiveSku === 'renewal' ? (
-        <p className='text-sm text-muted-foreground'>
-          续费保留本机当前槽位额度，从现有到期日或今天（已到期时）延长；按当前售价，不占首批库存。
-        </p>
-      ) : null}
-      {enabled ? (
-        <div className='space-y-2'>
-          <label htmlFor={`${id}-coupon`} className='text-sm font-medium'>
-            优惠码（选填）
-          </label>
-          <div className='flex gap-2'>
-            <Input
-              id={`${id}-coupon`}
-              className='min-w-0'
-              value={coupon}
-              autoComplete='off'
-              spellCheck={false}
-              maxLength={64}
-              onChange={(e) => setCoupon(e.target.value)}
-            />
-            <Button
-              type='button'
-              variant='outline'
-              disabled={!needsApply || busy}
-              onClick={() => setAppliedCoupon(coupon.trim())}
-            >
-              应用
-            </Button>
-          </div>
-        </div>
-      ) : null}
-      <div className='space-y-2 border-t pt-3' aria-live='polite'>
-        <dl className='grid grid-cols-[1fr_auto] gap-x-4 gap-y-1 text-sm tabular-nums'>
-          {current?.quote &&
-          current.quote.access_pass_amount_minor != null &&
-          current.quote.access_pass_amount_minor > 0 ? (
-            <>
-              <dt className='text-muted-foreground'>
-                一次性使用权（送 {current.quote.bonus_slots ?? 0} 槽 ·{' '}
-                {current.quote.bonus_days ?? 30} 天）
-              </dt>
-              <dd>{yuan(current.quote.access_pass_amount_minor)}</dd>
-              {current.quote.extension_amount_minor != null &&
-              current.quote.extension_amount_minor > 0 ? (
-                <>
-                  <dt className='text-muted-foreground'>
-                    月度扩展槽位（{slotsCount ?? current.quote.slot_limit} 槽 ×{' '}
-                    {monthsCount ?? current.quote.months} 个月）
-                  </dt>
-                  <dd>{yuan(current.quote.extension_amount_minor)}</dd>
-                </>
-              ) : null}
-            </>
-          ) : null}
-          <dt className='text-muted-foreground'>
-            {current?.quote ? '优惠前' : '参考小计'}
-          </dt>
-          <dd>
-            {current?.quote
-              ? yuan(current.quote.subtotal_minor)
-              : estimate != null
-                ? yuan(estimate)
-                : '—'}
-          </dd>
-          {current?.quote && current.quote.discount_minor > 0 ? (
-            <>
-              <dt className='text-muted-foreground'>
-                {current.quote.access_pass_amount_minor
-                  ? '优惠（整单抵扣）'
-                  : '优惠'}
-              </dt>
-              <dd>−{yuan(current.quote.discount_minor)}</dd>
-            </>
-          ) : null}
-          <dt className='font-medium'>应付金额</dt>
-          <dd className='font-semibold'>
-            {current?.quote ? yuan(current.quote.amount_minor) : '—'}
-          </dd>
-        </dl>
-        {current?.quote &&
-        current.quote.access_pass_amount_minor != null &&
-        current.quote.access_pass_amount_minor > 0 ? (
-          <p className='text-xs text-muted-foreground'>
-            {current.quote.extension_amount_minor &&
-            current.quote.extension_amount_minor > 0
-              ? `赠送的 ${current.quote.bonus_slots ?? 0} 个槽位 ${current.quote.bonus_days ?? 30} 天后到期不收费；后续续费仅按扩展槽位锁定原价（${yuan(current.quote.extension_amount_minor)}）计算。`
-              : `一次性永久使用权；赠送的 ${current.quote.bonus_slots ?? 0} 个槽位 ${current.quote.bonus_days ?? 30} 天后到期不收费，后续可按需单独购买月度扩展槽位（${yuan(rules.unit_amount_minor)}/槽/月）。`}
-          </p>
+            ) : null}
+          </fieldset>
         ) : null}
-        {current?.error ? (
-          <div className='flex flex-wrap items-center gap-2'>
-            <p className='text-sm text-destructive'>{current.error}</p>
-            <Button
-              size='sm'
-              variant='outline'
-              onClick={() => setRefresh((n) => n + 1)}
-            >
-              重新报价
-            </Button>
-          </div>
-        ) : canQuote && !current ? (
-          <p className='text-sm text-muted-foreground'>正在向供应方核价…</p>
-        ) : needsApply ? (
-          <p className='text-sm text-muted-foreground'>
-            点击「应用」核对优惠码。
-          </p>
-        ) : null}
-        {selectionUnavailable ? (
-          <p className='text-sm text-muted-foreground'>
-            此购买选项当前不可用，请重新选择。
+        {effectiveSku === 'renewal' ? (
+          <p className='rounded-lg border border-border/60 bg-muted/30 px-3 py-2 text-xs text-muted-foreground'>
+            续费保留本机当前槽位额度，从现有到期日或今天（已到期时）延长；按当前售价，不占首批库存。
           </p>
         ) : null}
       </div>
-      {effectiveSku !== 'renewal' ? deliveryOptions : null}
-      <CragPaymentButtons
-        channels={paymentMethods}
-        disabled={!canQuote || !current?.quote || busy}
-        onPay={(method) => {
-          if (!canQuote || busy || !current?.quote) return
-          const selection: CommerceSelection = {
-            sku: effectiveSku,
-            ...(effectiveSku === 'custom' &&
-            slotsCount !== null &&
-            monthsCount !== null
-              ? { slots: slotsCount, months: monthsCount }
-              : {}),
-            ...(includeAccessPass ? { include_access_pass: true } : {}),
-            ...(appliedCoupon ? { coupon: appliedCoupon } : {}),
-          }
-          onOrder(selection, current.quote.amount_minor, method)
-        }}
-      />
+
+      <aside className='min-w-0 space-y-3 rounded-xl border bg-muted/25 p-3.5 lg:sticky lg:top-4'>
+        <div className='flex items-center justify-between gap-2'>
+          <h3 className='text-xs font-semibold tracking-wide text-muted-foreground'>
+            结算清单
+          </h3>
+          {current?.quote ? (
+            <span className='text-[11px] text-emerald-600 dark:text-emerald-400'>
+              报价已核验
+            </span>
+          ) : null}
+        </div>
+        {enabled ? (
+          <div className='space-y-1'>
+            <label
+              htmlFor={`${id}-coupon`}
+              className='text-xs font-medium text-muted-foreground'
+            >
+              优惠码（选填）
+            </label>
+            <div className='flex gap-1.5'>
+              <Input
+                id={`${id}-coupon`}
+                className='h-8 min-w-0 bg-background text-xs'
+                value={coupon}
+                autoComplete='off'
+                spellCheck={false}
+                maxLength={64}
+                placeholder='输入优惠码'
+                onChange={(e) => setCoupon(e.target.value)}
+              />
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                className='h-8 shrink-0 px-2.5 text-xs'
+                disabled={!needsApply || busy}
+                onClick={() => setAppliedCoupon(coupon.trim())}
+              >
+                应用
+              </Button>
+            </div>
+          </div>
+        ) : null}
+        <div className='space-y-2 border-t pt-2.5' aria-live='polite'>
+          <dl className='grid grid-cols-[1fr_auto] gap-x-3 gap-y-1 text-xs tabular-nums'>
+            {current?.quote &&
+            current.quote.access_pass_amount_minor != null &&
+            current.quote.access_pass_amount_minor > 0 ? (
+              <>
+                <dt className='text-muted-foreground'>
+                  一次性使用权（送 {current.quote.bonus_slots ?? 0} 槽 ·{' '}
+                  {current.quote.bonus_days ?? 30} 天）
+                </dt>
+                <dd>{yuan(current.quote.access_pass_amount_minor)}</dd>
+                {current.quote.extension_amount_minor != null &&
+                current.quote.extension_amount_minor > 0 ? (
+                  <>
+                    <dt className='text-muted-foreground'>
+                      月度扩展槽位（{slotsCount ?? current.quote.slot_limit} 槽
+                      × {monthsCount ?? current.quote.months} 个月）
+                    </dt>
+                    <dd>{yuan(current.quote.extension_amount_minor)}</dd>
+                  </>
+                ) : null}
+              </>
+            ) : null}
+            <dt className='text-muted-foreground'>
+              {current?.quote ? '优惠前' : '参考小计'}
+            </dt>
+            <dd>
+              {current?.quote
+                ? yuan(current.quote.subtotal_minor)
+                : estimate != null
+                  ? yuan(estimate)
+                  : '—'}
+            </dd>
+            {current?.quote && current.quote.discount_minor > 0 ? (
+              <>
+                <dt className='text-muted-foreground'>
+                  {current.quote.access_pass_amount_minor
+                    ? '优惠（整单抵扣）'
+                    : '优惠'}
+                </dt>
+                <dd className='text-emerald-600 dark:text-emerald-400'>
+                  −{yuan(current.quote.discount_minor)}
+                </dd>
+              </>
+            ) : null}
+            <dt className='pt-1 text-sm font-medium'>应付金额</dt>
+            <dd className='pt-1 text-lg font-bold tracking-tight'>
+              {current?.quote ? yuan(current.quote.amount_minor) : '—'}
+            </dd>
+          </dl>
+          {current?.quote &&
+          current.quote.access_pass_amount_minor != null &&
+          current.quote.access_pass_amount_minor > 0 ? (
+            <p className='text-[11px] leading-relaxed text-muted-foreground'>
+              {current.quote.extension_amount_minor &&
+              current.quote.extension_amount_minor > 0
+                ? `赠送的 ${current.quote.bonus_slots ?? 0} 个槽位 ${current.quote.bonus_days ?? 30} 天后到期不收费；后续续费仅按扩展槽位锁定原价（${yuan(current.quote.extension_amount_minor)}）计算。`
+                : `一次性永久使用权；赠送的 ${current.quote.bonus_slots ?? 0} 个槽位 ${current.quote.bonus_days ?? 30} 天后到期不收费，后续可按需单独购买月度扩展槽位（${yuan(rules.unit_amount_minor)}/槽/月）。`}
+            </p>
+          ) : null}
+          {current?.error ? (
+            <div className='flex flex-wrap items-center gap-2'>
+              <p className='text-xs text-destructive'>{current.error}</p>
+              <Button
+                size='sm'
+                variant='outline'
+                onClick={() => setRefresh((n) => n + 1)}
+              >
+                重新报价
+              </Button>
+            </div>
+          ) : canQuote && !current ? (
+            <p className='text-xs text-muted-foreground'>正在向供应方核价…</p>
+          ) : needsApply ? (
+            <p className='text-xs text-muted-foreground'>
+              点击「应用」核对优惠码。
+            </p>
+          ) : null}
+          {selectionUnavailable ? (
+            <p className='text-xs text-muted-foreground'>
+              此购买选项当前不可用，请重新选择。
+            </p>
+          ) : null}
+        </div>
+        {effectiveSku !== 'renewal' ? deliveryOptions : null}
+        <CragPaymentButtons
+          channels={paymentMethods}
+          disabled={!canQuote || !current?.quote || busy}
+          onPay={(method) => {
+            if (!canQuote || busy || !current?.quote) return
+            const selection: CommerceSelection = {
+              sku: effectiveSku,
+              ...(effectiveSku === 'custom' &&
+              slotsCount !== null &&
+              monthsCount !== null
+                ? { slots: slotsCount, months: monthsCount }
+                : {}),
+              ...(includeAccessPass ? { include_access_pass: true } : {}),
+              ...(appliedCoupon ? { coupon: appliedCoupon } : {}),
+            }
+            onOrder(selection, current.quote.amount_minor, method)
+          }}
+        />
+      </aside>
     </div>
   )
 }
