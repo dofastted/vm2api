@@ -552,6 +552,78 @@ mod tests {
         assert_eq!(vm1.unschedulable_reason.as_deref(), Some("auth_dead"));
     }
 
+    fn push_control_plane(
+        engine: &SchedulerEngine,
+        schedulable: bool,
+        reason: Option<&'static str>,
+    ) {
+        engine.update_telemetry_from(
+            TelemetrySource::ControlPlane,
+            TelemetryBatchRequest {
+                source: TelemetrySource::ControlPlane,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("claude_vm:vm1"),
+                    schedulable: Some(schedulable),
+                    unschedulable_reason: Some(reason.map(CompactString::const_new)),
+                    ..Default::default()
+                }],
+            },
+        );
+    }
+
+    fn vm1_state(engine: &SchedulerEngine) -> (bool, Option<String>) {
+        let live = engine.live_snapshot();
+        let vm1 = live
+            .nodes
+            .iter()
+            .find(|n| n.node_key.as_str() == "claude_vm:vm1")
+            .unwrap();
+        (
+            vm1.schedulable,
+            vm1.unschedulable_reason.as_deref().map(str::to_owned),
+        )
+    }
+
+    #[test]
+    fn control_plane_credential_gate_is_lifted_by_control_plane_after_oauth_import() {
+        // New slot: Node gate reports `no_credential` before the OAuth import, then
+        // `schedulable=true` once the credential lands. The reason text contains
+        // "credential" but it is the control plane's own verdict, not a dataplane lock.
+        let engine = sample_engine_with_claude_vm();
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+
+        push_control_plane(&engine, false, Some("no_credential"));
+        assert_eq!(
+            vm1_state(&engine),
+            (false, Some("no_credential".to_owned()))
+        );
+
+        push_control_plane(&engine, true, None);
+        assert_eq!(vm1_state(&engine), (true, None));
+    }
+
+    #[test]
+    fn dataplane_auth_dead_after_control_plane_gate_still_locks() {
+        let engine = sample_engine_with_claude_vm();
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+
+        push_control_plane(&engine, false, Some("no_credential"));
+        let headers = HeaderMap::new();
+        apply_upstream_response_telemetry(
+            &engine,
+            CompactString::const_new("claude_vm:vm1"),
+            StatusCode::UNAUTHORIZED,
+            &headers,
+            Some(r#"{"error":{"type":"authentication_error","message":"invalid_grant"}}"#),
+        )
+        .expect("401 auth_dead should emit dataplane telemetry");
+
+        push_control_plane(&engine, true, None);
+        let (schedulable, reason) = vm1_state(&engine);
+        assert!(!schedulable);
+        assert_eq!(reason.as_deref(), Some("auth_dead"));
+    }
+
     #[test]
     fn google_403_auth_dead_and_permanent_ban_bodies_lock_dataplane_and_classify_correctly() {
         use scheduler_proto::ErrorClass;
