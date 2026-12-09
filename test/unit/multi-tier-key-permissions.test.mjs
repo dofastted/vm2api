@@ -857,4 +857,41 @@ test('gemini_environment_owners sync mutations through PgSyncDb also invalidate 
   assert.equal(repo.remove('env-sync-1'), true)
   await new Promise((r) => setImmediate(r))
   assert.equal(cachedOwnerOf('env-sync-1'), null, 'sync remove must evict the cached owner')
+
+  // Sync no-ops must not notify: clearing / removing a missing env.
+  let mutatedCount = 0
+  const origOnMutated = rt.onDbTablesMutated.bind(rt)
+  t.mock.method(rt, 'onDbTablesMutated', (tables, opts) => {
+    if (Array.isArray(tables) && tables.includes('gemini_environment_owners')) mutatedCount += 1
+    return origOnMutated(tables, opts)
+  })
+  assert.equal(repo.setOwner('env-sync-missing', null), null)
+  assert.equal(repo.remove('env-sync-missing'), false)
+  await new Promise((r) => setImmediate(r))
+  assert.equal(mutatedCount, 0, 'sync clear/remove of a missing env must not fire invalidations')
+})
+
+test('GeminiOwnersRepo sync API also keeps the stored env_id verbatim (getOwner/remove/ownerMap/listEnvIdsByOwner)', async (t) => {
+  const { db, pgPool, close } = await openTestDatabase({ global: true })
+  await initCacheRuntime({ pgPool })
+  t.after(async () => {
+    await closeCacheRuntime()
+    await close()
+  })
+  const repo = new GeminiOwnersRepo(db, { pgPool })
+
+  assert.equal(repo.setOwner('env-sync-verbatim', 'tenant-3'), 'tenant-3')
+  assert.equal(repo.getOwner('gemini:env-sync-verbatim'), null, 'prefixed id must not resolve to the raw row')
+  assert.equal(repo.remove('gemini:env-sync-verbatim'), false, 'prefixed id must not delete the raw row')
+  assert.equal(repo.getOwner('env-sync-verbatim'), 'tenant-3')
+  assert.deepEqual(repo.listEnvIdsByOwner('tenant-3'), ['env-sync-verbatim'])
+  assert.equal(repo.ownerMap().get('env-sync-verbatim'), 'tenant-3')
+
+  await pgPool.query(`INSERT INTO gemini_environment_owners (env_id, owner_user_id, created_at) VALUES ($1, $2, $3)`, [
+    'gemini:env-sync-verbatim-2',
+    'tenant-4',
+    new Date().toISOString(),
+  ])
+  assert.deepEqual(repo.listEnvIdsByOwner('tenant-4'), ['gemini:env-sync-verbatim-2'])
+  assert.equal(repo.ownerMap().get('gemini:env-sync-verbatim-2'), 'tenant-4')
 })
