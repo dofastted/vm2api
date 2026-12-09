@@ -9,3 +9,7 @@ services:
   redis:
     volumes:
       - ${VM2API_REDIS_DATA_DIR:-./data/redis}:/data
+
+  redis-state:
+    volumes:
+      - ${VM2API_REDIS_STATE_DATA_DIR:-./data/redis-state}:/data
