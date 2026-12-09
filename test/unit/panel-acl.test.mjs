@@ -785,3 +785,120 @@ test('anthropic brand sanitizer panel API: ACL, buildRouting catalog, persistRou
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })
+
+test('GET /api/panel/vms and /vms/:id expose auto_stop while isolating fleet main_pools and cross-tenant lifecycles for role=user', async () => {
+  const os = await import('node:os')
+  const { Readable } = await import('node:stream')
+  const { readBody } = await import('../../src/lib/http/respond.mjs')
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-vm-autostop-acl-'))
+  try {
+    const vmsDir = path.join(tmpDir, 'vms')
+    fs.mkdirSync(vmsDir, { recursive: true })
+    const now = Date.now()
+    const vmRecord = {
+      id: 'vm-alice-1',
+      name: 'Alice Claude 1',
+      platform: 'anthropic',
+      dataplane: 'crag',
+      runtime_kind: 'crag',
+      status: 'running',
+      schedulable: false,
+      owner_user_id: 'u-alice',
+      auto_stop: {
+        state: 'pending',
+        reason: 'oauth_revoked',
+        detected_at: new Date(now - 30_000).toISOString(),
+        due_at: new Date(now + 570_000).toISOString(),
+        delay_sec: 600,
+      },
+      claude: { account_tier: 'pro', email: 'alice@example.test' },
+    }
+    fs.writeFileSync(path.join(vmsDir, 'vm-alice-1.json'), JSON.stringify(vmRecord, null, 2), 'utf8')
+
+    const fleetMainPools = {
+      anthropic: { available: 5, nodes: ['claude_vm:vm-alice-1', 'claude_vm:vm-bob-9'] },
+    }
+    const poolScheduler = {
+      snapshot: () => ({
+        pool_queue: { global_queue_depth: 3, claude_queue_depth: 2, queue_max: 64 },
+        main_pools: fleetMainPools,
+      }),
+      nodePenalties: () => null,
+    }
+    const lifecycleTracker = {
+      getActiveLifecycleMapAsync: async () => new Map(),
+      getSlotLifecycleDetailAsync: async () => ({
+        credential_lifecycle: {
+          id: 'lc-cur',
+          slot_id: 'vm-alice-1',
+          owner_user_id: 'u-alice',
+          actor: 'ops-admin',
+          status: 'ended',
+        },
+        credential_aggregate: { total_cost: 99.5, total_tokens: 120_000, requests: 88 },
+        credential_history: [
+          { id: 'lc-cur', slot_id: 'vm-alice-1', owner_user_id: 'u-alice', actor: 'ops-admin', status: 'ended' },
+          { id: 'lc-prev', slot_id: 'vm-alice-1', owner_user_id: 'u-bob', actor: 'ops-root', status: 'replaced' },
+        ],
+      }),
+    }
+    const callVms = async (urlPath, { role = 'admin', userId = 'u-admin' } = {}) => {
+      const response = {}
+      const handlePanel = createPanelHandler({
+        cfg: { paths: { project: tmpDir, data: tmpDir }, limits: { max_body_bytes: 1024 * 1024 } },
+        routingConfig: {},
+        poolScheduler,
+        lifecycleTracker,
+        readBody,
+        requireAuth(req) {
+          req.panelRole = role
+          req.panelUser = role
+          req.panelUserId = userId
+          if (role === 'admin') req.apiKeyKind = 'master'
+          return true
+        },
+        json(_res, status, payload) {
+          response.status = status
+          response.body = payload
+        },
+      })
+      const req = Readable.from([])
+      req.method = 'GET'
+      req.headers = {}
+      await handlePanel(req, { setHeader() {} }, new URL(`http://localhost${urlPath}`))
+      return response
+    }
+
+    const tenantList = await callVms('/api/panel/vms?refresh=1', { role: 'user', userId: 'u-alice' })
+    assert.equal(tenantList.status, 200)
+    assert.equal(tenantList.body.data.main_pools, undefined, 'tenant must not receive fleet-wide main_pools')
+    assert.equal(tenantList.body.data.pool_queue.claude_queue_depth, 2)
+    assert.equal(tenantList.body.data.items.length, 1)
+    assert.equal(tenantList.body.data.items[0].auto_stop?.state, 'pending')
+    assert.equal(tenantList.body.data.items[0].auto_stop?.reason, 'oauth_revoked')
+
+    const adminList = await callVms('/api/panel/vms?refresh=1', { role: 'admin', userId: 'u-admin' })
+    assert.equal(adminList.status, 200)
+    assert.deepEqual(adminList.body.data.main_pools, fleetMainPools)
+    assert.equal(adminList.body.data.items[0].auto_stop?.state, 'pending')
+
+    const tenantDetail = await callVms('/api/panel/vms/vm-alice-1?refresh=1', { role: 'user', userId: 'u-alice' })
+    assert.equal(tenantDetail.status, 200)
+    assert.equal(tenantDetail.body.data.vm.auto_stop?.state, 'pending')
+    assert.equal(tenantDetail.body.data.credential_aggregate, null)
+    assert.equal(tenantDetail.body.data.credential_lifecycle?.id, 'lc-cur')
+    assert.equal(tenantDetail.body.data.credential_lifecycle?.actor, null)
+    assert.deepEqual(
+      tenantDetail.body.data.credential_history.map((r) => ({ id: r.id, actor: r.actor })),
+      [{ id: 'lc-cur', actor: null }],
+    )
+
+    const adminDetail = await callVms('/api/panel/vms/vm-alice-1?refresh=1', { role: 'admin', userId: 'u-admin' })
+    assert.equal(adminDetail.status, 200)
+    assert.equal(adminDetail.body.data.credential_aggregate?.total_cost, 99.5)
+    assert.equal(adminDetail.body.data.credential_lifecycle?.actor, 'ops-admin')
+    assert.equal(adminDetail.body.data.credential_history.length, 2)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})

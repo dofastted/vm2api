@@ -1203,9 +1203,14 @@ export async function buildVmList({
     proxy_pool: summarizeProxyPool(proxyPool),
     pool_queue: {
       global_queue_depth: Number(pool.pool_queue?.global_queue_depth) || 0,
+      ...(pool.pool_queue?.claude_queue_depth != null
+        ? { claude_queue_depth: Number(pool.pool_queue.claude_queue_depth) || 0 }
+        : {}),
       queue_max: pool.pool_queue?.queue_max ?? normalizePoolRouting(routingConfig?.pool).queue_max,
     },
-    ...(liveSnap?.main_pools || pool.main_pools ? { main_pools: liveSnap?.main_pools || pool.main_pools } : {}),
+    ...((role === 'admin' || role === 'super') && (liveSnap?.main_pools || pool.main_pools)
+      ? { main_pools: liveSnap?.main_pools || pool.main_pools }
+      : {}),
   })
 }
 
@@ -1226,6 +1231,7 @@ export async function buildVmDetail({
   slotRegistry = null,
   lifecycleTracker = null,
   role = 'admin',
+  ownerUserId = null,
   bypass = false,
 }) {
   const vm = getVm(cfg.paths.project, id)
@@ -1248,12 +1254,13 @@ export async function buildVmDetail({
   const nodePenalties = poolScheduler?.nodePenalties?.() || null
   const poolSnap = snapshotPool(proxyPool)
   const listed = [summarizeVm(vm, cfg.paths.project, routingConfig)]
-  const [liveById, snap, codexObs, lcDetail] = await Promise.all([
+  const [liveById, snap, codexObs, lcDetailRaw] = await Promise.all([
     collectLivePanelCredentials(cfg.paths.project, listed, { cacheMs: 0, mirror: false }),
     readAccountSnapshotAsync(accountQuota, { fresh: bypass }),
     prefetchCodexObservabilityAsync(listed, { fresh: bypass }),
     lifecycleTracker ? Promise.resolve(lifecycleTracker.getSlotLifecycleDetailAsync?.(id)).catch(() => null) : null,
   ])
+  const lcDetail = scopeLifecycleDetailForRole(lcDetailRaw, { role, ownerUserId })
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
   const liveNodesByKey = new Map()
   if (Array.isArray(liveSnap?.nodes)) {
@@ -3135,6 +3142,20 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     schedule_off: v.schedule_off === true,
     schedule_hold: v.schedule_hold || null,
     created_at: v.created_at || null,
+    auto_stop: v.auto_stop ?? null,
+  }
+}
+
+export function scopeLifecycleDetailForRole(detail, { role = 'admin', ownerUserId = null } = {}) {
+  if (!detail || role !== 'user') return detail
+  const owner = ownerUserId == null ? '' : String(ownerUserId).trim()
+  const own = (row) => Boolean(row) && owner !== '' && String(row.owner_user_id ?? '').trim() === owner
+  const strip = (row) => (row ? { ...row, actor: null } : row)
+  return {
+    ...detail,
+    credential_lifecycle: own(detail.credential_lifecycle) ? strip(detail.credential_lifecycle) : null,
+    credential_aggregate: null,
+    credential_history: (detail.credential_history || []).filter(own).map(strip),
   }
 }
 
