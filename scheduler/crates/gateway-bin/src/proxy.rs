@@ -36,7 +36,7 @@ use gateway_upstream::{
     PriceCatalog, PricingChannelContext, ResolvedRequestLog, UnifiedExecutionOutcome,
     UnifiedPricingInput, UnifiedRequestContext, api_key_kind_for_log, build_request_debug_row,
     compute_model_mismatch, derive_scoped_kernel_session_id, emit_sideband_observability,
-    extract_upstream_error_type, format_utc_rfc3339_ms, has_valid_agent_prompt,
+    extract_upstream_error_type, format_utc_rfc3339_ms, group_id_for_log, has_valid_agent_prompt,
     resolve_agent_tenant_principal, resolve_anthropic_logged_reasoning_effort, resolve_request_log,
     should_force_sync_flush, summarize_schedule_error,
 };
@@ -2047,7 +2047,11 @@ impl AgentSessionBillingCtx {
             outbound_session_id: Some(self.kernel_session_id.clone()),
             scheduler_session_id: Some(self.kernel_session_id.clone()),
             reasoning_effort,
-            group_id: Some(1),
+            vm_owner_user_id: self
+                .dp
+                .engine
+                .resolve_vm_owner_user_id(Some(self.vm_id.as_str())),
+            group_id: group_id_for_log(&self.api_key),
             upstream_status: Some(status as i32),
             upstream_type,
             ..UsageLogRow::default()
@@ -2433,7 +2437,7 @@ async fn handle_agent_sessions_http(
                     api_key_id: Some(api_key.id.to_string()),
                     user_id: api_key.owner_id.as_ref().map(|s| s.to_string()),
                     rate_multiplier: Some(api_key.rate_multiplier),
-                    group_id: Some(1),
+                    group_id: group_id_for_log(&api_key),
                     via: Some("rust-scheduler".to_owned()),
                     upstream_type: None,
                     attempt_count: Some(0),
