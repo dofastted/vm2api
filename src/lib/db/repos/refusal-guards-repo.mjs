@@ -8,7 +8,8 @@
  */
 import { decodeSignature, REFUSAL_SIMILARITY, signatureSimilarity } from '../../core/refusal-similarity.mjs'
 import { getCacheRuntime, registerLocalCacheClearer } from '../../cache/index.mjs'
-import { getDb, getPgPool, isDbOpen } from '../database.mjs'
+import { getDb, isDbOpen } from '../database.mjs'
+import { resolveRepoPgPool } from '../pg/repo-helper.mjs'
 
 const GUARD_CACHE_PREFIX = 'risk:guards:'
 const SNAPSHOT_TTL_MS = 60_000
@@ -93,8 +94,9 @@ function rowToRec(row) {
 }
 
 export class RefusalGuardsRepo {
-  constructor(db = getDb()) {
+  constructor(db = getDb(), { pgPool = null } = {}) {
     this.db = db
+    this._pgPool = pgPool || null
     this._allActive = db.prepare(
       `SELECT fingerprint, model, first_seen_at, last_seen_at, hit_count,
               source_request_id, error_message, preview, expires_at, signature
@@ -148,12 +150,7 @@ export class RefusalGuardsRepo {
   }
 
   _resolvePgPool() {
-    if (this.db?.pgPool && typeof this.db.pgPool.query === 'function') return this.db.pgPool
-    if (this.db?.engine === 'postgres') {
-      const pool = getPgPool()
-      if (pool && typeof pool.query === 'function') return pool
-    }
-    return null
+    return resolveRepoPgPool(this.db, this._pgPool)
   }
 
   _invalidateSnapshot(broadcast = true) {
@@ -182,7 +179,11 @@ export class RefusalGuardsRepo {
       if (row.signature != null) {
         const decoded = decodeSignature(row.signature)
         if (decoded) {
-          signatures.push({ fingerprint: rec.fingerprint, sig: decoded, expiresAtMs })
+          signatures.push({
+            fingerprint: rec.fingerprint,
+            sig: decoded,
+            expiresAtMs,
+          })
         }
       }
     }
