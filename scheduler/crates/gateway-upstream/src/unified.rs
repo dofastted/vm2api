@@ -14744,6 +14744,17 @@ mod tests {
             class_of(503, "api_error", "backend unavailable", false),
             ErrorClass::Server5xx
         );
+        // The text match ignores case, like `classify_upstream_http_response`.
+        assert_eq!(
+            class_of(503, "api_error", "CRAG Runtime Queue Is Full", false),
+            ErrorClass::KernelBusy
+        );
+        // `408 | 504` is decided first, as on the HTTP path: a gateway timeout that happens to
+        // mention a full queue is still a timeout, not kernel saturation.
+        assert_eq!(
+            class_of(504, "api_error", "upstream runtime queue is full", false),
+            ErrorClass::Timeout
+        );
 
         // 408 / 504 are timeouts (same mapping as `classify_upstream_http_response`).
         assert_eq!(
