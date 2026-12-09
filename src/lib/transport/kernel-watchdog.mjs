@@ -513,6 +513,18 @@ export function createKernelWatchdog({
       owners?.delete(owner)
       if (owners?.size === 0) held.delete(vmId)
     },
+    /** Every slot id the watchdog keeps state for (the reconciler's C2 check). */
+    trackedIds() {
+      return [
+        ...new Set([
+          ...held.keys(),
+          ...kernelFaults.keys(),
+          ...restarts.keys(),
+          ...faultRetryAt.keys(),
+          ...nodeProbeFailures.keys(),
+        ]),
+      ]
+    },
     /** A retired slot leaves no per-id state behind: a later slot with the same id starts clean. */
     forget(vmId) {
       held.delete(vmId)

@@ -66,6 +66,7 @@ import { RefusalGuardsRepo } from '../db/repos/refusal-guards-repo.mjs'
 import { RefusalDeviceBlocksRepo } from '../db/repos/refusal-device-blocks-repo.mjs'
 import { RefusalSessionBlocksRepo } from '../db/repos/refusal-session-blocks-repo.mjs'
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
+import { createSlotReconciler } from '../vm/slot-reconciler.mjs'
 import { createSlotRetirer, DEFAULT_DRAIN_TIMEOUT_SEC, isRetiring, lifecycleView } from '../vm/slot-retire.mjs'
 import {
   parseCodexImportPayload,
@@ -1149,7 +1150,6 @@ function reserveVmId(vmsDir, id) {
 }
 
 export function createPanelHandler(ctx) {
-  let slotInventoryRunner = null
   const json = (res, status, ...args) => {
     if (res && typeof res === 'object') res[PANEL_STATUS_SYM] = status
     return (res?._integrationJson || ctx.json)(res, status, ...args)
@@ -1342,6 +1342,29 @@ export function createPanelHandler(ctx) {
     return slotRetirerInstance
   }
   if (ctx.onSlotRetirer && cfg?.paths?.project) ctx.onSlotRetirer(getSlotRetirer())
+  let slotReconcilerInstance = null
+  const getSlotReconciler = () => {
+    slotReconcilerInstance ||= createPanelSlotReconciler()
+    return slotReconcilerInstance
+  }
+  if (ctx.onSlotReconciler && cfg?.paths?.project) ctx.onSlotReconciler(getSlotReconciler())
+  function createPanelSlotReconciler() {
+    const project = cfg.paths.project
+    const dataDir = cfg.paths.data || path.join(project, 'data')
+    return createSlotReconciler({
+      runner: createSlotInventoryRunner({ projectRoot: project, dataDir }),
+      stateFile: path.join(dataDir, 'slot-inventory', 'reconcile-state.json'),
+      isLeader: () => (typeof ctx.isLeader === 'function' ? ctx.isLeader() !== false : true),
+      getSettings: () => new SettingsRepo().get('slot_lifecycle', {}) || {},
+      getVm,
+      listVmIds: () => listVms(project).map((v) => v.id),
+      watchdog: ctx.kernelWatchdog || null,
+      unbindProxy: (proxyId, vmId) => proxyPool.unbind(proxyId, vmId),
+      removeVmRows: (id) => removeVmFromDbConfirmed(id),
+      syncScheduler: async (reason) => resolveSchedulerRuntime()?.syncConfigNow?.(reason),
+      recordEvent: (ev) => lifecycleTracker?.recordEvent?.(ev),
+    })
+  }
   function createPanelSlotRetirer() {
     const project = cfg.paths.project
     return createSlotRetirer({
@@ -5027,11 +5050,8 @@ export function createPanelHandler(ctx) {
 
       // ---- Backups (local auto/manual, download, restore) ----
       if (p === '/api/panel/lifecycle/reconcile') {
-        slotInventoryRunner ??= createSlotInventoryRunner({
-          projectRoot: cfg.paths.project,
-          dataDir: cfg.paths.data,
-        })
-        if (await handleSlotInventoryRoute({ req, res, url, json, runner: slotInventoryRunner })) return true
+        const reconciler = getSlotReconciler()
+        if (await handleSlotInventoryRoute({ req, res, url, json, runner: reconciler.runner, reconciler })) return true
       }
       if (req.method === 'GET' && p === '/api/panel/backups') {
         const [items, config, nextAutoAt] = await Promise.all([

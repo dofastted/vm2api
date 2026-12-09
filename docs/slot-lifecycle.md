@@ -149,10 +149,40 @@ Blue and green share the data directory.
 
 Retention: each archive (package and record together) 180 days, then oldest first above 2 GiB.
 
+## 5a. Reconciler (`src/lib/vm/slot-reconciler.mjs`)
+
+The leader runs the read-only inventory every 5 minutes (first run 1 minute after it becomes leader) and
+adds C2 (watchdog state of slots that no longer exist), which only the control-plane process can see.
+Each item gets `seen_count`, `first_seen`, `confirmed`, `fixable` and, when fixed, `fixed`; the report
+gets a `reconcile` block. Sightings are kept in `<data>/slot-inventory/reconcile-state.json`, so blue and
+green continue the same count. A check the scan could not run keeps its earlier entries as they were.
+
+New findings of A1, A2, B1, B3, C1, C2, D1, D3 and E1 are logged and recorded as `reconcile_orphan`
+events on the slot they point at (at most 50 per scan).
+
+Autofix, each class behind its own switch, all off:
+
+| Class | Fix |
+|---|---|
+| A1 | remove the missing slot ids from `proxies.bound_vm_id` (an exit with `retired_for` still stays out of allocation) |
+| C2 | `watchdog.forget(id)` |
+| D1 | `removeVmFromDb(id)`: pool members, `account_runtime`, sticky rows, penalties, scheduler pool members (slot node types); then one scheduler sync. `accounts` and `slot_identities` stay report-only, and so does a slot whose `vms` row is still there (E1) |
+
+A fix needs: the switch on; the orphan seen in two scans in a row at least 10 minutes apart; the slot
+still absent when read again at fix time; a scan that read slots and not under 80% of the previous
+count. At most 10 fixes per class per scan. Switch a class on only after at least 3 real cases of it were
+checked by hand. A2, B4, D3, H1 are the second batch; E2 waits for a Rust forget-node call.
+
 ## 6. Configuration
 
-`settings.slot_lifecycle.drain_timeout_sec` (default 120, read on each use). Everything else is fixed:
-lease 120 s, executor every 15 s, 50 attempts, archive retention above.
+`settings.slot_lifecycle` (read on each use):
+
+- `drain_timeout_sec` (default 120);
+- `reconcile.enabled` (default true: the periodic scan; it is read-only);
+- `reconcile.autofix.{A1,C2,D1}` (default false).
+
+Everything else is fixed: lease 120 s, executor every 15 s, 50 attempts, archive retention above,
+reconcile timing above.
 
 ## 7. Rollout
 
@@ -162,5 +192,5 @@ lease 120 s, executor every 15 s, 50 attempts, archive retention above.
 
 ## 8. Phases
 
-Done: 2 (read-only inventory), 3 (this document). Next: 4 periodic reconciler with per-class auto-fix;
-5 death judge with evidence, quarantine, circuit breaker, Gemini environments; 6 panel pages.
+Done: 2 (read-only inventory), 3 (retire pipeline), 4 (reconciler, first autofix batch). Next: second
+autofix batch; 5 death judge with evidence, quarantine, circuit breaker, Gemini environments; 6 panel pages.
