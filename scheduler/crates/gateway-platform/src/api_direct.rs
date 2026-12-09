@@ -3470,7 +3470,7 @@ fn build_gemini_direct_generation_config(draft: &AttemptDraft, bare_model: &str)
         .gemini_generation_config
         .as_ref()
         .and_then(Value::as_object)
-        .cloned()
+        .map(gateway_proto::wire::gemini::normalize_gemini_generation_config_map)
         .unwrap_or_default();
 
     let params = draft.params();
@@ -3493,7 +3493,10 @@ fn build_gemini_direct_generation_config(draft: &AttemptDraft, bare_model: &str)
         cfg.insert("seed".to_owned(), json!(seed));
     }
     if let Some(img_cfg) = &draft.passthrough().gemini_image_config {
-        cfg.insert("imageConfig".to_owned(), img_cfg.clone());
+        cfg.insert(
+            "imageConfig".to_owned(),
+            gateway_proto::wire::gemini::normalize_gemini_image_config_value(img_cfg),
+        );
     }
     if let Some(rf) = &params.response_format {
         let rf_type = rf.get("type").and_then(Value::as_str).unwrap_or("");
