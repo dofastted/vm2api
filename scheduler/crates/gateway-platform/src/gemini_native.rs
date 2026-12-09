@@ -31,6 +31,57 @@ use http::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static GEMINI_RESPONSE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Generates a unique opaque 22-char base64url Gemini `responseId` fallback
+/// (matching official Gemini `responseId` shape; never static `"msg_gemini"`).
+fn generate_gemini_response_id() -> String {
+    const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    fn splitmix64(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    let seq = GEMINI_RESPONSE_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let pid = u64::from(std::process::id());
+    let hi = splitmix64(nanos ^ (pid << 32) ^ seq.wrapping_mul(0x517c_c1b7_2722_0a95));
+    let lo = splitmix64(hi ^ seq ^ 0xa076_1d64_78bd_642f);
+    let mut raw = [0u8; 16];
+    raw[..8].copy_from_slice(&hi.to_be_bytes());
+    raw[8..].copy_from_slice(&lo.to_be_bytes());
+    let mut out = String::with_capacity(22);
+    for chunk in raw.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(URL_SAFE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(URL_SAFE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(URL_SAFE[((n >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(URL_SAFE[(n & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
 
 /// Default single-request prompt text byte ceiling on CRAGGemini ACP (`src/config/agy-acp-spec.json`).
 pub const DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES: usize = 190_000;
@@ -2115,8 +2166,9 @@ impl GeminiUpstreamEventDecoder {
             .or_else(|| chunk.get("id"))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .unwrap_or("msg_gemini")
-            .to_owned();
+            .or(self.provider_result_meta.response_id.as_deref())
+            .map(str::to_owned)
+            .unwrap_or_else(generate_gemini_response_id);
         let default_model = if self.fallback_model.is_empty() {
             "gemini"
         } else {
@@ -4231,6 +4283,113 @@ mod tests {
         assert!(
             t3_json.contains(acct_b_sig),
             "Turn N+1 must preserve acct-b's own verified thoughtSignature: {t3_json}"
+        );
+    }
+
+    #[test]
+    fn decoder_generates_unique_opaque_response_id_never_static_msg_gemini() {
+        let frame = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let mut dec = GeminiUpstreamEventDecoder::new(None, "gemini-2.5-pro".to_owned());
+            let mut events = Vec::new();
+            dec.decode_chunk(None, frame, &mut events).unwrap();
+            dec.finish(&mut events).unwrap();
+            let msg_id = events
+                .iter()
+                .find_map(|ev| match ev {
+                    FlatStreamEvent::MessageStart { message_id, .. } => Some(message_id.clone()),
+                    _ => None,
+                })
+                .expect("MessageStart emitted");
+            assert_ne!(msg_id, "msg_gemini");
+            assert_eq!(msg_id.len(), 22);
+            assert!(
+                msg_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                "opaque base64url responseId expected, got `{msg_id}`"
+            );
+            ids.push(msg_id);
+        }
+        assert_ne!(ids[0], ids[1]);
+
+        // When `craggeminiMeta.response_id` is present and chunk omits `responseId`, prefer it.
+        let meta_frame = "data: {\"craggeminiMeta\":{\"response_id\":\"resp_from_upstream_123\"},\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+        let mut dec_meta = GeminiUpstreamEventDecoder::new(None, "gemini-2.5-pro".to_owned());
+        let mut meta_events = Vec::new();
+        dec_meta
+            .decode_chunk(None, meta_frame, &mut meta_events)
+            .unwrap();
+        dec_meta.finish(&mut meta_events).unwrap();
+        let meta_id = meta_events
+            .iter()
+            .find_map(|ev| match ev {
+                FlatStreamEvent::MessageStart { message_id, .. } => Some(message_id.clone()),
+                _ => None,
+            })
+            .expect("MessageStart emitted");
+        assert_eq!(meta_id, "resp_from_upstream_123");
+    }
+
+    #[test]
+    fn agycli_turn2_function_response_uses_user_role_and_strips_collision_prefix() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-2.5-pro",
+            true,
+        ));
+        req.items.push(FlatItem::user_text(0, "Read main.rs"));
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolCall {
+                call_id: "call_abc123".to_owned(),
+                name: "read_file".to_owned(),
+                args_json: r#"{"path":"main.rs"}"#.to_owned(),
+                signature: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem {
+            turn_index: 2,
+            role: FlatRole::User,
+            block: FlatBlock::ToolResult {
+                call_id: "call_abc123".to_owned(),
+                tool_name: Some("read_file".to_owned()),
+                output_text: "fn main() {}".to_owned(),
+                attachments: Vec::new(),
+                is_error: false,
+                loaded_tools: Vec::new(),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.after_parse();
+
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-1");
+        let out = GeminiNativeBuilder::default().fill(&draft, &ctx).unwrap();
+        assert_eq!(out.payload.contents.len(), 3);
+        assert_eq!(out.payload.contents[2]["role"], "user");
+        assert_eq!(
+            out.payload.contents[2]["parts"][0]["functionResponse"]["name"],
+            "read_file"
+        );
+        assert_eq!(
+            out.payload.contents[2]["parts"][0]["functionResponse"]["id"],
+            "call_abc123"
+        );
+        assert_eq!(
+            restore_inbound_gemini_tool_name("mcp_crag_a1b2c3d4_read_file", None),
+            "read_file"
         );
     }
 }

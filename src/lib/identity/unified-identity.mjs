@@ -436,6 +436,7 @@ export function deriveDeviceIdentifiers({
   identityJson,
   fallbackMac = '',
   provider = 'gemini',
+  platform = null,
   preserveInstallationId = null,
   term = null,
 } = {}) {
@@ -533,12 +534,17 @@ export function deriveDeviceIdentifiers({
     }
   }
 
+  const effectivePlatform = String(platform || DEFAULT_UNIFIED_PLATFORM)
+    .trim()
+    .toLowerCase()
+  const isLinux = effectivePlatform === 'linux'
+
   return {
     ...common,
     clearcut_device_id: installation_id,
-    os_name: String(osRelease.name || 'Microsoft Windows 11 Pro').trim(),
-    os_version: String(osRelease.version_id || '23H2').trim(),
-    os_build: String(osRelease.version_codename || '22631').trim(),
+    os_name: String(osRelease.name || (isLinux ? 'Debian GNU/Linux' : 'Microsoft Windows 11 Pro')).trim(),
+    os_version: String(osRelease.version_id || (isLinux ? '12' : '23H2')).trim(),
+    os_build: String(osRelease.version_codename || (isLinux ? 'bookworm' : '22631')).trim(),
   }
 }
 
@@ -735,6 +741,7 @@ export function createUnifiedComputerIdentity({
     identityJson,
     fallbackMac: computer.mac,
     provider: normalizedProvider,
+    platform: normalizedPlatform,
     preserveInstallationId: effectivePreserveInstallId,
     term,
   })

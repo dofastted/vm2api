@@ -737,3 +737,35 @@ test('deriveCodexIdentityFromComputerProfile produces kin-codex-kernel compliant
   assert.equal(empty.deviceId, null)
   assert.equal(CODEX_SUPPORTED_OS_IDS.includes(empty.clientEnvironment.os_release.id), true)
 })
+
+test('deriveDeviceIdentifiers: linux Gemini profile never falls back to Windows 11 Pro', () => {
+  const linuxDevice = deriveDeviceIdentifiers({
+    seedId: 'seed-linux-gem-1',
+    provider: 'gemini',
+    platform: 'linux',
+    identityJson: {
+      uuid: '11111111-2222-4333-8444-555555555555',
+      machine_id: 'a'.repeat(32),
+      hostname: 'ws-linux-01',
+      hardware: { en0_mac: '02:11:22:33:44:55' },
+    },
+  })
+  assert.equal(linuxDevice.os_name, 'Debian GNU/Linux')
+  assert.equal(linuxDevice.os_version, '12')
+  assert.equal(linuxDevice.os_build, 'bookworm')
+
+  const winDevice = deriveDeviceIdentifiers({
+    seedId: 'seed-win-gem-1',
+    provider: 'gemini',
+    platform: 'windows',
+    identityJson: {
+      uuid: '11111111-2222-4333-8444-555555555555',
+      machine_id: 'a'.repeat(32),
+      hostname: 'DESKTOP-WIN01',
+      hardware: { en0_mac: '02:11:22:33:44:55' },
+    },
+  })
+  assert.equal(winDevice.os_name, 'Microsoft Windows 11 Pro')
+  assert.equal(winDevice.os_version, '23H2')
+  assert.equal(winDevice.os_build, '22631')
+})
