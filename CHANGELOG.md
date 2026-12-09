@@ -1,6 +1,23 @@
 # Changelog
 
 
+## 2.0.137 — 2026-12-10 · 出口代理共享 IP SNI/Host 消歧与日志落盘、agy 1.5.20 出站结构与宿主身份对齐（#3777）
+
+- **Go / Rust 出口代理共享 IP 歧义不再触发 TCP RST，并补齐滚动日志落盘**（#3777）：
+  - 改前：开启 `domain_forward` 后，多个域名解析到同一共享 Anycast/CDN IP（如 Google GFE `172.217.112.4` 同时承载 `daily-cloudcode-pa.googleapis.com`、`play.googleapis.com`、`aicode.googleapis.com`、`www.googleapis.com`）时，Go `worker/internal/egress` 与 Rust `scheduler/crates/proxy-core` 的 `domainTable` 直接 fail-closed 报错 `ambiguous_domain` 并向客户端发 TCP RST；同时 `scripts/gemini-host.py` 与 `src/lib/vm/egress.mjs` 将 `kin-egress`/`kin-proxy` 输出丢弃到 `/dev/null`，故障不可观测。
+  - 改后：唯一 IP 保持零开销快路径；共享 IP 歧义（`len(names) > 1`）时在不消费原始流字节的前提下有界 peek（上限 16 KiB+5，超时 200 ms）提取 TLS ClientHello SNI 或明文 HTTP/1.x `Host`，校验主机名合法且命中该 exit 观测到的 DNS 候选集后转发目标域名，无 SNI/未命中/超时则回退直拨字面量 IP 并完整回放已 peek 字节；保留 OAuth `KIN-BLOCK\n`、self-destined 与 loopback 安全边界，不改动同 IP / 跨账号 / 跨 VM 代理共享语义。Go `kin-egress` 与 Rust `kin-proxy` 均支持 `log_file` / `log_max_bytes` / `log_max_backups`（默认 10 MiB × 2，`0600`，拒符号链接），`scripts/gemini-host.py` 与 `src/lib/vm/egress.mjs` 幂等落盘 `<env_dir>/egress-logs/egress.log` 与 `<runDir>/egress.log`（兼容存量槽位升级）。
+- **Antigravity CLI 1.5.20（`cl=1031873201`）出站请求/响应结构与宿主身份对齐**（#3777，配套 `dofastted/antigravity-cli-proxy#55` / `craggemini 0.6.22`）：
+  - 打通路由配置 `gemini.official_passthrough` 到 Rust `GeminiCrag`（`unified.rs`）与 `GeminiWafConfig`（`gemini_waf.rs`）；修正 `apply_agy_cli_strip()` 先分类后剥离顺序并补齐官方 1.5.20 标签剥离（含 `<work_efficiently>`、`<cli_overrides>`）；将 `MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN` 收紧至 46 B；停止出站注入 `_client_toolSummary`（保留被动恢复兼容）；替换硬编码 `responseId: "msg_gemini"` 为唯一不透明 base64url 回退。
+  - 统一 `scripts/gemini-host.py` 内外 `machine-id` 与 `jetski_state.pbtxt` `installation_uuid`（保留 CRAGM1 许可绑定），修正 Linux 身份派生不回退 Windows（`unified-identity.mjs`），移除多余 `SSH_CONNECTION`，`scripts/gemini_host_account.py` 探针切为 `--http1.1` + `Go-http-client/1.1`。
+- **续期 Payload 重钉**（#3777）：
+  - `deploy/payload.json` 的 `release` 更新为续期 prerelease `payload-2026.12.10-worker-egress-rst`，重钉静态 `linux/amd64` `bin/kin-egress`（Go 1.25.1，`6,291,640` B，`sha256:c9198d38766ee2af21e6c98e7728607c0f5641b4f12e6c9b2cfc83f5f2941adf`），其余 11 项资产逐字节继承自 `payload-2026.12.09-worker-hardening`；`crag_release`、`crag_debian13_release`、`crag_authorization`、`geminiPublicKeyPin` 零改动、零密钥轮换。配套签名内核载荷 `payload-2026.12.10-gemini-0.6.22` 已发布至 `https://dl.vm2api.org`（零密钥轮换）。
+- **验证**：
+  - PR #3777 GitHub Actions `ci` 全绿：`go`（全量 `go test -race ./...`）、`backend`（PG18 + Redis 8 `test:ci`、全量 `fetch-payload.mjs --check`、`oauth-binary`、`egress`、`unified-identity`、`gemini-host-license-align`）、`rust`（`fmt` / `clippy -D warnings` / `test --workspace --locked` / release 构建）全通过。
+  - 联合实机 MITM E2E（`verify-agy1520-mitm-e2e.sh`，组合本版 `kin-gateway` + `craggemini 0.6.22` + 官方 `agy 1.5.20`）：EXIT 0 / 0 失败（出站 10/10、CCPA 线缆 18/18、下游响应 10/10）。
+  - Go / Rust 共享 IP 消歧、`gemini-host.py` 日志落盘及 `apply_agy_cli_strip` / `official_passthrough` 均完成红转绿手破验证；`kin-egress` 两次独立构建 SHA-256 一致。
+  - 未验证：线上 `ph24` 生产部署与 ARM64 实机烟测（待 `release.yml` 镜像构建完成后按需升级）。
+
+
 ## 2.0.136 — 2026-12-10 · 代理页 Anthropic 列按探测周期自动刷新（#3767，接管 #3763）
 
 - **Anthropic 列自动刷新**（#3767，接管外部作者 Niutopia 的 #3763；作者提交保留，`Co-authored-by` 已带；生产代码是作者原样，我只改测试）：
