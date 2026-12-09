@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.141 — 2026-12-10 · 修复 SHM `RequestHead` 超长导致通道断链与 Claude 4.x `messages[1]` 400、钉选 CRAG 6.0.12（#3788、#3792）
+
+- **修复长首条用户消息触发 `SHM actor channel unavailable` 断链**（#3788，配套闭源内核 `dofastted/crag#82` / `CRAG 6.0.11`）：
+  - 改前：`scheduler/crates/gateway-platform/src/cc_native.rs` 将整条未截断首条用户文本（可达 ~176 KiB）透传至 `transport_envelope.first_user_prefix`，导致 `crag-v2` 序列化单帧 `DataKind::RequestHead` 超出 `MAX_DATA_PAYLOAD_BYTES`（131072 B），触发 `DataTxWriterActor` 在协议错误上退出、整槽位 SHM 通道永久不可用。
+  - 改后：`cc_native.rs` 新增 `truncate_utf16_prefix(prefix, 32)`，与 `cc_version` 指纹采样下标（4/7/20）一致，将 `first_user_prefix` 截断至 32 个 UTF-16 码元并补充 `transport_envelope_caps_huge_first_user_prefix_to_32_utf16_units` 单测；配套内核侧亦同步做 32 UTF-16 截断、发送前帧长预检与 `DataTxWriterActor` 单流错误隔离。
+- **钉选 CRAG 6.0.12 续发载荷（零密钥轮换）**（#3792，配套闭源内核 `dofastted/crag#83` / `payload-2026.12.10-crag-6.0.12`）：
+  - 改前：`CRAG 6.0.11` 在 `native-adapter/02b-native-override.mjs` 对 Claude 4.x 模型（如 `claude-haiku-4-5-20251001`）仍注入 `messages[1]`（`role: "system"` + `output_config`），而 Beta 合成已剥离 `per-turn-control-2026-07-01`，导致上游返回 `HTTP 400: messages.1.output_config: Extra inputs are not permitted`。
+  - 改后：`CRAG 6.0.12` 增加 `allowPerTurnControl` 门控仅在非 4.x 且支持 `per-turn-control` 的模型上注入 `messages[1]`；`deploy/payload.json` 与 `src/lib/admin/kernel-catalog.mjs` 钉选已发布至 GitHub Releases 与 CF R2（`https://dl.vm2api.org`）的 `payload-2026.12.10-crag-6.0.12`（零密钥轮换）。
+- **验证**：`#3788` GitHub Actions `changes` / `rust` / `backend` / `ci` 全绿，`#3792` GitHub Actions `changes` / `backend` / `ci` 全绿；本地 `cargo +1.86.0 fmt --check`、`clippy --workspace --all-targets -- -D warnings`、`cargo +1.86.0 test --workspace --locked` 与 `verifyCragV2Tree ok=true` 全通过；`ph24`（7/7 槽位）与 `claudeify`（64/64 槽位）均已在线灰度验证 `claude-haiku-4-5-20251001`（4.x）与 `claude-sonnet-5-5`（5.x + 180 KiB `first_user_prefix`）实时推理返回 HTTP 200 且全槽稳定运行于 `6.0.12-native-v4`。
+
 
 ## 2.0.140 — 2026-12-10 · agy 1.5.20 出站 WAF 与签名净化（C2–C6，#3787）
 
