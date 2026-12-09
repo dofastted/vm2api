@@ -117,25 +117,23 @@ export function resolveAccountPlanLabel(v = {}) {
   return null
 }
 
-export function formatAccountPlatformAndPlan(a = {}) {
-  const plat = formatPlatformDisplayLabel(a.platform || normalizeVmKind(a).platform)
-  const plan = resolveAccountPlanLabel(a)
-  return plan ? `${plat} · ${plan}` : plat
-}
-
-export function formatAccountLabelWithEmail(a = {}) {
-  const base = formatAccountPlatformAndPlan(a)
+export function formatCompactAccountLabel(a = {}) {
   const email = String(a?.email || '').trim()
-  return email ? `${base} · ${email}` : base
+  const plan = resolveAccountPlanLabel(a)
+  if (email) return plan ? `${email} (${plan})` : email
+  const plat = formatPlatformDisplayLabel(a.platform || normalizeVmKind(a).platform)
+  return plan ? `${plat} (${plan})` : plat
 }
 
-export function summarizePoolAccountsText(accounts = []) {
-  const counts = new Map()
-  for (const a of accounts || []) {
-    const label = formatAccountLabelWithEmail(a)
-    counts.set(label, (counts.get(label) || 0) + 1)
-  }
-  return [...counts.entries()].map(([label, n]) => (n > 1 ? `${label} ×${n}` : label)).join('、')
+export function summarizePoolOverviewText(pool = {}) {
+  const accounts = Array.isArray(pool?.accounts) ? pool.accounts : []
+  const total = Number(pool?.count ?? accounts.length) || 0
+  if (!total) return ''
+  const available =
+    pool?.available != null
+      ? Number(pool.available)
+      : accounts.filter((a) => a?.state === 'valid' || a?.usable === true).length
+  return `${available}/${total} 可用`
 }
 
 export function resolveAccountIssueAt(v = {}) {
@@ -163,29 +161,6 @@ export function resolveAccountIssueAt(v = {}) {
     if (Number.isFinite(ms)) return new Date(ms).toISOString()
   }
   return null
-}
-
-export function formatTimestampInTz(isoOrMs, timeZone = 'Asia/Shanghai') {
-  if (isoOrMs == null || isoOrMs === '') return ''
-  const ms = typeof isoOrMs === 'number' ? isoOrMs : Date.parse(String(isoOrMs))
-  if (!Number.isFinite(ms)) return String(isoOrMs)
-  try {
-    const parts = new Intl.DateTimeFormat('en-CA', {
-      timeZone,
-      hour12: false,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-    }).formatToParts(new Date(ms))
-    const p = Object.fromEntries(parts.map((x) => [x.type, x.value]))
-    const hh = p.hour === '24' ? '00' : p.hour
-    return `${p.year}-${p.month}-${p.day} ${hh}:${p.minute}:${p.second}`
-  } catch {
-    return new Date(ms).toISOString().replace('T', ' ').slice(0, 19)
-  }
 }
 
 export function normalizeProviderKey(raw) {
@@ -1156,6 +1131,7 @@ export async function collectOperationalSnapshot({
       return {
         name: String(pool?.name || pool?.slug || pool?.id || '默认池'),
         count: resolved.length,
+        available: resolved.filter((a) => a.state === 'valid').length,
         accounts: resolved,
       }
     })

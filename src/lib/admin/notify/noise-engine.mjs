@@ -170,6 +170,7 @@ export function createNoiseEngine({ repo = null } = {}) {
         details: rawSig.details || [],
         metrics: rawSig.metrics || null,
         reason: rawSig.reason || null,
+        issue_accounts: Array.isArray(rawSig.issue_accounts) ? rawSig.issue_accounts : null,
       }
 
       if (seenFingerprints.has(sig.fingerprint)) continue
