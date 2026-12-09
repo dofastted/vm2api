@@ -1101,10 +1101,28 @@ export function writeWorkerCredentialFile(homeDir, cred, options = {}) {
   }
   const expiresAtMs = expiresAtToMs(n.expires_at) || null
   let previousType = null
-  try {
-    const prev = JSON.parse(fs.readFileSync(file, 'utf8'))
-    previousType = normalizeSubscriptionType(prev?.claudeAiOauth?.subscriptionType)
-  } catch {}
+  if (options.inheritSubscriptionType !== false) {
+    try {
+      const prev = JSON.parse(fs.readFileSync(file, 'utf8'))
+      const prevUuid = String(prev?.claudeAiOauth?.accountUuid || prev?.claudeAiOauth?.account_uuid || '')
+        .trim()
+        .toLowerCase()
+      const nextUuid = String(n.account_uuid || '')
+        .trim()
+        .toLowerCase()
+      const prevOrg = String(prev?.claudeAiOauth?.orgUuid || prev?.claudeAiOauth?.org_uuid || '')
+        .trim()
+        .toLowerCase()
+      const nextOrg = String(n.org_uuid || '')
+        .trim()
+        .toLowerCase()
+      const sameUuid = !prevUuid || !nextUuid || prevUuid === nextUuid
+      const sameOrg = !prevOrg || !nextOrg || prevOrg === nextOrg
+      if (sameUuid && sameOrg) {
+        previousType = normalizeSubscriptionType(prev?.claudeAiOauth?.subscriptionType)
+      }
+    } catch {}
+  }
   const subscriptionType =
     normalizeSubscriptionType(cred.subscription_type || cred.subscriptionType) ||
     normalizeSubscriptionType(cred.account_tier) ||

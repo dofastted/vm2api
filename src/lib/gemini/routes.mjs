@@ -4356,7 +4356,12 @@ export function createGeminiPanelHandler({
           rawBody = null
         }
         const { doc, options } = unwrapPackageEnvelope(rawBody)
-        const parsed = parseVmPackage(doc, { forceStateless: true })
+        let proxyId = typeof options.proxy_id === 'string' ? options.proxy_id.trim() : ''
+        const wantExplicitAuto = !proxyId && options.auto_allocate_proxy === true
+        const parsed = parseVmPackage(doc, {
+          forceStateless: true,
+          ignoreProxy: Boolean(proxyId || wantExplicitAuto),
+        })
         if (!parsed.ok) {
           const code = parsed.error?.code || 'invalid_package'
           const status = code === 'credential_kind_mismatch' ? 409 : 400
@@ -4429,7 +4434,6 @@ export function createGeminiPanelHandler({
         }
 
         const pool = proxyPool()
-        let proxyId = typeof options.proxy_id === 'string' ? options.proxy_id.trim() : ''
         if (proxyId && !validId(proxyId)) {
           return fail(400, 'gemini_invalid_proxy_id')
         }
@@ -4451,7 +4455,6 @@ export function createGeminiPanelHandler({
         const candidateComputerDir = computerDirFor(candidateId)
         let materializedDir = false
         try {
-          const wantExplicitAuto = !proxyId && options.auto_allocate_proxy === true
           const wantFallbackAuto = !proxyId && !spec.proxy && afoCfg.allow_platform_proxy_fallback === true
           if (wantExplicitAuto || wantFallbackAuto) {
             const usedProxyCounts = new Map()
