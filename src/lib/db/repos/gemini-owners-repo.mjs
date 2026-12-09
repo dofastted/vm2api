@@ -13,6 +13,11 @@ function normalizeOwner(value) {
   return s || null
 }
 
+// getOwner is called once per environment while building panel and integration views, and each call was a
+// synchronous round trip to PostgreSQL on the main thread. One owner snapshot per second serves all of them;
+// this controller's own writes drop it at once.
+const OWNER_SNAPSHOT_TTL_MS = 1_000
+
 function isMissingTableError(err) {
   if (!err) return false
   if (err.code === '42P01') return true
@@ -35,24 +40,32 @@ export class GeminiOwnersRepo {
       WHERE gemini_environment_owners.owner_user_id <> excluded.owner_user_id
     `)
     this._delete = db.prepare('DELETE FROM gemini_environment_owners WHERE env_id = ?')
+    this._ownerSnapshot = null
+    this._ownerSnapshotAt = 0
+    this._now = Date.now
+  }
+
+  _invalidateOwnerSnapshot() {
+    this._ownerSnapshot = null
+    this._ownerSnapshotAt = 0
   }
 
   getOwner(envId) {
     const id = String(envId || '').trim()
     if (!id) return null
-    try {
-      const row = this._get.get(id)
-      return normalizeOwner(row?.owner_user_id)
-    } catch (err) {
-      if (isMissingTableError(err)) return null
-      throw err
+    const ts = this._now()
+    if (!this._ownerSnapshot || ts - this._ownerSnapshotAt >= OWNER_SNAPSHOT_TTL_MS || ts < this._ownerSnapshotAt) {
+      this._ownerSnapshot = this.ownerMap()
+      this._ownerSnapshotAt = ts
     }
+    return this._ownerSnapshot.get(id) ?? null
   }
 
   setOwner(envId, ownerUserId) {
     const id = String(envId || '').trim()
     if (!id) return null
     const owner = normalizeOwner(ownerUserId)
+    this._invalidateOwnerSnapshot()
     if (!owner) {
       if ((this._delete.run(id)?.changes || 0) > 0) {
         notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
@@ -69,6 +82,7 @@ export class GeminiOwnersRepo {
   remove(envId) {
     const id = String(envId || '').trim()
     if (!id) return false
+    this._invalidateOwnerSnapshot()
     const removed = (this._delete.run(id)?.changes || 0) > 0
     if (removed) notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
     return removed
@@ -128,6 +142,7 @@ export class GeminiOwnersRepo {
     const owner = normalizeOwner(ownerUserId)
     if (!owner) {
       const res = await pgPool.query('DELETE FROM gemini_environment_owners WHERE env_id = $1', [id])
+      this._invalidateOwnerSnapshot()
       if ((res?.rowCount || 0) > 0) {
         notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
       }
@@ -140,6 +155,7 @@ export class GeminiOwnersRepo {
        WHERE gemini_environment_owners.owner_user_id <> EXCLUDED.owner_user_id`,
       [id, owner, new Date().toISOString()],
     )
+    this._invalidateOwnerSnapshot()
     if ((res?.rowCount || 0) > 0) {
       notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
     }
@@ -152,6 +168,7 @@ export class GeminiOwnersRepo {
     const id = String(envId || '').trim()
     if (!id) return false
     const res = await pgPool.query('DELETE FROM gemini_environment_owners WHERE env_id = $1', [id])
+    this._invalidateOwnerSnapshot()
     const removed = (res?.rowCount || 0) > 0
     if (removed) notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
     return removed
