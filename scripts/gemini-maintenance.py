@@ -2701,6 +2701,9 @@ class Maintenance:
             self.journal(journal)
             try:
                 self.phase("applying")
+                if exists(self.unit):
+                    self.service.stop()
+                self.recover_runtime_networks(before)
                 if candidate_id is not None:
                     if current_id is not None:
                         exchange(self.transaction / "payload", self.current)
@@ -2727,6 +2730,30 @@ class Maintenance:
 
     def journal(self, value):
         atomic_file(self.pending, json.dumps(value, separators=(",", ":")).encode())
+
+    def recover_runtime_networks(self, unit):
+        options = self.unit_args(unit)
+        if not options or not exists(self.state / "environments.json"):
+            return
+        # Always use this maintenance bundle, not the runtime being restored:
+        # the latter may be an older version that only understands slots 0-7.
+        for relative in (
+            "scripts/gemini-host.py",
+            "scripts/gemini-host-egress.sh",
+            "scripts/gemini_host_apparmor.py",
+            "scripts/gemini_agy_patch.py",
+        ):
+            require_root(self.bundle / relative, stat.S_ISREG)
+        command(
+            [
+                "/usr/bin/python3", "-I",
+                str(self.bundle / "scripts/gemini-host.py"),
+                "--recover-networks-only", "--state", str(self.state),
+                "--uid-base", options["--uid-base"],
+            ],
+            300,
+            "network_recovery_failed",
+        )
 
     def apply_inputs(self, tree):
         for relative in RUNTIME_FILES:
@@ -2799,8 +2826,9 @@ class Maintenance:
             previous, candidate = value["previous"], value["candidate"]
             # An interrupted exchange is recognized by directory identity, even
             # if the daemon died immediately after renameat2 returned.
-            if not value["active"] and exists(self.unit):
+            if exists(self.unit):
                 self.service.stop()
+            self.recover_runtime_networks(self.unit_bytes())
             if value["new_unit"] and exists(self.unit):
                 self.service.set_enabled(False)
             if candidate is not None and active_id == candidate:

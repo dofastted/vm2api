@@ -1469,6 +1469,171 @@ PY
   return 1
 )
 
+stop_gemini_before_runtime_replace() {
+  local host_dir="$1" unit="$2" existing_exec_start="$3"
+  local load_state active_state fragment
+  load_state="$(systemctl show --property=LoadState --value vm2api-gemini.service)" &&
+    active_state="$(systemctl show --property=ActiveState --value vm2api-gemini.service)" &&
+    [ -n "$load_state" ] && [ -n "$active_state" ] || {
+      err "无法确认现有 Gemini 服务状态；已保留原宿主脚本"
+      return 1
+    }
+  if [ ! -e "$unit" ] && [ ! -L "$unit" ] && [ -z "$existing_exec_start" ] &&
+    [ "$load_state" = not-found ] && [ "$active_state" = inactive ]; then
+    [ -z "${4:-}" ] || "$4" || return 1
+    return 0
+  fi
+  # A vendor unit or a unit already loaded by systemd can exist without our
+  # /etc unit. Use the effective command, including drop-ins, before stopping it.
+  existing_exec_start="$(systemctl show --property=ExecStart --value vm2api-gemini.service)" || {
+    err "无法读取现有 Gemini 服务启动命令；已保留原宿主脚本"
+    return 1
+  }
+  if [ ! -f "$unit" ]; then
+    fragment="$(systemctl show --property=FragmentPath --value vm2api-gemini.service)" || return 1
+    if [ -z "$fragment" ] || [ ! -f "$fragment" ]; then
+      err "现有 Gemini 服务的 unit 文件已缺失，无法保证失败后恢复；请先恢复 unit 文件"
+      return 1
+    fi
+  fi
+  local state_pattern='(^|[[:space:]])--state(=|[[:space:]]+)(/[A-Za-z0-9._/-]+)([[:space:]]|$)'
+  local uid_pattern='(^|[[:space:]])--uid-base(=|[[:space:]]+)([0-9]{4,5})([[:space:]]|$)'
+  local state uid lock file
+  [[ "$existing_exec_start" =~ $state_pattern ]] || { err "无法确认 Gemini 状态目录；已保留原宿主脚本"; return 1; }
+  state="${BASH_REMATCH[3]}"
+  [[ "$existing_exec_start" =~ $uid_pattern ]] || { err "无法确认 Gemini UID；已保留原宿主脚本"; return 1; }
+  uid="${BASH_REMATCH[3]}"
+  python3 - "$state" "$host_dir" <<'PY' || return 1
+import stat, sys
+from pathlib import Path
+for target in map(Path, sys.argv[1:]):
+    for path in (target, *target.parents):
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise SystemExit('Gemini recovery paths must be trusted root-owned directories')
+PY
+  lock="$state/maintenance.lock"
+  if [ ! -e "$lock" ] && [ ! -L "$lock" ]; then (umask 077; set -C; : > "$lock") || return 1; fi
+  [ ! -L "$lock" ] && [ -f "$lock" ] && [ "$(stat -c '%u:%a:%h' "$lock")" = 0:600:1 ] || return 1
+  # Held by prepare_gemini_host's subshell through replacement and restart.
+  exec 8<>"$lock" || return 1
+  flock -n 8 || { err "Gemini 正在维护或处理请求，请稍后重试"; return 1; }
+  if [ -e "$state/maintenance.pending" ] || [ -L "$state/maintenance.pending" ]; then
+    err "Gemini 上次维护未完成；请先通过维护服务恢复"
+    return 1
+  fi
+  # Snapshot under the same admission lock, before stopping the old service.
+  [ -z "${4:-}" ] || "$4" || return 1
+  systemctl stop vm2api-gemini.service || { err "无法停止 Gemini，已保留原宿主脚本"; return 1; }
+  # Only a successful stop may arm rollback. Retain the effective old command
+  # so a failed initial cleanup can be retried before restoring service.
+  [ -z "${5:-}" ] || "$5" "$existing_exec_start" || return 1
+  if ! recover_gemini_runtime_networks "$host_dir" "$existing_exec_start" "${initial_recovery_bundle:-}"; then
+    err "Gemini 首次网络清理失败，原运行文件未替换；恢复阶段将重试严格清理，成功后才恢复原服务状态"
+    return 1
+  fi
+}
+
+recover_gemini_runtime_networks() {
+  local host_dir="$1" exec_start="$2" fallback="${3:-}" state uid file
+  local state_pattern='(^|[[:space:]])--state(=|[[:space:]]+)(/[A-Za-z0-9._/-]+)([[:space:]]|$)'
+  local uid_pattern='(^|[[:space:]])--uid-base(=|[[:space:]]+)([0-9]{4,5})([[:space:]]|$)'
+  [[ "$exec_start" =~ $state_pattern ]] || return 1
+  state="${BASH_REMATCH[3]}"
+  [[ "$exec_start" =~ $uid_pattern ]] || return 1
+  uid="${BASH_REMATCH[3]}"
+  if ! grep -Fq -- '--recover-networks-only' "$host_dir/scripts/gemini-host.py"; then
+    # Existing 256-slot releases can have live journals but no offline CLI.
+    if [ -z "$fallback" ] && [ ! -e "$state/environments.json" ] && [ ! -L "$state/environments.json" ]; then return 0; fi
+    if [ -z "$fallback" ] || ! grep -Fq -- '--recover-networks-only' "$fallback/scripts/gemini-host.py"; then
+      err "Gemini 网络无法安全清理；缺少支持离线恢复的宿主脚本"
+      return 1
+    fi
+    host_dir="$fallback"
+  fi
+  for file in gemini-host.py gemini-host-egress.sh gemini_host_apparmor.py gemini_agy_patch.py; do
+    python3 - "$host_dir/scripts/$file" "$state" <<'PYCODE' || return 1
+import stat, sys
+from pathlib import Path
+for target in map(Path, sys.argv[1:]):
+    for path in (target, *target.parents):
+        info = path.lstat()
+        kind = stat.S_ISREG if path == target and target == Path(sys.argv[1]) else stat.S_ISDIR
+        if not kind(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise SystemExit('Gemini recovery code and state must be trusted root-owned paths')
+PYCODE
+  done
+  if ! python3 -I "$host_dir/scripts/gemini-host.py" --recover-networks-only --state "$state" --uid-base "$uid"; then
+    err "Gemini 残留网络清理失败，已保留宿主脚本和网络租约，请检查活跃持有者或资源归属"
+    return 1
+  fi
+}
+
+recover_gemini_started_runtime() {
+  local exec_start
+  exec_start="$(systemctl show --property=ExecStart --value vm2api-gemini.service)" || return 1
+  recover_gemini_runtime_networks "$1" "$exec_start" "$2"
+}
+
+exchange_gemini_payload() {
+  local result=0
+  python3 - "$1" "$2" <<'PY' || result=$?
+import ctypes, errno, os, sys
+from pathlib import Path
+src, dst = map(Path, sys.argv[1:])
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+if hasattr(libc, "renameat2"):
+    if libc.renameat2(-100, os.fsencode(src), -100, os.fsencode(dst), 2) == 0:
+        raise SystemExit(0)
+    if ctypes.get_errno() not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+        raise OSError(ctypes.get_errno(), "Gemini payload exchange failed")
+# Older kernels/filesystems lack RENAME_EXCHANGE. Keep the old tree beside the
+# staged payload, and undo ordinary rename failures before reporting failure.
+held = src.with_name(src.name + ".exchange-backup")
+if held.exists() or held.is_symlink():
+    raise RuntimeError("Gemini payload exchange backup already exists")
+os.rename(dst, held)
+try:
+    os.rename(src, dst)
+except BaseException:
+    try:
+        os.rename(held, dst)
+    except BaseException:
+        print(f"Gemini payload recovery incomplete; preserve {src}, {dst}, {held}", file=sys.stderr)
+        raise SystemExit(75)
+    raise
+try:
+    os.rename(held, src)
+except BaseException:
+    try:
+        os.rename(dst, src)
+        os.rename(held, dst)
+    except BaseException:
+        print(f"Gemini payload recovery incomplete; preserve {src}, {dst}, {held}", file=sys.stderr)
+        raise SystemExit(75)
+    raise
+PY
+  [ "$result" != 75 ] || payload_exchange_uncertain=1
+  return "$result"
+}
+
+restore_gemini_prepare_file() {
+  local saved="$1" target="$2" replacement
+  if [ -f "$saved" ]; then
+    if [ -f "$target" ] && [ ! -L "$target" ] && cmp -s -- "$saved" "$target" &&
+      [ "$(stat -c '%a:%u:%g' -- "$saved")" = "$(stat -c '%a:%u:%g' -- "$target")" ]; then
+      return 0
+    fi
+    replacement="$(mktemp "${target}.restore.XXXXXX")" || return 1
+    if ! cp -p -- "$saved" "$replacement" || ! mv -fT -- "$replacement" "$target"; then
+      rm -f -- "$replacement"
+      return 1
+    fi
+  else
+    rm -f -- "$target" || return 1
+  fi
+}
+
 prepare_gemini_host() (
   local PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   local tag="$1" mode="$2"
@@ -1546,8 +1711,98 @@ prepare_gemini_host() (
     want_default=1
   fi
 
+  local runtime_backup="" rollback_pending=0 was_active=0 was_enabled="" enable_attempted=0
+  local initial_cleanup_pending=0 cleanup_exec_start="" initial_recovery_bundle=""
+  local swapped_old="" agy_replaced=0 payload_exchange_uncertain=0 restart_attempted=0
+  finish_gemini_prepare() {
+    local result=$? restored=1 restore_file payload_backup_kind=原载荷
+    trap - EXIT
+    if [ "$rollback_pending" = 1 ]; then
+      # Never overwrite code underneath a service whose stop was unsuccessful.
+      if [ "$payload_exchange_uncertain" = 1 ]; then
+        restored=0
+      elif [ "$initial_cleanup_pending" = 1 ] && ! recover_gemini_runtime_networks "$host_dir" "$cleanup_exec_start" "$initial_recovery_bundle"; then
+        err "Gemini 严格网络清理重试仍失败；服务保持停止，请排除活跃持有者、归属冲突或清理错误后重新执行 prepare-gemini"
+        restored=0
+      # The original service is already stopped. Before candidate startup a
+      # partial unit write can make systemd unload it, so another stop can fail
+      # with "Unit not loaded" even though restoring the files is safe.
+      elif [ "$restart_attempted" = 1 ] && ! systemctl stop vm2api-gemini.service; then
+        restored=0
+      elif [ "$restart_attempted" = 1 ] && ! recover_gemini_started_runtime "$host_dir" "$runtime_backup/runtime"; then
+        restored=0
+      elif [ -n "$swapped_old" ] && ! exchange_gemini_payload "$swapped_old" "$current"; then
+        restored=0
+      elif [ "$agy_replaced" = 1 ] && ! restore_gemini_prepare_file "$runtime_backup/agy" "$current/agy"; then
+        restored=0
+      else
+        [ -z "$swapped_old" ] || payload_backup_kind=失败的新载荷
+        if [ "$enable_attempted" = 1 ]; then
+          systemctl disable vm2api-gemini.service || restored=0
+        fi
+        for restore_file in "${files[@]:1}"; do
+          restore_gemini_prepare_file "$runtime_backup/runtime/$restore_file" "$host_dir/$restore_file" || restored=0
+        done
+        restore_gemini_prepare_file "$runtime_backup/unit" "$unit" || restored=0
+        systemctl daemon-reload || restored=0
+        if [ "$enable_attempted" = 1 ]; then
+          case "$was_enabled" in
+            enabled) systemctl enable vm2api-gemini.service || restored=0 ;;
+            enabled-runtime) systemctl enable --runtime vm2api-gemini.service || restored=0 ;;
+          esac
+        fi
+        if [ "$restored" = 1 ] && [ "$was_active" = 1 ]; then
+          systemctl start vm2api-gemini.service || restored=0
+        fi
+      fi
+      if [ "$restored" != 1 ]; then
+        err "Gemini 自动恢复未完成；已保留运行文件备份 ${runtime_backup}、暂存目录 ${staging}、${payload_backup_kind}目录 ${swapped_old:-${staged_payload:-无}}（如有 .exchange-backup 也须保留）；请检查恢复错误后再启动服务"
+        exit 1
+      fi
+      warn "Gemini 准备失败；已恢复原运行文件、载荷和服务状态"
+    fi
+    [ -z "$swapped_old" ] || rm -rf -- "$swapped_old"
+    [ -z "$runtime_backup" ] || rm -rf -- "$runtime_backup"
+    rm -rf -- "$staging"
+    exit "$result"
+  }
+  arm_gemini_prepare_rollback() {
+    cleanup_exec_start="$1"
+    initial_cleanup_pending=1
+    rollback_pending=1
+  }
+  snapshot_gemini_prepare() {
+    local saved_file
+    runtime_backup="$(mktemp -d "${host_dir}/.prepare-backup.XXXXXX")" || return 1
+    # Keep a trusted copy of the incoming cleanup CLI for first upgrades from
+    # hosts that have network journals but predate --recover-networks-only.
+    if ! grep -Fq -- '--recover-networks-only' "$host_dir/scripts/gemini-host.py" 2>/dev/null &&
+       grep -Fq -- '--recover-networks-only' "$staging/scripts/gemini-host.py"; then
+      initial_recovery_bundle="$runtime_backup/cleanup"
+      (umask 077; mkdir -p -- "$initial_recovery_bundle/scripts") || return 1
+      for saved_file in gemini-host.py gemini-host-egress.sh gemini_host_apparmor.py gemini_agy_patch.py; do
+        cp -- "$staging/scripts/$saved_file" "$initial_recovery_bundle/scripts/$saved_file" || return 1
+      done
+    fi
+    for saved_file in "${files[@]:1}"; do
+      if [ -e "$host_dir/$saved_file" ] || [ -L "$host_dir/$saved_file" ]; then
+        [ -f "$host_dir/$saved_file" ] && [ ! -L "$host_dir/$saved_file" ] || return 1
+        (umask 077; mkdir -p -- "$runtime_backup/runtime/$(dirname "$saved_file")") || return 1
+        cp -p -- "$host_dir/$saved_file" "$runtime_backup/runtime/$saved_file" || return 1
+      fi
+    done
+    if [ -e "$unit" ] || [ -L "$unit" ]; then
+      [ -f "$unit" ] && [ ! -L "$unit" ] || return 1
+      cp -p -- "$unit" "$runtime_backup/unit" || return 1
+    fi
+    systemctl is-active --quiet vm2api-gemini.service && was_active=1
+    # Preserve runtime-only enablement; a boolean would promote it to a
+    # persistent boot dependency during rollback.
+    was_enabled="$(systemctl is-enabled vm2api-gemini.service)" || true
+    return 0
+  }
   staging="$(mktemp -d)" || { err "无法创建 Gemini 临时目录"; return 1; }
-  trap 'rm -rf -- "$staging"' EXIT
+  trap finish_gemini_prepare EXIT
   if [ "$want_default" = 1 ]; then
     file=deploy/payload.json
     if fetch_gemini_host_file "$tag" "$mode" "$file" "${staging}/${file}"; then
@@ -1726,6 +1981,9 @@ PY
 
   getent group vm2api >/dev/null || groupadd --system vm2api || return 1
   install -d -m 755 "${INSTALL_DIR}/share/gemini" || return 1
+  stop_gemini_before_runtime_replace "$host_dir" "$unit" "$existing_exec_start" snapshot_gemini_prepare arm_gemini_prepare_rollback || return 1
+  initial_cleanup_pending=0
+  rollback_pending=1
   for file in "${files[@]:1}"; do
     install -D -m 644 "${staging}/${file}" "${host_dir}/${file}" || return 1
   done
@@ -1763,7 +2021,6 @@ PY
   # When an older default payload is already installed in share/gemini/current, /install-payload
   # does not overwrite current. Stage-verify and atomically swap current so prepare-gemini and
   # install.sh upgrade actually advance CRAGGemini to the latest pinned version.
-  local swapped_old=""
   if [ "$use_default" = 1 ] && [ "$installed" = 1 ] && [ ! -L "$current" ] && [ -d "$current" ] &&
     { [ ! -f "${current}/manifest.json" ] || ! cmp -s -- "${current}/manifest.json" "${default_source}/manifest.json" ||
       ! python3 -I "${staging}/scripts/gemini_agy_patch.py" status --require-patched --path "${current}/agy" >/dev/null 2>&1; }; then
@@ -1780,28 +2037,9 @@ PY
       err "新版本 CRAGGemini 签名载荷校验失败，已保留现有版本"
       return 1
     fi
-    systemctl stop vm2api-gemini.service 2>/dev/null || true
-    if ! python3 - "$staged_payload" "$current" <<'PY'
-import ctypes, os, sys
-from pathlib import Path
-src, dst = Path(sys.argv[1]), Path(sys.argv[2])
-libc = ctypes.CDLL("libc.so.6", use_errno=True)
-AT_FDCWD = -100
-RENAME_EXCHANGE = 2
-rc = libc.renameat2(AT_FDCWD, os.fsencode(src), AT_FDCWD, os.fsencode(dst), RENAME_EXCHANGE)
-if rc != 0:
-    bak = dst.parent / f".prepare-prev.{os.getpid()}"
-    os.rename(dst, bak)
-    try:
-        os.rename(src, dst)
-    except BaseException:
-        os.rename(bak, dst)
-        raise
-    os.rename(bak, src)
-PY
-    then
-      rm -rf -- "$staged_payload"
-      err "无法原子切换 CRAGGemini 签名载荷，已保留现有版本"
+    if ! exchange_gemini_payload "$staged_payload" "$current"; then
+      [ "$payload_exchange_uncertain" = 1 ] || rm -rf -- "$staged_payload"
+      err "无法切换 CRAGGemini 签名载荷；恢复状态请检查后续输出"
       return 1
     fi
     swapped_old="$staged_payload"
@@ -1810,6 +2048,7 @@ PY
     python3 -I "${staging}/scripts/gemini_agy_patch.py" status --require-patched --path "${current}/agy" >/dev/null 2>&1 || agy_patch_rc=$?
     if [ "$agy_patch_rc" -eq 1 ]; then
       local staged_agy
+      cp -p -- "${current}/agy" "$runtime_backup/agy" || return 1
       staged_agy="$(mktemp "${current}/.agy-patch.XXXXXX")" || return 1
       if ! cp -p -- "${current}/agy" "$staged_agy" ||
         ! python3 -I "${staging}/scripts/gemini_agy_patch.py" patch --no-backup --path "$staged_agy" >/dev/null; then
@@ -1817,7 +2056,7 @@ PY
         err "无法为已安装的 Antigravity CLI (agy) 自动应用资格补丁，已保留原文件"
         return 1
       fi
-      systemctl stop vm2api-gemini.service 2>/dev/null || true
+      agy_replaced=1
       if ! chmod 755 "$staged_agy" || ! mv -f -- "$staged_agy" "${current}/agy"; then
         rm -f -- "$staged_agy"
         err "无法原子替换已打补丁的 Antigravity CLI (agy)"
@@ -1826,38 +2065,24 @@ PY
     fi
   fi
 
-  local unit_backup=""
-  if [ -n "$swapped_old" ] && [ -f "$unit" ]; then
-    unit_backup="${staging}/vm2api-gemini.service.prev"
-    cp -p -- "$unit" "$unit_backup" || unit_backup=""
-  fi
   install -m 644 "${staging}/vm2api-gemini.service" "$unit" || return 1
-  if ! (systemctl daemon-reload && systemctl enable vm2api-gemini.service && systemctl restart vm2api-gemini.service); then
-    if [ -n "$swapped_old" ] && [ -d "$swapped_old" ]; then
-      python3 - "$swapped_old" "$current" <<'PY' || true
-import ctypes, os, sys
-from pathlib import Path
-old_dir, cur_dir = Path(sys.argv[1]), Path(sys.argv[2])
-libc = ctypes.CDLL("libc.so.6", use_errno=True)
-if libc.renameat2(-100, os.fsencode(old_dir), -100, os.fsencode(cur_dir), 2) != 0:
-    bak = cur_dir.parent / f".prepare-rollback.{os.getpid()}"
-    os.rename(cur_dir, bak)
-    os.rename(old_dir, cur_dir)
-    os.rename(bak, old_dir)
-PY
-      rm -rf -- "$swapped_old"
-      if [ -n "$unit_backup" ] && [ -f "$unit_backup" ]; then
-        install -m 644 "$unit_backup" "$unit" || true
-        systemctl daemon-reload || true
-        systemctl restart vm2api-gemini.service || true
-      fi
-    fi
+  enable_attempted=1
+  if ! systemctl daemon-reload || ! systemctl enable vm2api-gemini.service; then
+    err "Gemini 宿主服务配置失败，请检查 journalctl -u vm2api-gemini.service"
+    return 1
+  fi
+  restart_attempted=1
+  if ! systemctl restart vm2api-gemini.service; then
     err "Gemini 宿主服务未就绪，请检查 journalctl -u vm2api-gemini.service"
     return 1
   fi
+  rollback_pending=0
   if [ -n "$swapped_old" ] && [ -d "$swapped_old" ]; then
     rm -rf -- "$swapped_old"
+    swapped_old=""
   fi
+  # Runtime replacement is complete. /install-payload takes shared admission.
+  exec 8>&-
 
   if [ -n "$source" ] || [ "$installed" = 1 ]; then
     local result version activation

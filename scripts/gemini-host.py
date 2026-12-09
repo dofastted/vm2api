@@ -7745,18 +7745,30 @@ class Host:
             self.network("stop", network, lock)
         journal.unlink()
 
-    def recover_network(self, env_dir, slot):
+    def recover_network(self, env_dir, slot, *, allowed_egress_uids=None):
         _, journal = self.network_paths(slot)
+
+        def read_record():
+            return json.loads(read_root_file(journal, 4096) if allowed_egress_uids is not None else journal.read_bytes())
+
         try:
-            if Path(json.loads(journal.read_bytes())["directory"]).parent != env_dir:
+            if Path(read_record()["directory"]).parent != env_dir:
                 return
         except FileNotFoundError:
             return
         lock, journal = self.lock_network(slot)
         try:
             if journal.exists():
-                directory = Path(json.loads(journal.read_bytes())["directory"])
+                record = read_record()
+                directory = Path(record["directory"])
                 if directory.parent == env_dir:
+                    if allowed_egress_uids is not None:
+                        bound = self.namespace_identity(slot)
+                        if type(record["uid"]) is not int or record["uid"] not in allowed_egress_uids or (
+                            bound is not None and bound != record["namespace"]
+                        ):
+                            raise RuntimeError("Gemini network ownership changed")
+                        self.egress_uid = record["uid"]
                     self.stop_network(
                         directory,
                         [str(slot), str(self.egress_uid), "192.0.2.1", "1080"],
@@ -13903,6 +13915,71 @@ def remove_stale_socket(path):
     raise RuntimeError("Gemini socket already has a listener")
 
 
+def recover_environment_networks(state, uid_base):
+    """Offline maintenance cleanup, without starting workers or rewriting profiles.
+
+    Run from the maintenance bundle BEFORE replacing runtime scripts: an older
+    helper cannot remove the independent network slots introduced by this host.
+    The maintenance caller holds admission closed and has stopped the service.
+    Service and network flocks still reject a live owner or in-progress helper.
+    """
+    if not state.is_absolute() or not 1024 <= uid_base <= 65534 - MAX_NETNS_SLOTS:
+        raise RuntimeError("invalid Gemini recovery configuration")
+    if not state.exists():
+        return
+    check_root_owned(state)
+    lock = os.open(state / "service.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        state_file = state / "environments.json"
+        if not state_file.exists():
+            return
+        environments = json.loads(read_root_file(state_file, 16 * 1024 * 1024))
+        if not isinstance(environments, dict) or len(environments) > MAX_ENVIRONMENTS:
+            raise RuntimeError("invalid Gemini host state")
+        slots = set()
+        for identifier, env in environments.items():
+            if (
+                not re.fullmatch(r"gemini-[0-9a-f]{24}", identifier)
+                or not isinstance(env, dict)
+                or env.get("id") != identifier
+                or type(env.get("slot")) is not int
+                or not 0 <= env["slot"] < MAX_ENVIRONMENTS
+                or env["slot"] in slots
+            ):
+                raise RuntimeError("invalid Gemini environment identity or slot")
+            slots.add(env["slot"])
+        host = Host.__new__(Host)
+        # Pre-256 hosts multiplexed eight namespaces and used base + 8 for egress.
+        legacy_slots = 8
+        host.network_scope = os.stat("/proc/self/ns/net").st_ino
+        for identifier, env in environments.items():
+            env_dir = state / identifier
+            if not env_dir.exists():
+                continue
+            check_root_owned(env_dir)
+            slot = env["slot"]
+            legacy_slot = slot % legacy_slots
+            owners = {slot: {uid_base + MAX_NETNS_SLOTS}}
+            owners.setdefault(legacy_slot, set()).add(uid_base + legacy_slots)
+            for network_slot, allowed_uids in owners.items():
+                host.recover_network(env_dir, network_slot, allowed_egress_uids=allowed_uids)
+    finally:
+        os.close(lock)
+
+
+def recover_networks_main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--recover-networks-only", action="store_true", required=True)
+    parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("--uid-base", type=int, required=True)
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        raise RuntimeError("Gemini network recovery requires root")
+    os.umask(0o077)
+    recover_environment_networks(args.state, args.uid_base)
+
+
 def main():
     parser = argparse.ArgumentParser()
     for name in ("state", "payload", "public-key", "egress", "socket"):
@@ -14014,6 +14091,9 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        if sys.argv[1:2] == ["--recover-networks-only"]:
+            recover_networks_main()
+        else:
+            main()
     except (OSError, RuntimeError, subprocess.SubprocessError):
         raise SystemExit("Gemini host failed to start or lost its managed runtime")

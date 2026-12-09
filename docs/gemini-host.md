@@ -39,6 +39,16 @@ Linux amd64 的 vm2api 支持使用运营者自行保管的本地签名载荷准
 - 有签名产物时，可在带 Node 和 Python 的一次性 Linux amd64 容器内以 root 运行 `bash test/deploy/gemini-host-install-smoke.sh /path/to/signed-payload /path/to/public-key`。断网烟测覆盖验签、传统手工安装、默认预装后锁定、拒绝无效兑换码和激活重启持久化。
 - 原生 worker 和 `agy` 必须在同一个沙箱 PID 命名空间和 `/proc` 内运行，以便 worker 用 Unix socket 对端 PID 核对 `agy` 的控制台与二进制摘要。可在有空闲 VT、装有 `openvt`、`bwrap`、`setpriv` 的一次性 Linux amd64 客机内断网运行 `sudo python3 -B test/deploy/gemini-host-native-launch-smoke.py /path/to/verified-payload`，验证真实 launcher 握手及模拟上游回合完成。
 
+### 更新失败时的恢复
+
+CLI 安装器根据 systemd 实际服务状态和启动命令识别既有安装，在维护锁内、停服前备份运行文件及服务配置；使用发行版 unit、没有 `/etc` 下同名文件的服务也执行相同保护。已加载服务的 unit 文件若已被删除，须先恢复文件，安装器会在停服和覆盖前中止。网络清理成功后，若文件替换、载荷切换或服务重启失败，会恢复旧版本，并只启动此前正在运行的服务；恢复失败时保留备份与暂存目录，按错误输出的位置检查后再启动。服务重启成功后提交替换，后续控制 socket 载荷初始化失败需按提示重试。
+
+停服成功后立即启用恢复保护。如果首次网络清理失败，安装器使用原服务的有效启动参数再严格重试一次。已安装宿主不支持离线清理时，使用在停服前从候选版本暂存到受信目录的清理脚本；重试成功后，只重新启动原先正在运行的服务，并报告本次更新失败。若重试仍因活跃持有者、资源归属冲突或清理错误而失败，则保持停止并保留备份、暂存目录和剩余租约。管理员需要先排除原因，再重新执行 `prepare-gemini`；不能通过直接启动来绕过严格网络恢复检查。停服本身失败时不覆盖文件，也不启动恢复。
+
+`sudo bash test/deploy/gemini-network-recovery-smoke.sh` 在一次性文件系统和网络命名空间内验证真实离线恢复入口：清理槽位 8/255 的残留网络、拒绝活跃服务锁、保留其他状态目录的网络。
+
+`python3 test/deploy/gemini-installer-recovery-systemd-smoke.py` 使用 Docker 构建一次性 Debian systemd 容器，验证首个／部分运行文件复制、unit 写入、候选服务重启失败后的恢复，并用真实锁冲突验证清理重试成功、用命名空间身份不匹配验证持续拒绝后保留恢复资料。覆盖本地和发行版 unit，以及原服务的运行／停止、启用／禁用状态；逐文件校验内容、权限与所有者，并清理真实的旧版和候选网络。下载、依赖安装及长驻服务进程使用测试夹具，systemd、root 所有权检查、文件操作和网络恢复入口均为真实实现。构建需要联网和 Docker 权限；测试容器以 privileged 运行，使用独立 cgroup／网络、只读源码挂载，不连接宿主 systemd。
+
 ## 使用专用密钥调度
 
 激活内核后，用 Gemini API Key 或通过官方 CLI 完成 Google OAuth，再在账号「详情 → 测试」拉取模型并试聊。用账号文件导入的短期凭据只能查看已验证的账号数据，不能调度推理；需完成官方 CLI OAuth 后再拉取模型。

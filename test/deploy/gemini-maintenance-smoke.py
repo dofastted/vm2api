@@ -238,7 +238,8 @@ class Fixture:
             path.mkdir(parents=True)
         self.egress.write_bytes(EGRESS)
         self.account.write_bytes(
-            b'{"offline-fixture":"never-serialize-these-account-bytes"}'
+            b'{"gemini-000000000000000000000008":{"id":"gemini-000000000000000000000008",'
+            b'"slot":8,"fixture":"never-serialize-these-account-bytes"}}'
         )
         self.accounts_before = self.account.read_bytes()
 

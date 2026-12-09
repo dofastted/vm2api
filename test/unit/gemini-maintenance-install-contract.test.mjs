@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -369,11 +369,12 @@ python3() {
 }
 prepare_gemini_host v1.5.146 image required
 `
-  const result = spawnSync('bash', ['-c', harness, 'grant-test', dest, hostDir, fetchedLog, argsLog], {
+  const result = spawnSync('bash', ['-s', '--', dest, hostDir, fetchedLog, argsLog], {
+    input: harness,
     encoding: 'utf8',
     timeout: 10_000,
   })
-  assert.equal(result.status, 1, result.stderr)
+  assert.equal(result.status, 1, result.error?.message || result.stderr)
   const fetched = fs.readFileSync(fetchedLog, 'utf8').trim().split('\n')
   assert.ok(fetched.includes('scripts/fetch-default-gemini.py'), fetched)
   assert.ok(fetched.includes('scripts/fetch-artifact-grant.mjs'), fetched)
@@ -382,4 +383,22 @@ prepare_gemini_host v1.5.146 image required
   const subIdx = fetchArgs.indexOf('--subscription-dir')
   assert.ok(subIdx >= 0, `expected --subscription-dir in ${JSON.stringify(fetchArgs)}`)
   assert.equal(fetchArgs[subIdx + 1], path.join(dest, 'data/crag-gemini-subscription'))
+})
+
+test('Gemini offline recovery verifies network ownership and restores failed installer transactions', () => {
+  execFileSync('python3', ['-B', fileURLToPath(new URL('./gemini-host-networks.py', import.meta.url))], {
+    timeout: 30_000,
+    stdio: 'pipe',
+  })
+})
+
+test('normal Gemini update and rollback stop and clean before replacing live files', () => {
+  execFileSync(
+    'python3',
+    ['-B', fileURLToPath(new URL('./gemini-maintenance-transaction-order.py', import.meta.url))],
+    {
+      timeout: 30_000,
+      stdio: 'pipe',
+    },
+  )
 })
