@@ -12,18 +12,92 @@ export const DEFAULT_GROUP_ID = 1
 
 const EDITABLE = ['description', 'rate_multiplier', 'is_exclusive', 'rpm_limit', 'sort_order', 'status']
 
+const PG_INT32_MAX = 2_147_483_647
+const PG_INT32_MIN = -2_147_483_648
+
+function normalizeGroupId(value) {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 1 ? value : null
+  }
+  if (typeof value === 'bigint') {
+    return value >= 1n && value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : null
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!/^\d+$/.test(trimmed)) return null
+    const parsed = Number(trimmed)
+    return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : null
+  }
+  return null
+}
+
+function toBool(value) {
+  if (typeof value === 'boolean') return value
+  if (typeof value === 'number') return value !== 0 && !Number.isNaN(value)
+  if (typeof value === 'string') {
+    const s = value.trim().toLowerCase()
+    if (!s || s === '0' || s === 'false' || s === 'no' || s === 'off') return false
+    if (s === '1' || s === 'true' || s === 'yes' || s === 'on') return true
+    return Boolean(s)
+  }
+  return false
+}
+
+function normalizeRateMultiplier(value, fallback = 1) {
+  if (value == null || typeof value === 'boolean') return fallback
+  if (typeof value === 'string' && value.trim() === '') return fallback
+  const n = Number(value)
+  if (!Number.isFinite(n) || n < 0) return fallback
+  return n === 0 ? 0 : n
+}
+
+function toPgNonNegInt32(value, fallback = 0) {
+  if (value == null || typeof value === 'boolean') return fallback
+  if (typeof value === 'string' && value.trim() === '') return fallback
+  const n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(PG_INT32_MAX, Math.max(0, Math.trunc(n)))
+}
+
+function toPgInt32(value, fallback = 0) {
+  if (value == null || typeof value === 'boolean') return fallback
+  if (typeof value === 'string' && value.trim() === '') return fallback
+  const n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(PG_INT32_MAX, Math.max(PG_INT32_MIN, Math.trunc(n)))
+}
+
+function valueForColumn(col, raw) {
+  switch (col) {
+    case 'description':
+      return raw == null ? null : String(raw)
+    case 'rate_multiplier':
+      return normalizeRateMultiplier(raw, 1)
+    case 'is_exclusive':
+      return toBool(raw) ? 1 : 0
+    case 'rpm_limit':
+      return toPgNonNegInt32(raw, 0)
+    case 'sort_order':
+      return toPgInt32(raw, 0)
+    case 'status':
+      return String(raw ?? '').trim() || 'active'
+    default:
+      return raw
+  }
+}
+
 function rowToRec(row) {
   if (!row) return null
-  const rateMultiplier = Number(row.rate_multiplier)
+  const gid = normalizeGroupId(row.id)
   return {
-    id: row.id,
+    id: gid ?? row.id,
     name: row.name,
     description: row.description,
-    rate_multiplier: Number.isFinite(rateMultiplier) ? rateMultiplier : 1,
-    is_exclusive: !!row.is_exclusive,
+    rate_multiplier: normalizeRateMultiplier(row.rate_multiplier, 1),
+    is_exclusive: toBool(row.is_exclusive),
     platform: row.platform,
-    rpm_limit: Number(row.rpm_limit) || 0,
-    sort_order: Number(row.sort_order) || 0,
+    rpm_limit: toPgNonNegInt32(row.rpm_limit, 0),
+    sort_order: toPgInt32(row.sort_order, 0),
     status: row.status,
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -55,26 +129,32 @@ export class GroupsRepo {
   }
 
   getById(id) {
-    return rowToRec(this._get.get(id))
+    const gid = normalizeGroupId(id)
+    if (gid == null) return null
+    return rowToRec(this._get.get(gid))
   }
 
   async getByIdAsync(id) {
+    const gid = normalizeGroupId(id)
+    if (gid == null) return null
     const pgPool = this._resolvePgPool()
-    if (!pgPool) return this.getById(id)
-    const res = await pgPool.query('SELECT * FROM groups WHERE id = $1 AND deleted_at IS NULL', [id])
+    if (!pgPool) return this.getById(gid)
+    const res = await pgPool.query('SELECT * FROM groups WHERE id = $1 AND deleted_at IS NULL', [gid])
     return rowToRec(res?.rows?.[0] || null)
   }
 
   getByName(name) {
-    return rowToRec(this._getByName.get(String(name || '').trim()))
+    const cleanName = typeof name === 'string' || typeof name === 'number' ? String(name).trim() : ''
+    if (!cleanName) return null
+    return rowToRec(this._getByName.get(cleanName))
   }
 
   async getByNameAsync(name) {
+    const cleanName = typeof name === 'string' || typeof name === 'number' ? String(name).trim() : ''
+    if (!cleanName) return null
     const pgPool = this._resolvePgPool()
-    if (!pgPool) return this.getByName(name)
-    const res = await pgPool.query('SELECT * FROM groups WHERE name = $1 AND deleted_at IS NULL', [
-      String(name || '').trim(),
-    ])
+    if (!pgPool) return this.getByName(cleanName)
+    const res = await pgPool.query('SELECT * FROM groups WHERE name = $1 AND deleted_at IS NULL', [cleanName])
     return rowToRec(res?.rows?.[0] || null)
   }
 
@@ -88,7 +168,7 @@ export class GroupsRepo {
   }
 
   _groupCacheKey(id) {
-    const gid = id ?? DEFAULT_GROUP_ID
+    const gid = id == null ? DEFAULT_GROUP_ID : (normalizeGroupId(id) ?? String(id).trim())
     if (isDbOpen() && this.db === getDb()) return String(gid)
     return `${this.db?.[DB_INSTANCE_ID] || 'isolated'}:${gid}`
   }
@@ -103,43 +183,39 @@ export class GroupsRepo {
 
   /** Patch editable attributes only (name/platform/id are fixed). */
   update(id, patch = {}) {
-    const cols = EDITABLE.filter((c) => patch[c] !== undefined)
-    if (!cols.length) return this.getById(id)
+    const gid = normalizeGroupId(id)
+    if (gid == null) return null
+    const safePatch = patch && typeof patch === 'object' ? patch : {}
+    const cols = EDITABLE.filter((c) => safePatch[c] !== undefined)
+    if (!cols.length) return this.getById(gid)
     const sql = `UPDATE groups SET ${cols.map((c) => `${c} = ?`).join(', ')}, updated_at = ? WHERE id = ? AND deleted_at IS NULL`
-    this.db.prepare(sql).run(
-      ...cols.map((c) => {
-        if (c === 'is_exclusive') return patch[c] ? 1 : 0
-        return patch[c]
-      }),
-      new Date().toISOString(),
-      id,
-    )
-    this._invalidateGroup(id)
-    return this.getById(id)
+    this.db.prepare(sql).run(...cols.map((c) => valueForColumn(c, safePatch[c])), new Date().toISOString(), gid)
+    this._invalidateGroup(gid)
+    return this.getById(gid)
   }
 
   async updateAsync(id, patch = {}) {
+    const gid = normalizeGroupId(id)
+    if (gid == null) return null
     const pgPool = this._resolvePgPool()
-    if (!pgPool) return this.update(id, patch)
-    const cols = EDITABLE.filter((c) => patch[c] !== undefined)
-    if (!cols.length) return this.getByIdAsync(id)
+    if (!pgPool) return this.update(gid, patch)
+    const safePatch = patch && typeof patch === 'object' ? patch : {}
+    const cols = EDITABLE.filter((c) => safePatch[c] !== undefined)
+    if (!cols.length) return this.getByIdAsync(gid)
     const sets = cols.map((c, i) => `${c} = $${i + 1}`)
     const updatedAtIdx = cols.length + 1
     const idIdx = cols.length + 2
     const sql = `UPDATE groups SET ${sets.join(', ')}, updated_at = $${updatedAtIdx} WHERE id = $${idIdx} AND deleted_at IS NULL RETURNING *`
-    const params = [
-      ...cols.map((c) => (c === 'is_exclusive' ? (patch[c] ? 1 : 0) : patch[c])),
-      new Date().toISOString(),
-      id,
-    ]
+    const params = [...cols.map((c) => valueForColumn(c, safePatch[c])), new Date().toISOString(), gid]
     const res = await pgPool.query(sql, params)
-    this._invalidateGroup(id)
+    this._invalidateGroup(gid)
     return rowToRec(res?.rows?.[0] || null)
   }
 
   /** Effective billing multiplier for a group id (missing group → 1; explicit 0 preserved). */
   rateMultiplier(id) {
-    const gid = id ?? DEFAULT_GROUP_ID
+    const gid = id == null ? DEFAULT_GROUP_ID : normalizeGroupId(id)
+    if (gid == null) return 1
     const cache = getCacheRuntime()
     if (!cache?.client?.enabled) {
       const g = this.getById(gid)
@@ -154,7 +230,8 @@ export class GroupsRepo {
 
   /** Async L1+Redis L2 billing multiplier lookup for request hot path (native async PG on miss). */
   async rateMultiplierAsync(id) {
-    const gid = id ?? DEFAULT_GROUP_ID
+    const gid = id == null ? DEFAULT_GROUP_ID : normalizeGroupId(id)
+    if (gid == null) return 1
     const cache = getCacheRuntime()
     if (!cache?.client?.enabled) {
       const g = await this.getByIdAsync(gid)

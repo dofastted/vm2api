@@ -6,6 +6,7 @@ import path from 'node:path'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { ApiKeyStore, generateApiKey, maskApiKey, makeApiKeyGateError } from '../../src/lib/admin/api-keys.mjs'
 import { ApiKeysRepo } from '../../src/lib/db/repos/api-keys-repo.mjs'
+import { DEFAULT_GROUP_ID, GroupsRepo } from '../../src/lib/db/repos/groups-repo.mjs'
 
 async function tmpStore(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-keys-'))
@@ -813,4 +814,80 @@ test('write-behind and batch flush evict cache.apiKeys on USD, request-count, an
     invalidations.some((e) => e.ck === flushCk && e.reason === 'quota_cap_flushed'),
     'flushPendingUsage reaching cap must emit quota_cap_flushed invalidation',
   )
+})
+
+test('GroupsRepo coerces PG18 BIGSERIAL ids, normalizes cache keys, and guards column bounds across sync and async paths', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-groups-pg18-'))
+  const testDb = await openTestDatabase({ dataDir: dir, prefix: 'groups_pg18' })
+  const { closeCacheRuntime, initCacheRuntime } = await import('../../src/lib/cache/index.mjs')
+  await initCacheRuntime({ redisConfig: null })
+  t.after(async () => {
+    await closeCacheRuntime()
+    await testDb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  const groups = new GroupsRepo(testDb.db, { pgPool: testDb.pgPool })
+
+  // 1) BIGSERIAL ids decode as numeric JS numbers across sync and async reads
+  const syncList = groups.list()
+  const asyncList = await groups.listAsync()
+  assert.ok(syncList.length >= 2)
+  assert.equal(typeof syncList[0].id, 'number')
+  assert.equal(typeof asyncList[0].id, 'number')
+  assert.equal((await groups.getDefaultAsync())?.id, DEFAULT_GROUP_ID)
+  assert.equal((await groups.getByNameAsync('  coding  '))?.id, DEFAULT_GROUP_ID)
+  assert.equal(groups.getByName('   '), null)
+  assert.equal(await groups.getByNameAsync(''), null)
+
+  // 2) Invalid non-numeric / out-of-range group IDs fail safely without PG 22P02
+  for (const badId of ['', '   ', 'not-an-int', -5, 0, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.equal(groups.getById(badId), null)
+    assert.equal(await groups.getByIdAsync(badId), null)
+    assert.equal(groups.update(badId, { rate_multiplier: 2 }), null)
+    assert.equal(await groups.updateAsync(badId, { rate_multiplier: 2 }), null)
+    assert.equal(groups.rateMultiplier(badId), 1)
+    assert.equal(await groups.rateMultiplierAsync(badId), 1)
+  }
+
+  // 3) Whitespace-padded group IDs share the canonical EntityCache key and invalidate cleanly
+  assert.equal(groups.rateMultiplier(' 1 '), 1)
+  await groups.updateAsync(1, { rate_multiplier: 1.75 })
+  assert.equal(groups.rateMultiplier(' 1 '), 1.75)
+  assert.equal(await groups.rateMultiplierAsync('01'), 1.75)
+
+  // 4) Column sanitization: explicit 0 preserved; NaN/Infinity/negative/blank/boolean fallback safely;
+  //    is_exclusive handles '0'/'false'; rpm_limit & sort_order clamp to PG18 int4 bounds
+  const zeroRec = await groups.updateAsync(' 1 ', {
+    rate_multiplier: '0',
+    is_exclusive: '0',
+    rpm_limit: 120.9,
+    sort_order: -3.8,
+    status: '  ',
+  })
+  assert.equal(zeroRec.id, 1)
+  assert.equal(zeroRec.rate_multiplier, 0)
+  assert.equal(zeroRec.is_exclusive, false)
+  assert.equal(zeroRec.rpm_limit, 120)
+  assert.equal(zeroRec.sort_order, -3)
+  assert.equal(zeroRec.status, 'active')
+  assert.equal(await groups.rateMultiplierAsync(1), 0)
+
+  for (const badRate of [null, '', false, Number.NaN, Number.POSITIVE_INFINITY, -2.5]) {
+    const safeRec = await groups.updateAsync(1, {
+      rate_multiplier: badRate,
+      is_exclusive: 'false',
+      rpm_limit: 9_999_999_999,
+      sort_order: Number.NaN,
+    })
+    assert.equal(safeRec.rate_multiplier, 1)
+    assert.equal(safeRec.is_exclusive, false)
+    assert.equal(safeRec.rpm_limit, 2_147_483_647)
+    assert.equal(safeRec.sort_order, 0)
+  }
+
+  const syncUpdated = groups.update(1, { is_exclusive: '1', rpm_limit: -10, rate_multiplier: 1.25 })
+  assert.equal(syncUpdated.is_exclusive, true)
+  assert.equal(syncUpdated.rpm_limit, 0)
+  assert.equal(syncUpdated.rate_multiplier, 1.25)
 })
