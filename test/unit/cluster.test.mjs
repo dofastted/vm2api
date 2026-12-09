@@ -1143,5 +1143,15 @@ test('PG18 keeps VPS creator metadata through edits and excludes it from ordinar
   assert.equal(withCreators.find((node) => node.id === first.id).label, 'Renamed')
   assert.ok(withCreators.every((node) => !Object.hasOwn(node, 'password')))
   assert.ok((await repo.listAsync()).every((node) => !Object.hasOwn(node, 'created_by')))
+  // The manager's synchronous list forwards the projection too (route fallback when listAsync is absent).
+  assert.deepEqual(
+    Object.fromEntries(manager.list({ includeCreatedBy: true }).map((node) => [node.id, node.created_by])),
+    expected,
+  )
+  assert.ok(manager.list().every((node) => !Object.hasOwn(node, 'created_by')))
+  assert.deepEqual(
+    Object.fromEntries((await manager.listAsync({ includeCreatedBy: true })).map((node) => [node.id, node.created_by])),
+    expected,
+  )
   assert.equal(Object.hasOwn(repo.get(first.id), 'created_by'), false)
 })
