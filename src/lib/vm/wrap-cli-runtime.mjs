@@ -330,23 +330,131 @@ function listCragV2Files(dir, prefix = '') {
  * Member digests keyed by inode identity, size, mtime and ctime. Rehashing the ~100 MB package on every
  * check blocked the event loop for seconds at a time (slot-image warm runs it per kernel per node, license
  * checks per slot). Any write changes ctime, so a modified member is always rehashed.
+ *
+ * The map is also persisted under KIN_DATA_DIR: every blue/green controller starts empty and otherwise
+ * rehashes every slot's copy of the package (~70 slots x ~430 MB official Claude binary) synchronously in its
+ * first minutes, which kept the control plane's event loop saturated after each deploy. The same stat key is
+ * required on load, so a replaced or rewritten member (new inode or ctime) is still hashed again.
  */
 const memberDigestCache = new Map()
 const MEMBER_HEAD_BYTES = 64
+const MEMBER_HASH_CHUNK = 4 * 1024 * 1024
+const MEMBER_DIGEST_CACHE_VERSION = 1
+const MEMBER_DIGEST_PERSIST_DELAY_MS = 2_000
+let memberDigestCacheLoaded = false
+let memberDigestPersistTimer = null
+
+export function memberDigestCacheFile(env = process.env) {
+  const explicit = String(env.KIN_CRAG_DIGEST_CACHE_FILE || '').trim()
+  if (explicit) return explicit === 'off' ? '' : explicit
+  const dataDir = String(env.KIN_DATA_DIR || '').trim()
+  return dataDir ? path.join(dataDir, 'cache', 'crag-member-digests.json') : ''
+}
+
+function loadPersistedMemberDigests() {
+  if (memberDigestCacheLoaded) return
+  memberDigestCacheLoaded = true
+  const file = memberDigestCacheFile()
+  if (!file) return
+  let raw
+  try {
+    raw = JSON.parse(fs.readFileSync(file, 'utf8'))
+  } catch {
+    return
+  }
+  if (raw?.v !== MEMBER_DIGEST_CACHE_VERSION || !raw.entries || typeof raw.entries !== 'object') return
+  for (const [member, e] of Object.entries(raw.entries)) {
+    if (memberDigestCache.has(member)) continue
+    if (
+      !e ||
+      typeof e.key !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(e.digest) ||
+      !Number.isSafeInteger(e.size) ||
+      typeof e.head !== 'string'
+    ) {
+      continue
+    }
+    memberDigestCache.set(member, { key: e.key, size: e.size, head: Buffer.from(e.head, 'base64'), digest: e.digest })
+  }
+}
+
+function persistMemberDigests() {
+  const file = memberDigestCacheFile()
+  if (!file) return
+  const entries = {}
+  for (const [member, e] of memberDigestCache) {
+    // Slots come and go; drop members whose file is gone so the cache does not grow forever.
+    if (!fs.existsSync(member)) {
+      memberDigestCache.delete(member)
+      continue
+    }
+    entries[member] = { key: e.key, size: e.size, head: e.head.toString('base64'), digest: e.digest }
+  }
+  const tmp = `${file}.${process.pid}.tmp`
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+    fs.writeFileSync(tmp, JSON.stringify({ v: MEMBER_DIGEST_CACHE_VERSION, entries }), { mode: 0o600 })
+    fs.renameSync(tmp, file)
+  } catch {
+    try {
+      fs.rmSync(tmp, { force: true })
+    } catch {}
+  }
+}
+
+function schedulePersistMemberDigests() {
+  if (memberDigestPersistTimer || !memberDigestCacheFile()) return
+  memberDigestPersistTimer = setTimeout(() => {
+    memberDigestPersistTimer = null
+    persistMemberDigests()
+  }, MEMBER_DIGEST_PERSIST_DELAY_MS)
+  memberDigestPersistTimer.unref?.()
+}
+
+/** Test hook: forget the in-memory map and the persisted-load flag. */
+export function resetMemberDigestCacheForTest() {
+  memberDigestCache.clear()
+  memberDigestCacheLoaded = false
+  if (memberDigestPersistTimer) clearTimeout(memberDigestPersistTimer)
+  memberDigestPersistTimer = null
+}
+
+export function flushMemberDigestCacheForTest() {
+  if (memberDigestPersistTimer) clearTimeout(memberDigestPersistTimer)
+  memberDigestPersistTimer = null
+  persistMemberDigests()
+}
+
+function hashMemberFile(file) {
+  // Fixed-size reads: hashing a 430 MB member no longer allocates a 430 MB buffer per call.
+  const fd = fs.openSync(file, 'r')
+  try {
+    const hash = crypto.createHash('sha256')
+    const buf = Buffer.allocUnsafe(MEMBER_HASH_CHUNK)
+    let head = null
+    let size = 0
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null)
+      if (n <= 0) break
+      if (!head) head = Buffer.from(buf.subarray(0, Math.min(n, MEMBER_HEAD_BYTES)))
+      hash.update(n === buf.length ? buf : buf.subarray(0, n))
+      size += n
+    }
+    return { size, head: head || Buffer.alloc(0), digest: hash.digest('hex') }
+  } finally {
+    fs.closeSync(fd)
+  }
+}
 
 function memberDigest(file) {
+  loadPersistedMemberDigests()
   const st = fs.lstatSync(file)
   const key = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`
   const hit = memberDigestCache.get(file)
   if (hit?.key === key) return hit
-  const body = fs.readFileSync(file)
-  const entry = {
-    key,
-    size: body.length,
-    head: Buffer.from(body.subarray(0, MEMBER_HEAD_BYTES)),
-    digest: crypto.createHash('sha256').update(body).digest('hex'),
-  }
+  const entry = { key, ...hashMemberFile(file) }
   memberDigestCache.set(file, entry)
+  schedulePersistMemberDigests()
   return entry
 }
 
