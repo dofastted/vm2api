@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { once } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import http from 'node:http'
 import net from 'node:net'
 import test from 'node:test'
@@ -9,6 +9,7 @@ import {
   verifyPanelSession,
   verifyPanelSessionAsync,
 } from '../../src/lib/core/security.mjs'
+import { createHandleAgentSessions } from '../../src/lib/protocol/handle-agent-sessions.mjs'
 import { createKeySelfHandler } from '../../src/lib/protocol/key-self.mjs'
 import { createResponsesWsHandler } from '../../src/lib/protocol/responses-ws.mjs'
 import { handleUserCountTokens, handleUserUsage } from '../../src/lib/protocol/user-count-tokens.mjs'
@@ -301,4 +302,365 @@ test('createResponsesWsHandler awaits requireAuthAsync during WebSocket upgrade 
   await new Promise((resolve) => setTimeout(resolve, 10))
   holdAuthResolve()
   await new Promise((resolve) => setTimeout(resolve, 15))
+})
+
+function makePoolRepo(pools, bindingsByKey = {}) {
+  const byId = new Map(pools.map((p) => [p.id, p]))
+  return {
+    get(id) {
+      return byId.get(id) || null
+    },
+    listBindingsByKey(keyId) {
+      return (bindingsByKey[keyId] || []).map((pid, idx) => ({
+        api_key_id: keyId,
+        pool_id: pid,
+        is_default: idx === 0,
+      }))
+    },
+  }
+}
+
+const CRAG_V2_ROUTING = {
+  inference: { engine: 'rust', dataplane: 'crag', crag_kernel_version: 'v2' },
+}
+
+function makeCragSlot(id, overrides = {}) {
+  return {
+    id,
+    platform: 'anthropic',
+    dataplane: 'crag',
+    status: 'running',
+    schedulable: true,
+    claude: { mode: 'oauth' },
+    ...overrides,
+  }
+}
+
+function makeAgentRes() {
+  const res = new EventEmitter()
+  res.statusCode = 200
+  res.headers = {}
+  res.writableEnded = false
+  res.destroyed = false
+  res.closed = false
+  res.setHeader = (k, v) => {
+    res.headers[String(k).toLowerCase()] = v
+  }
+  res.writeHead = (code, hdrs = {}) => {
+    res.statusCode = code
+    for (const [k, v] of Object.entries(hdrs)) res.setHeader(k, v)
+  }
+  res.end = () => {
+    res.writableEnded = true
+  }
+  return res
+}
+
+test('handleAgentSessions honors X-VM2API-Pool on multi-pool keys even when default legacy vm_pool_id differs or is disabled', async () => {
+  const vms = [makeCragSlot('vm-pool-1'), makeCragSlot('vm-pool-2'), makeCragSlot('vm-unrelated')]
+  const poolsRepo = makePoolRepo(
+    [
+      {
+        id: 'pool_11111111',
+        name: 'Primary Disabled',
+        enabled: false,
+        members: [{ node_type: 'claude_vm', node_id: 'vm-pool-1', enabled: true }],
+      },
+      {
+        id: 'pool_22222222',
+        name: 'Secondary Healthy',
+        enabled: true,
+        members: [{ node_type: 'claude_vm', node_id: 'vm-pool-2', enabled: true }],
+      },
+    ],
+    {
+      'key-multi': ['pool_11111111', 'pool_22222222'],
+    },
+  )
+
+  const acquireCalls = []
+  const dispatchedVms = []
+  const { handleAgentSessions } = createHandleAgentSessions({
+    json: (res, status, payload) => {
+      res.statusCode = status
+      res.payload = payload
+      res.writableEnded = true
+    },
+    readBody: async () => ({ prompt: 'hello', model: 'claude-sonnet-4-6', stream: false }),
+    requireAuthAsync: async () => true,
+    getRoutingConfig: () => CRAG_V2_ROUTING,
+    cfg: { paths: { project: '' }, limits: { max_body_bytes: 1024 * 1024 } },
+    poolsRepo,
+    listVms: () => vms,
+    slotExec: (_root, vm) => ({ vmId: vm.id }),
+    schedulerRuntime: {
+      async acquireNode(params) {
+        acquireCalls.push(params)
+        return {
+          lease_id: 'lease-1',
+          selected_node: { node_key: 'claude_vm:vm-pool-2', node_type: 'claude_vm', node_id: 'vm-pool-2' },
+        }
+      },
+      async commitLease() {},
+      async releaseLease() {},
+    },
+    dispatchAgentSession: async ({ exec, onHeaders }) => {
+      dispatchedVms.push(exec.vmId)
+      onHeaders(200, { 'content-type': 'application/json' })
+      return {
+        ok: true,
+        status: 200,
+        terminalUsage: { model: 'claude-sonnet-4-6', usage: { input_tokens: 10, output_tokens: 4 } },
+      }
+    },
+    env: {},
+  })
+
+  const req = new EventEmitter()
+  req.method = 'POST'
+  req.url = '/v1/agent/sessions'
+  req.headers = { 'x-vm2api-pool': 'pool_22222222' }
+  req.apiKeyKind = 'managed'
+  req.apiKeyRecord = {
+    id: 'key-multi',
+    group_type: 'all',
+    vm_pool_id: 'pool_11111111',
+    default_pool_id: 'pool_11111111',
+    allowed_pool_ids: ['pool_11111111', 'pool_22222222'],
+    pool_binding_mode: 'strict_pool',
+  }
+  const res = makeAgentRes()
+
+  await handleAgentSessions(req, res)
+  assert.equal(res.statusCode, 200, JSON.stringify(res.payload))
+  assert.deepEqual(dispatchedVms, ['vm-pool-2'])
+  assert.equal(acquireCalls.length, 1)
+  assert.deepEqual(acquireCalls[0].allowedNodeKeys, ['claude_vm:vm-pool-2'])
+})
+
+test('handleAgentSessions admits fallback_pool_id slots on legacy_scope pools while keeping strict_pool fail-closed', async () => {
+  const vms = [
+    makeCragSlot('vm-primary-down', { status: 'stopped' }),
+    makeCragSlot('vm-fb-allowed'),
+    makeCragSlot('vm-fb-unlisted'),
+    makeCragSlot('vm-platform-other'),
+  ]
+  const poolsRepo = makePoolRepo([
+    {
+      id: 'pool_aaaaaaaa',
+      name: 'Legacy Primary',
+      enabled: true,
+      fallback_pool_id: 'pool_bbbbbbbb',
+      members: [{ node_type: 'claude_vm', node_id: 'vm-primary-down', enabled: true }],
+    },
+    {
+      id: 'pool_bbbbbbbb',
+      name: 'Legacy Fallback',
+      enabled: true,
+      members: [{ node_type: 'claude_vm', node_id: 'vm-fb-allowed', enabled: true }],
+    },
+    {
+      id: 'pool-strict-custom',
+      name: 'Strict Custom Slug',
+      enabled: true,
+      fallback_pool_id: 'pool-unlisted-fb',
+      members: [{ node_type: 'claude_vm', node_id: 'vm-fb-allowed', enabled: true }],
+    },
+    {
+      id: 'pool-unlisted-fb',
+      name: 'Unauthorized Fallback',
+      enabled: true,
+      members: [{ node_type: 'claude_vm', node_id: 'vm-fb-unlisted', enabled: true }],
+    },
+  ])
+
+  const acquireCalls = []
+  const { handleAgentSessions } = createHandleAgentSessions({
+    json: (res, status, payload) => {
+      res.statusCode = status
+      res.payload = payload
+      res.writableEnded = true
+    },
+    readBody: async () => ({ prompt: 'ping', model: 'claude-sonnet-4-6', stream: false }),
+    requireAuthAsync: async () => true,
+    cfg: { paths: { project: '' }, limits: { max_body_bytes: 1024 * 1024 } },
+    poolsRepo,
+    getRoutingConfig: () => CRAG_V2_ROUTING,
+    listVms: () => vms,
+    slotExec: (_root, vm) => ({ vmId: vm.id }),
+    schedulerRuntime: {
+      async acquireNode(params) {
+        acquireCalls.push(params)
+        const firstKey = params.allowedNodeKeys[0]
+        const vmId = firstKey.replace(/^claude_vm:/, '')
+        return {
+          lease_id: `lease-${vmId}`,
+          selected_node: { node_key: firstKey, node_type: 'claude_vm', node_id: vmId },
+        }
+      },
+      async commitLease() {},
+      async releaseLease() {},
+    },
+    dispatchAgentSession: async ({ onHeaders }) => {
+      onHeaders(200, { 'content-type': 'application/json' })
+      return {
+        ok: true,
+        status: 200,
+        terminalUsage: { model: 'claude-sonnet-4-6', usage: { input_tokens: 10, output_tokens: 4 } },
+      }
+    },
+    env: {},
+  })
+
+  {
+    const req = new EventEmitter()
+    req.method = 'POST'
+    req.url = '/v1/agent/sessions'
+    req.headers = {}
+    req.apiKeyKind = 'managed'
+    req.apiKeyRecord = {
+      id: 'key-legacy-fb',
+      group_type: 'all',
+      vm_pool_id: 'pool_aaaaaaaa',
+      default_pool_id: 'pool_aaaaaaaa',
+      allowed_pool_ids: ['pool_aaaaaaaa'],
+      pool_binding_mode: 'legacy_scope',
+    }
+    const res = makeAgentRes()
+    await handleAgentSessions(req, res)
+    assert.equal(res.statusCode, 200, JSON.stringify(res.payload))
+    assert.deepEqual(acquireCalls[0].allowedNodeKeys, ['claude_vm:vm-fb-allowed'])
+  }
+
+  {
+    const req = new EventEmitter()
+    req.method = 'POST'
+    req.url = '/v1/agent/sessions'
+    req.headers = {}
+    req.apiKeyKind = 'managed'
+    req.apiKeyRecord = {
+      id: 'key-strict-custom',
+      group_type: 'all',
+      vm_pool_id: null,
+      default_pool_id: 'pool-strict-custom',
+      allowed_pool_ids: ['pool-strict-custom'],
+      pool_binding_mode: 'strict_pool',
+    }
+    const res = makeAgentRes()
+    await handleAgentSessions(req, res)
+    assert.equal(res.statusCode, 200, JSON.stringify(res.payload))
+    assert.deepEqual(acquireCalls[1].allowedNodeKeys, ['claude_vm:vm-fb-allowed'])
+  }
+})
+
+test('handleUserUsage and handleUserCountTokens honor X-VM2API-Pool and forward poolAccess + schedulerRuntime', async () => {
+  const vms = [makeCragSlot('vm-1'), makeCragSlot('vm-2')]
+  const poolsRepo = makePoolRepo(
+    [
+      {
+        id: 'pool_11111111',
+        name: 'Default Disabled',
+        enabled: false,
+        members: [{ node_type: 'claude_vm', node_id: 'vm-1', enabled: true }],
+      },
+      {
+        id: 'pool_22222222',
+        name: 'Requested Active',
+        enabled: true,
+        members: [{ node_type: 'claude_vm', node_id: 'vm-2', enabled: true }],
+      },
+    ],
+    {
+      'key-usage-multi': ['pool_11111111', 'pool_22222222'],
+    },
+  )
+
+  const fakeRuntime = { name: 'mock-rt' }
+  const peekCalls = []
+  const fakePoolScheduler = {
+    schedulerRuntime: fakeRuntime,
+    async peekAccount(args) {
+      peekCalls.push(args)
+      return {
+        ok: true,
+        accountId: 'acc-2',
+        vmId: 'vm-2',
+        vm: { id: 'vm-2', credential_mode: 'oauth' },
+        exec: {},
+      }
+    },
+  }
+
+  const keyRec = {
+    id: 'key-usage-multi',
+    group_type: 'all',
+    vm_pool_id: 'pool_11111111',
+    default_pool_id: 'pool_11111111',
+    allowed_pool_ids: ['pool_11111111', 'pool_22222222'],
+    pool_binding_mode: 'strict_pool',
+  }
+
+  const usageOut = []
+  await handleUserUsage(
+    {
+      url: '/v1/usage?platform=claude',
+      headers: { 'x-vm2api-pool': 'pool_22222222' },
+      apiKeyKind: 'managed',
+      apiKeyRecord: keyRec,
+    },
+    { setHeader() {} },
+    {
+      json: (_res, status, body) => usageOut.push({ status, body }),
+      requireAuthAsync: async () => true,
+      poolsRepo,
+      vms,
+      getPoolScheduler: () => fakePoolScheduler,
+      stickyRouter: { extractPoolKey: () => null },
+      accountQuota: {
+        repo: {
+          get: () => ({
+            unified: {
+              headers: {
+                '5h': { utilization: 0.25, status: 'active', reset: 'r5' },
+                '7d': { utilization: 0.5, status: 'ok', reset: 'r7' },
+              },
+            },
+          }),
+        },
+      },
+    },
+  )
+  assert.equal(usageOut[0].status, 200, JSON.stringify(usageOut[0].body))
+  assert.equal(peekCalls[0].poolAccess?.effectivePool?.id, 'pool_22222222')
+  assert.equal(peekCalls[0].schedulerRuntime, fakeRuntime)
+
+  const rawBody = {
+    model: 'claude-sonnet-4-6',
+    messages: [{ role: 'user', content: 'count tokens please' }],
+  }
+  const ctOut = []
+  await handleUserCountTokens(
+    {
+      url: '/v1/messages/count_tokens',
+      headers: { 'x-vm2api-pool': 'pool_22222222' },
+      apiKeyKind: 'managed',
+      apiKeyRecord: keyRec,
+    },
+    { setHeader() {} },
+    {
+      json: (_res, status, body) => ctOut.push({ status, body }),
+      readBody: async () => rawBody,
+      requireAuthAsync: async () => true,
+      cfg: { limits: { max_body_bytes: 1024 * 1024 } },
+      getRoutingConfig: () => ({}),
+      poolsRepo,
+      vms,
+      getPoolScheduler: () => fakePoolScheduler,
+      stickyRouter: { extractPoolKey: () => null },
+      countTokensUpstream: async () => ({ status: 200, body: { input_tokens: 17 } }),
+    },
+  )
+  assert.equal(peekCalls.length, 2)
+  assert.equal(peekCalls[1].poolAccess?.effectivePool?.id, 'pool_22222222')
+  assert.equal(peekCalls[1].schedulerRuntime, fakeRuntime)
 })
