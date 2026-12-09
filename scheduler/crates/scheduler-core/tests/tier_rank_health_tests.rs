@@ -5302,6 +5302,160 @@ async fn held_seats_prefer_free_accounts_enforce_tier_local_lru_and_report_live_
 }
 
 #[tokio::test]
+async fn control_plane_oauth_revoked_recovers_via_telemetry_and_unrest_without_overriding_manual_disabled()
+ {
+    let vm1 = node_cfg("claude_vm:vm31", "vm31", 1, 10, 2, 4);
+    let m1 = member("claude_vm:vm31", "vm31", MemberRole::Active, 1);
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_auth_recover"),
+        provider_scope: ProviderScope::Anthropic,
+        members: vec![m1],
+        ..Default::default()
+    };
+
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![vm1],
+            pools: vec![pool],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+    });
+    eng.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+
+    // 1. ControlPlane reports `oauth_revoked` (e.g. OAuth refresh failed in Node).
+    eng.update_telemetry_from(
+        TelemetrySource::ControlPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:vm31"),
+                schedulable: Some(false),
+                unschedulable_reason: Some(Some(CompactString::const_new("oauth_revoked"))),
+                ..Default::default()
+            }],
+        },
+    );
+    let snap_revoked = eng.live_snapshot();
+    let n_revoked = snap_revoked
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:vm31")
+        .unwrap();
+    assert!(!n_revoked.schedulable);
+    assert!(
+        n_revoked
+            .unavailable_reasons
+            .contains(&UnavailableReason::AuthDead),
+        "expected AuthDead while oauth_revoked, got {:?}",
+        n_revoked.unavailable_reasons
+    );
+
+    // 2. Operator re-authorizes slot; ControlPlane reports `schedulable=true, unschedulable_reason=null`.
+    //    Because ControlPlane (not DataPlane) set `oauth_revoked`, it must immediately recover.
+    eng.update_telemetry_from(
+        TelemetrySource::ControlPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:vm31"),
+                schedulable: Some(true),
+                unschedulable_reason: Some(None),
+                ..Default::default()
+            }],
+        },
+    );
+    let snap_reauthed = eng.live_snapshot();
+    let n_reauthed = snap_reauthed
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:vm31")
+        .unwrap();
+    assert!(
+        n_reauthed.schedulable,
+        "ControlPlane must clear its own oauth_revoked state once re-authorized"
+    );
+    assert_eq!(n_reauthed.unschedulable_reason, None);
+    assert!(
+        n_reauthed.unavailable_reasons.is_empty(),
+        "expected empty unavailable_reasons after recovery, got {:?}",
+        n_reauthed.unavailable_reasons
+    );
+
+    // 3. Explicit `/internal/v1/admin/unrest` also clears ControlPlane-written `oauth_revoked`.
+    eng.update_telemetry_from(
+        TelemetrySource::ControlPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:vm31"),
+                schedulable: Some(false),
+                unschedulable_reason: Some(Some(CompactString::const_new("oauth_revoked"))),
+                ..Default::default()
+            }],
+        },
+    );
+    let unrest = eng.unrest(UnrestRequest {
+        node_key: CompactString::const_new("claude_vm:vm31"),
+        model_scope: None,
+        permanent_only: false,
+    });
+    assert!(unrest.ok);
+    assert!(unrest.cleared_cooldowns >= 1);
+    let snap_unrested = eng.live_snapshot();
+    let n_unrested = snap_unrested
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:vm31")
+        .unwrap();
+    assert!(
+        n_unrested.schedulable,
+        "admin unrest must clear stale oauth_revoked unschedulable state"
+    );
+    assert_eq!(n_unrested.unschedulable_reason, None);
+
+    // 4. Guard: manual `disabled` must NOT be flipped open by `/internal/v1/admin/unrest`.
+    eng.update_telemetry_from(
+        TelemetrySource::ControlPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:vm31"),
+                schedulable: Some(false),
+                unschedulable_reason: Some(Some(CompactString::const_new("disabled"))),
+                ..Default::default()
+            }],
+        },
+    );
+    let unrest_manual = eng.unrest(UnrestRequest {
+        node_key: CompactString::const_new("claude_vm:vm31"),
+        model_scope: None,
+        permanent_only: false,
+    });
+    assert!(unrest_manual.ok);
+    let snap_manual = eng.live_snapshot();
+    let n_manual = snap_manual
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:vm31")
+        .unwrap();
+    assert!(
+        !n_manual.schedulable,
+        "manual disabled slot must remain unschedulable across admin unrest"
+    );
+    assert_eq!(n_manual.unschedulable_reason.as_deref(), Some("disabled"));
+}
+
+#[tokio::test]
 async fn fable_7d_oi_quota_exhausted_cools_only_fable_family_and_keeps_opus_sonnet_haiku_schedulable()
  {
     let c1 = node_cfg("claude_vm:vm1", "vm1", 10, 10, 4, 8);

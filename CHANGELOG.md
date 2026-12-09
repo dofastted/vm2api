@@ -1,5 +1,50 @@
 # Changelog
 
+## 2.0.123 — 2026-12-09 · Rust 直出响应回显 x-request-id（#3690）、Codex 运行态失效广播改到 PG 提交之后（#3693）、Rust 日志 group_id / vm_owner 对齐（#3498）、Gemini 提示词清洗收紧（#3515）
+
+- **Rust 直出响应回显 `x-request-id`，错误体带 `error.request_id`**（#3690，接管 #3542，作者 Niutopia）：
+  - 改前：Rust 数据面从不回显 `x-request-id`；兜底 id 是 `gw_*` / `ags_*` / `srch_*` / `img_*` 四种自造格式，入站值不限长；Rust 直出的 4xx/5xx JSON 错误体没有 `error.request_id`。
+  - 改后：入站值去空白后非空且不超过 128 字节则采用，否则生成 UUID v4，7 个 Rust 自有入口统一；Rust 自有响应带 `x-request-id` 头；非 Gemini 的 4xx/5xx JSON 错误体补 `error.request_id`（Gemini 与 Anthropic 的错误体形状不变）；回落托管 Node 的响应保持原样；只在响应体大小已知且不超过 65,536 字节时才缓冲改写。
+  - 影响提示：兜底 id 变成 UUID v4 并写入 `usage_logs.request_id`，已落库的旧 `gw_*` 值不改写，新旧格式并存；仓库外依赖 `gw_` 前缀的日志脚本未核实。
+  - 已知缺口：手破 30 项，第一轮 23 项拦下，补用例后全部拦下；这 30 项是接管时在子代理工作树上做的，本次发版前没有重做。
+- **Codex 运行态的 Pub/Sub 失效广播等 PG 提交之后再发**（#3693，接管 #3625，作者 Niutopia）：
+  - 改前：关键转移（限流停车 / 刷新失败 / 套餐变更）先广播再异步写 PG，对端收到后立刻读 PG，可能读到提交前的旧行，写入方提交后没有再次通知。
+  - 改后：本机同步失效一次，跨实例广播推迟到 PG 提交成功之后，失败时保留重试；`refreshFromRemote()` 在途时再来通知则排队再查一次；`delete()` 成功后广播；`retargetVmId` 带上待广播标记；`flush()` 不等 Redis 镜像写，只有 `close()` 等。
+  - 影响提示：本机失效没有同步清 Redis L2 调度快照，窗口内本机 L1 未命中读 L2 的行为没有在真实 Redis 上验证。
+  - 已知缺口：手破 14 项拦下 13 项，存活的是 `flush()` 里 `!batch.length` 分支的广播（不可达路径）；14 项同样是接管时在子代理工作树上做的。
+- **Rust 数据面日志的 `group_id` 与 `vm_owner_user_id` 对齐 Node**（#3703，接管 #3498，作者 Niutopia）：
+  - 改前：`usage_logs.group_id` 在 Rust 写死为 1，`vm_owner_user_id` 在完成行上不赋值，实时行把平台哨兵 `__platform__` 当 owner。
+  - 改后：`group_id` 取 key 的 `tier_policy.group_id`（缺失或 ≤ 0 回 1）；`vm_owner_user_id` 按节点解析并剔除空串与 `__platform__`；dev 上 #3673 新增的两个日志行（Stage 3 预拦截行、Gemini 429 停损行）也按同口径补上，并加了断言。
+  - 影响提示：Rust 数据面承接的租户 VM 流量此后会出现在租户日志里（与 Node 现状一致）。
+  - 已知缺口：手破 7 项全部拦下；`failover.rs`、`p2_routes.rs`、`proxy.rs` 和 `unified.rs` 部分错误行没有逐点断言，未逐个手破。
+- **Gemini 提示词清洗收紧**（#3704，接管 #3515，作者 Niutopia）：
+  - 改前：zero 预设下 caller 系统文本里的宿主保留标签不改写；围栏内的 `</attached_system_prompt>` 不转义；StrictPure + 池 Override 时调用方系统提示漏过；`scheduler_session_id` / `is_ephemeral_probe` 入站同名键穿过解析器。
+  - 改后：四处收紧；用户 Turn-1 文本里字面出现的 `<attached_system_prompt>` 块被洗 / 剥。
+  - 影响提示：发往 CRAGGemini 的 prompt 字节会变；Turn 2+ 用户块也会先改写附件块，调用点注释与行为不一致（不阻断）。
+  - 已知缺口：手破 8 项，作者原用例下 6 项拦下，我追加两条单规则反例后全部拦下；Turn 2+ 的附件块改写没有专门反例。
+- **验证**：
+  - 验证树为 `origin/dev` `74abbb185270f6154a527bcc70a0812a751673b9`（v2.0.122 发出之后）再依次合入这 4 个 PR；#3703 与 #3704 是我在当前 dev 上对 #3498、#3515 重新合并后的接管分支（两处冲突都按“两边追加的测试 / 调用块都保留”解决，作者提交保留为祖先）；#3690 与 #3703 都改了 `unified.rs` 的日志构造，合并无冲突。
+  - `npm run test:ci` 13 个核心文件 50/50 通过；引用 `scheduler-runtime`、`redaction/runtime`、`prompt-normalizer` 的 82 个测试文件逐个与基线对照，30 个失败文件失败数完全一致、无新增；引用 `codex-runtime-store` 的 4 个测试文件对照：`health-probe` 在回退 #3693 的 store 后红 2、在验证树上红 0，`runtime-state` 的 1 个失败两边相同；`redact` 的 Go 测试通过；`cargo fmt --check`、`clippy --workspace --all-targets --locked -- -D warnings` 通过，`cargo test --workspace --locked --no-fail-fast` 775 个通过、0 失败。
+  - 一次偶发失败：`gateway-bin` 的 `wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_cache_invalidate`（`tests/e2e_gateway_integration.rs:757`，断言 `usage_logs` 恰好落 1 行）在 gate 的首次全量运行里失败过 1 次；之后同一树上整套 e2e 二进制连跑 3 次 19/19、整个工作区重跑 775/775、该用例在 14 个满载循环下连跑 8 次 0 失败，在不含本批 #3690、#3498 的 K 树上同样 0/8 失败；没有复现，原因未查清，按偶发处理并如实记录。
+  - 未验证：真实 PG 落库值与租户面板可见性；真实多实例 Redis Pub/Sub；真实 CRAGGemini 回放；`ph24`；Node 22 容器复跑。
+
+## 2.0.122 — 2026-12-09 · 旧 vm_pool_id 展开（#3492）与蓝绿 redact 隔离、密钥原子创建（#3467）
+
+- **旧 `vm_pool_id` 的托管 key 在没传 `poolAccess` 时不再被判成“没有可用节点”**（#3492，作者 Niutopia）：
+  - 改前：`keyTierPolicyFromRecord` 把带 `vm_pool_id` 的 key 的 `allowed_vms` 置空，`keyAllowsVm` 却要求它包含该 VM，全部 VM 被拒（`__no_eligible_node__`）。
+  - 改后：用已同步的池表展开旧 `vm_pool_id`（池缺失 / 禁用 / 空池仍 fail-closed；非 `strict_pool` 并入回退链各启用池的 VM），并把 `default_pool_id` / 旧 `vm_pool_id` 作为发给 Rust 调度器的 `default_pool_id` 与 `origin_pool_id` 来源。
+  - 影响提示：主要调用方都带了 `poolAccess`，没逐个核实哪条生产路径会传 null；“有 `default_pool_id` 但没传 `poolAccess`”的托管 key 的出站 `origin_pool_id` 从全局虚拟池改成 key 的默认池（更严）。
+  - 已知缺口：手破 7 项拦下 6 项，存活的 `strict_pool` 并入回退池是等价变异（`useLegacyNodePins` 已整体跳过 `strict_pool`）。
+- **蓝绿首启竞态**（#3467，作者 Niutopia）：
+  - 改前：蓝绿两色共用 `kin-redact.sock` 与 `capability` 并互删；`redact.key` 先查后写，并发首启读到半截密钥；`gateway-v2.public.json` 在模块顶层写。
+  - 改后：socket / capability 带颜色后缀（共享 `redact.key`）；密钥用 `CreateTemp` + `os.Link` 原子发布；公共配置延到激活后写；`stopRedaction()` 放进优雅停机的 `afterDrain`。
+  - 影响提示：`ensurePrivateDir` 新增“真实目录且属主等于当前 uid”检查，`data/redact` 若由别的 uid 预建或是符号链接，脱敏开启时请求会 503；`os.Link` 在不支持硬链接的文件系统上无回退，只影响没有 `redact.key` 的首次启动；`compose.bluegreen.yml` 里的 `KIN_GATEWAY_BIN` 与本主题无关、基本是空操作。
+  - 已知缺口：手破 7 项拦下 6 项，存活的是“已有密钥时不被覆盖”没有断言；`ensurePrivateDir` 的拒绝路径没有用例。
+- **验证**：
+  - 验证树为 `origin/dev` `d453da67f3fa10f2bb058abde357d53f637824ef`（v2.0.120 之后，含 #3673、#3682、#3688、#3689）再依次合入这 2 个 PR（均无冲突）；这两个 PR 不改 Rust 文件。
+  - `npm run test:ci` 13 个核心文件通过；引用 `scheduler-runtime`、`redaction/runtime` 的测试文件与基线逐文件对照无新增失败；`redact` 的 Go 测试通过；同一验证树上 `cargo fmt` / `clippy -D warnings` / `cargo test --workspace` 767 个通过（这 2 个 PR 不改 Rust）。
+  - 未验证：真实蓝绿切换；真实 `kin-scheduler` 下带旧 `vm_pool_id` 的托管 key 的端到端；`ph24`；Node 22 容器复跑。
+
 ## 2.0.121 — 2026-12-09 · Rust Gemini WAF 加固 WorkBuddy 高危载荷、JEV 防误封与健康探针全平台缓存默认值（#3688, #3689, #3682）
 
 - **Rust Gemini WAF 加固 WorkBuddy 高危载荷防 429**（#3688）：
