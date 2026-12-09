@@ -82,6 +82,7 @@ import { kernelCpuCommand, kernelCpuCommandMatches, usesKernelCpuLimit } from '.
 import { kvmCragAppArmorCommand } from '../vm/kvm-crag-apparmor.mjs'
 import { clearKvmCragSubscription } from '../vm/kvm-crag-subscription.mjs'
 import { createKvmSlotAgentClient, readSlotAgentToken, syncCustomKvmSlotFiles } from '../vm/kvm-slot-agent-client.mjs'
+import { createRemoteKvmSlotAgentClient } from '../vm/remote-kvm-agent.mjs'
 import { workerPaths } from './go-worker-client.mjs'
 import { effectiveSlotCount, resolveNativeMultisessionCapacity } from '../vm/slot-capacity.mjs'
 
@@ -951,6 +952,14 @@ async function waitForCragRestartTransition(client, oldPid, { deadline, control,
   return { ok: false, reason: 'start_cancelled' }
 }
 
+/**
+ * Custom-erofs guests (crag-debian13) have no systemd, local or on a node: their kernel
+ * is started through the guest agent. Node slots reach that agent through the slot container.
+ */
+export function usesAgentGuestKernel(vm) {
+  return isCustomKvmMode({ vm, kernel: vm?.kernel })
+}
+
 async function startCustomKvmGuestKernel(
   exec,
   {
@@ -971,6 +980,8 @@ async function startCustomKvmGuestKernel(
   const projectRoot = projectRootFromExec(exec)
   const deadline = Date.now() + budget
   let client = agentClient
+  // A node slot's agent socket lives on the node; reach it through the slot container.
+  if (!client && exec.vm?.node_id) client = createRemoteKvmSlotAgentClient(exec.vm)
   if (!client) {
     const kvmDir = path.join(projectRoot, 'vms', exec.vm.id, 'kvm')
     const token = readSlotAgentToken(kvmDir)
@@ -1083,7 +1094,7 @@ async function startKvmGuestKernel(
     waitForHealthFn = null,
   },
 ) {
-  if (!exec.vm?.node_id && isCustomKvmMode({ vm: exec.vm, kernel: exec.vm?.kernel })) {
+  if (usesAgentGuestKernel(exec.vm)) {
     return startCustomKvmGuestKernel(exec, {
       timeoutMs,
       control,

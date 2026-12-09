@@ -5,7 +5,9 @@ import { readKvmCragLicense } from './crag-license.mjs'
 import { slotExecArgv } from './slot-exec.mjs'
 import { slotHost } from './slot-host.mjs'
 import { isKvmRuntime } from './runtime-kind.mjs'
-import { publishLocalKvmCragLicense } from './kvm-crag-subscription.mjs'
+import { isCustomKvmMode } from './custom-os-runtime.mjs'
+import { publishLocalKvmCragLicense, publishRemoteCustomKvmCragLicense } from './kvm-crag-subscription.mjs'
+import { createRemoteKvmSlotAgentClient } from './remote-kvm-agent.mjs'
 
 let guestScript
 const published = new Map()
@@ -44,6 +46,12 @@ export async function publishKvmCragLicense(
       force,
       ...(agentClient ? { agentClient } : {}),
       ...(runDockerExec ? { runDockerExec } : run !== execFile ? { runDockerExec: callbackRunner(vm, run) } : {}),
+    })
+  }
+  if (vm?.node_id && isKvmRuntime(vm) && isCustomKvmMode({ vm })) {
+    return publishRemoteCustomKvmCragLicense(projectRoot, vm, {
+      force,
+      agentClient: agentClient || createRemoteKvmSlotAgentClient(vm, run !== execFile ? { run } : {}),
     })
   }
   const files = readKvmCragLicense(projectRoot, vm)

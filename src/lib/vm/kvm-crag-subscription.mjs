@@ -560,6 +560,38 @@ export function publishLocalKvmCragLicense(projectRoot, vm, options = {}) {
   return publishLocal(projectRoot, vm, options, false)
 }
 
+/**
+ * Remote custom-erofs (crag-debian13) KVM slots: the same agent projection as local slots,
+ * reached through the node (`agentClient` from remote-kvm-agent.mjs). The upstream stdin
+ * bundle (kin-crag-license) cannot land there: /run/kin/crag-{license,host} are read-only
+ * binds of the guest's own tmpfs and the slot user is not kincli.
+ */
+const remotePublished = new Map()
+
+export function publishRemoteCustomKvmCragLicense(projectRoot, vm, { force = false, agentClient } = {}) {
+  if (!vm?.node_id || !isKvmRuntime(vm) || !agentClient) return Promise.resolve(false)
+  const runtime = vm.runtime || {}
+  const key = JSON.stringify([path.resolve(projectRoot), vm.node_id, vm.id, runtime.container_id, runtime.started_at])
+  return exclusive(projectRoot, vm, async () => {
+    const files = readKvmCragLicense(projectRoot, vm)
+    if (!files) {
+      remotePublished.delete(key)
+      return false
+    }
+    const universal = Object.keys(files).length === 1 && files.permit?.startsWith('CRAGU1.')
+    const digest = filesDigest(files, universal)
+    if (!force && remotePublished.get(key) === digest) return true
+    remotePublished.delete(key)
+    await projectViaAgent(projectRoot, vm, universal ? 'publish-universal' : 'publish', files, {
+      agentClient,
+      force,
+    })
+    remotePublished.set(key, digest)
+    if (remotePublished.size > MAX_PUBLISHED_CACHE_ENTRIES) remotePublished.delete(remotePublished.keys().next().value)
+    return true
+  })
+}
+
 /** Shares the publisher queue, so an older publish cannot clear a later revocation marker. */
 export function blockKvmCragSubscription(projectRoot, vm, options = {}) {
   if (!localKvm(vm)) return Promise.resolve(false)
