@@ -599,6 +599,10 @@ impl CcNativeBuilder {
         let prompt_mode = resolve_cc_prompt_mode(draft, ctx);
         let is_official_cc_inbound = prompt_mode == CcPromptMode::Passthrough;
         let is_shm_channel = ctx.channel == TargetChannel::CcNativeShm;
+        let is_crag_native_channel = matches!(
+            ctx.channel,
+            TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+        );
         let emit_fixed_opt = opts.emit_fixed_system_on_crag
             || draft
                 .passthrough()
@@ -723,12 +727,13 @@ impl CcNativeBuilder {
         // Finalize `fp3` input: strictly `first_real_user_text_for_fp3` when present; if inbound
         // had no real user text at all and C3 Rule 2 synthesized a plain `"Continue."` user block
         // (with zero leading reminders), use `"Continue."`, otherwise `""`.
+        // Skip UTF-16 `fp3` hashing when targeting a real CRAG slot (`!emit_fixed_opt && !is_count_tokens`)
+        // where `system` assembly and `cch`/`fp3` signing are owned natively by CRAG.
         let fp3_source_text = match pre_sampled_user_text {
             Some(real_text) => real_text,
             None if used_synthetic_continue_for_fp3 => CONTINUE_FALLBACK_TEXT,
             None => "",
         };
-        let fp3 = compute_fingerprint_from_text_utf16(fp3_source_text, CC_NATIVE_VERSION);
 
         // 9. Final anti-prefill guard: if `last_is_turn` (e.g. OpenAI Chat / Responses completed
         //    turn) OR adaptive thinking is active and the final non-directive message is `assistant`,
@@ -762,11 +767,11 @@ impl CcNativeBuilder {
         // 10. Build `system` (`Option<Vec<Value>>`) strictly according to `prompt_mode`:
         // - `Passthrough`: preserve caller's non-billing top-level `system[]` blocks cleanly (fixes Drift A).
         // - `Zero` / `Custom`: emit ONLY cleaned non-official `CustomSystem` leading blocks (`None` if empty).
-        // - `Official` / `OfficialFull` on `CcNativeShm` (without `emit_fixed_opt` or `count_tokens`):
-        //   emit `None` so CRAG V6's native CC generates the single locked template (eliminates 6-block dual prompt!).
-        // - `Official` (with `emit_fixed_opt` / `CcNativeCrag` / `count_tokens`): minimal `[billing, CLI_IDENTITY]`.
-        // - `OfficialFull` (with `emit_fixed_opt` / `CcNativeCrag` / `count_tokens`): 4 fixed `2.1.337` blocks
-        //   (stripped by `crag_uds.rs` before CRAG injection when `policy == Replace`, kept for `http_mock`/`count_tokens`).
+        // - `Official` / `OfficialFull` on `CcNativeCrag` / `CcNativeShm` (without `emit_fixed_opt` or `count_tokens`):
+        //   emit `None` directly so CRAG generates the single locked template from `prompt_spec`
+        //   without 12 KiB of wasted boilerplate or secondary JSON DOM re-parsing in `crag_uds.rs`.
+        // - `Official` (with `emit_fixed_opt` / `count_tokens`): minimal `[billing, CLI_IDENTITY]`.
+        // - `OfficialFull` (with `emit_fixed_opt` / `count_tokens`): 4 fixed `2.1.337` blocks.
         let mut system_blocks = match prompt_mode {
             CcPromptMode::Passthrough => {
                 build_passthrough_system_blocks(draft, allow_caching_scope, default_ttl)
@@ -775,9 +780,11 @@ impl CcNativeBuilder {
                 build_custom_or_zero_system_blocks(draft, default_ttl)
             }
             CcPromptMode::Official => {
-                if is_shm_channel && !emit_fixed_opt && !is_count_tokens {
+                if is_crag_native_channel && !emit_fixed_opt && !is_count_tokens {
                     None
                 } else {
+                    let fp3 =
+                        compute_fingerprint_from_text_utf16(fp3_source_text, CC_NATIVE_VERSION);
                     Some(build_cc_2_1_337_minimal_official_blocks(
                         &fp3,
                         subagent_telemetry.is_subagent,
@@ -785,9 +792,11 @@ impl CcNativeBuilder {
                 }
             }
             CcPromptMode::OfficialFull => {
-                if is_shm_channel && !emit_fixed_opt && !is_count_tokens {
+                if is_crag_native_channel && !emit_fixed_opt && !is_count_tokens {
                     None
                 } else {
+                    let fp3 =
+                        compute_fingerprint_from_text_utf16(fp3_source_text, CC_NATIVE_VERSION);
                     Some(build_cc_2_1_337_fixed_system_blocks_with_options(
                         &fp3,
                         &model_lower,
@@ -827,6 +836,24 @@ impl CcNativeBuilder {
             prompt_mode,
             CcPromptMode::Official | CcPromptMode::OfficialFull
         );
+        let reserved_gateway_system_breakpoints = if system_is_gateway_injected
+            && system_blocks.is_none()
+        {
+            let preset_name = match prompt_mode {
+                CcPromptMode::Official => "official",
+                _ => "official_full",
+            };
+            let resolved_sections = opts
+                .prompt_sections
+                .clone()
+                .unwrap_or_else(|| CcPromptSectionsConfig::default_for_preset(preset_name));
+            usize::from(resolved_sections.core_prompt)
+                + usize::from(
+                    resolved_sections.behavior_guidance || resolved_sections.environment.enabled,
+                )
+        } else {
+            0
+        };
         apply_cc_2_1_337_rolling_cache_and_repair(
             &mut tools_val,
             &mut system_blocks,
@@ -835,6 +862,7 @@ impl CcNativeBuilder {
             is_official_cc_inbound,
             is_multi_turn,
             system_is_gateway_injected,
+            reserved_gateway_system_breakpoints,
             default_ttl,
             allow_caching_scope,
             allow_extended_ttl,
@@ -1755,7 +1783,7 @@ fn build_custom_or_zero_system_blocks(
         {
             continue;
         }
-        let effective = match strip_official_boilerplate_from_text(&dir.text) {
+        let effective = match strip_official_boilerplate_from_reminder_text(&dir.text) {
             Some(cleaned) if cleaned.trim().is_empty() => continue,
             Some(cleaned) => cleaned,
             None => dir.text.trim().to_owned(),
@@ -3109,6 +3137,7 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
     is_official_cc_inbound: bool,
     is_multi_turn: bool,
     system_is_gateway_injected: bool,
+    reserved_gateway_system_breakpoints: usize,
     default_ttl: CacheTtl,
     allow_caching_scope: bool,
     allow_extended_ttl: bool,
@@ -3146,12 +3175,13 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
         + usize::from(top_level_cache_control.is_some());
 
     // Rolling breakpoint #3 for third-party / fixed `2.1.337` layout:
-    // Only stamp when spare breakpoint budget remains (`< 4`) and caller did NOT already supply
+    // Only stamp when spare breakpoint budget remains (`< 4`, accounting for CRAG-injected
+    // `system` breakpoints when `payload.system` is omitted) and caller did NOT already supply
     // top-level automatic `body.cache_control` (which caches the trailing message block itself),
     // so caller-authored multi-breakpoint caching layouts are never crowded out.
     if !is_official_cc_inbound
         && !messages.is_empty()
-        && existing_total_breakpoints < 4
+        && existing_total_breakpoints + reserved_gateway_system_breakpoints < 4
         && top_level_cache_control.is_none()
     {
         if is_multi_turn {
@@ -5044,11 +5074,31 @@ mod tests {
         ctx.account_id = CompactString::const_new("acct-1");
         ctx.virtual_cwd = Some("/tmp/slot-cwd".to_owned());
 
+        // Real CRAG slot (`emit_fixed_system_on_crag: false`) omits redundant fixed `payload.system`;
+        // `http_mock` (`emit_fixed_system_on_crag: true`) emits exact 11 wire keys including `system[0..3]`.
+        let crag_slim_out = CcNativeBuilder
+            .fill_with_options(
+                &draft,
+                &ctx,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: false,
+                    bearer_token: Some("sk-ant-oat01-test".to_owned()),
+                    environment_date: Some("2026-12-06".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            crag_slim_out.payload.system.is_none(),
+            "CcNativeCrag with emit_fixed_system_on_crag=false must omit redundant boilerplate system[]"
+        );
+
         let out = CcNativeBuilder
             .fill_with_options(
                 &draft,
                 &ctx,
                 &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: true,
                     bearer_token: Some("sk-ant-oat01-test".to_owned()),
                     environment_date: Some("2026-12-06".to_owned()),
                     ..Default::default()
@@ -5560,7 +5610,24 @@ mod tests {
 
         let draft_pasted = AttemptDraft::from_shared(Arc::new(req_pasted));
         let ctx_crag = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
-        let out_pasted = CcNativeBuilder.fill(&draft_pasted, &ctx_crag).unwrap();
+        assert!(
+            CcNativeBuilder
+                .fill(&draft_pasted, &ctx_crag)
+                .unwrap()
+                .payload
+                .system
+                .is_none()
+        );
+        let out_pasted = CcNativeBuilder
+            .fill_with_options(
+                &draft_pasted,
+                &ctx_crag,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         let sys = out_pasted.payload.system.as_ref().unwrap();
         assert_eq!(
             sys[0]["text"].as_str().unwrap(),
@@ -5795,11 +5862,27 @@ mod tests {
         let mut c1_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-c1");
         c1_ctx.fixed_official = true;
         c1_ctx.persona_preset = Some(CompactString::const_new("official"));
+        let c1_slim = CcNativeBuilder
+            .fill_with_options(
+                &draft,
+                &c1_ctx,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: false,
+                    prompt_sections: Some(c1_default.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            c1_slim.payload.system.is_none(),
+            "CcNativeCrag with emit_fixed_system_on_crag=false must delegate official system to CRAG"
+        );
         let c1_out = CcNativeBuilder
             .fill_with_options(
                 &draft,
                 &c1_ctx,
                 &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: true,
                     prompt_sections: Some(c1_default.clone()),
                     ..Default::default()
                 },
@@ -6198,8 +6281,24 @@ mod tests {
         req.after_parse();
 
         let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-sub");
+        let draft_sub = AttemptDraft::from_shared(Arc::new(req));
+        assert!(
+            CcNativeBuilder
+                .fill(&draft_sub, &ctx)
+                .unwrap()
+                .payload
+                .system
+                .is_none()
+        );
         let out = CcNativeBuilder
-            .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+            .fill_with_options(
+                &draft_sub,
+                &ctx,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: true,
+                    ..Default::default()
+                },
+            )
             .unwrap();
 
         // Opaque compaction + advisor blocks replayed verbatim!
@@ -6819,7 +6918,31 @@ mod tests {
         ctx.fixed_official = true;
         ctx.persona_preset = Some(CompactString::const_new("official_full"));
 
-        let out = CcNativeBuilder.fill(&draft, &ctx).unwrap();
+        let out_slim = CcNativeBuilder.fill(&draft, &ctx).unwrap();
+        assert!(out_slim.payload.system.is_none());
+        let slim_msg_cc_count: usize = out_slim
+            .payload
+            .messages
+            .iter()
+            .filter_map(|m| m.get("content").and_then(Value::as_array))
+            .flatten()
+            .filter(|b| b.get("cache_control").is_some_and(Value::is_object))
+            .count();
+        assert_eq!(
+            slim_msg_cc_count, 3,
+            "all 3 caller breakpoints must survive on slim CRAG payload"
+        );
+
+        let out = CcNativeBuilder
+            .fill_with_options(
+                &draft,
+                &ctx,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
 
         // D9: PDF `title`, `context`, and `citations` must survive into outbound `messages[0]`.
         let msg0_blocks = out.payload.messages[0]["content"].as_array().unwrap();
