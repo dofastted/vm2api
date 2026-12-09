@@ -1264,8 +1264,32 @@ prepare_gemini_apparmor() {
 GEMINI_DEFAULT_FETCH_FILES=(
   scripts/fetch-default-gemini.py
   scripts/fetch-artifact-grant.mjs
-  src/lib/gemini/artifact-grant.mjs
 )
+
+# Resolve the artifact-grant helper path required by the target tag's
+# scripts/fetch-artifact-grant.mjs: newer tags import src/lib/gemini/artifact-grant.mjs
+# while historical v2.0.0..v2.0.141 and v1.5.146..v1.5.160 tags import src/lib/admin/artifact-grant.mjs.
+fetch_gemini_artifact_grant_module() {
+  local tag="$1" mode="$2" root="$3" check_source_root="${4:-0}" rel="src/lib/gemini/artifact-grant.mjs"
+  if [ -f "${root}/scripts/fetch-artifact-grant.mjs" ] &&
+    grep -Fq '../src/lib/admin/artifact-grant.mjs' "${root}/scripts/fetch-artifact-grant.mjs"; then
+    rel="src/lib/admin/artifact-grant.mjs"
+  fi
+  if [ "$mode" = source ] && [ "$check_source_root" = 1 ]; then
+    python3 - "${INSTALL_DIR}/${rel}" <<'PY' || return 1
+import stat, sys
+from pathlib import Path
+source = Path(sys.argv[1])
+for path in (source, *source.parents):
+    info = path.lstat()
+    expected = stat.S_ISREG if path == source else stat.S_ISDIR
+    if not expected(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise SystemExit('Gemini maintenance source code must be root-owned and not writable by other users')
+PY
+  fi
+  fetch_gemini_host_file "$tag" "$mode" "$rel" "${root}/${rel}" || return 1
+  chmod 644 "${root}/${rel}" || return 1
+}
 
 prepare_gemini_maintenance() (
   local tag="$1" mode="$2" root=/usr/local/lib/vm2api-gemini-maintenance
@@ -1325,6 +1349,11 @@ PY
     fi
     chmod 644 "${bundle}/${file}" || return 1
   done
+  if ! fetch_gemini_artifact_grant_module "$tag" "$mode" "$bundle" 1; then
+    err "当前发行版不含完整 Gemini 维护组件: artifact-grant.mjs"
+    rm -rf -- "$bundle"
+    return 1
+  fi
   python3 - "$bundle" "$INSTALL_DIR" <<'PY' || return 1
 import json, os, re, shutil, stat, subprocess, sys
 from pathlib import Path
@@ -1630,6 +1659,10 @@ prepare_gemini_host() (
         return 1
       fi
     done
+    if ! fetch_gemini_artifact_grant_module "$tag" "$mode" "$staging" 0; then
+      err "${tag} 缺少 Gemini 默认载荷下载脚本或服务模板配置"
+      return 1
+    fi
     if ! grep -Fq '@DEFAULT_PAYLOAD_ARGS@' "${staging}/${files[0]}"; then
       err "${tag} 缺少 Gemini 默认载荷下载脚本或服务模板配置"
       return 1
