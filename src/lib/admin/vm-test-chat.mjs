@@ -13,7 +13,7 @@ import http from 'node:http'
 import fs from 'node:fs'
 import { Readable } from 'node:stream'
 import path from 'node:path'
-import { isBindWildcardHost, readRoutingConfigFile } from '../core/config.mjs'
+import { embeddedGatewayEndpoint, isBindWildcardHost, readRoutingConfigFile } from '../core/config.mjs'
 import { getVm, vmHasClaudeCredential } from '../vm/vm-registry.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { summarizeCodexSlot, readCodexAccounts, writeCodexAccounts } from '../vm/codex-slot.mjs'
@@ -65,8 +65,13 @@ const DEFAULT_MAX_TOKENS = 64
  * (e.g. a dedicated host IP when `network_mode: host` does not bind `127.0.0.1`) targets that host.
  */
 export function resolveSelfLoopbackBaseUrl(cfg = {}, env = process.env) {
-  const port = Number(cfg?.port || env?.PORT || 8787)
-  const rawHost = String((Object.hasOwn(cfg || {}, 'host') ? cfg.host : env?.HOST) ?? '').trim()
+  // Behind an embedded Rust gateway, dial its outer endpoint so the loopback request goes through
+  // the active Rust dataplane instead of bypassing it to the internal Node `PORT`.
+  const gateway = embeddedGatewayEndpoint(env)
+  const port = gateway ? gateway.port : Number(cfg?.port || env?.PORT || 8787)
+  const rawHost = String(
+    gateway ? gateway.host : ((Object.hasOwn(cfg || {}, 'host') ? cfg.host : env?.HOST) ?? ''),
+  ).trim()
   if (!rawHost || isBindWildcardHost(rawHost)) {
     return `http://127.0.0.1:${port}`
   }

@@ -416,6 +416,28 @@ test('resolveSelfLoopbackBaseUrl respects non-wildcard bind HOST and maps wildca
   assert.equal(resolveSelfLoopbackBaseUrl({ host: '::1', port: 8787 }, {}), 'http://[::1]:8787')
   assert.equal(resolveSelfLoopbackBaseUrl({}, { HOST: '198.51.100.2', PORT: '8789' }), 'http://198.51.100.2:8789')
   assert.equal(resolveSelfLoopbackBaseUrl({ host: '', port: 8789 }, { HOST: '198.51.100.2' }), 'http://127.0.0.1:8789')
+  // Embedded behind Rust kin-gateway: loopback must dial outer gateway port, not internal Node :8788
+  assert.equal(
+    resolveSelfLoopbackBaseUrl(
+      { host: '127.0.0.1', port: 8788 },
+      { KIN_GATEWAY_EMBEDDED: '1', KIN_GATEWAY_LISTEN_HOST: '0.0.0.0', KIN_GATEWAY_LISTEN_PORT: '8787' },
+    ),
+    'http://127.0.0.1:8787',
+  )
+  assert.equal(
+    resolveSelfLoopbackBaseUrl(
+      { host: '127.0.0.1', port: 8788 },
+      { KIN_GATEWAY_EMBEDDED: '1', KIN_GATEWAY_LISTEN_HOST: '198.51.100.9', KIN_GATEWAY_LISTEN_PORT: '9000' },
+    ),
+    'http://198.51.100.9:9000',
+  )
+  assert.equal(
+    resolveSelfLoopbackBaseUrl(
+      { host: '127.0.0.1', port: 8788 },
+      { KIN_GATEWAY_EMBEDDED: '1', KIN_GATEWAY_LISTEN_HOST: '::1', KIN_GATEWAY_LISTEN_PORT: '8787' },
+    ),
+    'http://[::1]:8787',
+  )
 })
 
 test('handleProtocol with master x-kin-vm pin never falls back to API channel even when backend is all', async (t) => {

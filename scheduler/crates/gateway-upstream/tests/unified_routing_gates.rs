@@ -683,3 +683,502 @@ async fn health_probe_cache_short_circuit_is_logged_as_health_cache_and_respects
         "logging.mode=off must not write a usage row for the short-circuit"
     );
 }
+
+#[tokio::test]
+async fn global_cache_default_serves_all_platforms_and_custom_models_before_gates_while_preserving_key_authz()
+ {
+    let fleet = Arc::new(LiveRoutingFleetStore::new(json!({
+        "claude_code_only": true,
+        "blocked_clients": ["curl"],
+        "codex": { "enabled": false },
+        "gemini": { "enabled": false, "protocols": { "openai-chat": false } },
+        "health_probe": {
+            "realtime_probe": false,
+            "cache_model": "legacy-override-model",
+            "cache_models": ["only-pinned-model"],
+            "cache_default": { "enabled": true, "text": "ok", "pong_text": "pong" }
+        }
+    })));
+    let (_engine, runner) = build_runner(Arc::clone(&fleet));
+
+    // 1. Custom/unrecognized model on Chat Completions returns 200 and echoes requested model.
+    let custom_out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-hp-all-custom"),
+            endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+            method: "POST".to_owned(),
+            path: "/v1/chat/completions".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(
+                br#"{"model":"deepseek-chat","messages":[{"role":"user","content":"Reply with pong"}]}"#,
+            ),
+            api_key: managed_all_key(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .expect("execute_unified");
+    let UnifiedExecutionOutcome::Immediate(custom_resp) = custom_out else {
+        panic!("expected immediate custom model probe response");
+    };
+    assert_eq!(custom_resp.status, StatusCode::OK);
+    let custom_val: Value = serde_json::from_slice(&custom_resp.body).unwrap();
+    assert_eq!(custom_val["model"], "deepseek-chat");
+    assert_eq!(custom_val["choices"][0]["message"]["content"], "pong");
+
+    // 2. Anthropic non-CC probe bypasses claude_code_only + blocked_clients even at max_tokens=1024.
+    let mut blocked_headers = HeaderMap::new();
+    blocked_headers.insert(
+        http::header::USER_AGENT,
+        HeaderValue::from_static("curl/8.5.0"),
+    );
+    let ant_out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-hp-all-ant"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: blocked_headers,
+            raw_body: Bytes::from_static(
+                br#"{"model":"claude-sonnet-4-6","max_tokens":1024,"messages":[{"role":"user","content":"pong"}]}"#,
+            ),
+            api_key: managed_all_key(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .expect("execute_unified");
+    let UnifiedExecutionOutcome::Immediate(ant_resp) = ant_out else {
+        panic!(
+            "expected immediate Anthropic probe response before claude_code_only/blocked_clients"
+        );
+    };
+    assert_eq!(ant_resp.status, StatusCode::OK);
+    let ant_val: Value = serde_json::from_slice(&ant_resp.body).unwrap();
+    assert_eq!(ant_val["model"], "claude-sonnet-4-6");
+    assert_eq!(ant_val["content"][0]["text"], "ok");
+
+    // 3. Codex & Gemini probes bypass disabled codex/gemini platform switches.
+    let codex_out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-hp-all-codex"),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(br#"{"model":"gpt-5.4","input":"pong"}"#),
+            api_key: managed_all_key(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .expect("execute_unified");
+    let UnifiedExecutionOutcome::Immediate(codex_resp) = codex_out else {
+        panic!("expected immediate OpenAI Responses probe response before codex gate");
+    };
+    assert_eq!(codex_resp.status, StatusCode::OK);
+
+    let gem_out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-hp-all-gem"),
+            endpoint_kind: InboundEndpointKind::Gemini {
+                path_and_query: "/v1beta/models/gemini-2.5-flash:generateContent".to_owned(),
+            },
+            method: "POST".to_owned(),
+            path: "/v1beta/models/gemini-2.5-flash:generateContent".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(
+                br#"{"contents":[{"role":"user","parts":[{"text":"pong"}]}]}"#,
+            ),
+            api_key: managed_all_key(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .expect("execute_unified");
+    let UnifiedExecutionOutcome::Immediate(gem_resp) = gem_out else {
+        panic!("expected immediate Gemini probe response before gemini gate");
+    };
+    assert_eq!(gem_resp.status, StatusCode::OK);
+
+    // 4. API Key permission boundaries (`allowed_models` and `group_type`) remain enforced.
+    let mut restricted_models_key = managed_all_key();
+    restricted_models_key.allowed_models = vec![CompactString::const_new("claude-sonnet-4-6")];
+    let disallowed_model_out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-hp-all-deny-model"),
+            endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+            method: "POST".to_owned(),
+            path: "/v1/chat/completions".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(
+                br#"{"model":"deepseek-chat","messages":[{"role":"user","content":"pong"}]}"#,
+            ),
+            api_key: restricted_models_key,
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .expect("execute_unified");
+    assert!(
+        matches!(
+            disallowed_model_out,
+            UnifiedExecutionOutcome::Immediate(ref r) if r.status != StatusCode::OK
+        ),
+        "allowed_models restriction must remain enforced when cache_default is enabled"
+    );
+
+    let mut anthropic_only_key = managed_all_key();
+    anthropic_only_key.tier_policy = Some(json!({ "group_type": "anthropic" }));
+    let mismatched_group_out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-hp-all-deny-group"),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(br#"{"model":"gpt-5.4","input":"pong"}"#),
+            api_key: anthropic_only_key,
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .expect("execute_unified");
+    assert!(
+        matches!(
+            mismatched_group_out,
+            UnifiedExecutionOutcome::Immediate(ref r) if r.status == StatusCode::FORBIDDEN
+        ),
+        "group_type platform boundary must remain enforced when cache_default is enabled"
+    );
+}
+
+mod pre_first_frame_failure_exits {
+    use super::*;
+    use http::{Request, Response};
+    use http_body_util::{BodyExt, StreamBody, combinators::BoxBody};
+    use hyper::body::{Frame, Incoming};
+    use hyper::server::conn::http1 as hyper_http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use scheduler_proto::SchedulerEventKind;
+    use std::collections::HashMap;
+    use std::convert::Infallible;
+    use std::net::SocketAddr;
+    use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
+
+    struct TestFleet {
+        routing_raw: Value,
+        vms: HashMap<String, Arc<VmRuntimeRecord>>,
+    }
+
+    impl Default for TestFleet {
+        fn default() -> Self {
+            Self {
+                routing_raw: json!({}),
+                vms: HashMap::new(),
+            }
+        }
+    }
+
+    impl FleetSnapshotStore for TestFleet {
+        fn routing(&self) -> Arc<RoutingSnapshot> {
+            Arc::new(RoutingSnapshot {
+                raw: self.routing_raw.clone(),
+                ..RoutingSnapshot::default()
+            })
+        }
+        fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+            self.vms.get(vm_id).cloned()
+        }
+        fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+            self.vms.values().cloned().collect()
+        }
+        fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+        fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+            Vec::new()
+        }
+        fn read_token_cached(&self, path: &std::path::Path) -> Result<Arc<str>, StoreError> {
+            Err(StoreError::NotFound(path.display().to_string()))
+        }
+    }
+
+    async fn spawn_static_upstream(
+        status: StatusCode,
+        extra_headers: Vec<(&'static str, &'static str)>,
+        body_bytes: &'static [u8],
+    ) -> (SocketAddr, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let hdrs = extra_headers.clone();
+                tokio::spawn(async move {
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |_req: Request<Incoming>| {
+                                let hdrs = hdrs.clone();
+                                async move {
+                                    let single = futures_util::stream::once(async move {
+                                        Ok::<_, Infallible>(Frame::data(Bytes::from_static(
+                                            body_bytes,
+                                        )))
+                                    });
+                                    let boxed: BoxBody<Bytes, Infallible> =
+                                        BodyExt::boxed(StreamBody::new(single));
+                                    let mut builder = Response::builder().status(status);
+                                    for (k, v) in hdrs {
+                                        builder = builder.header(k, v);
+                                    }
+                                    Ok::<_, Infallible>(builder.body(boxed).unwrap())
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    fn make_gemini_env_node(id: &str, weight_tier: u16) -> BackendNodeConfig {
+        BackendNodeConfig {
+            node_key: CompactString::from(format!("gemini_env:{id}")),
+            node_type: NodeType::GeminiEnv,
+            node_id: CompactString::from(id),
+            provider: Provider::Google,
+            protocol: None,
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 4,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+        }
+    }
+
+    fn make_gemini_member(id: &str, order: i32) -> PoolMemberConfig {
+        PoolMemberConfig {
+            node_key: CompactString::from(format!("gemini_env:{id}")),
+            node_type: NodeType::GeminiEnv,
+            node_id: CompactString::from(id),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            member_order: order,
+        }
+    }
+
+    fn make_runner(engine: Arc<SchedulerEngine>, fleet: TestFleet) -> FailoverRunner {
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        FailoverRunner::new(
+            engine,
+            Arc::new(NoopAuthStore),
+            Arc::clone(&fleet_arc),
+            Arc::new(NoopLogSink) as Arc<dyn LogSink>,
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/nonexistent-uds"),
+                fleet_arc,
+                Arc::new(AllowAllLicense),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        )
+    }
+
+    #[tokio::test]
+    async fn pre_first_frame_sse_errors_keep_kernel_busy_timeout_and_ban_classes_and_release_the_lease()
+     {
+        // HTTP 200 `text/event-stream` responses yielding an SSE error frame BEFORE any content chunk:
+        // exercises `hold_until_first_stream_commit` (`stream: true`) and `collect_non_stream` (`stream: false`)
+        // -> `PendingAttemptFailure::from_canonical` -> terminal `release_failure`.
+        let (addr_to, srv_to) = spawn_static_upstream(
+            StatusCode::OK,
+            vec![("content-type", "text/event-stream")],
+            b"data: {\"error\":{\"code\":504,\"status\":\"DEADLINE_EXCEEDED\",\"message\":\"gateway timeout\"}}\n\n",
+        )
+        .await;
+        let (addr_kb, srv_kb) = spawn_static_upstream(
+            StatusCode::OK,
+            vec![("content-type", "text/event-stream")],
+            b"data: {\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\",\"message\":\"CRAG runtime queue is full\"}}\n\n",
+        )
+        .await;
+        let (addr_503, srv_503) = spawn_static_upstream(
+            StatusCode::OK,
+            vec![("content-type", "text/event-stream")],
+            b"data: {\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\",\"message\":\"generic backend failure\"}}\n\n",
+        )
+        .await;
+        let (addr_ban, srv_ban) = spawn_static_upstream(
+            StatusCode::OK,
+            vec![("content-type", "text/event-stream")],
+            b"data: {\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"Account disabled for TOS_VIOLATION\"}}\n\n",
+        )
+        .await;
+
+        let no_switch_routing = json!({
+            "failover": {
+                "max_account_switches": 0,
+                "max_same_account_retries": 0,
+            }
+        });
+        let google_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_google_stream"),
+            allowed_pool_ids: vec![CompactString::const_new("pool_google_stream")],
+            tier_policy: Some(json!({
+                "pool_binding_mode": "strict_pool",
+                "default_pool_id": "pool_google_stream",
+            })),
+            rate_multiplier: 1.0,
+            ..Default::default()
+        };
+
+        let run_one_gemini_sse = |id: &'static str, addr: SocketAddr, stream: bool| {
+            let routing_raw = no_switch_routing.clone();
+            let key = google_key.clone();
+            async move {
+                let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+                engine.bootstrap(BootstrapRequest {
+                    controller_epoch: CompactString::from(format!("ep-{id}")),
+                    role: Role::Leader,
+                    config_version: Some(1),
+                    config_snapshot: ConfigSnapshot {
+                        config_version: 1,
+                        nodes: vec![make_gemini_env_node(id, 10)],
+                        pools: vec![PoolConfig {
+                            id: CompactString::const_new("pool_google_stream"),
+                            provider_scope: scheduler_proto::ProviderScope::Google,
+                            queue_wait_ms: 0,
+                            members: vec![make_gemini_member(id, 1)],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    active_sticky_bindings: vec![],
+                    active_penalties: vec![],
+                    initial_telemetry: vec![],
+                    sticky_reset_watermarks: vec![],
+                    daily_session_creations: vec![],
+                });
+                let mut fleet = TestFleet {
+                    routing_raw,
+                    ..Default::default()
+                };
+                fleet.vms.insert(
+                    id.to_owned(),
+                    Arc::new(VmRuntimeRecord {
+                        vm_id: CompactString::from(id),
+                        node_key: CompactString::from(format!("gemini_env:{id}")),
+                        dataplane: CompactString::const_new("http_mock"),
+                        account_id: Some(CompactString::from(id)),
+                        proxy_url: Some(format!("http://{addr}")),
+                        schedulable: true,
+                        ..Default::default()
+                    }),
+                );
+                let before_ms = engine.now_ms();
+                let (_, mut ev_rx) = engine.subscribe_events(None).unwrap();
+                let runner = make_runner(Arc::clone(&engine), fleet);
+                let body = Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-sonnet-4-6",
+                        "max_tokens": 32,
+                        "stream": stream,
+                        "messages": [{ "role": "user", "content": "hi" }]
+                    }))
+                    .unwrap(),
+                );
+                let out = runner
+                    .execute_unified(UnifiedRequestContext {
+                        request_id: CompactString::from(format!("req_{id}")),
+                        endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                        method: "POST".to_owned(),
+                        path: "/v1/messages".to_owned(),
+                        headers: HeaderMap::new(),
+                        raw_body: body,
+                        api_key: key,
+                        client_ip: Some(CompactString::const_new("127.0.0.1")),
+                        device_id: None,
+                        enabled_platforms: EnabledTargetPlatforms::all(),
+                    })
+                    .await
+                    .unwrap();
+                let mut evs = Vec::new();
+                while let Ok(ev) = ev_rx.try_recv() {
+                    evs.push(ev);
+                }
+                (engine, before_ms, out, evs)
+            }
+        };
+
+        // B. Pre-first-frame `stream = true` 504 -> `ErrorClass::Timeout` + `ReleaseOutcome::Timeout`
+        let (eng_to, _, out_to, evs_to) = run_one_gemini_sse("genv_to", addr_to, true).await;
+        let UnifiedExecutionOutcome::Immediate(resp_to) = out_to else {
+            panic!("expected pre-commit Immediate 504 on SSE timeout frame");
+        };
+        assert_eq!(resp_to.status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(eng_to.health().active_leases, 0);
+        let (node_cd_to, sink_to, _, consec_to) = eng_to.node_health_snapshot("gemini_env:genv_to");
+        assert_eq!(node_cd_to, 0);
+        assert!(sink_to > 0 && consec_to == 1);
+        assert!(
+            evs_to
+                .iter()
+                .any(|e| e.kind == SchedulerEventKind::LeaseExpired),
+            "SSE 504 pre-first-frame failure must release with ReleaseOutcome::Timeout"
+        );
+
+        // C. Pre-first-frame `stream = true` 503 "runtime queue is full" -> `KernelBusy` (0 cooldown/sink) vs generic 503 -> `Server5xx` (>0 cooldown/sink)
+        let (eng_kb, _, _, _) = run_one_gemini_sse("genv_kb", addr_kb, true).await;
+        assert_eq!(eng_kb.health().active_leases, 0);
+        assert_eq!(
+            eng_kb.node_health_snapshot("gemini_env:genv_kb"),
+            (0, 0, false, 0),
+            "SSE runtime queue is full must map to KernelBusy without cooldown or sink"
+        );
+        let (eng_503, _, _, _) = run_one_gemini_sse("genv_503", addr_503, true).await;
+        assert_eq!(eng_503.health().active_leases, 0);
+        let (cd_503, sink_503, _, _) = eng_503.node_health_snapshot("gemini_env:genv_503");
+        assert!(
+            cd_503 > 0 && sink_503 > 0,
+            "generic SSE 503 counterexample must map to Server5xx cooldown"
+        );
+
+        // D. Non-streaming `stream = false` SSE 403 TOS_VIOLATION -> `PermanentBan`
+        let (eng_ban, _, _, _) = run_one_gemini_sse("genv_ban", addr_ban, false).await;
+        assert_eq!(eng_ban.health().active_leases, 0);
+        let (_, _, perm_ban, _) = eng_ban.node_health_snapshot("gemini_env:genv_ban");
+        assert!(
+            perm_ban,
+            "non-stream SSE 403 TOS_VIOLATION must mark permanent_unschedulable"
+        );
+        srv_to.abort();
+        srv_kb.abort();
+        srv_503.abort();
+        srv_ban.abort();
+    }
+}

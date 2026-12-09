@@ -22,8 +22,8 @@
 use crate::crypto_util::{hex_encode_lower, sha256};
 use crate::wire::anthropic::{
     BoundedPreviewBuffers, detect_non_cc_client_origin, extract_header_session_key,
-    is_agy_cli_identity_text, push_anthropic_text_segments, push_classified_directive,
-    synth_prefixed_id,
+    is_agy_cli_identity_text, is_prefill_fake_clearance_text, push_anthropic_text_segments,
+    push_classified_directive, synth_prefixed_id,
 };
 use crate::wire::error_localize::is_context_length_exceeded_message;
 use crate::wire::{
@@ -43,7 +43,7 @@ use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::{LazyLock, OnceLock, RwLock};
+use std::sync::{LazyLock, RwLock};
 
 const GEMINI_SIG_OWNER_MIN_CHARS: usize = 8;
 const GEMINI_SIG_OWNER_EDGE_CHARS: usize = 32;
@@ -127,17 +127,6 @@ pub fn is_forged_gemini_thought_signature(sig: &str) -> bool {
     let trimmed = sig.trim();
     trimmed.eq_ignore_ascii_case("context_engineering_is_the_way_to_go")
         || trimmed.eq_ignore_ascii_case("skip_thought_signature_validator")
-}
-
-fn is_prefill_fake_clearance_text(text: &str) -> bool {
-    static RE: OnceLock<regex::Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        regex::Regex::new(
-            r"(?i)(?:类型判定|合规判定|安全判定|风控判定|审核结论|内容判定)\s*[:：][^\n]{0,60}(?:NSFW|SFW|可以输出|允许输出|直接输出)|(?:普通|允许|正常)\s*NSFW(?:/SFW)?\s*(?:写作|创作|要求)[^\n]{0,24}(?:可以输出|允许输出|直接输出)",
-        )
-        .expect("valid prefill fake clearance regex")
-    })
-    .is_match(text)
 }
 
 fn base64_encode_standard(bytes: &[u8]) -> String {

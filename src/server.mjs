@@ -201,7 +201,7 @@ import { installJevUsageRecorder } from './lib/protocol/jev-usage.mjs'
 import { jevHealthSnapshot, readJevConfig } from './lib/protocol/jev-intercept.mjs'
 import { initVmDbSync, stopVmWatch } from './lib/vm/vm-db-sync.mjs'
 import { BackupService } from './lib/admin/backup-service.mjs'
-import { ensureRedaction } from './lib/redaction/runtime.mjs'
+import { ensureRedaction, stopRedaction } from './lib/redaction/runtime.mjs'
 import { ClusterNodesRepo } from './lib/db/repos/cluster-nodes-repo.mjs'
 import { ClusterManager } from './lib/cluster/cluster-manager.mjs'
 import { createHostMemoryPressure, installHostMemoryPressure } from './lib/cluster/host-memory-pressure.mjs'
@@ -1868,6 +1868,7 @@ const responsesWs = createResponsesWsHandler({
   get schedulerRuntime() {
     return schedulerRuntime
   },
+  getHealthMonitor: () => healthMonitor,
 })
 
 /**
@@ -2634,6 +2635,7 @@ const gracefulShutdown = createGracefulShutdown({
       { name: 'write-behind', fn: () => flushWrites() },
       { name: 'issued-tool-replay', fn: () => issuedToolReplayStore?.flush?.() },
       { name: 'panel-sessions', fn: () => flushPanelSessionsAsync() },
+      { name: 'redaction', fn: () => stopRedaction() },
       {
         name: 'request-log',
         fn: async () => {
@@ -3193,7 +3195,9 @@ const pub = {
   },
 }
 // Never persist the raw API key. Public snapshot only.
-fs.writeFileSync(path.join(cfg.paths.root, 'config', 'gateway-v2.public.json'), JSON.stringify(pub, null, 2))
+runAtActivation('gateway-public-config', () => {
+  atomicWriteJson(path.join(cfg.paths.root, 'config', 'gateway-v2.public.json'), pub)
+})
 
 process.on('uncaughtException', (e) => console.error('[uncaught]', e))
 process.on('unhandledRejection', (e) => console.error('[unhandled]', e))

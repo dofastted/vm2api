@@ -10,7 +10,7 @@ import {
   trimBaseUrl,
   upstreamAuthHeaders,
 } from '../pool/api-presets.mjs'
-import { forwardApi, readApiJson } from '../transport/api-kernel-client.mjs'
+import { forwardPanelApi, readApiJson } from '../transport/api-kernel-client.mjs'
 import {
   AUTH_SCHEME_GOOG_API_KEY,
   AUTH_SCHEME_X_API_KEY,
@@ -431,7 +431,7 @@ export async function fetchUpstreamModels({
   proxy_url = '',
   headers = {},
   auth_scheme,
-  forward = forwardApi,
+  forward = forwardPanelApi,
 } = {}) {
   const preset = resolvePreset(kind, { protocol, base_url })
   const key = String(api_key || '').trim()
