@@ -1463,10 +1463,8 @@ impl SchedulerEngine {
             .remove_if(session_key, |_, v| v.pinned_node == *node_key)
             .is_some();
         if removed {
-            let idx_key = (session_key.model_family, session_key.session_id.clone());
-            self.session_latest_stick.remove_if(&idx_key, |_, v| {
-                v.pool_id == session_key.pool_id && v.node_key == *node_key
-            });
+            // Preserve `session_latest_stick` (matching `unbind_sticks_matching`) so the replacement
+            // attempt & subsequent turns still see `prior_node_key` and monotonic `sticky_generation`.
             self.remove_node_recent_session(node_key, &session_key.session_id);
             self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
                 scope_kind: StickyScopeKind::Session,
