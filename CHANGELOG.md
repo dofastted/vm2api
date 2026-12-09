@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.0.138 — 2026-12-10 · CRAG 6.0.10 + Claude Code 2.1.337 全流量交互式 CLI 流式出站对齐、409 漂移自动故障转移与 Worker OAuth 载荷钉选（#3782）
+
+- **CRAG 6.0.10 + Claude Code 2.1.337 全流量交互式 CLI 流式出站对齐**（#3782，配套闭源内核 `dofastted/crag#81` / `payload-2026.12.10-crag-6.0.10`）：
+  - **Rust 网关出站契约对齐**：所有入站流量经 CRAGSHM6 统一重建为官方 `claude 2.1.337` 交互式 `cli` 流式结构（零透传）：生成唯一 `x-client-request-id`、保持工具续轮 `x-claude-code-prompt-id` 稳定、修正 `x-claude-code-prev-tool-durations` 分号分隔、去除 3 个已废除死头并修正双分类头白名单、非内置工具双向映射为 3 段式 `mcp__ext__*` 且 `sandy-plover` 补 `"mcp": true`、UDS 透传 `cache_ttl`、清理 `diagnostics.previous_message_id` 跨号污染、并在 `quota_headers.rs` 新增 `409 principal_identity_drift` 分类触发跨槽故障转移（`retryable: true, retry_same_account: false, auth_dead: false`）。
+  - **Worker OAuth 与 Fable 探测对齐**：`worker/` OAuth Token 刷新对齐 `axios/1.15.2` 与 HTTP/1.1 ALPN，移除 Fable 权益探测的 `max_tokens: 1` 畸形请求改用 128000 基线。
+  - **载荷续发钉选（零密钥轮换）**：`deploy/payload.json` 与 `src/lib/admin/kernel-catalog.mjs` 钉选已发布的 `payload-2026.12.10-crag-6.0.10`（GitHub Releases + CF R2 `https://dl.vm2api.org` 双渠道一致）与 `payload-2026.12.10-worker-cc337`（仅替换 `bin/kin-worker`，其余 11 资产逐字节继承自 `payload-2026.12.10-worker-egress-rst`）。
+- **验证**：`#3782` GitHub Actions `changes` / `go` / `backend` / `rust` / `ci` 全绿；本地 `npm run test:ci`（13/13 PG18）、5 组定向单测（178/178）、`cargo +1.86.0 fmt/clippy/test --workspace --locked`、`payload.json` 24/24 SHA256 与远端 `SHA256SUMS` 逐项匹配、`verifyCragV2Tree ok=true`、`cli-replay --strict-v337` 13/13 维度 + 46/46 套件（含 9/9 BBH 手破拦截与 Bookworm 签名 `6.0.10-native-v4` 空 profile 烟测）全通过。
+
 
 ## 2.0.137 — 2026-12-10 · 出口代理共享 IP SNI/Host 消歧与日志落盘、agy 1.5.20 出站结构与宿主身份对齐（#3777）
 
