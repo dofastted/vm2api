@@ -299,10 +299,12 @@ test('prepare_gemini_maintenance and prepare_gemini_host fetch artifact-grant he
   const maintStart = script.indexOf('prepare_gemini_maintenance() (')
   const maintBlock = script.slice(maintStart, script.indexOf('\n)', maintStart))
   assert.match(maintBlock, /"\$\{GEMINI_DEFAULT_FETCH_FILES\[@\]\}"/)
+  assert.match(maintBlock, /fetch_gemini_artifact_grant_module/)
 
   const hostStart = script.indexOf('prepare_gemini_host() (')
   const hostBlock = script.slice(hostStart, script.indexOf('\n)', hostStart))
   assert.match(hostBlock, /"\$\{GEMINI_DEFAULT_FETCH_FILES\[@\]\}"/)
+  assert.match(hostBlock, /fetch_gemini_artifact_grant_module/)
   assert.match(hostBlock, /--subscription-dir/)
 
   const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-grant-install-'))
@@ -404,4 +406,74 @@ prepare_gemini_host v1.5.146 image required
   })
   assert.equal(helperRes.status, 1, helperRes.stderr)
   assert.equal(helperRes.stderr.trim(), 'artifact_request_invalid')
+
+  // Regression: latest install.sh must remain backward-compatible with historical
+  // v2.0.0..v2.0.141 / v1.5.146..v1.5.160 tags where fetch-artifact-grant.mjs still
+  // imports ../src/lib/admin/artifact-grant.mjs and src/lib/gemini/artifact-grant.mjs does not exist.
+  const legacyFetchedLog = path.join(dest, 'legacy-fetched.log')
+  const legacyHarness = `
+${patchedDefs}
+INSTALL_DIR="$1"
+TEST_HOST_DIR="$2"
+FETCHED_LOG="$3"
+NO_START=0
+HOST_ARCH=amd64
+GEMINI_PAYLOAD_SOURCE=
+VM2API_GEMINI_PAYLOAD_SOURCE=
+env_get() { :; }
+prepare_gemini_maintenance() { :; }
+prepare_gemini_dependencies() { :; }
+gemini_node_supported() { return 0; }
+gemini_apparmor_userns_restricted() { return 1; }
+info() { :; }
+err() { echo "$*" >&2; }
+systemctl() {
+  if [ "$1" = show ]; then echo 255; return 0; fi
+  return 1
+}
+uname() { echo Linux; }
+fetch_gemini_host_file() {
+  echo "$3" >> "$FETCHED_LOG"
+  mkdir -p "$(dirname "$4")"
+  case "$3" in
+    src/lib/gemini/artifact-grant.mjs)
+      return 1
+      ;;
+    deploy/gemini-host.service.example)
+      printf '%s\\n' '@DEFAULT_PAYLOAD_ARGS@' > "$4"
+      ;;
+    deploy/payload.json)
+      printf '%s\\n' '{"geminiDefaultLinuxAmd64":{"tag":"payload-2026.12.06-gemini-0.6.15","assets":{"manifest.json":{"sha256":"'"$(printf 'a%.0s' {1..64})"'"},"crag-license-public.pem":{"sha256":"'"$(printf 'b%.0s' {1..64})"'"}}}}' > "$4"
+      ;;
+    scripts/fetch-default-gemini.py)
+      printf '%s\\n' '# --reuse-agy --subscription-dir' > "$4"
+      ;;
+    scripts/fetch-artifact-grant.mjs)
+      printf '%s\\n' "import { validateArtifactGrantResponse } from '../src/lib/admin/artifact-grant.mjs'" > "$4"
+      ;;
+    *)
+      : > "$4"
+      ;;
+  esac
+}
+python3() {
+  if [ "$1" = "-I" ] && [[ "$2" == */scripts/fetch-default-gemini.py ]]; then
+    local staging_root="\${2%/scripts/fetch-default-gemini.py}"
+    [ -f "$staging_root/src/lib/admin/artifact-grant.mjs" ] || { echo "missing legacy admin/artifact-grant.mjs" >&2; return 1; }
+    return 42
+  fi
+  command python3 "$@"
+}
+prepare_gemini_host v2.0.139 image required
+`
+  const legacyHarnessPath = path.join(dest, 'legacy-harness.sh')
+  fs.writeFileSync(legacyHarnessPath, legacyHarness, 'utf8')
+  const legacyResult = spawnSync('bash', [legacyHarnessPath, dest, hostDir, legacyFetchedLog], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  })
+  assert.equal(legacyResult.status, 1, legacyResult.stderr)
+  const legacyFetched = fs.readFileSync(legacyFetchedLog, 'utf8').trim().split('\n')
+  assert.ok(legacyFetched.includes('src/lib/admin/artifact-grant.mjs'), legacyFetched)
+  assert.ok(!legacyFetched.includes('src/lib/gemini/artifact-grant.mjs'), legacyFetched)
 })
