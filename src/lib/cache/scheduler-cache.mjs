@@ -297,14 +297,16 @@ export class SchedulerSnapshotCache {
 
   async _writeL2(snapshot, expectedRemoteRev = null) {
     if (!this._hasRedis() || !snapshot) return false
+    if (snapshot.rev !== this.revision) return false
     try {
-      let remoteRev = expectedRemoteRev
-      if (remoteRev == null) {
-        const revRaw = await this.cache.getRaw(SCHED_REV_KEY)
-        remoteRev = revRaw != null ? Math.max(0, Number.parseInt(String(revRaw), 10) || 0) : 0
+      const revRaw = await this.cache.getRaw(SCHED_REV_KEY)
+      if (snapshot.rev !== this.revision) return false
+      const currentRemoteRev = revRaw != null ? Math.max(0, Number.parseInt(String(revRaw), 10) || 0) : 0
+      if (expectedRemoteRev != null && currentRemoteRev !== expectedRemoteRev) {
+        return false
       }
       const l2TtlMs = Math.max(this.staleTtlMs * 2, 30_000)
-      const payload = serializeSnapshotForL2(snapshot, remoteRev)
+      const payload = serializeSnapshotForL2(snapshot, currentRemoteRev)
       return await this.cache.setRaw(SCHED_SNAPSHOT_KEY, payload, l2TtlMs)
     } catch {
       return false
@@ -646,9 +648,10 @@ export class SchedulerCache {
     this.snapshotCache.onRevisionChanged(this._revision)
     this.snapshotCache._bumpRedisRevAndDeleteL2()
     if (this.cache?.invalidate) {
-      this._selfInvalidations += 1
+      const trackSelf = Boolean(this._unsubInvalidate)
+      if (trackSelf) this._selfInvalidations += 1
       this.cache.invalidate({ prefixes: [DOMAIN_PREFIX, PREFIX], broadcast }).catch(() => {
-        if (this._selfInvalidations > 0) this._selfInvalidations -= 1
+        if (trackSelf && this._selfInvalidations > 0) this._selfInvalidations -= 1
       })
     }
   }
@@ -659,9 +662,10 @@ export class SchedulerCache {
     this.snapshotCache.onRevisionChanged(this._revision)
     this.snapshotCache._bumpRedisRevAndDeleteL2()
     if (this.cache?.invalidate) {
-      this._selfInvalidations += 1
+      const trackSelf = Boolean(this._unsubInvalidate)
+      if (trackSelf) this._selfInvalidations += 1
       this.cache.invalidate({ prefixes: [PREFIX, DOMAIN_PREFIX] }).catch(() => {
-        if (this._selfInvalidations > 0) this._selfInvalidations -= 1
+        if (trackSelf && this._selfInvalidations > 0) this._selfInvalidations -= 1
       })
     }
     if (this.enableOutbox && this.pgPool) {
