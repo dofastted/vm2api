@@ -4,6 +4,11 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
+import {
+  EVIDENCE_KIND_REFUSAL,
+  EVIDENCE_KIND_SESSION_SNAPSHOT,
+  EvidenceFilesRepo,
+} from '../../src/lib/db/repos/evidence-files-repo.mjs'
 import { RefusalDeviceBlocksRepo } from '../../src/lib/db/repos/refusal-device-blocks-repo.mjs'
 import {
   archiveReferencedRefusalEvidence,
@@ -500,5 +505,108 @@ test('pruneOrphanedRefusalEvidence and PgAsync helpers ignore NULL/blank pinned 
     assert.equal(getRefusalEvidence(db, 'req_orphan_partial'), null)
     assert.ok(getRefusalEvidence(db, 'req_pinned'))
     assert.ok(getRefusalEvidence(db, 'req_active'))
+  })
+})
+
+test('EvidenceFilesRepo normalizes PG18 numeric/NOT NULL columns, defaults omitted nowIso, clamps non-integer limits, and tolerates missing table', async (t) => {
+  if (!getTestPgUrl()) {
+    t.skip('VM2API_TEST_PG_URL not set')
+    return
+  }
+  await withTempDb(async ({ db, pgPool }) => {
+    const repo = new EvidenceFilesRepo(db, { pgPool })
+    const pastIso = new Date(Date.now() - 3600_000).toISOString()
+    const futureIso = new Date(Date.now() + 3600_000).toISOString()
+
+    // 1) Omitted bytes/raw_bytes/created_at, string '0' hold, and float/NaN status survive PG18 NOT NULL & int4
+    repo.insert({
+      evidence_id: 'ev_sync_defaults',
+      kind: EVIDENCE_KIND_SESSION_SNAPSHOT,
+      request_id: 'req_ev_1',
+      session_key: 'sess_ev_1',
+      status: 429.9,
+      path: '2026/12/ev1.json.gz',
+      sha256: 'aa'.repeat(32),
+      hold: '0',
+    })
+    await repo.insertAsync({
+      evidence_id: 'ev_async_defaults',
+      kind: EVIDENCE_KIND_REFUSAL,
+      request_id: 'req_ev_2',
+      account_id: 'acc_ev_1',
+      status: Number.NaN,
+      bytes: 2048.7,
+      raw_bytes: -15,
+      path: '2026/12/ev2.json.gz',
+      sha256: 'bb'.repeat(32),
+      hold: 'false',
+      created_at: pastIso,
+      pinned_until: pastIso,
+    })
+
+    const syncRow = repo.get('ev_sync_defaults')
+    assert.equal(syncRow.bytes, 0)
+    assert.equal(syncRow.raw_bytes, 0)
+    assert.equal(syncRow.status, 429)
+    assert.equal(syncRow.hold, false)
+    assert.ok(syncRow.created_at)
+
+    const asyncRow = await repo.getAsync('ev_async_defaults')
+    assert.equal(asyncRow.bytes, 2048)
+    assert.equal(asyncRow.raw_bytes, 0)
+    assert.equal(asyncRow.status, null)
+    assert.equal(asyncRow.hold, false)
+    assert.equal(await repo.totalBytesAsync(), 2048)
+    assert.equal(repo.totalBytes(), 2048)
+
+    // 2) Omitted nowIso works across pinOne*, list*({ pinned }), listUnpinnedOldest*, listExpired*, unpin*, deleteIfUnpinned*
+    assert.equal(await repo.pinOneAsync('ev_sync_defaults', { untilIso: futureIso, reason: 'audit' }), 1)
+    const pinnedSync = repo.list({ pinned: true, limit: 2.9 })
+    const pinnedAsync = await repo.listAsync({ pinned: true, limit: 2.9 })
+    assert.deepEqual(
+      pinnedSync.map((r) => r.evidence_id),
+      ['ev_sync_defaults'],
+    )
+    assert.deepEqual(
+      pinnedAsync.map((r) => r.evidence_id),
+      ['ev_sync_defaults'],
+    )
+    // Expired pin ('ev_async_defaults' has pinned_until = pastIso) must appear in pinned: false & unpinned scanners
+    const unpinnedAsync = await repo.listAsync({ pinned: false })
+    assert.deepEqual(
+      unpinnedAsync.map((r) => r.evidence_id),
+      ['ev_async_defaults'],
+    )
+    const oldestUnpinned = await repo.listUnpinnedOldestAsync({ limit: Number.POSITIVE_INFINITY })
+    assert.deepEqual(
+      oldestUnpinned.map((r) => r.evidence_id),
+      ['ev_async_defaults'],
+    )
+    const expired = await repo.listExpiredAsync({
+      refusalCutoffIso: futureIso,
+      snapshotCutoffIso: futureIso,
+      limit: Number.POSITIVE_INFINITY,
+    })
+    assert.deepEqual(
+      expired.map((r) => r.evidence_id),
+      ['ev_async_defaults'],
+    )
+
+    assert.equal(await repo.unpinAsync({ evidenceId: 'ev_sync_defaults', by: 'admin' }), 1)
+    assert.equal(await repo.deleteIfUnpinnedAsync('ev_async_defaults'), 1)
+    assert.equal(repo.deleteIfReplaceable('ev_sync_defaults'), 1)
+
+    // 3) Missing-table tolerance across remaining read/write methods
+    await pgPool.query('DROP TABLE evidence_files')
+    assert.equal(repo.findReplaceableSnapshot('sess_ev_1'), null)
+    assert.equal(await repo.findReplaceableSnapshotAsync('sess_ev_1'), null)
+    assert.equal(repo.holdSessionSnapshots('sess_ev_1'), 0)
+    assert.equal(await repo.holdSessionSnapshotsAsync('sess_ev_1'), 0)
+    assert.equal(repo.pinOne('ev_x', { untilIso: futureIso }), 0)
+    assert.equal(await repo.pinOneAsync('ev_x', { untilIso: futureIso }), 0)
+    assert.equal(repo.unpin({ evidenceId: 'ev_x' }), 0)
+    assert.equal(await repo.unpinAsync({ evidenceId: 'ev_x' }), 0)
+    assert.equal(repo.deleteIfUnpinned('ev_x'), 0)
+    assert.equal(await repo.deleteIfUnpinnedAsync('ev_x'), 0)
   })
 })
