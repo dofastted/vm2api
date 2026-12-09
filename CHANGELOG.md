@@ -1,5 +1,20 @@
 # Changelog
 
+
+## 2.0.139 — 2026-12-10 · 池权限缓存随 `vm_pools` 变更失效、官方 CC 校验器跟随已加载的 spec（#3772、#3781 接管 #3771、#3780 接管 #3776）
+
+- **`vm_pools` / `vm_pool_members` 变更后丢弃池权限缓存**（#3772，外部作者 Niutopia；作者原头合入，我未改动）：
+  - 改前：`key-scope` 把账号池缓存在池权限缓存里（键 `vmpool:<id>`），`onDbTablesMutated` 只对 `api_key_pool_bindings`、`scheduler_pools`、`scheduler_pool_members` 清它；面板自己的写入另有钩子，但 `VmPoolsRepo` 在面板之外的写入（删槽时的 `removeVm`、`pruneUnknown`）只改 `vm_pools` / `vm_pool_members`，旧成员留在缓存里直到 TTL 到期，期间已禁用的池或已移除的成员仍可能被路由到。
+  - 改后：这两张表一变也丢弃池权限缓存。行为变化只有“这两张表一变就多清一次池权限缓存”（多一次重新加载，没有其它副作用）。
+- **官方 Claude Code 校验器改读已加载的 spec**（#3781，接管外部作者 Niutopia 的 #3771；作者提交保留，`Co-authored-by` 已带；我只加一个折行提交）：
+  - 改前：`official-cc-verifier.mjs` 静态导入 `src/config/claude-code-spec.json`，绕过 `KIN_CLAUDE_CODE_SPEC_PATH`；设了该变量时校验器与协议层读到不同的 spec，`src/config` 是宿主挂载且缺这个文件时模块加载抛 `ERR_MODULE_NOT_FOUND`、控制面起不来。
+  - 改后：改为使用 `claude-code-spec.mjs` 导出的 `CLAUDE_CODE_SPEC`，与协议层读同一份。
+- **测试**：#3780（接管 #3776）修复 `settings-ops-audit` 的 `P2-14` 在 `origin/dev` 上持续红（5/6）：`server.mjs` 已是 `import { ensureRedaction, stopRedaction }`，旧正则只认单名导入；作者放宽正则，我只把该断言折行以通过 `biome format`。#3772、#3771 的新用例都按项目约定并入现有测试文件（`cache-layer`、`strict-official-cc-verifier`），没有新增测试文件。
+- **验证**：
+  - 验证树为 `origin/dev`（v2.0.138 发版准备合并 #3783，含 #3782）合入这三个 PR（无冲突，5 个文件 +74/-4）：`npm run test:ci` 295/295；`cache-layer` 19/19（基线 18/18）、`strict-official-cc-verifier` 174/174（基线 173/173）、`settings-ops-audit` 6/6（基线 5/6）、`official-cc-bootstrap` 33/33；`impact-tests` 选出的 31 个关联测试文件逐个与基线对照：28 个完全相同（其中 13 个基线上就失败，仍引用已删除的 SQLite `createDatabase` 或 “database not opened”），3 个不同的正是新增或修复的用例。
+  - 手破 6 项全部被拦下（在 v2.0.137 之后的验证树上做；之后 dev 只多了 #3782，未触及这 5 个文件，门禁在新基线上重跑）：#3772 的 3 项（换回 dev 版 `cache/index.mjs`、去掉 `vm_pool_members`、去掉 `vm_pools`）、#3771 的 1 项（换回静态 JSON 导入）、#3776 的 2 项（`server.mjs` 导入里去掉 `ensureRedaction`、导入路径改错）。
+  - 未验证：真实控制面上“删槽后池成员立即不再被路由”的端到端过程；“`src/config` 为宿主挂载且缺 `claude-code-spec.json`”的真实部署形状（用例只覆盖“跟随覆盖路径”这一半）；多实例（蓝绿）下的跨实例失效；Node 22 容器复跑；`ph24`。
+
 ## 2.0.138 — 2026-12-10 · CRAG 6.0.10 + Claude Code 2.1.337 全流量交互式 CLI 流式出站对齐、409 漂移自动故障转移与 Worker OAuth 载荷钉选（#3782）
 
 - **CRAG 6.0.10 + Claude Code 2.1.337 全流量交互式 CLI 流式出站对齐**（#3782，配套闭源内核 `dofastted/crag#81` / `payload-2026.12.10-crag-6.0.10`）：
