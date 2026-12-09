@@ -128,3 +128,50 @@ test('async writes drop the snapshot too', async () => {
   assert.equal(repo.getOwner('env-a'), null)
   assert.ok(queries.length >= 3)
 })
+
+test('a lookup that lands while an async write is in flight does not outlive the commit', async () => {
+  const db = fakeDb()
+  let release = null
+  const pgPool = {
+    async query(sql, params) {
+      if (/^INSERT/.test(sql.trim())) {
+        await new Promise((resolve) => {
+          release = resolve
+        })
+        db.rows.set(params[0], params[1])
+        return { rowCount: 1 }
+      }
+      if (/^DELETE/.test(sql.trim())) {
+        await new Promise((resolve) => {
+          release = resolve
+        })
+        return { rowCount: db.rows.delete(params[0]) ? 1 : 0 }
+      }
+      return { rows: [] }
+    },
+  }
+  const repo = new GeminiOwnersRepo(db, { pgPool })
+  repo._resolvePgPool = () => pgPool
+  repo._now = () => 20_000
+
+  const insert = repo.setOwnerAsync('env-a', 'u1')
+  assert.equal(repo.getOwner('env-a'), null, 'before the commit the old owner is still served')
+  release()
+  await insert
+  assert.equal(repo.getOwner('env-a'), 'u1', 'the snapshot loaded during the write must be dropped at commit')
+
+  const removal = repo.removeAsync('env-a')
+  assert.equal(repo.getOwner('env-a'), 'u1')
+  release()
+  await removal
+  assert.equal(repo.getOwner('env-a'), null)
+
+  db.rows.set('env-a', 'u2')
+  const clear = repo.setOwnerAsync('env-a', '')
+  assert.equal(repo.getOwner('env-a'), null, 'snapshot from before the write still applies until commit')
+  repo._ownerSnapshotAt = 0
+  assert.equal(repo.getOwner('env-a'), 'u2')
+  release()
+  await clear
+  assert.equal(repo.getOwner('env-a'), null)
+})

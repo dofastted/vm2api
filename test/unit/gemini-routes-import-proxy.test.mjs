@@ -1822,6 +1822,11 @@ test('Gemini panel inventoryCache re-projects only the environments whose overla
   const owners = new Map()
   const inflight = new Map()
   let listCalls = 0
+  let proxyUrl = 'socks5://198.51.100.41:1080'
+  const proxyPool = {
+    snapshot: () => ({ proxies: [{ id: 'px-1', enabled: true, status: 'ok', owner_user_id: null }] }),
+    getProxyByIdWithAuth: () => ({ url: proxyUrl }),
+  }
   const mkEnv = (id) => ({
     id,
     name: id,
@@ -1842,6 +1847,7 @@ test('Gemini panel inventoryCache re-projects only the environments whose overla
     readBody: async () => ({}),
     inventorySwrMs: 10_000,
     now: () => 1_000,
+    proxyPool,
     geminiSlotPrefs: slotPrefs,
     geminiOwnersRepo: { getOwner: (id) => owners.get(id) ?? null },
     geminiScheduler: { inflightOf: (id) => inflight.get(id) ?? null },
@@ -1883,6 +1889,11 @@ test('Gemini panel inventoryCache re-projects only the environments whose overla
   const afterGlobal = await get()
   assert.notEqual(afterGlobal[0], afterOwner[0])
   assert.notEqual(afterGlobal[1], afterOwner[1])
+  // A changed proxy endpoint (same proxy id) is part of every bound environment's row.
+  proxyUrl = 'socks5://198.51.100.42:1080'
+  const afterProxy = await get()
+  assert.notEqual(afterProxy[0], afterGlobal[0])
+  assert.notEqual(afterProxy[1], afterGlobal[1])
   assert.equal(listCalls, 1, 'overlay re-projection never goes back to the host')
 
   // The incrementally rebuilt inventory equals a from-scratch projection of the same state.
