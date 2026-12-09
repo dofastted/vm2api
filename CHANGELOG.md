@@ -1,6 +1,20 @@
 # Changelog
 
 
+## 2.0.131 — 2026-12-09 · 集群节点记录创建者并按创建者筛选 VPS（#3747，接管 #3557）
+
+- **集群节点记录创建者**（#3747，接管外部作者 xidongyuandong 的 #3557）：
+  - 改前：集群“机器”页看不出每个节点是谁添加的，多个账号共用一个集群时无法按账号筛选 VPS。
+  - 改后：`cluster_nodes` 新增 `created_by_user_id`、`created_by_source`、`created_by_name` 三个**可空**列；新增节点时由**已认证的请求身份**（面板会话或主密钥）写入创建者，请求体里的 `created_by` 一律忽略；`GET /api/panel/cluster/nodes?include_created_by=1` 仅管理员可带出创建者，非管理员与普通读取不带；面板“机器”页可按创建者账号筛选（本机不进筛选、主密钥单独成桶、同名账号用 `user_id` 区分）。
+  - **影响提示**：旧节点没有创建者，显示为空；PG 多 3 个可空列（迁移 `030_cluster_node_creator.sql`，纯增量，无 `CHECK`，蓝绿守卫放行）。
+- **相对作者原版的修正**（#3747，我）：迁移编号从 `029` 改为 `030`（`029_scheduler_pool_idle_first_window.sql` 已随 #3708 在 dev 上，重复前缀会让 `applyPgMigrations` 在启动时抛错）；去掉 `created_by_source` 上的 `CHECK`（蓝绿迁移守卫判为非增量）；作者测试夹具里用 SQLite 执行 PG 迁移的 3 处改为夹具自带列声明；两个新增测试文件并入既有的 `cluster.test.mjs` 与 `model.test.ts`。
+- **提示**：开放的 #3735 也新增了 `030_*` 迁移，它合入前需要改成 `031`。
+- **验证**：
+  - 验证树为 `origin/dev` `f51eb8f7518764b1fa0d5019ab29c8ffcad24c28`（v2.0.130 发版提交）加 #3747：`cluster` 24/24、`cluster-edit-routes` 9/9、`bg-migration-guard` 40/40、`npm run test:ci` 核心集 295/295；web `tsc -b`、`prettier --check` 通过，`vitest` 集群目录 38 个用例通过；`listPgMigrationFiles` 30 个文件无重复前缀。#3747 自己的 CI（`ci`、`backend`、`web`、`pg-redis-integration`）全绿。
+  - 手破 22 项，20 项被拦下；存活的 2 项是同一道防线的两层（`parseNodeInput` 白名单与 `add()` 只用认证身份），单独去掉任一层观察不到，两层同时去掉则“请求体伪造创建者不得入库”的用例变红。
+  - 未验证：真实多节点集群的端到端、浏览器里的筛选展示、Node 22 容器复跑、`ph24`。
+
+
 ## 2.0.130 — 2026-12-09 · Gemini 429 先冷却并切号、虚拟 Gemini 池继承全局池 / 粘性设置、Gemini 节点自动权重档位（#3742，含 #3729）
 
 - **Gemini / Google 上游错误分类与切号**（#3729，作者 dofastted，经 #3742 合入）：

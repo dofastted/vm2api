@@ -601,6 +601,28 @@ test('bg-deploy.sh restarts the old leader when it stopped its jobs but did not 
   }
 })
 
+test('030_cluster_node_creator.sql adds three nullable creator columns and is blue-green additive (no CHECK)', () => {
+  const name = '030_cluster_node_creator.sql'
+  const sql = fs.readFileSync(path.join(PG_MIG_DIR, name), 'utf8')
+  const stmts = splitStatements(sql)
+  assert.equal(stmts.length, 3, 'expected one ADD COLUMN per creator column')
+  assert.doesNotMatch(sql, /\b(?:UPDATE|INSERT|DELETE|DROP|TRUNCATE)\b/i)
+  for (const col of ['created_by_user_id', 'created_by_username', 'created_by_source']) {
+    assert.match(sql, new RegExp(`ADD COLUMN IF NOT EXISTS ${col} TEXT;`), `missing nullable column ${col}`)
+  }
+  // The guard classifies ADD COLUMN ... CHECK as non-additive (bg-deploy.sh would need --restart).
+  assert.doesNotMatch(stmts.join('\n'), /\bCHECK\b/i)
+  const verdict = checkAdditive({
+    engine: 'postgres',
+    files: [{ name, sql }],
+    tableExists: () => true,
+    rowCount: () => 5_000_000,
+    indexMaxRows: 0,
+  })
+  assert.equal(verdict.additive, true, JSON.stringify(verdict.reasons))
+  assert.deepEqual(verdict.reasons, [])
+})
+
 test('028_panel_sessions.sql is strictly blue-green additive at 5M rows with no DML', () => {
   const name = '028_panel_sessions.sql'
   const sql = fs.readFileSync(path.join(PG_MIG_DIR, name), 'utf8')
