@@ -3,6 +3,8 @@
  *   - default: event: ping
  *   - official Claude Code ≥ 2.1.193: empty content_block_delta so the CLI
  *     parser does not treat comment/ping as a dead stream
+ *   - Codex on the Responses protocol: a `response.in_progress` event, because
+ *     its stream idle timeout only counts SSE events and comments are not events
  * Used only toward the client. Upstream idle is the worker interval timeout.
  *
  * `arm()` covers an upstream attempt: the first ping waits one interval so a
@@ -14,6 +16,11 @@
 
 export const CLAUDE_CODE_NOOP_DELTA_KEEPALIVE_MIN_VERSION = '2.1.193'
 export const DEFAULT_STREAM_KEEPALIVE_MS = 10_000
+
+// Codex puts its originator first in the User-Agent: `codex_cli_rs/0.x (…)`,
+// `codex-tui/…`, `codex_exec/…`, `codex_vscode/…`, `codex_chatgpt_desktop/…`,
+// `Codex Desktop/…`.
+const CODEX_USER_AGENT = /^\s*codex(?:[_-][\w-]*|\s[^/]*)?\//i
 
 const DELTA_FOR_BLOCK = Object.freeze({
   text: 'text_delta',
@@ -53,6 +60,10 @@ export function shouldUseClaudeCodeNoopDeltaKeepalive(ua = '') {
   return compareSemver(version, CLAUDE_CODE_NOOP_DELTA_KEEPALIVE_MIN_VERSION) >= 0
 }
 
+export function isCodexUserAgent(ua = '') {
+  return CODEX_USER_AGENT.test(String(ua || ''))
+}
+
 export function keepaliveDeltaTypeForContentBlock(blockType = '') {
   return DELTA_FOR_BLOCK[String(blockType || '')] || ''
 }
@@ -63,6 +74,18 @@ export function buildPingKeepalive() {
 
 export function buildCommentKeepalive() {
   return ': keepalive\n\n'
+}
+
+/**
+ * Codex ends a stream that delivers no SSE event for `stream_idle_timeout_ms`
+ * (300s by default) and retries the whole turn. Its SSE parser drops comment
+ * lines, so `: keepalive` never resets that timer, and a long silent upstream
+ * stretch (a model writing one large tool call, for example) breaks the stream
+ * even though the server is still working. Codex parses this event and ignores
+ * it, but it does reset the timer.
+ */
+export function buildResponsesInProgressKeepalive() {
+  return 'event: response.in_progress\ndata: {"type":"response.in_progress"}\n\n'
 }
 
 export function buildClaudeCodeNoopDeltaKeepalive(index, deltaType) {
@@ -138,6 +161,9 @@ export function resolveKeepaliveChunk({ protocol = 'anthropic.messages', userAge
   // rejects SSE comment lines (`: keepalive`) as invalid stream chunks and
   // immediately aborts the stream (HTTP 499 gemini_inference_cancelled).
   if (isGoogleGeminiProtocol(protocol)) return ''
+  if (String(protocol || '') === 'openai.responses' && isCodexUserAgent(userAgent)) {
+    return buildResponsesInProgressKeepalive()
+  }
   if (String(protocol || '') !== 'anthropic.messages') return buildCommentKeepalive()
   if (
     shouldUseClaudeCodeNoopDeltaKeepalive(userAgent) &&
