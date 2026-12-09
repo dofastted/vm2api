@@ -3,6 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
+import { readFileSync } from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
 import os from 'node:os'
@@ -34,6 +35,10 @@ import { tarBuffer } from '../../src/lib/cluster/tar.mjs'
 import { getTestPgUrl, openTestDatabase } from '../lib/pg-test-db.mjs'
 
 const { Server, utils } = ssh2
+const nodeCreatorMigration = readFileSync(
+  new URL('../../src/lib/db/pg/pg-migrations/029_cluster_node_creator.sql', import.meta.url),
+  'utf8',
+)
 
 function frame(kind, text) {
   const payload = Buffer.from(text)
@@ -374,6 +379,7 @@ test('ClusterNodesRepo caches directLinks in memory, isolates clones, and invali
       updated_at TEXT NOT NULL
     );
   `)
+  db.exec(nodeCreatorMigration)
   const repo = new ClusterNodesRepo(db)
   repo.insert({
     id: 'node-a',
@@ -465,6 +471,7 @@ test('ClusterNodesRepo _loadDirectLinksCacheAsync does not backfill stale rows a
       updated_at TEXT NOT NULL
     );
   `)
+  db.exec(nodeCreatorMigration)
   let releaseFirstRead
   let selectCalls = 0
   let currentRows = [{ node_id: 'node-a', address: '127.0.0.1', port: 2443, token: 'old-tok', cert_sha256: null }]
@@ -742,6 +749,7 @@ test('ClusterManager.listAsync and GET /nodes use single-query pgPool reads with
       updated_at TEXT NOT NULL
     );
   `)
+  db.exec(nodeCreatorMigration)
   const nodeRows = [
     {
       id: 'node-lin',

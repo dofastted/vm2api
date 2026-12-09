@@ -18,14 +18,64 @@ function harness(manager) {
     ok: (data) => ({ ok: true, data }),
   })
   return {
-    async request(method, pathname, body) {
+    async request(method, pathname, body, identity = {}) {
       const req = Readable.from([Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))])
-      req.method = method
+      Object.assign(req, identity, { method })
       await routes.handle(req, {}, new URL(pathname, 'http://localhost'))
       return response
     },
   }
 }
+
+test('VPS creation takes its creator from the authenticated request', async () => {
+  const body = { username: 'ssh-user', created_by: { user_id: 'submitted-id' } }
+  const creators = []
+  const app = harness({
+    add(input, creator) {
+      assert.equal(input.username, 'ssh-user')
+      creators.push(creator)
+      return { id: 'node-a', created_by: creator }
+    },
+  })
+  for (const identity of [
+    { panelRole: 'admin', panelUser: 'operator', panelUserId: 'verified-id' },
+    { apiKeyKind: 'master' },
+    { panelRole: 'admin', panelUser: 'env-operator' },
+  ]) {
+    const result = await app.request('POST', '/api/panel/cluster/nodes', body, identity)
+    assert.equal(result.status, 201)
+  }
+  assert.deepEqual(creators, [
+    { source: 'session', user_id: 'verified-id', username: 'operator' },
+    { source: 'master_key', user_id: null, username: null },
+    { source: 'session', user_id: null, username: 'env-operator' },
+  ])
+})
+
+test('the administrator creator projection is isolated from the shared VPS list cache', async () => {
+  const creator = { source: 'session', user_id: 'operator-id', username: 'operator' }
+  const loadOptions = []
+  const app = harness({
+    listAsync({ includeCreatedBy }) {
+      loadOptions.push(includeCreatedBy)
+      return [{ id: 'node-a', ...(includeCreatedBy ? { created_by: creator } : {}) }]
+    },
+  })
+  const endpoint = '/api/panel/cluster/nodes'
+  const withCreator = `${endpoint}?include_created_by=1`
+  const admin = { panelRole: 'admin', panelUser: 'operator', panelUserId: 'operator-id' }
+  const readOnly = { panelRole: 'super', panelUser: 'reader' }
+
+  assert.deepEqual((await app.request('GET', withCreator, {}, admin)).body.data.items, [
+    { id: 'node-a', created_by: creator },
+  ])
+  assert.equal((await app.request('GET', withCreator, {}, readOnly)).status, 403)
+  assert.deepEqual((await app.request('GET', endpoint, {}, readOnly)).body.data.items, [{ id: 'node-a' }])
+  assert.deepEqual((await app.request('GET', withCreator, {}, admin)).body.data.items, [
+    { id: 'node-a', created_by: creator },
+  ])
+  assert.deepEqual(loadOptions, [true, false])
+})
 
 test('node PATCH awaits the update and returns only its public view', async () => {
   const patch = { label: 'Worker A', expected_updated_at: '2026-10-18T00:00:00.000Z' }
