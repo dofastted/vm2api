@@ -21,6 +21,7 @@ import {
   normalizeProviderScope,
   POOL_LOCKED_DEFAULTS,
   poolToDraft,
+  resolveGlobalStickyPoolDefaults,
   secondsToTtlParts,
   SYSTEM_PROMPT_MAX_BYTES,
   ttlPartsToSeconds,
@@ -141,6 +142,51 @@ describe('v4 locked defaults & provider prompt lock', () => {
         })
       ).system_prompt_preset
     ).toBe('official_full')
+  })
+
+  it('inherits global routing.sticky defaults for new pool drafts while clamping to pool TTL bounds', () => {
+    expect(resolveGlobalStickyPoolDefaults(null)).toEqual({
+      machine_sticky_enabled: true,
+      machine_ttl_seconds: 604800,
+      session_sticky_enabled: true,
+      session_ttl_seconds: 86400,
+    })
+
+    const customSticky = resolveGlobalStickyPoolDefaults({
+      sticky: {
+        enabled: false,
+        machine_enabled: true,
+        machine_ttl_seconds: 172800,
+        session_ttl_seconds: 7200,
+        ttl_seconds: 86400,
+      },
+    })
+    expect(customSticky).toEqual({
+      machine_sticky_enabled: true,
+      machine_ttl_seconds: 172800,
+      session_sticky_enabled: false,
+      session_ttl_seconds: 7200,
+    })
+
+    const draftFromGlobal = createDefaultPoolDraft(customSticky)
+    expect(draftFromGlobal.machine_sticky_enabled).toBe(true)
+    expect(draftFromGlobal.machine_ttl_seconds).toBe(172800)
+    expect(draftFromGlobal.session_sticky_enabled).toBe(false)
+    expect(draftFromGlobal.session_ttl_seconds).toBe(7200)
+
+    const legacyAliases = resolveGlobalStickyPoolDefaults({
+      sticky: {
+        enabled: false,
+        device_ttl_seconds: 10,
+        ttl_seconds: 9999999,
+      },
+    })
+    expect(legacyAliases).toEqual({
+      machine_sticky_enabled: false,
+      machine_ttl_seconds: 60,
+      session_sticky_enabled: false,
+      session_ttl_seconds: 604800,
+    })
   })
 
   it('locks openai and google (including gemini alias) pools to passthrough', () => {

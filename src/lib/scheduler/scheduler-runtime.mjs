@@ -3357,7 +3357,12 @@ export class SchedulerRuntime {
     const virtualQueueMax = clampInt(poolRouting.queue_max, 1, 999, 50)
     const stickyRouting = routing.sticky && typeof routing.sticky === 'object' ? routing.sticky : {}
     const virtualSessionStickyEnabled = stickyRouting.enabled !== false
-    const virtualSessionStickyTtl = clampInt(stickyRouting.ttl_seconds, 60, 604_800, 86_400)
+    const virtualSessionStickyTtl = clampInt(
+      stickyRouting.session_ttl_seconds ?? stickyRouting.ttl_seconds,
+      60,
+      604_800,
+      86_400,
+    )
     const virtualMachineStickyEnabled =
       stickyRouting.machine_enabled !== undefined ? Boolean(stickyRouting.machine_enabled) : virtualSessionStickyEnabled
     const virtualMachineStickyTtl = clampInt(
