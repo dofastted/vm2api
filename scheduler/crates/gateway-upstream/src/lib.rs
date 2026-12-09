@@ -4489,7 +4489,7 @@ mod tests {
             assert_eq!(r1.request_id, "req_gem_429_1");
             assert_eq!(r1.status, Some(503));
             assert_eq!(r1.upstream_status, Some(429));
-            assert_eq!(r1.error_code.as_deref(), Some("rate_limited_429"));
+            assert_eq!(r1.error_code.as_deref(), Some("gemini_rate_limit_429"));
             assert_eq!(r1.group_id, Some(9));
 
             let r2 = &usage_rows[1];
