@@ -73,7 +73,11 @@ use gateway_platform::cc_native::{
 use gateway_platform::codex_oauth::{
     CodexKernelEnvelopeConfig, CodexOAuthBuilder, ResponsesUpstreamEventDecoder,
 };
-use gateway_platform::gemini_native::{GeminiNativeBuilder, GeminiUpstreamEventDecoder};
+use gateway_platform::gemini_native::{
+    GeminiNativeBuilder, GeminiObservedToolCall, GeminiProviderResultMeta,
+    GeminiUpstreamEventDecoder, derive_scoped_gemini_conversation_id,
+    is_valid_gemini_conversation_id,
+};
 use gateway_platform::{DecodeError, PlatformBuilder, UnfitFeatureKey, UpstreamEventDecoder};
 use gateway_proto::health_probe::{
     HEALTH_VIA_CACHE, HealthProbeProtocol, decide_health_probe_intercept,
@@ -126,7 +130,8 @@ use gateway_sanitize::gemini_waf::{GeminiWafConfig, GeminiWafPreSanitizer};
 use gateway_sanitize::redactor::{NativeRedactor, RedactorConfig, SseRedactionRestorer};
 use gateway_store::{
     ApiEndpointRecord, ApiKeyAuthRecord, BillingDelta, FleetSnapshotStore, InflightMeta, LogSink,
-    NO_ELIGIBLE_NODE_SENTINEL, RequestAttemptRow, RiskPrincipal, UsageLogRow,
+    NO_ELIGIBLE_NODE_SENTINEL, RequestAttemptRow, RiskPrincipal, ToolContinuationRecord,
+    UsageLogRow,
 };
 use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{HeaderMap, StatusCode};
@@ -586,6 +591,556 @@ fn append_collected_blocks_to_items(items: &mut Vec<FlatItem>, blocks: &[FlatBlo
 }
 
 // ============================================================================
+// Gemini Tool-Continuation Binding Store (`tool_call_id` & `conversation_id`)
+// ============================================================================
+
+const GEMINI_TOOL_CONTINUATION_TTL: Duration = Duration::from_secs(30 * 60);
+const GEMINI_TOOL_CONTINUATION_MAX: usize = 2048;
+
+/// Sticky tool-continuation binding recorded when CRAGGemini emits tool call(s)
+/// with `awaiting_tool_results: true`. Lets subsequent zero-token local tool-drain
+/// turns reuse the exact account/conversation and fold back into `parent_request_id`
+/// (SSOT parity with `src/lib/gemini/scheduler.mjs`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GeminiToolContinuationEntry {
+    pub account_id: CompactString,
+    pub conversation_id: String,
+    pub session_id: Option<CompactString>,
+    pub parent_request_id: String,
+    pub updated_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct StoredContinuation {
+    entry: GeminiToolContinuationEntry,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct GeminiToolContinuationInner {
+    next_seq: u64,
+    by_call_id: HashMap<String, StoredContinuation>,
+    by_call_id_order: VecDeque<(String, u64)>,
+    by_conv_id: HashMap<String, StoredContinuation>,
+    by_conv_id_order: VecDeque<(String, u64)>,
+}
+
+impl GeminiToolContinuationInner {
+    fn bump_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    fn prune_map(
+        map: &mut HashMap<String, StoredContinuation>,
+        order: &mut VecDeque<(String, u64)>,
+        now: Instant,
+    ) {
+        while let Some((key, seq)) = order.front() {
+            match map.get(key) {
+                None => {
+                    order.pop_front();
+                }
+                Some(stored) if stored.seq != *seq => {
+                    order.pop_front();
+                }
+                Some(stored)
+                    if now.duration_since(stored.entry.updated_at)
+                        > GEMINI_TOOL_CONTINUATION_TTL
+                        || map.len() > GEMINI_TOOL_CONTINUATION_MAX =>
+                {
+                    let (k, _) = order.pop_front().unwrap();
+                    map.remove(&k);
+                }
+                Some(_) => break,
+            }
+        }
+    }
+
+    fn upsert(
+        map: &mut HashMap<String, StoredContinuation>,
+        order: &mut VecDeque<(String, u64)>,
+        key: String,
+        entry: GeminiToolContinuationEntry,
+        seq: u64,
+        now: Instant,
+    ) {
+        map.insert(key.clone(), StoredContinuation { entry, seq });
+        order.push_back((key, seq));
+        Self::prune_map(map, order, now);
+    }
+}
+
+#[derive(Default)]
+pub struct GeminiToolContinuationStore {
+    inner: Mutex<GeminiToolContinuationInner>,
+}
+
+impl GeminiToolContinuationStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn resolve_by_call_ids(&self, call_ids: &[String]) -> Option<GeminiToolContinuationEntry> {
+        if call_ids.is_empty() {
+            return None;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return None;
+        };
+        let now = Instant::now();
+        for raw in call_ids {
+            let key = raw.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let expired = guard.by_call_id.get(key).is_some_and(|s| {
+                now.duration_since(s.entry.updated_at) > GEMINI_TOOL_CONTINUATION_TTL
+            });
+            if expired {
+                guard.by_call_id.remove(key);
+                continue;
+            }
+            if guard.by_call_id.contains_key(key) {
+                let seq = guard.bump_seq();
+                let mut entry = guard.by_call_id.get(key).unwrap().entry.clone();
+                entry.updated_at = now;
+                let entry_ret = entry.clone();
+                let g = &mut *guard;
+                GeminiToolContinuationInner::upsert(
+                    &mut g.by_call_id,
+                    &mut g.by_call_id_order,
+                    key.to_owned(),
+                    entry,
+                    seq,
+                    now,
+                );
+                return Some(entry_ret);
+            }
+        }
+        None
+    }
+
+    pub fn resolve_by_conv_id(&self, conv_id: &str) -> Option<GeminiToolContinuationEntry> {
+        let key = conv_id.trim();
+        if !is_valid_gemini_conversation_id(key) {
+            return None;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return None;
+        };
+        let now = Instant::now();
+        let expired = guard
+            .by_conv_id
+            .get(key)
+            .is_some_and(|s| now.duration_since(s.entry.updated_at) > GEMINI_TOOL_CONTINUATION_TTL);
+        if expired {
+            guard.by_conv_id.remove(key);
+            return None;
+        }
+        if guard.by_conv_id.contains_key(key) {
+            let seq = guard.bump_seq();
+            let mut entry = guard.by_conv_id.get(key).unwrap().entry.clone();
+            entry.updated_at = now;
+            let entry_ret = entry.clone();
+            let g = &mut *guard;
+            GeminiToolContinuationInner::upsert(
+                &mut g.by_conv_id,
+                &mut g.by_conv_id_order,
+                key.to_owned(),
+                entry,
+                seq,
+                now,
+            );
+            return Some(entry_ret);
+        }
+        None
+    }
+
+    pub fn record(
+        &self,
+        account_id: &str,
+        conversation_id: &str,
+        session_id: Option<&str>,
+        parent_request_id: &str,
+        tool_calls: &[GeminiObservedToolCall],
+        consumed_call_ids: &[String],
+    ) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        for consumed in consumed_call_ids {
+            let key = consumed.trim();
+            if !key.is_empty() {
+                guard.by_call_id.remove(key);
+            }
+        }
+        let acct = account_id.trim();
+        let conv = conversation_id.trim();
+        if acct.is_empty() || !is_valid_gemini_conversation_id(conv) {
+            return;
+        }
+        let now = Instant::now();
+        let entry = GeminiToolContinuationEntry {
+            account_id: CompactString::from(acct),
+            conversation_id: conv.to_owned(),
+            session_id: session_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(CompactString::from),
+            parent_request_id: parent_request_id.trim().to_owned(),
+            updated_at: now,
+        };
+        let conv_seq = guard.bump_seq();
+        {
+            let g = &mut *guard;
+            GeminiToolContinuationInner::upsert(
+                &mut g.by_conv_id,
+                &mut g.by_conv_id_order,
+                conv.to_owned(),
+                entry.clone(),
+                conv_seq,
+                now,
+            );
+        }
+        for tc in tool_calls {
+            let client_id = tc.call_id.trim();
+            if !client_id.is_empty() {
+                let seq = guard.bump_seq();
+                let g = &mut *guard;
+                GeminiToolContinuationInner::upsert(
+                    &mut g.by_call_id,
+                    &mut g.by_call_id_order,
+                    client_id.to_owned(),
+                    entry.clone(),
+                    seq,
+                    now,
+                );
+            }
+            if let Some(raw_id) = tc.raw_call_id.as_deref().map(str::trim) {
+                if !raw_id.is_empty() && raw_id != client_id {
+                    let seq = guard.bump_seq();
+                    let g = &mut *guard;
+                    GeminiToolContinuationInner::upsert(
+                        &mut g.by_call_id,
+                        &mut g.by_call_id_order,
+                        raw_id.to_owned(),
+                        entry.clone(),
+                        seq,
+                        now,
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn clear(&self, conversation_ids: &[&str], call_ids: &[String]) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        for id in call_ids {
+            let key = id.trim();
+            if !key.is_empty() {
+                guard.by_call_id.remove(key);
+            }
+        }
+        for cid in conversation_ids {
+            let key = cid.trim();
+            if !key.is_empty() {
+                guard.by_conv_id.remove(key);
+            }
+        }
+    }
+}
+
+/// Extracts trailing tool-result call IDs (after the last assistant/model turn) across all
+/// 4 client wire protocols, plus `has_trailing_tool_results` (true even when a Gemini
+/// `functionResponse` omits an explicit `id` so `by_conv_id` fallback still activates).
+fn extract_trailing_tool_result_call_ids(proto: WireProtocol, body: &Value) -> (Vec<String>, bool) {
+    let mut rev_chunks: Vec<Vec<String>> = Vec::new();
+    let mut has_trailing = false;
+
+    match proto {
+        WireProtocol::Anthropic => {
+            if let Some(messages) = body.get("messages").and_then(Value::as_array) {
+                for msg in messages.iter().rev() {
+                    if msg.get("role").and_then(Value::as_str) == Some("assistant") {
+                        break;
+                    }
+                    let mut chunk = Vec::new();
+                    if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                        for block in blocks {
+                            if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                                has_trailing = true;
+                                if let Some(id) = block
+                                    .get("tool_use_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    chunk.push(id.to_owned());
+                                }
+                            }
+                        }
+                    }
+                    if !chunk.is_empty() {
+                        rev_chunks.push(chunk);
+                    }
+                }
+            }
+        }
+        WireProtocol::OpenAiChat => {
+            if let Some(messages) = body.get("messages").and_then(Value::as_array) {
+                for msg in messages.iter().rev() {
+                    let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+                    if role == "assistant" {
+                        break;
+                    }
+                    if role == "tool" {
+                        has_trailing = true;
+                        if let Some(id) = msg
+                            .get("tool_call_id")
+                            .or_else(|| msg.get("id"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            rev_chunks.push(vec![id.to_owned()]);
+                        }
+                    }
+                }
+            }
+        }
+        WireProtocol::OpenAiResponses => {
+            if let Some(input) = body.get("input").and_then(Value::as_array) {
+                for item in input.iter().rev() {
+                    let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                    let item_role = item.get("role").and_then(Value::as_str).unwrap_or("");
+                    if item_role == "assistant"
+                        || item_type.ends_with("_call")
+                        || item_type == "reasoning"
+                    {
+                        break;
+                    }
+                    if item_type.ends_with("_call_output") {
+                        has_trailing = true;
+                        if let Some(id) = item
+                            .get("call_id")
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            rev_chunks.push(vec![id.to_owned()]);
+                        }
+                    }
+                }
+            }
+        }
+        WireProtocol::Gemini => {
+            if let Some(contents) = body.get("contents").and_then(Value::as_array) {
+                for turn in contents.iter().rev() {
+                    if turn.get("role").and_then(Value::as_str) == Some("model") {
+                        break;
+                    }
+                    let mut chunk = Vec::new();
+                    if let Some(parts) = turn.get("parts").and_then(Value::as_array) {
+                        for part in parts {
+                            if let Some(fr) =
+                                part.get("functionResponse").and_then(Value::as_object)
+                            {
+                                has_trailing = true;
+                                if let Some(id) = fr
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    chunk.push(id.to_owned());
+                                }
+                            }
+                        }
+                    }
+                    if !chunk.is_empty() {
+                        rev_chunks.push(chunk);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for chunk in rev_chunks.into_iter().rev() {
+        for id in chunk {
+            if seen.insert(id.clone()) {
+                out.push(id);
+            }
+        }
+    }
+    (out, has_trailing)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GeminiTurnLogAction {
+    Normal,
+    MergeIntoParent {
+        parent_request_id: String,
+        conversation_id: Option<String>,
+        tools: Vec<String>,
+    },
+    SkipLog,
+}
+
+fn clear_gemini_continuation_ids(
+    store: &GeminiToolContinuationStore,
+    reported_conv_id: Option<&str>,
+    outbound_conv_id: Option<&str>,
+    consumed_call_ids: &[String],
+) {
+    let mut conv_ids: Vec<&str> = Vec::with_capacity(2);
+    if let Some(c) = reported_conv_id.map(str::trim).filter(|s| !s.is_empty()) {
+        conv_ids.push(c);
+    }
+    if let Some(c) = outbound_conv_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if !conv_ids.contains(&c) {
+            conv_ids.push(c);
+        }
+    }
+    store.clear(&conv_ids, consumed_call_ids);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_gemini_tool_continuation(
+    store: &GeminiToolContinuationStore,
+    target_channel: TargetChannel,
+    is_gemini_compact: bool,
+    account_id: &str,
+    request_id: &str,
+    session_id: Option<&str>,
+    outbound_conversation_id: Option<&str>,
+    attempt_continuation_binding: Option<&GeminiToolContinuationEntry>,
+    continuation_call_ids: &[String],
+    has_trailing_tool_results: bool,
+    provider_meta: Option<&GeminiProviderResultMeta>,
+    observed_tool_calls: &[GeminiObservedToolCall],
+    usage: &FlatUsage,
+) -> GeminiTurnLogAction {
+    if target_channel != TargetChannel::GeminiCrag || is_gemini_compact {
+        return GeminiTurnLogAction::Normal;
+    }
+
+    let reported_conv_id = provider_meta
+        .and_then(|m| m.conversation_id.as_deref())
+        .map(str::trim)
+        .filter(|s| is_valid_gemini_conversation_id(s))
+        .or_else(|| {
+            outbound_conversation_id
+                .map(str::trim)
+                .filter(|s| is_valid_gemini_conversation_id(s))
+        });
+
+    let effective_binding: Option<GeminiToolContinuationEntry> =
+        attempt_continuation_binding.cloned().or_else(|| {
+            if has_trailing_tool_results {
+                reported_conv_id.and_then(|cid| store.resolve_by_conv_id(cid))
+            } else {
+                None
+            }
+        });
+
+    let cache_creation = usage.cache_creation_input_tokens.unwrap_or(
+        usage.cache_creation_5m_tokens.unwrap_or(0) + usage.cache_creation_1h_tokens.unwrap_or(0),
+    );
+    let total_used_tokens = usage.input_tokens.unwrap_or(0)
+        + usage.output_tokens.unwrap_or(0)
+        + usage.cache_read_input_tokens.unwrap_or(0)
+        + cache_creation
+        + usage.reasoning_tokens.unwrap_or(0);
+
+    let awaiting_tool_results = provider_meta.is_some_and(|m| m.awaiting_tool_results);
+    let explicit_local_tool_drain = provider_meta.is_some_and(|m| m.local_tool_drain);
+    let has_provider_model_version = provider_meta
+        .and_then(|m| m.provider_model_version.as_deref())
+        .is_some_and(|s| !s.trim().is_empty());
+
+    // Exact SSOT parity with `src/lib/gemini/scheduler.mjs:6562-6575` (#2435 included).
+    let is_local_tool_drain = effective_binding
+        .as_ref()
+        .is_some_and(|b| b.account_id.as_str() == account_id)
+        && awaiting_tool_results
+        && !observed_tool_calls.is_empty()
+        && total_used_tokens == 0
+        && (explicit_local_tool_drain || !has_provider_model_version);
+
+    let effective_parent_request_id = if is_local_tool_drain {
+        effective_binding
+            .as_ref()
+            .map(|b| b.parent_request_id.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+    } else {
+        request_id
+    };
+
+    if awaiting_tool_results && !observed_tool_calls.is_empty() {
+        if let Some(conv_id) = reported_conv_id {
+            let effective_sid = session_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    effective_binding
+                        .as_ref()
+                        .and_then(|b| b.session_id.as_deref())
+                });
+            store.record(
+                account_id,
+                conv_id,
+                effective_sid,
+                effective_parent_request_id,
+                observed_tool_calls,
+                continuation_call_ids,
+            );
+        } else {
+            clear_gemini_continuation_ids(
+                store,
+                reported_conv_id,
+                outbound_conversation_id,
+                continuation_call_ids,
+            );
+        }
+    } else {
+        clear_gemini_continuation_ids(
+            store,
+            reported_conv_id,
+            outbound_conversation_id,
+            continuation_call_ids,
+        );
+    }
+
+    if !is_local_tool_drain {
+        return GeminiTurnLogAction::Normal;
+    }
+
+    if effective_parent_request_id.is_empty() {
+        return GeminiTurnLogAction::SkipLog;
+    }
+
+    let tools: Vec<String> = observed_tool_calls
+        .iter()
+        .filter_map(|tc| {
+            let trimmed = tc.name.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
+        .collect();
+    GeminiTurnLogAction::MergeIntoParent {
+        parent_request_id: effective_parent_request_id.to_owned(),
+        conversation_id: reported_conv_id.map(ToOwned::to_owned),
+        tools,
+    }
+}
+
+// ============================================================================
 // SSE Line Framer (UTF-8 Safe Across Arbitrary Byte Splits)
 // ============================================================================
 
@@ -738,6 +1293,20 @@ impl AnyUpstreamDecoder {
         match self {
             Self::Anthropic(d) => d.usage_iterations(),
             _ => None,
+        }
+    }
+
+    fn gemini_provider_result_meta(&self) -> Option<&GeminiProviderResultMeta> {
+        match self {
+            Self::Gemini(d) => Some(d.provider_result_meta()),
+            _ => None,
+        }
+    }
+
+    fn gemini_observed_tool_calls(&self) -> &[GeminiObservedToolCall] {
+        match self {
+            Self::Gemini(d) => d.observed_tool_calls(),
+            _ => &[],
         }
     }
 }
@@ -4004,8 +4573,8 @@ impl FailoverRunner {
             .or_else(|| facts.session_key.clone());
         let effective_session_id_source = sched_identity.session_id_source;
         let effective_parent_session_id = sched_identity.parent_session_id;
-        let is_ephemeral_probe = sched_identity.is_ephemeral_probe;
-        let has_stable_scheduler_session = sched_identity.has_stable_session;
+        let mut is_ephemeral_probe = sched_identity.is_ephemeral_probe;
+        let mut has_stable_scheduler_session = sched_identity.has_stable_session;
         // Collapse `resp_1 -> resp_2 -> resp_3` `previous_response_id` chains back to the root session.
         if effective_session_id_source.as_deref() == Some("explicit") {
             if let Some(prev_id) = effective_pre_session_id
@@ -4016,6 +4585,32 @@ impl FailoverRunner {
                     effective_pre_session_id = Some(root_sid);
                 }
             }
+        }
+        // Resolve Gemini tool-continuation binding BEFORE `AcquireRequest` so tool-result
+        // turns reuse the bound sticky `session_id` and stay on the same CRAGGemini account.
+        let is_pre_gemini_compact = ctx.endpoint_kind
+            == InboundEndpointKind::OpenAiResponsesCompact
+            || has_compact_header(&ctx.headers);
+        let (continuation_call_ids, has_trailing_tool_results) =
+            if model_family == ModelFamily::Gemini && !is_pre_gemini_compact {
+                extract_trailing_tool_result_call_ids(inbound_proto, &inbound_body_json)
+            } else {
+                (Vec::new(), false)
+            };
+        let direct_continuation_binding = if !continuation_call_ids.is_empty() {
+            self.gemini_tool_continuations()
+                .resolve_by_call_ids(&continuation_call_ids)
+        } else {
+            None
+        };
+        if let Some(ref binding) = direct_continuation_binding {
+            if let Some(ref sid) = binding.session_id {
+                if !sid.is_empty() {
+                    effective_pre_session_id = Some(sid.clone());
+                    has_stable_scheduler_session = true;
+                }
+            }
+            is_ephemeral_probe = false;
         }
 
         let gemini_prefix_seed = if model_family == ModelFamily::Gemini {
@@ -4874,6 +5469,51 @@ impl FailoverRunner {
                     extra.insert("body_is_compact".to_owned(), Value::Bool(body_is_compact));
                 }
 
+                // Resolve account-scoped CRAGGemini tool-continuation binding and pin exact `conversation_id`.
+                let attempt_continuation_binding =
+                    if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+                        direct_continuation_binding
+                            .as_ref()
+                            .filter(|b| b.account_id == slot_ctx.account_id)
+                            .cloned()
+                            .or_else(|| {
+                                if !has_trailing_tool_results {
+                                    return None;
+                                }
+                                let seed = facts
+                                    .session_key
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| {
+                                        effective_pre_session_id
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                    })?;
+                                let scoped_conv_id = derive_scoped_gemini_conversation_id(
+                                    gemini_owner_scope_str.as_deref(),
+                                    Some(origin_pool_id.as_str()),
+                                    (!ctx.api_key.id.is_empty()).then_some(ctx.api_key.id.as_str()),
+                                    slot_ctx.account_id.as_str(),
+                                    seed,
+                                );
+                                self.gemini_tool_continuations()
+                                    .resolve_by_conv_id(&scoped_conv_id)
+                                    .filter(|b| b.account_id == slot_ctx.account_id)
+                            })
+                    } else {
+                        None
+                    };
+                if let Some(ref binding) = attempt_continuation_binding {
+                    let extra = &mut draft.passthrough_mut().extra_fields;
+                    extra.insert(
+                        "gemini_continuation_conversation_id".to_owned(),
+                        Value::String(binding.conversation_id.clone()),
+                    );
+                    extra.remove("is_ephemeral_probe");
+                }
+
                 let prefix_session_seed = if is_gemini_compact {
                     None
                 } else {
@@ -5218,6 +5858,18 @@ impl FailoverRunner {
                                     break;
                                 }
                                 UnifiedAttemptFailureAction::ReturnImmediate(resp) => {
+                                    if target_channel == TargetChannel::GeminiCrag
+                                        && !is_gemini_compact
+                                    {
+                                        clear_gemini_continuation_ids(
+                                            self.gemini_tool_continuations(),
+                                            None,
+                                            attempt_continuation_binding
+                                                .as_ref()
+                                                .map(|b| b.conversation_id.as_str()),
+                                            &continuation_call_ids,
+                                        );
+                                    }
                                     return Ok(UnifiedExecutionOutcome::Immediate(resp));
                                 }
                             }
@@ -6005,7 +6657,7 @@ impl FailoverRunner {
                                 .map(str::to_owned)
                                 .or(req_service_tier);
                             let total_ms = started_at.elapsed().as_millis() as i64;
-                            let rendered = render_nonstream_for_endpoint(
+                            let mut rendered = render_nonstream_for_endpoint(
                                 &ctx.endpoint_kind,
                                 &collected,
                                 up_service_tier.as_deref(),
@@ -6015,58 +6667,117 @@ impl FailoverRunner {
                                     e.to_string(),
                                 ))
                             })?;
-                            let response_capture = log_cfg.is_debug().then(|| {
-                                DebugResponseCapture::from_bytes(
-                                    rendered.status.as_u16(),
-                                    &rendered.headers,
-                                    &rendered.body,
-                                    log_cfg.max_debug_body_chars,
-                                )
-                            });
-                            self.record_unified_usage_and_billing(
-                                &ctx,
-                                &facts.requested_model,
-                                &upstream_model,
-                                &node.node_id,
-                                &slot_ctx.account_id,
+                            let effective_outbound_session_id = decoder
+                                .gemini_provider_result_meta()
+                                .and_then(|m| m.conversation_id.as_deref())
+                                .and_then(|s| session_id_for_log(Some(s)))
+                                .or_else(|| attempt_outbound_session_id.clone());
+                            let gemini_log_action = finalize_gemini_tool_continuation(
+                                self.gemini_tool_continuations(),
                                 target_channel,
+                                is_gemini_compact,
+                                slot_ctx.account_id.as_str(),
+                                ctx.request_id.as_str(),
+                                Some(session_id.as_str()),
+                                effective_outbound_session_id.as_deref(),
+                                attempt_continuation_binding.as_ref(),
+                                &continuation_call_ids,
+                                has_trailing_tool_results,
+                                decoder.gemini_provider_result_meta(),
+                                decoder.gemini_observed_tool_calls(),
                                 &collected.usage,
-                                &extra_billing,
-                                false,
-                                effective_cache_ttl,
-                                effective_fast_mode,
-                                eff_service_tier.as_deref(),
-                                total_ms,
-                                jev_state.as_deref(),
-                                UnifiedUsageLogMeta {
-                                    client_session_id: facts.session_key.clone(),
-                                    scheduler_session_id: effective_pre_session_id
-                                        .as_ref()
-                                        .map(|s| s.to_string()),
-                                    outbound_session_id: attempt_outbound_session_id.clone(),
-                                    inbound_device_id: effective_device_id
-                                        .as_ref()
-                                        .map(|s| s.to_string()),
-                                    reasoning_effort: attempt_reasoning_effort.clone(),
-                                    has_tools: attempt_has_tools,
-                                    attempt_count: attempt_idx as i32,
-                                    attempt_no: total_hops as i32,
-                                    selection_reason: attempt_selection_reason.clone(),
-                                    attempt_started_ms: Some(hop_started_ms),
-                                    queue_wait_ms: attempt_queue_wait_ms,
-                                    scheduling_ms: attempt_scheduling_ms,
-                                    stop_reason: flat_stop_reason_to_log(&collected.stop_reason),
-                                    first_byte_ms: Some(total_ms),
-                                    first_token_ms: Some(total_ms),
-                                    generation_ms: None,
-                                    final_state: "verified",
-                                    error_code: None,
-                                    log_cfg,
-                                    outbound_capture: attempt_outbound_capture,
-                                    response_capture,
-                                },
-                            )
-                            .await;
+                            );
+                            match gemini_log_action {
+                                GeminiTurnLogAction::Normal => {
+                                    let response_capture = log_cfg.is_debug().then(|| {
+                                        DebugResponseCapture::from_bytes(
+                                            rendered.status.as_u16(),
+                                            &rendered.headers,
+                                            &rendered.body,
+                                            log_cfg.max_debug_body_chars,
+                                        )
+                                    });
+                                    self.record_unified_usage_and_billing(
+                                        &ctx,
+                                        &facts.requested_model,
+                                        &upstream_model,
+                                        &node.node_id,
+                                        &slot_ctx.account_id,
+                                        target_channel,
+                                        &collected.usage,
+                                        &extra_billing,
+                                        false,
+                                        effective_cache_ttl,
+                                        effective_fast_mode,
+                                        eff_service_tier.as_deref(),
+                                        total_ms,
+                                        jev_state.as_deref(),
+                                        UnifiedUsageLogMeta {
+                                            client_session_id: facts.session_key.clone(),
+                                            scheduler_session_id: effective_pre_session_id
+                                                .as_ref()
+                                                .map(|s| s.to_string()),
+                                            outbound_session_id: effective_outbound_session_id,
+                                            inbound_device_id: effective_device_id
+                                                .as_ref()
+                                                .map(|s| s.to_string()),
+                                            reasoning_effort: attempt_reasoning_effort.clone(),
+                                            has_tools: attempt_has_tools,
+                                            attempt_count: attempt_idx as i32,
+                                            attempt_no: total_hops as i32,
+                                            selection_reason: attempt_selection_reason.clone(),
+                                            attempt_started_ms: Some(hop_started_ms),
+                                            queue_wait_ms: attempt_queue_wait_ms,
+                                            scheduling_ms: attempt_scheduling_ms,
+                                            stop_reason: flat_stop_reason_to_log(
+                                                &collected.stop_reason,
+                                            ),
+                                            first_byte_ms: Some(total_ms),
+                                            first_token_ms: Some(total_ms),
+                                            generation_ms: None,
+                                            final_state: "verified",
+                                            error_code: None,
+                                            log_cfg,
+                                            outbound_capture: attempt_outbound_capture,
+                                            response_capture,
+                                        },
+                                    )
+                                    .await;
+                                }
+                                GeminiTurnLogAction::MergeIntoParent {
+                                    parent_request_id,
+                                    conversation_id,
+                                    tools,
+                                } => {
+                                    rendered.headers.insert(
+                                        HeaderName::from_static("x-vm2api-local-tool-drain"),
+                                        HeaderValue::from_static("1"),
+                                    );
+                                    if !log_cfg.is_off() {
+                                        let now_ms = std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_millis() as u64)
+                                            .unwrap_or(0);
+                                        self.log_sink().merge_tool_continuation(
+                                            &parent_request_id,
+                                            total_ms,
+                                            ToolContinuationRecord {
+                                                request_id: ctx.request_id.to_string(),
+                                                ts: crate::error::format_utc_rfc3339_ms(now_ms),
+                                                duration_ms: total_ms,
+                                                conversation_id,
+                                                tools,
+                                            },
+                                        );
+                                    }
+                                }
+                                GeminiTurnLogAction::SkipLog => {
+                                    rendered.headers.insert(
+                                        HeaderName::from_static("x-vm2api-local-tool-drain"),
+                                        HeaderValue::from_static("1"),
+                                    );
+                                }
+                            }
                             return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                         }
                         Err(err)
@@ -6142,6 +6853,16 @@ impl FailoverRunner {
                                     break;
                                 }
                                 UnifiedAttemptFailureAction::ReturnImmediate(resp) => {
+                                    if target_channel == TargetChannel::GeminiCrag
+                                        && !is_gemini_compact
+                                    {
+                                        clear_gemini_continuation_ids(
+                                            self.gemini_tool_continuations(),
+                                            None,
+                                            attempt_outbound_session_id.as_deref(),
+                                            &continuation_call_ids,
+                                        );
+                                    }
                                     return Ok(UnifiedExecutionOutcome::Immediate(resp));
                                 }
                             }
@@ -6340,6 +7061,16 @@ impl FailoverRunner {
                                     break;
                                 }
                                 UnifiedAttemptFailureAction::ReturnImmediate(resp) => {
+                                    if target_channel == TargetChannel::GeminiCrag
+                                        && !is_gemini_compact
+                                    {
+                                        clear_gemini_continuation_ids(
+                                            self.gemini_tool_continuations(),
+                                            None,
+                                            attempt_outbound_session_id.as_deref(),
+                                            &continuation_call_ids,
+                                        );
+                                    }
                                     return Ok(UnifiedExecutionOutcome::Immediate(resp));
                                 }
                             }
@@ -6827,10 +7558,27 @@ impl FailoverRunner {
                         HeaderName::from_static("cache-control"),
                         HeaderValue::from_static("no-cache"),
                     );
+                    if target_channel == TargetChannel::GeminiCrag
+                        && !is_gemini_compact
+                        && decoder
+                            .gemini_provider_result_meta()
+                            .is_some_and(|m| m.local_tool_drain)
+                        && (attempt_continuation_binding.is_some() || has_trailing_tool_results)
+                    {
+                        resp_headers.insert(
+                            HeaderName::from_static("x-vm2api-local-tool-drain"),
+                            HeaderValue::from_static("1"),
+                        );
+                    }
 
                     let (tx, rx) = mpsc::channel::<Bytes>(self.config().stream_channel_capacity);
                     let id_map = draft.id_map.clone();
                     let prev_store = Arc::clone(self.previous_responses());
+                    let gemini_cont_store = Arc::clone(self.gemini_tool_continuations());
+                    let stream_continuation_binding = attempt_continuation_binding;
+                    let stream_continuation_call_ids = continuation_call_ids.clone();
+                    let stream_has_trailing_tool_results = has_trailing_tool_results;
+                    let stream_session_id_for_cont = session_id.to_string();
                     let record_prev = inbound_proto == WireProtocol::OpenAiResponses
                         && ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesCompact;
                     let base_dirs = shared_flat.directives.clone();
@@ -6933,6 +7681,17 @@ impl FailoverRunner {
                                 tap.push_bytes(&frozen);
                             }
                             if tx.send(frozen).await.is_err() {
+                                if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact
+                                {
+                                    clear_gemini_continuation_ids(
+                                        &gemini_cont_store,
+                                        decoder
+                                            .gemini_provider_result_meta()
+                                            .and_then(|m| m.conversation_id.as_deref()),
+                                        outbound_session_clone.as_deref(),
+                                        &stream_continuation_call_ids,
+                                    );
+                                }
                                 let _ =
                                     lease_guard.release_aborted(Some("client_disconnected".into()));
                                 return;
@@ -6957,6 +7716,16 @@ impl FailoverRunner {
                                     biased;
                                     _ = tx.closed() => {
                                         drop(up_stream);
+                                        if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+                                            clear_gemini_continuation_ids(
+                                                &gemini_cont_store,
+                                                decoder
+                                                    .gemini_provider_result_meta()
+                                                    .and_then(|m| m.conversation_id.as_deref()),
+                                                outbound_session_clone.as_deref(),
+                                                &stream_continuation_call_ids,
+                                            );
+                                        }
                                         let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                                         return;
                                     }
@@ -7170,50 +7939,115 @@ impl FailoverRunner {
                         } else {
                             None
                         };
-                        record_usage_and_billing_standalone(
-                            &auth_store,
-                            &log_sink,
-                            &price_catalog,
-                            observability.as_ref(),
-                            &ctx_clone,
-                            &req_model_str,
-                            &up_model_str,
-                            &slot_id_str,
-                            &acct_id_str,
-                            target_channel,
-                            &usage,
-                            &extra_billing,
-                            true,
-                            effective_cache_ttl,
-                            effective_fast_mode,
-                            final_service_tier.as_deref(),
-                            total_ms,
-                            jev_state_clone.as_deref(),
-                            UnifiedUsageLogMeta {
-                                client_session_id: client_session_clone,
-                                scheduler_session_id: scheduler_session_clone,
-                                outbound_session_id: outbound_session_clone,
-                                inbound_device_id: device_id_clone,
-                                reasoning_effort: reasoning_effort_clone,
-                                has_tools: attempt_has_tools,
-                                attempt_count: attempt_count_val,
-                                attempt_no: attempt_no_val,
-                                selection_reason: selection_reason_clone,
-                                attempt_started_ms: Some(attempt_started_ms_val),
-                                queue_wait_ms: queue_wait_ms_val,
-                                scheduling_ms: scheduling_ms_val,
-                                stop_reason: observed_stop_reason,
-                                first_byte_ms: Some(generic_first_byte_ms),
-                                first_token_ms: first_token_ms.or(Some(generic_first_byte_ms)),
-                                generation_ms: Some(total_ms.saturating_sub(generic_first_byte_ms)),
-                                final_state,
-                                error_code,
-                                log_cfg,
-                                outbound_capture: stream_outbound_capture,
-                                response_capture: debug_resp_tap,
-                            },
-                        )
-                        .await;
+                        let effective_outbound_session = decoder
+                            .gemini_provider_result_meta()
+                            .and_then(|m| m.conversation_id.as_deref())
+                            .and_then(|s| session_id_for_log(Some(s)))
+                            .or(outbound_session_clone);
+                        let gemini_log_action = if truncated || saw_error_event {
+                            if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+                                clear_gemini_continuation_ids(
+                                    &gemini_cont_store,
+                                    decoder
+                                        .gemini_provider_result_meta()
+                                        .and_then(|m| m.conversation_id.as_deref()),
+                                    effective_outbound_session.as_deref(),
+                                    &stream_continuation_call_ids,
+                                );
+                            }
+                            GeminiTurnLogAction::Normal
+                        } else {
+                            finalize_gemini_tool_continuation(
+                                &gemini_cont_store,
+                                target_channel,
+                                is_gemini_compact,
+                                &acct_id_str,
+                                ctx_clone.request_id.as_str(),
+                                Some(stream_session_id_for_cont.as_str()),
+                                effective_outbound_session.as_deref(),
+                                stream_continuation_binding.as_ref(),
+                                &stream_continuation_call_ids,
+                                stream_has_trailing_tool_results,
+                                decoder.gemini_provider_result_meta(),
+                                decoder.gemini_observed_tool_calls(),
+                                &usage,
+                            )
+                        };
+                        match gemini_log_action {
+                            GeminiTurnLogAction::Normal => {
+                                record_usage_and_billing_standalone(
+                                    &auth_store,
+                                    &log_sink,
+                                    &price_catalog,
+                                    observability.as_ref(),
+                                    &ctx_clone,
+                                    &req_model_str,
+                                    &up_model_str,
+                                    &slot_id_str,
+                                    &acct_id_str,
+                                    target_channel,
+                                    &usage,
+                                    &extra_billing,
+                                    true,
+                                    effective_cache_ttl,
+                                    effective_fast_mode,
+                                    final_service_tier.as_deref(),
+                                    total_ms,
+                                    jev_state_clone.as_deref(),
+                                    UnifiedUsageLogMeta {
+                                        client_session_id: client_session_clone,
+                                        scheduler_session_id: scheduler_session_clone,
+                                        outbound_session_id: effective_outbound_session,
+                                        inbound_device_id: device_id_clone,
+                                        reasoning_effort: reasoning_effort_clone,
+                                        has_tools: attempt_has_tools,
+                                        attempt_count: attempt_count_val,
+                                        attempt_no: attempt_no_val,
+                                        selection_reason: selection_reason_clone,
+                                        attempt_started_ms: Some(attempt_started_ms_val),
+                                        queue_wait_ms: queue_wait_ms_val,
+                                        scheduling_ms: scheduling_ms_val,
+                                        stop_reason: observed_stop_reason,
+                                        first_byte_ms: Some(generic_first_byte_ms),
+                                        first_token_ms: first_token_ms
+                                            .or(Some(generic_first_byte_ms)),
+                                        generation_ms: Some(
+                                            total_ms.saturating_sub(generic_first_byte_ms),
+                                        ),
+                                        final_state,
+                                        error_code,
+                                        log_cfg,
+                                        outbound_capture: stream_outbound_capture,
+                                        response_capture: debug_resp_tap,
+                                    },
+                                )
+                                .await;
+                            }
+                            GeminiTurnLogAction::MergeIntoParent {
+                                parent_request_id,
+                                conversation_id,
+                                tools,
+                            } => {
+                                if !log_cfg.is_off() {
+                                    let now_ms = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_millis() as u64)
+                                        .unwrap_or(0);
+                                    log_sink.merge_tool_continuation(
+                                        &parent_request_id,
+                                        total_ms,
+                                        ToolContinuationRecord {
+                                            request_id: ctx_clone.request_id.to_string(),
+                                            ts: crate::error::format_utc_rfc3339_ms(now_ms),
+                                            duration_ms: total_ms,
+                                            conversation_id,
+                                            tools,
+                                        },
+                                    );
+                                }
+                            }
+                            GeminiTurnLogAction::SkipLog => {}
+                        }
                         inflight_guard.clear_now();
                     });
 
@@ -7872,25 +8706,32 @@ impl FailoverRunner {
                         .dispatch_gemini(vm_rec, &fallback, fb_timeout, idle_timeout)
                         .await?;
                 }
-                let outbound_session_id = envelope_conv_id.or_else(|| {
-                    resp.headers
-                        .get("x-craggemini-conversation-id")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| session_id_for_log(Some(s)))
-                });
+                let mut dec = GeminiUpstreamEventDecoder::new(
+                    Some(slot_ctx.account_id.clone()),
+                    upstream_model.clone(),
+                )
+                .with_id_map(draft.id_map.clone());
+                dec.observe_response_headers(&resp.headers);
+                let outbound_session_id = dec
+                    .provider_result_meta()
+                    .conversation_id
+                    .as_deref()
+                    .and_then(|s| session_id_for_log(Some(s)))
+                    .or(envelope_conv_id)
+                    .or_else(|| {
+                        resp.headers
+                            .get("x-craggemini-conversation-id")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| session_id_for_log(Some(s)))
+                    });
                 let attempt_meta = DispatchedAttemptMeta {
-                    upstream_model: upstream_model.clone(),
+                    upstream_model,
                     outbound_session_id,
                     reasoning_effort,
                     has_tools,
                     outbound_capture,
                     effective_cache_ttl: None,
                 };
-                let dec = GeminiUpstreamEventDecoder::new(
-                    Some(slot_ctx.account_id.clone()),
-                    upstream_model,
-                )
-                .with_id_map(draft.id_map.clone());
                 Ok((
                     resp.status,
                     resp.headers,
