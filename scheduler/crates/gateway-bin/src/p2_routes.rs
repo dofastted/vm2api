@@ -2938,19 +2938,6 @@ const DEFAULT_GEMINI_IMAGE_MODEL: &str = "gemini-3.1-flash-image";
 const CODEX_SEARCH_DROP_FIELDS: &[&str] = &["prompt_cache_key", "prompt_cache_retention", "store"];
 const MAX_ACTION_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
-fn next_p2_request_id(prefix: &str, headers: &HeaderMap) -> CompactString {
-    if let Some(id) = headers
-        .get("x-request-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return CompactString::from(id);
-    }
-    let seq = P2_SEQ.fetch_add(1, Ordering::Relaxed);
-    CompactString::from(format!("{prefix}_{:x}_{seq}", current_time_ms()))
-}
-
 fn header_trimmed(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get(name)
@@ -4047,6 +4034,23 @@ pub async fn handle_alpha_search(
     state: &GatewayHttpState,
     dp: &GatewayDataPlane,
     req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let req_id = crate::proxy::resolve_request_id(req.headers());
+    let resp = handle_alpha_search_inner(state, dp, req_id.clone(), req, inflight).await;
+    crate::proxy::stamp_dataplane_response(
+        resp,
+        Some(WireProtocol::OpenAiResponses),
+        req_id.as_str(),
+    )
+    .await
+}
+
+async fn handle_alpha_search_inner(
+    state: &GatewayHttpState,
+    dp: &GatewayDataPlane,
+    req_id: CompactString,
+    req: Request,
     _inflight: InflightGuard,
 ) -> Response {
     let started_at = Instant::now();
@@ -4128,7 +4132,6 @@ pub async fn handle_alpha_search(
         );
     }
 
-    let req_id = next_p2_request_id("srch", &parts.headers);
     let (jev_downgrade_pool_id, _) = match run_pre_dispatch_gate(
         dp,
         &api_key,
@@ -4244,6 +4247,24 @@ pub async fn handle_images(
     req: Request,
     inflight: InflightGuard,
 ) -> Response {
+    let req_id = crate::proxy::resolve_request_id(req.headers());
+    let resp = handle_images_inner(state, dp, kind, req_id.clone(), req, inflight).await;
+    crate::proxy::stamp_dataplane_response(
+        resp,
+        Some(WireProtocol::OpenAiResponses),
+        req_id.as_str(),
+    )
+    .await
+}
+
+async fn handle_images_inner(
+    state: &GatewayHttpState,
+    dp: &GatewayDataPlane,
+    kind: &'static str,
+    req_id: CompactString,
+    req: Request,
+    inflight: InflightGuard,
+) -> Response {
     let started_at = Instant::now();
     let (parts, plain_bytes) = match read_decompressed_request_parts(state, dp, req).await {
         Ok(v) => v,
@@ -4297,7 +4318,9 @@ pub async fn handle_images(
             || (!wants_gemini_images && !state.dataplane_platforms.codex)
         {
             let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
-            return proxy_http_streaming(state, rebuilt, inflight).await;
+            return crate::proxy::mark_node_proxied(
+                proxy_http_streaming(state, rebuilt, inflight).await,
+            );
         }
     }
 
@@ -4346,7 +4369,6 @@ pub async fn handle_images(
     }
 
     let routing = dp.fleet_store.routing();
-    let req_id = next_p2_request_id("img", &parts.headers);
     let snap = dp.engine.config_snapshot();
 
     if wants_gemini_images {

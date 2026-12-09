@@ -505,27 +505,52 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
     if method == Method::GET {
         if let Some(dp) = state.dataplane.as_ref() {
             if path == "/v1/me/quota" {
-                return crate::p2_routes::handle_me_quota(&state, dp, req.headers(), req.uri())
-                    .await;
+                let req_id = resolve_request_id(req.headers());
+                let resp =
+                    crate::p2_routes::handle_me_quota(&state, dp, req.headers(), req.uri()).await;
+                return stamp_dataplane_response(
+                    resp,
+                    Some(WireProtocol::OpenAiChat),
+                    req_id.as_str(),
+                )
+                .await;
             }
             if path == "/v1/me/usage" {
-                return crate::p2_routes::handle_me_usage(&state, dp, req.headers(), req.uri())
-                    .await;
+                let req_id = resolve_request_id(req.headers());
+                let resp =
+                    crate::p2_routes::handle_me_usage(&state, dp, req.headers(), req.uri()).await;
+                return stamp_dataplane_response(
+                    resp,
+                    Some(WireProtocol::OpenAiChat),
+                    req_id.as_str(),
+                )
+                .await;
             }
             if state.dataplane_platforms.any_enabled() {
                 if path == "/v1/usage" {
-                    return crate::p2_routes::handle_user_usage(
-                        &state,
-                        dp,
-                        req.headers(),
-                        req.uri(),
+                    let req_id = resolve_request_id(req.headers());
+                    let resp =
+                        crate::p2_routes::handle_user_usage(&state, dp, req.headers(), req.uri())
+                            .await;
+                    return stamp_dataplane_response(
+                        resp,
+                        Some(WireProtocol::OpenAiChat),
+                        req_id.as_str(),
                     )
                     .await;
                 }
                 if let Some((models_route, single_model)) =
                     crate::p2_routes::parse_models_route(&path)
                 {
-                    return crate::p2_routes::handle_models_route(
+                    let req_id = resolve_request_id(req.headers());
+                    let wire_proto = match &models_route {
+                        crate::p2_routes::ModelsEndpointRoute::ListGeminiV1Beta
+                        | crate::p2_routes::ModelsEndpointRoute::Single { v1beta: true } => {
+                            WireProtocol::Gemini
+                        }
+                        _ => WireProtocol::OpenAiChat,
+                    };
+                    let resp = crate::p2_routes::handle_models_route(
                         &state,
                         dp,
                         models_route,
@@ -534,6 +559,7 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
                         req.uri(),
                     )
                     .await;
+                    return stamp_dataplane_response(resp, Some(wire_proto), req_id.as_str()).await;
                 }
             }
         }
@@ -1172,6 +1198,119 @@ pub(crate) fn localized_error_response(
     rendered_to_axum_response(write_error_as(proto, &canonical))
 }
 
+/// Response extension set on anything streamed back from hosted Node: Node already owns that
+/// response's `x-request-id` header and `error.request_id`, so [`stamp_dataplane_response`] leaves
+/// it untouched (a Rust-generated id would disagree with Node's header).
+#[derive(Clone, Copy)]
+struct NodeProxiedResponse;
+
+pub(crate) fn mark_node_proxied(mut resp: Response) -> Response {
+    resp.extensions_mut().insert(NodeProxiedResponse);
+    resp
+}
+
+/// Resolve per-request correlation ID matching Node `newRequestId` SSOT (`src/lib/admin/request-log.mjs`):
+/// adopt trimmed inbound `x-request-id` when non-empty, visible ASCII and `<= 128` bytes (Node counts
+/// UTF-16 units, identical for ASCII); otherwise generate a canonical lowercase RFC 4122 UUID v4.
+pub fn resolve_request_id(headers: &http::HeaderMap) -> CompactString {
+    if let Some(incoming) = headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+    {
+        return CompactString::from(incoming);
+    }
+    CompactString::from(uuid::Uuid::new_v4().to_string())
+}
+
+/// Largest error body [`stamp_dataplane_response`] will buffer to backfill `error.request_id`.
+const STAMP_MAX_ERROR_BODY_BYTES: u64 = 65_536;
+
+/// Stamp `x-request-id` on Rust dataplane HTTP responses (`src/lib/http/respond.mjs` SSOT),
+/// and backfill `error.request_id` on non-Gemini 4xx/5xx JSON error envelopes (`src/lib/core/errors.mjs` SSOT).
+///
+/// This is the single place the id is attached: handlers render errors without knowing the
+/// request id, and the entry wrappers call this once on the way out. Responses proxied from hosted
+/// Node ([`mark_node_proxied`]) are left as Node produced them. Only bodies whose size is known up
+/// front and `<= 64 KiB` are buffered; streamed or larger bodies keep the header but are never read.
+pub(crate) async fn stamp_dataplane_response(
+    mut resp: Response,
+    proto: Option<WireProtocol>,
+    req_id: &str,
+) -> Response {
+    use axum::body::HttpBody;
+
+    if resp.extensions().get::<NodeProxiedResponse>().is_some() {
+        return resp;
+    }
+    let rid = req_id.trim();
+    if rid.is_empty() {
+        return resp;
+    }
+    if !resp.headers().contains_key("x-request-id") {
+        if let Ok(hv) = HeaderValue::from_str(rid) {
+            resp.headers_mut()
+                .insert(HeaderName::from_static("x-request-id"), hv);
+        }
+    }
+    if resp.status().as_u16() < 400 || matches!(proto, Some(WireProtocol::Gemini)) {
+        return resp;
+    }
+    if resp.headers().contains_key(header::CONTENT_ENCODING) {
+        return resp;
+    }
+    let is_json = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
+    if !is_json {
+        return resp;
+    }
+
+    if resp
+        .body()
+        .size_hint()
+        .exact()
+        .is_none_or(|n| n > STAMP_MAX_ERROR_BODY_BYTES)
+    {
+        return resp;
+    }
+
+    let (mut parts, body) = resp.into_parts();
+    let Ok(collected) = body.collect().await else {
+        // The body is already consumed and cannot be restored; do not leave a stale length behind.
+        parts.headers.remove(header::CONTENT_LENGTH);
+        return Response::from_parts(parts, Body::empty());
+    };
+    let bytes = collected.to_bytes();
+    let rewritten = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|mut val| {
+            let err_obj = val
+                .get_mut("error")
+                .and_then(serde_json::Value::as_object_mut)?;
+            if err_obj.contains_key("request_id") {
+                return None;
+            }
+            err_obj.insert(
+                "request_id".to_owned(),
+                serde_json::Value::String(rid.to_owned()),
+            );
+            serde_json::to_vec(&val).ok()
+        });
+    let Some(rewritten) = rewritten else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    if parts.headers.contains_key(header::CONTENT_LENGTH) {
+        if let Ok(cl) = HeaderValue::from_str(&rewritten.len().to_string()) {
+            parts.headers.insert(header::CONTENT_LENGTH, cl);
+        }
+    }
+    Response::from_parts(parts, Body::from(rewritten))
+}
+
 pub(crate) fn current_time_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1603,7 +1742,20 @@ async fn handle_unified_http(
     inflight: InflightGuard,
 ) -> Response {
     let proto = endpoint_kind.wire_protocol();
+    let req_id = resolve_request_id(req.headers());
+    let resp =
+        handle_unified_http_inner(state, endpoint_kind, proto, req_id.clone(), req, inflight).await;
+    stamp_dataplane_response(resp, Some(proto), req_id.as_str()).await
+}
 
+async fn handle_unified_http_inner(
+    state: &GatewayHttpState,
+    endpoint_kind: InboundEndpointKind,
+    proto: WireProtocol,
+    req_id: CompactString,
+    req: Request,
+    inflight: InflightGuard,
+) -> Response {
     // Fast pre-body check: if a Gemini wire endpoint arrives and none of `gemini`, `api`, or the
     // URL model's target family (`#70 B2`, e.g. `/v1beta/models/claude-sonnet-4-6:generateContent`)
     // is enabled in `KIN_RUST_DATAPLANE_PLATFORMS`, stream-proxy straight to hosted Node!
@@ -1617,7 +1769,7 @@ async fn handle_unified_http(
             || gateway_upstream::classify_model_family_and_virtual_pool(&endpoint_kind, &url_model)
                 .is_some_and(|(fam, _)| enabled.allows_family_or_api(fam, enabled.api));
         if !can_handle {
-            return proxy_http_streaming(state, req, inflight).await;
+            return mark_node_proxied(proxy_http_streaming(state, req, inflight).await);
         }
     }
 
@@ -1720,7 +1872,7 @@ async fn handle_unified_http(
                 }
                 if !gemini_key_override {
                     let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
-                    return proxy_http_streaming(state, rebuilt, inflight).await;
+                    return mark_node_proxied(proxy_http_streaming(state, rebuilt, inflight).await);
                 }
             }
         }
@@ -1741,19 +1893,7 @@ async fn handle_unified_http(
         Err(resp) => return resp,
     };
 
-    let req_id = parts
-        .headers
-        .get("x-request-id")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty())
-        .map(CompactString::from)
-        .unwrap_or_else(|| {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            CompactString::from(format!("gw_{now:x}"))
-        });
+    // `req_id` is resolved once at `handle_unified_http` entry (RFC 4122 UUID v4 fallback).
 
     // Inbound dual-gates (`BlockedClient`, `ClaudeDesktopProbe`, `claude_code_only`, and `#3141`
     // `panelDiagnostics` bypass across `/v1/messages` AND `/v1/messages/count_tokens`) are enforced
@@ -1776,7 +1916,7 @@ async fn handle_unified_http(
     let api_key_id = api_key.id.clone();
     let client_ip = extract_client_ip(&parts.headers);
     let u_ctx = UnifiedRequestContext {
-        request_id: req_id,
+        request_id: req_id.clone(),
         endpoint_kind,
         method: parts.method.as_str().to_owned(),
         path: parts.uri.path().to_owned(),
@@ -1797,7 +1937,7 @@ async fn handle_unified_http(
                     .await;
             }
             let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
-            proxy_http_streaming(state, rebuilt, inflight).await
+            mark_node_proxied(proxy_http_streaming(state, rebuilt, inflight).await)
         }
         Ok(UnifiedExecutionOutcome::Immediate(rendered)) => rendered_to_axum_response(rendered),
         Ok(UnifiedExecutionOutcome::Stream(stream_resp)) => {
@@ -2101,6 +2241,17 @@ async fn handle_agent_sessions_http(
     req: Request,
     inflight: InflightGuard,
 ) -> Response {
+    let req_id = resolve_request_id(req.headers());
+    let resp = handle_agent_sessions_http_inner(state, req_id.clone(), req, inflight).await;
+    stamp_dataplane_response(resp, Some(WireProtocol::Anthropic), req_id.as_str()).await
+}
+
+async fn handle_agent_sessions_http_inner(
+    state: &GatewayHttpState,
+    req_id: CompactString,
+    req: Request,
+    inflight: InflightGuard,
+) -> Response {
     let proto = WireProtocol::Anthropic;
     let Some(dp) = state.dataplane.clone() else {
         return localized_error_response(
@@ -2243,14 +2394,7 @@ async fn handle_agent_sessions_http(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let req_id = parts
-        .headers
-        .get("x-request-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(CompactString::from)
-        .unwrap_or_else(|| CompactString::from(format!("ags_{now_ns:x}")));
+    // `req_id` is resolved once at `handle_agent_sessions_http` entry (RFC 4122 UUID v4 fallback).
 
     let public_session_id = body_json
         .get("session_id")
