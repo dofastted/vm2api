@@ -3955,7 +3955,7 @@ fn resolve_cc_session_uuid(
         strict_passthrough: opts.strict_passthrough,
         official_client,
         slot_switched: ctx.slot_switched,
-        session_purified: ctx.slot_switched,
+        session_purified: ctx.slot_switched || ctx.session_purified,
         account_id: ctx.account_id.as_str(),
         vm_id: ctx.slot_id.as_str(),
         bound_session_id: None,
@@ -4003,8 +4003,8 @@ fn is_uuid_v4_lower(s: &str) -> bool {
 }
 
 fn build_cc_metadata(draft: &AttemptDraft, ctx: &SlotContext, session_uuid: &str) -> Value {
-    // Preserve valid official caller metadata when not switching accounts.
-    if !ctx.slot_switched {
+    // Preserve valid official caller metadata only when neither switching accounts nor post-switch purified.
+    if !ctx.slot_switched && !ctx.session_purified {
         if let Some(Value::Object(meta)) = &draft.passthrough().anthropic_metadata {
             if let Some(Value::String(uid)) = meta.get("user_id") {
                 if uid.starts_with('{')
@@ -7055,13 +7055,34 @@ mod tests {
         let out_pt_switched = CcNativeBuilder
             .fill_with_options(&draft, &switched_ctx, &pt_opts)
             .unwrap();
-        assert_ne!(
-            out_pt_switched
-                .headers
-                .get("x-claude-code-session-id")
-                .and_then(|v| v.to_str().ok()),
-            Some(client_uuid),
+        let switched_sid = out_pt_switched
+            .headers
+            .get("x-claude-code-session-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_owned();
+        assert_ne!(switched_sid.as_str(), client_uuid);
+
+        // 2b. Post-switch Turn N+1 (`slot_switched = false`, `session_purified = true`) in `passthrough`
+        //     mode MUST retain the purified outbound session UUID & rebuilt metadata rather than reverting
+        //     to the caller's original session UUID from the previous account!
+        let mut purified_followup_ctx = ctx.clone();
+        purified_followup_ctx.slot_switched = false;
+        purified_followup_ctx.session_purified = true;
+        let out_pt_t3 = CcNativeBuilder
+            .fill_with_options(&draft, &purified_followup_ctx, &pt_opts)
+            .unwrap();
+        let t3_sid = out_pt_t3
+            .headers
+            .get("x-claude-code-session-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            t3_sid, switched_sid,
+            "Turn N+1 session_purified must keep the exact purified outbound session ID instead of reverting to caller UUID"
         );
+        assert_ne!(t3_sid.as_str(), client_uuid);
 
         // 3. Per-slot `session_id_seed` derives slot-isolated HMAC UUIDv4 distinct across epochs.
         let seed_opts = CcNativeBuildOptions {

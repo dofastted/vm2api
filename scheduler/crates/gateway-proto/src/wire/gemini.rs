@@ -41,9 +41,81 @@ use gateway_ir::{
 use http::{HeaderMap, StatusCode};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock, RwLock};
+
+const GEMINI_SIG_OWNER_MIN_CHARS: usize = 8;
+const GEMINI_SIG_OWNER_EDGE_CHARS: usize = 32;
+const GEMINI_SIG_OWNER_MAX_ENTRIES: usize = 16_384;
+
+#[derive(Default)]
+struct GeminiSignatureOwnerRegistry {
+    owners: HashMap<String, CompactString>,
+    order: VecDeque<String>,
+}
+
+static GEMINI_SIG_OWNERS: LazyLock<RwLock<GeminiSignatureOwnerRegistry>> =
+    LazyLock::new(|| RwLock::new(GeminiSignatureOwnerRegistry::default()));
+
+/// Computes a deterministic 32-hex key for a Gemini `thoughtSignature`.
+pub fn gemini_signature_owner_key(raw: &str) -> Option<String> {
+    let sig = raw.trim();
+    let char_len = sig.chars().count();
+    if char_len < GEMINI_SIG_OWNER_MIN_CHARS {
+        return None;
+    }
+    let material = if char_len <= GEMINI_SIG_OWNER_EDGE_CHARS * 2 {
+        sig.to_owned()
+    } else {
+        let head: String = sig.chars().take(GEMINI_SIG_OWNER_EDGE_CHARS).collect();
+        let tail: String = sig
+            .chars()
+            .skip(char_len - GEMINI_SIG_OWNER_EDGE_CHARS)
+            .collect();
+        format!("{head}{tail}")
+    };
+    let preimage = format!("gem:{char_len}:{material}");
+    let digest = sha256(preimage.as_bytes());
+    Some(hex_encode_lower(&digest)[..32].to_owned())
+}
+
+/// Binds an upstream Gemini `thoughtSignature` to its issuing `account_id` without mutating bytes.
+pub fn record_gemini_signature_owner(raw_sig: &str, account_id: &str) {
+    let acct = account_id.trim();
+    if acct.is_empty() {
+        return;
+    }
+    let Some(key) = gemini_signature_owner_key(raw_sig) else {
+        return;
+    };
+    if let Ok(guard) = GEMINI_SIG_OWNERS.read() {
+        if guard.owners.get(&key).is_some_and(|v| v.as_str() == acct) {
+            return;
+        }
+    }
+    if let Ok(mut guard) = GEMINI_SIG_OWNERS.write() {
+        let existed = guard.owners.contains_key(&key);
+        guard.owners.insert(key.clone(), CompactString::from(acct));
+        if !existed {
+            if guard.order.len() >= GEMINI_SIG_OWNER_MAX_ENTRIES {
+                if let Some(oldest) = guard.order.pop_front() {
+                    guard.owners.remove(&oldest);
+                }
+            }
+            guard.order.push_back(key);
+        }
+    }
+}
+
+/// Resolves the `account_id` that originally issued a Gemini `thoughtSignature`.
+pub fn lookup_gemini_signature_owner(raw_sig: &str) -> Option<CompactString> {
+    let key = gemini_signature_owner_key(raw_sig)?;
+    GEMINI_SIG_OWNERS
+        .read()
+        .ok()
+        .and_then(|g| g.owners.get(&key).cloned())
+}
 
 /// Base64 prefix `"bW9j"` (`base64("mock...")`) recognized by `cli-replay`'s `isMockSignature`
 /// as an echo-only placeholder signature.
@@ -1263,7 +1335,8 @@ fn extract_gemini_part_signature(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty() && !is_mock_thought_signature(s))?;
-    Some(VendorSignature::new(VendorProto::Gemini, None, sig_raw))
+    let owner = lookup_gemini_signature_owner(sig_raw);
+    Some(VendorSignature::new(VendorProto::Gemini, owner, sig_raw))
 }
 
 fn media_kind_from_mime(mime: &str) -> MediaKind {

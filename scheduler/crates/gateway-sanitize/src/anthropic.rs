@@ -1767,9 +1767,13 @@ impl AnthropicPreSanitizer {
         cfg: &AnthropicSanitizerConfig,
     ) -> Result<(), SanitizeError> {
         // Hard exemption 1 (C2/C4): API-Direct never runs managed slot brand scrubbing,
-        // persona rewrite, session-switch purification, or slot boundary mapping.
+        // persona rewrite, or slot boundary mapping, but MUST still filter incompatible
+        // cross-account signatures and strip cross-slot stateful handles on account switch.
         if ctx.is_exempt_api_direct() {
             self.strip_incompatible_signatures(draft, ctx);
+            if ctx.slot_switched || ctx.session_purified || ctx.attempt > 1 {
+                self.strip_cross_slot_passthrough_handles(draft, ctx);
+            }
             return Ok(());
         }
 
@@ -1778,8 +1782,9 @@ impl AnthropicPreSanitizer {
         self.strip_incompatible_signatures(draft, ctx);
 
         // Step 2: Session-switch purification (`c09a05fc2` / C1).
-        // Even verified official CC passthrough MUST run this when `slot_switched` or `attempt > 1`!
+        // Even verified official CC passthrough MUST run this when `slot_switched`, `session_purified`, or `attempt > 1`!
         let run_session_purify = ctx.slot_switched
+            || ctx.session_purified
             || ctx.attempt > 1
             || ctx.slot_rewrite_required
             || ctx.tool_id_seed.is_some()
@@ -1808,19 +1813,20 @@ impl AnthropicPreSanitizer {
         let target_acct = ctx.account_id.as_str();
         let is_api_direct = ctx.is_exempt_api_direct();
 
+        let force_strip_unknown_owner =
+            ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip;
+
         let is_sig_compatible = |sig: &gateway_ir::VendorSignature| -> bool {
             if !sig.matches_account(VendorProto::Anthropic, target_acct) {
                 return false;
             }
-            // When explicitly forced to strip cross-slot signatures without known owner provenance:
-            if !is_api_direct
-                && (ctx.slot_switched || ctx.needs_signature_strip)
-                && !target_acct.is_empty()
+            // Strip signatures with unknown owner provenance whenever the session has switched
+            // or been purified (covers both cross-turn switches with `attempt == 1` and retries).
+            if force_strip_unknown_owner
                 && sig
                     .origin_account_id
                     .as_deref()
                     .is_none_or(|o| o.is_empty())
-                && ctx.attempt > 1
             {
                 return false;
             }
@@ -1836,11 +1842,8 @@ impl AnthropicPreSanitizer {
                 SealedBlob::AnthropicRedactedThinking {
                     origin_account_id, ..
                 } => {
-                    !(!is_api_direct
-                        && (ctx.slot_switched || ctx.needs_signature_strip)
-                        && !target_acct.is_empty()
-                        && origin_account_id.as_deref().is_none_or(|o| o.is_empty())
-                        && ctx.attempt > 1)
+                    !(force_strip_unknown_owner
+                        && origin_account_id.as_deref().is_none_or(|o| o.is_empty()))
                 }
                 SealedBlob::Opaque {
                     proto: VendorProto::Anthropic,
@@ -1953,7 +1956,9 @@ impl AnthropicPreSanitizer {
                     !is_anthropic_opaque && open_loop_thinking_broken && old_idx >= open_loop_start;
                 let unsigned_and_unsealed = signature.is_none() && sealed.is_none();
 
-                if wipe_in_open_loop || (!is_api_direct && unsigned_and_unsealed) {
+                if wipe_in_open_loop
+                    || ((!is_api_direct || force_strip_unknown_owner) && unsigned_and_unsealed)
+                {
                     // Preserve turn alternation if this Assistant turn had ONLY this Thinking block
                     // and carries non-empty reasoning text.
                     let has_other_blocks = turn_non_thinking_counts
@@ -1988,6 +1993,57 @@ impl AnthropicPreSanitizer {
         }
     }
 
+    fn strip_cross_slot_passthrough_handles(&self, draft: &mut AttemptDraft, ctx: &SlotContext) {
+        let strip_stateful_handles = ctx.slot_switched
+            || ctx.session_purified
+            || ctx.attempt > 1
+            || !ctx.is_exempt_official_cc_passthrough();
+        if !strip_stateful_handles {
+            return;
+        }
+        let drop_session_handles = ctx.slot_switched || ctx.session_purified || ctx.attempt > 1;
+        let need_pt_clean = (drop_session_handles
+            && (draft.passthrough().anthropic_diagnostics.is_some()
+                || draft.passthrough().extra_fields.contains_key("thread")
+                || draft.passthrough().extra_fields.contains_key("thread_id")
+                || draft.passthrough().extra_fields.contains_key("diagnostics")
+                || (!draft.items().is_empty()
+                    && draft.passthrough().previous_response_id.is_some())))
+            || draft
+                .passthrough()
+                .extra_fields
+                .contains_key("_kinAccountId")
+            || draft.passthrough().extra_fields.contains_key("extension")
+            || draft
+                .passthrough()
+                .anthropic_metadata
+                .as_ref()
+                .and_then(Value::as_object)
+                .is_some_and(|m| m.contains_key("_kinAccountId"));
+        if need_pt_clean {
+            let has_items = !draft.items().is_empty();
+            let pt = draft.passthrough_mut();
+            if drop_session_handles {
+                pt.anthropic_diagnostics = None;
+                pt.extra_fields.remove("thread");
+                pt.extra_fields.remove("thread_id");
+                pt.extra_fields.remove("diagnostics");
+                if has_items {
+                    pt.previous_response_id = None;
+                }
+            }
+            pt.extra_fields.remove("_kinAccountId");
+            pt.extra_fields.remove("extension");
+            if let Some(meta_obj) = pt
+                .anthropic_metadata
+                .as_mut()
+                .and_then(Value::as_object_mut)
+            {
+                meta_obj.remove("_kinAccountId");
+            }
+        }
+    }
+
     /// Session-switch purification (`c09a05fc2`):
     /// - Strips stateful cross-slot handles (`thread`, `diagnostics`, `_kinAccountId`, `extension`)
     /// - Scrubs `/shm-*` & `.crag-sessions/` internal paths
@@ -1996,43 +2052,7 @@ impl AnthropicPreSanitizer {
     ///   `TurnControls::is_pure_output_control` holds, and NEVER deleting ordinary user/assistant prose.
     pub fn purify_session_for_slot(&self, draft: &mut AttemptDraft, ctx: &SlotContext) {
         // 1. Clean stateful cross-slot passthrough fields.
-        let strip_stateful_handles =
-            ctx.slot_switched || ctx.attempt > 1 || !ctx.is_exempt_official_cc_passthrough();
-        if strip_stateful_handles {
-            let need_pt_clean = draft.passthrough().anthropic_diagnostics.is_some()
-                || draft.passthrough().extra_fields.contains_key("thread")
-                || draft.passthrough().extra_fields.contains_key("thread_id")
-                || draft.passthrough().extra_fields.contains_key("diagnostics")
-                || draft
-                    .passthrough()
-                    .extra_fields
-                    .contains_key("_kinAccountId")
-                || draft.passthrough().extra_fields.contains_key("extension")
-                || draft
-                    .passthrough()
-                    .anthropic_metadata
-                    .as_ref()
-                    .and_then(Value::as_object)
-                    .is_some_and(|m| m.contains_key("_kinAccountId"));
-            if need_pt_clean {
-                let pt = draft.passthrough_mut();
-                if ctx.slot_switched || ctx.attempt > 1 {
-                    pt.anthropic_diagnostics = None;
-                    pt.extra_fields.remove("thread");
-                    pt.extra_fields.remove("thread_id");
-                    pt.extra_fields.remove("diagnostics");
-                }
-                pt.extra_fields.remove("_kinAccountId");
-                pt.extra_fields.remove("extension");
-                if let Some(meta_obj) = pt
-                    .anthropic_metadata
-                    .as_mut()
-                    .and_then(Value::as_object_mut)
-                {
-                    meta_obj.remove("_kinAccountId");
-                }
-            }
-        }
+        self.strip_cross_slot_passthrough_handles(draft, ctx);
 
         // 2. Scrub bare `# userEmail` strictly within `TextVisitorScope::system_context_only()`.
         // Pre-record which directives originally had non-empty text so we don't drop pre-existing
@@ -2315,7 +2335,9 @@ impl AnthropicPreSanitizer {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .or_else(|| {
-                if ctx.slot_rewrite_required {
+                if ctx.slot_rewrite_required
+                    || ((ctx.slot_switched || ctx.session_purified) && !ctx.is_exempt_api_direct())
+                {
                     resolve_slot_tool_id_seed(
                         None,
                         (!ctx.account_id.is_empty()).then_some(ctx.account_id.as_str()),
@@ -4068,6 +4090,253 @@ mod tests {
         assert_eq!(
             draft_t2.id_map.to_client_tool_id(fresh_up_srv_id),
             expected_client_t1_id
+        );
+    }
+
+    #[test]
+    fn cross_turn_switch_attempt_1_strips_unknown_owner_thinking_and_maps_tool_ids_even_without_machine_id()
+     {
+        let client_tool_id = "toolu_01A1B2C3D4E5F6G7H8J9K0LM";
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            true,
+        ));
+        req.params.thinking = ThinkingMode::Enabled {
+            budget_tokens: Some(4096),
+            display: None,
+        };
+        req.items.push(FlatItem::user_text(0, "Check status"));
+        // Unknown-owner thinking + redacted_thinking (e.g., after restart on cross-turn switch)
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: Some("old-slot thought".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Anthropic,
+                    None,
+                    "sig_unknown_owner_from_old_account_12345678",
+                )),
+                sealed: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                    data: "redacted_blob_unknown_owner_987654321".to_owned(),
+                    origin_account_id: None,
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolCall {
+                call_id: client_tool_id.to_owned(),
+                name: "Read".to_owned(),
+                args_json: r#"{"path":"a.rs"}"#.to_owned(),
+                signature: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem {
+            turn_index: 2,
+            role: FlatRole::User,
+            block: FlatBlock::ToolResult {
+                call_id: client_tool_id.to_owned(),
+                tool_name: Some("Read".to_owned()),
+                output_text: "ok".to_owned(),
+                attachments: Vec::new(),
+                is_error: false,
+                loaded_tools: Vec::new(),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.after_parse();
+
+        // Cross-turn switch (`attempt == 1`, no `tool_id_seed` / `slot_rewrite_required`)
+        let mut ctx_switch = SlotContext::new(TargetChannel::CcNativeCrag, "slot-b");
+        ctx_switch.account_id = CompactString::const_new("acct-b");
+        ctx_switch.attempt = 1;
+        ctx_switch.slot_switched = true;
+        ctx_switch.session_purified = true;
+        ctx_switch.needs_signature_strip = true;
+
+        let mut draft_switch = AttemptDraft::from_shared(Arc::new(req.clone()));
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_switch, &ctx_switch)
+            .unwrap();
+        assert_eq!(
+            draft_switch.params().thinking,
+            ThinkingMode::Disabled,
+            "open tool loop losing unknown-owner thinking on cross-turn attempt=1 switch must downgrade thinking"
+        );
+        assert!(
+            !draft_switch
+                .items()
+                .iter()
+                .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
+            "unknown-owner thinking & redacted_thinking must be stripped on attempt=1 switch"
+        );
+        let mapped_call_id = draft_switch
+            .items()
+            .iter()
+            .find_map(|it| match &it.block {
+                FlatBlock::ToolCall { call_id, .. } => Some(call_id.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_ne!(
+            mapped_call_id, client_tool_id,
+            "switch without machine_id must still Feistel-map toolu_* IDs per target account"
+        );
+        assert_eq!(
+            draft_switch.id_map.to_client_tool_id(&mapped_call_id),
+            client_tool_id
+        );
+
+        // Turn N+1 (`slot_switched = false`, `session_purified = true`):
+        // Residual unknown-owner thinking still stripped, while verified `acct-b` thinking is preserved!
+        let mut req_t3 = req;
+        req_t3.items.push(FlatItem::user_text(3, "Next question"));
+        req_t3.items.push(FlatItem {
+            turn_index: 4,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: Some("acct-b own thought".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Anthropic,
+                    Some(CompactString::const_new("acct-b")),
+                    "sig_verified_acct_b_owner_12345678",
+                )),
+                sealed: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req_t3.items.push(FlatItem::user_text(5, "Continue"));
+        req_t3.after_parse();
+
+        let mut ctx_t3 = ctx_switch.clone();
+        ctx_t3.slot_switched = false;
+        ctx_t3.session_purified = true;
+        ctx_t3.needs_signature_strip = true;
+        let mut draft_t3 = AttemptDraft::from_shared(Arc::new(req_t3));
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_t3, &ctx_t3)
+            .unwrap();
+        let remaining_sigs: Vec<&str> = draft_t3
+            .items()
+            .iter()
+            .filter_map(|it| match &it.block {
+                FlatBlock::Thinking {
+                    signature: Some(s), ..
+                } => Some(s.raw_signature.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            remaining_sigs,
+            vec!["sig_verified_acct_b_owner_12345678"],
+            "Turn N+1 session_purified must strip residual unknown-owner sig while preserving verified acct-b sig"
+        );
+    }
+
+    #[test]
+    fn api_direct_anthropic_switch_strips_unknown_owner_signatures_and_stateful_handles() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        req.directives.push(SystemDirective::custom_leading(
+            "OpenAI Codex brand text must remain untouched on API-Direct.",
+        ));
+        req.passthrough.anthropic_diagnostics = Some(json!({"slot": "old"}));
+        req.passthrough
+            .extra_fields
+            .insert("thread".to_owned(), json!("thr_old"));
+        req.passthrough.previous_response_id = Some("resp_old_123".to_owned());
+        req.items.push(FlatItem::user_text(0, "Hi"));
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: Some("old reasoning".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Anthropic,
+                    None,
+                    "sig_unknown_direct_switch_12345678",
+                )),
+                sealed: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::text("answer"),
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem::user_text(2, "Follow-up"));
+        req.after_parse();
+
+        let mut ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Anthropic), "ep-2");
+        ctx.account_id = CompactString::const_new("ep-2");
+        ctx.attempt = 1;
+        ctx.slot_switched = true;
+        ctx.session_purified = true;
+        ctx.needs_signature_strip = true;
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+
+        // Hard Exemption 1 preserved (no brand scrub)
+        assert!(draft.directives()[0].text.contains("OpenAI Codex"));
+        // Cross-slot stateful handles & unknown-owner thinking stripped
+        assert!(draft.passthrough().anthropic_diagnostics.is_none());
+        assert!(!draft.passthrough().extra_fields.contains_key("thread"));
+        assert!(draft.passthrough().previous_response_id.is_none());
+        assert!(
+            !draft
+                .items()
+                .iter()
+                .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
+            "API-Direct switch must strip unknown-owner thinking blocks"
         );
     }
 }

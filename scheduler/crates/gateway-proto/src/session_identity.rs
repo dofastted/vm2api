@@ -2359,7 +2359,7 @@ pub fn resolve_outbound_session_id(input: &OutboundSessionInput<'_>) -> CompactS
     }
 
     let clean_seed = input.session_id_seed.map(str::trim).unwrap_or("");
-    if mode == "passthrough" && !input.slot_switched && clean_seed.is_empty() {
+    if mode == "passthrough" && !session_purified && clean_seed.is_empty() {
         return resolve_passthrough_outbound_session_id(caller, input);
     }
 
@@ -2385,7 +2385,7 @@ pub fn resolve_outbound_session_id(input: &OutboundSessionInput<'_>) -> CompactS
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("pending");
-    if input.slot_switched && mode == "passthrough" {
+    if session_purified && mode == "passthrough" {
         let client_part = if base_identity.is_empty() {
             fresh_random_uuid_v4().to_string()
         } else {
