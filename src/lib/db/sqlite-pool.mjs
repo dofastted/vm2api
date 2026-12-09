@@ -26,26 +26,32 @@ export function resolveReadPoolWorkers({ env = process.env, parallelism = availa
 }
 
 let mode = null // 'postgres' | null
+let pgSyncDbRef = null
 let pgPoolRef = null
+let targetWorkers = 0
 let readers = []
 let ready = null
 let rr = 0
 let seq = 0
-/** @type {Map<number, { resolve: Function, reject: Function, reader: { worker: Worker, opened: Promise<void>, inflight: number } }>} */
+/** @type {Map<number, { resolve: Function, reject: Function, reader: { worker: Worker, opened: Promise<void>, inflight: number, dead: boolean } }>} */
 const pending = new Map()
 
 export function usagePoolEnabled() {
-  return readers.length > 0
+  return mode === 'postgres' && pgSyncDbRef !== null && targetWorkers > 0
 }
 
 export function startPgReadPool(pgSyncDb, pgPool) {
   if (!pgSyncDb || typeof pgSyncDb.createChannel !== 'function') return Promise.resolve()
-  if (mode === 'postgres' && pgPoolRef === pgPool && ready) return ready
+  const normalizedPool = pgPool || null
+  if (mode === 'postgres' && pgSyncDbRef === pgSyncDb && pgPoolRef === normalizedPool && ready && readers.length > 0) {
+    return ready
+  }
   stopSqlitePool()
   mode = 'postgres'
-  pgPoolRef = pgPool || null
-  const workerCount = resolveReadPoolWorkers()
-  readers = Array.from({ length: workerCount }, () => spawnPgReadWorker(pgSyncDb.createChannel()))
+  pgSyncDbRef = pgSyncDb
+  pgPoolRef = normalizedPool
+  targetWorkers = resolveReadPoolWorkers()
+  readers = Array.from({ length: targetWorkers }, () => spawnPgReadWorker(pgSyncDb))
   ready = Promise.all(readers.map((worker) => worker.opened))
   ready.catch((err) => console.warn('[pg-read-pool]', err?.message || err))
   return ready
@@ -55,11 +61,14 @@ export function stopSqlitePool() {
   const dying = readers
   readers = []
   mode = null
+  pgSyncDbRef = null
   pgPoolRef = null
+  targetWorkers = 0
   ready = null
   rr = 0
-  for (const worker of dying) {
-    worker.worker.terminate()
+  for (const entry of dying) {
+    entry.dead = true
+    entry.worker.terminate()
   }
   for (const [id, waiter] of pending) {
     pending.delete(id)
@@ -85,14 +94,28 @@ export async function readAll(sql, params = []) {
   return call(reader, { op: 'all', sql, params })
 }
 
-function attachWorkerHandlers(worker, settle) {
+function evictReader(entry, err) {
+  if (entry.dead) return
+  entry.dead = true
+  const idx = readers.indexOf(entry)
+  if (idx !== -1) readers.splice(idx, 1)
+  const reason = err instanceof Error ? err : new Error(String(err || 'db reader worker exited'))
+  entry.settle.reject(reason)
+  failWorker(entry.worker, reason)
+}
+
+function attachWorkerHandlers(entry) {
+  const { worker } = entry
   worker.on('message', (msg) => {
     if (msg && msg.ready === true) {
-      settle.resolve()
+      if (!entry.dead) entry.settle.resolve()
       return
     }
     if (msg && msg.ready === false) {
-      settle.reject(new Error(msg.error || 'db reader worker failed'))
+      evictReader(entry, new Error(msg.error || 'db reader worker failed'))
+      try {
+        worker.terminate()
+      } catch {}
       return
     }
     const waiter = pending.get(msg?.id)
@@ -103,26 +126,29 @@ function attachWorkerHandlers(worker, settle) {
     else waiter.reject(new Error(msg.error || 'db reader worker failed'))
   })
   worker.on('error', (err) => {
-    settle.reject(err)
-    failWorker(worker, err)
+    evictReader(entry, err)
   })
   worker.on('exit', (code) => {
-    if (code !== 0) failWorker(worker, new Error(`db reader worker exited ${code}`))
+    evictReader(entry, new Error(`db reader worker exited ${code}`))
   })
 }
 
-function spawnPgReadWorker(port) {
+function spawnPgReadWorker(pgSyncDb) {
+  const port = pgSyncDb.createChannel()
   const worker = new Worker(pgReadWorkerUrl, {
     workerData: { port },
-    transferList: [port],
+    transferList: port ? [port] : [],
   })
   worker.unref()
   let settle
   const opened = new Promise((resolve, reject) => {
     settle = { resolve, reject }
   })
-  attachWorkerHandlers(worker, settle)
-  return { worker, opened, inflight: 0 }
+  // Attach no-op catch so eviction before first `claim()` never triggers unhandledRejection.
+  opened.catch(() => {})
+  const entry = { worker, opened, settle, inflight: 0, dead: false }
+  attachWorkerHandlers(entry)
+  return entry
 }
 
 function failWorker(worker, err) {
@@ -154,9 +180,36 @@ export function selectLeastInflightReader(pool, startCursor = 0) {
 }
 
 async function claim() {
-  if (!ready) throw new Error('db read pool is not started')
-  await ready
-  if (!readers.length) throw new Error('db read pool is not started')
+  if (mode !== 'postgres' || !pgSyncDbRef || targetWorkers <= 0) {
+    throw new Error('db read pool is not started')
+  }
+  if (readers.length > 0) {
+    await Promise.allSettled(readers.map((r) => r.opened))
+  }
+  if (mode !== 'postgres' || !pgSyncDbRef || targetWorkers <= 0) {
+    throw new Error('db read pool is not started')
+  }
+  let lastSpawnErr = null
+  while (readers.length < targetWorkers) {
+    let replacement
+    try {
+      replacement = spawnPgReadWorker(pgSyncDbRef)
+    } catch (err) {
+      lastSpawnErr = err
+      break
+    }
+    readers.push(replacement)
+    try {
+      await replacement.opened
+    } catch (err) {
+      lastSpawnErr = err
+      evictReader(replacement, err)
+      break
+    }
+  }
+  if (!readers.length) {
+    throw lastSpawnErr || new Error('db read pool is not started')
+  }
   const { reader, nextCursor } = selectLeastInflightReader(readers, rr)
   rr = nextCursor
   return reader
