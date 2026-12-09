@@ -1482,7 +1482,7 @@ fn build_gemini_generation_config(
         .gemini_generation_config
         .as_ref()
         .and_then(Value::as_object)
-        .cloned()
+        .map(gateway_proto::wire::gemini::normalize_gemini_generation_config_map)
         .unwrap_or_default();
 
     let params = draft.params();
@@ -1519,7 +1519,10 @@ fn build_gemini_generation_config(
 
     if let Some(img_cfg) = &draft.passthrough().gemini_image_config {
         if !is_crag || !cfg.contains_key("imageConfig") {
-            cfg.insert("imageConfig".to_owned(), img_cfg.clone());
+            cfg.insert(
+                "imageConfig".to_owned(),
+                gateway_proto::wire::gemini::normalize_gemini_image_config_value(img_cfg),
+            );
         }
     }
 
@@ -2412,7 +2415,11 @@ impl GeminiUpstreamEventDecoder {
             .or_else(|| obj.get("thought_signature"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(DUMMY_THOUGHT_SIGNATURE))
+            .filter(|s| {
+                !s.is_empty()
+                    && !s.eq_ignore_ascii_case(DUMMY_THOUGHT_SIGNATURE)
+                    && !gateway_proto::wire::gemini::is_mock_thought_signature(s)
+            })
             .map(|s| {
                 if let Some(ref acct) = self.origin_account_id {
                     gateway_proto::wire::gemini::record_gemini_signature_owner(s, acct.as_str());
@@ -4391,5 +4398,65 @@ mod tests {
             restore_inbound_gemini_tool_name("mcp_crag_a1b2c3d4_read_file", None),
             "read_file"
         );
+    }
+
+    #[test]
+    fn c3_gemini_native_builder_normalizes_snake_case_generation_config_cleanly() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-4-neon",
+            true,
+        ));
+        req.params.max_tokens = Some(512);
+        req.params.temperature = Some(0.2);
+        req.params.top_p = Some(0.9);
+        req.params.thinking = ThinkingMode::Level {
+            level: CompactString::const_new("high"),
+        };
+        req.passthrough.gemini_generation_config = Some(json!({
+            "max_output_tokens": 512,
+            "temperature": 0.2,
+            "top_p": 0.9,
+            "response_mime_type": "application/json",
+            "response_schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}},
+            "thinking_config": {
+                "include_thoughts": true,
+                "thinking_level": "HIGH"
+            }
+        }));
+        req.items
+            .push(FlatItem::user_text(0, "Return JSON {ok: true}."));
+        req.after_parse();
+
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-c3");
+        let out = GeminiNativeBuilder::default().fill(&draft, &ctx).unwrap();
+        let gc = out
+            .payload
+            .generation_config
+            .expect("expected generationConfig")
+            .as_object()
+            .cloned()
+            .unwrap();
+        assert_eq!(gc.get("maxOutputTokens"), Some(&json!(512)));
+        assert_eq!(gc.get("topP"), Some(&json!(0.9)));
+        assert_eq!(gc.get("responseMimeType"), Some(&json!("application/json")));
+        assert!(gc.contains_key("responseSchema"));
+        assert!(gc.contains_key("thinkingConfig"));
+        for snake in [
+            "max_output_tokens",
+            "top_p",
+            "response_mime_type",
+            "response_schema",
+            "thinking_config",
+        ] {
+            assert!(
+                !gc.contains_key(snake),
+                "outbound generationConfig leaked snake_case key `{snake}`: {gc:?}"
+            );
+        }
+        let tc = gc["thinkingConfig"].as_object().unwrap();
+        assert!(!tc.contains_key("include_thoughts"));
+        assert!(!tc.contains_key("thinking_level"));
     }
 }
