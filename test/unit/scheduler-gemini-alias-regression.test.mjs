@@ -88,3 +88,106 @@ test('M3 admits Gemini base alias without widening model or owner scope', async 
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('Gemini nodes resolve auto weight tier from settings/pool reset_priority and inherit pool/sticky settings', () => {
+  const now = Date.now()
+  const resetSoonIso = new Date(now + 12 * 3600 * 1000).toISOString() // < 1 day -> auto level 7
+  const resetLaterIso = new Date(now + 5 * 86400 * 1000 + 3600 * 1000).toISOString() // 5 days -> auto level 2
+  const envs = [
+    {
+      id: 'gem-auto-soon',
+      enabled: true,
+      account: { quota: { reset_at: resetSoonIso } },
+    },
+    {
+      id: 'gem-auto-later',
+      enabled: true,
+      account: { quota: { reset_at: resetLaterIso } },
+    },
+    {
+      id: 'gem-manual-lock',
+      enabled: true,
+      account: { quota: { reset_at: resetLaterIso } },
+    },
+  ]
+  const prefs = {
+    'gem-manual-lock': { schedule_level: 9, weight: 20 },
+  }
+
+  let routing = {
+    pool: {
+      strategy: 'cache_first',
+      reset_priority: true,
+      queue_max: 77,
+      fallback_wait_timeout_ms: 25_000,
+      unbound_idle_first_window_seconds: 600,
+      max_primary_sessions: 3,
+      max_subagents_per_session: 2,
+    },
+    sticky: {
+      enabled: true,
+      ttl_seconds: 7200,
+      machine_enabled: true,
+    },
+  }
+
+  const runtime = createSchedulerRuntime({
+    getDb: () => null,
+    getVms: () => [],
+    getRoutingConfig: () => routing,
+    geminiScheduler: { listEnvironments: () => envs },
+    geminiSlotPrefs: { all: () => prefs },
+    telemetryIntervalMs: 0,
+  })
+
+  // 1. Auto weight tier with reset_priority=true + settings/pool inheritance
+  const snapOn = runtime.buildConfigSnapshot({ configVersion: 1 })
+  const soonNode = snapOn.nodes.find((n) => n.node_key === 'gemini_env:gem-auto-soon')
+  const laterNode = snapOn.nodes.find((n) => n.node_key === 'gemini_env:gem-auto-later')
+  const manualNode = snapOn.nodes.find((n) => n.node_key === 'gemini_env:gem-manual-lock')
+  assert.equal(soonNode.weight_tier_mode, 'auto7d_reset')
+  assert.equal(soonNode.auto_weight_tier, 7)
+  assert.equal(soonNode.weight_tier, 7)
+  assert.equal(laterNode.weight_tier_mode, 'auto7d_reset')
+  assert.equal(laterNode.auto_weight_tier, 2)
+  assert.equal(manualNode.weight_tier_mode, 'manual')
+  assert.equal(manualNode.weight_tier, 9)
+  assert.equal(manualNode.auto_weight_tier, null)
+  assert.equal(soonNode.capacity.max_primary_sessions, 3)
+  assert.equal(soonNode.capacity.max_subagents_per_session, 2)
+
+  const gemPool = snapOn.pools.find((p) => p.id === '__virtual_gemini__')
+  assert.equal(gemPool.intra_tier_strategy, 'cache_first')
+  assert.equal(gemPool.queue_max, 77)
+  assert.equal(gemPool.queue_wait_ms, 25_000)
+  assert.equal(gemPool.session_sticky_enabled, true)
+  assert.equal(gemPool.session_ttl_seconds, 7200)
+  assert.equal(gemPool.machine_sticky_enabled, true)
+  assert.equal(gemPool.unbound_idle_first_window_seconds, 600)
+
+  // 2. reset_priority=false flattens all auto Gemini nodes to level 1 while preserving manual lock
+  routing = {
+    ...routing,
+    pool: { ...routing.pool, reset_priority: false },
+    gemini: {
+      pool: { strategy: 'fill', max_queue: 12, queue_timeout_ms: 4000 },
+      sticky: { enabled: false, ttl_seconds: 900, machine_enabled: false },
+    },
+  }
+  const snapOff = runtime.buildConfigSnapshot({ configVersion: 2 })
+  const soonOff = snapOff.nodes.find((n) => n.node_key === 'gemini_env:gem-auto-soon')
+  const manualOff = snapOff.nodes.find((n) => n.node_key === 'gemini_env:gem-manual-lock')
+  assert.equal(soonOff.weight_tier_mode, 'auto7d_reset')
+  assert.equal(soonOff.auto_weight_tier, 1)
+  assert.equal(soonOff.weight_tier, 1)
+  assert.equal(manualOff.weight_tier_mode, 'manual')
+  assert.equal(manualOff.weight_tier, 9)
+
+  // Explicit routing.gemini.{pool,sticky} overrides still take precedence when set
+  const gemPoolOverride = snapOff.pools.find((p) => p.id === '__virtual_gemini__')
+  assert.equal(gemPoolOverride.intra_tier_strategy, 'fill')
+  assert.equal(gemPoolOverride.queue_max, 12)
+  assert.equal(gemPoolOverride.queue_wait_ms, 4000)
+  assert.equal(gemPoolOverride.session_sticky_enabled, false)
+  assert.equal(gemPoolOverride.machine_sticky_enabled, false)
+})
