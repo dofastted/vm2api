@@ -228,16 +228,35 @@ pub fn parse_anthropic_ratelimit_headers(headers: &HeaderMap) -> Option<PassiveQ
 
 /// Convert passive quota headers to `scheduler_proto::QuotaHeaders` for failure/release reports.
 pub fn to_scheduler_quota_headers(headers: &HeaderMap) -> Option<QuotaHeaders> {
-    let parsed = parse_anthropic_ratelimit_headers(headers)?;
-    let resets_at_ms = match (parsed.quota_reset_5h_at_ms, parsed.quota_reset_7d_at_ms) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => parse_reset_ms_header(headers, "anthropic-ratelimit-requests-reset"),
+    let parsed = parse_anthropic_ratelimit_headers(headers);
+    let rejected_5h = is_rejected_status_header(headers, "anthropic-ratelimit-unified-5h-status");
+    let rejected_7d = is_rejected_status_header(headers, "anthropic-ratelimit-unified-7d-status");
+    let rep_claim = header_str(headers, "anthropic-ratelimit-unified-representative-claim")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let rejected_fable_7d =
+        is_rejected_status_header(headers, "anthropic-ratelimit-unified-7d_oi-status")
+            || rep_claim.contains("seven_day_overage_included")
+            || rep_claim.contains("7d_oi");
+    let fable_reset_ms = parse_reset_ms_header(headers, "anthropic-ratelimit-unified-7d_oi-reset");
+    if parsed.is_none() && !rejected_fable_7d && fable_reset_ms.is_none() {
+        return None;
+    }
+    let p = parsed.unwrap_or_default();
+    let resets_at_ms = if rejected_fable_7d && !rejected_5h && !rejected_7d {
+        fable_reset_ms
+            .or_else(|| parse_reset_ms_header(headers, "anthropic-ratelimit-requests-reset"))
+    } else {
+        match (p.quota_reset_5h_at_ms, p.quota_reset_7d_at_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => parse_reset_ms_header(headers, "anthropic-ratelimit-requests-reset"),
+        }
     };
     Some(QuotaHeaders {
-        quota_util_5h_pct: parsed.quota_util_5h_pct,
-        quota_util_7d_pct: parsed.quota_util_7d_pct,
+        quota_util_5h_pct: p.quota_util_5h_pct,
+        quota_util_7d_pct: p.quota_util_7d_pct,
         resets_at_ms,
     })
 }
@@ -550,10 +569,10 @@ pub fn classify_upstream_http_response(
             retry_after_sec: signals.retry_after_sec,
         },
         429 => {
-            let exhausted = signals.rejected_5h
-                || signals.rejected_7d
-                || signals.rejected_fable_7d
-                || is_plan_limit_text(&text_lower);
+            let account_exhausted =
+                signals.rejected_5h || signals.rejected_7d || is_plan_limit_text(&text_lower);
+            let fable_exhausted = !account_exhausted && signals.rejected_fable_7d;
+            let exhausted = account_exhausted || fable_exhausted;
             UpstreamHttpClassification {
                 error_class: if exhausted {
                     ErrorClass::QuotaExhausted
@@ -564,8 +583,10 @@ pub fn classify_upstream_http_response(
                 retry_same_account: signals.short_window_limited && !exhausted,
                 auth_dead: false,
                 refusal: false,
-                reason: CompactString::const_new(if exhausted {
+                reason: CompactString::const_new(if account_exhausted {
                     "account_quota_exhausted"
+                } else if fable_exhausted {
+                    "fable_rate_limited"
                 } else {
                     "rate_limited_429"
                 }),
@@ -797,5 +818,69 @@ mod tests {
             HeaderValue::from_static("Wed, 31 Feb 2015 07:28:00 GMT"),
         );
         assert_eq!(parse_retry_after_sec(&h_bad, 0), None);
+    }
+
+    #[test]
+    fn fable_7d_oi_429_with_allowed_5h_and_7d_classifies_as_fable_rate_limited_with_7d_oi_reset() {
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", HeaderValue::from_static("100249"));
+        headers.insert(
+            "anthropic-ratelimit-unified-5h-status",
+            HeaderValue::from_static("allowed"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-5h-utilization",
+            HeaderValue::from_static("0.0"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-5h-reset",
+            HeaderValue::from_static("1796770000"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-7d-status",
+            HeaderValue::from_static("allowed"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-7d-utilization",
+            HeaderValue::from_static("0.55"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-7d-reset",
+            HeaderValue::from_static("1797100000"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-7d_oi-status",
+            HeaderValue::from_static("rejected"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-7d_oi-utilization",
+            HeaderValue::from_static("1.0"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-7d_oi-reset",
+            HeaderValue::from_static("1796857200"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-representative-claim",
+            HeaderValue::from_static("seven_day_overage_included"),
+        );
+
+        let cls = classify_upstream_http_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            &headers,
+            Some(
+                r#"{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited"}}"#,
+            ),
+            1_796_756_951_000,
+        );
+        assert_eq!(cls.error_class, ErrorClass::QuotaExhausted);
+        assert_eq!(cls.reason.as_str(), "fable_rate_limited");
+        assert!(!cls.retry_same_account);
+        assert_eq!(cls.retry_after_sec, Some(100_249));
+
+        let qh = to_scheduler_quota_headers(&headers).expect("quota headers present");
+        assert_eq!(qh.quota_util_5h_pct, Some(0.0));
+        assert_eq!(qh.quota_util_7d_pct, Some(55.0));
+        assert_eq!(qh.resets_at_ms, Some(1_796_857_200_000));
     }
 }
