@@ -570,7 +570,7 @@ test('account down only when enabled', () => {
   assert.equal(ev[0].id, 'vm-01')
 })
 
-test('format message stays Chinese, omits slot prefixes, shows platform+plan+timestamp+pools and console url', () => {
+test('format message stays Chinese, omits slot prefixes and verbose details, shows compact status and console url', () => {
   const now = Date.parse('2026-08-24T12:00:00+08:00')
   const snap = summarizePoolAvailability(
     [
@@ -615,11 +615,11 @@ test('format message stays Chinese, omits slot prefixes, shows platform+plan+tim
   assert.match(msg.text, /吊销 1 · 今日吊销 1 · 失效 2 · 今日失效 1/)
   assert.match(msg.text, /今日/)
   assert.match(msg.text, /错误 0 · 429 0/)
-  assert.match(msg.text, /入池账号/)
-  assert.match(msg.text, /主力池 \(2\): OpenAI · Plus · d@x、Anthropic · Max/)
-  assert.match(msg.text, /今日不可用 \/ 失效/)
-  assert.match(msg.text, /Anthropic · Max · 已吊销 · 2026-08-24 12:00:00/)
-  assert.match(msg.text, /OpenAI · Plus · d@x · 无效凭证 · 2026-08-24 11:10:00/)
+  assert.doesNotMatch(msg.text, /入池账号|调度池概览/)
+  assert.match(msg.text, /今日新增异常/)
+  assert.match(msg.text, /Anthropic \(Max\) · 已吊销/)
+  assert.match(msg.text, /d@x \(Plus\) · 无效凭证/)
+  assert.doesNotMatch(msg.text, /OpenAI · Plus · d@x|2026-08-24 12:00:00|2026-08-24 11:10:00/)
   assert.doesNotMatch(msg.text, /vm-05|vm-04|vm-03|c@x/)
   assert.doesNotMatch(msg.text, /^不可用$/m)
   assert.match(msg.text, /http:\/\/127\.0\.0\.1:8787\/cc#\/cluster/)
@@ -632,9 +632,23 @@ test('format message stays Chinese, omits slot prefixes, shows platform+plan+tim
   assert.match(custom.text, /https:\/\/panel\.example\/cc#\/cluster/)
   assert.doesNotMatch(formatNotifyMessage({ type: 'pool_empty' }, snap).text, /#\/cluster/)
   assert.match(msg.subject, /KIN/)
+
+  // Digest overview keeps pool summary as available/total counts only, without member emails
+  const digest = formatNotifyMessage({ type: 'digest', title: '账号池巡检汇总' }, snap, DEFAULT_NOTIFY)
+  assert.match(digest.text, /调度池概览/)
+  assert.match(digest.text, /主力池: 0\/2 可用/)
+  assert.doesNotMatch(digest.text, /主力池 \(2\):/)
+
+  // Non-account alert ignores unrelated snapshot today issues and pool lists
+  const vmDown = formatNotifyMessage(
+    { type: 'vm_down', id: 'vm-04', node_id: 'node-1', reason: 'node_offline' },
+    snap,
+    DEFAULT_NOTIFY,
+  )
+  assert.doesNotMatch(vmDown.text, /今日新增异常|调度池概览|入池账号/)
 })
 
-test('format lists only first 5 today issues and a leftover count', () => {
+test('format lists only first 3 today issues and a leftover count', () => {
   const now = Date.parse('2026-08-24T12:00:00+08:00')
   const vms = Array.from({ length: 7 }, (_, i) => ({
     id: `vm-0${i + 1}`,
@@ -647,9 +661,9 @@ test('format lists only first 5 today issues and a leftover count', () => {
   const snap = summarizePoolAvailability(vms, now)
   const msg = formatNotifyMessage({ type: 'digest', title: '账号池汇报', ids: vms.map((v) => v.id), count: 7 }, snap)
   assert.match(msg.text, /新增 7 个/)
-  assert.doesNotMatch(msg.text, /vm-01|vm-05|vm-06/)
-  assert.match(msg.text, /· OpenAI · Team · 无效凭证 · 2026-08-24 11:00:00/)
-  assert.match(msg.text, /另有 2 个/)
+  assert.doesNotMatch(msg.text, /vm-01|vm-05|vm-06|2026-08-24 11:00:00/)
+  assert.match(msg.text, /· OpenAI \(Team\) · 无效凭证/)
+  assert.match(msg.text, /另有 4 个，详见通知看板/)
 })
 
 test('channels ready requires both enable and destination', () => {
@@ -2336,9 +2350,8 @@ test('30s credential revocation confirmation cancels if recovered and broadcasts
   await monitor.runOnce()
   assert.equal(sentMessages.length, 1)
   assert.ok(confirmCalls >= 1)
-  assert.doesNotMatch(sentMessages[0].msg.text, /codex-01/)
-  assert.match(sentMessages[0].msg.text, /OpenAI · Pro · oai@example\.com/)
-  assert.match(sentMessages[0].msg.text, /已吊销/)
+  assert.doesNotMatch(sentMessages[0].msg.text, /codex-01|OpenAI · Pro ·|2026-12-08/)
+  assert.match(sentMessages[0].msg.text, /oai@example\.com \(Pro\) · 已吊销/)
 
   // Further checks while still revoked must NOT repeat
   now += 600_000
@@ -2436,13 +2449,52 @@ test('operational mode avoids duplicate pipelines, P0 cooldown spam, and include
       return o
     })(),
   })
-  // Verify renderReportMessage output (no prefix names, platform+plan+email, timestamp, pooled accounts, multi-disk)
-  const report = renderReportMessage('daily', opSnap, { timezone: 'Asia/Shanghai' }, { now })
-  assert.match(
-    report.text,
-    /主力调度池（3）: Anthropic · Max · a@x.com、OpenAI · Plus · oai@x.com、Google · Ultra · gem@x.com/,
-  )
-  assert.match(report.text, /Anthropic · Max · a@x.com · 已吊销 · 2026-12-08 19:30:00/)
+  // Verify renderReportMessage output: pool overview counts (no member emails), compact today-only issues (max 3), multi-disk
+  const reportSnap = {
+    ...opSnap,
+    issue_accounts: [
+      ...(opSnap.issue_accounts || []),
+      {
+        platform: 'openai',
+        plan: 'Plus',
+        email: 'today2@x.com',
+        revoked: true,
+        status: '已吊销',
+        issue_at: '2026-12-08T10:00:00Z',
+      },
+      {
+        platform: 'google',
+        plan: 'Pro',
+        email: 'today3@x.com',
+        invalid: true,
+        status: '已失效',
+        issue_at: '2026-12-08T09:00:00Z',
+      },
+      {
+        platform: 'anthropic',
+        plan: 'Pro',
+        email: 'today4@x.com',
+        invalid: true,
+        status: '已失效',
+        issue_at: '2026-12-08T08:00:00Z',
+      },
+      {
+        platform: 'openai',
+        plan: 'Team',
+        email: 'old-hist@x.com',
+        revoked: true,
+        status: '已吊销',
+        issue_at: '2026-12-05T10:00:00Z',
+      },
+    ],
+  }
+  const report = renderReportMessage('daily', reportSnap, { timezone: 'Asia/Shanghai' }, { now })
+  assert.match(report.text, /调度池概览/)
+  assert.match(report.text, /主力调度池：2\/3 可用/)
+  assert.doesNotMatch(report.text, /oai@x\.com|gem@x\.com|old-hist@x\.com|today4@x\.com|2026-12-08 19:30:00/)
+  assert.match(report.text, /今日新增异常/)
+  assert.match(report.text, /a@x\.com \(Max\) · 已吊销/)
+  assert.match(report.text, /另有 1 个，详见通知看板/)
   assert.match(report.text, /DISK \/ 32% · \/mnt\/data 92%/)
   assert.doesNotMatch(report.text, /claude-slot-1|codex-slot-9|gem-slot-3/)
 
@@ -2483,12 +2535,13 @@ test('operational mode avoids duplicate pipelines, P0 cooldown spam, and include
   // Boot digest sent once (anomalies exist via operational pool), pool_empty still in 30s debounce
   assert.equal(sent.length, 1)
 
-  // +31s: operational pool_empty fires ONCE (never fires Pipeline A's legacy pool_empty)
+  // +31s: operational pool_empty fires ONCE (never fires Pipeline A's legacy pool_empty) and preserves isolated compact issue_accounts
   now += 31_000
   await m1.runOnce()
   assert.equal(sent.length, 2)
-  assert.doesNotMatch(sent[1].text, /claude-slot-1/)
+  assert.doesNotMatch(sent[1].text, /claude-slot-1|入池账号|调度池概览|2026-12-08 19:30:00/)
   assert.match(sent[1].text, /Anthropic/)
+  assert.match(sent[1].text, /a@x\.com \(Max\) · 已吊销/)
 
   // +1000s (> cooldown_sec 300s): P0 must NOT repeat on cooldown!
   now += 1_000_000
@@ -2501,15 +2554,36 @@ test('operational mode avoids duplicate pipelines, P0 cooldown spam, and include
   await m2.runOnce()
   assert.equal(sent.length, 2)
 
-  // Incident render smoke check
-  const inc = renderIncidentMessage(
-    [{ event_type: 'platform_pool_empty', severity: 'p0', title: 'OpenAI 无可用账号', details: ['有效账号 0'] }],
+  // Incident render isolation check: non-account alerts do not dump pool members or historical invalid accounts
+  const incBurst = renderIncidentMessage(
+    [
+      {
+        event_type: 'anthropic_400_burst',
+        severity: 'p1',
+        title: 'Anthropic 上游 400 突增',
+        details: ['近 10 分钟上游全量 400: 26 次'],
+      },
+    ],
     opSnap,
   )
-  assert.match(
-    inc.text,
-    /主力调度池（3）: Anthropic · Max · a@x\.com、OpenAI · Plus · oai@x\.com、Google · Ultra · gem@x\.com/,
+  assert.doesNotMatch(incBurst.text, /入池账号|调度池概览|吊销 \/ 失效账号|a@x\.com|oai@x\.com|gem@x\.com/)
+
+  // Account incident with explicit issue_accounts uses compact line and still omits pools
+  const incAcc = renderIncidentMessage(
+    [
+      {
+        event_type: 'revoked',
+        severity: 'p1',
+        title: 'Anthropic 凭证吊销（30s 复核确认）',
+        issue_accounts: [
+          { platform: 'anthropic', plan: 'Max', email: 'a@x.com', status: '已吊销', issue_at: '2026-12-08T11:30:00Z' },
+        ],
+      },
+    ],
+    opSnap,
   )
+  assert.match(incAcc.text, /a@x\.com \(Max\) · 已吊销/)
+  assert.doesNotMatch(incAcc.text, /入池账号|调度池概览|Anthropic · Max · a@x\.com|2026-12-08 19:30:00/)
 })
 
 test('NotifyAuditRepo preserves first_seen_at when omitted across sync and async PG18 upserts and guards blank fingerprints and NaN values', {

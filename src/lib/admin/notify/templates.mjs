@@ -3,7 +3,7 @@
  * real-time incidents (single & coalesced), paired recovery cards, and
  * panel dry-run previews.
  */
-import { formatAccountLabelWithEmail, formatTimestampInTz, summarizePoolAccountsText } from './snapshot.mjs'
+import { dayStartIsoInTz, formatCompactAccountLabel, summarizePoolOverviewText } from './snapshot.mjs'
 import { escapeTelegramHtml, splitTelegramMessage, stripTelegramHtml, TELEGRAM_MAX_CHARS } from './telegram-client.mjs'
 
 const REPORT_LABELS = Object.freeze({
@@ -112,34 +112,37 @@ function pickPeriodMetrics(snapshot, reportType) {
   }
 }
 
-function formatIssueAccountsLinesHtml(issueAccounts = [], timeZone = 'Asia/Shanghai') {
+function isTodayIssueRow(row, dayStartMs) {
+  if (!row || typeof row !== 'object') return false
+  if (row.today_revoked || row.today_invalid || row.today_unavailable) return true
+  const ms = Date.parse(row.issue_at || row.revoked_at || row.invalid_at || '')
+  return Number.isFinite(ms) && ms >= dayStartMs
+}
+
+function formatTodayIssueAccountsLinesHtml(issueAccounts = [], now = Date.now(), timeZone = 'Asia/Shanghai') {
   if (!Array.isArray(issueAccounts) || !issueAccounts.length) return []
+  const dayStartMs = Date.parse(dayStartIsoInTz(now, timeZone))
+  const todayRows = Number.isFinite(dayStartMs) ? issueAccounts.filter((row) => isTodayIssueRow(row, dayStartMs)) : []
+  if (!todayRows.length) return []
   const out = []
-  for (const row of issueAccounts.slice(0, 8)) {
-    const label = formatAccountLabelWithEmail(row)
+  for (const row of todayRows.slice(0, 3)) {
+    const label = formatCompactAccountLabel(row)
     const status = row.status || (row.revoked ? '已吊销' : '已失效')
-    const ts = formatTimestampInTz(row.issue_at || row.revoked_at || row.invalid_at, timeZone)
-    out.push(
-      ts
-        ? `• ${escapeTelegramHtml(label)} · ${escapeTelegramHtml(status)} · <code>${escapeTelegramHtml(ts)}</code>`
-        : `• ${escapeTelegramHtml(label)} · ${escapeTelegramHtml(status)}`,
-    )
+    out.push(`• ${escapeTelegramHtml(label)} · ${escapeTelegramHtml(status)}`)
   }
-  if (issueAccounts.length > 8) {
-    out.push(`• <i>另有 ${issueAccounts.length - 8} 个失效/吊销账号</i>`)
+  if (todayRows.length > 3) {
+    out.push(`• <i>另有 ${todayRows.length - 3} 个，详见通知看板</i>`)
   }
   return out
 }
 
-function formatPoolSummaryLinesHtml(poolsSummary = []) {
+function formatPoolOverviewLinesHtml(poolsSummary = []) {
   if (!Array.isArray(poolsSummary) || !poolsSummary.length) return []
   const out = []
   for (const pool of poolsSummary.slice(0, 8)) {
-    const itemsText = summarizePoolAccountsText(pool.accounts)
-    if (!itemsText) continue
-    out.push(
-      `• <b>${escapeTelegramHtml(pool.name || '默认池')}</b>（${fmtInt(pool.count)}）: ${escapeTelegramHtml(itemsText)}`,
-    )
+    const overview = summarizePoolOverviewText(pool)
+    if (!overview) continue
+    out.push(`• <b>${escapeTelegramHtml(pool.name || '默认池')}</b>：<code>${escapeTelegramHtml(overview)}</code>`)
   }
   if (poolsSummary.length > 8) {
     out.push(`• <i>另有 ${poolsSummary.length - 8} 个调度池</i>`)
@@ -179,14 +182,14 @@ export function renderReportMessage(reportType, snapshot = {}, cfg = {}, opts = 
       `• <b>${PLATFORM_LABELS[key]}</b>: <code>${fmtInt(p.valid)}</code> / <code>${fmtInt(p.limited)}</code> / <code>${fmtInt(p.invalid)}</code> / <code>${fmtInt(p.today_revoked)}</code> / <code>${fmtInt(p.recoverable)}</code>`,
     )
   }
-  const poolLines = formatPoolSummaryLinesHtml(snapshot?.pools_summary)
+  const poolLines = formatPoolOverviewLinesHtml(snapshot?.pools_summary)
   if (poolLines.length) {
-    lines.push('<b>入池账号</b>')
+    lines.push('<b>调度池概览</b>')
     lines.push(...poolLines)
   }
-  const issueLines = formatIssueAccountsLinesHtml(snapshot?.issue_accounts, tz)
+  const issueLines = formatTodayIssueAccountsLinesHtml(snapshot?.issue_accounts, now, tz)
   if (issueLines.length) {
-    lines.push('<b>吊销 / 失效账号与时间</b>')
+    lines.push('<b>今日新增异常</b>')
     lines.push(...issueLines)
   }
   lines.push('')
@@ -257,7 +260,7 @@ export function renderReportMessage(reportType, snapshot = {}, cfg = {}, opts = 
   }
 }
 
-function formatIncidentDetailsHtml(event, timeZone = 'Asia/Shanghai') {
+function formatIncidentDetailsHtml(event) {
   const out = []
   const sev = SEVERITY_BADGE[event.severity] || 'P1'
   out.push(`<b>[${sev}] ${escapeTelegramHtml(event.title || event.event_type || '运行异常')}</b>`)
@@ -278,25 +281,19 @@ function formatIncidentDetailsHtml(event, timeZone = 'Asia/Shanghai') {
     out.push(`   • ${escapeTelegramHtml(event.reason)}`)
   }
   if (Array.isArray(event.issue_accounts) && event.issue_accounts.length) {
-    for (const row of event.issue_accounts.slice(0, 6)) {
-      const label = formatAccountLabelWithEmail(row)
+    for (const row of event.issue_accounts.slice(0, 5)) {
+      const label = formatCompactAccountLabel(row)
       const status = row.status || (row.revoked ? '已吊销' : '已失效')
-      const ts = formatTimestampInTz(row.issue_at || row.revoked_at || row.invalid_at, timeZone)
-      out.push(
-        ts
-          ? `   • ${escapeTelegramHtml(label)} · ${escapeTelegramHtml(status)} · <code>${escapeTelegramHtml(ts)}</code>`
-          : `   • ${escapeTelegramHtml(label)} · ${escapeTelegramHtml(status)}`,
-      )
+      out.push(`   • ${escapeTelegramHtml(label)} · ${escapeTelegramHtml(status)}`)
     }
-    if (event.issue_accounts.length > 6) {
-      out.push(`   • <i>另有 ${event.issue_accounts.length - 6} 个失效/吊销账号</i>`)
+    if (event.issue_accounts.length > 5) {
+      out.push(`   • <i>另有 ${event.issue_accounts.length - 5} 个异常账号</i>`)
     }
   }
   return out
 }
 
-export function renderIncidentMessage(eventsInput, snapshot = {}, cfg = {}, opts = {}) {
-  const tz = cfg?.timezone || 'Asia/Shanghai'
+export function renderIncidentMessage(eventsInput, _snapshot = {}, cfg = {}, opts = {}) {
   const events = Array.isArray(eventsInput) ? eventsInput.filter(Boolean) : [eventsInput].filter(Boolean)
   const highestSev = events.some((e) => e.severity === 'p0')
     ? 'p0'
@@ -312,27 +309,14 @@ export function renderIncidentMessage(eventsInput, snapshot = {}, cfg = {}, opts
   const lines = [`🚨 <b>${escapeTelegramHtml(headerTitle)}</b>`, '']
   events.forEach((ev, idx) => {
     if (isBatch) {
-      const detailLines = formatIncidentDetailsHtml(ev, tz)
+      const detailLines = formatIncidentDetailsHtml(ev)
       lines.push(`${idx + 1}) ${detailLines[0]}`)
       lines.push(...detailLines.slice(1))
     } else {
-      lines.push(...formatIncidentDetailsHtml(ev, tz))
+      lines.push(...formatIncidentDetailsHtml(ev))
     }
     if (idx < events.length - 1) lines.push('')
   })
-
-  const hasEventIssues = events.some((e) => Array.isArray(e.issue_accounts) && e.issue_accounts.length > 0)
-  if (!hasEventIssues && Array.isArray(snapshot?.issue_accounts) && snapshot.issue_accounts.length) {
-    lines.push('')
-    lines.push('<b>吊销 / 失效账号</b>')
-    lines.push(...formatIssueAccountsLinesHtml(snapshot.issue_accounts, tz))
-  }
-  const poolLines = formatPoolSummaryLinesHtml(snapshot?.pools_summary)
-  if (poolLines.length) {
-    lines.push('')
-    lines.push('<b>入池账号</b>')
-    lines.push(...poolLines)
-  }
 
   const cooldownMin = Math.max(1, Math.round(Number(cfg?.cooldown_sec || 300) / 60))
   const escMult = Number(cfg?.anti_noise?.escalation_multiplier || 1.5)
