@@ -153,19 +153,24 @@ function quotaPrefixDigest(body, count) {
   return hash.digest('hex')
 }
 
+// A miss watermark is just the dispatch time of the newest verified request that did not show a large
+// cache read. It lives outside the evidence LRU so a flood of misses cannot push usable warm evidence
+// out of it. No expiry is needed: a watermark only rejects requests dispatched no later than itself, and
+// those are already past the five-minute lifetime (and rejected by the ttl check) once it would expire.
+const MAX_MISS_WATERMARKS = 4096
+
 export class VerifiedQuotaReads {
   #reads = new BoundedLruCache()
-  #lastEvictionAt = -Infinity
+  #misses = new Map()
 
   remember(request, accountId, usage, quota, now = Date.now()) {
     if (!request.readScope || !accountId) return
     const key = JSON.stringify([request.readScope, accountId])
     const previous = this.#reads.get(key, now).value
-    // Missing entries may have lost a newer miss to capacity eviction. Only fresh requests may rebuild them.
-    if (!previous && request.startedAt <= this.#lastEvictionAt) return
     if (previous && previous.startedAt > request.startedAt) return
     // Millisecond timestamps cannot order simultaneous requests; a miss wins ties in either completion order.
-    if (previous && previous.startedAt === request.startedAt && !previous.digest) return
+    const missedAt = this.#misses.get(key)
+    if (missedAt !== undefined && missedAt >= request.startedAt) return
     const read = Number(usage?.cache_read_input_tokens ?? usage?.cache_read_tokens ?? 0)
     const uncached =
       Number(usage?.input_tokens) + Number(usage?.cache_creation_input_tokens ?? usage?.cache_creation_tokens ?? 0)
@@ -183,13 +188,16 @@ export class VerifiedQuotaReads {
       !Number.isFinite(read) ||
       read < largeColdThresholdOf(quota)
     ) {
-      // Retain the newest request's timestamp so an older in-flight hit cannot restore stale evidence.
-      this.#store(key, { startedAt: request.startedAt }, ttl, now)
+      // Keep the newest miss's dispatch time so an older in-flight hit cannot restore stale evidence.
+      this.#reads.delete(key)
+      this.#misses.delete(key)
+      if (this.#misses.size >= MAX_MISS_WATERMARKS) this.#misses.delete(this.#misses.keys().next().value)
+      this.#misses.set(key, request.startedAt)
       return
     }
     // Count the previous final message (often a tool result) again on the next
     // request. It can lose its cache marker or change as the caller appends.
-    this.#store(
+    this.#reads.set(
       key,
       { startedAt: request.startedAt, count, digest: quotaPrefixDigest(request.body, count), uncached },
       ttl,
@@ -197,16 +205,10 @@ export class VerifiedQuotaReads {
     )
   }
 
-  #store(key, value, ttl, now) {
-    const evictions = this.#reads.evictions
-    this.#reads.set(key, value, ttl, now)
-    if (this.#reads.evictions > evictions) this.#lastEvictionAt = Math.max(this.#lastEvictionAt, now)
-  }
-
   uncachedTokens(request, accountId, now) {
     const read = this.#reads.get(JSON.stringify([request.readScope, accountId]), now).value
     const body = request.body
-    if (!read?.digest || !Array.isArray(body?.messages) || body.messages.length < read.count) return null
+    if (!read || !Array.isArray(body?.messages) || body.messages.length < read.count) return null
     if (quotaPrefixDigest(body, read.count) !== read.digest) return null
     return read.uncached + estimateValue(body.messages.slice(read.count))
   }
