@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.0.114 — 2026-12-09 · 集群直连网关拨号加固、`decryptString` 强制 AES-256-GCM 格式（#3602, #3603）
+
+- **集群直连网关拨号加固**（#3602）：
+  - 改前：拨号只检查 pin 非空，指纹用普通字符串相等比较；token / vmId / kind 直接拼进 preface 行，含空白或控制字符会改变行结构；CRLF 结尾的回复会被判成坏回复。
+  - 改后：pin 规整（去空白、去冒号、转小写）后必须是 64 位十六进制，否则 `gate_cert_mismatch`；token、vmId、kind 必须是可见 ASCII，preface 整行不超过 512 字节（与网关侧上限一致），否则 `gate_bad_request`；指纹用 `crypto.timingSafeEqual` 比较且要求等长；回复行去掉行尾 CR。现有 pin 的来源是 `X509Certificate(...).fingerprint256` 去冒号小写，与新规则兼容。
+  - 影响提示：pin 不是 64 位十六进制、或 token / vmId / kind 含空白或非 ASCII 时，直连被拒绝并走 SSH 回退。
+  - 已知缺口：手破 10 项拦下 5 项、存活 5 项（vmId、kind、512 字节上限三条无用例；指纹等长与无法解析指纹两条是被 `timingSafeEqual` 兜住的冗余防线）。
+- **`decryptString` 强制 AES-256-GCM 格式**（#3603）：
+  - 改前：`enc:v1:` 载荷只按冒号拆三段取值，不检查段数，IV 与 auth tag 长度也不检查（Node 允许较短的 tag，截断的 tag 会削弱认证）。
+  - 改后：必须恰好 3 段、IV 12 字节、auth tag 16 字节，并向 `createDecipheriv` 显式传 `authTagLength: 16`；不满足即抛错。写入方核对：Node `encryptString` 写 12 字节 IV 与 16 字节 tag，Rust `encrypt_gate_token` 签名是 `iv: &[u8; 12]` 与 16 字节 tag，Rust 解密侧本来就强制 16 字节 tag。
+  - 顺带：`vm-db-sync.test.mjs` 的夹具改走 PG18 路径，合并树上 21/21。
+  - 已知缺口：手破 4 项拦下 3 项，`authTagLength` 选项被显式长度检查兜住，是第二道防线；没有拿真实库里的存量密文做解密对账。
+- **验证**：
+  - 验证树为上一版的验证树再合入这 2 个 PR（无冲突，相对上一版 4 个文件）：`node --check` + `biome format` 通过；`npm run test:ci` 13 个核心文件通过；`impact-tests` 关联文件 0 失败（PG18 + Redis 8）。
+  - 未验证：真实 `kin-slot-gate` 拨号；真实库里的 `enc:v1:` 存量密文；`panel-2fa.test.mjs` 在 dev 上因 `sqlite_removed` 整体失败，与本版无关；Node 22 容器复跑；Rust 与 Go 未改动。
+
 ## 2.0.113 — 2026-12-09 · watchdog hold 按 owner 计数、HTTP `Accept-Encoding` 协商对齐 RFC 9110（#3491, #3359）
 
 - **watchdog hold 按 owner 计数**（#3491）：
