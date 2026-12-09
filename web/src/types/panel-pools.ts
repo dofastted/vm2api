@@ -19,6 +19,7 @@ export type UnavailableReason =
   | 'proxy_not_ready'
   | 'license_invalid'
   | 'hard_fault_cooldown'
+  | 'ban_suspected'
 
 export type MainPoolStrategy = 'balanced' | 'fill' | 'cache_first'
 

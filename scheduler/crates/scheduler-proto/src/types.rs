@@ -215,6 +215,8 @@ pub enum UnavailableReason {
     ProxyNotReady,
     LicenseInvalid,
     HardFaultCooldown,
+    /// Claude slot quarantined on a ban-looking 401/403, awaiting its early recheck.
+    BanSuspected,
 }
 
 impl UnavailableReason {
@@ -227,6 +229,7 @@ impl UnavailableReason {
             Self::ProxyNotReady => "proxy_not_ready",
             Self::LicenseInvalid => "license_invalid",
             Self::HardFaultCooldown => "hard_fault_cooldown",
+            Self::BanSuspected => "ban_suspected",
         }
     }
 }

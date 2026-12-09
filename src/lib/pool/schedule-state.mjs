@@ -372,6 +372,8 @@ const CANONICAL_UNAVAILABLE_REASONS = new Set([
   'proxy_not_ready',
   'license_invalid',
   'hard_fault_cooldown',
+  // Claude slot quarantined on a ban-looking 401/403 until its early recheck (not a confirmed ban).
+  'ban_suspected',
 ])
 
 export function mapRestrictReasonCode(rawReason, scope = null) {
@@ -407,6 +409,7 @@ export function mapUnavailableReasonCode(rawReason, scheduleState = null) {
     .toLowerCase()
   if (!code) return 'disabled'
   if (CANONICAL_UNAVAILABLE_REASONS.has(code)) return code
+  if (code === 'node_cooldown:ban_suspected') return 'ban_suspected'
   if (/^(disabled|schedulable_false|account_disabled|vm_disabled|schedule_off)$/.test(code)) return 'disabled'
   if (/permanent_ban|account_suspended|organization_disabled|account_tos_disabled|tos_disabled/.test(code)) {
     return 'permanent_ban'
