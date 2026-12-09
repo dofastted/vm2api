@@ -456,16 +456,22 @@ test('scheduleOfficialCcBootstrap calls onSettled with the real result, also whe
       path.join(root, 'vms', `${vmId}.json`),
       JSON.stringify({ id: vmId, claude: { mode: 'setup-token', has_access: true } }),
     )
-    const settled = await new Promise((resolve) => {
-      const r = scheduleOfficialCcBootstrap({
-        vmId,
-        projectRoot: root,
-        force: true,
-        credentialMode: 'oauth',
-        config: { enabled: true },
-        onSettled: (res) => resolve({ res, scheduled: r }),
-      })
-    })
+    let timer
+    const settled = await Promise.race([
+      new Promise((resolve) => {
+        scheduleOfficialCcBootstrap({
+          vmId,
+          projectRoot: root,
+          force: true,
+          credentialMode: 'oauth',
+          config: { enabled: true },
+          onSettled: (res) => resolve({ res }),
+        })
+      }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('onSettled was never called')), 3000)
+      }),
+    ]).finally(() => clearTimeout(timer))
     assert.equal(settled.res.ok, false)
     assert.match(settled.res.error, /requires full OAuth/)
 

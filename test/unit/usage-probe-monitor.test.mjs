@@ -495,6 +495,49 @@ test('post_import probe unwraps buildProbeOne { ok: true, data: { ok: false } } 
   }
 })
 
+test('post_import retries stop after the cap, and stop() cancels a pending retry (#2801)', async () => {
+  const failing = { ok: true, data: { ok: false, source: 'vm-oauth-usage', error: 'usage_unavailable' } }
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+  // Always failing: the first attempt plus 3 retries (backoff 10/20/40 ms) and then no more, however long we wait.
+  let attempts = 0
+  const capped = createUsageProbeMonitor({
+    config: { enabled: false },
+    retryBaseMs: 10,
+    listTargets: () => [{ ...live, id: 'vm-cap', account_tier: 'pro', account_tier_source: 'default' }],
+    accountForVm: () => ({ unified: {} }),
+    probeOne: async () => {
+      attempts += 1
+      return failing
+    },
+  })
+  try {
+    await capped.probeNow('vm-cap', 'post_import')
+    await sleep(500)
+    assert.equal(attempts, 4, 'one attempt + 3 retries, then the retry chain ends')
+  } finally {
+    capped.stop()
+  }
+
+  // stop() with a retry still pending: it must not fire afterwards.
+  let stopAttempts = 0
+  const stopped = createUsageProbeMonitor({
+    config: { enabled: false },
+    retryBaseMs: 150,
+    listTargets: () => [{ ...live, id: 'vm-stop', account_tier: 'pro', account_tier_source: 'default' }],
+    accountForVm: () => ({ unified: {} }),
+    probeOne: async () => {
+      stopAttempts += 1
+      return failing
+    },
+  })
+  await stopped.probeNow('vm-stop', 'post_import')
+  assert.equal(stopAttempts, 1)
+  stopped.stop()
+  await sleep(400)
+  assert.equal(stopAttempts, 1, 'a stopped monitor must not run the pending retry')
+})
+
 test('commitImportedOauth schedules fallback post_import probe when scheduled official_cc finishes without confirming tier (#2801)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-import-cc-fallback-'))
   try {
@@ -592,6 +635,85 @@ test('commitImportedOauth schedules fallback post_import probe when scheduled of
     ccHooks.onStats({ account_tier: 'max', account_tier_source: 'profile', limits_present: true })
     await ccHooks.onSettled({ ok: true })
     assert.deepEqual(probedConfirmed, [])
+
+    // Case 2b: the scheduler declines to run official_cc on its own (disabled / already initialized / arch mismatch),
+    // so no `onSettled` will ever come: the import must fall back to the usage probe immediately.
+    const probedDeclined = []
+    const slot2b = makeSlot('vm-cc-declined')
+    const { commitImportedOauth: commit2b } = createImportCommit({
+      cfg: { paths: { project: root } },
+      routingConfig: { official_cc: { enabled: true } },
+      accountQuota: { rebindToVm() {}, clearGrantRevokeLeftover() {}, setAccountTier() {} },
+      importWorkerCredential: async (exec, cred) => {
+        writeWorkerCredentialFile(exec.homeDir, cred)
+        return { ok: true, status: 200 }
+      },
+      probeUsageOne: (id) => {
+        probedDeclined.push(id)
+      },
+      scheduleOfficialCcBootstrap: () => ({ scheduled: false, reason: 'already_initialized' }),
+    })
+    const res2b = await commit2b({
+      ...slot2b,
+      fromNativeLogin: true,
+      oauth: {
+        access_token: 'sk-ant-oat01-CC-2b',
+        refresh_token: 'sk-ant-ort01-CC-2b',
+        expires_at: Math.floor(Date.now() / 1000) + 3600,
+        email: 'cc2b@example.org',
+        account_uuid: 'acct-cc-2b',
+        org_uuid: 'org-cc-2b',
+      },
+    })
+    assert.equal(res2b.ok, true)
+    assert.equal(res2b.official_cc_bootstrap?.scheduled, false)
+    assert.deepEqual(probedDeclined, ['vm-cc-declined'])
+
+    // Case 3: the tier confirmed by `onStats` also syncs inherited concurrency AND RPM through the injected appliers.
+    const conc = []
+    const rpm = []
+    let statsHooks
+    const slot3 = makeSlot('vm-cc-sync')
+    const { commitImportedOauth: commit3 } = createImportCommit({
+      cfg: { paths: { project: root } },
+      routingConfig: {
+        official_cc: { enabled: true },
+        tiers: { pro: { max_concurrency: 2, max_rpm: 12 }, max: { max_concurrency: 10, max_rpm: 60 } },
+      },
+      accountQuota: {
+        rebindToVm() {},
+        clearGrantRevokeLeftover() {},
+        setAccountTier() {},
+        ingestOAuthUsage() {},
+      },
+      applyVmConcurrency: (id, n, o) => conc.push([id, n, o]),
+      applyVmRpm: (id, n, o) => rpm.push([id, n, o]),
+      importWorkerCredential: async (exec, cred) => {
+        writeWorkerCredentialFile(exec.homeDir, cred)
+        return { ok: true, status: 200 }
+      },
+      probeUsageOne: () => {},
+      scheduleOfficialCcBootstrap: (opts) => {
+        statsHooks = opts
+        return { scheduled: true, vmId: opts.vmId }
+      },
+    })
+    const res3 = await commit3({
+      ...slot3,
+      fromNativeLogin: true,
+      oauth: {
+        access_token: 'sk-ant-oat01-CC-3',
+        refresh_token: 'sk-ant-ort01-CC-3',
+        expires_at: Math.floor(Date.now() / 1000) + 3600,
+        email: 'cc3@example.org',
+        account_uuid: 'acct-cc-3',
+        org_uuid: 'org-cc-3',
+      },
+    })
+    assert.equal(res3.ok, true)
+    statsHooks.onStats({ account_tier: 'max', account_tier_source: 'profile', limits_present: true })
+    assert.deepEqual(conc, [['vm-cc-sync', 10, { override: false }]])
+    assert.deepEqual(rpm, [['vm-cc-sync', 60, { override: false }]])
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }

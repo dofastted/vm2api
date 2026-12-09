@@ -389,7 +389,23 @@ test('syncTierConcurrencyIfInherited syncs both inherited concurrency and RPM wh
   assert.deepEqual(concCalls, [])
   assert.deepEqual(rpmCalls, [['vm-pin-conc', 60, { override: false }]])
 
+  // When RPM is pinned by hand (`rpmOverride: true`) and concurrency is inherited, only concurrency updates.
+  concCalls.length = 0
+  rpmCalls.length = 0
+  const changedConcOnly = syncTierConcurrencyIfInherited({
+    vm: { id: 'vm-pin-rpm', policy: { maxConcurrency: 2, concurrencyOverride: false, maxRpm: 7, rpmOverride: true } },
+    vmId: 'vm-pin-rpm',
+    tier: 'max',
+    routingConfig,
+    applyVmConcurrency: (id, v, opts) => concCalls.push([id, v, opts]),
+    applyVmRpm: (id, v, opts) => rpmCalls.push([id, v, opts]),
+  })
+  assert.equal(changedConcOnly, true)
+  assert.deepEqual(concCalls, [['vm-pin-rpm', 10, { override: false }]])
+  assert.deepEqual(rpmCalls, [])
+
   // Already matching values produce zero writes.
+  concCalls.length = 0
   rpmCalls.length = 0
   const unchanged = syncTierConcurrencyIfInherited({
     vm: { id: 'vm-match', policy: { maxConcurrency: 10, concurrencyOverride: false, maxRpm: 60, rpmOverride: false } },
@@ -449,6 +465,15 @@ test('routing tier concurrency/RPM push and inheritVmScheduling follow the sched
     account_tier: 'pro',
     account_tier_source: 'default',
   })
+  // Slot D: stale Max evidence on the account row (`max / usage`, e.g. left over from an earlier credential) while
+  // vm.json explicitly says `pro / default`. This is exactly what the scheduler's Pro veto exists for.
+  writeSlot('vm-d', {
+    account_uuid: 'acc-d',
+    account_tier: 'pro',
+    account_tier_source: 'default',
+  })
+  // Slot N: no credential and no stored tier. It keeps the account-derived `default` tier policy (RPM 0), not Pro.
+  writeSlot('vm-n', { account_uuid: 'acc-n', has_access: false, has_refresh: false })
   // Slot F: vm.json still says `pro / default`, but the account row already carries a verified `max / profile`
   // (the probe updated the account before vm.json was rewritten): the scheduler already treats it as Max.
   writeSlot('vm-f', {
@@ -495,6 +520,11 @@ test('routing tier concurrency/RPM push and inheritVmScheduling follow the sched
       },
     ],
     ['acc-m', { account_id: 'acc-m', unified: {} }],
+    ['acc-n', { account_id: 'acc-n', unified: {} }],
+    [
+      'acc-d',
+      { account_id: 'acc-d', unified: { account_tier: 'max', account_tier_source: 'usage', usage_has_fable: true } },
+    ],
     [
       'acc-f',
       { account_id: 'acc-f', unified: { account_tier: 'max', account_tier_source: 'profile', usage_has_fable: true } },
@@ -538,17 +568,19 @@ test('routing tier concurrency/RPM push and inheritVmScheduling follow the sched
   })
 
   const concApplied = runtime.applyRoutingTierConcurrency(routingConfig.tiers)
-  assert.equal(concApplied.max, 2)
-  assert.equal(concApplied.pro, 4)
+  // vm-n starts at concurrency 5 and the default tier says 2, so it is rewritten.
+  assert.deepEqual(concApplied, { default: 1, pro: 5, max: 2, skipped: 0 })
   const rpmApplied = runtime.applyRoutingTierRpm(routingConfig.tiers)
-  assert.equal(rpmApplied.max, 2)
-  assert.equal(rpmApplied.pro, 4)
+  // vm-n is `default` tier whose RPM policy is 0, the same as its starting value, so it is not rewritten.
+  assert.deepEqual(rpmApplied, { default: 0, pro: 5, max: 2, skipped: 0 })
 
   const readPolicy = (id) => JSON.parse(fs.readFileSync(path.join(root, 'vms', `${id}.json`), 'utf8')).policy
-  for (const id of ['vm-a', 'vm-b', 'vm-p', 'vm-e']) {
+  for (const id of ['vm-a', 'vm-b', 'vm-p', 'vm-e', 'vm-d']) {
     assert.equal(readPolicy(id).maxConcurrency, 2, `${id} unconfirmed/Pro keeps Pro concurrency`)
     assert.equal(readPolicy(id).maxRpm, 12, `${id} unconfirmed/Pro keeps Pro RPM`)
   }
+  assert.equal(readPolicy('vm-n').maxConcurrency, 2, 'no credential: default tier concurrency, not Pro and not Max')
+  assert.equal(readPolicy('vm-n').maxRpm, 0, 'no credential: default tier RPM')
   for (const id of ['vm-m', 'vm-f']) {
     assert.equal(readPolicy(id).maxConcurrency, 10, `${id} is Max for the scheduler, so Max concurrency`)
     assert.equal(readPolicy(id).maxRpm, 60, `${id} is Max for the scheduler, so Max RPM`)
@@ -557,15 +589,22 @@ test('routing tier concurrency/RPM push and inheritVmScheduling follow the sched
   // Same tier as the scheduler computes from the same `listVms` summaries it is fed (server.mjs getVms).
   const tiers = {}
   for (const vm of listVms(root)) {
+    if (vm.id === 'vm-n') continue
     const acc = accounts.get(vm.claude?.account_uuid || vm.account_uuid)
     tiers[vm.id] = resolveSlotTier(vm, acc)
     assert.equal(runtime.vmTierKey(vm), tiers[vm.id], vm.id)
   }
+  // The one deliberate difference: a slot with no credential and no tier is not a schedulable Claude node, so it
+  // keeps dev's account-derived `default` tier policy here instead of the scheduler's blanket `pro`.
+  const vmN = listVms(root).find((vm) => vm.id === 'vm-n')
+  assert.equal(resolveSlotTier(vmN, accounts.get('acc-n')), 'pro')
+  assert.equal(runtime.vmTierKey(vmN), 'default')
   assert.deepEqual(tiers, {
     'vm-a': 'pro',
     'vm-b': 'pro',
     'vm-p': 'pro',
     'vm-e': 'pro',
+    'vm-d': 'pro',
     'vm-m': 'max',
     'vm-f': 'max',
   })

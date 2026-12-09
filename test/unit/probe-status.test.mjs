@@ -604,7 +604,7 @@ test('buildProbeOne syncs non-overridden tier concurrency on Max upgrade and res
   assert.equal(vmPinnedAfter.policy.concurrencyOverride, true)
 })
 
-test('POST /api/panel/probe wires routingConfig and applyVmConcurrency to sync non-overridden tier concurrency (#3067)', async (t) => {
+test('POST /api/panel/probe wires routingConfig, applyVmConcurrency and applyVmRpm to sync non-overridden tier limits (#3067, #2801)', async (t) => {
   const f = fixture(t, { mode: 'setup-token' })
   const root = f.args.cfg.paths.project
   const vmFile = path.join(root, 'vms/vm-02.json')
@@ -612,7 +612,7 @@ test('POST /api/panel/probe wires routingConfig and applyVmConcurrency to sync n
 
   const vmInit = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
   vmInit.claude = { ...vmInit.claude, account_tier: 'max', account_tier_source: 'profile' }
-  vmInit.policy = { maxConcurrency: 5, concurrencyOverride: false }
+  vmInit.policy = { maxConcurrency: 5, concurrencyOverride: false, maxRpm: 0, rpmOverride: false }
   fs.writeFileSync(vmFile, JSON.stringify(vmInit))
 
   fs.writeFileSync(
@@ -627,7 +627,7 @@ test('POST /api/panel/probe wires routingConfig and applyVmConcurrency to sync n
         account_tier: 'pro',
         account_tier_source: 'profile',
       },
-      policy: { maxConcurrency: 3, concurrencyOverride: true },
+      policy: { maxConcurrency: 3, concurrencyOverride: true, maxRpm: 7, rpmOverride: true },
     }),
   )
   f.quota.ensure({ account_id: 'account-pinned', vm_id: 'vm-03', max_concurrency: 3 })
@@ -635,8 +635,8 @@ test('POST /api/panel/probe wires routingConfig and applyVmConcurrency to sync n
   const routingConfig = {
     tiers: {
       default: { max_concurrency: 5 },
-      pro: { max_concurrency: 2 },
-      max: { max_concurrency: 10 },
+      pro: { max_concurrency: 2, max_rpm: 12 },
+      max: { max_concurrency: 10, max_rpm: 60 },
     },
   }
   const calls = []
@@ -650,12 +650,23 @@ test('POST /api/panel/probe wires routingConfig and applyVmConcurrency to sync n
     return rec
   }
 
+  const rpmCalls = []
+  const applyVmRpm = (id, n, opts = {}) => {
+    rpmCalls.push([id, n, opts])
+    const file = path.join(root, 'vms', `${id}.json`)
+    const rec = JSON.parse(fs.readFileSync(file, 'utf8'))
+    rec.policy = { ...(rec.policy || {}), maxRpm: n, rpmOverride: opts.override }
+    fs.writeFileSync(file, JSON.stringify(rec))
+    return rec
+  }
+
   const response = {}
   const handlePanel = createPanelHandler({
     cfg: f.args.cfg,
     routingConfig,
     accountQuota: f.quota,
     applyVmConcurrency,
+    applyVmRpm,
     requireAuth(req) {
       req.panelUser = 'boss'
       req.panelRole = 'admin'
@@ -675,6 +686,7 @@ test('POST /api/panel/probe wires routingConfig and applyVmConcurrency to sync n
   assert.equal(response.status, 200)
   assert.equal(response.body.ok, true)
   assert.deepEqual(calls, [['vm-02', 10, { override: false }]])
+  assert.deepEqual(rpmCalls, [['vm-02', 60, { override: false }]], 'the pinned slot keeps its own RPM')
   const vmAfter = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
   assert.equal(vmAfter.policy.maxConcurrency, 10)
   assert.equal(vmAfter.policy.concurrencyOverride, false)
@@ -683,6 +695,8 @@ test('POST /api/panel/probe wires routingConfig and applyVmConcurrency to sync n
   const vmPinnedAfter = JSON.parse(fs.readFileSync(vmPinnedFile, 'utf8'))
   assert.equal(vmPinnedAfter.policy.maxConcurrency, 3)
   assert.equal(vmPinnedAfter.policy.concurrencyOverride, true)
+  assert.equal(vmPinnedAfter.policy.maxRpm, 7)
+  assert.equal(vmPinnedAfter.policy.rpmOverride, true)
   assert.equal(f.quota.repo.get('account-pinned').max_concurrency, 3)
 })
 
