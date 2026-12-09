@@ -409,9 +409,14 @@ export function PoolPane({
     const failoverDraft = drafts.failover
     const inferenceDraft = drafts.inference
     if (open === 'strategy') {
+      const rawIdleWin = poolDraft.unbound_idle_first_window_seconds
       onPoolChange({
         strategy: poolDraft.strategy,
         reset_priority: poolDraft.reset_priority !== false,
+        unbound_idle_first_window_seconds:
+          rawIdleWin === undefined || rawIdleWin === null || rawIdleWin === ''
+            ? null
+            : Math.min(86400, Math.max(0, Math.round(Number(rawIdleWin) || 0))),
       })
     } else if (open === 'seats') {
       onInferenceChange({
@@ -484,7 +489,15 @@ export function PoolPane({
         <SummaryButton
           icon={Layers}
           title='分配策略'
-          value={`${STRATEGY_LABEL[strategy]}${resetPriority ? ' · 临近重置优先' : ''}`}
+          value={`${STRATEGY_LABEL[strategy]}${
+            strategy === 'cache_first'
+              ? ` · 空闲窗口 ${numOf(
+                  pool,
+                  'unbound_idle_first_window_seconds',
+                  POOL_DEFAULTS.unbound_idle_first_window_seconds
+                )}s`
+              : ''
+          }${resetPriority ? ' · 临近重置优先' : ''}`}
           desc='Anthropic / Claude 账号池默认选号策略（OpenAI 未单独覆盖时一并沿用）'
           pending={pendingCards ? !!pendingCards.strategy : pending}
           disabled={saving}
@@ -586,6 +599,46 @@ export function PoolPane({
                     }
                   />
                 </div>
+                {normalizePoolStrategy(poolDraft.strategy) === 'cache_first' ? (
+                  <div className='space-y-2 rounded-md border px-3 py-2.5'>
+                    <div className='flex flex-wrap items-center justify-between gap-3'>
+                      <div className='min-w-44 flex-1'>
+                        <Label htmlFor='pool-idle-first-window'>
+                          无绑定会话空闲优先窗口（秒）
+                        </Label>
+                        <p className='text-xs leading-5 text-muted-foreground'>
+                          缓存优先下，无会话绑定的新请求优先避开此窗口内有异机活跃对话的节点（默认
+                          3600 秒；设 0 关闭空闲优先，各分组池可独立覆盖）。
+                        </p>
+                      </div>
+                      <input
+                        id='pool-idle-first-window'
+                        type='number'
+                        min={0}
+                        max={86400}
+                        step={60}
+                        className='h-9 w-32 rounded-md border bg-background px-2.5 font-mono text-sm tabular-nums'
+                        value={numOf(
+                          poolDraft,
+                          'unbound_idle_first_window_seconds',
+                          POOL_DEFAULTS.unbound_idle_first_window_seconds
+                        )}
+                        onChange={(event) => {
+                          const raw = event.target.value.trim()
+                          updateDraft('pool', {
+                            unbound_idle_first_window_seconds:
+                              raw === ''
+                                ? POOL_DEFAULTS.unbound_idle_first_window_seconds
+                                : Math.min(
+                                    86400,
+                                    Math.max(0, Math.round(Number(raw) || 0))
+                                  ),
+                          })
+                        }}
+                      />
+                    </div>
+                  </div>
+                ) : null}
               </>
             ) : null}
             {open === 'seats' ? (

@@ -668,6 +668,41 @@ export function PoolFormDialog({
                     </SelectContent>
                   </Select>
                 </div>
+                {draft.intra_tier_strategy === 'cache_first' ? (
+                  <div className='space-y-1.5 sm:col-span-2'>
+                    <Label htmlFor='pool-form-idle-first-window'>
+                      无绑定会话空闲优先窗口（秒，0–86400，留空跟随全局默认
+                      3600，0 关闭）
+                    </Label>
+                    <Input
+                      id='pool-form-idle-first-window'
+                      type='number'
+                      min={0}
+                      max={86400}
+                      step={60}
+                      disabled={pending}
+                      placeholder='留空跟随全局（默认 3600）'
+                      value={
+                        draft.unbound_idle_first_window_seconds == null
+                          ? ''
+                          : String(draft.unbound_idle_first_window_seconds)
+                      }
+                      onChange={(e) => {
+                        const raw = e.target.value.trim()
+                        setDraft((prev) => ({
+                          ...prev,
+                          unbound_idle_first_window_seconds:
+                            raw === ''
+                              ? null
+                              : Math.min(
+                                  86400,
+                                  Math.max(0, Math.trunc(Number(raw) || 0))
+                                ),
+                        }))
+                      }}
+                    />
+                  </div>
+                ) : null}
                 <div className='space-y-1.5'>
                   <Label htmlFor='pool-form-overflow'>
                     场景 C 单机占满溢出策略
