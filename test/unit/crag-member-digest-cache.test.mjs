@@ -117,3 +117,60 @@ test('members that disappeared are dropped when the cache is written', (t) => {
   assert.ok(members.length > 0)
   assert.ok(members.every((m) => !m.startsWith(copy + path.sep)))
 })
+
+// A poisoned persisted digest (right stat key, wrong digest) is only ever trusted when every rule that
+// guards it holds. Each case below breaks exactly one rule, so verification must hash the member again.
+function poisonPersisted(t, edit = () => {}) {
+  const ctx = setup(t)
+  assert.equal(verifyCragV2Tree(ctx.pkg).ok, true)
+  flushMemberDigestCacheForTest()
+  const saved = readCache(ctx.cacheFile)
+  const victim = pickMember(saved.entries)
+  saved.entries[victim].digest = 'f'.repeat(64)
+  edit(saved, saved.entries[victim])
+  fs.writeFileSync(ctx.cacheFile, JSON.stringify(saved))
+  resetMemberDigestCacheForTest()
+  return { ...ctx, victim }
+}
+
+test('a change of ctime alone (same inode, size and mtime) invalidates a persisted digest', (t) => {
+  const { pkg, victim } = poisonPersisted(t)
+  const before = fs.lstatSync(victim)
+  const link = `${victim}.ctime-probe`
+  fs.linkSync(victim, link)
+  fs.rmSync(link)
+  const after = fs.lstatSync(victim)
+  assert.equal(after.ino, before.ino)
+  assert.equal(after.size, before.size)
+  assert.equal(after.mtimeMs, before.mtimeMs)
+  assert.notEqual(after.ctimeMs, before.ctimeMs, 'this filesystem must bump ctime on link/unlink')
+  assert.equal(verifyCragV2Tree(pkg).ok, true)
+})
+
+test('a persisted entry with a malformed digest is ignored', (t) => {
+  const { pkg } = poisonPersisted(t, (_saved, entry) => {
+    entry.digest = 'not-a-sha256'
+  })
+  assert.equal(verifyCragV2Tree(pkg).ok, true)
+})
+
+test('a persisted entry with a non-integer size is ignored', (t) => {
+  const { pkg } = poisonPersisted(t, (_saved, entry) => {
+    entry.size = '12'
+  })
+  assert.equal(verifyCragV2Tree(pkg).ok, true)
+})
+
+test('a persisted cache of another version is ignored even when its entries look valid', (t) => {
+  const { pkg } = poisonPersisted(t, (saved) => {
+    saved.v = 2
+  })
+  assert.equal(verifyCragV2Tree(pkg).ok, true)
+})
+
+test('the persisted cache file is private to its owner', (t) => {
+  const { pkg, cacheFile } = setup(t)
+  assert.equal(verifyCragV2Tree(pkg).ok, true)
+  flushMemberDigestCacheForTest()
+  assert.equal(fs.statSync(cacheFile).mode & 0o077, 0, 'no group/other access to the digest cache')
+})
