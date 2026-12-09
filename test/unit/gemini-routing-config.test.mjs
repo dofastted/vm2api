@@ -37,8 +37,9 @@ test('routing-config defaults, validation, merge, and protocol gating', () => {
   assert.equal(def.pool.max_sessions_per_account, 20)
   assert.equal(def.pool.eligibility_probe_interval_secs, 180)
   assert.equal(def.pool.session_idle_ttl_secs, 1800)
-  assert.equal(def.pool.timeout_ms, 300_000)
+  assert.equal(def.pool.timeout_ms, 0)
   assert.equal(def.pool.idle_timeout_ms, 180_000)
+  assert.equal(def.pool.mcp_tool_timeout_ms, 1_800_000)
   assert.equal(def.sticky.ttl_seconds, 1800)
   assert.equal(def.shm.require_shm, true)
   assert.equal(def.shm.request_mb, 16)
@@ -92,16 +93,38 @@ test('routing-config defaults, validation, merge, and protocol gating', () => {
   assert.equal(disabledCheck.code, 'gemini_disabled')
   assert.equal(disabledCheck.status, 403)
 
-  // Default routing.json ships aligned 180s idle / 300s turn timeouts (never legacy 15s / 120s).
+  // Default routing.json ships aligned 180s idle / unlimited (0) turn timeout / 3600s session idle TTL.
   const shippedRouting = JSON.parse(fs.readFileSync(new URL('../../src/config/routing.json', import.meta.url), 'utf8'))
   assert.equal(shippedRouting.gemini.pool.idle_timeout_ms, 180_000)
-  assert.equal(shippedRouting.gemini.pool.timeout_ms, 300_000)
+  assert.equal(shippedRouting.gemini.pool.timeout_ms, 0)
+  assert.equal(shippedRouting.gemini.pool.session_idle_ttl_secs, 3600)
+  assert.equal(shippedRouting.gemini.pool.mcp_tool_timeout_ms, 1_800_000)
 
   // Persisted legacy 15s idle_timeout_ms (and paired 120s timeout_ms) lift to SSOT defaults,
   // while explicit non-legacy values remain untouched.
   const liftedPair = normalizeGeminiRouting({ pool: { timeout_ms: 120_000, idle_timeout_ms: 15_000 } })
   assert.equal(liftedPair.pool.idle_timeout_ms, 180_000)
-  assert.equal(liftedPair.pool.timeout_ms, 300_000)
+  assert.equal(liftedPair.pool.timeout_ms, 0)
+
+  // Long-task (>10m) bounds: timeout_ms=0 or 100..=3_600_000, mcp_tool_timeout_ms 100..=3_600_000
+  assert.doesNotThrow(() =>
+    validateGeminiRoutingPatch({
+      gemini: {
+        pool: {
+          timeout_ms: 0,
+          first_byte_timeout_ms: 900_000,
+          idle_timeout_ms: 1_200_000,
+          mcp_tool_timeout_ms: 3_600_000,
+        },
+      },
+    }),
+  )
+  assert.throws(() => validateGeminiRoutingPatch({ gemini: { pool: { timeout_ms: 3_600_001 } } }), {
+    code: 'invalid_gemini_pool',
+  })
+  assert.throws(() => validateGeminiRoutingPatch({ gemini: { pool: { mcp_tool_timeout_ms: 3_600_001 } } }), {
+    code: 'invalid_gemini_pool',
+  })
 
   const liftedIdleOnly = normalizeGeminiRouting({ pool: { timeout_ms: 240_000, idle_timeout_ms: 15_000 } })
   assert.equal(liftedIdleOnly.pool.idle_timeout_ms, 180_000)
