@@ -1933,6 +1933,7 @@ pub struct OpenAiResponsesStreamEncoder {
     /// When `true`, writes newline-delimited bare JSON event objects (1 line = 1 WebSocket message)
     /// without `event:` / `data:` SSE wrappers.
     ws_bare_json: bool,
+    codex_keepalive: bool,
     response_id: String,
     model: String,
     created_at: u64,
@@ -1958,6 +1959,11 @@ impl OpenAiResponsesStreamEncoder {
             ws_bare_json: true,
             ..Self::default()
         }
+    }
+
+    pub fn with_user_agent(mut self, user_agent: &str) -> Self {
+        self.codex_keepalive = crate::should_use_codex_responses_keepalive(user_agent);
+        self
     }
 
     pub fn is_websocket_mode(&self) -> bool {
@@ -2673,7 +2679,13 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
     }
 
     fn keepalive(&mut self, out: &mut BytesMut) {
-        if !self.ws_bare_json {
+        if self.saw_stop || self.saw_error {
+            return;
+        }
+        if self.codex_keepalive {
+            // Use the encoder's sequence so heartbeats cannot duplicate event numbers.
+            self.emit_event(out, "response.in_progress", Map::new());
+        } else if !self.ws_bare_json {
             out.extend_from_slice(b": keep-alive\n\n");
         }
     }
@@ -3223,6 +3235,65 @@ pub fn render_responses_compaction(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn codex_keepalive_preserves_metadata_and_sequence_for_sse_and_ws() {
+        for websocket in [false, true] {
+            let mut encoder = if websocket {
+                super::OpenAiResponsesStreamEncoder::new_websocket()
+            } else {
+                super::OpenAiResponsesStreamEncoder::new_sse()
+            }
+            .with_user_agent("codex_cli_rs/0.174.0");
+            encoder.response_id = "resp_original".into();
+            encoder.model = "original-model".into();
+            encoder.seq = 7;
+            for seq in [7, 8] {
+                let mut out = bytes::BytesMut::new();
+                crate::wire::ClientStreamEncoder::keepalive(&mut encoder, &mut out);
+                let text = std::str::from_utf8(&out).unwrap();
+                let payload = if websocket {
+                    text.trim()
+                } else {
+                    assert!(text.starts_with("event: response.in_progress\n"));
+                    text.lines()
+                        .find_map(|line| line.strip_prefix("data: "))
+                        .unwrap()
+                };
+                let event: serde_json::Value = serde_json::from_str(payload).unwrap();
+                assert_eq!(
+                    event,
+                    serde_json::json!({"type":"response.in_progress", "sequence_number":seq})
+                );
+                assert_eq!(encoder.response_id, "resp_original");
+                assert_eq!(encoder.model, "original-model");
+                assert!(!encoder.emitted_preamble);
+                assert!(!encoder.saw_stop);
+            }
+            encoder.saw_stop = true;
+            let mut out = bytes::BytesMut::new();
+            crate::wire::ClientStreamEncoder::keepalive(&mut encoder, &mut out);
+            assert!(out.is_empty());
+        }
+        for websocket in [false, true] {
+            let mut encoder = if websocket {
+                super::OpenAiResponsesStreamEncoder::new_websocket()
+            } else {
+                super::OpenAiResponsesStreamEncoder::new_sse()
+            }
+            .with_user_agent("other-client/1.0");
+            let mut out = bytes::BytesMut::new();
+            crate::wire::ClientStreamEncoder::keepalive(&mut encoder, &mut out);
+            assert_eq!(
+                &out[..],
+                if websocket {
+                    &b""[..]
+                } else {
+                    &b": keep-alive\n\n"[..]
+                }
+            );
+        }
+    }
     use super::*;
     use gateway_ir::{DirectiveOrigin, FlatResultCollector};
     use http::HeaderValue;
