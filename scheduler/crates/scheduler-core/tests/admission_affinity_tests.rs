@@ -5868,3 +5868,122 @@ async fn idle_first_exempts_same_machine_id_under_skip_session_gate_and_without_
     assert_eq!(eng.node_active_session_machines("claude_vm:vm1"), 0);
     assert_eq!(eng.node_active_session_machines("claude_vm:vm2"), 0);
 }
+
+#[tokio::test]
+async fn idle_first_exemption_learns_machine_id_when_a_known_session_is_seen_again_with_one() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    let mut vm1 = node_cfg(
+        "claude_vm:vm1",
+        NodeType::ClaudeVm,
+        "vm1",
+        Provider::Anthropic,
+        9,
+        4,
+        4,
+    );
+    vm1.sub_weight = 100;
+    let mut vm2 = node_cfg(
+        "claude_vm:vm2",
+        NodeType::ClaudeVm,
+        "vm2",
+        Provider::Anthropic,
+        9,
+        4,
+        4,
+    );
+    vm2.sub_weight = 10;
+    let pool = PoolConfig {
+        id: CompactString::const_new("pool_learn_machine"),
+        intra_tier_strategy: IntraTierStrategy::CacheFirst,
+        unbound_idle_first_window_seconds: 3_600,
+        machine_sticky_enabled: false,
+        members: vec![
+            member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 0),
+            member_cfg("claude_vm:vm2", NodeType::ClaudeVm, "vm2", 1),
+        ],
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes: vec![vm1, vm2],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        ..Default::default()
+    });
+
+    // s3 lands on vm1 first WITHOUT a machine id: its recent slot has machine_id = None.
+    let s3_first = eng
+        .acquire(base_req(
+            "req_s3_first",
+            "pool_learn_machine",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s3",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(s3_first.selected_node.node_key, "claude_vm:vm1");
+    eng.commit(CommitRequest {
+        lease_id: s3_first.lease_id.clone(),
+    });
+    release_ok(&eng, &s3_first.lease_id);
+
+    // The same session s3 comes back to vm1 now carrying mach_1: the existing slot must learn it.
+    let s3_again = eng
+        .acquire(base_req(
+            "req_s3_again",
+            "pool_learn_machine",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s3",
+            Some("mach_1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(s3_again.selected_node.node_key, "claude_vm:vm1");
+    eng.commit(CommitRequest {
+        lease_id: s3_again.lease_id.clone(),
+    });
+    release_ok(&eng, &s3_again.lease_id);
+
+    // A different conversation from the same machine is exempt from s3's slot (same machine), so it
+    // stays on the higher-ranked vm1 instead of being pushed to vm2 as an unbound-idle-first spill.
+    let s4_same_machine = eng
+        .acquire(base_req(
+            "req_s4_same_machine",
+            "pool_learn_machine",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s4",
+            Some("mach_1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(s4_same_machine.selected_node.node_key, "claude_vm:vm1");
+    release_ok(&eng, &s4_same_machine.lease_id);
+
+    // Control: a request from another machine still avoids vm1's recent slot.
+    let s5_other_machine = eng
+        .acquire(base_req(
+            "req_s5_other_machine",
+            "pool_learn_machine",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s5",
+            Some("mach_2"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(s5_other_machine.selected_node.node_key, "claude_vm:vm2");
+    release_ok(&eng, &s5_other_machine.lease_id);
+}

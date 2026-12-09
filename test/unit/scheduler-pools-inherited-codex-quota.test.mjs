@@ -835,6 +835,27 @@ test('POST/PATCH /api/panel/pools persists unbound_idle_first_window_seconds (0.
     })
     assert.equal(badRange.status, 400)
     assert.equal(badRange.body.error.code, 'invalid_unbound_idle_first_window_seconds')
+
+    // A PATCH that does not mention the field must leave the stored override untouched.
+    const patchSet = await callPool('PATCH', `/api/panel/pools/${poolId}`, {
+      unbound_idle_first_window_seconds: 900,
+    })
+    assert.equal(patchSet.status, 200)
+    const patchOther = await callPool('PATCH', `/api/panel/pools/${poolId}`, { name: 'Idle Window Renamed Pool' })
+    assert.equal(patchOther.status, 200)
+    assert.equal(patchOther.body.data.pool.unbound_idle_first_window_seconds, 900)
+    assert.equal(repo.get(poolId).unbound_idle_first_window_seconds, 900)
+
+    // POST with an explicit value persists it (not only the null default).
+    const createWithValue = await callPool('POST', '/api/panel/pools', {
+      name: 'Idle Window Explicit Pool',
+      provider_scope: 'anthropic',
+      intra_tier_strategy: 'cache_first',
+      unbound_idle_first_window_seconds: 450,
+    })
+    assert.equal(createWithValue.status, 201)
+    assert.equal(createWithValue.body.data.pool.unbound_idle_first_window_seconds, 450)
+    assert.equal(repo.get(createWithValue.body.data.pool.id).unbound_idle_first_window_seconds, 450)
   } finally {
     await tdb.close()
   }

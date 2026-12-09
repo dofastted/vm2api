@@ -1231,6 +1231,36 @@ describe('3-pool scheduling strategies (balanced | fill | cache_first) & live ma
       true
     )
     expect(POOL_DEFAULTS.unbound_idle_first_window_seconds).toBe(300)
+
+    // Out-of-range values are clamped to 0..86400 before they reach the API.
+    const clamped = buildRoutingSavePayload(
+      {
+        pool: {
+          strategy: 'cache_first',
+          reset_priority: true,
+          unbound_idle_first_window_seconds: 999999,
+        },
+      },
+      server
+    ).body
+    expect(
+      (clamped.pool as Record<string, unknown>)
+        .unbound_idle_first_window_seconds
+    ).toBe(86400)
+    const clampedLow = buildRoutingSavePayload(
+      {
+        pool: {
+          strategy: 'cache_first',
+          reset_priority: true,
+          unbound_idle_first_window_seconds: -5,
+        },
+      },
+      server
+    ).body
+    expect(
+      (clampedLow.pool as Record<string, unknown>)
+        .unbound_idle_first_window_seconds
+    ).toBe(0)
   })
 
   it('wires strategy and main_pools 3-pool 2-state summary into PoolLivePanel', () => {
