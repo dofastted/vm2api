@@ -69,6 +69,9 @@ export const DEFAULT_NOTIFY = Object.freeze({
     cpu_pct: 90,
     mem_pct: 90,
     disk_pct: 85,
+    subscription_expiry_warn_days: 7,
+    api_key_expiry_warn_days: 7,
+    crag_license_expiry_warn_days: 14,
   }),
   reports: Object.freeze({
     daily: Object.freeze({ enabled: true, cron: '0 9 * * *', skip_if_unchanged: false }),
@@ -99,6 +102,9 @@ export const DEFAULT_NOTIFY = Object.freeze({
     anthropic_400_burst: true,
     platform_error_spike: true,
     server_resource_high: true,
+    subscription_expiring: true,
+    api_key_expiring: true,
+    crag_license_expiring: true,
   }),
   email: Object.freeze({
     enabled: false,
@@ -347,6 +353,24 @@ export function normalizeNotifyConfig(raw = {}) {
       cpu_pct: clampInt(thSrc.cpu_pct, 10, 100, DEFAULT_NOTIFY.thresholds.cpu_pct),
       mem_pct: clampInt(thSrc.mem_pct, 10, 100, DEFAULT_NOTIFY.thresholds.mem_pct),
       disk_pct: clampInt(thSrc.disk_pct, 10, 100, DEFAULT_NOTIFY.thresholds.disk_pct),
+      subscription_expiry_warn_days: clampInt(
+        thSrc.subscription_expiry_warn_days,
+        1,
+        365,
+        DEFAULT_NOTIFY.thresholds.subscription_expiry_warn_days,
+      ),
+      api_key_expiry_warn_days: clampInt(
+        thSrc.api_key_expiry_warn_days,
+        1,
+        365,
+        DEFAULT_NOTIFY.thresholds.api_key_expiry_warn_days,
+      ),
+      crag_license_expiry_warn_days: clampInt(
+        thSrc.crag_license_expiry_warn_days,
+        1,
+        365,
+        DEFAULT_NOTIFY.thresholds.crag_license_expiry_warn_days,
+      ),
     },
     reports: {
       daily: normalizeReportSpec(repSrc.daily, DEFAULT_NOTIFY.reports.daily),
@@ -377,6 +401,9 @@ export function normalizeNotifyConfig(raw = {}) {
       anthropic_400_burst: asBool(evSrc.anthropic_400_burst, true),
       platform_error_spike: asBool(evSrc.platform_error_spike, true),
       server_resource_high: asBool(evSrc.server_resource_high, true),
+      subscription_expiring: asBool(evSrc.subscription_expiring, true),
+      api_key_expiring: asBool(evSrc.api_key_expiring, true),
+      crag_license_expiring: asBool(evSrc.crag_license_expiring, true),
     },
     email: {
       enabled: asBool(emailSrc.enabled, false),

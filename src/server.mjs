@@ -171,6 +171,7 @@ import {
   syncCodexQuotaSchedule,
   waitForSlotDrain,
 } from './lib/vm/vm-registry.mjs'
+import { getCragLicense } from './lib/vm/crag-license.mjs'
 import { createCragSubscription } from './lib/vm/crag-subscription.mjs'
 import { createCragRuntimeInventory } from './lib/vm/crag-runtime-inventory.mjs'
 import { configureCragRuntimeAdmission } from './lib/vm/slot-runtime-admission.mjs'
@@ -1211,6 +1212,29 @@ notifyMonitor = createNotifyMonitor({
     collectOperationalSnapshot({
       baseSnapshot,
       geminiScheduler: typeof geminiScheduler !== 'undefined' ? geminiScheduler : null,
+      geminiSlotPrefs: typeof geminiSlotPrefs !== 'undefined' ? geminiSlotPrefs : null,
+      apiKeyStore,
+      cragLicensesFn: () => {
+        const out = []
+        for (const vm of listVms(cfg.paths.project)) {
+          if (!vm || isCodexVm(vm)) continue
+          try {
+            const { license } = getCragLicense(cfg.paths.project, vm, { initialize: false })
+            if (license && Number.isFinite(license.expires_at) && license.expires_at > 0) {
+              out.push({
+                vm_id: vm.id,
+                vm_name: vm.name || vm.id,
+                license_id: license.license_id || null,
+                status: license.status || null,
+                valid: license.valid === true,
+                expires_at: license.expires_at,
+                term: license.term || null,
+              })
+            }
+          } catch {}
+        }
+        return out
+      },
       concurrency: getCacheRuntime()?.concurrency || null,
       hostStatsFn: panel.hostStats,
       localDiskFn: () => localDisk(dataDir),
