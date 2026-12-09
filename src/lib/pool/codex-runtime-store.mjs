@@ -236,6 +236,7 @@ export class CodexRuntimeStore {
     this.redisTtlMs = Math.max(10_000, Number(redisTtlMs) || DEFAULT_REDIS_TTL_MS)
 
     this._l1 = new Map() // vmId -> decoded runtime record
+    this._criticalIds = new Set() // notify peers only after the corresponding PG batch commits
     this._dirtyIds = new Set()
     this._flushTimer = null
     this._flushInFlight = null
@@ -272,6 +273,7 @@ export class CodexRuntimeStore {
       if (reason === 'invalidate_all') {
         this._l1.clear()
         this._dirtyIds.clear()
+        this._criticalIds.clear()
         void this.refreshFromRemote().catch(() => {})
       }
     })
@@ -452,7 +454,7 @@ export class CodexRuntimeStore {
     if (this.isPgAsyncMode) {
       this._dirtyIds.add(id)
       if (isCritical) {
-        this._broadcastCritical(id)
+        this._criticalIds.add(id)
         void this.flush().catch(() => {})
       } else {
         this._scheduleFlush()
@@ -494,6 +496,7 @@ export class CodexRuntimeStore {
     const id = String(vmId)
     this._l1.delete(id)
     this._dirtyIds.delete(id)
+    this._criticalIds.delete(id)
     const cache = this._resolveCacheRuntime()
     if (cache?.client?.hasRedis) {
       cache.client.delRaw(`${REDIS_CODEX_KEY_PREFIX}${id}`).catch(() => {})
@@ -516,6 +519,7 @@ export class CodexRuntimeStore {
     if (!src || !dst || src === dst) return
     const existing = this._l1.get(src)
     const wasDirty = this._dirtyIds.delete(src)
+    const wasCritical = this._criticalIds.delete(src)
     this._l1.delete(src)
     const cache = this._resolveCacheRuntime()
     if (cache?.client?.hasRedis) {
@@ -527,6 +531,7 @@ export class CodexRuntimeStore {
       this._mirrorRedisAsync(dst, moved)
       if (wasDirty && this.isPgAsyncMode) {
         this._dirtyIds.add(dst)
+        if (wasCritical) this._criticalIds.add(dst)
         this._scheduleFlush()
       }
     }
@@ -692,6 +697,9 @@ export class CodexRuntimeStore {
           if (rec) batch.push(rec)
         }
         if (!batch.length) break
+        // Capture notifications with this batch. Updates arriving during the
+        // write retain their own notification for the next committed batch.
+        const criticalIds = batch.map((rec) => rec.vm_id).filter((id) => this._criticalIds.delete(id))
         const t0 = performance.now()
         try {
           let count = 0
@@ -701,12 +709,14 @@ export class CodexRuntimeStore {
             const repo = this._resolveRepo()
             count = repo ? repo.upsertBatch(batch) : 0
           }
+          for (const id of criticalIds) this._broadcastCritical(id)
           totalFlushed += count
           this._stats.flushes += 1
           this._stats.flushed_rows += count
           this._stats.last_flush_at = new Date().toISOString()
           this._stats.last_flush_ms = Math.round((performance.now() - t0) * 100) / 100
         } catch (err) {
+          for (const id of criticalIds) this._criticalIds.add(id)
           this._stats.flush_errors += 1
           for (const rec of batch) this._dirtyIds.add(rec.vm_id)
           const now = Date.now()
