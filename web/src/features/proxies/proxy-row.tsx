@@ -86,12 +86,14 @@ export type ProxyRowPending = {
  * 两行的卡片排布，表头隐藏、改用工具条里的排序下拉。
  * Anthropic 列在 `@3xl`–`@5xl` 之间只留 36px 放图标（含偏慢三角）（读数在悬停提示与 aria-label 里），
  * 宽于 `@5xl` 才放开 80px 显示读数；徽章文字的显隐用 `ANTHROPIC_TEXT_CLS` 与之对齐。
+ * 表头和每一行是各自独立的网格：最后的操作列必须是定宽（行里是测通 + 菜单两个 28px 按钮），
+ * 写成 `auto` 时表头那格是 0 宽、行里约 56px，fr 列分到的宽度不同，整行内容就比表头往左错开。
  */
 export const PROXY_ROW_GRID =
-  '@3xl/plist:grid @3xl/plist:grid-cols-[minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_36px_88px_minmax(0,1.3fr)_auto] @5xl/plist:grid-cols-[minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_80px_88px_minmax(0,1.3fr)_auto] @3xl/plist:items-center @3xl/plist:gap-x-3'
+  '@3xl/plist:grid @3xl/plist:grid-cols-[minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_36px_88px_minmax(0,1.3fr)_56px] @5xl/plist:grid-cols-[minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_80px_88px_minmax(0,1.3fr)_56px] @3xl/plist:items-center @3xl/plist:gap-x-3'
 
 export const PROXY_ROW_GRID_SELECT =
-  '@3xl/plist:grid @3xl/plist:grid-cols-[20px_minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_36px_88px_minmax(0,1.3fr)_auto] @5xl/plist:grid-cols-[20px_minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_80px_88px_minmax(0,1.3fr)_auto] @3xl/plist:items-center @3xl/plist:gap-x-3'
+  '@3xl/plist:grid @3xl/plist:grid-cols-[20px_minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_36px_88px_minmax(0,1.3fr)_56px] @5xl/plist:grid-cols-[20px_minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_80px_88px_minmax(0,1.3fr)_56px] @3xl/plist:items-center @3xl/plist:gap-x-3'
 
 /** 行内点到这些元素时不触发批量选中。 */
 const ROW_INTERACTIVE =
