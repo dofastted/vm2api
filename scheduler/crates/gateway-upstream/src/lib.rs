@@ -72,6 +72,13 @@ mod tests {
     use tokio::sync::mpsc;
 
     fn sample_engine_with_claude_vm() -> Arc<SchedulerEngine> {
+        sample_engine_with_claude_vm_and_telemetry(vec![])
+    }
+
+    /// Same engine, but the bootstrap replays `initial_telemetry` (what Node sends on a scheduler restart).
+    fn sample_engine_with_claude_vm_and_telemetry(
+        initial_telemetry: Vec<NodeTelemetryUpdate>,
+    ) -> Arc<SchedulerEngine> {
         let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
         let snap = ConfigSnapshot {
             config_version: 1,
@@ -123,7 +130,7 @@ mod tests {
             config_snapshot: snap,
             active_sticky_bindings: vec![],
             active_penalties: vec![],
-            initial_telemetry: vec![],
+            initial_telemetry,
             sticky_reset_watermarks: vec![],
             ..Default::default()
         });
@@ -550,6 +557,142 @@ mod tests {
             .unwrap();
         assert!(!vm1.schedulable);
         assert_eq!(vm1.unschedulable_reason.as_deref(), Some("auth_dead"));
+    }
+
+    fn push_control_plane(
+        engine: &SchedulerEngine,
+        schedulable: bool,
+        reason: Option<&'static str>,
+    ) {
+        engine.update_telemetry_from(
+            TelemetrySource::ControlPlane,
+            TelemetryBatchRequest {
+                source: TelemetrySource::ControlPlane,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("claude_vm:vm1"),
+                    schedulable: Some(schedulable),
+                    unschedulable_reason: Some(reason.map(CompactString::const_new)),
+                    ..Default::default()
+                }],
+            },
+        );
+    }
+
+    fn vm1_state(engine: &SchedulerEngine) -> (bool, Option<String>) {
+        let live = engine.live_snapshot();
+        let vm1 = live
+            .nodes
+            .iter()
+            .find(|n| n.node_key.as_str() == "claude_vm:vm1")
+            .unwrap();
+        (
+            vm1.schedulable,
+            vm1.unschedulable_reason.as_deref().map(str::to_owned),
+        )
+    }
+
+    #[test]
+    fn control_plane_credential_gate_is_lifted_by_control_plane_after_oauth_import() {
+        // New slot: Node gate reports `no_credential` before the OAuth import, then
+        // `schedulable=true` once the credential lands. The reason text contains
+        // "credential" but it is the control plane's own verdict, not a dataplane lock.
+        let engine = sample_engine_with_claude_vm();
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+
+        push_control_plane(&engine, false, Some("no_credential"));
+        assert_eq!(
+            vm1_state(&engine),
+            (false, Some("no_credential".to_owned()))
+        );
+
+        push_control_plane(&engine, true, None);
+        assert_eq!(vm1_state(&engine), (true, None));
+    }
+
+    #[test]
+    fn bootstrap_hydrated_no_credential_is_lifted_by_control_plane_after_oauth_import() {
+        // A scheduler restart between slot creation and the OAuth import replays Node's `initial_telemetry`.
+        // That payload is the control plane's own verdict, so the hydrated `no_credential` must be liftable.
+        let engine = sample_engine_with_claude_vm_and_telemetry(vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            schedulable: Some(false),
+            unschedulable_reason: Some(Some(CompactString::const_new("no_credential"))),
+            ..Default::default()
+        }]);
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+        assert_eq!(
+            vm1_state(&engine),
+            (false, Some("no_credential".to_owned()))
+        );
+
+        push_control_plane(&engine, true, None);
+        assert_eq!(vm1_state(&engine), (true, None));
+    }
+
+    #[test]
+    fn dataplane_auth_dead_after_control_plane_gate_still_locks() {
+        let engine = sample_engine_with_claude_vm();
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+
+        push_control_plane(&engine, false, Some("no_credential"));
+        let headers = HeaderMap::new();
+        apply_upstream_response_telemetry(
+            &engine,
+            CompactString::const_new("claude_vm:vm1"),
+            StatusCode::UNAUTHORIZED,
+            &headers,
+            Some(r#"{"error":{"type":"authentication_error","message":"invalid_grant"}}"#),
+        )
+        .expect("401 auth_dead should emit dataplane telemetry");
+
+        push_control_plane(&engine, true, None);
+        let (schedulable, reason) = vm1_state(&engine);
+        assert!(!schedulable);
+        assert_eq!(reason.as_deref(), Some("auth_dead"));
+    }
+
+    #[test]
+    fn rebootstrap_replay_does_not_lift_a_dataplane_auth_dead_lock() {
+        // The data plane locked the node (401 `auth_dead`). A later re-bootstrap replays Node's telemetry, which can
+        // carry a different reason (or none); the lock field alone must keep the control plane from lifting it.
+        for replayed in [
+            Some(Some(CompactString::const_new("no_credential"))),
+            Some(None),
+        ] {
+            let engine = sample_engine_with_claude_vm();
+            engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+            let headers = HeaderMap::new();
+            apply_upstream_response_telemetry(
+                &engine,
+                CompactString::const_new("claude_vm:vm1"),
+                StatusCode::UNAUTHORIZED,
+                &headers,
+                Some(r#"{"error":{"type":"authentication_error","message":"invalid_grant"}}"#),
+            )
+            .expect("401 auth_dead should emit dataplane telemetry");
+            assert_eq!(vm1_state(&engine), (false, Some("auth_dead".to_owned())));
+
+            engine.bootstrap(BootstrapRequest {
+                controller_epoch: CompactString::const_new("ep-3"),
+                role: Role::Leader,
+                config_version: Some(1),
+                config_snapshot: engine.config_snapshot().raw.clone(),
+                initial_telemetry: vec![NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("claude_vm:vm1"),
+                    schedulable: Some(false),
+                    unschedulable_reason: Some(replayed.clone().flatten())
+                        .filter(|_| replayed.is_some()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            push_control_plane(&engine, true, None);
+            let (schedulable, _) = vm1_state(&engine);
+            assert!(
+                !schedulable,
+                "replayed reason {replayed:?} must not unlock a dataplane auth_dead lock"
+            );
+        }
     }
 
     #[test]
