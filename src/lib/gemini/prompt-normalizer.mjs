@@ -1029,7 +1029,7 @@ function applyCragSystemIdentityAndRules(
   if (unwrapSystemReminder) {
     current = unwrapSystemReminderTags(current, appliedRules)
   }
-  if (deconflictHostTags && preset === 'official_full') {
+  if (deconflictHostTags) {
     current = deconflictHostReservedTags(current, appliedRules)
   }
   return current
@@ -2881,13 +2881,11 @@ function prependGlobalPromptIdempotent(existing, globalPrompt, systemOpts) {
 
 function escapeInnerAttachedSystemTags(text) {
   if (typeof text !== 'string' || !text) return text
-  return mapOutsideFencedCode(text, (segment) => {
-    ATTACHED_SYSTEM_TAG_RE.lastIndex = 0
-    return segment.replace(
-      ATTACHED_SYSTEM_TAG_RE,
-      (_full, slash, _tag, attrs) => `<${slash || ''}caller_attached_system_prompt${attrs || ''}>`,
-    )
-  })
+  ATTACHED_SYSTEM_TAG_RE.lastIndex = 0
+  return text.replace(
+    ATTACHED_SYSTEM_TAG_RE,
+    (_full, slash, _tag, attrs) => `<${slash || ''}caller_attached_system_prompt${attrs || ''}>`,
+  )
 }
 
 function isAttachedSystemEnvelopeText(text) {

@@ -35,8 +35,8 @@ use gateway_upstream::{
     InboundEndpointKind, LeaseGuard, PricingChannelContext, UnifiedPricingInput,
     build_redactor_from_routing, build_request_debug_row, classify_model_family_and_virtual_pool,
     compute_model_mismatch, emit_sideband_observability, extract_upstream_error_type,
-    format_utc_rfc3339_ms, resolve_request_log, should_force_sync_flush_for_request,
-    summarize_schedule_error,
+    format_utc_rfc3339_ms, group_id_for_log, resolve_request_log,
+    should_force_sync_flush_for_request, summarize_schedule_error,
 };
 use scheduler_proto::{
     AcquireRequest, ApiKeyScope, BackendNodeConfig, ErrorClass, FailureReport, ModelFamily,
@@ -2938,19 +2938,6 @@ const DEFAULT_GEMINI_IMAGE_MODEL: &str = "gemini-3.1-flash-image";
 const CODEX_SEARCH_DROP_FIELDS: &[&str] = &["prompt_cache_key", "prompt_cache_retention", "store"];
 const MAX_ACTION_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
-fn next_p2_request_id(prefix: &str, headers: &HeaderMap) -> CompactString {
-    if let Some(id) = headers
-        .get("x-request-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return CompactString::from(id);
-    }
-    let seq = P2_SEQ.fetch_add(1, Ordering::Relaxed);
-    CompactString::from(format!("{prefix}_{:x}_{seq}", current_time_ms()))
-}
-
 fn header_trimmed(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get(name)
@@ -3211,6 +3198,7 @@ async fn run_pre_dispatch_gate(
         client_ip,
         headers: flatten_headers_lowercase(headers),
         messages_tail_text: extract_action_pre_dispatch_text_8kb(body),
+        is_auto_mode_classifier: false,
     };
     match dp.pre_dispatch.evaluate(&pre_input).await {
         Ok(PreDispatchDecision::Allow) => Ok((None, None)),
@@ -3676,7 +3664,10 @@ async fn record_action_billing_and_log(
         api_key_kind: Some(api_key_kind_label(api_key).to_owned()),
         api_key_id: Some(api_key.id.to_string()),
         user_id: api_key.owner_id.as_ref().map(|s| s.to_string()),
-        group_id: Some(1),
+        vm_owner_user_id: dp
+            .engine
+            .resolve_vm_owner_user_id(logged_vm_id.as_deref().or(vm_id)),
+        group_id: group_id_for_log(api_key),
         vm_id: logged_vm_id,
         account_id: account_id.map(str::to_owned),
         final_account_id: account_id.map(str::to_owned),
@@ -4046,6 +4037,23 @@ pub async fn handle_alpha_search(
     state: &GatewayHttpState,
     dp: &GatewayDataPlane,
     req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let req_id = crate::proxy::resolve_request_id(req.headers());
+    let resp = handle_alpha_search_inner(state, dp, req_id.clone(), req, inflight).await;
+    crate::proxy::stamp_dataplane_response(
+        resp,
+        Some(WireProtocol::OpenAiResponses),
+        req_id.as_str(),
+    )
+    .await
+}
+
+async fn handle_alpha_search_inner(
+    state: &GatewayHttpState,
+    dp: &GatewayDataPlane,
+    req_id: CompactString,
+    req: Request,
     _inflight: InflightGuard,
 ) -> Response {
     let started_at = Instant::now();
@@ -4127,7 +4135,6 @@ pub async fn handle_alpha_search(
         );
     }
 
-    let req_id = next_p2_request_id("srch", &parts.headers);
     let (jev_downgrade_pool_id, _) = match run_pre_dispatch_gate(
         dp,
         &api_key,
@@ -4243,6 +4250,24 @@ pub async fn handle_images(
     req: Request,
     inflight: InflightGuard,
 ) -> Response {
+    let req_id = crate::proxy::resolve_request_id(req.headers());
+    let resp = handle_images_inner(state, dp, kind, req_id.clone(), req, inflight).await;
+    crate::proxy::stamp_dataplane_response(
+        resp,
+        Some(WireProtocol::OpenAiResponses),
+        req_id.as_str(),
+    )
+    .await
+}
+
+async fn handle_images_inner(
+    state: &GatewayHttpState,
+    dp: &GatewayDataPlane,
+    kind: &'static str,
+    req_id: CompactString,
+    req: Request,
+    inflight: InflightGuard,
+) -> Response {
     let started_at = Instant::now();
     let (parts, plain_bytes) = match read_decompressed_request_parts(state, dp, req).await {
         Ok(v) => v,
@@ -4296,7 +4321,9 @@ pub async fn handle_images(
             || (!wants_gemini_images && !state.dataplane_platforms.codex)
         {
             let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
-            return proxy_http_streaming(state, rebuilt, inflight).await;
+            return crate::proxy::mark_node_proxied(
+                proxy_http_streaming(state, rebuilt, inflight).await,
+            );
         }
     }
 
@@ -4345,7 +4372,6 @@ pub async fn handle_images(
     }
 
     let routing = dp.fleet_store.routing();
-    let req_id = next_p2_request_id("img", &parts.headers);
     let snap = dp.engine.config_snapshot();
 
     if wants_gemini_images {

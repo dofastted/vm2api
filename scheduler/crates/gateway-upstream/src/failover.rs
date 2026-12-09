@@ -17,7 +17,7 @@ use crate::error::{GatewayError, UpstreamStreamError, format_utc_rfc3339_ms};
 use crate::lease_guard::LeaseGuard;
 use crate::log_fields::{
     api_key_kind_for_log, compute_model_mismatch, extract_device_id_from_body,
-    extract_session_id_from_anthropic_body, extract_upstream_error_type,
+    extract_session_id_from_anthropic_body, extract_upstream_error_type, group_id_for_log,
     resolve_anthropic_logged_reasoning_effort, session_id_for_log,
 };
 use crate::pricing::{
@@ -785,6 +785,10 @@ impl FailoverRunner {
             client_ip: ctx.client_ip.clone(),
             headers: flat_headers.clone(),
             messages_tail_text,
+            is_auto_mode_classifier: gateway_proto::inbound::is_verified_auto_mode_classifier(
+                &req.body_json,
+                ctx.official_verdict.as_ref().is_some_and(|v| v.official),
+            ),
         };
 
         let (jev_downgrade_pool_id, jev_state) =
@@ -852,6 +856,7 @@ impl FailoverRunner {
                 request_id: ctx.request_id.clone(),
                 api_key_id: Some(ctx.api_key.id.clone()),
                 owner_id: ctx.api_key.owner_id.clone(),
+                group_id: group_id_for_log(&ctx.api_key),
                 protocol: CompactString::const_new("anthropic.messages"),
                 model: req.model.clone(),
                 session_id: if req.session_id.is_empty() {
@@ -3212,7 +3217,8 @@ impl FailoverRunner {
                 .device_id
                 .map(str::to_owned)
                 .or_else(|| extract_device_id_from_body(p.inbound_body_json)),
-            group_id: Some(1),
+            vm_owner_user_id: self.engine.resolve_vm_owner_user_id(p.vm_id),
+            group_id: group_id_for_log(p.api_key),
             upstream_status: p.upstream_status,
             intercept: p.intercept.map(str::to_owned),
             jev_state: p.jev_state.map(str::to_owned),
@@ -3702,7 +3708,8 @@ async fn run_committed_stream_pump(
             scheduler_session_id: meta.session_id,
             reasoning_effort: meta.reasoning_effort,
             inbound_device_id: meta.device_id,
-            group_id: Some(1),
+            vm_owner_user_id: engine.resolve_vm_owner_user_id(meta.vm_id.as_deref()),
+            group_id: group_id_for_log(&meta.api_key),
             upstream_status: Some(meta.status.as_u16() as i32),
             jev_state: meta.jev_state,
             upstream_type: None,
