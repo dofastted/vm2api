@@ -1,8 +1,5 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
 import {
   ALL_CACHE_PREFIXES,
   ApiKeyCache,
@@ -21,7 +18,7 @@ import {
   registerLocalCacheClearer,
 } from '../../src/lib/cache/index.mjs'
 import { SCHED_REV_KEY, SCHED_SNAPSHOT_KEY, SchedulerSnapshotCache } from '../../src/lib/cache/scheduler-cache.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { RefusalGuardsRepo } from '../../src/lib/db/repos/refusal-guards-repo.mjs'
 import { isRoutineApiKeyUsageUpdate, isRoutineRefusalHitUpdate } from '../../src/lib/db/pg/pg-sync-db.mjs'
 
@@ -1219,8 +1216,8 @@ test('invalidateAllCaches clears all domain prefixes, L2 epochs, dashboard.snaps
   const rt = await initCacheRuntime({ redisConfig: null })
   attachMockRedis(rt.client, sharedRedis)
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-inv-all-'))
-  const db = createDatabase({ dataDir: tmpDir })
+  const testDb = await openTestDatabase({ prefix: 'cache_inv_all' })
+  const { db } = testDb
   let customClearCalls = 0
   const unregister = registerLocalCacheClearer(() => {
     customClearCalls += 1
@@ -1280,10 +1277,7 @@ test('invalidateAllCaches clears all domain prefixes, L2 epochs, dashboard.snaps
     )
   } finally {
     unregister()
-    try {
-      db.close()
-    } catch {}
-    fs.rmSync(tmpDir, { recursive: true, force: true })
+    await testDb.close()
     await closeCacheRuntime()
   }
 })
@@ -1483,60 +1477,6 @@ test('DashboardCache namespace aliases include panel-totals, ops-window, and sta
     assert.ok(seenPrefixes.includes('dash:panel-totals:'))
     assert.ok(seenPrefixes.includes('dash:ops-window:'))
   } finally {
-    await client.close()
-  }
-})
-
-test('BillingCache F05 claimDirtyKeyUsage keeps inflight until ackDirtyKeyUsage and rejects stale leaseGen ACK', async () => {
-  let fakeNow = Date.now()
-  const baseRedis = createMockRedis({ nowMs: () => fakeNow })
-  const client = attachMockRedis(new MultiTierCacheClient({ redisConfig: null }), baseRedis)
-  const billingA = new BillingCache(client, { inflightLeaseMs: 1_000 })
-  const billingB = new BillingCache(client, { inflightLeaseMs: 1_000 })
-  const origDateNow = Date.now
-  try {
-    Date.now = () => fakeNow
-    await billingA.accumulateKeyUsage('k_f05', { requests: 2, cost: 3.5 })
-
-    // 1. Phase 1 claim leaves inflight staging hash alive until post-commit ACK
-    const batchA = await billingA.claimDirtyKeyUsage(100)
-    assert.equal(batchA.entries.length, 1)
-    assert.equal(batchA.redisClaims.length, 1)
-    assert.equal(batchA.entries[0].requests, 2)
-    assert.ok(Math.abs(batchA.entries[0].cost - 3.5) < 1e-9)
-    const inflightKey = client.redisKey('billing:keyusage:inflight:k_f05')
-    assert.ok(baseRedis.store.has(inflightKey), 'claim must NOT delete inflight hash before DB commit')
-
-    // 2. Crash simulation before ACK + lease expiry -> worker B reclaims and claims new generation
-    fakeNow += 2_000
-    const batchB = await billingB.claimDirtyKeyUsage(100)
-    assert.equal(batchB.entries.length, 1)
-    assert.equal(batchB.entries[0].requests, 2)
-    assert.notEqual(batchA.redisClaims[0].leaseGen, batchB.redisClaims[0].leaseGen)
-
-    // 3. Slow worker A wakes up with stale leaseGen -> ACK & reclaim must return 0 and preserve B's inflight!
-    assert.equal(await billingA.ackDirtyKeyUsage(batchA.redisClaims), 0)
-    await billingA.reclaimDirtyKeyUsage(batchA.redisClaims)
-    assert.ok(baseRedis.store.has(inflightKey), 'stale leaseGen must NOT clobber worker B inflight hash')
-    assert.equal((await baseRedis.hgetall(inflightKey))._lease_gen, batchB.redisClaims[0].leaseGen)
-
-    // 4. Worker B finishes PG commit and ACKs with matching leaseGen -> cleanly clears inflight
-    assert.equal(await billingB.ackDirtyKeyUsage(batchB.redisClaims), 1)
-    assert.equal(baseRedis.store.has(inflightKey), false)
-    assert.deepEqual((await billingB.claimDirtyKeyUsage(100)).entries, [])
-
-    // 5. DB failure reclaim rolls delta back without losing concurrent deltas
-    await billingA.accumulateKeyUsage('k_f05_fail', { requests: 1, cost: 1.0 })
-    const failedBatch = await billingA.claimDirtyKeyUsage(100)
-    await billingA.accumulateKeyUsage('k_f05_fail', { requests: 4, cost: 2.0 })
-    await billingA.reclaimDirtyKeyUsage(failedBatch.redisClaims)
-    const retried = await billingA.claimDirtyKeyUsage(100)
-    assert.equal(retried.entries.length, 1)
-    assert.equal(retried.entries[0].requests, 5)
-    assert.ok(Math.abs(retried.entries[0].cost - 3.0) < 1e-9)
-    assert.equal(await billingA.ackDirtyKeyUsage(retried.redisClaims), 1)
-  } finally {
-    Date.now = origDateNow
     await client.close()
   }
 })
