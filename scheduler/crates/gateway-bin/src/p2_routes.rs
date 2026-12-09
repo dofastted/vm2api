@@ -2938,10 +2938,6 @@ const DEFAULT_GEMINI_IMAGE_MODEL: &str = "gemini-3.1-flash-image";
 const CODEX_SEARCH_DROP_FIELDS: &[&str] = &["prompt_cache_key", "prompt_cache_retention", "store"];
 const MAX_ACTION_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
-fn next_p2_request_id(_prefix: &str, headers: &HeaderMap) -> CompactString {
-    crate::proxy::resolve_request_id(headers)
-}
-
 fn header_trimmed(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get(name)
@@ -4135,7 +4131,6 @@ async fn handle_alpha_search_inner(
         );
     }
 
-    let _ = &next_p2_request_id;
     let (jev_downgrade_pool_id, _) = match run_pre_dispatch_gate(
         dp,
         &api_key,
@@ -4322,7 +4317,9 @@ async fn handle_images_inner(
             || (!wants_gemini_images && !state.dataplane_platforms.codex)
         {
             let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
-            return proxy_http_streaming(state, rebuilt, inflight).await;
+            return crate::proxy::mark_node_proxied(
+                proxy_http_streaming(state, rebuilt, inflight).await,
+            );
         }
     }
 
@@ -4371,7 +4368,6 @@ async fn handle_images_inner(
     }
 
     let routing = dp.fleet_store.routing();
-    // `req_id` is resolved once at `handle_images` entry.
     let snap = dp.engine.config_snapshot();
 
     if wants_gemini_images {

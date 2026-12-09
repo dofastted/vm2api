@@ -1624,6 +1624,15 @@ mod tests {
                 ..ApiKeyAuthRecord::default()
             },
         );
+        keys.insert(
+            "sk-reqid-gem".to_owned(),
+            ApiKeyAuthRecord {
+                id: "ak_reqid_gem".into(),
+                status: "active".into(),
+                tier_policy: Some(json!({ "group_type": "gemini" })),
+                ..ApiKeyAuthRecord::default()
+            },
+        );
         let mut dp = runtime.dataplane.clone();
         dp.auth_store = Arc::new(InMemoryAuth {
             inner: Arc::clone(&runtime.dataplane.auth_store),
@@ -1634,7 +1643,7 @@ mod tests {
                 Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
                 DataplaneMode::All,
                 "127.0.0.1:9",
-                Some(dp),
+                Some(dp.clone()),
             )
             .with_dataplane_platforms(DataplanePlatforms {
                 anthropic: true,
@@ -1715,7 +1724,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(r_sched.status().is_client_error() || r_sched.status().is_server_error());
+        assert_eq!(r_sched.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             r_sched
                 .headers()
@@ -1762,6 +1771,7 @@ mod tests {
         // 4. Gemini wire protocol (`/v1beta/models/...:generateContent`) echoes `x-request-id` header
         //    without mutating Google's strict `{"error":{"code","message","status"}}` schema.
         let r_gem = app
+            .clone()
             .oneshot(
                 http::Request::builder()
                     .method(Method::POST)
@@ -1788,9 +1798,286 @@ mod tests {
         assert_eq!(gem_json["error"]["status"], "UNAUTHENTICATED");
         assert!(gem_json["error"].get("request_id").is_none());
 
+        // 5. Every Rust-owned entry point (not just `/v1/messages`) stamps one id on header and error body.
+        for (method, uri, body) in [
+            (Method::GET, "/v1/me/quota", ""),
+            (Method::GET, "/v1/me/usage", ""),
+            (Method::GET, "/v1/usage?platform=claude", ""),
+            (Method::POST, "/v1/alpha/search", r#"{"query":"x"}"#),
+            (
+                Method::POST,
+                "/v1/images/generations",
+                r#"{"model":"gpt-image-1","prompt":"x"}"#,
+            ),
+            (Method::POST, "/v1/agent/sessions", r#"{"prompt":"x"}"#),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    http::Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("x-request-id", "rid-entry-point")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{uri}");
+            assert_eq!(
+                resp.headers()
+                    .get("x-request-id")
+                    .and_then(|v| v.to_str().ok()),
+                Some("rid-entry-point"),
+                "{uri}"
+            );
+            let json: Value =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(json["error"]["request_id"], "rid-entry-point", "{uri}");
+        }
+
+        // 6. Responses streamed back from hosted Node stay exactly as Node produced them: Node owns
+        //    that response's `x-request-id`, and a Rust-generated id in the body would disagree with it.
+        let node_app = Router::new().fallback(|| async {
+            (
+                StatusCode::BAD_REQUEST,
+                [("x-request-id", "node-owned-id")],
+                axum::Json(json!({ "error": { "type": "node_error", "message": "from node" } })),
+            )
+        });
+        let node_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_addr = node_listener.local_addr().unwrap();
+        let node_srv = tokio::spawn(async move {
+            let _ = axum::serve(node_listener, node_app).await;
+        });
+        let app_fallback = build_gateway_router(
+            GatewayHttpState::new(
+                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+                DataplaneMode::All,
+                node_addr.to_string(),
+                Some(dp.clone()),
+            )
+            .with_dataplane_platforms(DataplanePlatforms {
+                anthropic: true,
+                codex: false,
+                gemini: false,
+                api: false,
+            }),
+        );
+        for (uri, key, body) in [
+            // Gemini wire endpoint with no enabled platform: pre-body fast fallback.
+            (
+                "/v1beta/models/gemini-2.5-pro:generateContent",
+                "sk-reqid-ok",
+                r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+            ),
+            // Model family disabled: pre-auth fallback.
+            (
+                "/v1/chat/completions",
+                "sk-reqid-ok",
+                r#"{"model":"gemini-2.5-pro","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            // `FallbackToNode` returned by the failover runner after auth.
+            (
+                "/v1/messages",
+                "sk-reqid-gem",
+                r#"{"model":"claude-sonnet-4-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            // Images backend platform disabled: fallback before auth.
+            (
+                "/v1/images/generations",
+                "sk-reqid-ok",
+                r#"{"model":"gpt-image-1","prompt":"x"}"#,
+            ),
+        ] {
+            let resp = app_fallback
+                .clone()
+                .oneshot(
+                    http::Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header("x-api-key", key)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(
+                resp.headers()
+                    .get("x-request-id")
+                    .and_then(|v| v.to_str().ok()),
+                Some("node-owned-id"),
+                "{uri}"
+            );
+            let json: Value =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(
+                json,
+                json!({ "error": { "type": "node_error", "message": "from node" } }),
+                "{uri}"
+            );
+        }
+        node_srv.abort();
+
         runtime
             .stop_background_jobs_graceful(Duration::from_secs(2))
             .await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_request_id_matches_node_new_request_id() {
+        use crate::proxy::resolve_request_id;
+        let with = |v: &[u8]| {
+            let mut h = HeaderMap::new();
+            h.insert("x-request-id", HeaderValue::from_bytes(v).unwrap());
+            resolve_request_id(&h)
+        };
+        let is_fresh_uuid = |s: &str| {
+            let u = uuid::Uuid::parse_str(s).unwrap();
+            u.get_version_num() == 4 && u.to_string() == s
+        };
+
+        assert_eq!(with(b"  req-1  "), "req-1");
+        // Node keeps ids up to and including 128 characters and replaces longer ones.
+        let at_limit = "a".repeat(128);
+        assert_eq!(with(at_limit.as_bytes()), at_limit.as_str());
+        assert!(is_fresh_uuid(&with("a".repeat(129).as_bytes())));
+        // Empty / whitespace-only / non-ASCII values and a missing header all fall back to a UUID v4.
+        assert!(is_fresh_uuid(&with(b"   ")));
+        assert!(is_fresh_uuid(&with("请求".as_bytes())));
+        assert!(is_fresh_uuid(&resolve_request_id(&HeaderMap::new())));
+        assert_ne!(
+            resolve_request_id(&HeaderMap::new()),
+            resolve_request_id(&HeaderMap::new())
+        );
+    }
+
+    #[tokio::test]
+    async fn stamp_dataplane_response_buffers_only_small_sized_json_errors() {
+        use crate::proxy::{mark_node_proxied, stamp_dataplane_response};
+        use axum::response::Response;
+        use gateway_ir::WireProtocol;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        /// Reports an exact size but fails on first read.
+        struct FailingBody;
+        impl hyper::body::Body for FailingBody {
+            type Data = Bytes;
+            type Error = std::io::Error;
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+                Poll::Ready(Some(Err(std::io::Error::other("boom"))))
+            }
+            fn size_hint(&self) -> hyper::body::SizeHint {
+                hyper::body::SizeHint::with_exact(16)
+            }
+        }
+
+        fn json_resp(status: u16, body: Body, len: Option<usize>) -> Response {
+            let mut b = http::Response::builder()
+                .status(status)
+                .header("content-type", "application/json");
+            if let Some(len) = len {
+                b = b.header("content-length", len.to_string());
+            }
+            b.body(body).unwrap()
+        }
+        fn sized(status: u16, json: &Value) -> Response {
+            let bytes = serde_json::to_vec(json).unwrap();
+            let len = bytes.len();
+            json_resp(status, Body::from(bytes), Some(len))
+        }
+        async fn body_json(resp: Response) -> Value {
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap()
+        }
+        fn rid(resp: &Response) -> Option<&str> {
+            resp.headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok())
+        }
+        let proto = Some(WireProtocol::OpenAiChat);
+
+        // Small sized JSON error: header + `error.request_id`, `Content-Length` follows the rewrite.
+        let r = stamp_dataplane_response(
+            sized(500, &json!({ "error": { "message": "boom" } })),
+            proto,
+            "rid-1",
+        )
+        .await;
+        assert_eq!(rid(&r), Some("rid-1"));
+        let new_len = r.headers().get("content-length").cloned().unwrap();
+        let b = r.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(new_len.to_str().unwrap(), b.len().to_string());
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["error"]["request_id"], "rid-1");
+
+        // An existing `error.request_id` is never overwritten.
+        let r = stamp_dataplane_response(
+            sized(500, &json!({ "error": { "request_id": "kept" } })),
+            proto,
+            "rid-2",
+        )
+        .await;
+        assert_eq!(body_json(r).await["error"]["request_id"], "kept");
+
+        // Success, Gemini and encoded bodies get the header only.
+        let ok = json!({ "error": { "message": "not really an error" } });
+        let r = stamp_dataplane_response(sized(200, &ok), proto, "rid-3").await;
+        assert_eq!(rid(&r), Some("rid-3"));
+        assert_eq!(body_json(r).await, ok);
+        let r =
+            stamp_dataplane_response(sized(500, &ok), Some(WireProtocol::Gemini), "rid-4").await;
+        assert_eq!(rid(&r), Some("rid-4"));
+        assert_eq!(body_json(r).await, ok);
+        let mut enc = sized(500, &ok);
+        enc.headers_mut()
+            .insert("content-encoding", HeaderValue::from_static("gzip"));
+        let r = stamp_dataplane_response(enc, proto, "rid-5").await;
+        assert_eq!(rid(&r), Some("rid-5"));
+        assert_eq!(body_json(r).await, ok);
+
+        // Bodies over 64 KiB or of unknown size are passed through unread, byte for byte.
+        let big = json!({ "error": { "message": "x".repeat(70_000) } });
+        let big_bytes = serde_json::to_vec(&big).unwrap();
+        let r = stamp_dataplane_response(sized(500, &big), proto, "rid-6").await;
+        assert_eq!(rid(&r), Some("rid-6"));
+        assert_eq!(
+            r.into_body().collect().await.unwrap().to_bytes(),
+            Bytes::from(big_bytes)
+        );
+        let streamed = Body::from_stream(stream::iter([Ok::<_, Infallible>(Bytes::from(
+            r#"{"error":{"message":"streamed"}}"#,
+        ))]));
+        let r = stamp_dataplane_response(json_resp(500, streamed, None), proto, "rid-7").await;
+        assert_eq!(rid(&r), Some("rid-7"));
+        assert_eq!(
+            body_json(r).await,
+            json!({ "error": { "message": "streamed" } })
+        );
+
+        // A body that cannot be read must not keep a `Content-Length` it no longer matches.
+        let r = stamp_dataplane_response(
+            json_resp(502, Body::new(FailingBody), Some(16)),
+            proto,
+            "rid-8",
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(rid(&r), Some("rid-8"));
+        assert!(r.headers().get("content-length").is_none());
+
+        // Responses proxied from hosted Node are left untouched.
+        let r = stamp_dataplane_response(mark_node_proxied(sized(500, &ok)), proto, "rid-9").await;
+        assert_eq!(rid(&r), None);
+        assert_eq!(body_json(r).await, ok);
     }
 }

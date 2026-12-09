@@ -16,7 +16,7 @@ use compact_str::CompactString;
 use futures_util::stream;
 use gateway_ir::{CanonicalStreamError, WireProtocol};
 use gateway_proto::wire::InboundParser;
-use gateway_proto::wire::error_localize::{write_error_as, write_error_as_with_request_id};
+use gateway_proto::wire::error_localize::write_error_as;
 use gateway_proto::wire::openai_responses::{OpenAiResponsesWireParser, render_ws_warmup_events};
 use gateway_proto::{
     InboundGateOutcome, RawSseGateInput, StrictOfficialUserId, evaluate_inbound_gates,
@@ -1198,38 +1198,52 @@ pub(crate) fn localized_error_response(
     rendered_to_axum_response(write_error_as(proto, &canonical))
 }
 
+/// Response extension set on anything streamed back from hosted Node: Node already owns that
+/// response's `x-request-id` header and `error.request_id`, so [`stamp_dataplane_response`] leaves
+/// it untouched (a Rust-generated id would disagree with Node's header).
 #[derive(Clone, Copy)]
 struct NodeProxiedResponse;
 
-fn mark_node_proxied(mut resp: Response) -> Response {
+pub(crate) fn mark_node_proxied(mut resp: Response) -> Response {
     resp.extensions_mut().insert(NodeProxiedResponse);
     resp
 }
 
 /// Resolve per-request correlation ID matching Node `newRequestId` SSOT (`src/lib/admin/request-log.mjs`):
-/// adopt trimmed inbound `x-request-id` when non-empty, `<= 128` bytes, and a valid HTTP header value;
-/// otherwise generate a canonical lowercase RFC 4122 UUID v4.
+/// adopt trimmed inbound `x-request-id` when non-empty, visible ASCII and `<= 128` bytes (Node counts
+/// UTF-16 units, identical for ASCII); otherwise generate a canonical lowercase RFC 4122 UUID v4.
 pub fn resolve_request_id(headers: &http::HeaderMap) -> CompactString {
     if let Some(incoming) = headers
         .get("x-request-id")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 128 && HeaderValue::from_str(s).is_ok())
+        .filter(|s| !s.is_empty() && s.len() <= 128)
     {
         return CompactString::from(incoming);
     }
     CompactString::from(uuid::Uuid::new_v4().to_string())
 }
 
+/// Largest error body [`stamp_dataplane_response`] will buffer to backfill `error.request_id`.
+const STAMP_MAX_ERROR_BODY_BYTES: u64 = 65_536;
+
 /// Stamp `x-request-id` on Rust dataplane HTTP responses (`src/lib/http/respond.mjs` SSOT),
 /// and backfill `error.request_id` on non-Gemini 4xx/5xx JSON error envelopes (`src/lib/core/errors.mjs` SSOT).
+///
+/// This is the single place the id is attached: handlers render errors without knowing the
+/// request id, and the entry wrappers call this once on the way out. Responses proxied from hosted
+/// Node ([`mark_node_proxied`]) are left as Node produced them. Only bodies whose size is known up
+/// front and `<= 64 KiB` are buffered; streamed or larger bodies keep the header but are never read.
 pub(crate) async fn stamp_dataplane_response(
     mut resp: Response,
     proto: Option<WireProtocol>,
     req_id: &str,
 ) -> Response {
-    use http_body_util::BodyExt;
+    use axum::body::HttpBody;
 
+    if resp.extensions().get::<NodeProxiedResponse>().is_some() {
+        return resp;
+    }
     let rid = req_id.trim();
     if rid.is_empty() {
         return resp;
@@ -1255,42 +1269,46 @@ pub(crate) async fn stamp_dataplane_response(
         return resp;
     }
 
+    if resp
+        .body()
+        .size_hint()
+        .exact()
+        .is_none_or(|n| n > STAMP_MAX_ERROR_BODY_BYTES)
+    {
+        return resp;
+    }
+
     let (mut parts, body) = resp.into_parts();
     let Ok(collected) = body.collect().await else {
+        // The body is already consumed and cannot be restored; do not leave a stale length behind.
+        parts.headers.remove(header::CONTENT_LENGTH);
         return Response::from_parts(parts, Body::empty());
     };
     let bytes = collected.to_bytes();
-    if bytes.len() <= 65_536 {
-        if let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-            let updated = if let Some(err_obj) = val
+    let rewritten = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|mut val| {
+            let err_obj = val
                 .get_mut("error")
-                .and_then(serde_json::Value::as_object_mut)
-            {
-                if !err_obj.contains_key("request_id") {
-                    err_obj.insert(
-                        "request_id".to_owned(),
-                        serde_json::Value::String(rid.to_owned()),
-                    );
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if updated {
-                if let Ok(rewritten) = serde_json::to_vec(&val) {
-                    if parts.headers.contains_key(header::CONTENT_LENGTH) {
-                        if let Ok(cl) = HeaderValue::from_str(&rewritten.len().to_string()) {
-                            parts.headers.insert(header::CONTENT_LENGTH, cl);
-                        }
-                    }
-                    return Response::from_parts(parts, Body::from(rewritten));
-                }
+                .and_then(serde_json::Value::as_object_mut)?;
+            if err_obj.contains_key("request_id") {
+                return None;
             }
+            err_obj.insert(
+                "request_id".to_owned(),
+                serde_json::Value::String(rid.to_owned()),
+            );
+            serde_json::to_vec(&val).ok()
+        });
+    let Some(rewritten) = rewritten else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    if parts.headers.contains_key(header::CONTENT_LENGTH) {
+        if let Ok(cl) = HeaderValue::from_str(&rewritten.len().to_string()) {
+            parts.headers.insert(header::CONTENT_LENGTH, cl);
         }
     }
-    Response::from_parts(parts, Body::from(bytes))
+    Response::from_parts(parts, Body::from(rewritten))
 }
 
 pub(crate) fn current_time_ms() -> u64 {
@@ -1721,9 +1739,6 @@ async fn handle_unified_http(
     let req_id = resolve_request_id(req.headers());
     let resp =
         handle_unified_http_inner(state, endpoint_kind, proto, req_id.clone(), req, inflight).await;
-    if resp.extensions().get::<NodeProxiedResponse>().is_some() {
-        return resp;
-    }
     stamp_dataplane_response(resp, Some(proto), req_id.as_str()).await
 }
 
@@ -1948,11 +1963,7 @@ async fn handle_unified_http_inner(
                 retryable: false,
                 is_context_length_exceeded: false,
             };
-            rendered_to_axum_response(write_error_as_with_request_id(
-                proto,
-                &canonical,
-                Some(req_id.as_str()),
-            ))
+            rendered_to_axum_response(write_error_as(proto, &canonical))
         }
         Err(GatewayError::Schedule(sched_err)) => {
             let status = sched_err.http_status_code();
@@ -1963,11 +1974,7 @@ async fn handle_unified_http_inner(
                 retryable: status == 429 || status >= 500,
                 is_context_length_exceeded: false,
             };
-            let mut resp = rendered_to_axum_response(write_error_as_with_request_id(
-                proto,
-                &canonical,
-                Some(req_id.as_str()),
-            ));
+            let mut resp = rendered_to_axum_response(write_error_as(proto, &canonical));
             if let Some(sec) = sched_err.retry_after_sec() {
                 if let Ok(val) = HeaderValue::from_str(&sec.to_string()) {
                     resp.headers_mut().insert(header::RETRY_AFTER, val);
@@ -2583,7 +2590,7 @@ async fn handle_agent_sessions_http_inner(
                     ..UsageLogRow::default()
                 };
                 if log_cfg.is_debug() {
-                    let rendered = write_error_as_with_request_id(
+                    let rendered = write_error_as(
                         proto,
                         &CanonicalStreamError {
                             code: CompactString::const_new(code_str),
@@ -2592,7 +2599,6 @@ async fn handle_agent_sessions_http_inner(
                             retryable: matches!(status, 429 | 502 | 503 | 504),
                             is_context_length_exceeded: false,
                         },
-                        Some(req_id.as_str()),
                     );
                     let resp_cap = DebugResponseCapture::from_bytes(
                         rendered.status.as_u16(),
@@ -2991,11 +2997,7 @@ async fn handle_agent_sessions_http_inner(
                 retryable: false,
                 is_context_length_exceeded: false,
             };
-            let rendered = write_error_as_with_request_id(
-                proto,
-                &canonical,
-                Some(billing_ctx.request_id.as_str()),
-            );
+            let rendered = write_error_as(proto, &canonical);
             let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
                 DebugResponseCapture::from_bytes(
                     rendered.status.as_u16(),
@@ -3038,11 +3040,7 @@ async fn handle_agent_sessions_http_inner(
                 retryable: true,
                 is_context_length_exceeded: false,
             };
-            let rendered = write_error_as_with_request_id(
-                proto,
-                &canonical,
-                Some(billing_ctx.request_id.as_str()),
-            );
+            let rendered = write_error_as(proto, &canonical);
             let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
                 DebugResponseCapture::from_bytes(
                     rendered.status.as_u16(),
