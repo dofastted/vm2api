@@ -121,6 +121,42 @@ function dirBytes(dir) {
   return total
 }
 
+/** Every archive directory, oldest first: `{ dir, at, slot_id }`. */
+export function listSlotArchives(root) {
+  const entries = []
+  if (!root || !fs.existsSync(root)) return entries
+  for (const day of fs.readdirSync(root).sort()) {
+    const dayDir = path.join(root, day)
+    if (!/^\d{8}$/.test(day) || !fs.statSync(dayDir).isDirectory()) continue
+    for (const name of fs.readdirSync(dayDir).sort()) {
+      const m = /^(.+)-(\d{13})$/.exec(name)
+      if (m && fs.statSync(path.join(dayDir, name)).isDirectory())
+        entries.push({ dir: path.join(dayDir, name), at: Number(m[2]), slot_id: m[1] })
+    }
+  }
+  return entries.sort((a, b) => a.at - b.at)
+}
+
+export function readSlotArchiveRecord(dir) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(dir, 'record.json'), 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+/** Size and age of the archive, for the reconciler's H1 check. */
+export function slotArchiveUsage({ root, now = Date.now(), maxBytes = ARCHIVE_MAX_BYTES }) {
+  const entries = listSlotArchives(root)
+  return {
+    archives: entries.length,
+    bytes: entries.reduce((n, e) => n + dirBytes(e.dir), 0),
+    max_bytes: maxBytes,
+    expired: entries.filter((e) => now - e.at > RETAIN_DAYS * DAY_MS).length,
+    oldest: entries[0] ? new Date(entries[0].at).toISOString() : null,
+  }
+}
+
 /**
  * Retention: a whole archive (package and record together) after 180 days, then oldest first while
  * the total is above `maxBytes`. Returns what was removed.
@@ -128,17 +164,7 @@ function dirBytes(dir) {
 export function pruneSlotArchives({ root, now = Date.now(), maxBytes = ARCHIVE_MAX_BYTES }) {
   const removed = []
   if (!fs.existsSync(root)) return { ok: true, removed, bytes: 0 }
-  const entries = []
-  for (const day of fs.readdirSync(root).sort()) {
-    const dayDir = path.join(root, day)
-    if (!/^\d{8}$/.test(day) || !fs.statSync(dayDir).isDirectory()) continue
-    for (const name of fs.readdirSync(dayDir).sort()) {
-      const m = /-(\d{13})$/.exec(name)
-      if (m && fs.statSync(path.join(dayDir, name)).isDirectory())
-        entries.push({ dir: path.join(dayDir, name), at: Number(m[1]) })
-    }
-  }
-  entries.sort((a, b) => a.at - b.at)
+  const entries = listSlotArchives(root)
   const rm = (file, why) => {
     if (!fs.existsSync(file)) return
     removed.push({ path: file, why })

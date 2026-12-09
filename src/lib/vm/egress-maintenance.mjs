@@ -212,3 +212,16 @@ export async function reprovisionEgress({
     lines: result.lines || [],
   }
 }
+
+/**
+ * Clear only the given residue items, judged again against a fresh scan and a live set the caller
+ * read in-process (complete by construction). Items that are no longer residue are left alone.
+ * @param {{ kind: string, name: string }[]} items
+ */
+export function clearEgressResidueItems({ projectRoot, proxyIds, vmIds, items, executors = maintenanceExecutors() }) {
+  const live = { proxyIds, vmIds, complete: true }
+  const scan = scanResidue({ projectRoot, ...executors, live })
+  const want = new Set(items.map((i) => `${i.kind}|${i.name}`))
+  const plan = cleanupPlan(scan, { orphansOnly: true }).filter((e) => want.has(`${e.kind}|${e.name}`))
+  return executeCleanup(plan, { ...executors, dryRun: false })
+}

@@ -66,6 +66,14 @@ import { RefusalGuardsRepo } from '../db/repos/refusal-guards-repo.mjs'
 import { RefusalDeviceBlocksRepo } from '../db/repos/refusal-device-blocks-repo.mjs'
 import { RefusalSessionBlocksRepo } from '../db/repos/refusal-session-blocks-repo.mjs'
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
+import { clearEgressResidueItems } from '../vm/egress-maintenance.mjs'
+import {
+  listSlotArchives,
+  pruneSlotArchives,
+  readSlotArchiveRecord,
+  slotArchiveUsage,
+  updateSlotArchiveRecord,
+} from '../vm/slot-archive.mjs'
 import { createSlotReconciler } from '../vm/slot-reconciler.mjs'
 import { createSlotRetirer, DEFAULT_DRAIN_TIMEOUT_SEC, isRetiring, lifecycleView } from '../vm/slot-retire.mjs'
 import {
@@ -1351,6 +1359,7 @@ export function createPanelHandler(ctx) {
   function createPanelSlotReconciler() {
     const project = cfg.paths.project
     const dataDir = cfg.paths.data || path.join(project, 'data')
+    const archiveRoot = path.join(dataDir, 'archive', 'slots')
     return createSlotReconciler({
       runner: createSlotInventoryRunner({ projectRoot: project, dataDir }),
       stateFile: path.join(dataDir, 'slot-inventory', 'reconcile-state.json'),
@@ -1361,9 +1370,58 @@ export function createPanelHandler(ctx) {
       watchdog: ctx.kernelWatchdog || null,
       unbindProxy: (proxyId, vmId) => proxyPool.unbind(proxyId, vmId),
       removeVmRows: (id) => removeVmFromDbConfirmed(id),
+      proxyBoundIds: (id) => proxyPool.getById(id)?.bound_vm_ids ?? null,
+      stopEgress: (id) => {
+        if (egressEnabled()) stopProxyEgress(project, id)
+      },
+      cleanEgressResidue: (items) =>
+        clearEgressResidueItems({
+          projectRoot: project,
+          proxyIds: (proxyPool.snapshot().proxies || []).map((p) => p.id),
+          vmIds: listVms(project).map((v) => v.id),
+          items,
+        }),
+      listDeferredRemote: () =>
+        listSlotArchives(archiveRoot).flatMap((a) => {
+          const rec = readSlotArchiveRecord(a.dir)
+          const d = rec?.deferred_remote
+          return d && !d.destroyed_at && rec.vm ? [{ id: a.slot_id, dir: a.dir, node_id: d.node_id, at: d.at }] : []
+        }),
+      destroyDeferredRemote: async (it) => {
+        const rec = readSlotArchiveRecord(it.archive_dir)
+        if (!rec?.vm) return { ok: false, code: 'archive_record_missing' }
+        try {
+          await ctx.clusterManager?.confirmNodeUnreachable?.(it.node_id)
+          return { ok: false, code: 'node_unreachable' }
+        } catch (err) {
+          if (err?.code !== 'node_reachable') throw err
+        }
+        const gone = await destroySlot(rec.vm, { requireConfirmation: true })
+        if (!gone?.ok) return { ok: false, code: gone?.code || 'vm_destroy_failed', error: gone?.error }
+        updateSlotArchiveRecord(it.archive_dir, {
+          deferred_remote: { ...rec.deferred_remote, destroyed_at: new Date().toISOString() },
+        })
+        return { ok: true, result: { action: gone.action || 'destroyed' } }
+      },
+      archiveUsage: () => slotArchiveUsage({ root: archiveRoot }),
+      pruneArchives: () => {
+        const r = pruneSlotArchives({ root: archiveRoot })
+        return r.removed.length ? { removed: r.removed.length } : false
+      },
+      clearTestSchedule: (id) => vmTestSchedule?.remove?.(id),
+      clearActiveVm: () => clearPanelActiveVm(project),
       syncScheduler: async (reason) => resolveSchedulerRuntime()?.syncConfigNow?.(reason),
       recordEvent: (ev) => lifecycleTracker?.recordEvent?.(ev),
     })
+  }
+  function clearPanelActiveVm(project) {
+    clearActiveVm(project)
+    try {
+      clearActiveVmFromDb()
+    } catch {}
+    try {
+      reloadActiveVm(cfg)
+    } catch {}
   }
   function createPanelSlotRetirer() {
     const project = cfg.paths.project
@@ -1407,15 +1465,7 @@ export function createPanelHandler(ctx) {
       testSchedule: vmTestSchedule,
       activeVm: {
         get: () => getActiveVmId(project),
-        clear: () => {
-          clearActiveVm(project)
-          try {
-            clearActiveVmFromDb()
-          } catch {}
-          try {
-            reloadActiveVm(cfg)
-          } catch {}
-        },
+        clear: () => clearPanelActiveVm(project),
       },
       removeVmRows: (id) => removeVmFromDbConfirmed(id),
       markIdentityInactive: (id, provider) => slotRegistry?.markSlotInactive?.(id, provider),

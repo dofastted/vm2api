@@ -61,7 +61,7 @@ test('fixable: D1 only for the rows removeVmFromDb deletes, slot node types, and
   assert.equal(fixableItem({ check: 'B1', id: 'cf-a' }), false)
 })
 
-function harness({ items, vms = 50, autofix = {}, live = [], leader = true, tracked = [] } = {}) {
+function harness({ items, vms = 50, autofix = {}, live = [], leader = true, tracked = [], extra = {} } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'reconcile-'))
   let clock = 0
   let saved = null
@@ -99,6 +99,7 @@ function harness({ items, vms = 50, autofix = {}, live = [], leader = true, trac
     },
     syncScheduler: async (r) => calls.sync.push(r),
     recordEvent: (ev) => calls.events.push(ev),
+    ...extra,
     now: () => clock,
     log: { info() {}, warn() {} },
   })
@@ -134,7 +135,7 @@ test('report only by default: flags, a single event per new orphan, nothing fixe
       ['A3', 2, true, false, null],
     ],
   )
-  assert.deepEqual(r.reconcile.autofix, { A1: false, C2: false, D1: false })
+  assert.ok(Object.values(r.reconcile.autofix).every((v) => v === false))
   assert.deepEqual([h.calls.unbind, h.calls.rows, h.calls.forget], [[], [], []])
   // Two events on the first scan (D1 and A1 both point at cf-gone; A3 is a listing), none on the second.
   assert.deepEqual(
@@ -170,7 +171,7 @@ test('switched-on classes fix confirmed orphans only, after reading the slot aga
   assert.deepEqual(h.calls.forget, ['cf-held'])
   assert.deepEqual(h.calls.sync, ['slot_reconcile_d1'])
   const r = h.last()
-  assert.deepEqual(r.reconcile.fixed, { A1: 1, C2: 1, D1: 1 })
+  assert.deepEqual([r.reconcile.fixed.A1, r.reconcile.fixed.C2, r.reconcile.fixed.D1], [1, 1, 1])
   assert.equal(r.items.find((i) => i.id === 'cf-e1' && i.check === 'D1').fixable, false)
 })
 
@@ -267,4 +268,153 @@ test('watchdog.trackedIds lists every slot it keeps state for; forget clears it'
   assert.deepEqual(wd.trackedIds().sort(), ['cf-a', 'cf-b'])
   wd.forget('cf-a')
   assert.deepEqual(wd.trackedIds(), ['cf-b'])
+})
+
+test('second batch: A2 stops an unbound exit on this host only, and not once it is bound again', async (t) => {
+  const bound = { 'px-free': [], 'px-rebound': [] }
+  const stopped = []
+  const h = harness({
+    items: () => [
+      { check: 'A2', id: 'px-free', host: 'local' },
+      { check: 'A2', id: 'px-rebound', host: 'local' },
+      { check: 'A2', id: 'px-node', host: 'node-1' },
+    ],
+    autofix: { A2: true },
+    extra: { proxyBoundIds: (id) => bound[id] ?? null, stopEgress: (id) => stopped.push(id) },
+  })
+  t.after(h.cleanup)
+  await h.reconciler.runNow()
+  h.advance(CONFIRM_SPAN_MS)
+  bound['px-rebound'] = ['cf-new']
+  await h.reconciler.runNow()
+  assert.deepEqual(stopped, ['px-free'])
+  assert.equal(h.last().items.find((i) => i.id === 'px-node').fixable, false)
+})
+
+test('second batch: A2_full residue is cleared in one pass against a fresh scan', async (t) => {
+  const asked = []
+  const h = harness({
+    items: () => [
+      { check: 'A2_full', id: 'kin-egress-px-old', kind: 'network' },
+      { check: 'A2_full', id: 'px-old', kind: 'rundir' },
+      { check: 'A2_full', id: 'kin-egress-px-back', kind: 'network' },
+    ],
+    autofix: { A2_full: true },
+    extra: {
+      cleanEgressResidue: async (items) => {
+        asked.push(...items)
+        return {
+          done: [{ kind: 'network', name: 'kin-egress-px-old' }],
+          failed: [{ kind: 'rundir', name: 'px-old', errors: ['EBUSY'] }],
+        }
+      },
+    },
+  })
+  t.after(h.cleanup)
+  await h.reconciler.runNow()
+  h.advance(CONFIRM_SPAN_MS)
+  await h.reconciler.runNow()
+  assert.equal(asked.length, 3)
+  const by = Object.fromEntries(h.last().items.map((i) => [i.id, i]))
+  assert.equal(by['kin-egress-px-old'].fixed, true)
+  assert.equal(by['px-old'].fix_error, 'EBUSY')
+  assert.equal(by['kin-egress-px-back'].fixed, false, 'not residue in the fresh scan')
+  assert.equal(h.last().reconcile.fixed.A2_full, 1)
+})
+
+test('second batch: B4 destroys a force-retired slot once its node answers again', async (t) => {
+  let reachable = false
+  const destroyed = []
+  const h = harness({
+    items: () => [],
+    autofix: { B4: true },
+    extra: {
+      listDeferredRemote: () =>
+        destroyed.length ? [] : [{ id: 'cf-far', dir: '/a/cf-far-1', node_id: 'node-1', at: 'x' }],
+      destroyDeferredRemote: async (it) => {
+        if (!reachable) return { ok: false, code: 'node_unreachable' }
+        destroyed.push(it.id)
+        return { ok: true }
+      },
+    },
+  })
+  t.after(h.cleanup)
+  await h.reconciler.runNow()
+  assert.deepEqual(
+    h.last().items.map((i) => [i.check, i.id, i.node_id]),
+    [['B4', 'cf-far', 'node-1']],
+  )
+  h.advance(CONFIRM_SPAN_MS)
+  await h.reconciler.runNow()
+  assert.equal(h.last().items[0].fixed, false, 'node still down: nothing done, no error')
+  reachable = true
+  h.advance(5 * MIN)
+  await h.reconciler.runNow()
+  assert.deepEqual(destroyed, ['cf-far'])
+})
+
+test('second batch: D3 clears test schedules and the active pointer of missing slots, never supplier tags', async (t) => {
+  const cleared = []
+  const h = harness({
+    items: () => [
+      { check: 'D3', id: 'cf-gone', kind: 'test_schedule' },
+      { check: 'D3', id: 'cf-gone2', kind: 'active_vm:file' },
+      { check: 'D3', id: 'cf-gone3', kind: 'supplier_tag:vm', supplier_owned: true },
+      { check: 'D3', id: 'gemini-x', kind: 'gemini_slot_prefs' },
+    ],
+    autofix: { D3: true },
+    extra: {
+      clearTestSchedule: (id) => cleared.push(['test', id]),
+      clearActiveVm: (where, id) => cleared.push(['active', where, id]),
+    },
+  })
+  t.after(h.cleanup)
+  await h.reconciler.runNow()
+  h.advance(CONFIRM_SPAN_MS)
+  await h.reconciler.runNow()
+  assert.deepEqual(cleared, [
+    ['test', 'cf-gone'],
+    ['active', 'file', 'cf-gone2'],
+  ])
+  assert.deepEqual(
+    h.last().items.map((i) => i.fixable),
+    [true, true, false, false],
+  )
+})
+
+test('second batch: H1 reports an archive over its cap and prunes it when switched on', async (t) => {
+  let usage = { archives: 3, bytes: 3, max_bytes: 2, expired: 0, oldest: 'x' }
+  let pruned = 0
+  const h = harness({
+    items: () => [],
+    autofix: { H1: true },
+    extra: {
+      archiveUsage: () => usage,
+      pruneArchives: () => {
+        pruned++
+        usage = { ...usage, bytes: 1 }
+        return { removed: 1 }
+      },
+    },
+  })
+  t.after(h.cleanup)
+  await h.reconciler.runNow()
+  assert.deepEqual(
+    h.last().items.map((i) => [i.check, i.bytes]),
+    [['H1', 3]],
+  )
+  h.advance(CONFIRM_SPAN_MS)
+  await h.reconciler.runNow()
+  assert.equal(pruned, 1)
+  h.advance(5 * MIN)
+  await h.reconciler.runNow()
+  assert.deepEqual(h.last().items, [])
+  assert.equal(h.last().coverage.H1, 'ok')
+})
+
+test('a class whose fixer is not wired in is reported as not fixable', async (t) => {
+  const h = harness({ items: () => [{ check: 'A2', id: 'px-free', host: 'local' }], autofix: { A2: true } })
+  t.after(h.cleanup)
+  await h.reconciler.runNow()
+  assert.equal(h.last().items[0].fixable, false)
 })
