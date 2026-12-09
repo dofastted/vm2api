@@ -39,6 +39,7 @@ const queryState = vi.hoisted(() => ({
   byEventType: {} as Record<string, number>,
   lastLedgerParams: null as Record<string, unknown> | null,
   lastEventsParams: null as Record<string, unknown> | null,
+  ledgerCalls: [] as Record<string, unknown>[],
 }))
 
 vi.mock('@tanstack/react-router', () => ({
@@ -62,6 +63,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
           string,
           unknown
         >
+        queryState.ledgerCalls.push(queryState.lastLedgerParams)
         return {
           data: {
             lifecycles: queryState.lifecycles,
@@ -273,6 +275,7 @@ describe('LifecyclesPage KPI summary and ledger view', () => {
       auto_close_scheduled: 1,
       auto_close_cancelled: 1,
     }
+    queryState.ledgerCalls = []
   })
 
   it('renders KPI cards, provider breakdown, filter toolbar, and ledger rows', () => {
@@ -298,6 +301,12 @@ describe('LifecyclesPage KPI summary and ledger view', () => {
     expect(html).toContain('Claude')
     expect(html).toContain('Codex')
     expect(html).toContain('Gemini')
+    expect(html).toContain('注销 / 卸载 / 停用')
+    expect(html).toMatch(/data-kpi="unloaded"[\s\S]*?>9</)
+    expect(queryState.ledgerCalls[0]).toMatchObject({
+      time_field: 'active',
+      include_summary: 1,
+    })
   })
 
   it('computes deterministic since timestamps for time ranges', () => {

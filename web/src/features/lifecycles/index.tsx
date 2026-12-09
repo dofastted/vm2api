@@ -233,7 +233,10 @@ function KpiSummaryStrip({
   const deadTotal = summary?.dead_total ?? 0
   const revokedCount = byStatus?.revoked ?? 0
   const bannedCount = byStatus?.banned ?? 0
-  const unloadedDeleted = (byStatus?.unloaded ?? 0) + (byStatus?.deleted ?? 0)
+  const unloadedDeleted =
+    (byStatus?.unloaded ?? 0) +
+    (byStatus?.deleted ?? 0) +
+    (byStatus?.disabled ?? 0)
   const swappedMigrated = (byStatus?.swapped ?? 0) + (byStatus?.migrated ?? 0)
   const deadActive =
     statusFilter === 'revoked,banned' || statusFilter === 'dead'
@@ -281,7 +284,7 @@ function KpiSummaryStrip({
         />
         <KpiCard
           testId='unloaded'
-          title='注销 / 卸载'
+          title='注销 / 卸载 / 停用'
           value={summary ? fmtNum(unloadedDeleted) : dash}
           sub={
             summary
@@ -323,6 +326,7 @@ function KpiSummaryStrip({
           {(['anthropic', 'openai', 'gemini'] as const).map((prov) => {
             const counts = summary.by_provider[prov]
             if (!counts) return null
+            if (providerFilter && providerFilter !== prov) return null
             const selected = providerFilter === prov
             return (
               <button
@@ -844,8 +848,7 @@ export function LifecyclesPage() {
       status: status === 'all' ? undefined : status,
       q: searchQuery || undefined,
       since,
-      time_field: (sort === 'ended_at_desc' ? 'ended_at' : 'loaded_at') as
-        'loaded_at' | 'ended_at',
+      time_field: 'active' as const,
       sort,
       limit,
       offset,

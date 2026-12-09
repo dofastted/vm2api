@@ -320,7 +320,7 @@ export type CredentialLifecyclesQueryParams = {
   q?: string
   since?: string
   until?: string
-  time_field?: 'loaded_at' | 'ended_at'
+  time_field?: 'loaded_at' | 'ended_at' | 'active'
   sort?:
     'loaded_at_desc' | 'ended_at_desc' | 'total_cost_desc' | 'requests_desc'
   limit?: number
