@@ -144,47 +144,45 @@ describe('v4 locked defaults & provider prompt lock', () => {
     ).toBe('official_full')
   })
 
-  it('inherits global routing.sticky defaults for new pool drafts while clamping to pool TTL bounds', () => {
+  it('inherits only the global sticky TTLs for new pool drafts, clamped to pool TTL bounds, and never copies the enabled switches', () => {
     expect(resolveGlobalStickyPoolDefaults(null)).toEqual({
-      machine_sticky_enabled: true,
       machine_ttl_seconds: 604800,
-      session_sticky_enabled: true,
       session_ttl_seconds: 86400,
     })
 
     const customSticky = resolveGlobalStickyPoolDefaults({
       sticky: {
         enabled: false,
-        machine_enabled: true,
+        machine_enabled: false,
         machine_ttl_seconds: 172800,
         session_ttl_seconds: 7200,
         ttl_seconds: 86400,
       },
     })
     expect(customSticky).toEqual({
-      machine_sticky_enabled: true,
       machine_ttl_seconds: 172800,
-      session_sticky_enabled: false,
       session_ttl_seconds: 7200,
     })
 
     const draftFromGlobal = createDefaultPoolDraft(customSticky)
-    expect(draftFromGlobal.machine_sticky_enabled).toBe(true)
     expect(draftFromGlobal.machine_ttl_seconds).toBe(172800)
-    expect(draftFromGlobal.session_sticky_enabled).toBe(false)
     expect(draftFromGlobal.session_ttl_seconds).toBe(7200)
+    // 全局粘性开关关闭时，新建池的开关仍取池级缺省，不跟着被关掉。
+    expect(draftFromGlobal.machine_sticky_enabled).toBe(
+      POOL_LOCKED_DEFAULTS.machine_sticky_enabled
+    )
+    expect(draftFromGlobal.session_sticky_enabled).toBe(
+      POOL_LOCKED_DEFAULTS.session_sticky_enabled
+    )
 
     const legacyAliases = resolveGlobalStickyPoolDefaults({
       sticky: {
-        enabled: false,
         device_ttl_seconds: 10,
         ttl_seconds: 9999999,
       },
     })
     expect(legacyAliases).toEqual({
-      machine_sticky_enabled: false,
       machine_ttl_seconds: 60,
-      session_sticky_enabled: false,
       session_ttl_seconds: 604800,
     })
   })

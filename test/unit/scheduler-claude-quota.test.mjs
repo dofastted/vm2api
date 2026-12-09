@@ -321,3 +321,29 @@ test('Rust takeover config & telemetry: Gemini model_group_quotas propagation/re
   assert.equal(codexVm.temp_unschedulable_until, undefined)
   assert.equal(codexVm.temp_unschedulable_reason, undefined)
 })
+
+test('virtual pools take their session TTL from sticky.session_ttl_seconds, fall back to ttl_seconds, and keep machine TTL separate (#2793)', () => {
+  const build = (sticky) =>
+    createSchedulerRuntime({
+      cfg: { paths: { project: '' } },
+      getDb: () => null,
+      getVms: () => [],
+      getRoutingConfig: () => ({ pool: {}, sticky }),
+      accountQuota: { snapshot: () => ({ accounts: [] }) },
+      telemetryIntervalMs: 0,
+    }).buildConfigSnapshot({ configVersion: 1 })
+  const virtualClaude = (snap) => snap.pools.find((p) => p.id === VIRTUAL_POOL_IDS.claude)
+
+  const both = virtualClaude(
+    build({ enabled: true, session_ttl_seconds: 1_800, ttl_seconds: 86_400, machine_ttl_seconds: 172_800 }),
+  )
+  assert.equal(both.session_ttl_seconds, 1_800)
+  assert.equal(both.machine_ttl_seconds, 172_800)
+
+  const legacyOnly = virtualClaude(build({ enabled: true, ttl_seconds: 5_400 }))
+  assert.equal(legacyOnly.session_ttl_seconds, 5_400)
+  assert.equal(legacyOnly.machine_ttl_seconds, 604_800)
+
+  const neither = virtualClaude(build({ enabled: true }))
+  assert.equal(neither.session_ttl_seconds, 86_400)
+})

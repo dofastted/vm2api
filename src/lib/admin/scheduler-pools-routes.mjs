@@ -346,28 +346,16 @@ function clampDefaultInt(raw, min, max, fallback) {
   return Math.min(max, Math.max(min, Math.trunc(n)))
 }
 
-export function resolveGlobalStickyPoolDefaults(routing) {
-  const sticky = routing?.sticky && typeof routing.sticky === 'object' ? routing.sticky : null
-  if (!sticky) {
-    return {
-      machine_sticky_enabled: SCHEDULER_POOL_DEFAULTS.machine_sticky_enabled,
-      machine_ttl_seconds: SCHEDULER_POOL_DEFAULTS.machine_ttl_seconds,
-      session_sticky_enabled: SCHEDULER_POOL_DEFAULTS.session_sticky_enabled,
-      session_ttl_seconds: SCHEDULER_POOL_DEFAULTS.session_ttl_seconds,
-    }
-  }
-  const session_sticky_enabled = sticky.enabled !== false
-  const machine_sticky_enabled =
-    sticky.machine_enabled !== undefined ? Boolean(sticky.machine_enabled) : session_sticky_enabled
+/** 新建分组池的 TTL 缺省值取全局 routing.sticky（#2793）；开关不拷贝，避免全局关闭后每个新池都被静默关掉。 */
+function resolveGlobalStickyPoolDefaults(routing) {
+  const sticky = routing?.sticky && typeof routing.sticky === 'object' ? routing.sticky : {}
   return {
-    machine_sticky_enabled,
     machine_ttl_seconds: clampDefaultInt(
       sticky.machine_ttl_seconds ?? sticky.device_ttl_seconds,
       60,
       2_592_000,
       SCHEDULER_POOL_DEFAULTS.machine_ttl_seconds,
     ),
-    session_sticky_enabled,
     session_ttl_seconds: clampDefaultInt(
       sticky.session_ttl_seconds ?? sticky.ttl_seconds,
       60,
@@ -559,12 +547,12 @@ function validateAndNormalizePoolInput(body, { existing = null, routing = null }
     machine_sticky_enabled:
       raw.machine_sticky_enabled !== undefined
         ? Boolean(raw.machine_sticky_enabled)
-        : (existing?.machine_sticky_enabled ?? stickyDefaults.machine_sticky_enabled),
+        : (existing?.machine_sticky_enabled ?? SCHEDULER_POOL_DEFAULTS.machine_sticky_enabled),
     machine_ttl_seconds,
     session_sticky_enabled:
       raw.session_sticky_enabled !== undefined
         ? Boolean(raw.session_sticky_enabled)
-        : (existing?.session_sticky_enabled ?? stickyDefaults.session_sticky_enabled),
+        : (existing?.session_sticky_enabled ?? SCHEDULER_POOL_DEFAULTS.session_sticky_enabled),
     session_ttl_seconds,
     session_busy_wait_ms,
     session_overflow_policy,

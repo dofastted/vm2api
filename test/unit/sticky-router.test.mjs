@@ -108,6 +108,15 @@ test('mergeStickyConfig normalizes outbound_session to rebuild or passthrough', 
   assert.equal(r.config.outbound_session, 'passthrough')
 })
 
+test('mergeStickyConfig prefers sticky.session_ttl_seconds over ttl_seconds and defaults to 24h (#2793)', () => {
+  assert.equal(mergeStickyConfig({ sticky: { session_ttl_seconds: 1_800, ttl_seconds: 86_400 } }).ttl_seconds, 1_800)
+  assert.equal(mergeStickyConfig({ sticky: { ttl_seconds: 5_400 } }).ttl_seconds, 5_400)
+  assert.equal(mergeStickyConfig({ sticky: {} }).ttl_seconds, 86_400)
+  assert.equal(mergeStickyConfig({}).ttl_seconds, 86_400)
+  // 0 / 空值仍落回 24h，行为与旧实现一致。
+  assert.equal(mergeStickyConfig({ sticky: { session_ttl_seconds: 0 } }).ttl_seconds, 86_400)
+})
+
 test('expired sessions purge on resolve/stats', () => {
   const r = new StickyRouter({ dataDir: tmpDir(), config: { sticky: { enabled: true, ttl_seconds: -1 } } })
   r.bind('conv-2', { accountId: 'a', vmId: 'v' })
