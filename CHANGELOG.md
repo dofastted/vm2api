@@ -1,6 +1,24 @@
 # Changelog
 
 
+## 2.0.126 — 2026-12-09 · 池 idle-first 窗口与同机豁免、多池密钥的池头授权、新槽档位同步、验证读乱序竞态（#3708 #3709 #3699 #3681）
+
+- **分组池持久化 `unbound_idle_first_window_seconds`，同一台机器的会话不再互相占座**（#3708，接管 #3269，作者 Niutopia）：
+  - 改前：池级没有该窗口，只能用全局值；`idle_first` 判断“异机占用”时没有 machine_id 维度，同一台机器上开多个对话会把彼此挤到别的节点。
+  - 改后：新增迁移 `029_scheduler_pool_idle_first_window.sql`（`scheduler_pools` 加可空整数列，纯增量）；池 API 接受 `unbound_idle_first_window_seconds`（`null` / 空串表示继承，0..86400，越界 400 `invalid_unbound_idle_first_window_seconds`）；Rust 调度核心里同一 machine_id 的在飞会话与最近会话不再算“异机占用”；Web 池表单 / 粘性页 / 设置页可编辑。相对作者版把面板默认值 3600 改回运行时实际的 300。
+  - 影响提示：`cache_first` 池里带 machine_id 的会话放置行为变化；升级会自动应用 029 迁移；迁移只在临时库上验证过，没有在线上 `scheduler_pools` 数据上跑过。
+- **多池密钥带 `X-VM2API-Pool` 访问 `/v1/agent/sessions`、`/v1/usage`、`count_tokens` 的池授权**（#3709，接管 #3504，作者 Niutopia）：
+  - 改前：多池密钥带池头、或密钥默认池被停用 / 与头里指定的池不同，会得到 403；`/v1/agent/sessions` 在带 `fallback_pool_id` 时整个跳过池过滤；`count_tokens` 没把池授权传下去。
+  - 改后：先解析池授权再取 legacy 兜底，与 `/v1/messages` 一致；fallback 链（深度 4、环检测、strict_pool 只进已授权的 fallback 池）收进 `key-scope.mjs`。**没有任何请求从拒绝变成可越权放行。**
+  - 对外可见变化，升级前请看：strict 密钥 `vm_pool_id=null`、池带 fallback、fallback 池未授权时，`/v1/agent/sessions` 由“全部 CRAG v2 槽位”收紧为只有该池的槽位，可能出现 `403 native_multisession_required` / `503 agent_session_slot_unavailable`；另有 4 种拒绝只改错误码不改状态码（`vm_pool_unavailable` → `pool_unavailable` / `pool_forbidden`），按错误码分支的调用方受影响。
+  - 未核实：Rust `gateway-bin` 里独立的 `/v1/agent/sessions`、`/v1/usage` 实现（缺省 `off`）是否有同样问题。
+- **新导入的 Claude 槽并发 / RPM 与调度器档位一致，未确认档位的槽位补探测重试**（#3699，接管 #3242，作者 Niutopia，issue #2801）：`vmTierKey` 改调调度器用的 `resolveSlotTier`，未确认档位的槽位保持 Pro 限额，不再被被动 Max 证据推高；导入探测失败后按退避重试（最多 3 次）；`applyVmRpm` 贯穿探测与导入路径。**取舍待你确认**：`resolveSlotTier` 对“有 token、无存储档位”的槽位一律给 `pro`，只有 Fable 使用证据的槽位在调度器眼里也是 Pro；若希望它得 Max，需要同时改 `resolveSlotTier`。
+- **验证读的乱序完成竞态**（#3681，接管 #3473，作者 Alec）：更早发起、更晚完成的缓存命中不再覆盖更新的未命中，同毫秒并列时未命中胜出；水位放在独立的 4096 项映射里，不挤占暖证据。后果只是守卫在乱序时低估一次冷请求（放过，不是误拒）。
+- **验证**：
+  - 验证树为 `origin/dev` `8332313706d0cb2d44a9ee0bef3cd5acbc6c9010`（v2.0.125 发出之后）依次合入这 4 个 PR：`cargo test --workspace --locked --no-fail-fast` 792 个通过、0 失败（4 个 PR 一起的验证树），`clippy -D warnings` 通过；`npm run test:ci` 核心集 295 个用例全部通过；引用改动模块的 225 个测试文件逐个与 dev 基线对照：17 个文件有差异，验证树的失败数均不多于 dev 基线；其中 `handle-codex-search`、`responses-ws`、`scheduler-m3-runtime` 三个文件在同一个 `kin-scheduler` 二进制下与 dev 逐文件相同（1、4、1 个失败），0 个回归；web `tsc -b` 与 `prettier --check` 通过，`vitest run src/features/pools src/features/settings` 17 个文件 128 个用例通过。
+  - 未验证：线上 `scheduler_pools` 数据上的 029 迁移；真实带 Rust 调度器的两节点同机放置；真实 Claude 账号上档位确认后并发 / RPM 变为 Max 值；strict 密钥带 fallback 收紧后的 403 / 503 比例；`ph24`；Node 22 容器复跑。
+
+
 ## 2.0.125 — 2026-12-09 · 池粘性 TTL、租户面板收敛、调度器失败分类与 Fable 冷却作用域（#3687 #3707 #3702 #3698 #3710）
 
 - **新建分组池继承全局粘性 TTL，`session_ttl_seconds` 与 `ttl_seconds` 同步**（#3687，接管 #3274，作者 Niutopia）：
