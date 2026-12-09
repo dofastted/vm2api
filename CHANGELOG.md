@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0.117 — 2026-12-09 · Rust 网关补齐 Anthropic 与 Google 跨号切换重置及后续轮次持续净化（#3665）
+
+- **Rust 网关 Anthropic 与 Google 跨号切换重置及第 N+1 轮持续净化**（#3665）：
+  - 改前：`gateway-upstream` / `gateway-sanitize` / `gateway-platform` 未将 `scheduler-core` 产出的 `sticky_generation > 1` / `reset_generation > 0` 接入持续净化状态（且 `unbind_session_stick_for_node` 误删 `session_latest_stick`），导致切号后第 N+1 轮 `slot_switched` / `needs_signature_strip` 归零、历史旧号内容回流；Anthropic 侧跨轮切号（`attempt == 1`）不剥未知 owner 签名、`official_cc_passthrough` 切号不重置 `session_id`、`passthrough` 模式第 N+1 轮回退原 `session_id`、无 `fingerprint_machine_id` 时不做 `toolu_*` 混淆；Google 侧缺少 `thoughtSignature` 归属追踪、切号未移除 `thought: true` 思考块、`ApiDirect(Gemini)` 切号不剥签名、未发送 `x-craggemini-session-reset: 1` 且未纳入 `reset_generation`、未清理入站关联字段与映射显式工具 ID。
+  - 改后：在 `SlotContext` 新增 `session_purified` / `reset_generation`，`unbind_session_stick_for_node` 保留 `session_latest_stick`，`unified.rs` 基于 `sticky_switched || sticky_generation > 1 || reset_generation > 0` 持续置位 `session_purified` / `needs_signature_strip` 并隔离 `SanitizerPrefixCache` key 与 `GeminiCrag` 工具续接绑定；Anthropic 侧移除未知 owner 签名剥离的 `attempt > 1` / `!is_api_direct` 限制、放通切号 `session_id` 重建并在 `passthrough` 模式第 N+1 轮保持净化后 `session_id` / metadata 与账号级 Feistel `toolu_*` 映射；Google 侧新增进程内 `GEMINI_SIG_OWNERS` 归属注册表（覆盖 `GeminiCrag` 与 `ApiDirect(Gemini)`），切号及后续轮次整块移除外账号/未知 owner 的 `thought: true` 与 `thoughtSignature`（保留新账号已验证签名），切号当轮发 `x-craggemini-session-reset: 1` 并将 `reset_generation` 纳入 `conversation_id`，同时清理 `cachedContent` / 会话句柄 / 无效 `previous_response_id` 并按 `gemini:<account_id>` 双向映射显式非合成工具 ID。
+  - 验证：WSL Rust 1.86.0 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace --locked`（756 passed, 0 failed）通过，GitHub Actions `rust` 与 `ci` 全绿；手破验证临时将 `session_purified` 退回为 `sticky_switched` 后，经 `FailoverRunner::execute_unified` 的 3 轮切号 E2E 用例在 Turn 3 真实 FAIL，恢复后 PASS。
+- **未验证**：
+  - OpenAI / Codex 链路未在本次改动范围内；`CRAG` 与 `CRAGGemini` 闭源内核经核对已原生支持 `x-craggemini-session-reset: 1` 与重置会话契约，无需重发闭源二进制；Node/Web 代码未改动；生产 `ph24` 实机部署验证待发版上线后执行。
+
 ## 2.0.116 — 2026-12-09 · Codex Responses 流保活改发 `response.in_progress` 事件（#3649，接管 #3522）
 
 - **Codex Responses 流保活**（#3649，接管 #3522，作者 tianbocheng）：

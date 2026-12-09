@@ -1252,6 +1252,10 @@ fn restore_tool_id_for_client(id_map: &AttemptIdMap, raw: &str) -> String {
     if from_table != raw {
         return from_table.to_owned();
     }
+    if id_map.to_upstream_tool_id(raw) != raw {
+        // Already in client space (recorded client_id -> upstream_id mapping); never double-unmap.
+        return raw.to_owned();
+    }
     if let Some(seed) = id_map.tool_id_seed() {
         let unmapped = gateway_proto::tool_id::unmap_tool_use_id_from_account(seed, raw);
         if unmapped != raw {

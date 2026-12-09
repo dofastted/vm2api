@@ -202,6 +202,14 @@ pub struct SlotContext {
     pub attempt: u32,
     /// True when sticky binding switched slots or recovered from reset (forbids `RawFastPath`, C1).
     pub slot_switched: bool,
+    /// True when this session has switched accounts or reset (`slot_switched || sticky_generation > 1 || reset_generation > 0`),
+    /// keeping post-switch turns purified so residual history from prior accounts cannot leak back in.
+    #[serde(default)]
+    pub session_purified: bool,
+    /// Monotonic reset generation from `scheduler-core` (`> 0` after explicit reset/recovery),
+    /// used to isolate outbound session/conversation IDs and sanitizer prefix caches.
+    #[serde(default)]
+    pub reset_generation: u64,
     /// True when caller passed verified official CC gate.
     pub official_passthrough: bool,
     /// True when pool/slot enforces fixed official template override.
@@ -232,6 +240,8 @@ impl Default for SlotContext {
             account_id: CompactString::default(),
             attempt: 1,
             slot_switched: false,
+            session_purified: false,
+            reset_generation: 0,
             official_passthrough: false,
             fixed_official: false,
             redaction_enabled: false,
@@ -278,6 +288,8 @@ impl SlotContext {
             && !self.fixed_official
             && !self.redaction_enabled
             && !self.slot_switched
+            && !self.session_purified
+            && self.reset_generation == 0
             && !self.slot_rewrite_required
             && !self.needs_signature_strip
             && self.sticky_rejected_betas.is_empty()
