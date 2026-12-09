@@ -2659,3 +2659,661 @@ test('NotifyAuditRepo preserves first_seen_at when omitted across sync and async
     await tdb.close()
   }
 })
+
+const EXPIRY_DAY_MS = 86_400_000
+
+test('normalizeNotifyConfig includes expiry defaults and clamps warn-day thresholds', () => {
+  const def = normalizeNotifyConfig({})
+  assert.equal(def.events.subscription_expiring, true)
+  assert.equal(def.events.api_key_expiring, true)
+  assert.equal(def.events.crag_license_expiring, true)
+  assert.equal(def.thresholds.subscription_expiry_warn_days, DEFAULT_NOTIFY.thresholds.subscription_expiry_warn_days)
+  assert.equal(def.thresholds.api_key_expiry_warn_days, DEFAULT_NOTIFY.thresholds.api_key_expiry_warn_days)
+  assert.equal(def.thresholds.crag_license_expiry_warn_days, DEFAULT_NOTIFY.thresholds.crag_license_expiry_warn_days)
+
+  const custom = normalizeNotifyConfig({
+    events: { subscription_expiring: false, api_key_expiring: true, crag_license_expiring: false },
+    thresholds: {
+      subscription_expiry_warn_days: 0,
+      api_key_expiry_warn_days: 999,
+      crag_license_expiry_warn_days: 30,
+    },
+  })
+  assert.equal(custom.events.subscription_expiring, false)
+  assert.equal(custom.events.api_key_expiring, true)
+  assert.equal(custom.events.crag_license_expiring, false)
+  assert.equal(custom.thresholds.subscription_expiry_warn_days, 1)
+  assert.equal(custom.thresholds.api_key_expiry_warn_days, 365)
+  assert.equal(custom.thresholds.crag_license_expiry_warn_days, 30)
+
+  // Every threshold clamps to 1..365 and falls back to its own default when unusable.
+  for (const key of ['subscription_expiry_warn_days', 'api_key_expiry_warn_days', 'crag_license_expiry_warn_days']) {
+    const read = (value) => normalizeNotifyConfig({ thresholds: { [key]: value } }).thresholds[key]
+    assert.equal(read(0), 1, `${key} lower bound`)
+    assert.equal(read(1), 1, `${key} at lower bound`)
+    assert.equal(read(365), 365, `${key} at upper bound`)
+    assert.equal(read(366), 365, `${key} upper bound`)
+    assert.equal(read('abc'), DEFAULT_NOTIFY.thresholds[key], `${key} default`)
+  }
+
+  // A panel save keeps the new keys and leaves the untouched ones alone.
+  const saved = publicNotifyConfig(
+    mergeNotifyConfig(def, { thresholds: { api_key_expiry_warn_days: 3 }, events: { api_key_expiring: false } }),
+  )
+  assert.equal(saved.thresholds.api_key_expiry_warn_days, 3)
+  assert.equal(saved.thresholds.crag_license_expiry_warn_days, 14)
+  assert.equal(saved.events.api_key_expiring, false)
+  assert.equal(saved.events.subscription_expiring, true)
+})
+
+test('parseExpiryTimestampMs reads a date-only value as the end of that day in the notify zone and rejects impossible dates', async () => {
+  const { parseExpiryTimestampMs } = await import('../../src/lib/admin/notify/snapshot.mjs')
+  // 2026-12-20 is valid through 23:59:59.999 Shanghai time (= 15:59:59.999Z), not UTC end of day.
+  assert.equal(parseExpiryTimestampMs('2026-12-20'), Date.parse('2026-12-20T15:59:59.999Z'))
+  assert.equal(parseExpiryTimestampMs('2026-12-20', 'Asia/Shanghai'), Date.parse('2026-12-20T15:59:59.999Z'))
+  assert.equal(parseExpiryTimestampMs('2026-12-20', 'UTC'), Date.parse('2026-12-20T23:59:59.999Z'))
+  assert.equal(parseExpiryTimestampMs('2026-12-20', 'America/Los_Angeles'), Date.parse('2026-12-21T07:59:59.999Z'))
+  // Date.parse alone would roll these over into the next month.
+  assert.equal(parseExpiryTimestampMs('2026-02-30'), null)
+  assert.equal(parseExpiryTimestampMs('2027-02-29'), null)
+  assert.equal(parseExpiryTimestampMs('2026-13-01'), null)
+  assert.equal(parseExpiryTimestampMs('2028-02-29', 'UTC'), Date.parse('2028-02-29T23:59:59.999Z'))
+  assert.equal(parseExpiryTimestampMs('2026-12-20T12:00:00Z'), Date.parse('2026-12-20T12:00:00Z'))
+  assert.equal(parseExpiryTimestampMs(1_800_000_000), 1_800_000_000_000)
+  assert.equal(parseExpiryTimestampMs(1_800_000_000_000), 1_800_000_000_000)
+  for (const bad of ['', null, undefined, 0, -5, Number.NaN, 'not-a-date', {}]) {
+    assert.equal(parseExpiryTimestampMs(bad), null, String(bad))
+  }
+})
+
+test('collectExpirySnapshot gathers subscriptions, active API keys, and deduplicates shared CRAG licenses', async () => {
+  const { collectExpirySnapshot } = await import('../../src/lib/admin/notify/snapshot.mjs')
+  const input = {
+    vmList: [
+      { id: 'gpt-1', kind: 'codex', email: 'a@example.com', subscription_expires_at: '2026-12-15' },
+      {
+        id: 'gpt-disabled',
+        kind: 'codex',
+        enabled: false,
+        email: 'off@example.com',
+        subscription_expires_at: '2026-12-10',
+      },
+      // The same slot listed twice is one subscription.
+      { id: 'gpt-1', kind: 'codex', email: 'a@example.com', subscription_expires_at: '2026-12-15' },
+    ],
+    geminiEnvs: [
+      { id: 'gem-1', auth_state: 'authorized', email: 'g@example.com' },
+      { id: 'gem-off', auth_state: 'disabled', email: 'goff@example.com', subscription_expires_at: '2026-12-10' },
+      { id: 'gem-swapped', auth_state: 'authorized', email: 'new@example.com' },
+    ],
+    geminiSlotPrefs: {
+      get(id) {
+        if (id === 'gem-1') {
+          return { subscription_expires_at: '2026-12-12', subscription_expires_account: 'g@example.com' }
+        }
+        // A manual date saved for another account must not carry over to the account now on the slot.
+        if (id === 'gem-swapped') {
+          return { subscription_expires_at: '2026-12-11', subscription_expires_account: 'old@example.com' }
+        }
+        return null
+      },
+    },
+    apiKeyStore: {
+      async listAsync() {
+        return [
+          {
+            id: 'k1',
+            name: 'Prod Key',
+            key_prefix: 'sk-vm-1234',
+            status: 'active',
+            expires_at: '2026-12-14T00:00:00Z',
+          },
+          { id: 'k2', name: 'Disabled Key', status: 'disabled', expires_at: '2026-12-10T00:00:00Z' },
+          { id: 'k3', name: 'No Expiry', status: 'active', expires_at: null },
+        ]
+      },
+    },
+    cragLicensesFn: () => [
+      { vm_id: 'claude-01', license_id: 'lic-shared', status: 'valid', valid: true, expires_at: 1_800_000_000 },
+      { vm_id: 'claude-02', license_id: 'lic-shared', status: 'valid', valid: true, expires_at: 1_800_000_000 },
+      { vm_id: 'claude-03', license_id: null, status: 'absent', valid: false, expires_at: null },
+      { vm_id: 'claude-04', license_id: 'lic-bad', status: 'invalid', valid: false, expires_at: 1_800_000_000 },
+      { vm_id: 'claude-05', license_id: 'lic-early', status: 'not_yet_valid', valid: false, expires_at: 1_800_000_000 },
+    ],
+  }
+  const expiry = await collectExpirySnapshot(input)
+
+  assert.equal(expiry.subscriptions.length, 2)
+  assert.deepEqual(expiry.subscriptions.map((s) => `${s.platform}:${s.id}`).sort(), ['google:gem-1', 'openai:gpt-1'])
+  assert.equal(expiry.api_keys.length, 1)
+  assert.equal(expiry.api_keys[0].id, 'k1')
+  assert.equal(expiry.api_keys[0].name, 'Prod Key')
+  assert.equal(expiry.crag_licenses.length, 1)
+  assert.equal(expiry.crag_licenses[0].license_id, 'lic-shared')
+  assert.deepEqual(expiry.crag_licenses[0].vm_ids, ['claude-01', 'claude-02'])
+  assert.equal(expiry.crag_licenses[0].slot_count, 2)
+
+  // A host subscription entitlement has one expiry for every seat; its per-seat license ids must not
+  // become one notice (and one recovery) per slot. Another host stays a separate item.
+  const host = 'a'.repeat(64)
+  const hosted = await collectExpirySnapshot({
+    cragLicensesFn: () => [
+      {
+        vm_id: 'c1',
+        scope: 'host',
+        host_id: host,
+        license_id: `${host}:1`,
+        status: 'valid',
+        expires_at: 1_800_000_000,
+      },
+      {
+        vm_id: 'c2',
+        scope: 'host',
+        host_id: host,
+        license_id: `${host}:2`,
+        status: 'valid',
+        expires_at: 1_800_000_000,
+      },
+      {
+        vm_id: 'c3',
+        scope: 'host',
+        host_id: host,
+        license_id: `${host}:3`,
+        status: 'expired',
+        expires_at: 1_800_000_000,
+      },
+      {
+        vm_id: 'c4',
+        scope: 'host',
+        host_id: 'b'.repeat(64),
+        license_id: `${'b'.repeat(64)}:1`,
+        status: 'valid',
+        expires_at: 1_800_000_000,
+      },
+    ],
+  })
+  assert.equal(hosted.crag_licenses.length, 2)
+  assert.deepEqual(hosted.crag_licenses[0].vm_ids, ['c1', 'c2', 'c3'])
+  assert.equal(hosted.crag_licenses[0].label, '主机订阅 aaaaaaaa')
+  assert.doesNotMatch(JSON.stringify(hosted), new RegExp(host))
+
+  // A disabled event does not read its source at all (no per-tick license scan or key listing).
+  let reads = 0
+  const skipped = await collectExpirySnapshot({
+    ...input,
+    apiKeyStore: { listAsync: async () => ((reads += 1), []) },
+    cragLicensesFn: () => ((reads += 1), []),
+    events: { subscription_expiring: false, api_key_expiring: false, crag_license_expiring: false },
+  })
+  assert.equal(reads, 0)
+  assert.deepEqual(skipped, { subscriptions: [], api_keys: [], crag_licenses: [] })
+  const onlyKeys = await collectExpirySnapshot({
+    ...input,
+    events: { api_key_expiring: false, crag_license_expiring: false },
+  })
+  assert.equal(onlyKeys.subscriptions.length, 2)
+  assert.equal(onlyKeys.api_keys.length, 0)
+  assert.equal(onlyKeys.crag_licenses.length, 0)
+})
+
+test('expiry notices name a key by name and prefix only and never carry its secret', async () => {
+  const { collectExpirySnapshot, detectOperationalSignals } = await import('../../src/lib/admin/notify/snapshot.mjs')
+  const { renderIncidentMessage } = await import('../../src/lib/admin/notify/templates.mjs')
+  const { publicKeyView } = await import('../../src/lib/admin/api-keys.mjs')
+  const now = Date.parse('2026-12-09T00:00:00Z')
+  const plain = 'sk-vm-SECRETBODYSECRETBODYzQ9x'
+  // The real list projection: a stored record in, the panel view out.
+  const view = publicKeyView(
+    {
+      id: 'key_abc',
+      name: 'Prod <b>Key</b>',
+      key: plain,
+      key_prefix: plain.slice(0, 10),
+      key_suffix: plain.slice(-4),
+      status: 'active',
+      expires_at: new Date(now + 2 * EXPIRY_DAY_MS).toISOString(),
+    },
+    { reveal: false },
+  )
+  const expiry = await collectExpirySnapshot({ apiKeys: [view] })
+  assert.deepEqual(Object.keys(expiry.api_keys[0]).sort(), ['expires_at', 'expires_at_ms', 'id', 'key_prefix', 'name'])
+  const cfg = normalizeNotifyConfig({})
+  const signals = detectOperationalSignals({ expiry }, cfg, now)
+  assert.equal(signals.length, 1)
+  const msg = renderIncidentMessage(signals, {}, cfg)
+  for (const text of [JSON.stringify(expiry), JSON.stringify(signals), msg.html, msg.text]) {
+    assert.doesNotMatch(text, /SECRETBODY|zQ9x/)
+  }
+  assert.match(msg.text, /Prod/)
+  assert.match(msg.text, /sk-vm-SECR…/)
+  // The name is escaped, not injected as markup.
+  assert.doesNotMatch(msg.html, /<b>Key<\/b>/)
+})
+
+test('detectOperationalSignals emits tiered expiry signals and respects event toggles', async () => {
+  const { detectOperationalSignals } = await import('../../src/lib/admin/notify/snapshot.mjs')
+  const now = Date.parse('2026-12-09T00:00:00Z')
+  const snapshot = {
+    expiry: {
+      subscriptions: [
+        { id: 's-ok', label: 'ok@ex.com', platform: 'openai', expires_at_ms: now + 30 * EXPIRY_DAY_MS },
+        { id: 's-warn', label: 'warn@ex.com', platform: 'openai', expires_at_ms: now + 5 * EXPIRY_DAY_MS },
+        { id: 's-urgent', label: 'urgent@ex.com', platform: 'google', expires_at_ms: now + 2 * EXPIRY_DAY_MS },
+        { id: 's-exp', label: 'exp@ex.com', platform: 'anthropic', expires_at_ms: now - 1 * EXPIRY_DAY_MS },
+        // The window is the configured threshold, not a constant: 8 days is outside the default 7.
+        { id: 's-edge-out', label: 'out@ex.com', platform: 'openai', expires_at_ms: now + 8 * EXPIRY_DAY_MS },
+      ],
+      api_keys: [
+        { id: 'k-ok', name: 'LongKey', expires_at_ms: now + 20 * EXPIRY_DAY_MS },
+        { id: 'k-warn', name: 'WarnKey', key_prefix: 'sk-vm-abcd', expires_at_ms: now + 6 * EXPIRY_DAY_MS },
+        { id: 'k-exp', name: 'ExpKey', expires_at_ms: now - 2 * EXPIRY_DAY_MS },
+      ],
+      crag_licenses: [
+        {
+          id: 'lic-ok',
+          license_id: 'lic-ok',
+          label: 'lic-ok',
+          vm_ids: ['c0'],
+          expires_at_ms: now + 60 * EXPIRY_DAY_MS,
+        },
+        {
+          id: 'lic-warn',
+          license_id: 'lic-warn',
+          label: 'lic-warn',
+          vm_ids: ['c1', 'c2'],
+          expires_at_ms: now + 10 * EXPIRY_DAY_MS,
+        },
+        {
+          id: 'lic-urgent',
+          license_id: 'lic-urgent',
+          label: 'lic-urgent',
+          vm_ids: ['c3'],
+          expires_at_ms: now + 2 * EXPIRY_DAY_MS,
+        },
+        { id: 'lic-exp', license_id: 'lic-exp', label: 'lic-exp', vm_ids: ['c4'], expires_at_ms: now - 3600_000 },
+      ],
+    },
+  }
+
+  const cfg = normalizeNotifyConfig({})
+  const signals = detectOperationalSignals(snapshot, cfg, now)
+  const byFp = new Map(signals.map((s) => [s.fingerprint, s]))
+
+  assert.equal(byFp.has('subscription_expiring:openai:s-ok'), false)
+  assert.equal(byFp.has('subscription_expiring:openai:s-edge-out'), false)
+  assert.equal(byFp.get('subscription_expiring:openai:s-warn')?.severity, 'p2')
+  assert.equal(byFp.get('subscription_expiring:google:s-urgent')?.severity, 'p1')
+  assert.equal(byFp.get('subscription_expiring:anthropic:s-exp')?.severity, 'p1')
+
+  assert.equal(byFp.has('api_key_expiring:k-ok'), false)
+  assert.equal(byFp.get('api_key_expiring:k-warn')?.severity, 'p2')
+  assert.equal(byFp.get('api_key_expiring:k-exp')?.severity, 'p1')
+
+  assert.equal(byFp.has('crag_license_expiring:lic-ok'), false)
+  assert.equal(byFp.get('crag_license_expiring:lic-warn')?.severity, 'p2')
+  assert.match(byFp.get('crag_license_expiring:lic-warn')?.details[0] || '', /影响槽位 2 个/)
+  assert.equal(byFp.get('crag_license_expiring:lic-urgent')?.severity, 'p1')
+  assert.equal(byFp.get('crag_license_expiring:lic-exp')?.severity, 'p0')
+
+  // In the window an item reminds again once a day; an expired one does not repeat.
+  assert.equal(byFp.get('subscription_expiring:openai:s-warn')?.repeat_on_cooldown, true)
+  assert.equal(byFp.get('api_key_expiring:k-warn')?.repeat_on_cooldown, true)
+  assert.equal(byFp.get('crag_license_expiring:lic-warn')?.repeat_on_cooldown, true)
+  assert.equal(byFp.get('subscription_expiring:anthropic:s-exp')?.repeat_on_cooldown, false)
+  assert.equal(byFp.get('api_key_expiring:k-exp')?.repeat_on_cooldown, false)
+  assert.equal(byFp.get('crag_license_expiring:lic-exp')?.repeat_on_cooldown, false)
+  // Only an expired subscription / key can be stale; a CRAG license never is (an expired one alerts once).
+  assert.equal(byFp.get('subscription_expiring:anthropic:s-exp')?.stale_expired, false)
+  assert.equal(byFp.get('api_key_expiring:k-exp')?.stale_expired, true)
+  assert.equal(byFp.get('crag_license_expiring:lic-exp')?.stale_expired, undefined)
+
+  // Thresholds are per kind.
+  const wide = detectOperationalSignals(
+    snapshot,
+    normalizeNotifyConfig({ thresholds: { subscription_expiry_warn_days: 10, api_key_expiry_warn_days: 1 } }),
+    now,
+  )
+  const wideFp = new Set(wide.map((s) => s.fingerprint))
+  assert.equal(wideFp.has('subscription_expiring:openai:s-edge-out'), true)
+  assert.equal(wideFp.has('api_key_expiring:k-warn'), false)
+
+  // Each kind has its own switch.
+  const only = (events) =>
+    new Set(detectOperationalSignals(snapshot, normalizeNotifyConfig({ events }), now).map((s) => s.event_type))
+  assert.deepEqual([...only({ subscription_expiring: false, api_key_expiring: false })], ['crag_license_expiring'])
+  assert.deepEqual([...only({ api_key_expiring: false, crag_license_expiring: false })], ['subscription_expiring'])
+  assert.deepEqual([...only({ subscription_expiring: false, crag_license_expiring: false })], ['api_key_expiring'])
+  assert.equal(
+    detectOperationalSignals(
+      snapshot,
+      normalizeNotifyConfig({
+        events: { subscription_expiring: false, api_key_expiring: false, crag_license_expiring: false },
+      }),
+      now,
+    ).length,
+    0,
+  )
+})
+
+test('a date-only subscription expiry keeps its calendar date in the notice and is due at the end of that day', async () => {
+  const { collectExpirySnapshot, detectOperationalSignals } = await import('../../src/lib/admin/notify/snapshot.mjs')
+  const cfg = normalizeNotifyConfig({})
+  const expiry = await collectExpirySnapshot({
+    vmList: [{ id: 'gpt-1', kind: 'codex', email: 'a@example.com', subscription_expires_at: '2026-12-20' }],
+    timeZone: cfg.timezone,
+  })
+  // 2026-12-20 23:00 Shanghai: still valid; the notice names the date the admin typed.
+  const before = Date.parse('2026-12-20T15:00:00Z')
+  const [open] = detectOperationalSignals({ expiry }, cfg, before)
+  assert.equal(open.severity, 'p1')
+  assert.match(open.details[0], /剩余 1 天（到期日 2026-12-20，/)
+  // West of UTC the same date must not slip to the next day in the notice.
+  const west = normalizeNotifyConfig({ timezone: 'America/Los_Angeles' })
+  const westExpiry = await collectExpirySnapshot({
+    vmList: [{ id: 'gpt-1', kind: 'codex', email: 'a@example.com', subscription_expires_at: '2026-12-20' }],
+    timeZone: west.timezone,
+  })
+  const [westOpen] = detectOperationalSignals({ expiry: westExpiry }, west, Date.parse('2026-12-20T20:00:00Z'))
+  assert.match(westOpen.details[0], /剩余 1 天（到期日 2026-12-20，/)
+  // The instant itself counts as expired.
+  const [instant] = detectOperationalSignals({ expiry }, cfg, Date.parse('2026-12-20T15:59:59.999Z'))
+  assert.match(instant.details[0], /已到期（到期日 2026-12-20）/)
+  // 2026-12-21 00:00:01 Shanghai: expired, still reported against the same date.
+  const after = Date.parse('2026-12-20T16:00:01Z')
+  const [gone] = detectOperationalSignals({ expiry }, cfg, after)
+  assert.match(gone.details[0], /已到期（到期日 2026-12-20）/)
+  assert.equal(gone.stale_expired, false)
+  // More than a day later it is stale.
+  const [stale] = detectOperationalSignals({ expiry }, cfg, Date.parse('2026-12-23T00:00:00Z'))
+  assert.equal(stale.stale_expired, true)
+  assert.match(stale.details[0], /已过期 2 天（到期日 2026-12-20）/)
+})
+
+test('expiry signals integrate with noise engine: daily reminder, severity escalation, no repeat once expired, and recovery on renewal', async () => {
+  const { createNoiseEngine } = await import('../../src/lib/admin/notify/noise-engine.mjs')
+  const { detectOperationalSignals } = await import('../../src/lib/admin/notify/snapshot.mjs')
+  const engine = createNoiseEngine()
+  const cfg = normalizeNotifyConfig({ anti_noise: { aggregate_window_sec: 0 } })
+  const baseNow = Date.parse('2026-12-09T00:00:00Z')
+  const expiresAt = baseNow + 10 * EXPIRY_DAY_MS
+
+  const snap = (expMs) => ({
+    expiry: {
+      crag_licenses: [
+        { id: 'lic-1', license_id: 'lic-1', label: 'lic-1', vm_ids: ['claude-01'], expires_at_ms: expMs },
+      ],
+    },
+  })
+  const run = (t, expMs = expiresAt) => engine.evaluate(detectOperationalSignals(snap(expMs), cfg, t), { cfg, now: t })
+
+  // 1. 10 days left -> p2 fires immediately (debounce_sec: 0)
+  const r1 = run(baseNow)
+  assert.equal(r1.sendBatches.length, 1)
+  assert.equal(r1.sendBatches[0].severity, 'p2')
+
+  // 2. 1 hour later -> deduplicated within the 24h cooldown
+  assert.equal(run(baseNow + 3600_000).sendBatches.length, 0)
+
+  // 3. 25 hours later, still p2 -> the daily reminder fires again
+  const t3 = baseNow + 25 * 3600_000
+  const r3 = run(t3)
+  assert.equal(r3.sendBatches.length, 1)
+  assert.equal(r3.sendBatches[0].severity, 'p2')
+  assert.equal(run(t3 + 3600_000).sendBatches.length, 0)
+
+  // 4. 8 days in (2 days left) -> escalates p2 -> p1 and re-alerts
+  const t4 = baseNow + 8 * EXPIRY_DAY_MS
+  const r4 = run(t4)
+  assert.equal(r4.sendBatches.length, 1)
+  assert.equal(r4.sendBatches[0].severity, 'p1')
+
+  // 5. 10 days + 1h (expired) -> escalates p1 -> p0 and re-alerts
+  const t5 = expiresAt + 3600_000
+  const r5 = run(t5)
+  assert.equal(r5.sendBatches.length, 1)
+  assert.equal(r5.sendBatches[0].severity, 'p0')
+
+  // 6. Expired for days: no daily repeat of the same P0
+  assert.equal(run(t5 + 2 * EXPIRY_DAY_MS).sendBatches.length, 0)
+  assert.equal(run(t5 + 5 * EXPIRY_DAY_MS).sendBatches.length, 0)
+
+  // 7. Renewed for 365 days -> signal disappears -> recovery notification emitted
+  const t7 = t5 + 6 * EXPIRY_DAY_MS
+  const r7 = run(t7, t7 + 365 * EXPIRY_DAY_MS)
+  assert.equal(r7.sendBatches.length, 0)
+  assert.equal(r7.recoveries.length, 1)
+  assert.equal(r7.recoveries[0].event_type, 'crag_license_expiring')
+})
+
+test('monitor does not announce long-expired keys on first sight, keeps tracking those it already alerted, and recovers them on renewal', async () => {
+  const { collectOperationalSnapshot } = await import('../../src/lib/admin/notify/snapshot.mjs')
+  let now = Date.parse('2026-12-09T00:00:00Z')
+  const sent = []
+  const keys = new Map()
+  const setKey = (id, name, deltaMs) =>
+    keys.set(id, { id, name, status: 'active', expires_at: new Date(now + deltaMs).toISOString() })
+  setKey('k-dead', 'DeadTrialKey', -40 * EXPIRY_DAY_MS)
+  setKey('k-soon', 'SoonKey', 3 * EXPIRY_DAY_MS)
+  setKey('k-fresh', 'JustExpiredKey', -3 * 3600_000)
+  let licenses = [
+    {
+      vm_id: 'c1',
+      license_id: 'lic-dead',
+      status: 'expired',
+      valid: false,
+      expires_at: Math.floor(now / 1000) - 30 * 86400,
+    },
+  ]
+  const monitor = createNotifyMonitor({
+    now: () => now,
+    confirmWaitMs: 0,
+    poolSnapshot: () => [],
+    operationalSnapshot: ({ baseSnapshot, cfg }) =>
+      collectOperationalSnapshot({
+        baseSnapshot,
+        cfg,
+        apiKeys: [...keys.values()],
+        cragLicenses: licenses,
+        hostStatsFn: () => ({ cpu_pct: 10, mem_pct: 40 }),
+        localDiskFn: () => ({ disk_pct: 30 }),
+        now,
+      }),
+    config: {
+      enabled: true,
+      cooldown_sec: 300,
+      events: { digest: false, pool_empty: false, pool_low: false, server_resource_high: false },
+    },
+    snapshot: () => summarizePoolAvailability([], now),
+    send: async (msg) => {
+      sent.push(msg)
+      return { ok: true, results: [{ ok: true, channel: 'telegram' }] }
+    },
+  })
+
+  // First check after upgrade: the key that expired 40 days ago is not announced; the others are, in one card.
+  await monitor.runOnce()
+  assert.equal(sent.length, 1)
+  assert.match(sent[0].text, /SoonKey/)
+  assert.match(sent[0].text, /JustExpiredKey/)
+  assert.match(sent[0].text, /lic-dead/)
+  assert.doesNotMatch(sent[0].text, /DeadTrialKey/)
+
+  // Nothing new an hour later, and the dead key stays silent.
+  now += 3600_000
+  await monitor.runOnce()
+  assert.equal(sent.length, 1)
+
+  // SoonKey expires and stays expired for weeks while the admin ignores it: it was announced, so it is still
+  // tracked, and neither repeats nor reads as "recovered".
+  now += 30 * EXPIRY_DAY_MS
+  setKey('k-soon', 'SoonKey', -26 * EXPIRY_DAY_MS)
+  await monitor.runOnce()
+  assert.equal(sent.length, 1)
+  assert.equal(
+    sent.some((m) => /已恢复/.test(m.text)),
+    false,
+  )
+
+  // Renewing it sends exactly one recovery for the key that was alerted (the dead one never was).
+  setKey('k-soon', 'SoonKey', 365 * EXPIRY_DAY_MS)
+  await monitor.runOnce()
+  const recoveries = sent.filter((m) => /已恢复/.test(m.text))
+  assert.equal(recoveries.length, 1)
+  assert.match(recoveries[0].text, /SoonKey/)
+})
+
+test('monitor repeats an in-window expiry notice once a day and never repeats it after it expires', async () => {
+  const { collectOperationalSnapshot } = await import('../../src/lib/admin/notify/snapshot.mjs')
+  let now = Date.parse('2026-12-09T00:00:00Z')
+  const sent = []
+  const expiresAt = new Date(now + 6.5 * EXPIRY_DAY_MS).toISOString()
+  const monitor = createNotifyMonitor({
+    now: () => now,
+    confirmWaitMs: 0,
+    poolSnapshot: () => [],
+    operationalSnapshot: ({ baseSnapshot, cfg }) =>
+      collectOperationalSnapshot({
+        baseSnapshot,
+        cfg,
+        apiKeys: [{ id: 'k1', name: 'WatchedKey', status: 'active', expires_at: expiresAt }],
+        hostStatsFn: () => ({ cpu_pct: 10, mem_pct: 40 }),
+        localDiskFn: () => ({ disk_pct: 30 }),
+        now,
+      }),
+    config: {
+      enabled: true,
+      cooldown_sec: 300,
+      events: { digest: false, pool_empty: false, pool_low: false, server_resource_high: false },
+    },
+    snapshot: () => summarizePoolAvailability([], now),
+    send: async (msg) => {
+      sent.push(msg)
+      return { ok: true, results: [{ ok: true, channel: 'telegram' }] }
+    },
+  })
+  const t0 = now
+  const check = async (hours) => {
+    now = t0 + hours * 3600_000
+    await monitor.runOnce()
+    return sent.length
+  }
+  assert.equal(await check(0), 1) // 6.5 days left, P2
+  assert.equal(await check(0.02), 1) // next tick: deduplicated
+  assert.equal(await check(20), 1) // under 24h since the notice
+  assert.equal(await check(25), 2) // past 24h: the daily reminder
+  assert.equal(await check(25.5), 2)
+  assert.equal(await check(73), 3) // 3.5 days left, still P2: reminded again
+  assert.equal(await check(121), 4) // inside 3 days: escalates to P1
+  assert.match(sent[3].text, /P1/)
+  assert.equal(await check(146), 5) // still unexpired, P1: daily reminder
+  // Expired at 156h: a reminder that has already been sent is not repeated, however long it stays expired.
+  assert.equal(await check(172), 5)
+  assert.equal(await check(200), 5)
+  assert.equal(await check(400), 5)
+})
+
+test('collectOperationalSnapshot reads date-only expiries in the notify zone and skips sources whose event is off', async () => {
+  const { collectOperationalSnapshot } = await import('../../src/lib/admin/notify/snapshot.mjs')
+  const vm = {
+    id: 'gpt-9',
+    email: 'z@x.com',
+    codex_kernel: true,
+    has_token: true,
+    subscription_expires_at: '2026-12-20',
+    availability: { key: 'ok', usable: true },
+  }
+  const base = summarizePoolAvailability([vm], Date.parse('2026-12-09T00:00:00Z'))
+  Object.defineProperty(base, 'raw_vms', { value: [vm], enumerable: false })
+  const collect = (cfg) =>
+    collectOperationalSnapshot({
+      baseSnapshot: base,
+      cfg,
+      apiKeyStore: {
+        listAsync: async () => [{ id: 'k1', name: 'K', status: 'active', expires_at: '2026-12-20T00:00:00Z' }],
+      },
+      hostStatsFn: () => ({ cpu_pct: 10, mem_pct: 40 }),
+      localDiskFn: () => ({ disk_pct: 30 }),
+      now: Date.parse('2026-12-09T00:00:00Z'),
+    })
+  const utc = await collect({ timezone: 'UTC' })
+  assert.equal(utc.expiry.subscriptions[0].expires_at_ms, Date.parse('2026-12-20T23:59:59.999Z'))
+  const shanghai = await collect({ timezone: 'Asia/Shanghai' })
+  assert.equal(shanghai.expiry.subscriptions[0].expires_at_ms, Date.parse('2026-12-20T15:59:59.999Z'))
+  assert.equal(shanghai.expiry.api_keys.length, 1)
+  const off = await collect({ timezone: 'UTC', events: { subscription_expiring: false, api_key_expiring: false } })
+  assert.deepEqual(off.expiry, { subscriptions: [], api_keys: [], crag_licenses: [] })
+})
+
+test('CRAG license scan reads full non-Codex records without initializing, keeps only dated licenses, and is reused within its ttl', async () => {
+  const { createCragLicenseScan } = await import('../../src/lib/admin/notify/snapshot.mjs')
+  const summaries = [
+    { id: 'claude-01', name: 'one', kind: 'claude' },
+    { id: 'codex-01', kind: 'codex' },
+    { id: 'claude-02', name: 'two', kind: 'claude' },
+    { id: 'claude-03', kind: 'claude' },
+    { id: 'claude-gone', kind: 'claude' },
+    { id: 'claude-bad', kind: 'claude' },
+  ]
+  const calls = { list: 0, license: [] }
+  const licenses = {
+    'claude-01': { license_id: 'lic-1', status: 'valid', valid: true, expires_at: 1_800_000_000, term: '1y' },
+    'claude-02': {
+      scope: 'host',
+      host_id: 'h'.repeat(64),
+      license_id: `${'h'.repeat(64)}:2`,
+      status: 'expired',
+      expires_at: 1_700_000_000,
+    },
+    // no dated license: absent, or a failure result without an expiry
+    'claude-03': { status: 'unlicensed', valid: false, code: 'license_required' },
+  }
+  let clock = 1_000
+  const scan = createCragLicenseScan({
+    projectRoot: '/srv/vm2api',
+    listVms: (root) => {
+      assert.equal(root, '/srv/vm2api')
+      calls.list += 1
+      return summaries
+    },
+    // The list summary is not what the license check should see.
+    getVm: (root, id) =>
+      id === 'claude-gone' ? null : { id, name: `full-${id}`, runtime: { type: 'docker' }, full: true },
+    getCragLicense: (root, vm, options) => {
+      calls.license.push({ id: vm?.id, full: vm?.full === true, options })
+      if (vm?.id === 'claude-bad') throw new Error('unreadable')
+      return { license: licenses[vm?.id] ?? null }
+    },
+    isCodexVm: (vm) => vm.kind === 'codex',
+    ttlMs: 5_000,
+    now: () => clock,
+  })
+
+  const rows = scan()
+  assert.deepEqual(
+    rows.map((r) => r.vm_id),
+    ['claude-01', 'claude-02'],
+  )
+  assert.deepEqual(
+    calls.license.map((c) => c.id),
+    ['claude-01', 'claude-02', 'claude-03', 'claude-bad'],
+  )
+  assert.equal(
+    calls.license.every((c) => c.full && c.options.initialize === false && Object.keys(c.options).length === 1),
+    true,
+  )
+  assert.equal(rows[0].vm_name, 'full-claude-01')
+  assert.equal(rows[0].license_id, 'lic-1')
+  assert.equal(rows[0].term, '1y')
+  assert.equal(rows[0].valid, true)
+  assert.equal(rows[1].scope, 'host')
+  assert.equal(rows[1].host_id, 'h'.repeat(64))
+  assert.equal(rows[1].status, 'expired')
+
+  // Within the ttl nothing is read again; after it the slots are scanned afresh.
+  clock += 4_999
+  assert.equal(scan(), rows)
+  assert.equal(calls.list, 1)
+  clock += 2
+  assert.notEqual(scan(), rows)
+  assert.equal(calls.list, 2)
+})
