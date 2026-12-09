@@ -15,7 +15,7 @@ import {
 } from '../../src/lib/pool/api-scheduler.mjs'
 import { fetchUpstreamModels } from '../../src/lib/admin/api-endpoints.mjs'
 import { runAnthropicConsole } from '../../src/lib/admin/anthropic-console.mjs'
-import { forwardPanelApi, readApiJson } from '../../src/lib/transport/api-kernel-client.mjs'
+import { forwardDirectHttp, forwardPanelApi, readApiJson } from '../../src/lib/transport/api-kernel-client.mjs'
 import { runApiInference } from '../../src/lib/pool/api-protocol.mjs'
 import { createSchedulerRuntime, formatNodeKey } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
@@ -433,4 +433,66 @@ test('forwardPanelApi keeps the api-kernel socket path unless Rust owns the api 
   }
   assert.equal(seen.length, legacyEnvs.length, 'every legacy-mode call must reach the api-kernel socket')
   assert.ok(seen.every((envelope) => envelope.url === 'http://upstream.invalid/v1/models'))
+})
+
+test('forwardDirectHttp stops and aborts an upstream response once it exceeds the body limit', async () => {
+  const chunk = Buffer.alloc(1024 * 1024)
+  let yielded = 0
+  let requestSignal
+  const response = {
+    status: 200,
+    headers: { get: () => null },
+    body: {
+      async *[Symbol.asyncIterator]() {
+        for (let i = 0; i < 100; i += 1) {
+          yielded += 1
+          yield chunk
+        }
+      },
+    },
+    arrayBuffer() {
+      throw new Error('response should be consumed as a bounded stream')
+    },
+  }
+
+  await assert.rejects(
+    forwardDirectHttp({
+      url: 'https://upstream.invalid/large',
+      fetchImpl: async (_url, init) => {
+        requestSignal = init.signal
+        return response
+      },
+    }),
+    { code: 'api_body_too_large' },
+  )
+  assert.equal(requestSignal.aborted, true)
+  assert.equal(yielded, 65, 'stop after the first chunk that exceeds 64 MiB')
+})
+
+test('forwardDirectHttp rejects a declared oversize content-length before reading any body bytes', async () => {
+  let requestSignal
+  let read = 0
+  const response = {
+    status: 200,
+    headers: { get: (name) => (String(name).toLowerCase() === 'content-length' ? String(64 * 1024 * 1024 + 1) : null) },
+    body: {
+      async *[Symbol.asyncIterator]() {
+        read += 1
+        yield Buffer.alloc(16)
+      },
+    },
+  }
+
+  await assert.rejects(
+    forwardDirectHttp({
+      url: 'https://upstream.invalid/declared-large',
+      fetchImpl: async (_url, init) => {
+        requestSignal = init.signal
+        return response
+      },
+    }),
+    { code: 'api_body_too_large' },
+  )
+  assert.equal(read, 0, 'no body bytes are read when the declared length is already over the limit')
+  assert.equal(requestSignal.aborted, true)
 })
