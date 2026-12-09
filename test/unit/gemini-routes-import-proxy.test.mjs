@@ -2839,3 +2839,71 @@ test('POST /package restores Gemini fingerprint, inline proxy, sequential g-01/g
   assert.equal(rAutoBadProxy.status, 201, JSON.stringify(rAutoBadProxy.body))
   assert.equal(rAutoBadProxy.body.data.environment.proxy_id, autoPx2.proxy.id)
 })
+
+test('authorize forces domain_forward when the proxy asks for DNS overrides', async () => {
+  // The host rejects dns_empty_types / dns_upstream without domain_forward (503,
+  // surfaced as gemini_authorization_unavailable), and every proxy row with
+  // dns_disable_svcb_https=true contributes dns_empty_types, so authorize has to
+  // promote domain_forward even when the row itself has it off.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-gemini-dnsfwd-'))
+  const sockPath = path.join(tmpDir, 'control.sock')
+  const seen = []
+  const server = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      let body = {}
+      try {
+        body = JSON.parse(Buffer.concat(chunks).toString() || '{}')
+      } catch {}
+      seen.push({ op: req.url.replace(/^\//, ''), body })
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      if (req.url === '/authorize') {
+        res.end(
+          JSON.stringify({
+            attempt_id: 'attempt-1',
+            url:
+              'https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=cid.apps.googleusercontent.com' +
+              '&code_challenge=challenge&code_challenge_method=S256' +
+              '&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=st',
+          }),
+        )
+        return
+      }
+      res.end(JSON.stringify({ ...baseEnv, id: 'gemini-dns-only', proxy_id: 'px-dns-only', name: 'dns-only' }))
+    })
+  })
+  await new Promise((resolve) => server.listen(sockPath, resolve))
+  const prevSock = process.env.KIN_GEMINI_HOST_SOCKET
+  process.env.KIN_GEMINI_HOST_SOCKET = sockPath
+  try {
+    const run = makePanel({
+      proxies: [
+        {
+          id: 'px-dns-only',
+          enabled: true,
+          status: 'ok',
+          owner_user_id: null,
+          url: 'socks5://user:pass@203.0.113.10:1080',
+          domain_forward: false,
+          dns_disable_svcb_https: true,
+        },
+      ],
+      callHost: callGeminiHost,
+    })
+
+    const auth = await run('POST', `${root}/environments/gemini-dns-only/authorization`)
+    assert.equal(auth.status, 200, JSON.stringify(auth.body) + ' seen=' + JSON.stringify(seen.map((x) => x.op)))
+
+    const authCall = seen.find((c) => c.op === 'authorize')
+    assert.deepEqual(authCall.body.egress_options, {
+      domain_forward: true,
+      dns_empty_types: [64, 65],
+    })
+  } finally {
+    if (prevSock === undefined) delete process.env.KIN_GEMINI_HOST_SOCKET
+    else process.env.KIN_GEMINI_HOST_SOCKET = prevSock
+    await new Promise((resolve) => server.close(resolve))
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
