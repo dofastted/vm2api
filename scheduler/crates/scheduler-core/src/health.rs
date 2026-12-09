@@ -40,7 +40,17 @@ fn resolve_cooldown_scope(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        if explicit.eq_ignore_ascii_case("fable") || explicit.eq_ignore_ascii_case("group:fable") {
+            return CompactString::const_new("group:fable");
+        }
         return CompactString::from(explicit);
+    }
+    if failure
+        .error_signature
+        .as_deref()
+        .is_some_and(|sig| sig.trim().eq_ignore_ascii_case("fable_rate_limited"))
+    {
+        return CompactString::const_new("group:fable");
     }
     if lease.node_type == NodeType::GeminiEnv {
         if let Some(group_scope) = lease

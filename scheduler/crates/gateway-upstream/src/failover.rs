@@ -1233,6 +1233,7 @@ impl FailoverRunner {
                     Some(body_text.as_ref()),
                     now_ms,
                 );
+                let is_fable_scoped = class.reason.as_str() == "fable_rate_limited";
                 let failure = FailureReport {
                     http_status: upstream.status.as_u16(),
                     error_class: class.error_class,
@@ -1240,7 +1241,8 @@ impl FailoverRunner {
                     error_message: Some(error_message_truncated.clone()),
                     retry_after_sec: class.retry_after_sec,
                     quota_headers,
-                    cooldown_scope: None,
+                    cooldown_scope: is_fable_scoped
+                        .then(|| CompactString::const_new("group:fable")),
                     exit_id: exit_id.clone(),
                 };
 
@@ -1256,7 +1258,9 @@ impl FailoverRunner {
                     completed_at: Some(format_utc_rfc3339_ms(now_ms)),
                     upstream_status: Some(upstream.status.as_u16() as i32),
                     error_scope: Some(
-                        if class.retryable {
+                        if is_fable_scoped {
+                            "model"
+                        } else if class.retryable {
                             "account"
                         } else {
                             "request"
