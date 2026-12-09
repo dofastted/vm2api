@@ -23,7 +23,7 @@ import { meQueryOptions } from '@/features/auth/queries'
 import { geminiInventoryOptions } from '@/features/import/gemini-environments'
 import { anthropicFailureText } from './proxy-anthropic'
 import { ProxyBatchBar } from './proxy-batch-bar'
-import { copyProxyAddresses } from './proxy-batch-copy'
+import { copyProxyAddresses, orderedSelectedProxies } from './proxy-batch-copy'
 import { ProxyBatchDialog } from './proxy-batch-dialog'
 import {
   canUseProxyBatch,
@@ -688,9 +688,7 @@ export function ProxiesPage() {
                     perms={batchPerms}
                     onCopy={() =>
                       copyBatch.mutate(
-                        sorted.filter(
-                          (proxy) => proxy.id && liveSelectedIds.has(proxy.id)
-                        )
+                        orderedSelectedProxies(sorted, liveSelectedIds)
                       )
                     }
                     copying={copyBatch.isPending}

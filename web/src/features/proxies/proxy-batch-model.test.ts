@@ -1,11 +1,18 @@
 import type { ProxyAnthropicProbe, VmProxySnap } from '@/types/panel-vm'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { api } from '@/lib/api'
 import {
   ANTHROPIC_LATENCY_WARN_MS,
   ANTHROPIC_PROBE_CODES,
   anthropicBadgeView,
   anthropicFailureText,
 } from './proxy-anthropic'
+import {
+  copyableProxies,
+  copyProxyAddresses,
+  MAX_BATCH_COPY,
+  orderedSelectedProxies,
+} from './proxy-batch-copy'
 import {
   canUseProxyBatch,
   isProxyFailedOrDead,
@@ -22,6 +29,14 @@ import {
   toggleProxyRangeSelection,
   type ProxyBatchExecutor,
 } from './proxy-batch-model'
+
+vi.mock('@/lib/api', () => ({ api: vi.fn() }))
+const writeText = vi.fn()
+const copyFixtures = [
+  { id: 'px-local' },
+  { id: 'proxy/a' },
+  { id: 'proxy-b', enabled: false },
+]
 
 function px(overrides: Partial<VmProxySnap> & { id: string }): VmProxySnap {
   return {
@@ -678,5 +693,82 @@ describe('anthropicBadgeView', () => {
       expect(v.title).not.toContain('暂不支持')
       expect(v.aria).not.toContain('暂不支持')
     }
+  })
+})
+
+describe('batch proxy address copy', () => {
+  beforeEach(() => {
+    vi.resetAllMocks()
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+  })
+  it('skips local and missing IDs, preserving external proxy order', () => {
+    expect(
+      copyableProxies([...copyFixtures, {}, { id: 'px-local-node' }])
+    ).toEqual(copyFixtures.slice(1))
+  })
+  it('reveals even disabled proxies and writes importable URI lines once', async () => {
+    vi.mocked(api)
+      .mockResolvedValueOnce({ uri: 'socks5://demo:p%40ss@192.0.2.1:1080' })
+      .mockResolvedValueOnce({ uri: 'http://[2001:db8::1]:8080' })
+    await expect(copyProxyAddresses(copyFixtures)).resolves.toBe(2)
+    expect(api).toHaveBeenNthCalledWith(
+      1,
+      '/api/panel/proxies/proxy%2Fa/reveal',
+      { method: 'POST' }
+    )
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(
+      'socks5://demo:p%40ss@192.0.2.1:1080\nhttp://[2001:db8::1]:8080'
+    )
+  })
+  it('does not replace the clipboard with a partial export on a request failure', async () => {
+    vi.mocked(api)
+      .mockResolvedValueOnce({ uri: 'socks5://192.0.2.1:1080' })
+      .mockRejectedValueOnce(new Error('Forbidden'))
+    await expect(copyProxyAddresses(copyFixtures)).rejects.toThrow('Forbidden')
+    expect(writeText).not.toHaveBeenCalled()
+  })
+  it('rejects empty selection and empty URI without writing', async () => {
+    await expect(copyProxyAddresses([{ id: 'px-local' }])).rejects.toThrow(
+      '请先选择外部代理'
+    )
+    expect(api).not.toHaveBeenCalled()
+    vi.mocked(api).mockResolvedValue({ uri: '' })
+    await expect(copyProxyAddresses(copyFixtures)).rejects.toThrow(
+      '未取到完整地址'
+    )
+    expect(writeText).not.toHaveBeenCalled()
+    vi.mocked(api).mockResolvedValue({ uri: '   ' })
+    await expect(copyProxyAddresses(copyFixtures)).rejects.toThrow(
+      '未取到完整地址'
+    )
+    expect(writeText).not.toHaveBeenCalled()
+  })
+  it('refuses more than the per-request budget before issuing any reveal call', async () => {
+    const many = Array.from({ length: MAX_BATCH_COPY + 1 }, (_, i) => ({
+      id: `proxy-${i}`,
+    }))
+    await expect(copyProxyAddresses(many)).rejects.toThrow('一次最多复制')
+    expect(api).not.toHaveBeenCalled()
+    expect(writeText).not.toHaveBeenCalled()
+  })
+  it('allows exactly the per-request budget', async () => {
+    const exact = Array.from({ length: MAX_BATCH_COPY }, (_, i) => ({
+      id: `proxy-${i}`,
+    }))
+    vi.mocked(api).mockResolvedValue({ uri: 'socks5://192.0.2.1:1080' })
+    await expect(copyProxyAddresses(exact)).resolves.toBe(MAX_BATCH_COPY)
+    expect(api).toHaveBeenCalledTimes(MAX_BATCH_COPY)
+  })
+  it('orders the selection by the visible list order and keeps hidden selected rows', () => {
+    const sorted = [{ id: 'c' }, { id: 'a' }, { id: 'b' }, { id: 'd' }]
+    expect(
+      orderedSelectedProxies(sorted, new Set(['b', 'c', 'a'])).map((p) => p.id)
+    ).toEqual(['c', 'a', 'b'])
+    expect(orderedSelectedProxies(sorted, new Set(['zz']))).toEqual([])
+  })
+  it('reports clipboard permission failure', async () => {
+    vi.mocked(api).mockResolvedValue({ uri: 'socks5://192.0.2.1:1080' })
+    writeText.mockRejectedValue(new Error('NotAllowedError'))
+    await expect(copyProxyAddresses(copyFixtures)).rejects.toThrow('剪贴板权限')
   })
 })
