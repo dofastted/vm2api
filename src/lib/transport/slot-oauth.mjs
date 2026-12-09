@@ -238,6 +238,24 @@ export function resolvePanelOauthEgress(vm, { proxyUrl, existingConfig } = {}) {
   return { ok: false, code: 'proxy_required', message: 'slot SOCKS5 is required' }
 }
 
+const CURRENT_OAUTH_CLI_VERSION = '2.1.337'
+const STALE_OAUTH_CLI_VERSION_RE = /\b2\.1\.(?:293|296|303|321)\b/g
+
+function normalizePanelCliVersion(raw) {
+  const version = String(raw || '').trim()
+  if (!version || STALE_OAUTH_CLI_VERSION_RE.test(version)) {
+    STALE_OAUTH_CLI_VERSION_RE.lastIndex = 0
+    return CURRENT_OAUTH_CLI_VERSION
+  }
+  return version
+}
+
+function normalizePanelOauthUserAgent(raw) {
+  const ua = String(raw || '').trim()
+  if (!ua) return ''
+  return ua.replace(STALE_OAUTH_CLI_VERSION_RE, CURRENT_OAUTH_CLI_VERSION)
+}
+
 export function buildPanelOauthConfig(exec, { proxyUrl } = {}) {
   const vmId = String(exec?.vmId || exec?.vm?.id || '').trim()
   const vm = { ...(exec?.vm || {}), id: vmId }
@@ -260,6 +278,8 @@ export function buildPanelOauthConfig(exec, { proxyUrl } = {}) {
   const credPath = slotWorkerCredentialPath(exec?.homeDir) || '/tmp/kin-panel-missing-credentials.json'
   const socketPath = slotDir ? path.resolve(slotDir, 'run', 'worker.sock') : '/tmp/kin-panel-worker.sock'
   const testEndpointsAllowed = allowTestEndpoints() && existing?.test_endpoints === true
+  const oauthUserAgent = normalizePanelOauthUserAgent(existing?.oauth_user_agent)
+  const cliVersion = normalizePanelCliVersion(existing?.cli_version)
   const config = {
     vm_id: vmId || existing?.vm_id || 'panel',
     socket_path: socketPath,
@@ -268,8 +288,8 @@ export function buildPanelOauthConfig(exec, { proxyUrl } = {}) {
     proxy_url: egress.proxy_url,
     proxy_required: egress.proxy_required,
     refresh_skew_seconds: Number(existing?.refresh_skew_seconds) > 0 ? Number(existing.refresh_skew_seconds) : 300,
-    ...(existing?.oauth_user_agent ? { oauth_user_agent: existing.oauth_user_agent } : {}),
-    ...(existing?.cli_version ? { cli_version: existing.cli_version } : {}),
+    ...(oauthUserAgent ? { oauth_user_agent: oauthUserAgent } : {}),
+    cli_version: cliVersion,
     ...(testEndpointsAllowed && existing?.anthropic_base_url
       ? { anthropic_base_url: existing.anthropic_base_url }
       : {}),
