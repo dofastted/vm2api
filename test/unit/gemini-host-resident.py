@@ -596,6 +596,74 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             assert l2 is not l1
             assert "domain_forward" not in egress_cfgs[1]
             assert egress_cfgs[1]["dns_empty_types"] == [64, 65]
+            # Persistent per-environment egress.log is wired into egress.json & persists after lease release.
+            expected_log = env_dir / "egress-logs" / "egress.log"
+            assert egress_cfgs[0]["log_file"] == str(expected_log)
+            assert egress_cfgs[0]["log_max_bytes"] == impl.EGRESS_LOG_MAX_BYTES
+            assert egress_cfgs[0]["log_max_backups"] == impl.EGRESS_LOG_MAX_BACKUPS
+            assert l2["egress_log"] == str(expected_log)
+            assert expected_log.is_file()
             host.release_slot_network(1, l2)
+            assert expected_log.is_file(), "egress.log must persist after ephemeral lease_dir teardown"
+
+        # 18. kin-egress stdout/stderr routed to persistent egress.log (never DEVNULL),
+        #     upgrade-safe on existing slot dirs, and size-bounded rotation works cleanly.
+        existing_slot_dir = directory / ("gemini-" + "b" * 24)
+        existing_slot_dir.mkdir(mode=0o711)
+        assert not (existing_slot_dir / "egress-logs").exists()
+        popen_kwargs_seen = []
+
+        def capture_popen(*args, **kwargs):
+            popen_kwargs_seen.append(dict(kwargs))
+            # Verify the fd passed to kin-egress is genuinely writable (not DEVNULL).
+            if len(popen_kwargs_seen) == 2:
+                assert isinstance(kwargs["stderr"], int) and kwargs["stderr"] >= 0
+                assert kwargs["stdout"] == kwargs["stderr"]
+                os.write(kwargs["stderr"], b"kin-egress test error line\n")
+            m = Mock()
+            m.poll.return_value = None
+            return m
+
+        with (
+            patch.object(host, "start_network", side_effect=fake_start_net_opts),
+            patch.object(host, "stop_network"),
+            patch.object(impl, "host_tcp_listening", return_value=True),
+            patch.object(impl.os, "chown"),
+            patch.object(impl.subprocess, "run", return_value=SimpleNamespace(returncode=0)),
+            patch.object(impl.subprocess, "Popen", side_effect=capture_popen),
+        ):
+            l_log = host.acquire_slot_network(
+                2, existing_slot_dir, ["2", "2016", "192.0.2.20", "1080"], "px-log", PROXY, PROXY_DIGEST, lambda u: ["true"]
+            )
+            log_file = existing_slot_dir / "egress-logs" / "egress.log"
+            assert log_file.read_text(encoding="utf-8") == "kin-egress test error line\n"
+            host.release_slot_network(2, l_log)
+
+        # Rotation when existing egress.log exceeds max_bytes on next launch.
+        with patch.object(impl.os, "chown"):
+            log_file.write_bytes(b"a" * 128)
+            fd1 = impl._open_egress_log_fd(log_file, 2016, max_bytes=64, max_backups=2)
+            os.write(fd1, b"second-gen\n")
+            os.close(fd1)
+            assert (existing_slot_dir / "egress-logs" / "egress.log.1").read_bytes() == b"a" * 128
+            assert log_file.read_bytes() == b"second-gen\n"
+
+            log_file.write_bytes(b"b" * 128)
+            fd2 = impl._open_egress_log_fd(log_file, 2016, max_bytes=64, max_backups=2)
+            os.write(fd2, b"third-gen\n")
+            os.close(fd2)
+            assert (existing_slot_dir / "egress-logs" / "egress.log.1").read_bytes() == b"b" * 128
+            assert (existing_slot_dir / "egress-logs" / "egress.log.2").read_bytes() == b"a" * 128
+            assert not (existing_slot_dir / "egress-logs" / "egress.log.3").exists()
+
+            # Symlinked egress.log is rejected fail-closed.
+            sym_env = directory / ("gemini-" + "c" * 24)
+            (sym_env / "egress-logs").mkdir(parents=True)
+            (sym_env / "egress-logs" / "egress.log").symlink_to(directory / "outside.log")
+            try:
+                impl._prepare_egress_log_path(sym_env, 2016)
+                assert False, "symlinked egress.log should be rejected"
+            except OSError:
+                pass
 
 print("gemini-host-resident: ALL PASS")

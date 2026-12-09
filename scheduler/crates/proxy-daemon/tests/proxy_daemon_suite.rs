@@ -468,3 +468,49 @@ async fn uds_control_socket_mode_0600_cap_file_and_graceful_drain() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn rotating_log_writer_persists_rotates_and_rejects_symlinks() {
+    use proxy_daemon::log_file::RotatingLogWriter;
+    use std::io::Write;
+
+    let dir = std::env::temp_dir().join(format!(
+        "kin-proxy-log-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let log_path = dir.join("egress-logs").join("egress.log");
+
+    let mut writer = RotatingLogWriter::open(&log_path, Some(64), Some(2)).unwrap();
+    for i in 0..6 {
+        let line = format!("kin-proxy error line-{i} {}\n", "x".repeat(30));
+        writer.write_all(line.as_bytes()).unwrap();
+    }
+    writer.flush().unwrap();
+    drop(writer);
+
+    let active = std::fs::read(&log_path).unwrap();
+    let b1 = std::fs::read(dir.join("egress-logs").join("egress.log.1")).unwrap();
+    let b2 = std::fs::read(dir.join("egress-logs").join("egress.log.2")).unwrap();
+    assert!(!dir.join("egress-logs").join("egress.log.3").exists());
+    assert!(!active.is_empty() && active.len() <= 64);
+    assert!(!b1.is_empty() && !b2.is_empty());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let link = dir.join("egress-logs").join("symlink.log");
+        std::os::unix::fs::symlink(&log_path, &link).unwrap();
+        assert!(RotatingLogWriter::open(&link, Some(64), Some(2)).is_err());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

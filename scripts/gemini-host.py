@@ -3053,6 +3053,79 @@ if ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) or os.getppid() != int(sy
 os.execv(sys.argv[2], sys.argv[2:])
 """
 
+EGRESS_LOG_MAX_BYTES = 10 * 1024 * 1024
+EGRESS_LOG_MAX_BACKUPS = 2
+
+
+def _rotate_egress_log(log_path, max_backups=EGRESS_LOG_MAX_BACKUPS):
+    oldest = Path(f"{log_path}.{max_backups}")
+    try:
+        oldest.unlink(missing_ok=True)
+    except OSError:
+        pass
+    for idx in range(max_backups - 1, 0, -1):
+        src = Path(f"{log_path}.{idx}")
+        dst = Path(f"{log_path}.{idx + 1}")
+        if src.exists() and not src.is_symlink():
+            try:
+                os.replace(src, dst)
+            except OSError:
+                pass
+    if log_path.exists() and not log_path.is_symlink():
+        try:
+            os.replace(log_path, Path(f"{log_path}.1"))
+        except OSError:
+            pass
+
+
+def _prepare_egress_log_path(env_dir, egress_uid):
+    """Idempotently prepare per-environment egress-logs/egress.log (upgrade-safe for existing slots)."""
+    log_dir = Path(env_dir) / "egress-logs"
+    if log_dir.is_symlink():
+        raise OSError("refusing symlinked egress-logs directory")
+    log_dir.mkdir(mode=0o700, exist_ok=True)
+    if log_dir.is_symlink():
+        raise OSError("refusing symlinked egress-logs directory")
+    log_dir.chmod(0o700)
+    os.chown(log_dir, egress_uid, egress_uid)
+    log_path = log_dir / "egress.log"
+    if log_path.is_symlink():
+        raise OSError("refusing symlinked egress.log")
+    return log_path
+
+
+def _open_egress_log_fd(
+    log_path,
+    egress_uid,
+    *,
+    max_bytes=EGRESS_LOG_MAX_BYTES,
+    max_backups=EGRESS_LOG_MAX_BACKUPS,
+):
+    """Open persistent egress.log for stdout/stderr capture, rotating if already >= max_bytes."""
+    try:
+        st = os.lstat(log_path)
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError("refusing symlinked egress.log")
+        if st.st_size >= max_bytes:
+            _rotate_egress_log(log_path, max_backups)
+    except FileNotFoundError:
+        pass
+    fd = os.open(
+        log_path,
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
+        0o600,
+    )
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("egress.log must be a regular file")
+        os.fchmod(fd, 0o600)
+        os.chown(log_path, egress_uid, egress_uid)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
 # The helper binds all three listeners before accepting traffic. A passive check
 # inside the bound netns does not create a connection on its transparent port.
 RELAY_EXEC = """\
@@ -3392,6 +3465,14 @@ class Agy:
         else:
             effective_proxy_url = proxy_url
             target_host, target_port = self.network[2], self.network[3]
+            egress_log_path = _prepare_egress_log_path(
+                self.directory.parent, self.host.egress_uid
+            )
+            egress_log_cfg = {
+                "log_file": str(egress_log_path),
+                "log_max_bytes": EGRESS_LOG_MAX_BYTES,
+                "log_max_backups": EGRESS_LOG_MAX_BACKUPS,
+            }
             if not _is_ipv4_literal(target_host):
                 if hasattr(self.host, "_start_egress_relay"):
                     gateway, guest = slot_network_addrs(self.slot)
@@ -3413,6 +3494,7 @@ class Agy:
                             "proxy_url": effective_proxy_url,
                             "listen_tcp": "127.0.0.1:1080",
                             "listen_dns": "127.0.0.1:1053",
+                            **egress_log_cfg,
                             **self.egress_options,
                         },
                     )
@@ -3447,6 +3529,7 @@ class Agy:
                             "proxy_url": effective_proxy_url,
                             "listen_tcp": "127.0.0.1:1080",
                             "listen_dns": "127.0.0.1:1053",
+                            **egress_log_cfg,
                             **self.egress_options,
                         },
                     )
@@ -3468,6 +3551,7 @@ class Agy:
                         "proxy_url": effective_proxy_url,
                         "listen_tcp": "127.0.0.1:1080",
                         "listen_dns": "127.0.0.1:1053",
+                        **egress_log_cfg,
                         **self.egress_options,
                     },
                 )
@@ -3509,25 +3593,31 @@ class Agy:
                 ) from err
             try:
                 spawn = getattr(self.host, "spawn", lambda fn: fn())
-                self.egress = spawn(
-                    lambda: subprocess.Popen(
-                        self.launch_args(self.host.egress_uid)
-                        + [
-                            sys.executable,
-                            "-I",
-                            "-c",
-                            EGRESS_EXEC,
-                            str(os.getpid()),
-                            str(self.host.egress),
-                            "--config",
-                            str(config),
-                        ],
-                        env=SYSTEM_ENV,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
+                egress_log_fd = _open_egress_log_fd(
+                    egress_log_path, self.host.egress_uid
                 )
+                try:
+                    self.egress = spawn(
+                        lambda: subprocess.Popen(
+                            self.launch_args(self.host.egress_uid)
+                            + [
+                                sys.executable,
+                                "-I",
+                                "-c",
+                                EGRESS_EXEC,
+                                str(os.getpid()),
+                                str(self.host.egress),
+                                "--config",
+                                str(config),
+                            ],
+                            env=SYSTEM_ENV,
+                            stdin=subprocess.DEVNULL,
+                            stdout=egress_log_fd,
+                            stderr=egress_log_fd,
+                        )
+                    )
+                finally:
+                    os.close(egress_log_fd)
                 self.wait_egress()
             except (Failure, OSError, subprocess.SubprocessError) as err:
                 raise Failure(
@@ -7956,6 +8046,7 @@ class Host:
             relay_network = [str(slot), str(self.egress_uid), gateway, str(relay_port)]
             relay_proxy_url = rewrite_proxy_endpoint(proxy_url, gateway, relay_port)
             try:
+                egress_log_path = _prepare_egress_log_path(env_dir, self.egress_uid)
                 config = lease_dir / "egress.json"
                 private_json(
                     config,
@@ -7964,6 +8055,9 @@ class Host:
                         "proxy_url": relay_proxy_url,
                         "listen_tcp": "127.0.0.1:1080",
                         "listen_dns": "127.0.0.1:1053",
+                        "log_file": str(egress_log_path),
+                        "log_max_bytes": EGRESS_LOG_MAX_BYTES,
+                        "log_max_backups": EGRESS_LOG_MAX_BACKUPS,
                         **opts,
                     },
                 )
@@ -8022,25 +8116,31 @@ class Host:
                     ) from err
                 try:
                     spawn = getattr(self, "spawn", lambda fn: fn())
-                    egress = spawn(
-                        lambda: subprocess.Popen(
-                            launch_args_fn(self.egress_uid)
-                            + [
-                                sys.executable,
-                                "-I",
-                                "-c",
-                                EGRESS_EXEC,
-                                str(os.getpid()),
-                                str(self.egress),
-                                "--config",
-                                str(config),
-                            ],
-                            env=SYSTEM_ENV,
-                            stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                        )
+                    egress_log_fd = _open_egress_log_fd(
+                        egress_log_path, self.egress_uid
                     )
+                    try:
+                        egress = spawn(
+                            lambda: subprocess.Popen(
+                                launch_args_fn(self.egress_uid)
+                                + [
+                                    sys.executable,
+                                    "-I",
+                                    "-c",
+                                    EGRESS_EXEC,
+                                    str(os.getpid()),
+                                    str(self.egress),
+                                    "--config",
+                                    str(config),
+                                ],
+                                env=SYSTEM_ENV,
+                                stdin=subprocess.DEVNULL,
+                                stdout=egress_log_fd,
+                                stderr=egress_log_fd,
+                            )
+                        )
+                    finally:
+                        os.close(egress_log_fd)
                     deadline = time.monotonic() + 3
                     probe = launch_args_fn(self.egress_uid) + [
                         sys.executable,
@@ -8091,6 +8191,7 @@ class Host:
                     "lock": lock,
                     "relay": relay,
                     "egress": egress,
+                    "egress_log": str(egress_log_path),
                     "refcount": 1,
                 }
                 leases[slot] = lease
