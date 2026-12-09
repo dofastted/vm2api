@@ -61,3 +61,34 @@ test('node crag-debian13 slots start their kernel through the guest agent, not s
   assert.equal(usesAgentGuestKernel({ id: 'cf-b', runtime_type: 'kvm', kernel: 'crag-debian13' }), true)
   assert.equal(usesAgentGuestKernel({ id: 'cf-c', runtime_type: 'kvm', kernel: 'debian-12', node_id: 'node-x' }), false)
 })
+
+test('slot-bin cache: an existing blob is kept as is, and a foreign owner is applied or the copy fails', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'slot-bin-cache-'))
+  try {
+    const cache = slotBinCacheDir({ root })
+    const src = path.join(root, 'src')
+    fs.mkdirSync(src, { recursive: true })
+    const data = crypto.randomBytes(1024 * 1024 + 7)
+    const sha = crypto.createHash('sha256').update(data).digest('hex')
+    fs.writeFileSync(`${src}/a`, data)
+    assert.equal(sh(slotBinCacheStoreScript(cache, sha, `${src}/a`)), 0)
+    // Already cached: the store is a no-op even when the new source would not verify.
+    fs.writeFileSync(`${src}/b`, 'not the cached content')
+    assert.equal(sh(slotBinCacheStoreScript(cache, sha, `${src}/b`)), 0)
+    assert.deepEqual(fs.readFileSync(`${cache}/${sha}`), data)
+
+    // The per-slot owner is applied to the copy: a uid the caller may not chown to makes the copy fail,
+    // and the half-written file is removed (exit 4). Root can chown anywhere, so skip there.
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const target = path.join(root, 'slot/claude')
+      fs.mkdirSync(path.dirname(target), { recursive: true })
+      assert.equal(sh(slotBinCacheCopyScript(cache, sha, target, 0o755, { uid: 0, gid: 0 })), 4)
+      assert.deepEqual(fs.readdirSync(path.dirname(target)), [])
+      const own = { uid: process.getuid(), gid: process.getgid() }
+      assert.equal(sh(slotBinCacheCopyScript(cache, sha, target, 0o755, own)), 0)
+      assert.deepEqual(fs.readFileSync(target), data)
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

@@ -21,6 +21,7 @@ import {
   kvmCragSubscriptionStatusCommand,
   publishKvmCragSubscription,
   publishLocalKvmCragLicense,
+  publishRemoteCustomKvmCragLicense,
 } from '../../src/lib/vm/kvm-crag-subscription.mjs'
 import { publishKvmCragLicense } from '../../src/lib/vm/kvm-crag-license.mjs'
 import { ensureSlotAgentToken } from '../../src/lib/vm/kvm-slot-agent-client.mjs'
@@ -758,4 +759,47 @@ test('remote KVM agent relay keeps the token on the node and returns the reply w
   )({ op: 'status', id: 'req-2' })
   assert.equal(failed.ok, false)
   assert.equal(failed.error, 'agent_timeout')
+})
+
+linuxTest('remote custom-erofs publish only applies to node slots', async (t) => {
+  const { root, vm } = createFixture(t)
+  const calls = []
+  const agentClient = {
+    status: async () => {
+      calls.push('status')
+      return { ok: true, result: { tmpfs_ok: true, machine_id: vm.fingerprint.guest_machine_id } }
+    },
+    blockSubscription: async () => ({ ok: true, result: {} }),
+    publishSubscription: async () => ({ ok: true, result: {} }),
+  }
+  assert.equal(vm.node_id, undefined)
+  assert.equal(await publishRemoteCustomKvmCragLicense(root, vm, { agentClient }), false)
+  assert.deepEqual(calls, [], 'a slot without node_id never reaches the node agent relay')
+})
+
+linuxTest('remote custom-erofs publish re-sends after the grants disappear and come back unchanged', async (t) => {
+  const { root, vm: local } = createFixture(t)
+  const vm = { ...local, node_id: 'node-remote' }
+  const ops = []
+  const agentClient = {
+    status: async () => ({ ok: true, result: { tmpfs_ok: true, machine_id: vm.fingerprint.guest_machine_id } }),
+    blockSubscription: async () => ({ ok: true, result: {} }),
+    publishSubscription: async (p) => {
+      ops.push(p.scope)
+      return { ok: true, result: {} }
+    },
+  }
+  assert.equal(await publishRemoteCustomKvmCragLicense(root, vm, { agentClient }), true)
+  const afterFirst = ops.length
+  assert.ok(afterFirst > 0)
+  assert.equal(await publishRemoteCustomKvmCragLicense(root, vm, { agentClient }), true)
+  assert.equal(ops.length, afterFirst, 'unchanged grants are not re-sent')
+
+  const registration = path.join(cragLicenseDirectory(root, vm), 'registration.code')
+  const saved = fs.readFileSync(registration)
+  fs.rmSync(registration)
+  assert.equal(await publishRemoteCustomKvmCragLicense(root, vm, { agentClient }), false)
+  fs.writeFileSync(registration, saved, { mode: 0o600 })
+  assert.equal(await publishRemoteCustomKvmCragLicense(root, vm, { agentClient }), true)
+  assert.ok(ops.length > afterFirst, 'a guest that lost the grants in between must get them again')
 })
