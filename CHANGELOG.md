@@ -1,5 +1,20 @@
 # Changelog
 
+
+## 2.0.125 — 2026-12-09 · 池粘性 TTL、租户面板收敛、调度器失败分类与 Fable 冷却作用域（#3687 #3707 #3702 #3698 #3710）
+
+- **新建分组池继承全局粘性 TTL，`session_ttl_seconds` 与 `ttl_seconds` 同步**（#3687，接管 #3274，作者 Niutopia）：
+  - 改前：新建池取内置默认，不读「设置 → 粘性」里的全局 TTL；虚拟池与粘性路由只读 `ttl_seconds`，只走 API 写其中一个键时另一个保持旧值。
+  - 改后：新建池（仅 POST）的 `machine_ttl_seconds` / `session_ttl_seconds` 取全局值并夹到池级合法范围，PATCH 不重新继承；虚拟池与 `mergeStickyConfig` 的会话 TTL 读 `session_ttl_seconds ?? ttl_seconds`；`persistRoutingPatch` 只写一个键时同步另一个键；web 新建池表单同规则预填。相对作者版去掉了「新建池拷贝全局 `enabled`」（全局关闭会静默关掉之后每个新池的粘性）和无关文案改动。
+  - 影响提示：通过 API 单独写过 `session_ttl_seconds` 且与 `ttl_seconds` 已分叉的存量实例，升级后虚拟池与 `mergeStickyConfig` 的有效会话 TTL 改取 `session_ttl_seconds`；面板保存的配置两键相等，不受影响。未在浏览器里点过新建池表单。
+- **面板暴露 VM `auto_stop`，并为租户收敛 `main_pools` 与槽位生命周期**（#3707，接管 #3587，作者 Niutopia）：`auto_stop` 进入列表与详情（对租户去掉宿主报错原文 `last_error`）；租户列表不再收到全局 `main_pools`；租户详情里 `credential_aggregate` 置空、操作人抹掉、历史只留本人行；当前记录 `owner_user_id` 为空时以槽位属主判定本人。**取舍待你确认**：租户看自己槽位的「凭据汇总」卡片现在是空的（`credential_aggregate` 一律置 null）；要保留需按本人记录重算，本版没做。
+- **SSE 首帧前错误与非流式解码错误的分类与 HTTP 路径一致**（#3702，接管 #3289 的一个域，作者 Niutopia）：503 `runtime queue is full` 判 `KernelBusy`（不罚节点），408 / 504 判 `Timeout`，上下文超长判 `ContextTooLong`，之前三者都被当成 `Server5xx` / `Client4xx` 冷却节点；其余映射不变，HTTP 状态码与错误码不变。原 PR 的其余 7 个改动（Gemini 个人额度冷却作用域、手写 `retry-after` 解析、请求→模型族归类、CRAG 宿主准入 403、传输超时 502→504 等）未取，需作者拆成独立 PR。
+- **Fable `7d_oi` 429 只冷却 `group:fable`，不再锁整台节点**（#3698，接管 #3630，作者 Niutopia）：仅 `7d_oi` 被拒时归 `fable_rate_limited` 并带 `group:fable` 作用域，准入认 Fable 家族键，Node 的 `failover-runner` 同步透传；相对作者版去掉了 `scope: 'model'` 的通用分支（会把 `fable_timeout` 扩成整个 Fable 家族）并保持 6 处释放点原有的 `retry_after_sec` 行为。**取舍待你确认**：`is_plan_limit_text` 仍先于该判断，真实 Fable 429 的 body 若含 “hit your weekly limit” 等短语，Rust 数据面仍整机冷却（Node 路径不受影响）；没有取到真实 body。升级前已落库的 `*` 惩罚行不会被清掉，已被锁的槽要等到期或手动 `/admin/unrest`。
+- **`no_credential` 导入后解锁的回归用例**（#3710，接管 #3568，作者 panjinhe）：该缺陷已由 #3680 修好，本 PR 去掉与 #3680 重复的 `node_state.rs` 改动，只补 4 个回归用例（含调度器在建槽与导入之间重启的 bootstrap 回放），无生产代码改动。
+- **验证**：
+  - 验证树为 `origin/dev` `3ba515d814724a271f4f3f5f42ef64333ce61438`（v2.0.124 发出之后）依次合入 7 个 PR（这 5 个加 #3708、#3709，后两个下一版发）：`cargo test --workspace --locked --no-fail-fast` 792 个通过、0 失败（7 个 PR 一起的验证树；每个 PR 在自己分支上也单独跑过），`clippy -D warnings` 通过；`npm run test:ci` 核心集 290 个用例全部通过；引用改动模块的 169 个测试文件逐个与 dev 基线对照：20 个文件有差异，验证树的失败数均不多于基线（其中 `handle-codex-search`、`responses-ws`、`scheduler-m3-runtime` 三个文件的失败在同一个 `kin-scheduler` 二进制下与 dev 逐文件相同：1、4、1），0 个回归；web `tsc -b` 与 `prettier --check` 通过，`vitest run src/features/pools src/features/settings` 17 个文件 128 个用例通过。
+  - 未验证：真实带 Rust 调度器的 Max 槽 Fable 429；真实租户面板登录；浏览器里的新建池表单；`ph24`；Node 22 容器复跑。
+
 ## 2.0.124 — 2026-12-09 · 面板与调度器：运营恢复后调度器节点解锁、嵌入 Rust 网关时的面板直连与对外端口、Gemini 属主缓存失效、syncConfig 失败重试（#3678 #3679 #3680 #3683 #3684 #3685 #3695 #3700）
 
 - **运营在面板恢复后调度器节点解锁**（#3680 Rust、#3683 Node，作者 dofastted）：
