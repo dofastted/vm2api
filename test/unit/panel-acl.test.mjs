@@ -826,13 +826,14 @@ test('GET /api/panel/vms and /vms/:id expose auto_stop while isolating fleet mai
       }),
       nodePenalties: () => null,
     }
+    let currentRowOwner = 'u-alice'
     const lifecycleTracker = {
       getActiveLifecycleMapAsync: async () => new Map(),
       getSlotLifecycleDetailAsync: async () => ({
         credential_lifecycle: {
           id: 'lc-cur',
           slot_id: 'vm-alice-1',
-          owner_user_id: 'u-alice',
+          owner_user_id: currentRowOwner,
           actor: 'ops-admin',
           status: 'ended',
         },
@@ -900,6 +901,23 @@ test('GET /api/panel/vms and /vms/:id expose auto_stop while isolating fleet mai
       tenantDetail.body.data.credential_history.map((r) => ({ id: r.id, actor: r.actor })),
       [{ id: 'lc-cur', actor: null }],
     )
+
+    // 当前记录的 owner_user_id 为空（尽力回填前写入的历史行）：本人槽位仍能看到自己的当前记录，
+    // 他人的槽位在路由层就是 404，拿不到任何生命周期。
+    currentRowOwner = null
+    const ownerlessMine = await callVms('/api/panel/vms/vm-alice-1?refresh=1', { role: 'user', userId: 'u-alice' })
+    assert.equal(ownerlessMine.status, 200)
+    assert.equal(ownerlessMine.body.data.credential_lifecycle?.id, 'lc-cur')
+    assert.equal(ownerlessMine.body.data.credential_lifecycle?.actor, null)
+    const ownerlessForeign = await callVms('/api/panel/vms/vm-alice-1?refresh=1', { role: 'user', userId: 'u-bob' })
+    assert.equal(ownerlessForeign.status, 404)
+    assert.equal(ownerlessForeign.body.data, undefined)
+    currentRowOwner = 'u-alice'
+
+    // super（只读运维角色）与 admin 一样能看到全局 main_pools。
+    const superList = await callVms('/api/panel/vms?refresh=1', { role: 'super', userId: 'u-super' })
+    assert.equal(superList.status, 200)
+    assert.deepEqual(superList.body.data.main_pools, fleetMainPools)
 
     const adminDetail = await callVms('/api/panel/vms/vm-alice-1?refresh=1', { role: 'admin', userId: 'u-admin' })
     assert.equal(adminDetail.status, 200)
