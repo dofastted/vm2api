@@ -1,6 +1,6 @@
 {
   "repo": "dofastted/vm2api",
-  "release": "payload-2026.12.07-cli-node-2.1.337-ssot",
+  "release": "payload-2026.12.09-worker-hardening",
   "crag_release": "payload-2026.12.08-crag-6.0.7",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
@@ -77,20 +77,20 @@
     {
       "path": "bin/kin-worker",
       "asset": "kin-worker",
-      "size": 16324262,
-      "sha256": "fdc01d4aefb8bd9b263e763926e771034fd9da3afbef2a3d8507523a50d7331d"
+      "size": 16341359,
+      "sha256": "68eb5e05af3c80b13c64c156793380b785c9c386a31de6e10f32e4790d7ed0db"
     },
     {
       "path": "bin/kin-egress",
       "asset": "kin-egress",
-      "size": 6254776,
-      "sha256": "7dcae417108551390a0fdaea0ef7fd8cfd82b055636c8b287546165bc930049a"
+      "size": 6262968,
+      "sha256": "622394564d7518e78fe87f23935648477ede4335c699166d0e96fd713a86db66"
     },
     {
       "path": "bin/kin-slot-gate",
       "asset": "kin-slot-gate",
-      "size": 5603512,
-      "sha256": "99233d86da0476100acf026fdaa2246da765d4f1792e9f6294edbdd0901d5d29"
+      "size": 5599416,
+      "sha256": "c1da073d67ba3611a58a46fcc4f9c14dca5fb3c637050fa8c35a35d27df33852"
     },
     {
       "path": "share/wrap-cli/cli-node",
