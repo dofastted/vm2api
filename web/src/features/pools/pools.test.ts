@@ -185,6 +185,13 @@ describe('v4 locked defaults & provider prompt lock', () => {
       machine_ttl_seconds: 60,
       session_ttl_seconds: 604800,
     })
+
+    // 两个 TTL 的上下界各自夹取（machine 60..2592000，session 60..604800）。
+    expect(
+      resolveGlobalStickyPoolDefaults({
+        sticky: { machine_ttl_seconds: 99999999, session_ttl_seconds: 1 },
+      })
+    ).toEqual({ machine_ttl_seconds: 2592000, session_ttl_seconds: 60 })
   })
 
   it('locks openai and google (including gemini alias) pools to passthrough', () => {
