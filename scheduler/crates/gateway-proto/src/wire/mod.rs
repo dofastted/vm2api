@@ -150,6 +150,8 @@ pub(crate) fn is_reserved_internal_extra_key(key: &str) -> bool {
                 | "installation_id"
                 | "client_environment"
                 | "outbound_session_id"
+                | "scheduler_session_id"
+                | "is_ephemeral_probe"
         )
 }
 
@@ -213,6 +215,11 @@ mod tests {
         ("installation_id", r#""inst_spoof""#),
         ("client_environment", r#"{"os":"spoof"}"#),
         ("outbound_session_id", r#""sid_spoof""#),
+        (
+            "scheduler_session_id",
+            r#""99999999-8888-4777-8666-555555555555""#,
+        ),
+        ("is_ephemeral_probe", "true"),
     ];
 
     const ALL_TOP_SYSTEM_KEYS: &[&str] = &[
