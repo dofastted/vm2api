@@ -229,6 +229,44 @@ pub(crate) fn is_agy_cli_identity_text(text: &str) -> bool {
     t.starts_with("<identity>") && t.contains("You are Antigravity")
 }
 
+/// True only when a user-turn text block is a pure Antigravity system header block (no embedded
+/// `<USER_REQUEST>`, `<ADDITIONAL_METADATA>`, `<USER_SETTINGS_CHANGE>`, or trailing user prose).
+/// Prevents headerless user-only payloads containing leaked `<identity>...</identity><USER_REQUEST>...`
+/// from being promoted into `DirectivePos::Leading` (which would falsely wrap user text in
+/// `<attached_system_prompt>` or trigger `ClientOrigin::AgyCli` WAF bypass).
+pub(crate) fn is_pure_agy_cli_header_block(text: &str) -> bool {
+    if !is_agy_cli_identity_text(text) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("<user_request")
+        || lower.contains("<additional_metadata")
+        || lower.contains("<user_settings_change")
+    {
+        return false;
+    }
+    let mut rest = text.trim();
+    loop {
+        let mut stripped_any = false;
+        for tag in ["identity", "user_information", "skills"] {
+            let open_prefix = format!("<{tag}>");
+            let close_tag = format!("</{tag}>");
+            let rest_lower = rest.to_ascii_lowercase();
+            if rest_lower.starts_with(&open_prefix) {
+                if let Some(close_idx) = rest_lower.find(&close_tag) {
+                    rest = rest[close_idx + close_tag.len()..].trim_start();
+                    stripped_any = true;
+                    break;
+                }
+            }
+        }
+        if !stripped_any {
+            break;
+        }
+    }
+    rest.is_empty()
+}
+
 /// Detects official Claude Code git commit / PR attribution reminder blocks.
 pub(crate) fn is_official_attribution_text(text: &str) -> bool {
     let t = text.trim_start();
@@ -2497,7 +2535,7 @@ pub(crate) fn push_anthropic_text_segments(
     };
 
     if !remainder.is_empty() || signature.is_some() || (!split_any && cc.is_some()) {
-        let is_agy = !seen_assistant && is_agy_cli_identity_text(remainder);
+        let is_agy = !seen_assistant && is_pure_agy_cli_header_block(remainder);
         if is_agy {
             req.directives.push(SystemDirective {
                 origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::AgyCliIdentity),
