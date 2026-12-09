@@ -2535,7 +2535,14 @@ export function createNotifyMonitor(opts = {}) {
 
         // Evaluate enhanced operational signals (Anthropic 400, 3-platform pool, error spikes, host CPU/MEM/DISK, confirmed credentials)
         if (operationalActive) {
-          const opSignals = detectOperationalSignals(next, config, started)
+          // An item that expired days ago and was never alerted is not announced when this check first
+          // sees it (an upgrade would otherwise dump every long-dead key and account in one card). One
+          // already being tracked stays in the list so renewing it still sends the recovery.
+          const opSignals = detectOperationalSignals(next, config, started).filter((signal) => {
+            if (!signal.stale_expired) return true
+            const state = noiseEngine.getState(signal.fingerprint)?.state
+            return state === 'firing' || state === 'pending_debounce'
+          })
           if (moveCredToNoise) {
             for (const ev of events) {
               if (ev.type !== 'revoked' && ev.type !== 'invalid' && ev.type !== 'account_down') continue

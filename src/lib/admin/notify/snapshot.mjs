@@ -992,7 +992,7 @@ export function detectOperationalSignals(snapshot = {}, cfg = {}, now = Date.now
   const subWarnDays = Math.max(1, Number(th.subscription_expiry_warn_days ?? 7))
   if (eventsCfg.subscription_expiring !== false) {
     for (const item of expiry.subscriptions || []) {
-      const expiresAtMs = parseExpiryTimestampMs(item?.expires_at_ms ?? item?.expires_at)
+      const expiresAtMs = parseExpiryTimestampMs(item?.expires_at_ms ?? item?.expires_at, tz)
       if (expiresAtMs == null) continue
       const w = describeExpiryWindow(expiresAtMs, now, tz, subWarnDays)
       if (w.remainingMs > subWarnDays * EXPIRY_DAY_MS) continue
@@ -1008,6 +1008,8 @@ export function detectOperationalSignals(snapshot = {}, cfg = {}, now = Date.now
         value: w.isExpired ? 0 : w.remainingDays,
         debounce_sec: 0,
         cooldown_sec: 86400,
+        repeat_on_cooldown: !w.isExpired,
+        stale_expired: w.isStale,
         supports_recovery: true,
         details: [`${formatPlatformDisplayLabel(plat)} · ${label} · ${w.timingText}`],
       })
@@ -1017,7 +1019,7 @@ export function detectOperationalSignals(snapshot = {}, cfg = {}, now = Date.now
   const keyWarnDays = Math.max(1, Number(th.api_key_expiry_warn_days ?? 7))
   if (eventsCfg.api_key_expiring !== false) {
     for (const item of expiry.api_keys || []) {
-      const expiresAtMs = parseExpiryTimestampMs(item?.expires_at_ms ?? item?.expires_at)
+      const expiresAtMs = parseExpiryTimestampMs(item?.expires_at_ms ?? item?.expires_at, tz)
       if (expiresAtMs == null) continue
       const w = describeExpiryWindow(expiresAtMs, now, tz, keyWarnDays)
       if (w.remainingMs > keyWarnDays * EXPIRY_DAY_MS) continue
@@ -1033,6 +1035,8 @@ export function detectOperationalSignals(snapshot = {}, cfg = {}, now = Date.now
         value: w.isExpired ? 0 : w.remainingDays,
         debounce_sec: 0,
         cooldown_sec: 86400,
+        repeat_on_cooldown: !w.isExpired,
+        stale_expired: w.isStale,
         supports_recovery: true,
         details: [`密钥 ${name}${prefixPart} · ${w.timingText}`],
       })
@@ -1042,7 +1046,7 @@ export function detectOperationalSignals(snapshot = {}, cfg = {}, now = Date.now
   const cragWarnDays = Math.max(1, Number(th.crag_license_expiry_warn_days ?? 14))
   if (eventsCfg.crag_license_expiring !== false) {
     for (const item of expiry.crag_licenses || []) {
-      const expiresAtMs = parseExpiryTimestampMs(item?.expires_at_ms ?? item?.expires_at)
+      const expiresAtMs = parseExpiryTimestampMs(item?.expires_at_ms ?? item?.expires_at, tz)
       if (expiresAtMs == null) continue
       const w = describeExpiryWindow(expiresAtMs, now, tz, cragWarnDays)
       if (w.remainingMs > cragWarnDays * EXPIRY_DAY_MS) continue
@@ -1061,6 +1065,7 @@ export function detectOperationalSignals(snapshot = {}, cfg = {}, now = Date.now
         value: w.isExpired ? 0 : w.remainingDays,
         debounce_sec: 0,
         cooldown_sec: 86400,
+        repeat_on_cooldown: !w.isExpired,
         supports_recovery: true,
         details: [`CRAG 授权 ${label}${scopePart} · ${w.timingText}`],
       })
@@ -1073,8 +1078,41 @@ export function detectOperationalSignals(snapshot = {}, cfg = {}, now = Date.now
 const EXPIRY_DAY_MS = 86_400_000
 const EXPIRY_DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/
 const EXPIRY_URGENT_DAYS = 3
+// An item that expired longer ago than this and was never alerted is not announced on first sight.
+const EXPIRY_STALE_GRACE_DAYS = 1
 
-export function parseExpiryTimestampMs(value) {
+function zoneOffsetMs(ms, timeZone) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  }).formatToParts(new Date(ms))
+  const get = (t) => Number(parts.find((x) => x.type === t)?.value)
+  return (
+    Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'), get('second')) - (ms - (ms % 1000))
+  )
+}
+
+// A date-only value is "valid through the end of that calendar day" in the notify time zone,
+// the same reading the panel gives it; Date.parse alone would roll 02-30 over into March.
+function endOfCalendarDayMs(year, month, day, timeZone) {
+  const wall = Date.UTC(year, month - 1, day, 23, 59, 59, 999)
+  const check = new Date(wall)
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1) return null
+  try {
+    const first = wall - zoneOffsetMs(wall, timeZone)
+    return wall - zoneOffsetMs(first, timeZone)
+  } catch {
+    return wall
+  }
+}
+
+export function parseExpiryTimestampMs(value, timeZone = 'Asia/Shanghai') {
   if (value == null || value === '') return null
   if (typeof value === 'number' && Number.isFinite(value)) {
     if (value <= 0) return null
@@ -1083,10 +1121,8 @@ export function parseExpiryTimestampMs(value) {
   if (typeof value === 'string') {
     const trimmed = value.trim()
     if (!trimmed) return null
-    if (EXPIRY_DATE_ONLY_RE.test(trimmed)) {
-      const ms = Date.parse(`${trimmed}T23:59:59.999Z`)
-      return Number.isFinite(ms) ? ms : null
-    }
+    const dateOnly = EXPIRY_DATE_ONLY_RE.exec(trimmed)
+    if (dateOnly) return endOfCalendarDayMs(Number(dateOnly[1]), Number(dateOnly[2]), Number(dateOnly[3]), timeZone)
     const ms = Date.parse(trimmed)
     return Number.isFinite(ms) ? ms : null
   }
@@ -1119,7 +1155,8 @@ function describeExpiryWindow(expiresAtMs, now, timeZone, warnDays) {
       ? `已过期 ${overdueDays} 天（到期日 ${dateLabel}）`
       : `已到期（到期日 ${dateLabel}）`
     : `剩余 ${remainingDays} 天（到期日 ${dateLabel}，预警阈值 ${warnDays} 天）`
-  return { remainingMs, isExpired, remainingDays, overdueDays, dateLabel, timingText }
+  const isStale = isExpired && -remainingMs > EXPIRY_STALE_GRACE_DAYS * EXPIRY_DAY_MS
+  return { remainingMs, isExpired, isStale, remainingDays, overdueDays, dateLabel, timingText }
 }
 
 export async function collectExpirySnapshot({
@@ -1131,15 +1168,18 @@ export async function collectExpirySnapshot({
   cragLicenses = null,
   cragLicensesFn = null,
   dayStartMs = 0,
+  timeZone = 'Asia/Shanghai',
+  events = {},
 } = {}) {
   const subscriptions = []
   const seenSubKeys = new Set()
 
-  for (const vm of vmList || []) {
+  const wantSubscriptions = events.subscription_expiring !== false
+  for (const vm of wantSubscriptions ? vmList || [] : []) {
     if (!vm || vm.enabled === false || String(vm.status || '').toLowerCase() === 'deleted') continue
     const rawExpiry =
       vm.subscription_expires_at ?? vm.claude?.subscription_expires_at ?? vm.codex?.subscription_expires_at
-    const expiresAtMs = parseExpiryTimestampMs(rawExpiry)
+    const expiresAtMs = parseExpiryTimestampMs(rawExpiry, timeZone)
     if (expiresAtMs == null) continue
     const c = classifyVmForPlatform(vm, dayStartMs)
     const email = String(vm?.email || vm?.claude?.email || vm?.codex?.email || '').trim() || null
@@ -1163,7 +1203,7 @@ export async function collectExpirySnapshot({
     })
   }
 
-  for (const env of geminiEnvs || []) {
+  for (const env of wantSubscriptions ? geminiEnvs || [] : []) {
     if (!env || String(env.auth_state || '').toLowerCase() === 'disabled') continue
     let rawExpiry = env.subscription_expires_at ?? null
     if (!rawExpiry && geminiSlotPrefs && typeof geminiSlotPrefs.get === 'function' && env.id) {
@@ -1181,7 +1221,7 @@ export async function collectExpirySnapshot({
         rawExpiry = resolved.subscription_expires_at
       } catch {}
     }
-    const expiresAtMs = parseExpiryTimestampMs(rawExpiry)
+    const expiresAtMs = parseExpiryTimestampMs(rawExpiry, timeZone)
     if (expiresAtMs == null) continue
     const id = String(env.id || env.email || env.account?.email || subscriptions.length)
     const dedupKey = `google:${id}`
@@ -1200,7 +1240,7 @@ export async function collectExpirySnapshot({
   }
 
   let rawKeys = Array.isArray(apiKeys) ? apiKeys : null
-  if (!rawKeys && apiKeyStore) {
+  if (!rawKeys && apiKeyStore && events.api_key_expiring !== false) {
     try {
       rawKeys =
         typeof apiKeyStore.listAsync === 'function'
@@ -1216,7 +1256,7 @@ export async function collectExpirySnapshot({
   for (const key of rawKeys || []) {
     if (!key) continue
     if (String(key.status || 'active').toLowerCase() !== 'active') continue
-    const expiresAtMs = parseExpiryTimestampMs(key.expires_at)
+    const expiresAtMs = parseExpiryTimestampMs(key.expires_at, timeZone)
     if (expiresAtMs == null) continue
     const id = String(key.id || key.key_prefix || key.name || apiKeyItems.length)
     apiKeyItems.push({
@@ -1229,7 +1269,7 @@ export async function collectExpirySnapshot({
   }
 
   let rawLicenses = Array.isArray(cragLicenses) ? cragLicenses : null
-  if (!rawLicenses && typeof cragLicensesFn === 'function') {
+  if (!rawLicenses && typeof cragLicensesFn === 'function' && events.crag_license_expiring !== false) {
     try {
       rawLicenses = cragLicensesFn() || []
     } catch {
@@ -1241,16 +1281,23 @@ export async function collectExpirySnapshot({
     if (!item) continue
     const status = String(item.status || '').toLowerCase()
     if (status && status !== 'valid' && status !== 'expired') continue
-    const expiresAtMs = parseExpiryTimestampMs(item.expires_at_ms ?? item.expires_at)
+    const expiresAtMs = parseExpiryTimestampMs(item.expires_at_ms ?? item.expires_at, timeZone)
     if (expiresAtMs == null) continue
-    const licenseId = String(item.license_id || '').trim() || null
-    const groupKey = licenseId || `exp:${expiresAtMs}:${String(item.vm_id || item.id || '')}`
+    // A host subscription entitlement is one expiry for every seat, but each seat's license_id is
+    // `<host>:<seat>`; group those by host so a renewal is one notice, not one per slot.
+    const hostId = item.scope === 'host' ? String(item.host_id || '').trim() : ''
+    const licenseId = hostId ? `host:${hostId.slice(0, 16)}` : String(item.license_id || '').trim() || null
+    const groupKey = hostId
+      ? `host:${hostId}`
+      : licenseId || `exp:${expiresAtMs}:${String(item.vm_id || item.id || '')}`
     let group = licenseGroups.get(groupKey)
     if (!group) {
       group = {
         id: licenseId || String(item.vm_id || item.id || groupKey),
         license_id: licenseId,
-        label: licenseId || String(item.vm_name || item.vm_id || item.id || 'CRAG'),
+        label: hostId
+          ? `主机订阅 ${hostId.slice(0, 8)}`
+          : licenseId || String(item.vm_name || item.vm_id || item.id || 'CRAG'),
         vm_ids: [],
         status: status || 'valid',
         valid: item.valid !== false && status !== 'expired',
@@ -1278,6 +1325,53 @@ export async function collectExpirySnapshot({
     subscriptions,
     api_keys: apiKeyItems,
     crag_licenses: cragLicenseItems,
+  }
+}
+
+/**
+ * The CRAG license of every Claude slot, in the shape collectExpirySnapshot reads.
+ * `getCragLicense(..., { initialize: false })` only reads license files (it never creates a device identity
+ * or writes), but it does so synchronously for every slot, and a license only changes by a manual
+ * activation, so the scan is reused for `ttlMs` instead of being repeated on every check.
+ */
+export function createCragLicenseScan({
+  projectRoot,
+  listVms,
+  getVm,
+  getCragLicense,
+  isCodexVm,
+  ttlMs = 300_000,
+  now = Date.now,
+}) {
+  let cache = null
+  return () => {
+    const startedAt = now()
+    if (cache && startedAt - cache.at < ttlMs) return cache.rows
+    const rows = []
+    for (const summary of listVms(projectRoot)) {
+      if (!summary || isCodexVm(summary)) continue
+      // The kernels panel reads the full record too: the list summary lacks fields the license check uses.
+      const vm = getVm(projectRoot, summary.id)
+      if (!vm) continue
+      try {
+        const { license } = getCragLicense(projectRoot, vm, { initialize: false })
+        if (license && Number.isFinite(license.expires_at) && license.expires_at > 0) {
+          rows.push({
+            vm_id: vm.id,
+            vm_name: vm.name || vm.id,
+            license_id: license.license_id || null,
+            scope: license.scope || null,
+            host_id: license.host_id || null,
+            status: license.status || null,
+            valid: license.valid === true,
+            expires_at: license.expires_at,
+            term: license.term || null,
+          })
+        }
+      } catch {}
+    }
+    cache = { at: startedAt, rows }
+    return rows
   }
 }
 
@@ -1452,6 +1546,8 @@ export async function collectOperationalSnapshot({
     cragLicenses,
     cragLicensesFn,
     dayStartMs,
+    timeZone: tz,
+    events: cfg?.events || {},
   })
 
   let efficiency24h = null

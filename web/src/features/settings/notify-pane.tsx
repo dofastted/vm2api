@@ -161,13 +161,13 @@ const EVENT_FIELDS: {
   {
     key: 'subscription_expiring',
     label: '账号订阅临期 / 到期',
-    desc: 'GPT / Claude / Gemini 槽位已配置的订阅到期时间进入预警窗口（≤3 天或已到期升 P1）',
+    desc: 'GPT / Claude / Gemini 槽位已配置的订阅到期时间进入预警窗口（≤3 天或已到期升 P1；已过期超过 1 天且此前未提醒过的不补发）',
     level: 'P1',
   },
   {
     key: 'api_key_expiring',
     label: 'API Key 临期 / 到期',
-    desc: '已启用的托管 API Key 接近或超过到期时间（≤3 天或已到期升 P1）',
+    desc: '已启用的托管 API Key 接近或超过到期时间（≤3 天或已到期升 P1；已过期超过 1 天且此前未提醒过的不补发）',
     level: 'P1',
   },
   {
@@ -1252,7 +1252,7 @@ export function NotifyPane({
             </SettingRow>
             <SettingRow
               label='到期提前预警阈值（天）'
-              desc='进入预警窗口后每日最多提醒一次；≤3 天自动升 P1，CRAG 授权到期升 P0，续期后自动发送恢复通知'
+              desc='进入预警窗口后每日最多提醒一次，已到期的不再重复；≤3 天自动升 P1，CRAG 授权到期升 P0；续期后自动发送恢复通知'
             >
               <div className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground'>
                 <span>账号订阅</span>

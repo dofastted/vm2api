@@ -119,7 +119,7 @@ import {
   createSchedulerPoolSnapshot,
   dispatchNotify,
 } from './lib/admin/notify.mjs'
-import { collectOperationalSnapshot } from './lib/admin/notify/snapshot.mjs'
+import { collectOperationalSnapshot, createCragLicenseScan } from './lib/admin/notify/snapshot.mjs'
 import { NotifyAuditRepo } from './lib/db/repos/notify-audit-repo.mjs'
 import { localDisk, localDisks } from './lib/cluster/local-status.mjs'
 import { snapshotVmConnectivity } from './lib/admin/vm-connectivity.mjs'
@@ -1231,6 +1231,13 @@ catalogMonitor = createCatalogMonitor({
   log: (event) => console.log(JSON.stringify(event)),
 })
 const notifyAuditRepo = new NotifyAuditRepo()
+const cragLicenseScan = createCragLicenseScan({
+  projectRoot: cfg.paths.project,
+  listVms,
+  getVm,
+  getCragLicense,
+  isCodexVm,
+})
 notifyMonitor = createNotifyMonitor({
   vmSnapshot: () => snapshotVmConnectivity(listVms(cfg.paths.project)),
   poolSnapshot: createSchedulerPoolSnapshot(() => new SchedulerPoolsRepo()),
@@ -1244,27 +1251,7 @@ notifyMonitor = createNotifyMonitor({
       geminiScheduler: typeof geminiScheduler !== 'undefined' ? geminiScheduler : null,
       geminiSlotPrefs: typeof geminiSlotPrefs !== 'undefined' ? geminiSlotPrefs : null,
       apiKeyStore,
-      cragLicensesFn: () => {
-        const out = []
-        for (const vm of listVms(cfg.paths.project)) {
-          if (!vm || isCodexVm(vm)) continue
-          try {
-            const { license } = getCragLicense(cfg.paths.project, vm, { initialize: false })
-            if (license && Number.isFinite(license.expires_at) && license.expires_at > 0) {
-              out.push({
-                vm_id: vm.id,
-                vm_name: vm.name || vm.id,
-                license_id: license.license_id || null,
-                status: license.status || null,
-                valid: license.valid === true,
-                expires_at: license.expires_at,
-                term: license.term || null,
-              })
-            }
-          } catch {}
-        }
-        return out
-      },
+      cragLicensesFn: cragLicenseScan,
       concurrency: getCacheRuntime()?.concurrency || null,
       hostStatsFn: panel.hostStats,
       localDiskFn: () => localDisk(dataDir),
