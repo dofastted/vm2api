@@ -11434,12 +11434,21 @@ class Host:
             comp_fd = os.open("computer", _DIR_OPEN_FLAGS, dir_fd=env_fd)
             sys_fd = os.open("system", _DIR_OPEN_FLAGS, dir_fd=comp_fd)
             out = {}
-            total_bytes = 0
+            total_bytes = 2  # outer "{}"
             max_total_bytes = 384 * 1024
 
-            def _take(text_val):
+            def _take(key, text_val, extra_overhead=0):
                 nonlocal total_bytes
-                size = len(text_val.encode("utf-8"))
+                # Responses are serialized with default json.dumps() (ensure_ascii=True,
+                # separators=(", ", ": ")), so count exact JSON-encoded key/value bytes
+                # including escape expansion (\n, \", \\, \uXXXX) and delimiter overhead.
+                size = (
+                    2
+                    + len(json.dumps(key).encode("utf-8"))
+                    + 2
+                    + len(json.dumps(text_val).encode("utf-8"))
+                    + extra_overhead
+                )
                 if total_bytes + size > max_total_bytes:
                     return False
                 total_bytes += size
@@ -11448,26 +11457,34 @@ class Host:
             try:
                 etc_fd = os.open("etc", _DIR_OPEN_FLAGS, dir_fd=sys_fd)
                 hostname = self._read_small_text_in_dir_fd(etc_fd, "hostname")
-                if hostname is not None and hostname.strip() and _take(hostname.strip()):
-                    out["hostname"] = hostname.strip()
+                if hostname is not None:
+                    val = hostname.strip()
+                    if val and _take("hostname", val):
+                        out["hostname"] = val
                 machine_id = self._read_small_text_in_dir_fd(etc_fd, "machine-id")
-                if machine_id is not None and machine_id.strip() and _take(machine_id.strip().lower()):
-                    out["machine_id"] = machine_id.strip().lower()
+                if machine_id is not None:
+                    val = machine_id.strip().lower()
+                    if val and _take("machine_id", val):
+                        out["machine_id"] = val
                 tz = self._read_small_text_in_dir_fd(etc_fd, "timezone")
-                if tz is not None and tz.strip() and _take(tz.strip()):
-                    out["timezone"] = tz.strip()
+                if tz is not None:
+                    val = tz.strip()
+                    if val and _take("timezone", val):
+                        out["timezone"] = val
                 locale_conf = self._read_small_text_in_dir_fd(etc_fd, "locale.conf")
                 if locale_conf is not None:
                     for line in locale_conf.splitlines():
-                        if line.startswith("LANG=") and line[5:].strip():
-                            if _take(line[5:].strip()):
-                                out["locale"] = line[5:].strip()
-                            break
+                        if line.startswith("LANG="):
+                            val = line[5:].strip()
+                            if val:
+                                if _take("locale", val):
+                                    out["locale"] = val
+                                break
                 os_release = self._read_small_text_in_dir_fd(etc_fd, "os-release")
-                if os_release and _take(os_release):
+                if os_release and _take("os_release", os_release):
                     out["os_release"] = os_release
                 kin_computer = self._read_small_text_in_dir_fd(etc_fd, "kin-computer")
-                if kin_computer and _take(kin_computer):
+                if kin_computer and _take("kin_computer", kin_computer):
                     out["kin_computer"] = kin_computer
             except OSError:
                 pass
@@ -11480,6 +11497,8 @@ class Host:
                         opened_fds.append(child_fd)
                         parent_fd = child_fd
                     entries = {}
+                    # Account for `, "<map_key>": {}` once when the first entry is accepted.
+                    map_overhead = 2 + len(json.dumps(map_key).encode("utf-8")) + 4
                     for fname in sorted(os.listdir(parent_fd)):
                         if len(entries) >= _MAX_SYSFILE_ENTRIES:
                             break
@@ -11488,7 +11507,8 @@ class Host:
                         text = self._read_small_text_in_dir_fd(parent_fd, fname)
                         if text is not None:
                             cleaned = text.strip()
-                            if _take(cleaned):
+                            overhead = map_overhead if not entries else 0
+                            if _take(fname, cleaned, extra_overhead=overhead):
                                 entries[fname] = cleaned
                     if entries:
                         out[map_key] = entries

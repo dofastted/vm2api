@@ -60,6 +60,10 @@ const PROJECT_ID_RE = /^[A-Za-z0-9._:/-]{1,128}$/
 const EMAIL_RE = /^[^\s\x00-\x1f\x7f@]{1,64}@[^\s\x00-\x1f\x7f@]{1,189}$/
 const FIREBASE_ID_TOKEN_RE = /^[A-Za-z0-9._~+/-]{16,8192}={0,2}$/
 const MAX_RECURSION_DEPTH = 16
+const VM_PACKAGE_TYPE = 'vm2api-vm-package'
+const VM_PACKAGE_TEXT_RE = /"type"\s*:\s*"vm2api-vm-package"/i
+const VM_PACKAGE_IMPORT_ERROR =
+  '检测到 vm2api-vm-package 完整环境包，请前往「导入 JSON 包」标签页导入，避免丢失环境指纹与代理配置。'
 
 export type GeminiImportFormat =
   'antigravity_rt' | 'antigravity_tools' | 'cpa' | 'sub2api'
@@ -144,6 +148,47 @@ function cleanText(value: unknown, maxLength = 254): string | undefined {
 
 function normalizedTag(value: unknown): string {
   return typeof value === 'string' ? value.trim().toLowerCase() : ''
+}
+
+function isVmPackageRecord(value: unknown): boolean {
+  if (!isRecord(value)) return false
+  if (normalizedTag(value.type) === VM_PACKAGE_TYPE) return true
+  return (
+    isRecord(value.package) &&
+    normalizedTag(value.package.type) === VM_PACKAGE_TYPE
+  )
+}
+
+function containsVmPackageNode(node: unknown, depth = 0): boolean {
+  if (depth > MAX_RECURSION_DEPTH || node == null || typeof node !== 'object') {
+    return false
+  }
+  if (Array.isArray(node)) {
+    return node.some((item) => containsVmPackageNode(item, depth + 1))
+  }
+  if (isVmPackageRecord(node)) return true
+  return Object.values(node).some((child) =>
+    containsVmPackageNode(child, depth + 1)
+  )
+}
+
+function assertNotVmPackageText(text: string): void {
+  if (VM_PACKAGE_TEXT_RE.test(text)) {
+    throw new Error(VM_PACKAGE_IMPORT_ERROR)
+  }
+  const trimmed = text.trim()
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const inner: unknown = JSON.parse(trimmed)
+      if (containsVmPackageNode(inner)) {
+        throw new Error(VM_PACKAGE_IMPORT_ERROR)
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message === VM_PACKAGE_IMPORT_ERROR) {
+        throw err
+      }
+    }
+  }
 }
 
 function validExpirySeconds(seconds: number): number | null {
@@ -906,6 +951,9 @@ function collectFromNode(
   }
 
   if (!isRecord(node)) return
+  if (isVmPackageRecord(node)) {
+    throw new Error(VM_PACKAGE_IMPORT_ERROR)
+  }
 
   const platformTag = normalizedTag(node.platform)
   if (platformTag && !GEMINI_PLATFORMS.has(platformTag)) {
@@ -960,6 +1008,7 @@ export function parseGeminiAccountImportData(
   data: unknown
 ): ParsedGeminiImportResult {
   if (typeof data === 'string') {
+    assertNotVmPackageText(data)
     const tokens = extractBareRefreshTokens(data)
     if (!tokens.length) {
       throw new Error(
@@ -975,6 +1024,9 @@ export function parseGeminiAccountImportData(
   }
 
   if (isRecord(data)) {
+    if (isVmPackageRecord(data)) {
+      throw new Error(VM_PACKAGE_IMPORT_ERROR)
+    }
     // Explicit top-level single-account provider errors for clear user feedback
     const bundle =
       isRecord(data.data) &&
@@ -1058,6 +1110,8 @@ export function parseGeminiAccountImportText(
   if (jsonValid) {
     return parseGeminiAccountImportData(parsed)
   }
+  // Reject vm2api-vm-package text (e.g. NDJSON or truncated JSON) before bare-token regex fallback
+  assertNotVmPackageText(trimmed)
   // Fallback aligned with Antigravity2API: extract bare `1//...` refresh tokens from plain text
   const tokens = extractBareRefreshTokens(trimmed)
   if (tokens.length > 0) {
