@@ -1337,9 +1337,16 @@ export function createPanelHandler(ctx) {
   // Keep the last result per VM so slow SSH cutovers outlive an HTTP request.
   const kernelSwitchJobs = new Map()
   const kernelSwitchWatchdog = {
-    hold: (id) => ctx.kernelWatchdog?.hold?.(id),
-    release(id) {
-      if (!hasKernelInstallSafetyHold(cfg.paths.project, id, ctx.kernelWatchdog)) ctx.kernelWatchdog?.release?.(id)
+    ownerKeyedHolds: ctx.kernelWatchdog?.ownerKeyedHolds === true,
+    isHeld: (id) => ctx.kernelWatchdog?.isHeld?.(id) === true,
+    hold: (id, owner) => ctx.kernelWatchdog?.hold?.(id, owner),
+    release(id, owner) {
+      if (
+        ctx.kernelWatchdog?.ownerKeyedHolds === true ||
+        !hasKernelInstallSafetyHold(cfg.paths.project, id, ctx.kernelWatchdog)
+      ) {
+        ctx.kernelWatchdog?.release?.(id, owner)
+      }
     },
   }
   const applyVmRpm = (...args) => ctx.applyVmRpm(...args)
