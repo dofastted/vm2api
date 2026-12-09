@@ -386,16 +386,16 @@ fn body_prep_transforms_tools_eager_streaming_cache_breakpoints_and_thinking() {
     assert!(out.get("thread").is_none());
     assert!(out.get("diagnostics").is_none());
 
-    // Tool names rewritten to mcp__* with reverse map, eager_input_streaming respected.
-    assert_eq!(out["tools"][0]["name"], "mcp__my_custom_tool");
+    // Tool names rewritten to 3-segment mcp__ext__* with reverse map, eager_input_streaming respected.
+    assert_eq!(out["tools"][0]["name"], "mcp__ext__my_custom_tool");
     assert_eq!(out["tools"][0]["eager_input_streaming"], true);
-    assert_eq!(out["tools"][1]["name"], "mcp__opt_out_tool");
+    assert_eq!(out["tools"][1]["name"], "mcp__ext__opt_out_tool");
     assert_eq!(out["tools"][1]["eager_input_streaming"], false);
     assert!(out["tools"][2].get("eager_input_streaming").is_none());
-    assert_eq!(out["tool_choice"]["name"], "mcp__my_custom_tool");
+    assert_eq!(out["tool_choice"]["name"], "mcp__ext__my_custom_tool");
     assert_eq!(
         prep.tool_name_reverse
-            .get("mcp__my_custom_tool")
+            .get("mcp__ext__my_custom_tool")
             .map(String::as_str),
         Some("my_custom_tool")
     );
@@ -827,7 +827,7 @@ async fn sse_stateful_single_pass_restores_tools_and_masks_persona() {
     let wire_id = map_tool_use_id_for_account(seed, orig_id);
 
     let mut tool_name_restore = BTreeMap::new();
-    tool_name_restore.insert("mcp__custom_fn".to_owned(), "custom_fn".to_owned());
+    tool_name_restore.insert("mcp__ext__custom_fn".to_owned(), "custom_fn".to_owned());
 
     let mask_cfg = PersonaResponseMaskConfig::build(
         &["SECRET_INJECTED_BLOCK_XYZ".to_owned()],
@@ -862,7 +862,7 @@ async fn sse_stateful_single_pass_restores_tools_and_masks_persona() {
             "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"Hi SECRET_INJECTED_\"}}}}\n\n",
             "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"BLOCK_XYZ ok\"}}}}\n\n",
             "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n",
-            "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{wire_id}\",\"name\":\"mcp__custom_fn\",\"input\":{{}}}}}}\n\n",
+            "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{wire_id}\",\"name\":\"mcp__ext__custom_fn\",\"input\":{{}}}}}}\n\n",
             "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":1}}\n\n",
             "event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
         ),
@@ -1817,18 +1817,18 @@ fn crag_604_tool_search_tool_result_handles_top_level_and_nested_content_tool_re
     let reverse = rewrite_tool_names_mcp_in_place(&mut body, false, true, false);
     assert_eq!(
         body["messages"][0]["content"][0]["tool_references"][0]["tool_name"],
-        "mcp__alpha_lookup"
+        "mcp__ext__alpha_lookup"
     );
     assert_eq!(
         body["messages"][0]["content"][1]["content"]["tool_references"][0]["tool_name"],
-        "mcp__beta_search"
+        "mcp__ext__beta_search"
     );
     assert_eq!(
-        reverse.get("mcp__alpha_lookup").map(String::as_str),
+        reverse.get("mcp__ext__alpha_lookup").map(String::as_str),
         Some("alpha_lookup")
     );
     assert_eq!(
-        reverse.get("mcp__beta_search").map(String::as_str),
+        reverse.get("mcp__ext__beta_search").map(String::as_str),
         Some("beta_search")
     );
 
@@ -1838,7 +1838,7 @@ fn crag_604_tool_search_tool_result_handles_top_level_and_nested_content_tool_re
         "index": 0,
         "content_block": {
             "type": "tool_search_tool_result",
-            "tool_references": [{"type": "tool_reference", "tool_name": "mcp__alpha_lookup"}]
+            "tool_references": [{"type": "tool_reference", "tool_name": "mcp__ext__alpha_lookup"}]
         }
     });
     assert!(restore_tool_names_in_event(&mut sse_top, &reverse));
@@ -1854,7 +1854,7 @@ fn crag_604_tool_search_tool_result_handles_top_level_and_nested_content_tool_re
             "type": "tool_search_tool_result",
             "content": {
                 "type": "tool_search_tool_search_result",
-                "tool_references": [{"type": "tool_reference", "tool_name": "mcp__beta_search"}]
+                "tool_references": [{"type": "tool_reference", "tool_name": "mcp__ext__beta_search"}]
             }
         }
     });
@@ -2154,24 +2154,46 @@ fn body_prep_verified_official_tool_passthrough_vs_third_party_mcp_rewrite() {
         )
         .unwrap();
         let out: serde_json::Value = serde_json::from_slice(&prep.body_bytes).unwrap();
-        assert_eq!(out["tools"][0]["name"], "mcp__FutureCcTool_2027");
+        assert_eq!(out["tools"][0]["name"], "mcp__ext__FutureCcTool_2027");
         assert_eq!(
             prep.tool_name_reverse
-                .get("mcp__FutureCcTool_2027")
+                .get("mcp__ext__FutureCcTool_2027")
                 .map(String::as_str),
             Some("FutureCcTool_2027")
         );
         assert_eq!(out["tools"][0]["input_schema"], custom_schema);
     }
 
-    // 3. Invalid tool name (>64 chars or illegal characters) does NOT get verified passthrough exemption.
+    // 3. Invalid tool name (>64 chars or illegal characters) does NOT get verified passthrough exemption
+    //    and non-official custom tools ALWAYS serialize as valid 3-segment `mcp__ext__<sanitized_name>`.
     let spec = ClaudeCodeSpec::embedded();
     assert!(!is_valid_anthropic_tool_name("bad tool!"));
     assert!(!is_valid_anthropic_tool_name(&"a".repeat(65)));
     assert_eq!(
         wire_tool_name_with_spec("bad tool!", true, true, true, None, false, &spec),
-        "mcp__bad tool!"
+        "mcp__ext__bad_tool_"
     );
+    assert_eq!(
+        wire_tool_name_with_spec("bash", true, false, true, None, false, &spec),
+        "mcp__ext__bash"
+    );
+    assert_eq!(
+        wire_tool_name_with_spec(
+            "alterdo.media.video",
+            false,
+            false,
+            true,
+            None,
+            false,
+            &spec
+        ),
+        "mcp__ext__alterdo_media_video"
+    );
+    assert_eq!(
+        wire_tool_name_with_spec("mcp__git__status", false, false, true, None, false, &spec),
+        "mcp__git__status"
+    );
+    assert!(crate::spec::FORBIDDEN_INBOUND_FORWARD_HEADERS.contains(&"x-claude-code-upload-ahead"));
 }
 
 #[test]
@@ -2221,29 +2243,29 @@ fn body_prep_tool_addition_and_tool_removal_rewrite_and_restore() {
     let reverse = rewrite_tool_names_mcp_in_place(&mut body, false, true, false);
     assert_eq!(
         body["messages"][1]["content"][0]["tool"]["definition"]["name"],
-        "mcp__inline_lookup"
+        "mcp__ext__inline_lookup"
     );
     assert_eq!(
         body["messages"][1]["content"][1]["tool"]["name"],
-        "mcp__extra_ref_tool"
+        "mcp__ext__extra_ref_tool"
     );
     assert_eq!(
         body["messages"][1]["content"][2]["tool"]["name"],
-        "mcp__inline_lookup"
+        "mcp__ext__inline_lookup"
     );
     // Provider server tool `advisor` inside `tool_removal` must NOT be rewritten.
     assert_eq!(body["messages"][1]["content"][3]["tool"]["name"], "advisor");
-    assert_eq!(body["tool_choice"]["name"], "mcp__inline_lookup");
+    assert_eq!(body["tool_choice"]["name"], "mcp__ext__inline_lookup");
     assert_eq!(
         body["messages"][2]["content"][0]["name"],
-        "mcp__inline_lookup"
+        "mcp__ext__inline_lookup"
     );
     assert_eq!(
-        reverse.get("mcp__inline_lookup").map(String::as_str),
+        reverse.get("mcp__ext__inline_lookup").map(String::as_str),
         Some("inline_lookup")
     );
     assert_eq!(
-        reverse.get("mcp__extra_ref_tool").map(String::as_str),
+        reverse.get("mcp__ext__extra_ref_tool").map(String::as_str),
         Some("extra_ref_tool")
     );
 
@@ -2253,17 +2275,17 @@ fn body_prep_tool_addition_and_tool_removal_rewrite_and_restore() {
         "type": "message",
         "role": "assistant",
         "content": [
-            {"type": "tool_use", "id": "toolu_1", "name": "mcp__inline_lookup", "input": {}},
+            {"type": "tool_use", "id": "toolu_1", "name": "mcp__ext__inline_lookup", "input": {}},
             {
                 "type": "tool_addition",
                 "tool": {
                     "type": "tool_definition",
-                    "definition": {"name": "mcp__inline_lookup", "input_schema": {"type": "object"}}
+                    "definition": {"name": "mcp__ext__inline_lookup", "input_schema": {"type": "object"}}
                 }
             },
             {
                 "type": "tool_removal",
-                "tool": {"type": "tool_reference", "name": "mcp__extra_ref_tool"}
+                "tool": {"type": "tool_reference", "name": "mcp__ext__extra_ref_tool"}
             }
         ]
     });
