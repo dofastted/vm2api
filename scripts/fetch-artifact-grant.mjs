@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { parseArgs } from 'node:util'
 import { pathToFileURL } from 'node:url'
-import { resolveArtifactBrokerOrigin, validateArtifactGrantResponse } from '../src/lib/admin/artifact-grant.mjs'
+import { resolveArtifactBrokerOrigin, validateArtifactGrantResponse } from '../src/lib/gemini/artifact-grant.mjs'
 
 const DEFAULT_AUTHORITIES = {
   crag: 'https://www.vm2api.org',

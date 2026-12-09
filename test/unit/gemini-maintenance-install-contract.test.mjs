@@ -291,7 +291,7 @@ test('prepare_gemini_maintenance and prepare_gemini_host fetch artifact-grant he
   for (const rel of [
     'scripts/fetch-default-gemini.py',
     'scripts/fetch-artifact-grant.mjs',
-    'src/lib/admin/artifact-grant.mjs',
+    'src/lib/gemini/artifact-grant.mjs',
   ]) {
     assert.ok(fs.existsSync(path.join(root, rel)), `${rel} must exist in repo`)
   }
@@ -361,7 +361,7 @@ python3() {
   if [ "$1" = "-I" ] && [[ "$2" == */scripts/fetch-default-gemini.py ]]; then
     local staging_root="\${2%/scripts/fetch-default-gemini.py}"
     [ -f "$staging_root/scripts/fetch-artifact-grant.mjs" ] || { echo "missing fetch-artifact-grant.mjs" >&2; return 1; }
-    [ -f "$staging_root/src/lib/admin/artifact-grant.mjs" ] || { echo "missing artifact-grant.mjs" >&2; return 1; }
+    [ -f "$staging_root/src/lib/gemini/artifact-grant.mjs" ] || { echo "missing gemini/artifact-grant.mjs" >&2; return 1; }
     printf '%s\\n' "\${@:3}" > "$ARGS_LOG"
     return 42
   fi
@@ -369,7 +369,9 @@ python3() {
 }
 prepare_gemini_host v1.5.146 image required
 `
-  const result = spawnSync('bash', ['-c', harness, 'grant-test', dest, hostDir, fetchedLog, argsLog], {
+  const harnessPath = path.join(dest, 'harness.sh')
+  fs.writeFileSync(harnessPath, harness, 'utf8')
+  const result = spawnSync('bash', [harnessPath, dest, hostDir, fetchedLog, argsLog], {
     encoding: 'utf8',
     timeout: 10_000,
   })
@@ -377,9 +379,29 @@ prepare_gemini_host v1.5.146 image required
   const fetched = fs.readFileSync(fetchedLog, 'utf8').trim().split('\n')
   assert.ok(fetched.includes('scripts/fetch-default-gemini.py'), fetched)
   assert.ok(fetched.includes('scripts/fetch-artifact-grant.mjs'), fetched)
-  assert.ok(fetched.includes('src/lib/admin/artifact-grant.mjs'), fetched)
+  assert.ok(fetched.includes('src/lib/gemini/artifact-grant.mjs'), fetched)
   const fetchArgs = fs.readFileSync(argsLog, 'utf8').trim().split('\n')
   const subIdx = fetchArgs.indexOf('--subscription-dir')
   assert.ok(subIdx >= 0, `expected --subscription-dir in ${JSON.stringify(fetchArgs)}`)
   assert.equal(fetchArgs[subIdx + 1], path.join(dest, 'data/crag-gemini-subscription'))
+
+  // Regression: host bundles that sync scripts/ + src/lib/gemini/ (without src/lib/admin/)
+  // must still resolve fetch-artifact-grant.mjs without ERR_MODULE_NOT_FOUND.
+  const bundleDir = path.join(dest, 'gemini-only-bundle')
+  fs.mkdirSync(path.join(bundleDir, 'scripts'), { recursive: true })
+  fs.mkdirSync(path.join(bundleDir, 'src/lib/gemini'), { recursive: true })
+  fs.copyFileSync(
+    path.join(root, 'scripts/fetch-artifact-grant.mjs'),
+    path.join(bundleDir, 'scripts/fetch-artifact-grant.mjs'),
+  )
+  fs.copyFileSync(
+    path.join(root, 'src/lib/gemini/artifact-grant.mjs'),
+    path.join(bundleDir, 'src/lib/gemini/artifact-grant.mjs'),
+  )
+  const helperRes = spawnSync(process.execPath, [path.join(bundleDir, 'scripts/fetch-artifact-grant.mjs')], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  })
+  assert.equal(helperRes.status, 1, helperRes.stderr)
+  assert.equal(helperRes.stderr.trim(), 'artifact_request_invalid')
 })
