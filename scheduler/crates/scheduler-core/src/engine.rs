@@ -302,6 +302,7 @@ impl SchedulerEngine {
         &self,
         node_key: &NodeKey,
         session_id: &str,
+        machine_id: Option<&str>,
         last_seen_ms: u64,
         expires_at_ms: u64,
     ) {
@@ -310,7 +311,13 @@ impl SchedulerEngine {
         }
         if let Some(rt) = self.nodes.get(node_key) {
             let mut st = rt.inner.lock();
-            st.record_recent_session(session_id, last_seen_ms, expires_at_ms, &rt.fast);
+            st.record_recent_session(
+                session_id,
+                machine_id,
+                last_seen_ms,
+                expires_at_ms,
+                &rt.fast,
+            );
         }
     }
 
@@ -495,6 +502,7 @@ impl SchedulerEngine {
                     self.record_node_recent_session(
                         &binding.node_key,
                         &binding.identity_id,
+                        binding.machine_id.as_deref(),
                         stick.last_seen_ms,
                         stick.expires_at_ms,
                     );
@@ -696,6 +704,7 @@ impl SchedulerEngine {
                     self.record_node_recent_session(
                         &binding.node_key,
                         &binding.identity_id,
+                        binding.machine_id.as_deref(),
                         stick.last_seen_ms,
                         stick.expires_at_ms,
                     );
@@ -1792,6 +1801,7 @@ impl SchedulerEngine {
                         &self.nodes,
                         &s_key,
                         parent_key.as_ref(),
+                        req.machine_id.as_deref(),
                         now,
                         cur_pool
                             .unbound_idle_first_window_seconds
@@ -2743,6 +2753,10 @@ impl SchedulerEngine {
                 }
                 if !req.is_ephemeral_probe {
                     *st.active_sessions.entry(session_key.clone()).or_insert(0) += 1;
+                    if let Some(mid) = req.machine_id.as_deref().filter(|s| !s.is_empty()) {
+                        st.active_session_machines
+                            .insert(session_key.clone(), CompactString::from(mid));
+                    }
                     if let Some(pk) = parent_key.as_ref() {
                         *st.active_subagents.entry(pk.clone()).or_insert(0) += 1;
                     } else {
@@ -2865,6 +2879,7 @@ impl SchedulerEngine {
             if let Some(cnt) = st.active_sessions.get_mut(session_key) {
                 if *cnt <= 1 {
                     st.active_sessions.remove(session_key);
+                    st.active_session_machines.remove(session_key);
                 } else {
                     *cnt -= 1;
                 }
@@ -3750,11 +3765,18 @@ impl SchedulerEngine {
                 self.record_node_recent_session(
                     &pinned_node,
                     &s_key.session_id,
+                    lease_snapshot.machine_id.as_deref(),
                     now,
                     expires_at_ms,
                 );
                 if let Some(sn) = stand_in_node.as_ref() {
-                    self.record_node_recent_session(sn, &s_key.session_id, now, expires_at_ms);
+                    self.record_node_recent_session(
+                        sn,
+                        &s_key.session_id,
+                        lease_snapshot.machine_id.as_deref(),
+                        now,
+                        expires_at_ms,
+                    );
                 }
                 self.delta_ring.record_sticky_upsert(dto);
             }
@@ -4701,6 +4723,14 @@ impl SchedulerEngine {
         self.nodes
             .get(node_key)
             .map(|rt| rt.inner.lock().active_sessions.len())
+            .unwrap_or(0)
+    }
+
+    /// Helper for tests & observability to inspect how many active sessions on a node carry a machine id.
+    pub fn node_active_session_machines(&self, node_key: &str) -> usize {
+        self.nodes
+            .get(node_key)
+            .map(|rt| rt.inner.lock().active_session_machines.len())
             .unwrap_or(0)
     }
 

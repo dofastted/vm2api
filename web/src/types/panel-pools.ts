@@ -184,6 +184,7 @@ export type SchedulerPool = {
   session_ttl_seconds: number
   session_busy_wait_ms: number
   session_overflow_policy: SessionOverflowPolicy
+  unbound_idle_first_window_seconds?: number | null
   system_prompt_mode: SystemPromptMode
   system_prompt_preset: SystemPromptPreset
   system_prompt_text: string
@@ -230,6 +231,7 @@ export type SchedulerPoolDraft = {
   session_ttl_seconds: number
   session_busy_wait_ms: number
   session_overflow_policy: SessionOverflowPolicy
+  unbound_idle_first_window_seconds: number | null
   system_prompt_mode: SystemPromptMode
   system_prompt_preset: SystemPromptPreset
   system_prompt_text: string
