@@ -32,6 +32,7 @@ export class GeminiOwnersRepo {
       INSERT INTO gemini_environment_owners (env_id, owner_user_id, created_at)
       VALUES (?, ?, ?)
       ON CONFLICT(env_id) DO UPDATE SET owner_user_id = excluded.owner_user_id
+      WHERE gemini_environment_owners.owner_user_id <> excluded.owner_user_id
     `)
     this._delete = db.prepare('DELETE FROM gemini_environment_owners WHERE env_id = ?')
   }
@@ -53,20 +54,22 @@ export class GeminiOwnersRepo {
     if (!id) return null
     const owner = normalizeOwner(ownerUserId)
     if (!owner) {
-      if (this._delete.run(id).changes > 0) {
+      if ((this._delete.run(id)?.changes || 0) > 0) {
         notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
       }
       return null
     }
-    this._upsert.run(id, owner, new Date().toISOString())
-    notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
+    const res = this._upsert.run(id, owner, new Date().toISOString())
+    if ((res?.changes || 0) > 0) {
+      notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
+    }
     return owner
   }
 
   remove(envId) {
     const id = String(envId || '').trim()
     if (!id) return false
-    const removed = this._delete.run(id).changes > 0
+    const removed = (this._delete.run(id)?.changes || 0) > 0
     if (removed) notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
     return removed
   }
@@ -124,17 +127,22 @@ export class GeminiOwnersRepo {
     if (!id) return null
     const owner = normalizeOwner(ownerUserId)
     if (!owner) {
-      await pgPool.query('DELETE FROM gemini_environment_owners WHERE env_id = $1', [id])
-      notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
+      const res = await pgPool.query('DELETE FROM gemini_environment_owners WHERE env_id = $1', [id])
+      if ((res?.rowCount || 0) > 0) {
+        notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
+      }
       return null
     }
-    await pgPool.query(
+    const res = await pgPool.query(
       `INSERT INTO gemini_environment_owners (env_id, owner_user_id, created_at)
        VALUES ($1, $2, $3)
-       ON CONFLICT(env_id) DO UPDATE SET owner_user_id = excluded.owner_user_id`,
+       ON CONFLICT(env_id) DO UPDATE SET owner_user_id = EXCLUDED.owner_user_id
+       WHERE gemini_environment_owners.owner_user_id <> EXCLUDED.owner_user_id`,
       [id, owner, new Date().toISOString()],
     )
-    notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
+    if ((res?.rowCount || 0) > 0) {
+      notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
+    }
     return owner
   }
 
@@ -144,7 +152,7 @@ export class GeminiOwnersRepo {
     const id = String(envId || '').trim()
     if (!id) return false
     const res = await pgPool.query('DELETE FROM gemini_environment_owners WHERE env_id = $1', [id])
-    const removed = (res.rowCount || 0) > 0
+    const removed = (res?.rowCount || 0) > 0
     if (removed) notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
     return removed
   }

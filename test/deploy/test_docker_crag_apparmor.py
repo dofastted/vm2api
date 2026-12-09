@@ -33,7 +33,7 @@ apparmor_parser() {
 }
 prepare_docker_crag_apparmor "$TEST_ROOT"
 '''
-        return subprocess.run(['bash', '-c', script], env=env, text=True, capture_output=True, timeout=10)
+        return subprocess.run(['bash', '-s'], input=script, env=env, text=True, capture_output=True, timeout=10)
 
     def test_profile_loads_and_reloads_without_relaxing_sysctl(self):
         for _ in range(2):
@@ -81,11 +81,11 @@ prepare_docker_crag_apparmor "$TEST_ROOT"
 
     def test_no_start_does_not_modify_host(self):
         script = DEFINITIONS + '\ninstall_mode() { echo image; }; NO_START=1; prepare_docker_crag_apparmor() { exit 97; }; start_stack'
-        result = subprocess.run(['bash', '-c', script], text=True, capture_output=True, timeout=10)
+        result = subprocess.run(['bash', '-s'], input=script, text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_profile_failure_prevents_compose(self):
         script = DEFINITIONS + '\ninstall_mode() { echo image; }; prepare_docker_crag_apparmor() { return 1; }; compose() { echo unexpected-compose; }; start_stack'
-        result = subprocess.run(['bash', '-c', script], text=True, capture_output=True, timeout=10)
+        result = subprocess.run(['bash', '-s'], input=script, text=True, capture_output=True, timeout=10)
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn('unexpected-compose', result.stdout)
