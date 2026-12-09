@@ -11,6 +11,7 @@ import { CodexRuntimeRepo } from '../../src/lib/db/repos/codex-runtime-repo.mjs'
 import { ProxiesRepo } from '../../src/lib/db/repos/proxies-repo.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
+import { SlotIdentitiesRepo, upsertSlotIdentitiesBatchPgAsync } from '../../src/lib/db/repos/slot-identities-repo.mjs'
 import { StickyRepo } from '../../src/lib/db/repos/sticky-repo.mjs'
 import { VmPoolsRepo } from '../../src/lib/db/repos/vm-pools-repo.mjs'
 import { VmsRepo } from '../../src/lib/db/repos/vms-repo.mjs'
@@ -583,6 +584,114 @@ test('renameVmIdAsync and renameVmId purge cross-pool stale target memberships a
     assert.deepEqual(vmPools.get(poolB.id).vm_ids, [])
   } finally {
     await flushVmDbSyncAsync().catch(() => {})
+    await ctx.close()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('SlotIdentitiesRepo guards PG18 int4 bounds and string active flags, supports replaceMetadata, displaces retired retarget ghosts, and notifies caches', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-slot-identities-pg18-'))
+  const ctx = await openTestDatabase({ dataDir: root, global: true })
+  const { db, pgPool } = ctx
+  const { closeCacheRuntime, initCacheRuntime } = await import('../../src/lib/cache/index.mjs')
+  await initCacheRuntime({ pgPool })
+  try {
+    const rt = getCacheRuntime()
+    const repo = new SlotIdentitiesRepo(db, { pgPool })
+    let slotIdentityMutations = 0
+    const origOnMutated = rt.onDbTablesMutated.bind(rt)
+    rt.onDbTablesMutated = (tables, opts) => {
+      if (Array.isArray(tables) && tables.includes('slot_identities')) slotIdentityMutations += 1
+      return origOnMutated(tables, opts)
+    }
+
+    // 1) Reject boolean/overflow slot_seq without PG18 22003; preserve string '0'/'false' inactive flags
+    assert.equal(
+      repo.upsert({ slot_id: 'vm-bad-bool', provider: 'anthropic', slot_seq: true, slot_code: 'vm-a-01' }),
+      null,
+    )
+    assert.equal(
+      await repo.upsertAsync({
+        slot_id: 'vm-bad-overflow',
+        provider: 'anthropic',
+        slot_seq: 9_999_999_999,
+        slot_code: 'vm-a-99',
+      }),
+      null,
+    )
+
+    await upsertSlotIdentitiesBatchPgAsync(pgPool, [
+      {
+        slot_id: ' vm-retired-target ',
+        provider: 'anthropic',
+        slot_seq: 1,
+        slot_code: 'vm-a-01',
+        email: 'old@example.com',
+        display_name: 'Old Retired',
+        active: '0',
+      },
+      {
+        slot_id: 'vm-live-src',
+        provider: 'anthropic',
+        slot_seq: 2,
+        slot_code: 'vm-a-02',
+        email: 'live@example.com',
+        display_name: 'Live Source',
+        active: 'true',
+      },
+    ])
+    assert.equal((await repo.getAsync('vm-retired-target'))?.active, false)
+    assert.equal(repo.get(' vm-live-src ')?.active, true)
+    assert.equal((await repo.maxSeqByProviderAsync()).anthropic, 2)
+    assert.equal(slotIdentityMutations >= 1, true, 'primary batch upsert must notify slot_identities listeners')
+
+    // 2) replaceMetadata=true clears email/display_name to null across PG UNNEST and upsertAsync
+    await upsertSlotIdentitiesBatchPgAsync(
+      pgPool,
+      [
+        {
+          slot_id: 'vm-live-src',
+          provider: 'anthropic',
+          slot_seq: 2,
+          slot_code: 'vm-a-02',
+          email: null,
+          display_name: null,
+          active: true,
+        },
+      ],
+      { replaceMetadata: true },
+    )
+    const cleared = await repo.getAsync('vm-live-src')
+    assert.equal(cleared?.email, null)
+    assert.equal(cleared?.display_name, null)
+
+    // 3) retargetSlotIdAsync displaces retired (active=0) ghost row at target without PG 23505,
+    //    and refuses to clobber an active target slot
+    assert.equal(await repo.retargetSlotIdAsync(' vm-live-src ', 'vm-live-src'), false)
+    const mutationsBeforeRetarget = slotIdentityMutations
+    assert.equal(await repo.retargetSlotIdAsync(' vm-live-src ', ' vm-retired-target '), true)
+    assert.equal(slotIdentityMutations > mutationsBeforeRetarget, true)
+    assert.equal(await repo.getAsync('vm-live-src'), null)
+    const retargeted = await repo.getAsync('vm-retired-target')
+    assert.equal(retargeted?.slot_code, 'vm-a-02')
+    assert.equal(retargeted?.active, true)
+
+    await repo.upsertAsync({
+      slot_id: 'vm-other-active',
+      provider: 'anthropic',
+      slot_seq: 3,
+      slot_code: 'vm-a-03',
+      active: true,
+    })
+    assert.equal(await repo.retargetSlotIdAsync('vm-other-active', 'vm-retired-target'), false)
+    assert.equal(repo.retargetSlotId('vm-other-active', 'vm-retired-target'), false)
+
+    // Sync retargetSlotId also displaces retired ghost cleanly
+    assert.equal(await repo.markInactiveAsync(' vm-retired-target '), true)
+    assert.equal(repo.retargetSlotId('vm-other-active', 'vm-retired-target'), true)
+    assert.equal(repo.get('vm-retired-target')?.slot_code, 'vm-a-03')
+  } finally {
+    await closeCacheRuntime().catch(() => {})
     await ctx.close()
     fs.rmSync(root, { recursive: true, force: true })
   }
