@@ -5600,6 +5600,28 @@ async fn fable_429_scope_comes_from_signature_or_explicit_fable_alias_not_from_d
         assert_eq!(node_cd, 0, "{alias}");
         assert_eq!(scopes, vec!["group:fable".to_owned()], "{alias}");
     }
+    // Admission matches the Fable family case-insensitively: a mixed-case model name is still
+    // blocked by a `group:fable` cooldown, while a non-Fable model on the same node is not.
+    let (eng, _) = boot_fable_scope_engine("ep_fable_case", now_ms);
+    let (node_cd, scopes) =
+        fable_429_on_vm1(&eng, "case", None, "fable_rate_limited", now_ms).await;
+    assert_eq!(node_cd, 0);
+    assert_eq!(scopes, vec!["group:fable".to_owned()]);
+    let mut mixed = req("mixed", "p_fable_scope", "Claude-FABLE-5-2", "s_mixed");
+    mixed.is_fable_model = true;
+    let acq = eng.acquire(mixed).await.unwrap();
+    assert_eq!(
+        acq.selected_node.node_key, "claude_vm:vm2",
+        "mixed-case Fable model must skip the group:fable-cooled vm1"
+    );
+    release_ok(&eng, &acq.lease_id);
+    let opus = eng
+        .acquire(req("opus_case", "p_fable_scope", "Claude-Opus-5-5", "s_oc"))
+        .await
+        .unwrap();
+    assert_eq!(opus.selected_node.node_key, "claude_vm:vm1");
+    release_ok(&eng, &opus.lease_id);
+
     let (eng, _) = boot_fable_scope_engine("ep_fable_custom", now_ms);
     let (node_cd, scopes) = fable_429_on_vm1(
         &eng,

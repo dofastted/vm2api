@@ -885,6 +885,27 @@ mod tests {
     }
 
     #[test]
+    fn fable_7d_oi_rejected_without_its_own_reset_header_falls_back_to_requests_reset() {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("anthropic-ratelimit-unified-5h-status", "allowed"),
+            ("anthropic-ratelimit-unified-5h-reset", "1796770000"),
+            ("anthropic-ratelimit-unified-7d-status", "allowed"),
+            ("anthropic-ratelimit-unified-7d-reset", "1797100000"),
+            ("anthropic-ratelimit-unified-7d_oi-status", "rejected"),
+            ("anthropic-ratelimit-requests-reset", "2026-12-12T00:00:00Z"),
+        ] {
+            headers.insert(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_static(value),
+            );
+        }
+        let qh = to_scheduler_quota_headers(&headers).expect("quota headers present");
+        // 2026-12-12T00:00:00Z, not the earlier 5h reset that an account-level rejection would use.
+        assert_eq!(qh.resets_at_ms, Some(1_797_033_600_000));
+    }
+
+    #[test]
     fn fable_7d_oi_rejected_together_with_5h_or_7d_stays_account_level() {
         for (rejected_window, other_window, reset_5h, reset_7d, expected_reset_ms) in [
             ("5h", "7d", "1796770000", "1797100000", 1_796_770_000_000),
