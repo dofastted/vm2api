@@ -315,15 +315,55 @@ export function resolveRedisConfig({ redisUrl, redisConfig, env = process.env } 
   })
 }
 
+function isLoopbackHost(host) {
+  const normalized = String(host || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+  return normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '::1'
+}
+
+function extractRedisHostFromRawUrl(rawUrl) {
+  const clean = String(rawUrl || '').trim()
+  if (!clean) return ''
+  try {
+    return new URL(clean).hostname || ''
+  } catch {
+    return ''
+  }
+}
+
 /**
  * Resolve optional dedicated stateful Redis configuration (`redis-state`, noeviction + AOF).
- * Returns null when unset or disabled so callers fall back to the primary cache Redis client.
+ * Returns null when unset, explicitly disabled (`VM2API_REDIS_STATE_DISABLED=1`),
+ * or when Compose injects a loopback `REDIS_STATE_HOST` fallback while primary `REDIS_URL` targets an external host.
  */
-export function resolveRedisStateConfig({ redisStateUrl, redisStateConfig, env = process.env } = {}) {
+export function resolveRedisStateConfig({
+  redisStateUrl,
+  redisStateConfig,
+  redisUrl,
+  redisConfig,
+  env = process.env,
+} = {}) {
   if (parseBool(env.VM2API_REDIS_DISABLED, false)) return null
+  if (parseBool(env.VM2API_REDIS_STATE_DISABLED, false)) return null
+
+  const explicitStateUrl =
+    redisStateUrl || redisStateConfig?.url || env.VM2API_REDIS_STATE_URL || env.REDIS_STATE_URL || ''
+  const explicitStateHost = redisStateConfig?.host || env.VM2API_REDIS_STATE_HOST || ''
+  const composeFallbackHost = !explicitStateUrl && !explicitStateHost ? env.REDIS_STATE_HOST || '' : ''
+  if (composeFallbackHost && isLoopbackHost(composeFallbackHost)) {
+    const primaryUrl = redisUrl || redisConfig?.url || env.VM2API_REDIS_URL || env.REDIS_URL || ''
+    const primaryHost =
+      extractRedisHostFromRawUrl(primaryUrl) || redisConfig?.host || env.VM2API_REDIS_HOST || env.REDIS_HOST || ''
+    if (primaryHost && !isLoopbackHost(primaryHost)) {
+      return null
+    }
+  }
+
   return buildRedisConfig({
-    url: redisStateUrl || redisStateConfig?.url || env.VM2API_REDIS_STATE_URL || env.REDIS_STATE_URL || '',
-    host: redisStateConfig?.host || env.VM2API_REDIS_STATE_HOST || env.REDIS_STATE_HOST || '',
+    url: explicitStateUrl,
+    host: explicitStateHost || env.REDIS_STATE_HOST || '',
     port: redisStateConfig?.port ?? env.VM2API_REDIS_STATE_PORT ?? env.REDIS_STATE_PORT,
     password: redisStateConfig?.password ?? env.VM2API_REDIS_STATE_PASSWORD ?? env.REDIS_STATE_PASSWORD ?? '',
     db: redisStateConfig?.db ?? env.VM2API_REDIS_STATE_DB ?? env.REDIS_STATE_DB,

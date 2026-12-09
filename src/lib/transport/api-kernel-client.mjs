@@ -7,6 +7,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
+import { Readable } from 'node:stream'
+import { resolveEmbeddedControlPlanePolicy } from '../http/graceful-shutdown.mjs'
 
 const MAX_BODY = 64 * 1024 * 1024
 
@@ -234,6 +236,117 @@ export function forwardApi({
     }
     attempt(15)
   })
+}
+
+export async function forwardDirectHttp({
+  method = 'POST',
+  url,
+  headers = {},
+  body,
+  proxyUrl = '',
+  signal,
+  timeoutMs = 300_000,
+  fetchImpl = null,
+} = {}) {
+  const px = String(proxyUrl || '')
+    .trim()
+    .replace(/^socks5:\/\//i, 'socks5h://')
+  const normalizedMethod = String(method || 'POST').toUpperCase()
+  const hasBody = normalizedMethod !== 'GET' && normalizedMethod !== 'HEAD' && body !== undefined && body !== ''
+  const payload = hasBody ? (typeof body === 'string' ? body : JSON.stringify(body ?? {})) : undefined
+
+  let fetchFn = fetchImpl
+  let agent
+  if (!fetchFn) {
+    if (px) {
+      const [{ default: nodeFetch }, { createProxyAgent }] = await Promise.all([
+        import('node-fetch'),
+        import('../vm/proxy-agent.mjs'),
+      ])
+      fetchFn = nodeFetch
+      agent = createProxyAgent(px)
+    } else {
+      fetchFn = globalThis.fetch
+    }
+  }
+
+  const ac = new AbortController()
+  let timedOut = false
+  const effectiveTimeout = Math.max(1, Number(timeoutMs) || 300_000)
+  const timer = setTimeout(() => {
+    timedOut = true
+    ac.abort(Object.assign(new Error(`upstream request timeout after ${effectiveTimeout}ms`), { code: 'api_timeout' }))
+  }, effectiveTimeout)
+  timer.unref?.()
+
+  const onCallerAbort = () => {
+    ac.abort(
+      signal?.reason instanceof Error
+        ? signal.reason
+        : Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR' }),
+    )
+  }
+  if (signal?.aborted) {
+    clearTimeout(timer)
+    onCallerAbort()
+    throw ac.signal.reason
+  }
+  signal?.addEventListener('abort', onCallerAbort, { once: true })
+
+  try {
+    const init = {
+      method: normalizedMethod,
+      headers: { ...(headers || {}) },
+      signal: ac.signal,
+    }
+    if (payload !== undefined) init.body = payload
+    if (agent) init.agent = agent
+    const res = await fetchFn(url, init)
+    const rejectOversize = () => {
+      const err = Object.assign(new Error('upstream response body too large'), { code: 'api_body_too_large' })
+      ac.abort(err)
+      throw err
+    }
+    const declaredLength = Number(res.headers?.get?.('content-length'))
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY) rejectOversize()
+
+    const chunks = []
+    let size = 0
+    if (res.body) {
+      for await (const chunk of res.body) {
+        const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        size += part.length
+        if (size > MAX_BODY) rejectOversize()
+        chunks.push(part)
+      }
+    }
+    const buf = Buffer.concat(chunks, size)
+    return Object.assign(Readable.from([buf]), {
+      statusCode: Number(res.status) || 502,
+    })
+  } catch (err) {
+    if (timedOut) {
+      throw Object.assign(new Error(`upstream request timeout after ${effectiveTimeout}ms`), { code: 'api_timeout' })
+    }
+    throw err
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', onCallerAbort)
+  }
+}
+
+/**
+ * Panel control-plane forwarder (model fetch / console test):
+ * Uses native Node HTTP (`forwardDirectHttp`) when `kin-api-kernel` boot is
+ * skipped under Rust `kin-gateway`, preserving legacy `forwardApi` when
+ * `kin-api-kernel` is active (standalone Node or `KIN_FORCE_API_KERNEL=1`).
+ */
+export function forwardPanelApi(opts = {}) {
+  const { env = process.env, ...rest } = opts || {}
+  if (resolveEmbeddedControlPlanePolicy(env).skipApiKernelBoot) {
+    return forwardDirectHttp(rest)
+  }
+  return forwardApi(rest)
 }
 
 export async function readApiJson(stream, limit = MAX_BODY) {

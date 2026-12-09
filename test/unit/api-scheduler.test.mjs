@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -11,6 +13,9 @@ import {
   resolveUpstreamPool,
   modelIdsForEndpoint,
 } from '../../src/lib/pool/api-scheduler.mjs'
+import { fetchUpstreamModels } from '../../src/lib/admin/api-endpoints.mjs'
+import { runAnthropicConsole } from '../../src/lib/admin/anthropic-console.mjs'
+import { forwardDirectHttp, forwardPanelApi, readApiJson } from '../../src/lib/transport/api-kernel-client.mjs'
 import { runApiInference } from '../../src/lib/pool/api-protocol.mjs'
 import { createSchedulerRuntime, formatNodeKey } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
@@ -328,4 +333,166 @@ test('SchedulerRuntime.buildConfigSnapshot compiles non-empty geminiEnvs and api
   ])
   assert.equal(byKey.get('api_endpoint:ep-anth-official')?.protocol, 'anthropic')
   assert.deepEqual(byKey.get('api_endpoint:ep-anth-official')?.supported_models, [])
+})
+
+test('embedded skipApiKernelBoot: fetchUpstreamModels and runAnthropicConsole use native HTTP without api-kernel.sock', async (t) => {
+  const seen = []
+  const srv = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      seen.push({ method: req.method, url: req.url, auth: req.headers['x-api-key'] || req.headers.authorization || '' })
+      if (req.method === 'GET' && req.url === '/v1/models') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        return res.end(JSON.stringify({ data: [{ id: 'claude-sonnet-4-5' }] }))
+      }
+      if (req.method === 'POST' && req.url?.startsWith('/v1/messages')) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        return res.end(JSON.stringify({ content: [{ type: 'text', text: 'direct-ok' }] }))
+      }
+      res.writeHead(404, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { message: 'not_found' } }))
+    })
+  })
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+  const { port } = srv.address()
+  const baseUrl = `http://127.0.0.1:${port}/v1`
+  const saved = {
+    KIN_GATEWAY_EMBEDDED: process.env.KIN_GATEWAY_EMBEDDED,
+    KIN_RUST_DATAPLANE_MODE: process.env.KIN_RUST_DATAPLANE_MODE,
+    KIN_API_KERNEL_SOCK: process.env.KIN_API_KERNEL_SOCK,
+  }
+  t.after(async () => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+    await new Promise((resolve) => srv.close(resolve))
+  })
+  process.env.KIN_GATEWAY_EMBEDDED = '1'
+  process.env.KIN_RUST_DATAPLANE_MODE = 'all'
+  process.env.KIN_API_KERNEL_SOCK = path.join(os.tmpdir(), 'definitely-missing-api-kernel.sock')
+
+  const fetched = await fetchUpstreamModels({
+    kind: 'custom',
+    protocol: 'anthropic',
+    base_url: baseUrl,
+    api_key: 'sk-ant-direct-test',
+  })
+  assert.deepEqual(
+    fetched.models.map((m) => m.name),
+    ['claude-sonnet-4-5'],
+  )
+
+  const consoleRes = await runAnthropicConsole({
+    input: {
+      kind: 'custom',
+      protocol: 'anthropic',
+      base_url: baseUrl,
+      api_key: 'sk-ant-direct-test',
+      model: 'claude-sonnet-4-5',
+      message: 'ping',
+    },
+  })
+  assert.equal(consoleRes.ok, true)
+  assert.equal(consoleRes.text, 'direct-ok')
+  assert.equal(seen.length, 2)
+})
+
+test('forwardPanelApi keeps the api-kernel socket path unless Rust owns the api platform', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-akc-'))
+  const sock = path.join(dir, 'api-kernel.sock')
+  const seen = []
+  const kernel = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      seen.push(JSON.parse(Buffer.concat(chunks).toString()))
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{}')
+    })
+  })
+  await new Promise((resolve) => kernel.listen(sock, resolve))
+  const savedSock = process.env.KIN_API_KERNEL_SOCK
+  process.env.KIN_API_KERNEL_SOCK = sock
+  t.after(async () => {
+    if (savedSock === undefined) delete process.env.KIN_API_KERNEL_SOCK
+    else process.env.KIN_API_KERNEL_SOCK = savedSock
+    await new Promise((resolve) => kernel.close(resolve))
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  const legacyEnvs = [
+    {},
+    { KIN_GATEWAY_EMBEDDED: '1', KIN_RUST_DATAPLANE_PLATFORMS: 'api', KIN_FORCE_API_KERNEL: '1' },
+    { KIN_GATEWAY_EMBEDDED: '1', KIN_RUST_DATAPLANE_PLATFORMS: 'anthropic' },
+  ]
+  for (const env of legacyEnvs) {
+    const stream = await forwardPanelApi({ env, cfg: {}, method: 'GET', url: 'http://upstream.invalid/v1/models' })
+    await readApiJson(stream)
+  }
+  assert.equal(seen.length, legacyEnvs.length, 'every legacy-mode call must reach the api-kernel socket')
+  assert.ok(seen.every((envelope) => envelope.url === 'http://upstream.invalid/v1/models'))
+})
+
+test('forwardDirectHttp stops and aborts an upstream response once it exceeds the body limit', async () => {
+  const chunk = Buffer.alloc(1024 * 1024)
+  let yielded = 0
+  let requestSignal
+  const response = {
+    status: 200,
+    headers: { get: () => null },
+    body: {
+      async *[Symbol.asyncIterator]() {
+        for (let i = 0; i < 100; i += 1) {
+          yielded += 1
+          yield chunk
+        }
+      },
+    },
+    arrayBuffer() {
+      throw new Error('response should be consumed as a bounded stream')
+    },
+  }
+
+  await assert.rejects(
+    forwardDirectHttp({
+      url: 'https://upstream.invalid/large',
+      fetchImpl: async (_url, init) => {
+        requestSignal = init.signal
+        return response
+      },
+    }),
+    { code: 'api_body_too_large' },
+  )
+  assert.equal(requestSignal.aborted, true)
+  assert.equal(yielded, 65, 'stop after the first chunk that exceeds 64 MiB')
+})
+
+test('forwardDirectHttp rejects a declared oversize content-length before reading any body bytes', async () => {
+  let requestSignal
+  let read = 0
+  const response = {
+    status: 200,
+    headers: { get: (name) => (String(name).toLowerCase() === 'content-length' ? String(64 * 1024 * 1024 + 1) : null) },
+    body: {
+      async *[Symbol.asyncIterator]() {
+        read += 1
+        yield Buffer.alloc(16)
+      },
+    },
+  }
+
+  await assert.rejects(
+    forwardDirectHttp({
+      url: 'https://upstream.invalid/declared-large',
+      fetchImpl: async (_url, init) => {
+        requestSignal = init.signal
+        return response
+      },
+    }),
+    { code: 'api_body_too_large' },
+  )
+  assert.equal(read, 0, 'no body bytes are read when the declared length is already over the limit')
+  assert.equal(requestSignal.aborted, true)
 })

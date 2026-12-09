@@ -1993,6 +1993,9 @@ PG_CONTAINER_NAME="$(env_get VM2API_PG_CONTAINER_NAME)"
 PG_CONTAINER_NAME="${PG_CONTAINER_NAME:-vm2api-postgres}"
 REDIS_CONTAINER_NAME="$(env_get VM2API_REDIS_CONTAINER_NAME)"
 REDIS_CONTAINER_NAME="${REDIS_CONTAINER_NAME:-vm2api-redis}"
+REDIS_STATE_CONTAINER_NAME="$(env_get VM2API_REDIS_STATE_CONTAINER_NAME)"
+REDIS_STATE_CONTAINER_NAME="${REDIS_STATE_CONTAINER_NAME:-vm2api-redis-state}"
+REDIS_STATE_DISABLED_FLAG="$(env_get VM2API_REDIS_STATE_DISABLED)"
 
 if [ "$EXTERNAL_PG" = 1 ]; then
   TARGET_DSN="$DATABASE_URL_ARG"
@@ -2032,7 +2035,18 @@ else
     REDIS_PASSWORD="$(gen_secret)"
   fi
   TARGET_REDIS_URL="redis://:$(url_encode "$REDIS_PASSWORD")@127.0.0.1:${REDIS_PORT}/0"
-  info "目标缓存: L1 + 本地(${RESOLVED_PG_RUNTIME}) Redis 127.0.0.1:${REDIS_PORT}"
+  REDIS_STATE_PORT=""
+  if [ "$RESOLVED_PG_RUNTIME" = "docker" ] && [ "$REDIS_STATE_DISABLED_FLAG" != "1" ] && [ "$REDIS_STATE_DISABLED_FLAG" != "true" ]; then
+    REDIS_STATE_PORT="$(env_get VM2API_REDIS_STATE_PORT)"
+    REDIS_STATE_PORT="${REDIS_STATE_PORT:-6380}"
+    if [ "$REDIS_STATE_PORT" = "$REDIS_PORT" ]; then
+      REDIS_STATE_PORT="6381"
+    fi
+    REDIS_STATE_PORT="$(resolve_safe_local_port "Redis-State" "$REDIS_STATE_PORT" 0 "$REDIS_STATE_CONTAINER_NAME" 6380 6409 "$RESOLVED_PG_RUNTIME")"
+    info "目标缓存: L1 + 本地(docker) 双 Redis（cache 127.0.0.1:${REDIS_PORT}, state 127.0.0.1:${REDIS_STATE_PORT}）"
+  else
+    info "目标缓存: L1 + 本地(${RESOLVED_PG_RUNTIME}) Redis 127.0.0.1:${REDIS_PORT}"
+  fi
 fi
 
 # External target pre-flight probe + zero-downtime SQLite schema/hazard preflight BEFORE stopping control plane
@@ -2094,6 +2108,9 @@ fi
 if [ "$NO_REDIS" = 0 ] && [ -z "$REDIS_URL_ARG" ]; then
   env_set REDIS_PASSWORD "$REDIS_PASSWORD"
   env_set VM2API_REDIS_PORT "$REDIS_PORT"
+  if [ -n "${REDIS_STATE_PORT:-}" ]; then
+    env_set VM2API_REDIS_STATE_PORT "$REDIS_STATE_PORT"
+  fi
 fi
 if [ "$LOCAL_DATA" = 1 ]; then
   if [ -n "$PG_DATA_DIR_ARG" ]; then
@@ -2103,8 +2120,14 @@ if [ "$LOCAL_DATA" = 1 ]; then
   fi
   if [ -n "$REDIS_DATA_DIR_ARG" ]; then
     env_set VM2API_REDIS_DATA_DIR "$REDIS_DATA_DIR_ARG"
+    if [ -n "${REDIS_STATE_PORT:-}" ] && [ -z "$(env_get VM2API_REDIS_STATE_DATA_DIR)" ]; then
+      env_set VM2API_REDIS_STATE_DATA_DIR "${REDIS_DATA_DIR_ARG%/}-state"
+    fi
   elif [ "$HOST_DATA_DIR" != "${INSTALL_DIR}/data" ] && [ -z "$(env_get VM2API_REDIS_DATA_DIR)" ]; then
     env_set VM2API_REDIS_DATA_DIR "./.local/arm64/data/redis"
+    if [ -n "${REDIS_STATE_PORT:-}" ] && [ -z "$(env_get VM2API_REDIS_STATE_DATA_DIR)" ]; then
+      env_set VM2API_REDIS_STATE_DATA_DIR "./.local/arm64/data/redis-state"
+    fi
   fi
   if [ "$RESOLVED_PG_RUNTIME" = "docker" ]; then
     ensure_compose_file_includes "docker-compose.local.yml"
@@ -2219,7 +2242,7 @@ start_local_pg_redis() {
           -v "${redis_host_dir}:/data" \
           --health-cmd "redis-cli -a \"${REDIS_PASSWORD}\" --no-auth-warning ping | grep -q PONG" \
           --health-interval 5s --health-timeout 5s --health-retries 10 \
-          redis:8-alpine redis-server --appendonly yes --maxmemory "${REDIS_MAXMEMORY:-256mb}" --maxmemory-policy "${REDIS_MAXMEMORY_POLICY:-volatile-lru}" --requirepass "$REDIS_PASSWORD"
+          redis:8-alpine redis-server --appendonly "${REDIS_CACHE_APPENDONLY:-no}" --maxmemory "${REDIS_MAXMEMORY:-256mb}" --maxmemory-policy "${REDIS_MAXMEMORY_POLICY:-volatile-lru}" --requirepass "$REDIS_PASSWORD"
       else
         docker start "$REDIS_CONTAINER_NAME" >/dev/null
       fi
@@ -2238,6 +2261,58 @@ start_local_pg_redis() {
     else
       warn "本地 Redis 容器探活超时（vm2api 启动时将自动降级为 L1 + PG LISTEN/NOTIFY）"
       [ -n "$redis_cid" ] && docker logs --tail 15 "$redis_cid" >&2 || true
+    fi
+
+    if [ -n "${REDIS_STATE_PORT:-}" ]; then
+      local redis_state_cid="" redis_state_ready=0
+      info "启动本地 Redis-State 容器 (${REDIS_STATE_CONTAINER_NAME} on 127.0.0.1:${REDIS_STATE_PORT})..."
+      if compose_has_service redis-state; then
+        compose_cmd pull redis-state >/dev/null 2>&1 || true
+        compose_cmd up -d redis-state
+      else
+        local need_create_redis_state=0
+        if ! docker ps -a --format '{{.Names}}' | grep -qx "$REDIS_STATE_CONTAINER_NAME"; then
+          need_create_redis_state=1
+        else
+          local rs_running rs_mapped_port
+          rs_running="$(docker inspect -f '{{.State.Running}}' "$REDIS_STATE_CONTAINER_NAME" 2>/dev/null || echo false)"
+          rs_mapped_port="$(docker inspect -f '{{(index (index .HostConfig.PortBindings "6379/tcp") 0).HostPort}}' "$REDIS_STATE_CONTAINER_NAME" 2>/dev/null || true)"
+          if [ "$rs_running" != "true" ] && [ -n "$rs_mapped_port" ] && [ "$rs_mapped_port" != "$REDIS_STATE_PORT" ]; then
+            warn "已停止的容器 ${REDIS_STATE_CONTAINER_NAME} 端口映射(${rs_mapped_port})与目标端口(${REDIS_STATE_PORT})不一致，重建容器（保留数据目录）..."
+            docker rm "$REDIS_STATE_CONTAINER_NAME" >/dev/null
+            need_create_redis_state=1
+          fi
+        fi
+        if [ "$need_create_redis_state" = 1 ]; then
+          local redis_state_host_dir
+          redis_state_host_dir="$(env_get VM2API_REDIS_STATE_DATA_DIR)"
+          redis_state_host_dir="${redis_state_host_dir:-${HOST_DATA_DIR}/redis-state}"
+          mkdir -p "$redis_state_host_dir"
+          env -u DOCKER_DEFAULT_PLATFORM docker run -d --name "$REDIS_STATE_CONTAINER_NAME" --restart unless-stopped \
+            -p "127.0.0.1:${REDIS_STATE_PORT}:6379" \
+            -v "${redis_state_host_dir}:/data" \
+            --health-cmd "redis-cli -a \"${REDIS_PASSWORD}\" --no-auth-warning ping | grep -q PONG" \
+            --health-interval 5s --health-timeout 5s --health-retries 10 \
+            redis:8-alpine redis-server --appendonly yes --maxmemory "${REDIS_STATE_MAXMEMORY:-256mb}" --maxmemory-policy "noeviction" --requirepass "$REDIS_PASSWORD"
+        else
+          docker start "$REDIS_STATE_CONTAINER_NAME" >/dev/null
+        fi
+      fi
+
+      for _ in $(seq 1 25); do
+        redis_state_cid="$(resolve_exact_container_id redis-state "$REDIS_STATE_CONTAINER_NAME")"
+        if [ -n "$redis_state_cid" ] && docker exec "$redis_state_cid" redis-cli -a "$REDIS_PASSWORD" --no-auth-warning ping 2>/dev/null | grep -qx PONG; then
+          redis_state_ready=1
+          break
+        fi
+        sleep 1
+      done
+      if [ "$redis_state_ready" = 1 ]; then
+        ok "本地 Redis-State 容器已就绪（PONG）"
+      else
+        warn "本地 Redis-State 容器探活超时（将自动回退复用主 Redis）"
+        [ -n "$redis_state_cid" ] && docker logs --tail 15 "$redis_state_cid" >&2 || true
+      fi
     fi
   fi
 }
@@ -2373,6 +2448,9 @@ if [ "$MODE" = "systemd" ]; then
     printf 'DATABASE_URL=%s\n' "$TARGET_DSN"
     if [ -n "$TARGET_REDIS_URL" ]; then
       printf 'REDIS_URL=%s\n' "$TARGET_REDIS_URL"
+      if [ -n "${REDIS_STATE_PORT:-}" ]; then
+        printf 'REDIS_STATE_URL=redis://:%s@127.0.0.1:%s/0\n' "$(url_encode "$REDIS_PASSWORD")" "$REDIS_STATE_PORT"
+      fi
       printf 'VM2API_REDIS_DISABLED=0\n'
     else
       printf 'VM2API_REDIS_DISABLED=1\n'

@@ -26,8 +26,9 @@ pub struct NodeEvent {
 /// Manages the hosted Node control-plane child (`src/server.mjs` bound to `127.0.0.1:8788`).
 ///
 /// Safety invariants:
-/// - Injects `KIN_GATEWAY_EMBEDDED=1`, `HOST=127.0.0.1`, `PORT=<node_port>`, and parent
-///   scheduler UDS/token env vars.
+/// - Injects `KIN_GATEWAY_EMBEDDED=1`, `HOST=127.0.0.1`, `PORT=<node_port>`, the gateway's own
+///   outer endpoint as `KIN_GATEWAY_LISTEN_HOST` / `KIN_GATEWAY_LISTEN_PORT` (so Node advertises
+///   and dials the gateway port, not its internal one), and parent scheduler UDS/token env vars.
 /// - Explicitly strips `VM2API_BOOTSTRAP_LOCK_FD` and `VM2API_BOOTSTRAP_WRAP_CHANGED` so
 ///   the Node child NEVER contends for PID 1's exclusive `FD=9` flock.
 /// - Parses stdout JSON `{"event":"..."}` lines and broadcasts them to `HandoverCoordinator`.
@@ -103,6 +104,8 @@ impl NodeSupervisor {
                     .current_dir(&cfg.project_root)
                     .kill_on_drop(true)
                     .env("KIN_GATEWAY_EMBEDDED", "1")
+                    .env("KIN_GATEWAY_LISTEN_HOST", &cfg.listen_host)
+                    .env("KIN_GATEWAY_LISTEN_PORT", cfg.listen_port.to_string())
                     .env("KIN_DATA_DIR", &cfg.data_dir)
                     .env("HOST", &cfg.node_host)
                     .env("PORT", cfg.node_port.to_string())
@@ -389,12 +392,14 @@ mod tests {
             std::env::temp_dir().join(format!("kin-sup-test-{}-{unique}.sh", std::process::id()));
         std::fs::write(
             &script_path,
-            "#!/bin/sh\ntrap '' TERM\nprintf '{\"event\":\"ready\",\"platforms\":\"%s\"}\\n' \"$KIN_RUST_DATAPLANE_PLATFORMS\"\nsleep 30\n",
+            "#!/bin/sh\ntrap '' TERM\nprintf '{\"event\":\"ready\",\"platforms\":\"%s\",\"listen_host\":\"%s\",\"listen_port\":\"%s\"}\\n' \"$KIN_RUST_DATAPLANE_PLATFORMS\" \"$KIN_GATEWAY_LISTEN_HOST\" \"$KIN_GATEWAY_LISTEN_PORT\"\nsleep 30\n",
         )
         .unwrap();
         let cfg = GatewayConfig {
             project_root: std::env::temp_dir(),
             data_dir: std::env::temp_dir().join("kin-sup-test-data"),
+            listen_host: "0.0.0.0".to_owned(),
+            listen_port: 8787,
             dataplane_mode: DataplaneMode::Anthropic,
             dataplane_platforms: DataplanePlatforms {
                 anthropic: true,
@@ -414,6 +419,15 @@ mod tests {
         assert_eq!(
             ev.raw.get("platforms").and_then(Value::as_str),
             Some("anthropic,gemini")
+        );
+        // The hosted Node must learn the outer gateway endpoint, not only its own internal PORT.
+        assert_eq!(
+            ev.raw.get("listen_host").and_then(Value::as_str),
+            Some("0.0.0.0")
+        );
+        assert_eq!(
+            ev.raw.get("listen_port").and_then(Value::as_str),
+            Some("8787")
         );
         let pid = sup.pid().expect("child pid should be recorded");
 

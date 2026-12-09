@@ -2,7 +2,7 @@ use crate::config::{
     DEFAULT_REDIS_COMMAND_TIMEOUT_MS, DEFAULT_REDIS_CONNECT_TIMEOUT_MS, DEFAULT_REDIS_KEY_PREFIX,
 };
 use crate::crypto::sha1_hex;
-use crate::db::{PgPoolOptions, StoreDatabase, configure_pg_client_config};
+use crate::db::{PgMakeTlsConnect, PgPoolOptions, StoreDatabase, parse_pg_connection};
 use crate::error::StoreError;
 use crate::traits::CacheInvalidator;
 use dashmap::DashMap;
@@ -169,13 +169,13 @@ fn redis_urls_equivalent(a: &str, b: &str) -> bool {
                 host: ha,
                 port: pa,
                 insecure: ina,
-                tls_params: None,
+                ..
             },
             redis::ConnectionAddr::TcpTls {
                 host: hb,
                 port: pb,
                 insecure: inb,
-                tls_params: None,
+                ..
             },
         ) => ha.eq_ignore_ascii_case(hb) && pa == pb && ina == inb,
         _ => false,
@@ -1455,17 +1455,23 @@ pub fn spawn_pg_notify_listener(
                 application_name: "vm2api-gateway-listen".to_string(),
                 ..PgPoolOptions::default()
             };
-            let pg_cfg = match configure_pg_client_config(&database_url, &opts) {
-                Ok(c) => c,
+            let parsed_pg = match parse_pg_connection(&database_url, &opts) {
+                Ok(p) => p,
                 Err(err) => {
                     tracing::warn!(error = %err, "pg notify listener invalid database_url");
                     break;
                 }
             };
+            let tls = match PgMakeTlsConnect::from_parsed(&parsed_pg) {
+                Ok(t) => t,
+                Err(err) => {
+                    tracing::warn!(error = %err, "pg notify listener invalid TLS config");
+                    break;
+                }
+            };
 
             let connect_res =
-                tokio::time::timeout(opts.connect_timeout, pg_cfg.connect(tokio_postgres::NoTls))
-                    .await;
+                tokio::time::timeout(opts.connect_timeout, parsed_pg.pg_config.connect(tls)).await;
 
             let (client, mut connection) = match connect_res {
                 Ok(Ok(pair)) => pair,
@@ -2017,5 +2023,44 @@ mod tests {
         assert!(!state_only.is_redis_configured());
         assert!(state_only.is_state_redis_configured());
         assert!(state_only.has_separate_state_redis());
+    }
+
+    #[tokio::test]
+    async fn rediss_url_equivalence_and_rustls_client_hello_handshake() {
+        assert!(redis_urls_equivalent(
+            "rediss://:s3cr3t@Redis.Example.COM:6380/0",
+            "rediss://:s3cr3t@redis.example.com:6380/0"
+        ));
+        assert!(!redis_urls_equivalent(
+            "rediss://:s3cr3t@redis.example.com:6380/0",
+            "rediss://:s3cr3t@redis.example.com:6380/0#insecure"
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut prefix = [0u8; 3];
+            sock.read_exact(&mut prefix).await.unwrap();
+            prefix
+        });
+
+        let client = redis::Client::open(format!("rediss://127.0.0.1:{port}/0"))
+            .expect("build rediss rustls client");
+        let conn_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.get_multiplexed_async_connection(),
+        )
+        .await;
+        // Peer closes after reading ClientHello so connection must fail, NOT silently downgrade to plaintext
+        assert!(!matches!(conn_res, Ok(Ok(_))));
+        let prefix = server_task.await.unwrap();
+        // TLS record layer: ContentType=Handshake(0x16), LegacyVersion=TLS1.0+(0x03)
+        assert_eq!(prefix[0], 0x16, "rediss:// must initiate TLS ClientHello");
+        assert_eq!(
+            prefix[1], 0x03,
+            "rediss:// TLS record major version must be 0x03"
+        );
     }
 }

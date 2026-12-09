@@ -228,16 +228,35 @@ pub fn parse_anthropic_ratelimit_headers(headers: &HeaderMap) -> Option<PassiveQ
 
 /// Convert passive quota headers to `scheduler_proto::QuotaHeaders` for failure/release reports.
 pub fn to_scheduler_quota_headers(headers: &HeaderMap) -> Option<QuotaHeaders> {
-    let parsed = parse_anthropic_ratelimit_headers(headers)?;
-    let resets_at_ms = match (parsed.quota_reset_5h_at_ms, parsed.quota_reset_7d_at_ms) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => parse_reset_ms_header(headers, "anthropic-ratelimit-requests-reset"),
+    let parsed = parse_anthropic_ratelimit_headers(headers);
+    let rejected_5h = is_rejected_status_header(headers, "anthropic-ratelimit-unified-5h-status");
+    let rejected_7d = is_rejected_status_header(headers, "anthropic-ratelimit-unified-7d-status");
+    let rep_claim = header_str(headers, "anthropic-ratelimit-unified-representative-claim")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let rejected_fable_7d =
+        is_rejected_status_header(headers, "anthropic-ratelimit-unified-7d_oi-status")
+            || rep_claim.contains("seven_day_overage_included")
+            || rep_claim.contains("7d_oi");
+    let fable_reset_ms = parse_reset_ms_header(headers, "anthropic-ratelimit-unified-7d_oi-reset");
+    if parsed.is_none() && !rejected_fable_7d && fable_reset_ms.is_none() {
+        return None;
+    }
+    let p = parsed.unwrap_or_default();
+    let resets_at_ms = if rejected_fable_7d && !rejected_5h && !rejected_7d {
+        fable_reset_ms
+            .or_else(|| parse_reset_ms_header(headers, "anthropic-ratelimit-requests-reset"))
+    } else {
+        match (p.quota_reset_5h_at_ms, p.quota_reset_7d_at_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => parse_reset_ms_header(headers, "anthropic-ratelimit-requests-reset"),
+        }
     };
     Some(QuotaHeaders {
-        quota_util_5h_pct: parsed.quota_util_5h_pct,
-        quota_util_7d_pct: parsed.quota_util_7d_pct,
+        quota_util_5h_pct: p.quota_util_5h_pct,
+        quota_util_7d_pct: p.quota_util_7d_pct,
         resets_at_ms,
     })
 }
@@ -550,10 +569,10 @@ pub fn classify_upstream_http_response(
             retry_after_sec: signals.retry_after_sec,
         },
         429 => {
-            let exhausted = signals.rejected_5h
-                || signals.rejected_7d
-                || signals.rejected_fable_7d
-                || is_plan_limit_text(&text_lower);
+            let account_exhausted =
+                signals.rejected_5h || signals.rejected_7d || is_plan_limit_text(&text_lower);
+            let fable_exhausted = !account_exhausted && signals.rejected_fable_7d;
+            let exhausted = account_exhausted || fable_exhausted;
             UpstreamHttpClassification {
                 error_class: if exhausted {
                     ErrorClass::QuotaExhausted
@@ -564,8 +583,10 @@ pub fn classify_upstream_http_response(
                 retry_same_account: signals.short_window_limited && !exhausted,
                 auth_dead: false,
                 refusal: false,
-                reason: CompactString::const_new(if exhausted {
+                reason: CompactString::const_new(if account_exhausted {
                     "account_quota_exhausted"
+                } else if fable_exhausted {
+                    "fable_rate_limited"
                 } else {
                     "rate_limited_429"
                 }),
@@ -756,7 +777,7 @@ pub fn apply_upstream_response_telemetry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::HeaderValue;
+    use http::{HeaderName, HeaderValue};
 
     #[test]
     fn parse_retry_after_sec_supports_http_date_imf_fixdate_rfc850_and_asctime() {
@@ -797,5 +818,154 @@ mod tests {
             HeaderValue::from_static("Wed, 31 Feb 2015 07:28:00 GMT"),
         );
         assert_eq!(parse_retry_after_sec(&h_bad, 0), None);
+    }
+
+    #[test]
+    fn fable_7d_oi_429_with_allowed_5h_and_7d_classifies_as_fable_rate_limited_with_7d_oi_reset() {
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", HeaderValue::from_static("100249"));
+        headers.insert(
+            "anthropic-ratelimit-unified-5h-status",
+            HeaderValue::from_static("allowed"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-5h-utilization",
+            HeaderValue::from_static("0.0"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-5h-reset",
+            HeaderValue::from_static("1796770000"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-7d-status",
+            HeaderValue::from_static("allowed"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-7d-utilization",
+            HeaderValue::from_static("0.55"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-7d-reset",
+            HeaderValue::from_static("1797100000"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-7d_oi-status",
+            HeaderValue::from_static("rejected"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-7d_oi-utilization",
+            HeaderValue::from_static("1.0"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-7d_oi-reset",
+            HeaderValue::from_static("1796857200"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-representative-claim",
+            HeaderValue::from_static("seven_day_overage_included"),
+        );
+
+        let cls = classify_upstream_http_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            &headers,
+            Some(
+                r#"{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited"}}"#,
+            ),
+            1_796_756_951_000,
+        );
+        assert_eq!(cls.error_class, ErrorClass::QuotaExhausted);
+        assert_eq!(cls.reason.as_str(), "fable_rate_limited");
+        assert!(!cls.retry_same_account);
+        assert_eq!(cls.retry_after_sec, Some(100_249));
+
+        let qh = to_scheduler_quota_headers(&headers).expect("quota headers present");
+        assert_eq!(qh.quota_util_5h_pct, Some(0.0));
+        assert_eq!(qh.quota_util_7d_pct, Some(55.0));
+        assert_eq!(qh.resets_at_ms, Some(1_796_857_200_000));
+    }
+
+    #[test]
+    fn fable_7d_oi_rejected_without_its_own_reset_header_falls_back_to_requests_reset() {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("anthropic-ratelimit-unified-5h-status", "allowed"),
+            ("anthropic-ratelimit-unified-5h-reset", "1796770000"),
+            ("anthropic-ratelimit-unified-7d-status", "allowed"),
+            ("anthropic-ratelimit-unified-7d-reset", "1797100000"),
+            ("anthropic-ratelimit-unified-7d_oi-status", "rejected"),
+            ("anthropic-ratelimit-requests-reset", "2026-12-12T00:00:00Z"),
+        ] {
+            headers.insert(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_static(value),
+            );
+        }
+        let qh = to_scheduler_quota_headers(&headers).expect("quota headers present");
+        // 2026-12-12T00:00:00Z, not the earlier 5h reset that an account-level rejection would use.
+        assert_eq!(qh.resets_at_ms, Some(1_797_033_600_000));
+    }
+
+    #[test]
+    fn fable_7d_oi_rejected_together_with_5h_or_7d_stays_account_level() {
+        for (rejected_window, other_window, reset_5h, reset_7d, expected_reset_ms) in [
+            ("5h", "7d", "1796770000", "1797100000", 1_796_770_000_000),
+            ("7d", "5h", "1796770000", "1797100000", 1_796_770_000_000),
+        ] {
+            let mut headers = HeaderMap::new();
+            for (name, value) in [
+                (
+                    format!("anthropic-ratelimit-unified-{rejected_window}-status"),
+                    "rejected",
+                ),
+                (
+                    format!("anthropic-ratelimit-unified-{other_window}-status"),
+                    "allowed",
+                ),
+                ("anthropic-ratelimit-unified-5h-reset".to_owned(), reset_5h),
+                ("anthropic-ratelimit-unified-7d-reset".to_owned(), reset_7d),
+                (
+                    "anthropic-ratelimit-unified-7d_oi-status".to_owned(),
+                    "rejected",
+                ),
+                (
+                    "anthropic-ratelimit-unified-7d_oi-reset".to_owned(),
+                    "1796857200",
+                ),
+                (
+                    "anthropic-ratelimit-unified-representative-claim".to_owned(),
+                    "seven_day_overage_included",
+                ),
+            ] {
+                headers.insert(
+                    HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                    HeaderValue::from_str(value).unwrap(),
+                );
+            }
+            let cls = classify_upstream_http_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                Some(
+                    r#"{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited"}}"#,
+                ),
+                1_796_756_951_000,
+            );
+            assert_eq!(
+                cls.error_class,
+                ErrorClass::QuotaExhausted,
+                "{rejected_window}"
+            );
+            assert_eq!(
+                cls.reason.as_str(),
+                "account_quota_exhausted",
+                "{rejected_window}"
+            );
+            // The account-level reset (earliest of 5h/7d) still wins; 7d_oi must not stretch it.
+            let qh = to_scheduler_quota_headers(&headers).expect("quota headers present");
+            assert_eq!(
+                qh.resets_at_ms,
+                Some(expected_reset_ms),
+                "{rejected_window}"
+            );
+        }
     }
 }

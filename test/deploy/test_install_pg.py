@@ -209,6 +209,7 @@ start_stack
 INSTALL_DIR="{tmp}"
 LOCAL_DATA=1
 PG_DATA_DIR_ARG="/mnt/data/pg"
+REDIS_DATA_DIR_ARG="/mnt/data/redis"
 ensure_env
 """
             res = run_defs(body)
@@ -216,6 +217,65 @@ ensure_env
             env_text = (Path(tmp) / ".env").read_text(encoding="utf-8")
             self.assertIn("COMPOSE_FILE=docker-compose.yml:docker-compose.local.yml", env_text)
             self.assertIn("VM2API_PG_DATA_DIR=/mnt/data/pg", env_text)
+            self.assertIn("VM2API_REDIS_DATA_DIR=/mnt/data/redis", env_text)
+            self.assertIn("VM2API_REDIS_STATE_DATA_DIR=/mnt/data/redis-state", env_text)
+
+    def test_ensure_env_sets_default_dual_redis_state_port(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".env.example").write_text("PORT=8787\n", encoding="utf-8")
+            res = run_defs(f'INSTALL_DIR="{tmp}"\nensure_env\n')
+            self.assertEqual(res.returncode, 0, res.stderr)
+            env_text = (Path(tmp) / ".env").read_text(encoding="utf-8")
+            self.assertIn("VM2API_REDIS_PORT=6379\n", env_text)
+            self.assertIn("VM2API_REDIS_STATE_PORT=6380\n", env_text)
+
+    def test_external_database_url_with_local_redis_starts_dual_redis_containers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".env.example").write_text("PORT=8787\n", encoding="utf-8")
+            trace = Path(tmp) / "compose.log"
+            body = f"""
+INSTALL_DIR="{tmp}"
+HOST_ARCH=amd64
+DATABASE_URL_ARG="postgresql://u:p@cloud.example.com:5432/vm2api?sslmode=require"
+prepare_crag_host() {{ :; }}
+prepare_docker_crag_apparmor() {{ :; }}
+resolve_local_db_ports() {{ :; }}
+wait_local_service_ready() {{ echo "wait:$1" >> "{trace}"; return 0; }}
+wait_health() {{ :; }}
+verify_db_runtime() {{ :; }}
+refresh_slot_services() {{ :; }}
+compose() {{ echo "$*" >> "{trace}"; return 0; }}
+ensure_env
+start_stack
+"""
+            res = run_defs(body)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            calls = trace.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                calls,
+                [
+                    "pull redis redis-state vm2api",
+                    "up -d redis",
+                    "wait:redis",
+                    "up -d redis-state",
+                    "wait:redis-state",
+                    "up -d --no-deps vm2api",
+                ],
+            )
+
+    def test_compose_files_enable_dual_redis_by_default(self):
+        compose_text = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        arm64_text = (REPO_ROOT / "docker-compose.arm64.yml").read_text(encoding="utf-8")
+        local_text = (REPO_ROOT / "docker-compose.local.yml").read_text(encoding="utf-8")
+        self.assertIn("${REDIS_CACHE_APPENDONLY:-no}", compose_text)
+        self.assertIn("REDIS_STATE_HOST: ${REDIS_STATE_HOST:-127.0.0.1}", compose_text)
+        self.assertIn("VM2API_REDIS_STATE_DISABLED:", compose_text)
+        redis_state_section = compose_text.split("  redis-state:", 1)[1].split("  vm2api:", 1)[0]
+        self.assertNotIn("profiles:", redis_state_section)
+        vm2api_depends = compose_text.split("    depends_on:", 1)[1].split("    environment:", 1)[0]
+        self.assertIn("redis-state:", vm2api_depends)
+        self.assertIn("  redis-state:\n    platform: linux/arm64", arm64_text)
+        self.assertIn("VM2API_REDIS_STATE_DATA_DIR", local_text)
 
 
 class SourceUpgradeStateTests(unittest.TestCase):
