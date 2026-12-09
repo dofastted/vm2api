@@ -51,7 +51,8 @@ use crate::pricing::{
     UnifiedPricingInput, advisor_usage_from_iterations_json, should_force_sync_flush_for_request,
 };
 use crate::quota_headers::{
-    apply_upstream_response_telemetry, classify_upstream_http_response,
+    apply_upstream_response_telemetry, classify_gemini_canonical_error,
+    classify_gemini_upstream_response, classify_upstream_http_response,
     should_failover_header_or_body, to_scheduler_quota_headers,
     to_scheduler_quota_headers_with_context,
 };
@@ -2426,6 +2427,32 @@ impl PendingAttemptFailure {
             quota_headers,
             cooldown_scope: is_individual_quota.then(|| CompactString::const_new("*")),
             retry_same_account,
+        }
+    }
+
+    fn from_gemini_canonical(
+        mut canonical: CanonicalStreamError,
+        quota_headers: Option<QuotaHeaders>,
+    ) -> Self {
+        let class = classify_gemini_canonical_error(
+            canonical.status,
+            canonical.code.as_str(),
+            canonical.message.as_str(),
+        );
+        if class.error_class == ErrorClass::ContextTooLong {
+            canonical.is_context_length_exceeded = true;
+        }
+        canonical.retryable = class.retryable && !canonical.is_context_length_exceeded;
+        let cooldown_scope = (class.error_class == ErrorClass::QuotaExhausted
+            || is_gemini_individual_quota_text(&canonical.message))
+        .then(|| CompactString::const_new("*"));
+        Self {
+            canonical,
+            error_class: class.error_class,
+            retry_after_sec: class.retry_after_sec,
+            quota_headers,
+            cooldown_scope,
+            retry_same_account: class.retry_same_account,
         }
     }
 
@@ -5515,6 +5542,7 @@ impl FailoverRunner {
                     false,
                 );
                 let keep_home_eligible = eff_cfg.keep_session_home
+                    && model_family != ModelFamily::Gemini
                     && !acq_req.is_admin_diagnostic
                     && !acq_req.is_ephemeral_probe
                     && !acq_req.session_id.is_empty()
@@ -6569,12 +6597,25 @@ impl FailoverRunner {
                         continue;
                     }
 
-                    let mut class = classify_upstream_http_response(
-                        up_status,
-                        &up_headers,
-                        Some(&err_text),
-                        self.engine().now_ms(),
+                    let is_gemini_channel = matches!(
+                        target_channel,
+                        TargetChannel::GeminiCrag | TargetChannel::ApiDirect(WireProtocol::Gemini)
                     );
+                    let mut class = if is_gemini_channel {
+                        classify_gemini_upstream_response(
+                            up_status,
+                            &up_headers,
+                            Some(&err_text),
+                            self.engine().now_ms(),
+                        )
+                    } else {
+                        classify_upstream_http_response(
+                            up_status,
+                            &up_headers,
+                            Some(&err_text),
+                            self.engine().now_ms(),
+                        )
+                    };
                     if should_failover_header_or_body(&up_headers, Some(&err_text)) == Some(false) {
                         class.retryable = false;
                         class.retry_same_account = false;
@@ -6704,7 +6745,8 @@ impl FailoverRunner {
                         self.engine().now_ms(),
                     );
                     let is_individual_quota = is_gemini_individual_quota_text(&err_text)
-                        || is_gemini_individual_quota_text(&canonical.message);
+                        || is_gemini_individual_quota_text(&canonical.message)
+                        || (is_gemini_channel && class.error_class == ErrorClass::QuotaExhausted);
                     let failure_error_class =
                         if up_status == StatusCode::TOO_MANY_REQUESTS && is_individual_quota {
                             ErrorClass::QuotaExhausted
@@ -6752,11 +6794,12 @@ impl FailoverRunner {
                     {
                         UnifiedAttemptFailureAction::RetrySameSlot => continue,
                         UnifiedAttemptFailureAction::SwitchToNextNode => {
-                            if is_upstream_model_gate_error(
+                            if (is_upstream_model_gate_error(
                                 up_status.as_u16(),
                                 class.reason.as_str(),
                                 &err_text,
-                            ) && !attempt_model_gated_nodes.contains(&node.node_key)
+                            ) || class.reason.as_str() == "gemini_model_unavailable")
+                                && !attempt_model_gated_nodes.contains(&node.node_key)
                             {
                                 attempt_model_gated_nodes.push(node.node_key.clone());
                             }
@@ -7313,7 +7356,8 @@ impl FailoverRunner {
                             }
                             return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                         }
-                        Err(mut err) => {
+                        Err(err) => {
+                            let mut force_non_retryable = false;
                             if target_channel == TargetChannel::GeminiCrag
                                 && err.status == 429
                                 && is_gemini_model_capacity_exhausted(
@@ -7328,14 +7372,25 @@ impl FailoverRunner {
                                             && p.fallback_pool_id.is_some()
                                     });
                                 if gemini_model_capacity_nodes.len() >= 2 && !has_fallback_pool {
-                                    err.retryable = false;
+                                    force_non_retryable = true;
                                 }
                             }
-                            let pending = PendingAttemptFailure::from_canonical(
-                                err,
-                                quota_hdrs.clone(),
-                                true,
-                            );
+                            let mut pending = if matches!(
+                                target_channel,
+                                TargetChannel::GeminiCrag
+                                    | TargetChannel::ApiDirect(WireProtocol::Gemini)
+                            ) {
+                                PendingAttemptFailure::from_gemini_canonical(
+                                    err,
+                                    quota_hdrs.clone(),
+                                )
+                            } else {
+                                PendingAttemptFailure::from_canonical(err, quota_hdrs.clone(), true)
+                            };
+                            if force_non_retryable {
+                                pending.canonical.retryable = false;
+                                pending.retry_same_account = false;
+                            }
                             let attempt_log =
                                 make_attempt_log(Some(up_status.as_u16() as i32), None, "stream");
                             match resolve_unified_pre_commit_failure(
@@ -8172,7 +8227,8 @@ impl FailoverRunner {
                     let (initial_events, stream_already_eof, mut framer, mut utf8_rem) =
                         match hold_res {
                             Ok(v) => v,
-                            Err(mut err) => {
+                            Err(err) => {
+                                let mut force_non_retryable = false;
                                 if target_channel == TargetChannel::GeminiCrag
                                     && err.status == 429
                                     && is_gemini_model_capacity_exhausted(
@@ -8188,14 +8244,29 @@ impl FailoverRunner {
                                         });
                                     if gemini_model_capacity_nodes.len() >= 2 && !has_fallback_pool
                                     {
-                                        err.retryable = false;
+                                        force_non_retryable = true;
                                     }
                                 }
-                                let pending = PendingAttemptFailure::from_canonical(
-                                    err,
-                                    quota_hdrs.clone(),
-                                    true,
-                                );
+                                let mut pending = if matches!(
+                                    target_channel,
+                                    TargetChannel::GeminiCrag
+                                        | TargetChannel::ApiDirect(WireProtocol::Gemini)
+                                ) {
+                                    PendingAttemptFailure::from_gemini_canonical(
+                                        err,
+                                        quota_hdrs.clone(),
+                                    )
+                                } else {
+                                    PendingAttemptFailure::from_canonical(
+                                        err,
+                                        quota_hdrs.clone(),
+                                        true,
+                                    )
+                                };
+                                if force_non_retryable {
+                                    pending.canonical.retryable = false;
+                                    pending.retry_same_account = false;
+                                }
                                 let attempt_log = make_attempt_log(
                                     Some(up_status.as_u16() as i32),
                                     None,

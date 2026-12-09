@@ -5368,30 +5368,46 @@ mod tests {
 
             let b_hits = Arc::new(AtomicUsize::new(0));
             let b_hits_srv = Arc::clone(&b_hits);
+            let b_status = if expect_failover_ok {
+                StatusCode::OK
+            } else {
+                a_status
+            };
+            let b_ct = if expect_failover_ok {
+                "text/event-stream"
+            } else {
+                a_ct
+            };
+            let b_body = if expect_failover_ok {
+                Bytes::from_static(
+                    b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"OK_FROM_B\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":2}}\n\n",
+                )
+            } else {
+                Bytes::from_static(a_body)
+            };
             let b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let b_addr = b_listener.local_addr().unwrap();
             let b_srv = tokio::spawn(async move {
                 while let Ok((stream, _)) = b_listener.accept().await {
                     let hits = Arc::clone(&b_hits_srv);
+                    let b_body = b_body.clone();
                     tokio::spawn(async move {
                         let _ = hyper_http1::Builder::new()
                             .serve_connection(
                                 TokioIo::new(stream),
                                 service_fn(move |req: Request<Incoming>| {
                                     let hits = Arc::clone(&hits);
+                                    let b_body = b_body.clone();
                                     async move {
                                         let _ = req.into_body().collect().await;
                                         hits.fetch_add(1, Ordering::SeqCst);
-                                        let ok_sse = Bytes::from_static(
-                                            b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"OK_FROM_B\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":2}}\n\n",
-                                        );
                                         Ok::<_, Infallible>(
                                             Response::builder()
-                                                .status(StatusCode::OK)
-                                                .header("content-type", "text/event-stream")
+                                                .status(b_status)
+                                                .header("content-type", b_ct)
                                                 .body(StreamBody::new(futures_util::stream::once(
                                                     async move {
-                                                        Ok::<_, Infallible>(Frame::data(ok_sse))
+                                                        Ok::<_, Infallible>(Frame::data(b_body))
                                                     },
                                                 )))
                                                 .unwrap(),
