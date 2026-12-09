@@ -51,3 +51,13 @@ test('slot-bin cache: miss, store, verified hit, corrupt blob falls back', () =>
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('node crag-debian13 slots start their kernel through the guest agent, not systemd', async () => {
+  const { usesAgentGuestKernel } = await import('../../src/lib/transport/rust-kernel-supervisor.mjs')
+  assert.equal(
+    usesAgentGuestKernel({ id: 'cf-a', runtime_type: 'kvm', kernel: 'crag-debian13', node_id: 'node-x' }),
+    true,
+  )
+  assert.equal(usesAgentGuestKernel({ id: 'cf-b', runtime_type: 'kvm', kernel: 'crag-debian13' }), true)
+  assert.equal(usesAgentGuestKernel({ id: 'cf-c', runtime_type: 'kvm', kernel: 'debian-12', node_id: 'node-x' }), false)
+})
