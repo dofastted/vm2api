@@ -49,6 +49,24 @@ describe('active vm replacement', () => {
     expect(pickActiveVmReplacement(rows, 'active')?.id).toBe('live')
   })
 
+  it('prefers unrestricted available slots over restricted slots that also report schedule_state=on', () => {
+    const rows = [
+      vm('active', { active: true }),
+      vm('vm-01', {
+        availability_state: 'available',
+        schedule_state: 'on',
+        restricted: true,
+        restrict_reasons: ['quota_gate_reached'],
+      }),
+      vm('vm-02', {
+        availability_state: 'available',
+        schedule_state: 'on',
+        restricted: false,
+      }),
+    ]
+    expect(pickActiveVmReplacement(rows, 'active')?.id).toBe('vm-02')
+  })
+
   it('plans switch-and-delete when a replacement exists', () => {
     const target = vm('a', { active: true })
     const plan = planDeleteActiveVm(target, [target, vm('b')])
