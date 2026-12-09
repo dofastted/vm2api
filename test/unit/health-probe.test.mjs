@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { isClientStream } from '../../src/lib/protocol/convert.mjs'
-import { setActiveCodexRuntimeStore } from '../../src/lib/pool/codex-runtime-store.mjs'
+import { CodexRuntimeStore, setActiveCodexRuntimeStore } from '../../src/lib/pool/codex-runtime-store.mjs'
 import { createRoutingRuntime } from '../../src/lib/admin/routing-runtime.mjs'
 import {
   normalizeHealthProbeConfig,
@@ -1166,4 +1166,207 @@ test('global cache_default + realtime_probe=false disables background probing an
   assert.equal(savedRouting.health_probe.google.enabled, false)
 
   monitor.stop()
+})
+
+test('CodexRuntimeStore PG async mode broadcasts critical sched: invalidation only after PG UNNEST commits and queues mid-flight remote refreshes', async (t) => {
+  const committedRows = new Map()
+  let gateNextUnnest = true
+  let failNextUnnest = false
+  let releaseUnnest = null
+  const unnestEntered = new Promise((resolve) => {
+    releaseUnnest = resolve
+  })
+  let commitUnnest = null
+  const unnestGate = new Promise((resolve) => {
+    commitUnnest = resolve
+  })
+
+  let gateSelect = false
+  let releaseSelect = null
+  let selectEnteredResolve = null
+  const selectEntered = new Promise((resolve) => {
+    selectEnteredResolve = resolve
+  })
+  const selectGate = new Promise((resolve) => {
+    releaseSelect = resolve
+  })
+
+  const fakePgPool = {
+    async query(sql, params) {
+      const text = String(sql)
+      if (/INSERT INTO codex_slot_runtime[\s\S]*UNNEST/i.test(text)) {
+        if (failNextUnnest) {
+          failNextUnnest = false
+          throw new Error('transient_pg_unnest_error')
+        }
+        if (gateNextUnnest) {
+          gateNextUnnest = false
+          releaseUnnest()
+          await unnestGate
+        }
+        const ids = params[0] || []
+        for (let i = 0; i < ids.length; i += 1) {
+          committedRows.set(ids[i], {
+            vm_id: params[0][i],
+            chatgpt_account_id: params[1][i],
+            email: params[2][i],
+            plan_type: params[3][i],
+            chatgpt_plan_type: params[4][i],
+            subscription_active_until: params[5][i],
+            extra_json: params[6][i],
+            credits_json: params[7][i],
+            reset_credits_json: params[8][i],
+            window_history_json: params[9][i],
+            used_5h_pct: params[10][i],
+            used_7d_pct: params[11][i],
+            reset_5h_at: params[12][i],
+            reset_7d_at: params[13][i],
+            limited_until_ms: params[14][i],
+            temp_unschedulable_until_ms: params[15][i],
+            temp_unschedulable_reason: params[16][i],
+            refresh_error: params[17][i],
+            refresh_error_at: params[18][i],
+            usage_updated_at: params[19][i],
+            updated_at: params[20][i],
+          })
+        }
+        return { rowCount: ids.length }
+      }
+      if (/SELECT[\s\S]*FROM codex_slot_runtime/i.test(text)) {
+        const snapshot = [...committedRows.values()].map((r) => ({ ...r }))
+        if (gateSelect) {
+          gateSelect = false
+          selectEnteredResolve()
+          await selectGate
+        }
+        return { rows: snapshot }
+      }
+      return { rows: [], rowCount: 0 }
+    },
+  }
+
+  const listenersB = []
+  let localInvalidationsA = 0
+  const broadcasts = []
+  const schedA = {
+    revision: 0,
+    snapshots: new Map([['snap', 1]]),
+    invalidateSchedulingSnapshot({ broadcast } = {}) {
+      if (!broadcast) localInvalidationsA += 1
+    },
+    bumpRevision(ev) {
+      this.revision += 1
+      broadcasts.push(ev)
+      for (const fn of listenersB) {
+        fn({ prefixes: ['sched:'], origin: 'inst-a' })
+      }
+    },
+  }
+  const storeA = new CodexRuntimeStore({
+    pgPool: fakePgPool,
+    flushIntervalMs: 60_000,
+    cacheRuntime: {
+      client: { instanceId: 'inst-a', hasRedis: false },
+      scheduler: schedA,
+    },
+  })
+  const storeB = new CodexRuntimeStore({
+    pgPool: fakePgPool,
+    flushIntervalMs: 60_000,
+    cacheRuntime: {
+      client: {
+        instanceId: 'inst-b',
+        hasRedis: false,
+        onInvalidate(fn) {
+          listenersB.push(fn)
+          return () => {}
+        },
+      },
+      scheduler: {},
+    },
+  })
+  t.after(async () => {
+    await storeA.close()
+    await storeB.close()
+  })
+
+  const now = Date.now()
+  storeA.put(
+    'vm-race-1',
+    {
+      plan_type: 'pro',
+      used_5h_pct: 98,
+      limited_until_ms: now + 300_000,
+      temp_unschedulable_until_ms: now + 300_000,
+      temp_unschedulable_reason: 'quota_5h_local',
+    },
+    { critical: true, now },
+  )
+
+  await unnestEntered
+  assert.equal(schedA.revision, 1, 'local scheduler revision bumps synchronously on Instance A')
+  assert.equal(schedA.snapshots.size, 0, 'local scheduler snapshots clear synchronously on Instance A')
+  assert.equal(localInvalidationsA, 1, 'local scheduler snapshot invalidates synchronously on Instance A')
+  assert.equal(broadcasts.length, 0, 'must NOT broadcast sched: to peers before PG UNNEST commits')
+  assert.equal(storeB.stats().remote_refreshes, 0, 'peer must not query uncommitted PG snapshot')
+
+  commitUnnest()
+  await storeA.flush()
+  assert.equal(broadcasts.length, 1, 'critical sched: broadcast fires immediately after PG UNNEST commits')
+  for (let i = 0; i < 20 && !storeB.get('vm-race-1'); i += 1) {
+    await new Promise((r) => setTimeout(r, 5))
+  }
+  assert.equal(storeB.get('vm-race-1')?.temp_unschedulable_reason, 'quota_5h_local')
+  assert.equal(storeB.get('vm-race-1')?.used_5h_pct, 98)
+
+  // Transient PG failure preserves pending critical broadcast for the retry flush
+  failNextUnnest = true
+  storeA.put(
+    'vm-race-2',
+    {
+      plan_type: 'plus',
+      refresh_error: 'refresh_rejected',
+    },
+    { critical: true, now: now + 10 },
+  )
+  await storeA.flush()
+  assert.equal(broadcasts.length, 1, 'failed PG flush must not emit phantom critical broadcast')
+  await storeA.flush()
+  assert.equal(broadcasts.length, 2, 'retry PG flush emits the deferred critical broadcast once committed')
+
+  // Mid-flight refreshFromRemote queues one follow-up query instead of dropping concurrent invalidation
+  gateSelect = true
+  const firstRefresh = storeB.refreshFromRemote()
+  await selectEntered
+  committedRows.set('vm-race-3', {
+    vm_id: 'vm-race-3',
+    chatgpt_account_id: null,
+    email: null,
+    plan_type: 'pro',
+    chatgpt_plan_type: null,
+    subscription_active_until: null,
+    extra_json: '{}',
+    credits_json: null,
+    reset_credits_json: null,
+    window_history_json: null,
+    used_5h_pct: 77,
+    used_7d_pct: null,
+    reset_5h_at: null,
+    reset_7d_at: null,
+    limited_until_ms: null,
+    temp_unschedulable_until_ms: null,
+    temp_unschedulable_reason: null,
+    refresh_error: null,
+    refresh_error_at: null,
+    usage_updated_at: new Date(now + 20).toISOString(),
+    updated_at: new Date(now + 20).toISOString(),
+  })
+  const queuedRefresh = storeB.refreshFromRemote()
+  releaseSelect()
+  await Promise.all([firstRefresh, queuedRefresh])
+  assert.equal(
+    storeB.get('vm-race-3')?.used_5h_pct,
+    77,
+    'queued follow-up refresh must pick up row committed mid-SELECT',
+  )
 })
