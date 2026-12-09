@@ -1598,7 +1598,10 @@ test('official Claude Code tool names follow KIN_CLAUDE_CODE_SPEC_PATH, like the
   const dir = mkdtempSync(path.join(os.tmpdir(), 'cc-spec-path-'))
   try {
     const spec = JSON.parse(readFileSync(path.join(specPathRoot, 'src/config/claude-code-spec.json'), 'utf8'))
-    spec.tools = { ...(spec.tools || {}), official_builtin_names: [...(spec.tools?.official_builtin_names || []), 'ZzSpecPathProbe'] }
+    spec.tools = {
+      ...(spec.tools || {}),
+      official_builtin_names: [...(spec.tools?.official_builtin_names || []), 'ZzSpecPathProbe'],
+    }
     const specPath = path.join(dir, 'claude-code-spec.json')
     writeFileSync(specPath, JSON.stringify(spec))
     const probe = [
